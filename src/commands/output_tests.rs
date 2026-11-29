@@ -1342,6 +1342,47 @@ async fn harvest_counts_a_split_the_lots_have_not_taken_yet() {
     assert_eq!(h.total_lt_loss_harvestable, 10_000.0);
 }
 
+#[tokio::test]
+async fn rebalance_leaves_elss_units_in_their_lock_in_alone() {
+    use crate::views::fixtures::Fixture;
+    // An ELSS fund at NAV 100: 100 units bought 2022-06-01 (free since
+    // 2025-06-01), 300 bought 2025-01-10 (locked until 2028-01-10) and 50
+    // with only an estimated date (counted as locked), next to 100 units of
+    // a flexi-cap fund. A 10/90 target would sell about 400 units of the
+    // ELSS fund: only the 100 free ones are sold.
+    let elss = "Open Ended Schemes(Equity Scheme - ELSS)\r
+Axis Mutual Fund\r
+120503;INF846K01EW2;-;Axis ELSS Tax Saver Fund;Direct Plan;Growth;100.0000;19-Oct-2026\r
+";
+    let mut p = Portfolio::default();
+    p.add_lot("MF:120503", Lot::new(100.0, 50.0, "2022-06-01", "manual"));
+    p.add_lot("MF:120503", Lot::new(300.0, 80.0, "2025-01-10", "manual"));
+    let mut guessed = Lot::new(50.0, 90.0, "2025-02-10", "manual");
+    guessed.date_estimated = true;
+    p.add_lot("MF:120503", guessed);
+    p.add_lot("MF:122639", Lot::new(100.0, 80.0, "2024-01-10", "manual"));
+    let mut src = Fixture::default();
+    src.navall = Some(format!("{}{elss}", crate::offmarket::tests::navall()));
+    let args = super::portfolio::RebalanceArgs {
+        targets: vec![("MF:120503".into(), 10.0), ("MF:122639".into(), 90.0)],
+        ..Default::default()
+    };
+    let (plan, _) = super::portfolio::rebalance_plan(&src, &p, &args, Market::In, None)
+        .await
+        .unwrap();
+    let fund = plan.items.iter().find(|i| i.symbol == "MF:120503").unwrap();
+    assert_eq!(fund.current_value, 45_000.0);
+    assert_eq!(fund.diff_shares, 100.0);
+    assert!(fund.lots.iter().all(|l| l.lot_no == 1), "{:?}", fund.lots);
+    assert!(
+        plan.warnings
+            .iter()
+            .any(|w| w.contains("MF:120503: 350.000 units are in the ELSS three-year lock-in")),
+        "{:?}",
+        plan.warnings
+    );
+}
+
 #[test]
 fn tax_advance_for_an_old_year_uses_that_years_rate() {
     // Bought 2023-05-01 at 100, sold 2023-08-10 at 200: STCG ₹1,00,000 before

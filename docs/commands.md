@@ -783,7 +783,9 @@ weights are of the rest. A target for a symbol not held yet gives a buy line
   --lots` command. Each sell has its `st_gain`, `lt_gain` and `tax` (added to this
   tax year's estimate, cess included); `tax.saved_vs_fifo` is what the lot choice
   saves. Gains taxed under other rules (an Indian resident's foreign shares, debt
-  funds) are shown but not taxed (`untaxed_gain`).
+  funds) are shown but not taxed (`untaxed_gain`). ELSS units still in their
+  three-year lock-in, or with an estimated purchase date, are never sold; a
+  warning says how many were left.
 - **Costs.** NSE/BSE trades: STT, stamp duty, exchange and SEBI fees with GST,
   and the DP charge on sells; Indian fund purchases: stamp duty; trades in
   another currency: an FX spread (`--fx-spread`, 0.5% by default); `--brokerage`

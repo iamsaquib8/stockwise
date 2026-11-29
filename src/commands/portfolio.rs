@@ -4079,6 +4079,12 @@ pub(crate) async fn plan_inputs(
             .and_then(|m| m.category.as_deref())
             .or_else(|| xray::default_etf_category(sym));
         let is_fund = offmarket::is_fund(sym);
+        // ELSS units cannot be redeemed for three years.
+        let elss = is_fund
+            && (val
+                .name(sym)
+                .is_some_and(|n| super::portfolio_analyze::is_elss(&n))
+                || category.is_some_and(super::portfolio_analyze::is_elss));
         let quote = val.quote(sym);
         let is_etf = !is_fund
             && (xray::is_known_etf(sym)
@@ -4153,6 +4159,7 @@ pub(crate) async fn plan_inputs(
                             unit_cost: unit,
                             long_term: long,
                             long_term_on,
+                            locked: elss && super::portfolio_analyze::elss_lot_locked(l, today),
                         }
                     })
                     .collect()

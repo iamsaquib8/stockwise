@@ -78,6 +78,17 @@ pub(crate) fn is_elss(name: &str) -> bool {
     n.contains("elss") || n.contains("tax saver") || n.contains("taxsaver")
 }
 
+/// Whether a lot of an ELSS fund is still in its three-year lock-in on
+/// `today`. A guessed purchase date gives no real unlock date, so it counts
+/// as locked.
+pub(crate) fn elss_lot_locked(lot: &pf::Lot, today: chrono::NaiveDate) -> bool {
+    lot.date_estimated
+        || pf::parse_date(&lot.date)
+            .ok()
+            .and_then(|d| d.checked_add_months(chrono::Months::new(36)))
+            .is_none_or(|free| free > today)
+}
+
 /// The ELSS lots of `portfolio` still in their three-year lock-in on `today`.
 pub(crate) fn elss_locked(
     portfolio: &Portfolio,
