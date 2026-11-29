@@ -4104,7 +4104,8 @@ fn rotate_backups_with(
 /// lot as it is, marked `bonus:<id>`, and its shares are returned as a
 /// zero-cost lot dated on the allotment, as `portfolio actions --apply`
 /// records them (on the ex-date, marked estimated, when the allotment date
-/// is not known); the later splits apply to that lot too.
+/// is not known); the later splits apply to that lot too, and a later bonus
+/// gives it bonus shares of its own on that bonus's allotment.
 fn catch_up_splits(
     lot: &mut Lot,
     mut ids: Vec<String>,
@@ -4127,29 +4128,40 @@ fn catch_up_splits(
         if !(r.is_finite() && r > 0.0) {
             continue;
         }
-        for b in allotted.iter_mut().filter(|b| split.pending_for(b)) {
-            b.qty *= r;
-            b.price /= r;
-            b.adjustments.push(id.clone());
-        }
-        if !split.pending_for(lot) {
-            continue;
-        }
         match bonuses.iter().find(|(b, _)| *b == id) {
             Some((_, allotment)) if r > 1.0 => {
-                let on = allotment.as_deref().unwrap_or(date);
-                let mut b = Lot::new(lot.qty * (r - 1.0), 0.0, on, BONUS_SOURCE);
-                b.date_estimated = allotment.is_none();
-                b.account = lot.account_key().map(str::to_string);
-                // Already in the share count after this event.
-                b.adjustments.push(id.clone());
-                allotted.push(b);
-                lot.adjustments.push(split.bonus_id());
+                // Every lot held before it, the bonus lots already given back
+                // included, keeps its quantity and gets bonus shares of its
+                // own, dated on this allotment.
+                let mut received = 0.0;
+                for b in allotted.iter_mut().filter(|b| split.pending_for(b)) {
+                    received += b.qty * (r - 1.0);
+                    b.adjustments.push(split.bonus_id());
+                }
+                if split.pending_for(lot) {
+                    received += lot.qty * (r - 1.0);
+                    lot.adjustments.push(split.bonus_id());
+                }
+                if received > EPS {
+                    let on = allotment.as_deref().unwrap_or(date);
+                    let mut b = Lot::new(received, 0.0, on, BONUS_SOURCE);
+                    b.date_estimated = allotment.is_none();
+                    b.account = lot.account_key().map(str::to_string);
+                    // Already in the share count after this event.
+                    b.adjustments.push(id.clone());
+                    allotted.push(b);
+                }
             }
             _ => {
-                lot.qty *= r;
-                lot.price /= r;
-                lot.adjustments.push(id);
+                for b in allotted
+                    .iter_mut()
+                    .chain(std::iter::once(&mut *lot))
+                    .filter(|b| split.pending_for(b))
+                {
+                    b.qty *= r;
+                    b.price /= r;
+                    b.adjustments.push(id.clone());
+                }
             }
         }
     }
@@ -6739,6 +6751,40 @@ mod tests {
             (250.0, 0.0, "2026-06-17")
         );
         assert_eq!(h.shares, 250.0 + 250.0 + 50.0);
+    }
+
+    #[test]
+    fn undoing_a_sale_before_two_bonuses_dates_each_bonus_on_its_allotment() {
+        // 100 at 1,000; 50 sold in 2024; then two 1:1 bonuses. The kept 50
+        // got 50 on the first allotment, and those 100 got 100 on the
+        // second. Undone, the sold 50 get the same: 50 dated on the first
+        // allotment, and 100 (50 for themselves, 50 for their first bonus
+        // shares) on the second; the first bonus shares are not doubled.
+        let first = Split {
+            bonus: Some("2025-03-12".into()),
+            ..Split::new("2025-03-10", 2.0, 1.0)
+        };
+        let mut p = Portfolio::default();
+        p.add_lot("TCS.NS", lot(100.0, 1000.0, "2023-05-01"));
+        p.sell_fifo("TCS.NS", 50.0, 1200.0, "2024-01-01", "manual")
+            .unwrap();
+        p.apply_split("TCS.NS", &first);
+        p.apply_split("TCS.NS", &bonus_allotted_later());
+        p.undo_sale("TCS.NS", 1).unwrap();
+        let h = p.holding("TCS.NS").unwrap();
+        let on = |date: &str| -> f64 {
+            h.lots
+                .iter()
+                .filter(|l| l.date == date)
+                .map(|l| l.qty)
+                .sum()
+        };
+        assert_eq!(on("2023-05-01"), 100.0);
+        assert_eq!(on("2025-03-12"), 100.0, "{:?}", h.lots);
+        assert_eq!(on("2026-06-17"), 200.0, "{:?}", h.lots);
+        // Applying either bonus again changes nothing.
+        assert_eq!(p.apply_split("TCS.NS", &first), 0);
+        assert_eq!(p.apply_split("TCS.NS", &bonus_allotted_later()), 0);
     }
 
     #[test]
