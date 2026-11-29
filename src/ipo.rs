@@ -303,6 +303,11 @@ pub struct StreetBuzz {
     /// two or more.
     #[serde(default)]
     pub gmp_readings: usize,
+    /// Of those, the headlines with a negative figure. The negative-GMP gate
+    /// needs two or more (two headlines that agree), not only a negative
+    /// median.
+    #[serde(default)]
+    pub gmp_negative_readings: usize,
     #[serde(alias = "subscribe_mentions")]
     pub positive_headlines: usize,
     #[serde(alias = "avoid_mentions")]
@@ -1310,6 +1315,7 @@ pub fn decide_row(
         &ctx.peers,
     );
     i.gmp_pct = buzz.gmp_pct.filter(|_| buzz.gmp_readings >= 2);
+    i.gmp_negative_readings = buzz.gmp_negative_readings;
     i.regime_pct = regime.weighted_median_listing_pct;
     (verdict::decide(&i, model), i.valuation)
 }
@@ -2351,11 +2357,15 @@ pub fn parse_street_buzz(rss_xml: &str, cap_price: Option<f64>) -> StreetBuzz {
         }
     }
 
-    let gmp_readings = if !gmp_pcts.is_empty() {
-        gmp_pcts.len()
+    // The readings are the percentages when any headline has one, else the
+    // rupee figures; the median and the negative count use the same list.
+    let read = if !gmp_pcts.is_empty() {
+        &gmp_pcts
     } else {
-        gmp_inrs.len()
+        &gmp_inrs
     };
+    let gmp_readings = read.len();
+    let gmp_negative_readings = read.iter().filter(|v| **v < 0.0).count();
     let gmp_pct = median_opt(&mut gmp_pcts);
     let gmp_inr = median_opt(&mut gmp_inrs).or_else(|| match (gmp_pct, cap_price) {
         (Some(p), Some(cap)) => Some(round(cap * p / 100.0, 1)),
@@ -2370,6 +2380,7 @@ pub fn parse_street_buzz(rss_xml: &str, cap_price: Option<f64>) -> StreetBuzz {
         gmp_inr,
         gmp_pct,
         gmp_readings,
+        gmp_negative_readings,
         positive_headlines,
         negative_headlines,
         neutral_headlines,
@@ -3513,6 +3524,85 @@ mod tests {
             ),
             "{v:?}"
         );
+    }
+
+    /// The negative-GMP gate needs two headlines that agree: one negative
+    /// reading among two (median below zero) is not a red flag.
+    #[test]
+    fn one_negative_gmp_headline_does_not_fire_the_gate() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
+        let board = fixture_board(BoardFilter::All, 10);
+        let mut row = board.ongoing[0].clone();
+        row.close_date = Some(today);
+        let mut a = fixture_analysis("BCSSL", None, None).unwrap();
+        a.structure.fresh_pct = Some(100.0);
+        a.subscription.qib_x = Some(80.0);
+        a.subscription.nii_x = Some(50.0);
+        a.subscription.retail_x = Some(25.0);
+        let ctx = RowContext {
+            rhp: Some(verdict::RhpFigures {
+                pre_issue_shares: Some(50_000_000.0),
+                pat_cr: vec![100.0],
+                revenue_cr: vec![500.0, 600.0],
+                promoter_post_pct: Some(60.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let model = crate::ipo_model::testing::model();
+        let rss = |titles: &[&str]| {
+            let items: String = titles
+                .iter()
+                .map(|t| format!("<item><title>{t} - Mint</title></item>"))
+                .collect();
+            format!("<rss><channel>{items}</channel></rss>")
+        };
+        let decide = |buzz: &StreetBuzz| {
+            decide_row(
+                &row,
+                &a.structure,
+                &a.subscription,
+                buzz,
+                &board.regime,
+                &ctx,
+                Some(&model),
+                today,
+                15,
+            )
+            .0
+        };
+
+        let split = parse_street_buzz(
+            &rss(&[
+                "Acme IPO GMP falls to -6%",
+                "Acme IPO: GMP at 2% on day two",
+            ]),
+            Some(100.0),
+        );
+        assert_eq!((split.gmp_pct, split.gmp_readings), (Some(-2.0), 2));
+        assert_eq!(split.gmp_negative_readings, 1);
+        let v = decide(&split);
+        assert!(v.gates.iter().all(|g| !g.contains("Grey market")), "{v:?}");
+        assert!(
+            matches!(
+                v.kind,
+                verdict::Kind::Apply | verdict::Kind::ApplySellOnListing
+            ),
+            "{v:?}"
+        );
+
+        let agree = parse_street_buzz(
+            &rss(&[
+                "Acme IPO GMP falls to -6%",
+                "Acme IPO: GMP at -2% on day two",
+            ]),
+            Some(100.0),
+        );
+        assert_eq!(agree.gmp_negative_readings, 2);
+        let v = decide(&agree);
+        assert_eq!(v.kind, verdict::Kind::Avoid, "{v:?}");
+        assert!(v.reasons[0].contains("Grey market"), "{v:?}");
+        verdict::testing::check_verdict(&serde_json::to_value(&v).unwrap());
     }
 
     /// The live NSE answer (recorded 2026-11-21): consolidated book in

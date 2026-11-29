@@ -17,7 +17,7 @@ use chrono::{Datelike, Duration, NaiveDate, Weekday};
 use serde::{Deserialize, Serialize};
 
 /// Version of the IPO verdict rules.
-pub const METHODOLOGY: &str = "ipo-1";
+pub const METHODOLOGY: &str = "ipo-2";
 /// Below this data coverage (percent) there is no call.
 pub const MIN_COVERAGE: f64 = 60.0;
 
@@ -50,6 +50,9 @@ pub const COST_OF_FUNDS_PCT: f64 = 7.0;
 pub const BLOCK_DAYS_AFTER_CLOSE: i64 = 4;
 /// On the closing day the institutional book counts as final from this hour (IST).
 pub const QIB_FINAL_HOUR_IST: u32 = 15;
+/// The negative-GMP gate needs at least this many headlines with a negative
+/// figure (two headlines that agree), as well as a negative median.
+pub const GMP_MIN_NEGATIVE_READINGS: usize = 2;
 /// APPLY with high confidence needs P(loss) at or under this.
 pub const HIGH_CONF_P_LOSS: f64 = 0.10;
 /// Anchor shares: half are locked in for 30 days from allotment, the rest for 90.
@@ -588,7 +591,11 @@ pub struct Inputs {
     /// Whether an anchor allocation is evidenced in the issue structure.
     pub anchor_allocated: bool,
     pub valuation: Valuation,
+    /// Median grey market premium of the press headlines, percent.
     pub gmp_pct: Option<f64>,
+    /// Headlines whose GMP figure is negative. The negative-GMP gate needs
+    /// [`GMP_MIN_NEGATIVE_READINGS`] of them as well as a negative median.
+    pub gmp_negative_readings: usize,
     pub regime_pct: Option<f64>,
 }
 
@@ -616,6 +623,7 @@ impl Inputs {
             anchor_allocated: false,
             valuation: Valuation::default(),
             gmp_pct: None,
+            gmp_negative_readings: 0,
             regime_pct: None,
         }
     }
@@ -905,9 +913,12 @@ pub fn hard_gates(i: &Inputs) -> Vec<String> {
     }
     if let Some(gmp) = i.gmp_pct
         && gmp < 0.0
+        && i.gmp_negative_readings >= GMP_MIN_NEGATIVE_READINGS
     {
         g.push(format!(
-            "Grey market premium reported negative ({gmp:+.1}%, unofficial press figure)"
+            "Grey market premium reported negative ({gmp:+.1}% median, {} headlines negative; \
+             unofficial press figure)",
+            i.gmp_negative_readings
         ));
     }
     if i.board == BoardKind::Sme {
@@ -1052,7 +1063,15 @@ pub fn decide(i: &Inputs, model: Option<&ListingModel>) -> Verdict {
 
     if i.board == BoardKind::Sme {
         if !gates.is_empty() {
-            return avoid(i, gates, coverage, missing, None, Vec::new());
+            return avoid(
+                i,
+                AvoidBasis::Gate,
+                gates,
+                coverage,
+                missing,
+                None,
+                Vec::new(),
+            );
         }
         let mut v = no_call(
             i,
@@ -1094,7 +1113,15 @@ pub fn decide(i: &Inputs, model: Option<&ListingModel>) -> Verdict {
 
     if i.bidding_open() && (i.qib_x.is_none() || i.nii_x.is_none() || i.retail_x.is_none()) {
         if !gates.is_empty() {
-            return avoid(i, gates, coverage, missing, None, Vec::new());
+            return avoid(
+                i,
+                AvoidBasis::Gate,
+                gates,
+                coverage,
+                missing,
+                None,
+                Vec::new(),
+            );
         }
         return no_call(
             i,
@@ -1149,7 +1176,7 @@ pub fn decide(i: &Inputs, model: Option<&ListingModel>) -> Verdict {
     };
 
     if !gates.is_empty() {
-        return avoid(i, gates, coverage, missing, outlook, evs);
+        return avoid(i, AvoidBasis::Gate, gates, coverage, missing, outlook, evs);
     }
 
     let listing_ok = |m: f64, p: f64| m > 0.0 && p < MAX_P_LOSS && retail_ev_positive(m);
@@ -1165,15 +1192,19 @@ pub fn decide(i: &Inputs, model: Option<&ListingModel>) -> Verdict {
         Some(_) => {}
         None => long_term_weak.push("no P/E comparison with listed peers".to_string()),
     }
-    if let Some(ofs) = v.ofs_pct
-        && ofs > OFS_LONG_TERM_PCT
-    {
-        long_term_weak.push(format!(
+    // APPLY needs the OFS share and the profit known: an unknown one can't
+    // pass the long-term test (and the 75% PE/VC gate can't fire on it).
+    match v.ofs_pct {
+        Some(ofs) if ofs > OFS_LONG_TERM_PCT => long_term_weak.push(format!(
             "{ofs:.0}% of the issue is an offer for sale (money goes to sellers, not the company)"
-        ));
+        )),
+        Some(_) => {}
+        None => long_term_weak.push("offer-for-sale share unknown".to_string()),
     }
-    if v.loss_making == Some(true) {
-        long_term_weak.push("loss-making".to_string());
+    match v.loss_making {
+        Some(true) => long_term_weak.push("loss-making".to_string()),
+        Some(false) => {}
+        None => long_term_weak.push("profit unknown (no profit after tax saved)".to_string()),
     }
     let if_strong = if long_term_weak.is_empty() {
         Kind::Apply
@@ -1251,6 +1282,7 @@ pub fn decide(i: &Inputs, model: Option<&ListingModel>) -> Verdict {
             None => {
                 return avoid(
                     i,
+                    AvoidBasis::Listing { p_loss },
                     vec![format!(
                         "No QIB subscription up to 1,000x gives a positive expected listing with \
                          P(loss) under {:.0}% at the current NII and retail demand",
@@ -1270,6 +1302,7 @@ pub fn decide(i: &Inputs, model: Option<&ListingModel>) -> Verdict {
             .map(|e| e.ev_inr);
         return avoid(
             i,
+            AvoidBasis::Listing { p_loss },
             vec![format!(
                 "Final book gives an expected listing of {} with a {:.0}% chance of closing below \
                  the issue price{}",
@@ -1341,13 +1374,7 @@ pub fn decide(i: &Inputs, model: Option<&ListingModel>) -> Verdict {
     }
     reasons.truncate(3);
 
-    let confidence = if coverage >= 85.0 && i.book_final && p_loss <= HIGH_CONF_P_LOSS {
-        Confidence::High
-    } else if coverage >= 70.0 && i.regime_pct.is_some() {
-        Confidence::Medium
-    } else {
-        Confidence::Low
-    };
+    let confidence = general_confidence(i, coverage, p_loss);
     let plan = matches!(kind, Kind::Apply | Kind::ApplySellOnListing)
         .then(|| listing_plan(i, kind, mu))
         .flatten();
@@ -1372,21 +1399,51 @@ pub fn decide(i: &Inputs, model: Option<&ListingModel>) -> Verdict {
     }
 }
 
+/// The general confidence rule (methodology "Confidence"): high at 85%+
+/// coverage on a final book with P(loss) at most [`HIGH_CONF_P_LOSS`];
+/// medium at 70%+ coverage with a regime reading; low otherwise.
+fn general_confidence(i: &Inputs, coverage: f64, p_loss: f64) -> Confidence {
+    if coverage >= 85.0 && i.book_final && p_loss <= HIGH_CONF_P_LOSS {
+        Confidence::High
+    } else if coverage >= 70.0 && i.regime_pct.is_some() {
+        Confidence::Medium
+    } else {
+        Confidence::Low
+    }
+}
+
+/// Why an AVOID.
+#[derive(Debug, Clone, Copy)]
+enum AvoidBasis {
+    /// A hard gate fired: high confidence from 70% coverage.
+    Gate,
+    /// The listing case failed (no QIB level clears the model, or a weak
+    /// final book), at this P(loss): the general confidence rule.
+    Listing { p_loss: f64 },
+}
+
 fn avoid(
     i: &Inputs,
-    gates: Vec<String>,
+    basis: AvoidBasis,
+    why: Vec<String>,
     coverage: f64,
     missing: Vec<String>,
     outlook: Option<ListingOutlook>,
     evs: Vec<CategoryEv>,
 ) -> Verdict {
-    let confidence = if coverage >= 70.0 {
-        Confidence::High
-    } else {
-        Confidence::Medium
+    let confidence = match basis {
+        AvoidBasis::Gate if coverage >= 70.0 => Confidence::High,
+        AvoidBasis::Gate => Confidence::Medium,
+        AvoidBasis::Listing { p_loss } => general_confidence(i, coverage, p_loss),
     };
-    let mut reasons = gates.clone();
+    let mut reasons = why.clone();
     reasons.truncate(3);
+    // Only hard gates are listed as gates; a listing-case AVOID gives its
+    // reason only.
+    let gates = match basis {
+        AvoidBasis::Gate => why,
+        AvoidBasis::Listing { .. } => Vec::new(),
+    };
     Verdict {
         kind: Kind::Avoid,
         label: Kind::Avoid.label(),
@@ -1812,7 +1869,13 @@ mod tests {
             ),
             ("QIB portion only", Box::new(|i| i.qib_x = Some(0.8))),
             ("Issue only", Box::new(|i| i.total_x = Some(0.9))),
-            ("Grey market", Box::new(|i| i.gmp_pct = Some(-3.0))),
+            (
+                "Grey market",
+                Box::new(|i| {
+                    i.gmp_pct = Some(-3.0);
+                    i.gmp_negative_readings = 2;
+                }),
+            ),
         ];
         for (needle, change) in cases {
             let mut i = strong();
@@ -1855,6 +1918,77 @@ mod tests {
         assert_eq!(v.kind, Kind::Avoid, "{v:?}");
         assert!(v.reasons[0].starts_with("Final book gives an expected listing"));
         assert!(v.outlook.is_some());
+        // Not a hard gate: the general confidence rule applies. Coverage is
+        // full and the regime known, but P(loss) is well above 10%: medium.
+        assert!(v.outlook.as_ref().unwrap().p_loss > HIGH_CONF_P_LOSS);
+        assert_eq!(v.coverage, 100.0);
+        assert_eq!(v.confidence, Confidence::Medium, "{v:?}");
+        assert!(v.gates.is_empty(), "{v:?}");
+        testing::check_verdict(&serde_json::to_value(&v).unwrap());
+        // Without a regime reading the same AVOID is low confidence.
+        let mut j = i.clone();
+        j.regime_pct = None;
+        let v = decide(&j, Some(&model()));
+        assert_eq!(v.kind, Kind::Avoid, "{v:?}");
+        assert_eq!(v.confidence, Confidence::Low, "{v:?}");
+    }
+
+    #[test]
+    fn a_hard_gate_avoid_is_high_confidence_from_seventy_percent_coverage() {
+        let mut i = strong();
+        i.total_x = Some(0.9);
+        i.regime_pct = None;
+        let v = decide(&i, Some(&model()));
+        assert_eq!(v.kind, Kind::Avoid, "{v:?}");
+        assert!(v.coverage >= 70.0 && v.coverage < 100.0, "{}", v.coverage);
+        assert_eq!(v.confidence, Confidence::High, "{v:?}");
+        assert_eq!(v.gates.len(), 1, "{v:?}");
+    }
+
+    #[test]
+    fn unknown_offer_for_sale_or_profit_is_not_an_apply() {
+        let m = model();
+        let mut i = strong();
+        i.valuation.ofs_pct = None;
+        let v = decide(&i, Some(&m));
+        assert_eq!(v.kind, Kind::ApplySellOnListing, "{v:?}");
+        assert!(
+            v.reasons
+                .iter()
+                .any(|r| r.contains("offer-for-sale share unknown")),
+            "{:?}",
+            v.reasons
+        );
+        testing::check_verdict(&serde_json::to_value(&v).unwrap());
+
+        let mut j = strong();
+        j.valuation.loss_making = None;
+        let v = decide(&j, Some(&m));
+        assert_eq!(v.kind, Kind::ApplySellOnListing, "{v:?}");
+        assert!(
+            v.reasons.iter().any(|r| r.contains("profit unknown")),
+            "{:?}",
+            v.reasons
+        );
+        testing::check_verdict(&serde_json::to_value(&v).unwrap());
+    }
+
+    #[test]
+    fn one_negative_gmp_reading_is_not_a_gate() {
+        let m = model();
+        // [−6%, +2%]: the median is negative, but only one headline is.
+        let mut i = strong();
+        i.gmp_pct = Some(-2.0);
+        i.gmp_negative_readings = 1;
+        assert_eq!(decide(&i, Some(&m)).kind, Kind::Apply);
+        // Two negative headlines agree: AVOID.
+        i.gmp_negative_readings = 2;
+        let v = decide(&i, Some(&m));
+        assert_eq!(v.kind, Kind::Avoid, "{v:?}");
+        assert!(v.reasons[0].contains("Grey market"), "{v:?}");
+        // Two negative headlines but a positive median: no gate.
+        i.gmp_pct = Some(1.0);
+        assert_eq!(decide(&i, Some(&m)).kind, Kind::Apply);
     }
 
     #[test]

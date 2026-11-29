@@ -1512,6 +1512,11 @@ pub const TOOLS: &[Tool] = &[
                 Kind::Enum(&["long", "short"]),
                 "Which lists: long (default) or short",
             ),
+            opt(
+                "top",
+                Kind::Integer { min: 1, max: 200 },
+                "Only picks ranked this high or better in their list (the default list is 15 long); default: every logged pick",
+            ),
             MARKET,
         ],
         personal: false,

@@ -654,6 +654,7 @@ async fn structured_results_follow_their_output_schemas() {
         currency: Some("INR".into()),
         benchmark_price: Some(100.0),
         methodology: crate::picks::METHODOLOGY.into(),
+        top: Some(15),
     };
     let prices = std::collections::HashMap::from([("TCS.NS".to_string(), 4100.0)]);
     let review = crate::picks_log::review(
@@ -803,6 +804,7 @@ async fn new_resources_read_the_picks_log_methodology_and_quote_template() {
         currency: Some("INR".into()),
         benchmark_price: None,
         methodology: "2".into(),
+        top: None,
     };
     let log = vec![
         entry("OLD.NS", 1, "long", day.pred_opt().unwrap()),

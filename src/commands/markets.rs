@@ -1855,7 +1855,7 @@ pub async fn cmd_picks(
     let run = crate::picks::run(&client, market, universe, cap, floors, horizon, top).await?;
     let bench_level = benchmark_level(&client, market).await;
     let scope = cap_scope(universe.map_or(market.label(), |u| u.nse_index()), cap);
-    log_picks(market, &scope, horizon, &run.picks, bench_level);
+    log_picks(market, &scope, horizon, top, &run.picks, bench_level);
 
     if !fmt.is_table() {
         return match fmt {
@@ -1965,6 +1965,13 @@ pub async fn cmd_picks(
             if run.flagged.len() > 6 { "; …" } else { "" }
         );
     }
+    if top == 0 {
+        println!(
+            "\n  {} --top 0 lists every stock; the track record keeps only the first {} (at most 3 per sector), the default list",
+            "ⓘ".dimmed(),
+            crate::picks::DEFAULT_TOP
+        );
+    }
     let trend_lines: [&str; 2] = match horizon {
         crate::picks::Horizon::Long => [
             "Growth: forward against trailing EPS (3+ analysts), revenue growth. Trend: 12-1 month momentum per",
@@ -2018,14 +2025,18 @@ pub(crate) async fn benchmark_level(client: &YahooClient, market: Market) -> Opt
 /// Append a list to the track record; a failure to save never fails the scan.
 /// Each pick is filed under the exchange session its price came from (a US
 /// quote from Monday afternoon in New York is Monday's, wherever this runs).
+/// A `top` 0 run (every stock) logs only the default list
+/// ([`crate::picks::logged`]).
 pub(crate) fn log_picks(
     market: Market,
     scope: &str,
     horizon: crate::picks::Horizon,
+    top: usize,
     picks: &[crate::picks::Pick],
     benchmark_price: Option<f64>,
 ) {
     let now = chrono::Utc::now();
+    let (picks, top) = crate::picks::logged(picks, top);
     let entries: Vec<crate::picks_log::Entry> = picks
         .iter()
         .enumerate()
@@ -2047,6 +2058,7 @@ pub(crate) fn log_picks(
                 currency: p.currency.clone(),
                 benchmark_price,
                 methodology: crate::picks::METHODOLOGY.into(),
+                top: Some(top),
             })
         })
         .collect();
@@ -2079,14 +2091,35 @@ async fn split_factor(client: &YahooClient, symbol: &str, since: chrono::NaiveDa
     Some(factor)
 }
 
+/// The last daily close of `symbol` on or after `since`, with its date:
+/// what a pick without a current quote (delisted, renamed, suspended) is
+/// measured at. `None` when Yahoo has no daily history for it.
+async fn last_close_since(
+    client: &YahooClient,
+    symbol: &str,
+    since: chrono::NaiveDate,
+) -> Option<(chrono::NaiveDate, f64)> {
+    let start = since.and_hms_opt(0, 0, 0)?.and_utc().timestamp();
+    let chart = client
+        .get_chart_between(symbol, start, chrono::Utc::now().timestamp(), "1d")
+        .await
+        .ok()?;
+    chart
+        .dated_closes()
+        .into_iter()
+        .rfind(|(d, c)| *d >= since && c.is_finite() && *c > 0.0)
+}
+
 /// The track record of `market`'s `horizon` lists logged in the last
-/// `since_days`: each pick measured from its first listing against the
-/// market's benchmark. Shared by `picks review` and the MCP tool.
+/// `since_days` (only the picks ranked `top` or better in their list, when
+/// given): each pick measured from its first listing against the market's
+/// benchmark. Shared by `picks review` and the MCP tool.
 pub(crate) async fn picks_review_report(
     client: &YahooClient,
     market: Market,
     since_days: u32,
     horizon: crate::picks::Horizon,
+    top: Option<usize>,
 ) -> Result<crate::picks_log::Review> {
     use futures_util::StreamExt;
     market.require_stocks("picks review")?;
@@ -2102,15 +2135,17 @@ pub(crate) async fn picks_review_report(
             && e.market == market.code()
             && e.horizon == horizon.as_str()
             && e.date >= since
+            && top.is_none_or(|n| e.rank <= n)
     }) {
         let d = first.entry(e.symbol.clone()).or_insert(e.date);
         *d = (*d).min(e.date);
     }
     if first.is_empty() {
         bail!(
-            "No picks logged for this market in the last {} days. Every `stockwise picks` run is \
+            "No picks logged for this market in the last {} days{}. Every `stockwise picks` run is \
              logged; run one now and review it later.",
-            since_days
+            since_days,
+            top.map_or(String::new(), |n| format!(" ranked in the top {n}"))
         );
     }
     let refs: Vec<&str> = first.keys().map(String::as_str).collect();
@@ -2150,23 +2185,65 @@ pub(crate) async fn picks_review_report(
         .buffer_unordered(6)
         .collect()
         .await;
+    // A pick without a current quote (delisted, renamed, suspended) is
+    // measured at its last daily close since it was listed, when Yahoo still
+    // has its history; dropping it would leave only the survivors.
+    let stale: Vec<(String, chrono::NaiveDate)> = first
+        .iter()
+        .filter(|(s, _)| !prices.get(*s).is_some_and(|p| *p > 0.0))
+        .map(|(s, d)| (s.clone(), *d))
+        .collect();
+    let last_closes: std::collections::HashMap<String, (chrono::NaiveDate, f64)> =
+        futures_util::stream::iter(stale)
+            .map(|(sym, date): (String, chrono::NaiveDate)| async move {
+                let close = last_close_since(client, &sym, date).await;
+                (sym, close)
+            })
+            .buffer_unordered(6)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .filter_map(|(sym, close)| Some((sym, close?)))
+            .collect();
     // The benchmark leg compares the level logged with each list with the
-    // live level now: matched observations, no daily-close fallback.
-    let bench = crate::picks::benchmark(market).map(|(_, name)| name);
+    // live level now: matched observations, no daily-close fallback. A pick
+    // measured at a last close compares with the benchmark's close that day.
+    let bench = crate::picks::benchmark(market);
     let bench_now = match bench {
         Some(_) => benchmark_level(client, market).await,
         None => None,
     };
-    Ok(crate::picks_log::review_with_dates(
+    let benchmark_closes: Vec<(chrono::NaiveDate, f64)> =
+        match (bench, last_closes.values().map(|(d, _)| *d).min()) {
+            (Some((sym, _)), Some(from)) => {
+                let start = (from - chrono::Days::new(10))
+                    .and_hms_opt(0, 0, 0)
+                    .map_or(0, |t| t.and_utc().timestamp());
+                client
+                    .get_chart_between(sym, start, chrono::Utc::now().timestamp(), "1d")
+                    .await
+                    .map(|c| c.dated_closes())
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+    Ok(crate::picks_log::measure(
         &log,
-        market.code(),
-        horizon.as_str(),
-        since,
+        crate::picks_log::Window {
+            market: market.code(),
+            horizon: horizon.as_str(),
+            since,
+            top,
+        },
         today,
-        &prices,
-        &quote_dates,
-        &splits,
-        bench.map(|name| crate::picks_log::Benchmark {
+        crate::picks_log::Observed {
+            prices: &prices,
+            quote_dates: &quote_dates,
+            last_closes: &last_closes,
+            splits: &splits,
+            benchmark_closes: &benchmark_closes,
+        },
+        bench.map(|(_, name)| crate::picks_log::Benchmark {
             name,
             now: bench_now,
         }),
@@ -2179,11 +2256,12 @@ pub async fn cmd_picks_review(
     market: Market,
     since_days: u32,
     horizon: crate::picks::Horizon,
+    top: Option<usize>,
     fmt: Format,
 ) -> Result<()> {
     market.require_stocks("picks review")?;
     let client = YahooClient::new().await?;
-    let review = picks_review_report(&client, market, since_days, horizon).await?;
+    let review = picks_review_report(&client, market, since_days, horizon, top).await?;
     let since = review.since;
     match fmt {
         Format::Csv => return output::print_csv(&review.rows),
@@ -2191,9 +2269,12 @@ pub async fn cmd_picks_review(
         _ => {}
     }
     print_header(&format!(
-        "Picks Track Record — {}, {} term (since {})",
+        "Picks Track Record — {}, {} term{} (since {})",
         market.label(),
         horizon.as_str(),
+        review
+            .top
+            .map_or(String::new(), |n| format!(", top {n} of each list")),
         since.format("%d %b %Y")
     ));
     println!(
@@ -2227,6 +2308,12 @@ pub async fn cmd_picks_review(
         None => format!("{:>8}", "–"),
     };
     for r in &review.rows {
+        // `*`: no current quote, measured at the last close.
+        let now = format!(
+            "{}{}",
+            format_price(r.price, r.currency.as_deref()),
+            if r.last_close_on.is_some() { "*" } else { "" }
+        );
         println!(
             "  {:<14} {:>11} {:>5} {:>6.0} {:>10} {:>10} {} {} {}",
             r.symbol.cyan(),
@@ -2234,7 +2321,7 @@ pub async fn cmd_picks_review(
             r.days,
             r.score,
             format_price(r.entry_price, r.currency.as_deref()),
-            format_price(r.price, r.currency.as_deref()),
+            now,
             pct(Some(r.return_pct)),
             pct(r.benchmark_pct),
             pct(r.excess_pct)
@@ -2242,9 +2329,19 @@ pub async fn cmd_picks_review(
     }
     println!();
     let share = |v: Option<f64>| v.map_or("–".to_string(), |v| format!("{:.0}%", v * 100.0));
+    if !review.unpriced.is_empty() {
+        println!(
+            "  {} {} of {} picks have no price (no quote, no daily close since listing): counted as \
+             not risen in the shares below, left out of the means and medians: {}",
+            "⚠".yellow().bold(),
+            review.unpriced.len(),
+            review.picks,
+            review.unpriced.join(", ")
+        );
+    }
     println!(
         "  {} picks · rose: {} · beat the index: {} · mean return {} (median {}) · mean excess {} (median {})",
-        review.rows.len(),
+        review.picks,
         share(review.hit_rate),
         share(review.beat_rate),
         pct(review.mean_return).trim(),
@@ -2259,11 +2356,50 @@ pub async fn cmd_picks_review(
             review.unverified.join(", ")
         );
     }
-    if !review.unpriced.is_empty() {
+    let stale: Vec<String> = review
+        .rows
+        .iter()
+        .filter_map(|r| {
+            r.last_close_on
+                .map(|d| format!("{} ({})", r.symbol, d.format("%d %b %Y")))
+        })
+        .collect();
+    if !stale.is_empty() {
         println!(
-            "  {} no current price for: {}",
-            "⚠".yellow(),
-            review.unpriced.join(", ")
+            "  {} * no current quote, measured at the last close (the index too): {}",
+            "ⓘ".dimmed(),
+            stale.join(", ")
+        );
+    }
+    for s in &review.scopes {
+        println!(
+            "  {} {}: {} picks · rose: {} · mean return {} (median {}){}",
+            "ⓘ".dimmed(),
+            s.scope,
+            s.picks,
+            share(s.hit_rate),
+            pct(s.mean_return).trim(),
+            pct(s.median_return).trim(),
+            if s.unpriced > 0 {
+                format!(" · {} unpriced", s.unpriced)
+            } else {
+                String::new()
+            }
+        );
+    }
+    let deep = review
+        .rows
+        .iter()
+        .filter(|r| r.rank > crate::picks::DEFAULT_TOP)
+        .count();
+    if review.top.is_none() && deep > 0 {
+        println!(
+            "  {} {} picks ranked below {} in their list (longer lists, or `--top 0` runs that logged \
+             every stock); `--top {}` reviews the default list only",
+            "ⓘ".dimmed(),
+            deep,
+            crate::picks::DEFAULT_TOP,
+            crate::picks::DEFAULT_TOP
         );
     }
     if review.methodologies.len() > 1 {

@@ -698,8 +698,9 @@ flows, bulk/block deals, F&O ban list, OI build-up and cross-market movers.")]
         /// Only this market-cap tier, ranked within itself: all, mega, large, mid, small or micro
         #[arg(long, value_enum, ignore_case = true)]
         cap: Option<market::CapFilter>,
-        /// How many of the highest scores to show (0 for all)
-        #[arg(long, default_value_t = 15)]
+        /// How many of the highest scores to show (0 for all; the track record then keeps
+        /// the default list)
+        #[arg(long, default_value_t = picks::DEFAULT_TOP)]
         top: usize,
         /// Least market cap, in crore in India (default 500) and millions elsewhere (US
         /// default 1000); 0 turns the floor off
@@ -2965,6 +2966,9 @@ enum PicksCmd {
         /// Which lists: long or short
         #[arg(long, value_enum, ignore_case = true, default_value = "long")]
         horizon: picks::Horizon,
+        /// Only picks ranked N or better in their list (15 for the default list)
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        top: Option<u64>,
         #[command(flatten)]
         out: TableOutput,
     },
@@ -5310,10 +5314,14 @@ async fn dispatch(
                 Some(PicksCmd::Review {
                     since,
                     horizon,
+                    top,
                     out,
                 }),
             ..
-        } => commands::cmd_picks_review(m, since, horizon, out.into()).await,
+        } => {
+            let top = top.map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+            commands::cmd_picks_review(m, since, horizon, top, out.into()).await
+        }
         Commands::Picks {
             action: None,
             universe,
