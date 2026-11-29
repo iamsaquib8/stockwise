@@ -5,8 +5,8 @@
 //! Each message has a [`Priority`]. `STOCKWISE_NOTIFY_ROUTES` sends a channel
 //! only messages at or above a priority (`desktop=high,telegram=low`), and
 //! `STOCKWISE_QUIET_HOURS` (`22:00-07:00`, this machine's local time) holds
-//! everything below high priority until the quiet hours end, then sends the
-//! held notices as one message.
+//! everything below high priority, and every alert the user set, until the
+//! quiet hours end, then sends the held notices as one message.
 //!
 //! Every channel is opt-in and configured with environment variables (see
 //! [`NotifyConfig::from_lookup`] for the names). Secrets — the Telegram bot
@@ -43,7 +43,8 @@ pub enum Priority {
     Low,
     #[default]
     Normal,
-    /// Large moves, alerts the user set, new lows: sent even in quiet hours.
+    /// Large moves, alerts the user set, new lows. Sent even in quiet hours,
+    /// except alerts the user set ([`Message::held_in_quiet_hours`]).
     High,
 }
 
@@ -73,6 +74,10 @@ pub struct Message {
     pub body: String,
     #[serde(default)]
     pub priority: Priority,
+    /// Held in quiet hours whatever its priority: a price alert at 03:00
+    /// waits for the morning, but keeps its priority for routing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quiet_hold: bool,
 }
 
 impl Message {
@@ -81,11 +86,18 @@ impl Message {
             title: title.into(),
             body: body.into(),
             priority: Priority::Normal,
+            quiet_hold: false,
         }
     }
 
     pub fn with_priority(mut self, priority: Priority) -> Self {
         self.priority = priority;
+        self
+    }
+
+    /// Hold this message in quiet hours even at high priority.
+    pub fn held_in_quiet_hours(mut self) -> Self {
+        self.quiet_hold = true;
         self
     }
 
@@ -227,6 +239,18 @@ impl QuietHours {
         } else {
             t >= self.start || t < self.end
         }
+    }
+
+    /// Time left until the quiet hours end, when `t` is inside them.
+    pub fn until_end(&self, t: chrono::NaiveTime) -> Option<Duration> {
+        use chrono::Timelike;
+        if !self.contains(t) {
+            return None;
+        }
+        let secs = (i64::from(self.end.num_seconds_from_midnight())
+            - i64::from(t.num_seconds_from_midnight()))
+        .rem_euclid(86_400);
+        Some(Duration::from_secs(secs.unsigned_abs()))
     }
 }
 
@@ -578,9 +602,15 @@ impl NotifyConfig {
         self.routes.get(&channel).is_none_or(|min| priority >= *min)
     }
 
-    /// Whether a message of `priority` is held at local time `t`.
-    pub fn holds(&self, priority: Priority, t: chrono::NaiveTime) -> bool {
-        priority < Priority::High && self.quiet.is_some_and(|q| q.contains(t))
+    /// Whether local time `t` is inside the quiet hours.
+    pub fn is_quiet(&self, t: chrono::NaiveTime) -> bool {
+        self.quiet.is_some_and(|q| q.contains(t))
+    }
+
+    /// Whether `msg` is held at local time `t`: below high priority, or an
+    /// alert the user set, inside the quiet hours.
+    pub fn holds(&self, msg: &Message, t: chrono::NaiveTime) -> bool {
+        (msg.priority < Priority::High || msg.quiet_hold) && self.is_quiet(t)
     }
 }
 
@@ -690,15 +720,16 @@ impl Notifier {
     /// notification that can't be delivered must never stop the work.
     /// Returns false only when channels are configured and every one failed.
     ///
-    /// In quiet hours a message below high priority is held (and counts as
-    /// delivered); the first send after the quiet hours sends the held ones
-    /// first, as one message.
+    /// In quiet hours a message below high priority, or one marked
+    /// [`Message::held_in_quiet_hours`], is held (and counts as delivered);
+    /// the first send after the quiet hours sends the held ones first, as one
+    /// message.
     pub async fn send_logged(&self, msg: &Message) -> bool {
         if !self.is_enabled() {
             return true;
         }
         let now = chrono::Local::now().time();
-        if self.config.holds(msg.priority, now) {
+        if self.config.holds(msg, now) {
             return self.hold(msg);
         }
         self.flush_held().await;
@@ -722,11 +753,7 @@ impl Notifier {
     /// Send what quiet hours held, if they are over. Called before every
     /// send and by the worker loop; a failed send keeps the notices held.
     pub async fn flush_held(&self) {
-        if !self.is_enabled()
-            || self
-                .config
-                .holds(Priority::Normal, chrono::Local::now().time())
-        {
+        if !self.is_enabled() || self.config.is_quiet(chrono::Local::now().time()) {
             return;
         }
         let Ok(held) = crate::store::load::<Held>(HELD_FILE) else {
@@ -1273,10 +1300,26 @@ mod tests {
 
         let cfg = NotifyConfig::from_lookup(lookup(&[("STOCKWISE_QUIET_HOURS", "22:00-07:00")]));
         assert_eq!(cfg.quiet, Some(q));
-        assert!(cfg.holds(Priority::Normal, t(23, 0)));
-        assert!(cfg.holds(Priority::Low, t(6, 59)));
-        assert!(!cfg.holds(Priority::High, t(23, 0)));
-        assert!(!cfg.holds(Priority::Normal, t(9, 0)));
+        let at = |p| Message::new("x", "").with_priority(p);
+        assert!(cfg.holds(&at(Priority::Normal), t(23, 0)));
+        assert!(cfg.holds(&at(Priority::Low), t(6, 59)));
+        assert!(!cfg.holds(&at(Priority::High), t(23, 0)));
+        assert!(!cfg.holds(&at(Priority::Normal), t(9, 0)));
+        // An alert the user set waits for the morning, at any priority.
+        let alert = at(Priority::High).held_in_quiet_hours();
+        assert!(cfg.holds(&alert, t(3, 0)));
+        assert!(cfg.holds(&alert, t(22, 0)));
+        assert!(!cfg.holds(&alert, t(7, 0)));
+        assert!(!cfg.holds(&alert, t(12, 0)));
+        // Without quiet hours nothing is held.
+        assert!(!NotifyConfig::default().holds(&alert, t(3, 0)));
+
+        let left = |h, m| q.until_end(t(h, m)).map(|d| d.as_secs() / 60);
+        assert_eq!(left(23, 0), Some(8 * 60));
+        assert_eq!(left(6, 30), Some(30));
+        assert_eq!(left(22, 0), Some(9 * 60));
+        assert_eq!(left(7, 0), None);
+        assert_eq!(left(12, 0), None);
         let bad = NotifyConfig::from_lookup(lookup(&[("STOCKWISE_QUIET_HOURS", "night")]));
         assert!(bad.quiet.is_none() && bad.problems[0].contains("Quiet hours"));
     }

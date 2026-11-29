@@ -1960,7 +1960,9 @@ Thresholds (`[monitor]` in the config file, or `STOCKWISE_MONITOR_<KEY>`):
 Notifications have a priority (low, normal, high). `STOCKWISE_NOTIFY_ROUTES`
 sends a channel only some of them (`desktop=high,telegram=low`), and
 `STOCKWISE_QUIET_HOURS` (`22:00-07:00`, local time) holds everything below
-high priority until the quiet hours end, then sends it as one message.
+high priority, and every `alert watch` trigger, until the quiet hours end,
+then sends it as one message. A trigger still prints at once, and still counts
+as fired for the day.
 Channels: Telegram, Slack, Discord, email, ntfy (`STOCKWISE_NTFY_TOPIC`,
 `STOCKWISE_NTFY_SERVER`, `STOCKWISE_NTFY_TOKEN`), Pushover
 (`STOCKWISE_PUSHOVER_TOKEN`, `STOCKWISE_PUSHOVER_USER`) and desktop.
