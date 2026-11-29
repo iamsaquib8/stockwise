@@ -2309,16 +2309,7 @@ pub async fn cmd_portfolio_sell(
             format_price(s.sell_price, cur),
             format_price(s.buy_price, cur),
             signed_money(s.gain(), cur),
-            // The tax classification (`Sale::is_intraday`), not only the
-            // netting flag: a same-day slice of a sale across accounts too.
-            if s.is_intraday() {
-                "intraday"
-            } else if long {
-                "long-term"
-            } else {
-                "short-term"
-            }
-            .dimmed()
+            sale_term_label(s, long).dimmed()
         );
     }
     print_kv("Realized P&L", &signed_money(total, cur));
@@ -5303,9 +5294,39 @@ pub async fn cmd_portfolio_xray(
     Ok(())
 }
 
+/// The term `portfolio sell` prints for a recorded slice. Intraday is the
+/// Indian tax head for an NSE/BSE share bought and sold the same day
+/// (`Sale::is_intraday`, here limited to the symbols that net, as the sell
+/// preview is); a same-day US sale is short-term, as on Form 8949.
+fn sale_term_label(s: &pf::Sale, long: bool) -> &'static str {
+    if s.is_intraday() && pf::nets_same_day(&s.symbol) {
+        "intraday"
+    } else if long {
+        "long-term"
+    } else {
+        "short-term"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_same_day_sale_is_intraday_only_for_an_indian_share() {
+        let mut p = pf::Portfolio::default();
+        p.add_lot("TCS.NS", pf::Lot::new(10.0, 3000.0, "2026-11-27", "manual"));
+        p.add_lot("AAPL", pf::Lot::new(10.0, 200.0, "2026-11-27", "manual"));
+        let tcs = p
+            .sell_fifo("TCS.NS", 5.0, 3050.0, "2026-11-27", "manual")
+            .unwrap();
+        let aapl = p
+            .sell_fifo("AAPL", 5.0, 210.0, "2026-11-27", "manual")
+            .unwrap();
+        assert_eq!(sale_term_label(&tcs[0], false), "intraday");
+        // A same-day US sale is short-term, as the preview and Form 8949 say.
+        assert_eq!(sale_term_label(&aapl[0], false), "short-term");
+    }
     use crate::api::{ChartData, Quote, SearchResult};
 
     /// A quote source that is always down.
