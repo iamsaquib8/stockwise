@@ -47,7 +47,7 @@ cargo run -- portfolio add TCS 10 3500 && cargo run -- portfolio
 `src/main.rs` defines the CLI, `src/commands/` holds one file per command area
 (`overview`, `technicals`, `markets`, `holdings`, `trade`, ...), and the
 analysis engines (`technical.rs`, `tax.rs`, `rebalance.rs`, `verdict.rs`,
-`backtest.rs`, `intraday.rs`, `longterm.rs`) are pure functions with unit tests.
+`backtest/`, `intraday.rs`, `longterm.rs`) are pure functions with unit tests.
 The tools that `stockwise mcp` and `stockwise ask` give to AI assistants are in
 `src/tools/`, the MCP server is `src/mcp.rs` and the `ask` loop is `src/ask.rs`.
 Other folders: `docs/` (the documentation pages), `site/` and `site/build.py`

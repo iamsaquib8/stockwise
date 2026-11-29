@@ -457,7 +457,10 @@ pub fn score_for_longterm(q: &Quote, hist_closes: Option<&[f64]>) -> LongTermSco
     }
 
     // Analyst upside
-    if let (Some(target), Some(p)) = (q.target_mean_price, q.regular_market_price) {
+    if let (Some(target), Some(p)) = (
+        q.target_mean_price.filter(|t| t.is_finite() && *t > 0.0),
+        q.regular_market_price.filter(|p| p.is_finite() && *p > 0.0),
+    ) {
         let upside = ((target - p) / p) * 100.0;
         if upside > 25.0 {
             momentum += 8.0;
@@ -1336,6 +1339,23 @@ mod tests {
             s.lowered_by
         );
         assert!(!s.lowered_by.iter().any(|r| r.contains("above 150")));
+    }
+
+    #[test]
+    fn a_zero_price_gives_no_analyst_upside() {
+        let mut q = mock_quote(15.0, 15.0, 0.2, 0.2, 0.0);
+        q.target_mean_price = Some(150.0);
+        q.regular_market_price = Some(0.0);
+        let s = score_for_longterm(&q, None);
+        assert!(
+            !s.raised_by
+                .iter()
+                .chain(&s.lowered_by)
+                .any(|r| r.contains("inf")),
+            "{:?}",
+            s.raised_by
+        );
+        assert!(s.momentum_score.is_finite());
     }
 
     #[test]

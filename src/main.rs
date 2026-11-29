@@ -6964,6 +6964,28 @@ mod tests {
         words
     }
 
+    #[test]
+    fn architecture_doc_names_every_module() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        // docs/ is not in the crates.io package.
+        let Ok(doc) = std::fs::read_to_string(root.join("docs/architecture.md")) else {
+            return;
+        };
+        let mut missing = Vec::new();
+        for dir in ["src", "src/commands"] {
+            for e in std::fs::read_dir(root.join(dir)).unwrap() {
+                let name = e.unwrap().file_name().to_string_lossy().to_string();
+                if name.ends_with(".rs") && name != "testutil.rs" && !doc.contains(&name) {
+                    missing.push(format!("{dir}/{name}"));
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "add a line for each to docs/architecture.md: {missing:?}"
+        );
+    }
+
     /// Parse every `stockwise ...` code span in a Markdown file; returns how
     /// many were checked (0 when the file isn't there).
     fn check_doc_commands(file: &str) -> usize {

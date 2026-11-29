@@ -222,7 +222,7 @@ pub async fn cmd_daemon(mode: &str, amount: Option<f64>, market: Market, once: b
                     print_ai_answer(&report);
                 }
             } else {
-                println!("    Ollama not running. Skipping AI report.");
+                println!("    Skipping the AI report: {}", ai.unavailable_reason());
             }
 
             // 7. Notify: the day's digest with the run's findings in it.
@@ -258,33 +258,8 @@ pub async fn cmd_daemon(mode: &str, amount: Option<f64>, market: Market, once: b
             println!("\n  {} Long-term daemon complete.", "✓".green().bold());
         }
 
-        _ => {
-            println!();
-            println!("  {} Daemon Modes:", "→".cyan());
-            println!();
-            println!(
-                "    {} — Paper-trading loop during market hours (NSE 9:00–16:00 IST)",
-                "stockwise daemon intraday [CAPITAL]".bold()
-            );
-            println!(
-                "    {} — Daily long-term score scan (run after market close)",
-                "stockwise daemon longterm".bold()
-            );
-            println!();
-            println!(
-                "  {} The intraday daemon only paper-trades: it never sends broker orders.",
-                "→".dimmed()
-            );
-            println!(
-                "  {} It scans, enters, monitors, and squares off automatically.",
-                "→".dimmed()
-            );
-            println!(
-                "  {} Results are saved to simulation history.",
-                "→".dimmed()
-            );
-            println!();
-        }
+        // clap accepts only the modes above.
+        other => anyhow::bail!("Unknown daemon mode {other}: use intraday or longterm"),
     }
     Ok(())
 }
