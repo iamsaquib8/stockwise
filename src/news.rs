@@ -49,8 +49,8 @@ impl NewsItem {
         ));
         Self {
             symbol: None,
-            title: h.title,
-            publisher: h.publisher,
+            title: crate::display::clean(&h.title).into_owned(),
+            publisher: crate::display::clean(&h.publisher).into_owned(),
             link: h.link,
             ts: (h.ts > 0).then_some(h.ts),
             source: source.into(),
@@ -386,11 +386,12 @@ pub async fn filings(
                     .date
                     .and_hms_opt(11, 30, 0)
                     .map_or(0, |d| d.and_utc().timestamp()),
-                title: if a.headline.is_empty() {
-                    a.category.clone()
+                title: crate::display::clean(if a.headline.is_empty() {
+                    &a.category
                 } else {
-                    a.headline
-                },
+                    &a.headline
+                })
+                .into_owned(),
                 summary: None,
                 publisher: "BSE filing".into(),
                 link: a.attachment,

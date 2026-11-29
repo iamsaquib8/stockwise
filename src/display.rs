@@ -1,6 +1,23 @@
 use crate::i18n::{Msg, t};
 use crate::market::{self, AssetClass};
 use colored::Colorize;
+use std::borrow::Cow;
+
+/// `s` without terminal control characters: C0 controls except newline and
+/// tab, DEL, and C1 controls (U+0080 to U+009F). Text from outside sources
+/// (news, filings, AI answers, plugin metadata) goes through it before it is
+/// printed, so an escape sequence in it cannot rewrite the screen, set the
+/// window title, hide a link (OSC 8) or write the clipboard (OSC 52).
+pub fn clean(s: &str) -> Cow<'_, str> {
+    if !s.chars().any(is_unsafe) {
+        return Cow::Borrowed(s);
+    }
+    Cow::Owned(s.chars().filter(|c| !is_unsafe(*c)).collect())
+}
+
+fn is_unsafe(c: char) -> bool {
+    c.is_control() && c != '\n' && c != '\t'
+}
 
 pub fn format_price(val: f64, currency: Option<&str>) -> String {
     with_currency(val, currency, 2)
@@ -287,6 +304,20 @@ pub fn mean_rating_text(recommendation_mean: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_strips_terminal_controls_and_keeps_text() {
+        // OSC 52 (write the clipboard) inside a headline.
+        let title = "Q3 results\x1b]52;c;SGVsbG8=\x07 beat estimates";
+        assert_eq!(clean(title), "Q3 results]52;c;SGVsbG8= beat estimates");
+        assert!(!clean(title).contains('\x1b') && !clean(title).contains('\x07'));
+        // CSI colour codes, DEL and a C1 control (single-byte CSI).
+        assert_eq!(clean("a\x1b[31mred\x7f\u{9b}2Jb"), "a[31mred2Jb");
+        // Newlines, tabs, Hindi, emoji and the rupee sign stay as they are.
+        let text = "रिलायंस का मुनाफ़ा\tबढ़ा ₹1,200 📈\nदूसरी पंक्ति";
+        assert!(matches!(clean(text), Cow::Borrowed(_)));
+        assert_eq!(clean(text), text);
+    }
 
     #[test]
     fn test_format_price_usd() {
