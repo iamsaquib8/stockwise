@@ -187,15 +187,18 @@ pub fn parse_price(coin: &serde_json::Value, vs: &str) -> Option<Quote> {
 }
 
 /// `{"prices": [[ms, price], ...]}` → one bar per UTC day, the day's last
-/// price as the close. Volumes are left out: CoinGecko's are in money, not
-/// coins.
+/// price as the close. A daily point stamped 00:00 UTC is the price as the
+/// day before ends, so it is that day's close (Yahoo dates a coin's bar the
+/// same way); the newest point, later in the day, is today's price so far.
+/// Volumes are left out: CoinGecko's are in money, not coins.
 pub fn parse_market_chart(json: &serde_json::Value, vs: &str) -> Series {
     let mut bars: Vec<Bar> = Vec::new();
     for point in json["prices"].as_array().into_iter().flatten() {
         let (Some(ms), Some(price)) = (point[0].as_i64(), num(&point[1])) else {
             continue;
         };
-        let Some(date) = chrono::DateTime::from_timestamp_millis(ms).map(|t| t.date_naive()) else {
+        let Some(date) = chrono::DateTime::from_timestamp_millis(ms - 1).map(|t| t.date_naive())
+        else {
             continue;
         };
         if price <= 0.0 {
@@ -257,12 +260,20 @@ mod tests {
     fn one_bar_per_day_with_the_last_price() {
         let s = parse_market_chart(&serde_json::from_str(CHART).unwrap(), "USD");
         let dates: Vec<String> = s.bars.iter().map(|b| b.date.to_string()).collect();
+        // A 00:00 UTC point is the close of the day that just ended, as in a
+        // Yahoo daily bar; the 07:20 point is today's price so far.
         assert_eq!(
             dates,
-            ["2026-11-14", "2026-11-15", "2026-11-16", "2026-11-17"]
+            [
+                "2026-11-13",
+                "2026-11-14",
+                "2026-11-15",
+                "2026-11-16",
+                "2026-11-17"
+            ]
         );
-        // 2026-11-17 has a midnight point and a later one: the later wins.
-        assert_eq!(s.bars[3].close, Some(64_000.0));
+        let closes: Vec<f64> = s.bars.iter().filter_map(|b| b.close).collect();
+        assert_eq!(closes, [61_000.0, 62_000.0, 63_000.0, 63_500.0, 64_000.0]);
         assert_eq!(s.bars[0].volume, None);
     }
 
