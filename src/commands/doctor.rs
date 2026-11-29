@@ -122,6 +122,10 @@ impl Report {
             }))?;
         } else {
             println!();
+            println!(
+                "  {}\n",
+                tf(Msg::DoctorFeedback, &[&"stockwise feedback"]).dimmed()
+            );
         }
         Ok(())
     }

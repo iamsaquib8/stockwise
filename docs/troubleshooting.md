@@ -332,7 +332,9 @@ means the network request failed. See [ai.md](ai.md).
 
 Run the command with `--verbose` to see its network requests, or with `--json`
 (errors go to stderr as JSON, so stdout stays clean), or check the
-[commands reference](commands.md). To report a bug, include the command, its
-full output, `stockwise --version` and `stockwise doctor --json` in an
-[issue](https://github.com/iamsaquib8/stockwise/issues/new/choose). Do not paste
+[commands reference](commands.md). To report a bug, run `stockwise feedback`:
+it opens the bug report form with your version, OS and install method filled
+in (`stockwise feedback --print` prints the link instead), or pick a form from
+the [issue list](https://github.com/iamsaquib8/stockwise/issues/new/choose).
+Add the command, its full output and `stockwise doctor --json`. Do not paste
 files from your data folder, broker config or API keys.

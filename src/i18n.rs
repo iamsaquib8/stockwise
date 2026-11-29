@@ -337,6 +337,7 @@ messages! {
     DoctorBrokerOrdersOff => "live orders off (read-only)", "लाइव ऑर्डर बंद (केवल देखना)";
     DoctorAngelStopGttOn => "SL/SL-M and GTT enabled", "SL/SL-M और GTT चालू";
     DoctorMarketDataDown => "Market data is unreachable", "मार्केट डेटा तक पहुँच नहीं हो पा रही";
+    DoctorFeedback => "Problems or ideas: {0}", "समस्या या सुझाव: {0}";
 
     // ── Goal planner ──
     GoalSipTitle => "Goal: {0} in {1}", "लक्ष्य: {1} में {0}";

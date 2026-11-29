@@ -43,6 +43,7 @@ Actions are rule-based educational signals, not advice: see
 | Find a ticker by name | `stockwise search "tata motors"` |
 | First-run setup: market, holdings import, MCP snippet | `stockwise init` (no prompts without a TTY: `init --market in --import groww:FILE --no-mcp`) |
 | Check your setup (each failed check has a fix) | `stockwise doctor` · `stockwise doctor --json` |
+| Report a bug or suggest an idea (opens a pre-filled GitHub form) | `stockwise feedback` · `stockwise feedback idea` · `stockwise feedback --print` |
 | Persistent response cache: size, clear | `stockwise cache status` / `stockwise cache clear` |
 | Clear one cached data set (`quotes`, `members`, `bhavcopy`, ... or `all`) | `stockwise cache clear quotes` |
 | Pre-load the market universe into `cache.db` | `stockwise cache warm` (or `--background`) |
