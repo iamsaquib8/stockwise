@@ -66,7 +66,10 @@ cargo clippy --all-targets --features wasm-plugins -- -D warnings  # WASM strate
 cargo test                 # all tests green
 cargo test --features wasm-plugins
 python3 scripts/changelog.py check   # changelog fragments are valid
+cargo deny check           # advisories, licenses, sources (cargo install cargo-deny)
 ```
+
+If you change `install.sh`, also run `shellcheck install.sh`.
 
 If you change anything under `docs/`, `site/` or the top-level Markdown pages,
 also run `python3 site/build.py` (it needs [mdBook](https://rust-lang.github.io/mdBook/))
