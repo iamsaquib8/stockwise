@@ -146,6 +146,17 @@ Do not edit `CHANGELOG.md` in a pull request: add one small file to
 cut a release with `python3 scripts/changelog.py release X.Y.Z`; see
 [changelog.d/README.md](changelog.d/README.md).
 
+## CI workflows
+
+The workflows in `.github/workflows/` pin every action to a full commit SHA
+with its version in a comment (`uses: actions/checkout@<sha> # v7.0.1`), start
+from a read-only token, and give write scopes only to the jobs that publish.
+Dependabot updates the pinned SHAs weekly; `dtolnay/rust-toolchain` is pinned to
+a commit of its `stable` branch and bumped by hand. Changes to the workflows are
+checked by [zizmor](https://docs.zizmor.sh); justified exceptions go in
+`.github/zizmor.yml`. CI runs cargo with `--locked`, so a pull request that
+changes dependencies in `Cargo.toml` must include the updated `Cargo.lock`.
+
 ## Commit messages
 
 Use a type and an optional scope, then a short imperative summary under about 72
