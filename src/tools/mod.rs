@@ -403,8 +403,10 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "technical",
         title: "Technical indicators",
-        description: "Indicators for one ticker: SMA 10/20/50/100/200, EMA 12/26, RSI(14), MACD, \
-                      Bollinger Bands, ATR, VWAP, and a bullish/bearish tally of the signals.",
+        description: "Indicators for one ticker from daily bars over the period (5- and 15-minute \
+                      bars for 1d and 5d): SMA 10/20/50/100/200, EMA 12/26, RSI(14), MACD, \
+                      Bollinger Bands, ATR, VWAP anchored at the period's first bar, and a \
+                      bullish/bearish tally of the signals.",
         params: &[SYMBOL, PERIOD, MARKET],
         personal: false,
     },

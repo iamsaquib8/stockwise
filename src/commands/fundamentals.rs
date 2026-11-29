@@ -1021,6 +1021,48 @@ fn aligned_ohlcv(
     out
 }
 
+/// Closes, highs, lows and volumes of equal length, what `technical`,
+/// `stoploss` and the MCP `technical` tool compute on. A bar with a close
+/// but no high or low (Yahoo can leave a null in one field of a bar) is
+/// dropped from every series, so ATR and VWAP read one bar's high, low and
+/// close together; a missing volume counts as 0. A source with closes only
+/// (no bar has a high and low) gives its closes and no other series.
+pub(crate) fn aligned_hlcv(
+    chart: &crate::api::ChartData,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<u64>) {
+    let mut out = (vec![], vec![], vec![], vec![]);
+    let Some(q) = chart.indicators.quote.first() else {
+        return out;
+    };
+    let at = |v: &Option<Vec<Option<f64>>>, i: usize| {
+        v.as_ref().and_then(|v| v.get(i).copied().flatten())
+    };
+    let n = q.close.as_ref().map_or(0, |c| c.len());
+    let ranged = (0..n).any(|i| at(&q.high, i).is_some() && at(&q.low, i).is_some());
+    for i in 0..n {
+        let Some(c) = at(&q.close, i) else {
+            continue;
+        };
+        if !ranged {
+            out.0.push(c);
+            continue;
+        }
+        let (Some(h), Some(l)) = (at(&q.high, i), at(&q.low, i)) else {
+            continue;
+        };
+        out.0.push(c);
+        out.1.push(h);
+        out.2.push(l);
+        out.3.push(
+            q.volume
+                .as_ref()
+                .and_then(|v| v.get(i).copied().flatten())
+                .unwrap_or(0),
+        );
+    }
+    out
+}
+
 pub async fn cmd_deep(symbol: &str, period: &str, market: Market, json: bool) -> Result<()> {
     let resolved = market::resolve_symbol(symbol, market);
     let client = YahooClient::new().await?;
@@ -1324,7 +1366,11 @@ pub async fn cmd_deep(symbol: &str, period: &str, market: Market, json: bool) ->
             } else {
                 "Below".red().to_string()
             };
-            print_kv("VWAP", &format!("{}{:.2} ({})", csym, vwap, sig));
+            // From the first bar of the period, not one session's VWAP.
+            print_kv(
+                &format!("Anchored VWAP ({period})"),
+                &format!("{}{:.2} ({})", csym, vwap, sig),
+            );
         }
 
         // Support/Resistance
@@ -1935,6 +1981,36 @@ mod tests {
             (2, 2, 2, 2, 2)
         );
         assert_eq!(c, vec![11.0, 11.5]);
+    }
+
+    #[test]
+    fn a_bar_with_a_null_high_is_dropped_from_every_indicator_series() {
+        let mut c = chart(vec![Some(10.0), Some(20.0), Some(30.0)]);
+        let q = &mut c.indicators.quote[0];
+        q.high = Some(vec![Some(11.0), None, Some(31.0)]);
+        q.low = Some(vec![Some(9.0), Some(19.0), Some(29.0)]);
+        q.volume = Some(vec![Some(100), Some(200), None]);
+        let (closes, highs, lows, volumes) = aligned_hlcv(&c);
+        assert_eq!(closes, vec![10.0, 30.0]);
+        assert_eq!(highs, vec![11.0, 31.0]);
+        assert_eq!(lows, vec![9.0, 29.0]);
+        assert_eq!(volumes, vec![100, 0]);
+        // A source with closes only keeps its closes.
+        let q = &mut c.indicators.quote[0];
+        (q.open, q.high, q.low, q.volume) = (None, None, None, None);
+        let (closes, highs, lows, volumes) = aligned_hlcv(&c);
+        assert_eq!(closes, vec![10.0, 20.0, 30.0]);
+        assert!(highs.is_empty() && lows.is_empty() && volumes.is_empty());
+    }
+
+    #[test]
+    fn indicators_use_daily_bars_for_long_periods() {
+        for p in ["3mo", "6mo", "1y", "2y", "5y", "10y", "max"] {
+            assert_eq!(indicator_interval(p), "1d", "{p}");
+        }
+        // The one- and five-day views stay intraday.
+        assert_eq!(indicator_interval("1d"), "5m");
+        assert_eq!(indicator_interval("5d"), "15m");
     }
 
     fn altman(is_financial: bool) -> scorecard::AltmanScorecard {

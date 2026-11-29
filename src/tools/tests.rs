@@ -339,6 +339,9 @@ async fn technical_and_risk_match_their_json_commands() {
     for k in ["rsi_14", "macd", "bollinger", "sma_200", "bias"] {
         assert!(t.get(k).is_some(), "technical lacks {k}");
     }
+    // Indicators are computed on daily bars whatever the period.
+    let y = data("technical", json!({"symbol": "INFY", "period": "1y"})).await;
+    assert_eq!(y["interval"], "1d");
     let r = data("risk", json!({"symbol": "INFY", "period": "2y"})).await;
     for k in [
         "volatility_percent",
