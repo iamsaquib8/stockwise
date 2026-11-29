@@ -1,30 +1,42 @@
 # Weekly dependency updates, grouped so they arrive as one PR per ecosystem.
+# The cooldown waits a week after a release before proposing it, so a
+# compromised release has time to be caught and yanked. Security updates are
+# not delayed.
 version: 2
 updates:
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       cargo:
         patterns: ["*"]
         update-types: [minor, patch]
+  # Workflows pin every action to a commit SHA with a `# vX.Y.Z` comment;
+  # Dependabot bumps the SHA and the comment together.
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       actions:
         patterns: ["*"]
     ignore:
-      # Its refs are Rust toolchain versions (`@1.97` = our MSRV, `@stable`),
-      # not action releases; Dependabot would "upgrade" @1.97 to a Rust
-      # version that doesn't exist yet.
+      # Its refs are branches named after Rust toolchains (`stable`, `1.97`),
+      # not action releases. Workflows pin a commit of the `stable` branch and
+      # pass the toolchain with `toolchain:`. Bump that SHA by hand:
+      #   gh api repos/dtolnay/rust-toolchain/branches/stable --jq .commit.sha
       - dependency-name: dtolnay/rust-toolchain
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       docker:
         patterns: ["*"]
