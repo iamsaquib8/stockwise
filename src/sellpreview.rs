@@ -58,8 +58,9 @@ pub struct TaxContext {
     pub realized: Buckets,
     /// Scale from the quote currency to the tax currency.
     pub scale: f64,
-    /// India: the symbol's 31 Jan 2018 price, for Sec. 112A grandfathering.
-    pub fmv_2018: Option<f64>,
+    /// India: the symbol's 31 Jan 2018 price, for Sec. 112A grandfathering
+    /// (put in each lot's share count).
+    pub fmv_2018: Option<tax_export::Fmv2018>,
     /// Set for mutual funds: the exit-load window to check.
     pub exit_load: Option<ExitLoadTerms>,
 }
@@ -235,7 +236,7 @@ pub fn preview_sell(
         let long = bought.map(|b| country.is_long_term(b, date));
         let is_long = long.unwrap_or(false);
         let fmv = if country == Country::India {
-            ctx.fmv_2018
+            ctx.fmv_2018.as_ref().and_then(|f| f.for_lot(lot))
         } else {
             None
         };
@@ -601,7 +602,7 @@ mod tests {
     fn grandfathered_cost_applies_to_old_long_term_lot() {
         let p = holding("OLD.NS", &[(10.0, 100.0, "2017-05-01")]);
         let mut ctx = TaxContext::listed(Country::India, Buckets::default());
-        ctx.fmv_2018 = Some(150.0);
+        ctx.fmv_2018 = Some(tax_export::Fmv2018::flat(150.0));
         let pv = preview_sell(
             p.holding("OLD.NS").unwrap(),
             10.0,
@@ -613,6 +614,35 @@ mod tests {
         assert!(pv.lines[0].grandfathered);
         assert!((pv.lines[0].unit_cost - 150.0).abs() < 1e-9);
         assert!((pv.gain - 500.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_31_jan_2018_price_is_put_in_the_lots_share_count() {
+        // 10 at 1,000 in 2017, then a 2:1 split: 20 at 500. The 31 Jan 2018
+        // price, 1,200 that day, is 600 a share of this lot: at 800 the cost
+        // is max(500, min(600, 800)) = 600, a gain of 4,000 (not 0 at 1,200).
+        let mut p = Portfolio::default();
+        p.add_lot("OLD.NS", Lot::new(10.0, 1000.0, "2017-05-01", "manual"));
+        p.apply_split(
+            "OLD.NS",
+            &crate::portfolio::Split::new("2024-01-15", 2.0, 1.0),
+        );
+        let mut ctx = TaxContext::listed(Country::India, Buckets::default());
+        ctx.fmv_2018 = Some(tax_export::Fmv2018 {
+            raw: 1200.0,
+            events: vec!["2024-01-15:2:1".into()],
+            checked: "2026-11-01".into(),
+        });
+        let pv = preview_sell(
+            p.holding("OLD.NS").unwrap(),
+            20.0,
+            800.0,
+            d("2026-12-03"),
+            &ctx,
+        )
+        .unwrap();
+        assert!((pv.lines[0].unit_cost - 600.0).abs() < 1e-9);
+        assert!((pv.gain - 4_000.0).abs() < 1e-6);
     }
 
     #[test]

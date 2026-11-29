@@ -592,11 +592,17 @@ brought-forward losses.
 Grandfathering (India): for a long-term lot bought on or before 31 Jan 2018, the
 cost is the higher of the actual cost and the lower of the 31 Jan 2018 price and
 the sale price (Section 112A). `tax in`, `tax export in`, `tax advance` and
-`harvest` all use it. The price is the day's highest for a listed share (Yahoo)
-and the NAV for a mutual fund with an AMFI code; it is looked up once and cached.
-A lot whose price cannot be found keeps its actual cost, and `tax export in`
-says so in its notes. Prices are split-adjusted, so a lot recorded before a split
-or bonus must carry its adjusted cost.
+`harvest` all use it, and so do `rebalance` and `portfolio sell --preview`. The
+price is the day's highest for a listed share (Yahoo) and the NAV for a mutual
+fund with an AMFI code. Yahoo's price is adjusted for every later split and
+bonus, so the splits and bonuses since 31 Jan 2018 are looked up with it and
+the price is put in each lot's own share count: a lot that kept its quantity
+through a bonus issue, or a sale made before a later split, gets the price of
+that day; a lot that took a split gets it divided by the split. Both are cached
+for good (looked up again only for a share count recorded after them). A lot
+whose price cannot be found keeps its actual cost, and `tax export in` says so
+in its notes; when the splits cannot be looked up (offline), the price is not
+used and a warning says the lot keeps its actual cost.
 
 Same-day trades (India): a buy and sell of one NSE/BSE share or ETF on the same
 day net against each other first, in a tradebook import, in `trade sync` fills

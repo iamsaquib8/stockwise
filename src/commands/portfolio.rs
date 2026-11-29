@@ -31,8 +31,9 @@ pub(crate) struct Valuation {
     pub fx: Fx,
     pub off: OffMarket,
     /// 31 Jan 2018 prices (Section 112A grandfathering) for the symbols whose
-    /// old lots need one; only `tax_valuation` fills it.
-    pub fmv_2018: Vec<(String, f64)>,
+    /// old lots need one, put in each lot's share count; only
+    /// `tax_valuation` and the rebalancer fill it.
+    pub fmv_2018: crate::tax_export::Fmvs,
     /// Daily exchange rates into the base, to cost purchases, sales and
     /// dividends at the rate of their own day ([`Valuation::load_history`]).
     pub hist: crate::fx_history::FxHistory,
@@ -129,12 +130,10 @@ impl Valuation {
         chrono::DateTime::from_timestamp(t, 0).map(|d| d.date_naive())
     }
 
-    /// The 31 Jan 2018 price of `symbol`, when it was looked up and found.
-    pub fn fmv_2018(&self, symbol: &str) -> Option<f64> {
-        self.fmv_2018
-            .iter()
-            .find(|(s, _)| s == symbol)
-            .map(|(_, v)| *v)
+    /// The 31 Jan 2018 price of `symbol`, when it was looked up and found
+    /// (in that day's share count: convert it per lot).
+    pub fn fmv_2018(&self, symbol: &str) -> Option<&crate::tax_export::Fmv2018> {
+        self.fmv_2018.price(symbol)
     }
 
     /// How a holding outside Yahoo was priced (funds, SGBs).
@@ -518,7 +517,7 @@ impl Valuation {
             quotes,
             fx: Fx::new(market_currency(market)),
             off: OffMarket::default(),
-            fmv_2018: Vec::new(),
+            fmv_2018: Default::default(),
             hist: Default::default(),
         };
         let currencies = v.currencies(symbols);
@@ -4137,6 +4136,8 @@ pub(crate) async fn plan_inputs(
                                 .zip(months)
                                 .and_then(|(b, m)| crate::sellpreview::long_term_from(b, m))
                         };
+                        // The 31 Jan 2018 price in this lot's share count.
+                        let fmv = fmv.and_then(|f| f.for_lot(l));
                         let mut unit =
                             crate::tax_export::lot_unit_cost(&l.date, long, l.price, price, fmv)
                                 * scale;
@@ -4201,7 +4202,10 @@ pub(crate) async fn plan_inputs(
             excluded.push(format!("{sym} (target not held; no price found)"));
         }
     }
-    Ok((inputs, val, excluded, pending.warnings()))
+    // Pending splits, and old lots left without their 31 Jan 2018 price.
+    let mut warnings = pending.warnings();
+    warnings.extend(val.fmv_2018.notes.iter().cloned());
+    Ok((inputs, val, excluded, warnings))
 }
 
 /// Compute a rebalance plan using `src` (either live Yahoo or test fixtures).

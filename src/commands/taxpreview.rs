@@ -74,6 +74,15 @@ pub(crate) async fn build_sell_preview(
             Valuation::new(Vec::new(), &[], market, None)
         }
     };
+    // This symbol's old lots left without their 31 Jan 2018 price.
+    let prefix = format!("{resolved}:");
+    notes.extend(
+        val.fmv_2018
+            .notes
+            .iter()
+            .filter(|n| n.starts_with(&prefix))
+            .cloned(),
+    );
     let quote_currency = price_currency.or_else(|| val.currency(resolved));
     let cur = quote_currency.as_deref();
     let country = country_for_currency(cur).unwrap_or(Country::India);
@@ -104,7 +113,7 @@ pub(crate) async fn build_sell_preview(
         rules,
         realized: report.realized,
         scale: scale.unwrap_or(1.0),
-        fmv_2018: val.fmv_2018(resolved),
+        fmv_2018: val.fmv_2018(resolved).cloned(),
         exit_load,
     };
     let preview =

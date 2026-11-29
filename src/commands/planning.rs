@@ -283,14 +283,16 @@ pub async fn cmd_tax_export(
             let isins = lookup_isins(&sold).await;
             let marks = sale_marks(&views::LiveSource::new(), &sold).await;
             let old = tax_export::grandfathered_symbols(&portfolio.realized, start);
-            let fmvs = fmv_31_jan_2018(&old).await;
-            Schedule::India(tax_export::india_schedule_with_fmv(
+            let fmvs = fmv_31_jan_2018(&portfolio, &old).await;
+            let mut schedule = tax_export::india_schedule_with_fmv(
                 &portfolio.realized,
                 start,
                 |sym| isins.iter().find(|(s, _)| s == sym).map(|(_, i)| i.clone()),
                 &marks,
-                |sym| fmvs.iter().find(|(s, _)| s == sym).map(|(_, v)| *v),
-            ))
+                |s| fmvs.for_sale(s),
+            );
+            schedule.notes.extend(fmvs.notes.iter().cloned());
+            Schedule::India(schedule)
         }
         _ => Schedule::Us(tax_export::us_schedule(
             &portfolio.realized,
@@ -347,45 +349,97 @@ pub async fn cmd_tax_export(
     Ok(())
 }
 
-/// The 31 Jan 2018 price of each symbol (Section 112A grandfathering): the
-/// day's highest price for a listed share (Yahoo), the NAV for a mutual fund
-/// (AMFI via mfapi). A price never changes, so it is cached for good; a
-/// symbol without one is left out and keeps its actual cost.
-pub(crate) async fn fmv_31_jan_2018(symbols: &[String]) -> Vec<(String, f64)> {
-    let mut out = Vec::new();
+/// The 31 Jan 2018 price of each symbol (Section 112A grandfathering), for
+/// `portfolio`'s lots and sales: the day's highest price for a listed share
+/// (Yahoo), the NAV for a mutual fund (AMFI via mfapi). Yahoo's price is in
+/// today's share count, so the splits and bonus issues it reports since are
+/// looked up with it and kept, to put the price in each lot's count
+/// ([`tax_export::Fmv2018`]). Cached for good, and looked up again only when
+/// a lot's share count was recorded after the cached splits were. A symbol
+/// without a price keeps its actual cost; one whose splits cannot be looked
+/// up keeps it too, with a note: its price is never used unconverted.
+pub(crate) async fn fmv_31_jan_2018(portfolio: &Portfolio, symbols: &[String]) -> tax_export::Fmvs {
+    let mut prices = Vec::new();
+    let mut unchecked = Vec::new();
+    let today = pf::today();
+    let src = views::LiveSource::new();
+    // Opened on first need, once.
+    let mut yahoo: Option<Option<&crate::api::YahooClient>> = None;
     for sym in symbols {
-        let cache = format!(
-            "fmv2018_{}.txt",
-            sym.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
-        );
+        let cache = tax_export::Fmv2018::cache_key(sym);
         let forever = std::time::Duration::from_secs(u64::MAX / 4);
-        let valid = |t: &str| t.trim().parse::<f64>().is_ok_and(|v| v > 0.0);
-        if let Some(page) = crate::pagecache::read(&cache, forever, valid)
-            && let Ok(v) = page.text.trim().parse::<f64>()
+        let cached = crate::pagecache::read(&cache, forever, |t| {
+            tax_export::Fmv2018::from_cache(t).is_some()
+        })
+        .and_then(|page| tax_export::Fmv2018::from_cache(&page.text));
+        let needed = tax_export::events_needed_through(portfolio, sym);
+        if let Some(f) = &cached
+            && f.covers(needed.as_deref())
         {
-            out.push((sym.clone(), v));
+            prices.push((sym.clone(), f.clone()));
             continue;
         }
-        let price = if let Some(id) = crate::offmarket::fund_id(sym) {
-            fund_nav_31_jan_2018(id).await
+        let fetched = if let Some(id) = crate::offmarket::fund_id(sym) {
+            // Fund units are never split.
+            fund_nav_31_jan_2018(id)
+                .await
+                .map(tax_export::Fmv2018::flat)
         } else {
-            let (from, to) = tax_export::fmv_window();
-            match views::DataSource::yahoo(&views::LiveSource::new()).await {
-                Ok(y) => y
-                    .get_chart_between(sym, from, to, "1d")
-                    .await
-                    .ok()
-                    .map(|c| views::history_from_chart(c, sym, "", "1d"))
-                    .and_then(|h| tax_export::fmv_from_bars(&h.bars)),
-                Err(_) => None,
+            if yahoo.is_none() {
+                yahoo = Some(views::DataSource::yahoo(&src).await.ok());
+            }
+            match yahoo.flatten() {
+                Some(y) => {
+                    let (from, to) = tax_export::fmv_window();
+                    let high = y
+                        .get_chart_between(sym, from, to, "1d")
+                        .await
+                        .ok()
+                        .map(|c| views::history_from_chart(c, sym, "", "1d"))
+                        .and_then(|h| tax_export::fmv_from_bars(&h.bars));
+                    match high {
+                        Some(high) => {
+                            match super::portfolio::fetch_actions(y, sym, "2018-02-01").await {
+                                Ok((splits, _, _)) => {
+                                    Some(tax_export::Fmv2018::from_adjusted(high, &splits, &today))
+                                }
+                                // A price without its splits is in an unknown
+                                // share count: never used as it is.
+                                Err(_) => {
+                                    if cached.is_none() {
+                                        unchecked.push(sym.clone());
+                                    }
+                                    None
+                                }
+                            }
+                        }
+                        // No price that day (listed later): actual cost.
+                        None => None,
+                    }
+                }
+                // Offline: neither the price nor its splits are known.
+                None => {
+                    if cached.is_none() {
+                        unchecked.push(sym.clone());
+                    }
+                    None
+                }
             }
         };
-        if let Some(v) = price {
-            crate::pagecache::write(&cache, &v.to_string());
-            out.push((sym.clone(), v));
+        match (fetched, cached) {
+            (Some(f), _) => {
+                if let Ok(text) = serde_json::to_string(&f) {
+                    crate::pagecache::write(&cache, &text);
+                }
+                prices.push((sym.clone(), f));
+            }
+            // Stale for a newer share count: the lots it cannot convert are
+            // noted by `Fmvs::new`.
+            (None, Some(f)) => prices.push((sym.clone(), f)),
+            (None, None) => {}
         }
     }
-    out
+    tax_export::Fmvs::new(portfolio, prices, &unchecked)
 }
 
 /// The NAV of AMFI scheme `id` on 31 Jan 2018 (the last one on or before it).
@@ -402,7 +456,7 @@ async fn fund_nav_31_jan_2018(id: &str) -> Option<f64> {
 
 /// The 31 Jan 2018 prices `advance_tax_schedule` needs: one per rupee symbol
 /// sold from a lot bought on or before that day, whatever the tax year.
-pub(crate) async fn advance_fmvs(portfolio: &Portfolio) -> Vec<(String, f64)> {
+pub(crate) async fn advance_fmvs(portfolio: &Portfolio) -> tax_export::Fmvs {
     let mut symbols: Vec<String> = portfolio
         .realized
         .iter()
@@ -415,7 +469,7 @@ pub(crate) async fn advance_fmvs(portfolio: &Portfolio) -> Vec<(String, f64)> {
         .collect();
     symbols.sort();
     symbols.dedup();
-    fmv_31_jan_2018(&symbols).await
+    fmv_31_jan_2018(portfolio, &symbols).await
 }
 
 /// AMFI marks (categories) for the funds and SGBs among `symbols`, so the tax
@@ -444,7 +498,7 @@ pub(crate) fn advance_tax_schedule(
     fy: Option<&str>,
     payments: &[tax::AdvancePayment],
     marks: &crate::offmarket::OffMarket,
-    fmvs: &[(String, f64)],
+    fmvs: &tax_export::Fmvs,
 ) -> Result<tax::AdvanceTaxSchedule> {
     advance_tax_schedule_with_income(portfolio, fy, payments, marks, fmvs, &[])
 }
@@ -456,7 +510,7 @@ pub(crate) fn advance_tax_schedule_with_income(
     fy: Option<&str>,
     payments: &[tax::AdvancePayment],
     marks: &crate::offmarket::OffMarket,
-    fmvs: &[(String, f64)],
+    fmvs: &tax_export::Fmvs,
     income: &[tax::AdvanceIncome],
 ) -> Result<tax::AdvanceTaxSchedule> {
     if payments.iter().any(|p| p.amount < 0.0) {
@@ -510,8 +564,9 @@ pub(crate) fn advance_tax_schedule_with_income(
             Some(buy_d) => Country::India.is_long_term(buy_d, sell_d),
             None => false,
         };
-        // Long-term lots bought by 31 Jan 2018 use the grandfathered cost.
-        let fmv = fmvs.iter().find(|(f, _)| *f == s.symbol).map(|(_, v)| *v);
+        // Long-term lots bought by 31 Jan 2018 use the grandfathered cost,
+        // at the 31 Jan 2018 price in the sold lot's share count.
+        let fmv = fmvs.for_sale(s);
         let unit_cost =
             tax_export::lot_unit_cost(&s.buy_date, is_lt, s.buy_price, s.sell_price, fmv);
         let gain = s.qty * (s.sell_price - unit_cost);

@@ -1530,6 +1530,7 @@ pub(crate) async fn harvest_summary_with(
     let (portfolio, val, pending) = tax_view(src, portfolio, market).await?;
     let mut summary = compute_harvest_with(&portfolio, &val, market, today, carry);
     summary.notes.extend(pending.warnings());
+    summary.notes.extend(val.fmv_2018.notes.iter().cloned());
     Ok((summary, val))
 }
 
@@ -1680,8 +1681,9 @@ pub(crate) fn compute_harvest_in(
             .iter()
             .map(|l| {
                 let long = parse_date(&l.date).is_some_and(|d| country.is_long_term(d, today));
+                // The 31 Jan 2018 price in this lot's share count.
                 let fmv = if country == Country::India {
-                    val.fmv_2018(&h.symbol)
+                    val.fmv_2018.for_lot(&h.symbol, l)
                 } else {
                     None
                 };
@@ -2461,8 +2463,9 @@ pub(crate) fn tax_report(
             (Some(b), Some(d)) => country.is_long_term(b, d),
             _ => false,
         };
+        // The 31 Jan 2018 price in the sold lot's share count.
         let fmv = if country == Country::India {
-            val.fmv_2018(&s.symbol)
+            val.fmv_2018.for_sale(s)
         } else {
             None
         };
@@ -2521,7 +2524,7 @@ pub(crate) fn tax_report(
         for l in &h.lots {
             let long = date(&l.date).is_some_and(|d| country.is_long_term(d, today));
             let fmv = if country == Country::India {
-                val.fmv_2018(&h.symbol)
+                val.fmv_2018.for_lot(&h.symbol, l)
             } else {
                 None
             };
@@ -2653,7 +2656,7 @@ pub(crate) async fn tax_valuation(
 /// The 31 Jan 2018 price of every rupee symbol with an old lot that Indian
 /// grandfathering could apply to: open lots, and long-term sales of this tax
 /// year. Looked up once and cached; none when no lot is that old.
-pub(crate) async fn grandfathering_prices(portfolio: &Portfolio) -> Vec<(String, f64)> {
+pub(crate) async fn grandfathering_prices(portfolio: &Portfolio) -> tax_export::Fmvs {
     let rupee = |s: &str| pf::symbol_currency(s) == Some("INR");
     let mut symbols: Vec<String> = portfolio
         .holdings
@@ -2675,9 +2678,9 @@ pub(crate) async fn grandfathering_prices(portfolio: &Portfolio) -> Vec<(String,
     symbols.sort();
     symbols.dedup();
     if symbols.is_empty() {
-        return Vec::new();
+        return tax_export::Fmvs::default();
     }
-    super::planning::fmv_31_jan_2018(&symbols).await
+    super::planning::fmv_31_jan_2018(portfolio, &symbols).await
 }
 
 /// Capital-gains estimate for the current tax year: gains realized by
@@ -2701,9 +2704,12 @@ pub async fn cmd_tax(country: &str, market: Market, fmt: Format) -> Result<()> {
     }
 
     let (portfolio, val, pending) = tax_view(&views::LiveSource::new(), &portfolio, market).await?;
+    // Pending splits, and old lots left without their 31 Jan 2018 price.
+    let mut warnings = pending.warnings();
+    warnings.extend(val.fmv_2018.notes.iter().cloned());
     // On stderr for `--json` and `--csv`, so stdout stays one document.
     if !fmt.is_table() {
-        for w in pending.warnings() {
+        for w in &warnings {
             eprintln!("  {} {}", "!".yellow(), w);
         }
     }
@@ -2740,7 +2746,9 @@ pub async fn cmd_tax(country: &str, market: Market, fmt: Format) -> Result<()> {
         country.name(),
         country.tax_year_label(today)
     )));
-    pending.print();
+    for w in &warnings {
+        println!("  {} {}", "!".yellow(), w);
+    }
 
     // ── Realized this tax year ──
     print_section(&format!(
