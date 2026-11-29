@@ -206,6 +206,12 @@ pub fn sale_slices(
     let nets = crate::portfolio::nets_same_day(&holding.symbol)
         && crate::portfolio::one_account(&holding.lots);
     let same_day = |l: &Lot| nets && crate::portfolio::bought_on(l, date);
+    // A share bought and sold the same day is intraday however the lots were
+    // picked, as `Sale::is_intraday` classifies the recorded sale: netting
+    // decides which lots go first, not how a same-day slice is taxed.
+    let intraday = |l: &Lot| {
+        crate::portfolio::nets_same_day(&holding.symbol) && crate::portfolio::bought_on(l, date)
+    };
     let lots = &holding.lots;
     let order = (0..lots.len())
         .filter(|&i| same_day(&lots[i]))
@@ -225,7 +231,7 @@ pub fn sale_slices(
         } else {
             remaining
         };
-        out.push((i + 1, lot.clone(), take, same_day(lot)));
+        out.push((i + 1, lot.clone(), take, intraday(lot)));
         remaining -= take;
     }
     Ok(out)
@@ -757,6 +763,29 @@ mod tests {
             .sell_fifo("TCS.NS", 50.0, 4050.0, "2026-11-27", "manual")
             .unwrap();
         assert_eq!(sales[0].buy_date, pv.lines[0].bought);
+
+        // Selling 120 reaches the same-day lot: its 20 shares are intraday
+        // in the preview, as the recorded sale classifies them.
+        let pv = preview_sell(
+            p.holding("TCS.NS").unwrap(),
+            120.0,
+            4050.0,
+            d("2026-11-27"),
+            &ctx,
+        )
+        .unwrap();
+        let lines: Vec<(usize, f64, bool)> = pv
+            .lines
+            .iter()
+            .map(|l| (l.lot_no, l.qty, l.intraday))
+            .collect();
+        assert_eq!(lines, [(1, 100.0, false), (2, 20.0, true)]);
+        let mut q = p.clone();
+        let sales = q
+            .sell_fifo("TCS.NS", 120.0, 4050.0, "2026-11-27", "manual")
+            .unwrap();
+        let recorded: Vec<(f64, bool)> = sales.iter().map(|s| (s.qty, s.is_intraday())).collect();
+        assert_eq!(recorded, [(100.0, false), (20.0, true)]);
     }
 
     #[test]
