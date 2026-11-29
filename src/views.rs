@@ -81,8 +81,32 @@ pub trait DataSource: Send + Sync {
         }
     }
 
+    /// The active portfolio (`--portfolio` / `STOCKWISE_PORTFOLIO`, else
+    /// `portfolio.json`).
     fn portfolio(&self) -> Result<Portfolio> {
         Portfolio::load()
+    }
+    /// The portfolios a caller may name: `default` (`portfolio.json`), each
+    /// saved `portfolios/NAME.json`, and the active one, listed even before
+    /// its file is first saved.
+    fn portfolio_names(&self) -> Vec<String> {
+        crate::portfolio::available_names()
+    }
+    /// The portfolio called `name` (`default` is `portfolio.json`), for a
+    /// tool or request that names one. A name that is not a valid portfolio
+    /// name (`../x`) is refused before anything is read, and one not in
+    /// [`DataSource::portfolio_names`] is [`NotFound`] listing those names,
+    /// never an empty portfolio. The active portfolio's name reads
+    /// [`DataSource::portfolio`]. A file that cannot be read is
+    /// [`LocalData`].
+    fn portfolio_named(&self, name: &str) -> Result<Portfolio> {
+        use crate::commands::{PortfolioPick, pick_portfolio};
+        resolve_portfolio_name(name, || self.portfolio_names())?;
+        match pick_portfolio(Some(name), crate::portfolio::active())? {
+            PortfolioPick::Active => self.portfolio(),
+            PortfolioPick::File(n) => Portfolio::load_named(n.as_deref()),
+        }
+        .map_err(|e| e.context(LocalData))
     }
     fn watchlist(&self) -> Result<Watchlist> {
         Watchlist::load()
@@ -93,6 +117,93 @@ pub trait DataSource: Send + Sync {
     /// Each intraday daemon's last saved state (one per market that ran).
     fn daemon_status(&self) -> Vec<DaemonStatus> {
         crate::daemon_status::load()
+    }
+}
+
+/// `name` (the `portfolio` a tool or request names) checked against the
+/// portfolios there are: its normalized form, `None` for the default
+/// portfolio. A name that is not a valid portfolio name (`../x`) is an error
+/// before `known` is asked; a valid one that is not in `known` is
+/// [`NotFound`] and lists `known`.
+pub fn resolve_portfolio_name(
+    name: &str,
+    known: impl FnOnce() -> Vec<String>,
+) -> Result<Option<String>> {
+    let normalized = crate::portfolio::normalize_name(Some(name))?;
+    let key = normalized.as_deref().unwrap_or("default");
+    let known = known();
+    if known.iter().any(|k| k.eq_ignore_ascii_case(key)) {
+        Ok(normalized)
+    } else {
+        Err(NotFound(format!(
+            "No portfolio named '{}'. Portfolios: {}",
+            key,
+            known.join(", ")
+        ))
+        .into())
+    }
+}
+
+/// `inner` with `portfolio` in place of its active portfolio: what the tools
+/// read when the caller names a portfolio, so every report built on
+/// [`DataSource::portfolio`] describes that one. Market data and the other
+/// local files (watchlist, alerts) still come from `inner`.
+pub struct WithPortfolio<'a, S> {
+    inner: &'a S,
+    portfolio: Portfolio,
+}
+
+impl<'a, S: DataSource> WithPortfolio<'a, S> {
+    pub fn new(inner: &'a S, portfolio: Portfolio) -> Self {
+        Self { inner, portfolio }
+    }
+}
+
+impl<S: DataSource> DataSource for WithPortfolio<'_, S> {
+    async fn quotes(&self, symbols: &[&str]) -> Result<Vec<Quote>> {
+        self.inner.quotes(symbols).await
+    }
+    async fn chart(&self, symbol: &str, range: &str, interval: &str) -> Result<ChartData> {
+        self.inner.chart(symbol, range, interval).await
+    }
+    async fn search(&self, query: &str) -> Result<Vec<SearchResult>> {
+        self.inner.search(query).await
+    }
+    async fn next_results(&self, symbol: &str, today: NaiveDate) -> Option<NaiveDate> {
+        self.inner.next_results(symbol, today).await
+    }
+    async fn india_10y(&self) -> Option<crate::gsec::YieldRow> {
+        self.inner.india_10y().await
+    }
+    async fn fund_navs(&self) -> Result<std::sync::Arc<Vec<crate::funds::Scheme>>> {
+        self.inner.fund_navs().await
+    }
+    async fn sgb_list(&self) -> Result<crate::commodity::SgbList> {
+        self.inner.sgb_list().await
+    }
+    async fn yahoo(&self) -> Result<&YahooClient> {
+        self.inner.yahoo().await
+    }
+    async fn pending_splits(&self, portfolio: &Portfolio) -> crate::corp_actions::PendingSplits {
+        self.inner.pending_splits(portfolio).await
+    }
+    fn portfolio(&self) -> Result<Portfolio> {
+        Ok(self.portfolio.clone())
+    }
+    fn portfolio_names(&self) -> Vec<String> {
+        self.inner.portfolio_names()
+    }
+    fn portfolio_named(&self, name: &str) -> Result<Portfolio> {
+        self.inner.portfolio_named(name)
+    }
+    fn watchlist(&self) -> Result<Watchlist> {
+        self.inner.watchlist()
+    }
+    fn alerts(&self) -> Result<AlertStore> {
+        self.inner.alerts()
+    }
+    fn daemon_status(&self) -> Vec<DaemonStatus> {
+        self.inner.daemon_status()
     }
 }
 
@@ -969,7 +1080,10 @@ pub mod fixtures {
     /// symbols are dropped, like Yahoo does.
     pub struct Fixture {
         pub quotes: Vec<Quote>,
+        /// The active portfolio (`default`).
         pub portfolio: Portfolio,
+        /// Named portfolios, one per (normalized) name.
+        pub named: Vec<(String, Portfolio)>,
         pub watchlist: Watchlist,
         pub alerts: AlertStore,
         pub daemon: Vec<DaemonStatus>,
@@ -1014,6 +1128,7 @@ pub mod fixtures {
                     quote("RELIANCE.NS", Some(1300.0), 0.8, "INR"),
                 ],
                 portfolio,
+                named: Vec::new(),
                 watchlist,
                 alerts,
                 daemon: Vec::new(),
@@ -1121,6 +1236,23 @@ pub mod fixtures {
                 holdings: self.portfolio.holdings.clone(),
                 ..Default::default()
             })
+        }
+        /// `default` (the active portfolio) and each of `named`.
+        fn portfolio_names(&self) -> Vec<String> {
+            std::iter::once("default".to_string())
+                .chain(self.named.iter().map(|(n, _)| n.clone()))
+                .collect()
+        }
+        fn portfolio_named(&self, name: &str) -> Result<Portfolio> {
+            match resolve_portfolio_name(name, || self.portfolio_names())? {
+                None => self.portfolio(),
+                Some(n) => Ok(self
+                    .named
+                    .iter()
+                    .find(|(k, _)| *k == n)
+                    .map(|(_, p)| p.clone())
+                    .unwrap_or_default()),
+            }
         }
         fn watchlist(&self) -> Result<Watchlist> {
             Ok(Watchlist {

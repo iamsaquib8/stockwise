@@ -288,6 +288,16 @@ const PERIOD: Param = opt(
     "Look-back period (default 6mo for indicators, 1y for risk)",
 );
 
+/// On every tool that reads the portfolio: which one, when the user keeps
+/// several. Checked with [`crate::portfolio::normalize_name`], so it never
+/// names a path.
+const PORTFOLIO: Param = opt(
+    "portfolio",
+    Kind::Str,
+    "A named portfolio to read instead of the active one, e.g. retirement (`default` is the \
+     main one; portfolio_summary lists the names in `portfolios`)",
+);
+
 const COUNTRY: Param = opt(
     "country",
     Kind::Enum(&["in", "us", "uk"]),
@@ -452,6 +462,7 @@ pub const TOOLS: &[Tool] = &[
                 Kind::Enum(&["long", "short"]),
                 "long (years, default) or short (weeks to months: tighter invalidation, 10-session review)",
             ),
+            PORTFOLIO,
             MARKET,
         ],
         personal: true,
@@ -477,6 +488,7 @@ pub const TOOLS: &[Tool] = &[
                 Kind::Str,
                 "Currency for totals, a 3-letter code (default: the market's)",
             ),
+            PORTFOLIO,
             MARKET,
         ],
         personal: true,
@@ -815,12 +827,18 @@ pub const TOOLS: &[Tool] = &[
         title: "Portfolio summary",
         description: "The user's StockWise portfolio valued at current prices: each holding's \
                       quantity, average cost, price, value, P&L and weight, totals and XIRR. \
-                      Holdings without a price are listed in `unpriced`, never valued at 0.",
-        params: &[opt(
-            "base",
-            Kind::Enum(&["inr", "usd"]),
-            "Currency for the totals when holdings mix currencies",
-        )],
+                      Holdings without a price are listed in `unpriced`, never valued at 0. \
+                      `portfolio` names the portfolio read; `portfolios` lists every one the \
+                      user keeps. Pass `portfolio` (here and to the other portfolio tools) to \
+                      read a named one instead of the active one.",
+        params: &[
+            opt(
+                "base",
+                Kind::Enum(&["inr", "usd"]),
+                "Currency for the totals when holdings mix currencies",
+            ),
+            PORTFOLIO,
+        ],
         personal: true,
     },
     Tool {
@@ -853,6 +871,7 @@ pub const TOOLS: &[Tool] = &[
                 "Most lots to return (default 100)",
             ),
             COUNTRY,
+            PORTFOLIO,
             MARKET,
         ],
         personal: true,
@@ -864,7 +883,7 @@ pub const TOOLS: &[Tool] = &[
                       tax year and unrealized gains by short/long term, with India's set-off \
                       rules and the ₹1.25 lakh LTCG exemption (or US/UK rules). An estimate to \
                       check against the broker's tax P&L.",
-        params: &[COUNTRY],
+        params: &[COUNTRY, PORTFOLIO],
         personal: true,
     },
     Tool {
@@ -887,6 +906,7 @@ pub const TOOLS: &[Tool] = &[
                 },
                 "Advance tax already paid for this financial year in INR (default 0). Treated as paid before every due date",
             ),
+            PORTFOLIO,
         ],
         personal: true,
     },
@@ -896,7 +916,7 @@ pub const TOOLS: &[Tool] = &[
         description: "Lot-level tax-loss harvesting candidates (short-term and long-term \
                       unrealized losses and estimated tax offset) plus unused Section 112A ₹1.25L \
                       annual LTCG tax-gain harvesting capacity for the user's portfolio.",
-        params: &[MARKET],
+        params: &[PORTFOLIO, MARKET],
         personal: true,
     },
     Tool {
@@ -946,6 +966,7 @@ pub const TOOLS: &[Tool] = &[
                 },
                 "Drift tolerance band in percent, e.g. 2.0 for +/-2%",
             ),
+            PORTFOLIO,
             MARKET,
         ],
         personal: true,
@@ -969,6 +990,7 @@ pub const TOOLS: &[Tool] = &[
                 Kind::Enum(&["inr", "usd", "eur", "gbp"]),
                 "Currency for cash flows and valuation (default: portfolio base currency)",
             ),
+            PORTFOLIO,
             MARKET,
         ],
         personal: true,
@@ -1005,6 +1027,7 @@ pub const TOOLS: &[Tool] = &[
                 Kind::Str,
                 "Sale date YYYY-MM-DD (default today; a past date needs price)",
             ),
+            PORTFOLIO,
             MARKET,
         ],
         personal: true,
@@ -1026,6 +1049,7 @@ pub const TOOLS: &[Tool] = &[
                 },
                 "Assumed gross annual return in percent for the 10-year figure (default 10)",
             ),
+            PORTFOLIO,
             MARKET,
         ],
         personal: true,
@@ -1046,6 +1070,7 @@ pub const TOOLS: &[Tool] = &[
                 Kind::Bool,
                 "Omit per-month cashflow items and per-lot yield rows (default false)",
             ),
+            PORTFOLIO,
             MARKET,
         ],
         personal: true,
@@ -1066,6 +1091,7 @@ pub const TOOLS: &[Tool] = &[
                 Kind::Integer { min: 1, max: 365 },
                 "Look this many days ahead (default 30)",
             ),
+            PORTFOLIO,
             MARKET,
         ],
         personal: false,
@@ -1434,6 +1460,7 @@ pub const TOOLS: &[Tool] = &[
                 Kind::Str,
                 "Currency for totals, a 3-letter code (default: the market's)",
             ),
+            PORTFOLIO,
             MARKET,
         ],
         personal: true,
@@ -1453,6 +1480,7 @@ pub const TOOLS: &[Tool] = &[
                 Kind::Str,
                 "Currency for totals, a 3-letter code (default: the market's)",
             ),
+            PORTFOLIO,
             MARKET,
         ],
         personal: true,
@@ -1615,6 +1643,7 @@ pub const TOOLS: &[Tool] = &[
                 },
                 "Amount the user is considering adding, in the portfolio's currency",
             ),
+            PORTFOLIO,
             MARKET,
         ],
         personal: true,
@@ -1783,6 +1812,7 @@ pub const TOOLS: &[Tool] = &[
                 Kind::Str,
                 "Currency for totals, a 3-letter code (default: the market's)",
             ),
+            PORTFOLIO,
             MARKET,
         ],
         personal: true,

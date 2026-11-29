@@ -21,7 +21,36 @@ pub(super) async fn run<D: DataSource>(
     name: &str,
     a: &Args,
 ) -> Result<Value> {
-    let src = &ctx.source;
+    match a.str("portfolio") {
+        // The portfolio the caller named, in place of the active one, for
+        // every report below. An invalid or unknown name stops here.
+        Some(p) => {
+            let named = views::WithPortfolio::new(&ctx.source, ctx.source.portfolio_named(p)?);
+            dispatch(ctx, &named, name, a).await
+        }
+        None => dispatch(ctx, &ctx.source, name, a).await,
+    }
+}
+
+/// The portfolio a call reads: the one it names, else the active one
+/// (`default` is `portfolio.json`).
+fn portfolio_label(a: &Args) -> String {
+    let named = a
+        .str("portfolio")
+        .and_then(|n| crate::portfolio::normalize_name(Some(n)).ok());
+    match named {
+        Some(n) => n,
+        None => crate::portfolio::active().map(str::to_string),
+    }
+    .unwrap_or_else(|| "default".into())
+}
+
+async fn dispatch<D: DataSource, S: DataSource>(
+    ctx: &ToolContext<D>,
+    src: &S,
+    name: &str,
+    a: &Args,
+) -> Result<Value> {
     let m = a.market(ctx.market);
     // Room for the envelope around the data.
     let budget = ctx.max_result_bytes.saturating_sub(super::NOTE.len() + 400);
@@ -58,9 +87,12 @@ pub(super) async fn run<D: DataSource>(
         "backtest" => backtest(src, a, m).await,
         "portfolio_summary" => {
             let base = a.str("base").map(str::to_ascii_uppercase);
-            Ok(serde_json::to_value(
-                views::portfolio(src, m, base.as_deref()).await?,
-            )?)
+            let mut v = serde_json::to_value(views::portfolio(src, m, base.as_deref()).await?)?;
+            // Which portfolio this is, and the names the model may pass
+            // as `portfolio` for another.
+            v["portfolio"] = json!(portfolio_label(a));
+            v["portfolios"] = json!(src.portfolio_names());
+            Ok(v)
         }
         "holdings_lots" => holdings_lots(src, a, m),
         "tax_estimate" => tax_estimate(src, a, m).await,
@@ -87,7 +119,7 @@ pub(super) async fn run<D: DataSource>(
         "portfolio_analyze" | "portfolio_checkup" | "market_conditions" | "picks"
         | "picks_review" | "verdicts" | "movers" | "dividends" | "goal_emergency" | "fit_check"
         | "changes_list" | "stock_action" | "portfolio_review" => {
-            super::extra::run(ctx, name, a, m).await
+            super::extra::run(ctx, src, name, a, m).await
         }
         "bonds_yields" | "bonds_list" | "bonds_calc" | "commodity" | "fx_history" | "returns"
         | "correlate" | "compare" | "portfolio_wrap" => {

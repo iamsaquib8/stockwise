@@ -349,6 +349,8 @@ pub fn data_schema(tool: &str) -> Option<Value> {
                     ),
                 ),
                 ("unpriced", strings()),
+                ("portfolio", string()),
+                ("portfolios", strings()),
             ],
             &[("unconverted", strings()), ("notes", strings())],
         ),
