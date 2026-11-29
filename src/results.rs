@@ -1320,6 +1320,35 @@ pub fn annual_views(all: &[ResultPeriod], n: usize, is_india: bool) -> Vec<Annua
         .collect()
 }
 
+/// Days after its end that a fiscal year's ROCE still screens: 18 months, a
+/// year plus the time companies take to file their annual report.
+const ROCE_MAX_AGE_DAYS: i64 = 548;
+
+/// ROCE (percent) of the latest fiscal year in `annual` (oldest first), as
+/// [`annual_views`] computes it. `None` when that year lacks EBIT, total
+/// assets or current liabilities, or ended more than 18 months before `today`.
+pub fn latest_annual_roce(annual: &[ResultPeriod], today: NaiveDate) -> Option<f64> {
+    let last = annual.last()?;
+    if (today - last.end).num_days() > ROCE_MAX_AGE_DAYS {
+        return None;
+    }
+    annual_views(annual, 1, false).pop()?.roce_pct
+}
+
+/// [`latest_annual_roce`] of `symbol` (a full symbol such as `TCS.NS`) for
+/// `screen`: the statements from `store` when fresh, else Yahoo's (no SEC
+/// EDGAR and no price reaction, as the season scoreboard reads them).
+pub async fn latest_roce(
+    client: &YahooClient,
+    symbol: &str,
+    market: Market,
+    store: Option<L2>,
+    today: NaiveDate,
+) -> Result<Option<f64>> {
+    let c = collect_with(client, symbol, market, store, false, false, false).await?;
+    Ok(latest_annual_roce(&c.annual, today))
+}
+
 /// Compound annual growth in percent; none unless both ends are positive.
 fn cagr_of(cur: Option<f64>, base: Option<f64>, years: u32) -> Option<f64> {
     match (cur, base) {

@@ -74,6 +74,8 @@ Actions are rule-based educational signals, not advice: see
 | Support and resistance | `stockwise support RELIANCE` |
 | Stop-loss levels | `stockwise stoploss TCS --entry 3500` |
 | Preset screens | `stockwise screen growth` |
+| Your own screen | `stockwise screen "roce > 20 and pe < 25" --sort roce:desc --limit 20` |
+| Fields a screen can use | `stockwise screen --fields` |
 | Results and dividend dates | `stockwise calendar` |
 
 ## Funds, options, commodities, bonds

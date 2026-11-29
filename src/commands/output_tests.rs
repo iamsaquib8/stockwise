@@ -885,6 +885,19 @@ fn inline_rows_match_their_columns() {
         currency: None,
         cap_tier: "unknown",
     });
+    let quote = crate::api::Quote {
+        symbol: Some("TCS.NS".into()),
+        regular_market_price: Some(3_500.0),
+        two_hundred_day_average: Some(3_400.0),
+        ..Default::default()
+    };
+    assert_columns(&crate::screen_query::Match::new(
+        &quote,
+        &crate::screen_query::Row::from_quote(&quote, 1e7),
+    ));
+    for row in crate::screen_query::field_rows(crate::market::Market::In) {
+        assert_columns(&row);
+    }
     assert_columns(&super::holdings::AlertRow {
         index: 0,
         symbol: "TCS.NS".into(),
