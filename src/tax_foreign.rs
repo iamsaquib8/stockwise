@@ -45,9 +45,9 @@ struct Piece {
     acquired: NaiveDate,
     /// Units bought (sold), in the share count of the purchase (sale).
     qty: f64,
-    /// The same units in today's share count, the count daily closes and
-    /// recorded dividends are in: a lot sold before a split is multiplied
-    /// by the splits after its sale. An open lot has taken them already.
+    /// The same units in today's share count, the count daily closes are
+    /// in: a lot sold before a split is multiplied by the splits after its
+    /// sale, an open lot by the splits it has not taken yet.
     units_now: f64,
     /// `None` while still held.
     sold: Option<(NaiveDate, f64)>,
@@ -143,9 +143,13 @@ fn acquisitions(
     portfolio: &Portfolio,
     splits: &[(String, Vec<Split>)],
 ) -> Vec<(String, NaiveDate, f64, Vec<Piece>)> {
-    // The ratio of the splits after `sold` (a sale date): what a share sold
-    // that day is in today's count.
-    let after = |symbol: &str, sold: &str| -> f64 {
+    // Each symbol's split history, merged once: the splits recorded on its
+    // lots and sales' lots, and the ones supplied.
+    let mut histories: Vec<(String, Vec<Split>)> = Vec::new();
+    let mut history = |symbol: &str| -> Vec<Split> {
+        if let Some((_, h)) = histories.iter().find(|(s, _)| s == symbol) {
+            return h.clone();
+        }
         let mut all = crate::wrap::recorded_splits(portfolio, symbol);
         for s in splits
             .iter()
@@ -156,11 +160,9 @@ fn acquisitions(
                 all.push(s.clone());
             }
         }
-        all.iter()
-            .filter(|s| s.date.as_str() > sold)
-            .map(Split::ratio)
-            .filter(|r| r.is_finite() && *r > 0.0)
-            .product()
+        all.retain(|s| s.ratio().is_finite() && s.ratio() > 0.0);
+        histories.push((symbol.to_string(), all.clone()));
+        all
     };
     let mut out: Vec<(String, NaiveDate, f64, Vec<Piece>)> = Vec::new();
     let mut add = |sym: &str, acquired: NaiveDate, price: f64, piece: Piece| match out
@@ -171,10 +173,17 @@ fn acquisitions(
         None => out.push((sym.to_string(), acquired, price, vec![piece])),
     };
     for h in portfolio.holdings.iter().filter(|h| is_foreign(&h.symbol)) {
+        let splits = history(&h.symbol);
         for l in &h.lots {
             let Some(acquired) = date(&l.date) else {
                 continue;
             };
+            // A split the lot has not taken yet is in today's closes.
+            let pending: f64 = splits
+                .iter()
+                .filter(|s| s.pending_for(l))
+                .map(Split::ratio)
+                .product();
             add(
                 &h.symbol,
                 acquired,
@@ -182,7 +191,7 @@ fn acquisitions(
                 Piece {
                     acquired,
                     qty: l.qty,
-                    units_now: l.qty,
+                    units_now: l.qty * pending,
                     sold: None,
                     paid_rate: inr_rate(l.fx_currency.as_deref(), l.fx_rate),
                 },
@@ -193,6 +202,12 @@ fn acquisitions(
         let (Some(acquired), Some(sold)) = (date(&s.buy_date), date(&s.sell_date)) else {
             continue;
         };
+        // What a share sold that day is in today's count: every split after it.
+        let after: f64 = history(&s.symbol)
+            .iter()
+            .filter(|x| x.date > s.sell_date)
+            .map(Split::ratio)
+            .product();
         add(
             &s.symbol,
             acquired,
@@ -200,7 +215,7 @@ fn acquisitions(
             Piece {
                 acquired,
                 qty: s.qty,
-                units_now: s.qty * after(&s.symbol, &s.sell_date),
+                units_now: s.qty * after,
                 sold: Some((sold, s.sell_price)),
                 paid_rate: inr_rate(s.fx_currency.as_deref(), s.buy_fx_rate),
             },
@@ -251,7 +266,17 @@ pub fn schedule_fa_with_splits<'a>(
         no_prices: Vec::new(),
         no_rate: Vec::new(),
     };
-    for (symbol, acquired, price, pieces) in acquisitions(portfolio, splits) {
+    let acquired_all = acquisitions(portfolio, splits);
+    // Every piece of a symbol, to share each dividend between the lots that
+    // held it on its ex-date, all in today's share count.
+    let all_pieces = |symbol: &str| -> Vec<Piece> {
+        acquired_all
+            .iter()
+            .filter(|(s, ..)| s == symbol)
+            .flat_map(|(.., pieces)| pieces.iter().cloned())
+            .collect()
+    };
+    for (symbol, acquired, price, pieces) in acquired_all.clone() {
         // Held at some time during the year: bought by its end, and not all
         // sold before it began.
         let in_year = acquired <= end
@@ -338,7 +363,10 @@ pub fn schedule_fa_with_splits<'a>(
             }
         }
         // Dividends: this lot's share of each one, by the units it held on
-        // the ex-date, in the currency the dividend was paid in.
+        // the ex-date out of all the symbol's lots then (one share count:
+        // the dividend's own `qty` may be from before a later split), in the
+        // currency the dividend was paid in.
+        let symbol_pieces = all_pieces(&symbol);
         let mut dividends = 0i64;
         for (d, day) in portfolio
             .dividends
@@ -347,9 +375,11 @@ pub fn schedule_fa_with_splits<'a>(
             .filter_map(|d| Some((d, date(&d.ex_date)?)))
             .filter(|(_, day)| *day >= start && *day <= end)
         {
-            let mine = held_on(&pieces, day - chrono::Duration::days(1));
-            let share = if d.qty > 1e-9 {
-                (mine / d.qty).min(1.0)
+            let before = day - chrono::Duration::days(1);
+            let mine = held_on(&pieces, before);
+            let all = held_on(&symbol_pieces, before);
+            let share = if all > 1e-9 {
+                (mine / all).min(1.0)
             } else {
                 0.0
             };
@@ -788,6 +818,88 @@ mod tests {
         assert_eq!(r.sale_proceeds, 10 * 800 * 83 * 100);
         assert_eq!(r.closing_value, 0);
         assert_eq!(r.dividends, 33_20);
+    }
+
+    #[test]
+    fn a_dividend_saved_before_a_split_is_shared_by_the_lots_that_held_it() {
+        // Two 10-share NVDA lots sold in March 2024, before the 10:1 split; a
+        // $20 dividend saved then on those 20 shares (the count of the day).
+        // Each lot is 100 shares in today's count: they share the $20, not
+        // $20 each.
+        let p = portfolio(serde_json::json!({
+            "realized": [
+                {"symbol": "NVDA", "qty": 10.0, "buy_date": "2023-06-01", "buy_price": 400.0,
+                 "sell_date": "2024-03-01", "sell_price": 800.0, "source": "manual"},
+                {"symbol": "NVDA", "qty": 10.0, "buy_date": "2023-07-03", "buy_price": 420.0,
+                 "sell_date": "2024-03-01", "sell_price": 800.0, "source": "manual"}],
+            "dividends": [{"symbol": "NVDA", "ex_date": "2024-02-28", "per_share": 1.0,
+                           "qty": 20.0, "amount": 20.0, "currency": "USD"}],
+        }));
+        let closes = [(d("2024-02-15"), 80.0)];
+        let splits = vec![(
+            "NVDA".to_string(),
+            vec![crate::portfolio::Split::new("2024-06-10", 10.0, 1.0)],
+        )];
+        let fa =
+            schedule_fa_with_splits(&p, 2024, |_| Some(&closes[..]), |_, _| Some(83.0), &splits);
+        assert_eq!(fa.rows.len(), 2);
+        assert_eq!(fa.dividends, 20 * 83 * 100);
+    }
+
+    #[test]
+    fn a_split_kept_by_a_later_sales_lot_scales_an_earlier_sale() {
+        // No lot is left: 10 NVDA bought at $400 sold in March 2024, before
+        // the split, and 100 (10 before it) bought at $40 sold in September,
+        // whose lot took it. The first sale is 100 shares at the March close.
+        let p = portfolio(serde_json::json!({
+            "realized": [
+                {"symbol": "NVDA", "qty": 10.0, "buy_date": "2023-06-01", "buy_price": 400.0,
+                 "sell_date": "2024-03-01", "sell_price": 800.0, "source": "manual"},
+                {"symbol": "NVDA", "qty": 100.0, "buy_date": "2023-06-01", "buy_price": 40.0,
+                 "sell_date": "2024-09-02", "sell_price": 110.0, "source": "manual",
+                 "origin": {"source": "manual", "adjustments": ["2024-06-10:10:1"]}}],
+        }));
+        let closes = [(d("2024-02-15"), 80.0), (d("2024-08-01"), 110.0)];
+        let fa = schedule_fa(&p, 2024, |_| Some(&closes[..]), |_, _| Some(83.0));
+        let early = fa.rows.iter().find(|r| r.quantity == 10.0).unwrap();
+        assert_eq!(early.peak_value, 100 * 80 * 83 * 100);
+        let late = fa.rows.iter().find(|r| r.quantity == 100.0).unwrap();
+        assert_eq!(late.peak_value, 100 * 110 * 83 * 100, "not scaled twice");
+    }
+
+    #[test]
+    fn an_open_lot_takes_a_supplied_split_it_has_not_taken_yet() {
+        // 10 NVDA bought in 2023 and held, the 10:1 split of June 2024 not
+        // applied to the lot yet: 100 shares at today's closes. Cost stays
+        // 10 at $400; a lot that took the split is not scaled twice.
+        let lot = |qty: f64, price: f64, adjustments: &[&str]| {
+            portfolio(serde_json::json!({
+                "holdings": [{"symbol": "NVDA", "shares": qty, "avg_cost": price,
+                              "lots": [{"qty": qty, "price": price, "date": "2023-06-01",
+                                        "source": "manual", "adjustments": adjustments}]}],
+            }))
+        };
+        let closes = [(d("2024-02-15"), 80.0), (d("2024-12-31"), 134.0)];
+        let splits = vec![(
+            "NVDA".to_string(),
+            vec![crate::portfolio::Split::new("2024-06-10", 10.0, 1.0)],
+        )];
+        for p in [
+            lot(10.0, 400.0, &[]),
+            lot(100.0, 40.0, &["2024-06-10:10:1"]),
+        ] {
+            let fa = schedule_fa_with_splits(
+                &p,
+                2024,
+                |_| Some(&closes[..]),
+                |_, _| Some(83.0),
+                &splits,
+            );
+            let r = &fa.rows[0];
+            assert_eq!(r.initial_value, 10 * 400 * 83 * 100);
+            assert_eq!(r.peak_value, 100 * 134 * 83 * 100);
+            assert_eq!(r.closing_value, 100 * 134 * 83 * 100);
+        }
     }
 
     #[test]

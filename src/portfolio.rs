@@ -950,10 +950,16 @@ impl Sale {
     }
 
     /// A same-day buy and sell: flagged when it was recorded, or bought and
-    /// sold on one day with a real (not estimated) purchase date.
+    /// sold on one day with a real (not estimated) purchase date. Never for
+    /// fund units: a purchase and a redemption on one day are two
+    /// transactions (see [`nets_same_day`]), whatever an older version
+    /// recorded.
     pub fn is_intraday(&self) -> bool {
-        self.intraday
-            || (self.buy_date == self.sell_date && !self.buy_date_estimated && !self.bonus_shares)
+        !crate::offmarket::is_fund(&self.symbol)
+            && (self.intraday
+                || (self.buy_date == self.sell_date
+                    && !self.buy_date_estimated
+                    && !self.bonus_shares))
     }
 }
 
@@ -2214,6 +2220,18 @@ impl Portfolio {
                 held_now
             );
         }
+        // A sale not tied to an account cannot tell whose same-day buy it
+        // would net against: across several demat accounts it stays
+        // first-in, first-out.
+        let net_same_day = net_same_day && {
+            let mut keys = h
+                .lots
+                .iter()
+                .filter(|l| scope.lot(l))
+                .map(|l| l.account_key());
+            let first = keys.next();
+            account.is_some() || keys.all(|k| k == first.flatten())
+        };
         let taken: Vec<(Lot, f64, bool)> = scoped(&mut h.lots, &scope, |lots| {
             if net_same_day {
                 take_netting(lots, qty, date).0
@@ -4086,7 +4104,8 @@ fn rotate_backups_with(
 /// lot as it is, marked `bonus:<id>`, and its shares are returned as a
 /// zero-cost lot dated on the allotment, as `portfolio actions --apply`
 /// records them (on the ex-date, marked estimated, when the allotment date
-/// is not known); the later splits apply to that lot too.
+/// is not known); the later splits apply to that lot too, and a later bonus
+/// gives it bonus shares of its own on that bonus's allotment.
 fn catch_up_splits(
     lot: &mut Lot,
     mut ids: Vec<String>,
@@ -4109,29 +4128,40 @@ fn catch_up_splits(
         if !(r.is_finite() && r > 0.0) {
             continue;
         }
-        for b in allotted.iter_mut().filter(|b| split.pending_for(b)) {
-            b.qty *= r;
-            b.price /= r;
-            b.adjustments.push(id.clone());
-        }
-        if !split.pending_for(lot) {
-            continue;
-        }
         match bonuses.iter().find(|(b, _)| *b == id) {
             Some((_, allotment)) if r > 1.0 => {
-                let on = allotment.as_deref().unwrap_or(date);
-                let mut b = Lot::new(lot.qty * (r - 1.0), 0.0, on, BONUS_SOURCE);
-                b.date_estimated = allotment.is_none();
-                b.account = lot.account_key().map(str::to_string);
-                // Already in the share count after this event.
-                b.adjustments.push(id.clone());
-                allotted.push(b);
-                lot.adjustments.push(split.bonus_id());
+                // Every lot held before it, the bonus lots already given back
+                // included, keeps its quantity and gets bonus shares of its
+                // own, dated on this allotment.
+                let mut received = 0.0;
+                for b in allotted.iter_mut().filter(|b| split.pending_for(b)) {
+                    received += b.qty * (r - 1.0);
+                    b.adjustments.push(split.bonus_id());
+                }
+                if split.pending_for(lot) {
+                    received += lot.qty * (r - 1.0);
+                    lot.adjustments.push(split.bonus_id());
+                }
+                if received > EPS {
+                    let on = allotment.as_deref().unwrap_or(date);
+                    let mut b = Lot::new(received, 0.0, on, BONUS_SOURCE);
+                    b.date_estimated = allotment.is_none();
+                    b.account = lot.account_key().map(str::to_string);
+                    // Already in the share count after this event.
+                    b.adjustments.push(id.clone());
+                    allotted.push(b);
+                }
             }
             _ => {
-                lot.qty *= r;
-                lot.price /= r;
-                lot.adjustments.push(id);
+                for b in allotted
+                    .iter_mut()
+                    .chain(std::iter::once(&mut *lot))
+                    .filter(|b| split.pending_for(b))
+                {
+                    b.qty *= r;
+                    b.price /= r;
+                    b.adjustments.push(id.clone());
+                }
             }
         }
     }
@@ -4984,6 +5014,64 @@ mod tests {
         assert!(!s.is_intraday());
         assert_eq!((s.qty, s.buy_date.as_str()), (50.0, "2022-03-01"));
         assert_eq!(p.holding("MF:122639").unwrap().shares, 60.0);
+    }
+
+    #[test]
+    fn a_manual_sell_across_accounts_does_not_net_another_accounts_buy() {
+        // 100 TCS held since 2023 in one demat account, 50 bought today in
+        // another: a sale not tied to an account cannot tell which account
+        // sold, so it stays first-in, first-out (the 2023 lot), not intraday.
+        let mut p = Portfolio::default();
+        let mut old = lot(100.0, 3000.0, "2023-01-01");
+        old.account = Some("zerodha".into());
+        let mut today = lot(50.0, 4000.0, "2026-11-27");
+        today.account = Some("groww".into());
+        p.add_lot("TCS.NS", old);
+        p.add_lot("TCS.NS", today);
+        let sales = p
+            .sell_fifo("TCS.NS", 50.0, 4050.0, "2026-11-27", "manual")
+            .unwrap();
+        assert_eq!(sales.len(), 1);
+        assert!(!sales[0].intraday && !sales[0].is_intraday());
+        assert_eq!(sales[0].buy_date, "2023-01-01");
+        // Within one account, the same-day buy still nets.
+        let mut q = Portfolio::default();
+        let mut old = lot(100.0, 3000.0, "2023-01-01");
+        old.account = Some("zerodha".into());
+        let mut today = lot(50.0, 4000.0, "2026-11-27");
+        today.account = Some("zerodha".into());
+        q.add_lot("TCS.NS", old);
+        q.add_lot("TCS.NS", today);
+        let sales = q
+            .sell_fifo("TCS.NS", 50.0, 4050.0, "2026-11-27", "manual")
+            .unwrap();
+        assert!(sales[0].intraday);
+    }
+
+    #[test]
+    fn a_same_day_fund_redemption_is_never_intraday() {
+        // Units bought and redeemed on one day are two transactions, even
+        // in a sale saved with the intraday flag by an older version.
+        let mut s = Sale::from_lot(
+            "MF:122639",
+            &lot(10.0, 80.0, "2026-06-02"),
+            10.0,
+            "2026-06-02",
+            82.0,
+            "import:cas",
+        );
+        assert!(!s.is_intraday());
+        s.intraday = true;
+        assert!(!s.is_intraday());
+        let share = Sale::from_lot(
+            "TCS.NS",
+            &lot(10.0, 80.0, "2026-06-02"),
+            10.0,
+            "2026-06-02",
+            82.0,
+            "manual",
+        );
+        assert!(share.is_intraday());
     }
 
     #[test]
@@ -6663,6 +6751,40 @@ mod tests {
             (250.0, 0.0, "2026-06-17")
         );
         assert_eq!(h.shares, 250.0 + 250.0 + 50.0);
+    }
+
+    #[test]
+    fn undoing_a_sale_before_two_bonuses_dates_each_bonus_on_its_allotment() {
+        // 100 at 1,000; 50 sold in 2024; then two 1:1 bonuses. The kept 50
+        // got 50 on the first allotment, and those 100 got 100 on the
+        // second. Undone, the sold 50 get the same: 50 dated on the first
+        // allotment, and 100 (50 for themselves, 50 for their first bonus
+        // shares) on the second; the first bonus shares are not doubled.
+        let first = Split {
+            bonus: Some("2025-03-12".into()),
+            ..Split::new("2025-03-10", 2.0, 1.0)
+        };
+        let mut p = Portfolio::default();
+        p.add_lot("TCS.NS", lot(100.0, 1000.0, "2023-05-01"));
+        p.sell_fifo("TCS.NS", 50.0, 1200.0, "2024-01-01", "manual")
+            .unwrap();
+        p.apply_split("TCS.NS", &first);
+        p.apply_split("TCS.NS", &bonus_allotted_later());
+        p.undo_sale("TCS.NS", 1).unwrap();
+        let h = p.holding("TCS.NS").unwrap();
+        let on = |date: &str| -> f64 {
+            h.lots
+                .iter()
+                .filter(|l| l.date == date)
+                .map(|l| l.qty)
+                .sum()
+        };
+        assert_eq!(on("2023-05-01"), 100.0);
+        assert_eq!(on("2025-03-12"), 100.0, "{:?}", h.lots);
+        assert_eq!(on("2026-06-17"), 200.0, "{:?}", h.lots);
+        // Applying either bonus again changes nothing.
+        assert_eq!(p.apply_split("TCS.NS", &first), 0);
+        assert_eq!(p.apply_split("TCS.NS", &bonus_allotted_later()), 0);
     }
 
     #[test]

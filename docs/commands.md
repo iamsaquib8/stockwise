@@ -608,7 +608,10 @@ Same-day trades (India): a buy and sell of one NSE/BSE share or ETF on the same
 day net against each other first, in a tradebook import, in `trade sync` fills
 and in `portfolio sell`. The matched quantity is recorded as an intraday sale
 (priced at that day's average buy and sell) and the older lots are left alone.
-US shares and mutual-fund units are not netted: a sale takes the oldest lot.
+US shares and mutual-fund units are not netted: a sale takes the oldest lot,
+and a fund unit is never intraday. A `portfolio sell` of lots in more than one
+demat account nets only within one account, so a sale that names none stays
+first-in, first-out.
 `tax in`, `tax export in` and `tax advance` keep intraday results out of Sec.
 111A/112A and show them separately as speculative business income at your slab
 rate (losses can only be set off against speculative gains). Without a date-time column a delivery buy and sell of held
@@ -987,7 +990,9 @@ interest in every quarter (it has no Sec. 234C proviso).
   days), closing value on 31 December, dividends credited and sale proceeds.
   Closes are split-adjusted, so units sold before a later split are counted
   in the share count after it (10 shares sold before a 10:1 split are 100 at
-  the adjusted close); the splits come from your lots and from Yahoo.
+  the adjusted close), and so are held lots that have not taken a split yet;
+  the splits come from your lots, your sales' lots and Yahoo. A dividend is
+  shared between the lots that held it on its ex-date in that share count.
 - **Form 67**: each foreign dividend of the financial year, converted at the
   rate of the last day of the month before (Rule 128), with the tax withheld
   abroad at the `--withholding` rate from your broker's statement and the

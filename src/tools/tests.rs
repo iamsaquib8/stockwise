@@ -442,6 +442,24 @@ fn pending_split_fixture() -> Fixture {
 }
 
 #[tokio::test]
+async fn the_tax_estimate_says_a_pending_indian_event_may_be_a_bonus() {
+    // Yahoo reports a 1:1 bonus as a 2:1 split; until `portfolio actions
+    // --apply` asks NSE, the estimate counts it as a split and says the
+    // figures differ if it is a bonus (zero-cost shares of their own date).
+    let c = ToolContext::new(LongCharts(pending_split_fixture()), Market::In);
+    let tax = c.call("tax_estimate", &json!({})).await.unwrap()["data"].clone();
+    assert!(
+        tax["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("may be a bonus issue")),
+        "{}",
+        tax["warnings"]
+    );
+}
+
+#[tokio::test]
 async fn tax_and_harvest_count_a_split_the_lots_have_not_taken_yet() {
     let c = ToolContext::new(LongCharts(pending_split_fixture()), Market::In);
     // 200 × 1,550 − 3,00,000 = +10,000 long term, not a −1,45,000 loss on 100.
