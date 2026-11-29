@@ -61,6 +61,24 @@ pub trait DataSource: Send + Sync {
         async { bail!("No Yahoo Finance client for this data source") }
     }
 
+    /// The splits and bonuses Yahoo reports that `portfolio`'s lots have
+    /// not taken yet, and its pending demergers
+    /// ([`crate::corp_actions::pending_splits`]). Without a Yahoo client
+    /// (offline, fixtures, tests) only the demergers, which need no network.
+    fn pending_splits(
+        &self,
+        portfolio: &Portfolio,
+    ) -> impl Future<Output = crate::corp_actions::PendingSplits> + Send {
+        async move {
+            match self.yahoo().await {
+                Ok(client) if !cfg!(test) => {
+                    crate::corp_actions::pending_splits(client, portfolio).await
+                }
+                _ => crate::corp_actions::PendingSplits::offline(portfolio),
+            }
+        }
+    }
+
     fn portfolio(&self) -> Result<Portfolio> {
         Portfolio::load()
     }
@@ -936,6 +954,8 @@ pub mod fixtures {
         pub sgbs: Option<Vec<crate::commodity::NseSgb>>,
         /// Every symbol asked of the quote source, in order.
         pub requested: Mutex<Vec<String>>,
+        /// Splits and bonuses Yahoo reports, per symbol (all dates).
+        pub splits: Vec<(String, Vec<crate::portfolio::Split>)>,
     }
 
     impl Default for Fixture {
@@ -972,6 +992,7 @@ pub mod fixtures {
                 navall: None,
                 sgbs: None,
                 requested: Mutex::new(Vec::new()),
+                splits: Vec::new(),
             }
         }
     }
@@ -1047,6 +1068,22 @@ pub mod fixtures {
                 }),
                 None => bail!("NSE answered HTTP 403"),
             }
+        }
+        async fn pending_splits(
+            &self,
+            portfolio: &Portfolio,
+        ) -> crate::corp_actions::PendingSplits {
+            let mut out = crate::corp_actions::PendingSplits::offline(portfolio);
+            for (sym, splits) in &self.splits {
+                let Some(h) = portfolio.holding(sym) else {
+                    continue;
+                };
+                let pending = crate::corp_actions::pending_of(h, splits.clone());
+                if !pending.is_empty() {
+                    out.by_symbol.push((sym.clone(), pending));
+                }
+            }
+            out
         }
         fn portfolio(&self) -> Result<Portfolio> {
             Ok(Portfolio {

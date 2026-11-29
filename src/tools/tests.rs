@@ -29,6 +29,9 @@ impl DataSource for LongCharts {
     async fn search(&self, query: &str) -> Result<Vec<SearchResult>> {
         self.0.search(query).await
     }
+    async fn pending_splits(&self, portfolio: &Portfolio) -> crate::corp_actions::PendingSplits {
+        self.0.pending_splits(portfolio).await
+    }
     fn portfolio(&self) -> Result<Portfolio> {
         self.0.portfolio()
     }
@@ -417,6 +420,84 @@ async fn portfolio_tools_never_value_missing_prices() {
         .unwrap();
     assert_eq!(reb["data"]["inflow"], 10000.0);
     assert_eq!(reb["data"]["items"].as_array().unwrap().len(), 2);
+}
+
+/// 100 TCS bought at 3,000 in 2023, then a 2:1 split Yahoo reports (the
+/// price, 1,550, is in the new share count) that `portfolio actions
+/// --apply` has not recorded yet.
+fn pending_split_fixture() -> Fixture {
+    let mut f = Fixture::default();
+    f.portfolio = Portfolio::default();
+    f.portfolio
+        .add_lot("TCS.NS", Lot::new(100.0, 3000.0, "2023-01-02", "manual"));
+    f.quotes = vec![quote("TCS.NS", Some(1550.0), 0.0, "INR")];
+    f.splits = vec![(
+        "TCS.NS".into(),
+        vec![crate::portfolio::Split::new("2026-10-01", 2.0, 1.0)],
+    )];
+    f
+}
+
+#[tokio::test]
+async fn tax_and_harvest_count_a_split_the_lots_have_not_taken_yet() {
+    let c = ToolContext::new(LongCharts(pending_split_fixture()), Market::In);
+    // 200 × 1,550 − 3,00,000 = +10,000 long term, not a −1,45,000 loss on 100.
+    let tax = c.call("tax_estimate", &json!({})).await.unwrap()["data"].clone();
+    assert_eq!(tax["holdings"][0]["value"], 310_000.0);
+    assert_eq!(tax["if_sold_today"]["long_term_gains"], 10_000.0);
+    assert_eq!(tax["if_sold_today"]["long_term_losses"], 0.0);
+    assert!(
+        tax["warnings"][0]
+            .as_str()
+            .is_some_and(|w| w.contains("TCS.NS split pending")),
+        "{}",
+        tax["warnings"]
+    );
+
+    let harv = c.call("harvest", &json!({})).await.unwrap()["data"].clone();
+    assert_eq!(harv["loss_candidates"], json!([]));
+    assert_eq!(harv["total_lt_loss_harvestable"], 0.0);
+    assert!(
+        harv["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap().contains("TCS.NS split pending")),
+        "{}",
+        harv["notes"]
+    );
+}
+
+#[tokio::test]
+async fn rebalance_counts_a_split_the_lots_have_not_taken_yet() {
+    let mut f = pending_split_fixture();
+    f.portfolio
+        .add_lot("INFY.NS", Lot::new(100.0, 1500.0, "2023-01-02", "manual"));
+    f.quotes.push(quote("INFY.NS", Some(1550.0), 0.0, "INR"));
+    let c = ToolContext::new(LongCharts(f), Market::In);
+    let reb = c
+        .call("rebalance", &json!({"inflow": 10000}))
+        .await
+        .unwrap()["data"]
+        .clone();
+    // TCS 200 × 1,550 and INFY 100 × 1,550: TCS is two thirds, not half.
+    assert_eq!(reb["total_value"], 465_000.0);
+    let tcs = reb["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["symbol"] == "TCS.NS")
+        .unwrap();
+    assert_eq!(tcs["current_value"], 310_000.0);
+    assert!(
+        reb["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("TCS.NS split pending")),
+        "{}",
+        reb["warnings"]
+    );
 }
 
 #[tokio::test]

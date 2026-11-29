@@ -705,6 +705,43 @@ async fn year_closes(symbols: &[String], year: i32) -> Vec<(String, Vec<(NaiveDa
     out
 }
 
+/// The splits Yahoo reports since 1 Jan of `year` for each of `symbols`
+/// sold since then: Schedule FA values a lot sold before a split in the
+/// share count of the closes. A symbol that cannot be looked up is left out
+/// (only the splits recorded on its lots count).
+async fn sold_splits(
+    portfolio: &pf::Portfolio,
+    symbols: &[String],
+    year: i32,
+) -> Vec<(String, Vec<pf::Split>)> {
+    let since = format!("{year}-01-01");
+    let sold: Vec<&String> = symbols
+        .iter()
+        .filter(|s| {
+            portfolio
+                .realized
+                .iter()
+                .any(|x| &x.symbol == *s && x.sell_date >= since)
+        })
+        .collect();
+    let mut out = Vec::new();
+    if sold.is_empty() {
+        return out;
+    }
+    let src = views::LiveSource::new();
+    let Ok(y) = views::DataSource::yahoo(&src).await else {
+        return out;
+    };
+    let today = pf::today();
+    for sym in sold {
+        if let Ok((splits, _, _)) = super::portfolio::fetch_actions(y, sym, &since).await {
+            let past = splits.into_iter().filter(|s| s.date <= today).collect();
+            out.push((sym.clone(), past));
+        }
+    }
+    out
+}
+
 /// Schedule FA for calendar year `year` and Form 67 for the financial year
 /// starting `start`, with the prices and rates they need. `slab` and
 /// `withholding` are fractions.
@@ -753,7 +790,8 @@ async fn foreign_reports(
     } else {
         year_closes(&symbols, year).await
     };
-    let fa = tax_foreign::schedule_fa(
+    let splits = sold_splits(portfolio, &symbols, year).await;
+    let fa = tax_foreign::schedule_fa_with_splits(
         portfolio,
         year,
         |s| {
@@ -763,6 +801,7 @@ async fn foreign_reports(
                 .map(|(_, p)| p.as_slice())
         },
         |c, d| rates.rate(c, d),
+        &splits,
     );
     let f67 = tax_foreign::form67(portfolio, start, slab, withholding, |c, d| rates.rate(c, d));
     (fa, f67)

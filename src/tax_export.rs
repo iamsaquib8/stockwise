@@ -838,9 +838,12 @@ pub fn us_schedule(sales: &[Sale], holdings: &[Holding], start: NaiveDate) -> Us
         };
         // Split the sale's proceeds and cost between the parts in whole
         // cents by running share count, so the rows add up to the sale.
+        // Proceeds are net of the selling charges and the basis includes the
+        // purchase charges (Form 8949 instructions), as `tax us` counts them.
         let to_cents = |x: f64| (x * 100.0).round() as i64;
-        let proceeds_total = to_cents(s.qty * s.sell_price * scale);
-        let cost_total = to_cents(s.qty * s.buy_price * scale);
+        let proceeds_total =
+            to_cents(s.qty * s.sell_price * scale) - to_cents(s.sell_charges() * scale);
+        let cost_total = to_cents(s.qty * s.buy_price * scale) + to_cents(s.buy_charges() * scale);
         let (mut done_qty, mut done_proceeds, mut done_cost) = (0.0, 0, 0);
         for (n, p) in parts.iter().enumerate() {
             let long = match (date(&s.buy_date), date(&s.sell_date)) {
@@ -2214,6 +2217,81 @@ mod tests {
         let all_gain: f64 = s.sales.iter().map(|r| r.gain_or_loss).sum();
         assert_eq!(round(all_cost, 2), s.summary.short_term_cost);
         assert_eq!(round(all_gain, 2), s.summary.short_term_gain);
+    }
+
+    /// A sale of `qty` with `buy` charges from its lot and `sell` charges of
+    /// its own.
+    fn charged(mut s: Sale, buy: f64, sell: f64) -> Sale {
+        s.origin = Some(crate::portfolio::SoldLot {
+            source: "manual".into(),
+            adjustments: Vec::new(),
+            units_as_of: None,
+            order_id: None,
+            account: None,
+            charges: Some(buy),
+        });
+        s.charges = Some(buy + sell);
+        s
+    }
+
+    #[test]
+    fn us_proceeds_are_net_of_sell_charges_and_basis_adds_buy_charges() {
+        // 10 AAPL bought at 100 ($5 commission), sold at 150 ($3): proceeds
+        // 1,497, basis 1,005, gain 492, as `tax us` counts it.
+        let sales = vec![charged(
+            sale("AAPL", 10.0, ("2025-01-02", 100.0), ("2025-06-02", 150.0)),
+            5.0,
+            3.0,
+        )];
+        let s = us_schedule(&sales, &[], d("2025-01-01"));
+        let r = &s.sales[0];
+        assert_eq!(
+            (r.proceeds, r.cost_basis, r.gain_or_loss),
+            (1497.0, 1005.0, 492.0)
+        );
+        assert_eq!(s.summary.short_term_proceeds, 1497.0);
+        assert_eq!(s.summary.short_term_cost, 1005.0);
+        assert_eq!(s.summary.short_term_gain, sales[0].gain());
+    }
+
+    #[test]
+    fn a_loss_made_by_charges_alone_is_a_wash_sale_in_full() {
+        // Bought and sold at 100: the $8 of charges is the whole loss. All 10
+        // shares bought back on 06/10 are replacements, so all of it is
+        // disallowed and the replacement's basis takes it on.
+        let sales = vec![charged(
+            sale("AAPL", 10.0, ("2025-01-02", 100.0), ("2025-06-02", 100.0)),
+            5.0,
+            3.0,
+        )];
+        let held = Holding {
+            symbol: "AAPL".into(),
+            shares: 10.0,
+            avg_cost: 95.0,
+            added_at: String::new(),
+            lots: vec![crate::portfolio::Lot::new(
+                10.0,
+                95.0,
+                "2025-06-10",
+                "manual",
+            )],
+        };
+        let s = us_schedule(&sales, &[held], d("2025-01-01"));
+        assert_eq!(s.wash_sales.len(), 1);
+        assert_eq!(s.wash_sales[0].loss, 8.0);
+        assert_eq!(s.wash_sales[0].disallowed, 8.0);
+        assert_eq!(s.wash_sales[0].replacements[0].basis_added, 8.0);
+        let r = &s.sales[0];
+        assert_eq!(
+            (
+                r.proceeds,
+                r.cost_basis,
+                r.code,
+                r.adjustment,
+                r.gain_or_loss
+            ),
+            (997.0, 1005.0, "W", 8.0, 0.0)
+        );
     }
 
     #[test]

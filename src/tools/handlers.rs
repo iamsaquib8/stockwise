@@ -664,10 +664,16 @@ fn holdings_lots(src: &impl DataSource, a: &Args, m: Market) -> Result<Value> {
 async fn tax_estimate(src: &impl DataSource, a: &Args, m: Market) -> Result<Value> {
     let country = country(a, m)?;
     let p = src.portfolio().map_err(|e| e.context(views::LocalData))?;
-    let val = commands::tax_valuation(src, &p, m).await?;
+    // Splits Yahoo reports that the lots have not taken yet are counted.
+    let (p, val, pending) = commands::tax_view(src, &p, m).await?;
     let today = chrono::Local::now().date_naive();
     let report = commands::tax_report(country, &p, &val, today);
-    Ok(commands::tax_json(country, &report, today))
+    let mut v = commands::tax_json(country, &report, today);
+    let warnings = pending.warnings();
+    if !warnings.is_empty() {
+        v["warnings"] = json!(warnings);
+    }
+    Ok(v)
 }
 
 async fn tax_advance(src: &impl DataSource, a: &Args) -> Result<Value> {
@@ -689,9 +695,8 @@ async fn tax_advance(src: &impl DataSource, a: &Args) -> Result<Value> {
 
 async fn harvest(src: &impl DataSource, m: Market) -> Result<Value> {
     let p = src.portfolio().map_err(|e| e.context(views::LocalData))?;
-    let val = commands::tax_valuation(src, &p, m).await?;
     let today = chrono::Local::now().date_naive();
-    let summary = commands::compute_harvest(&p, &val, m, today);
+    let (summary, _) = commands::harvest_summary(src, &p, m, today).await?;
     Ok(serde_json::to_value(summary)?)
 }
 

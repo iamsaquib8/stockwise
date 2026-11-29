@@ -2273,7 +2273,9 @@ pub async fn cmd_portfolio_sell(
     })?;
 
     let cur = cur.as_deref();
-    let which = if lots.is_empty() {
+    let which = if lots.is_empty() && sales.iter().any(|s| s.intraday) {
+        "the same day's buys first, as intraday, then the oldest lots".to_string()
+    } else if lots.is_empty() {
         "oldest lots first".to_string()
     } else {
         format!(
@@ -2308,7 +2310,14 @@ pub async fn cmd_portfolio_sell(
             format_price(s.sell_price, cur),
             format_price(s.buy_price, cur),
             signed_money(s.gain(), cur),
-            if long { "long-term" } else { "short-term" }.dimmed()
+            if s.intraday {
+                "intraday"
+            } else if long {
+                "long-term"
+            } else {
+                "short-term"
+            }
+            .dimmed()
         );
     }
     print_kv("Realized P&L", &signed_money(total, cur));
@@ -3963,16 +3972,23 @@ fn default_min_trade(base: &str) -> f64 {
 
 /// The planner's inputs: every held holding with a price, plus target
 /// symbols not held yet, with lots, tax treatment and fees. Returns the
-/// valuation and the holdings left out (with why).
+/// valuation, the holdings left out (with why) and the warnings of the
+/// splits, bonuses and demergers the lots have not taken yet. Those are
+/// counted, as `portfolio` counts them: a split Yahoo already reports would
+/// otherwise halve the holding's weight.
 pub(crate) async fn plan_inputs(
     src: &impl views::DataSource,
-    portfolio: &Portfolio,
+    recorded: &Portfolio,
     configured: &std::collections::BTreeMap<String, f64>,
     market: Market,
     today: chrono::NaiveDate,
     sector_client: Option<&YahooClient>,
-) -> Result<(Vec<HoldingInput>, Valuation, Vec<String>)> {
+) -> Result<(Vec<HoldingInput>, Valuation, Vec<String>, Vec<String>)> {
     use crate::rebalance::{AssetClass, Fees, LotInput, classify, matches_symbol};
+    let mut pending = src.pending_splits(recorded).await;
+    // Every event applied first, so a demerger's new company is priced too.
+    let all_applied = pending.adjusted(recorded);
+    let portfolio = &all_applied;
     let mut symbols: Vec<String> = portfolio
         .holdings
         .iter()
@@ -4004,6 +4020,10 @@ pub(crate) async fn plan_inputs(
         }
     }
     let mut val = value_holdings(src, &symbols, market, None).await?;
+    // Then only the splits those prices already reflect.
+    pending.align_to_quotes(|s| val.priced_on(s));
+    let aligned = pending.adjusted(recorded);
+    let portfolio = &aligned;
     if src.yahoo().await.is_ok() {
         val.fmv_2018 = super::holdings::grandfathering_prices(portfolio).await;
     }
@@ -4062,6 +4082,12 @@ pub(crate) async fn plan_inputs(
             .and_then(|m| m.category.as_deref())
             .or_else(|| xray::default_etf_category(sym));
         let is_fund = offmarket::is_fund(sym);
+        // ELSS units cannot be redeemed for three years.
+        let elss = is_fund
+            && (val
+                .name(sym)
+                .is_some_and(|n| super::portfolio_analyze::is_elss(&n))
+                || category.is_some_and(super::portfolio_analyze::is_elss));
         let quote = val.quote(sym);
         let is_etf = !is_fund
             && (xray::is_known_etf(sym)
@@ -4136,6 +4162,7 @@ pub(crate) async fn plan_inputs(
                             unit_cost: unit,
                             long_term: long,
                             long_term_on,
+                            locked: elss && super::portfolio_analyze::elss_lot_locked(l, today),
                         }
                     })
                     .collect()
@@ -4174,7 +4201,7 @@ pub(crate) async fn plan_inputs(
             excluded.push(format!("{sym} (target not held; no price found)"));
         }
     }
-    Ok((inputs, val, excluded))
+    Ok((inputs, val, excluded, pending.warnings()))
 }
 
 /// Compute a rebalance plan using `src` (either live Yahoo or test fixtures).
@@ -4191,7 +4218,7 @@ pub(crate) async fn rebalance_plan(
         args.targets.iter().cloned().collect()
     };
     let today = chrono::Local::now().date_naive();
-    let (inputs, val, excluded) =
+    let (inputs, val, excluded, pending) =
         plan_inputs(src, portfolio, &configured, market, today, sector_client).await?;
 
     let prof = crate::config::effective_profile();
@@ -4218,6 +4245,7 @@ pub(crate) async fn rebalance_plan(
         });
     }
     let mut plan = crate::rebalance::plan(&inputs, &configured, &o, &base)?;
+    plan.warnings.splice(0..0, pending);
     if !excluded.is_empty() {
         plan.warnings.insert(
             0,
@@ -4482,7 +4510,7 @@ pub(crate) async fn drift_report_for(
     sector_client: Option<&YahooClient>,
 ) -> Result<(crate::rebalance::DriftReport, Valuation)> {
     let today = chrono::Local::now().date_naive();
-    let (inputs, val, excluded) = plan_inputs(
+    let (inputs, val, excluded, pending) = plan_inputs(
         src,
         portfolio,
         &portfolio.targets,
@@ -4498,6 +4526,7 @@ pub(crate) async fn drift_report_for(
         crate::rebalance::ABSOLUTE_BAND_PCT
     };
     let mut report = crate::rebalance::drift_report(&inputs, &portfolio.targets, band, val.base());
+    report.warnings.splice(0..0, pending);
     if !excluded.is_empty() {
         report.warnings.insert(
             0,

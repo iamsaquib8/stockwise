@@ -598,14 +598,15 @@ A lot whose price cannot be found keeps its actual cost, and `tax export in`
 says so in its notes. Prices are split-adjusted, so a lot recorded before a split
 or bonus must carry its adjusted cost.
 
-Same-day trades (India): a buy and sell of one share on the same day net
-against each other first, in a tradebook import and in `trade sync` fills. The
-matched quantity is recorded as an intraday sale (priced at that day's average
-buy and sell) and the older lots are left alone. `tax in`, `tax export in` and
-`tax advance` keep intraday results out of Sec. 111A/112A and show them
-separately as speculative business income at your slab rate (losses can only
-be set off against speculative gains). Without a date-time column a delivery
-buy and sell of held shares on one day cannot be told apart from intraday.
+Same-day trades (India): a buy and sell of one NSE/BSE share or ETF on the same
+day net against each other first, in a tradebook import, in `trade sync` fills
+and in `portfolio sell`. The matched quantity is recorded as an intraday sale
+(priced at that day's average buy and sell) and the older lots are left alone.
+US shares and mutual-fund units are not netted: a sale takes the oldest lot.
+`tax in`, `tax export in` and `tax advance` keep intraday results out of Sec.
+111A/112A and show them separately as speculative business income at your slab
+rate (losses can only be set off against speculative gains). Without a date-time column a delivery buy and sell of held
+shares on one day cannot be told apart from intraday.
 
 Mutual funds and SGBs in `tax in`: equity-oriented funds — by their AMFI
 category: equity schemes (ELSS included), arbitrage, aggressive hybrid and
@@ -782,7 +783,9 @@ weights are of the rest. A target for a symbol not held yet gives a buy line
   --lots` command. Each sell has its `st_gain`, `lt_gain` and `tax` (added to this
   tax year's estimate, cess included); `tax.saved_vs_fifo` is what the lot choice
   saves. Gains taxed under other rules (an Indian resident's foreign shares, debt
-  funds) are shown but not taxed (`untaxed_gain`).
+  funds) are shown but not taxed (`untaxed_gain`). ELSS units still in their
+  three-year lock-in, or with an estimated purchase date, are never sold; a
+  warning says how many were left.
 - **Costs.** NSE/BSE trades: STT, stamp duty, exchange and SEBI fees with GST,
   and the DP charge on sells; Indian fund purchases: stamp duty; trades in
   another currency: an FX spread (`--fx-spread`, 0.5% by default); `--brokerage`
@@ -806,7 +809,10 @@ and AMFI's NAV file (funds imported from a CAS), both cached for 12 hours;
 one that can't be found is left blank and named. `tax export us` writes a
 Form 8949 worksheet instead: Part I (held one year or less) and Part II rows
 with description, dates (MM/DD/YYYY), proceeds, cost basis and gain, then the
-Schedule D totals, the $3,000 loss deduction and the carryover.
+Schedule D totals, the $3,000 loss deduction and the carryover. Recorded
+charges count as `tax us` counts them: proceeds are net of the sale's charges,
+the cost basis includes the purchase charges, and a wash sale's loss includes
+both.
 
 Wash sales (IRS Publication 550) are found from your StockWise records: a sale
 at a loss is one when shares of the same symbol were bought within 30 days
@@ -973,6 +979,9 @@ interest in every quarter (it has no Sec. 234C proviso).
   date acquired, initial value (cost at the purchase day's rate), peak value
   (the highest of units held × close × that day's rate over the year's trading
   days), closing value on 31 December, dividends credited and sale proceeds.
+  Closes are split-adjusted, so units sold before a later split are counted
+  in the share count after it (10 shares sold before a 10:1 split are 100 at
+  the adjusted close); the splits come from your lots and from Yahoo.
 - **Form 67**: each foreign dividend of the financial year, converted at the
   rate of the last day of the month before (Rule 128), with the tax withheld
   abroad at the `--withholding` rate from your broker's statement and the
@@ -1316,7 +1325,10 @@ two lots — 100 @ ₹1,000 and 100 @ ₹0 — and selling 100 at ₹600 records
 ₹40,000 loss on the older lot. A real split, and any split of a non-Indian
 stock, still multiplies the lots. When NSE cannot be reached, splits are
 applied as splits and the output says so: check any bonus lots among them
-against your tax statement.
+against your tax statement. Until `--apply` is run, `portfolio`, `analyze`,
+`checkup`, `tax`, `harvest`, `rebalance` and `portfolio target drift` count a
+split or bonus Yahoo already reports on a copy of the lots (a bonus as a split,
+so its shares keep the older lots' dates) and print "split pending".
 
 Indian demergers come from a table in StockWise, not Yahoo: Reliance → Jio
 Financial Services (record date 20 Jul 2023, 1 for 1, 4.68% of cost), ITC →

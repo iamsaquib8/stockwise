@@ -341,6 +341,33 @@ fn tax_in_reports_intraday_apart_from_111a_and_112a() {
     assert_eq!((s.total_stcg, s.total_ltcg), (0.0, 0.0));
 }
 
+#[test]
+fn tax_in_counts_a_same_day_gold_etf_trade_as_intraday() {
+    // 100 GOLDBEES bought at 60 and sold at 62 on one day: ₹200 of
+    // speculative income, as `tax export in` reports it, in neither the
+    // listed-share nor the other-rules section.
+    let mut p = Portfolio::default();
+    p.add_lot("GOLDBEES.NS", Lot::new(100.0, 60.0, "2026-06-02", "manual"));
+    p.sell_fifo("GOLDBEES.NS", 100.0, 62.0, "2026-06-02", "manual")
+        .unwrap();
+    let today = day("2026-07-01");
+    let r = tax_report(Country::India, &p, &valued(&p, vec![]), today);
+    assert!(r.sales.is_empty());
+    assert_eq!(r.intraday.len(), 1);
+    assert_eq!(r.intraday_gain, 200.0);
+    assert_eq!(r.intraday[0].symbol, "GOLDBEES.NS");
+    let (rows, _) = super::tax_season::other_gains(&p, |_| None, today);
+    assert!(rows.is_empty());
+    let export = crate::tax_export::india_schedule_with_fmv(
+        &p.realized,
+        today,
+        |_| None,
+        &Default::default(),
+        |_| None,
+    );
+    assert_eq!(export.intraday_gain, r.intraday_gain);
+}
+
 /// The issue's repro for each ETF: 1000 units bought 2026-05-04 at 60, 600 sold
 /// 2026-09-10 at 75 (₹9,000 gain), 400 still held and priced at 80.
 fn etf_portfolio(symbol: &str) -> Portfolio {
@@ -1266,6 +1293,94 @@ async fn harvest_counts_the_sale_of_a_fund_no_longer_held() {
     let held = valued(&p, vec![quote("TCS.NS", Some(4100.0), None)]);
     let old = super::holdings::compute_harvest(&p, &held, Market::In, day("2026-11-01"));
     assert_eq!(old.ltcg_exemption_remaining, 125_000.0);
+}
+
+#[tokio::test]
+async fn harvest_counts_a_split_the_lots_have_not_taken_yet() {
+    use crate::views::fixtures::Fixture;
+    // 100 TCS at 3,000 (2023); a 2:1 split went ex on 2026-10-01 and is not
+    // applied to the lot. At 1,550 the 200 shares are a gain of 10,000, not
+    // a 1,45,000 loss on 100.
+    let p = lots(&[("TCS.NS", 100.0, 3000.0, "2023-01-02")]);
+    let mut src = Fixture::default();
+    src.quotes = vec![crate::views::fixtures::quote(
+        "TCS.NS",
+        Some(1550.0),
+        0.0,
+        "INR",
+    )];
+    src.splits = vec![(
+        "TCS.NS".into(),
+        vec![crate::portfolio::Split::new("2026-10-01", 2.0, 1.0)],
+    )];
+    let (h, _) = super::holdings::harvest_summary(&src, &p, Market::In, day("2026-11-01"))
+        .await
+        .unwrap();
+    assert!(h.loss_candidates.is_empty(), "{:?}", h.loss_candidates);
+    assert_eq!(h.total_lt_loss_harvestable, 0.0);
+    assert!(
+        h.notes.iter().any(|n| n.contains("TCS.NS split pending")),
+        "{:?}",
+        h.notes
+    );
+
+    // A price from before the ex-date is still in the old share count: the
+    // lot is valued as recorded, so its real loss is offered.
+    src.quotes[0].regular_market_price = Some(2900.0);
+    src.quotes[0].regular_market_time = Some(
+        day("2026-09-30")
+            .and_hms_opt(10, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp(),
+    );
+    let (h, _) = super::holdings::harvest_summary(&src, &p, Market::In, day("2026-11-01"))
+        .await
+        .unwrap();
+    assert_eq!(h.loss_candidates.len(), 1);
+    assert_eq!(h.loss_candidates[0].shares, 100.0);
+    assert_eq!(h.total_lt_loss_harvestable, 10_000.0);
+}
+
+#[tokio::test]
+async fn rebalance_leaves_elss_units_in_their_lock_in_alone() {
+    use crate::views::fixtures::Fixture;
+    // An ELSS fund at NAV 100: 100 units bought 2022-06-01 (free since
+    // 2025-06-01), 300 bought 2025-01-10 (locked until 2028-01-10) and 50
+    // with only an estimated date (counted as locked), next to 100 units of
+    // a flexi-cap fund. A 10/90 target would sell about 400 units of the
+    // ELSS fund: only the 100 free ones are sold.
+    let elss = "Open Ended Schemes(Equity Scheme - ELSS)\r
+Axis Mutual Fund\r
+120503;INF846K01EW2;-;Axis ELSS Tax Saver Fund;Direct Plan;Growth;100.0000;19-Oct-2026\r
+";
+    let mut p = Portfolio::default();
+    p.add_lot("MF:120503", Lot::new(100.0, 50.0, "2022-06-01", "manual"));
+    p.add_lot("MF:120503", Lot::new(300.0, 80.0, "2025-01-10", "manual"));
+    let mut guessed = Lot::new(50.0, 90.0, "2025-02-10", "manual");
+    guessed.date_estimated = true;
+    p.add_lot("MF:120503", guessed);
+    p.add_lot("MF:122639", Lot::new(100.0, 80.0, "2024-01-10", "manual"));
+    let mut src = Fixture::default();
+    src.navall = Some(format!("{}{elss}", crate::offmarket::tests::navall()));
+    let args = super::portfolio::RebalanceArgs {
+        targets: vec![("MF:120503".into(), 10.0), ("MF:122639".into(), 90.0)],
+        ..Default::default()
+    };
+    let (plan, _) = super::portfolio::rebalance_plan(&src, &p, &args, Market::In, None)
+        .await
+        .unwrap();
+    let fund = plan.items.iter().find(|i| i.symbol == "MF:120503").unwrap();
+    assert_eq!(fund.current_value, 45_000.0);
+    assert_eq!(fund.diff_shares, 100.0);
+    assert!(fund.lots.iter().all(|l| l.lot_no == 1), "{:?}", fund.lots);
+    assert!(
+        plan.warnings
+            .iter()
+            .any(|w| w.contains("MF:120503: 350.000 units are in the ELSS three-year lock-in")),
+        "{:?}",
+        plan.warnings
+    );
 }
 
 #[test]

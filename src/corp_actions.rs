@@ -3,7 +3,8 @@
 //!
 //! The write paths (`trade sync`, `portfolio import`, broker sync) refuse to
 //! add shares while one is pending. The read paths (`portfolio`, `analyze`,
-//! `checkup`, `income`, `xray`, `wrap`) call [`pending_splits`] and value an
+//! `checkup`, `income`, `xray`, `wrap`, `tax`, `harvest`, `rebalance`,
+//! `portfolio target drift`) call [`pending_splits`] and value an
 //! in-memory copy with the event applied ([`PendingSplits::adjusted`]), so a
 //! 2:1 split shows no fake 50% loss before `portfolio actions --apply` is run.
 //! Indian demergers ([`crate::portfolio::DEMERGERS`]) are detected the same

@@ -1577,7 +1577,15 @@ pub fn wash_sales(
         // same purchase), so this sale's parts stay put while it is matched.
         for p in 0..parts[i].len() {
             let part = parts[i][p].clone();
-            let loss_cents = cents(part.qty * (s.buy_price - s.sell_price)) + part.basis_cents;
+            // The part's share of the purchase and sale charges: they add to
+            // the basis and come off the proceeds, so they are in the loss.
+            let charges = if s.qty > 0.0 {
+                s.charges() * part.qty / s.qty
+            } else {
+                0.0
+            };
+            let loss_cents =
+                cents(part.qty * (s.buy_price - s.sell_price) + charges) + part.basis_cents;
             if loss_cents <= 0 || part.qty <= 0.0 {
                 continue;
             }

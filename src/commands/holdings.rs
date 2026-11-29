@@ -1527,8 +1527,9 @@ pub(crate) async fn harvest_summary_with(
     today: chrono::NaiveDate,
     carry: CarriedForward,
 ) -> Result<(HarvestSummary, Valuation)> {
-    let val = tax_valuation(src, portfolio, market).await?;
-    let summary = compute_harvest_with(portfolio, &val, market, today, carry);
+    let (portfolio, val, pending) = tax_view(src, portfolio, market).await?;
+    let mut summary = compute_harvest_with(&portfolio, &val, market, today, carry);
+    summary.notes.extend(pending.warnings());
     Ok((summary, val))
 }
 
@@ -2446,7 +2447,14 @@ pub(crate) fn tax_report(
             r.other_currency.push(s.symbol.clone());
             continue;
         };
-        if !counts(&s.symbol, &mut r) {
+        // India: a same-day buy and sell is speculative income whatever the
+        // asset (a gold or debt ETF too), as `tax export in` reports it;
+        // only crypto stays under Sec. 115BBH (`other_gains`).
+        let intraday = country == Country::India
+            && s.is_intraday()
+            && crate::offmarket::india_class(&s.symbol, val.mark(&s.symbol))
+                != crate::offmarket::IndiaClass::Vda;
+        if !intraday && !counts(&s.symbol, &mut r) {
             continue;
         }
         let long = match (date(&s.buy_date), date(&s.sell_date)) {
@@ -2464,7 +2472,7 @@ pub(crate) fn tax_report(
         // `Sale::gain` is, on the (possibly grandfathered) cost. An Indian
         // capital gain stays before charges, as in `tax export`: the
         // recorded charges include STT, which Sec. 48 does not allow.
-        let charges = if country != Country::India || s.is_intraday() {
+        let charges = if country != Country::India || intraday {
             to_minor(s.charges())
         } else {
             0
@@ -2484,7 +2492,7 @@ pub(crate) fn tax_report(
             term: terms.then_some(if long { "long" } else { "short" }),
         };
         // India: a same-day buy and sell is speculative income at slab rates.
-        if country == Country::India && s.is_intraday() {
+        if intraday {
             intraday_gain += gain;
             r.intraday.push(TaxSaleRow {
                 term: Some("intraday"),
@@ -2594,6 +2602,27 @@ pub(crate) fn tax_json(
     })
 }
 
+/// What `tax` and `harvest` count, priced: `portfolio` with the splits,
+/// bonuses and demergers its lots have not taken yet applied, as
+/// `portfolio` values them ([`crate::corp_actions`]). A split Yahoo already
+/// reports (its price is in the new share count) but `portfolio actions
+/// --apply` has not recorded would otherwise read as a loss. Only the
+/// splits the prices reflect are applied; the [`PendingSplits`] returned
+/// carries the warnings to show.
+///
+/// [`PendingSplits`]: crate::corp_actions::PendingSplits
+pub(crate) async fn tax_view(
+    src: &impl views::DataSource,
+    portfolio: &Portfolio,
+    market: Market,
+) -> Result<(Portfolio, Valuation, crate::corp_actions::PendingSplits)> {
+    let mut pending = src.pending_splits(portfolio).await;
+    // Every event applied first, so a demerger's new company is priced too.
+    let val = tax_valuation(src, &pending.adjusted(portfolio), market).await?;
+    pending.align_to_quotes(|s| val.priced_on(s));
+    Ok((pending.adjusted(portfolio), val, pending))
+}
+
 /// Prices for `tax`: the holdings, plus funds sold this year (their AMFI
 /// category decides the rules they are taxed under). No network when there
 /// is nothing to price.
@@ -2671,7 +2700,13 @@ pub async fn cmd_tax(country: &str, market: Market, fmt: Format) -> Result<()> {
         return Ok(());
     }
 
-    let val = tax_valuation(&views::LiveSource::new(), &portfolio, market).await?;
+    let (portfolio, val, pending) = tax_view(&views::LiveSource::new(), &portfolio, market).await?;
+    // On stderr for `--json` and `--csv`, so stdout stays one document.
+    if !fmt.is_table() {
+        for w in pending.warnings() {
+            eprintln!("  {} {}", "!".yellow(), w);
+        }
+    }
     let mut report = tax_report(country, &portfolio, &val, today);
     // India: gains outside Sec. 111A/112A that have rules of their own; a
     // net loss among them is set off against the listed-share gains.
@@ -2705,6 +2740,7 @@ pub async fn cmd_tax(country: &str, market: Market, fmt: Format) -> Result<()> {
         country.name(),
         country.tax_year_label(today)
     )));
+    pending.print();
 
     // ── Realized this tax year ──
     print_section(&format!(
