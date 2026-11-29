@@ -197,6 +197,105 @@ fn screen_cap_filters_and_tags_rows() {
 }
 
 #[test]
+fn screen_query_sorts_and_limits_offline() {
+    let home = scratch("query");
+    seed_universe(&home);
+    let out = stockwise(
+        &home,
+        &[
+            "-m",
+            "in",
+            "screen",
+            "mcap > 100000 and day_change > 0",
+            "--cap",
+            "large",
+            "--sort",
+            "day_change:desc",
+            "--limit",
+            "3",
+            "--json",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rows = v.as_array().unwrap();
+    let syms: Vec<&str> = rows.iter().map(|r| r["symbol"].as_str().unwrap()).collect();
+    // The large caps that rose, biggest rise first.
+    assert_eq!(syms, ["ITC.NS", "SBIN.NS", "ICICIBANK.NS"], "{v}");
+    assert_eq!(rows[0]["mcap"], 200_000.0, "₹ crore");
+    assert_eq!(rows[0]["day_change"], 9.0);
+    assert!(rows[0]["roce"].is_null(), "not needed, not fetched");
+
+    // The snapshots have no P/E: every stock is left out, and it says so.
+    let out = stockwise(
+        &home,
+        &["-m", "in", "screen", "pe < 30", "--cap", "large", "--json"],
+    );
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v, serde_json::json!([]));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("left out for missing data"), "{err}");
+    assert!(err.contains("(no pe "), "{err}");
+}
+
+#[test]
+fn screen_query_errors_point_at_the_token() {
+    let home = scratch("query-error");
+    let out = stockwise(&home, &["screen", "roce > 20 and pe < 25 and mcp > 5000"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("unknown field `mcp` at column 27"), "{err}");
+    assert!(err.contains("did you mean `mcap`?"), "{err}");
+    assert!(err.contains(&format!("\n  {}^^^", " ".repeat(26))), "{err}");
+}
+
+#[test]
+fn saved_screens_run_by_name_and_list_with_the_fields() {
+    let home = scratch("saved");
+    std::fs::write(
+        home.join("config.toml"),
+        "[screens]\nrising = \"day_change > 0 and mcap > 100000\"\n",
+    )
+    .unwrap();
+    seed_universe(&home);
+    let out = stockwise(
+        &home,
+        &["-m", "in", "screen", "Rising", "--cap", "large", "--csv"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let csv = String::from_utf8_lossy(&out.stdout);
+    let mut lines = csv.lines();
+    assert!(
+        lines
+            .next()
+            .unwrap()
+            .starts_with("symbol,name,currency,cap_tier,market_cap,price,")
+    );
+    assert_eq!(lines.count(), 5, "{csv}");
+
+    let out = stockwise(&home, &["screen", "--fields"]);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("roce") && text.contains("debt_to_equity"),
+        "{text}"
+    );
+    assert!(
+        text.contains("rising"),
+        "the saved screen is listed: {text}"
+    );
+}
+
+#[test]
 fn unknown_cap_value_is_rejected() {
     let home = scratch("bad");
     let out = stockwise(&home, &["movers", "--cap", "huge"]);

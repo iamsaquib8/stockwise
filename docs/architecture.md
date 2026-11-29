@@ -80,6 +80,7 @@ src/
   events.rs          Key-events timeline: de-duplicated, categorised, with the price reaction
   scorecard.rs       Piotroski F-score and Altman Z (Z'') with every criterion and formula
   results.rs, results/  Quarterly and annual results, earnings-season scoreboard
+  screen_query.rs    `screen` queries: fields, tokenizer, parser, three-valued matching, sort
   conditions.rs      Market readings: trend, volatility, breadth, valuation
   insider.rs         Insider trades from the regulator's filings
   news.rs            Headlines and exchange filings per stock; the merged feed for holdings and watchlist

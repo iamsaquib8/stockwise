@@ -582,6 +582,10 @@ pub struct Config {
     /// Environment variables win.
     #[serde(default)]
     pub monitor: BTreeMap<String, String>,
+    /// Saved screens (`[screens]`, `quality = "roce > 20 and pe < 25"`),
+    /// run with `stockwise screen quality`.
+    #[serde(default)]
+    pub screens: BTreeMap<String, String>,
 }
 
 static EMPTY: Config = Config {
@@ -611,6 +615,7 @@ static EMPTY: Config = Config {
     notify: BTreeMap::new(),
     portfolio_markets: BTreeMap::new(),
     monitor: BTreeMap::new(),
+    screens: BTreeMap::new(),
 };
 
 /// The `[notify]` key for a `STOCKWISE_*` notification variable.
@@ -883,6 +888,17 @@ impl Config {
                 .with_context(|| format!("`portfolio_markets.{}`", name))?;
             market_value(market).with_context(|| format!("`portfolio_markets.{}`", name))?;
         }
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, query) in &self.screens {
+            if !seen.insert(name.to_ascii_lowercase()) {
+                bail!(
+                    "`screens` names `{}` twice (names ignore case); keep one line",
+                    name.to_ascii_lowercase()
+                );
+            }
+            crate::screen_query::check_saved(name, query)
+                .map_err(|e| anyhow::anyhow!("`screens.{}`: {}", name, e))?;
+        }
         self.profile.validate()?;
         Ok(())
     }
@@ -1154,6 +1170,14 @@ pub const TEMPLATE: &str = r#"# StockWise configuration.
 [portfolio_markets]
 # us-tech = "us"
 # uk-isa = "uk"
+
+# Saved screens: `stockwise screen quality` runs the query saved as
+# `quality`. `stockwise screen --fields` lists the fields and their units.
+# A name can't be a preset (undervalued, growth, dividend, momentum,
+# bluechip) or a field.
+[screens]
+# quality = "roce > 20 and debt_to_equity < 0.5 and pe < 30"
+# value = "pe < 15 and pb < 2 and dividend_yield > 2"
 "#;
 
 /// Updates to apply to the `[profile]` section of `config.toml`.
@@ -1765,6 +1789,36 @@ mod tests {
     #[test]
     fn template_parses_to_defaults() {
         assert_eq!(parse(TEMPLATE, CMDS).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn saved_screens_parse_and_bad_ones_are_named() {
+        let c = parse(
+            "[screens]\nquality = \"roce > 20 and debt_to_equity < 0.5\"\nvalue-1 = \"pe < 15\"\n",
+            CMDS,
+        )
+        .unwrap();
+        assert_eq!(c.screens["quality"], "roce > 20 and debt_to_equity < 0.5");
+        assert_eq!(c.screens.len(), 2);
+        // The template's commented examples parse once uncommented.
+        let examples: String = TEMPLATE
+            .lines()
+            .skip_while(|l| *l != "[screens]")
+            .map(|l| l.strip_prefix("# ").unwrap_or(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(parse(&examples, CMDS).unwrap().screens.len(), 2);
+
+        let e = err("[screens]\nquality = \"roc > 20\"\n");
+        assert!(e.contains("`screens.quality`"), "{e}");
+        assert!(e.contains("unknown field `roc` at column 1"), "{e}");
+        assert!(e.contains("did you mean `roce`?"), "{e}");
+        assert!(err("[screens]\ngrowth = \"pe < 10\"\n").contains("preset"));
+        assert!(err("[screens]\npe = \"pe < 10\"\n").contains("field"));
+        assert!(err("[screens]\n\"my screen\" = \"pe < 10\"\n").contains("letters, digits"));
+        assert!(err("[screens]\nQ = \"pe < 1\"\nq = \"pe < 2\"\n").contains("twice"));
+        let e = err("[screens]\nq = 5\n");
+        assert!(e.contains("string"), "{e}");
     }
 
     #[test]

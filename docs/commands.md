@@ -246,7 +246,8 @@ research analyst, and losses are possible ([DISCLAIMER.md](../DISCLAIMER.md)).
 | `matrix [--universe INDEX]` | Quality vs growth quadrants |
 | `picks [--universe INDEX] [--cap TIER] [--horizon long\|short] [--top N] [--min-mcap N] [--min-adv N] [--json\|--csv]` | Scores the stocks of the scan (the liquid stocks of BSE for India, the S&P 1500 for the US) that clear a size and liquidity floor (India ₹500 crore and ₹2 crore traded a day; US $1 billion and $5 million; lower floors for `--cap small` and `--cap micro`), from 0 to 100, and lists the highest. Five pillars, each a percentile rank among the stocks scanned: **value** (earnings yield, book value to price, dividend yield), **quality** (return on equity, profit margin, low debt), **growth** (forward against trailing EPS with 3+ analysts, revenue growth), **trend** and **risk** (low volatility, drawdown and beta). The leaders of a first pass get their fundamentals and a year of prices before the final ranking. `--horizon long` (default) weights value and quality; `--horizon short` gives trend 45% (3-month momentum per unit of volatility, the 50-day average, the 52-week range, rising volume) and risk 20%. Losses and negative book value rank last; figures too good to be true (P/E below 3, ROE above 80%, yield above 15%) are listed apart to check; stocks with less than 60% of their data stay out; with a positive `--top`, at most 3 per known sector (`--top 0` has no limit). Every list is logged for `picks review` (a `--top 0` run logs only the default list of 15). The finalists get an Action column with their [action](#actions) (also with `--cap small --horizon short`). Method: [methodology.md](methodology.md) |
 | `picks review [--since 90d] [--horizon long\|short] [--top N] [--json\|--csv]` | The track record: every logged pick (with `--top N`, those ranked N or better in their list) from the day it was first listed, with its return, the benchmark's return over the same days (NIFTY 50 for India, S&P 500 total return for the US) and the difference, plus the share that rose, the share that beat the benchmark, and mean and median returns. Price returns adjusted for splits since listing (a pick whose splits can't be checked is left out); dividends not included. The benchmark is measured from the level logged with each list to its level now (both live), so both legs compare the same moments; without those levels no benchmark figure is shown. A pick without a current quote is measured at its last close (marked `*`, the index to the same day); one without any price is named as unpriced and counts as not risen in the shares, outside the means. With lists of several scopes (index, cap tier), a line per scope follows. `--since` takes up to 10 years |
-| `screen <CATEGORY> [--universe INDEX] [--cap TIER] [--json\|--csv]` | `undervalued` (P/E<15), `growth` (forward EPS > trailing), `dividend` (yield>2%), `momentum` (top gainers), `bluechip` (>$100B / >₹5L Cr). The table shows the first 50 matches; `--json` and `--csv` carry them all |
+| `screen <PRESET\|SAVED\|QUERY> [--universe INDEX] [--cap TIER] [--sort FIELD[:asc\|desc]] [--limit N] [--json\|--csv]` | A preset: `undervalued` (P/E<15), `growth` (forward EPS > trailing), `dividend` (yield>2%), `momentum` (top gainers), `bluechip` (>$100B / >₹5L Cr); a screen saved in `config.toml`; or a query such as `"roce > 20 and pe < 25 and mcap > 5000"` (see [Screen queries](#screen-queries)). `--sort` orders the matches by a field (largest first unless `:asc`) and `--limit` keeps the first N, for presets too. The table shows the first 50 matches (or `--limit`); `--json` and `--csv` carry them all |
+| `screen --fields [--json\|--csv]` | The fields a query can use: name, unit, source and meaning, then your saved screens |
 | `dividends <SYMBOL> [--json]` | Yield, income projection, 10-year DRIP growth |
 
 **Default India universe:** without `--universe`, an India scan covers every
@@ -317,6 +318,72 @@ regulatory classification.
 warm` or the worker has stored most of the market's list, with no request at
 all; otherwise they scan live. There is no per-sector drilldown command yet,
 so `--cap` has nothing to filter there.
+
+### Screen queries
+
+Anything after `screen` that is not a preset or a saved screen is a query:
+conditions on fields joined with `and`, `or` and `not`, grouped with
+parentheses. `not` binds tightest, then `and`, then `or`.
+
+```bash
+stockwise screen "roce > 20 and pe < 25 and mcap > 5000" --universe nifty500
+stockwise screen "pe < 15 and (dividend_yield > 2 or not above_200dma)" --sort pe:asc --limit 20
+stockwise screen "debt_to_equity < 0.5 and roe >= 15% and rsi < 40" -m us --json
+stockwise screen --fields          # every field, its unit and where it comes from
+```
+
+- **Comparisons:** `<`, `<=`, `>`, `>=`, `=` (or `==`) and `!=` (or `<>`),
+  field first: `pe < 25`, `from_52w_high > -10`. A percentage may carry a `%`
+  (`roe > 15%`), nothing else may. Flags such as `above_200dma` stand alone
+  (`above_200dma`, `not above_200dma`) or compare with `true`/`false`.
+  Keywords and field names ignore case.
+- **Fields** come from the data StockWise already fetches. Quote fields
+  (`price`, `day_change`, `pe`, `forward_pe`, `pb`, `mcap`,
+  `dividend_yield`, `eps`, `forward_eps_growth`, `from_52w_high`,
+  `from_52w_low`, `above_50dma`, `above_200dma`, `volume`, `avg_volume`) cost
+  nothing extra. Fundamentals (`roe`, `debt_to_equity`, `profit_margin`,
+  `revenue_growth`, `earnings_growth`, `current_ratio`, `beta`), a year of
+  prices (`rsi`, `change_52w`) and annual statements (`roce`, as
+  `results --annual` computes it, from a fiscal year that ended in the last
+  18 months)
+  take a request per stock, so the screen fetches them only for the stocks
+  the quote fields leave in, at most 500 (the largest first), six at a time.
+  Put a quote field in the query to make a large universe fast.
+  `mcap` is in ₹ crore in India and millions of the listing currency
+  elsewhere; percentages are percent (`dividend_yield > 2` is 2%) and
+  `debt_to_equity` is a ratio (`0.5`).
+- **Missing data is never guessed.** A stock that lacks a field the query
+  uses is left out, and the output says how many were and which fields they
+  lacked (on stderr with `--json`/`--csv`). A stock whose known fields
+  already rule it out (P/E 40 for `pe < 25 and roce > 20`) is simply not a
+  match.
+- **Order:** largest market cap first, or `--sort FIELD[:asc|desc]`; stocks
+  without the sort field go last. The table adds a column for each field the
+  query uses beyond price, change, P/E and market cap.
+- **Errors** name the column of the bad token and draw a caret under it; an
+  unknown field suggests the closest one:
+
+  ```text
+  error: invalid value 'pe < 25 and roc > 20' for '[SCREEN]': unknown field `roc` at column 13; did you mean `roce`?
+    pe < 25 and roc > 20
+                ^^^
+  ```
+
+- **Saved screens** live in `config.toml` under `[screens]` and run by name:
+
+  ```toml
+  [screens]
+  quality = "roce > 20 and debt_to_equity < 0.5 and pe < 30"
+  ```
+
+  `stockwise screen quality` then runs it (the title names it). A name uses
+  letters, digits, `_` and `-` and can't be a preset or a field; a query
+  that doesn't parse stops the config file from loading, with the caret.
+
+With `--json` or `--csv`, a query screen gives one row per match:
+`symbol, name, currency, cap_tier, market_cap` (as Yahoo reports it), then
+every field in its `--fields` unit, `null` (empty in CSV) when the stock lacks
+it or the screen did not need to fetch it. Presets keep their own shape.
 
 ## Funds & F&O
 
@@ -1918,8 +1985,10 @@ stockwise mf screen flexi cap -s ter --json | jq '.[] | {name, ter, return_3y}'
   one also appears as its `_percent` twin right after it (`weight_pct` and
   `weight_percent`); use the `_percent` name in new scripts, as the `_pct`
   names go in 1.0. `dividend_yield`
-  in `quote`, `compare` and `screen` is a fraction as Yahoo reports it (`0.012`
-  = 1.2%). Prices are as Yahoo returns them; derived money values are rounded
+  in `quote`, `compare` and preset `screen` rows is a fraction as Yahoo reports
+  it (`0.012` = 1.2%); a query `screen` row gives every field in its
+  `screen --fields` unit, so its `dividend_yield` is in percent (`1.2`).
+  Prices are as Yahoo returns them; derived money values are rounded
   to 2 decimals, indicators to 4.
 - Dates are `YYYY-MM-DD`; `history` bar times are RFC 3339 in UTC.
 - CSV follows RFC 4180 quoting (fields with a comma, quote or newline are
@@ -1973,7 +2042,9 @@ stockwise mf screen flexi cap -s ter --json | jq '.[] | {name, ter, return_3y}'
 | `returns` | `{symbol, currency, price, returns: [{period, label, start_price, end_price, return_percent, annualized_percent, growth_of_100000}]}` — `annualized_percent` is `null` for spans under a year | period |
 | `movers` | `{gainers: [row], losers: [row]}`, row = `{side, rank, symbol, price, change_percent, volume, currency, cap_tier}` | stock, gainers then losers |
 | `sectors` | `[{sector, symbol, price, change_percent, currency}]`, best first | sector |
-| `screen` | `[{symbol, name, price, change_percent, pe, market_cap, dividend_yield, currency, cap_tier}]` | match |
+| `screen` (preset) | `[{symbol, name, price, change_percent, pe, market_cap, dividend_yield, currency, cap_tier}]` | match |
+| `screen` (query or saved screen) | `[{symbol, name, currency, cap_tier, market_cap, price, day_change, pe, forward_pe, pb, mcap, dividend_yield, eps, forward_eps_growth, from_52w_high, from_52w_low, above_50dma, above_200dma, volume, avg_volume, roe, debt_to_equity, profit_margin, revenue_growth, earnings_growth, current_ratio, beta, rsi, change_52w, roce}]` — each field in its `screen --fields` unit (percent, ₹ crore or millions for `mcap`, a ratio for `debt_to_equity`), `null` when the stock lacks it or the screen did not fetch it; how many stocks were left out for missing data goes to stderr | match |
+| `screen --fields` | `[{name, kind, unit, source, description, aliases}]` — `kind` is `number` or `flag`; `source` is `quote`, `fundamentals`, `history` or `annual` | field |
 | `dividends` | `{symbol, currency, price, pays_dividend, dividend_yield_percent, annual_dividend_per_share, income: [{invested, shares, annual_income, monthly_income}], drip: [{year, shares, growth_percent}]}` | — |
 | `backtest` | `{symbol, currency, strategy, period, interval, bars, start, end, fill, capital, start_value, end_value, total_return_percent, cagr_percent, max_drawdown_percent, sharpe, sortino, exposure_percent, trade_count, win_rate_percent, avg_win_percent, avg_loss_percent, profit_factor, costs_paid, gross_return_percent, buy_hold_return_percent, alpha_percent, skipped_entries, costs, cost_model, rules, trades: [trade], equity: [{date, value}]}` — returns are after costs except `gross_return_percent`; `portfolio` and `walkforward` shapes are in [backtesting.md](backtesting.md#json-output). trade = `{symbol, entry_date, exit_date, qty, entry_price, exit_price, gross_pnl, costs, net_pnl, pnl_percent, bars_held, exit_reason}` | trade (every form) |
 | `sip` | `{symbol, currency, period, interval, monthly_amount, months, total_invested, final_value, profit, total_return_percent, xirr_percent, total_units, avg_cost, current_price}` | — |
@@ -2273,6 +2344,9 @@ email_to = "me@example.com"
 
 [portfolio_markets]                 # market per named portfolio (`stockwise use NAME MARKET --bind`)
 us-tech = "us"
+
+[screens]                           # saved screens: `stockwise screen quality`
+quality = "roce > 20 and debt_to_equity < 0.5 and pe < 30"
 ```
 
 | Key | Overridden by | Built-in default |
@@ -2291,6 +2365,7 @@ us-tech = "us"
 | `data_provider` | `STOCKWISE_DATA_PROVIDER` | `yahoo` |
 | `[periods] <command>` | `-p` | per command, see `<command> --help` |
 | `[notify] <key>` | `STOCKWISE_<KEY>` | none (see [notifications](bots.md#notifications)) |
+| `[screens] <name>` | a query typed after `screen` | none; see [Screen queries](#screen-queries) |
 
 `[periods]` accepts the commands that take `-p`: `deep`, `technical`,
 `history`, `risk`, `patterns`, `support`, `fibs`, `volume`, `gaps`,

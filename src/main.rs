@@ -91,6 +91,7 @@ mod rebalance;
 mod research;
 mod results;
 mod scorecard;
+mod screen_query;
 mod selfupdate;
 mod sellpreview;
 #[cfg(feature = "server")]
@@ -720,10 +721,25 @@ flows, bulk/block deals, F&O ban list, OI build-up and cross-market movers.")]
         #[command(flatten)]
         out: TableOutput,
     },
-    /// Screen the market's stocks by a preset
+    /// Screen the market's stocks by a preset, a saved screen or a query such as
+    /// "roce > 20 and pe < 25"
+    #[command(after_help = "Examples:\n  \
+stockwise screen growth                    a preset: undervalued, growth, dividend, momentum, bluechip\n  \
+stockwise screen \"roce > 20 and pe < 25 and mcap > 5000\" --universe nifty500\n  \
+stockwise screen \"pe < 15 and (dividend_yield > 2 or not above_200dma)\" --sort pe:asc --limit 20\n  \
+stockwise screen quality                   a saved screen: [screens] quality = \"...\" in config.toml\n  \
+stockwise screen --fields                  the fields a query can use, with their units\n\n\
+Operators: < <= > >= = != and, or, not, parentheses. A stock that lacks a field the query\n\
+uses is left out and counted, never guessed.")]
     Screen {
-        #[arg(value_enum, ignore_case = true)]
-        category: ScreenCategory,
+        /// A preset (undervalued, growth, dividend, momentum, bluechip), a saved screen from
+        /// config.toml [screens], or a query such as "roce > 20 and pe < 25"
+        #[arg(
+            value_name = "SCREEN",
+            required_unless_present = "fields",
+            value_parser = screen_query::parse_arg
+        )]
+        screen: Option<screen_query::Spec>,
         /// India: an NSE index (nifty50 ... smallcap250), `bse` (main board) or `all` (every
         /// BSE stock) instead of the liquid stocks of BSE
         #[arg(long, value_enum, ignore_case = true)]
@@ -731,6 +747,19 @@ flows, bulk/block deals, F&O ban list, OI build-up and cross-market movers.")]
         /// Only this market-cap tier: all, mega, large, mid, small or micro
         #[arg(long, value_enum, ignore_case = true)]
         cap: Option<market::CapFilter>,
+        /// Order the matches by a field, largest first unless `:asc` (roce:desc, pe:asc)
+        #[arg(long, value_name = "FIELD[:asc|desc]", value_parser = screen_query::Sort::parse)]
+        sort: Option<screen_query::Sort>,
+        /// Show at most N matches
+        #[arg(
+            long,
+            value_name = "N",
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
+        )]
+        limit: Option<usize>,
+        /// List the fields a query can use, with their units, and the saved screens
+        #[arg(long, conflicts_with_all = ["screen", "universe", "cap", "sort", "limit"])]
+        fields: bool,
         #[command(flatten)]
         out: TableOutput,
     },
@@ -3751,20 +3780,6 @@ enum GttCmd {
     },
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum ScreenCategory {
-    /// P/E below 15
-    Undervalued,
-    /// Forward EPS above trailing EPS
-    Growth,
-    /// Dividend yield above 2%
-    Dividend,
-    /// Top daily gainers
-    Momentum,
-    /// Market cap above $100B / ₹5L Cr
-    Bluechip,
-}
-
 /// `backtest SYMBOL` runs one stock; the subcommands run the other forms.
 #[derive(Args)]
 #[command(
@@ -5558,11 +5573,19 @@ async fn dispatch(
             commands::cmd_picks(m, universe, cap, floors, horizon, top, out.into()).await
         }
         Commands::Screen {
-            category,
+            screen,
             universe,
             cap,
+            sort,
+            limit,
+            fields,
             out,
-        } => commands::cmd_screen(&value_name(category), m, universe, cap, out.into()).await,
+        } => match screen {
+            Some(spec) if !fields => {
+                commands::cmd_screen(spec, m, universe, cap, sort, limit, out.into()).await
+            }
+            _ => commands::cmd_screen_fields(m, out.into()),
+        },
         Commands::Results {
             symbol,
             quarters,
@@ -8952,6 +8975,110 @@ mod tests {
 
     fn parses(args: &[&str]) -> bool {
         Cli::try_parse_from(args).is_ok()
+    }
+
+    #[test]
+    fn screen_takes_a_preset_or_a_query_with_sort_and_limit() {
+        use screen_query::{Field, Sort, Spec};
+        let screen = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Commands::Screen {
+                screen,
+                sort,
+                limit,
+                fields,
+                ..
+            } => (screen, sort, limit, fields),
+            _ => panic!("not screen"),
+        };
+        let (spec, sort, limit, fields) = screen(&[
+            "stockwise",
+            "screen",
+            "roce > 20 and pe < 25 and mcap > 5000",
+            "--universe",
+            "nifty500",
+            "--sort",
+            "roce:desc",
+            "--limit",
+            "10",
+        ]);
+        match spec {
+            Some(Spec::Query(q)) => {
+                assert_eq!(q.fields(), &[Field::Roce, Field::Pe, Field::Mcap]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            sort,
+            Some(Sort {
+                field: Field::Roce,
+                descending: true
+            })
+        );
+        assert_eq!((limit, fields), (Some(10), false));
+        // A preset keeps working, any case, and takes --sort and --limit too.
+        let (spec, sort, limit, _) = screen(&[
+            "stockwise",
+            "screen",
+            "Growth",
+            "--sort",
+            "pe:asc",
+            "--limit",
+            "5",
+        ]);
+        assert!(matches!(spec, Some(Spec::Preset("growth"))));
+        assert_eq!(
+            sort.map(|s| (s.field, s.descending)),
+            Some((Field::Pe, false))
+        );
+        assert_eq!(limit, Some(5));
+        let (spec, sort, limit, fields) = screen(&["stockwise", "screen", "--fields"]);
+        assert!(spec.is_none() && sort.is_none() && limit.is_none() && fields);
+
+        for args in [
+            vec!["stockwise", "screen", "dividend"],
+            vec!["stockwise", "screen", "above_200dma", "--csv"],
+            vec!["stockwise", "screen", "not (pe < 10 or pb < 1)", "--json"],
+            vec!["stockwise", "screen", "--fields", "--json"],
+            vec!["stockwise", "screen", "--fields", "--csv"],
+            vec!["stockwise", "screen", "pe < 15", "--sort", "dividend_yield"],
+            vec![
+                "stockwise",
+                "screen",
+                "momentum",
+                "--cap",
+                "small",
+                "--limit",
+                "3",
+            ],
+        ] {
+            assert!(parses(&args), "{args:?}");
+        }
+        for args in [
+            vec!["stockwise", "screen"],
+            vec!["stockwise", "screen", "--fields", "growth"],
+            vec!["stockwise", "screen", "--fields", "--sort", "pe"],
+            vec!["stockwise", "screen", "growth", "--limit", "0"],
+            vec!["stockwise", "screen", "growth", "--limit", "many"],
+            vec!["stockwise", "screen", "growth", "--sort", "roc:desc"],
+            vec!["stockwise", "screen", "growth", "--sort", "pe:up"],
+            vec!["stockwise", "screen", "roc > 20"],
+            vec!["stockwise", "screen", "pe < 25 and"],
+        ] {
+            assert!(!parses(&args), "{args:?} should fail");
+        }
+        // The error points at the bad token and suggests the field.
+        let e = Cli::try_parse_from(["stockwise", "screen", "pe < 25 and roc > 20"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("unknown field `roc` at column 13"), "{e}");
+        assert!(e.contains("did you mean `roce`?"), "{e}");
+        assert!(e.contains("\n              ^^^"), "{e}");
+        let e = Cli::try_parse_from(["stockwise", "screen", "growht"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("did you mean `growth`?"), "{e}");
     }
 
     #[test]

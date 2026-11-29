@@ -274,6 +274,21 @@ fn annual_view_derives_cash_conversion_and_returns() {
 }
 
 #[test]
+fn screen_roce_is_the_latest_fiscal_year_while_it_is_recent() {
+    let a = annual();
+    // FY26 ended 2026-03-31: 150 / (1000 - 250).
+    assert_eq!(latest_annual_roce(&a, d("2026-11-30")), Some(20.0));
+    // Eighteen months on, the year is too old to screen on.
+    assert_eq!(latest_annual_roce(&a, d("2027-09-30")), Some(20.0));
+    assert_eq!(latest_annual_roce(&a, d("2027-10-31")), None);
+    // A year without current liabilities has no ROCE: never an older one.
+    let mut gap = annual();
+    gap.last_mut().unwrap().current_liabilities = None;
+    assert_eq!(latest_annual_roce(&gap, d("2026-11-30")), None);
+    assert_eq!(latest_annual_roce(&[], d("2026-11-30")), None);
+}
+
+#[test]
 fn cagr_covers_the_years_the_data_reaches() {
     let c = cagrs(&annual());
     assert_eq!(c.iter().map(|g| g.years).collect::<Vec<_>>(), vec![3, 5]);
