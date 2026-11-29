@@ -202,10 +202,10 @@ pub fn sale_slices(
             )
         });
     }
-    let nets = crate::portfolio::nets_same_day(&holding.symbol);
-    let same_day = |l: &Lot| {
-        nets && l.date == date && !l.date_estimated && l.source != crate::portfolio::BONUS_SOURCE
-    };
+    // As `sell_fifo` (no account given): only within one demat account.
+    let nets = crate::portfolio::nets_same_day(&holding.symbol)
+        && crate::portfolio::one_account(&holding.lots);
+    let same_day = |l: &Lot| nets && crate::portfolio::bought_on(l, date);
     let lots = &holding.lots;
     let order = (0..lots.len())
         .filter(|&i| same_day(&lots[i]))
@@ -729,6 +729,34 @@ mod tests {
         .unwrap();
         assert_eq!((pv.lines[0].lot_no, pv.lines[0].intraday), (1, false));
         assert_eq!(pv.intraday_gain, 0.0);
+    }
+
+    #[test]
+    fn a_preview_across_accounts_does_not_net_another_accounts_buy() {
+        // As a sale without an account: 100 TCS in one demat account, 50
+        // bought today in another, so first-in, first-out.
+        let mut p = Portfolio::default();
+        let mut old = Lot::new(100.0, 3000.0, "2023-01-01", "manual");
+        old.account = Some("zerodha".into());
+        let mut today = Lot::new(50.0, 4000.0, "2026-11-27", "manual");
+        today.account = Some("groww".into());
+        p.add_lot("TCS.NS", old);
+        p.add_lot("TCS.NS", today);
+        let ctx = TaxContext::listed(Country::India, Buckets::default());
+        let pv = preview_sell(
+            p.holding("TCS.NS").unwrap(),
+            50.0,
+            4050.0,
+            d("2026-11-27"),
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!((pv.lines[0].lot_no, pv.lines[0].intraday), (1, false));
+        let mut q = p.clone();
+        let sales = q
+            .sell_fifo("TCS.NS", 50.0, 4050.0, "2026-11-27", "manual")
+            .unwrap();
+        assert_eq!(sales[0].buy_date, pv.lines[0].bought);
     }
 
     #[test]

@@ -1592,6 +1592,23 @@ pub fn nets_same_day(symbol: &str) -> bool {
     (s.ends_with(".NS") || s.ends_with(".BO")) && !crate::offmarket::is_fund(&s)
 }
 
+/// Whether `lot` was bought on `date` itself, so a sale that day nets
+/// against it first (intraday): a real purchase date, not an estimate (a
+/// holdings snapshot dated today), and not bonus shares (allotted, not
+/// bought).
+pub fn bought_on(lot: &Lot, date: &str) -> bool {
+    lot.date == date && !lot.date_estimated && lot.source != BONUS_SOURCE
+}
+
+/// Whether every lot in `lots` is in one demat account. A sale that names no
+/// account nets a same-day buy only then: across several accounts it cannot
+/// tell whose buy it would be, so it stays first-in, first-out.
+pub fn one_account<'a>(lots: impl IntoIterator<Item = &'a Lot>) -> bool {
+    let mut keys = lots.into_iter().map(|l| l.account_key());
+    let first = keys.next();
+    keys.all(|k| k == first.flatten())
+}
+
 /// Like [`take_fifo`], but shares bought on `date` itself go first: a buy and
 /// a sell on one day net against each other (intraday) before an older lot
 /// is touched. The flag is true for the slices that came from that day.
@@ -1601,8 +1618,7 @@ pub fn nets_same_day(symbol: &str) -> bool {
 fn take_netting(lots: &mut Vec<Lot>, qty: f64, date: &str) -> (Vec<(Lot, f64, bool)>, f64) {
     let (mut same_day, mut older): (Vec<Lot>, Vec<Lot>) = std::mem::take(lots)
         .into_iter()
-        // Bonus shares are allotted, not bought: never an intraday buy.
-        .partition(|l| l.date == date && !l.date_estimated && l.source != BONUS_SOURCE);
+        .partition(|l| bought_on(l, date));
     let (netted, rest) = take_fifo(&mut same_day, qty, date);
     let (before, left) = take_fifo(&mut older, rest, date);
     older.extend(same_day);
@@ -2223,15 +2239,8 @@ impl Portfolio {
         // A sale not tied to an account cannot tell whose same-day buy it
         // would net against: across several demat accounts it stays
         // first-in, first-out.
-        let net_same_day = net_same_day && {
-            let mut keys = h
-                .lots
-                .iter()
-                .filter(|l| scope.lot(l))
-                .map(|l| l.account_key());
-            let first = keys.next();
-            account.is_some() || keys.all(|k| k == first.flatten())
-        };
+        let net_same_day = net_same_day
+            && (account.is_some() || one_account(h.lots.iter().filter(|l| scope.lot(l))));
         let taken: Vec<(Lot, f64, bool)> = scoped(&mut h.lots, &scope, |lots| {
             if net_same_day {
                 take_netting(lots, qty, date).0
