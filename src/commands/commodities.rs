@@ -85,7 +85,11 @@ async fn spot(fmt: Format) -> Result<()> {
 fn metal_label(metal: &str) -> &'static str {
     match metal {
         "gold" => t(Msg::Gold),
-        _ => t(Msg::Silver),
+        "silver" => t(Msg::Silver),
+        "platinum" => t(Msg::Platinum),
+        "palladium" => t(Msg::Palladium),
+        "copper" => t(Msg::Copper),
+        _ => "Metal",
     }
 }
 
@@ -248,4 +252,22 @@ fn print_sgb(r: &SgbRow, live_prices: bool) {
         ),
         pad_start(&r.volume.map(format_volume).unwrap_or_default(), 8).dimmed()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_future_has_its_own_metal_label() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (symbol, metal, _) in cm::FUTURES {
+            let label = metal_label(metal);
+            assert_ne!(label, "Metal", "{symbol}: {metal}");
+            seen.insert((*metal, label));
+        }
+        let labels: std::collections::BTreeSet<_> = seen.iter().map(|(_, l)| *l).collect();
+        assert_eq!(labels.len(), seen.len(), "two metals share a label");
+        assert!(cm::FUTURES.iter().any(|(s, ..)| *s == "HG=F"));
+    }
 }

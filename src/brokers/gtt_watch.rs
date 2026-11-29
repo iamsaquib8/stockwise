@@ -188,7 +188,7 @@ pub fn save(kind: BrokerKind, gtts: &[Gtt]) -> Result<()> {
         checked_at: Some(super::ist_now().to_rfc3339()),
         gtts: gtts.to_vec(),
     };
-    crate::store::save(&file(kind), &seen, true)
+    crate::store::save(&file(kind), &seen)
 }
 
 /// Changes since `seen`; none on the first look (there is nothing to

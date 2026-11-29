@@ -12,6 +12,7 @@ src/
                      (`--help` core commands, `--help-all` every command), dispatch, parse tests
   commands/          Command handlers, one file per area; each `cmd_*` is re-exported by mod.rs
     overview.rs      quote, markets, dashboard, search, doctor, cache status / clear
+    doctor.rs        doctor: one screen (or JSON) on whether the setup works, with a fix per problem
     background.rs    cache warm / snapshots, worker start / stop / status / run, tasks
     service.rs       worker install / uninstall / service-status (launchd agent, systemd user unit)
     context.rs       use (default market, active portfolio)
@@ -68,6 +69,7 @@ src/
   picks.rs           picks: five percentile-ranked pillars per scan, long and short horizons
   picks_log.rs       picks track record (`signal_log.json`) for picks review
   provenance.rs      Where each figure came from: sources, field coverage, warnings, the footer
+  netlog.rs          --verbose / STOCKWISE_LOG network diagnostics on stderr, query strings redacted
   research.rs        One research snapshot per stock (Yahoo, NSE/XBRL filings, news) for events,
                      insights, verdict
   insights.rs        Rule-based plain-English insights
@@ -126,6 +128,7 @@ src/
   nifty500.rs, sp500.rs, global_lists.rs  Shipped index member lists, the offline scan fallback
   market.rs          Market enum and MarketInfo table, symbol resolution, index/sector/coin/pair lists
   clock.rs           Exchange clocks, holidays, half days, lunch breaks, session phases
+  money.rs           Money in integer minor units (paise, cents, pence) for sums; f64 only for display
   funds.rs           AMFI NAVs and TER, api.mfapi.in history, returns, SIP, ETF overlap
   offmarket.rs       Prices Yahoo doesn't give: MF: funds at AMFI's NAV, SGBs; ETF categories
   derivatives.rs     Option chains (NSE / BSE / Yahoo), lot sizes, PCR, max pain, IV and greeks
@@ -136,6 +139,7 @@ src/
   ipo_verdict.rs     IPO verdicts (APPLY / WAIT / AVOID / NO CALL): valuation, odds, EV, gates, plan
   ipo_model.rs       Listing-day model: shipped fit, Huber regression, residual P(loss), regime
   ipo_log.rs         IPO verdict log (`ipo_signal_log.json`) and `ipo review`
+  ipo_fallback.rs    BSE public-issue data filling NSE IPO gaps field by field, with provenance
   technical.rs       Indicators and statistics (SMA, EMA, RSI, MACD, BB, ATR, VWAP, OBV, VaR, Sharpe, XIRR)
   backtest/          Backtesting engine (docs/backtesting.md): rules.rs, indicators.rs, costs.rs,
                      engine.rs, walkforward.rs, stats.rs, regression.rs, plugin.rs (WASM, `wasm-plugins`)

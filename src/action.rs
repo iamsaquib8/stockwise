@@ -12,11 +12,11 @@
 //! Nothing else in StockWise decides an action. The AI layer and the MCP
 //! server explain the action computed here; they never invent or change one.
 
-use chrono::{Datelike, Duration, NaiveDate, Weekday};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc, Weekday};
 use serde::Serialize;
 
 /// Version of the action rules. Bump it whenever a rule or threshold changes.
-pub const METHODOLOGY: &str = "2";
+pub const METHODOLOGY: &str = "3";
 
 /// Below this data coverage (percent) the engine makes no call.
 pub const MIN_COVERAGE: f64 = 60.0;
@@ -581,6 +581,16 @@ impl Inputs {
         }
     }
 
+    /// Shareholders' equity below zero: a negative book value, or, when the
+    /// book value is missing, a negative debt to equity (debt over a negative
+    /// equity), which must never read as "low debt".
+    pub fn negative_equity(&self) -> bool {
+        match self.book_value {
+            Some(b) => b < 0.0,
+            None => self.debt_to_equity.is_some_and(|d| d < 0.0),
+        }
+    }
+
     fn loss_making(&self) -> bool {
         self.eps.is_some_and(|e| e < 0.0) || self.profit_margin.is_some_and(|m| m < 0.0)
     }
@@ -597,8 +607,12 @@ pub fn hard_gates(i: &Inputs) -> Vec<String> {
     if i.altman_distress {
         g.push("Altman Z-score is in the distress zone".to_string());
     }
-    if i.book_value.is_some_and(|b| b < 0.0) {
-        g.push("Negative shareholders' equity (book value below zero)".to_string());
+    if i.negative_equity() {
+        g.push(if i.book_value.is_some() {
+            "Negative shareholders' equity (book value below zero)".to_string()
+        } else {
+            "Negative shareholders' equity (debt to equity below zero)".to_string()
+        });
     }
     if !i.is_financial
         && i.loss_making()
@@ -1191,6 +1205,34 @@ fn decide_held(i: &Inputs, h: &HoldingContext) -> Action {
         (Some(_), Some(c), None) => c < cap,
         _ => false,
     };
+    // ADD only while the holding is below the largest position the sizing
+    // rules allow (risk per trade, cap, target) and that leaves at least
+    // one share to buy.
+    let size = size_for_entry(i, inv);
+    let sized_room = size
+        .as_ref()
+        .is_none_or(|s| h.weight_pct.is_none_or(|w| w < s.max_weight_pct) && s.shares != Some(0.0));
+    if composite >= BUY_COMPOSITE && trend_up && room && !sized_room {
+        let mut r = vec![format!(
+            "Composite score {composite:.0}: no exit, trim or add rule triggered"
+        )];
+        if let Some(s) = &size {
+            r.push(format!(
+                "Already at its risk-based size ({:.1}% of the portfolio), so no add",
+                s.max_weight_pct
+            ));
+        }
+        if let Some(level) = inv {
+            r.push(format!(
+                "Price {}{} is above the invalidation level {}{}",
+                i.csym(),
+                money(price),
+                i.csym(),
+                money(level)
+            ));
+        }
+        return finish(i, Kind::Hold, r, false);
+    }
     if composite >= BUY_COMPOSITE && trend_up && room {
         let mut r = vec![
             format!("Composite score {composite:.0} (65 or more)"),
@@ -1252,6 +1294,174 @@ fn decide_held(i: &Inputs, h: &HoldingContext) -> Action {
 }
 
 // ---------------------------------------------------------------------------
+// Daily closes only: an action is decided on completed sessions, never on
+// the live price of a session still trading ("a daily close below it
+// invalidates the action").
+
+/// Whether the symbol's exchange is between today's open and close at `now`
+/// (a midday break counts as in session), so its price is not a close yet.
+/// Round-the-clock instruments are never "in session".
+pub fn session_live(symbol: &str, now: DateTime<Utc>) -> bool {
+    let Some(m) = crate::alerts::alert_market(symbol) else {
+        return false;
+    };
+    let today = crate::clock::session_date(m, now);
+    crate::clock::hours(m, today).is_some_and(|h| {
+        now >= crate::clock::at(m, today, h.open) && now < crate::clock::at(m, today, h.close)
+    })
+}
+
+/// How many daily bars (dated `dates`, oldest first) are sessions that are
+/// over at `now`: all of them, or all but the last when the last is today's
+/// session on the symbol's exchange and it has not closed yet.
+pub fn completed_bars(symbol: &str, dates: &[NaiveDate], now: DateTime<Utc>) -> usize {
+    let n = dates.len();
+    let Some(m) = crate::alerts::alert_market(symbol) else {
+        return n;
+    };
+    let today = crate::clock::session_date(m, now);
+    let over = crate::clock::close_at(m, today).is_none_or(|c| now >= c);
+    if !over && dates.last() == Some(&today) {
+        n - 1
+    } else {
+        n
+    }
+}
+
+/// The closes of the completed sessions of `bars` at `now`.
+pub fn completed_closes<'a>(
+    symbol: &str,
+    bars: &'a crate::research::Series,
+    now: DateTime<Utc>,
+) -> &'a [f64] {
+    let n = bars.close.len();
+    let k = if bars.dates.len() == n {
+        completed_bars(symbol, &bars.dates, now)
+    } else {
+        n
+    };
+    &bars.close[..k]
+}
+
+/// Technicals from the completed sessions of `bars` at `now`.
+fn completed_technicals(
+    symbol: &str,
+    bars: &crate::research::Series,
+    now: DateTime<Utc>,
+) -> Technicals {
+    let n = bars.close.len();
+    let k = if bars.dates.len() == n {
+        completed_bars(symbol, &bars.dates, now)
+    } else {
+        n
+    };
+    // Drop the same number of bars from the end of every series.
+    let cut = |v: &[f64]| -> Vec<f64> { v[..v.len().saturating_sub(n - k)].to_vec() };
+    Technicals::from_bars(
+        &cut(&bars.close),
+        &cut(&bars.high),
+        &cut(&bars.low),
+        &cut(&bars.volume),
+    )
+}
+
+/// The latest daily close a quote gives at `now`: the previous close while
+/// the session is trading, else the last price (after the close, or before
+/// the open, that is the last session's close).
+fn quote_close(symbol: &str, q: &crate::api::Quote, now: DateTime<Utc>) -> Option<f64> {
+    let c = if session_live(symbol, now) {
+        q.regular_market_previous_close
+    } else {
+        q.regular_market_price
+    };
+    c.filter(|c| c.is_finite() && *c > 0.0)
+}
+
+/// `q` as of its last completed session at `now`: while the exchange trades,
+/// the price is the previous close (none if the quote lacks one) and the
+/// day's change is dropped. Score a quote through this before deciding an
+/// action, so an intraday move cannot change the composite either.
+pub fn completed_quote(
+    q: &crate::api::Quote,
+    now: DateTime<Utc>,
+) -> std::borrow::Cow<'_, crate::api::Quote> {
+    let symbol = q.symbol.as_deref().unwrap_or_default();
+    if !session_live(symbol, now) {
+        return std::borrow::Cow::Borrowed(q);
+    }
+    let mut c = q.clone();
+    c.regular_market_price = quote_close(symbol, q, now);
+    c.regular_market_change = None;
+    c.regular_market_change_percent = None;
+    std::borrow::Cow::Owned(c)
+}
+
+/// Inputs for a quote-based action at `now`, with one clock reading for every
+/// step: the quote and its bars as of the last completed session (a
+/// completed bar stands in for a missing previous close), scored on that
+/// price and history, then turned into inputs. NO CALL when neither a
+/// completed close nor a completed bar exists.
+pub fn completed_quote_inputs(
+    q: &crate::api::Quote,
+    bars: &crate::research::Series,
+    horizon: Horizon,
+    today: NaiveDate,
+    now: DateTime<Utc>,
+) -> Inputs {
+    let symbol = q.symbol.as_deref().unwrap_or_default();
+    let done = completed_closes(symbol, bars, now);
+    let mut cq = completed_quote(q, now).into_owned();
+    if cq.regular_market_price.is_none() {
+        cq.regular_market_price = done.last().copied();
+    }
+    let closes = (!done.is_empty()).then_some(done);
+    let score = crate::longterm::score_for_longterm(&cq, closes);
+    inputs_from_quote_at(&cq, bars, &score, horizon, today, now)
+}
+
+/// `r` as of its last completed session at `now`: while the exchange trades,
+/// today's unfinished bar is dropped and the quote's price is the last
+/// completed close (the previous close, else the last completed bar), so the
+/// pillars that read a price or the closes score a completed session.
+pub fn completed_research(
+    r: &crate::research::Research,
+    now: DateTime<Utc>,
+) -> std::borrow::Cow<'_, crate::research::Research> {
+    if !session_live(&r.symbol, now) {
+        return std::borrow::Cow::Borrowed(r);
+    }
+    let mut c = r.clone();
+    let p = &mut c.prices;
+    let n = p.close.len();
+    let k = if p.dates.len() == n {
+        completed_bars(&r.symbol, &p.dates, now)
+    } else {
+        n
+    };
+    for v in [
+        &mut p.open,
+        &mut p.high,
+        &mut p.low,
+        &mut p.close,
+        &mut p.volume,
+        &mut p.adj_close,
+    ] {
+        v.truncate(v.len().saturating_sub(n - k));
+    }
+    p.dates.truncate(k);
+    c.quote.regular_market_price =
+        quote_close(&r.symbol, &r.quote, now).or_else(|| c.prices.close.last().copied());
+    // The quote's moving averages may include the live price: they are
+    // taken from the completed closes, or left out when there are too few
+    // completed closes to compute them.
+    c.quote.fifty_day_average = crate::technical::sma(&c.prices.close, 50);
+    c.quote.two_hundred_day_average = crate::technical::sma(&c.prices.close, 200);
+    c.quote.regular_market_change = None;
+    c.quote.regular_market_change_percent = None;
+    std::borrow::Cow::Owned(c)
+}
+
+// ---------------------------------------------------------------------------
 // Builders: from a research bundle (single stock) and from a plain quote
 // (portfolio, picks).
 
@@ -1276,6 +1486,16 @@ pub fn inputs_from_research(
     v: &crate::verdict::DecisionVerdict,
     horizon: Horizon,
     today: NaiveDate,
+) -> Inputs {
+    inputs_from_research_at(r, v, horizon, today, Utc::now())
+}
+
+fn inputs_from_research_at(
+    r: &crate::research::Research,
+    v: &crate::verdict::DecisionVerdict,
+    horizon: Horizon,
+    today: NaiveDate,
+    now: DateTime<Utc>,
 ) -> Inputs {
     let mut i = Inputs::new(&r.symbol, &v.currency, today);
     i.horizon = horizon;
@@ -1307,7 +1527,9 @@ pub fn inputs_from_research(
             .map(|p| p.name.to_string())
             .collect();
     }
-    i.composite = v.overall_score;
+    // Fixed documented weights: the profile re-weights the score shown, not
+    // the action.
+    i.composite = v.action_score;
     let pillar = |name: &str| {
         v.pillars
             .iter()
@@ -1331,20 +1553,26 @@ pub fn inputs_from_research(
     i.pe = r.fin.trailing_pe.or(r.quote.trailing_pe);
     i.pe_own_median = own_median_pe(r);
     i.pe_sector = r.quote.sector_pe;
-    i.tech = Technicals::from_bars(
-        &r.prices.close,
-        &r.prices.high,
-        &r.prices.low,
-        &r.prices.volume,
-    );
+    i.tech = completed_technicals(&r.symbol, &r.prices, now);
+    if i.tech.close.is_none() {
+        i.tech.close = quote_close(&r.symbol, &r.quote, now);
+    }
+    // While the session trades, the live price decides nothing: the price is
+    // the last completed close, or none (NO CALL) when there is no such close.
+    if session_live(&r.symbol, now) {
+        i.price = i.tech.close;
+    }
     if !(r.symbol.ends_with(".NS") || r.symbol.ends_with(".BO")) {
         i.tech.circuit_hits = None;
     }
+    // The quote's averages stand in for short histories only as of a
+    // completed session: while it trades they may include the live price.
+    let done = completed_research(r, now);
     if i.tech.sma200.is_none() {
-        i.tech.sma200 = r.quote.two_hundred_day_average;
+        i.tech.sma200 = done.quote.two_hundred_day_average;
     }
     if i.tech.sma50.is_none() {
-        i.tech.sma50 = r.quote.fifty_day_average;
+        i.tech.sma50 = done.quote.fifty_day_average;
     }
     i.next_earnings = r
         .calendar
@@ -1367,6 +1595,17 @@ pub fn inputs_from_quote(
     horizon: Horizon,
     today: NaiveDate,
 ) -> Inputs {
+    inputs_from_quote_at(q, bars, score, horizon, today, Utc::now())
+}
+
+pub(crate) fn inputs_from_quote_at(
+    q: &crate::api::Quote,
+    bars: &crate::research::Series,
+    score: &crate::longterm::LongTermScore,
+    horizon: Horizon,
+    today: NaiveDate,
+    now: DateTime<Utc>,
+) -> Inputs {
     let symbol = q.symbol.clone().unwrap_or_default();
     let currency = q.currency.clone().unwrap_or_else(|| "USD".into());
     let mut i = Inputs::new(&symbol, &currency, today);
@@ -1379,7 +1618,8 @@ pub fn inputs_from_quote(
             .as_deref()
             .is_some_and(|t| !t.eq_ignore_ascii_case("EQUITY"))
         && !fund_by_name(&symbol, q);
-    i.price = q.regular_market_price;
+    // A completed close only: while the session trades, the previous close.
+    i.price = quote_close(&symbol, q, now);
     let meta = crate::provenance::for_fundamentals(q);
     i.coverage = meta.coverage;
     i.missing = meta.missing.clone();
@@ -1407,7 +1647,16 @@ pub fn inputs_from_quote(
     i.is_financial = crate::provenance::is_financial(q);
     i.pe = q.trailing_pe;
     i.pe_sector = q.sector_pe;
-    i.tech = Technicals::from_bars(&bars.close, &bars.high, &bars.low, &bars.volume);
+    i.tech = completed_technicals(&symbol, bars, now);
+    // The quote's last completed close is at least as fresh as the bars
+    // (which may come from the cache), and never a live price. With no
+    // completed close in the quote, the last completed bar stands in; with
+    // neither, there is no price and the action is NO CALL.
+    if let Some(c) = i.price {
+        i.tech.close = Some(c);
+    } else {
+        i.price = i.tech.close;
+    }
     if !(symbol.ends_with(".NS") || symbol.ends_with(".BO")) {
         i.tech.circuit_hits = None;
     }
@@ -1831,6 +2080,303 @@ mod tests {
         check_action(&json(a));
         assert_action_well_formed(&a.render(""));
         assert_action_well_formed(&serde_json::json!({ "action": a }).to_string());
+    }
+
+    /// A UTC instant from an IST wall time.
+    fn ist(date: &str, hh: u32, mm: u32) -> DateTime<Utc> {
+        crate::clock::at(
+            crate::market::Market::In,
+            day(date),
+            chrono::NaiveTime::from_hms_opt(hh, mm, 0).unwrap(),
+        )
+    }
+
+    #[test]
+    fn fixed_texts_name_the_current_methodology() {
+        let tag = format!("methodology {METHODOLOGY}");
+        assert!(crate::checkup::DISCLAIMER.contains(&tag));
+        let doc = include_str!("../docs/methodology.md");
+        assert!(doc.contains(&format!("## Actions (methodology {METHODOLOGY})")));
+    }
+
+    #[test]
+    fn todays_bar_counts_only_once_the_session_has_closed() {
+        // 2026-11-27 is a Friday and an NSE trading day.
+        let dates = [day("2026-11-25"), day("2026-11-26"), day("2026-11-27")];
+        // 11:00 IST: today's bar is still trading, so it is not a close.
+        assert_eq!(
+            completed_bars("TCS.NS", &dates, ist("2026-11-27", 11, 0)),
+            2
+        );
+        assert!(session_live("TCS.NS", ist("2026-11-27", 11, 0)));
+        // 15:30 IST: the session is over, the bar is a daily close.
+        assert_eq!(
+            completed_bars("TCS.NS", &dates, ist("2026-11-27", 15, 30)),
+            3
+        );
+        assert!(!session_live("TCS.NS", ist("2026-11-27", 15, 30)));
+        // Before the open the last bar is yesterday's: all are complete.
+        assert_eq!(
+            completed_bars("TCS.NS", &dates[..2], ist("2026-11-27", 9, 0)),
+            2
+        );
+        assert!(!session_live("TCS.NS", ist("2026-11-27", 9, 0)));
+        // Round-the-clock instruments have no session to wait for.
+        assert_eq!(
+            completed_bars("BTC-USD", &dates, ist("2026-11-27", 11, 0)),
+            3
+        );
+    }
+
+    #[test]
+    fn a_holding_is_not_exited_on_an_intraday_dip() {
+        // Invalidation about ₹1,000; at 11:00 IST the live price is ₹990 but
+        // the last close was ₹1,012. A daily close decides: HOLD, not EXIT.
+        let n = 260;
+        let mut s = crate::research::Series::default();
+        let start = day("2025-11-10");
+        for k in 0..n {
+            let c = 800.0 + k as f64;
+            s.dates.push(start + Duration::days(k as i64));
+            s.open.push(c);
+            s.high.push(c + 4.0);
+            s.low.push(c - 4.0);
+            s.close.push(c);
+            s.volume.push(1.0e6);
+        }
+        // Make the last bar "today" (live) at 990.
+        *s.dates.last_mut().unwrap() = day("2026-11-27");
+        *s.close.last_mut().unwrap() = 990.0;
+        *s.high.last_mut().unwrap() = 1015.0;
+        *s.low.last_mut().unwrap() = 985.0;
+        let q = crate::api::Quote {
+            symbol: Some("GOOD.NS".into()),
+            currency: Some("INR".into()),
+            quote_type: Some("EQUITY".into()),
+            regular_market_price: Some(990.0),
+            regular_market_previous_close: Some(1058.0),
+            ..Default::default()
+        };
+        let score = crate::longterm::score_for_longterm(&q, None);
+        let live = ist("2026-11-27", 11, 0);
+        let i = inputs_from_quote_at(&q, &s, &score, Horizon::Long, day("2026-11-27"), live);
+        // The live bar is dropped and the close is yesterday's.
+        assert_eq!(i.tech.close, Some(1058.0));
+        assert_eq!(i.tech.high_close20, Some(1058.0));
+        // After the close the same bar is today's close.
+        let closed = ist("2026-11-27", 16, 0);
+        let q_closed = crate::api::Quote {
+            regular_market_price: Some(990.0),
+            ..q.clone()
+        };
+        let i2 = inputs_from_quote_at(
+            &q_closed,
+            &s,
+            &score,
+            Horizon::Long,
+            day("2026-11-27"),
+            closed,
+        );
+        assert_eq!(i2.tech.close, Some(990.0));
+
+        // The decision itself: a held stock with a ₹1,000 level.
+        let mut h = held(good(), 5.0, 800.0);
+        h.tech.high_close20 = Some(1040.0);
+        h.tech.atr14 = Some(16.0);
+        h.tech.close = Some(1012.0); // last daily close
+        h.price = Some(990.0); // live, below the level
+        let a = decide(&h);
+        assert_eq!(invalidation(&h), Some(1000.0));
+        assert_ne!(a.kind, Kind::Exit, "{a:?}");
+        check(&a);
+    }
+
+    #[test]
+    fn a_live_price_never_stands_in_for_a_missing_close() {
+        // 11:00 IST, the quote has a live price and no previous close, and
+        // there is no price history: no completed close, so NO CALL.
+        let q = crate::api::Quote {
+            symbol: Some("GOOD.NS".into()),
+            currency: Some("INR".into()),
+            quote_type: Some("EQUITY".into()),
+            regular_market_price: Some(90.0),
+            regular_market_change: Some(-10.0),
+            ..Default::default()
+        };
+        let live = ist("2026-11-27", 11, 0);
+        let cq = completed_quote(&q, live);
+        assert_eq!(cq.regular_market_price, None);
+        assert_eq!(cq.regular_market_change, None);
+        let score = crate::longterm::score_for_longterm(&cq, None);
+        let series = crate::research::Series::default();
+        let i = inputs_from_quote_at(&cq, &series, &score, Horizon::Long, day("2026-11-27"), live);
+        assert_eq!((i.price, i.tech.close), (None, None));
+        assert_eq!(decide(&i).kind, Kind::NoCall);
+        // After the close the last price is that session's close.
+        let closed = ist("2026-11-27", 16, 0);
+        assert_eq!(completed_quote(&q, closed).regular_market_price, Some(90.0));
+        let i = inputs_from_quote_at(
+            &q,
+            &series,
+            &score,
+            Horizon::Long,
+            day("2026-11-27"),
+            closed,
+        );
+        assert_eq!(i.price, Some(90.0));
+        // While trading, a completed bar stands in for a missing previous close.
+        let mut s = crate::research::Series::default();
+        for (k, c) in [100.0, 101.0, 102.0].iter().enumerate() {
+            s.dates.push(day("2026-11-24") + Duration::days(k as i64));
+            s.open.push(*c);
+            s.high.push(*c);
+            s.low.push(*c);
+            s.close.push(*c);
+            s.volume.push(1.0);
+        }
+        let i = inputs_from_quote_at(&cq, &s, &score, Horizon::Long, day("2026-11-27"), live);
+        assert_eq!((i.price, i.tech.close), (Some(102.0), Some(102.0)));
+    }
+
+    #[test]
+    fn a_completed_bar_prices_the_score_when_the_previous_close_is_missing() {
+        let q = crate::api::Quote {
+            symbol: Some("GOOD.NS".into()),
+            currency: Some("INR".into()),
+            quote_type: Some("EQUITY".into()),
+            regular_market_price: Some(90.0),
+            two_hundred_day_average: Some(80.0),
+            ..Default::default()
+        };
+        let mut s = crate::research::Series::default();
+        for (k, c) in [100.0, 101.0, 102.0, 95.0].iter().enumerate() {
+            // The last bar is today's, still trading.
+            s.dates.push(day("2026-11-24") + Duration::days(k as i64));
+            s.open.push(*c);
+            s.high.push(*c);
+            s.low.push(*c);
+            s.close.push(*c);
+            s.volume.push(1.0);
+        }
+        let live = ist("2026-11-27", 11, 0);
+        let i = completed_quote_inputs(&q, &s, Horizon::Long, day("2026-11-27"), live);
+        assert_eq!((i.price, i.tech.close), (Some(102.0), Some(102.0)));
+        // Scored on that price: the trend reads 102 against the 200-day 80.
+        let mut scored = q.clone();
+        scored.regular_market_price = Some(102.0);
+        let expect = crate::longterm::score_for_longterm(&scored, Some(&s.close[..3]));
+        assert_eq!(i.composite, expect.total());
+    }
+
+    #[test]
+    fn completed_research_drops_the_live_bar_and_price() {
+        let mut r = crate::research::Research {
+            symbol: "GOOD.NS".into(),
+            ..Default::default()
+        };
+        r.quote.regular_market_price = Some(110.0);
+        r.quote.regular_market_previous_close = Some(100.0);
+        for (k, c) in [98.0, 100.0, 110.0].iter().enumerate() {
+            r.prices
+                .dates
+                .push(day("2026-11-25") + Duration::days(k as i64));
+            r.prices.open.push(*c);
+            r.prices.high.push(*c);
+            r.prices.low.push(*c);
+            r.prices.close.push(*c);
+            r.prices.volume.push(1.0);
+        }
+        let c = completed_research(&r, ist("2026-11-27", 11, 0));
+        assert_eq!(c.price(), Some(100.0));
+        assert_eq!(c.prices.close, [98.0, 100.0]);
+        assert_eq!(c.prices.dates.len(), 2);
+        // After the close it is the bundle as fetched.
+        assert!(matches!(
+            completed_research(&r, ist("2026-11-27", 16, 0)),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn short_histories_take_no_live_average_while_trading() {
+        // 30 completed sessions: too few for either average.
+        let mut r = crate::research::Research {
+            symbol: "GOOD.NS".into(),
+            ..Default::default()
+        };
+        r.quote.regular_market_price = Some(110.0);
+        r.quote.regular_market_previous_close = Some(100.0);
+        r.quote.fifty_day_average = Some(104.0);
+        r.quote.two_hundred_day_average = Some(96.0);
+        for k in 0..31 {
+            let c = if k == 30 { 110.0 } else { 100.0 };
+            r.prices.dates.push(day("2026-10-28") + Duration::days(k));
+            r.prices.open.push(c);
+            r.prices.high.push(c);
+            r.prices.low.push(c);
+            r.prices.close.push(c);
+            r.prices.volume.push(1.0);
+        }
+        let live = ist("2026-11-27", 11, 0);
+        let c = completed_research(&r, live);
+        assert_eq!(
+            (c.quote.fifty_day_average, c.quote.two_hundred_day_average),
+            (None, None)
+        );
+        let v = crate::verdict::generate_verdict(&r, &[]);
+        let i = inputs_from_research_at(&r, &v, Horizon::Long, day("2026-11-27"), live);
+        assert_eq!((i.tech.sma50, i.tech.sma200), (None, None));
+        // After the close the quote's averages describe completed sessions.
+        let closed = ist("2026-11-27", 16, 0);
+        let i = inputs_from_research_at(&r, &v, Horizon::Long, day("2026-11-27"), closed);
+        assert_eq!((i.tech.sma50, i.tech.sma200), (Some(104.0), Some(96.0)));
+    }
+
+    #[test]
+    fn add_stops_at_the_risk_based_size() {
+        // Cap 12%, 1% risk per trade, price ₹500, invalidation ₹437.50: the
+        // largest position is 1 x 500 / 62.5 = 8%. At 10% there is no room.
+        let mut i = held(good(), 10.0, 300.0);
+        i.max_stock_weight = 12.0;
+        i.portfolio_value = Some(1_000_000.0);
+        i.price = Some(500.0);
+        i.tech.close = Some(500.0);
+        i.tech.high_close20 = Some(500.0);
+        i.tech.atr14 = Some(25.0);
+        i.tech.sma50 = Some(450.0);
+        i.tech.sma200 = Some(400.0);
+        let a = decide(&i);
+        assert_eq!(a.kind, Kind::Hold, "{a:?}");
+        assert!(
+            a.reasons
+                .iter()
+                .any(|r| r.contains("risk-based size (8.0%")),
+            "{:?}",
+            a.reasons
+        );
+        check(&a);
+        // Below it (6%), ADD with shares left to buy.
+        i.holding.as_mut().unwrap().weight_pct = Some(6.0);
+        i.holding.as_mut().unwrap().shares = 120.0;
+        let a = decide(&i);
+        assert_eq!(a.kind, Kind::Add, "{a:?}");
+        assert!(a.size_hint.unwrap().shares.unwrap() > 0.0);
+    }
+
+    #[test]
+    fn negative_debt_to_equity_is_negative_equity_not_low_debt() {
+        let mut i = good();
+        i.book_value = None;
+        i.debt_to_equity = Some(-3.0);
+        let a = decide(&i);
+        assert_eq!(a.kind, Kind::Avoid, "{a:?}");
+        assert_eq!(
+            a.reasons[0],
+            "Negative shareholders' equity (debt to equity below zero)"
+        );
+        // A known positive book value wins over a stray sign.
+        i.book_value = Some(100.0);
+        assert_ne!(decide(&i).kind, Kind::Avoid);
     }
 
     #[test]

@@ -31,8 +31,9 @@ pub(crate) struct Valuation {
     pub fx: Fx,
     pub off: OffMarket,
     /// 31 Jan 2018 prices (Section 112A grandfathering) for the symbols whose
-    /// old lots need one; only `tax_valuation` fills it.
-    pub fmv_2018: Vec<(String, f64)>,
+    /// old lots need one, put in each lot's share count; only
+    /// `tax_valuation` and the rebalancer fill it.
+    pub fmv_2018: crate::tax_export::Fmvs,
     /// Daily exchange rates into the base, to cost purchases, sales and
     /// dividends at the rate of their own day ([`Valuation::load_history`]).
     pub hist: crate::fx_history::FxHistory,
@@ -129,12 +130,10 @@ impl Valuation {
         chrono::DateTime::from_timestamp(t, 0).map(|d| d.date_naive())
     }
 
-    /// The 31 Jan 2018 price of `symbol`, when it was looked up and found.
-    pub fn fmv_2018(&self, symbol: &str) -> Option<f64> {
-        self.fmv_2018
-            .iter()
-            .find(|(s, _)| s == symbol)
-            .map(|(_, v)| *v)
+    /// The 31 Jan 2018 price of `symbol`, when it was looked up and found
+    /// (in that day's share count: convert it per lot).
+    pub fn fmv_2018(&self, symbol: &str) -> Option<&crate::tax_export::Fmv2018> {
+        self.fmv_2018.price(symbol)
     }
 
     /// How a holding outside Yahoo was priced (funds, SGBs).
@@ -518,7 +517,7 @@ impl Valuation {
             quotes,
             fx: Fx::new(market_currency(market)),
             off: OffMarket::default(),
-            fmv_2018: Vec::new(),
+            fmv_2018: Default::default(),
             hist: Default::default(),
         };
         let currencies = v.currencies(symbols);
@@ -1378,8 +1377,11 @@ pub async fn cmd_portfolio_show(market: Market, base: Option<&str>, fmt: Format)
     if !actions.is_empty() {
         println!(
             "  {}",
-            "Action: quote-based rules (methodology 2). `stockwise portfolio review` adds price history, look-through and tax notes."
-                .dimmed()
+            format!(
+                "Action: quote-based rules (methodology {}). `stockwise portfolio review` adds price history, look-through and tax notes.",
+                crate::action::METHODOLOGY
+            )
+            .dimmed()
         );
     }
     if let Some(note) = val.fx_note() {
@@ -2270,7 +2272,9 @@ pub async fn cmd_portfolio_sell(
     })?;
 
     let cur = cur.as_deref();
-    let which = if lots.is_empty() {
+    let which = if lots.is_empty() && sales.iter().any(|s| s.intraday) {
+        "the same day's buys first, as intraday, then the oldest lots".to_string()
+    } else if lots.is_empty() {
         "oldest lots first".to_string()
     } else {
         format!(
@@ -2305,7 +2309,7 @@ pub async fn cmd_portfolio_sell(
             format_price(s.sell_price, cur),
             format_price(s.buy_price, cur),
             signed_money(s.gain(), cur),
-            if long { "long-term" } else { "short-term" }.dimmed()
+            sale_term_label(s, long).dimmed()
         );
     }
     print_kv("Realized P&L", &signed_money(total, cur));
@@ -3958,18 +3962,40 @@ fn default_min_trade(base: &str) -> f64 {
     }
 }
 
+/// What [`plan_inputs`] gives the planner.
+pub(crate) struct PlanInputs {
+    pub(crate) inputs: Vec<HoldingInput>,
+    pub(crate) val: Valuation,
+    /// Holdings left out, with why.
+    pub(crate) excluded: Vec<String>,
+    /// Pending splits, bonuses and demergers, and old lots left without
+    /// their 31 Jan 2018 price.
+    pub(crate) warnings: Vec<String>,
+    /// The portfolio the inputs are built from: the recorded one with the
+    /// pending events its prices reflect applied (its sales too, for this
+    /// year's tax so far).
+    pub(crate) portfolio: Portfolio,
+}
+
 /// The planner's inputs: every held holding with a price, plus target
-/// symbols not held yet, with lots, tax treatment and fees. Returns the
-/// valuation and the holdings left out (with why).
+/// symbols not held yet, with lots, tax treatment and fees, with the
+/// valuation, the holdings left out (with why) and the warnings of the
+/// splits, bonuses and demergers the lots have not taken yet. Those are
+/// counted, as `portfolio` counts them: a split Yahoo already reports would
+/// otherwise halve the holding's weight.
 pub(crate) async fn plan_inputs(
     src: &impl views::DataSource,
-    portfolio: &Portfolio,
+    recorded: &Portfolio,
     configured: &std::collections::BTreeMap<String, f64>,
     market: Market,
     today: chrono::NaiveDate,
     sector_client: Option<&YahooClient>,
-) -> Result<(Vec<HoldingInput>, Valuation, Vec<String>)> {
+) -> Result<PlanInputs> {
     use crate::rebalance::{AssetClass, Fees, LotInput, classify, matches_symbol};
+    let mut pending = src.pending_splits(recorded).await;
+    // Every event applied first, so a demerger's new company is priced too.
+    let all_applied = pending.adjusted(recorded);
+    let portfolio = &all_applied;
     let mut symbols: Vec<String> = portfolio
         .holdings
         .iter()
@@ -4001,6 +4027,10 @@ pub(crate) async fn plan_inputs(
         }
     }
     let mut val = value_holdings(src, &symbols, market, None).await?;
+    // Then only the splits those prices already reflect.
+    pending.align_to_quotes(|s| val.priced_on(s));
+    let aligned = pending.adjusted(recorded);
+    let portfolio = &aligned;
     if src.yahoo().await.is_ok() {
         val.fmv_2018 = super::holdings::grandfathering_prices(portfolio).await;
     }
@@ -4059,6 +4089,12 @@ pub(crate) async fn plan_inputs(
             .and_then(|m| m.category.as_deref())
             .or_else(|| xray::default_etf_category(sym));
         let is_fund = offmarket::is_fund(sym);
+        // ELSS units cannot be redeemed for three years.
+        let elss = is_fund
+            && (val
+                .name(sym)
+                .is_some_and(|n| super::portfolio_analyze::is_elss(&n))
+                || category.is_some_and(super::portfolio_analyze::is_elss));
         let quote = val.quote(sym);
         let is_etf = !is_fund
             && (xray::is_known_etf(sym)
@@ -4108,6 +4144,8 @@ pub(crate) async fn plan_inputs(
                                 .zip(months)
                                 .and_then(|(b, m)| crate::sellpreview::long_term_from(b, m))
                         };
+                        // The 31 Jan 2018 price in this lot's share count.
+                        let fmv = fmv.and_then(|f| f.for_lot(l));
                         let mut unit =
                             crate::tax_export::lot_unit_cost(&l.date, long, l.price, price, fmv)
                                 * scale;
@@ -4133,11 +4171,28 @@ pub(crate) async fn plan_inputs(
                             unit_cost: unit,
                             long_term: long,
                             long_term_on,
+                            locked: elss && super::portfolio_analyze::elss_lot_locked(l, today),
+                            intraday: pf::nets_same_day(sym)
+                                && pf::bought_on(l, &today.to_string()),
                         }
                     })
                     .collect()
             })
             .unwrap_or_default();
+        // The order `portfolio sell` takes them in: an NSE/BSE share's lots
+        // bought today first (netted as intraday) when they are all in one
+        // account, then the oldest.
+        let lots = match holding {
+            Some(h) if pf::nets_same_day(sym) && pf::one_account(&h.lots) => {
+                let day = today.to_string();
+                let (same_day, rest): (Vec<_>, Vec<_>) = lots
+                    .into_iter()
+                    .zip(&h.lots)
+                    .partition(|(_, l)| pf::bought_on(l, &day));
+                same_day.into_iter().chain(rest).map(|(i, _)| i).collect()
+            }
+            _ => lots,
+        };
         let shares = holding.map_or(0.0, |h| h.shares);
         let fees = if crate::trade_charges::auto_applies(sym) {
             Fees::IndiaDelivery
@@ -4171,7 +4226,16 @@ pub(crate) async fn plan_inputs(
             excluded.push(format!("{sym} (target not held; no price found)"));
         }
     }
-    Ok((inputs, val, excluded))
+    // Pending splits (an Indian one may be a bonus, counted as a split
+    // here), and old lots left without their 31 Jan 2018 price.
+    let warnings = super::holdings::tax_warnings(&pending, &val);
+    Ok(PlanInputs {
+        inputs,
+        val,
+        excluded,
+        warnings,
+        portfolio: aligned,
+    })
 }
 
 /// Compute a rebalance plan using `src` (either live Yahoo or test fixtures).
@@ -4182,14 +4246,31 @@ pub(crate) async fn rebalance_plan(
     market: Market,
     sector_client: Option<&YahooClient>,
 ) -> Result<(crate::rebalance::RebalancePlan, Valuation)> {
+    let today = chrono::Local::now().date_naive();
+    rebalance_plan_on(src, portfolio, args, market, sector_client, today).await
+}
+
+/// [`rebalance_plan`] as of `today` (holding periods, lock-ins, this tax year).
+pub(crate) async fn rebalance_plan_on(
+    src: &impl views::DataSource,
+    portfolio: &Portfolio,
+    args: &RebalanceArgs,
+    market: Market,
+    sector_client: Option<&YahooClient>,
+    today: chrono::NaiveDate,
+) -> Result<(crate::rebalance::RebalancePlan, Valuation)> {
     let configured: std::collections::BTreeMap<String, f64> = if args.targets.is_empty() {
         portfolio.targets.clone()
     } else {
         args.targets.iter().cloned().collect()
     };
-    let today = chrono::Local::now().date_naive();
-    let (inputs, val, excluded) =
-        plan_inputs(src, portfolio, &configured, market, today, sector_client).await?;
+    let PlanInputs {
+        inputs,
+        val,
+        excluded,
+        warnings: pending,
+        portfolio: adjusted,
+    } = plan_inputs(src, portfolio, &configured, market, today, sector_client).await?;
 
     let prof = crate::config::effective_profile();
     let base = val.base().to_string();
@@ -4211,10 +4292,13 @@ pub(crate) async fn rebalance_plan(
     {
         o.tax = Some(crate::rebalance::TaxSetup {
             country,
-            realized: super::holdings::tax_report(country, portfolio, &val, today).realized,
+            // This year's sales as the inputs count them (a pending
+            // demerger lowers a sale's cost).
+            realized: super::holdings::tax_report(country, &adjusted, &val, today).realized,
         });
     }
     let mut plan = crate::rebalance::plan(&inputs, &configured, &o, &base)?;
+    plan.warnings.splice(0..0, pending);
     if !excluded.is_empty() {
         plan.warnings.insert(
             0,
@@ -4364,11 +4448,7 @@ fn print_rebalance(plan: &crate::rebalance::RebalancePlan) {
                     l.qty,
                     money(l.unit_cost),
                     signed_money(l.gain, cur),
-                    if l.long_term {
-                        "long-term"
-                    } else {
-                        "short-term"
-                    }
+                    slice_term_label(l)
                 )
                 .dimmed()
             );
@@ -4479,7 +4559,13 @@ pub(crate) async fn drift_report_for(
     sector_client: Option<&YahooClient>,
 ) -> Result<(crate::rebalance::DriftReport, Valuation)> {
     let today = chrono::Local::now().date_naive();
-    let (inputs, val, excluded) = plan_inputs(
+    let PlanInputs {
+        inputs,
+        val,
+        excluded,
+        warnings: pending,
+        ..
+    } = plan_inputs(
         src,
         portfolio,
         &portfolio.targets,
@@ -4495,6 +4581,7 @@ pub(crate) async fn drift_report_for(
         crate::rebalance::ABSOLUTE_BAND_PCT
     };
     let mut report = crate::rebalance::drift_report(&inputs, &portfolio.targets, band, val.base());
+    report.warnings.splice(0..0, pending);
     if !excluded.is_empty() {
         report.warnings.insert(
             0,
@@ -5205,9 +5292,63 @@ pub async fn cmd_portfolio_xray(
     Ok(())
 }
 
+/// The term a rebalance plan prints for a planned slice: intraday for an
+/// NSE/BSE lot bought today (speculative income, not a capital gain).
+fn slice_term_label(l: &crate::rebalance::LotSlice) -> &'static str {
+    if l.intraday {
+        "intraday"
+    } else if l.long_term {
+        "long-term"
+    } else {
+        "short-term"
+    }
+}
+
+/// The term `portfolio sell` prints for a recorded slice. Intraday is the
+/// Indian tax head for an NSE/BSE share bought and sold the same day
+/// (`Sale::is_intraday`, here limited to the symbols that net, as the sell
+/// preview is); a same-day US sale is short-term, as on Form 8949.
+fn sale_term_label(s: &pf::Sale, long: bool) -> &'static str {
+    if s.is_intraday() && pf::nets_same_day(&s.symbol) {
+        "intraday"
+    } else if long {
+        "long-term"
+    } else {
+        "short-term"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_planned_same_day_slice_reads_intraday() {
+        let slice = |intraday: bool, long_term: bool| crate::rebalance::LotSlice {
+            intraday,
+            long_term,
+            ..Default::default()
+        };
+        assert_eq!(slice_term_label(&slice(true, false)), "intraday");
+        assert_eq!(slice_term_label(&slice(false, false)), "short-term");
+        assert_eq!(slice_term_label(&slice(false, true)), "long-term");
+    }
+
+    #[test]
+    fn a_same_day_sale_is_intraday_only_for_an_indian_share() {
+        let mut p = pf::Portfolio::default();
+        p.add_lot("TCS.NS", pf::Lot::new(10.0, 3000.0, "2026-11-27", "manual"));
+        p.add_lot("AAPL", pf::Lot::new(10.0, 200.0, "2026-11-27", "manual"));
+        let tcs = p
+            .sell_fifo("TCS.NS", 5.0, 3050.0, "2026-11-27", "manual")
+            .unwrap();
+        let aapl = p
+            .sell_fifo("AAPL", 5.0, 210.0, "2026-11-27", "manual")
+            .unwrap();
+        assert_eq!(sale_term_label(&tcs[0], false), "intraday");
+        // A same-day US sale is short-term, as the preview and Form 8949 say.
+        assert_eq!(sale_term_label(&aapl[0], false), "short-term");
+    }
     use crate::api::{ChartData, Quote, SearchResult};
 
     /// A quote source that is always down.

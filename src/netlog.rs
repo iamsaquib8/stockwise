@@ -125,5 +125,12 @@ mod tests {
             "financialmodelingprep.com/api/v3/quote/AAPL"
         );
         assert_eq!(redact("not a url?token=x"), "not a url");
+        // Tokens in the query or the fragment never reach the log.
+        let logged =
+            redact("https://api.upstox.com/v2/login?access_token=TOK123&code=C0DE#id_token=X");
+        assert_eq!(logged, "api.upstox.com/v2/login");
+        assert!(!logged.contains("TOK123") && !logged.contains("C0DE"));
+        // Credentials in the authority part are not logged either.
+        assert_eq!(redact("https://user:pass@example.com/p"), "example.com/p");
     }
 }

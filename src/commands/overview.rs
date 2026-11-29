@@ -892,15 +892,22 @@ pub async fn cmd_markets(
         print_header(section.title);
         let width = if section.region == "Global" { 26 } else { 16 };
         for r in &section.rows {
-            if r.symbol == views::INDIA_10Y {
-                // A yield, not a price: no currency, no day change.
+            if views::is_yield(&r.symbol) {
+                // A yield, not a price: no currency; the day change in basis points.
+                let note = if r.symbol == views::INDIA_10Y {
+                    "CCIL / RBI benchmark (`stockwise bonds`)".to_string()
+                } else {
+                    r.change
+                        .map(|c| format!("{:+.0} bp today", c * 100.0))
+                        .unwrap_or_default()
+                };
                 println!(
                     "  {} {}  {}",
                     pad_end(&r.name, width).bold(),
                     r.price
                         .map_or_else(|| "N/A".dimmed().to_string(), |y| format!("{y:.2}%"))
                         .bold(),
-                    "CCIL / RBI benchmark (`stockwise bonds`)".dimmed()
+                    note.dimmed()
                 );
                 continue;
             }

@@ -124,45 +124,20 @@ pub async fn cmd_technical(
     let resolved = market::resolve_symbol(symbol, market);
     let client = YahooClient::new().await?;
 
-    let interval = period_to_interval(period);
+    // Daily bars over the whole period: the indicators below count sessions.
+    let interval = indicator_interval(period);
     let chart = client.get_chart(&resolved, period, interval).await?;
     let cur = chart.meta.as_ref().and_then(|m| m.currency.as_deref());
     let csym = market::currency_symbol(cur);
 
-    let closes: Vec<f64> = chart
-        .indicators
-        .quote
-        .first()
-        .and_then(|q| q.close.as_ref())
-        .map(|c| c.iter().filter_map(|v| *v).collect())
-        .unwrap_or_default();
-
-    let highs: Vec<f64> = chart
-        .indicators
-        .quote
-        .first()
-        .and_then(|q| q.high.as_ref())
-        .map(|c| c.iter().filter_map(|v| *v).collect())
-        .unwrap_or_default();
-
-    let lows: Vec<f64> = chart
-        .indicators
-        .quote
-        .first()
-        .and_then(|q| q.low.as_ref())
-        .map(|c| c.iter().filter_map(|v| *v).collect())
-        .unwrap_or_default();
-
-    let volumes: Vec<u64> = chart
-        .indicators
-        .quote
-        .first()
-        .and_then(|q| q.volume.as_ref())
-        .map(|c| c.iter().filter_map(|v| *v).collect())
-        .unwrap_or_default();
+    let (closes, highs, lows, volumes) = aligned_hlcv(&chart);
 
     if closes.len() < 30 {
-        bail!("Not enough price data for technical analysis — try a longer period, e.g. -p 6mo");
+        bail!(
+            "Not enough price data for technical analysis ({} {} bars, 30 needed) — try a longer period, e.g. -p 6mo",
+            closes.len(),
+            interval_words(interval)
+        );
     }
 
     let current = *closes.last().unwrap();
@@ -172,7 +147,17 @@ pub async fn cmd_technical(
         ));
     }
     print_header(&format!("Technical Analysis: {}", resolved));
-    println!("  Current Price: {}\n", format_price(current, cur).bold());
+    println!("  Current Price: {}", format_price(current, cur).bold());
+    println!(
+        "  {}\n",
+        format!(
+            "{} {} bars over {}",
+            closes.len(),
+            interval_words(interval),
+            period
+        )
+        .dimmed()
+    );
 
     // Moving Averages
     print_section("Moving Averages");
@@ -259,13 +244,19 @@ pub async fn cmd_technical(
         );
     }
 
-    // VWAP
+    // VWAP from the first bar of the period, not one session's.
     if let Some(vwap) = technical::vwap(&highs, &lows, &closes, &volumes) {
-        print_kv("VWAP", &format!("{}{:.2}", csym, vwap));
+        print_kv(
+            &format!("Anchored VWAP ({period})"),
+            &format!("{}{:.2}", csym, vwap),
+        );
     }
 
-    // Price chart (last 60 days) — braille line chart
-    print_section("Price Chart (60 days)");
+    // Price chart (last 60 bars) — braille line chart
+    print_section(&format!(
+        "Price Chart (last 60 {} bars)",
+        interval_words(interval)
+    ));
     let recent: Vec<f64> = if closes.len() > 60 {
         closes[closes.len() - 60..].to_vec()
     } else {
@@ -1331,33 +1322,14 @@ pub async fn cmd_stoploss(
     };
     let resolved = market::resolve_symbol(symbol, market);
     let client = YahooClient::new().await?;
+    // Daily bars, so "ATR (14)" is fourteen sessions whatever `-p` is.
     let chart = client
-        .get_chart(&resolved, period, period_to_interval(period))
+        .get_chart(&resolved, period, indicator_interval(period))
         .await?;
     let cur = chart.meta.as_ref().and_then(|m| m.currency.as_deref());
     let csym = market::currency_symbol(cur);
 
-    let highs: Vec<f64> = chart
-        .indicators
-        .quote
-        .first()
-        .and_then(|q| q.high.as_ref())
-        .map(|c| c.iter().filter_map(|v| *v).collect())
-        .unwrap_or_default();
-    let lows: Vec<f64> = chart
-        .indicators
-        .quote
-        .first()
-        .and_then(|q| q.low.as_ref())
-        .map(|c| c.iter().filter_map(|v| *v).collect())
-        .unwrap_or_default();
-    let closes: Vec<f64> = chart
-        .indicators
-        .quote
-        .first()
-        .and_then(|q| q.close.as_ref())
-        .map(|c| c.iter().filter_map(|v| *v).collect())
-        .unwrap_or_default();
+    let (closes, highs, lows, _) = aligned_hlcv(&chart);
     if closes.len() < 14 {
         bail!("Not enough price data — try a longer period with -p");
     }

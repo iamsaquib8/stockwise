@@ -1444,7 +1444,7 @@ pub fn parse_nse_filings(v: &Value) -> Vec<Headline> {
             };
             Some(Headline {
                 ts,
-                title,
+                title: crate::display::clean(&title).into_owned(),
                 summary: None,
                 publisher: "NSE filing".into(),
                 link: text(f, "attchmntFile"),
@@ -1535,7 +1535,11 @@ fn xml_unescape(s: &str) -> String {
         .replace("&#39;", "'")
         .replace("&nbsp;", " ")
         .trim()
-        .to_string()
+        .chars()
+        // Raw control bytes in a title or CDATA block (and a decoded ESC)
+        // must not reach the terminal.
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .collect()
 }
 
 fn between<'a>(s: &'a str, open: &str, close: &str) -> Option<&'a str> {

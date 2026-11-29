@@ -490,7 +490,7 @@ impl AlertWatcher {
         .await?;
         self.feed.succeeded();
         report_triggers(&pass.triggers, &mut self.state, market, &self.notifier).await;
-        crate::store::save(WATCH_STATE, &self.state, false)?;
+        crate::store::save(WATCH_STATE, &self.state)?;
         Ok(pass.triggers.len())
     }
 }
@@ -513,7 +513,7 @@ pub async fn cmd_alert_watch(interval: u64, once: bool, market: Market) -> Resul
             }
             report_triggers(&pass.triggers, &mut state, market, &notifier).await;
         }
-        crate::store::save(WATCH_STATE, &state, false)?;
+        crate::store::save(WATCH_STATE, &state)?;
         println!();
         return Ok(());
     }
@@ -554,7 +554,7 @@ pub async fn cmd_alert_watch(interval: u64, once: bool, market: Market) -> Resul
             Ok(pass) => {
                 feed.succeeded();
                 report_triggers(&pass.triggers, &mut state, market, &notifier).await;
-                if let Err(e) = crate::store::save(WATCH_STATE, &state, false) {
+                if let Err(e) = crate::store::save(WATCH_STATE, &state) {
                     eprintln!("  {} Could not save {}: {:#}", "!".yellow(), WATCH_STATE, e);
                 }
                 if pass.total == 0 {

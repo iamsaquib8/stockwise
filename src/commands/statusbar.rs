@@ -213,6 +213,9 @@ pub struct View {
     pub market_open: bool,
     /// Offset the "as of" time is shown in (the machine's local zone).
     pub tz: FixedOffset,
+    /// `--pct-only`: the portfolio shows its day change in percent only, never
+    /// an amount, for a bar on a shared or recorded screen.
+    pub pct_only: bool,
 }
 
 /// `+` or the true minus sign `−` (U+2212), which lines up in proportional fonts.
@@ -256,20 +259,27 @@ struct Piece {
 
 /// The line as pieces separated by ` · `; the first piece of each segment
 /// is the uncoloured label, the second the coloured change.
-fn segments(snap: &Snapshot) -> Vec<Vec<Piece>> {
+fn segments(snap: &Snapshot, view: &View) -> Vec<Vec<Piece>> {
     let mut out = Vec::new();
     if let Some(p) = &snap.portfolio {
         let dir = Direction::of(p.day_change_pct);
-        let cur = market::currency_symbol(Some(&p.currency));
-        let mut text = format!(
-            "{}{}{}",
-            cur,
-            sign(p.day_change),
-            compact_amount(p.day_change, &p.currency)
-        );
-        if let Some(pct) = p.day_change_pct {
-            text.push_str(&format!(" ({})", signed_pct(pct)));
-        }
+        let text = if view.pct_only {
+            p.day_change_pct
+                .map(signed_pct)
+                .unwrap_or_else(|| "—".into())
+        } else {
+            let cur = market::currency_symbol(Some(&p.currency));
+            let mut text = format!(
+                "{}{}{}",
+                cur,
+                sign(p.day_change),
+                compact_amount(p.day_change, &p.currency)
+            );
+            if let Some(pct) = p.day_change_pct {
+                text.push_str(&format!(" ({})", signed_pct(pct)));
+            }
+            text
+        };
         out.push(vec![
             Piece {
                 text: dir.arrow().to_string(),
@@ -330,7 +340,7 @@ fn empty_text(snap: &Snapshot) -> &'static str {
 
 /// The plain line: no colour codes.
 fn plain_line(snap: &Snapshot, view: &View) -> String {
-    let segs = segments(snap);
+    let segs = segments(snap, view);
     let mut line = if segs.is_empty() {
         empty_text(snap).to_string()
     } else {
@@ -356,7 +366,7 @@ fn tmux_escape(s: &str) -> String {
 }
 
 fn tmux_line(snap: &Snapshot, view: &View) -> String {
-    let segs = segments(snap);
+    let segs = segments(snap, view);
     let mut line = if segs.is_empty() {
         tmux_escape(empty_text(snap))
     } else {
@@ -394,19 +404,27 @@ fn pango_escape(s: &str) -> String {
 fn tooltip(snap: &Snapshot, view: &View) -> String {
     let mut lines = Vec::new();
     if let Some(p) = &snap.portfolio {
-        let mut day = format!(
-            "{}{}",
-            sign(p.day_change),
-            format_price(p.day_change.abs(), Some(&p.currency))
-        );
-        if let Some(pct) = p.day_change_pct {
-            day.push_str(&format!(" ({})", signed_pct(pct)));
+        if view.pct_only {
+            let pct = p
+                .day_change_pct
+                .map(signed_pct)
+                .unwrap_or_else(|| "—".into());
+            lines.push(format!("Portfolio day {pct}"));
+        } else {
+            let mut day = format!(
+                "{}{}",
+                sign(p.day_change),
+                format_price(p.day_change.abs(), Some(&p.currency))
+            );
+            if let Some(pct) = p.day_change_pct {
+                day.push_str(&format!(" ({})", signed_pct(pct)));
+            }
+            lines.push(format!(
+                "Portfolio {} · day {}",
+                format_price(p.value, Some(&p.currency)),
+                day
+            ));
         }
-        lines.push(format!(
-            "Portfolio {} · day {}",
-            format_price(p.value, Some(&p.currency)),
-            day
-        ));
     }
     for r in &snap.rows {
         let price = r
@@ -450,7 +468,8 @@ struct JsonOut<'a> {
     market_open: bool,
     class: &'static str,
     error: Option<&'a str>,
-    portfolio: Option<&'a PortfolioLine>,
+    /// The portfolio line; with `--pct-only`, its currency and percent only.
+    portfolio: Option<serde_json::Value>,
     rows: &'a [Row],
 }
 
@@ -497,7 +516,16 @@ pub fn render(snap: &Snapshot, format: StatusbarFormat, view: &View) -> String {
             market_open: view.market_open,
             class: class(snap, view),
             error: snap.error.as_deref(),
-            portfolio: snap.portfolio.as_ref(),
+            portfolio: snap.portfolio.as_ref().map(|p| {
+                if view.pct_only {
+                    serde_json::json!({
+                        "currency": p.currency,
+                        "day_change_pct": p.day_change_pct,
+                    })
+                } else {
+                    serde_json::to_value(p).unwrap_or_default()
+                }
+            }),
             rows: &snap.rows,
         })
         .unwrap_or_else(|_| "{}".into()),
@@ -695,7 +723,7 @@ fn save_entry(path: Option<&std::path::Path>, key: &str, snap: &Snapshot, now: D
             .is_some_and(|t| (now - t).num_seconds() < PRUNE_SECS)
     });
     cache.entries.insert(key.to_string(), snap.clone());
-    let _ = crate::store::save_to(path, &cache, false);
+    let _ = crate::store::save_to(path, &cache);
 }
 
 /// `statusbar`: print one line in `format`. Never fails for want of data or
@@ -706,6 +734,7 @@ pub async fn cmd_statusbar(
     symbols: &[String],
     max: usize,
     refresh_secs: u64,
+    pct_only: bool,
 ) -> Result<()> {
     let mut wanted: Vec<String> = Vec::new();
     for s in resolve_symbols(
@@ -767,6 +796,7 @@ pub async fn cmd_statusbar(
         stale: is_stale(&snap, &state, refresh_secs),
         market_open: state.open,
         tz: *chrono::Local::now().offset(),
+        pct_only,
     };
     println!("{}", render(&snap, format, &view));
     Ok(())
@@ -815,7 +845,36 @@ mod tests {
             stale,
             market_open: true,
             tz: FixedOffset::east_opt(5 * 3600 + 1800).unwrap(),
+            pct_only: false,
         }
+    }
+
+    #[test]
+    fn pct_only_never_shows_an_amount() {
+        let v = View {
+            pct_only: true,
+            ..view(false)
+        };
+        let line = render(&snapshot(), StatusbarFormat::Starship, &v);
+        assert_eq!(line, "▲ +0.8% · RELIANCE +1.2% · TCS \u{2212}0.4%");
+        for f in [
+            StatusbarFormat::Tmux,
+            StatusbarFormat::Waybar,
+            StatusbarFormat::Sketchybar,
+            StatusbarFormat::Json,
+        ] {
+            let out = render(&snapshot(), f, &v);
+            // Market prices of the rows may show; the portfolio's amounts never.
+            assert!(
+                !out.contains("12.3k") && !out.contains("Portfolio ₹"),
+                "{f:?}: {out}"
+            );
+        }
+        let json: serde_json::Value =
+            serde_json::from_str(&render(&snapshot(), StatusbarFormat::Json, &v)).unwrap();
+        assert!(json["portfolio"]["value"].is_null());
+        assert!(json["portfolio"]["day_change"].is_null());
+        assert!(json["portfolio"]["day_change_pct"].is_number());
     }
 
     #[test]

@@ -297,12 +297,22 @@ pub struct IssueStructure {
 /// reported data, not a call from StockWise.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StreetBuzz {
+    /// Median GMP of the headlines in rupees, and in percent of the upper
+    /// band. Kept exact (a −0.04% median stays negative for the gate) and
+    /// rounded to one decimal on output.
+    #[serde(serialize_with = "serialize_opt_round1")]
     pub gmp_inr: Option<f64>,
+    #[serde(serialize_with = "serialize_opt_round1")]
     pub gmp_pct: Option<f64>,
     /// Headlines the GMP figure was read from. The negative-GMP gate needs
     /// two or more.
     #[serde(default)]
     pub gmp_readings: usize,
+    /// Of those, the headlines with a negative figure. The negative-GMP gate
+    /// needs two or more (two headlines that agree), not only a negative
+    /// median.
+    #[serde(default)]
+    pub gmp_negative_readings: usize,
     #[serde(alias = "subscribe_mentions")]
     pub positive_headlines: usize,
     #[serde(alias = "avoid_mentions")]
@@ -313,6 +323,16 @@ pub struct StreetBuzz {
     /// counted above but not repeated here.
     pub headlines: Vec<IpoHeadline>,
     pub caveat: String,
+}
+
+fn serialize_opt_round1<S: serde::Serializer>(
+    v: &Option<f64>,
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    match v {
+        Some(n) => s.serialize_some(&round(*n, 1)),
+        None => s.serialize_none(),
+    }
 }
 
 /// SEBI allotment odds by application category, and what the `--capital`
@@ -1310,6 +1330,7 @@ pub fn decide_row(
         &ctx.peers,
     );
     i.gmp_pct = buzz.gmp_pct.filter(|_| buzz.gmp_readings >= 2);
+    i.gmp_negative_readings = buzz.gmp_negative_readings;
     i.regime_pct = regime.weighted_median_listing_pct;
     (verdict::decide(&i, model), i.valuation)
 }
@@ -2318,6 +2339,7 @@ pub fn build_allotment_optimizer(
 
 pub fn parse_street_buzz(rss_xml: &str, cap_price: Option<f64>) -> StreetBuzz {
     let raw = parse_rss_headlines_raw(rss_xml, 8);
+    let band = cap_price.filter(|c| *c > 0.0);
     let mut gmp_pcts = Vec::new();
     let mut gmp_inrs = Vec::new();
     let mut positive_headlines = 0usize;
@@ -2341,35 +2363,37 @@ pub fn parse_street_buzz(rss_xml: &str, cap_price: Option<f64>) -> StreetBuzz {
             neutral_headlines += 1;
         }
         if lc.contains("gmp") || lc.contains("grey market") {
+            // One reading per headline in each unit: its percent figure (or
+            // its rupee figure over the upper band), its rupee figure (or its
+            // percent of the band). A headline with both counts once.
             let (inr_opt, pct_opt) = extract_gmp_from_headline(&h.title, cap_price);
-            if let Some(r) = inr_opt {
-                gmp_inrs.push(r);
-            }
-            if let Some(p) = pct_opt {
+            if let Some(p) = pct_opt.or_else(|| inr_opt.zip(band).map(|(r, c)| r * 100.0 / c)) {
                 gmp_pcts.push(p);
+            }
+            if let Some(r) = inr_opt.or_else(|| pct_opt.zip(band).map(|(p, c)| c * p / 100.0)) {
+                gmp_inrs.push(r);
             }
         }
     }
 
-    let gmp_readings = if !gmp_pcts.is_empty() {
-        gmp_pcts.len()
+    // The median and the negative count use the same readings, at full
+    // precision: in percent of the band when there are any, else (no band
+    // to convert rupees with) the rupee ones.
+    let read = if !gmp_pcts.is_empty() {
+        &gmp_pcts
     } else {
-        gmp_inrs.len()
+        &gmp_inrs
     };
-    let gmp_pct = median_opt(&mut gmp_pcts);
-    let gmp_inr = median_opt(&mut gmp_inrs).or_else(|| match (gmp_pct, cap_price) {
-        (Some(p), Some(cap)) => Some(round(cap * p / 100.0, 1)),
-        _ => None,
-    });
-    let gmp_pct = gmp_pct.or_else(|| match (gmp_inr, cap_price) {
-        (Some(r), Some(cap)) if cap > 0.0 => Some(round(r / cap * 100.0, 1)),
-        _ => None,
-    });
+    let gmp_readings = read.len();
+    let gmp_negative_readings = read.iter().filter(|v| **v < 0.0).count();
+    let gmp_pct = exact_median(&mut gmp_pcts);
+    let gmp_inr = exact_median(&mut gmp_inrs);
 
     StreetBuzz {
         gmp_inr,
         gmp_pct,
         gmp_readings,
+        gmp_negative_readings,
         positive_headlines,
         negative_headlines,
         neutral_headlines,
@@ -2408,7 +2432,7 @@ fn extract_gmp_from_headline(title: &str, cap_price: Option<f64>) -> (Option<f64
         if let Some(n) = number_before(&window[..idx])
             && n <= 300.0
         {
-            pct_val = Some(round(n * sign, 1));
+            pct_val = Some(n * sign);
             break;
         }
     }
@@ -2420,7 +2444,7 @@ fn extract_gmp_from_headline(title: &str, cap_price: Option<f64>) -> (Option<f64
             if let Some(n) = first_f64_in_text(after)
                 && cap_price.is_none_or(|c| n <= c * 2.5)
             {
-                inr_val = Some(round(n * sign, 1));
+                inr_val = Some(n * sign);
                 break;
             }
         }
@@ -2909,6 +2933,20 @@ fn first_f64_in_text(s: &str) -> Option<f64> {
 
 fn number_before(s: &str) -> Option<f64> {
     extract_all_numbers(s).into_iter().last()
+}
+
+/// The median of `vals`, unrounded.
+fn exact_median(vals: &mut [f64]) -> Option<f64> {
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(f64::total_cmp);
+    let mid = vals.len() / 2;
+    Some(if vals.len().is_multiple_of(2) {
+        (vals[mid - 1] + vals[mid]) / 2.0
+    } else {
+        vals[mid]
+    })
 }
 
 fn median_opt(vals: &mut [f64]) -> Option<f64> {
@@ -3512,6 +3550,184 @@ mod tests {
                 verdict::Kind::Apply | verdict::Kind::ApplySellOnListing
             ),
             "{v:?}"
+        );
+    }
+
+    /// The negative-GMP gate needs two headlines that agree: one negative
+    /// reading among two (median below zero) is not a red flag.
+    #[test]
+    fn one_negative_gmp_headline_does_not_fire_the_gate() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
+        let board = fixture_board(BoardFilter::All, 10);
+        let mut row = board.ongoing[0].clone();
+        row.close_date = Some(today);
+        let mut a = fixture_analysis("BCSSL", None, None).unwrap();
+        a.structure.fresh_pct = Some(100.0);
+        a.subscription.qib_x = Some(80.0);
+        a.subscription.nii_x = Some(50.0);
+        a.subscription.retail_x = Some(25.0);
+        let ctx = RowContext {
+            rhp: Some(verdict::RhpFigures {
+                pre_issue_shares: Some(50_000_000.0),
+                pat_cr: vec![100.0],
+                revenue_cr: vec![500.0, 600.0],
+                promoter_post_pct: Some(60.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let model = crate::ipo_model::testing::model();
+        let rss = |titles: &[&str]| {
+            let items: String = titles
+                .iter()
+                .map(|t| format!("<item><title>{t} - Mint</title></item>"))
+                .collect();
+            format!("<rss><channel>{items}</channel></rss>")
+        };
+        let decide = |buzz: &StreetBuzz| {
+            decide_row(
+                &row,
+                &a.structure,
+                &a.subscription,
+                buzz,
+                &board.regime,
+                &ctx,
+                Some(&model),
+                today,
+                15,
+            )
+            .0
+        };
+
+        let split = parse_street_buzz(
+            &rss(&[
+                "Acme IPO GMP falls to -6%",
+                "Acme IPO: GMP at 2% on day two",
+            ]),
+            Some(100.0),
+        );
+        assert_eq!((split.gmp_pct, split.gmp_readings), (Some(-2.0), 2));
+        assert_eq!(split.gmp_negative_readings, 1);
+        let v = decide(&split);
+        assert!(v.gates.iter().all(|g| !g.contains("Grey market")), "{v:?}");
+        assert!(
+            matches!(
+                v.kind,
+                verdict::Kind::Apply | verdict::Kind::ApplySellOnListing
+            ),
+            "{v:?}"
+        );
+
+        let agree = parse_street_buzz(
+            &rss(&[
+                "Acme IPO GMP falls to -6%",
+                "Acme IPO: GMP at -2% on day two",
+            ]),
+            Some(100.0),
+        );
+        assert_eq!(agree.gmp_negative_readings, 2);
+        let v = decide(&agree);
+        assert_eq!(v.kind, verdict::Kind::Avoid, "{v:?}");
+        assert!(v.reasons[0].contains("Grey market"), "{v:?}");
+        verdict::testing::check_verdict(&serde_json::to_value(&v).unwrap());
+
+        // One reading per headline, in percent of the upper band: a
+        // rupee-only headline counts (−₹2 on ₹100 is −2%), so two of three
+        // headlines are negative.
+        let rupee = parse_street_buzz(
+            &rss(&[
+                "Acme IPO GMP falls to -6%",
+                "Acme IPO: GMP at 2% on day two",
+                "Acme IPO GMP is Rs -2 today",
+            ]),
+            Some(100.0),
+        );
+        assert_eq!(
+            (rupee.gmp_readings, rupee.gmp_negative_readings),
+            (3, 2),
+            "{rupee:?}"
+        );
+        assert_eq!((rupee.gmp_pct, rupee.gmp_inr), (Some(-2.0), Some(-2.0)));
+        assert_eq!(decide(&rupee).kind, verdict::Kind::Avoid);
+        // A headline with both units is one reading, not two.
+        let both = parse_street_buzz(
+            &rss(&[
+                "Acme IPO GMP falls to -6% (Rs -6)",
+                "Acme IPO: GMP at 2% on day two",
+            ]),
+            Some(100.0),
+        );
+        assert_eq!(
+            (both.gmp_readings, both.gmp_negative_readings),
+            (2, 1),
+            "{both:?}"
+        );
+        assert_ne!(decide(&both).kind, verdict::Kind::Avoid);
+    }
+
+    /// Small figures keep their sign until after the gate: −0.04% and
+    /// −0.03% are two negative headlines; a 0% one is not negative.
+    #[test]
+    fn small_negative_gmp_readings_keep_their_sign() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
+        let board = fixture_board(BoardFilter::All, 10);
+        let mut row = board.ongoing[0].clone();
+        row.close_date = Some(today);
+        let mut a = fixture_analysis("BCSSL", None, None).unwrap();
+        a.structure.fresh_pct = Some(100.0);
+        a.subscription.qib_x = Some(80.0);
+        a.subscription.nii_x = Some(50.0);
+        a.subscription.retail_x = Some(25.0);
+        let ctx = RowContext {
+            rhp: Some(verdict::RhpFigures {
+                pre_issue_shares: Some(50_000_000.0),
+                pat_cr: vec![100.0],
+                revenue_cr: vec![500.0, 600.0],
+                promoter_post_pct: Some(60.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let model = crate::ipo_model::testing::model();
+        let rss = |titles: &[&str]| {
+            let items: String = titles
+                .iter()
+                .map(|t| format!("<item><title>{t} - Mint</title></item>"))
+                .collect();
+            format!("<rss><channel>{items}</channel></rss>")
+        };
+        let small = parse_street_buzz(
+            &rss(&[
+                "Acme IPO GMP slips to -0.04%",
+                "Acme IPO: GMP at -0.03% now",
+                "Acme IPO GMP flat at minus 0%",
+            ]),
+            Some(100.0),
+        );
+        assert_eq!(
+            (small.gmp_readings, small.gmp_negative_readings),
+            (3, 2),
+            "{small:?}"
+        );
+        assert!(small.gmp_pct.is_some_and(|p| p < 0.0), "{small:?}");
+        let (v, _) = decide_row(
+            &row,
+            &a.structure,
+            &a.subscription,
+            &small,
+            &board.regime,
+            &ctx,
+            Some(&model),
+            today,
+            15,
+        );
+        assert_eq!(v.kind, verdict::Kind::Avoid, "{v:?}");
+        // The figures shown are rounded to one decimal.
+        let third = parse_street_buzz(&rss(&["Acme IPO GMP is Rs 10 today"]), Some(30.0));
+        let json = serde_json::to_value(&third).unwrap();
+        assert_eq!(
+            (json["gmp_pct"].as_f64(), json["gmp_inr"].as_f64()),
+            (Some(33.3), Some(10.0))
         );
     }
 

@@ -1,0 +1,21 @@
+{
+  // Try StockWise in GitHub Codespaces without installing anything:
+  // the latest release binary is installed on create, and STOCKWISE_HOME
+  // points at a copy of the sample portfolio (four Indian and two US stocks).
+  // Contributors can also build here: the image has the Rust toolchain.
+  "name": "StockWise",
+  "image": "mcr.microsoft.com/devcontainers/rust:1-bookworm",
+  "containerEnv": {
+    "STOCKWISE_HOME": "/home/vscode/.stockwise-demo"
+  },
+  "postCreateCommand": "mkdir -p \"$STOCKWISE_HOME\" && cp examples/sample-portfolio/sample-portfolio.json \"$STOCKWISE_HOME/portfolio.json\" && curl -fsSL https://raw.githubusercontent.com/iamsaquib8/stockwise/main/install.sh | sh",
+  "postAttachCommand": "echo 'Try: stockwise doctor · stockwise portfolio · stockwise portfolio review · stockwise quote RELIANCE'",
+  "remoteEnv": {
+    "PATH": "${containerEnv:PATH}:/home/vscode/.local/bin"
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": ["rust-lang.rust-analyzer", "tamasfe.even-better-toml"]
+    }
+  }
+}

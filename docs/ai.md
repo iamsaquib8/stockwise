@@ -344,7 +344,7 @@ Tools that take tickers accept `market` (`in`, `us`, `crypto`, `fx`,
 | `goal_emergency` | Emergency reserve size against your liquid money, and the build-up plan | `goal emergency --json` |
 | `fit_check` | Whether a stock fits **your own** rules: `yes`, `no` or `unclear`, with each rule passed, failed or unknown (weight of one stock and small caps against your profile, risk tier against your risk level, P/E and ROE limits from your note). It checks your rules; the action comes from `stock_action` | — |
 | `changes_list` | The changes assistants made, newest first, with their undo command | `undo --list` |
-| `picks_review` | How past `picks` lists did since each stock was first listed, against the benchmark's total return (`since`, `horizon`) | `picks review --json` |
+| `picks_review` | How past `picks` lists did since each stock was first listed, against the benchmark's total return (`since`, `horizon`, `top`); unpriced picks are named and count as not risen | `picks review --json` |
 | `verdicts` | The 6-pillar scores of up to 25 tickers in one call, compact, with `low_coverage` under 60% | `verdict --json`, per ticker |
 | `bonds_yields` / `bonds_list` / `bonds_calc` | India's G-sec and T-bill yields by tenor; RBI's list of outstanding securities; price ↔ yield, accrued interest and duration | `bonds yields` / `bonds list` / `bonds calc` |
 | `commodity` | Gold and silver spot, futures, ETFs and SGBs | `commodity --json` |

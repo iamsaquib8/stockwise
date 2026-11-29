@@ -1473,6 +1473,33 @@ fn dollars(c: i64) -> f64 {
     c as f64 / 100.0
 }
 
+/// A sale's proceeds and cost basis in whole cents of the tax currency
+/// (`scale` from the sale's), as its Form 8949 rows show them: each total
+/// rounded once with its charges (proceeds net of the sale's own, the basis
+/// with the purchase's), then split between `parts` (share counts that add
+/// up to the sale) by running share count, so the parts add up exactly.
+/// One `(proceeds, cost)` per part.
+pub fn sale_part_cents(s: &crate::portfolio::Sale, parts: &[f64], scale: f64) -> Vec<(i64, i64)> {
+    let proceeds_total = cents((s.qty * s.sell_price - s.sell_charges()) * scale);
+    let cost_total = cents((s.qty * s.buy_price + s.buy_charges()) * scale);
+    let (mut done_qty, mut done_proceeds, mut done_cost) = (0.0, 0, 0);
+    let mut out = Vec::with_capacity(parts.len());
+    for (n, qty) in parts.iter().enumerate() {
+        done_qty += qty;
+        let share = |total: i64| {
+            if n + 1 == parts.len() || s.qty <= 0.0 {
+                total
+            } else {
+                (total as f64 * done_qty / s.qty).round() as i64
+            }
+        };
+        let (upto_proceeds, upto_cost) = (share(proceeds_total), share(cost_total));
+        out.push((upto_proceeds - done_proceeds, upto_cost - done_cost));
+        (done_proceeds, done_cost) = (upto_proceeds, upto_cost);
+    }
+    out
+}
+
 /// Wash sales among `sales` (IRS Publication 550): a sale at a loss is a wash
 /// sale when shares of the same symbol were bought within 30 days before or
 /// after it. Purchases counted are the open lots in `holdings` and the buy
@@ -1575,9 +1602,14 @@ pub fn wash_sales(
         };
         // Parts only split on other sales (a sale's own buy side is the
         // same purchase), so this sale's parts stay put while it is matched.
+        // Each part's proceeds and basis in the cents its Form 8949 row
+        // shows (charges included), so the loss is the row's.
+        let qtys: Vec<f64> = parts[i].iter().map(|p| p.qty).collect();
+        let row_cents = sale_part_cents(s, &qtys, 1.0);
         for p in 0..parts[i].len() {
             let part = parts[i][p].clone();
-            let loss_cents = cents(part.qty * (s.buy_price - s.sell_price)) + part.basis_cents;
+            let (proceeds_cents, cost_cents) = row_cents[p];
+            let loss_cents = cost_cents - proceeds_cents + part.basis_cents;
             if loss_cents <= 0 || part.qty <= 0.0 {
                 continue;
             }
@@ -2359,6 +2391,22 @@ mod tests {
                 added_at: String::new(),
                 lots,
             }
+        }
+
+        #[test]
+        fn a_sales_charge_is_counted_once_across_its_parts() {
+            // A: 1 X bought at 30, sold at 20 on 2025-03-01 (loss $10). B: 2 X
+            // bought 2025-03-05 at 10 (one replaces A's share, so B has two
+            // parts), sold at 10 on 2025-05-01 with a $0.01 charge, and 2
+            // bought back 2025-05-10. B's loss is the $10 carried over plus
+            // the one cent of charge: $10.01, not a cent per part.
+            let a = sale("X", 1.0, ("2025-01-02", 30.0), ("2025-03-01", 20.0));
+            let mut b = sale("X", 2.0, ("2025-03-05", 10.0), ("2025-05-01", 10.0));
+            b.charges = Some(0.01);
+            let holdings = [held("X", &[(2.0, 10.0, "2025-05-10")])];
+            let w = wash_sales(&[a, b], &holdings).washes;
+            let of_b: f64 = w.iter().filter(|w| w.sale == 1).map(|w| w.disallowed).sum();
+            assert!((of_b - 10.01).abs() < 1e-9, "{of_b} from {w:?}");
         }
 
         #[test]

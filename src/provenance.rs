@@ -8,7 +8,7 @@
 //! Text output ends with one line built by [`Meta::footer`]:
 //!
 //! ```text
-//! Sources: Yahoo Finance, SEC EDGAR · as of 2026-11-21 15:30 · missing: ROE, D/E
+//! Sources: Yahoo Finance, SEC EDGAR · as of 2026-11-21 15:30 · missing: ROE, D/E (key-data coverage 75%)
 //! ```
 //!
 //! `--json` output has the same data as a `meta` object. A later rule layer
@@ -135,7 +135,7 @@ impl Meta {
     }
 
     /// The shared one-line footer:
-    /// `Sources: Yahoo Finance, SEC EDGAR · as of 2026-11-21 15:30 · missing: ROE, D/E`.
+    /// `Sources: Yahoo Finance, SEC EDGAR · as of 2026-11-21 15:30 · missing: ROE, D/E (key-data coverage 75%)`.
     /// Parts without data are left out; `as_of` is shown in local time.
     pub fn footer(&self) -> String {
         let sources = if self.sources.is_empty() {
@@ -151,7 +151,12 @@ impl Meta {
             parts.push(format!("price history to {d}"));
         }
         if !self.missing.is_empty() {
-            parts.push(format!("missing: {}", self.missing.join(", ")));
+            // The coverage figure the actions' 60% NO CALL rule reads.
+            parts.push(format!(
+                "missing: {} (key-data coverage {:.0}%)",
+                self.missing.join(", "),
+                self.coverage
+            ));
         }
         parts.join(" · ")
     }
@@ -435,7 +440,7 @@ mod tests {
         m.set_fields(&[(F_PE, true), (F_ROE, true), (F_DE, false), (F_BETA, false)]);
         assert_eq!(
             m.footer(),
-            "Sources: Yahoo Finance, SEC EDGAR · as of 2026-11-21 · missing: D/E, beta"
+            "Sources: Yahoo Finance, SEC EDGAR · as of 2026-11-21 · missing: D/E, beta (key-data coverage 50%)"
         );
         assert_eq!(m.coverage, 50.0);
         assert_eq!(m.field_sources.get(F_ROE).map(String::as_str), Some(EDGAR));

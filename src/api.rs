@@ -131,6 +131,22 @@ fn is_daily_or_longer(interval: &str) -> bool {
     matches!(interval, "1d" | "5d" | "1wk" | "1mo" | "3mo")
 }
 
+/// Name a split-like jump left in `chart` after adjusting it (`what`:
+/// "Bars", "Cached bars"): it may be a split or bonus no corporate-action
+/// list covered.
+fn name_split_like_jump(chart: &mut ChartData, what: &str, jump: Option<(chrono::NaiveDate, f64)>) {
+    if let Some((day, ratio)) = jump {
+        chart
+            .meta
+            .get_or_insert_with(ChartMeta::default)
+            .warnings
+            .push(format!(
+                "{what} change {:+.0}% on {day}: the bars before it may predate a split or bonus and not be adjusted.",
+                (ratio - 1.0) * 100.0
+            ));
+    }
+}
+
 /// A Yahoo-shaped chart from bars kept in `cache.db`.
 fn chart_from_bars(symbol: &str, bars: &[crate::db::Bar]) -> ChartData {
     ChartData {
@@ -156,6 +172,47 @@ fn chart_from_bars(symbol: &str, bars: &[crate::db::Bar]) -> ChartData {
         },
         events: None,
     }
+}
+
+/// How old a cached chart response can be: the longest an HTTP response is
+/// kept and reused.
+const MAX_RESPONSE_AGE: chrono::Duration = chrono::Duration::hours(1);
+
+/// The bars safe to keep: daily bars of sessions before the session date in
+/// force when the response's data was observed. Each bar is dated in the
+/// exchange's own time zone (a 10:00 AEDT open is the previous UTC day).
+/// "Observed" is the response's last trade time (`regularMarketTime`), or,
+/// without one, an hour before `now`, the oldest a reused response can be:
+/// a response fetched before a session ended never stores that session's
+/// bar, even when it is read from the cache after the date has changed.
+/// Today's bar is never cached; the first fetch on a later day stores it.
+fn finished_bars(
+    symbol: &str,
+    interval: &str,
+    mut bars: Vec<crate::db::Bar>,
+    observed: Option<i64>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<crate::db::Bar> {
+    if interval != "1d" {
+        return bars;
+    }
+    // The response was fetched no earlier than an hour ago, and no earlier
+    // than its last trade: the later of the two. A fresh weekend response
+    // (last trade on Friday) thus admits Friday's final bar, while a pre-close
+    // response reused across midnight still dates to the day it was fetched.
+    let oldest_fetch = now - MAX_RESPONSE_AGE;
+    let seen = observed
+        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+        .filter(|t| *t <= now)
+        .map_or(oldest_fetch, |t| t.max(oldest_fetch));
+    let market = crate::alerts::alert_market(symbol);
+    let date_of = |t: chrono::DateTime<chrono::Utc>| match market {
+        Some(m) => crate::clock::session_date(m, t),
+        None => t.date_naive(),
+    };
+    let today = date_of(seen);
+    bars.retain(|b| chrono::DateTime::from_timestamp(b.ts, 0).is_some_and(|t| date_of(t) < today));
+    bars
 }
 
 /// The complete OHLCV bars of a chart (a bar missing any field is dropped).
@@ -899,6 +956,10 @@ pub struct ChartMeta {
     /// Seconds east of UTC for the exchange's time zone, to date its bars.
     #[serde(default)]
     pub gmtoffset: Option<i64>,
+    /// Unix time of the last trade the response describes: when its data
+    /// was observed, however long the response was then cached.
+    #[serde(rename = "regularMarketTime", default)]
+    pub regular_market_time: Option<i64>,
     /// The backup source that served the bars when Yahoo could not
     /// (`providers::router`); `None` for Yahoo and a configured provider.
     #[serde(skip)]
@@ -1903,16 +1964,24 @@ impl YahooClient {
     pub async fn get_chart(&self, symbol: &str, range: &str, interval: &str) -> Result<ChartData> {
         if let Some(provider) = &self.provider
             && provider.supports(symbol)
-            && let Ok(mut chart) = provider.chart(symbol, range, interval).await
         {
-            if provider_bars_unadjusted(provider.kind())
+            // Unadjusted bars are adjusted as daily bars, then grouped into
+            // weeks or months: a split inside a week leaves no jump between
+            // weekly closes to find.
+            let adjust = provider_bars_unadjusted(provider.kind())
                 && is_daily_or_longer(interval)
-                && crate::market::AssetClass::of(symbol) == crate::market::AssetClass::Stock
-            {
-                self.adjust_for_splits(symbol, &mut chart, Some(provider))
-                    .await;
+                && crate::market::AssetClass::of(symbol) == crate::market::AssetClass::Stock;
+            let fetch = if adjust { "1d" } else { interval };
+            if let Ok(mut chart) = provider.chart(symbol, range, fetch).await {
+                if adjust {
+                    let jump = self
+                        .adjust_for_splits(symbol, &mut chart, Some(provider))
+                        .await;
+                    name_split_like_jump(&mut chart, "Bars", jump);
+                    chart = providers::resample_chart(chart, interval);
+                }
+                return Ok(chart);
             }
-            return Ok(chart);
         }
         let yahoo_err = match self.yahoo_chart(symbol, range, interval).await {
             Ok(chart) => return Ok(chart),
@@ -1980,20 +2049,18 @@ impl YahooClient {
         if !self.exchange_backup_on() {
             return None;
         }
+        // A stock's daily bars are adjusted for splits before they are
+        // grouped into weeks or months (see `get_chart`).
+        let stock = crate::market::AssetClass::of(symbol) == crate::market::AssetClass::Stock;
+        let fetch = if stock { "1d" } else { interval };
         let (mut chart, source) = if providers::nse::target(symbol).is_some() {
             (
-                self.nse_client()
-                    .chart(symbol, range, interval)
-                    .await
-                    .ok()?,
+                self.nse_client().chart(symbol, range, fetch).await.ok()?,
                 crate::provenance::NSE,
             )
         } else if providers::bse::target(symbol).is_some() {
             (
-                self.bse_client()
-                    .chart(symbol, range, interval)
-                    .await
-                    .ok()?,
+                self.bse_client().chart(symbol, range, fetch).await.ok()?,
                 crate::provenance::BSE,
             )
         } else {
@@ -2005,8 +2072,10 @@ impl YahooClient {
         meta.warnings.push(format!(
             "Yahoo Finance price history unavailable; using {source} daily history."
         ));
-        if crate::market::AssetClass::of(symbol) == crate::market::AssetClass::Stock {
-            self.adjust_for_splits(symbol, &mut chart, None).await;
+        if stock {
+            let jump = self.adjust_for_splits(symbol, &mut chart, None).await;
+            name_split_like_jump(&mut chart, "Bars", jump);
+            chart = providers::resample_chart(chart, interval);
         }
         Some(chart)
     }
@@ -2042,60 +2111,65 @@ impl YahooClient {
         if crate::market::AssetClass::of(symbol) == crate::market::AssetClass::Stock
             && providers::adjust::split_like_jump(&chart).is_some()
         {
-            self.adjust_for_splits(symbol, &mut chart, None).await;
-            if let Some((day, ratio)) = providers::adjust::split_like_jump(&chart) {
-                chart
-                    .meta
-                    .get_or_insert_with(ChartMeta::default)
-                    .warnings
-                    .push(format!(
-                        "Cached bars change {:+.0}% on {day}: the bars before it may predate a split or bonus and not be adjusted.",
-                        (ratio - 1.0) * 100.0
-                    ));
-            }
+            let jump = self.adjust_for_splits(symbol, &mut chart, None).await;
+            name_split_like_jump(&mut chart, "Cached bars", jump);
         }
         Some(chart)
     }
 
-    /// Divide the bars before each split or bonus by its factor. The events
-    /// come from Yahoo's chart events, else NSE's corporate actions (Indian
-    /// stocks), else the configured provider (Alpha Vantage). When none can
-    /// be read, the chart says it is unadjusted.
+    /// Divide the daily bars before each split or bonus by its factor. The
+    /// events come from Yahoo's chart events, then NSE's corporate actions
+    /// (Indian stocks), then the configured provider (Alpha Vantage): the
+    /// next list is read when the ones before it could not be, or when the
+    /// bars still jump like an unadjusted split (Yahoo's list can miss an
+    /// Indian bonus). An event is applied only where the bars still show its
+    /// jump, and once: an event a later list repeats (same factor, ex-date
+    /// within a few days) is skipped, while the ones the earlier lists
+    /// lacked are applied. When no list can be read, the chart says it is
+    /// unadjusted.
+    ///
+    /// Returns the split-like jump left in the bars, for the caller to name.
     async fn adjust_for_splits(
         &self,
         symbol: &str,
         chart: &mut ChartData,
         provider: Option<&providers::Provider>,
-    ) {
+    ) -> Option<(chrono::NaiveDate, f64)> {
+        use providers::adjust::{adjust_chart_once, split_like_jump};
         let since = chrono::Utc::now().timestamp() - 20 * 365 * 86_400;
-        let events = match self.get_corporate_actions(symbol, since).await {
-            Ok(ev) => Some(providers::adjust::from_yahoo(&ev)),
-            Err(_) => match self.nse_split_events(symbol).await {
-                Some(ev) => Some(ev),
-                None => match provider {
-                    Some(p) => p.splits(symbol).await.ok(),
-                    None => None,
-                },
-            },
-        };
-        match events {
-            Some(ev) => {
-                let n = providers::adjust::adjust_chart(chart, &ev);
-                if n > 0 {
-                    let m = chart.meta.get_or_insert_with(ChartMeta::default);
-                    m.warnings.push(format!(
-                        "Adjusted for {n} split{} or bonus issue{}.",
-                        if n == 1 { "" } else { "s" },
-                        if n == 1 { "" } else { "s" }
-                    ));
-                }
-            }
-            None => chart
-                .meta
-                .get_or_insert_with(ChartMeta::default)
-                .warnings
-                .push("Not adjusted for splits: no corporate-action data could be read.".into()),
+        let mut read = false;
+        let mut applied = Vec::new();
+        if let Ok(ev) = self.get_corporate_actions(symbol, since).await {
+            read = true;
+            adjust_chart_once(chart, &providers::adjust::from_yahoo(&ev), &mut applied);
         }
+        if (!read || split_like_jump(chart).is_some())
+            && let Some(ev) = self.nse_split_events(symbol).await
+        {
+            read = true;
+            adjust_chart_once(chart, &ev, &mut applied);
+        }
+        if (!read || split_like_jump(chart).is_some())
+            && let Some(p) = provider
+            && let Ok(ev) = p.splits(symbol).await
+        {
+            read = true;
+            adjust_chart_once(chart, &ev, &mut applied);
+        }
+        let n = applied.len();
+        let m = chart.meta.get_or_insert_with(ChartMeta::default);
+        if n > 0 {
+            m.warnings.push(format!(
+                "Adjusted for {n} split{} or bonus issue{}.",
+                if n == 1 { "" } else { "s" },
+                if n == 1 { "" } else { "s" }
+            ));
+        }
+        if !read {
+            m.warnings
+                .push("Not adjusted for splits: no corporate-action data could be read.".into());
+        }
+        split_like_jump(chart)
     }
 
     /// Splits and bonuses of an Indian stock from NSE's corporate actions
@@ -2188,12 +2262,19 @@ impl YahooClient {
         let Some(l2) = self.cache.lock().await.l2() else {
             return;
         };
-        let bars = bars_of(chart);
+        let observed = chart.meta.as_ref().and_then(|m| m.regular_market_time);
+        let bars = finished_bars(
+            symbol,
+            interval,
+            bars_of(chart),
+            observed,
+            chrono::Utc::now(),
+        );
         if bars.is_empty() {
             return;
         }
         if let Ok(mut db) = l2.lock() {
-            let _ = db.put_bars(symbol, interval, &bars);
+            let _ = db.put_bars_rebased(symbol, interval, &bars);
         }
     }
 
@@ -2627,6 +2708,92 @@ fn combine_quotes(symbols: &[&str], from_provider: Vec<Quote>, yahoo: Vec<Quote>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_daily_bar_is_cached_only_on_a_later_day() {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
+        let ist = |d: chrono::NaiveDate, h: u32| {
+            crate::clock::at(
+                crate::market::Market::In,
+                d,
+                chrono::NaiveTime::from_hms_opt(h, 0, 0).unwrap(),
+            )
+        };
+        let bar = |d: chrono::NaiveDate| crate::db::Bar {
+            ts: d.and_hms_opt(4, 0, 0).unwrap().and_utc().timestamp(),
+            open: 1.0,
+            high: 1.0,
+            low: 1.0,
+            close: 1.0,
+            volume: 1.0,
+        };
+        let next = day + chrono::Duration::days(1);
+        let bars = vec![bar(day - chrono::Duration::days(1)), bar(day)];
+        let keep =
+            |obs: Option<i64>, now| finished_bars("TCS.NS", "1d", bars.clone(), obs, now).len();
+        // During and after the session, today's bar is not cached.
+        assert_eq!(keep(Some(ist(day, 11).timestamp()), ist(day, 11)), 1);
+        assert_eq!(keep(Some(ist(day, 16).timestamp()), ist(day, 16)), 1);
+        // A response from 11:00 reused from the cache at 11:45: still today's
+        // unfinished bar, not cached.
+        assert_eq!(
+            keep(
+                Some(ist(day, 11).timestamp()),
+                ist(day, 11) + chrono::Duration::minutes(45)
+            ),
+            1
+        );
+        // A fresh weekend response whose last trade was Friday's close admits
+        // Friday's final bar.
+        let friday = chrono::NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
+        let saturday_noon = ist(friday + chrono::Duration::days(1), 12);
+        assert_eq!(
+            keep(Some(ist(friday, 15).timestamp() + 1800), saturday_noon),
+            2
+        );
+        // Observed the next morning: the bar is final.
+        assert_eq!(keep(Some(ist(next, 8).timestamp()), ist(next, 8)), 2);
+        // No observation time: an hour before now stands in.
+        assert_eq!(keep(None, ist(next, 0) + chrono::Duration::minutes(30)), 1);
+        assert_eq!(keep(None, ist(next, 8)), 2);
+        // Crypto at the UTC date line: a 23:59 response reused at 00:01.
+        let utc = |d: chrono::NaiveDate, h: u32, m: u32| d.and_hms_opt(h, m, 0).unwrap().and_utc();
+        let coin = vec![bar(day)];
+        let late = utc(day, 23, 59);
+        assert!(
+            finished_bars(
+                "BTC-USD",
+                "1d",
+                coin.clone(),
+                Some(late.timestamp()),
+                utc(next, 0, 1)
+            )
+            .is_empty()
+        );
+        assert!(finished_bars("BTC-USD", "1d", coin.clone(), None, utc(next, 0, 1)).is_empty());
+        assert_eq!(
+            finished_bars("BTC-USD", "1d", coin, None, utc(next, 1, 30)).len(),
+            1
+        );
+        // A Sydney session opening at 10:00 AEDT is stamped on the previous
+        // UTC day; it is dated by its local day and kept out while it trades.
+        let sydney_open = chrono::NaiveDate::from_ymd_opt(2026, 11, 26)
+            .unwrap()
+            .and_hms_opt(23, 0, 0)
+            .unwrap()
+            .and_utc();
+        let ax = vec![crate::db::Bar {
+            ts: sydney_open.timestamp(),
+            ..bar(day)
+        }];
+        let during = sydney_open + chrono::Duration::hours(2);
+        assert!(finished_bars("BHP.AX", "1d", ax, Some(during.timestamp()), during).is_empty());
+        // Intraday bars are stored as they come.
+        assert_eq!(
+            finished_bars("TCS.NS", "5m", bars, None, ist(day, 11)).len(),
+            2
+        );
+    }
 
     #[tokio::test]
     async fn memory_cache_stays_under_its_caps() {
@@ -3937,6 +4104,116 @@ mod fallback_tests {
             meta.warnings
                 .iter()
                 .any(|w| w.contains("using NSE daily history"))
+        );
+    }
+
+    /// NSE history with a 1:1 bonus ten days ago, Yahoo's corporate actions
+    /// answering with no splits, and NSE's with `nse_actions`.
+    async fn bonus_yahoo_does_not_list(nse_actions: serde_json::Value) -> ChartData {
+        let today = chrono::Utc::now()
+            .with_timezone(&chrono::FixedOffset::east_opt(19_800).unwrap())
+            .date_naive();
+        let ex = today - chrono::Duration::days(10);
+        let yahoo_actions = r#"{"chart":{"result":[{"meta":{"symbol":"RELIANCE.NS","currency":"INR"},
+            "timestamp":[100000],"indicators":{"quote":[{"close":[1500.0]}]}}],"error":null}}"#;
+        let nse_actions = nse_actions
+            .to_string()
+            .replace("EX", &ex.format("%d-%b-%Y").to_string());
+        let server = crate::testutil::MockServer::start_routed(vec![
+            // Only the corporate-actions request has `period1`; the chart
+            // itself (`range=`) gets a 404.
+            ("period1=", yahoo_actions.to_string()),
+            (
+                "/api/historical/cm/equity",
+                nse_history_with_bonus(today, ex),
+            ),
+            ("/api/corporates-corporateActions", nse_actions),
+        ])
+        .await;
+        let mut client = YahooClient::for_tests_with_rewrite(
+            reqwest::Client::new(),
+            "crumb",
+            to_server(&server.url),
+        );
+        client.exchange_backup = true;
+        let _ = client.nse.set(nse_at(&server.url));
+        client.get_chart("RELIANCE.NS", "1mo", "1d").await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_bonus_missing_from_yahoos_list_is_read_from_nse() {
+        let chart = bonus_yahoo_does_not_list(
+            serde_json::json!([{"exDate": "EX", "subject": "Bonus 1:1"}]),
+        )
+        .await;
+        assert!(
+            closes(&chart).iter().all(|c| (*c - 1500.0).abs() < 1e-9),
+            "{:?}",
+            closes(&chart)
+        );
+        let w = chart.meta.as_ref().unwrap().warnings.join(" ");
+        assert!(w.contains("Adjusted for 1 split or bonus issue"), "{w}");
+        assert!(!w.contains("may predate a split"), "{w}");
+    }
+
+    #[tokio::test]
+    async fn a_jump_no_list_explains_is_named() {
+        let chart = bonus_yahoo_does_not_list(serde_json::json!([])).await;
+        assert!(closes(&chart).contains(&3000.0));
+        let w = chart.meta.as_ref().unwrap().warnings.join(" ");
+        assert!(w.contains("Bars change -50%"), "{w}");
+        assert!(w.contains("may predate a split or bonus"), "{w}");
+    }
+
+    #[tokio::test]
+    async fn weekly_bars_are_adjusted_for_a_bonus_inside_a_week() {
+        // The bonus takes effect on a Wednesday: the weekly bar holds both
+        // bases, so the daily bars are adjusted before they are grouped.
+        let today = chrono::Utc::now()
+            .with_timezone(&chrono::FixedOffset::east_opt(19_800).unwrap())
+            .date_naive();
+        let back = today - chrono::Duration::days(14);
+        let ex = back
+            - chrono::Duration::days(chrono::Datelike::weekday(&back).num_days_from_monday() as i64)
+            + chrono::Duration::days(2);
+        let actions = serde_json::json!([
+            {"exDate": ex.format("%d-%b-%Y").to_string(), "subject": "Bonus 1:1"}
+        ])
+        .to_string();
+        let server = crate::testutil::MockServer::start_routed(vec![
+            (
+                "/api/historical/cm/equity",
+                nse_history_with_bonus(today, ex),
+            ),
+            ("/api/corporates-corporateActions", actions),
+        ])
+        .await;
+        let mut client = YahooClient::for_tests_with_rewrite(
+            reqwest::Client::new(),
+            "crumb",
+            to_server(&server.url),
+        );
+        client.exchange_backup = true;
+        let _ = client.nse.set(nse_at(&server.url));
+        let chart = client.get_chart("RELIANCE.NS", "1mo", "1wk").await.unwrap();
+        let q = &chart.indicators.quote[0];
+        let opens: Vec<f64> = q.open.as_ref().unwrap().iter().flatten().copied().collect();
+        assert!(closes(&chart).len() >= 4, "{:?}", closes(&chart));
+        assert!(
+            closes(&chart)
+                .iter()
+                .chain(&opens)
+                .all(|c| (*c - 1500.0).abs() < 1e-9),
+            "closes {:?} opens {opens:?}",
+            closes(&chart)
+        );
+        let meta = chart.meta.as_ref().unwrap();
+        assert!(
+            meta.warnings
+                .iter()
+                .any(|w| w.contains("Adjusted for 1 split or bonus issue")),
+            "{:?}",
+            meta.warnings
         );
     }
 

@@ -278,11 +278,13 @@ pub struct AiClient {
 /// Retries after a rate limit or overload, on top of the first request.
 const AI_RETRIES: u32 = 3;
 /// The longest a `Retry-After` header may make a command wait.
-const AI_RETRY_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+const AI_RETRY_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Rate limited (429), unavailable (503) or overloaded (529, Anthropic).
 fn is_retryable_ai_status(status: u16) -> bool {
-    matches!(status, 429 | 503 | 529)
+    // Timeouts, rate limits, server errors and Anthropic's "overloaded".
+    // Never 400, 401, 403 or 404: retrying cannot fix the request or key.
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 529)
 }
 
 fn parse_http_date_wait(raw: &str, now: chrono::DateTime<chrono::Utc>) -> Option<f64> {
@@ -396,7 +398,9 @@ impl AiClient {
         });
         Self {
             client: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(120))
+                // Long enough for a full CLOUD_MAX_TOKENS answer from a slow
+                // or reasoning model, which the provider bills either way.
+                .timeout(std::time::Duration::from_secs(600))
                 .build()
                 .unwrap(),
             provider,
@@ -635,7 +639,8 @@ impl AiClient {
     /// an HTTP error into the provider's own error message. The key travels
     /// only in `headers`, never in the URL, so it can't leak into errors.
     ///
-    /// A rate limit or overload (HTTP 429, 503, 529) is retried up to
+    /// A timeout, rate limit, server error or overload (HTTP 408, 429, 500,
+    /// 502, 503, 504, 529) or a failed connection is retried up to
     /// `AI_RETRIES` times, waiting as long as `Retry-After` asks (at most
     /// `AI_RETRY_MAX_WAIT`) or 2, 4, 8 seconds.
     async fn post_json(
@@ -658,15 +663,40 @@ impl AiClient {
                 sent.as_ref().ok().map(|r| r.status().as_u16()),
                 started.elapsed(),
             );
-            let resp = sent.map_err(|e| {
-                anyhow::anyhow!(
-                    "Could not reach {}: {}",
-                    self.provider.name(),
-                    e.without_url()
-                )
-            })?;
+            let resp = match sent {
+                Ok(r) => r,
+                // The request never reached a cloud provider: safe to resend.
+                // A local model that is not running fails at once.
+                Err(e)
+                    if e.is_connect()
+                        && attempt < AI_RETRIES
+                        && self.provider.key_env().is_some() =>
+                {
+                    let wait = ai_retry_wait(attempt, None);
+                    eprintln!(
+                        "  Could not reach {}; retrying in {}s…",
+                        self.provider.name(),
+                        wait.as_secs()
+                    );
+                    tokio::time::sleep(wait).await;
+                    attempt += 1;
+                    continue;
+                }
+                Err(e) => {
+                    return Err(anyhow::anyhow!(
+                        "Could not reach {}: {}",
+                        self.provider.name(),
+                        e.without_url()
+                    ));
+                }
+            };
             let status = resp.status();
-            if is_retryable_ai_status(status.as_u16()) && attempt < AI_RETRIES {
+            // A local model's server error is its own failure (a model that
+            // does not fit in memory, say): only busy answers are retried.
+            let cloud = self.provider.key_env().is_some();
+            let retryable = is_retryable_ai_status(status.as_u16())
+                && (cloud || matches!(status.as_u16(), 429 | 503 | 529));
+            if retryable && attempt < AI_RETRIES {
                 let wait = ai_retry_wait(
                     attempt,
                     resp.headers()
@@ -1802,6 +1832,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_overloaded_provider_is_retried() {
+        let ok = r#"{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}]}"#;
+        let server = crate::testutil::MockServer::start_with_headers(vec![
+            (
+                529,
+                vec![("Retry-After".into(), "0".into())],
+                r#"{"error":{"message":"overloaded"}}"#.into(),
+            ),
+            (
+                502,
+                vec![("Retry-After".into(), "0".into())],
+                "bad gateway".into(),
+            ),
+            (200, Vec::new(), ok.into()),
+        ])
+        .await;
+        let mut ai = cloud_client(AiProvider::OpenAi, "gpt-test", &server.url);
+        assert_eq!(ai.generate("p").await.unwrap(), "done");
+        assert_eq!(server.requests().len(), 3);
+    }
+
+    #[tokio::test]
     async fn a_rate_limit_is_retried_after_retry_after() {
         let ok = r#"{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}]}"#;
         let server = crate::testutil::MockServer::start_with_headers(vec![
@@ -1828,7 +1880,7 @@ mod tests {
         // Huge finite value clamps before Duration::from_secs_f64 without panicking.
         assert_eq!(ai_retry_wait(0, Some("1e100")), AI_RETRY_MAX_WAIT);
         assert_eq!(ai_retry_wait(1, Some("soon")), Duration::from_secs(4));
-        // HTTP-date 20 seconds in the future is honored and capped at 30s.
+        // HTTP-date 20 seconds in the future is honored; an hour is capped.
         let now = chrono::DateTime::parse_from_rfc3339("2026-10-21T07:27:40Z")
             .unwrap()
             .with_timezone(&chrono::Utc);
@@ -1840,8 +1892,12 @@ mod tests {
             ai_retry_wait_at(0, Some("Wed, 21 Oct 2026 08:28:00 GMT"), now),
             AI_RETRY_MAX_WAIT
         );
-        assert!(is_retryable_ai_status(429) && is_retryable_ai_status(529));
-        assert!(!is_retryable_ai_status(400) && !is_retryable_ai_status(401));
+        for s in [408, 429, 500, 502, 503, 504, 529] {
+            assert!(is_retryable_ai_status(s), "{s}");
+        }
+        for s in [400, 401, 403, 404] {
+            assert!(!is_retryable_ai_status(s), "{s}");
+        }
     }
 
     #[tokio::test]

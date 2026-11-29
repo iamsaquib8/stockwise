@@ -3,7 +3,8 @@
 //!
 //! The write paths (`trade sync`, `portfolio import`, broker sync) refuse to
 //! add shares while one is pending. The read paths (`portfolio`, `analyze`,
-//! `checkup`, `income`, `xray`, `wrap`) call [`pending_splits`] and value an
+//! `checkup`, `income`, `xray`, `wrap`, `tax`, `harvest`, `rebalance`,
+//! `portfolio target drift`) call [`pending_splits`] and value an
 //! in-memory copy with the event applied ([`PendingSplits::adjusted`]), so a
 //! 2:1 split shows no fake 50% loss before `portfolio actions --apply` is run.
 //! Indian demergers ([`crate::portfolio::DEMERGERS`]) are detected the same
@@ -40,6 +41,16 @@ pub struct PendingSplits {
 }
 
 impl PendingSplits {
+    /// Yahoo could not be reached: the demergers pending in `portfolio`, and
+    /// every holding that could have a split listed as not checked, so the
+    /// figures carry a warning instead of reading as a clean result.
+    pub fn unreachable(portfolio: &Portfolio) -> Self {
+        Self {
+            unchecked: checkable(portfolio),
+            ..Self::offline(portfolio)
+        }
+    }
+
     /// Only the demergers pending in `portfolio` (for callers with no network).
     pub fn offline(portfolio: &Portfolio) -> Self {
         let mut out = Self::default();
@@ -358,10 +369,7 @@ pub async fn pending_splits_live(portfolio: &Portfolio) -> PendingSplits {
     match YahooClient::new().await {
         Ok(client) => pending_splits(&client, portfolio).await,
         // No client is no check, not a clean result.
-        Err(_) => PendingSplits {
-            unchecked: checkable(portfolio),
-            ..PendingSplits::offline(portfolio)
-        },
+        Err(_) => PendingSplits::unreachable(portfolio),
     }
 }
 
@@ -739,7 +747,7 @@ impl DriftReport {
 pub const DRIFT_FILE: &str = "holdings-drift.json";
 
 /// The holdings Yahoo reports splits for (not funds or SGBs).
-fn checkable(portfolio: &Portfolio) -> Vec<String> {
+pub fn checkable(portfolio: &Portfolio) -> Vec<String> {
     portfolio
         .holdings
         .iter()
@@ -786,6 +794,22 @@ mod tests {
             pending.adjusted(&p).holding("RELIANCE.NS").unwrap().shares,
             20.0
         );
+    }
+
+    #[test]
+    fn an_unreachable_yahoo_lists_every_checkable_holding() {
+        let mut p = Portfolio::default();
+        p.add_lot("INFY.NS", Lot::new(10.0, 1500.0, "2024-01-10", "manual"));
+        p.add_lot("MF:122639", Lot::new(5.0, 50.0, "2024-01-10", "manual"));
+        let out = PendingSplits::unreachable(&p);
+        assert_eq!(out.unchecked, ["INFY.NS"]);
+        assert!(
+            out.warnings().iter().any(|w| w.contains("INFY.NS")),
+            "{:?}",
+            out.warnings()
+        );
+        // Offline on purpose (no network asked for): no warning.
+        assert!(PendingSplits::offline(&p).unchecked.is_empty());
     }
 
     #[test]

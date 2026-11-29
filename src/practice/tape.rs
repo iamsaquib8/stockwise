@@ -122,7 +122,7 @@ impl Tape {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
-        crate::store::save(FILE, self, false)
+        crate::store::save(FILE, self)
     }
 }
 

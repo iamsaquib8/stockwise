@@ -26,6 +26,114 @@ each epic shows its full list and progress.
 
 Legend: ✅ shipped · 🛠️ in progress · 📋 planned · 💡 exploring
 
+## Direction (proposed, November 2026)
+
+StockWise is already wide: over 40 top-level commands, 71 MCP tools and a
+tested engine for portfolio, tax, actions, picks, IPOs, options and
+backtests. Width is not what holds it back. What holds it back is trust (can
+I check every number?) and the first ten minutes (install, import, a useful
+answer). So until 1.0 the work goes to those two, for one user.
+
+**Who 1.0 is for.** An Indian investor, including NRIs and Indians with US
+shares, who holds stocks and funds across brokers and files their own ITR.
+This is where StockWise is already ahead of every alternative: CAS and broker
+imports, lots that survive splits, bonuses and demergers, Schedule 112A with
+grandfathering, harvesting, advance tax and rule-based actions. The Indian tax
+calendar also gives fixed dates to launch around. The global tax engines (UK
+Section 104, Canada ACB, Germany), global broker adapters, local model
+inference and the ML model hub move to after 1.0.
+
+**The four jobs, made narrower:**
+
+1. **One true portfolio**: every broker and CAS statement in one place, with
+   lots that stay right through corporate actions.
+2. **Tax done right**: `tax in`, `harvest` before 31 March, `tax advance`,
+   `tax export in`, and `tax reconcile` against the broker's tax P&L.
+3. **What should I do?**: `portfolio review` with rule-based actions, and a
+   public track record of how those actions did.
+4. **Ask your AI**: one MCP server across every broker, with no broker login.
+
+### Trust: make every number checkable
+
+- ✅ November 2026 audit: 39 findings across the action, tax, portfolio and
+  market-data engines. Fixed: actions decided on daily closes, not on live
+  intraday prices (actions methodology 3); the 31 Jan 2018 price put in each
+  lot's share count; pending splits counted in `tax`, `harvest` and
+  `rebalance`; same-day netting for NSE/BSE only; ELSS lock-in in
+  `rebalance`; split-adjusted weekly bars; portfolio risk across market
+  holidays; crypto annualised over 365 days; picks track record without
+  survivorship bias; and the IPO GMP and offer-for-sale gates (IPO methodology
+  ipo-2).
+- 📋 **Action track record.** Log every action and add `actions review`:
+  forward returns to the review date, how often the invalidation price was
+  hit, and excess return by action and confidence. Picks already have a track
+  record; actions don't, and "high confidence" has to earn its name.
+- 📋 **Calibrate the long-horizon EXIT.** On a low-volatility large cap it
+  fires on about a 4% pullback from the 20-day high. Backtest the price-only
+  layer (invalidation, trend) and choose the multipliers out of sample.
+- 📋 **Sector-aware safety.** A banks and financials pillar (capital
+  adequacy, NPA, ROA), and no Altman Z for financials.
+- 📋 Hand-checked reference portfolios for tax
+  ([#399](https://github.com/iamsaquib8/stockwise/issues/399)), a weekly
+  live-data canary ([#245](https://github.com/iamsaquib8/stockwise/issues/245))
+  and parser fuzzing ([#182](https://github.com/iamsaquib8/stockwise/issues/182)).
+
+### The first ten minutes
+
+- **Install anywhere.** Homebrew
+  ([#233](https://github.com/iamsaquib8/stockwise/issues/233)),
+  `npx -y stockwise mcp`
+  ([#228](https://github.com/iamsaquib8/stockwise/issues/228)), Scoop
+  ([#236](https://github.com/iamsaquib8/stockwise/issues/236)), winget
+  ([#234](https://github.com/iamsaquib8/stockwise/issues/234)) and PyPI
+  ([#169](https://github.com/iamsaquib8/stockwise/issues/169)). The manifests
+  exist; what's missing is tokens and repositories, about one afternoon of
+  maintainer setup.
+- **Try before installing.** ✅ The Codespaces button with a sample
+  portfolio ([#240](https://github.com/iamsaquib8/stockwise/issues/240)), and
+  📋 the demo GIF ([#23](https://github.com/iamsaquib8/stockwise/issues/23)).
+- **A small front door.** About 25 commands in the short help
+  ([#150](https://github.com/iamsaquib8/stockwise/issues/150),
+  [#205](https://github.com/iamsaquib8/stockwise/issues/205)), a README for one
+  user ([#191](https://github.com/iamsaquib8/stockwise/issues/191)), and
+  `init` → `import` → `portfolio review` in under two minutes.
+
+### Distribution, timed to the Indian tax calendar
+
+- **Be findable by AI users.** The MCP registry
+  ([#194](https://github.com/iamsaquib8/stockwise/issues/194): the README
+  marker is done, the publish step is left) and the MCP directories
+  ([#242](https://github.com/iamsaquib8/stockwise/issues/242)).
+- **15 December (advance tax).** A how-to post: advance tax worked out from
+  your own broker files, on your machine
+  ([#200](https://github.com/iamsaquib8/stockwise/issues/200)).
+- **January to 31 March (harvest window).** "Use your ₹1.25 lakh LTCG
+  exemption before 31 March", plus Show HN
+  ([#199](https://github.com/iamsaquib8/stockwise/issues/199)).
+- **July (ITR).** The Schedule 112A export and `tax reconcile`.
+- Product Hunt after 1.0
+  ([#272](https://github.com/iamsaquib8/stockwise/issues/272)). Measure every
+  launch with the download stats (no telemetry)
+  ([#204](https://github.com/iamsaquib8/stockwise/issues/204)).
+
+### Park until after 1.0
+
+These are proposed to close as not planned, or to move to Discussions until
+users ask for them: local LLM inference
+([#401](https://github.com/iamsaquib8/stockwise/issues/401); Ollama already
+covers local models), the model hub
+([#395](https://github.com/iamsaquib8/stockwise/issues/395)), RSU/ESPP
+([#396](https://github.com/iamsaquib8/stockwise/issues/396)), the paper-trading
+bridge ([#406](https://github.com/iamsaquib8/stockwise/issues/406)), the
+continuity dossier ([#407](https://github.com/iamsaquib8/stockwise/issues/407)),
+global bonds, IPOs and options
+([#391](https://github.com/iamsaquib8/stockwise/issues/391)), global brokers
+([#392](https://github.com/iamsaquib8/stockwise/issues/392)), the streaming TUI
+([#383](https://github.com/iamsaquib8/stockwise/issues/383)), and the non-Indian
+parts of [#389](https://github.com/iamsaquib8/stockwise/issues/389) and
+[#390](https://github.com/iamsaquib8/stockwise/issues/390). With them parked,
+the 0.9 list below is about one release, not five.
+
 ## ✅ Shipped
 
 **0.8.2** — honest picks, clear actions, complete data and correct portfolio math

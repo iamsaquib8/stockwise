@@ -696,19 +696,11 @@ pub fn cmd_sim_history(market: Market, fmt: Format) -> Result<()> {
     }
 
     print_section("Paper Record Rating");
-    if let Some(level) = sim_confidence(&stats) {
+    if let Some((level, line)) = rated_line(&stats) {
         let conf = match level {
-            "high" => "HIGH — consistently profitable on paper so far. Paper fills are \
-                       optimistic; past paper results do not predict live ones."
-                .green()
-                .bold()
-                .to_string(),
-            "moderate" => "MODERATE — profitable on paper but inconsistent."
-                .yellow()
-                .to_string(),
-            _ => "LOW — the paper record does not meet the higher rating criteria."
-                .red()
-                .to_string(),
+            "high" => line.green().bold().to_string(),
+            "moderate" => line.yellow().to_string(),
+            _ => line.red().to_string(),
         };
         println!("  {}", conf);
     } else {
@@ -723,6 +715,31 @@ pub fn cmd_sim_history(market: Market, fmt: Format) -> Result<()> {
     }
     println!();
     Ok(())
+}
+
+/// The rating and its line, when the record is long enough to rate. The
+/// line counts settled sessions, not dates: two sessions can share a date.
+fn rated_line(stats: &crate::simulator::SimStats) -> Option<(&'static str, String)> {
+    sim_confidence(stats).map(|level| {
+        (
+            level,
+            rating_line(level, stats.total_days, stats.total_trades as usize),
+        )
+    })
+}
+
+/// The paper-record rating, with the record it rests on. It describes the
+/// paper record only; it never suggests trading live.
+fn rating_line(level: &str, days: usize, trades: usize) -> String {
+    let what = match level {
+        "high" => "HIGH — consistently profitable on paper so far",
+        "moderate" => "MODERATE — profitable on paper but inconsistent",
+        _ => "LOW — the paper record does not meet the higher rating criteria",
+    };
+    format!(
+        "{what} ({days} sessions, {trades} trades). Paper fills are optimistic; \
+         past paper results do not predict live ones."
+    )
 }
 
 fn session_market(code: &str) -> Market {
@@ -1074,6 +1091,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_rating_states_its_record_and_never_suggests_going_live() {
+        for level in ["high", "moderate", "low"] {
+            let line = rating_line(level, 23, 41);
+            assert!(line.contains("(23 sessions, 41 trades)"), "{line}");
+            assert!(line.contains("do not predict live ones"), "{line}");
+            let lower = line.to_lowercase();
+            assert!(!lower.contains("going live") && !lower.contains("go live"));
+        }
+    }
+
+    #[test]
     fn no_entry_once_square_off_begins() {
         let day = NaiveDate::from_ymd_opt(2026, 11, 19).unwrap();
         let close = clock::close_at(Market::In, day).expect("a trading day");
@@ -1138,6 +1166,21 @@ mod tests {
         let json = sim_history_json(&h, Market::In, &stats);
         assert_eq!(json["stats"]["days"], 20);
         assert_eq!(json["stats"]["distinct_days"], 1);
+
+        // 19 more dates with two sessions each: rated, and the line counts
+        // the 58 settled sessions, not the 20 dates.
+        let base = h.sessions[0].clone();
+        for d in 1..20 {
+            for _ in 0..2 {
+                let mut s = base.clone();
+                s.date = format!("2026-10-{d:02}");
+                h.sessions.push(s);
+            }
+        }
+        let stats = h.stats("IN");
+        assert_eq!((stats.total_days, stats.distinct_days), (58, 20));
+        let (_, line) = rated_line(&stats).expect("rated");
+        assert!(line.contains("(58 sessions, 116 trades)"), "{line}");
     }
 
     fn open_trade(symbol: &str) -> SimTrade {

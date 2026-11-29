@@ -335,10 +335,42 @@ fn tax_in_reports_intraday_apart_from_111a_and_112a() {
     assert_eq!(r.holdings[0].long_term_gain, 100_000.0);
 
     // `tax advance` leaves it out too.
-    let s =
-        super::planning::advance_tax_schedule(&p, Some("2025-26"), &[], &Default::default(), &[])
-            .unwrap();
+    let s = super::planning::advance_tax_schedule(
+        &p,
+        Some("2025-26"),
+        &[],
+        &Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
     assert_eq!((s.total_stcg, s.total_ltcg), (0.0, 0.0));
+}
+
+#[test]
+fn tax_in_counts_a_same_day_gold_etf_trade_as_intraday() {
+    // 100 GOLDBEES bought at 60 and sold at 62 on one day: ₹200 of
+    // speculative income, as `tax export in` reports it, in neither the
+    // listed-share nor the other-rules section.
+    let mut p = Portfolio::default();
+    p.add_lot("GOLDBEES.NS", Lot::new(100.0, 60.0, "2026-06-02", "manual"));
+    p.sell_fifo("GOLDBEES.NS", 100.0, 62.0, "2026-06-02", "manual")
+        .unwrap();
+    let today = day("2026-07-01");
+    let r = tax_report(Country::India, &p, &valued(&p, vec![]), today);
+    assert!(r.sales.is_empty());
+    assert_eq!(r.intraday.len(), 1);
+    assert_eq!(r.intraday_gain, 200.0);
+    assert_eq!(r.intraday[0].symbol, "GOLDBEES.NS");
+    let (rows, _) = super::tax_season::other_gains(&p, |_| None, today);
+    assert!(rows.is_empty());
+    let export = crate::tax_export::india_schedule_with_fmv(
+        &p.realized,
+        today,
+        |_| None,
+        &Default::default(),
+        |_| None,
+    );
+    assert_eq!(export.intraday_gain, r.intraday_gain);
 }
 
 /// The issue's repro for each ETF: 1000 units bought 2026-05-04 at 60, 600 sold
@@ -419,9 +451,14 @@ fn tax_export_and_advance_tax_skip_non_equity_etfs() {
     assert_eq!(schedule.summary.stcg_gains, 1_500.0);
     assert!(schedule.notes.iter().any(|n| n.contains("GOLDBEES.NS")));
     // Only the NIFTYBEES gain is in the advance-tax base.
-    let adv =
-        super::planning::advance_tax_schedule(&p, Some("2026-27"), &[], &Default::default(), &[])
-            .unwrap();
+    let adv = super::planning::advance_tax_schedule(
+        &p,
+        Some("2026-27"),
+        &[],
+        &Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
     assert_eq!((adv.total_stcg, adv.total_ltcg), (1_500.0, 0.0));
 }
 
@@ -638,6 +675,7 @@ fn risk_json_has_the_documented_keys() {
             "return_percent",
             "volatility_percent",
             "risk_level",
+            "risk_free_rate_percent",
             "sharpe",
             "sortino",
             "calmar",
@@ -650,6 +688,18 @@ fn risk_json_has_the_documented_keys() {
         keys(&v["max_drawdown"]),
         ["percent", "peak_price", "trough_price", "trading_days"]
     );
+}
+
+#[test]
+fn risk_ratios_use_the_risk_free_rate_of_the_currency() {
+    let c = closes(250);
+    let inr = risk_json("TCS.NS", Some("INR"), "1y", &c);
+    assert_eq!(inr["risk_free_rate_percent"], 7.0);
+    let want = crate::technical::sharpe_ratio_with(&c, 0.07, 252.0).unwrap();
+    assert!((inr["sharpe"].as_f64().unwrap() - want).abs() < 1e-3);
+    let usd = risk_json("AAPL", Some("USD"), "1y", &c);
+    assert_eq!(usd["risk_free_rate_percent"], 4.5);
+    assert_ne!(inr["sharpe"], usd["sharpe"]);
 }
 
 #[test]
@@ -1224,7 +1274,14 @@ fn india_tax_commands_classify_the_same_portfolio_alike() {
     assert_eq!(schedule.virtual_digital_assets, ["BTC-INR"]);
 
     // `tax advance`.
-    let s = super::planning::advance_tax_schedule(&p, Some("2026-27"), &[], &val.off, &[]).unwrap();
+    let s = super::planning::advance_tax_schedule(
+        &p,
+        Some("2026-27"),
+        &[],
+        &val.off,
+        &Default::default(),
+    )
+    .unwrap();
     assert_eq!((s.total_stcg, s.total_ltcg), (4_000.0, 0.0));
 
     // `harvest`: only the open lots of the same two symbols are candidates.
@@ -1268,6 +1325,164 @@ async fn harvest_counts_the_sale_of_a_fund_no_longer_held() {
     assert_eq!(old.ltcg_exemption_remaining, 125_000.0);
 }
 
+#[tokio::test]
+async fn harvest_counts_a_split_the_lots_have_not_taken_yet() {
+    use crate::views::fixtures::Fixture;
+    // 100 TCS at 3,000 (2023); a 2:1 split went ex on 2026-10-01 and is not
+    // applied to the lot. At 1,550 the 200 shares are a gain of 10,000, not
+    // a 1,45,000 loss on 100.
+    let p = lots(&[("TCS.NS", 100.0, 3000.0, "2023-01-02")]);
+    let mut src = Fixture::default();
+    src.quotes = vec![crate::views::fixtures::quote(
+        "TCS.NS",
+        Some(1550.0),
+        0.0,
+        "INR",
+    )];
+    src.splits = vec![(
+        "TCS.NS".into(),
+        vec![crate::portfolio::Split::new("2026-10-01", 2.0, 1.0)],
+    )];
+    let (h, _) = super::holdings::harvest_summary(&src, &p, Market::In, day("2026-11-01"))
+        .await
+        .unwrap();
+    assert!(h.loss_candidates.is_empty(), "{:?}", h.loss_candidates);
+    assert_eq!(h.total_lt_loss_harvestable, 0.0);
+    assert!(
+        h.notes.iter().any(|n| n.contains("TCS.NS split pending")),
+        "{:?}",
+        h.notes
+    );
+
+    // A price from before the ex-date is still in the old share count: the
+    // lot is valued as recorded, so its real loss is offered.
+    src.quotes[0].regular_market_price = Some(2900.0);
+    src.quotes[0].regular_market_time = Some(
+        day("2026-09-30")
+            .and_hms_opt(10, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp(),
+    );
+    let (h, _) = super::holdings::harvest_summary(&src, &p, Market::In, day("2026-11-01"))
+        .await
+        .unwrap();
+    assert_eq!(h.loss_candidates.len(), 1);
+    assert_eq!(h.loss_candidates[0].shares, 100.0);
+    assert_eq!(h.total_lt_loss_harvestable, 10_000.0);
+}
+
+#[tokio::test]
+async fn a_planned_sell_takes_the_lots_portfolio_sell_records() {
+    // 100 TCS since 2023 and 50 bought on the plan day, one account: the
+    // recorded sale nets the day's buy first (intraday), so the plan's lots
+    // and gain must be that buy's too.
+    let mut p = Portfolio::default();
+    p.add_lot("TCS.NS", Lot::new(100.0, 3000.0, "2023-01-02", "manual"));
+    p.add_lot("TCS.NS", Lot::new(50.0, 4000.0, "2026-11-02", "manual"));
+    let mut src = crate::views::fixtures::Fixture::default();
+    src.quotes = vec![crate::views::fixtures::quote(
+        "TCS.NS",
+        Some(4050.0),
+        0.0,
+        "INR",
+    )];
+    let args = super::portfolio::RebalanceArgs {
+        raise: Some(80_000.0),
+        ..Default::default()
+    };
+    let (plan, _) =
+        super::portfolio::rebalance_plan_on(&src, &p, &args, Market::In, None, day("2026-11-02"))
+            .await
+            .unwrap();
+    let tcs = plan.items.iter().find(|i| i.symbol == "TCS.NS").unwrap();
+    assert!(tcs.diff_shares > 0.0 && tcs.diff_shares <= 50.0);
+    assert_eq!(tcs.lots[0].lot_no, 2, "{:?}", tcs.lots);
+    let planned: f64 = tcs.lots.iter().map(|l| l.gain).sum();
+    let mut q = p.clone();
+    let sales = q
+        .sell_fifo("TCS.NS", tcs.diff_shares, 4050.0, "2026-11-02", "manual")
+        .unwrap();
+    let recorded: f64 = sales.iter().map(|s| s.gain()).sum();
+    assert!((planned - recorded).abs() < 1e-6, "{planned} vs {recorded}");
+    assert!(sales.iter().all(|s| s.intraday));
+}
+
+#[tokio::test]
+async fn the_rebalance_tax_baseline_counts_a_pending_demerger_in_this_years_sales() {
+    // RELIANCE held through the Jio Financial demerger (record date
+    // 2023-07-20, 4.68% of the cost to the new company) not applied yet; 10
+    // of the 20 sold this year. The plan's tax so far counts that sale at
+    // its reduced cost, as its inputs count the lots.
+    let mut p = Portfolio::default();
+    p.add_lot(
+        "RELIANCE.NS",
+        Lot::new(20.0, 2000.0, "2022-01-10", "manual"),
+    );
+    p.sell_fifo("RELIANCE.NS", 10.0, 3000.0, "2026-06-01", "manual")
+        .unwrap();
+    let src = crate::views::fixtures::Fixture::default();
+    let got = super::portfolio::plan_inputs(
+        &src,
+        &p,
+        &Default::default(),
+        Market::In,
+        day("2026-11-01"),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        (got.portfolio.realized[0].buy_price - 1906.4).abs() < 1e-6,
+        "{}",
+        got.portfolio.realized[0].buy_price
+    );
+    assert_eq!(p.realized[0].buy_price, 2000.0);
+}
+
+#[tokio::test]
+async fn rebalance_leaves_elss_units_in_their_lock_in_alone() {
+    use crate::views::fixtures::Fixture;
+    // An ELSS fund at NAV 100: 100 units bought 2022-06-01 (free since
+    // 2025-06-01), 300 bought 2025-01-10 (locked until 2028-01-10) and 50
+    // with only an estimated date (counted as locked), next to 100 units of
+    // a flexi-cap fund. A 10/90 target would sell about 400 units of the
+    // ELSS fund: only the 100 free ones are sold.
+    let elss = "Open Ended Schemes(Equity Scheme - ELSS)\r
+Axis Mutual Fund\r
+120503;INF846K01EW2;-;Axis ELSS Tax Saver Fund;Direct Plan;Growth;100.0000;19-Oct-2026\r
+";
+    let mut p = Portfolio::default();
+    p.add_lot("MF:120503", Lot::new(100.0, 50.0, "2022-06-01", "manual"));
+    p.add_lot("MF:120503", Lot::new(300.0, 80.0, "2025-01-10", "manual"));
+    let mut guessed = Lot::new(50.0, 90.0, "2025-02-10", "manual");
+    guessed.date_estimated = true;
+    p.add_lot("MF:120503", guessed);
+    p.add_lot("MF:122639", Lot::new(100.0, 80.0, "2024-01-10", "manual"));
+    let mut src = Fixture::default();
+    src.navall = Some(format!("{}{elss}", crate::offmarket::tests::navall()));
+    let args = super::portfolio::RebalanceArgs {
+        targets: vec![("MF:120503".into(), 10.0), ("MF:122639".into(), 90.0)],
+        ..Default::default()
+    };
+    // A fixed day between the unlocks of 2025-06-01 and 2028-01-10.
+    let (plan, _) =
+        super::portfolio::rebalance_plan_on(&src, &p, &args, Market::In, None, day("2026-11-01"))
+            .await
+            .unwrap();
+    let fund = plan.items.iter().find(|i| i.symbol == "MF:120503").unwrap();
+    assert_eq!(fund.current_value, 45_000.0);
+    assert_eq!(fund.diff_shares, 100.0);
+    assert!(fund.lots.iter().all(|l| l.lot_no == 1), "{:?}", fund.lots);
+    assert!(
+        plan.warnings
+            .iter()
+            .any(|w| w.contains("MF:120503: 350.000 units are in the ELSS three-year lock-in")),
+        "{:?}",
+        plan.warnings
+    );
+}
+
 #[test]
 fn tax_advance_for_an_old_year_uses_that_years_rate() {
     // Bought 2023-05-01 at 100, sold 2023-08-10 at 200: STCG ₹1,00,000 before
@@ -1277,7 +1492,9 @@ fn tax_advance_for_an_old_year_uses_that_years_rate() {
     p.sell_fifo("TCS.NS", 1000.0, 200.0, "2023-08-10", "manual")
         .unwrap();
     let off = crate::offmarket::OffMarket::default();
-    let old = super::planning::advance_tax_schedule(&p, Some("2023-24"), &[], &off, &[]).unwrap();
+    let old =
+        super::planning::advance_tax_schedule(&p, Some("2023-24"), &[], &off, &Default::default())
+            .unwrap();
     assert_eq!(old.total_stcg, 100_000.0);
     assert!((old.total_tax_estimated - 15_600.0).abs() < 1e-6);
 }
@@ -1415,7 +1632,7 @@ fn tax_in_uses_the_grandfathered_cost_for_sales_and_open_lots() {
     assert_eq!(plain.holdings[0].long_term_gain, 48_000.0);
 
     let mut val = valued(&p, quotes());
-    val.fmv_2018 = vec![("TCS.NS".into(), 1000.0)];
+    val.fmv_2018 = crate::tax_export::Fmvs::flat(&[("TCS.NS", 1000.0)]);
     let r = tax_report(Country::India, &p, &val, today);
     assert_eq!(r.sales[0].gain, 60_000.0, "60 × (2,000 − 1,000)");
     assert!(r.sales[0].grandfathered);
@@ -1424,17 +1641,54 @@ fn tax_in_uses_the_grandfathered_cost_for_sales_and_open_lots() {
 }
 
 #[test]
+fn tax_in_puts_the_31_jan_2018_price_in_the_share_count_of_each_lot() {
+    // 100 X bought at 500 in 2017; a 1:1 bonus in 2019 (Yahoo: 2:1) left
+    // that lot at 100 and added 100 at 0. Yahoo's 31 Jan 2018 high, 1,000,
+    // is in today's count: 2,000 a share of the 2017 lot. At 2,500 its cost
+    // is max(500, min(2,000, 2,500)) = 2,000: +50,000, and the bonus lot
+    // +2,50,000, all long term.
+    use crate::portfolio::Split;
+    use crate::tax_export::{Fmv2018, Fmvs};
+    let mut p = Portfolio::default();
+    p.add_lot("X.NS", Lot::new(100.0, 500.0, "2017-05-01", "manual"));
+    let bonus = Split {
+        bonus: Some("2019-06-12".into()),
+        ..Split::new("2019-06-10", 2.0, 1.0)
+    };
+    p.apply_split("X.NS", &bonus);
+    let today = day("2026-11-01");
+    let quotes = || vec![quote("X.NS", Some(2500.0), None)];
+    let mut val = valued(&p, quotes());
+    let yahoo = Fmv2018::from_adjusted(1000.0, &[Split::new("2019-06-10", 2.0, 1.0)], "2026-11-01");
+    val.fmv_2018 = Fmvs::new(&p, vec![("X.NS".into(), yahoo)], &[]);
+    let r = tax_report(Country::India, &p, &val, today);
+    assert_eq!(r.holdings[0].long_term_gain, 300_000.0);
+
+    // Yahoo's price used as it is (the old way) counts the 2017 lot from
+    // 1,000: a gain 1,00,000 too high.
+    let mut old = valued(&p, quotes());
+    old.fmv_2018 = Fmvs::flat(&[("X.NS", 1000.0)]);
+    let r = tax_report(Country::India, &p, &old, today);
+    assert_eq!(r.holdings[0].long_term_gain, 400_000.0);
+}
+
+#[test]
 fn harvest_and_advance_tax_use_the_grandfathered_cost() {
     let p = grandfathered_portfolio();
-    let fmvs = vec![("TCS.NS".to_string(), 1000.0)];
+    let fmvs = crate::tax_export::Fmvs::flat(&[("TCS.NS", 1000.0)]);
 
     let s =
         super::planning::advance_tax_schedule(&p, Some("2026-27"), &[], &Default::default(), &fmvs)
             .unwrap();
     assert_eq!(s.total_ltcg, 60_000.0);
-    let s =
-        super::planning::advance_tax_schedule(&p, Some("2026-27"), &[], &Default::default(), &[])
-            .unwrap();
+    let s = super::planning::advance_tax_schedule(
+        &p,
+        Some("2026-27"),
+        &[],
+        &Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
     assert_eq!(s.total_ltcg, 72_000.0);
 
     let mut val = valued(&p, vec![quote("TCS.NS", Some(2000.0), None)]);

@@ -17,8 +17,6 @@ use crate::tax::Country;
 use chrono::NaiveDate;
 use serde::Serialize;
 
-/// Trading sessions in a year, for annualising daily figures.
-const YEAR: f64 = 252.0;
 /// A sector above this share of the portfolio is noted.
 pub const SECTOR_LIMIT_PCT: f64 = 30.0;
 /// Lots turning long-term within this many days are noted.
@@ -418,14 +416,30 @@ fn returns(closes: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-fn volatility(rets: &[f64]) -> Option<f64> {
-    if rets.len() + 1 < MIN_CLOSES {
+/// Annualised volatility (percent) of returns taken `per_year` times a year.
+fn volatility(rets: &[f64], per_year: f64) -> Option<f64> {
+    if rets.len() + 1 < MIN_CLOSES || !per_year.is_finite() || per_year <= 0.0 {
         return None;
     }
     let n = rets.len() as f64;
     let mean = rets.iter().sum::<f64>() / n;
     let var = rets.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (n - 1.0);
-    Some(var.sqrt() * YEAR.sqrt() * 100.0)
+    Some(var.sqrt() * per_year.sqrt() * 100.0)
+}
+
+/// Daily closes a year for one holding: 252 sessions for a stock, every
+/// day for a coin (the backtest engine's table).
+fn closes_per_year(symbol: &str) -> f64 {
+    crate::backtest::engine::bars_per_year([symbol])
+}
+
+/// Steps a year of a dated index, as observed: its returns over the years
+/// its dates span. One market's sessions give about 250, a coin's every
+/// day 365, Indian and US holdings together the union of both calendars.
+fn steps_per_year(index: &[(NaiveDate, f64)]) -> Option<f64> {
+    let (first, last) = (index.first()?.0, index.last()?.0);
+    let days = (last - first).num_days();
+    (days > 0).then(|| (index.len() - 1) as f64 * 365.0 / days as f64)
 }
 
 /// Largest fall from a running peak, percent (positive).
@@ -562,7 +576,7 @@ fn position(p: &PositionInput, ctx: &Context, total_base: f64) -> Position {
             }
             _ => None,
         },
-        volatility_pct: volatility(&returns(closes)),
+        volatility_pct: volatility(&returns(closes), closes_per_year(&p.symbol)),
         from_high_pct: year_high
             .zip(closes.last())
             .filter(|(h, _)| *h > 0.0)
@@ -645,11 +659,11 @@ fn concentration(positions: &[Position]) -> Concentration {
 /// The portfolio's daily value index, each holding weighted by today's
 /// base-currency value: the risk of the portfolio as it stands, not as it
 /// was held. Closes are in the base currency (so currency moves count) and
-/// sit on the union of every holding's sessions: each day's return is the
-/// weighted return of the holdings priced on that day and the day before,
-/// so a holding with a short history or another market's holidays only
-/// leaves out its own missing days instead of cutting every series to the
-/// shortest common window.
+/// sit on the union of every holding's sessions (see [`weighted_index`]): a
+/// holding with a short history joins when its closes start, and another
+/// market's holidays leave that holding unchanged on those days, with its
+/// move across the gap counted on its next close, instead of cutting every
+/// series to the shortest common window.
 fn risk(inputs: &[PositionInput], positions: &[Position], ctx: &Context, total: f64) -> Risk {
     let with: Vec<(&[(NaiveDate, f64)], f64)> = inputs
         .iter()
@@ -672,7 +686,9 @@ fn risk(inputs: &[PositionInput], positions: &[Position], ctx: &Context, total: 
     Risk {
         coverage_pct: pct(covered, total),
         sessions: index.len(),
-        volatility_pct: volatility(&returns(&values)),
+        // Annualised over the index's own calendar: a coin's weekend days
+        // are steps too.
+        volatility_pct: steps_per_year(&index).and_then(|n| volatility(&returns(&values), n)),
         max_drawdown_pct: max_drawdown(&values),
         beta: beta(&index, &ctx.benchmark_closes),
         benchmark: ctx.benchmark_name.clone(),
@@ -682,9 +698,14 @@ fn risk(inputs: &[PositionInput], positions: &[Position], ctx: &Context, total: 
 }
 
 /// A growth-of-100 index of `series` (dated closes, each with a fixed
-/// weight) on the union of their dates. Each day's return is the
-/// weight-averaged return of the series with a close on that day and an
-/// earlier one (forward-filled across their own gaps).
+/// weight) on the union of their dates, rebalanced to the weights each day.
+///
+/// A series counts on a day once it has a close before it and while it
+/// still has one on or after it (a short history joins late, an ended one
+/// drops out). On a day it has no close of its own (a weekend, or its
+/// market's holiday) its price is unchanged, so it adds no return but keeps
+/// its weight; on its next close its return is measured from its last
+/// actual close, so a move across the gap is kept.
 pub fn weighted_index(series: &[(&[(NaiveDate, f64)], f64)]) -> Vec<(NaiveDate, f64)> {
     let mut calendar: Vec<NaiveDate> = series
         .iter()
@@ -692,7 +713,15 @@ pub fn weighted_index(series: &[(&[(NaiveDate, f64)], f64)]) -> Vec<(NaiveDate, 
         .collect();
     calendar.sort();
     calendar.dedup();
-    let aligned: Vec<(Vec<Option<f64>>, Vec<bool>)> = series
+    // Per series: the close on each calendar day (forward-filled), whether
+    // that day has a close of its own, and its first and last such day.
+    struct Aligned {
+        price: Vec<Option<f64>>,
+        actual: Vec<bool>,
+        first: Option<usize>,
+        last: Option<usize>,
+    }
+    let aligned: Vec<Aligned> = series
         .iter()
         .map(|(s, _)| {
             let mut sorted: Vec<(NaiveDate, f64)> = s
@@ -706,26 +735,33 @@ pub fn weighted_index(series: &[(&[(NaiveDate, f64)], f64)]) -> Vec<(NaiveDate, 
                 .iter()
                 .map(|d| sorted.binary_search_by_key(d, |p| p.0).is_ok())
                 .collect();
-            (crate::benchmark::align(&calendar, &sorted), actual)
+            Aligned {
+                price: crate::benchmark::align(&calendar, &sorted),
+                first: actual.iter().position(|a| *a),
+                last: actual.iter().rposition(|a| *a),
+                actual,
+            }
         })
         .collect();
     let mut index: Vec<(NaiveDate, f64)> = Vec::new();
     for t in 1..calendar.len() {
         let (mut num, mut den) = (0.0, 0.0);
-        for ((_, w), (a, actual)) in series.iter().zip(&aligned) {
-            // Only count a holding when both endpoints are actual closes on
-            // those days (not forward-filled across its own missing sessions).
-            if actual[t - 1]
-                && actual[t]
-                && let (Some(p0), Some(p1)) = (a[t - 1], a[t])
-                && p0 > 0.0
-                && p1.is_finite()
-            {
-                let r = p1 / p0 - 1.0;
-                if r.is_finite() {
-                    num += w * r;
-                    den += w;
-                }
+        for ((_, w), a) in series.iter().zip(&aligned) {
+            let (Some(first), Some(last)) = (a.first, a.last) else {
+                continue;
+            };
+            if first >= t || last < t {
+                continue;
+            }
+            // `price[t - 1]` is the last actual close before `t`.
+            let r = match (a.actual[t], a.price[t - 1], a.price[t]) {
+                (false, ..) => 0.0,
+                (true, Some(p0), Some(p1)) if p0 > 0.0 => p1 / p0 - 1.0,
+                _ => continue,
+            };
+            if r.is_finite() {
+                num += w * r;
+                den += w;
             }
         }
         if den <= 0.0 {
@@ -743,7 +779,8 @@ pub fn weighted_index(series: &[(&[(NaiveDate, f64)], f64)]) -> Vec<(NaiveDate, 
 /// A benchmark blended from several indices (closes in the base currency),
 /// each with a fixed weight, e.g. NIFTY 50 and the S&P 500 in the shares of
 /// a portfolio's Indian and US holdings. Daily returns are blended on the
-/// union of their sessions.
+/// union of their sessions; an index shut for a holiday is unchanged that
+/// day and its move across the holiday counts on its next session.
 pub fn blend_benchmarks(parts: &[(Vec<(NaiveDate, f64)>, f64)]) -> Vec<(NaiveDate, f64)> {
     let refs: Vec<(&[(NaiveDate, f64)], f64)> = parts
         .iter()
@@ -1099,6 +1136,91 @@ mod tests {
         let bad = dated(vec![50.0, 0.0, 51.0, 52.0]);
         let idx = weighted_index(&[(&good, 0.5), (&bad, 0.5)]);
         assert!(idx.iter().all(|(_, v)| v.is_finite()), "{idx:?}");
+    }
+
+    #[test]
+    fn a_move_across_a_weekend_counts_beside_a_series_that_trades_daily() {
+        // A stock trades Monday to Friday and gains 10% from Friday to
+        // Monday; a coin trades every day and is flat. Held 50/50, the
+        // index gains 5% on Monday.
+        let start = day("2025-01-06"); // a Monday
+        let (mut stock, mut coin) = (Vec::new(), Vec::new());
+        for i in 0..14 {
+            let d = start + chrono::Days::new(i);
+            coin.push((d, 50.0));
+            if !matches!(
+                chrono::Datelike::weekday(&d),
+                chrono::Weekday::Sat | chrono::Weekday::Sun
+            ) {
+                stock.push((d, if d >= day("2025-01-13") { 110.0 } else { 100.0 }));
+            }
+        }
+        let idx = weighted_index(&[(&stock, 0.5), (&coin, 0.5)]);
+        let on = |s: &str| idx.iter().find(|(d, _)| *d == day(s)).unwrap().1;
+        assert!((on("2025-01-12") - 100.0).abs() < 1e-9, "{idx:?}");
+        assert!((on("2025-01-13") - 105.0).abs() < 1e-9, "{idx:?}");
+        assert!((idx.last().unwrap().1 - 105.0).abs() < 1e-9, "{idx:?}");
+    }
+
+    #[test]
+    fn a_blend_keeps_the_move_across_one_markets_holiday() {
+        // The second index is shut on Wednesday and is 10% higher on
+        // Thursday than on Tuesday; the first gains 2% on Wednesday. Half
+        // of each: Wednesday +1% (the shut index is unchanged that day),
+        // Thursday +5% more.
+        let mon = day("2025-01-06");
+        let first: Vec<(NaiveDate, f64)> = (0..5)
+            .map(|i| {
+                let d = mon + chrono::Days::new(i);
+                (d, if i >= 2 { 102.0 } else { 100.0 })
+            })
+            .collect();
+        let second: Vec<(NaiveDate, f64)> = (0..5)
+            .filter(|i| *i != 2)
+            .map(|i| {
+                let d = mon + chrono::Days::new(i);
+                (d, if i >= 3 { 110.0 } else { 100.0 })
+            })
+            .collect();
+        let b = blend_benchmarks(&[(first, 0.5), (second, 0.5)]);
+        let v: Vec<f64> = b.iter().map(|(_, v)| *v).collect();
+        assert_eq!(v.len(), 5, "{b:?}");
+        assert!((v[2] - 101.0).abs() < 1e-9, "{b:?}");
+        assert!((v[3] - 101.0 * 1.05).abs() < 1e-9, "{b:?}");
+    }
+
+    #[test]
+    fn a_history_that_ends_leaves_the_index_to_the_others() {
+        // A stops after four days; from then on the index follows B alone
+        // instead of being damped by A's last close carried forward.
+        let a = dated(vec![100.0, 100.0, 100.0, 100.0]);
+        let b = dated(vec![100.0, 100.0, 100.0, 100.0, 110.0, 121.0]);
+        let idx = weighted_index(&[(&a, 0.5), (&b, 0.5)]);
+        let v: Vec<f64> = idx.iter().map(|(_, v)| *v).collect();
+        assert!((v[4] - 110.0).abs() < 1e-9, "{idx:?}");
+        assert!((v[5] - 121.0).abs() < 1e-9, "{idx:?}");
+    }
+
+    #[test]
+    fn a_coin_is_annualised_over_every_day_of_the_year() {
+        // The same daily moves: a stock's 252 sessions a year, a coin's 365
+        // days. A portfolio of the coin alone trades every day too.
+        let moves: Vec<f64> = (0..120)
+            .map(|i| 100.0 + (i as f64 * 0.9).sin() * 4.0 + i as f64 * 0.1)
+            .collect();
+        let mut stock = holding("X.NS", 1.0, 100.0, 100.0);
+        stock.closes = dated(moves.clone());
+        let mut coin = holding("BTC-INR", 1.0, 100.0, 100.0);
+        coin.closes = dated(moves);
+        let a = analyze(&[stock], &ctx());
+        let b = analyze(&[coin], &ctx());
+        let (s, c) = (
+            a.positions[0].volatility_pct.unwrap(),
+            b.positions[0].volatility_pct.unwrap(),
+        );
+        assert!((c / s - (365.0_f64 / 252.0).sqrt()).abs() < 1e-9, "{s} {c}");
+        let portfolio = b.risk.volatility_pct.unwrap();
+        assert!((portfolio - c).abs() < 1e-6, "{portfolio} {c}");
     }
 
     #[test]

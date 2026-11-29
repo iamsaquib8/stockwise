@@ -528,11 +528,14 @@ messages! {
     // ── Commodities (`commodity`) ──
     Gold => "Gold", "सोना";
     Silver => "Silver", "चाँदी";
+    Platinum => "Platinum", "प्लैटिनम";
+    Palladium => "Palladium", "पैलेडियम";
+    Copper => "Copper", "तांबा";
     CommoditySpotTitle => "Gold & Silver — spot", "सोना और चाँदी — हाजिर भाव";
     CommoditySpotSource => "Spot ≈ COMEX front-month futures (GC=F, SI=F) at USD/INR {0}; 1 troy oz = 31.1035 g.", "हाजिर ≈ COMEX निकटतम फ़्यूचर्स (GC=F, SI=F), USD/INR {0} पर; 1 ट्रॉय औंस = 31.1035 ग्राम।";
     CommodityDutyNote => "₹ prices are international prices converted at USD/INR — they exclude import duty and GST, so jewellers' and MCX prices are higher.", "₹ भाव अंतरराष्ट्रीय भाव को USD/INR से बदलकर हैं — इनमें आयात शुल्क और GST शामिल नहीं, इसलिए ज्वैलर और MCX के भाव ऊँचे होते हैं।";
     CommodityMcxNote => "MCX gold and silver futures have no free public feed, so StockWise shows COMEX contracts (`commodity futures`).", "MCX सोना-चाँदी फ़्यूचर्स का कोई मुफ़्त सार्वजनिक फ़ीड नहीं है, इसलिए StockWise COMEX कॉन्ट्रैक्ट दिखाता है (`commodity futures`)।";
-    CommodityFuturesTitle => "Gold & Silver futures — COMEX", "सोना और चाँदी फ़्यूचर्स — COMEX";
+    CommodityFuturesTitle => "Metal futures — COMEX and NYMEX", "धातु फ़्यूचर्स — COMEX और NYMEX";
     CommodityFuturesNote => "COMEX (CME Group) contracts via Yahoo Finance, USD per troy ounce, front month. Not MCX: MCX has no free public feed.", "COMEX (CME Group) कॉन्ट्रैक्ट, Yahoo Finance से, USD प्रति ट्रॉय औंस, निकटतम माह। MCX नहीं: MCX का कोई मुफ़्त सार्वजनिक फ़ीड नहीं।";
     CommodityEtfsTitle => "Gold & Silver ETFs — NSE", "सोना और चाँदी ETF — NSE";
     CommodityEtfsNote => "₹ per unit. Each ETF holds a different amount of metal per unit, so compare their % moves, not their prices.", "₹ प्रति यूनिट। हर ETF की एक यूनिट में धातु की मात्रा अलग होती है, इसलिए भाव नहीं, % बदलाव की तुलना करें।";

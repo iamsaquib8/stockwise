@@ -74,6 +74,15 @@ pub(crate) async fn build_sell_preview(
             Valuation::new(Vec::new(), &[], market, None)
         }
     };
+    // This symbol's old lots left without their 31 Jan 2018 price.
+    let prefix = format!("{resolved}:");
+    notes.extend(
+        val.fmv_2018
+            .notes
+            .iter()
+            .filter(|n| n.starts_with(&prefix))
+            .cloned(),
+    );
     let quote_currency = price_currency.or_else(|| val.currency(resolved));
     let cur = quote_currency.as_deref();
     let country = country_for_currency(cur).unwrap_or(Country::India);
@@ -104,7 +113,7 @@ pub(crate) async fn build_sell_preview(
         rules,
         realized: report.realized,
         scale: scale.unwrap_or(1.0),
-        fmv_2018: val.fmv_2018(resolved),
+        fmv_2018: val.fmv_2018(resolved).cloned(),
         exit_load,
     };
     let preview =
@@ -157,11 +166,17 @@ pub(crate) fn print_sell_preview(out: &PreviewOutcome) {
     let tc = Some(out.tax_currency);
     let terms = out.country.long_term_months().is_some();
     print_header(&format!("Sell preview — {} (nothing is saved)", pv.symbol));
+    let order = if pv.same_day_first {
+        "the same day's buys first (intraday), then the oldest lots"
+    } else {
+        "oldest lots first (FIFO)"
+    };
     println!(
-        "  Sell {} at {} on {}, oldest lots first (FIFO)\n",
+        "  Sell {} at {} on {}, {}\n",
         pv.qty,
         money(pv.price, qc),
-        pv.date
+        pv.date,
+        order
     );
     println!(
         "  {:>4} {:<12} {:>6} {:>9} {:>11} {:>12} {:>13} {:>5}",
@@ -182,6 +197,7 @@ pub(crate) fn print_sell_preview(out: &PreviewOutcome) {
             l.bought.clone()
         };
         let term = match l.long_term {
+            _ if l.intraday => "Intra",
             Some(true) if l.grandfathered => "LT†",
             Some(true) => "LT",
             Some(false) => "ST",
@@ -212,6 +228,16 @@ pub(crate) fn print_sell_preview(out: &PreviewOutcome) {
     }
     if pv.lines.iter().any(|l| l.date_estimated) {
         println!("  {}", ESTIMATED_DATE_HINT.dimmed());
+    }
+    if pv.lines.iter().any(|l| l.intraday) {
+        println!(
+            "  {}",
+            format!(
+                "Intraday gain {}: speculative business income at your slab rate, not in the capital-gains tax below.",
+                signed_money(pv.intraday_gain, qc)
+            )
+            .dimmed()
+        );
     }
 
     match (&pv.tax, &pv.other_rules) {

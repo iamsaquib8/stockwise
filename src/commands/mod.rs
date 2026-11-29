@@ -39,10 +39,34 @@ pub(crate) fn period_to_interval(period: &str) -> &str {
     }
 }
 
+/// Bar interval `technical` (and `stoploss`) compute their indicators on:
+/// daily bars for any period from a month up, so "SMA 50", "RSI (14)" and
+/// "ATR (14)" always count sessions, never weeks or months; the one- and
+/// five-day views keep their intraday bars.
+pub(crate) fn indicator_interval(period: &str) -> &str {
+    match period_to_interval(period) {
+        "1wk" | "1mo" => "1d",
+        other => other,
+    }
+}
+
+/// How an interval reads in a sentence: "daily", "5-minute".
+pub(crate) fn interval_words(interval: &str) -> String {
+    match interval {
+        "1d" => "daily".into(),
+        "1wk" => "weekly".into(),
+        "1mo" => "monthly".into(),
+        i => match i.strip_suffix('m') {
+            Some(n) if n.chars().all(|c| c.is_ascii_digit()) => format!("{n}-minute"),
+            _ => i.into(),
+        },
+    }
+}
+
 /// An AI answer, indented, with the one-line educational disclaimer under
 /// it. Every AI section ends this way.
 fn print_ai_answer(text: &str) {
-    for line in text.lines() {
+    for line in crate::display::clean(text).lines() {
         println!("  {}", line);
     }
     println!("  {}", crate::ai::DISCLAIMER.dimmed().italic());

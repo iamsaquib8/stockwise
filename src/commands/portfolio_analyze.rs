@@ -78,6 +78,24 @@ pub(crate) fn is_elss(name: &str) -> bool {
     n.contains("elss") || n.contains("tax saver") || n.contains("taxsaver")
 }
 
+/// The day a lot of an ELSS fund leaves its three-year lock-in. None when
+/// the purchase date gives no real unlock day: a guessed date, or one that
+/// cannot be read.
+fn elss_unlock_day(lot: &pf::Lot) -> Option<chrono::NaiveDate> {
+    if lot.date_estimated {
+        return None;
+    }
+    pf::parse_date(&lot.date)
+        .ok()?
+        .checked_add_months(chrono::Months::new(36))
+}
+
+/// Whether a lot of an ELSS fund is still in its three-year lock-in on
+/// `today`. A lot with no unlock day ([`elss_unlock_day`]) counts as locked.
+pub(crate) fn elss_lot_locked(lot: &pf::Lot, today: chrono::NaiveDate) -> bool {
+    elss_unlock_day(lot).is_none_or(|free| free > today)
+}
+
 /// The ELSS lots of `portfolio` still in their three-year lock-in on `today`.
 pub(crate) fn elss_locked(
     portfolio: &Portfolio,
@@ -89,20 +107,18 @@ pub(crate) fn elss_locked(
         if !name_of(&h.symbol).is_some_and(|n| is_elss(&n)) {
             continue;
         }
-        // A guessed purchase date gives no real unlock date.
+        // A guessed or unreadable purchase date gives no real unlock date.
         let unknown: f64 = h
             .lots
             .iter()
-            .filter(|l| l.date_estimated)
+            .filter(|l| elss_unlock_day(l).is_none())
             .map(|l| l.qty)
             .sum();
         let unlocks: Vec<(chrono::NaiveDate, f64)> = h
             .lots
             .iter()
-            .filter(|l| !l.date_estimated)
             .filter_map(|l| {
-                let d = pf::parse_date(&l.date).ok()?;
-                let free = d.checked_add_months(chrono::Months::new(36))?;
+                let free = elss_unlock_day(l)?;
                 (free > today).then_some((free, l.qty))
             })
             .collect();
@@ -1601,6 +1617,27 @@ mod tests {
         assert_eq!(locked[0].all_unlocked_on.as_deref(), Some("2027-01-10"));
         assert!(is_elss("Mirae Asset Tax Saver Fund"));
         assert!(!is_elss("Nippon India Small Cap"));
+    }
+
+    #[test]
+    fn an_elss_lot_with_an_unreadable_date_counts_as_locked_with_an_unknown_date() {
+        // A date that gives no unlock day is reported under
+        // `unknown_date_units`, as the rebalancer keeps it locked.
+        let mut p = Portfolio::default();
+        let bad = pf::Lot::new(3.0, 50.0, "06/01/2022", "manual");
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 21).unwrap();
+        assert!(elss_lot_locked(&bad, today));
+        p.add_lot("MF:120503", bad);
+        p.add_lot(
+            "MF:120503",
+            pf::Lot::new(10.0, 50.0, "2022-06-01", "manual"),
+        );
+        let names = |_: &str| Some("Axis ELSS Tax Saver Fund".to_string());
+        let locked = elss_locked(&p, names, today);
+        assert_eq!(locked.len(), 1);
+        assert_eq!((locked[0].units, locked[0].unknown_date_units), (0.0, 3.0));
+        let free = pf::Lot::new(10.0, 50.0, "2022-06-01", "manual");
+        assert!(!elss_lot_locked(&free, today));
     }
     use crate::api::Quote;
 

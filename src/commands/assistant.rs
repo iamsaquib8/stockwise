@@ -241,7 +241,7 @@ pub async fn cmd_ask(req: AskRequest, opts: AskOptions, market: Market, json: bo
 }
 
 fn print_answer(t: &ask::Transcript) {
-    println!("\n{}\n", t.answer);
+    println!("\n{}\n", crate::display::clean(&t.answer));
     let mut used: Vec<String> = Vec::new();
     for s in &t.steps {
         if !used.contains(&s.tool) {

@@ -1067,7 +1067,7 @@ pub async fn cmd_ipo_calibrate(opts: CalibrateOptions, fmt: Format) -> Result<()
         }
     }
     if opts.save {
-        crate::store::save(crate::ipo_model::USER_FILE, &Some(model.clone()), false)?;
+        crate::store::save(crate::ipo_model::USER_FILE, &Some(model.clone()))?;
         eprintln!(
             "  saved {} in the data directory; verdicts use it from now on",
             crate::ipo_model::USER_FILE

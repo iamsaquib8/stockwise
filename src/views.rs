@@ -61,6 +61,26 @@ pub trait DataSource: Send + Sync {
         async { bail!("No Yahoo Finance client for this data source") }
     }
 
+    /// The splits and bonuses Yahoo reports that `portfolio`'s lots have
+    /// not taken yet, and its pending demergers
+    /// ([`crate::corp_actions::pending_splits`]). Without a Yahoo client
+    /// (offline, fixtures, tests) only the demergers, which need no network.
+    fn pending_splits(
+        &self,
+        portfolio: &Portfolio,
+    ) -> impl Future<Output = crate::corp_actions::PendingSplits> + Send {
+        async move {
+            match self.yahoo().await {
+                Ok(client) if !cfg!(test) => {
+                    crate::corp_actions::pending_splits(client, portfolio).await
+                }
+                // No client is no check, not a clean result.
+                Err(_) if !cfg!(test) => crate::corp_actions::PendingSplits::unreachable(portfolio),
+                _ => crate::corp_actions::PendingSplits::offline(portfolio),
+            }
+        }
+    }
+
     fn portfolio(&self) -> Result<Portfolio> {
         Portfolio::load()
     }
@@ -286,6 +306,14 @@ pub fn section_spec(kind: Market) -> SectionSpec {
 /// symbol; its `price` is a yield in percent and it has no currency).
 pub const INDIA_10Y: &str = "IN10Y";
 
+/// Yahoo's US 10-year Treasury yield (CBOE `^TNX`, quoted in percent).
+pub const US_10Y: &str = "^TNX";
+
+/// A `markets` row whose `price` is a yield in percent, not a price.
+pub fn is_yield(symbol: &str) -> bool {
+    symbol == INDIA_10Y || symbol.eq_ignore_ascii_case(US_10Y)
+}
+
 /// The `markets` row for the India 10-year yield.
 pub fn india_10y_row(region: &str, y: &crate::gsec::YieldRow) -> IndexRow {
     IndexRow {
@@ -433,6 +461,10 @@ pub async fn market_sections(
             })
             .collect();
         let mut rows = index_rows(spec.region, &spec.items, &mine);
+        // A yield has no currency; its change is in percentage points.
+        for r in rows.iter_mut().filter(|r| is_yield(&r.symbol)) {
+            r.currency = None;
+        }
         if spec.region == "Indian Markets"
             && let Some(y) = &india_10y
         {
@@ -801,18 +833,29 @@ pub struct Snapshot {
 /// portfolio and alerts in one batched quote request.
 pub async fn snapshot(src: &impl DataSource, market: Market) -> Result<Snapshot> {
     let spec = section_spec(market);
-    let p = local(src.portfolio())?;
+    let recorded = local(src.portfolio())?;
     let wl = local(src.watchlist())?;
     let store = local(src.alerts())?;
+    // Splits, bonuses and demergers the lots have not taken yet count, as in
+    // `portfolio` (offline: the demergers only). Every event first, so a
+    // demerger's new company is quoted too.
+    let mut pending = src.pending_splits(&recorded).await;
+    let all = pending.adjusted(&recorded);
     let symbols = unique_symbols(
         spec.items
             .iter()
             .map(|(s, _)| s.as_str())
             .chain(wl.symbols.iter().map(String::as_str))
-            .chain(p.holdings.iter().map(|h| h.symbol.as_str()))
+            .chain(all.holdings.iter().map(|h| h.symbol.as_str()))
             .chain(store.alerts.iter().map(|a| a.symbol.as_str())),
     );
     let (quotes, off) = quotes_with_off_market(src, &symbols).await?;
+    // Then only the splits the quotes already reflect.
+    pending.align_to_quotes(|sym| {
+        let q = find_quote(&quotes, sym)?;
+        DateTime::from_timestamp(q.regular_market_time?, 0).map(|d| d.date_naive())
+    });
+    let p = pending.adjusted(&recorded);
     let indices = spec
         .items
         .iter()
@@ -829,14 +872,19 @@ pub async fn snapshot(src: &impl DataSource, market: Market) -> Result<Snapshot>
                 price: q.and_then(|q| q.regular_market_price),
                 change: q.and_then(|q| q.regular_market_change),
                 change_percent: q.and_then(|q| q.regular_market_change_percent),
-                currency: q.and_then(|q| q.currency.clone()),
+                // A yield (US 10Y) is a percent, not an amount.
+                currency: q
+                    .and_then(|q| q.currency.clone())
+                    .filter(|_| !is_yield(sym)),
             }
         })
         .collect();
+    let mut portfolio = portfolio_view(src, &p, &quotes, &off, market).await;
+    portfolio.warnings.extend(pending.warnings());
     Ok(Snapshot {
         indices,
         watchlist: crate::commands::watch_rows(&wl.symbols, &quotes),
-        portfolio: portfolio_view(src, &p, &quotes, &off, market).await,
+        portfolio,
         alerts: alert_rows(src, &store.alerts, &quotes, Utc::now()).await,
     })
 }
@@ -894,6 +942,7 @@ pub mod fixtures {
                 currency: Some(currency.to_string()),
                 exchange_name: None,
                 gmtoffset: None,
+                regular_market_time: None,
                 data_source: None,
                 warnings: Vec::new(),
             }),
@@ -936,6 +985,8 @@ pub mod fixtures {
         pub sgbs: Option<Vec<crate::commodity::NseSgb>>,
         /// Every symbol asked of the quote source, in order.
         pub requested: Mutex<Vec<String>>,
+        /// Splits and bonuses Yahoo reports, per symbol (all dates).
+        pub splits: Vec<(String, Vec<crate::portfolio::Split>)>,
     }
 
     impl Default for Fixture {
@@ -972,6 +1023,7 @@ pub mod fixtures {
                 navall: None,
                 sgbs: None,
                 requested: Mutex::new(Vec::new()),
+                splits: Vec::new(),
             }
         }
     }
@@ -1047,6 +1099,22 @@ pub mod fixtures {
                 }),
                 None => bail!("NSE answered HTTP 403"),
             }
+        }
+        async fn pending_splits(
+            &self,
+            portfolio: &Portfolio,
+        ) -> crate::corp_actions::PendingSplits {
+            let mut out = crate::corp_actions::PendingSplits::offline(portfolio);
+            for (sym, splits) in &self.splits {
+                let Some(h) = portfolio.holding(sym) else {
+                    continue;
+                };
+                let pending = crate::corp_actions::pending_of(h, splits.clone());
+                if !pending.is_empty() {
+                    out.by_symbol.push((sym.clone(), pending));
+                }
+            }
+            out
         }
         fn portfolio(&self) -> Result<Portfolio> {
             Ok(Portfolio {
@@ -1186,6 +1254,25 @@ mod tests {
         assert_eq!(rows[0].value, Some(107.5));
         assert_eq!(rows[0].reference, Some(106.0));
         assert_eq!(rows[0].price, Some(4100.0));
+    }
+
+    #[test]
+    fn us_markets_show_the_ten_year_yield_without_a_currency() {
+        let f = Fixture {
+            quotes: vec![
+                quote("^GSPC", Some(6_000.0), 0.4, "USD"),
+                quote(US_10Y, Some(4.31), 0.7, "USD"),
+            ],
+            ..Default::default()
+        };
+        let rows = block(markets(&f, Market::Us, false, false, false)).unwrap();
+        let ten = rows.iter().find(|r| r.symbol == US_10Y).unwrap();
+        assert_eq!(ten.name, "US 10Y Treasury");
+        assert_eq!(ten.price, Some(4.31));
+        assert_eq!(ten.currency, None);
+        assert!(is_yield(&ten.symbol) && is_yield(INDIA_10Y) && !is_yield("^GSPC"));
+        let spx = rows.iter().find(|r| r.symbol == "^GSPC").unwrap();
+        assert_eq!(spx.currency.as_deref(), Some("USD"));
     }
 
     #[test]
@@ -1508,6 +1595,37 @@ mod tests {
             s.alerts.iter().filter(|a| a.status == "triggered").count(),
             1
         );
+    }
+
+    #[test]
+    fn snapshot_counts_a_split_the_lots_have_not_taken_yet() {
+        // 100 TCS at 3,000 and a 2:1 split Yahoo reports (price 1,550, in the
+        // new count) not applied to the lot: 200 shares, as `portfolio` shows.
+        let mut f = Fixture::default();
+        let mut p = Portfolio::default();
+        p.add_lot(
+            "TCS.NS",
+            crate::portfolio::Lot::new(100.0, 3000.0, "2023-01-02", "manual"),
+        );
+        f.portfolio = p;
+        f.quotes.retain(|q| q.symbol.as_deref() != Some("TCS.NS"));
+        f.quotes.push(quote("TCS.NS", Some(1550.0), 0.0, "INR"));
+        f.splits = vec![(
+            "TCS.NS".into(),
+            vec![crate::portfolio::Split::new("2026-10-01", 2.0, 1.0)],
+        )];
+        let s = block(snapshot(&f, Market::In)).unwrap();
+        assert_eq!(s.portfolio.holdings[0].shares, 200.0);
+        assert_eq!(s.portfolio.totals.value, 310_000.0);
+        assert!(
+            s.portfolio
+                .warnings
+                .iter()
+                .any(|w| w.contains("TCS.NS split pending")),
+            "{:?}",
+            s.portfolio.warnings
+        );
+        assert_eq!(f.quote_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// A portfolio of a stock, two funds (AMFI code, IDCW reinvestment

@@ -124,7 +124,10 @@ async fn our_sales(
     let isins = super::planning::lookup_isins(&symbols).await;
     let marks = super::planning::sale_marks(&views::LiveSource::new(), &symbols).await;
     let old = tax_export::grandfathered_symbols(&portfolio.realized, start);
-    let fmvs = super::planning::fmv_31_jan_2018(&old).await;
+    let fmvs = super::planning::fmv_31_jan_2018(portfolio, &old).await;
+    for n in &fmvs.notes {
+        eprintln!("  {} {}", "!".yellow(), n);
+    }
     sales
         .into_iter()
         .filter_map(|s| {
@@ -142,10 +145,8 @@ async fn our_sales(
                 crate::offmarket::india_class(&s.symbol, marks.mark(&s.symbol)),
                 crate::offmarket::IndiaClass::Listed | crate::offmarket::IndiaClass::EquityFund
             );
-            let fmv = fmvs
-                .iter()
-                .find(|(f, _)| equity && *f == s.symbol)
-                .map(|(_, v)| *v);
+            // In the sold lot's share count.
+            let fmv = fmvs.for_sale(s).filter(|_| equity);
             let unit = tax_export::lot_unit_cost(&s.buy_date, long, s.buy_price, s.sell_price, fmv);
             Some(OurSale {
                 symbol: s.symbol.clone(),
@@ -705,6 +706,43 @@ async fn year_closes(symbols: &[String], year: i32) -> Vec<(String, Vec<(NaiveDa
     out
 }
 
+/// The splits Yahoo reports for each of `symbols` the year's report needs
+/// them for ([`tax_foreign::split_lookup_from`]: a lot held in the year, or
+/// sold during or after it): Schedule FA values a lot sold before a split,
+/// or held without having taken it yet, in the share count of the closes.
+/// `tax foreign` is online anyway (closes, exchange rates), so this is a
+/// best-effort lookup (Yahoo's answer is cached for minutes): a symbol that
+/// cannot be looked up, or a run offline, keeps only the splits recorded on
+/// its lots.
+async fn sold_splits(
+    portfolio: &pf::Portfolio,
+    symbols: &[String],
+    year: i32,
+) -> Vec<(String, Vec<pf::Split>)> {
+    // Only the symbols the year's report needs splits for, each from the
+    // day it needs them (no request for the others).
+    let wanted: Vec<(&String, String)> = symbols
+        .iter()
+        .filter_map(|s| Some((s, tax_foreign::split_lookup_from(portfolio, s, year)?)))
+        .collect();
+    let mut out = Vec::new();
+    if wanted.is_empty() {
+        return out;
+    }
+    let src = views::LiveSource::new();
+    let Ok(y) = views::DataSource::yahoo(&src).await else {
+        return out;
+    };
+    let today = pf::today();
+    for (sym, from) in wanted {
+        if let Ok((splits, _, _)) = super::portfolio::fetch_actions(y, sym, &from).await {
+            let past = splits.into_iter().filter(|s| s.date <= today).collect();
+            out.push((sym.clone(), past));
+        }
+    }
+    out
+}
+
 /// Schedule FA for calendar year `year` and Form 67 for the financial year
 /// starting `start`, with the prices and rates they need. `slab` and
 /// `withholding` are fractions.
@@ -753,7 +791,8 @@ async fn foreign_reports(
     } else {
         year_closes(&symbols, year).await
     };
-    let fa = tax_foreign::schedule_fa(
+    let splits = sold_splits(portfolio, &symbols, year).await;
+    let fa = tax_foreign::schedule_fa_with_splits(
         portfolio,
         year,
         |s| {
@@ -763,6 +802,7 @@ async fn foreign_reports(
                 .map(|(_, p)| p.as_slice())
         },
         |c, d| rates.rate(c, d),
+        &splits,
     );
     let f67 = tax_foreign::form67(portfolio, start, slab, withholding, |c, d| rates.rate(c, d));
     (fa, f67)
@@ -1099,14 +1139,15 @@ pub async fn cmd_tax_audit_pack(fy: Option<&str>, dir: &Path) -> Result<()> {
     let isins = super::planning::lookup_isins(&sold).await;
     let marks = super::planning::sale_marks(&views::LiveSource::new(), &sold).await;
     let old = tax_export::grandfathered_symbols(&portfolio.realized, start);
-    let fmvs = super::planning::fmv_31_jan_2018(&old).await;
+    let fmvs = super::planning::fmv_31_jan_2018(&portfolio, &old).await;
     let isin = |sym: &str| isins.iter().find(|(s, _)| s == sym).map(|(_, i)| i.clone());
-    let fmv = |sym: &str| fmvs.iter().find(|(s, _)| s == sym).map(|(_, v)| *v);
+    let fmv = |s: &Sale| fmvs.for_sale(s);
     let rows = tax_export::india_audit_rows(&portfolio.realized, start, isin, &marks, fmv);
     let year = Country::India.tax_year_label(start);
 
-    let schedule =
+    let mut schedule =
         tax_export::india_schedule_with_fmv(&portfolio.realized, start, isin, &marks, fmv);
+    schedule.notes.extend(fmvs.notes.iter().cloned());
     let mut files: Vec<(String, String)> = rows
         .iter()
         .map(|r| (r.file.clone(), r.workpaper_csv(&year)))
@@ -1119,6 +1160,9 @@ pub async fn cmd_tax_audit_pack(fy: Option<&str>, dir: &Path) -> Result<()> {
     publish_pack(dir, &files)?;
 
     print_header(&portfolio_title_tax(&format!("Audit Pack — {year}")));
+    for n in &fmvs.notes {
+        println!("  {} {}", "!".yellow(), n);
+    }
     print_kv("Sales", &rows.len().to_string());
     let mut rules: Vec<&str> = rows.iter().map(|r| r.rule.as_str()).collect();
     rules.sort();
@@ -1474,18 +1518,23 @@ fn record_payments(payments: &[tax::AdvancePayment], year: i32) -> Result<(usize
     let mut ledger: AdvanceLedger = crate::store::load_from(&path)
         .with_context(|| format!("Cannot read {} (left as it is)", path.display()))?;
     let added = ledger.record(payments, year);
-    crate::store::save_to(&path, &ledger, true)?;
+    crate::store::save_to(&path, &ledger)?;
     Ok((added, ledger))
 }
 
 /// The schedule `tax advance` and the reminder work from: capital gains,
-/// plus dividends and interest at `slab` (a percentage) when given.
+/// plus dividends and interest at `slab` (a percentage) when given, and the
+/// notes on old lots left without their 31 Jan 2018 price.
 async fn advance_schedule(
     portfolio: &pf::Portfolio,
     fy: Option<&str>,
     payments: &[tax::AdvancePayment],
     slab: Option<f64>,
-) -> Result<(tax::AdvanceTaxSchedule, Option<tax_income::IncomeReport>)> {
+) -> Result<(
+    tax::AdvanceTaxSchedule,
+    Option<tax_income::IncomeReport>,
+    Vec<String>,
+)> {
     let symbols: Vec<String> = portfolio
         .realized
         .iter()
@@ -1504,7 +1553,7 @@ async fn advance_schedule(
     let s = super::planning::advance_tax_schedule_with_income(
         portfolio, fy, payments, &marks, &fmvs, &income,
     )?;
-    Ok((s, report))
+    Ok((s, report, fmvs.notes))
 }
 
 /// The advance-tax reminder due today, for the notifier: set within
@@ -1521,7 +1570,7 @@ pub async fn advance_tax_reminder_today() -> Option<tax::AdvanceReminder> {
     let today = chrono::Local::now().date_naive();
     let year = Country::India.tax_year(today).0.year();
     let payments = load_ledger().ok()?.for_year(year);
-    let (s, _) = advance_schedule(&portfolio, None, &payments, None)
+    let (s, _, _) = advance_schedule(&portfolio, None, &payments, None)
         .await
         .ok()?;
     tax::advance_tax_reminder(&s, today, tax::ADVANCE_REMINDER_DAYS)
@@ -1580,7 +1629,7 @@ pub async fn cmd_tax_advance(
             payments.push(*p);
         }
     }
-    let (schedule, income) = advance_schedule(&portfolio, fy, &payments, slab)
+    let (schedule, income, notes) = advance_schedule(&portfolio, fy, &payments, slab)
         .await
         .with_context(|| {
             if added.is_some() {
@@ -1604,11 +1653,17 @@ pub async fn cmd_tax_advance(
                 "unknown_sgb_tranche": r.unknown_sgbs,
             });
         }
+        if !notes.is_empty() {
+            v["warnings"] = serde_json::json!(notes);
+        }
         v["disclaimer"] = ESTIMATE_NOTE.into();
         return output::print_json(&v);
     }
 
     super::planning::print_advance_tax(&schedule, &payments);
+    for n in &notes {
+        println!("  {} {}", "!".yellow(), n);
+    }
     if let Some(r) = &income {
         println!(
             "  • Dividends and interest included at your {}% slab: {} income, {} tax with cess (dividends in the quarter of their ex-date, interest in every quarter).",

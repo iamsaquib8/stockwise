@@ -1125,6 +1125,8 @@ pub const US_INDICES: &[(&str, &str)] = &[
     ("^IXIC", "NASDAQ"),
     ("^RUT", "Russell 2000"),
     ("^VIX", "VIX"),
+    // A yield in percent, not a price (see `views::is_yield`).
+    ("^TNX", "US 10Y Treasury"),
 ];
 
 pub const INDIA_INDICES: &[(&str, &str)] = &[

@@ -1527,8 +1527,9 @@ pub(crate) async fn harvest_summary_with(
     today: chrono::NaiveDate,
     carry: CarriedForward,
 ) -> Result<(HarvestSummary, Valuation)> {
-    let val = tax_valuation(src, portfolio, market).await?;
-    let summary = compute_harvest_with(portfolio, &val, market, today, carry);
+    let (portfolio, val, pending) = tax_view(src, portfolio, market).await?;
+    let mut summary = compute_harvest_with(&portfolio, &val, market, today, carry);
+    summary.notes.extend(tax_warnings(&pending, &val));
     Ok((summary, val))
 }
 
@@ -1679,8 +1680,9 @@ pub(crate) fn compute_harvest_in(
             .iter()
             .map(|l| {
                 let long = parse_date(&l.date).is_some_and(|d| country.is_long_term(d, today));
+                // The 31 Jan 2018 price in this lot's share count.
                 let fmv = if country == Country::India {
-                    val.fmv_2018(&h.symbol)
+                    val.fmv_2018.for_lot(&h.symbol, l)
                 } else {
                     None
                 };
@@ -2446,15 +2448,23 @@ pub(crate) fn tax_report(
             r.other_currency.push(s.symbol.clone());
             continue;
         };
-        if !counts(&s.symbol, &mut r) {
+        // India: a same-day buy and sell is speculative income whatever the
+        // asset (a gold or debt ETF too), as `tax export in` reports it;
+        // only crypto stays under Sec. 115BBH (`other_gains`).
+        let intraday = country == Country::India
+            && s.is_intraday()
+            && crate::offmarket::india_class(&s.symbol, val.mark(&s.symbol))
+                != crate::offmarket::IndiaClass::Vda;
+        if !intraday && !counts(&s.symbol, &mut r) {
             continue;
         }
         let long = match (date(&s.buy_date), date(&s.sell_date)) {
             (Some(b), Some(d)) => country.is_long_term(b, d),
             _ => false,
         };
+        // The 31 Jan 2018 price in the sold lot's share count.
         let fmv = if country == Country::India {
-            val.fmv_2018(&s.symbol)
+            val.fmv_2018.for_sale(s)
         } else {
             None
         };
@@ -2464,7 +2474,7 @@ pub(crate) fn tax_report(
         // `Sale::gain` is, on the (possibly grandfathered) cost. An Indian
         // capital gain stays before charges, as in `tax export`: the
         // recorded charges include STT, which Sec. 48 does not allow.
-        let charges = if country != Country::India || s.is_intraday() {
+        let charges = if country != Country::India || intraday {
             to_minor(s.charges())
         } else {
             0
@@ -2484,7 +2494,7 @@ pub(crate) fn tax_report(
             term: terms.then_some(if long { "long" } else { "short" }),
         };
         // India: a same-day buy and sell is speculative income at slab rates.
-        if country == Country::India && s.is_intraday() {
+        if intraday {
             intraday_gain += gain;
             r.intraday.push(TaxSaleRow {
                 term: Some("intraday"),
@@ -2513,7 +2523,7 @@ pub(crate) fn tax_report(
         for l in &h.lots {
             let long = date(&l.date).is_some_and(|d| country.is_long_term(d, today));
             let fmv = if country == Country::India {
-                val.fmv_2018(&h.symbol)
+                val.fmv_2018.for_lot(&h.symbol, l)
             } else {
                 None
             };
@@ -2594,6 +2604,52 @@ pub(crate) fn tax_json(
     })
 }
 
+/// What `tax` and `harvest` count, priced: `portfolio` with the splits,
+/// bonuses and demergers its lots have not taken yet applied, as
+/// `portfolio` values them ([`crate::corp_actions`]). A split Yahoo already
+/// reports (its price is in the new share count) but `portfolio actions
+/// --apply` has not recorded would otherwise read as a loss. Only the
+/// splits the prices reflect are applied; the [`PendingSplits`] returned
+/// carries the warnings to show.
+///
+/// [`PendingSplits`]: crate::corp_actions::PendingSplits
+pub(crate) async fn tax_view(
+    src: &impl views::DataSource,
+    portfolio: &Portfolio,
+    market: Market,
+) -> Result<(Portfolio, Valuation, crate::corp_actions::PendingSplits)> {
+    let mut pending = src.pending_splits(portfolio).await;
+    // Every event applied first, so a demerger's new company is priced too.
+    let val = tax_valuation(src, &pending.adjusted(portfolio), market).await?;
+    pending.align_to_quotes(|s| val.priced_on(s));
+    Ok((pending.adjusted(portfolio), val, pending))
+}
+
+/// What `tax` and `harvest` say about the figures [`tax_view`] gives: the
+/// pending events (an Indian one may be a bonus issue, counted as a split
+/// meanwhile) and the old lots left without their 31 Jan 2018 price.
+pub(crate) fn tax_warnings(
+    pending: &crate::corp_actions::PendingSplits,
+    val: &Valuation,
+) -> Vec<String> {
+    let mut out = pending.warnings();
+    for (sym, splits) in &pending.by_symbol {
+        if pf::symbol_currency(sym) != Some("INR") || !splits.iter().any(|s| s.ratio() > 1.0) {
+            continue;
+        }
+        out.push(format!(
+            "{sym}: the pending event ({}) may be a bonus issue (Yahoo reports one as a split). Until \
+             `stockwise portfolio actions {sym} --apply` records it, the tax figures count it \
+             as a split: the new shares keep the older lots' cost and dates, while bonus shares \
+             would be a zero-cost purchase dated on the allotment, so the short- and long-term \
+             gains can differ.",
+            crate::corp_actions::describe(splits)
+        ));
+    }
+    out.extend(val.fmv_2018.notes.iter().cloned());
+    out
+}
+
 /// Prices for `tax`: the holdings, plus funds sold this year (their AMFI
 /// category decides the rules they are taxed under). No network when there
 /// is nothing to price.
@@ -2624,7 +2680,7 @@ pub(crate) async fn tax_valuation(
 /// The 31 Jan 2018 price of every rupee symbol with an old lot that Indian
 /// grandfathering could apply to: open lots, and long-term sales of this tax
 /// year. Looked up once and cached; none when no lot is that old.
-pub(crate) async fn grandfathering_prices(portfolio: &Portfolio) -> Vec<(String, f64)> {
+pub(crate) async fn grandfathering_prices(portfolio: &Portfolio) -> tax_export::Fmvs {
     let rupee = |s: &str| pf::symbol_currency(s) == Some("INR");
     let mut symbols: Vec<String> = portfolio
         .holdings
@@ -2646,9 +2702,9 @@ pub(crate) async fn grandfathering_prices(portfolio: &Portfolio) -> Vec<(String,
     symbols.sort();
     symbols.dedup();
     if symbols.is_empty() {
-        return Vec::new();
+        return tax_export::Fmvs::default();
     }
-    super::planning::fmv_31_jan_2018(&symbols).await
+    super::planning::fmv_31_jan_2018(portfolio, &symbols).await
 }
 
 /// Capital-gains estimate for the current tax year: gains realized by
@@ -2671,7 +2727,15 @@ pub async fn cmd_tax(country: &str, market: Market, fmt: Format) -> Result<()> {
         return Ok(());
     }
 
-    let val = tax_valuation(&views::LiveSource::new(), &portfolio, market).await?;
+    let (portfolio, val, pending) = tax_view(&views::LiveSource::new(), &portfolio, market).await?;
+    // Pending splits, and old lots left without their 31 Jan 2018 price.
+    let warnings = tax_warnings(&pending, &val);
+    // On stderr for `--json` and `--csv`, so stdout stays one document.
+    if !fmt.is_table() {
+        for w in &warnings {
+            eprintln!("  {} {}", "!".yellow(), w);
+        }
+    }
     let mut report = tax_report(country, &portfolio, &val, today);
     // India: gains outside Sec. 111A/112A that have rules of their own; a
     // net loss among them is set off against the listed-share gains.
@@ -2705,6 +2769,9 @@ pub async fn cmd_tax(country: &str, market: Market, fmt: Format) -> Result<()> {
         country.name(),
         country.tax_year_label(today)
     )));
+    for w in &warnings {
+        println!("  {} {}", "!".yellow(), w);
+    }
 
     // ── Realized this tax year ──
     print_section(&format!(

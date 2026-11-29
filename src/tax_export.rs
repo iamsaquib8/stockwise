@@ -11,7 +11,7 @@ use crate::output::{csv_line, round};
 use crate::portfolio::{Holding, Sale, symbol_currency};
 use crate::tax::{self, Country};
 use chrono::{Datelike, NaiveDate};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Shown on every export, in the file and on screen.
 pub const DISCLAIMER: &str = "estimate — verify with your broker's tax P&L";
@@ -313,6 +313,333 @@ pub fn is_grandfathered_date(buy_date: &str) -> bool {
     date(buy_date).is_some_and(|d| d <= ymd(GRANDFATHER_DATE))
 }
 
+/// [`GRANDFATHER_DATE`] as a portfolio date string.
+const GRANDFATHER_DAY: &str = "2018-01-31";
+
+/// A split id `DATE:NUM:DEN` as (date, ratio); None for anything else (a
+/// `bonus:` mark, a demerger id).
+fn split_ratio(id: &str) -> Option<(&str, f64)> {
+    let mut parts = id.split(':');
+    let (d, n, m) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || date(d).is_none() {
+        return None;
+    }
+    let r = n.parse::<f64>().ok()? / m.parse::<f64>().ok()?;
+    (r.is_finite() && r > 0.0).then_some((d, r))
+}
+
+/// A symbol's 31 Jan 2018 price for Sec. 112A, in the share count of that
+/// day, with the splits and bonus issues after it. Yahoo adjusts old prices
+/// for every later split and bonus, so its 31 Jan 2018 high is in the share
+/// count of the day it was fetched; a lot's price is in its own count (a lot
+/// keeps its quantity through an Indian bonus issue, a sale keeps the count
+/// of its day), so the price is put in each lot's count
+/// ([`Fmv2018::in_count`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Fmv2018 {
+    /// Per share on 31 Jan 2018, in that day's share count.
+    pub raw: f64,
+    /// The splits and bonus issues after 31 Jan 2018, up to `checked`, as
+    /// `DATE:NUM:DEN` (Yahoo reports a bonus as a split).
+    pub events: Vec<String>,
+    /// The day `events` was looked up.
+    pub checked: String,
+}
+
+impl Fmv2018 {
+    /// From Yahoo's 31 Jan 2018 price `adjusted`, which is in the share count
+    /// of `checked` (the day it was fetched), and the splits and bonus
+    /// issues it reports (`events`; those after 31 Jan 2018 and up to
+    /// `checked` count).
+    pub fn from_adjusted(adjusted: f64, events: &[crate::portfolio::Split], checked: &str) -> Self {
+        let mut ids: Vec<String> = events
+            .iter()
+            .filter(|s| s.date.as_str() > GRANDFATHER_DAY && s.date.as_str() <= checked)
+            .map(crate::portfolio::Split::id)
+            .collect();
+        ids.sort();
+        ids.dedup();
+        let factor: f64 = ids
+            .iter()
+            .filter_map(|e| split_ratio(e))
+            .map(|(_, r)| r)
+            .product();
+        Self {
+            raw: adjusted * factor,
+            events: ids,
+            checked: checked.to_string(),
+        }
+    }
+
+    /// The page-cache file of `symbol`'s price. Not the `fmv2018_` files of
+    /// earlier versions, which hold Yahoo's price in the share count of the
+    /// day it was fetched, without the splits to convert it.
+    pub fn cache_key(symbol: &str) -> String {
+        format!(
+            "fmv2018v2_{}.json",
+            symbol.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+        )
+    }
+
+    /// A cached price ([`Fmv2018::cache_key`]); None for anything else.
+    pub fn from_cache(text: &str) -> Option<Self> {
+        serde_json::from_str::<Self>(text)
+            .ok()
+            .filter(|f| f.raw.is_finite() && f.raw > 0.0 && date(&f.checked).is_some())
+    }
+
+    /// Whether the events are known through `needed`
+    /// ([`events_needed_through`]).
+    pub fn covers(&self, needed: Option<&str>) -> bool {
+        needed.is_none_or(|n| n <= self.checked.as_str())
+    }
+
+    /// A price with no splits or bonus issues to convert for (a fund NAV).
+    pub fn flat(raw: f64) -> Self {
+        Self {
+            raw,
+            events: Vec::new(),
+            checked: "9999-12-31".into(),
+        }
+    }
+
+    /// The price per unit in the share count of a quantity whose split
+    /// record is `adjustments` and that was recorded as of `units_as_of`
+    /// ([`crate::portfolio::Lot::units_as_of`]): `raw` divided by every split
+    /// after 31 Jan 2018 that quantity took. Those are the split ids in
+    /// `adjustments` (`DATE:NUM:DEN`; a bonus issue received as a lot of its
+    /// own, `bonus:…`, left the quantity as it was) and, for a quantity
+    /// recorded as of a later day (a holdings snapshot), every event up to
+    /// that day. None when that day is after the events were looked up, as
+    /// they may then be incomplete.
+    pub fn in_count(&self, adjustments: &[String], units_as_of: Option<&str>) -> Option<f64> {
+        let mut divisor = 1.0;
+        let mut from = GRANDFATHER_DAY;
+        if let Some(u) = units_as_of.filter(|u| *u > GRANDFATHER_DAY) {
+            if u > self.checked.as_str() {
+                return None;
+            }
+            divisor *= self
+                .events
+                .iter()
+                .filter_map(|e| split_ratio(e))
+                .filter(|(d, _)| *d <= u)
+                .map(|(_, r)| r)
+                .product::<f64>();
+            from = u;
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        for a in adjustments {
+            if seen.contains(&a.as_str()) {
+                continue;
+            }
+            seen.push(a);
+            if let Some((d, r)) = split_ratio(a)
+                && d > from
+            {
+                divisor *= r;
+            }
+        }
+        Some(self.raw / divisor)
+    }
+
+    /// [`Fmv2018::in_count`] for an open lot.
+    pub fn for_lot(&self, lot: &crate::portfolio::Lot) -> Option<f64> {
+        self.in_count(&lot.adjustments, lot.units_as_of.as_deref())
+    }
+
+    /// [`Fmv2018::in_count`] for a sale, in the share count of the lot it was
+    /// sold from ([`Sale::origin`]). A sale recorded before StockWise kept
+    /// that is in the share count of its day: every event between 31 Jan
+    /// 2018 and the sale must then be found in `recorded` (the symbol's lot
+    /// and sale records, [`Fmvs::new`]) one way only: as a split some of its
+    /// shares took (`DATE:NUM:DEN`), or as a bonus issue received as a lot
+    /// of its own (`bonus:DATE:NUM:DEN`). None when one is not recorded,
+    /// when one is recorded both ways (the sale's own treatment is not
+    /// known), or when the sale is after the events were looked up.
+    pub fn for_sale(&self, sale: &Sale, recorded: &[String]) -> Option<f64> {
+        if let Some(o) = &sale.origin {
+            return self.in_count(&o.adjustments, o.units_as_of.as_deref());
+        }
+        if sale.sell_date > self.checked {
+            return None;
+        }
+        let mut divisor = 1.0;
+        for e in &self.events {
+            let Some((d, r)) = split_ratio(e) else {
+                continue;
+            };
+            if d > sale.sell_date.as_str() {
+                continue;
+            }
+            let as_bonus = recorded
+                .iter()
+                .any(|a| a.strip_prefix("bonus:") == Some(e.as_str()));
+            let as_split = recorded.iter().any(|a| a == e);
+            match (as_split, as_bonus) {
+                (true, false) => divisor *= r,
+                (false, true) => {}
+                _ => return None,
+            }
+        }
+        Some(self.raw / divisor)
+    }
+}
+
+/// The last day the splits of `symbol` must be known through to put its
+/// 31 Jan 2018 price in the share count of every lot and sale bought by
+/// then: the latest day such a quantity was recorded as of
+/// (`units_as_of`), or the latest sale recorded without its lot. None when
+/// the events up to any day will do.
+pub fn events_needed_through(
+    portfolio: &crate::portfolio::Portfolio,
+    symbol: &str,
+) -> Option<String> {
+    let lots = portfolio
+        .holding(symbol)
+        .into_iter()
+        .flat_map(|h| h.lots.iter())
+        .filter(|l| is_grandfathered_date(&l.date))
+        .filter_map(|l| l.units_as_of.clone());
+    let sales = portfolio
+        .realized
+        .iter()
+        .filter(|s| s.symbol == symbol && is_grandfathered_date(&s.buy_date))
+        .filter_map(|s| match &s.origin {
+            Some(o) => o.units_as_of.clone(),
+            None => Some(s.sell_date.clone()),
+        });
+    lots.chain(sales)
+        .filter(|d| d.as_str() > GRANDFATHER_DAY)
+        .max()
+}
+
+/// The 31 Jan 2018 prices of a portfolio's symbols, put in the share count
+/// of each lot and sale, with notes on the old lots left at their actual
+/// cost.
+#[derive(Debug, Clone, Default)]
+pub struct Fmvs {
+    prices: Vec<(String, Fmv2018)>,
+    /// Each priced symbol's lot and sale records (split ids, `bonus:`
+    /// marks), for sales recorded without their lot.
+    recorded: Vec<(String, Vec<String>)>,
+    /// Lots and sales bought by 31 Jan 2018 that keep their actual cost
+    /// because their price could not be converted, and why.
+    pub notes: Vec<String>,
+}
+
+impl Fmvs {
+    /// `prices` for `portfolio`'s symbols. `unchecked`: symbols whose
+    /// splits since 31 Jan 2018 could not be looked up, so their price is
+    /// not used (their old lots keep their actual cost, which can only
+    /// overstate the gain).
+    pub fn new(
+        portfolio: &crate::portfolio::Portfolio,
+        prices: Vec<(String, Fmv2018)>,
+        unchecked: &[String],
+    ) -> Self {
+        // A lot of bonus shares starts with its own event's id, which is no
+        // evidence of a split: only the events after it are.
+        let own = |source: &str| usize::from(source == crate::portfolio::BONUS_SOURCE);
+        let recorded = prices
+            .iter()
+            .map(|(sym, _)| {
+                let lots = portfolio
+                    .holding(sym)
+                    .into_iter()
+                    .flat_map(|h| h.lots.iter())
+                    .flat_map(|l| l.adjustments.iter().skip(own(&l.source)));
+                let sales = portfolio.realized.iter().filter(|s| &s.symbol == sym);
+                let records: Vec<String> = lots
+                    .chain(sales.clone().flat_map(|s| {
+                        s.origin
+                            .iter()
+                            .flat_map(|o| o.adjustments.iter().skip(own(&o.source)))
+                    }))
+                    .chain(sales.flat_map(|s| s.bonuses.iter()))
+                    .cloned()
+                    .collect();
+                (sym.clone(), records)
+            })
+            .collect();
+        let mut out = Self {
+            prices,
+            recorded,
+            notes: Vec::new(),
+        };
+        for sym in unchecked {
+            out.notes.push(format!(
+                "{sym}: its splits and bonus issues since 31 Jan 2018 could not be checked, so its \
+                 31 Jan 2018 price is not used: lots bought by then count at their actual cost \
+                 (no Sec. 112A grandfathering; the gain may be overstated)."
+            ));
+        }
+        let mut left_out = Vec::new();
+        for (sym, _) in &out.prices {
+            let lots = portfolio
+                .holding(sym)
+                .into_iter()
+                .flat_map(|h| h.lots.iter())
+                .filter(|l| is_grandfathered_date(&l.date))
+                .filter(|l| out.for_lot(sym, l).is_none())
+                .count();
+            let sales = portfolio
+                .realized
+                .iter()
+                .filter(|s| &s.symbol == sym && is_grandfathered_date(&s.buy_date))
+                .filter(|s| out.for_sale(s).is_none())
+                .count();
+            if lots + sales > 0 {
+                left_out.push(format!(
+                    "{sym}: the 31 Jan 2018 price could not be put in the share count of {} lot{} \
+                     or sale{} bought by then (a share count recorded after its splits were \
+                     looked up, or a sale recorded before StockWise kept its lot), so they count at \
+                     their actual cost.",
+                    lots + sales,
+                    if lots + sales == 1 { "" } else { "s" },
+                    if lots + sales == 1 { "" } else { "s" },
+                ));
+            }
+        }
+        out.notes.extend(left_out);
+        out
+    }
+
+    /// Prices that need no conversion, as from [`Fmv2018::flat`].
+    pub fn flat(prices: &[(&str, f64)]) -> Self {
+        Self {
+            prices: prices
+                .iter()
+                .map(|(s, v)| (s.to_string(), Fmv2018::flat(*v)))
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    /// `symbol`'s price, when it was found.
+    pub fn price(&self, symbol: &str) -> Option<&Fmv2018> {
+        self.prices
+            .iter()
+            .find(|(s, _)| s == symbol)
+            .map(|(_, f)| f)
+    }
+
+    /// `symbol`'s 31 Jan 2018 price in the share count of open `lot`.
+    pub fn for_lot(&self, symbol: &str, lot: &crate::portfolio::Lot) -> Option<f64> {
+        self.price(symbol)?.for_lot(lot)
+    }
+
+    /// The 31 Jan 2018 price in the share count of `sale`.
+    pub fn for_sale(&self, sale: &Sale) -> Option<f64> {
+        let recorded = self
+            .recorded
+            .iter()
+            .find(|(s, _)| *s == sale.symbol)
+            .map_or(&[][..], |(_, r)| r.as_slice());
+        self.price(&sale.symbol)?.for_sale(sale, recorded)
+    }
+}
+
 /// The Indian schedule for the tax year starting `start`, with every cost at
 /// its actual value. `isin` looks up a symbol's ISIN (None leaves it blank).
 pub fn india_schedule(
@@ -344,15 +671,16 @@ pub fn grandfathered_symbols(sales: &[Sale], start: NaiveDate) -> Vec<String> {
 }
 
 /// Like [`india_schedule`], but a long-term lot bought on or before 31 Jan
-/// 2018 uses the Section 112A grandfathered cost. `fmv` gives a symbol's price
-/// on 31 Jan 2018 (highest price for listed shares, NAV for funds); None
-/// keeps the actual cost and says so in the notes.
+/// 2018 uses the Section 112A grandfathered cost. `fmv` gives a sale's price
+/// on 31 Jan 2018 (highest price for listed shares, NAV for funds) in the
+/// sale's share count ([`Fmvs::for_sale`]); None keeps the actual cost and
+/// says so in the notes.
 pub fn india_schedule_with_fmv(
     sales: &[Sale],
     start: NaiveDate,
     isin: impl Fn(&str) -> Option<String>,
     marks: &crate::offmarket::OffMarket,
-    fmv: impl Fn(&str) -> Option<f64>,
+    fmv: impl Fn(&Sale) -> Option<f64>,
 ) -> IndiaSchedule {
     use crate::offmarket::{IndiaClass, india_class};
     let c = Country::India;
@@ -396,7 +724,7 @@ pub fn india_schedule_with_fmv(
         let sale_value = s.qty * s.sell_price * scale;
         let actual_cost = s.qty * s.buy_price * scale;
         let grandfathered = long && date(&s.buy_date).is_some_and(|d| d <= gf);
-        let fmv_price = if grandfathered { fmv(&s.symbol) } else { None };
+        let fmv_price = if grandfathered { fmv(s) } else { None };
         let unit_cost = match fmv_price {
             Some(f) => grandfathered_unit_cost(s.buy_price, f, s.sell_price),
             None => s.buy_price,
@@ -836,29 +1164,21 @@ pub fn us_schedule(sales: &[Sale], holdings: &[Holding], start: NaiveDate) -> Us
             Some(parts) if !parts.is_empty() => parts,
             _ => &whole,
         };
-        // Split the sale's proceeds and cost between the parts in whole
-        // cents by running share count, so the rows add up to the sale.
+        // The sale's proceeds and cost split between the parts in whole
+        // cents, adding up to the sale (`tax::sale_part_cents`, as the wash
+        // sales count them). Proceeds are net of the selling charges and the
+        // basis includes the purchase charges (Form 8949 instructions), as
+        // `tax us` counts them.
         let to_cents = |x: f64| (x * 100.0).round() as i64;
-        let proceeds_total = to_cents(s.qty * s.sell_price * scale);
-        let cost_total = to_cents(s.qty * s.buy_price * scale);
-        let (mut done_qty, mut done_proceeds, mut done_cost) = (0.0, 0, 0);
+        let qtys: Vec<f64> = parts.iter().map(|p| p.qty).collect();
+        let row_cents = tax::sale_part_cents(s, &qtys, scale);
         for (n, p) in parts.iter().enumerate() {
             let long = match (date(&s.buy_date), date(&s.sell_date)) {
                 (Some(b), Some(d)) => c.is_long_term(b - chrono::Duration::days(p.days_added), d),
                 _ => false,
             };
-            done_qty += p.qty;
-            let share = |total: i64| {
-                if n + 1 == parts.len() || s.qty <= 0.0 {
-                    total
-                } else {
-                    (total as f64 * done_qty / s.qty).round() as i64
-                }
-            };
-            let (upto_proceeds, upto_cost) = (share(proceeds_total), share(cost_total));
-            let proceeds_cents = upto_proceeds - done_proceeds;
-            let cost_cents = upto_cost - done_cost + to_cents(p.basis_added * scale);
-            (done_proceeds, done_cost) = (upto_proceeds, upto_cost);
+            let (proceeds_cents, cost_cents) = row_cents[n];
+            let cost_cents = cost_cents + to_cents(p.basis_added * scale);
             let adjustment_cents = to_cents(p.disallowed * scale);
             let gain_cents = proceeds_cents - cost_cents + adjustment_cents;
             let dollars = |x: i64| x as f64 / 100.0;
@@ -1295,14 +1615,15 @@ fn india_rule_of(
 
 /// One workpaper per rupee sale of the financial year starting `start`
 /// (every rule: Sec. 111A/112A, 50AA, 112, 115BBH and intraday), in sale
-/// order. Sales in another currency are not included. `isin` and `fmv`
-/// look up a symbol's ISIN and 31 Jan 2018 price.
+/// order. Sales in another currency are not included. `isin` looks up a
+/// symbol's ISIN, `fmv` a sale's 31 Jan 2018 price in its share count
+/// ([`Fmvs::for_sale`]).
 pub fn india_audit_rows(
     sales: &[Sale],
     start: NaiveDate,
     isin: impl Fn(&str) -> Option<String>,
     marks: &crate::offmarket::OffMarket,
-    fmv: impl Fn(&str) -> Option<f64>,
+    fmv: impl Fn(&Sale) -> Option<f64>,
 ) -> Vec<AuditRow> {
     use tax::paise;
     let c = Country::India;
@@ -1319,7 +1640,7 @@ pub fn india_audit_rows(
             crate::offmarket::IndiaClass::Listed | crate::offmarket::IndiaClass::EquityFund
         );
         let old = long && equity && date(&s.buy_date).is_some_and(|d| d <= gf);
-        let fmv_unit = if old { fmv(&s.symbol) } else { None };
+        let fmv_unit = if old { fmv(s) } else { None };
         let actual_cost = paise::from_rupees(s.qty * s.buy_price * scale);
         let sale_value = paise::from_rupees(s.qty * s.sell_price * scale);
         let fmv_value = fmv_unit.map(|f| paise::from_rupees(s.qty * f * scale));
@@ -1519,7 +1840,7 @@ mod tests {
             d("2026-04-01"),
             |_| None,
             &Default::default(),
-            |s| (s == "ITC.NS").then_some(1_000.0),
+            |s: &Sale| (s.symbol == "ITC.NS").then_some(1_000.0),
         );
         let by = |s: &str| rows.iter().find(|r| r.symbol == s).unwrap();
         assert!(by("BTC-INR").rule.contains("115BBH"));
@@ -1599,7 +1920,7 @@ mod tests {
             d("2026-04-01"),
             |s| (s == "HDFCBANK.NS").then(|| "INE040A01034".into()),
             &Default::default(),
-            |s| (s == "HDFCBANK.NS").then_some(948.0),
+            |s: &Sale| (s.symbol == "HDFCBANK.NS").then_some(948.0),
         );
         assert_eq!(rows.len(), 6);
         let by = |s: &str| rows.iter().find(|r| r.symbol == s).unwrap();
@@ -1736,8 +2057,8 @@ mod tests {
         assert!(bars.iter().all(|b| b.ts >= from && b.ts < to));
     }
 
-    fn hdfc_fmv(fmv: f64) -> impl Fn(&str) -> Option<f64> {
-        move |s| (s == "HDFCBANK.NS").then_some(fmv)
+    fn hdfc_fmv(fmv: f64) -> impl Fn(&Sale) -> Option<f64> {
+        move |s: &Sale| (s.symbol == "HDFCBANK.NS").then_some(fmv)
     }
 
     fn hdfc_row(fmv: Option<f64>) -> IndiaRow {
@@ -1746,7 +2067,7 @@ mod tests {
             d("2025-04-01"),
             |_| None,
             &Default::default(),
-            move |s| fmv.filter(|_| s == "HDFCBANK.NS"),
+            move |s: &Sale| fmv.filter(|_| s.symbol == "HDFCBANK.NS"),
         );
         s.sales
             .into_iter()
@@ -2216,6 +2537,126 @@ mod tests {
         assert_eq!(round(all_gain, 2), s.summary.short_term_gain);
     }
 
+    /// A sale of `qty` with `buy` charges from its lot and `sell` charges of
+    /// its own.
+    fn charged(mut s: Sale, buy: f64, sell: f64) -> Sale {
+        s.origin = Some(crate::portfolio::SoldLot {
+            source: "manual".into(),
+            adjustments: Vec::new(),
+            units_as_of: None,
+            order_id: None,
+            account: None,
+            charges: Some(buy),
+        });
+        s.charges = Some(buy + sell);
+        s
+    }
+
+    #[test]
+    fn us_proceeds_are_net_of_sell_charges_and_basis_adds_buy_charges() {
+        // 10 AAPL bought at 100 ($5 commission), sold at 150 ($3): proceeds
+        // 1,497, basis 1,005, gain 492, as `tax us` counts it.
+        let sales = vec![charged(
+            sale("AAPL", 10.0, ("2025-01-02", 100.0), ("2025-06-02", 150.0)),
+            5.0,
+            3.0,
+        )];
+        let s = us_schedule(&sales, &[], d("2025-01-01"));
+        let r = &s.sales[0];
+        assert_eq!(
+            (r.proceeds, r.cost_basis, r.gain_or_loss),
+            (1497.0, 1005.0, 492.0)
+        );
+        assert_eq!(s.summary.short_term_proceeds, 1497.0);
+        assert_eq!(s.summary.short_term_cost, 1005.0);
+        assert_eq!(s.summary.short_term_gain, sales[0].gain());
+    }
+
+    #[test]
+    fn a_wash_sale_loss_comes_from_the_rows_rounded_cents() {
+        // 0.4 shares bought at 25.00 and sold at 25.01, 0.004 of charges
+        // each way: proceeds and basis are both $10.00 on the form, so no
+        // loss to disallow and no false cent of gain after the adjustment.
+        let sales = vec![charged(
+            sale("AAPL", 0.4, ("2025-01-02", 25.00), ("2025-03-01", 25.01)),
+            0.004,
+            0.004,
+        )];
+        let held = Holding {
+            symbol: "AAPL".into(),
+            shares: 0.4,
+            avg_cost: 25.0,
+            added_at: String::new(),
+            lots: vec![crate::portfolio::Lot::new(
+                0.4,
+                25.0,
+                "2025-03-10",
+                "manual",
+            )],
+        };
+        let s = us_schedule(&sales, &[held], d("2025-01-01"));
+        assert!(s.wash_sales.is_empty(), "{:?}", s.wash_sales);
+        let r = &s.sales[0];
+        assert_eq!(
+            (r.proceeds, r.cost_basis, r.adjustment, r.gain_or_loss),
+            (10.0, 10.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn us_basis_rounds_the_cost_and_its_charge_together() {
+        // 0.4 of a share bought at $25.01 with a $0.01 commission (0.004 of
+        // it on this sale): $10.004 + $0.004 = $10.008, so $10.01 (not
+        // $10.00 + $0.00). Proceeds likewise: $12.004 − $0.004 = $12.00.
+        let sales = vec![charged(
+            sale("AAPL", 0.4, ("2025-01-02", 25.01), ("2025-06-02", 30.01)),
+            0.004,
+            0.004,
+        )];
+        let s = us_schedule(&sales, &[], d("2025-01-01"));
+        assert_eq!((s.sales[0].proceeds, s.sales[0].cost_basis), (12.0, 10.01));
+    }
+
+    #[test]
+    fn a_loss_made_by_charges_alone_is_a_wash_sale_in_full() {
+        // Bought and sold at 100: the $8 of charges is the whole loss. All 10
+        // shares bought back on 06/10 are replacements, so all of it is
+        // disallowed and the replacement's basis takes it on.
+        let sales = vec![charged(
+            sale("AAPL", 10.0, ("2025-01-02", 100.0), ("2025-06-02", 100.0)),
+            5.0,
+            3.0,
+        )];
+        let held = Holding {
+            symbol: "AAPL".into(),
+            shares: 10.0,
+            avg_cost: 95.0,
+            added_at: String::new(),
+            lots: vec![crate::portfolio::Lot::new(
+                10.0,
+                95.0,
+                "2025-06-10",
+                "manual",
+            )],
+        };
+        let s = us_schedule(&sales, &[held], d("2025-01-01"));
+        assert_eq!(s.wash_sales.len(), 1);
+        assert_eq!(s.wash_sales[0].loss, 8.0);
+        assert_eq!(s.wash_sales[0].disallowed, 8.0);
+        assert_eq!(s.wash_sales[0].replacements[0].basis_added, 8.0);
+        let r = &s.sales[0];
+        assert_eq!(
+            (
+                r.proceeds,
+                r.cost_basis,
+                r.code,
+                r.adjustment,
+                r.gain_or_loss
+            ),
+            (997.0, 1005.0, "W", 8.0, 0.0)
+        );
+    }
+
     #[test]
     fn nse_equity_list_parses() {
         let text = "SYMBOL,NAME OF COMPANY, SERIES, DATE OF LISTING, PAID UP VALUE, MARKET LOT, ISIN NUMBER, FACE VALUE\n\
@@ -2229,5 +2670,222 @@ mod tests {
         assert_eq!(parse_nse_equity_list(&bom).len(), 1);
         assert!(parse_nse_equity_list("").is_empty());
         assert!(parse_nse_equity_list("A,B\n1,2").is_empty());
+    }
+
+    // ── 31 Jan 2018 price in each lot's share count (Sec. 112A) ──
+
+    use crate::portfolio::{Lot, Portfolio, Split};
+
+    /// Yahoo's 31 Jan 2018 high after a later 2:1 split (or 1:1 bonus) on
+    /// `ex`: `adjusted` in today's count, twice that on the day.
+    fn after_one_event(adjusted: f64, ex: &str) -> Fmv2018 {
+        Fmv2018::from_adjusted(adjusted, &[Split::new(ex, 2.0, 1.0)], "2026-11-29")
+    }
+
+    #[test]
+    fn the_raw_price_takes_back_the_events_after_31_jan_2018_only() {
+        let f = Fmv2018::from_adjusted(
+            250.0,
+            &[
+                Split::new("2017-10-01", 5.0, 1.0),
+                Split::new("2019-06-10", 2.0, 1.0),
+                Split::new("2024-01-15", 2.0, 1.0),
+                Split::new("2027-01-01", 3.0, 1.0),
+            ],
+            "2026-11-29",
+        );
+        // The 2017 split is in the day's own count; the 2027 one is not yet.
+        assert_eq!(f.raw, 1000.0);
+        assert_eq!(f.events, vec!["2019-06-10:2:1", "2024-01-15:2:1"]);
+    }
+
+    #[test]
+    fn a_lot_that_kept_its_count_through_a_bonus_gets_the_raw_price() {
+        // 100 bought at 500 in 2017; a 1:1 bonus in 2019 (Yahoo: 2:1) gave a
+        // zero-cost lot and left this one at 100. Yahoo's high is 1,000 in
+        // today's count: 2,000 a share of this lot.
+        let mut p = Portfolio::default();
+        p.add_lot("X.NS", Lot::new(100.0, 500.0, "2017-05-01", "manual"));
+        let bonus = Split {
+            bonus: Some("2019-06-12".into()),
+            ..Split::new("2019-06-10", 2.0, 1.0)
+        };
+        p.apply_split("X.NS", &bonus);
+        let fmvs = Fmvs::new(
+            &p,
+            vec![("X.NS".into(), after_one_event(1000.0, "2019-06-10"))],
+            &[],
+        );
+        let h = p.holding("X.NS").unwrap();
+        assert_eq!(fmvs.for_lot("X.NS", &h.lots[0]), Some(2000.0));
+        assert!(fmvs.notes.is_empty(), "{:?}", fmvs.notes);
+    }
+
+    #[test]
+    fn a_lot_that_took_a_split_gets_the_price_in_its_count() {
+        // 10 at 1,000 in 2017, a 2:1 split applied in 2024: 20 at 500. The
+        // price is halved too, whether the split came before the price was
+        // looked up (Yahoo adjusted it) or after (a cached raw price).
+        let mut p = Portfolio::default();
+        p.add_lot("X.NS", Lot::new(10.0, 1000.0, "2017-05-01", "manual"));
+        p.apply_split("X.NS", &Split::new("2024-01-15", 2.0, 1.0));
+        let lot = p.holding("X.NS").unwrap().lots[0].clone();
+        assert_eq!(
+            after_one_event(600.0, "2024-01-15").for_lot(&lot),
+            Some(600.0)
+        );
+        let cached_before = Fmv2018 {
+            raw: 1200.0,
+            events: Vec::new(),
+            checked: "2023-06-01".into(),
+        };
+        assert_eq!(cached_before.for_lot(&lot), Some(600.0));
+    }
+
+    #[test]
+    fn a_sale_before_a_later_split_keeps_the_raw_price() {
+        // 10 at 400 in 2017, sold in 2023 at 1,500; a 2:1 split in 2024 the
+        // rest took. Yahoo's 500 is 1,000 in the sale's count: the cost is
+        // max(400, min(1,000, 1,500)) = 1,000, a gain of 5,000 (not 10,000).
+        let mut p = Portfolio::default();
+        p.add_lot("X.NS", Lot::new(20.0, 400.0, "2017-05-01", "manual"));
+        p.sell_fifo("X.NS", 10.0, 1500.0, "2023-03-01", "manual")
+            .unwrap();
+        p.apply_split("X.NS", &Split::new("2024-01-15", 2.0, 1.0));
+        let fmvs = Fmvs::new(
+            &p,
+            vec![("X.NS".into(), after_one_event(500.0, "2024-01-15"))],
+            &[],
+        );
+        assert_eq!(fmvs.for_sale(&p.realized[0]), Some(1000.0));
+        assert_eq!(
+            fmvs.for_lot("X.NS", &p.holding("X.NS").unwrap().lots[0]),
+            Some(500.0)
+        );
+        let s = india_schedule_with_fmv(
+            &p.realized,
+            d("2022-04-01"),
+            |_| None,
+            &Default::default(),
+            |s: &Sale| fmvs.for_sale(s),
+        );
+        assert_eq!(s.sales[0].gain, 5_000.0);
+    }
+
+    #[test]
+    fn a_share_count_recorded_later_takes_every_event_up_to_then() {
+        // A holdings snapshot of 2025 dated back to 2016: 30 shares in the
+        // 2025 count, after the 2019 2:1. A count recorded after the events
+        // were looked up is not converted (actual cost, with a note).
+        let mut lot = Lot::new(30.0, 300.0, "2016-02-01", "manual");
+        lot.units_as_of = Some("2025-01-02".into());
+        let f = after_one_event(800.0, "2019-06-10");
+        assert_eq!(f.raw, 1600.0);
+        assert_eq!(f.for_lot(&lot), Some(800.0));
+        lot.units_as_of = Some("2027-01-02".into());
+        assert_eq!(f.for_lot(&lot), None);
+        let mut p = Portfolio::default();
+        p.add_lot("X.NS", lot);
+        let fmvs = Fmvs::new(&p, vec![("X.NS".into(), f.clone())], &[]);
+        assert!(
+            fmvs.notes[0].starts_with("X.NS: the 31 Jan 2018 price could not be put"),
+            "{:?}",
+            fmvs.notes
+        );
+        assert!(!f.covers(events_needed_through(&p, "X.NS").as_deref()));
+    }
+
+    #[test]
+    fn a_sale_recorded_without_its_lot_needs_every_event_recorded() {
+        // An old file's sale (no `origin`) of a 2017 lot, sold in 2023 after
+        // a 2019 event: its count depends on whether it was a split it took
+        // or a bonus received as a lot of its own.
+        let legacy = sale("X.NS", 10.0, ("2017-05-01", 400.0), ("2023-03-01", 1500.0));
+        let f = after_one_event(500.0, "2019-06-10");
+        assert_eq!(f.raw, 1000.0);
+        assert_eq!(f.for_sale(&legacy, &[]), None, "not recorded: unknown");
+        let split = ["2019-06-10:2:1".to_string()];
+        assert_eq!(f.for_sale(&legacy, &split), Some(500.0));
+        let bonus = ["bonus:2019-06-10:2:1".to_string()];
+        assert_eq!(f.for_sale(&legacy, &bonus), Some(1000.0));
+        let both = [
+            "bonus:2019-06-10:2:1".to_string(),
+            "2019-06-10:2:1".to_string(),
+        ];
+        assert_eq!(f.for_sale(&legacy, &both), None, "recorded both ways");
+        // An event after the sale never changed its count.
+        let later = after_one_event(500.0, "2024-01-15");
+        assert_eq!(later.for_sale(&legacy, &[]), Some(1000.0));
+    }
+
+    #[test]
+    fn a_legacy_sale_of_an_event_recorded_both_ways_keeps_its_cost() {
+        // The 2019 event reached one lot as a plain split (NSE unreachable)
+        // and a lot added later as a bonus: a sale recorded without its lot
+        // cannot tell which it got, so its price is not used.
+        let portfolio = |with_split_lot: bool| {
+            let mut p = Portfolio::default();
+            if with_split_lot {
+                let mut split_lot = Lot::new(20.0, 200.0, "2017-03-01", "manual");
+                split_lot.adjustments = vec!["2019-06-10:2:1".into()];
+                p.add_lot("X.NS", split_lot);
+            }
+            let mut bonus_lot = Lot::new(10.0, 400.0, "2017-04-01", "manual");
+            bonus_lot.adjustments = vec!["bonus:2019-06-10:2:1".into()];
+            let mut bonus_shares =
+                Lot::new(10.0, 0.0, "2019-06-12", crate::portfolio::BONUS_SOURCE);
+            bonus_shares.adjustments = vec!["2019-06-10:2:1".into()];
+            p.add_lot("X.NS", bonus_lot);
+            p.add_lot("X.NS", bonus_shares);
+            p.realized.push(sale(
+                "X.NS",
+                10.0,
+                ("2017-05-01", 400.0),
+                ("2023-03-01", 1500.0),
+            ));
+            p
+        };
+        let f = after_one_event(500.0, "2019-06-10");
+        let p = portfolio(true);
+        let both = Fmvs::new(&p, vec![("X.NS".into(), f.clone())], &[]);
+        assert_eq!(both.for_sale(&p.realized[0]), None);
+
+        // Recorded only as a bonus (its own lot carries the plain id): the
+        // sale kept its count, so the raw price.
+        let p = portfolio(false);
+        let bonus_only = Fmvs::new(&p, vec![("X.NS".into(), f)], &[]);
+        assert_eq!(bonus_only.for_sale(&p.realized[0]), Some(1000.0));
+    }
+
+    #[test]
+    fn a_price_whose_splits_could_not_be_checked_is_not_used() {
+        // Offline: the price is in an unknown share count, so the lot keeps
+        // its actual cost, with a note (never a lower gain than the real one).
+        let mut p = Portfolio::default();
+        p.add_lot("X.NS", Lot::new(10.0, 400.0, "2017-05-01", "manual"));
+        let fmvs = Fmvs::new(&p, Vec::new(), &["X.NS".to_string()]);
+        let lot = &p.holding("X.NS").unwrap().lots[0];
+        assert_eq!(fmvs.for_lot("X.NS", lot), None);
+        assert!(
+            fmvs.notes[0].contains(
+                "X.NS: its splits and bonus issues since 31 Jan 2018 could not be checked"
+            ),
+            "{:?}",
+            fmvs.notes
+        );
+    }
+
+    #[test]
+    fn prices_cached_by_earlier_versions_are_not_read() {
+        // `fmv2018_<sym>.txt` held Yahoo's price in the share count of the
+        // day it was fetched, with no splits to convert it.
+        assert_eq!(
+            Fmv2018::cache_key("HDFCBANK.NS"),
+            "fmv2018v2_HDFCBANK_NS.json"
+        );
+        assert_eq!(Fmv2018::from_cache("948.0"), None);
+        let f = after_one_event(474.0, "2019-09-19");
+        let text = serde_json::to_string(&f).unwrap();
+        assert_eq!(Fmv2018::from_cache(&text), Some(f));
     }
 }

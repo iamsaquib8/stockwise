@@ -200,28 +200,22 @@ async fn history(src: &impl DataSource, a: &Args, m: Market, budget: usize) -> R
     }))
 }
 
-/// Closes, highs, lows and volumes of a chart, skipping missing values —
-/// what `technical` and `risk` compute on.
-fn series(chart: &crate::api::ChartData) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<u64>) {
-    let q = chart.indicators.quote.first();
-    let f = |v: Option<&Vec<Option<f64>>>| -> Vec<f64> {
-        v.map(|c| c.iter().filter_map(|x| *x).collect())
-            .unwrap_or_default()
-    };
-    (
-        f(q.and_then(|q| q.close.as_ref())),
-        f(q.and_then(|q| q.high.as_ref())),
-        f(q.and_then(|q| q.low.as_ref())),
-        q.and_then(|q| q.volume.as_ref())
-            .map(|c| c.iter().filter_map(|x| *x).collect())
-            .unwrap_or_default(),
-    )
+/// The closes of a chart, skipping missing values — what `risk` computes on.
+fn closes(chart: &crate::api::ChartData) -> Vec<f64> {
+    chart
+        .indicators
+        .quote
+        .first()
+        .and_then(|q| q.close.as_ref())
+        .map(|c| c.iter().filter_map(|x| *x).collect())
+        .unwrap_or_default()
 }
 
 async fn technical(src: &impl DataSource, a: &Args, m: Market) -> Result<Value> {
     let period = period(a, "6mo")?;
     let resolved = symbol(a, m)?;
-    let interval = commands::period_to_interval(period);
+    // Daily bars whatever the period (intraday for 1d and 5d), as `technical`.
+    let interval = commands::indicator_interval(period);
     let chart = src
         .chart(&resolved, period, interval)
         .await
@@ -231,12 +225,13 @@ async fn technical(src: &impl DataSource, a: &Args, m: Market) -> Result<Value> 
                 market::not_found_hint(m)
             )
         })?;
-    let (closes, highs, lows, volumes) = series(&chart);
+    let (closes, highs, lows, volumes) = commands::aligned_hlcv(&chart);
     if closes.len() < 30 {
         bail!(
             "Not enough price data for technical analysis of {resolved} over {period} \
-             ({} bars) — try a longer period such as 6mo or 1y",
-            closes.len()
+             ({} {} bars, 30 needed) — try a longer period such as 6mo",
+            closes.len(),
+            commands::interval_words(interval)
         );
     }
     let cur = chart.meta.as_ref().and_then(|m| m.currency.as_deref());
@@ -255,7 +250,7 @@ async fn risk(src: &impl DataSource, a: &Args, m: Market) -> Result<Value> {
             market::not_found_hint(m)
         )
     })?;
-    let (closes, ..) = series(&chart);
+    let closes = closes(&chart);
     if closes.len() < 30 {
         bail!(
             "Not enough price data for risk analysis of {resolved} over {period} ({} bars) — \
@@ -664,10 +659,16 @@ fn holdings_lots(src: &impl DataSource, a: &Args, m: Market) -> Result<Value> {
 async fn tax_estimate(src: &impl DataSource, a: &Args, m: Market) -> Result<Value> {
     let country = country(a, m)?;
     let p = src.portfolio().map_err(|e| e.context(views::LocalData))?;
-    let val = commands::tax_valuation(src, &p, m).await?;
+    // Splits Yahoo reports that the lots have not taken yet are counted.
+    let (p, val, pending) = commands::tax_view(src, &p, m).await?;
     let today = chrono::Local::now().date_naive();
     let report = commands::tax_report(country, &p, &val, today);
-    Ok(commands::tax_json(country, &report, today))
+    let mut v = commands::tax_json(country, &report, today);
+    let warnings = commands::tax_warnings(&pending, &val);
+    if !warnings.is_empty() {
+        v["warnings"] = json!(warnings);
+    }
+    Ok(v)
 }
 
 async fn tax_advance(src: &impl DataSource, a: &Args) -> Result<Value> {
@@ -684,14 +685,18 @@ async fn tax_advance(src: &impl DataSource, a: &Args) -> Result<Value> {
         &marks,
         &fmvs,
     )?;
-    Ok(serde_json::to_value(schedule)?)
+    let mut v = serde_json::to_value(schedule)?;
+    // Old lots left without their 31 Jan 2018 price, and why.
+    if !fmvs.notes.is_empty() {
+        v["warnings"] = json!(fmvs.notes);
+    }
+    Ok(v)
 }
 
 async fn harvest(src: &impl DataSource, m: Market) -> Result<Value> {
     let p = src.portfolio().map_err(|e| e.context(views::LocalData))?;
-    let val = commands::tax_valuation(src, &p, m).await?;
     let today = chrono::Local::now().date_naive();
-    let summary = commands::compute_harvest(&p, &val, m, today);
+    let (summary, _) = commands::harvest_summary(src, &p, m, today).await?;
     Ok(serde_json::to_value(summary)?)
 }
 

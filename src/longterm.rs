@@ -195,6 +195,15 @@ pub fn score_for_longterm(q: &Quote, hist_closes: Option<&[f64]>) -> LongTermSco
             lowered_by.push(format!("P/E {:.0} (above 50)", pe));
         }
     }
+    // Sources drop a negative P/E, so a loss shows only as negative EPS.
+    if q.trailing_pe.is_none_or(|pe| pe == 0.0)
+        && q.eps_trailing_twelve_months.is_some_and(|e| e < 0.0)
+    {
+        // The loss is valuation evidence even with no ratio to go on.
+        seen[0] = true;
+        val -= 10.0;
+        lowered_by.push("Loss-making (negative EPS)".into());
+    }
 
     // PEG ratio (P/E relative to growth)
     let peg = match (q.trailing_pe, q.earnings_quarterly_growth) {
@@ -361,7 +370,12 @@ pub fn score_for_longterm(q: &Quote, hist_closes: Option<&[f64]>) -> LongTermSco
 
     // Debt analysis (deep)
     if let Some(de) = q.debt_to_equity {
-        if de < 30.0 {
+        if de < 0.0 {
+            // Debt over a negative equity: distress, never "low debt".
+            quality -= 20.0;
+            safety -= 25.0;
+            lowered_by.push("Negative shareholders' equity (debt/equity below 0)".into());
+        } else if de < 30.0 {
             quality += 10.0;
             safety += 15.0;
             raised_by.push("Debt/equity below 30".into());
@@ -445,7 +459,10 @@ pub fn score_for_longterm(q: &Quote, hist_closes: Option<&[f64]>) -> LongTermSco
     }
 
     // Analyst upside
-    if let (Some(target), Some(p)) = (q.target_mean_price, q.regular_market_price) {
+    if let (Some(target), Some(p)) = (
+        q.target_mean_price.filter(|t| t.is_finite() && *t > 0.0),
+        q.regular_market_price.filter(|p| p.is_finite() && *p > 0.0),
+    ) {
         let upside = ((target - p) / p) * 100.0;
         if upside > 25.0 {
             momentum += 8.0;
@@ -1324,6 +1341,61 @@ mod tests {
             s.lowered_by
         );
         assert!(!s.lowered_by.iter().any(|r| r.contains("above 150")));
+    }
+
+    #[test]
+    fn a_zero_price_gives_no_analyst_upside() {
+        let mut q = mock_quote(15.0, 15.0, 0.2, 0.2, 0.0);
+        q.target_mean_price = Some(150.0);
+        q.regular_market_price = Some(0.0);
+        let s = score_for_longterm(&q, None);
+        assert!(
+            !s.raised_by
+                .iter()
+                .chain(&s.lowered_by)
+                .any(|r| r.contains("inf")),
+            "{:?}",
+            s.raised_by
+        );
+        assert!(s.momentum_score.is_finite());
+    }
+
+    #[test]
+    fn negative_debt_to_equity_is_distress_not_low_debt() {
+        let mut q = weak_quote("NEGEQ");
+        q.debt_to_equity = Some(-300.0);
+        let s = score_for_longterm(&q, None);
+        assert!(
+            s.lowered_by
+                .iter()
+                .any(|r| r.contains("Negative shareholders' equity")),
+            "{:?}",
+            s.lowered_by
+        );
+        assert!(!s.raised_by.iter().any(|r| r.contains("below 30")));
+    }
+
+    #[test]
+    fn a_loss_without_a_pe_still_lowers_valuation() {
+        let mut q = mock_quote(-8.0, -10.0, -0.05, -0.1, 0.0);
+        q.trailing_pe = None;
+        q.eps_trailing_twelve_months = Some(-4.0);
+        let with_loss = score_for_longterm(&q, None);
+        assert!(
+            with_loss
+                .lowered_by
+                .iter()
+                .any(|r| r.contains("negative EPS")),
+            "{:?}",
+            with_loss.lowered_by
+        );
+        assert!(
+            with_loss.pillar_data[0],
+            "the loss counts as valuation data"
+        );
+        q.eps_trailing_twelve_months = None;
+        let unknown = score_for_longterm(&q, None);
+        assert!(with_loss.valuation_score < unknown.valuation_score);
     }
 
     #[test]

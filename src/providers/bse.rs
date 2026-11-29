@@ -255,8 +255,22 @@ pub fn parse_graph(json: &Value) -> Result<Vec<(i64, f64)>, &'static str> {
 /// `24-October-2025`, `24-Oct-2025`, `24-Oct-25` or `24/10/2025`.
 fn parse_csv_date(s: &str) -> Option<NaiveDate> {
     let s = s.trim();
-    ["%d-%B-%Y", "%d-%b-%Y", "%d-%b-%y", "%d/%m/%Y", "%Y-%m-%d"]
+    // `%Y` reads any number of digits, so `24-Oct-25` would be the year 25:
+    // when the last segment has two digits, the `%y` formats go first.
+    let two_digit_end = s
+        .rsplit(['-', '/'])
+        .next()
+        .is_some_and(|y| y.len() == 2 && y.chars().all(|c| c.is_ascii_digit()));
+    let short = ["%d-%B-%y", "%d-%b-%y", "%d/%m/%y"];
+    let long = ["%d-%B-%Y", "%d-%b-%Y", "%d/%m/%Y", "%Y-%m-%d"];
+    let (first, then) = if two_digit_end {
+        (short.as_slice(), long.as_slice())
+    } else {
+        (long.as_slice(), short.as_slice())
+    };
+    first
         .iter()
+        .chain(then)
         .find_map(|f| NaiveDate::parse_from_str(s, f).ok())
 }
 
@@ -807,6 +821,22 @@ mod tests {
         assert_eq!(bars[1].high, Some(1462.0));
         assert!(parse_price_csv("<html>error</html>").is_err());
         assert!(parse_price_csv("").is_err());
+    }
+
+    #[test]
+    fn csv_dates_read_two_and_four_digit_years() {
+        let want = NaiveDate::from_ymd_opt(2025, 10, 24);
+        for s in [
+            "24-October-2025",
+            "24-Oct-2025",
+            "24-Oct-25",
+            "24-October-25",
+            "24/10/2025",
+            "24/10/25",
+            "2025-10-24",
+        ] {
+            assert_eq!(parse_csv_date(s), want, "{s}");
+        }
     }
 
     fn bse_at(server: &MockServer) -> Bse {

@@ -6,8 +6,9 @@ rule changes, its version number changes, so the track record can tell old
 lists from new ones.
 
 <a id="actions-methodology-1"></a>
+<a id="actions-methodology-2"></a>
 
-## Actions (methodology 2)
+## Actions (methodology 3)
 
 `stockwise verdict`, `deep`, a bare `stockwise SYMBOL`, `portfolio review`,
 the Action columns of `portfolio`, `portfolio checkup` and `picks`, and the
@@ -34,6 +35,17 @@ Every action carries:
 An action is a rule-based educational signal, not personalised advice. See
 [DISCLAIMER.md](../DISCLAIMER.md).
 
+**Daily closes only.** Every rule that reads a price reads a completed
+session. While the stock's exchange is trading, today's bar is left out (its
+close, high, low and volume are not final yet) and the price is the previous
+close; after the close, today's bar counts. So an intraday dip below the
+invalidation price is not an EXIT; a close below it is.
+
+**Changes in methodology 3:** daily closes only (above); the action's
+composite uses the fixed pillar weights whatever the investor profile;
+a negative debt to equity counts as negative equity; ADD stops at the
+risk-based size.
+
 ### 1. When there is no call
 
 The engine says NO CALL, with the reason or the missing fields
@@ -45,14 +57,20 @@ The engine says NO CALL, with the reason or the missing fields
 - **data coverage is below 60%**. It never guesses;
 - there is no composite score.
 
-Coverage is the share of key fields the data sources supplied (the
-`coverage` figure in each command's data footer, 0 to 100).
+Coverage is the share of key fields the data sources supplied (`coverage`
+in `--json` `meta`, 0 to 100; the text footer shows it as "key-data
+coverage" next to the missing fields). It is not the pillar-input coverage
+`verdict` prints beside its composite.
 
 ### 2. The composite score
 
 - `verdict`, `deep` and a bare `stockwise SYMBOL` use the **6-pillar
   composite** of `verdict`. Safety is its Balance Sheet pillar; valuation is
-  its Valuation pillar.
+  its Valuation pillar. The action always uses the documented pillar weights
+  (valuation 20%, growth 25%, balance sheet 15%, ownership 15%, analysts 10%,
+  trend 15%). An investor profile (`--profile`) may re-weight the score
+  `verdict` shows, but never the action, so the same data gives the same
+  action under every profile.
 - `portfolio review`, the portfolio Action columns and `picks` work from a
   quote, not a full research fetch. They use the **quote-based long-term
   score** (`longterm`) as the composite, with its safety and valuation
@@ -66,7 +84,9 @@ Any one of these makes a stock you don't hold **AVOID** and one you hold
 **EXIT**:
 
 - Altman Z (or Z'') in the distress zone;
-- negative shareholders' equity (book value below zero);
+- negative shareholders' equity: book value below zero or, when the book
+  value is missing, a negative debt to equity (debt over a negative equity
+  is distress, never "low debt");
 - loss-making (negative EPS or profit margin) with debt to equity above 1.5×
   (not for banks and other financials);
 - promoter pledge above 25% of the promoter holding;
@@ -81,9 +101,10 @@ small cap AVOID, or EXIT if you hold it:
 
 - promoter pledge above 10%;
 - average value traded per session over the last 20 sessions (close × volume)
-  below the `picks` floor for its tier: ₹1 crore a day for a small cap and
-  ₹50 lakh for a micro cap in India, $2 million and $0.5 million in the US
-  (other markets have no floor);
+  below the `picks` floor for its tier: ₹50 lakh a day in India (every stock
+  under ₹5,000 crore is a micro cap by the `picks` tiers), $2 million for a
+  US small cap and $0.5 million for a micro cap (other markets have no
+  floor);
 - more than 2 price-band (circuit) hits in the last 20 sessions, NSE/BSE only
   (see the heuristic below);
 - an auditor resignation, or a qualified, adverse or disclaimer of opinion, in
@@ -155,7 +176,10 @@ The rules run in this order; the first that fires decides.
 - the weight is known and below the cap (and below your `portfolio target`
   for it, if you set one). When the look-through weight is known (what your
   funds and ETFs hold of the same company, as for TRIM), that combined weight
-  must be below the cap; the target is compared with the direct weight.
+  must be below the cap; the target is compared with the direct weight;
+- the weight is below the largest position the size hint allows (section 9)
+  and that leaves at least one share to buy. Otherwise the action is HOLD:
+  "already at its risk-based size".
 
 If results are due within 5 days, ADD becomes **HOLD** until they are out.
 
@@ -229,6 +253,20 @@ NO CALL is always low confidence.
 - **Results dates.** A plain quote carries no results date. `portfolio
   review` and the Action columns therefore review in 90 days on the long
   horizon, and their 5-day results rule cannot fire.
+- **Action columns.** The Action columns of `portfolio`, `checkup`, `today`,
+  `hot` and the digest fetch no price history. They use the daily bars
+  already cached by an earlier `portfolio review`, `history` or the worker
+  (at least 30 sessions, on the quote's share basis: the newest cached close
+  is the quote's last price or previous close, and the cached 50- or 200-day
+  average is within 3% of the quote's own, so bars from before a split or
+  bonus are never used), so they apply the same ATR and 20-day rules as
+  `portfolio review`.
+  With none cached, the invalidation price is the quote's 200-day average
+  alone; run `portfolio review` to fill the cache. The quote's 50- and
+  200-day averages are used as the data source gives them, also while the
+  market is open: if they include the live price, an intraday move shifts
+  the 200-day average by about 1/200 of that move, and dropping them would
+  leave such holdings at NO CALL until the close.
 - **Auditor flags** come from filing titles, which only the single-stock views
   (`verdict`, `deep`, bare `stockwise SYMBOL`) fetch.
 - **Composite.** `portfolio review` uses the quote-based long-term score; the
@@ -240,23 +278,26 @@ debt a stock had on a past date isn't available, only today's. So the actions
 can't be properly backtested without look-ahead bias, and no backtest is
 claimed.
 
-## IPO verdicts (methodology ipo-1)
+## IPO verdicts (methodology ipo-2)
 
 `stockwise ipo SYMBOL`, the Verdict column of the `stockwise ipo` board and
 the MCP tools `ipo_analyze` and `ipo_board` show the same verdict. It comes
 from one module, `src/ipo_verdict.rs`, on the listing-day model of
 `src/ipo_model.rs`; nothing else decides it. The rules are deterministic.
 When a rule or threshold below changes, `METHODOLOGY` in
-`src/ipo_verdict.rs` goes up.
+`src/ipo_verdict.rs` goes up. ipo-2 changed three rules of ipo-1: the
+negative-GMP gate needs two negative headlines, not only a negative median;
+an unknown offer-for-sale share or profit rules out APPLY; and an AVOID that
+is not a hard gate takes the general confidence rule.
 
 | Verdict | Meaning |
 |---|---|
 | APPLY | The listing case and the long-term case both pass |
-| APPLY – SELL ON LISTING | The listing case passes; valuation, the offer for sale or losses make the long-term case weak |
+| APPLY – SELL ON LISTING | The listing case passes; valuation, the offer for sale or losses (or an offer-for-sale share or profit that is unknown) make the long-term case weak |
 | WAIT | The institutional book is not final yet; the trigger says which QIB multiple by 3 PM IST on the closing day would make it APPLY |
 | AVOID | A hard gate fired, or the final book gives a weak listing case |
 | NO CALL | Data coverage below 60%, no calibrated model, or an SME issue without red flags |
-| LISTED | The issue trades; the stock action engine ([Actions](#actions-methodology-2)) decides |
+| LISTED | The issue trades; the stock action engine ([Actions](#actions-methodology-3)) decides |
 
 Every verdict carries up to three reasons, a confidence level (high,
 medium, low), what would invalidate it (or the WAIT trigger), a review date
@@ -302,13 +343,18 @@ peers named in the RHP are quoted live (Yahoo).
 | Loss-making | revenue growing less than 25% a year |
 | QIB subscription at close (mainboard) | below 1x |
 | Total subscription at close | below 1x |
-| Grey market premium | negative, read from two or more press headlines |
+| Grey market premium | negative median, with two or more press headlines negative |
 | SME: no QIB portion | — |
 | SME: tiny float | issue under ₹10 crore |
 | SME: promoter holding after the issue | under 50% |
 
 GMP is unofficial press chatter read from headlines by pattern; it is never
-a model input, only this red flag, and only when two headlines agree.
+a model input, only this red flag, and only when two headlines agree: the
+median of the headlines' figures is negative and at least two of them are
+negative. Each headline gives one figure, in percent of the upper band (a
+rupee figure divided by the band), kept unrounded until the gate is
+checked. One negative headline next to a positive one (−6% and +2%, median
+−2%) is not a red flag.
 
 ### 4. The listing-day model
 
@@ -378,12 +424,17 @@ sd are printed with every verdict.
 5. Final book: if the expected gain is not positive, P(loss) is 25% or more,
    or the retail expected value is not positive: AVOID.
 6. Otherwise APPLY when P/E is at most 1.2× the peer median, the offer for
-   sale is at most 50% of the issue and the company is profitable; else
-   APPLY – SELL ON LISTING.
+   sale is known and at most 50% of the issue, and the company is known to
+   be profitable; else APPLY – SELL ON LISTING. An unknown offer-for-sale
+   share or profit (no profit after tax saved) counts against APPLY: the
+   long-term case can't pass on a figure that is missing, and the 75% PE/VC
+   gate can't fire on it either.
 
 **Confidence.** High: coverage 85%+, final book and P(loss) at most 10%.
-Medium: coverage 70%+ with a regime reading. Low otherwise. AVOID on a gate
-is high from 70% coverage.
+Medium: coverage 70%+ with a regime reading. Low otherwise. AVOID on a hard
+gate is high from 70% coverage (medium below). An AVOID on the listing case
+(no QIB multiple clears the model, or a weak final book) is not a gate and
+follows the general rule.
 
 ### 7. After the verdict
 
@@ -529,24 +580,42 @@ for Infosys.
 
 With a positive `--top`, at most **3 stocks per sector** are listed. Only
 stocks with a known sector count toward the limit. `--top 0` lists every
-stock without it.
+stock without it; the track record then keeps only the default list (see
+below).
 
 ### 8. Track record
 
 Every `picks` run, and every call of the MCP `picks` tool, appends its list
 to `signal_log.json` in the data folder:
-date, market, scope, horizon, rank, score, price and methodology version. A
-re-run on the same day doesn't log a stock twice. `cache clear` never
-touches this file.
+date, market, scope (the universe and cap tier), horizon, rank, score,
+price, the list's length (`--top`) and methodology version. A re-run on the
+same day doesn't log a stock twice. `cache clear` never touches this file.
+A `--top 0` run lists every stock that clears the filters, but logs only the
+default list (the first 15, at most 3 per sector): a list of the whole scan
+would make the record measure the market, not the picks.
 
-`stockwise picks review [--since 90d] [--horizon long|short]` measures each
-logged pick from the day it was first listed:
+`stockwise picks review [--since 90d] [--horizon long|short] [--top N]`
+measures each logged pick from the day it was first listed (with `--top N`,
+only picks ranked N or better in their list, from the first day they were):
 
 - the return since then (price only; dividends not included)
 - the benchmark's return over the same days: NIFTY 50 (price index) for
   India, the S&P 500 total return for the US
 - the excess return, the share of picks that rose, the share that beat the
-  benchmark, and mean and median figures.
+  benchmark, and mean and median figures; and the same by scope when the
+  window holds lists of more than one scope (an index, a cap tier). The
+  totals count a stock once, from its first listing in any scope; a stock
+  listed in two scopes counts in each scope's figures, from its first
+  listing there (its price then, and the splits since).
+
+**Picks without a current price** stay in the record, so a delisting can't
+leave only the survivors. A stock with no current quote (delisted, renamed,
+suspended) is measured at its last daily close since it was listed, and the
+benchmark at its close the same day. A stock with no price at all (no
+quote, no daily history) is counted and named as unpriced: it counts in the
+share that rose (and that beat the benchmark) as one that did not, since
+nothing shows it did, and stays out of the mean and median, which need a
+figure. A missing price is never read as a 100% loss.
 
 **Honest limit.** Fundamentals have no point-in-time history. The ROE or
 margin a stock had on a past date isn't available, only today's. So this
@@ -557,13 +626,19 @@ the evidence. Check it before trusting a list.
 ### 9. The table's last columns
 
 - **Top fifth on** names the pillars where the stock ranks 80 or more.
-- **Action** is the rule-based action of the [Actions](#actions-methodology-2)
+- **Action** is the rule-based action of the [Actions](#actions-methodology-3)
   rules for each finalist, as if you did not hold it: BUY, WATCH, AVOID or NO
   CALL. It uses the quote-based long-term score as the composite, a year of
-  daily bars, and the scan's sector median P/E (or the scan median) as the
-  valuation reference. The rank and the action are separate: the rank is
-  relative to this scan; the action applies fixed rules, so a high rank can
-  be WATCH or AVOID. `--horizon` sets the action's horizon too.
+  daily bars, and as the valuation reference the exchange's sector P/E when
+  the quote has one, else the median trailing P/E of the profitable scanned
+  stocks of its sector (at least 3), else the median P/E of every
+  profitable stock scanned (at least 10). The bulk quote carries no sector,
+  so the sector median comes from the finalists (and the few stocks whose
+  cached quote has a sector), not the whole sector. The finalists lead a
+  first pass in which value weighs, so this median can sit below the
+  sector's own. The rank and the action are separate: the rank is relative
+  to this scan; the action applies fixed rules, so a high rank can be WATCH
+  or AVOID. `--horizon` sets the action's horizon too.
 
 ## Long-term scores (`longterm`)
 

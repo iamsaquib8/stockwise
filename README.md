@@ -29,7 +29,7 @@ stockwise portfolio review
 
 ```text
   Portfolio review (long horizon)
-  2 exit · 3 trim · 0 add · 1 hold · 0 no call   (long horizon, methodology 2)
+  2 exit · 3 trim · 0 add · 1 hold · 0 no call   (long horizon, methodology 3)
 
   INFY.NS  INFOSYS LIMITED  9.0% of portfolio  P&L -26.3%
     ACTION: EXIT · medium confidence · review by 13 Jan 2027
@@ -167,6 +167,10 @@ exchanges work too ([markets](docs/markets.md)).
 
 ## Install
 
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/iamsaquib8/stockwise?quickstart=1)
+Try it in the browser first: the Codespace installs the latest release and
+loads a [sample portfolio](examples/sample-portfolio/).
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/iamsaquib8/stockwise/main/install.sh | sh   # macOS, Linux, Termux
 ```
@@ -201,7 +205,7 @@ goals and notes, and `stockwise undo` reverses any change. It never places
 orders. `stockwise ask "question"` uses the same tools from your terminal.
 Guide: [Use StockWise from Claude, Gemini, Codex or Cursor](docs/guide-mcp.md).
 
-<!-- mcp-name: io.github.iamsaquib8/stockwise -->
+MCP registry name — mcp-name: io.github.iamsaquib8/stockwise
 
 ## More
 

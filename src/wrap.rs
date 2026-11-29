@@ -166,17 +166,24 @@ impl SymbolYear {
 }
 
 /// The splits and bonus issues recorded on `symbol`'s lots and sales
-/// (`2024-10-28:2:1`, `bonus:2024-10-28:2:1`), oldest first.
+/// (`2024-10-28:2:1`, `bonus:2024-10-28:2:1`), oldest first: on the lots
+/// held, and on the lots sales were made from (a later sale's lot can be
+/// the only record of a split after an earlier one).
 pub fn recorded_splits(p: &Portfolio, symbol: &str) -> Vec<Split> {
+    let sales = || {
+        p.realized
+            .iter()
+            .filter(|s| s.symbol.eq_ignore_ascii_case(symbol))
+    };
     let ids = p
         .holding(symbol)
         .into_iter()
         .flat_map(|h| h.lots.iter().flat_map(|l| l.adjustments.iter()))
+        .chain(sales().flat_map(|s| s.bonuses.iter()))
         .chain(
-            p.realized
-                .iter()
-                .filter(|s| s.symbol.eq_ignore_ascii_case(symbol))
-                .flat_map(|s| s.bonuses.iter()),
+            sales()
+                .filter_map(|s| s.origin.as_ref())
+                .flat_map(|o| o.adjustments.iter()),
         );
     let mut out: Vec<Split> = Vec::new();
     for id in ids {

@@ -139,10 +139,12 @@ fn equity_json(times: &[i64], equity: &[f64]) -> Vec<serde_json::Value> {
 }
 
 fn print_strategy(def: &StrategyDef) {
+    // A shared plugin file's name and description are outside text.
+    let name = crate::display::clean(&def.name);
     let title = if def.description.is_empty() {
-        def.name.clone()
+        name.into_owned()
     } else {
-        format!("{} — {}", def.name, def.description)
+        format!("{} — {}", name, crate::display::clean(&def.description))
     };
     print_kv("Strategy", &title);
     if def.plugin.is_some() {

@@ -451,8 +451,8 @@ impl Broker for UpstoxClient {
             bail!("Upstox orders support NSE only");
         }
         let fetch = || async {
-            let resp = self
-                .http
+            // Public file, no credentials: the download client may follow a CDN redirect.
+            let resp = http::download_client()?
                 .get(&self.instruments)
                 .send()
                 .await

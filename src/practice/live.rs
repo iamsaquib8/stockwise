@@ -36,7 +36,7 @@ impl LiveChallenge {
     }
 
     pub fn save(&self) -> Result<()> {
-        crate::store::save(FILE, self, false)
+        crate::store::save(FILE, self)
     }
 
     pub fn clear() -> Result<()> {

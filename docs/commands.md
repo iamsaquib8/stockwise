@@ -166,11 +166,11 @@ while it runs and retries after `--interval`.
 | `insights <SYMBOL>` | Positive, negative and neutral findings (Growth, Valuation, Margins, Ownership, etc.) with quantified metrics and XBRL shareholding patterns |
 | `verdict <SYMBOL> [--horizon short\|long] [--explain] [--json]` | Starts with the stock's [action](#actions) for the horizon (default `long`), then the 6-pillar score: valuation (20%), growth & profitability (25%), balance sheet (15%), smart money & ownership (15%), analyst consensus (10%) and technical trend (15%). Each pillar gets 0–100 and a Strong / Moderate / Weak band, or "no data" when its inputs are missing; the composite (0–100) leaves "no data" pillars out and `data_coverage` says how much of the input was present. Crypto, FX and indices get only the technical pillar. Size cut-offs (cash, insider trades; market cap in `longterm`) are written in US dollars and amounts in other currencies are converted at rough fixed rates, so the same size scores the same in rupees and dollars. `--explain` lists the weights and rules |
 | `score <SYMBOL> [--json] [--explain]` (`scorecard`, `fundamental score`) | Transparent accounting scorecards. **Piotroski F-Score** (2000): nine yes/no signals, most of them this year against last year. A signal whose data is missing shows `n/a`, earns no point and is not counted, so the score reads like `5/7 evaluated`; it is rated only when all nine ran. Net income is estimated from trailing EPS × shares, or margin × revenue, only when no period reports it, and is marked `(est.)`. **Altman Z** (1968): needs all five ratios; with any missing it shows `n/a` and names them, with no zone, and no input is guessed. **Altman Z''** (1995, non-manufacturers) uses book equity over liabilities and is shown with its own factor table whenever X1–X4 exist. In `--json`: `piotroski.evaluated` and `criteria[].evaluated` (`piotroski.rating` is null when not rated), `altman.missing_factors`, `altman.z_double_prime_components` and `altman.z_double_prime_formula_str` |
-| `technical <SYMBOL> [-p] [--json] [--explain]` (`t`) | RSI, MACD, Bollinger Bands, ATR, VWAP, SMA/EMA, braille charts. Default `3mo` |
+| `technical <SYMBOL> [-p] [--json] [--explain]` (`t`) | RSI, MACD, Bollinger Bands, ATR, VWAP anchored at the start of the period, SMA/EMA, braille charts, from daily bars over the period (5- and 15-minute bars for `1d` and `5d`). Default `3mo` |
 | `history <SYMBOL> [-p] [--json\|--csv]` | Braille price chart, volume bars, last 20 bars. `--json`/`--csv` emit every OHLCV bar. Default `1mo` |
 | `chart <SYMBOL>` | 1W, 1M, 3M and 1Y charts at once |
 | `compare <SYMBOLS...> [--json\|--csv]` (`c`) | Two or more stocks side by side across 16 metrics |
-| `risk <SYMBOL> [-p] [--json]` | Annualized volatility, Sharpe/Sortino/Calmar, max drawdown, VaR 95/99% — always from daily bars, annualized with 252 bars a year for stocks and indices, 365 for crypto and 260 for FX. Default `1y` |
+| `risk <SYMBOL> [-p] [--json]` | Annualized volatility, Sharpe/Sortino/Calmar, max drawdown, VaR 95/99% — always from daily bars, annualized with 252 bars a year for stocks and indices, 365 for crypto and 260 for FX; Sharpe and Sortino over the risk-free rate of the currency (INR 7%, USD and GBP 4.5%, EUR 3%, others 0), which the output shows. Default `1y` |
 | `correlate <SYMBOLS...> [--json\|--csv]` (`corr`) | Correlation matrix of daily returns (two or more symbols), from the days both traded, so NSE, NYSE and crypto calendars line up; `null`/`N/A` when two symbols share fewer than 20 returns |
 | `timeframes <SYMBOL>` (`mtf`) | 1M–5Y return, volatility, RSI, SMA/MACD signals |
 | `returns <SYMBOL> [--json\|--csv]` | 1W–5Y returns. The annualized figure (CAGR) uses the calendar time between the first and last bar, and is shown only for spans of a year or more (`null` otherwise) |
@@ -195,7 +195,7 @@ ACTION: BUY · medium confidence · invalid below ₹2,410.50 · review by 21 Fe
   • Price above its 200-day average (₹2,388.10)
   • P/E 24.3 within 1.2x the sector P/E (22.0)
   • Size: at most 6.2% of the portfolio, about 25 shares (risk_per_trade)
-  Methodology 2 (long horizon). Rule-based educational signal from StockWise's published methodology, ...
+  Methodology 3 (long horizon). Rule-based educational signal from StockWise's published methodology, ...
 ```
 
 A stock you don't hold gets BUY, WATCH or AVOID; one you hold gets ADD, HOLD,
@@ -235,14 +235,14 @@ research analyst, and losses are possible ([DISCLAIMER.md](../DISCLAIMER.md)).
 | `sectorcmp <SECTOR1> <SECTOR2>` | Two sectors head to head: price, day change, 1/3/6-month returns and relative strength against the benchmark, P/E, 50-day average and 52-week range ("—" when missing) |
 | `peers <SYMBOL>` | Same-sector peers on P/E, P/B, market cap |
 | `insider <SYMBOL>` | Insider trades from the regulator's filings — NSE PIT disclosures for Indian stocks, SEC EDGAR Form 4 for US stocks (set `STOCKWISE_SEC_USER_AGENT` if SEC answers 403) — falling back to Yahoo Finance `insiderTransactions` (labelled) when those fail or list nothing; open-market acquisitions and disposals are totalled. Then analyst consensus and insider-related news |
-| `ipo [SYMBOL] [--board all\|mainboard\|sme] [--capital 2.5L] [--recent N] [--rhp FILE] [--rhp-template] [--json]` | Indian IPOs from NSE, with BSE's public-issue pages filling whatever NSE does not supply (field by field; `meta.field_sources` and the footer say which fields came from BSE), with a rule-based verdict per issue: **APPLY**, **APPLY – SELL ON LISTING**, **WAIT** (with the trigger, e.g. "APPLY if QIB ≥ 12.4x by 3 PM IST on 25 Nov 2026"), **AVOID** or **NO CALL** (coverage below 60%); LISTED hands a trading issue to the stock action engine. Without a symbol: issues open now and upcoming (terms, QIB/NII/retail subscription, verdict cell and first reason), recent listings with their listing-day and current return, and the IPO-market regime (recency-weighted median listing-day return of the last 180 days, 8 listings minimum). With a symbol or company name, the verdict is the first line, then the listing-day model (expected gain, P(close below issue), 10th–90th percentile, fit stats), expected value per minimum application by category, the listing-day plan, anchor lock-in dates, issue terms, valuation at the upper band against listed peers (from `ipo/<SYMBOL>.toml`, the RHP figures you save; `--rhp-template` prints the file, `--rhp` reads another), subscription and demand by price, allotment odds from application counts (with `--capital`, what that amount buys), unofficial GMP and documents. `--json` leads with the `verdict` object. Every verdict is logged for `ipo review`. Rules: [methodology.md](methodology.md#ipo-verdicts-methodology-ipo-1) |
+| `ipo [SYMBOL] [--board all\|mainboard\|sme] [--capital 2.5L] [--recent N] [--rhp FILE] [--rhp-template] [--json]` | Indian IPOs from NSE, with BSE's public-issue pages filling whatever NSE does not supply (field by field; `meta.field_sources` and the footer say which fields came from BSE), with a rule-based verdict per issue: **APPLY**, **APPLY – SELL ON LISTING**, **WAIT** (with the trigger, e.g. "APPLY if QIB ≥ 12.4x by 3 PM IST on 25 Nov 2026"), **AVOID** or **NO CALL** (coverage below 60%); LISTED hands a trading issue to the stock action engine. Without a symbol: issues open now and upcoming (terms, QIB/NII/retail subscription, verdict cell and first reason), recent listings with their listing-day and current return, and the IPO-market regime (recency-weighted median listing-day return of the last 180 days, 8 listings minimum). With a symbol or company name, the verdict is the first line, then the listing-day model (expected gain, P(close below issue), 10th–90th percentile, fit stats), expected value per minimum application by category, the listing-day plan, anchor lock-in dates, issue terms, valuation at the upper band against listed peers (from `ipo/<SYMBOL>.toml`, the RHP figures you save; `--rhp-template` prints the file, `--rhp` reads another), subscription and demand by price, allotment odds from application counts (with `--capital`, what that amount buys), unofficial GMP and documents. `--json` leads with the `verdict` object. Every verdict is logged for `ipo review`. Rules: [methodology.md](methodology.md#ipo-verdicts-methodology-ipo-2) |
 | `ipo review [--since 1y] [--json\|--csv]` | The IPO verdicts' track record: each issue's last verdict before close, its listing-day close and ~3-month return against the issue price, and NIFTY 50 over the same three months; per verdict: issues, hit rate, mean and median listing-day return, the model's mean expected gain, mean 3-month return and excess over NIFTY |
 | `ipo calibrate [--csv FILE] [--since DATE] [--save] [--print-const] [--json]` | Refit the listing-day model by robust regression on NSE mainboard issues listed since `--since` (default three years): final QIB/NII/retail subscription from NSE, listing-day close from Yahoo (or a CSV with `symbol,listing_date,issue_price,qib_x,nii_x,retail_x[,listing_open,listing_close]`). Prints the coefficients, n, R², residual sd and an in-sample P(loss) check; `--save` keeps the fit as `ipo_model.json` in the data directory, which verdicts then use; the dataset is written to `ipo_calibration.csv` |
 | `earnings` | Next results date of each stock in the portfolio and watchlist (NSE board meetings for Indian stocks, else Yahoo's `calendarEvents`; `~` marks an estimate), soonest first, with trailing and forward EPS |
 | `surprise [--universe INDEX]` | Latest reported quarter of each stock: actual EPS against the analyst estimate and the surprise %, largest first (Yahoo `earningsHistory`; one request per stock, so a scan of more than 50 stocks covers the 50 largest by market cap) |
 | `matrix [--universe INDEX]` | Quality vs growth quadrants |
-| `picks [--universe INDEX] [--cap TIER] [--horizon long\|short] [--top N] [--min-mcap N] [--min-adv N] [--json\|--csv]` | Scores the stocks of the scan (the liquid stocks of BSE for India, the S&P 1500 for the US) that clear a size and liquidity floor (India ₹500 crore and ₹2 crore traded a day; US $1 billion and $5 million; lower floors for `--cap small` and `--cap micro`), from 0 to 100, and lists the highest. Five pillars, each a percentile rank among the stocks scanned: **value** (earnings yield, book value to price, dividend yield), **quality** (return on equity, profit margin, low debt), **growth** (forward against trailing EPS with 3+ analysts, revenue growth), **trend** and **risk** (low volatility, drawdown and beta). The leaders of a first pass get their fundamentals and a year of prices before the final ranking. `--horizon long` (default) weights value and quality; `--horizon short` gives trend 45% (3-month momentum per unit of volatility, the 50-day average, the 52-week range, rising volume) and risk 20%. Losses and negative book value rank last; figures too good to be true (P/E below 3, ROE above 80%, yield above 15%) are listed apart to check; stocks with less than 60% of their data stay out; with a positive `--top`, at most 3 per known sector (`--top 0` has no limit). Every list is logged for `picks review`. The finalists get an Action column with their [action](#actions) (also with `--cap small --horizon short`). Method: [methodology.md](methodology.md) |
-| `picks review [--since 90d] [--horizon long\|short] [--json\|--csv]` | The track record: every logged pick from the day it was first listed, with its return, the benchmark's return over the same days (NIFTY 50 for India, S&P 500 total return for the US) and the difference, plus the share that rose, the share that beat the benchmark, and mean and median returns. Price returns adjusted for splits since listing (a pick whose splits can't be checked is left out); dividends not included. The benchmark is measured from the level logged with each list to its level now (both live), so both legs compare the same moments; without those levels no benchmark figure is shown. `--since` takes up to 10 years |
+| `picks [--universe INDEX] [--cap TIER] [--horizon long\|short] [--top N] [--min-mcap N] [--min-adv N] [--json\|--csv]` | Scores the stocks of the scan (the liquid stocks of BSE for India, the S&P 1500 for the US) that clear a size and liquidity floor (India ₹500 crore and ₹2 crore traded a day; US $1 billion and $5 million; lower floors for `--cap small` and `--cap micro`), from 0 to 100, and lists the highest. Five pillars, each a percentile rank among the stocks scanned: **value** (earnings yield, book value to price, dividend yield), **quality** (return on equity, profit margin, low debt), **growth** (forward against trailing EPS with 3+ analysts, revenue growth), **trend** and **risk** (low volatility, drawdown and beta). The leaders of a first pass get their fundamentals and a year of prices before the final ranking. `--horizon long` (default) weights value and quality; `--horizon short` gives trend 45% (3-month momentum per unit of volatility, the 50-day average, the 52-week range, rising volume) and risk 20%. Losses and negative book value rank last; figures too good to be true (P/E below 3, ROE above 80%, yield above 15%) are listed apart to check; stocks with less than 60% of their data stay out; with a positive `--top`, at most 3 per known sector (`--top 0` has no limit). Every list is logged for `picks review` (a `--top 0` run logs only the default list of 15). The finalists get an Action column with their [action](#actions) (also with `--cap small --horizon short`). Method: [methodology.md](methodology.md) |
+| `picks review [--since 90d] [--horizon long\|short] [--top N] [--json\|--csv]` | The track record: every logged pick (with `--top N`, those ranked N or better in their list) from the day it was first listed, with its return, the benchmark's return over the same days (NIFTY 50 for India, S&P 500 total return for the US) and the difference, plus the share that rose, the share that beat the benchmark, and mean and median returns. Price returns adjusted for splits since listing (a pick whose splits can't be checked is left out); dividends not included. The benchmark is measured from the level logged with each list to its level now (both live), so both legs compare the same moments; without those levels no benchmark figure is shown. A pick without a current quote is measured at its last close (marked `*`, the index to the same day); one without any price is named as unpriced and counts as not risen in the shares, outside the means. With lists of several scopes (index, cap tier), a line per scope follows. `--since` takes up to 10 years |
 | `screen <CATEGORY> [--universe INDEX] [--cap TIER] [--json\|--csv]` | `undervalued` (P/E<15), `growth` (forward EPS > trailing), `dividend` (yield>2%), `momentum` (top gainers), `bluechip` (>$100B / >₹5L Cr). The table shows the first 50 matches; `--json` and `--csv` carry them all |
 | `dividends <SYMBOL> [--json]` | Yield, income projection, 10-year DRIP growth |
 
@@ -425,7 +425,7 @@ MF periods (`-p`) are `<n>mo`, `<n>y` or `max`, e.g. `6mo`, `3y`, `10y`. Expirie
 | Command | Description |
 |---------|-------------|
 | `commodity [--json\|--csv]` / `commodity spot` | Gold and silver in USD per troy ounce and in ₹ per gram, per 10 g (gold) and per kg (silver), with the day's change. ₹ prices are international prices converted at USD/INR — before Indian import duty and GST |
-| `commodity futures [--json\|--csv]` | COMEX gold and silver futures (GC=F, MGC=F, SI=F, SIL=F) with the front contract month and volume |
+| `commodity futures [--json\|--csv]` | Metal futures with the front contract month and volume: COMEX gold and silver (GC=F, MGC=F, SI=F, SIL=F), NYMEX platinum and palladium (PL=F, PA=F, USD per troy ounce) and COMEX copper (HG=F, USD per pound) |
 | `commodity etfs [--json\|--csv]` | Gold and silver ETFs on NSE: GOLDBEES, SETFGOLD, HDFCGOLD, GOLDIETF, GOLD1, GOLDCASE, SILVERBEES, SILVERIETF, HDFCSILVER, SILVER1 |
 | `commodity sgb [--json\|--csv]` | Sovereign Gold Bonds trading on NSE: price per unit (1 g), premium or discount to 1 g of gold at the international spot price, current yield of the 2.5% interest, maturity and volume |
 | `bonds [--json\|--csv]` / `bonds yields` | Benchmark yields by tenor — 91/182/364-day T-bills, G-secs from 1–2 to 28–30 years (India 10Y = the 9Y–10Y bucket) and state loans (SDLs) |
@@ -529,7 +529,7 @@ Data lives in the directory shown by `stockwise doctor`.
 |---------|-------------|
 | `portfolio` / `portfolio show [--base inr\|usd] [--json\|--csv]` (`p`) | Holdings with live P&L, XIRR and allocation; mutual funds at AMFI's NAV and SGBs from NSE ([below](#mutual-funds-and-sgbs)); holdings without a price show N/A. Mixed INR/USD holdings are totalled in `--base` (default: the market's currency). An Action column shows each stock's [action](#actions) (`HOLD (med)`, `NO CALL`) |
 | `portfolio add <SYMBOL> <SHARES> <COST> [--date YYYY-MM-DD] [--currency CODE] [--charges AMT\|auto] [--force] [-m MARKET]` | Add a purchase as a new lot (default date: today). `--charges` records brokerage, taxes and fees paid, in total; `auto` estimates an NSE/BSE delivery buy's STT, stamp duty, exchange, SEBI and GST charges (not brokerage). `-m` picks the market for a bare ticker (`portfolio add VOD 300 70 -m uk` → `VOD.L`), and the confirmation names the market and its currency. `--currency INR` takes a price paid in another currency and converts it at that day's exchange rate (the pair's close on or before the purchase date) into the currency the instrument is quoted in; the rate used is printed, and the purchase is refused when Yahoo Finance gives no quote currency. A ticker Yahoo does not know is refused with "did you mean" names; `--force` saves it anyway (also on `watch add` and `alert add`). A mutual fund is `MF:<AMFI code>` or `MF:<ISIN>` (units and NAV per unit), kept as typed in every market |
-| `portfolio sell <SYMBOL> <SHARES> [PRICE] [--date YYYY-MM-DD] [--lots N,N] [--charges AMT\|auto] [--preview]` | Record a sale, oldest lots first (FIFO). `--preview` shows the lots, tax and LTCG countdown and records nothing. `--charges` makes realized P&L net of the sale's costs (`auto` estimates them for an NSE/BSE delivery sell; not with `--preview`). Price defaults to the live price (a fund's latest NAV); a past `--date` needs a price. Refused while a split or bonus before the sale isn't applied to your lots. `--lots 3,1` sells from those lots (numbers from `portfolio lots`) in that order — specific identification for US and UK shares; Indian shares and funds always sell oldest first |
+| `portfolio sell <SYMBOL> <SHARES> [PRICE] [--date YYYY-MM-DD] [--lots N,N] [--charges AMT\|auto] [--preview]` | Record a sale, oldest lots first (FIFO; an NSE/BSE share bought the same day goes first, as intraday). `--preview` shows the lots, tax and LTCG countdown and records nothing. `--charges` makes realized P&L net of the sale's costs (`auto` estimates them for an NSE/BSE delivery sell; not with `--preview`). Price defaults to the live price (a fund's latest NAV); a past `--date` needs a price. Refused while a split or bonus before the sale isn't applied to your lots. `--lots 3,1` sells from those lots (numbers from `portfolio lots`) in that order — specific identification for US and UK shares; Indian shares and funds always sell oldest first |
 | `portfolio lots <SYMBOL> [--lot N [--date YYYY-MM-DD] [--qty Q] [--price P] \| --delete] [--undo-sale N] [--json]` | Lots, sales, dividends and XIRR of one holding, each numbered; `--json` prints the stored `{symbol, lots, sales, dividends}`. `--lot N` corrects a lot's date, quantity or price, or `--delete`s it without recording a sale; `--undo-sale N` drops sale N from the realised gains and puts its shares back as the lot they came from |
 | `portfolio restore [N]` | Lists the last five saved versions of the portfolio (`portfolio.json.1` is the newest), or brings version N back. The version it replaces becomes backup 1, so a restore can be undone |
 | `portfolio actions [SYMBOL] [--apply] [--undo] [--journal]` | Splits, reverse splits, bonuses, demergers and spin-offs (built-in table: Indian demergers, US spin-offs from Form 8937), cash for fractional merger shares, rights issues (reported only) and dividends since your purchases, including positions you have sold (from Yahoo; Indian bonus issues checked against NSE). Shows them; `--apply` adjusts lots, adds zero-cost lots for Indian bonus shares, adds lots of a demerged company at the official share of cost, records the cash for a merger fraction as a sale, records dividends, and is safe to repeat. Every `--apply` is journalled: `--journal` lists the entries, `--undo` takes back the newest |
@@ -592,20 +592,30 @@ brought-forward losses.
 Grandfathering (India): for a long-term lot bought on or before 31 Jan 2018, the
 cost is the higher of the actual cost and the lower of the 31 Jan 2018 price and
 the sale price (Section 112A). `tax in`, `tax export in`, `tax advance` and
-`harvest` all use it. The price is the day's highest for a listed share (Yahoo)
-and the NAV for a mutual fund with an AMFI code; it is looked up once and cached.
-A lot whose price cannot be found keeps its actual cost, and `tax export in`
-says so in its notes. Prices are split-adjusted, so a lot recorded before a split
-or bonus must carry its adjusted cost.
+`harvest` all use it, and so do `rebalance` and `portfolio sell --preview`. The
+price is the day's highest for a listed share (Yahoo) and the NAV for a mutual
+fund with an AMFI code. Yahoo's price is adjusted for every later split and
+bonus, so the splits and bonuses since 31 Jan 2018 are looked up with it and
+the price is put in each lot's own share count: a lot that kept its quantity
+through a bonus issue, or a sale made before a later split, gets the price of
+that day; a lot that took a split gets it divided by the split. Both are cached
+for good (looked up again only for a share count recorded after them). A lot
+whose price cannot be found keeps its actual cost, and `tax export in` says so
+in its notes; when the splits cannot be looked up (offline), the price is not
+used and a warning says the lot keeps its actual cost.
 
-Same-day trades (India): a buy and sell of one share on the same day net
-against each other first, in a tradebook import and in `trade sync` fills. The
-matched quantity is recorded as an intraday sale (priced at that day's average
-buy and sell) and the older lots are left alone. `tax in`, `tax export in` and
-`tax advance` keep intraday results out of Sec. 111A/112A and show them
-separately as speculative business income at your slab rate (losses can only
-be set off against speculative gains). Without a date-time column a delivery
-buy and sell of held shares on one day cannot be told apart from intraday.
+Same-day trades (India): a buy and sell of one NSE/BSE share or ETF on the same
+day net against each other first, in a tradebook import, in `trade sync` fills
+and in `portfolio sell`. The matched quantity is recorded as an intraday sale
+(priced at that day's average buy and sell) and the older lots are left alone.
+US shares and mutual-fund units are not netted: a sale takes the oldest lot,
+and a fund unit is never intraday. A `portfolio sell` of lots in more than one
+demat account nets only within one account, so a sale that names none stays
+first-in, first-out.
+`tax in`, `tax export in` and `tax advance` keep intraday results out of Sec.
+111A/112A and show them separately as speculative business income at your slab
+rate (losses can only be set off against speculative gains). Without a date-time column a delivery buy and sell of held
+shares on one day cannot be told apart from intraday.
 
 Mutual funds and SGBs in `tax in`: equity-oriented funds — by their AMFI
 category: equity schemes (ELSS included), arbitrage, aggressive hybrid and
@@ -776,13 +786,15 @@ weights are of the rest. A target for a symbol not held yet gives a buy line
   holdings plus the cash left. The profile's `max_stock_weight` is a hard limit
   for single stocks (not ETFs, funds or gold bonds): a target above it is capped
   and the excess goes to the other holdings.
-- **Lots and tax.** Indian shares and funds sell oldest first. Elsewhere a sell
+- **Lots and tax.** Indian shares and funds sell oldest first (an NSE/BSE share bought that day first, as `portfolio sell` nets it). Elsewhere a sell
   takes losing lots first, then the lots with the lowest tax, and leaves lots that
   turn long-term within 45 days for last; `record` gives the `portfolio sell
   --lots` command. Each sell has its `st_gain`, `lt_gain` and `tax` (added to this
   tax year's estimate, cess included); `tax.saved_vs_fifo` is what the lot choice
   saves. Gains taxed under other rules (an Indian resident's foreign shares, debt
-  funds) are shown but not taxed (`untaxed_gain`).
+  funds) are shown but not taxed (`untaxed_gain`). ELSS units still in their
+  three-year lock-in, or with an estimated purchase date, are never sold; a
+  warning says how many were left.
 - **Costs.** NSE/BSE trades: STT, stamp duty, exchange and SEBI fees with GST,
   and the DP charge on sells; Indian fund purchases: stamp duty; trades in
   another currency: an FX spread (`--fx-spread`, 0.5% by default); `--brokerage`
@@ -806,7 +818,10 @@ and AMFI's NAV file (funds imported from a CAS), both cached for 12 hours;
 one that can't be found is left blank and named. `tax export us` writes a
 Form 8949 worksheet instead: Part I (held one year or less) and Part II rows
 with description, dates (MM/DD/YYYY), proceeds, cost basis and gain, then the
-Schedule D totals, the $3,000 loss deduction and the carryover.
+Schedule D totals, the $3,000 loss deduction and the carryover. Recorded
+charges count as `tax us` counts them: proceeds are net of the sale's charges,
+the cost basis includes the purchase charges, and a wash sale's loss includes
+both.
 
 Wash sales (IRS Publication 550) are found from your StockWise records: a sale
 at a loss is one when shares of the same symbol were bought within 30 days
@@ -973,6 +988,11 @@ interest in every quarter (it has no Sec. 234C proviso).
   date acquired, initial value (cost at the purchase day's rate), peak value
   (the highest of units held × close × that day's rate over the year's trading
   days), closing value on 31 December, dividends credited and sale proceeds.
+  Closes are split-adjusted, so units sold before a later split are counted
+  in the share count after it (10 shares sold before a 10:1 split are 100 at
+  the adjusted close), and so are held lots that have not taken a split yet;
+  the splits come from your lots, your sales' lots and Yahoo. A dividend is
+  shared between the lots that held it on its ex-date in that share count.
 - **Form 67**: each foreign dividend of the financial year, converted at the
   rate of the last day of the month before (Rule 128), with the tax withheld
   abroad at the `--withholding` rate from your broker's statement and the
@@ -1113,8 +1133,9 @@ education; check it against your broker's statements.
   and the estimated tax if everything were sold today at the standard rates
   of your market (before this year's other gains and losses).
 - **Risk and concentration:** the yearly volatility and largest fall of the
-  portfolio as it is weighted today (from a year of daily closes), its beta
-  against the main index, the share of the value with price history behind
+  portfolio as it is weighted today (from a year of daily closes, annualised
+  over the days its holdings trade: a holding's over 252 sessions, a coin's
+  over 365 days), its beta against the main index, the share of the value with price history behind
   it, the value-weighted long-term score, the largest holding and the top five.
 - **Observations:** readings worth a look, each with its figures: a stock or
   small caps above your investor profile's limits, a sector above 30%, a
@@ -1316,7 +1337,10 @@ two lots — 100 @ ₹1,000 and 100 @ ₹0 — and selling 100 at ₹600 records
 ₹40,000 loss on the older lot. A real split, and any split of a non-Indian
 stock, still multiplies the lots. When NSE cannot be reached, splits are
 applied as splits and the output says so: check any bonus lots among them
-against your tax statement.
+against your tax statement. Until `--apply` is run, `portfolio`, `analyze`,
+`checkup`, `tax`, `harvest`, `rebalance` and `portfolio target drift` count a
+split or bonus Yahoo already reports on a copy of the lots (a bonus as a split,
+so its shares keep the older lots' dates) and print "split pending".
 
 Indian demergers come from a table in StockWise, not Yahoo: Reliance → Jio
 Financial Services (record date 20 Jul 2023, 1 for 1, 4.68% of cost), ITC →
@@ -1473,7 +1497,7 @@ with `--no-default-features` (cargo features `tui` and `server`).
 |---------|-------------|
 | `tui [-i SECONDS]` | Full-screen live dashboard: indices, watchlist, portfolio P&L, alerts and a chart of the selected symbol. Refreshes every 30s by default (10-3600). `?` shows the keys. See [tui.md](tui.md) |
 | `serve [--bind ADDR] [--allow-remote] [--open]` | Web dashboard at `/` (`--open` opens it in your browser), JSON API (`/api/quote`, `/api/history/{symbol}`, `/api/markets`, `/api/search`, `/api/portfolio`, `/api/watchlist`, `/api/alerts`), `/healthz` and Prometheus `/metrics`. Listens on `127.0.0.1:8787`; other addresses need `--allow-remote` and `STOCKWISE_API_TOKEN`. See [server.md](server.md) |
-| `statusbar [--format tmux\|waybar\|sketchybar\|starship\|json] [--symbols A,B] [--max N] [--refresh SECS]` | One compact line for a status bar: the portfolio's day change, then its largest holdings and watchlist symbols (or `--symbols`). Answers from a local cache and fetches at most once a minute. See [Status bars](#status-bars) |
+| `statusbar [--format tmux\|waybar\|sketchybar\|starship\|json] [--symbols A,B] [--max N] [--refresh SECS] [--pct-only]` | One compact line for a status bar: the portfolio's day change, then its largest holdings and watchlist symbols (or `--symbols`). Answers from a local cache and fetches at most once a minute. `--pct-only` (alias `--privacy`) shows the portfolio's change in percent only, never an amount, in every format. See [Status bars](#status-bars) |
 
 ### Status bars
 
@@ -1754,7 +1778,7 @@ stockwise mf screen flexi cap -s ter --json | jq '.[] | {name, ter, return_3y}'
 | `bonds calc` | `{security, isin, kind, coupon, maturity, settlement, days_to_maturity, clean_price, accrued_interest, dirty_price, ytm, current_yield, macaulay_duration, modified_duration, next_coupon, coupons_left}` — `kind` is `gsec` or `tbill`; prices per ₹100 face value, yields in percent | — |
 | `history` | `{symbol, currency, period, interval, bars: [{time, open, high, low, close, volume}]}` | bar |
 | `technical` | `{symbol, currency, period, interval, bars, price, sma_10, sma_20, sma_50, sma_100, sma_200, ema_12, ema_26, rsi_14, rsi_signal, macd: {line, signal, histogram, trend}, bollinger: {upper, middle, lower, position}, atr_14, atr_percent, vwap, bias: {verdict, bullish, bearish}}` — `position` is `above_upper`, `below_lower` or `within`; `verdict` is `bullish`, `bearish` or `neutral` | — |
-| `risk` | `{symbol, currency, period, interval, bars, price, return_percent, volatility_percent, risk_level, sharpe, sortino, calmar, max_drawdown: {percent, peak_price, trough_price, trading_days}, var_95_percent, var_99_percent}` — `risk_level` is `low`, `moderate`, `high` or `very_high` | — |
+| `risk` | `{symbol, currency, period, interval, bars, price, return_percent, volatility_percent, risk_level, risk_free_rate_percent, sharpe, sortino, calmar, max_drawdown: {percent, peak_price, trough_price, trading_days}, var_95_percent, var_99_percent}` — `risk_level` is `low`, `moderate`, `high` or `very_high` | — |
 | `compare` | `[{symbol, name, currency, price, change_percent, market_cap, cap_tier, pe_ttm, pe_forward, eps_ttm, price_to_book, dividend_yield, profit_margin, revenue_growth, debt_to_equity, beta, year_high, year_low, sma_50, analyst_mean_rating}]` — the table's transpose | stock |
 | `correlate` | `{period, interval, symbols: [..], matrix: [[..]]}` — `matrix[i][j]` pairs `symbols[i]` and `symbols[j]` | symbol: `symbol, <SYM1>, <SYM2>, ...` |
 | `returns` | `{symbol, currency, price, returns: [{period, label, start_price, end_price, return_percent, annualized_percent, growth_of_100000}]}` — `annualized_percent` is `null` for spans under a year | period |

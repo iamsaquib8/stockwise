@@ -205,10 +205,150 @@ pub(crate) fn unheld_action(
     profile: &crate::config::EffectiveProfile,
     today: NaiveDate,
 ) -> Action {
-    let score = crate::longterm::score_for_longterm(q, None);
-    let i = action::inputs_from_quote(q, &Series::default(), &score, Horizon::Long, today)
-        .with_profile(profile);
+    // One clock reading; scored as of the last completed session.
+    let now = chrono::Utc::now();
+    let bars = cached_daily_bars(q, now);
+    let i =
+        action::completed_quote_inputs(q, &bars, Horizon::Long, today, now).with_profile(profile);
     action::decide(&i)
+}
+
+/// Daily bars `cache.db` already holds for the quote's symbol (saved by an
+/// earlier `portfolio review`, `history` or the worker), so the quick Action
+/// column applies the same ATR, 20-day-high and liquidity rules as `portfolio
+/// review` instead of the 200-day average alone. Completed sessions only:
+/// today's bar counts once the exchange has closed and the bar is the final
+/// one (its close matches the quote's). Empty, so quote-only rules apply,
+/// when fewer than 30 bars are cached, the newest is over 10 days old, the
+/// quote is more than 25% away from the last cached close, or two cached
+/// closes are a split apart (bars stored before and after a split are on
+/// different bases and would fake an EXIT).
+/// `q` is the quote as fetched: its price, live or not, only checks that the
+/// cache is on the same basis; the decision price comes later.
+pub(crate) fn cached_daily_bars(q: &Quote, now: chrono::DateTime<chrono::Utc>) -> Series {
+    let Some(symbol) = q.symbol.as_deref() else {
+        return Series::default();
+    };
+    let from = (now - chrono::Duration::days(420)).timestamp();
+    let Some(bars) = crate::db::with_db(|db| db.get_bars(symbol, "1d", from, now.timestamp()))
+    else {
+        return Series::default();
+    };
+    let basis = QuoteBasis {
+        price: q.regular_market_price,
+        prev_close: q.regular_market_previous_close,
+        sma50: q.fifty_day_average,
+        sma200: q.two_hundred_day_average,
+    };
+    daily_series(symbol, &bars, basis, now)
+}
+
+/// What the quote says about the current share basis: its last price and
+/// previous close (closes of the last two sessions, on today's basis) and
+/// its own 50- and 200-day averages.
+#[derive(Clone, Copy, Default)]
+struct QuoteBasis {
+    price: Option<f64>,
+    prev_close: Option<f64>,
+    sma50: Option<f64>,
+    sma200: Option<f64>,
+}
+
+/// Largest gap between an average of the cached closes and the quote's own,
+/// for the cache to count as on the quote's basis.
+const AVERAGE_TOLERANCE: f64 = 0.03;
+
+fn daily_series(
+    symbol: &str,
+    bars: &[crate::db::Bar],
+    basis: QuoteBasis,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Series {
+    let price = basis.price;
+    let mut s = Series::default();
+    for b in bars {
+        let Some(d) = chrono::DateTime::from_timestamp(b.ts, 0).map(|t| t.date_naive()) else {
+            continue;
+        };
+        if !(b.close > 0.0 && b.high > 0.0 && b.low > 0.0) {
+            continue;
+        }
+        s.dates.push(d);
+        s.open.push(b.open);
+        s.high.push(b.high);
+        s.low.push(b.low);
+        s.close.push(b.close);
+        s.volume.push(b.volume);
+    }
+    // Sessions before today only: the cache writer never stores today's bar
+    // (the quote gives today's close), so a today bar is not a final one.
+    let market = crate::alerts::alert_market(symbol);
+    let today = match market {
+        Some(m) => crate::clock::session_date(m, now),
+        None => now.date_naive(),
+    };
+    let keep = s.dates.iter().take_while(|d| **d < today).count();
+    for v in [
+        &mut s.open,
+        &mut s.high,
+        &mut s.low,
+        &mut s.close,
+        &mut s.volume,
+    ] {
+        v.truncate(keep);
+    }
+    s.dates.truncate(keep);
+    // The newest cached bar must be the last session before today, the one
+    // whose close the quote gives: a cache a session or more behind cannot
+    // show its basis, whatever its closes happen to equal.
+    let last_session = match market {
+        Some(m) => (1..=14)
+            .map(|k| today - chrono::Duration::days(k))
+            .find(|d| crate::clock::hours(m, *d).is_some()),
+        None => Some(today - chrono::Duration::days(1)),
+    };
+    let fresh = s.dates.last().copied() == last_session && last_session.is_some();
+    // Proof the cache is on the quote's basis: its newest close (the last
+    // session before today) is that session's close in the quote, to 0.01%.
+    // Once today's session has opened that is the previous close; before it
+    // opens (or on a day with no session) it is the last price. A live price
+    // is never compared, so it cannot match an old-basis close by chance. A
+    // whole cache on an older basis (a bonus it never saw, even 1:40) fails,
+    // and so does a cache that is a session or more behind.
+    let opened = match market {
+        Some(m) => {
+            crate::clock::hours(m, today).is_some_and(|h| now >= crate::clock::at(m, today, h.open))
+        }
+        None => true,
+    };
+    let last_session_close = if opened { basis.prev_close } else { price };
+    let same_session = matches!(
+        (last_session_close, s.close.last()),
+        (Some(q), Some(c)) if q > 0.0 && (q / c - 1.0).abs() <= 0.0001
+    );
+    // Same mark of an unadjusted split as `providers::adjust::split_like_jump`.
+    let no_jump = s
+        .close
+        .windows(2)
+        .all(|w| (0.55..=1.8).contains(&(w[1] / w[0])));
+    // Any split ratio (3:2, a 1:4 bonus) is caught by comparing averages of the
+    // cached closes with the quote's own, which are on the quote's basis. At
+    // least one must be checkable and every checkable one must agree.
+    let mean = |k: usize| {
+        (s.close.len() >= k).then(|| s.close[s.close.len() - k..].iter().sum::<f64>() / k as f64)
+    };
+    let checks: Vec<bool> = [(50, basis.sma50), (200, basis.sma200)]
+        .into_iter()
+        .filter_map(|(k, theirs)| {
+            let theirs = theirs.filter(|v| v.is_finite() && *v > 0.0)?;
+            Some((mean(k)? / theirs - 1.0).abs() <= AVERAGE_TOLERANCE)
+        })
+        .collect();
+    let one_basis = no_jump && !checks.is_empty() && checks.iter().all(|ok| *ok);
+    if s.close.len() < 30 || !fresh || !same_session || !one_basis {
+        return Series::default();
+    }
+    s
 }
 
 /// Compact one-line summary of an [`Action`] that retains its invalidation
@@ -264,8 +404,9 @@ pub(crate) fn load_notes() -> Result<NoteStore> {
     notes()
 }
 
-/// A quick, quote-only action for a holding (no price history: the 50- and
-/// 200-day averages come from the quote and there is no ATR). For the
+/// A quick action for a holding from its quote and the daily bars already in
+/// the cache (see [`cached_daily_bars`]); with none cached, quote-only (the
+/// 50- and 200-day averages come from the quote and there is no ATR). For the
 /// Action column of `portfolio` and `checkup`; `portfolio review` fetches
 /// the history for the full rules.
 pub(crate) fn quick_holding_action(
@@ -277,9 +418,11 @@ pub(crate) fn quick_holding_action(
     profile: &crate::config::EffectiveProfile,
     today: NaiveDate,
 ) -> Action {
-    let score = crate::longterm::score_for_longterm(q, None);
-    let mut i = action::inputs_from_quote(q, &Series::default(), &score, Horizon::Long, today)
-        .with_profile(profile);
+    // One clock reading; scored as of the last completed session.
+    let now = chrono::Utc::now();
+    let bars = cached_daily_bars(q, now);
+    let mut i =
+        action::completed_quote_inputs(q, &bars, Horizon::Long, today, now).with_profile(profile);
     i.holding = Some(HoldingContext {
         shares: h.shares,
         avg_cost: h.avg_cost,
@@ -481,6 +624,9 @@ pub(crate) async fn review(
     base: Option<&str>,
     horizon: Horizon,
 ) -> Result<Review> {
+    // One clock reading before any quote or chart is fetched: a quote seen
+    // after it can never pass for a close that came before it.
+    let now = chrono::Utc::now();
     let g = super::portfolio_analyze::gather_inputs(src, client, market, base, true).await?;
     let report = super::portfolio_analyze::analysis_report(&g, market);
     let a = &report.analysis;
@@ -559,9 +705,9 @@ pub(crate) async fn review(
             }
             Some(q) => {
                 let (series, next) = bars.get(&p.symbol).cloned().unwrap_or_default();
-                let closes = (!series.close.is_empty()).then_some(series.close.as_slice());
-                let score = crate::longterm::score_for_longterm(q, closes);
-                let mut i = action::inputs_from_quote(q, &series, &score, horizon, today)
+                // Scored as of the last completed session at the review's
+                // clock reading.
+                let mut i = action::completed_quote_inputs(q, &series, horizon, today, now)
                     .with_profile(&profile);
                 i.next_earnings = next;
                 let to_base = g.val.to_base(&p.symbol, 1.0).filter(|r| *r > 0.0);
@@ -776,6 +922,200 @@ fn review_csv(r: &Review) -> Vec<ReviewCsv> {
 mod tests {
     use super::*;
     use crate::action::testing::assert_action_well_formed;
+
+    #[test]
+    fn cached_bars_are_used_only_when_fresh_and_consistent() {
+        // 2026-11-27 is an NSE trading day; bars are stamped 09:30 IST.
+        let today = NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
+        let ist = |h: u32, m: u32| {
+            crate::clock::at(
+                crate::market::Market::In,
+                today,
+                chrono::NaiveTime::from_hms_opt(h, m, 0).unwrap(),
+            )
+        };
+        let bar = |days_ago: i64, close: f64| crate::db::Bar {
+            ts: (today - chrono::Duration::days(days_ago))
+                .and_hms_opt(4, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp(),
+            open: close,
+            high: close + 1.0,
+            low: close - 1.0,
+            close,
+            volume: 1000.0,
+        };
+        // The quote: live 101 at 11:00, previous close 100, 50-day average 100.
+        let quote = |price: f64, prev: f64| QuoteBasis {
+            price: Some(price),
+            prev_close: Some(prev),
+            sma50: Some(100.0),
+            sma200: None,
+        };
+        // 60 sessions up to yesterday (close 100), plus a bar for today.
+        let mut bars: Vec<_> = (1..=60).rev().map(|d| bar(d, 100.0)).collect();
+        bars.push(bar(0, 90.0));
+        // 11:00 IST: today's bar is still trading and is left out; yesterday's
+        // close is the quote's previous close.
+        let s = daily_series("TCS.NS", &bars, quote(101.0, 100.0), ist(11, 0));
+        assert_eq!(s.close.len(), 60);
+        assert_eq!(s.dates.last(), Some(&(today - chrono::Duration::days(1))));
+        // 16:00 IST: today's bar is never a cached final one; yesterday's
+        // close is still the quote's previous close.
+        let s = daily_series("TCS.NS", &bars, quote(90.0, 100.0), ist(16, 0));
+        assert_eq!(s.close.len(), 60);
+        // 08:00 IST, before the open: the last price is yesterday's close.
+        let s = daily_series("TCS.NS", &bars, quote(100.0, 98.0), ist(8, 0));
+        assert_eq!(s.close.len(), 60);
+        // A split the cache has not seen: quote 20, cache 100. Not used.
+        assert!(
+            daily_series("TCS.NS", &bars, quote(20.0, 20.5), ist(11, 0))
+                .close
+                .is_empty()
+        );
+        // Closes on two bases (200 then 100 after a 2:1 split) are never mixed.
+        let mut mixed: Vec<_> = (31..=60).rev().map(|d| bar(d, 200.0)).collect();
+        mixed.extend((1..=30).rev().map(|d| bar(d, 100.0)));
+        assert!(
+            daily_series("TCS.NS", &mixed, quote(101.0, 100.0), ist(11, 0))
+                .close
+                .is_empty()
+        );
+        // A 3:2 split: closes 150 then 100 (a 0.67 step).
+        let mut three_two: Vec<_> = (11..=60).rev().map(|d| bar(d, 150.0)).collect();
+        three_two.extend((1..=10).rev().map(|d| bar(d, 100.0)));
+        assert!(
+            daily_series("TCS.NS", &three_two, quote(101.0, 100.0), ist(11, 0))
+                .close
+                .is_empty()
+        );
+        // A whole cache on the basis before a 1:40 bonus (102.50, one basis,
+        // averages within 3%) left by a stale write: not the quote's basis.
+        let stale: Vec<_> = (1..=60).rev().map(|d| bar(d, 102.5)).collect();
+        assert!(
+            daily_series("TCS.NS", &stale, quote(101.0, 100.0), ist(11, 0))
+                .close
+                .is_empty()
+        );
+        // While trading, a live price equal to an old-basis close proves
+        // nothing: the previous close (100) decides, so the stale 102.50
+        // cache is refused even when the live price is 102.50.
+        assert!(
+            daily_series("TCS.NS", &stale, quote(102.5, 100.0), ist(11, 0))
+                .close
+                .is_empty()
+        );
+        // With no previous close after the open, the basis cannot be shown:
+        // a live price equal to the cached close is not evidence.
+        let no_prev = QuoteBasis {
+            prev_close: None,
+            ..quote(100.0, 100.0)
+        };
+        assert!(
+            daily_series("TCS.NS", &bars, no_prev, ist(11, 0))
+                .close
+                .is_empty()
+        );
+        // One session behind after a 1:40 bonus: 60 old closes at 102.50 end
+        // two days ago; the post-bonus close yesterday happens to be 102.50
+        // too and the quote's 50-day average is 100.05. The newest bar is not
+        // yesterday's session, so the closes prove nothing: not used.
+        let behind_stale: Vec<_> = (2..=61).rev().map(|d| bar(d, 102.5)).collect();
+        let coincide = QuoteBasis {
+            price: Some(103.0),
+            prev_close: Some(102.5),
+            sma50: Some(100.05),
+            sma200: None,
+        };
+        assert!(
+            daily_series("TCS.NS", &behind_stale, coincide, ist(11, 0))
+                .close
+                .is_empty()
+        );
+        // A cache a session behind cannot show its basis: not used.
+        let behind: Vec<_> = (2..=61).rev().map(|d| bar(d, 99.0)).collect();
+        assert!(
+            daily_series("TCS.NS", &behind, quote(101.0, 100.0), ist(11, 0))
+                .close
+                .is_empty()
+        );
+        // Without any quote average to check against, not used.
+        let none = QuoteBasis {
+            sma50: None,
+            ..quote(101.0, 100.0)
+        };
+        assert!(
+            daily_series("TCS.NS", &bars, none, ist(11, 0))
+                .close
+                .is_empty()
+        );
+        // Stale: newest bar 30 days old.
+        let old: Vec<_> = (30..=90).rev().map(|d| bar(d, 100.0)).collect();
+        assert!(
+            daily_series("TCS.NS", &old, quote(100.0, 100.0), ist(11, 0))
+                .close
+                .is_empty()
+        );
+        // Too few bars.
+        assert!(
+            daily_series("TCS.NS", &bars[40..], quote(101.0, 100.0), ist(11, 0))
+                .close
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_stale_cache_leaves_the_action_on_the_quotes_basis() {
+        // After a 1:40 bonus a stale write left 60 closes at 102.50. The
+        // quote (previous close 100, 200-day 98) is on the new basis: the
+        // cache is refused and the action reads the quote alone.
+        let today = NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
+        let live = crate::clock::at(
+            crate::market::Market::In,
+            today,
+            chrono::NaiveTime::from_hms_opt(11, 0, 0).unwrap(),
+        );
+        let stale: Vec<_> = (1..=60)
+            .rev()
+            .map(|d| crate::db::Bar {
+                ts: (today - chrono::Duration::days(d))
+                    .and_hms_opt(4, 0, 0)
+                    .unwrap()
+                    .and_utc()
+                    .timestamp(),
+                open: 102.5,
+                high: 104.0,
+                low: 101.0,
+                close: 102.5,
+                volume: 1000.0,
+            })
+            .collect();
+        let q = Quote {
+            symbol: Some("TCS.NS".into()),
+            currency: Some("INR".into()),
+            quote_type: Some("EQUITY".into()),
+            regular_market_price: Some(101.0),
+            regular_market_previous_close: Some(100.0),
+            fifty_day_average: Some(100.0),
+            two_hundred_day_average: Some(98.0),
+            ..Default::default()
+        };
+        let basis = QuoteBasis {
+            price: q.regular_market_price,
+            prev_close: q.regular_market_previous_close,
+            sma50: q.fifty_day_average,
+            sma200: q.two_hundred_day_average,
+        };
+        let bars = daily_series("TCS.NS", &stale, basis, live);
+        assert!(bars.close.is_empty());
+        let i = action::completed_quote_inputs(&q, &bars, Horizon::Long, today, live);
+        // Price, close and the 200-day average all on the quote's basis; no
+        // ATR or 20-day high from the old basis.
+        assert_eq!(i.tech.close, Some(100.0));
+        assert_eq!(i.tech.sma200, Some(98.0));
+        assert_eq!((i.tech.atr14, i.tech.high_close20), (None, None));
+    }
 
     fn row(sym: &str, kind: Kind, weight: f64) -> ReviewRow {
         let mut a = Action::undecided("INR");

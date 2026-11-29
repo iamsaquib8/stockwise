@@ -173,6 +173,12 @@ pub struct LotInput {
     pub long_term: bool,
     /// The first long-term day, when not long-term yet.
     pub long_term_on: Option<NaiveDate>,
+    /// Cannot be sold yet: ELSS units in their three-year lock-in (or with
+    /// only an estimated purchase date). The plan never sells them.
+    pub locked: bool,
+    /// Bought today on NSE/BSE: selling it today is intraday (speculative
+    /// income at the slab rate), not a capital gain.
+    pub intraday: bool,
 }
 
 /// One holding's market data passed into the rebalancer.
@@ -208,6 +214,28 @@ pub struct HoldingInput {
 impl HoldingInput {
     fn held(&self) -> bool {
         self.shares > EPS
+    }
+
+    /// The units that can be sold: all but the locked lots ([`LotInput::locked`]).
+    /// First-in, first-out stops at the first locked lot, since the lots
+    /// after it can only be sold once it is.
+    fn sellable(&self) -> f64 {
+        if !self.lots.iter().any(|l| l.locked) {
+            return self.shares;
+        }
+        let free = self
+            .lots
+            .iter()
+            .take_while(|l| !self.fifo_only || !l.locked);
+        free.filter(|l| !l.locked)
+            .map(|l| l.qty)
+            .sum::<f64>()
+            .min(self.shares)
+    }
+
+    /// The units in locked lots.
+    fn locked_units(&self) -> f64 {
+        self.lots.iter().filter(|l| l.locked).map(|l| l.qty).sum()
     }
 
     /// Whether the profile's single-stock limit applies: a share, not a
@@ -269,7 +297,7 @@ pub struct TradeCosts {
 }
 
 /// Shares a sell takes out of one lot.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct LotSlice {
     pub lot_no: usize,
     pub qty: f64,
@@ -281,6 +309,10 @@ pub struct LotSlice {
     /// waiting would tax the gain at the long-term rate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub long_term_on: Option<String>,
+    /// Bought today on NSE/BSE: the gain is intraday (speculative) income,
+    /// left out of the capital-gains figures and the tax estimate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub intraday: bool,
 }
 
 /// One row in the rebalance plan.
@@ -1099,11 +1131,14 @@ fn pick_lots(h: &HoldingInput, qty: f64, running: Buckets, o: &PlanOptions) -> V
     let mut need = qty;
     let mut run = running;
     while need > 1e-9 {
+        // Locked lots are never sold ([`HoldingInput::sellable`]).
         let pick = if h.fifo_only {
-            left.iter().position(|q| *q > 1e-9)
+            left.iter()
+                .position(|q| *q > 1e-9)
+                .filter(|&i| !h.lots[i].locked)
         } else {
             (0..h.lots.len())
-                .filter(|&i| left[i] > 1e-9)
+                .filter(|&i| left[i] > 1e-9 && !h.lots[i].locked)
                 .min_by(|&a, &b| {
                     let ra = lot_rate(h, a, left[a].min(need), run, o);
                     let rb = lot_rate(h, b, left[b].min(need), run, o);
@@ -1156,19 +1191,22 @@ fn slices(h: &HoldingInput, taken: &[(usize, f64)], o: &PlanOptions) -> Vec<LotS
                 unit_cost: l.unit_cost,
                 gain,
                 long_term: l.long_term,
-                long_term_on: if gain > 0.0 {
+                long_term_on: if gain > 0.0 && !l.intraday {
                     lot_soon(l, o.today).map(|d| d.to_string())
                 } else {
                     None
                 },
+                intraday: l.intraday,
             }
         })
         .collect()
 }
 
+/// The capital gains of `slices`. Intraday slices are left out: their gain
+/// is speculative income, taxed at the slab rate, not a capital gain.
 fn slice_buckets(slices: &[LotSlice]) -> Buckets {
     let mut b = Buckets::default();
-    for s in slices {
+    for s in slices.iter().filter(|s| !s.intraday) {
         b.add(s.gain, s.long_term);
     }
     b
@@ -1282,12 +1320,14 @@ pub fn plan(
                 }
                 let want = orders[i].target_value - h.value;
                 if want < 0.0 {
-                    let mut q = h.units_down((-want / h.price).min(h.shares));
+                    // Never more than can be sold (locked ELSS units stay).
+                    let sellable = h.sellable();
+                    let mut q = h.units_down((-want / h.price).min(sellable));
                     // Rounding down must not leave a stock above the limit, nor sell more than held.
                     if !under_cap(h, h.value - q * h.price, kept, o) {
                         q = h
-                            .units_up((-want / h.price).min(h.shares))
-                            .min(h.units_down(h.shares));
+                            .units_up((-want / h.price).min(sellable))
+                            .min(h.units_down(sellable));
                     }
                     if q * h.price >= o.min_trade.max(EPS) {
                         orders[i].sell = q;
@@ -1318,7 +1358,7 @@ pub fn plan(
                         let h = &holdings[i];
                         orders[i].buy <= EPS
                             && orders[i].projected(h) - orders[i].target_value >= h.price - 1e-9
-                            && h.shares - orders[i].sell >= h.step()
+                            && h.units_down(h.sellable() - orders[i].sell) >= h.step() - 1e-9
                     })
                     .max_by(|&a, &b| {
                         let over =
@@ -1331,7 +1371,8 @@ pub fn plan(
                 let q = h
                     .units_up(need / h.price)
                     .min(h.units_down(over / h.price))
-                    .min(h.shares - orders[j].sell)
+                    // Whole order steps of what is still free to sell.
+                    .min(h.units_down(h.sellable() - orders[j].sell))
                     .max(h.step());
                 orders[j].sell += q;
                 cash = inflow - o.cash_buffer + sells(&orders);
@@ -1397,20 +1438,38 @@ pub fn plan(
                 }
                 let mut best: Option<(usize, usize, f64, (bool, f64, f64))> = None;
                 for (i, h) in holdings.iter().enumerate() {
-                    let max_q = h.units_down(h.shares - orders[i].sell);
+                    let max_q = h.units_down(h.sellable() - orders[i].sell);
                     if max_q < h.step() - 1e-9 {
                         continue;
                     }
+                    // A locked lot is never sold (nor, first-in first-out,
+                    // anything after it).
                     let cands: Vec<usize> = if h.fifo_only {
-                        left[i].iter().position(|q| *q > 1e-9).into_iter().collect()
+                        left[i]
+                            .iter()
+                            .position(|q| *q > 1e-9)
+                            .filter(|&li| !h.lots[li].locked)
+                            .into_iter()
+                            .collect()
                     } else {
-                        (0..h.lots.len()).filter(|&li| left[i][li] > 1e-9).collect()
+                        (0..h.lots.len())
+                            .filter(|&li| left[i][li] > 1e-9 && !h.lots[li].locked)
+                            .collect()
                     };
                     for li in cands {
                         let q = left[i][li]
                             .min(max_q)
                             .min(h.units_up(need / h.price).max(h.step()));
-                        let q = if h.is_fund { q } else { q.floor() };
+                        // The holding's whole sale stays a number of order
+                        // steps: a fund lot's fraction of a step is sold
+                        // with the next free lot (see below).
+                        let q = if h.is_fund {
+                            h.units_up(orders[i].sell + q)
+                                .min(h.units_down(h.sellable()))
+                                - orders[i].sell
+                        } else {
+                            q.floor()
+                        };
                         if q <= 1e-9 {
                             continue;
                         }
@@ -1438,13 +1497,25 @@ pub fn plan(
                 }
                 let Some((i, li, q, _)) = best else { break };
                 let h = &holdings[i];
-                left[i][li] -= q;
-                orders[i].sell += q;
-                orders[i].taken.push((li, q));
-                let l = &h.lots[li];
-                if h.taxed {
-                    running.add(q * (h.price - l.unit_cost), l.long_term);
+                // From lot `li` on, into the next free lots when `q` is more
+                // than it holds (whole order steps across fractional lots).
+                let mut rest = q;
+                for (k, l) in h.lots.iter().enumerate().skip(li) {
+                    if rest <= 1e-9 || l.locked {
+                        break;
+                    }
+                    let take = left[i][k].min(rest);
+                    if take <= 1e-9 {
+                        continue;
+                    }
+                    left[i][k] -= take;
+                    rest -= take;
+                    orders[i].taken.push((k, take));
+                    if h.taxed {
+                        running.add(take * (h.price - l.unit_cost), l.long_term);
+                    }
                 }
+                orders[i].sell += q - rest.max(0.0);
             }
             let got = raised(&orders);
             if got + 1e-6 < goal {
@@ -1454,6 +1525,31 @@ pub fn plan(
                 ));
             }
             kept = total - o.raise.unwrap_or(0.0);
+        }
+    }
+
+    // A holding left over its target because of units that cannot be sold.
+    if mode != PlanMode::BuyOnly {
+        for (h, ord) in holdings.iter().zip(&orders) {
+            let locked = h.locked_units();
+            // Over target by at least one order step (a share, a thousandth
+            // of a fund unit) that the lock-in keeps from being sold.
+            if locked <= EPS || ord.projected(h) - ord.target_value < h.price * h.step() - 1e-9 {
+                continue;
+            }
+            let first_unlock = h
+                .lots
+                .iter()
+                .filter(|l| l.locked && !l.date_estimated)
+                .filter_map(|l| NaiveDate::parse_from_str(&l.date, "%Y-%m-%d").ok())
+                .filter_map(|d| d.checked_add_months(chrono::Months::new(36)))
+                .min();
+            plan.warnings.push(format!(
+                "{}: {} are in the ELSS three-year lock-in{}, so they are not sold",
+                h.symbol,
+                fmt_units(h, locked),
+                first_unlock.map_or(String::new(), |d| format!(" (the first unlock on {d})"))
+            ));
         }
     }
 
@@ -1490,6 +1586,20 @@ pub fn plan(
                 ord.taken.clone()
             };
             item.lots = slices(h, &taken, o);
+            let intraday: f64 = item
+                .lots
+                .iter()
+                .filter(|s| s.intraday)
+                .map(|s| s.gain)
+                .sum();
+            if item.lots.iter().any(|s| s.intraday) {
+                plan.warnings.push(format!(
+                    "{}: the sale takes units bought today, an intraday gain of {:.2} \
+                     (speculative income at your slab rate), which is not in the \
+                     capital-gains figures or the tax estimate",
+                    h.symbol, intraday
+                ));
+            }
             let b = slice_buckets(&item.lots);
             item.st_gain = b.st_gain - b.st_loss;
             item.lt_gain = b.lt_gain - b.lt_loss;
@@ -1807,7 +1917,46 @@ mod tests {
             unit_cost: cost,
             long_term: long,
             long_term_on: (!long).then(|| crate::sellpreview::long_term_from(bought, 12).unwrap()),
+            locked: false,
+            intraday: false,
         }
+    }
+
+    #[test]
+    fn a_same_day_lot_sold_is_intraday_not_a_capital_gain() {
+        // 20 TCS bought today at 4,000, sold at 4,050 to raise cash: ₹1,000
+        // intraday income, kept out of the short-term gain and the tax.
+        let today = day("2026-11-27");
+        let mut same_day = lot(1, 20.0, 4000.0, "2026-11-27", today);
+        same_day.intraday = true;
+        let h = HoldingInput {
+            symbol: "TCS.NS".into(),
+            shares: 20.0,
+            value: 20.0 * 4050.0,
+            price: 4050.0,
+            lots: vec![same_day],
+            taxed: true,
+            ..Default::default()
+        };
+        let mut o = PlanOptions::new(today);
+        o.raise = Some(81_000.0);
+        o.tax = Some(TaxSetup {
+            country: Country::India,
+            realized: Buckets::default(),
+        });
+        let plan = plan(&[h], &BTreeMap::new(), &o, "INR").unwrap();
+        let item = &plan.items[0];
+        assert_eq!(item.lots.len(), 1);
+        assert!(item.lots[0].intraday);
+        assert!((item.lots[0].gain - 1_000.0).abs() < 1e-6);
+        assert_eq!((item.st_gain, item.lt_gain), (0.0, 0.0));
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("intraday gain of 1000.00")),
+            "{:?}",
+            plan.warnings
+        );
     }
 
     fn targets(pairs: &[(&str, f64)]) -> BTreeMap<String, f64> {
@@ -2164,6 +2313,176 @@ mod tests {
         assert_eq!(plan.items[1].action_type, RebalanceActionType::Sell);
         assert_eq!(plan.items[1].diff_shares, 5.0);
         assert_eq!(plan.tax.unwrap().tax, 0.0);
+    }
+
+    /// An ELSS fund at 100 a unit: 100 units free of the three-year lock-in
+    /// (bought 2022-06-01) and 300 still locked (bought 2025-01-10), next to
+    /// a share worth 10,000.
+    fn elss_and_a_share(today: NaiveDate) -> Vec<HoldingInput> {
+        let mut locked = lot(2, 300.0, 80.0, "2025-01-10", today);
+        locked.locked = true;
+        let elss = HoldingInput {
+            symbol: "MF:120503".into(),
+            shares: 400.0,
+            value: 40_000.0,
+            price: 100.0,
+            is_fund: true,
+            fifo_only: true,
+            lots: vec![lot(1, 100.0, 50.0, "2022-06-01", today), locked],
+            ..Default::default()
+        };
+        let mut share = sample_holding("TCS.NS", 10.0, 1000.0, None);
+        share.lots = vec![lot(1, 10.0, 900.0, "2024-01-10", today)];
+        share.fifo_only = true;
+        vec![elss, share]
+    }
+
+    #[test]
+    fn a_rebalance_never_sells_units_in_the_elss_lock_in() {
+        // 50/50 would sell 150 units of the fund: only the 100 free ones can be.
+        let today = day("2026-11-21");
+        let holdings = elss_and_a_share(today);
+        let t = targets(&[("MF:120503", 50.0), ("TCS.NS", 50.0)]);
+        let plan = plan(&holdings, &t, &PlanOptions::new(today), "INR").unwrap();
+        let fund = &plan.items[0];
+        assert_eq!(fund.action_type, RebalanceActionType::Sell);
+        assert_eq!(fund.diff_shares, 100.0);
+        assert_eq!(fund.lots.len(), 1);
+        assert_eq!(fund.lots[0].lot_no, 1);
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("MF:120503") && w.contains("300") && w.contains("lock-in")),
+            "{:?}",
+            plan.warnings
+        );
+    }
+
+    #[test]
+    fn a_trim_for_cash_sells_whole_fund_order_steps_of_the_free_units() {
+        // ELSS at 100: 10.0005 units free, 50 locked. A share bought for
+        // 2,000 is paid by trimming holdings over target inside the 25%
+        // band: the fund's free units, rounded down to the 0.001-unit step
+        // (10.000, not 10.0005), then one TCS share.
+        let today = day("2026-11-21");
+        let mut locked = lot(2, 50.0, 80.0, "2025-01-10", today);
+        locked.locked = true;
+        let elss = HoldingInput {
+            symbol: "MF:120503".into(),
+            shares: 60.0005,
+            value: 6000.05,
+            price: 100.0,
+            is_fund: true,
+            fifo_only: true,
+            lots: vec![lot(1, 10.0005, 50.0, "2022-06-01", today), locked],
+            ..Default::default()
+        };
+        let mut tcs = sample_holding("TCS.NS", 4.0, 1000.0, None);
+        tcs.lots = vec![lot(1, 4.0, 900.0, "2024-01-10", today)];
+        let mut new = sample_holding("NEW.NS", 0.0, 2000.0, None);
+        new.value = 0.0;
+        let holdings = vec![elss, tcs, new];
+        let t = targets(&[("MF:120503", 45.0), ("TCS.NS", 25.0), ("NEW.NS", 30.0)]);
+        let mut o = PlanOptions::new(today);
+        o.drift_tolerance = 25.0;
+        let plan = plan(&holdings, &t, &o, "INR").unwrap();
+        let fund = &plan.items[0];
+        assert_eq!(fund.action_type, RebalanceActionType::Sell);
+        assert!(
+            (fund.diff_shares - 10.0).abs() < 1e-9,
+            "{}",
+            fund.diff_shares
+        );
+    }
+
+    #[test]
+    fn a_fund_held_back_by_its_lock_in_by_less_than_a_unit_is_explained() {
+        // All 10 units locked, 0.5 of a unit over target: an orderable
+        // fund redemption the lock-in blocks, so the plan says why.
+        let today = day("2026-11-21");
+        let mut locked = lot(1, 10.0, 80.0, "2025-01-10", today);
+        locked.locked = true;
+        let elss = HoldingInput {
+            symbol: "MF:120503".into(),
+            shares: 10.0,
+            value: 1000.0,
+            price: 100.0,
+            is_fund: true,
+            fifo_only: true,
+            lots: vec![locked],
+            ..Default::default()
+        };
+        let holdings = vec![elss, sample_holding("TCS.NS", 1.0, 1000.0, None)];
+        let t = targets(&[("MF:120503", 47.5), ("TCS.NS", 52.5)]);
+        let plan = plan(&holdings, &t, &PlanOptions::new(today), "INR").unwrap();
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("MF:120503") && w.contains("lock-in")),
+            "{:?}",
+            plan.warnings
+        );
+    }
+
+    #[test]
+    fn raising_cash_sells_an_orderable_total_across_fractional_fund_lots() {
+        // Two free lots of 0.5005 units at 100: 100.10 is raised by one
+        // order of 1.001 units (whole 0.001 steps across both lots), not
+        // 1.0005 units and a shortfall.
+        let today = day("2026-11-21");
+        let fund = HoldingInput {
+            symbol: "MF:122639".into(),
+            shares: 1.001,
+            value: 100.1,
+            price: 100.0,
+            is_fund: true,
+            fifo_only: true,
+            lots: vec![
+                lot(1, 0.5005, 90.0, "2022-06-01", today),
+                lot(2, 0.5005, 95.0, "2023-06-01", today),
+            ],
+            ..Default::default()
+        };
+        let mut o = PlanOptions::new(today);
+        o.raise = Some(100.1);
+        let plan = plan(&[fund], &BTreeMap::new(), &o, "INR").unwrap();
+        let it = &plan.items[0];
+        assert!((it.diff_shares - 1.001).abs() < 1e-9, "{}", it.diff_shares);
+        let lots: f64 = it.lots.iter().map(|l| l.qty).sum();
+        assert!((lots - 1.001).abs() < 1e-9, "{:?}", it.lots);
+        assert!(
+            !plan.warnings.iter().any(|w| w.contains("raises only")),
+            "{:?}",
+            plan.warnings
+        );
+    }
+
+    #[test]
+    fn raising_cash_never_sells_units_in_the_elss_lock_in() {
+        // 15,000 to raise: the fund's 100 free units give 10,000; the rest
+        // comes from the share, never from the locked units.
+        let today = day("2026-11-21");
+        let holdings = elss_and_a_share(today);
+        let mut o = PlanOptions::new(today);
+        o.raise = Some(15_000.0);
+        let plan = plan(&holdings, &BTreeMap::new(), &o, "INR").unwrap();
+        let fund = &plan.items[0];
+        assert!(fund.diff_shares <= 100.0, "{}", fund.diff_shares);
+        assert!(fund.lots.iter().all(|l| l.lot_no == 1));
+        assert!(plan.net_cash >= 15_000.0 - 1e-6);
+        assert_eq!(plan.items[1].action_type, RebalanceActionType::Sell);
+
+        // Nothing else to sell: the plan says it falls short rather than
+        // selling locked units.
+        let mut o = PlanOptions::new(today);
+        o.raise = Some(30_000.0);
+        let plan = super::plan(&holdings, &BTreeMap::new(), &o, "INR").unwrap();
+        assert_eq!(plan.items[0].diff_shares, 100.0);
+        assert!(
+            plan.warnings.iter().any(|w| w.contains("raises only")),
+            "{:?}",
+            plan.warnings
+        );
     }
 
     #[test]

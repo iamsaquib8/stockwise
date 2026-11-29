@@ -522,8 +522,8 @@ impl DhanClient {
     /// The NSE_EQ scrip master (CSV, gunzipped if needed), cached per IST day.
     async fn scrip_master(&self) -> Result<Arc<String>> {
         let fetch = || async {
-            let resp = self
-                .http
+            // Public file that redirects to a CDN: no credentials, own client.
+            let resp = http::download_client()?
                 .get(&self.instruments)
                 .send()
                 .await

@@ -68,6 +68,9 @@ const MAX_PLAUSIBLE_DIVIDEND_YIELD: f64 = 0.15;
 const MIN_ANALYSTS: u32 = 3;
 /// Most stocks of one sector in a list.
 const PER_SECTOR: usize = 3;
+/// The list's length when `--top` is not given, and the list a `--top 0`
+/// run logs to the track record.
+pub const DEFAULT_TOP: usize = 15;
 /// Fewest daily closes for volatility and drawdown (about three months).
 const MIN_CLOSES_RISK: usize = 60;
 /// Fewest daily closes for 12-1 month momentum (about ten months).
@@ -635,6 +638,19 @@ pub fn select(scored: Vec<Pick>, top: usize) -> (Vec<Pick>, Vec<Pick>, usize) {
     (out, flagged, thin)
 }
 
+/// The picks a run adds to the track record and the list length logged
+/// with them: the list itself, or for `top` 0 (every listed stock in score
+/// order, without the sector limit) only the default list, [`DEFAULT_TOP`]
+/// long with at most [`PER_SECTOR`] per sector. Logging the whole scan
+/// would make `picks review` measure the market rather than the picks.
+pub fn logged(picks: &[Pick], top: usize) -> (Vec<Pick>, usize) {
+    if top == 0 {
+        (select(picks.to_vec(), DEFAULT_TOP).0, DEFAULT_TOP)
+    } else {
+        (picks.to_vec(), top)
+    }
+}
+
 /// How many first-stage leaders get fundamentals and prices.
 fn finalists(top: usize, available: usize) -> usize {
     top.saturating_mul(4)
@@ -870,9 +886,9 @@ pub fn action_for_with_earnings(
     refs: &PeReferences,
     next_earnings: Option<chrono::NaiveDate>,
 ) -> crate::action::Action {
-    let closes = (!series.close.is_empty()).then_some(series.close.as_slice());
-    let score = crate::longterm::score_for_longterm(q, closes);
-    let mut i = crate::action::inputs_from_quote(q, series, &score, horizon.into(), today)
+    // One clock reading; scored as of the last completed session.
+    let now = chrono::Utc::now();
+    let mut i = crate::action::completed_quote_inputs(q, series, horizon.into(), today, now)
         .with_profile(profile);
     if i.pe_sector.is_none() {
         i.pe_sector = q
@@ -1188,6 +1204,31 @@ mod tests {
         // Without a limit every stock stays.
         let (all, _, _) = select(score(&quotes, &HashMap::new(), Horizon::Long), 0);
         assert_eq!(all.len(), 9);
+    }
+
+    /// `--top 0` lists every stock, but the track record keeps the default
+    /// list: a list of the whole scan would average toward the market.
+    #[test]
+    fn a_top_zero_run_logs_only_the_default_list() {
+        let quotes: Vec<Quote> = (0..40)
+            .map(|i| {
+                let mut q = quote(&format!("S{i:02}.NS"), &format!("Sector{}", i % 4));
+                q.return_on_equity = Some(0.40 - 0.005 * i as f64);
+                q
+            })
+            .collect();
+        let (all, _, _) = select(score(&quotes, &HashMap::new(), Horizon::Long), 0);
+        assert_eq!(all.len(), 40);
+        let (logged_all, top) = logged(&all, 0);
+        assert_eq!(top, DEFAULT_TOP);
+        // Four sectors, at most three each: twelve, in score order.
+        assert_eq!(logged_all.len(), 12);
+        let (default, _, _) = select(score(&quotes, &HashMap::new(), Horizon::Long), DEFAULT_TOP);
+        let names = |v: &[Pick]| v.iter().map(|p| p.symbol.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&logged_all), names(&default));
+        // A list with a positive --top is logged as listed.
+        let (five, top) = logged(&default[..5], 5);
+        assert_eq!((five.len(), top), (5, 5));
     }
 
     #[test]

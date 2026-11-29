@@ -508,7 +508,7 @@ impl DaemonState {
 
     pub fn save(&mut self, now: DateTime<Utc>) -> anyhow::Result<()> {
         self.updated_at = now;
-        crate::store::save(state_file(&self.market), self, false)
+        crate::store::save(state_file(&self.market), self)
     }
 
     pub fn open_count(&self) -> usize {

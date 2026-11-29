@@ -123,7 +123,7 @@ impl Profile {
     }
 
     pub fn save(&self) -> Result<()> {
-        crate::store::save(FILE, self, false)
+        crate::store::save(FILE, self)
     }
 
     pub fn has(&self, id: &str) -> bool {

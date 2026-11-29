@@ -29,6 +29,9 @@ pub const FUTURES: &[(&str, &str, &str)] = &[
     ("MGC=F", "gold", "COMEX Micro Gold (10 oz)"),
     ("SI=F", "silver", "COMEX Silver (5,000 oz)"),
     ("SIL=F", "silver", "COMEX Micro Silver (1,000 oz)"),
+    ("PL=F", "platinum", "NYMEX Platinum (50 oz)"),
+    ("PA=F", "palladium", "NYMEX Palladium (100 oz)"),
+    ("HG=F", "copper", "COMEX Copper (25,000 lb, priced per lb)"),
 ];
 
 /// NSE-listed gold and silver ETFs: (symbol, metal, name). Checked

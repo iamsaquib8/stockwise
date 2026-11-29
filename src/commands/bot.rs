@@ -370,7 +370,7 @@ pub async fn cmd_telegram_bot(once: bool, market: Market) -> Result<()> {
             );
             send(answer(cmd, &client, market).await).await;
         }
-        crate::store::save(STATE_FILE, &state, false)?;
+        crate::store::save(STATE_FILE, &state)?;
         if once {
             break;
         }

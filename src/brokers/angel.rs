@@ -20,6 +20,7 @@ pub const SETUP: &[&str] = &[
     "Go to smartapi.angelone.in and create an app; note its API Key",
     "Your Client ID (Angel One login ID) and login PIN",
     "Your TOTP secret (base32, from the Angel One TOTP setup / authenticator)",
+    "Register your static IP on the SmartAPI app: orders and GTT creation or cancellation from any other IP are rejected (SEBI retail-algo rules); reads work from anywhere",
     "Run `stockwise trade config` and fill in the file it creates",
 ];
 
@@ -272,6 +273,9 @@ struct OrderBody {
     quantity: String,
     price: String,
     triggerprice: String,
+    /// Marks the order as StockWise's in the order book, as the other
+    /// brokers' tags do.
+    ordertag: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -419,6 +423,10 @@ impl AngelClient {
             .context("Broker returned an invalid session token")?;
         auth.set_sensitive(true);
         headers.insert("Authorization", auth);
+        // SmartAPI requires the IP and MAC headers to be present; StockWise
+        // sends placeholders and does not read the machine's addresses. The
+        // static IP that orders must come from is registered on the app
+        // (see SETUP), not taken from these headers.
         for (name, value) in [
             ("Content-Type", "application/json"),
             ("Accept", "application/json"),
@@ -753,6 +761,7 @@ impl Broker for AngelClient {
             quantity: order.qty.to_string(),
             price,
             triggerprice,
+            ordertag: "stockwise".into(),
         };
         let data: Option<OrderResponse> = self
             .post_order("order/v1/placeOrder", &body, "Order failed")
@@ -1009,6 +1018,7 @@ mod tests {
         assert_eq!(body["price"], "789.50");
         assert_eq!(body["quantity"], "5");
         assert_eq!(body["producttype"], "DELIVERY");
+        assert_eq!(body["ordertag"], "stockwise");
     }
 
     #[tokio::test]
