@@ -1197,14 +1197,20 @@ pub fn update<R>(name: &str, change: impl FnOnce(&mut Deployment) -> Result<R>) 
 /// Delete a deployment and its paper account.
 pub fn remove(name: &str) -> Result<()> {
     validate_name(name)?;
-    let path = path_in(&dir()?, name);
+    remove_in(&dir()?, name)
+}
+
+/// Under the file lock, so a worker run that has already loaded the
+/// deployment saves before the file goes and cannot bring it back. The
+/// `.lock` file stays: deleting it while another process waits on it would
+/// let a third one take a second lock on a new file.
+fn remove_in(dir: &Path, name: &str) -> Result<()> {
+    let path = path_in(dir, name);
+    let _lock = store::lock(&path)?;
     if !path.exists() {
         bail!(not_found(name));
     }
     std::fs::remove_file(&path).with_context(|| format!("Cannot remove {}", path.display()))?;
-    let mut lock = path.into_os_string();
-    lock.push(".lock");
-    let _ = std::fs::remove_file(lock);
     Ok(())
 }
 
@@ -2303,6 +2309,30 @@ mod tests {
         async fn search(&self, _: &str) -> Result<Vec<SearchResult>> {
             Ok(Vec::new())
         }
+    }
+
+    #[test]
+    fn remove_waits_for_a_run_that_holds_the_lock() {
+        let dir = std::env::temp_dir().join(format!("sw-shadow-rm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dep = deployment(30, &weekdays(40));
+        let path = path_in(&dir, &dep.name);
+        store::save_to(&path, &Some(dep.clone())).unwrap();
+
+        // A worker run holds the lock and saves the deployment again before
+        // releasing it; the removal waits and then deletes the saved copy.
+        let held = store::lock(&path).unwrap();
+        let name = dep.name.clone();
+        let rm_dir = dir.clone();
+        let rm = std::thread::spawn(move || remove_in(&rm_dir, &name));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!rm.is_finished(), "removal must wait for the lock");
+        store::save_to(&path, &Some(dep.clone())).unwrap();
+        drop(held);
+        rm.join().unwrap().unwrap();
+        assert!(load_in(&dir, &dep.name).unwrap().is_none());
+        assert!(remove_in(&dir, &dep.name).is_err(), "already gone");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
