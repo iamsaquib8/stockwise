@@ -598,14 +598,15 @@ A lot whose price cannot be found keeps its actual cost, and `tax export in`
 says so in its notes. Prices are split-adjusted, so a lot recorded before a split
 or bonus must carry its adjusted cost.
 
-Same-day trades (India): a buy and sell of one share on the same day net
-against each other first, in a tradebook import and in `trade sync` fills. The
-matched quantity is recorded as an intraday sale (priced at that day's average
-buy and sell) and the older lots are left alone. `tax in`, `tax export in` and
-`tax advance` keep intraday results out of Sec. 111A/112A and show them
-separately as speculative business income at your slab rate (losses can only
-be set off against speculative gains). Without a date-time column a delivery
-buy and sell of held shares on one day cannot be told apart from intraday.
+Same-day trades (India): a buy and sell of one NSE/BSE share or ETF on the same
+day net against each other first, in a tradebook import, in `trade sync` fills
+and in `portfolio sell`. The matched quantity is recorded as an intraday sale
+(priced at that day's average buy and sell) and the older lots are left alone.
+US shares and mutual-fund units are not netted: a sale takes the oldest lot.
+`tax in`, `tax export in` and `tax advance` keep intraday results out of Sec.
+111A/112A and show them separately as speculative business income at your slab
+rate (losses can only be set off against speculative gains). Without a date-time column a delivery buy and sell of held
+shares on one day cannot be told apart from intraday.
 
 Mutual funds and SGBs in `tax in`: equity-oriented funds — by their AMFI
 category: equity schemes (ELSS included), arbitrage, aggressive hybrid and

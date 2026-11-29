@@ -1360,7 +1360,9 @@ struct Replay {
 
 /// Replay `trades` (oldest first) for one symbol: buys become lots, sells
 /// come out FIFO, and `splits` and `demergers` are applied as they happen,
-/// so a sale after a demerger's record date carries the reduced cost.
+/// so a sale after a demerger's record date carries the reduced cost. For
+/// an NSE/BSE symbol ([`nets_same_day`]) a day's buys and sells net first,
+/// as an intraday sale.
 fn replay_trades(
     sym: &str,
     trades: &[ImportedTrade],
@@ -1374,6 +1376,7 @@ fn replay_trades(
         lot.account = account.map(str::to_string);
         lot
     };
+    let nets = nets_same_day(sym);
     let mut applied: Vec<String> = Vec::new();
     let mut children: Vec<(String, Lot)> = Vec::new();
     // Splits and demergers up to `date`, oldest first (a split dated on a
@@ -1430,7 +1433,7 @@ fn replay_trades(
             all_buys.into_iter().partition(|t| t.date.is_some());
         let bought: f64 = buys.iter().map(|t| t.qty).sum();
         let sold: f64 = sells.iter().map(|t| t.qty).sum();
-        let net = bought.min(sold);
+        let net = if nets { bought.min(sold) } else { 0.0 };
         let average =
             |v: &[&ImportedTrade], qty: f64| v.iter().map(|t| t.qty * t.price).sum::<f64>() / qty;
         if net > EPS {
@@ -1569,6 +1572,18 @@ fn scoped<R>(lots: &mut Vec<Lot>, scope: &Scope, f: impl FnOnce(&mut Vec<Lot>) -
     rest.extend(inside);
     *lots = rest;
     out
+}
+
+/// Whether a buy and a sell of `symbol` on one day net against each other
+/// as an intraday trade before an older lot is touched: a share, ETF or
+/// bond traded on NSE or BSE (`.NS`, `.BO`), where the day's buys and sells
+/// of a security settle against each other and the older shares stay in
+/// the demat account. Elsewhere a sale takes the oldest lot: US and other
+/// shares (the IRS first-in, first-out default) and fund units (a purchase
+/// and a redemption on one day are two transactions).
+pub fn nets_same_day(symbol: &str) -> bool {
+    let s = symbol.trim().to_ascii_uppercase();
+    (s.ends_with(".NS") || s.ends_with(".BO")) && !crate::offmarket::is_fund(&s)
 }
 
 /// Like [`take_fifo`], but shares bought on `date` itself go first: a buy and
@@ -2038,8 +2053,11 @@ impl Portfolio {
     }
 
     /// Sell `qty` shares at `price` on `date`, oldest lots first (FIFO — how
-    /// Indian demat accounts work and the IRS default). Records one [`Sale`]
-    /// per lot touched and drops the holding when nothing is left.
+    /// Indian demat accounts work and the IRS default). For an NSE/BSE
+    /// symbol, shares bought on `date` itself go first, as an intraday sale
+    /// ([`nets_same_day`]), as a tradebook import and broker fills do.
+    /// Records one [`Sale`] per lot touched and drops the holding when
+    /// nothing is left.
     pub fn sell_fifo(
         &mut self,
         symbol: &str,
@@ -2048,7 +2066,7 @@ impl Portfolio {
         date: &str,
         source: &str,
     ) -> Result<Vec<Sale>> {
-        self.sell_lots(symbol, qty, price, date, source, None, false)
+        self.sell_lots(symbol, qty, price, date, source, None, true)
     }
 
     /// Sell `qty` shares taken from the lots numbered `lot_nos` (1-based,
@@ -2140,9 +2158,10 @@ impl Portfolio {
     }
 
     /// [`Portfolio::sell_fifo`] from one account's lots only (`None`: any),
-    /// taking shares bought on `date` first when `net_same_day` (a buy and
-    /// sell on one day are intraday and leave the older lots alone); those
-    /// slices are flagged `intraday`.
+    /// taking shares bought on `date` first when `net_same_day` and the
+    /// symbol is traded on NSE/BSE ([`nets_same_day`]: a buy and sell on one
+    /// day are intraday and leave the older lots alone); those slices are
+    /// flagged `intraday`.
     fn sell_lots(
         &mut self,
         symbol: &str,
@@ -2160,6 +2179,7 @@ impl Portfolio {
             bail!("Sale price can't be negative");
         }
         let sym = symbol.to_uppercase();
+        let net_same_day = net_same_day && nets_same_day(&sym);
         let scope = self.scope(&sym, account);
         let Some(h) = self.holding_mut(&sym) else {
             bail!("{} is not in this portfolio", sym);
@@ -4840,6 +4860,74 @@ mod tests {
         let before = state(&p);
         p.apply_import(&rows, tradebook_opts("import:kite"));
         assert_eq!(state(&p), before);
+    }
+
+    #[test]
+    fn a_us_tradebook_sells_the_oldest_lot_on_a_day_with_a_buy() {
+        // IRS FIFO: the 2023 lot is sold (long term, $1,100), not the day's
+        // buy as an intraday $100.
+        let rows = vec![
+            trade("AAPL", "2023-01-03", false, 10.0, 100.0),
+            trade("AAPL", "2025-06-02", false, 10.0, 200.0),
+            trade("AAPL", "2025-06-02", true, 10.0, 210.0),
+        ];
+        let mut p = Portfolio::default();
+        p.apply_import(&rows, tradebook_opts("import:csv"));
+        assert_eq!(p.realized.len(), 1);
+        let s = &p.realized[0];
+        assert!(!s.intraday && !s.is_intraday());
+        assert_eq!((s.buy_date.as_str(), s.gain()), ("2023-01-03", 1100.0));
+        let h = p.holding("AAPL").unwrap();
+        assert_eq!(h.lots.len(), 1);
+        assert_eq!(
+            (h.lots[0].qty, h.lots[0].price, h.lots[0].date.as_str()),
+            (10.0, 200.0, "2025-06-02")
+        );
+    }
+
+    #[test]
+    fn fund_units_redeemed_on_a_day_with_a_purchase_go_first_in_first_out() {
+        // A CAS: units bought by SIP on the day of a redemption are not an
+        // intraday trade; the oldest units are redeemed.
+        let rows = vec![
+            trade("MF:122639", "2022-03-01", false, 100.0, 40.0),
+            trade("MF:122639", "2025-06-02", false, 10.0, 80.0),
+            trade("MF:122639", "2025-06-02", true, 50.0, 80.0),
+        ];
+        let mut p = Portfolio::default();
+        p.apply_import(&rows, tradebook_opts("import:cas"));
+        assert_eq!(p.realized.len(), 1);
+        let s = &p.realized[0];
+        assert!(!s.is_intraday());
+        assert_eq!((s.qty, s.buy_date.as_str()), (50.0, "2022-03-01"));
+        assert_eq!(p.holding("MF:122639").unwrap().shares, 60.0);
+    }
+
+    #[test]
+    fn a_manual_sell_nets_a_same_day_buy_of_an_indian_share() {
+        // 100 TCS at 3,000 (2023) and 50 at 4,000 bought on 2026-11-27;
+        // 50 sold at 4,050 that day: intraday ₹2,500, the 2023 lot whole.
+        let mut p = Portfolio::default();
+        p.add_lot("TCS.NS", lot(100.0, 3000.0, "2023-01-01"));
+        p.add_lot("TCS.NS", lot(50.0, 4000.0, "2026-11-27"));
+        let sales = p
+            .sell_fifo("TCS.NS", 50.0, 4050.0, "2026-11-27", "manual")
+            .unwrap();
+        assert_eq!(sales.len(), 1);
+        assert!(sales[0].intraday && p.realized[0].intraday);
+        assert_eq!(sales[0].gain(), 2500.0);
+        let h = p.holding("TCS.NS").unwrap();
+        assert_eq!(h.lots.len(), 1);
+        assert_eq!((h.lots[0].qty, h.lots[0].price), (100.0, 3000.0));
+
+        // A US share is first-in, first-out (the IRS default).
+        p.add_lot("AAPL", lot(10.0, 100.0, "2023-01-03"));
+        p.add_lot("AAPL", lot(10.0, 200.0, "2026-11-27"));
+        let sales = p
+            .sell_fifo("AAPL", 10.0, 210.0, "2026-11-27", "manual")
+            .unwrap();
+        assert!(!sales[0].is_intraday());
+        assert_eq!(sales[0].buy_date, "2023-01-03");
     }
 
     #[test]

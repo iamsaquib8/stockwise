@@ -2270,7 +2270,9 @@ pub async fn cmd_portfolio_sell(
     })?;
 
     let cur = cur.as_deref();
-    let which = if lots.is_empty() {
+    let which = if lots.is_empty() && sales.iter().any(|s| s.intraday) {
+        "the same day's buys first, as intraday, then the oldest lots".to_string()
+    } else if lots.is_empty() {
         "oldest lots first".to_string()
     } else {
         format!(
@@ -2305,7 +2307,14 @@ pub async fn cmd_portfolio_sell(
             format_price(s.sell_price, cur),
             format_price(s.buy_price, cur),
             signed_money(s.gain(), cur),
-            if long { "long-term" } else { "short-term" }.dimmed()
+            if s.intraday {
+                "intraday"
+            } else if long {
+                "long-term"
+            } else {
+                "short-term"
+            }
+            .dimmed()
         );
     }
     print_kv("Realized P&L", &signed_money(total, cur));
