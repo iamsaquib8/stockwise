@@ -787,6 +787,36 @@ async fn symbol_arguments_complete_from_holdings_watchlist_and_search() {
     assert!(init_caps["result"].is_object());
 }
 
+/// A same-day re-run can log a stock again at a new rank; the latest list
+/// shows it once, at its latest rank.
+#[test]
+fn latest_picks_shows_a_relogged_stock_once() {
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+    let entry = |sym: &str, rank: usize| crate::picks_log::Entry {
+        date: day,
+        kind: "pick".into(),
+        horizon: "long".into(),
+        market: "in".into(),
+        universe: "India".into(),
+        symbol: sym.into(),
+        rank,
+        score: 80.0 - rank as f64,
+        price: 100.0,
+        currency: Some("INR".into()),
+        benchmark_price: None,
+        methodology: "2".into(),
+        top: Some(15),
+    };
+    let log = vec![entry("A.NS", 1), entry("B.NS", 20), entry("B.NS", 2)];
+    let v = latest_picks(&log);
+    let picks = v["lists"][0]["picks"].as_array().unwrap();
+    let got: Vec<(&str, u64)> = picks
+        .iter()
+        .map(|p| (p["symbol"].as_str().unwrap(), p["rank"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(got, [("A.NS", 1), ("B.NS", 2)], "{v}");
+}
+
 #[tokio::test]
 async fn new_resources_read_the_picks_log_methodology_and_quote_template() {
     let files = scratch("resources");
