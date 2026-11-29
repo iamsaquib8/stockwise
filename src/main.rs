@@ -32,6 +32,7 @@ mod commodity;
 mod conditions;
 mod config;
 mod connect;
+mod continuity;
 mod corp_actions;
 mod crossmarket;
 mod daemon;
@@ -1283,6 +1284,20 @@ STOCKWISE_BACKUP_PASSPHRASE. Broker tokens, caches and notification secrets are 
         action: BackupCmd,
     },
 
+    /// Family continuity: where each account is, nominees, red flags and a printable dossier
+    #[command(after_help = "Examples:\n  \
+stockwise continuity add zerodha --institution Zerodha --account-id 1208160012345678 \
+--jurisdiction IN --wrapper demat --nominee yes --link-portfolio default\n  \
+stockwise continuity household --executor \"Asha Rao, +91 98200 00000\"\n  \
+stockwise continuity check\n  \
+stockwise continuity export --output dossier.html --redact-amounts\n\n\
+Only the last 4 digits of an account id are kept. Text that looks like a password, key or \
+token is refused. Works offline from local files.")]
+    Continuity {
+        #[command(subcommand)]
+        action: ContinuityCmd,
+    },
+
     /// Investor profile mode (passive, active, ultra) and personal guardrails
     Profile(Box<ProfileArgs>),
 
@@ -2050,6 +2065,119 @@ enum BackupCmd {
         /// Read the passphrase from this open file descriptor (for scripts)
         #[arg(long, value_name = "N")]
         passphrase_fd: Option<u32>,
+    },
+}
+
+/// Account fields `continuity add` and `continuity edit` share.
+#[derive(Args, Clone, Default)]
+struct ContinuityFields {
+    /// Account number or id: only its last 4 digits are kept (••••1234)
+    #[arg(long, value_name = "ID")]
+    account_id: Option<String>,
+    /// Where the account is held: IN, US, UK, ...
+    #[arg(long, value_name = "CODE")]
+    jurisdiction: Option<String>,
+    /// Account type: demat, brokerage, ira, 401k, isa, sipp, nps, ppf, epf, bank, ...
+    #[arg(long, value_name = "TYPE")]
+    wrapper: Option<String>,
+    /// Whether a nominee or beneficiary is registered with the institution
+    #[arg(long, value_name = "yes|no", value_parser = clap::builder::BoolishValueParser::new())]
+    nominee: Option<bool>,
+    /// How to reach the institution or start a claim (passwords and keys are refused)
+    #[arg(long, value_name = "TEXT")]
+    notes: Option<String>,
+    /// The StockWise portfolio this account holds: `default` or a named one
+    #[arg(long, value_name = "NAME", value_parser = portfolio_name)]
+    link_portfolio: Option<String>,
+    /// Only that portfolio's lots saved under this broker account (zerodha, groww, ...)
+    #[arg(long, value_name = "KEY")]
+    lot_account: Option<String>,
+}
+
+impl ContinuityFields {
+    fn into_change(self, institution: Option<String>, unlink: bool) -> continuity::AccountChange {
+        continuity::AccountChange {
+            institution,
+            account_id: self.account_id,
+            jurisdiction: self.jurisdiction,
+            wrapper_type: self.wrapper,
+            nominee: self.nominee,
+            notes: self.notes,
+            portfolio: if unlink {
+                Some(None)
+            } else {
+                self.link_portfolio.map(Some)
+            },
+            lot_account: self.lot_account,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum ContinuityCmd {
+    /// Record an account: institution, masked id, jurisdiction, type, nominee, claim notes
+    Add {
+        /// Short name for the account, e.g. zerodha or vanguard-ira
+        name: String,
+        /// Bank, broker, depository or fund house
+        #[arg(long, value_name = "TEXT")]
+        institution: String,
+        #[command(flatten)]
+        fields: ContinuityFields,
+    },
+    /// Change an account's fields (an empty value clears one)
+    Edit {
+        name: String,
+        /// Bank, broker, depository or fund house
+        #[arg(long, value_name = "TEXT")]
+        institution: Option<String>,
+        #[command(flatten)]
+        fields: ContinuityFields,
+        /// Stop linking the account to a portfolio
+        #[arg(long, conflicts_with_all = ["link_portfolio", "lot_account"])]
+        unlink_portfolio: bool,
+    },
+    /// Remove an account's record
+    Remove { name: String },
+    /// The recorded accounts (default: table)
+    List {
+        #[command(flatten)]
+        out: JsonOutput,
+    },
+    /// Executor, tax adviser and where the backup and its passphrase are kept (no flags: show)
+    Household {
+        /// Executor or trusted person: name and how to reach them
+        #[arg(long, value_name = "TEXT")]
+        executor: Option<String>,
+        /// Tax adviser or chartered accountant: name and how to reach them
+        #[arg(long, value_name = "TEXT")]
+        tax_adviser: Option<String>,
+        /// Where the encrypted .swbak backups are kept
+        #[arg(long, value_name = "TEXT")]
+        backup_location: Option<String>,
+        /// Where the backup passphrase is kept (never the passphrase itself)
+        #[arg(long, value_name = "TEXT")]
+        passphrase_location: Option<String>,
+    },
+    /// Red flags: no nominee, holdings no account covers, US estate-tax exposure (exit 1 on a red flag)
+    Check {
+        #[command(flatten)]
+        out: JsonOutput,
+    },
+    /// Write a printable dossier with no secrets: accounts, contacts, allocation, restore steps
+    Export {
+        /// File to write (`-` for standard output) [default: stockwise-dossier-YYYY-MM-DD.md]
+        #[arg(short, long, value_name = "PATH")]
+        output: Option<std::path::PathBuf>,
+        /// md or html [default: from the --output extension, else md]
+        #[arg(long, value_enum, ignore_case = true)]
+        format: Option<continuity::DossierFormat>,
+        /// Leave amounts out: shares of each currency and holding counts only
+        #[arg(long)]
+        redact_amounts: bool,
+        /// Replace an existing file that is not a dossier
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -3944,7 +4072,7 @@ const GROUPS: &[(&str, &[&str])] = &[
             "pcorr",
         ],
     ),
-    ("Planning", &["goal"]),
+    ("Planning", &["goal", "continuity"]),
     ("AI assistants", &["ask", "mcp", "connect", "undo"]),
     ("Interfaces", &["tui", "serve", "statusbar"]),
     ("Live trading", &["trade"]),
@@ -6385,6 +6513,42 @@ async fn dispatch(
                 } => backup::cmd_restore(&path, dry_run, src(passphrase_fd)),
             }
         }
+        Commands::Continuity { action } => match action {
+            ContinuityCmd::Add {
+                name,
+                institution,
+                fields,
+            } => commands::cmd_continuity_add(&name, fields.into_change(Some(institution), false)),
+            ContinuityCmd::Edit {
+                name,
+                institution,
+                fields,
+                unlink_portfolio,
+            } => commands::cmd_continuity_edit(
+                &name,
+                fields.into_change(institution, unlink_portfolio),
+            ),
+            ContinuityCmd::Remove { name } => commands::cmd_continuity_remove(&name),
+            ContinuityCmd::List { out } => commands::cmd_continuity_list(out.json),
+            ContinuityCmd::Household {
+                executor,
+                tax_adviser,
+                backup_location,
+                passphrase_location,
+            } => commands::cmd_continuity_household(continuity::HouseholdChange {
+                executor,
+                tax_adviser,
+                backup_location,
+                passphrase_location,
+            }),
+            ContinuityCmd::Check { out } => commands::cmd_continuity_check(out.json),
+            ContinuityCmd::Export {
+                output,
+                format,
+                redact_amounts,
+                force,
+            } => commands::cmd_continuity_export(output, format, redact_amounts, force),
+        },
         Commands::Today {
             days,
             no_news,
@@ -6819,6 +6983,170 @@ mod tests {
     }
 
     #[test]
+    fn continuity_commands_parse() {
+        run_on_large_stack(|| {
+            for args in [
+                vec![
+                    "stockwise",
+                    "continuity",
+                    "add",
+                    "zerodha",
+                    "--institution",
+                    "Zerodha",
+                    "--account-id",
+                    "1208160012345678",
+                    "--jurisdiction",
+                    "IN",
+                    "--wrapper",
+                    "demat",
+                    "--nominee",
+                    "yes",
+                    "--notes",
+                    "support@zerodha.com",
+                    "--link-portfolio",
+                    "default",
+                    "--lot-account",
+                    "zerodha",
+                ],
+                vec![
+                    "stockwise",
+                    "continuity",
+                    "edit",
+                    "zerodha",
+                    "--nominee",
+                    "no",
+                ],
+                vec![
+                    "stockwise",
+                    "continuity",
+                    "edit",
+                    "zerodha",
+                    "--unlink-portfolio",
+                ],
+                vec!["stockwise", "continuity", "edit", "zerodha", "--notes", ""],
+                vec!["stockwise", "continuity", "remove", "zerodha"],
+                vec!["stockwise", "continuity", "list"],
+                vec!["stockwise", "continuity", "list", "--json"],
+                vec!["stockwise", "continuity", "household"],
+                vec![
+                    "stockwise",
+                    "continuity",
+                    "household",
+                    "--executor",
+                    "Asha",
+                    "--tax-adviser",
+                    "CA Mehta",
+                    "--backup-location",
+                    "Drive",
+                    "--passphrase-location",
+                    "1Password",
+                ],
+                vec!["stockwise", "continuity", "check"],
+                vec!["stockwise", "continuity", "check", "--json"],
+                vec!["stockwise", "continuity", "export"],
+                vec![
+                    "stockwise",
+                    "continuity",
+                    "export",
+                    "--output",
+                    "dossier.md",
+                    "--redact-amounts",
+                ],
+                vec![
+                    "stockwise",
+                    "continuity",
+                    "export",
+                    "-o",
+                    "d.html",
+                    "--format",
+                    "HTML",
+                    "--force",
+                ],
+                vec!["stockwise", "continuity", "export", "--format", "markdown"],
+            ] {
+                assert!(Cli::try_parse_from(&args).is_ok(), "{args:?} should parse");
+            }
+            for args in [
+                // A new account needs its institution.
+                vec!["stockwise", "continuity", "add", "zerodha"],
+                vec!["stockwise", "continuity", "add", "--institution", "Zerodha"],
+                vec![
+                    "stockwise",
+                    "continuity",
+                    "add",
+                    "x",
+                    "--institution",
+                    "X",
+                    "--nominee",
+                    "maybe",
+                ],
+                vec![
+                    "stockwise",
+                    "continuity",
+                    "edit",
+                    "x",
+                    "--unlink-portfolio",
+                    "--link-portfolio",
+                    "us",
+                ],
+                vec![
+                    "stockwise",
+                    "continuity",
+                    "add",
+                    "x",
+                    "--institution",
+                    "X",
+                    "--link-portfolio",
+                    "bad name",
+                ],
+                vec!["stockwise", "continuity", "export", "--format", "pdf"],
+                vec!["stockwise", "continuity", "check", "--csv"],
+                vec!["stockwise", "continuity"],
+            ] {
+                assert!(Cli::try_parse_from(&args).is_err(), "{args:?} should fail");
+            }
+            let cli = Cli::try_parse_from([
+                "stockwise",
+                "continuity",
+                "edit",
+                "zerodha",
+                "--nominee",
+                "no",
+                "--link-portfolio",
+                "Default",
+            ])
+            .unwrap();
+            let Commands::Continuity {
+                action:
+                    ContinuityCmd::Edit {
+                        name,
+                        institution,
+                        fields,
+                        unlink_portfolio,
+                    },
+            } = cli.command
+            else {
+                panic!("not continuity edit");
+            };
+            assert_eq!(name, "zerodha");
+            assert!(institution.is_none() && !unlink_portfolio);
+            let change = fields.into_change(institution, unlink_portfolio);
+            assert_eq!(change.nominee, Some(false));
+            assert_eq!(change.portfolio, Some(Some("default".to_string())));
+            let cli =
+                Cli::try_parse_from(["stockwise", "continuity", "export", "-o", "x.html"]).unwrap();
+            let Commands::Continuity {
+                action: ContinuityCmd::Export { output, format, .. },
+            } = cli.command
+            else {
+                panic!("not continuity export");
+            };
+            assert_eq!(output.as_deref(), Some(std::path::Path::new("x.html")));
+            assert!(format.is_none());
+        });
+    }
+
+    #[test]
     fn global_and_commodity_markets_parse() {
         use market::Exchange;
         for (flag, want) in [
@@ -7108,6 +7436,7 @@ mod tests {
                 "docs/guide-alerts.md",
                 "docs/guide-practice.md",
                 "docs/guide-scripting.md",
+                "docs/guide-continuity.md",
                 "docs/guide-actions.md",
                 "docs/guide-daily.md",
                 "docs/guide-picks.md",

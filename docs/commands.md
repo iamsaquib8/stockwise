@@ -1193,7 +1193,10 @@ disclosures. It skips statements and Regular-plan costs. `--json` prints
 rule, severity, symbol, observed, exposure, at_stake, weight_pct, inspect,
 impact}], checks: [{rule, lens, clean}], clean, evaluated, skipped,
 disclaimer}`; `--csv` prints one row per finding in rank order. The MCP tool
-`portfolio_checkup` returns the JSON. Amounts are ranked in the base
+`portfolio_checkup` returns the JSON. Accounts recorded with
+[`continuity`](#family-continuity) that have no nominee or beneficiary
+registered are listed under "Family continuity" (JSON: `continuity`, left out
+when there are none; the MCP tool leaves it out). Amounts are ranked in the base
 currency: tax, fund and goal amounts are converted at today's rate, and a
 source without a rate is listed under "Not checked". A check only counts as
 run when its data was there: unknown cap tiers, funds without disclosed
@@ -1456,6 +1459,94 @@ and lowers the SIP. In retirement the expense rises with inflation once a
 year and the corpus earns `--return-post` until it runs out at the end of the
 last year. Returns are assumptions, not promises.
 
+### Family continuity
+
+> **Guide:** [Prepare a family continuity dossier](guide-continuity.md).
+
+`stockwise continuity` records where each account is held, whether a nominee
+or beneficiary is registered, and who the family should call, then writes a
+printable dossier so a spouse, family member or executor can find every
+account and restore the encrypted [backup](#backups). It runs offline from
+local files and never holds a secret.
+
+| Command | Description |
+|---------|-------------|
+| `continuity add NAME --institution TEXT [--account-id ID] [--jurisdiction CODE] [--wrapper TYPE] [--nominee yes\|no] [--notes TEXT] [--link-portfolio NAME] [--lot-account KEY]` | Record an account. `NAME` is a short name (`zerodha`, `vanguard-ira`). `--account-id` keeps only the last 4 digits (`••••5678`). `--wrapper` is the account type (demat, brokerage, ira, 401k, isa, sipp, nps, ppf, epf, bank). `--nominee` defaults to `no`, so an account counts as unprotected until you say otherwise. `--link-portfolio` names the StockWise portfolio the account holds (`default` or a named one); `--lot-account` narrows that to the lots saved under one broker account (`zerodha`, `groww`), for a portfolio that spans brokers |
+| `continuity edit NAME [same flags] [--institution TEXT] [--unlink-portfolio]` | Change an account; an empty value (`--notes ""`) clears a field |
+| `continuity remove NAME` | Delete an account's record |
+| `continuity list [--json]` | The recorded accounts: institution, masked id, jurisdiction, type, nominee, linked portfolio, notes |
+| `continuity household [--executor TEXT] [--tax-adviser TEXT] [--backup-location TEXT] [--passphrase-location TEXT]` | The executor or trusted person, the tax adviser or CA, where the `.swbak` backups are kept and where the passphrase is kept (never the passphrase). Without flags, shows them |
+| `continuity check [--json]` | Red flags and gaps (below). Exits 1 when a red flag is raised |
+| `continuity export [--output PATH] [--format md\|html] [--redact-amounts] [--force]` | Write the dossier (below). Default file `stockwise-dossier-YYYY-MM-DD.md`; `--output -` prints it |
+
+```bash
+stockwise continuity add zerodha --institution "Zerodha" --account-id 1208160012345678 --jurisdiction IN --wrapper demat --nominee yes --link-portfolio default --lot-account zerodha
+stockwise continuity add vested --institution "Vested (DriveWealth)" --jurisdiction US --wrapper brokerage --nominee no --link-portfolio us
+stockwise continuity household --executor "Asha Rao, +91 98200 00000" --backup-location "Google Drive > Family > StockWise"
+stockwise continuity check
+stockwise continuity export --output dossier.html --redact-amounts
+```
+
+**What is stored**: `continuity.json` in the data directory, written
+atomically and owner-only like the other data files, and included in
+[backups](#backups). An account number given to `--account-id` is cut to its
+last 4 digits before it is saved. Free text (`--institution`, `--notes`, the
+household fields) is refused when it looks like a secret: `password: ...`,
+`PIN = ...`, `token: ...` and similar, an environment variable assignment
+(`NAME_KEY=value`), a well-known key or token prefix (`sk-`, `ghp_`, a JWT), or
+a long random-looking string. It is also refused when it holds a number of 9 or
+more digits (an account, card or ID number); write phone numbers with their
+country code (`+91 98765 43210`), which are allowed. A file edited by hand goes
+through the same filter when it is shown or exported: a secret becomes
+`[removed: ...]` and long numbers keep their last 4 digits.
+
+**`check`** reports, in `doctor` style (`✓` ok, `!` warning, `✗` red flag):
+
+- each account with **no nominee or beneficiary registered** (a red flag);
+- each portfolio with holdings that **no account covers**: every lot belongs
+  to the account that links its portfolio and lot account, else to the one
+  that links the whole portfolio; the rest are listed with the `add` command
+  that covers them (a warning), and an account linking a portfolio that has no
+  file is a warning too;
+- **US estate-tax exposure**: US-situated shares (bare US tickers such as
+  `AAPL`, `BRK-B` or `VOO`, in any portfolio) worth **more than USD 60,000**,
+  the exemption for non-US persons under IRC 2101–2108. At exactly 60,000
+  nothing is flagged. The residence comes from `[profile] residence`
+  (`stockwise profile set --residence in`): `in` or `uk` above the threshold is
+  a red flag (the estate may need to file Form 706-NA), `us` is a note (the
+  threshold is for non-US persons), and with no residence set the check asks
+  for it instead of guessing. ADRs of non-US companies and US-listed funds
+  domiciled abroad may not count, and a treaty (US-UK, for one) can change the
+  threshold;
+- household fields not recorded yet (notes, not problems).
+
+Values come from the last prices cached on this computer (stored daily closes,
+market snapshots and fund NAVs), else from cost; nothing is fetched. `--json`
+prints `{ok, problems, accounts, checks: [{rule, status, subject, detail,
+fix}], us_estate: {residence, applies, us_situs_usd, threshold_usd, exceeds,
+holdings: [{portfolio, symbol, value_usd, priced_on}], valued_at_cost},
+disclaimer}`, where `status` is `ok`, `info`, `warn` or `fail`; `ok` is false
+when any check failed. Red flags exit 1 after the report (on stdout), like
+`doctor`. `portfolio checkup` lists the same nominee red flags under "Family
+continuity" (JSON: `continuity`, an array of lines, left out when empty).
+
+**`export`** writes a self-contained dossier: who to contact (executor, tax
+adviser, where the backup and the passphrase are kept), each account with its
+institution, masked id, jurisdiction, type, nominee status and claim notes,
+the approximate allocation of each account and of everything by currency and
+asset class (shares, ETFs, mutual funds, gold bonds, crypto; amounts in
+different currencies are never converted or added up), the check's red flags,
+and step-by-step instructions for `backup restore` (install, find the file and
+the passphrase, `--dry-run`, restore, what the backup never holds). `--format`
+picks Markdown or a printable HTML page with inline styles and no scripts or
+external files; without it the `--output` extension decides (`.html`, `.htm`),
+else Markdown. `--redact-amounts` leaves out costs and values and keeps each
+class's share of its currency and the holding counts. The file is written
+atomically and owner-only (0600). It replaces an earlier dossier, but not
+another file unless you pass `--force`. The dossier is built only from
+`continuity.json` and the portfolio files: it never reads broker files,
+notification secrets in `config.toml`, API keys or the environment.
+
 ## AI assistants
 
 > **Guide:** [Use StockWise from Claude, Gemini, Codex or Cursor](guide-mcp.md).
@@ -1637,6 +1728,7 @@ stockwise backup export nightly.swbak --passphrase-fd 3 3< ~/.config/stockwise/b
 **What is in it**: from the data directory (`STOCKWISE_HOME`),
 `portfolio.json`, every named portfolio (`portfolios/*.json`) and wealth
 history, `goals.json`, `watchlist.json`, `alerts.json`, `notes.json`, the
+[continuity](#family-continuity) accounts (`continuity.json`), the
 undo log (`audit.json`) and the practice files (`sim_*.json`), plus
 `config.toml`. **Left out**: caches (`cache.db*`, `cache/`, `*_cache.json`),
 lock and temp files, rotating backups (`portfolio.json.1`..`.5`, `*.bak`),

@@ -22,6 +22,7 @@ minutes.
 | Get a message when a price or RSI level is reached | [Set up alerts and the daemon](guide-alerts.md) | `alert`, `notify`, `daemon` |
 | Test an idea on past data, or practise with paper money | [Backtest and practise on past markets](guide-practice.md) | `backtest`, `sim replay` |
 | Use the numbers in a script or spreadsheet | [Script it with JSON, CSV and jq](guide-scripting.md) | `--json`, `--csv` |
+| Make sure my family can find every account and restore my data | [Prepare a family continuity dossier](guide-continuity.md) | `continuity add`, `continuity check`, `continuity export` |
 
 ## Where each guide fits
 
@@ -44,6 +45,8 @@ StockWise does four jobs. The guides follow them.
 
 [Backtest and practise](guide-practice.md) sits beside these. It uses past
 prices and paper money, never your portfolio.
+[Prepare a family continuity dossier](guide-continuity.md) is for the day
+someone else needs to find your accounts and restore your data.
 
 ## Not here?
 

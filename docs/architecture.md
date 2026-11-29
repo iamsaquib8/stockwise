@@ -62,6 +62,7 @@ src/
     broker_sync.rs   trade sync, trade gtt list status changes, portfolio sync
     interfaces.rs    tui and serve (behind the `tui` / `server` cargo features)
     assistant.rs     ask, mcp, undo, connect
+    continuity.rs    continuity add / edit / remove / list / household / check / export
     output_tests.rs  --json / --csv shape tests (the shapes in docs/commands.md)
   action.rs          Rule-based actions: BUY / WATCH / AVOID, ADD / HOLD / TRIM / EXIT, NO CALL
                      (see "Actions" below)
@@ -113,6 +114,8 @@ src/
   fx_history.rs      Historical exchange rates for costing foreign purchases
   pta_export.rs      portfolio export as a beancount or hledger journal
   backup.rs          backup export / restore (passphrase-encrypted .swbak)
+  continuity.rs      Family continuity accounts (`continuity.json`), id masking and secret filter,
+                     nominee / coverage / US estate-tax checks, the Markdown and HTML dossier
   selfupdate.rs      update: how the binary was installed, newer release, in-place replace
   api.rs             Yahoo Finance client (session, quotes, charts, search), cache, rate limit,
                      retries; NSE requests share one session; routes to a provider
