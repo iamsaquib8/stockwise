@@ -224,11 +224,23 @@ fn tokenize(s: &str) -> Result<Vec<Tok>> {
     Ok(toks)
 }
 
+/// The most tokens (numbers, names, operators, parentheses) one condition may
+/// have. Real conditions have a few dozen. The parser recurses once per
+/// nesting level and the AST is as deep as its longest chain of operators, so
+/// without a bound a long condition in a strategy file overflows the stack.
+const MAX_TOKENS: usize = 256;
+
 /// One condition, `rsi($period) < 30 and close > sma(200)`, as an AST.
 pub(super) fn parse_condition(s: &str) -> Result<BoolExpr> {
     let toks = tokenize(s)?;
     if toks.is_empty() {
         bail!("empty condition");
+    }
+    if toks.len() > MAX_TOKENS {
+        bail!(
+            "condition is too long: {} numbers, names and operators, at most {MAX_TOKENS}",
+            toks.len()
+        );
     }
     let mut p = Parser { toks, pos: 0 };
     let e = p.or()?;
@@ -391,5 +403,45 @@ impl Parser {
                 self.found()
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_huge_condition_is_an_error_not_a_stack_overflow() {
+        // Each of these used to overflow the stack (`backtest strategies
+        // FILE.toml` aborted): the parser recursed once per `-`, `not` or `(`,
+        // and a long chain of `+` or `and` built an AST that deep.
+        let deep = [
+            format!("{}1 < close", "-".repeat(50_000)),
+            format!("{}close > 1", "not ".repeat(50_000)),
+            format!("{}close > 1{}", "(".repeat(50_000), ")".repeat(50_000)),
+            format!("close{} > 1", " + close".repeat(50_000)),
+            format!("close > 1{}", " and close > 1".repeat(30_000)),
+        ];
+        for cond in &deep {
+            let err = parse_condition(cond).unwrap_err().to_string();
+            assert!(err.contains("too long"), "{err}");
+        }
+    }
+
+    #[test]
+    fn conditions_up_to_the_token_limit_parse() {
+        // 126 nested parentheses around three tokens: 255 tokens.
+        let nested = format!("{}close > 1{}", "(".repeat(126), ")".repeat(126));
+        // A sign, 126 additions and a comparison: 256 tokens.
+        let chain = format!("-close{} > $x", " + close".repeat(126));
+        for cond in [&nested, &chain] {
+            let ast = parse_condition(cond).unwrap();
+            let mut params = Vec::new();
+            ast.params(&mut params);
+            assert_eq!(params.len(), usize::from(cond == &chain));
+        }
+        let over = format!("-close{} > $x", " + close".repeat(127));
+        let err = parse_condition(&over).unwrap_err().to_string();
+        assert!(err.contains("258 numbers"), "{err}");
     }
 }

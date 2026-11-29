@@ -339,7 +339,9 @@ A condition compares two values:
 Combine conditions with `and`, `or`, `not` (or `&&`, `||`) and parentheses.
 Values can be numbers, `$params`, the series below, and `+ - * /` between
 them: `close < sma(20) * (1 - $band_pct / 100)`. Keywords and indicator names
-are case-insensitive; parameter names are not.
+are case-insensitive; parameter names are not. One condition can have up to
+256 numbers, names, operators and parentheses; split a longer one into several
+entries of `entry` or `exit`.
 
 | Series | |
 |--------|---|

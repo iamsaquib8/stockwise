@@ -784,11 +784,35 @@ pub(crate) fn parse_cas(content: &str, demat_symbol: DematSymbol) -> Result<Pars
              then `stockwise import cas cas.json`."
         );
     }
-    if trimmed.starts_with('{') {
-        parse_cas_json(trimmed, demat_symbol)
+    let parsed = if trimmed.starts_with('{') {
+        parse_cas_json(trimmed, demat_symbol)?
     } else {
-        parse_cas_csv(trimmed)
-    }
+        parse_cas_csv(trimmed)?
+    };
+    Ok(skip_non_finite(parsed))
+}
+
+/// Moves a row with a number that is not finite to `skipped`. Finite amounts
+/// can still overflow (`1e306` rupees for a thousandth of a unit is a price
+/// of `1e309`), and the portfolio file is JSON, which has no infinity: the
+/// price would be saved as `null` and the portfolio would no longer load.
+fn skip_non_finite(mut parsed: Parsed) -> Parsed {
+    let finite = |r: &ParsedRow| {
+        r.qty.is_finite()
+            && r.avg_cost.is_none_or(f64::is_finite)
+            && r.history
+                .iter()
+                .all(|t| t.qty.is_finite() && t.price.is_finite())
+    };
+    let (rows, out_of_range): (Vec<_>, Vec<_>) = parsed.rows.into_iter().partition(finite);
+    parsed.rows = rows;
+    parsed
+        .skipped
+        .extend(out_of_range.into_iter().map(|r| Skipped {
+            what: r.name.or(r.isin).unwrap_or(r.symbol),
+            why: "a unit count, amount or price in the file is out of range".into(),
+        }));
+    parsed
 }
 
 // ── CSV ──
@@ -920,5 +944,27 @@ mod tests {
             Some("MF:INF179K01UT0")
         );
         assert_eq!(mf_symbol(Some(" "), None), None);
+    }
+
+    #[test]
+    fn a_cas_whose_numbers_overflow_skips_the_scheme() {
+        // Each of these was imported with an infinite price, which
+        // portfolio.json saved as `null`: the portfolio then failed to load.
+        // 1e306 for 0.001 units is a price of 1e309; 1e308 for half a unit
+        // is an average cost of 2e308. Both are past f64::MAX.
+        let cams_json = r#"{"folios":[{"folio":"1","schemes":[{"scheme":"X Fund","amfi":"1",
+            "isin":"INF000000001","open":"0","close":"0.001","transactions":[{"date":"2024-05-01",
+            "amount":"1e306","units":"0.001","nav":"1","type":"PURCHASE"}]}]}]}"#;
+        let cams_csv = "folio,scheme,isin,amfi,date,amount,units,nav,balance,type\n\
+            1,X Fund,INF000000001,1,2024-05-01,1e306,0.001,1,0.001,PURCHASE\n";
+        let demat = r#"{"accounts":[{"mutual_funds":[{"isin":"INF000000001","amfi":"1",
+            "name":"X Fund","balance":"0.5","total_cost":"1e308"}]}]}"#;
+        for text in [cams_json, cams_csv, demat] {
+            let p = parse_cas(text, &|s, _| s.to_string()).unwrap();
+            assert!(p.rows.is_empty(), "{:?}", p.rows);
+            assert_eq!(p.skipped.len(), 1, "{:?}", p.skipped);
+            assert_eq!(p.skipped[0].what, "X Fund");
+            assert!(p.skipped[0].why.contains("out of range"), "{:?}", p.skipped);
+        }
     }
 }
