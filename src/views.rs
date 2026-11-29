@@ -304,6 +304,14 @@ pub fn section_spec(kind: Market) -> SectionSpec {
 /// symbol; its `price` is a yield in percent and it has no currency).
 pub const INDIA_10Y: &str = "IN10Y";
 
+/// Yahoo's US 10-year Treasury yield (CBOE `^TNX`, quoted in percent).
+pub const US_10Y: &str = "^TNX";
+
+/// A `markets` row whose `price` is a yield in percent, not a price.
+pub fn is_yield(symbol: &str) -> bool {
+    symbol == INDIA_10Y || symbol.eq_ignore_ascii_case(US_10Y)
+}
+
 /// The `markets` row for the India 10-year yield.
 pub fn india_10y_row(region: &str, y: &crate::gsec::YieldRow) -> IndexRow {
     IndexRow {
@@ -451,6 +459,10 @@ pub async fn market_sections(
             })
             .collect();
         let mut rows = index_rows(spec.region, &spec.items, &mine);
+        // A yield has no currency; its change is in percentage points.
+        for r in rows.iter_mut().filter(|r| is_yield(&r.symbol)) {
+            r.currency = None;
+        }
         if spec.region == "Indian Markets"
             && let Some(y) = &india_10y
         {
@@ -847,7 +859,10 @@ pub async fn snapshot(src: &impl DataSource, market: Market) -> Result<Snapshot>
                 price: q.and_then(|q| q.regular_market_price),
                 change: q.and_then(|q| q.regular_market_change),
                 change_percent: q.and_then(|q| q.regular_market_change_percent),
-                currency: q.and_then(|q| q.currency.clone()),
+                // A yield (US 10Y) is a percent, not an amount.
+                currency: q
+                    .and_then(|q| q.currency.clone())
+                    .filter(|_| !is_yield(sym)),
             }
         })
         .collect();
@@ -1223,6 +1238,25 @@ mod tests {
         assert_eq!(rows[0].value, Some(107.5));
         assert_eq!(rows[0].reference, Some(106.0));
         assert_eq!(rows[0].price, Some(4100.0));
+    }
+
+    #[test]
+    fn us_markets_show_the_ten_year_yield_without_a_currency() {
+        let f = Fixture {
+            quotes: vec![
+                quote("^GSPC", Some(6_000.0), 0.4, "USD"),
+                quote(US_10Y, Some(4.31), 0.7, "USD"),
+            ],
+            ..Default::default()
+        };
+        let rows = block(markets(&f, Market::Us, false, false, false)).unwrap();
+        let ten = rows.iter().find(|r| r.symbol == US_10Y).unwrap();
+        assert_eq!(ten.name, "US 10Y Treasury");
+        assert_eq!(ten.price, Some(4.31));
+        assert_eq!(ten.currency, None);
+        assert!(is_yield(&ten.symbol) && is_yield(INDIA_10Y) && !is_yield("^GSPC"));
+        let spx = rows.iter().find(|r| r.symbol == "^GSPC").unwrap();
+        assert_eq!(spx.currency.as_deref(), Some("USD"));
     }
 
     #[test]

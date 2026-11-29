@@ -50,5 +50,10 @@ body:
     id: logs
     attributes:
       label: Logs / output
-      description: Paste relevant output. This is automatically formatted as code.
+      description: >-
+        Paste relevant output. This is automatically formatted as code. For a
+        data or network problem, run the command again with `-v` (or
+        `STOCKWISE_LOG=debug`) and include the `stockwise[net]` lines from
+        stderr: they show each request's host, path, status and time, with
+        query strings (keys, tokens) removed.
       render: shell

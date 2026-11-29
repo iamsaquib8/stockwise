@@ -425,7 +425,7 @@ MF periods (`-p`) are `<n>mo`, `<n>y` or `max`, e.g. `6mo`, `3y`, `10y`. Expirie
 | Command | Description |
 |---------|-------------|
 | `commodity [--json\|--csv]` / `commodity spot` | Gold and silver in USD per troy ounce and in ₹ per gram, per 10 g (gold) and per kg (silver), with the day's change. ₹ prices are international prices converted at USD/INR — before Indian import duty and GST |
-| `commodity futures [--json\|--csv]` | COMEX gold and silver futures (GC=F, MGC=F, SI=F, SIL=F) with the front contract month and volume |
+| `commodity futures [--json\|--csv]` | Metal futures with the front contract month and volume: COMEX gold and silver (GC=F, MGC=F, SI=F, SIL=F), NYMEX platinum and palladium (PL=F, PA=F, USD per troy ounce) and COMEX copper (HG=F, USD per pound) |
 | `commodity etfs [--json\|--csv]` | Gold and silver ETFs on NSE: GOLDBEES, SETFGOLD, HDFCGOLD, GOLDIETF, GOLD1, GOLDCASE, SILVERBEES, SILVERIETF, HDFCSILVER, SILVER1 |
 | `commodity sgb [--json\|--csv]` | Sovereign Gold Bonds trading on NSE: price per unit (1 g), premium or discount to 1 g of gold at the international spot price, current yield of the 2.5% interest, maturity and volume |
 | `bonds [--json\|--csv]` / `bonds yields` | Benchmark yields by tenor — 91/182/364-day T-bills, G-secs from 1–2 to 28–30 years (India 10Y = the 9Y–10Y bucket) and state loans (SDLs) |
@@ -1485,7 +1485,7 @@ with `--no-default-features` (cargo features `tui` and `server`).
 |---------|-------------|
 | `tui [-i SECONDS]` | Full-screen live dashboard: indices, watchlist, portfolio P&L, alerts and a chart of the selected symbol. Refreshes every 30s by default (10-3600). `?` shows the keys. See [tui.md](tui.md) |
 | `serve [--bind ADDR] [--allow-remote] [--open]` | Web dashboard at `/` (`--open` opens it in your browser), JSON API (`/api/quote`, `/api/history/{symbol}`, `/api/markets`, `/api/search`, `/api/portfolio`, `/api/watchlist`, `/api/alerts`), `/healthz` and Prometheus `/metrics`. Listens on `127.0.0.1:8787`; other addresses need `--allow-remote` and `STOCKWISE_API_TOKEN`. See [server.md](server.md) |
-| `statusbar [--format tmux\|waybar\|sketchybar\|starship\|json] [--symbols A,B] [--max N] [--refresh SECS]` | One compact line for a status bar: the portfolio's day change, then its largest holdings and watchlist symbols (or `--symbols`). Answers from a local cache and fetches at most once a minute. See [Status bars](#status-bars) |
+| `statusbar [--format tmux\|waybar\|sketchybar\|starship\|json] [--symbols A,B] [--max N] [--refresh SECS] [--pct-only]` | One compact line for a status bar: the portfolio's day change, then its largest holdings and watchlist symbols (or `--symbols`). Answers from a local cache and fetches at most once a minute. `--pct-only` (alias `--privacy`) shows the portfolio's change in percent only, never an amount, in every format. See [Status bars](#status-bars) |
 
 ### Status bars
 

@@ -1265,6 +1265,10 @@ that returns the `stockwise trade` command for you to run yourself.")]
             value_parser = clap::value_parser!(u64).range(5..=86400)
         )]
         refresh: u64,
+        /// Show the portfolio's day change in percent only, never an amount
+        /// (for a screen others can see)
+        #[arg(long, visible_alias = "privacy")]
+        pct_only: bool,
     },
 
     // ── Setup ──
@@ -6220,7 +6224,8 @@ async fn dispatch(
             symbols,
             max,
             refresh,
-        } => commands::cmd_statusbar(m, format, &symbols, max as usize, refresh).await,
+            pct_only,
+        } => commands::cmd_statusbar(m, format, &symbols, max as usize, refresh, pct_only).await,
         Commands::Ask {
             question,
             interactive,
