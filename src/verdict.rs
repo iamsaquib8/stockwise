@@ -105,6 +105,11 @@ pub struct DecisionVerdict {
     /// Weighted composite of the pillars that have data, 0 to 100. `None` when
     /// too little data is available (see `note`).
     pub overall_score: Option<f64>,
+    /// The composite at the documented fixed pillar weights, which the
+    /// action is decided from: the investor profile may re-weight the score
+    /// shown, but never the action (the same data gives the same action).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_score: Option<f64>,
     /// 0 to 100: how much of the model's input was present, weighted by pillar
     /// weight. Not a measure of how likely the score is to be right.
     pub data_coverage: f64,
@@ -222,6 +227,16 @@ fn valuation(r: &Research) -> PillarScore {
         }
     }
 
+    // Sources drop a negative P/E, so a loss shows only as negative EPS.
+    if r.fin.trailing_pe.is_none_or(|pe| pe <= 0.0)
+        && r.fin
+            .trailing_eps
+            .or(r.quote.eps_trailing_twelve_months)
+            .is_some_and(|e| e < 0.0)
+    {
+        b.add(-15.0, "Loss-making (negative EPS)".into());
+    }
+
     if let Some(pb) = r.fin.pb {
         b.present += 1;
         if pb < 1.5 && r.fin.roe.unwrap_or(0.0) > 0.10 {
@@ -278,7 +293,12 @@ fn balance_sheet(r: &Research) -> PillarScore {
     if !r.is_financial() {
         if let Some(de) = r.fin.de {
             b.present += 1;
-            if de <= 30.0 {
+            if de < 0.0 {
+                b.add(
+                    -25.0,
+                    format!("Negative shareholders' equity (debt-to-equity {:.1}%)", de),
+                );
+            } else if de <= 30.0 {
                 b.add(25.0, format!("Low debt-to-equity ({:.1}%)", de));
             } else if de <= 80.0 {
                 b.add(10.0, format!("Manageable leverage ({:.1}%)", de));
@@ -452,6 +472,16 @@ fn technical(r: &Research) -> PillarScore {
 }
 
 const NOT_EQUITY: &str = "Not applicable to this asset type";
+
+/// The documented weights (docs/methodology.md), used for the action.
+const STANDARD_WEIGHTS: [f64; 6] = [
+    W_VALUATION,
+    W_GROWTH,
+    W_BALANCE,
+    W_OWNERSHIP,
+    W_ANALYST,
+    W_TECHNICAL,
+];
 
 fn pillar_weights(profile: &crate::config::EffectiveProfile) -> [f64; 6] {
     use crate::config::{ProfileMode, RiskLevel};
@@ -639,6 +669,15 @@ pub fn generate_verdict_for(
 
     let (overall_score, note) = composite(&pillars, r, class);
     let data_coverage = coverage(&pillars);
+    let standard: Vec<PillarScore> = pillars
+        .iter()
+        .zip(STANDARD_WEIGHTS)
+        .map(|(p, w)| PillarScore {
+            weight: w,
+            ..p.clone()
+        })
+        .collect();
+    let (action_score, _) = composite(&standard, r, class);
 
     let mut counts = BandCounts::default();
     for p in &pillars {
@@ -687,6 +726,7 @@ pub fn generate_verdict_for(
         action: crate::action::Action::undecided(&currency),
         currency,
         overall_score,
+        action_score,
         data_coverage,
         pillar_bands: counts,
         pillars,
@@ -1097,6 +1137,41 @@ mod tests {
     }
 
     #[test]
+    fn negative_equity_and_losses_lower_their_pillars() {
+        let base = full_stock();
+        let cards = generate_rich_insights(&base);
+        let v0 = generate_verdict(&base, &cards);
+        let pillar = |v: &DecisionVerdict, name: &str| {
+            v.pillars
+                .iter()
+                .find(|p| p.name == name)
+                .and_then(|p| p.score)
+                .unwrap()
+        };
+        let mut r = full_stock();
+        r.fin.de = Some(-300.0);
+        let v = generate_verdict(&r, &generate_rich_insights(&r));
+        assert!(pillar(&v, "Balance Sheet") < pillar(&v0, "Balance Sheet"));
+        assert!(
+            v.pillars
+                .iter()
+                .any(|p| p.summary.contains("Negative shareholders' equity")),
+            "{:?}",
+            v.pillars
+        );
+
+        let mut r = full_stock();
+        r.fin.trailing_pe = None;
+        r.fin.forward_pe = None;
+        r.fin.trailing_eps = Some(-5.0);
+        let loss = generate_verdict(&r, &generate_rich_insights(&r));
+        r.fin.trailing_eps = None;
+        r.quote.eps_trailing_twelve_months = None;
+        let unknown = generate_verdict(&r, &generate_rich_insights(&r));
+        assert!(pillar(&loss, "Valuation") < pillar(&unknown, "Valuation"));
+    }
+
+    #[test]
     fn empty_research_has_low_coverage_and_no_composite() {
         let v = generate_verdict(&Research::default(), &[]);
         assert!(v.data_coverage < 30.0, "coverage {}", v.data_coverage);
@@ -1333,6 +1408,11 @@ mod tests {
                 &cfg,
             );
             let v = generate_verdict_with_profile(&r, &[], &prof);
+            // The profile re-weights the score shown, never the action's.
+            let standard =
+                generate_verdict_with_profile(&r, &[], &crate::config::EffectiveProfile::default());
+            assert_eq!(v.action_score, standard.action_score, "{spec_str}");
+            assert!(v.action_score.is_some());
             let total_w: f64 = v.pillars.iter().map(|p| p.weight).sum();
             assert!((total_w - 1.0).abs() < 1e-9, "{spec_str}: {total_w}");
             assert_action_well_formed(&render_verdict(&v, true));

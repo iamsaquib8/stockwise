@@ -206,9 +206,60 @@ pub(crate) fn unheld_action(
     today: NaiveDate,
 ) -> Action {
     let score = crate::longterm::score_for_longterm(q, None);
-    let i = action::inputs_from_quote(q, &Series::default(), &score, Horizon::Long, today)
-        .with_profile(profile);
+    let bars = cached_daily_bars(q);
+    let i = action::inputs_from_quote(q, &bars, &score, Horizon::Long, today).with_profile(profile);
     action::decide(&i)
+}
+
+/// Daily bars `cache.db` already holds for the quote's symbol (saved by an
+/// earlier `portfolio review`, `history` or the worker), so the quick Action
+/// column applies the same ATR, 20-day-high and liquidity rules as `portfolio
+/// review` instead of the 200-day average alone. Only sessions before today
+/// (the quote gives the latest close). Empty, so quote-only rules apply, when
+/// fewer than 30 bars are cached, the newest is over 10 days old, or the
+/// quote is more than 25% away from the last cached close (a split the cache
+/// has not seen yet would otherwise fake an EXIT).
+pub(crate) fn cached_daily_bars(q: &Quote) -> Series {
+    let Some(symbol) = q.symbol.as_deref() else {
+        return Series::default();
+    };
+    let now = chrono::Utc::now();
+    let from = (now - chrono::Duration::days(420)).timestamp();
+    let Some(bars) = crate::db::with_db(|db| db.get_bars(symbol, "1d", from, now.timestamp()))
+    else {
+        return Series::default();
+    };
+    daily_series(&bars, q.regular_market_price, now.date_naive())
+}
+
+fn daily_series(bars: &[crate::db::Bar], price: Option<f64>, today: NaiveDate) -> Series {
+    let mut s = Series::default();
+    for b in bars {
+        let Some(d) = chrono::DateTime::from_timestamp(b.ts, 0).map(|t| t.date_naive()) else {
+            continue;
+        };
+        if d >= today || !(b.close > 0.0 && b.high > 0.0 && b.low > 0.0) {
+            continue;
+        }
+        s.dates.push(d);
+        s.open.push(b.open);
+        s.high.push(b.high);
+        s.low.push(b.low);
+        s.close.push(b.close);
+        s.volume.push(b.volume);
+    }
+    let fresh = s
+        .dates
+        .last()
+        .is_some_and(|d| (today - *d).num_days() <= 10);
+    let consistent = match (price, s.close.last()) {
+        (Some(p), Some(c)) if p > 0.0 => (p / c - 1.0).abs() <= 0.25,
+        _ => false,
+    };
+    if s.close.len() < 30 || !fresh || !consistent {
+        return Series::default();
+    }
+    s
 }
 
 /// Compact one-line summary of an [`Action`] that retains its invalidation
@@ -264,8 +315,9 @@ pub(crate) fn load_notes() -> Result<NoteStore> {
     notes()
 }
 
-/// A quick, quote-only action for a holding (no price history: the 50- and
-/// 200-day averages come from the quote and there is no ATR). For the
+/// A quick action for a holding from its quote and the daily bars already in
+/// the cache (see [`cached_daily_bars`]); with none cached, quote-only (the
+/// 50- and 200-day averages come from the quote and there is no ATR). For the
 /// Action column of `portfolio` and `checkup`; `portfolio review` fetches
 /// the history for the full rules.
 pub(crate) fn quick_holding_action(
@@ -278,8 +330,9 @@ pub(crate) fn quick_holding_action(
     today: NaiveDate,
 ) -> Action {
     let score = crate::longterm::score_for_longterm(q, None);
-    let mut i = action::inputs_from_quote(q, &Series::default(), &score, Horizon::Long, today)
-        .with_profile(profile);
+    let bars = cached_daily_bars(q);
+    let mut i =
+        action::inputs_from_quote(q, &bars, &score, Horizon::Long, today).with_profile(profile);
     i.holding = Some(HoldingContext {
         shares: h.shares,
         avg_cost: h.avg_cost,
@@ -776,6 +829,40 @@ fn review_csv(r: &Review) -> Vec<ReviewCsv> {
 mod tests {
     use super::*;
     use crate::action::testing::assert_action_well_formed;
+
+    #[test]
+    fn cached_bars_are_used_only_when_fresh_and_consistent() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
+        let bar = |days_ago: i64, close: f64| crate::db::Bar {
+            ts: (today - chrono::Duration::days(days_ago))
+                .and_hms_opt(4, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp(),
+            open: close,
+            high: close + 1.0,
+            low: close - 1.0,
+            close,
+            volume: 1000.0,
+        };
+        // 60 sessions up to yesterday, plus a partial bar for today.
+        let mut bars: Vec<_> = (1..=60).rev().map(|d| bar(d, 100.0)).collect();
+        bars.push(bar(0, 90.0));
+        let s = daily_series(&bars, Some(101.0), today);
+        assert_eq!(s.close.len(), 60, "today's bar is left to the quote");
+        assert_eq!(s.dates.last(), Some(&(today - chrono::Duration::days(1))));
+        // A split the cache has not seen: quote 20, cache 100. Not used.
+        assert!(daily_series(&bars, Some(20.0), today).close.is_empty());
+        // Stale: newest bar 30 days old.
+        let old: Vec<_> = (30..=90).rev().map(|d| bar(d, 100.0)).collect();
+        assert!(daily_series(&old, Some(100.0), today).close.is_empty());
+        // Too few bars.
+        assert!(
+            daily_series(&bars[50..], Some(100.0), today)
+                .close
+                .is_empty()
+        );
+    }
 
     fn row(sym: &str, kind: Kind, weight: f64) -> ReviewRow {
         let mut a = Action::undecided("INR");

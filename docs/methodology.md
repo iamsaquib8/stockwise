@@ -6,8 +6,9 @@ rule changes, its version number changes, so the track record can tell old
 lists from new ones.
 
 <a id="actions-methodology-1"></a>
+<a id="actions-methodology-2"></a>
 
-## Actions (methodology 2)
+## Actions (methodology 3)
 
 `stockwise verdict`, `deep`, a bare `stockwise SYMBOL`, `portfolio review`,
 the Action columns of `portfolio`, `portfolio checkup` and `picks`, and the
@@ -34,6 +35,17 @@ Every action carries:
 An action is a rule-based educational signal, not personalised advice. See
 [DISCLAIMER.md](../DISCLAIMER.md).
 
+**Daily closes only.** Every rule that reads a price reads a completed
+session. While the stock's exchange is trading, today's bar is left out (its
+close, high, low and volume are not final yet) and the price is the previous
+close; after the close, today's bar counts. So an intraday dip below the
+invalidation price is not an EXIT; a close below it is.
+
+**Changes in methodology 3:** daily closes only (above); the action's
+composite uses the fixed pillar weights whatever the investor profile;
+a negative debt to equity counts as negative equity; ADD stops at the
+risk-based size.
+
 ### 1. When there is no call
 
 The engine says NO CALL, with the reason or the missing fields
@@ -45,14 +57,20 @@ The engine says NO CALL, with the reason or the missing fields
 - **data coverage is below 60%**. It never guesses;
 - there is no composite score.
 
-Coverage is the share of key fields the data sources supplied (the
-`coverage` figure in each command's data footer, 0 to 100).
+Coverage is the share of key fields the data sources supplied (`coverage`
+in `--json` `meta`, 0 to 100; the text footer shows it as "key-data
+coverage" next to the missing fields). It is not the pillar-input coverage
+`verdict` prints beside its composite.
 
 ### 2. The composite score
 
 - `verdict`, `deep` and a bare `stockwise SYMBOL` use the **6-pillar
   composite** of `verdict`. Safety is its Balance Sheet pillar; valuation is
-  its Valuation pillar.
+  its Valuation pillar. The action always uses the documented pillar weights
+  (valuation 20%, growth 25%, balance sheet 15%, ownership 15%, analysts 10%,
+  trend 15%). An investor profile (`--profile`) may re-weight the score
+  `verdict` shows, but never the action, so the same data gives the same
+  action under every profile.
 - `portfolio review`, the portfolio Action columns and `picks` work from a
   quote, not a full research fetch. They use the **quote-based long-term
   score** (`longterm`) as the composite, with its safety and valuation
@@ -66,7 +84,9 @@ Any one of these makes a stock you don't hold **AVOID** and one you hold
 **EXIT**:
 
 - Altman Z (or Z'') in the distress zone;
-- negative shareholders' equity (book value below zero);
+- negative shareholders' equity: book value below zero or, when the book
+  value is missing, a negative debt to equity (debt over a negative equity
+  is distress, never "low debt");
 - loss-making (negative EPS or profit margin) with debt to equity above 1.5×
   (not for banks and other financials);
 - promoter pledge above 25% of the promoter holding;
@@ -81,9 +101,10 @@ small cap AVOID, or EXIT if you hold it:
 
 - promoter pledge above 10%;
 - average value traded per session over the last 20 sessions (close × volume)
-  below the `picks` floor for its tier: ₹1 crore a day for a small cap and
-  ₹50 lakh for a micro cap in India, $2 million and $0.5 million in the US
-  (other markets have no floor);
+  below the `picks` floor for its tier: ₹50 lakh a day in India (every stock
+  under ₹5,000 crore is a micro cap by the `picks` tiers), $2 million for a
+  US small cap and $0.5 million for a micro cap (other markets have no
+  floor);
 - more than 2 price-band (circuit) hits in the last 20 sessions, NSE/BSE only
   (see the heuristic below);
 - an auditor resignation, or a qualified, adverse or disclaimer of opinion, in
@@ -155,7 +176,10 @@ The rules run in this order; the first that fires decides.
 - the weight is known and below the cap (and below your `portfolio target`
   for it, if you set one). When the look-through weight is known (what your
   funds and ETFs hold of the same company, as for TRIM), that combined weight
-  must be below the cap; the target is compared with the direct weight.
+  must be below the cap; the target is compared with the direct weight;
+- the weight is below the largest position the size hint allows (section 9)
+  and that leaves at least one share to buy. Otherwise the action is HOLD:
+  "already at its risk-based size".
 
 If results are due within 5 days, ADD becomes **HOLD** until they are out.
 
@@ -229,6 +253,13 @@ NO CALL is always low confidence.
 - **Results dates.** A plain quote carries no results date. `portfolio
   review` and the Action columns therefore review in 90 days on the long
   horizon, and their 5-day results rule cannot fire.
+- **Action columns.** The Action columns of `portfolio`, `checkup`, `today`,
+  `hot` and the digest fetch no price history. They use the daily bars
+  already cached by an earlier `portfolio review`, `history` or the worker
+  (at least 30 sessions, the newest within 10 days, and within 25% of the
+  quote), so they apply the same ATR and 20-day rules as `portfolio review`.
+  With none cached, the invalidation price is the quote's 200-day average
+  alone; run `portfolio review` to fill the cache.
 - **Auditor flags** come from filing titles, which only the single-stock views
   (`verdict`, `deep`, bare `stockwise SYMBOL`) fetch.
 - **Composite.** `portfolio review` uses the quote-based long-term score; the
@@ -256,7 +287,7 @@ When a rule or threshold below changes, `METHODOLOGY` in
 | WAIT | The institutional book is not final yet; the trigger says which QIB multiple by 3 PM IST on the closing day would make it APPLY |
 | AVOID | A hard gate fired, or the final book gives a weak listing case |
 | NO CALL | Data coverage below 60%, no calibrated model, or an SME issue without red flags |
-| LISTED | The issue trades; the stock action engine ([Actions](#actions-methodology-2)) decides |
+| LISTED | The issue trades; the stock action engine ([Actions](#actions-methodology-3)) decides |
 
 Every verdict carries up to three reasons, a confidence level (high,
 medium, low), what would invalidate it (or the WAIT trigger), a review date
@@ -557,7 +588,7 @@ the evidence. Check it before trusting a list.
 ### 9. The table's last columns
 
 - **Top fifth on** names the pillars where the stock ranks 80 or more.
-- **Action** is the rule-based action of the [Actions](#actions-methodology-2)
+- **Action** is the rule-based action of the [Actions](#actions-methodology-3)
   rules for each finalist, as if you did not hold it: BUY, WATCH, AVOID or NO
   CALL. It uses the quote-based long-term score as the composite, a year of
   daily bars, and the scan's sector median P/E (or the scan median) as the

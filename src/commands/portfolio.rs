@@ -1378,8 +1378,11 @@ pub async fn cmd_portfolio_show(market: Market, base: Option<&str>, fmt: Format)
     if !actions.is_empty() {
         println!(
             "  {}",
-            "Action: quote-based rules (methodology 2). `stockwise portfolio review` adds price history, look-through and tax notes."
-                .dimmed()
+            format!(
+                "Action: quote-based rules (methodology {}). `stockwise portfolio review` adds price history, look-through and tax notes.",
+                crate::action::METHODOLOGY
+            )
+            .dimmed()
         );
     }
     if let Some(note) = val.fx_note() {
