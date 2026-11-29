@@ -1247,6 +1247,20 @@ mod tests {
         // ...and not what the live crash would give.
         let naive = action_score_at(&r, &pillars_of(&r, true), stock, closed);
         assert_ne!(a_live, naive);
+        // A live-inflated 200-day average on the quote, which 59 closes
+        // cannot replace, is left out rather than scored.
+        let mut inflated = r.clone();
+        inflated.quote.two_hundred_day_average = Some(50.0);
+        assert_eq!(
+            action_score_at(&inflated, &pillars_of(&inflated, true), stock, live),
+            a_live
+        );
+        assert_eq!(
+            crate::action::completed_research(&inflated, live)
+                .quote
+                .two_hundred_day_average,
+            None
+        );
     }
 
     #[test]

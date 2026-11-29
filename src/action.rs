@@ -1451,15 +1451,11 @@ pub fn completed_research(
     p.dates.truncate(k);
     c.quote.regular_market_price =
         quote_close(&r.symbol, &r.quote, now).or_else(|| c.prices.close.last().copied());
-    // The quote's moving averages include the live price; with enough
-    // completed closes they are taken from those instead, as the action's
-    // own technicals are.
-    if let Some(a) = crate::technical::sma(&c.prices.close, 50) {
-        c.quote.fifty_day_average = Some(a);
-    }
-    if let Some(a) = crate::technical::sma(&c.prices.close, 200) {
-        c.quote.two_hundred_day_average = Some(a);
-    }
+    // The quote's moving averages may include the live price: they are
+    // taken from the completed closes, or left out when there are too few
+    // completed closes to compute them.
+    c.quote.fifty_day_average = crate::technical::sma(&c.prices.close, 50);
+    c.quote.two_hundred_day_average = crate::technical::sma(&c.prices.close, 200);
     c.quote.regular_market_change = None;
     c.quote.regular_market_change_percent = None;
     std::borrow::Cow::Owned(c)
@@ -1569,11 +1565,14 @@ fn inputs_from_research_at(
     if !(r.symbol.ends_with(".NS") || r.symbol.ends_with(".BO")) {
         i.tech.circuit_hits = None;
     }
+    // The quote's averages stand in for short histories only as of a
+    // completed session: while it trades they may include the live price.
+    let done = completed_research(r, now);
     if i.tech.sma200.is_none() {
-        i.tech.sma200 = r.quote.two_hundred_day_average;
+        i.tech.sma200 = done.quote.two_hundred_day_average;
     }
     if i.tech.sma50.is_none() {
-        i.tech.sma50 = r.quote.fifty_day_average;
+        i.tech.sma50 = done.quote.fifty_day_average;
     }
     i.next_earnings = r
         .calendar
@@ -2296,6 +2295,41 @@ mod tests {
             completed_research(&r, ist("2026-11-27", 16, 0)),
             std::borrow::Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn short_histories_take_no_live_average_while_trading() {
+        // 30 completed sessions: too few for either average.
+        let mut r = crate::research::Research {
+            symbol: "GOOD.NS".into(),
+            ..Default::default()
+        };
+        r.quote.regular_market_price = Some(110.0);
+        r.quote.regular_market_previous_close = Some(100.0);
+        r.quote.fifty_day_average = Some(104.0);
+        r.quote.two_hundred_day_average = Some(96.0);
+        for k in 0..31 {
+            let c = if k == 30 { 110.0 } else { 100.0 };
+            r.prices.dates.push(day("2026-10-28") + Duration::days(k));
+            r.prices.open.push(c);
+            r.prices.high.push(c);
+            r.prices.low.push(c);
+            r.prices.close.push(c);
+            r.prices.volume.push(1.0);
+        }
+        let live = ist("2026-11-27", 11, 0);
+        let c = completed_research(&r, live);
+        assert_eq!(
+            (c.quote.fifty_day_average, c.quote.two_hundred_day_average),
+            (None, None)
+        );
+        let v = crate::verdict::generate_verdict(&r, &[]);
+        let i = inputs_from_research_at(&r, &v, Horizon::Long, day("2026-11-27"), live);
+        assert_eq!((i.tech.sma50, i.tech.sma200), (None, None));
+        // After the close the quote's averages describe completed sessions.
+        let closed = ist("2026-11-27", 16, 0);
+        let i = inputs_from_research_at(&r, &v, Horizon::Long, day("2026-11-27"), closed);
+        assert_eq!((i.tech.sma50, i.tech.sma200), (Some(104.0), Some(96.0)));
     }
 
     #[test]
