@@ -280,17 +280,14 @@ fn daily_series(
         s.close.push(b.close);
         s.volume.push(b.volume);
     }
-    // Today's bar while the session trades is not a completed session. The
-    // cache writer never stores today's bar (the quote gives today's close);
-    // a today bar whose close differs from the quote's is left out too.
-    let mut keep = action::completed_bars(symbol, &s.dates, now);
-    if keep == s.dates.len()
-        && let Some(m) = crate::alerts::alert_market(symbol)
-        && s.dates.last() == Some(&crate::clock::session_date(m, now))
-        && !matches!((price, s.close.last()), (Some(p), Some(c)) if (p / c - 1.0).abs() <= 0.001)
-    {
-        keep -= 1;
-    }
+    // Sessions before today only: the cache writer never stores today's bar
+    // (the quote gives today's close), so a today bar is not a final one.
+    let market = crate::alerts::alert_market(symbol);
+    let today = match market {
+        Some(m) => crate::clock::session_date(m, now),
+        None => now.date_naive(),
+    };
+    let keep = s.dates.iter().take_while(|d| **d < today).count();
     for v in [
         &mut s.open,
         &mut s.high,
@@ -301,21 +298,28 @@ fn daily_series(
         v.truncate(keep);
     }
     s.dates.truncate(keep);
-    let today = now.date_naive();
     let fresh = s
         .dates
         .last()
         .is_some_and(|d| (today - *d).num_days() <= 10);
-    // Proof the cache is on the quote's basis: its newest close is one of the
-    // quote's own two closes (the last price, or the previous close), to
-    // 0.01%. A whole cache on an older basis (a bonus it never saw, even 1:40)
-    // fails, and so does a cache that is a session or more behind.
-    let same_session = s.close.last().is_some_and(|c| {
-        [basis.price, basis.prev_close]
-            .into_iter()
-            .flatten()
-            .any(|q| q > 0.0 && (q / c - 1.0).abs() <= 0.0001)
-    });
+    // Proof the cache is on the quote's basis: its newest close (the last
+    // session before today) is that session's close in the quote, to 0.01%.
+    // Once today's session has opened that is the previous close; before it
+    // opens (or on a day with no session) it is the last price. A live price
+    // is never compared, so it cannot match an old-basis close by chance. A
+    // whole cache on an older basis (a bonus it never saw, even 1:40) fails,
+    // and so does a cache that is a session or more behind.
+    let opened = match market {
+        Some(m) => {
+            crate::clock::hours(m, today).is_some_and(|h| now >= crate::clock::at(m, today, h.open))
+        }
+        None => true,
+    };
+    let last_session_close = if opened { basis.prev_close } else { price };
+    let same_session = matches!(
+        (last_session_close, s.close.last()),
+        (Some(q), Some(c)) if q > 0.0 && (q / c - 1.0).abs() <= 0.0001
+    );
     // Same mark of an unadjusted split as `providers::adjust::split_like_jump`.
     let no_jump = s
         .close
@@ -951,11 +955,12 @@ mod tests {
         let s = daily_series("TCS.NS", &bars, quote(101.0, 100.0), ist(11, 0));
         assert_eq!(s.close.len(), 60);
         assert_eq!(s.dates.last(), Some(&(today - chrono::Duration::days(1))));
-        // 16:00 IST: a today bar whose close is the quote's counts.
+        // 16:00 IST: today's bar is never a cached final one; yesterday's
+        // close is still the quote's previous close.
         let s = daily_series("TCS.NS", &bars, quote(90.0, 100.0), ist(16, 0));
-        assert_eq!(s.close.len(), 61);
-        // A today bar with another close is dropped; yesterday still matches.
-        let s = daily_series("TCS.NS", &bars, quote(92.0, 100.0), ist(16, 0));
+        assert_eq!(s.close.len(), 60);
+        // 08:00 IST, before the open: the last price is yesterday's close.
+        let s = daily_series("TCS.NS", &bars, quote(100.0, 98.0), ist(8, 0));
         assert_eq!(s.close.len(), 60);
         // A split the cache has not seen: quote 20, cache 100. Not used.
         assert!(
@@ -984,6 +989,14 @@ mod tests {
         let stale: Vec<_> = (1..=60).rev().map(|d| bar(d, 102.5)).collect();
         assert!(
             daily_series("TCS.NS", &stale, quote(101.0, 100.0), ist(11, 0))
+                .close
+                .is_empty()
+        );
+        // While trading, a live price equal to an old-basis close proves
+        // nothing: the previous close (100) decides, so the stale 102.50
+        // cache is refused even when the live price is 102.50.
+        assert!(
+            daily_series("TCS.NS", &stale, quote(102.5, 100.0), ist(11, 0))
                 .close
                 .is_empty()
         );
