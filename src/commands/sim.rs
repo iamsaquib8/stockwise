@@ -389,6 +389,17 @@ pub async fn cmd_sim(
                 "stockwise sim card --svg card.svg".bold()
             );
             println!();
+            println!("  {} Forward-test a backtest:", "→".cyan());
+            println!();
+            println!(
+                "    {} — Paper deployments from `backtest --deploy-paper NAME`",
+                "stockwise sim deploy list".bold()
+            );
+            println!(
+                "    {} — Live results vs the backtest's range",
+                "stockwise sim drift NAME".bold()
+            );
+            println!();
             println!(
                 "  {} Morning: {} → Track: {} → EOD: {}",
                 "Workflow:".dimmed(),

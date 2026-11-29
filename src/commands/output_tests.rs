@@ -773,6 +773,7 @@ fn backtest_json_and_trade_rows() {
         fill: Fill::NextOpen,
         capital: 100_000.0,
         fmt: Format::Json,
+        deploy_paper: None,
     };
     let v = single_json(
         "X.NS",

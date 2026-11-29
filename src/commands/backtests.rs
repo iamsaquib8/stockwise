@@ -23,6 +23,8 @@ pub struct BacktestOpts {
     pub capital: f64,
     /// `--json` (the full result) or `--csv` (the trades).
     pub fmt: Format,
+    /// `--deploy-paper NAME`: register the backtest as a paper deployment.
+    pub deploy_paper: Option<String>,
 }
 
 impl BacktestOpts {
@@ -588,6 +590,36 @@ pub(crate) async fn run_single(
     })
 }
 
+/// `--deploy-paper NAME` after `backtest SYMBOL`: keep forward-testing the
+/// strategy on paper (`sim deploy`, `sim drift`).
+fn deploy_single(
+    name: &str,
+    run: &SingleRun,
+    opts: &BacktestOpts,
+    market: Market,
+) -> Result<crate::shadow::Deployment> {
+    let symbols = std::slice::from_ref(&run.resolved);
+    let cfg = opts.sim_config(&run.def, run.costs.clone(), symbols);
+    crate::shadow::register(
+        crate::shadow::Registration {
+            name,
+            market,
+            symbols,
+            currency: run.currency.as_deref(),
+            strategy: crate::shadow::StrategyCopy::from_def(
+                &opts.strategy,
+                &opts.params,
+                &run.def,
+            )?,
+            def: &run.def,
+            cfg: &cfg,
+            bars: vec![&run.bars],
+            result: &run.net,
+        },
+        chrono::Utc::now(),
+    )
+}
+
 pub async fn cmd_backtest(
     symbol: &str,
     period: &str,
@@ -595,11 +627,22 @@ pub async fn cmd_backtest(
     market: Market,
 ) -> Result<()> {
     // Strategy errors need no network.
-    opts.strategy()?;
+    let def = opts.strategy()?;
+    if let Some(name) = &opts.deploy_paper {
+        crate::shadow::check_new(name, &def)?;
+    }
     let client = YahooClient::new().await?;
     let run = run_single(&client, symbol, period, &opts, market).await?;
+    let deployed = match &opts.deploy_paper {
+        Some(name) => Some(deploy_single(name, &run, &opts, market)?),
+        None => None,
+    };
     if opts.fmt == Format::Json {
-        return output::print_json(&run.json(period, &opts)?);
+        output::print_json(&run.json(period, &opts)?)?;
+        if let Some(d) = &deployed {
+            print_deployed(d, opts.fmt);
+        }
+        return Ok(());
     }
     let SingleRun {
         resolved,
@@ -616,7 +659,11 @@ pub async fn cmd_backtest(
     let (m, gm) = (net.metrics(), gross.metrics());
 
     if opts.fmt == Format::Csv {
-        return output::print_csv(&net.trades);
+        output::print_csv(&net.trades)?;
+        if let Some(d) = &deployed {
+            print_deployed(d, opts.fmt);
+        }
+        return Ok(());
     }
 
     print_header(&format!(
@@ -649,6 +696,9 @@ pub async fn cmd_backtest(
     print_section("Trade Statistics");
     print_trade_stats(&m, net.skipped_entries);
     print_trades(&net.trades, cur, false);
+    if let Some(d) = &deployed {
+        print_deployed(d, opts.fmt);
+    }
 
     let mut ai = crate::ai::AiClient::connect().await;
     if ai.auto_available().await {
@@ -707,6 +757,9 @@ pub async fn cmd_backtest_portfolio(
             "--weights inverse-vol needs --rebalance monthly or quarterly: weights come from the \
              trailing 63 days at each rebalance"
         );
+    }
+    if let Some(name) = &opts.deploy_paper {
+        crate::shadow::check_new(name, &def)?;
     }
 
     let client = YahooClient::new().await?;
@@ -780,9 +833,34 @@ pub async fn cmd_backtest_portfolio(
         .zip(&initial)
         .map(|((b, _), w)| w * backtest::buy_and_hold_pct(b).unwrap_or(0.0))
         .sum();
+    let deployed = match &opts.deploy_paper {
+        Some(name) => Some(crate::shadow::register(
+            crate::shadow::Registration {
+                name,
+                market,
+                symbols: &resolved,
+                currency: cur,
+                strategy: crate::shadow::StrategyCopy::from_def(
+                    &opts.strategy,
+                    &opts.params,
+                    &def,
+                )?,
+                def: &def,
+                cfg: &cfg,
+                bars: data.iter().map(|(b, _)| b).collect(),
+                result: &net,
+            },
+            chrono::Utc::now(),
+        )?),
+        None => None,
+    };
 
     if opts.fmt == Format::Csv {
-        return output::print_csv(&net.trades);
+        output::print_csv(&net.trades)?;
+        if let Some(d) = &deployed {
+            print_deployed(d, opts.fmt);
+        }
+        return Ok(());
     }
     if opts.fmt == Format::Json {
         let mut out = json!({
@@ -814,7 +892,11 @@ pub async fn cmd_backtest_portfolio(
             }),
         )?;
         extend(&mut out, extras_json(&net, sharpe_test.as_ref()))?;
-        return output::print_json(&out);
+        output::print_json(&out)?;
+        if let Some(d) = &deployed {
+            print_deployed(d, opts.fmt);
+        }
+        return Ok(());
     }
 
     print_header(&format!(
@@ -883,6 +965,9 @@ pub async fn cmd_backtest_portfolio(
         );
     }
     print_trades(&net.trades, cur, true);
+    if let Some(d) = &deployed {
+        print_deployed(d, opts.fmt);
+    }
     footer();
     Ok(())
 }
@@ -905,6 +990,12 @@ pub async fn cmd_backtest_walkforward(
     opts: BacktestOpts,
     market: Market,
 ) -> Result<()> {
+    if opts.deploy_paper.is_some() {
+        bail!(
+            "--deploy-paper works with `backtest SYMBOL` and `backtest portfolio`: walk-forward \
+             changes parameters every window, so there is no single rulebook to deploy"
+        );
+    }
     let def = opts.strategy()?;
     let resolved = market::resolve_symbol(symbol, market);
     let client = YahooClient::new().await?;

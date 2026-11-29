@@ -19,7 +19,9 @@ and every scorecard and card says so: **paper trading — not financial advice.*
 - [Files and limits](#files-and-limits)
 
 For the bot-driven daily simulator (`sim start`, `sim settle`) see
-[bots.md](bots.md#paper-trading-simulator).
+[bots.md](bots.md#paper-trading-simulator). To forward-test a backtested
+strategy on paper (`backtest --deploy-paper`, `sim deploy`, `sim drift`) see
+[backtesting.md](backtesting.md#paper-deployment-and-drift).
 
 ## A five-minute tutorial
 
@@ -252,6 +254,7 @@ view carries the same no-future guarantee as the tables.
 | `sim_replay_tape.json` | its cached daily prices (deleted by `sim replay end`) |
 | `sim_challenge.json` | a challenge running over live paper sessions |
 | `sim_profile.json` | badges, streaks, best scores and your last 50 runs |
+| `shadow/NAME.json` | one paper deployment from `backtest --deploy-paper`: the copied strategy and settings, its stored daily bars, the backtest's distribution and its paper account |
 
 - One replay at a time, and one challenge at a time inside it (start another
   when it finishes). Replays use daily bars only: no intraday fills.
