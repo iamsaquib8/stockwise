@@ -166,7 +166,7 @@ pub(crate) fn print_sell_preview(out: &PreviewOutcome) {
     let tc = Some(out.tax_currency);
     let terms = out.country.long_term_months().is_some();
     print_header(&format!("Sell preview — {} (nothing is saved)", pv.symbol));
-    let order = if pv.lines.iter().any(|l| l.intraday) {
+    let order = if pv.same_day_first {
         "the same day's buys first (intraday), then the oldest lots"
     } else {
         "oldest lots first (FIFO)"

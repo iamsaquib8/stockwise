@@ -155,6 +155,10 @@ pub struct SellPreview {
     /// The gain on the intraday slices, in the quote currency: taxed at the
     /// slab rate as speculative income, not estimated here.
     pub intraday_gain: f64,
+    /// Whether the same day's buys were taken first (netted, as `portfolio
+    /// sell` does within one demat account), rather than oldest first.
+    #[serde(skip)]
+    pub same_day_first: bool,
 }
 
 /// The first day a lot bought on `bought` is long-term: the day after the
@@ -250,6 +254,14 @@ pub fn preview_sell(
     }
     let date_s = date.to_string();
     let slices = sale_slices(holding, qty, &date_s)?;
+    // The order `sale_slices` followed: the same day's buys first only when
+    // the sale nets them (one demat account) and there are some.
+    let same_day_first = crate::portfolio::nets_same_day(&holding.symbol)
+        && crate::portfolio::one_account(&holding.lots)
+        && holding
+            .lots
+            .iter()
+            .any(|l| crate::portfolio::bought_on(l, &date_s));
     let country = ctx.country;
     let months = country.long_term_months();
 
@@ -370,6 +382,7 @@ pub fn preview_sell(
         exit_load_pct: ctx.exit_load.map(|t| t.pct),
         exit_load_days: ctx.exit_load.map(|t| t.days),
         // Added up in minor units (paise, cents), converted once.
+        same_day_first,
         intraday_gain: crate::money::from_minor(
             lines
                 .iter()
@@ -786,6 +799,8 @@ mod tests {
             .unwrap();
         let recorded: Vec<(f64, bool)> = sales.iter().map(|s| (s.qty, s.is_intraday())).collect();
         assert_eq!(recorded, [(100.0, false), (20.0, true)]);
+        // Picked oldest first (two accounts), though a slice is intraday.
+        assert!(!pv.same_day_first);
     }
 
     #[test]

@@ -2309,7 +2309,9 @@ pub async fn cmd_portfolio_sell(
             format_price(s.sell_price, cur),
             format_price(s.buy_price, cur),
             signed_money(s.gain(), cur),
-            if s.intraday {
+            // The tax classification (`Sale::is_intraday`), not only the
+            // netting flag: a same-day slice of a sale across accounts too.
+            if s.is_intraday() {
                 "intraday"
             } else if long {
                 "long-term"
