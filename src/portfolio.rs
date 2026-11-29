@@ -950,10 +950,16 @@ impl Sale {
     }
 
     /// A same-day buy and sell: flagged when it was recorded, or bought and
-    /// sold on one day with a real (not estimated) purchase date.
+    /// sold on one day with a real (not estimated) purchase date. Never for
+    /// fund units: a purchase and a redemption on one day are two
+    /// transactions (see [`nets_same_day`]), whatever an older version
+    /// recorded.
     pub fn is_intraday(&self) -> bool {
-        self.intraday
-            || (self.buy_date == self.sell_date && !self.buy_date_estimated && !self.bonus_shares)
+        !crate::offmarket::is_fund(&self.symbol)
+            && (self.intraday
+                || (self.buy_date == self.sell_date
+                    && !self.buy_date_estimated
+                    && !self.bonus_shares))
     }
 }
 
@@ -2214,6 +2220,18 @@ impl Portfolio {
                 held_now
             );
         }
+        // A sale not tied to an account cannot tell whose same-day buy it
+        // would net against: across several demat accounts it stays
+        // first-in, first-out.
+        let net_same_day = net_same_day && {
+            let mut keys = h
+                .lots
+                .iter()
+                .filter(|l| scope.lot(l))
+                .map(|l| l.account_key());
+            let first = keys.next();
+            account.is_some() || keys.all(|k| k == first.flatten())
+        };
         let taken: Vec<(Lot, f64, bool)> = scoped(&mut h.lots, &scope, |lots| {
             if net_same_day {
                 take_netting(lots, qty, date).0
@@ -4984,6 +5002,64 @@ mod tests {
         assert!(!s.is_intraday());
         assert_eq!((s.qty, s.buy_date.as_str()), (50.0, "2022-03-01"));
         assert_eq!(p.holding("MF:122639").unwrap().shares, 60.0);
+    }
+
+    #[test]
+    fn a_manual_sell_across_accounts_does_not_net_another_accounts_buy() {
+        // 100 TCS held since 2023 in one demat account, 50 bought today in
+        // another: a sale not tied to an account cannot tell which account
+        // sold, so it stays first-in, first-out (the 2023 lot), not intraday.
+        let mut p = Portfolio::default();
+        let mut old = lot(100.0, 3000.0, "2023-01-01");
+        old.account = Some("zerodha".into());
+        let mut today = lot(50.0, 4000.0, "2026-11-27");
+        today.account = Some("groww".into());
+        p.add_lot("TCS.NS", old);
+        p.add_lot("TCS.NS", today);
+        let sales = p
+            .sell_fifo("TCS.NS", 50.0, 4050.0, "2026-11-27", "manual")
+            .unwrap();
+        assert_eq!(sales.len(), 1);
+        assert!(!sales[0].intraday && !sales[0].is_intraday());
+        assert_eq!(sales[0].buy_date, "2023-01-01");
+        // Within one account, the same-day buy still nets.
+        let mut q = Portfolio::default();
+        let mut old = lot(100.0, 3000.0, "2023-01-01");
+        old.account = Some("zerodha".into());
+        let mut today = lot(50.0, 4000.0, "2026-11-27");
+        today.account = Some("zerodha".into());
+        q.add_lot("TCS.NS", old);
+        q.add_lot("TCS.NS", today);
+        let sales = q
+            .sell_fifo("TCS.NS", 50.0, 4050.0, "2026-11-27", "manual")
+            .unwrap();
+        assert!(sales[0].intraday);
+    }
+
+    #[test]
+    fn a_same_day_fund_redemption_is_never_intraday() {
+        // Units bought and redeemed on one day are two transactions, even
+        // in a sale saved with the intraday flag by an older version.
+        let mut s = Sale::from_lot(
+            "MF:122639",
+            &lot(10.0, 80.0, "2026-06-02"),
+            10.0,
+            "2026-06-02",
+            82.0,
+            "import:cas",
+        );
+        assert!(!s.is_intraday());
+        s.intraday = true;
+        assert!(!s.is_intraday());
+        let share = Sale::from_lot(
+            "TCS.NS",
+            &lot(10.0, 80.0, "2026-06-02"),
+            10.0,
+            "2026-06-02",
+            82.0,
+            "manual",
+        );
+        assert!(share.is_intraday());
     }
 
     #[test]

@@ -608,7 +608,10 @@ Same-day trades (India): a buy and sell of one NSE/BSE share or ETF on the same
 day net against each other first, in a tradebook import, in `trade sync` fills
 and in `portfolio sell`. The matched quantity is recorded as an intraday sale
 (priced at that day's average buy and sell) and the older lots are left alone.
-US shares and mutual-fund units are not netted: a sale takes the oldest lot.
+US shares and mutual-fund units are not netted: a sale takes the oldest lot,
+and a fund unit is never intraday. A `portfolio sell` of lots in more than one
+demat account nets only within one account, so a sale that names none stays
+first-in, first-out.
 `tax in`, `tax export in` and `tax advance` keep intraday results out of Sec.
 111A/112A and show them separately as speculative business income at your slab
 rate (losses can only be set off against speculative gains). Without a date-time column a delivery buy and sell of held
