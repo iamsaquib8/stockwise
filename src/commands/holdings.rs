@@ -2447,7 +2447,14 @@ pub(crate) fn tax_report(
             r.other_currency.push(s.symbol.clone());
             continue;
         };
-        if !counts(&s.symbol, &mut r) {
+        // India: a same-day buy and sell is speculative income whatever the
+        // asset (a gold or debt ETF too), as `tax export in` reports it;
+        // only crypto stays under Sec. 115BBH (`other_gains`).
+        let intraday = country == Country::India
+            && s.is_intraday()
+            && crate::offmarket::india_class(&s.symbol, val.mark(&s.symbol))
+                != crate::offmarket::IndiaClass::Vda;
+        if !intraday && !counts(&s.symbol, &mut r) {
             continue;
         }
         let long = match (date(&s.buy_date), date(&s.sell_date)) {
@@ -2465,7 +2472,7 @@ pub(crate) fn tax_report(
         // `Sale::gain` is, on the (possibly grandfathered) cost. An Indian
         // capital gain stays before charges, as in `tax export`: the
         // recorded charges include STT, which Sec. 48 does not allow.
-        let charges = if country != Country::India || s.is_intraday() {
+        let charges = if country != Country::India || intraday {
             to_minor(s.charges())
         } else {
             0
@@ -2485,7 +2492,7 @@ pub(crate) fn tax_report(
             term: terms.then_some(if long { "long" } else { "short" }),
         };
         // India: a same-day buy and sell is speculative income at slab rates.
-        if country == Country::India && s.is_intraday() {
+        if intraday {
             intraday_gain += gain;
             r.intraday.push(TaxSaleRow {
                 term: Some("intraday"),

@@ -341,6 +341,33 @@ fn tax_in_reports_intraday_apart_from_111a_and_112a() {
     assert_eq!((s.total_stcg, s.total_ltcg), (0.0, 0.0));
 }
 
+#[test]
+fn tax_in_counts_a_same_day_gold_etf_trade_as_intraday() {
+    // 100 GOLDBEES bought at 60 and sold at 62 on one day: ₹200 of
+    // speculative income, as `tax export in` reports it, in neither the
+    // listed-share nor the other-rules section.
+    let mut p = Portfolio::default();
+    p.add_lot("GOLDBEES.NS", Lot::new(100.0, 60.0, "2026-06-02", "manual"));
+    p.sell_fifo("GOLDBEES.NS", 100.0, 62.0, "2026-06-02", "manual")
+        .unwrap();
+    let today = day("2026-07-01");
+    let r = tax_report(Country::India, &p, &valued(&p, vec![]), today);
+    assert!(r.sales.is_empty());
+    assert_eq!(r.intraday.len(), 1);
+    assert_eq!(r.intraday_gain, 200.0);
+    assert_eq!(r.intraday[0].symbol, "GOLDBEES.NS");
+    let (rows, _) = super::tax_season::other_gains(&p, |_| None, today);
+    assert!(rows.is_empty());
+    let export = crate::tax_export::india_schedule_with_fmv(
+        &p.realized,
+        today,
+        |_| None,
+        &Default::default(),
+        |_| None,
+    );
+    assert_eq!(export.intraday_gain, r.intraday_gain);
+}
+
 /// The issue's repro for each ETF: 1000 units bought 2026-05-04 at 60, 600 sold
 /// 2026-09-10 at 75 (₹9,000 gain), 400 still held and priced at 80.
 fn etf_portfolio(symbol: &str) -> Portfolio {
