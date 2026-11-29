@@ -1473,6 +1473,33 @@ fn dollars(c: i64) -> f64 {
     c as f64 / 100.0
 }
 
+/// A sale's proceeds and cost basis in whole cents of the tax currency
+/// (`scale` from the sale's), as its Form 8949 rows show them: each total
+/// rounded once with its charges (proceeds net of the sale's own, the basis
+/// with the purchase's), then split between `parts` (share counts that add
+/// up to the sale) by running share count, so the parts add up exactly.
+/// One `(proceeds, cost)` per part.
+pub fn sale_part_cents(s: &crate::portfolio::Sale, parts: &[f64], scale: f64) -> Vec<(i64, i64)> {
+    let proceeds_total = cents((s.qty * s.sell_price - s.sell_charges()) * scale);
+    let cost_total = cents((s.qty * s.buy_price + s.buy_charges()) * scale);
+    let (mut done_qty, mut done_proceeds, mut done_cost) = (0.0, 0, 0);
+    let mut out = Vec::with_capacity(parts.len());
+    for (n, qty) in parts.iter().enumerate() {
+        done_qty += qty;
+        let share = |total: i64| {
+            if n + 1 == parts.len() || s.qty <= 0.0 {
+                total
+            } else {
+                (total as f64 * done_qty / s.qty).round() as i64
+            }
+        };
+        let (upto_proceeds, upto_cost) = (share(proceeds_total), share(cost_total));
+        out.push((upto_proceeds - done_proceeds, upto_cost - done_cost));
+        (done_proceeds, done_cost) = (upto_proceeds, upto_cost);
+    }
+    out
+}
+
 /// Wash sales among `sales` (IRS Publication 550): a sale at a loss is a wash
 /// sale when shares of the same symbol were bought within 30 days before or
 /// after it. Purchases counted are the open lots in `holdings` and the buy
@@ -1575,18 +1602,14 @@ pub fn wash_sales(
         };
         // Parts only split on other sales (a sale's own buy side is the
         // same purchase), so this sale's parts stay put while it is matched.
-        // The purchase and sale charges add to the basis and come off the
-        // proceeds, so they are in the loss: their cents are shared between
-        // the sale's parts once, by share count, adding up to the whole.
-        let weights: Vec<f64> = parts[i].iter().map(|p| p.qty).collect();
-        let charge_cents: Vec<i64> = crate::portfolio::allocate_minor_units(s.charges(), &weights)
-            .into_iter()
-            .map(cents)
-            .collect();
+        // Each part's proceeds and basis in the cents its Form 8949 row
+        // shows (charges included), so the loss is the row's.
+        let qtys: Vec<f64> = parts[i].iter().map(|p| p.qty).collect();
+        let row_cents = sale_part_cents(s, &qtys, 1.0);
         for p in 0..parts[i].len() {
             let part = parts[i][p].clone();
-            let loss_cents =
-                cents(part.qty * (s.buy_price - s.sell_price)) + charge_cents[p] + part.basis_cents;
+            let (proceeds_cents, cost_cents) = row_cents[p];
+            let loss_cents = cost_cents - proceeds_cents + part.basis_cents;
             if loss_cents <= 0 || part.qty <= 0.0 {
                 continue;
             }
