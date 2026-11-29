@@ -8,7 +8,7 @@
   "containerEnv": {
     "STOCKWISE_HOME": "/home/vscode/.stockwise-demo"
   },
-  "postCreateCommand": "mkdir -p \"$STOCKWISE_HOME\" && cp examples/sample-portfolio/portfolio.json \"$STOCKWISE_HOME/\" && curl -fsSL https://raw.githubusercontent.com/iamsaquib8/stockwise/main/install.sh | sh",
+  "postCreateCommand": "mkdir -p \"$STOCKWISE_HOME\" && cp examples/sample-portfolio/sample-portfolio.json \"$STOCKWISE_HOME/portfolio.json\" && curl -fsSL https://raw.githubusercontent.com/iamsaquib8/stockwise/main/install.sh | sh",
   "postAttachCommand": "echo 'Try: stockwise doctor · stockwise portfolio · stockwise portfolio review · stockwise quote RELIANCE'",
   "remoteEnv": {
     "PATH": "${containerEnv:PATH}:/home/vscode/.local/bin"

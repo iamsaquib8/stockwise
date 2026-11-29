@@ -7,7 +7,7 @@ The devcontainer (`.devcontainer/devcontainer.json`) copies it into
 
 ```bash
 export STOCKWISE_HOME="$(mktemp -d)"
-cp examples/sample-portfolio/portfolio.json "$STOCKWISE_HOME/"
+cp examples/sample-portfolio/sample-portfolio.json "$STOCKWISE_HOME/portfolio.json"
 stockwise portfolio review
 ```
 

@@ -1,0 +1,89 @@
+{
+  "version": 2,
+  "holdings": [
+    {
+      "symbol": "RELIANCE.NS",
+      "shares": 40.0,
+      "avg_cost": 1180.0,
+      "added_at": "2026-11-29",
+      "lots": [
+        {
+          "qty": 40.0,
+          "price": 1180.0,
+          "date": "2023-03-15",
+          "source": "manual"
+        }
+      ]
+    },
+    {
+      "symbol": "TCS.NS",
+      "shares": 12.0,
+      "avg_cost": 3250.0,
+      "added_at": "2026-11-29",
+      "lots": [
+        {
+          "qty": 12.0,
+          "price": 3250.0,
+          "date": "2022-11-02",
+          "source": "manual"
+        }
+      ]
+    },
+    {
+      "symbol": "HDFCBANK.NS",
+      "shares": 30.0,
+      "avg_cost": 1450.0,
+      "added_at": "2026-11-29",
+      "lots": [
+        {
+          "qty": 30.0,
+          "price": 1450.0,
+          "date": "2024-02-20",
+          "source": "manual"
+        }
+      ]
+    },
+    {
+      "symbol": "INFY.NS",
+      "shares": 25.0,
+      "avg_cost": 1520.0,
+      "added_at": "2026-11-29",
+      "lots": [
+        {
+          "qty": 25.0,
+          "price": 1520.0,
+          "date": "2024-06-11",
+          "source": "manual"
+        }
+      ]
+    },
+    {
+      "symbol": "AAPL",
+      "shares": 8.0,
+      "avg_cost": 172.0,
+      "added_at": "2026-11-29",
+      "lots": [
+        {
+          "qty": 8.0,
+          "price": 172.0,
+          "date": "2024-01-09",
+          "source": "manual"
+        }
+      ]
+    },
+    {
+      "symbol": "MSFT",
+      "shares": 4.0,
+      "avg_cost": 380.0,
+      "added_at": "2026-11-29",
+      "lots": [
+        {
+          "qty": 4.0,
+          "price": 380.0,
+          "date": "2024-03-05",
+          "source": "manual"
+        }
+      ]
+    }
+  ]
+}
