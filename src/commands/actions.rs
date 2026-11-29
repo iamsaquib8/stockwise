@@ -205,12 +205,11 @@ pub(crate) fn unheld_action(
     profile: &crate::config::EffectiveProfile,
     today: NaiveDate,
 ) -> Action {
-    // Scored as of the last completed session, like the technicals.
-    let cq = action::completed_quote(q, chrono::Utc::now());
-    let q = cq.as_ref();
-    let score = crate::longterm::score_for_longterm(q, None);
-    let bars = cached_daily_bars(q);
-    let i = action::inputs_from_quote(q, &bars, &score, Horizon::Long, today).with_profile(profile);
+    // One clock reading; scored as of the last completed session.
+    let now = chrono::Utc::now();
+    let bars = cached_daily_bars(q, now);
+    let i =
+        action::completed_quote_inputs(q, &bars, Horizon::Long, today, now).with_profile(profile);
     action::decide(&i)
 }
 
@@ -224,11 +223,12 @@ pub(crate) fn unheld_action(
 /// quote is more than 25% away from the last cached close, or two cached
 /// closes are a split apart (bars stored before and after a split are on
 /// different bases and would fake an EXIT).
-pub(crate) fn cached_daily_bars(q: &Quote) -> Series {
+/// `q` is the quote as fetched: its price, live or not, only checks that the
+/// cache is on the same basis; the decision price comes later.
+pub(crate) fn cached_daily_bars(q: &Quote, now: chrono::DateTime<chrono::Utc>) -> Series {
     let Some(symbol) = q.symbol.as_deref() else {
         return Series::default();
     };
-    let now = chrono::Utc::now();
     let from = (now - chrono::Duration::days(420)).timestamp();
     let Some(bars) = crate::db::with_db(|db| db.get_bars(symbol, "1d", from, now.timestamp()))
     else {
@@ -276,8 +276,10 @@ fn daily_series(
         s.close.push(b.close);
         s.volume.push(b.volume);
     }
-    // Today's bar while the session trades, or a bar saved mid-session that
-    // was never replaced by the final one, is not a completed session.
+    // Today's bar while the session trades is not a completed session. The
+    // cache writer keeps only finished daily bars; a today bar whose close
+    // differs from the quote's after the close (cached by an older version
+    // mid-session) is left out too.
     let mut keep = action::completed_bars(symbol, &s.dates, now);
     if keep == s.dates.len()
         && let Some(m) = crate::alerts::alert_market(symbol)
@@ -397,13 +399,11 @@ pub(crate) fn quick_holding_action(
     profile: &crate::config::EffectiveProfile,
     today: NaiveDate,
 ) -> Action {
-    // Scored as of the last completed session, like the technicals.
-    let cq = action::completed_quote(q, chrono::Utc::now());
-    let q = cq.as_ref();
-    let score = crate::longterm::score_for_longterm(q, None);
-    let bars = cached_daily_bars(q);
+    // One clock reading; scored as of the last completed session.
+    let now = chrono::Utc::now();
+    let bars = cached_daily_bars(q, now);
     let mut i =
-        action::inputs_from_quote(q, &bars, &score, Horizon::Long, today).with_profile(profile);
+        action::completed_quote_inputs(q, &bars, Horizon::Long, today, now).with_profile(profile);
     i.holding = Some(HoldingContext {
         shares: h.shares,
         avg_cost: h.avg_cost,
@@ -683,14 +683,9 @@ pub(crate) async fn review(
             }
             Some(q) => {
                 let (series, next) = bars.get(&p.symbol).cloned().unwrap_or_default();
-                // Scored as of the last completed session, like the technicals.
+                // One clock reading; scored as of the last completed session.
                 let now = chrono::Utc::now();
-                let cq = action::completed_quote(q, now);
-                let q = cq.as_ref();
-                let done = action::completed_closes(&p.symbol, &series, now);
-                let closes = (!done.is_empty()).then_some(done);
-                let score = crate::longterm::score_for_longterm(q, closes);
-                let mut i = action::inputs_from_quote(q, &series, &score, horizon, today)
+                let mut i = action::completed_quote_inputs(q, &series, horizon, today, now)
                     .with_profile(&profile);
                 i.next_earnings = next;
                 let to_base = g.val.to_base(&p.symbol, 1.0).filter(|r| *r > 0.0);

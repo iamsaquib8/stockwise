@@ -673,15 +673,46 @@ pub fn generate_verdict_for(
 
     let (overall_score, note) = composite(&pillars, r, class);
     let data_coverage = coverage(&pillars);
-    let standard: Vec<PillarScore> = pillars
-        .iter()
+    // The action's composite: fixed weights, and pillars scored on the last
+    // completed session (no live price, no unfinished bar) while it trades.
+    let completed = crate::action::completed_research(r, chrono::Utc::now());
+    let session_pillars = match &completed {
+        std::borrow::Cow::Borrowed(_) => pillars.clone(),
+        std::borrow::Cow::Owned(c) => vec![
+            if equity {
+                valuation(c)
+            } else {
+                pillars[0].clone()
+            },
+            if equity {
+                growth(c)
+            } else {
+                pillars[1].clone()
+            },
+            if equity {
+                balance_sheet(c)
+            } else {
+                pillars[2].clone()
+            },
+            if equity {
+                ownership(c)
+            } else {
+                pillars[3].clone()
+            },
+            if equity {
+                analyst(c)
+            } else {
+                pillars[4].clone()
+            },
+            technical(c),
+        ],
+    };
+    let standard: Vec<PillarScore> = session_pillars
+        .into_iter()
         .zip(STANDARD_WEIGHTS)
-        .map(|(p, w)| PillarScore {
-            weight: w,
-            ..p.clone()
-        })
+        .map(|(p, w)| PillarScore { weight: w, ..p })
         .collect();
-    let (action_score, _) = composite(&standard, r, class);
+    let (action_score, _) = composite(&standard, &completed, class);
 
     let mut counts = BandCounts::default();
     for p in &pillars {
@@ -1187,6 +1218,20 @@ mod tests {
             .find(|p| p.name == "Valuation")
             .unwrap();
         assert!(v.score.is_some_and(|s| s < 50.0), "{v:?}");
+    }
+
+    #[test]
+    fn the_action_never_falls_back_to_the_profile_weighted_score() {
+        let r = full_stock();
+        let mut v = generate_verdict(&r, &generate_rich_insights(&r));
+        assert!(v.action_score.is_some());
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
+        let i = crate::action::inputs_from_research(&r, &v, crate::action::Horizon::Long, today);
+        assert_eq!(i.composite, v.action_score);
+        // No fixed-weight composite: no composite, whatever the profile shows.
+        v.action_score = None;
+        let i = crate::action::inputs_from_research(&r, &v, crate::action::Horizon::Long, today);
+        assert_eq!(i.composite, None);
     }
 
     #[test]

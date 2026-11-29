@@ -175,6 +175,30 @@ fn chart_from_bars(symbol: &str, bars: &[crate::db::Bar]) -> ChartData {
 }
 
 /// The complete OHLCV bars of a chart (a bar missing any field is dropped).
+/// The bars safe to keep: for daily bars, never today's while its session
+/// is still trading, so a cached daily bar is always a finished one (the
+/// Action columns read them as completed sessions).
+fn finished_bars(
+    symbol: &str,
+    interval: &str,
+    mut bars: Vec<crate::db::Bar>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<crate::db::Bar> {
+    if interval != "1d" {
+        return bars;
+    }
+    let dates: Vec<chrono::NaiveDate> = bars
+        .iter()
+        .map(|b| {
+            chrono::DateTime::from_timestamp(b.ts, 0)
+                .map(|t| t.date_naive())
+                .unwrap_or_default()
+        })
+        .collect();
+    bars.truncate(crate::action::completed_bars(symbol, &dates, now));
+    bars
+}
+
 fn bars_of(chart: &ChartData) -> Vec<crate::db::Bar> {
     let (Some(ts), Some(q)) = (chart.timestamp.as_ref(), chart.indicators.quote.first()) else {
         return Vec::new();
@@ -2217,7 +2241,7 @@ impl YahooClient {
         let Some(l2) = self.cache.lock().await.l2() else {
             return;
         };
-        let bars = bars_of(chart);
+        let bars = finished_bars(symbol, interval, bars_of(chart), chrono::Utc::now());
         if bars.is_empty() {
             return;
         }
@@ -2656,6 +2680,37 @@ fn combine_quotes(symbols: &[&str], from_provider: Vec<Quote>, yahoo: Vec<Quote>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_daily_bar_is_cached_only_once_its_session_has_finished() {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
+        let ist = |h: u32| {
+            crate::clock::at(
+                crate::market::Market::In,
+                day,
+                chrono::NaiveTime::from_hms_opt(h, 0, 0).unwrap(),
+            )
+        };
+        let bar = |d: chrono::NaiveDate| crate::db::Bar {
+            ts: d.and_hms_opt(4, 0, 0).unwrap().and_utc().timestamp(),
+            open: 1.0,
+            high: 1.0,
+            low: 1.0,
+            close: 1.0,
+            volume: 1.0,
+        };
+        let bars = vec![bar(day - chrono::Duration::days(1)), bar(day)];
+        assert_eq!(
+            finished_bars("TCS.NS", "1d", bars.clone(), ist(11)).len(),
+            1
+        );
+        assert_eq!(
+            finished_bars("TCS.NS", "1d", bars.clone(), ist(16)).len(),
+            2
+        );
+        // Intraday bars are stored as they come.
+        assert_eq!(finished_bars("TCS.NS", "5m", bars, ist(11)).len(), 2);
+    }
 
     #[tokio::test]
     async fn memory_cache_stays_under_its_caps() {

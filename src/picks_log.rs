@@ -68,15 +68,22 @@ pub fn record(entries: Vec<Entry>) -> Result<usize> {
 fn merge(log: &mut Vec<Entry>, entries: Vec<Entry>) -> usize {
     let mut added = 0;
     for e in entries {
-        let dup = log.iter().any(|o| {
-            o.date == e.date
-                && o.kind == e.kind
-                && o.horizon == e.horizon
-                && o.market == e.market
-                && o.universe == e.universe
-                && o.symbol == e.symbol
-                && o.rank == e.rank
-        });
+        // A re-run repeats the stock's latest observation in the same run
+        // (same day, kind, horizon, market and universe) only when its rank
+        // is unchanged: rank 1 → 2 → 1 logs all three, so the latest rank is
+        // the one logged last.
+        let dup = log
+            .iter()
+            .rev()
+            .find(|o| {
+                o.date == e.date
+                    && o.kind == e.kind
+                    && o.horizon == e.horizon
+                    && o.market == e.market
+                    && o.universe == e.universe
+                    && o.symbol == e.symbol
+            })
+            .is_some_and(|o| o.rank == e.rank);
         if !dup {
             log.push(e);
             added += 1;
@@ -507,6 +514,24 @@ mod tests {
 
     /// A same-day re-run that moves a stock from rank 20 to rank 2 is a new
     /// observation: `picks review --top 15` must see the rank-2 listing.
+    #[test]
+    fn a_return_to_an_earlier_rank_is_logged_last() {
+        let at = |rank: u32| {
+            let mut e = entry("2026-01-05", "A.NS", 100.0 + rank as f64);
+            e.rank = rank as _;
+            e
+        };
+        let mut log = Vec::new();
+        assert_eq!(merge(&mut log, vec![at(1)]), 1);
+        assert_eq!(merge(&mut log, vec![at(2)]), 1);
+        // Back at rank 1: a new observation, so the latest rank is 1.
+        assert_eq!(merge(&mut log, vec![at(1)]), 1);
+        assert_eq!(log.last().map(|e| e.rank), Some(1));
+        // Repeating the latest rank is still a duplicate.
+        assert_eq!(merge(&mut log, vec![at(1)]), 0);
+        assert_eq!(log.len(), 3);
+    }
+
     #[test]
     fn a_same_day_observation_at_another_rank_is_kept() {
         let mut deep = entry("2026-01-05", "A.NS", 100.0);

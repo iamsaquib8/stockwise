@@ -1396,6 +1396,66 @@ pub fn completed_quote(
     std::borrow::Cow::Owned(c)
 }
 
+/// Inputs for a quote-based action at `now`, with one clock reading for every
+/// step: the quote and its bars as of the last completed session (a
+/// completed bar stands in for a missing previous close), scored on that
+/// price and history, then turned into inputs. NO CALL when neither a
+/// completed close nor a completed bar exists.
+pub fn completed_quote_inputs(
+    q: &crate::api::Quote,
+    bars: &crate::research::Series,
+    horizon: Horizon,
+    today: NaiveDate,
+    now: DateTime<Utc>,
+) -> Inputs {
+    let symbol = q.symbol.as_deref().unwrap_or_default();
+    let done = completed_closes(symbol, bars, now);
+    let mut cq = completed_quote(q, now).into_owned();
+    if cq.regular_market_price.is_none() {
+        cq.regular_market_price = done.last().copied();
+    }
+    let closes = (!done.is_empty()).then_some(done);
+    let score = crate::longterm::score_for_longterm(&cq, closes);
+    inputs_from_quote_at(&cq, bars, &score, horizon, today, now)
+}
+
+/// `r` as of its last completed session at `now`: while the exchange trades,
+/// today's unfinished bar is dropped and the quote's price is the last
+/// completed close (the previous close, else the last completed bar), so the
+/// pillars that read a price or the closes score a completed session.
+pub fn completed_research(
+    r: &crate::research::Research,
+    now: DateTime<Utc>,
+) -> std::borrow::Cow<'_, crate::research::Research> {
+    if !session_live(&r.symbol, now) {
+        return std::borrow::Cow::Borrowed(r);
+    }
+    let mut c = r.clone();
+    let p = &mut c.prices;
+    let n = p.close.len();
+    let k = if p.dates.len() == n {
+        completed_bars(&r.symbol, &p.dates, now)
+    } else {
+        n
+    };
+    for v in [
+        &mut p.open,
+        &mut p.high,
+        &mut p.low,
+        &mut p.close,
+        &mut p.volume,
+        &mut p.adj_close,
+    ] {
+        v.truncate(v.len().saturating_sub(n - k));
+    }
+    p.dates.truncate(k);
+    c.quote.regular_market_price =
+        quote_close(&r.symbol, &r.quote, now).or_else(|| c.prices.close.last().copied());
+    c.quote.regular_market_change = None;
+    c.quote.regular_market_change_percent = None;
+    std::borrow::Cow::Owned(c)
+}
+
 // ---------------------------------------------------------------------------
 // Builders: from a research bundle (single stock) and from a plain quote
 // (portfolio, picks).
@@ -1464,7 +1524,7 @@ fn inputs_from_research_at(
     }
     // Fixed documented weights: the profile re-weights the score shown, not
     // the action.
-    i.composite = v.action_score.or(v.overall_score);
+    i.composite = v.action_score;
     let pillar = |name: &str| {
         v.pillars
             .iter()
@@ -2168,6 +2228,65 @@ mod tests {
         }
         let i = inputs_from_quote_at(&cq, &s, &score, Horizon::Long, day("2026-11-27"), live);
         assert_eq!((i.price, i.tech.close), (Some(102.0), Some(102.0)));
+    }
+
+    #[test]
+    fn a_completed_bar_prices_the_score_when_the_previous_close_is_missing() {
+        let q = crate::api::Quote {
+            symbol: Some("GOOD.NS".into()),
+            currency: Some("INR".into()),
+            quote_type: Some("EQUITY".into()),
+            regular_market_price: Some(90.0),
+            two_hundred_day_average: Some(80.0),
+            ..Default::default()
+        };
+        let mut s = crate::research::Series::default();
+        for (k, c) in [100.0, 101.0, 102.0, 95.0].iter().enumerate() {
+            // The last bar is today's, still trading.
+            s.dates.push(day("2026-11-24") + Duration::days(k as i64));
+            s.open.push(*c);
+            s.high.push(*c);
+            s.low.push(*c);
+            s.close.push(*c);
+            s.volume.push(1.0);
+        }
+        let live = ist("2026-11-27", 11, 0);
+        let i = completed_quote_inputs(&q, &s, Horizon::Long, day("2026-11-27"), live);
+        assert_eq!((i.price, i.tech.close), (Some(102.0), Some(102.0)));
+        // Scored on that price: the trend reads 102 against the 200-day 80.
+        let mut scored = q.clone();
+        scored.regular_market_price = Some(102.0);
+        let expect = crate::longterm::score_for_longterm(&scored, Some(&s.close[..3]));
+        assert_eq!(i.composite, expect.total());
+    }
+
+    #[test]
+    fn completed_research_drops_the_live_bar_and_price() {
+        let mut r = crate::research::Research {
+            symbol: "GOOD.NS".into(),
+            ..Default::default()
+        };
+        r.quote.regular_market_price = Some(110.0);
+        r.quote.regular_market_previous_close = Some(100.0);
+        for (k, c) in [98.0, 100.0, 110.0].iter().enumerate() {
+            r.prices
+                .dates
+                .push(day("2026-11-25") + Duration::days(k as i64));
+            r.prices.open.push(*c);
+            r.prices.high.push(*c);
+            r.prices.low.push(*c);
+            r.prices.close.push(*c);
+            r.prices.volume.push(1.0);
+        }
+        let c = completed_research(&r, ist("2026-11-27", 11, 0));
+        assert_eq!(c.price(), Some(100.0));
+        assert_eq!(c.prices.close, [98.0, 100.0]);
+        assert_eq!(c.prices.dates.len(), 2);
+        // After the close it is the bundle as fetched.
+        assert!(matches!(
+            completed_research(&r, ist("2026-11-27", 16, 0)),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 
     #[test]
