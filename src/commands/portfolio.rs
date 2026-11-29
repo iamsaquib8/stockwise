@@ -4217,9 +4217,9 @@ pub(crate) async fn plan_inputs(
             excluded.push(format!("{sym} (target not held; no price found)"));
         }
     }
-    // Pending splits, and old lots left without their 31 Jan 2018 price.
-    let mut warnings = pending.warnings();
-    warnings.extend(val.fmv_2018.notes.iter().cloned());
+    // Pending splits (an Indian one may be a bonus, counted as a split
+    // here), and old lots left without their 31 Jan 2018 price.
+    let warnings = super::holdings::tax_warnings(&pending, &val);
     Ok(PlanInputs {
         inputs,
         val,
