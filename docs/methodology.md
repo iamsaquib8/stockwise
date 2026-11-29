@@ -540,24 +540,39 @@ for Infosys.
 
 With a positive `--top`, at most **3 stocks per sector** are listed. Only
 stocks with a known sector count toward the limit. `--top 0` lists every
-stock without it.
+stock without it; the track record then keeps only the default list (see
+below).
 
 ### 8. Track record
 
 Every `picks` run, and every call of the MCP `picks` tool, appends its list
 to `signal_log.json` in the data folder:
-date, market, scope, horizon, rank, score, price and methodology version. A
-re-run on the same day doesn't log a stock twice. `cache clear` never
-touches this file.
+date, market, scope (the universe and cap tier), horizon, rank, score,
+price, the list's length (`--top`) and methodology version. A re-run on the
+same day doesn't log a stock twice. `cache clear` never touches this file.
+A `--top 0` run lists every stock that clears the filters, but logs only the
+default list (the first 15, at most 3 per sector): a list of the whole scan
+would make the record measure the market, not the picks.
 
-`stockwise picks review [--since 90d] [--horizon long|short]` measures each
-logged pick from the day it was first listed:
+`stockwise picks review [--since 90d] [--horizon long|short] [--top N]`
+measures each logged pick from the day it was first listed (with `--top N`,
+only picks ranked N or better in their list, from the first day they were):
 
 - the return since then (price only; dividends not included)
 - the benchmark's return over the same days: NIFTY 50 (price index) for
   India, the S&P 500 total return for the US
 - the excess return, the share of picks that rose, the share that beat the
-  benchmark, and mean and median figures.
+  benchmark, and mean and median figures; and the same by scope when the
+  window holds lists of more than one scope (an index, a cap tier).
+
+**Picks without a current price** stay in the record, so a delisting can't
+leave only the survivors. A stock with no current quote (delisted, renamed,
+suspended) is measured at its last daily close since it was listed, and the
+benchmark at its close the same day. A stock with no price at all (no
+quote, no daily history) is counted and named as unpriced: it counts in the
+share that rose (and that beat the benchmark) as one that did not, since
+nothing shows it did, and stays out of the mean and median, which need a
+figure. A missing price is never read as a 100% loss.
 
 **Honest limit.** Fundamentals have no point-in-time history. The ROE or
 margin a stock had on a past date isn't available, only today's. So this

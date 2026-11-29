@@ -90,19 +90,24 @@ read an action.
 ## 4. See how past lists did
 
 Every `picks` run appends its list to `signal_log.json` in the data folder
-(date, market, horizon, rank, score, price, methodology version). `picks
-review` measures each logged pick from the day it was first listed:
+(date, market, scope, horizon, rank, score, price, list length, methodology
+version; a `--top 0` run logs only the default list of 15). `picks review`
+measures each logged pick from the day it was first listed:
 
 ```bash
 stockwise picks review                         # long-horizon lists of the last 90 days
 stockwise picks review --horizon short --since 6m
+stockwise picks review --top 15                # only the picks of the default-length list
 stockwise picks review --json
 ```
 
 It prints each pick's return since it was listed, the benchmark's return over
 the same days (`^NSEI` NIFTY 50 price index for India, `^SP500TR` S&P 500
 total return for the US) and the excess return, then a summary line: how many
-rose, how many beat the index, mean and median. Stock returns are price-only
+rose, how many beat the index, mean and median. A pick that no longer has a
+quote (delisted, renamed) is measured at its last close, marked `*`; one with
+no price at all is named as unpriced and counts as one that did not rise, so
+the record never shows only the survivors. Stock returns are price-only
 (excluding dividends). NIFTY 50 (`^NSEI`) is also a price index excluding
 dividends, whereas the US benchmark (`^SP500TR`) is a total-return index that
 includes dividends — so US excess returns compare price-only stock returns

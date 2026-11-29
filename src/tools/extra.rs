@@ -146,22 +146,14 @@ pub(super) async fn run<D: DataSource>(
                 _ => crate::picks::Horizon::Long,
             };
             let client = src.yahoo().await?;
-            let run = crate::picks::run(
-                client,
-                m,
-                universe,
-                cap,
-                floors,
-                horizon,
-                a.usize_or("top", 10),
-            )
-            .await?;
+            let top = a.usize_or("top", 10);
+            let run = crate::picks::run(client, m, universe, cap, floors, horizon, top).await?;
             // Logged like `stockwise picks`, so the track record (picks_review,
             // stockwise://picks/latest) counts lists an assistant asked for.
             let scope =
                 crate::commands::cap_scope(universe.map_or(m.label(), |u| u.nse_index()), cap);
             let level = crate::commands::benchmark_level(client, m).await;
-            crate::commands::log_picks(m, &scope, horizon, &run.picks, level);
+            crate::commands::log_picks(m, &scope, horizon, top, &run.picks, level);
             Ok(picks_value(&run))
         }
         "picks_review" => {
@@ -171,13 +163,15 @@ pub(super) async fn run<D: DataSource>(
                 Some("short") => crate::picks::Horizon::Short,
                 _ => crate::picks::Horizon::Long,
             };
+            let top = a.i64("top").and_then(|n| usize::try_from(n).ok());
             let review =
-                crate::commands::picks_review_report(src.yahoo().await?, m, since, horizon).await?;
+                crate::commands::picks_review_report(src.yahoo().await?, m, since, horizon, top)
+                    .await?;
             let mut v = serde_json::to_value(review)?;
             v["market"] = json!(m.code());
             v["horizon"] = json!(horizon);
             v["about"] = json!(
-                "Each pick measured from the day it was first listed; price return, dividends not included. Past lists do not predict future ones."
+                "Each pick measured from the day it was first listed; price return, dividends not included. A pick without a current quote is measured at its last close (last_close_on); one without any price is listed in unpriced and counts as not risen in hit_rate and beat_rate. Past lists do not predict future ones."
             );
             Ok(v)
         }

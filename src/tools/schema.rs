@@ -213,7 +213,11 @@ fn review() -> Value {
                         ("benchmark_pct", num()),
                         ("excess_pct", num()),
                     ],
-                    &[("currency", nullable("string"))],
+                    &[
+                        ("currency", nullable("string")),
+                        ("scope", string()),
+                        ("last_close_on", nullable("string")),
+                    ],
                 )),
             ),
             ("unpriced", strings()),
@@ -229,6 +233,23 @@ fn review() -> Value {
             ("benchmark", nullable("string")),
             ("market", string()),
             ("horizon", one_of(&["long", "short"])),
+            ("top", nullable("integer")),
+            ("picks", int()),
+            ("unverified", strings()),
+            (
+                "scopes",
+                arr(obj(
+                    &[
+                        ("scope", string()),
+                        ("picks", int()),
+                        ("unpriced", int()),
+                        ("hit_rate", num()),
+                        ("mean_return", num()),
+                        ("median_return", num()),
+                    ],
+                    &[],
+                )),
+            ),
         ],
     )
 }
