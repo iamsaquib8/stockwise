@@ -1415,11 +1415,18 @@ pub async fn cmd_deep(symbol: &str, period: &str, market: Market, json: bool) ->
         // Risk
         print_section("Risk Profile");
         let rc = chart.return_closes();
-        if let Some(vol) = technical::annualized_volatility(&rc) {
+        // Daily bars a year for this symbol (365 for a coin) and the
+        // risk-free rate of its currency, as `risk`.
+        let ppy = crate::backtest::engine::bars_per_year([resolved.as_str()]);
+        let rf = risk_free(cur);
+        if let Some(vol) = technical::annualized_volatility_with(&rc, ppy) {
             print_kv("Annualized Vol", &format!("{:.1}%", vol * 100.0));
         }
-        if let Some(sharpe) = technical::sharpe_ratio(&rc, 0.05) {
-            print_kv("Sharpe Ratio", &format!("{:.2}", sharpe));
+        if let Some(sharpe) = technical::sharpe_ratio_with(&rc, rf, ppy) {
+            print_kv(
+                "Sharpe Ratio",
+                &format!("{:.2} (risk-free {})", sharpe, risk_free_words(cur)),
+            );
         }
         if let Some((mdd, _, _)) = technical::max_drawdown(&rc) {
             print_kv(

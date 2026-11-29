@@ -17,8 +17,6 @@ use crate::tax::Country;
 use chrono::NaiveDate;
 use serde::Serialize;
 
-/// Trading sessions in a year, for annualising daily figures.
-const YEAR: f64 = 252.0;
 /// A sector above this share of the portfolio is noted.
 pub const SECTOR_LIMIT_PCT: f64 = 30.0;
 /// Lots turning long-term within this many days are noted.
@@ -418,14 +416,30 @@ fn returns(closes: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-fn volatility(rets: &[f64]) -> Option<f64> {
-    if rets.len() + 1 < MIN_CLOSES {
+/// Annualised volatility (percent) of returns taken `per_year` times a year.
+fn volatility(rets: &[f64], per_year: f64) -> Option<f64> {
+    if rets.len() + 1 < MIN_CLOSES || !per_year.is_finite() || per_year <= 0.0 {
         return None;
     }
     let n = rets.len() as f64;
     let mean = rets.iter().sum::<f64>() / n;
     let var = rets.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (n - 1.0);
-    Some(var.sqrt() * YEAR.sqrt() * 100.0)
+    Some(var.sqrt() * per_year.sqrt() * 100.0)
+}
+
+/// Daily closes a year for one holding: 252 sessions for a stock, every
+/// day for a coin (the backtest engine's table).
+fn closes_per_year(symbol: &str) -> f64 {
+    crate::backtest::engine::bars_per_year([symbol])
+}
+
+/// Steps a year of a dated index, as observed: its returns over the years
+/// its dates span. One market's sessions give about 250, a coin's every
+/// day 365, Indian and US holdings together the union of both calendars.
+fn steps_per_year(index: &[(NaiveDate, f64)]) -> Option<f64> {
+    let (first, last) = (index.first()?.0, index.last()?.0);
+    let days = (last - first).num_days();
+    (days > 0).then(|| (index.len() - 1) as f64 * 365.0 / days as f64)
 }
 
 /// Largest fall from a running peak, percent (positive).
@@ -562,7 +576,7 @@ fn position(p: &PositionInput, ctx: &Context, total_base: f64) -> Position {
             }
             _ => None,
         },
-        volatility_pct: volatility(&returns(closes)),
+        volatility_pct: volatility(&returns(closes), closes_per_year(&p.symbol)),
         from_high_pct: year_high
             .zip(closes.last())
             .filter(|(h, _)| *h > 0.0)
@@ -672,7 +686,9 @@ fn risk(inputs: &[PositionInput], positions: &[Position], ctx: &Context, total: 
     Risk {
         coverage_pct: pct(covered, total),
         sessions: index.len(),
-        volatility_pct: volatility(&returns(&values)),
+        // Annualised over the index's own calendar: a coin's weekend days
+        // are steps too.
+        volatility_pct: steps_per_year(&index).and_then(|n| volatility(&returns(&values), n)),
         max_drawdown_pct: max_drawdown(&values),
         beta: beta(&index, &ctx.benchmark_closes),
         benchmark: ctx.benchmark_name.clone(),
@@ -1183,6 +1199,28 @@ mod tests {
         let v: Vec<f64> = idx.iter().map(|(_, v)| *v).collect();
         assert!((v[4] - 110.0).abs() < 1e-9, "{idx:?}");
         assert!((v[5] - 121.0).abs() < 1e-9, "{idx:?}");
+    }
+
+    #[test]
+    fn a_coin_is_annualised_over_every_day_of_the_year() {
+        // The same daily moves: a stock's 252 sessions a year, a coin's 365
+        // days. A portfolio of the coin alone trades every day too.
+        let moves: Vec<f64> = (0..120)
+            .map(|i| 100.0 + (i as f64 * 0.9).sin() * 4.0 + i as f64 * 0.1)
+            .collect();
+        let mut stock = holding("X.NS", 1.0, 100.0, 100.0);
+        stock.closes = dated(moves.clone());
+        let mut coin = holding("BTC-INR", 1.0, 100.0, 100.0);
+        coin.closes = dated(moves);
+        let a = analyze(&[stock], &ctx());
+        let b = analyze(&[coin], &ctx());
+        let (s, c) = (
+            a.positions[0].volatility_pct.unwrap(),
+            b.positions[0].volatility_pct.unwrap(),
+        );
+        assert!((c / s - (365.0_f64 / 252.0).sqrt()).abs() < 1e-9, "{s} {c}");
+        let portfolio = b.risk.volatility_pct.unwrap();
+        assert!((portfolio - c).abs() < 1e-6, "{portfolio} {c}");
     }
 
     #[test]
