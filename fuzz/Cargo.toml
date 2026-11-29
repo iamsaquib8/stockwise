@@ -1,0 +1,75 @@
+# Fuzz targets for the parsers that read files users download from brokers and
+# registrars. Needs nightly and cargo-fuzz; see "Fuzzing" in CONTRIBUTING.md.
+#
+#   cargo +nightly fuzz run xlsx_read_all_sheets -- -max_total_time=60
+#
+# Not part of the published crate (`exclude` in ../Cargo.toml) and not a member
+# of its workspace, so `cargo build` and `cargo test` at the top never see it.
+[package]
+name = "stockwise-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+# What the parsers compiled from ../src need (see src/lib.rs). Keep these in
+# step with ../Cargo.toml.
+anyhow = "1"
+chrono = "0.4"
+flate2 = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+
+[lib]
+name = "stockwise_fuzz"
+path = "src/lib.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "xlsx_read_all_sheets"
+path = "fuzz_targets/xlsx_read_all_sheets.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "import_parse_cas"
+path = "fuzz_targets/import_parse_cas.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "import_parse_groww"
+path = "fuzz_targets/import_parse_groww.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "import_parse_upstox"
+path = "fuzz_targets/import_parse_upstox.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "strategy_parse"
+path = "fuzz_targets/strategy_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "trade_date"
+path = "fuzz_targets/trade_date.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

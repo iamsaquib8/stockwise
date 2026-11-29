@@ -54,7 +54,8 @@ src/
     tax_season.rs    tax reconcile, tax income, tax foreign, tax export --schedule / --audit-pack, tax advance
     holdings.rs      watch, alert, import (Kite, INDmoney, generic CSV and .xlsx, tradebooks), export,
                      wealth, harvest, tax, divcal, pcorr
-    imports.rs       Groww / Upstox and CAS (casparser JSON/CSV) import parsers
+    imports.rs       Groww / Upstox and CAS (casparser JSON/CSV) imports; the parsers and the
+                     CSV helpers are in imports/parse.rs (no crate dependencies, fuzzed)
     casbridge.rs     import cas FILE.pdf through casparser
     alerting.rs      alert watch loop, notify status / test
     trade.rs         live orders for every broker: place_live_order (validation, preview, cap, confirmation)
@@ -141,8 +142,9 @@ src/
   ipo_log.rs         IPO verdict log (`ipo_signal_log.json`) and `ipo review`
   ipo_fallback.rs    BSE public-issue data filling NSE IPO gaps field by field, with provenance
   technical.rs       Indicators and statistics (SMA, EMA, RSI, MACD, BB, ATR, VWAP, OBV, VaR, Sharpe, XIRR)
-  backtest/          Backtesting engine (docs/backtesting.md): rules.rs, indicators.rs, costs.rs,
-                     engine.rs, walkforward.rs, stats.rs, regression.rs, plugin.rs (WASM, `wasm-plugins`)
+  backtest/          Backtesting engine (docs/backtesting.md): rules.rs (rules/expr.rs: the condition
+                     parser), indicators.rs, costs.rs, engine.rs, walkforward.rs, stats.rs,
+                     regression.rs, plugin.rs (WASM, `wasm-plugins`)
   intraday.rs, longterm.rs  Intraday signal scanner and sizing; long-term scores and Monte Carlo
   daemon.rs, daemon_status.rs  Paper-trading daemon state; its status for /metrics
   simulator.rs       Paper-trading sessions, costs, track record
@@ -172,6 +174,7 @@ src/
   watchlist.rs, wealth.rs  Data models persisted via store.rs
   testutil.rs        Mock HTTP server for tests
   fixtures/          Parser fixtures (exchange pages, XBRL, broker tax P&L files)
+fuzz/                Fuzz targets for the parsers of user files (a separate crate; see CONTRIBUTING.md)
 ```
 
 Adding a command: define it in `Commands` in `main.rs` (and in the `GROUPS`

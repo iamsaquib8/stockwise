@@ -1,0 +1,7 @@
+target
+artifacts
+coverage
+# libFuzzer adds every new input it finds to corpus/<target>/. Only the seed-*
+# files are tracked.
+corpus/*/*
+!corpus/*/seed-*
