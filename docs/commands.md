@@ -1316,7 +1316,10 @@ two lots — 100 @ ₹1,000 and 100 @ ₹0 — and selling 100 at ₹600 records
 ₹40,000 loss on the older lot. A real split, and any split of a non-Indian
 stock, still multiplies the lots. When NSE cannot be reached, splits are
 applied as splits and the output says so: check any bonus lots among them
-against your tax statement.
+against your tax statement. Until `--apply` is run, `portfolio`, `analyze`,
+`checkup`, `tax`, `harvest`, `rebalance` and `portfolio target drift` count a
+split or bonus Yahoo already reports on a copy of the lots (a bonus as a split,
+so its shares keep the older lots' dates) and print "split pending".
 
 Indian demergers come from a table in StockWise, not Yahoo: Reliance → Jio
 Financial Services (record date 20 Jul 2023, 1 for 1, 4.68% of cost), ITC →

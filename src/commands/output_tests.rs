@@ -1268,6 +1268,53 @@ async fn harvest_counts_the_sale_of_a_fund_no_longer_held() {
     assert_eq!(old.ltcg_exemption_remaining, 125_000.0);
 }
 
+#[tokio::test]
+async fn harvest_counts_a_split_the_lots_have_not_taken_yet() {
+    use crate::views::fixtures::Fixture;
+    // 100 TCS at 3,000 (2023); a 2:1 split went ex on 2026-10-01 and is not
+    // applied to the lot. At 1,550 the 200 shares are a gain of 10,000, not
+    // a 1,45,000 loss on 100.
+    let p = lots(&[("TCS.NS", 100.0, 3000.0, "2023-01-02")]);
+    let mut src = Fixture::default();
+    src.quotes = vec![crate::views::fixtures::quote(
+        "TCS.NS",
+        Some(1550.0),
+        0.0,
+        "INR",
+    )];
+    src.splits = vec![(
+        "TCS.NS".into(),
+        vec![crate::portfolio::Split::new("2026-10-01", 2.0, 1.0)],
+    )];
+    let (h, _) = super::holdings::harvest_summary(&src, &p, Market::In, day("2026-11-01"))
+        .await
+        .unwrap();
+    assert!(h.loss_candidates.is_empty(), "{:?}", h.loss_candidates);
+    assert_eq!(h.total_lt_loss_harvestable, 0.0);
+    assert!(
+        h.notes.iter().any(|n| n.contains("TCS.NS split pending")),
+        "{:?}",
+        h.notes
+    );
+
+    // A price from before the ex-date is still in the old share count: the
+    // lot is valued as recorded, so its real loss is offered.
+    src.quotes[0].regular_market_price = Some(2900.0);
+    src.quotes[0].regular_market_time = Some(
+        day("2026-09-30")
+            .and_hms_opt(10, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp(),
+    );
+    let (h, _) = super::holdings::harvest_summary(&src, &p, Market::In, day("2026-11-01"))
+        .await
+        .unwrap();
+    assert_eq!(h.loss_candidates.len(), 1);
+    assert_eq!(h.loss_candidates[0].shares, 100.0);
+    assert_eq!(h.total_lt_loss_harvestable, 10_000.0);
+}
+
 #[test]
 fn tax_advance_for_an_old_year_uses_that_years_rate() {
     // Bought 2023-05-01 at 100, sold 2023-08-10 at 200: STCG ₹1,00,000 before
