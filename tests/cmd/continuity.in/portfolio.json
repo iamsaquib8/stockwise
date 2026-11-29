@@ -1,0 +1,23 @@
+{
+  "version": 2,
+  "holdings": [
+    {
+      "symbol": "AAPL",
+      "shares": 6.0,
+      "avg_cost": 150.0,
+      "added_at": "2023-01-10",
+      "lots": [
+        { "qty": 6.0, "price": 150.0, "date": "2023-01-10", "source": "manual" }
+      ]
+    },
+    {
+      "symbol": "TCS.NS",
+      "shares": 6.0,
+      "avg_cost": 3000.0,
+      "added_at": "2024-01-15",
+      "lots": [
+        { "qty": 6.0, "price": 3000.0, "date": "2024-01-15", "source": "manual" }
+      ]
+    }
+  ]
+}
