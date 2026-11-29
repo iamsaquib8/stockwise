@@ -1373,6 +1373,42 @@ async fn harvest_counts_a_split_the_lots_have_not_taken_yet() {
 }
 
 #[tokio::test]
+async fn a_planned_sell_takes_the_lots_portfolio_sell_records() {
+    // 100 TCS since 2023 and 50 bought on the plan day, one account: the
+    // recorded sale nets the day's buy first (intraday), so the plan's lots
+    // and gain must be that buy's too.
+    let mut p = Portfolio::default();
+    p.add_lot("TCS.NS", Lot::new(100.0, 3000.0, "2023-01-02", "manual"));
+    p.add_lot("TCS.NS", Lot::new(50.0, 4000.0, "2026-11-02", "manual"));
+    let mut src = crate::views::fixtures::Fixture::default();
+    src.quotes = vec![crate::views::fixtures::quote(
+        "TCS.NS",
+        Some(4050.0),
+        0.0,
+        "INR",
+    )];
+    let args = super::portfolio::RebalanceArgs {
+        raise: Some(80_000.0),
+        ..Default::default()
+    };
+    let (plan, _) =
+        super::portfolio::rebalance_plan_on(&src, &p, &args, Market::In, None, day("2026-11-02"))
+            .await
+            .unwrap();
+    let tcs = plan.items.iter().find(|i| i.symbol == "TCS.NS").unwrap();
+    assert!(tcs.diff_shares > 0.0 && tcs.diff_shares <= 50.0);
+    assert_eq!(tcs.lots[0].lot_no, 2, "{:?}", tcs.lots);
+    let planned: f64 = tcs.lots.iter().map(|l| l.gain).sum();
+    let mut q = p.clone();
+    let sales = q
+        .sell_fifo("TCS.NS", tcs.diff_shares, 4050.0, "2026-11-02", "manual")
+        .unwrap();
+    let recorded: f64 = sales.iter().map(|s| s.gain()).sum();
+    assert!((planned - recorded).abs() < 1e-6, "{planned} vs {recorded}");
+    assert!(sales.iter().all(|s| s.intraday));
+}
+
+#[tokio::test]
 async fn the_rebalance_tax_baseline_counts_a_pending_demerger_in_this_years_sales() {
     // RELIANCE held through the Jio Financial demerger (record date
     // 2023-07-20, 4.68% of the cost to the new company) not applied yet; 10
