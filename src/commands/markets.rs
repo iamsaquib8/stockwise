@@ -2070,14 +2070,19 @@ pub(crate) fn log_picks(
     }
 }
 
-/// Shares one share listed on `since` became through splits and bonus
-/// issues after that date; `None` when Yahoo's actions could not be read,
-/// or when one of them is malformed (a split that can't be applied must not
-/// read as "no split" and show a false loss).
-async fn split_factor(client: &YahooClient, symbol: &str, since: chrono::NaiveDate) -> Option<f64> {
+/// The splits and bonus issues of `symbol` after `since`, as (date, shares
+/// per share); `None` when Yahoo's actions could not be read, or when one
+/// of them is malformed (a split that can't be applied must not read as "no
+/// split" and show a false loss). Each listing of the stock counts the ones
+/// after its own date.
+async fn split_events(
+    client: &YahooClient,
+    symbol: &str,
+    since: chrono::NaiveDate,
+) -> Option<crate::picks_log::Splits> {
     let start = since.and_hms_opt(0, 0, 0)?.and_utc().timestamp();
     let events = client.get_corporate_actions(symbol, start).await.ok()?;
-    let mut factor = 1.0;
+    let mut out = Vec::new();
     for s in events.splits.values() {
         let day = chrono::DateTime::from_timestamp(s.date, 0)?.date_naive();
         if day <= since {
@@ -2086,9 +2091,9 @@ async fn split_factor(client: &YahooClient, symbol: &str, since: chrono::NaiveDa
         if !(s.numerator > 0.0 && s.denominator > 0.0) {
             return None;
         }
-        factor *= s.numerator / s.denominator;
+        out.push((day, s.numerator / s.denominator));
     }
-    Some(factor)
+    Some(out)
 }
 
 /// The last daily close of `symbol` on or after `since`, with its date:
@@ -2177,14 +2182,15 @@ pub(crate) async fn picks_review_report(
     // MCP handler that calls this.
     let jobs: Vec<(String, chrono::NaiveDate)> =
         first.iter().map(|(s, d)| (s.clone(), *d)).collect();
-    let splits: std::collections::HashMap<String, Option<f64>> = futures_util::stream::iter(jobs)
-        .map(|(sym, date): (String, chrono::NaiveDate)| async move {
-            let f = split_factor(client, &sym, date).await;
-            (sym, f)
-        })
-        .buffer_unordered(6)
-        .collect()
-        .await;
+    let splits: std::collections::HashMap<String, Option<crate::picks_log::Splits>> =
+        futures_util::stream::iter(jobs)
+            .map(|(sym, date): (String, chrono::NaiveDate)| async move {
+                let f = split_events(client, &sym, date).await;
+                (sym, f)
+            })
+            .buffer_unordered(6)
+            .collect()
+            .await;
     // A pick without a current quote (delisted, renamed, suspended) is
     // measured at its last daily close since it was listed, when Yahoo still
     // has its history; dropping it would leave only the survivors.

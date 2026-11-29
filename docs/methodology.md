@@ -599,7 +599,10 @@ only picks ranked N or better in their list, from the first day they were):
   India, the S&P 500 total return for the US
 - the excess return, the share of picks that rose, the share that beat the
   benchmark, and mean and median figures; and the same by scope when the
-  window holds lists of more than one scope (an index, a cap tier).
+  window holds lists of more than one scope (an index, a cap tier). The
+  totals count a stock once, from its first listing in any scope; a stock
+  listed in two scopes counts in each scope's figures, from its first
+  listing there (its price then, and the splits since).
 
 **Picks without a current price** stay in the record, so a delisting can't
 leave only the survivors. A stock with no current quote (delisted, renamed,
