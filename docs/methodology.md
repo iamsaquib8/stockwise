@@ -256,8 +256,10 @@ NO CALL is always low confidence.
 - **Action columns.** The Action columns of `portfolio`, `checkup`, `today`,
   `hot` and the digest fetch no price history. They use the daily bars
   already cached by an earlier `portfolio review`, `history` or the worker
-  (at least 30 sessions, the newest within 10 days, and within 25% of the
-  quote), so they apply the same ATR and 20-day rules as `portfolio review`.
+  (at least 30 sessions, the newest within 10 days, within 25% of the quote,
+  and on the quote's share basis: their 50- or 200-day average within 3% of
+  the quote's own, so bars from before an unrecorded split are never mixed
+  in), so they apply the same ATR and 20-day rules as `portfolio review`.
   With none cached, the invalidation price is the quote's 200-day average
   alone; run `portfolio review` to fill the cache.
 - **Auditor flags** come from filing titles, which only the single-stock views
@@ -344,7 +346,9 @@ peers named in the RHP are quoted live (Yahoo).
 GMP is unofficial press chatter read from headlines by pattern; it is never
 a model input, only this red flag, and only when two headlines agree: the
 median of the headlines' figures is negative and at least two of them are
-negative. One negative headline next to a positive one (−6% and +2%, median
+negative. Each headline gives one figure, in percent of the upper band (a
+rupee figure divided by the band), kept unrounded until the gate is
+checked. One negative headline next to a positive one (−6% and +2%, median
 −2%) is not a red flag.
 
 ### 4. The listing-day model

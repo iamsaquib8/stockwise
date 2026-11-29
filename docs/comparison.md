@@ -18,11 +18,6 @@ Key: ✓ yes · ◐ partly · ✗ no
 | US and global stocks | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ◐ |
 | Indian mutual funds (AMFI) | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | Indian capital-gains tax, ITR-style export | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
-
-[casparser](https://github.com/codereverser/casparser), not in the table
-because it does one job, also computes capital gains from mutual-fund CAS
-statements in a Schedule 112A layout; see
-[Other tools for Indian investors](#other-tools-for-indian-investors).
 | Portfolio with lots and XIRR | ✓ | ✗ | ◐ | ✓ | ✓ | ✓ | ✗ | ✗ |
 | Option chains, greeks, payoff | ✓ NSE, BSE, US | ✓ US | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ |
 | Backtesting with Indian costs | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ◐ crypto | ◐ |
@@ -31,6 +26,11 @@ statements in a Schedule 112A layout; see
 | Scripting (`--json`, REST) | ✓ | ✓ | ✗ | ◐ | ◐ | ✗ | ✓ | ✓ |
 | No account or API key needed | ✓ | ◐ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ |
 | Single binary, no runtime | ✓ | ✗ | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ |
+
+[casparser](https://github.com/codereverser/casparser), not in the table
+because it does one job, also computes capital gains from mutual-fund CAS
+statements in a Schedule 112A layout; see
+[Other tools for Indian investors](#other-tools-for-indian-investors).
 
 ## Web and app platforms
 

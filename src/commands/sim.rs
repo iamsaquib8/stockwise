@@ -696,8 +696,7 @@ pub fn cmd_sim_history(market: Market, fmt: Format) -> Result<()> {
     }
 
     print_section("Paper Record Rating");
-    if let Some(level) = sim_confidence(&stats) {
-        let line = rating_line(level, stats.distinct_days, stats.total_trades as usize);
+    if let Some((level, line)) = rated_line(&stats) {
         let conf = match level {
             "high" => line.green().bold().to_string(),
             "moderate" => line.yellow().to_string(),
@@ -716,6 +715,17 @@ pub fn cmd_sim_history(market: Market, fmt: Format) -> Result<()> {
     }
     println!();
     Ok(())
+}
+
+/// The rating and its line, when the record is long enough to rate. The
+/// line counts settled sessions, not dates: two sessions can share a date.
+fn rated_line(stats: &crate::simulator::SimStats) -> Option<(&'static str, String)> {
+    sim_confidence(stats).map(|level| {
+        (
+            level,
+            rating_line(level, stats.total_days, stats.total_trades as usize),
+        )
+    })
 }
 
 /// The paper-record rating, with the record it rests on. It describes the
@@ -1156,6 +1166,21 @@ mod tests {
         let json = sim_history_json(&h, Market::In, &stats);
         assert_eq!(json["stats"]["days"], 20);
         assert_eq!(json["stats"]["distinct_days"], 1);
+
+        // 19 more dates with two sessions each: rated, and the line counts
+        // the 58 settled sessions, not the 20 dates.
+        let base = h.sessions[0].clone();
+        for d in 1..20 {
+            for _ in 0..2 {
+                let mut s = base.clone();
+                s.date = format!("2026-10-{d:02}");
+                h.sessions.push(s);
+            }
+        }
+        let stats = h.stats("IN");
+        assert_eq!((stats.total_days, stats.distinct_days), (58, 20));
+        let (_, line) = rated_line(&stats).expect("rated");
+        assert!(line.contains("(58 sessions, 116 trades)"), "{line}");
     }
 
     fn open_trade(symbol: &str) -> SimTrade {
