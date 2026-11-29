@@ -298,10 +298,16 @@ fn daily_series(
         v.truncate(keep);
     }
     s.dates.truncate(keep);
-    let fresh = s
-        .dates
-        .last()
-        .is_some_and(|d| (today - *d).num_days() <= 10);
+    // The newest cached bar must be the last session before today, the one
+    // whose close the quote gives: a cache a session or more behind cannot
+    // show its basis, whatever its closes happen to equal.
+    let last_session = match market {
+        Some(m) => (1..=14)
+            .map(|k| today - chrono::Duration::days(k))
+            .find(|d| crate::clock::hours(m, *d).is_some()),
+        None => Some(today - chrono::Duration::days(1)),
+    };
+    let fresh = s.dates.last().copied() == last_session && last_session.is_some();
     // Proof the cache is on the quote's basis: its newest close (the last
     // session before today) is that session's close in the quote, to 0.01%.
     // Once today's session has opened that is the previous close; before it
@@ -1008,6 +1014,22 @@ mod tests {
         };
         assert!(
             daily_series("TCS.NS", &bars, no_prev, ist(11, 0))
+                .close
+                .is_empty()
+        );
+        // One session behind after a 1:40 bonus: 60 old closes at 102.50 end
+        // two days ago; the post-bonus close yesterday happens to be 102.50
+        // too and the quote's 50-day average is 100.05. The newest bar is not
+        // yesterday's session, so the closes prove nothing: not used.
+        let behind_stale: Vec<_> = (2..=61).rev().map(|d| bar(d, 102.5)).collect();
+        let coincide = QuoteBasis {
+            price: Some(103.0),
+            prev_close: Some(102.5),
+            sma50: Some(100.05),
+            sma200: None,
+        };
+        assert!(
+            daily_series("TCS.NS", &behind_stale, coincide, ist(11, 0))
                 .close
                 .is_empty()
         );
