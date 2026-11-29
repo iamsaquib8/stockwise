@@ -256,10 +256,11 @@ NO CALL is always low confidence.
 - **Action columns.** The Action columns of `portfolio`, `checkup`, `today`,
   `hot` and the digest fetch no price history. They use the daily bars
   already cached by an earlier `portfolio review`, `history` or the worker
-  (at least 30 sessions, the newest within 10 days, within 25% of the quote,
-  and on the quote's share basis: their 50- or 200-day average within 3% of
-  the quote's own, so bars from before an unrecorded split are never mixed
-  in), so they apply the same ATR and 20-day rules as `portfolio review`.
+  (at least 30 sessions, on the quote's share basis: the newest cached close
+  is the quote's last price or previous close, and the cached 50- or 200-day
+  average is within 3% of the quote's own, so bars from before a split or
+  bonus are never used), so they apply the same ATR and 20-day rules as
+  `portfolio review`.
   With none cached, the invalidation price is the quote's 200-day average
   alone; run `portfolio review` to fill the cache.
 - **Auditor flags** come from filing titles, which only the single-stock views
