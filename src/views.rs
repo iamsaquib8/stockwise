@@ -942,6 +942,7 @@ pub mod fixtures {
                 currency: Some(currency.to_string()),
                 exchange_name: None,
                 gmtoffset: None,
+                regular_market_time: None,
                 data_source: None,
                 warnings: Vec::new(),
             }),

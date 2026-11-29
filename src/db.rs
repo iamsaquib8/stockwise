@@ -919,13 +919,16 @@ impl CacheDb {
             })?
             .collect::<rusqlite::Result<_>>()?
         };
-        let restated = old.iter().any(|(ts, close)| {
-            bars.iter().find(|b| b.ts == *ts).is_some_and(|b| {
-                close.is_some_and(|o| {
-                    b.close > 0.0 && o > 0.0 && (o / b.close - 1.0).abs() > RESTATED
+        // Only completed daily bars restate a history: an intraday bar's
+        // close changes while its session trades, which is not a re-basing.
+        let restated = interval == "1d"
+            && old.iter().any(|(ts, close)| {
+                bars.iter().find(|b| b.ts == *ts).is_some_and(|b| {
+                    close.is_some_and(|o| {
+                        b.close > 0.0 && o > 0.0 && (o / b.close - 1.0).abs() > RESTATED
+                    })
                 })
-            })
-        });
+            });
         // Daily bars with no date in common with the cache cannot show that
         // both are on one basis (a bonus between them leaves no trace), so
         // the fetch replaces the cache rather than joining it. Intraday bars

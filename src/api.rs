@@ -174,26 +174,39 @@ fn chart_from_bars(symbol: &str, bars: &[crate::db::Bar]) -> ChartData {
     }
 }
 
-/// The bars safe to keep: daily bars of sessions before the exchange's
-/// current session date only. Today's bar is never cached, even after the
-/// close: the chart may be a response fetched before the close and reused
-/// from the HTTP cache, and nothing in it proves its high, low and volume are
-/// final. It is cached by the first fetch on a later day, when it is.
+/// How old a cached chart response can be: the longest an HTTP response is
+/// kept and reused.
+const MAX_RESPONSE_AGE: chrono::Duration = chrono::Duration::hours(1);
+
+/// The bars safe to keep: daily bars of sessions before the session date in
+/// force when the response's data was observed. Each bar is dated in the
+/// exchange's own time zone (a 10:00 AEDT open is the previous UTC day).
+/// "Observed" is the response's last trade time (`regularMarketTime`), or,
+/// without one, an hour before `now`, the oldest a reused response can be:
+/// a response fetched before a session ended never stores that session's
+/// bar, even when it is read from the cache after the date has changed.
+/// Today's bar is never cached; the first fetch on a later day stores it.
 fn finished_bars(
     symbol: &str,
     interval: &str,
     mut bars: Vec<crate::db::Bar>,
+    observed: Option<i64>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<crate::db::Bar> {
     if interval != "1d" {
         return bars;
     }
-    let today = crate::alerts::alert_market(symbol)
-        .map(|m| crate::clock::session_date(m, now))
-        .unwrap_or_else(|| now.date_naive());
-    bars.retain(|b| {
-        chrono::DateTime::from_timestamp(b.ts, 0).is_some_and(|t| t.date_naive() < today)
-    });
+    let seen = observed
+        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+        .filter(|t| *t <= now)
+        .unwrap_or(now - MAX_RESPONSE_AGE);
+    let market = crate::alerts::alert_market(symbol);
+    let date_of = |t: chrono::DateTime<chrono::Utc>| match market {
+        Some(m) => crate::clock::session_date(m, t),
+        None => t.date_naive(),
+    };
+    let today = date_of(seen);
+    bars.retain(|b| chrono::DateTime::from_timestamp(b.ts, 0).is_some_and(|t| date_of(t) < today));
     bars
 }
 
@@ -938,6 +951,10 @@ pub struct ChartMeta {
     /// Seconds east of UTC for the exchange's time zone, to date its bars.
     #[serde(default)]
     pub gmtoffset: Option<i64>,
+    /// Unix time of the last trade the response describes: when its data
+    /// was observed, however long the response was then cached.
+    #[serde(rename = "regularMarketTime", default)]
+    pub regular_market_time: Option<i64>,
     /// The backup source that served the bars when Yahoo could not
     /// (`providers::router`); `None` for Yahoo and a configured provider.
     #[serde(skip)]
@@ -2240,7 +2257,14 @@ impl YahooClient {
         let Some(l2) = self.cache.lock().await.l2() else {
             return;
         };
-        let bars = finished_bars(symbol, interval, bars_of(chart), chrono::Utc::now());
+        let observed = chart.meta.as_ref().and_then(|m| m.regular_market_time);
+        let bars = finished_bars(
+            symbol,
+            interval,
+            bars_of(chart),
+            observed,
+            chrono::Utc::now(),
+        );
         if bars.is_empty() {
             return;
         }
@@ -2683,10 +2707,10 @@ mod tests {
     #[test]
     fn a_daily_bar_is_cached_only_on_a_later_day() {
         let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
-        let ist = |h: u32| {
+        let ist = |d: chrono::NaiveDate, h: u32| {
             crate::clock::at(
                 crate::market::Market::In,
-                day,
+                d,
                 chrono::NaiveTime::from_hms_opt(h, 0, 0).unwrap(),
             )
         };
@@ -2698,28 +2722,58 @@ mod tests {
             close: 1.0,
             volume: 1.0,
         };
+        let next = day + chrono::Duration::days(1);
         let bars = vec![bar(day - chrono::Duration::days(1)), bar(day)];
+        let keep =
+            |obs: Option<i64>, now| finished_bars("TCS.NS", "1d", bars.clone(), obs, now).len();
+        // During and after the session, today's bar is not cached.
+        assert_eq!(keep(Some(ist(day, 11).timestamp()), ist(day, 11)), 1);
+        assert_eq!(keep(Some(ist(day, 16).timestamp()), ist(day, 16)), 1);
+        // A response observed at 11:00 and read from the cache the next
+        // morning still holds today's unfinished bar: not cached.
+        assert_eq!(keep(Some(ist(day, 11).timestamp()), ist(next, 8)), 1);
+        // Observed the next morning: the bar is final.
+        assert_eq!(keep(Some(ist(next, 8).timestamp()), ist(next, 8)), 2);
+        // No observation time: an hour before now stands in.
+        assert_eq!(keep(None, ist(next, 0) + chrono::Duration::minutes(30)), 1);
+        assert_eq!(keep(None, ist(next, 8)), 2);
+        // Crypto at the UTC date line: a 23:59 response reused at 00:01.
+        let utc = |d: chrono::NaiveDate, h: u32, m: u32| d.and_hms_opt(h, m, 0).unwrap().and_utc();
+        let coin = vec![bar(day)];
+        let late = utc(day, 23, 59);
+        assert!(
+            finished_bars(
+                "BTC-USD",
+                "1d",
+                coin.clone(),
+                Some(late.timestamp()),
+                utc(next, 0, 1)
+            )
+            .is_empty()
+        );
+        assert!(finished_bars("BTC-USD", "1d", coin.clone(), None, utc(next, 0, 1)).is_empty());
         assert_eq!(
-            finished_bars("TCS.NS", "1d", bars.clone(), ist(11)).len(),
+            finished_bars("BTC-USD", "1d", coin, None, utc(next, 1, 30)).len(),
             1
         );
-        // After the close too: the chart may be a pre-close response reused
-        // from the HTTP cache, so today's bar waits for a later day's fetch.
+        // A Sydney session opening at 10:00 AEDT is stamped on the previous
+        // UTC day; it is dated by its local day and kept out while it trades.
+        let sydney_open = chrono::NaiveDate::from_ymd_opt(2026, 11, 26)
+            .unwrap()
+            .and_hms_opt(23, 0, 0)
+            .unwrap()
+            .and_utc();
+        let ax = vec![crate::db::Bar {
+            ts: sydney_open.timestamp(),
+            ..bar(day)
+        }];
+        let during = sydney_open + chrono::Duration::hours(2);
+        assert!(finished_bars("BHP.AX", "1d", ax, Some(during.timestamp()), during).is_empty());
+        // Intraday bars are stored as they come.
         assert_eq!(
-            finished_bars("TCS.NS", "1d", bars.clone(), ist(16)).len(),
-            1
-        );
-        let next_morning = crate::clock::at(
-            crate::market::Market::In,
-            day + chrono::Duration::days(1),
-            chrono::NaiveTime::from_hms_opt(8, 0, 0).unwrap(),
-        );
-        assert_eq!(
-            finished_bars("TCS.NS", "1d", bars.clone(), next_morning).len(),
+            finished_bars("TCS.NS", "5m", bars, None, ist(day, 11)).len(),
             2
         );
-        // Intraday bars are stored as they come.
-        assert_eq!(finished_bars("TCS.NS", "5m", bars, ist(11)).len(), 2);
     }
 
     #[tokio::test]

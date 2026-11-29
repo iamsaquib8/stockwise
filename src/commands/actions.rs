@@ -614,6 +614,9 @@ pub(crate) async fn review(
     base: Option<&str>,
     horizon: Horizon,
 ) -> Result<Review> {
+    // One clock reading before any quote or chart is fetched: a quote seen
+    // after it can never pass for a close that came before it.
+    let now = chrono::Utc::now();
     let g = super::portfolio_analyze::gather_inputs(src, client, market, base, true).await?;
     let report = super::portfolio_analyze::analysis_report(&g, market);
     let a = &report.analysis;
@@ -692,8 +695,8 @@ pub(crate) async fn review(
             }
             Some(q) => {
                 let (series, next) = bars.get(&p.symbol).cloned().unwrap_or_default();
-                // One clock reading; scored as of the last completed session.
-                let now = chrono::Utc::now();
+                // Scored as of the last completed session at the review's
+                // clock reading.
                 let mut i = action::completed_quote_inputs(q, &series, horizon, today, now)
                     .with_profile(&profile);
                 i.next_earnings = next;
