@@ -14,7 +14,7 @@
 //! uses the ECB reference rate for the day (Frankfurter), which is close to
 //! it but not the same: an estimate to verify with your CA.
 
-use crate::portfolio::Portfolio;
+use crate::portfolio::{Portfolio, Split};
 use chrono::{Datelike, NaiveDate};
 use serde::Serialize;
 
@@ -43,7 +43,12 @@ pub fn country_of(symbol: &str) -> String {
 #[derive(Debug, Clone, PartialEq)]
 struct Piece {
     acquired: NaiveDate,
+    /// Units bought (sold), in the share count of the purchase (sale).
     qty: f64,
+    /// The same units in today's share count, the count daily closes and
+    /// recorded dividends are in: a lot sold before a split is multiplied
+    /// by the splits after its sale. An open lot has taken them already.
+    units_now: f64,
     /// `None` while still held.
     sold: Option<(NaiveDate, f64)>,
     /// Rupees actually paid per unit of the share's currency, when the lot
@@ -121,18 +126,42 @@ impl ScheduleFa {
     }
 }
 
-/// Units of `pieces` held at the end of `day`.
+/// Units of `pieces` held at the end of `day`, in today's share count
+/// ([`Piece::units_now`]).
 fn held_on(pieces: &[Piece], day: NaiveDate) -> f64 {
     pieces
         .iter()
         .filter(|p| p.acquired <= day && p.sold.is_none_or(|(s, _)| s > day))
-        .map(|p| p.qty)
+        .map(|p| p.units_now)
         .sum()
 }
 
 /// Every foreign acquisition in `portfolio`, by (symbol, purchase date):
-/// open lots and sold lots alike.
-fn acquisitions(portfolio: &Portfolio) -> Vec<(String, NaiveDate, f64, Vec<Piece>)> {
+/// open lots and sold lots alike. `splits` are the splits each symbol had
+/// (Yahoo's); those recorded on its lots are added.
+fn acquisitions(
+    portfolio: &Portfolio,
+    splits: &[(String, Vec<Split>)],
+) -> Vec<(String, NaiveDate, f64, Vec<Piece>)> {
+    // The ratio of the splits after `sold` (a sale date): what a share sold
+    // that day is in today's count.
+    let after = |symbol: &str, sold: &str| -> f64 {
+        let mut all = crate::wrap::recorded_splits(portfolio, symbol);
+        for s in splits
+            .iter()
+            .filter(|(sym, _)| sym.eq_ignore_ascii_case(symbol))
+            .flat_map(|(_, v)| v)
+        {
+            if !all.iter().any(|a| a.id() == s.id()) {
+                all.push(s.clone());
+            }
+        }
+        all.iter()
+            .filter(|s| s.date.as_str() > sold)
+            .map(Split::ratio)
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .product()
+    };
     let mut out: Vec<(String, NaiveDate, f64, Vec<Piece>)> = Vec::new();
     let mut add = |sym: &str, acquired: NaiveDate, price: f64, piece: Piece| match out
         .iter_mut()
@@ -153,6 +182,7 @@ fn acquisitions(portfolio: &Portfolio) -> Vec<(String, NaiveDate, f64, Vec<Piece
                 Piece {
                     acquired,
                     qty: l.qty,
+                    units_now: l.qty,
                     sold: None,
                     paid_rate: inr_rate(l.fx_currency.as_deref(), l.fx_rate),
                 },
@@ -170,6 +200,7 @@ fn acquisitions(portfolio: &Portfolio) -> Vec<(String, NaiveDate, f64, Vec<Piece
             Piece {
                 acquired,
                 qty: s.qty,
+                units_now: s.qty * after(&s.symbol, &s.sell_date),
                 sold: Some((sold, s.sell_price)),
                 paid_rate: inr_rate(s.fx_currency.as_deref(), s.buy_fx_rate),
             },
@@ -182,11 +213,29 @@ fn acquisitions(portfolio: &Portfolio) -> Vec<(String, NaiveDate, f64, Vec<Piece
 /// Schedule FA Table A3 for `year` (1 Jan – 31 Dec). `closes(symbol)` gives
 /// the daily closes of the year in the share's quote currency, oldest
 /// first; `fx(currency, day)` rupees per unit of a major currency on a day.
+/// Only the splits recorded on the lots are known: see
+/// [`schedule_fa_with_splits`].
 pub fn schedule_fa<'a>(
     portfolio: &Portfolio,
     year: i32,
     closes: impl Fn(&str) -> Option<&'a [(NaiveDate, f64)]>,
     fx: impl Fn(&str, NaiveDate) -> Option<f64>,
+) -> ScheduleFa {
+    schedule_fa_with_splits(portfolio, year, closes, fx, &[])
+}
+
+/// [`schedule_fa`] with the splits of each symbol as Yahoo reports them.
+/// Daily closes are in today's share count (adjusted for every split since),
+/// so a lot sold before a split is valued at its sold quantity times the
+/// splits after the sale: 10 shares sold before a 10:1 split are 100 at
+/// the adjusted close. A split recorded on another lot of the symbol is
+/// known without them; one after every share was sold is not.
+pub fn schedule_fa_with_splits<'a>(
+    portfolio: &Portfolio,
+    year: i32,
+    closes: impl Fn(&str) -> Option<&'a [(NaiveDate, f64)]>,
+    fx: impl Fn(&str, NaiveDate) -> Option<f64>,
+    splits: &[(String, Vec<Split>)],
 ) -> ScheduleFa {
     use crate::tax::paise;
     let start = NaiveDate::from_ymd_opt(year, 1, 1).expect("valid date");
@@ -202,7 +251,7 @@ pub fn schedule_fa<'a>(
         no_prices: Vec::new(),
         no_rate: Vec::new(),
     };
-    for (symbol, acquired, price, pieces) in acquisitions(portfolio) {
+    for (symbol, acquired, price, pieces) in acquisitions(portfolio, splits) {
         // Held at some time during the year: bought by its end, and not all
         // sold before it began.
         let in_year = acquired <= end
@@ -698,6 +747,66 @@ mod tests {
         let closes = [(d("2025-06-02"), 1.0)];
         let fa = schedule_fa(&p, 2025, |_| Some(&closes[..]), |_, _| Some(85.0));
         assert!(fa.rows.is_empty(), "{:?}", fa.rows);
+    }
+
+    /// 10 NVDA bought 2023-06-01 at $400 and sold 2024-03-01 at $800, before
+    /// the 10:1 split of 2024-06-10; a dividend went ex on 2024-02-28 ($0.04
+    /// a share then: $0.40, recorded in today's count as 100 × $0.004).
+    fn sold_before_a_split() -> serde_json::Value {
+        serde_json::json!({
+            "realized": [{"symbol": "NVDA", "qty": 10.0, "buy_date": "2023-06-01",
+                          "buy_price": 400.0, "sell_date": "2024-03-01",
+                          "sell_price": 800.0, "source": "manual"}],
+            "dividends": [{"symbol": "NVDA", "ex_date": "2024-02-28", "per_share": 0.004,
+                           "qty": 100.0, "amount": 0.4, "currency": "USD"}],
+        })
+    }
+
+    #[test]
+    fn a_lot_sold_before_a_split_is_valued_in_the_count_of_the_closes() {
+        // Yahoo's closes are in today's share count: $80 on 2024-02-15 was
+        // $800 then. The 10 shares sold are 100 in that count, so the peak
+        // is 100 × 80 = $8,000, not 10 × 80 = $800; the dividend is all
+        // theirs. Cost and proceeds stay in the count they were paid in.
+        let p = portfolio(sold_before_a_split());
+        let closes = [
+            (d("2024-01-02"), 48.0),
+            (d("2024-02-15"), 80.0),
+            (d("2024-12-31"), 134.0),
+        ];
+        let splits = vec![(
+            "NVDA".to_string(),
+            vec![crate::portfolio::Split::new("2024-06-10", 10.0, 1.0)],
+        )];
+        let fa =
+            schedule_fa_with_splits(&p, 2024, |_| Some(&closes[..]), |_, _| Some(83.0), &splits);
+        let r = &fa.rows[0];
+        assert_eq!(r.quantity, 10.0);
+        assert_eq!(r.peak_value, 100 * 80 * 83 * 100);
+        assert_eq!(r.peak_date, Some(d("2024-02-15")));
+        assert_eq!(r.initial_value, 10 * 400 * 83 * 100);
+        assert_eq!(r.sale_proceeds, 10 * 800 * 83 * 100);
+        assert_eq!(r.closing_value, 0);
+        assert_eq!(r.dividends, 33_20);
+    }
+
+    #[test]
+    fn a_split_recorded_on_another_lot_scales_a_lot_sold_before_it() {
+        // The same, with 5 NVDA still held that took the split (recorded on
+        // the lot as `2024-06-10:10:1`): no lookup needed.
+        let mut v = sold_before_a_split();
+        v["holdings"] = serde_json::json!([{"symbol": "NVDA", "shares": 50.0, "avg_cost": 45.0,
+            "lots": [{"qty": 50.0, "price": 45.0, "date": "2024-01-02", "source": "manual",
+                      "adjustments": ["2024-06-10:10:1"]}]}]);
+        let p = portfolio(v);
+        let closes = [(d("2024-02-15"), 80.0), (d("2024-12-31"), 134.0)];
+        let fa = schedule_fa(&p, 2024, |_| Some(&closes[..]), |_, _| Some(83.0));
+        let sold = fa
+            .rows
+            .iter()
+            .find(|r| r.acquired == d("2023-06-01"))
+            .unwrap();
+        assert_eq!(sold.peak_value, 100 * 80 * 83 * 100);
     }
 
     #[test]

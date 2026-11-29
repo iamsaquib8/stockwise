@@ -979,6 +979,9 @@ interest in every quarter (it has no Sec. 234C proviso).
   date acquired, initial value (cost at the purchase day's rate), peak value
   (the highest of units held × close × that day's rate over the year's trading
   days), closing value on 31 December, dividends credited and sale proceeds.
+  Closes are split-adjusted, so units sold before a later split are counted
+  in the share count after it (10 shares sold before a 10:1 split are 100 at
+  the adjusted close); the splits come from your lots and from Yahoo.
 - **Form 67**: each foreign dividend of the financial year, converted at the
   rate of the last day of the month before (Rule 128), with the tax withheld
   abroad at the `--withholding` rate from your broker's statement and the
