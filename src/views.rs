@@ -831,18 +831,29 @@ pub struct Snapshot {
 /// portfolio and alerts in one batched quote request.
 pub async fn snapshot(src: &impl DataSource, market: Market) -> Result<Snapshot> {
     let spec = section_spec(market);
-    let p = local(src.portfolio())?;
+    let recorded = local(src.portfolio())?;
     let wl = local(src.watchlist())?;
     let store = local(src.alerts())?;
+    // Splits, bonuses and demergers the lots have not taken yet count, as in
+    // `portfolio` (offline: the demergers only). Every event first, so a
+    // demerger's new company is quoted too.
+    let mut pending = src.pending_splits(&recorded).await;
+    let all = pending.adjusted(&recorded);
     let symbols = unique_symbols(
         spec.items
             .iter()
             .map(|(s, _)| s.as_str())
             .chain(wl.symbols.iter().map(String::as_str))
-            .chain(p.holdings.iter().map(|h| h.symbol.as_str()))
+            .chain(all.holdings.iter().map(|h| h.symbol.as_str()))
             .chain(store.alerts.iter().map(|a| a.symbol.as_str())),
     );
     let (quotes, off) = quotes_with_off_market(src, &symbols).await?;
+    // Then only the splits the quotes already reflect.
+    pending.align_to_quotes(|sym| {
+        let q = find_quote(&quotes, sym)?;
+        DateTime::from_timestamp(q.regular_market_time?, 0).map(|d| d.date_naive())
+    });
+    let p = pending.adjusted(&recorded);
     let indices = spec
         .items
         .iter()
@@ -866,10 +877,12 @@ pub async fn snapshot(src: &impl DataSource, market: Market) -> Result<Snapshot>
             }
         })
         .collect();
+    let mut portfolio = portfolio_view(src, &p, &quotes, &off, market).await;
+    portfolio.warnings.extend(pending.warnings());
     Ok(Snapshot {
         indices,
         watchlist: crate::commands::watch_rows(&wl.symbols, &quotes),
-        portfolio: portfolio_view(src, &p, &quotes, &off, market).await,
+        portfolio,
         alerts: alert_rows(src, &store.alerts, &quotes, Utc::now()).await,
     })
 }
@@ -1579,6 +1592,37 @@ mod tests {
             s.alerts.iter().filter(|a| a.status == "triggered").count(),
             1
         );
+    }
+
+    #[test]
+    fn snapshot_counts_a_split_the_lots_have_not_taken_yet() {
+        // 100 TCS at 3,000 and a 2:1 split Yahoo reports (price 1,550, in the
+        // new count) not applied to the lot: 200 shares, as `portfolio` shows.
+        let mut f = Fixture::default();
+        let mut p = Portfolio::default();
+        p.add_lot(
+            "TCS.NS",
+            crate::portfolio::Lot::new(100.0, 3000.0, "2023-01-02", "manual"),
+        );
+        f.portfolio = p;
+        f.quotes.retain(|q| q.symbol.as_deref() != Some("TCS.NS"));
+        f.quotes.push(quote("TCS.NS", Some(1550.0), 0.0, "INR"));
+        f.splits = vec![(
+            "TCS.NS".into(),
+            vec![crate::portfolio::Split::new("2026-10-01", 2.0, 1.0)],
+        )];
+        let s = block(snapshot(&f, Market::In)).unwrap();
+        assert_eq!(s.portfolio.holdings[0].shares, 200.0);
+        assert_eq!(s.portfolio.totals.value, 310_000.0);
+        assert!(
+            s.portfolio
+                .warnings
+                .iter()
+                .any(|w| w.contains("TCS.NS split pending")),
+            "{:?}",
+            s.portfolio.warnings
+        );
+        assert_eq!(f.quote_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// A portfolio of a stock, two funds (AMFI code, IDCW reinvestment
