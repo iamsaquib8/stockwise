@@ -176,6 +176,9 @@ pub struct LotInput {
     /// Cannot be sold yet: ELSS units in their three-year lock-in (or with
     /// only an estimated purchase date). The plan never sells them.
     pub locked: bool,
+    /// Bought today on NSE/BSE: selling it today is intraday (speculative
+    /// income at the slab rate), not a capital gain.
+    pub intraday: bool,
 }
 
 /// One holding's market data passed into the rebalancer.
@@ -306,6 +309,10 @@ pub struct LotSlice {
     /// waiting would tax the gain at the long-term rate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub long_term_on: Option<String>,
+    /// Bought today on NSE/BSE: the gain is intraday (speculative) income,
+    /// left out of the capital-gains figures and the tax estimate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub intraday: bool,
 }
 
 /// One row in the rebalance plan.
@@ -1184,19 +1191,22 @@ fn slices(h: &HoldingInput, taken: &[(usize, f64)], o: &PlanOptions) -> Vec<LotS
                 unit_cost: l.unit_cost,
                 gain,
                 long_term: l.long_term,
-                long_term_on: if gain > 0.0 {
+                long_term_on: if gain > 0.0 && !l.intraday {
                     lot_soon(l, o.today).map(|d| d.to_string())
                 } else {
                     None
                 },
+                intraday: l.intraday,
             }
         })
         .collect()
 }
 
+/// The capital gains of `slices`. Intraday slices are left out: their gain
+/// is speculative income, taxed at the slab rate, not a capital gain.
 fn slice_buckets(slices: &[LotSlice]) -> Buckets {
     let mut b = Buckets::default();
-    for s in slices {
+    for s in slices.iter().filter(|s| !s.intraday) {
         b.add(s.gain, s.long_term);
     }
     b
@@ -1576,6 +1586,20 @@ pub fn plan(
                 ord.taken.clone()
             };
             item.lots = slices(h, &taken, o);
+            let intraday: f64 = item
+                .lots
+                .iter()
+                .filter(|s| s.intraday)
+                .map(|s| s.gain)
+                .sum();
+            if item.lots.iter().any(|s| s.intraday) {
+                plan.warnings.push(format!(
+                    "{}: the sale takes units bought today, an intraday gain of {:.2} \
+                     (speculative income at your slab rate), which is not in the \
+                     capital-gains figures or the tax estimate",
+                    h.symbol, intraday
+                ));
+            }
             let b = slice_buckets(&item.lots);
             item.st_gain = b.st_gain - b.st_loss;
             item.lt_gain = b.lt_gain - b.lt_loss;
@@ -1894,7 +1918,45 @@ mod tests {
             long_term: long,
             long_term_on: (!long).then(|| crate::sellpreview::long_term_from(bought, 12).unwrap()),
             locked: false,
+            intraday: false,
         }
+    }
+
+    #[test]
+    fn a_same_day_lot_sold_is_intraday_not_a_capital_gain() {
+        // 20 TCS bought today at 4,000, sold at 4,050 to raise cash: ₹1,000
+        // intraday income, kept out of the short-term gain and the tax.
+        let today = day("2026-11-27");
+        let mut same_day = lot(1, 20.0, 4000.0, "2026-11-27", today);
+        same_day.intraday = true;
+        let h = HoldingInput {
+            symbol: "TCS.NS".into(),
+            shares: 20.0,
+            value: 20.0 * 4050.0,
+            price: 4050.0,
+            lots: vec![same_day],
+            taxed: true,
+            ..Default::default()
+        };
+        let mut o = PlanOptions::new(today);
+        o.raise = Some(81_000.0);
+        o.tax = Some(TaxSetup {
+            country: Country::India,
+            realized: Buckets::default(),
+        });
+        let plan = plan(&[h], &BTreeMap::new(), &o, "INR").unwrap();
+        let item = &plan.items[0];
+        assert_eq!(item.lots.len(), 1);
+        assert!(item.lots[0].intraday);
+        assert!((item.lots[0].gain - 1_000.0).abs() < 1e-6);
+        assert_eq!((item.st_gain, item.lt_gain), (0.0, 0.0));
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("intraday gain of 1000.00")),
+            "{:?}",
+            plan.warnings
+        );
     }
 
     fn targets(pairs: &[(&str, f64)]) -> BTreeMap<String, f64> {

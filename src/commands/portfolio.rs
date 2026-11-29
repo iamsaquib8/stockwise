@@ -4172,6 +4172,8 @@ pub(crate) async fn plan_inputs(
                             long_term: long,
                             long_term_on,
                             locked: elss && super::portfolio_analyze::elss_lot_locked(l, today),
+                            intraday: pf::nets_same_day(sym)
+                                && pf::bought_on(l, &today.to_string()),
                         }
                     })
                     .collect()

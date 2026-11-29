@@ -196,10 +196,15 @@ fn finished_bars(
     if interval != "1d" {
         return bars;
     }
+    // The response was fetched no earlier than an hour ago, and no earlier
+    // than its last trade: the later of the two. A fresh weekend response
+    // (last trade on Friday) thus admits Friday's final bar, while a pre-close
+    // response reused across midnight still dates to the day it was fetched.
+    let oldest_fetch = now - MAX_RESPONSE_AGE;
     let seen = observed
         .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
         .filter(|t| *t <= now)
-        .unwrap_or(now - MAX_RESPONSE_AGE);
+        .map_or(oldest_fetch, |t| t.max(oldest_fetch));
     let market = crate::alerts::alert_market(symbol);
     let date_of = |t: chrono::DateTime<chrono::Utc>| match market {
         Some(m) => crate::clock::session_date(m, t),
@@ -2729,9 +2734,23 @@ mod tests {
         // During and after the session, today's bar is not cached.
         assert_eq!(keep(Some(ist(day, 11).timestamp()), ist(day, 11)), 1);
         assert_eq!(keep(Some(ist(day, 16).timestamp()), ist(day, 16)), 1);
-        // A response observed at 11:00 and read from the cache the next
-        // morning still holds today's unfinished bar: not cached.
-        assert_eq!(keep(Some(ist(day, 11).timestamp()), ist(next, 8)), 1);
+        // A response from 11:00 reused from the cache at 11:45: still today's
+        // unfinished bar, not cached.
+        assert_eq!(
+            keep(
+                Some(ist(day, 11).timestamp()),
+                ist(day, 11) + chrono::Duration::minutes(45)
+            ),
+            1
+        );
+        // A fresh weekend response whose last trade was Friday's close admits
+        // Friday's final bar.
+        let friday = chrono::NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
+        let saturday_noon = ist(friday + chrono::Duration::days(1), 12);
+        assert_eq!(
+            keep(Some(ist(friday, 15).timestamp() + 1800), saturday_noon),
+            2
+        );
         // Observed the next morning: the bar is final.
         assert_eq!(keep(Some(ist(next, 8).timestamp()), ist(next, 8)), 2);
         // No observation time: an hour before now stands in.
