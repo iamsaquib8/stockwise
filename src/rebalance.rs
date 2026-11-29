@@ -1348,7 +1348,7 @@ pub fn plan(
                         let h = &holdings[i];
                         orders[i].buy <= EPS
                             && orders[i].projected(h) - orders[i].target_value >= h.price - 1e-9
-                            && h.sellable() - orders[i].sell >= h.step()
+                            && h.units_down(h.sellable() - orders[i].sell) >= h.step() - 1e-9
                     })
                     .max_by(|&a, &b| {
                         let over =
@@ -1361,7 +1361,8 @@ pub fn plan(
                 let q = h
                     .units_up(need / h.price)
                     .min(h.units_down(over / h.price))
-                    .min(h.sellable() - orders[j].sell)
+                    // Whole order steps of what is still free to sell.
+                    .min(h.units_down(h.sellable() - orders[j].sell))
                     .max(h.step());
                 orders[j].sell += q;
                 cash = inflow - o.cash_buffer + sells(&orders);
@@ -1500,7 +1501,9 @@ pub fn plan(
     if mode != PlanMode::BuyOnly {
         for (h, ord) in holdings.iter().zip(&orders) {
             let locked = h.locked_units();
-            if locked <= EPS || ord.projected(h) - ord.target_value < h.price - 1e-9 {
+            // Over target by at least one order step (a share, a thousandth
+            // of a fund unit) that the lock-in keeps from being sold.
+            if locked <= EPS || ord.projected(h) - ord.target_value < h.price * h.step() - 1e-9 {
                 continue;
             }
             let first_unlock = h
@@ -2267,6 +2270,72 @@ mod tests {
             plan.warnings
                 .iter()
                 .any(|w| w.contains("MF:120503") && w.contains("300") && w.contains("lock-in")),
+            "{:?}",
+            plan.warnings
+        );
+    }
+
+    #[test]
+    fn a_trim_for_cash_sells_whole_fund_order_steps_of_the_free_units() {
+        // ELSS at 100: 10.0005 units free, 50 locked. A share bought for
+        // 2,000 is paid by trimming holdings over target inside the 25%
+        // band: the fund's free units, rounded down to the 0.001-unit step
+        // (10.000, not 10.0005), then one TCS share.
+        let today = day("2026-11-21");
+        let mut locked = lot(2, 50.0, 80.0, "2025-01-10", today);
+        locked.locked = true;
+        let elss = HoldingInput {
+            symbol: "MF:120503".into(),
+            shares: 60.0005,
+            value: 6000.05,
+            price: 100.0,
+            is_fund: true,
+            fifo_only: true,
+            lots: vec![lot(1, 10.0005, 50.0, "2022-06-01", today), locked],
+            ..Default::default()
+        };
+        let mut tcs = sample_holding("TCS.NS", 4.0, 1000.0, None);
+        tcs.lots = vec![lot(1, 4.0, 900.0, "2024-01-10", today)];
+        let mut new = sample_holding("NEW.NS", 0.0, 2000.0, None);
+        new.value = 0.0;
+        let holdings = vec![elss, tcs, new];
+        let t = targets(&[("MF:120503", 45.0), ("TCS.NS", 25.0), ("NEW.NS", 30.0)]);
+        let mut o = PlanOptions::new(today);
+        o.drift_tolerance = 25.0;
+        let plan = plan(&holdings, &t, &o, "INR").unwrap();
+        let fund = &plan.items[0];
+        assert_eq!(fund.action_type, RebalanceActionType::Sell);
+        assert!(
+            (fund.diff_shares - 10.0).abs() < 1e-9,
+            "{}",
+            fund.diff_shares
+        );
+    }
+
+    #[test]
+    fn a_fund_held_back_by_its_lock_in_by_less_than_a_unit_is_explained() {
+        // All 10 units locked, 0.5 of a unit over target: an orderable
+        // fund redemption the lock-in blocks, so the plan says why.
+        let today = day("2026-11-21");
+        let mut locked = lot(1, 10.0, 80.0, "2025-01-10", today);
+        locked.locked = true;
+        let elss = HoldingInput {
+            symbol: "MF:120503".into(),
+            shares: 10.0,
+            value: 1000.0,
+            price: 100.0,
+            is_fund: true,
+            fifo_only: true,
+            lots: vec![locked],
+            ..Default::default()
+        };
+        let holdings = vec![elss, sample_holding("TCS.NS", 1.0, 1000.0, None)];
+        let t = targets(&[("MF:120503", 47.5), ("TCS.NS", 52.5)]);
+        let plan = plan(&holdings, &t, &PlanOptions::new(today), "INR").unwrap();
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("MF:120503") && w.contains("lock-in")),
             "{:?}",
             plan.warnings
         );

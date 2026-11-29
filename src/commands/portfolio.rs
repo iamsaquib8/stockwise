@@ -3969,8 +3969,23 @@ fn default_min_trade(base: &str) -> f64 {
     }
 }
 
+/// What [`plan_inputs`] gives the planner.
+pub(crate) struct PlanInputs {
+    pub(crate) inputs: Vec<HoldingInput>,
+    pub(crate) val: Valuation,
+    /// Holdings left out, with why.
+    pub(crate) excluded: Vec<String>,
+    /// Pending splits, bonuses and demergers, and old lots left without
+    /// their 31 Jan 2018 price.
+    pub(crate) warnings: Vec<String>,
+    /// The portfolio the inputs are built from: the recorded one with the
+    /// pending events its prices reflect applied (its sales too, for this
+    /// year's tax so far).
+    pub(crate) portfolio: Portfolio,
+}
+
 /// The planner's inputs: every held holding with a price, plus target
-/// symbols not held yet, with lots, tax treatment and fees. Returns the
+/// symbols not held yet, with lots, tax treatment and fees, with the
 /// valuation, the holdings left out (with why) and the warnings of the
 /// splits, bonuses and demergers the lots have not taken yet. Those are
 /// counted, as `portfolio` counts them: a split Yahoo already reports would
@@ -3982,7 +3997,7 @@ pub(crate) async fn plan_inputs(
     market: Market,
     today: chrono::NaiveDate,
     sector_client: Option<&YahooClient>,
-) -> Result<(Vec<HoldingInput>, Valuation, Vec<String>, Vec<String>)> {
+) -> Result<PlanInputs> {
     use crate::rebalance::{AssetClass, Fees, LotInput, classify, matches_symbol};
     let mut pending = src.pending_splits(recorded).await;
     // Every event applied first, so a demerger's new company is priced too.
@@ -4205,7 +4220,13 @@ pub(crate) async fn plan_inputs(
     // Pending splits, and old lots left without their 31 Jan 2018 price.
     let mut warnings = pending.warnings();
     warnings.extend(val.fmv_2018.notes.iter().cloned());
-    Ok((inputs, val, excluded, warnings))
+    Ok(PlanInputs {
+        inputs,
+        val,
+        excluded,
+        warnings,
+        portfolio: aligned,
+    })
 }
 
 /// Compute a rebalance plan using `src` (either live Yahoo or test fixtures).
@@ -4216,14 +4237,31 @@ pub(crate) async fn rebalance_plan(
     market: Market,
     sector_client: Option<&YahooClient>,
 ) -> Result<(crate::rebalance::RebalancePlan, Valuation)> {
+    let today = chrono::Local::now().date_naive();
+    rebalance_plan_on(src, portfolio, args, market, sector_client, today).await
+}
+
+/// [`rebalance_plan`] as of `today` (holding periods, lock-ins, this tax year).
+pub(crate) async fn rebalance_plan_on(
+    src: &impl views::DataSource,
+    portfolio: &Portfolio,
+    args: &RebalanceArgs,
+    market: Market,
+    sector_client: Option<&YahooClient>,
+    today: chrono::NaiveDate,
+) -> Result<(crate::rebalance::RebalancePlan, Valuation)> {
     let configured: std::collections::BTreeMap<String, f64> = if args.targets.is_empty() {
         portfolio.targets.clone()
     } else {
         args.targets.iter().cloned().collect()
     };
-    let today = chrono::Local::now().date_naive();
-    let (inputs, val, excluded, pending) =
-        plan_inputs(src, portfolio, &configured, market, today, sector_client).await?;
+    let PlanInputs {
+        inputs,
+        val,
+        excluded,
+        warnings: pending,
+        portfolio: adjusted,
+    } = plan_inputs(src, portfolio, &configured, market, today, sector_client).await?;
 
     let prof = crate::config::effective_profile();
     let base = val.base().to_string();
@@ -4245,7 +4283,9 @@ pub(crate) async fn rebalance_plan(
     {
         o.tax = Some(crate::rebalance::TaxSetup {
             country,
-            realized: super::holdings::tax_report(country, portfolio, &val, today).realized,
+            // This year's sales as the inputs count them (a pending
+            // demerger lowers a sale's cost).
+            realized: super::holdings::tax_report(country, &adjusted, &val, today).realized,
         });
     }
     let mut plan = crate::rebalance::plan(&inputs, &configured, &o, &base)?;
@@ -4514,7 +4554,13 @@ pub(crate) async fn drift_report_for(
     sector_client: Option<&YahooClient>,
 ) -> Result<(crate::rebalance::DriftReport, Valuation)> {
     let today = chrono::Local::now().date_naive();
-    let (inputs, val, excluded, pending) = plan_inputs(
+    let PlanInputs {
+        inputs,
+        val,
+        excluded,
+        warnings: pending,
+        ..
+    } = plan_inputs(
         src,
         portfolio,
         &portfolio.targets,

@@ -1373,6 +1373,38 @@ async fn harvest_counts_a_split_the_lots_have_not_taken_yet() {
 }
 
 #[tokio::test]
+async fn the_rebalance_tax_baseline_counts_a_pending_demerger_in_this_years_sales() {
+    // RELIANCE held through the Jio Financial demerger (record date
+    // 2023-07-20, 4.68% of the cost to the new company) not applied yet; 10
+    // of the 20 sold this year. The plan's tax so far counts that sale at
+    // its reduced cost, as its inputs count the lots.
+    let mut p = Portfolio::default();
+    p.add_lot(
+        "RELIANCE.NS",
+        Lot::new(20.0, 2000.0, "2022-01-10", "manual"),
+    );
+    p.sell_fifo("RELIANCE.NS", 10.0, 3000.0, "2026-06-01", "manual")
+        .unwrap();
+    let src = crate::views::fixtures::Fixture::default();
+    let got = super::portfolio::plan_inputs(
+        &src,
+        &p,
+        &Default::default(),
+        Market::In,
+        day("2026-11-01"),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        (got.portfolio.realized[0].buy_price - 1906.4).abs() < 1e-6,
+        "{}",
+        got.portfolio.realized[0].buy_price
+    );
+    assert_eq!(p.realized[0].buy_price, 2000.0);
+}
+
+#[tokio::test]
 async fn rebalance_leaves_elss_units_in_their_lock_in_alone() {
     use crate::views::fixtures::Fixture;
     // An ELSS fund at NAV 100: 100 units bought 2022-06-01 (free since
@@ -1397,9 +1429,11 @@ Axis Mutual Fund\r
         targets: vec![("MF:120503".into(), 10.0), ("MF:122639".into(), 90.0)],
         ..Default::default()
     };
-    let (plan, _) = super::portfolio::rebalance_plan(&src, &p, &args, Market::In, None)
-        .await
-        .unwrap();
+    // A fixed day between the unlocks of 2025-06-01 and 2028-01-10.
+    let (plan, _) =
+        super::portfolio::rebalance_plan_on(&src, &p, &args, Market::In, None, day("2026-11-01"))
+            .await
+            .unwrap();
     let fund = plan.items.iter().find(|i| i.symbol == "MF:120503").unwrap();
     assert_eq!(fund.current_value, 45_000.0);
     assert_eq!(fund.diff_shares, 100.0);
