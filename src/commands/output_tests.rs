@@ -335,9 +335,14 @@ fn tax_in_reports_intraday_apart_from_111a_and_112a() {
     assert_eq!(r.holdings[0].long_term_gain, 100_000.0);
 
     // `tax advance` leaves it out too.
-    let s =
-        super::planning::advance_tax_schedule(&p, Some("2025-26"), &[], &Default::default(), &[])
-            .unwrap();
+    let s = super::planning::advance_tax_schedule(
+        &p,
+        Some("2025-26"),
+        &[],
+        &Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
     assert_eq!((s.total_stcg, s.total_ltcg), (0.0, 0.0));
 }
 
@@ -446,9 +451,14 @@ fn tax_export_and_advance_tax_skip_non_equity_etfs() {
     assert_eq!(schedule.summary.stcg_gains, 1_500.0);
     assert!(schedule.notes.iter().any(|n| n.contains("GOLDBEES.NS")));
     // Only the NIFTYBEES gain is in the advance-tax base.
-    let adv =
-        super::planning::advance_tax_schedule(&p, Some("2026-27"), &[], &Default::default(), &[])
-            .unwrap();
+    let adv = super::planning::advance_tax_schedule(
+        &p,
+        Some("2026-27"),
+        &[],
+        &Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
     assert_eq!((adv.total_stcg, adv.total_ltcg), (1_500.0, 0.0));
 }
 
@@ -1264,7 +1274,14 @@ fn india_tax_commands_classify_the_same_portfolio_alike() {
     assert_eq!(schedule.virtual_digital_assets, ["BTC-INR"]);
 
     // `tax advance`.
-    let s = super::planning::advance_tax_schedule(&p, Some("2026-27"), &[], &val.off, &[]).unwrap();
+    let s = super::planning::advance_tax_schedule(
+        &p,
+        Some("2026-27"),
+        &[],
+        &val.off,
+        &Default::default(),
+    )
+    .unwrap();
     assert_eq!((s.total_stcg, s.total_ltcg), (4_000.0, 0.0));
 
     // `harvest`: only the open lots of the same two symbols are candidates.
@@ -1405,7 +1422,9 @@ fn tax_advance_for_an_old_year_uses_that_years_rate() {
     p.sell_fifo("TCS.NS", 1000.0, 200.0, "2023-08-10", "manual")
         .unwrap();
     let off = crate::offmarket::OffMarket::default();
-    let old = super::planning::advance_tax_schedule(&p, Some("2023-24"), &[], &off, &[]).unwrap();
+    let old =
+        super::planning::advance_tax_schedule(&p, Some("2023-24"), &[], &off, &Default::default())
+            .unwrap();
     assert_eq!(old.total_stcg, 100_000.0);
     assert!((old.total_tax_estimated - 15_600.0).abs() < 1e-6);
 }
@@ -1543,7 +1562,7 @@ fn tax_in_uses_the_grandfathered_cost_for_sales_and_open_lots() {
     assert_eq!(plain.holdings[0].long_term_gain, 48_000.0);
 
     let mut val = valued(&p, quotes());
-    val.fmv_2018 = vec![("TCS.NS".into(), 1000.0)];
+    val.fmv_2018 = crate::tax_export::Fmvs::flat(&[("TCS.NS", 1000.0)]);
     let r = tax_report(Country::India, &p, &val, today);
     assert_eq!(r.sales[0].gain, 60_000.0, "60 × (2,000 − 1,000)");
     assert!(r.sales[0].grandfathered);
@@ -1552,17 +1571,54 @@ fn tax_in_uses_the_grandfathered_cost_for_sales_and_open_lots() {
 }
 
 #[test]
+fn tax_in_puts_the_31_jan_2018_price_in_the_share_count_of_each_lot() {
+    // 100 X bought at 500 in 2017; a 1:1 bonus in 2019 (Yahoo: 2:1) left
+    // that lot at 100 and added 100 at 0. Yahoo's 31 Jan 2018 high, 1,000,
+    // is in today's count: 2,000 a share of the 2017 lot. At 2,500 its cost
+    // is max(500, min(2,000, 2,500)) = 2,000: +50,000, and the bonus lot
+    // +2,50,000, all long term.
+    use crate::portfolio::Split;
+    use crate::tax_export::{Fmv2018, Fmvs};
+    let mut p = Portfolio::default();
+    p.add_lot("X.NS", Lot::new(100.0, 500.0, "2017-05-01", "manual"));
+    let bonus = Split {
+        bonus: Some("2019-06-12".into()),
+        ..Split::new("2019-06-10", 2.0, 1.0)
+    };
+    p.apply_split("X.NS", &bonus);
+    let today = day("2026-11-01");
+    let quotes = || vec![quote("X.NS", Some(2500.0), None)];
+    let mut val = valued(&p, quotes());
+    let yahoo = Fmv2018::from_adjusted(1000.0, &[Split::new("2019-06-10", 2.0, 1.0)], "2026-11-01");
+    val.fmv_2018 = Fmvs::new(&p, vec![("X.NS".into(), yahoo)], &[]);
+    let r = tax_report(Country::India, &p, &val, today);
+    assert_eq!(r.holdings[0].long_term_gain, 300_000.0);
+
+    // Yahoo's price used as it is (the old way) counts the 2017 lot from
+    // 1,000: a gain 1,00,000 too high.
+    let mut old = valued(&p, quotes());
+    old.fmv_2018 = Fmvs::flat(&[("X.NS", 1000.0)]);
+    let r = tax_report(Country::India, &p, &old, today);
+    assert_eq!(r.holdings[0].long_term_gain, 400_000.0);
+}
+
+#[test]
 fn harvest_and_advance_tax_use_the_grandfathered_cost() {
     let p = grandfathered_portfolio();
-    let fmvs = vec![("TCS.NS".to_string(), 1000.0)];
+    let fmvs = crate::tax_export::Fmvs::flat(&[("TCS.NS", 1000.0)]);
 
     let s =
         super::planning::advance_tax_schedule(&p, Some("2026-27"), &[], &Default::default(), &fmvs)
             .unwrap();
     assert_eq!(s.total_ltcg, 60_000.0);
-    let s =
-        super::planning::advance_tax_schedule(&p, Some("2026-27"), &[], &Default::default(), &[])
-            .unwrap();
+    let s = super::planning::advance_tax_schedule(
+        &p,
+        Some("2026-27"),
+        &[],
+        &Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
     assert_eq!(s.total_ltcg, 72_000.0);
 
     let mut val = valued(&p, vec![quote("TCS.NS", Some(2000.0), None)]);

@@ -664,7 +664,8 @@ async fn tax_estimate(src: &impl DataSource, a: &Args, m: Market) -> Result<Valu
     let today = chrono::Local::now().date_naive();
     let report = commands::tax_report(country, &p, &val, today);
     let mut v = commands::tax_json(country, &report, today);
-    let warnings = pending.warnings();
+    let mut warnings = pending.warnings();
+    warnings.extend(val.fmv_2018.notes.iter().cloned());
     if !warnings.is_empty() {
         v["warnings"] = json!(warnings);
     }
@@ -685,7 +686,12 @@ async fn tax_advance(src: &impl DataSource, a: &Args) -> Result<Value> {
         &marks,
         &fmvs,
     )?;
-    Ok(serde_json::to_value(schedule)?)
+    let mut v = serde_json::to_value(schedule)?;
+    // Old lots left without their 31 Jan 2018 price, and why.
+    if !fmvs.notes.is_empty() {
+        v["warnings"] = json!(fmvs.notes);
+    }
+    Ok(v)
 }
 
 async fn harvest(src: &impl DataSource, m: Market) -> Result<Value> {

@@ -1,6 +1,7 @@
-//! Pre-sell preview: which FIFO lots would depart, the capital-gains tax the
-//! sale adds, and which lots are close to turning long-term. Pure functions
-//! over a [`Holding`]; nothing here reads or writes `portfolio.json`.
+//! Pre-sell preview: which lots would depart (FIFO, after a same-day NSE/BSE
+//! buy, which nets as intraday), the capital-gains tax the sale adds, and
+//! which lots are close to turning long-term. Pure functions over a
+//! [`Holding`]; nothing here reads or writes `portfolio.json`.
 //!
 //! The numbers are tax facts and arithmetic, not advice: the preview prices
 //! every lot at the sale price given and says what the tax would be.
@@ -58,8 +59,9 @@ pub struct TaxContext {
     pub realized: Buckets,
     /// Scale from the quote currency to the tax currency.
     pub scale: f64,
-    /// India: the symbol's 31 Jan 2018 price, for Sec. 112A grandfathering.
-    pub fmv_2018: Option<f64>,
+    /// India: the symbol's 31 Jan 2018 price, for Sec. 112A grandfathering
+    /// (put in each lot's share count).
+    pub fmv_2018: Option<tax_export::Fmv2018>,
     /// Set for mutual funds: the exit-load window to check.
     pub exit_load: Option<ExitLoadTerms>,
 }
@@ -95,6 +97,11 @@ pub struct LotLine {
     pub grandfathered: bool,
     /// Exit load on this slice, in the quote currency.
     pub exit_load: f64,
+    /// Bought on the sale day and netted against the sale first, as
+    /// `portfolio sell` records it for an NSE/BSE share
+    /// ([`crate::portfolio::nets_same_day`]): speculative business income,
+    /// not a capital gain, so it is left out of `tax`.
+    pub intraday: bool,
 }
 
 /// A lot in the preview that is about to turn long-term, with the tax that
@@ -145,6 +152,9 @@ pub struct SellPreview {
     pub exit_load_total: f64,
     pub exit_load_pct: Option<f64>,
     pub exit_load_days: Option<i64>,
+    /// The gain on the intraday slices, in the quote currency: taxed at the
+    /// slab rate as speculative income, not estimated here.
+    pub intraday_gain: f64,
 }
 
 /// The first day a lot bought on `bought` is long-term: the day after the
@@ -159,14 +169,17 @@ fn parse(d: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()
 }
 
-/// The lots a FIFO sale of `qty` on `date` takes, as `(lot number, lot,
-/// quantity taken)`. Mirrors `Portfolio::sell_fifo`: oldest first, only lots
-/// bought on or before `date`.
-pub fn fifo_slices(
+/// The lots a sale of `qty` on `date` takes, as `(lot number, lot, quantity
+/// taken, intraday)`. Mirrors `Portfolio::sell_fifo`: oldest first, only
+/// lots bought on or before `date`; for an NSE/BSE share
+/// ([`crate::portfolio::nets_same_day`]) the lots bought on `date` itself go
+/// first, as an intraday sale (not a lot whose date is an estimate, nor
+/// bonus shares).
+pub fn sale_slices(
     holding: &Holding,
     qty: f64,
     date: &str,
-) -> Result<Vec<(usize, Lot, f64)>, String> {
+) -> Result<Vec<(usize, Lot, f64, bool)>, String> {
     if qty <= EPS || !qty.is_finite() {
         return Err("Quantity to sell must be positive".into());
     }
@@ -189,9 +202,18 @@ pub fn fifo_slices(
             )
         });
     }
+    let nets = crate::portfolio::nets_same_day(&holding.symbol);
+    let same_day = |l: &Lot| {
+        nets && l.date == date && !l.date_estimated && l.source != crate::portfolio::BONUS_SOURCE
+    };
+    let lots = &holding.lots;
+    let order = (0..lots.len())
+        .filter(|&i| same_day(&lots[i]))
+        .chain((0..lots.len()).filter(|&i| !same_day(&lots[i])));
     let mut remaining = qty;
     let mut out = Vec::new();
-    for (i, lot) in holding.lots.iter().enumerate() {
+    for i in order {
+        let lot = &lots[i];
         if remaining <= EPS {
             break;
         }
@@ -203,7 +225,7 @@ pub fn fifo_slices(
         } else {
             remaining
         };
-        out.push((i + 1, lot.clone(), take));
+        out.push((i + 1, lot.clone(), take, same_day(lot)));
         remaining -= take;
     }
     Ok(out)
@@ -221,7 +243,7 @@ pub fn preview_sell(
         return Err("Sale price can't be negative".into());
     }
     let date_s = date.to_string();
-    let slices = fifo_slices(holding, qty, &date_s)?;
+    let slices = sale_slices(holding, qty, &date_s)?;
     let country = ctx.country;
     let months = country.long_term_months();
 
@@ -230,12 +252,12 @@ pub fn preview_sell(
         bought: Option<NaiveDate>,
     }
     let mut rows = Vec::new();
-    for (lot_no, lot, take) in &slices {
+    for (lot_no, lot, take, intraday) in &slices {
         let bought = parse(&lot.date);
         let long = bought.map(|b| country.is_long_term(b, date));
         let is_long = long.unwrap_or(false);
-        let fmv = if country == Country::India {
-            ctx.fmv_2018
+        let fmv = if country == Country::India && !intraday {
+            ctx.fmv_2018.as_ref().and_then(|f| f.for_lot(lot))
         } else {
             None
         };
@@ -257,9 +279,11 @@ pub fn preview_sell(
                 cost: take * unit_cost,
                 proceeds,
                 gain: take * (price - unit_cost),
-                long_term: months.map(|_| is_long),
+                // Intraday: speculative income, neither short nor long term.
+                long_term: months.filter(|_| !intraday).map(|_| is_long),
                 grandfathered: fmv.is_some() && unit_cost != lot.price,
                 exit_load,
+                intraday: *intraday,
             },
             bought,
         });
@@ -267,7 +291,8 @@ pub fn preview_sell(
 
     let buckets_of = |force_long: Option<usize>| {
         let mut b = Buckets::default();
-        for r in &rows {
+        // Intraday slices are speculative income, not capital gains.
+        for r in rows.iter().filter(|r| !r.line.intraday) {
             let long = r.line.long_term.unwrap_or(false) || force_long == Some(r.line.lot_no);
             b.add(r.line.gain * ctx.scale, long);
         }
@@ -338,6 +363,7 @@ pub fn preview_sell(
         exit_load_total: lines.iter().map(|l| l.exit_load).sum(),
         exit_load_pct: ctx.exit_load.map(|t| t.pct),
         exit_load_days: ctx.exit_load.map(|t| t.days),
+        intraday_gain: lines.iter().filter(|l| l.intraday).map(|l| l.gain).sum(),
         lines,
         tax,
         other_rules: match &ctx.rules {
@@ -601,7 +627,7 @@ mod tests {
     fn grandfathered_cost_applies_to_old_long_term_lot() {
         let p = holding("OLD.NS", &[(10.0, 100.0, "2017-05-01")]);
         let mut ctx = TaxContext::listed(Country::India, Buckets::default());
-        ctx.fmv_2018 = Some(150.0);
+        ctx.fmv_2018 = Some(tax_export::Fmv2018::flat(150.0));
         let pv = preview_sell(
             p.holding("OLD.NS").unwrap(),
             10.0,
@@ -613,6 +639,89 @@ mod tests {
         assert!(pv.lines[0].grandfathered);
         assert!((pv.lines[0].unit_cost - 150.0).abs() < 1e-9);
         assert!((pv.gain - 500.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_31_jan_2018_price_is_put_in_the_lots_share_count() {
+        // 10 at 1,000 in 2017, then a 2:1 split: 20 at 500. The 31 Jan 2018
+        // price, 1,200 that day, is 600 a share of this lot: at 800 the cost
+        // is max(500, min(600, 800)) = 600, a gain of 4,000 (not 0 at 1,200).
+        let mut p = Portfolio::default();
+        p.add_lot("OLD.NS", Lot::new(10.0, 1000.0, "2017-05-01", "manual"));
+        p.apply_split(
+            "OLD.NS",
+            &crate::portfolio::Split::new("2024-01-15", 2.0, 1.0),
+        );
+        let mut ctx = TaxContext::listed(Country::India, Buckets::default());
+        ctx.fmv_2018 = Some(tax_export::Fmv2018 {
+            raw: 1200.0,
+            events: vec!["2024-01-15:2:1".into()],
+            checked: "2026-11-01".into(),
+        });
+        let pv = preview_sell(
+            p.holding("OLD.NS").unwrap(),
+            20.0,
+            800.0,
+            d("2026-12-03"),
+            &ctx,
+        )
+        .unwrap();
+        assert!((pv.lines[0].unit_cost - 600.0).abs() < 1e-9);
+        assert!((pv.gain - 4_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_same_day_buy_of_an_nse_share_is_sold_first_as_intraday() {
+        // As `portfolio sell` records it: the 50 TCS bought on the sale day
+        // net first (intraday: speculative income, not in the capital-gains
+        // tax), then 10 of the 2023 lot (long term, 10 × 1,050).
+        let p = holding(
+            "TCS.NS",
+            &[(100.0, 3000.0, "2023-01-01"), (50.0, 4000.0, "2026-11-27")],
+        );
+        let ctx = TaxContext::listed(Country::India, Buckets::default());
+        let pv = preview_sell(
+            p.holding("TCS.NS").unwrap(),
+            60.0,
+            4050.0,
+            d("2026-11-27"),
+            &ctx,
+        )
+        .unwrap();
+        let lines: Vec<(usize, f64, bool)> = pv
+            .lines
+            .iter()
+            .map(|l| (l.lot_no, l.qty, l.intraday))
+            .collect();
+        assert_eq!(lines, vec![(2, 50.0, true), (1, 10.0, false)]);
+        assert_eq!(pv.lines[0].long_term, None);
+        assert!((pv.intraday_gain - 2_500.0).abs() < 1e-6);
+        let t = pv.tax.unwrap();
+        assert!((t.lt_gain - 10_500.0).abs() < 1e-6);
+        assert_eq!(t.st_gain, 0.0);
+        // The same slices `portfolio sell` records.
+        let mut q = p.clone();
+        let sales = q
+            .sell_fifo("TCS.NS", 60.0, 4050.0, "2026-11-27", "manual")
+            .unwrap();
+        let recorded: Vec<(f64, bool)> = sales.iter().map(|s| (s.qty, s.intraday)).collect();
+        assert_eq!(recorded, vec![(50.0, true), (10.0, false)]);
+
+        // A US share sells its oldest lot first.
+        let us = holding(
+            "AAPL",
+            &[(10.0, 100.0, "2023-01-03"), (10.0, 200.0, "2026-11-27")],
+        );
+        let pv = preview_sell(
+            us.holding("AAPL").unwrap(),
+            10.0,
+            210.0,
+            d("2026-11-27"),
+            &TaxContext::listed(Country::Us, Buckets::default()),
+        )
+        .unwrap();
+        assert_eq!((pv.lines[0].lot_no, pv.lines[0].intraday), (1, false));
+        assert_eq!(pv.intraday_gain, 0.0);
     }
 
     #[test]

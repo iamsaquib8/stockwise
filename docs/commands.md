@@ -529,7 +529,7 @@ Data lives in the directory shown by `stockwise doctor`.
 |---------|-------------|
 | `portfolio` / `portfolio show [--base inr\|usd] [--json\|--csv]` (`p`) | Holdings with live P&L, XIRR and allocation; mutual funds at AMFI's NAV and SGBs from NSE ([below](#mutual-funds-and-sgbs)); holdings without a price show N/A. Mixed INR/USD holdings are totalled in `--base` (default: the market's currency). An Action column shows each stock's [action](#actions) (`HOLD (med)`, `NO CALL`) |
 | `portfolio add <SYMBOL> <SHARES> <COST> [--date YYYY-MM-DD] [--currency CODE] [--charges AMT\|auto] [--force] [-m MARKET]` | Add a purchase as a new lot (default date: today). `--charges` records brokerage, taxes and fees paid, in total; `auto` estimates an NSE/BSE delivery buy's STT, stamp duty, exchange, SEBI and GST charges (not brokerage). `-m` picks the market for a bare ticker (`portfolio add VOD 300 70 -m uk` → `VOD.L`), and the confirmation names the market and its currency. `--currency INR` takes a price paid in another currency and converts it at that day's exchange rate (the pair's close on or before the purchase date) into the currency the instrument is quoted in; the rate used is printed, and the purchase is refused when Yahoo Finance gives no quote currency. A ticker Yahoo does not know is refused with "did you mean" names; `--force` saves it anyway (also on `watch add` and `alert add`). A mutual fund is `MF:<AMFI code>` or `MF:<ISIN>` (units and NAV per unit), kept as typed in every market |
-| `portfolio sell <SYMBOL> <SHARES> [PRICE] [--date YYYY-MM-DD] [--lots N,N] [--charges AMT\|auto] [--preview]` | Record a sale, oldest lots first (FIFO). `--preview` shows the lots, tax and LTCG countdown and records nothing. `--charges` makes realized P&L net of the sale's costs (`auto` estimates them for an NSE/BSE delivery sell; not with `--preview`). Price defaults to the live price (a fund's latest NAV); a past `--date` needs a price. Refused while a split or bonus before the sale isn't applied to your lots. `--lots 3,1` sells from those lots (numbers from `portfolio lots`) in that order — specific identification for US and UK shares; Indian shares and funds always sell oldest first |
+| `portfolio sell <SYMBOL> <SHARES> [PRICE] [--date YYYY-MM-DD] [--lots N,N] [--charges AMT\|auto] [--preview]` | Record a sale, oldest lots first (FIFO; an NSE/BSE share bought the same day goes first, as intraday). `--preview` shows the lots, tax and LTCG countdown and records nothing. `--charges` makes realized P&L net of the sale's costs (`auto` estimates them for an NSE/BSE delivery sell; not with `--preview`). Price defaults to the live price (a fund's latest NAV); a past `--date` needs a price. Refused while a split or bonus before the sale isn't applied to your lots. `--lots 3,1` sells from those lots (numbers from `portfolio lots`) in that order — specific identification for US and UK shares; Indian shares and funds always sell oldest first |
 | `portfolio lots <SYMBOL> [--lot N [--date YYYY-MM-DD] [--qty Q] [--price P] \| --delete] [--undo-sale N] [--json]` | Lots, sales, dividends and XIRR of one holding, each numbered; `--json` prints the stored `{symbol, lots, sales, dividends}`. `--lot N` corrects a lot's date, quantity or price, or `--delete`s it without recording a sale; `--undo-sale N` drops sale N from the realised gains and puts its shares back as the lot they came from |
 | `portfolio restore [N]` | Lists the last five saved versions of the portfolio (`portfolio.json.1` is the newest), or brings version N back. The version it replaces becomes backup 1, so a restore can be undone |
 | `portfolio actions [SYMBOL] [--apply] [--undo] [--journal]` | Splits, reverse splits, bonuses, demergers and spin-offs (built-in table: Indian demergers, US spin-offs from Form 8937), cash for fractional merger shares, rights issues (reported only) and dividends since your purchases, including positions you have sold (from Yahoo; Indian bonus issues checked against NSE). Shows them; `--apply` adjusts lots, adds zero-cost lots for Indian bonus shares, adds lots of a demerged company at the official share of cost, records the cash for a merger fraction as a sale, records dividends, and is safe to repeat. Every `--apply` is journalled: `--journal` lists the entries, `--undo` takes back the newest |
@@ -592,11 +592,17 @@ brought-forward losses.
 Grandfathering (India): for a long-term lot bought on or before 31 Jan 2018, the
 cost is the higher of the actual cost and the lower of the 31 Jan 2018 price and
 the sale price (Section 112A). `tax in`, `tax export in`, `tax advance` and
-`harvest` all use it. The price is the day's highest for a listed share (Yahoo)
-and the NAV for a mutual fund with an AMFI code; it is looked up once and cached.
-A lot whose price cannot be found keeps its actual cost, and `tax export in`
-says so in its notes. Prices are split-adjusted, so a lot recorded before a split
-or bonus must carry its adjusted cost.
+`harvest` all use it, and so do `rebalance` and `portfolio sell --preview`. The
+price is the day's highest for a listed share (Yahoo) and the NAV for a mutual
+fund with an AMFI code. Yahoo's price is adjusted for every later split and
+bonus, so the splits and bonuses since 31 Jan 2018 are looked up with it and
+the price is put in each lot's own share count: a lot that kept its quantity
+through a bonus issue, or a sale made before a later split, gets the price of
+that day; a lot that took a split gets it divided by the split. Both are cached
+for good (looked up again only for a share count recorded after them). A lot
+whose price cannot be found keeps its actual cost, and `tax export in` says so
+in its notes; when the splits cannot be looked up (offline), the price is not
+used and a warning says the lot keeps its actual cost.
 
 Same-day trades (India): a buy and sell of one NSE/BSE share or ETF on the same
 day net against each other first, in a tradebook import, in `trade sync` fills

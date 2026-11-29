@@ -124,7 +124,10 @@ async fn our_sales(
     let isins = super::planning::lookup_isins(&symbols).await;
     let marks = super::planning::sale_marks(&views::LiveSource::new(), &symbols).await;
     let old = tax_export::grandfathered_symbols(&portfolio.realized, start);
-    let fmvs = super::planning::fmv_31_jan_2018(&old).await;
+    let fmvs = super::planning::fmv_31_jan_2018(portfolio, &old).await;
+    for n in &fmvs.notes {
+        eprintln!("  {} {}", "!".yellow(), n);
+    }
     sales
         .into_iter()
         .filter_map(|s| {
@@ -142,10 +145,8 @@ async fn our_sales(
                 crate::offmarket::india_class(&s.symbol, marks.mark(&s.symbol)),
                 crate::offmarket::IndiaClass::Listed | crate::offmarket::IndiaClass::EquityFund
             );
-            let fmv = fmvs
-                .iter()
-                .find(|(f, _)| equity && *f == s.symbol)
-                .map(|(_, v)| *v);
+            // In the sold lot's share count.
+            let fmv = fmvs.for_sale(s).filter(|_| equity);
             let unit = tax_export::lot_unit_cost(&s.buy_date, long, s.buy_price, s.sell_price, fmv);
             Some(OurSale {
                 symbol: s.symbol.clone(),
@@ -1138,14 +1139,15 @@ pub async fn cmd_tax_audit_pack(fy: Option<&str>, dir: &Path) -> Result<()> {
     let isins = super::planning::lookup_isins(&sold).await;
     let marks = super::planning::sale_marks(&views::LiveSource::new(), &sold).await;
     let old = tax_export::grandfathered_symbols(&portfolio.realized, start);
-    let fmvs = super::planning::fmv_31_jan_2018(&old).await;
+    let fmvs = super::planning::fmv_31_jan_2018(&portfolio, &old).await;
     let isin = |sym: &str| isins.iter().find(|(s, _)| s == sym).map(|(_, i)| i.clone());
-    let fmv = |sym: &str| fmvs.iter().find(|(s, _)| s == sym).map(|(_, v)| *v);
+    let fmv = |s: &Sale| fmvs.for_sale(s);
     let rows = tax_export::india_audit_rows(&portfolio.realized, start, isin, &marks, fmv);
     let year = Country::India.tax_year_label(start);
 
-    let schedule =
+    let mut schedule =
         tax_export::india_schedule_with_fmv(&portfolio.realized, start, isin, &marks, fmv);
+    schedule.notes.extend(fmvs.notes.iter().cloned());
     let mut files: Vec<(String, String)> = rows
         .iter()
         .map(|r| (r.file.clone(), r.workpaper_csv(&year)))
@@ -1158,6 +1160,9 @@ pub async fn cmd_tax_audit_pack(fy: Option<&str>, dir: &Path) -> Result<()> {
     publish_pack(dir, &files)?;
 
     print_header(&portfolio_title_tax(&format!("Audit Pack — {year}")));
+    for n in &fmvs.notes {
+        println!("  {} {}", "!".yellow(), n);
+    }
     print_kv("Sales", &rows.len().to_string());
     let mut rules: Vec<&str> = rows.iter().map(|r| r.rule.as_str()).collect();
     rules.sort();
@@ -1518,13 +1523,18 @@ fn record_payments(payments: &[tax::AdvancePayment], year: i32) -> Result<(usize
 }
 
 /// The schedule `tax advance` and the reminder work from: capital gains,
-/// plus dividends and interest at `slab` (a percentage) when given.
+/// plus dividends and interest at `slab` (a percentage) when given, and the
+/// notes on old lots left without their 31 Jan 2018 price.
 async fn advance_schedule(
     portfolio: &pf::Portfolio,
     fy: Option<&str>,
     payments: &[tax::AdvancePayment],
     slab: Option<f64>,
-) -> Result<(tax::AdvanceTaxSchedule, Option<tax_income::IncomeReport>)> {
+) -> Result<(
+    tax::AdvanceTaxSchedule,
+    Option<tax_income::IncomeReport>,
+    Vec<String>,
+)> {
     let symbols: Vec<String> = portfolio
         .realized
         .iter()
@@ -1543,7 +1553,7 @@ async fn advance_schedule(
     let s = super::planning::advance_tax_schedule_with_income(
         portfolio, fy, payments, &marks, &fmvs, &income,
     )?;
-    Ok((s, report))
+    Ok((s, report, fmvs.notes))
 }
 
 /// The advance-tax reminder due today, for the notifier: set within
@@ -1560,7 +1570,7 @@ pub async fn advance_tax_reminder_today() -> Option<tax::AdvanceReminder> {
     let today = chrono::Local::now().date_naive();
     let year = Country::India.tax_year(today).0.year();
     let payments = load_ledger().ok()?.for_year(year);
-    let (s, _) = advance_schedule(&portfolio, None, &payments, None)
+    let (s, _, _) = advance_schedule(&portfolio, None, &payments, None)
         .await
         .ok()?;
     tax::advance_tax_reminder(&s, today, tax::ADVANCE_REMINDER_DAYS)
@@ -1619,7 +1629,7 @@ pub async fn cmd_tax_advance(
             payments.push(*p);
         }
     }
-    let (schedule, income) = advance_schedule(&portfolio, fy, &payments, slab)
+    let (schedule, income, notes) = advance_schedule(&portfolio, fy, &payments, slab)
         .await
         .with_context(|| {
             if added.is_some() {
@@ -1643,11 +1653,17 @@ pub async fn cmd_tax_advance(
                 "unknown_sgb_tranche": r.unknown_sgbs,
             });
         }
+        if !notes.is_empty() {
+            v["warnings"] = serde_json::json!(notes);
+        }
         v["disclaimer"] = ESTIMATE_NOTE.into();
         return output::print_json(&v);
     }
 
     super::planning::print_advance_tax(&schedule, &payments);
+    for n in &notes {
+        println!("  {} {}", "!".yellow(), n);
+    }
     if let Some(r) = &income {
         println!(
             "  • Dividends and interest included at your {}% slab: {} income, {} tax with cess (dividends in the quarter of their ex-date, interest in every quarter).",
