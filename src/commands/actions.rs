@@ -234,13 +234,31 @@ pub(crate) fn cached_daily_bars(q: &Quote) -> Series {
     else {
         return Series::default();
     };
-    daily_series(symbol, &bars, q.regular_market_price, now)
+    let averages = QuoteAverages {
+        sma50: q.fifty_day_average,
+        sma200: q.two_hundred_day_average,
+    };
+    daily_series(symbol, &bars, q.regular_market_price, averages, now)
 }
+
+/// The quote's own 50- and 200-day averages: computed by the data source on
+/// the quote's current share basis, so cached closes on another basis (a
+/// split or bonus the cache has not caught up with) cannot match them.
+#[derive(Clone, Copy, Default)]
+struct QuoteAverages {
+    sma50: Option<f64>,
+    sma200: Option<f64>,
+}
+
+/// Largest gap between an average of the cached closes and the quote's own,
+/// for the cache to count as on the quote's basis.
+const AVERAGE_TOLERANCE: f64 = 0.03;
 
 fn daily_series(
     symbol: &str,
     bars: &[crate::db::Bar],
     price: Option<f64>,
+    averages: QuoteAverages,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Series {
     let mut s = Series::default();
@@ -288,10 +306,24 @@ fn daily_series(
         _ => false,
     };
     // Same mark of an unadjusted split as `providers::adjust::split_like_jump`.
-    let one_basis = s
+    let no_jump = s
         .close
         .windows(2)
         .all(|w| (0.55..=1.8).contains(&(w[1] / w[0])));
+    // Any split ratio (3:2, a 1:4 bonus) is caught by comparing averages of the
+    // cached closes with the quote's own, which are on the quote's basis. At
+    // least one must be checkable and every checkable one must agree.
+    let mean = |k: usize| {
+        (s.close.len() >= k).then(|| s.close[s.close.len() - k..].iter().sum::<f64>() / k as f64)
+    };
+    let checks: Vec<bool> = [(50, averages.sma50), (200, averages.sma200)]
+        .into_iter()
+        .filter_map(|(k, theirs)| {
+            let theirs = theirs.filter(|v| v.is_finite() && *v > 0.0)?;
+            Some((mean(k)? / theirs - 1.0).abs() <= AVERAGE_TOLERANCE)
+        })
+        .collect();
+    let one_basis = no_jump && !checks.is_empty() && checks.iter().all(|ok| *ok);
     if s.close.len() < 30 || !fresh || !consistent || !one_basis {
         return Series::default();
     }
@@ -897,23 +929,28 @@ mod tests {
             close,
             volume: 1000.0,
         };
+        // The quote's averages on the cached basis (closes near 100).
+        let avg = |_: Option<f64>| QuoteAverages {
+            sma50: Some(100.0),
+            sma200: None,
+        };
         // 60 sessions up to yesterday, plus a bar for today.
         let mut bars: Vec<_> = (1..=60).rev().map(|d| bar(d, 100.0)).collect();
         bars.push(bar(0, 90.0));
         // 11:00 IST: today's bar is still trading and is left out.
-        let s = daily_series("TCS.NS", &bars, Some(101.0), ist(11, 0));
+        let s = daily_series("TCS.NS", &bars, Some(101.0), avg(Some(101.0)), ist(11, 0));
         assert_eq!(s.close.len(), 60);
         assert_eq!(s.dates.last(), Some(&(today - chrono::Duration::days(1))));
         // 16:00 IST: today's final bar (its close is the quote's) counts.
-        let s = daily_series("TCS.NS", &bars, Some(90.0), ist(16, 0));
+        let s = daily_series("TCS.NS", &bars, Some(90.0), avg(Some(90.0)), ist(16, 0));
         assert_eq!(s.close.len(), 61);
         assert_eq!(s.close.last(), Some(&90.0));
         // A bar saved mid-session and never replaced is not the final one.
-        let s = daily_series("TCS.NS", &bars, Some(92.0), ist(16, 0));
+        let s = daily_series("TCS.NS", &bars, Some(92.0), avg(Some(92.0)), ist(16, 0));
         assert_eq!(s.close.len(), 60);
         // A split the cache has not seen: quote 20, cache 100. Not used.
         assert!(
-            daily_series("TCS.NS", &bars, Some(20.0), ist(11, 0))
+            daily_series("TCS.NS", &bars, Some(20.0), avg(Some(20.0)), ist(11, 0))
                 .close
                 .is_empty()
         );
@@ -922,22 +959,44 @@ mod tests {
         let mut mixed: Vec<_> = (31..=60).rev().map(|d| bar(d, 200.0)).collect();
         mixed.extend((1..=30).rev().map(|d| bar(d, 100.0)));
         assert!(
-            daily_series("TCS.NS", &mixed, Some(100.0), ist(11, 0))
+            daily_series("TCS.NS", &mixed, Some(100.0), avg(Some(100.0)), ist(11, 0))
+                .close
+                .is_empty()
+        );
+        // A 3:2 split: closes 150 then 100 (a 0.67 step, under the jump
+        // mark) while the quote's 50-day average is on the new basis.
+        let mut three_two: Vec<_> = (11..=60).rev().map(|d| bar(d, 150.0)).collect();
+        three_two.extend((1..=10).rev().map(|d| bar(d, 100.0)));
+        assert!(
+            daily_series("TCS.NS", &three_two, Some(100.0), avg(None), ist(11, 0))
+                .close
+                .is_empty()
+        );
+        // Without any quote average to check the basis against, not used.
+        let none = QuoteAverages::default();
+        assert!(
+            daily_series("TCS.NS", &bars, Some(101.0), none, ist(11, 0))
                 .close
                 .is_empty()
         );
         // Stale: newest bar 30 days old.
         let old: Vec<_> = (30..=90).rev().map(|d| bar(d, 100.0)).collect();
         assert!(
-            daily_series("TCS.NS", &old, Some(100.0), ist(11, 0))
+            daily_series("TCS.NS", &old, Some(100.0), avg(Some(100.0)), ist(11, 0))
                 .close
                 .is_empty()
         );
         // Too few bars.
         assert!(
-            daily_series("TCS.NS", &bars[40..], Some(100.0), ist(11, 0))
-                .close
-                .is_empty()
+            daily_series(
+                "TCS.NS",
+                &bars[40..],
+                Some(100.0),
+                avg(Some(100.0)),
+                ist(11, 0)
+            )
+            .close
+            .is_empty()
         );
     }
 
