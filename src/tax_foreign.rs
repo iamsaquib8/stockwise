@@ -225,6 +225,29 @@ fn acquisitions(
     out
 }
 
+/// The day from which `symbol`'s splits are needed for Schedule FA of
+/// `year`, or None when the year's report needs none: its open lots bought
+/// by the end of the year (from the oldest such lot's share count: a split
+/// since may not be applied yet), and its sales during or after the year of
+/// lots bought by then (the splits after the sale). Lots bought after the
+/// year, and sales before it, are not in the report.
+pub fn split_lookup_from(portfolio: &Portfolio, symbol: &str, year: i32) -> Option<String> {
+    let start = format!("{year}-01-01");
+    let end = format!("{year}-12-31");
+    let held = portfolio
+        .holding(symbol)
+        .into_iter()
+        .flat_map(|h| h.lots.iter())
+        .filter(|l| l.date <= end)
+        .map(|l| l.units_date().to_string());
+    let sold = portfolio
+        .realized
+        .iter()
+        .filter(|s| s.symbol == symbol && s.sell_date >= start && s.buy_date <= end)
+        .map(|_| start.clone());
+    held.chain(sold).min().map(|d| d.min(start))
+}
+
 /// Schedule FA Table A3 for `year` (1 Jan – 31 Dec). `closes(symbol)` gives
 /// the daily closes of the year in the share's quote currency, oldest
 /// first; `fx(currency, day)` rupees per unit of a major currency on a day.
@@ -818,6 +841,35 @@ mod tests {
         assert_eq!(r.sale_proceeds, 10 * 800 * 83 * 100);
         assert_eq!(r.closing_value, 0);
         assert_eq!(r.dividends, 33_20);
+    }
+
+    #[test]
+    fn splits_are_looked_up_only_for_symbols_in_the_years_report() {
+        let p = portfolio(serde_json::json!({
+            "holdings": [
+                {"symbol": "AAPL", "shares": 2.0, "avg_cost": 100.0,
+                 "lots": [{"qty": 2.0, "price": 100.0, "date": "2021-03-01", "source": "manual"}]},
+                {"symbol": "MSFT", "shares": 1.0, "avg_cost": 400.0,
+                 "lots": [{"qty": 1.0, "price": 400.0, "date": "2026-02-01", "source": "manual"}]}],
+            "realized": [
+                {"symbol": "NVDA", "qty": 1.0, "buy_date": "2023-01-01", "buy_price": 100.0,
+                 "sell_date": "2025-03-01", "sell_price": 130.0, "source": "manual"},
+                {"symbol": "AMZN", "qty": 1.0, "buy_date": "2022-01-01", "buy_price": 100.0,
+                 "sell_date": "2024-06-01", "sell_price": 130.0, "source": "manual"}],
+        }));
+        // A lot held since 2021: from its date, a split since may be pending.
+        assert_eq!(
+            split_lookup_from(&p, "AAPL", 2025).as_deref(),
+            Some("2021-03-01")
+        );
+        // Sold during the year: the splits after the sale.
+        assert_eq!(
+            split_lookup_from(&p, "NVDA", 2025).as_deref(),
+            Some("2025-01-01")
+        );
+        // Bought after the year, or sold before it: not in the report.
+        assert_eq!(split_lookup_from(&p, "MSFT", 2025), None);
+        assert_eq!(split_lookup_from(&p, "AMZN", 2025), None);
     }
 
     #[test]

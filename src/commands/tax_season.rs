@@ -706,30 +706,27 @@ async fn year_closes(symbols: &[String], year: i32) -> Vec<(String, Vec<(NaiveDa
     out
 }
 
-/// The splits Yahoo reports since 1 Jan of `year` for each of `symbols`
-/// still held or sold since then: Schedule FA values a lot sold before a
-/// split, or held without having taken it yet, in the share count of the
-/// closes. Best effort (Yahoo's answer is cached for minutes): a symbol
-/// that cannot be looked up, or a run offline, keeps only the splits
-/// recorded on its lots.
+/// The splits Yahoo reports for each of `symbols` the year's report needs
+/// them for ([`tax_foreign::split_lookup_from`]: a lot held in the year, or
+/// sold during or after it): Schedule FA values a lot sold before a split,
+/// or held without having taken it yet, in the share count of the closes.
+/// `tax foreign` is online anyway (closes, exchange rates), so this is a
+/// best-effort lookup (Yahoo's answer is cached for minutes): a symbol that
+/// cannot be looked up, or a run offline, keeps only the splits recorded on
+/// its lots.
 async fn sold_splits(
     portfolio: &pf::Portfolio,
     symbols: &[String],
     year: i32,
 ) -> Vec<(String, Vec<pf::Split>)> {
-    let since = format!("{year}-01-01");
-    let sold: Vec<&String> = symbols
+    // Only the symbols the year's report needs splits for, each from the
+    // day it needs them (no request for the others).
+    let wanted: Vec<(&String, String)> = symbols
         .iter()
-        .filter(|s| {
-            portfolio.holding(s).is_some()
-                || portfolio
-                    .realized
-                    .iter()
-                    .any(|x| &x.symbol == *s && x.sell_date >= since)
-        })
+        .filter_map(|s| Some((s, tax_foreign::split_lookup_from(portfolio, s, year)?)))
         .collect();
     let mut out = Vec::new();
-    if sold.is_empty() {
+    if wanted.is_empty() {
         return out;
     }
     let src = views::LiveSource::new();
@@ -737,15 +734,7 @@ async fn sold_splits(
         return out;
     };
     let today = pf::today();
-    for sym in sold {
-        // An open lot can be waiting for a split from before the year.
-        let from = portfolio
-            .holding(sym)
-            .into_iter()
-            .flat_map(|h| h.lots.iter().map(|l| l.units_date().to_string()))
-            .chain(std::iter::once(since.clone()))
-            .min()
-            .unwrap_or_else(|| since.clone());
+    for (sym, from) in wanted {
         if let Ok((splits, _, _)) = super::portfolio::fetch_actions(y, sym, &from).await {
             let past = splits.into_iter().filter(|s| s.date <= today).collect();
             out.push((sym.clone(), past));
