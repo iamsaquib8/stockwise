@@ -67,6 +67,7 @@ mod mcp;
 mod money;
 mod monitor;
 mod netlog;
+mod networth;
 mod news;
 mod nifty500;
 mod notes;
@@ -1001,6 +1002,26 @@ stockwise options TCS                     expected moves (same as `options moves
 
     /// Snapshot portfolio value over time (run daily)
     Wealth,
+    /// Net worth: your portfolios plus a ledger of cash, deposits, retirement accounts, gold, property and loans
+    #[command(
+        args_conflicts_with_subcommands = true,
+        after_help = "Examples:\n  \
+stockwise networth add ppf \"PPF SBI\" 450000 --rate 7.1\n  \
+stockwise networth add fd \"HDFC FD\" 2L --rate 7.25 --maturity 2027-03-31\n  \
+stockwise networth add 401k \"Fidelity 401k\" 85000\n  \
+stockwise networth add mortgage \"Home loan\" 45L\n  \
+stockwise networth                       totals by asset class with your portfolios\n  \
+stockwise networth --as-of 2027-03-31    accrue deposits to a date\n  \
+stockwise networth list                  every item with its number\n\n\
+Liquid net worth counts cash, listed holdings, liquid kinds and matured items,\n\
+less every liability. The ledger stays in networth.json in your data folder."
+    )]
+    Networth {
+        #[command(subcommand)]
+        action: Option<commands::NetworthCmd>,
+        #[command(flatten)]
+        report: commands::NetworthReportArgs,
+    },
     /// Trades to rebalance your portfolio to targets or equal weight
     Rebalance {
         #[command(flatten)]
@@ -4064,6 +4085,7 @@ const GROUPS: &[(&str, &[&str])] = &[
             "export",
             "import",
             "wealth",
+            "networth",
             "rebalance",
             "harvest",
             "tax",
@@ -6129,6 +6151,13 @@ async fn dispatch(
             }
         }
         Commands::Wealth => commands::cmd_wealth(m).await,
+        Commands::Networth { action, report } => {
+            let one = matches!(
+                sources.portfolio,
+                config::Source::Flag | config::Source::Env
+            );
+            commands::run_networth(action, report, m, one).await
+        }
         Commands::Rebalance { opts } => {
             let (args, json) = opts.into_args()?;
             commands::cmd_rebalance(&args, json, m).await
@@ -7432,6 +7461,7 @@ mod tests {
                 "docs/guide-tax.md",
                 "docs/guide-research.md",
                 "docs/guide-rebalance.md",
+                "docs/guide-networth.md",
                 "docs/guide-mcp.md",
                 "docs/guide-alerts.md",
                 "docs/guide-practice.md",
@@ -9639,5 +9669,161 @@ mod tests {
             panic!("`C` must not parse as a command");
         };
         assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
+    }
+
+    #[test]
+    fn networth_commands_parse() {
+        use commands::{NetworthCmd, NetworthReportArgs};
+        use networth::{Compounding, Rate, Setting};
+        let parse = |args: &[&str]| -> (Option<NetworthCmd>, NetworthReportArgs) {
+            let mut argv = vec!["stockwise", "networth"];
+            argv.extend_from_slice(args);
+            match Cli::try_parse_from(&argv) {
+                Ok(Cli {
+                    command: Commands::Networth { action, report },
+                    ..
+                }) => (action, report),
+                Ok(_) => panic!("{argv:?} is not networth"),
+                Err(e) => panic!("{argv:?} does not parse:\n{e}"),
+            }
+        };
+        let date = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+
+        // The report, with its options.
+        let (action, report) = parse(&[]);
+        assert!(action.is_none());
+        assert!(report.base.is_none() && report.as_of.is_none() && !report.json && !report.offline);
+        let (_, report) = parse(&[
+            "--base",
+            "usd",
+            "--as-of",
+            "2027-03-31",
+            "--offline",
+            "--json",
+        ]);
+        assert_eq!(report.base.as_deref(), Some("USD"));
+        assert_eq!(report.as_of, Some(date("2027-03-31")));
+        assert!(report.json && report.offline);
+
+        // add: kind by alias, Indian units, exact rate, kind-specific terms.
+        let (action, _) = parse(&[
+            "add",
+            "fd",
+            "HDFC FD",
+            "2L",
+            "--rate",
+            "7.25",
+            "--maturity",
+            "2027-03-31",
+            "--compounding",
+            "Quarterly",
+            "--start",
+            "2025-01-01",
+            "--notes",
+            "joint",
+        ]);
+        let Some(NetworthCmd::Add {
+            kind,
+            name,
+            amount,
+            terms,
+        }) = action
+        else {
+            panic!("expected networth add");
+        };
+        assert_eq!(kind.key(), "fd");
+        assert_eq!((name.as_str(), amount), ("HDFC FD", 20_000_000));
+        assert_eq!(terms.rate, Some(Rate(72_500)));
+        assert_eq!(terms.compounding, Some(Compounding::Quarterly));
+        assert_eq!(terms.start, Some(date("2025-01-01")));
+        assert_eq!(terms.maturity, Some(date("2027-03-31")));
+        assert_eq!(terms.notes.as_deref(), Some("joint"));
+        let (action, _) = parse(&["add", "Roth_IRA", "Roth", "42,000.50", "--currency", "usd"]);
+        let Some(NetworthCmd::Add {
+            kind,
+            amount,
+            terms,
+            ..
+        }) = action
+        else {
+            panic!("expected networth add");
+        };
+        assert_eq!((kind.key(), amount), ("roth-ira", 4_200_050));
+        assert_eq!(terms.currency.as_deref(), Some("USD"));
+        let (action, _) = parse(&["add", "ppf", "PPF SBI", "450000", "--compounding", "fy"]);
+        assert!(matches!(
+            action,
+            Some(NetworthCmd::Add { terms, .. }) if terms.compounding == Some(Compounding::Fy)
+        ));
+
+        // edit: set and clear.
+        let (action, _) = parse(&[
+            "edit",
+            "3",
+            "--amount",
+            "2.1L",
+            "--rate",
+            "none",
+            "--maturity",
+            "none",
+            "--name",
+            "SBI FD",
+        ]);
+        let Some(NetworthCmd::Edit {
+            id,
+            amount,
+            rate,
+            maturity,
+            name,
+            ..
+        }) = action
+        else {
+            panic!("expected networth edit");
+        };
+        assert_eq!((id, amount), (3, Some(21_000_000)));
+        assert_eq!(rate, Some(Setting(None)));
+        assert_eq!(maturity, Some(Setting(None)));
+        assert_eq!(name.as_deref(), Some("SBI FD"));
+        let (action, _) = parse(&["edit", "3", "--rate", "7.1", "--maturity", "2036-04-01"]);
+        let Some(NetworthCmd::Edit { rate, maturity, .. }) = action else {
+            panic!("expected networth edit");
+        };
+        assert_eq!(rate, Some(Setting(Some(Rate(71_000)))));
+        assert_eq!(maturity, Some(Setting(Some(date("2036-04-01")))));
+
+        // remove (and its alias), list, kinds.
+        for verb in ["remove", "rm"] {
+            let (action, _) = parse(&[verb, "4"]);
+            assert!(matches!(action, Some(NetworthCmd::Remove { id: 4 })));
+        }
+        let (action, _) = parse(&["list", "--csv"]);
+        assert!(matches!(action, Some(NetworthCmd::List { out }) if out.csv && !out.json));
+        let (action, _) = parse(&["kinds", "--json"]);
+        assert!(matches!(action, Some(NetworthCmd::Kinds { json: true })));
+
+        // Refused: unknown kind, bad amount or rate, a future start, report
+        // options on an action, a missing amount.
+        for args in [
+            vec!["add", "spaceship", "X", "100"],
+            vec!["add", "fd", "X", "0"],
+            vec!["add", "fd", "X", "-5"],
+            vec!["add", "fd", "X", "lots"],
+            vec!["add", "fd", "X", "100", "--rate", "75"],
+            vec!["add", "fd", "X", "100", "--start", "2999-01-01"],
+            vec!["add", "fd", "X", "100", "--compounding", "daily"],
+            vec!["add", "fd", "X", "100", "--currency", "rupees"],
+            vec!["add", "fd", "X"],
+            vec!["edit", "x", "--amount", "5"],
+            vec!["list", "--json", "--csv"],
+            vec!["--as-of", "31-03-2027"],
+            vec!["--json", "list"],
+        ] {
+            let mut argv = vec!["stockwise", "networth"];
+            argv.extend(args.iter().copied());
+            assert!(
+                Cli::try_parse_from(&argv).is_err(),
+                "{argv:?} should be rejected"
+            );
+        }
     }
 }

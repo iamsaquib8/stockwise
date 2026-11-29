@@ -207,6 +207,10 @@
       "description": "Saved goals. The user's saved goals with months left, value of linked holdings (live prices, or cost basis when offline: see valued_at), funded share and the monthly SIP still needed."
     },
     {
+      "name": "networth_summary",
+      "description": "Net worth. Every portfolio at current prices plus the user's own ledger of cash, deposits, PPF/EPF, retirement accounts, gold, property and loans with interest accrued: net worth, liquid net worth and allocation by asset class."
+    },
+    {
       "name": "alerts_list",
       "description": "Price alerts. The user's alerts (price, RSI, moving-average crosses, breakouts, results dates) checked against live data: triggered, waiting, no_price or no_data."
     },
