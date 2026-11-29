@@ -624,41 +624,79 @@ pub const HELD_FILE: &str = "notify_held.json";
 /// Locked while a process sends the held notices, so two don't both send.
 const FLUSH_LOCK: &str = "notify_held.flush";
 
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+/// At most this many notices are held (a week of quiet hours); the oldest
+/// go first.
+const HELD_MAX: usize = 200;
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Held {
-    pub messages: Vec<Message>,
+    /// The id the last held notice got.
+    #[serde(default)]
+    pub last_id: u64,
+    pub messages: Vec<HeldNotice>,
+}
+
+/// One held notice. The id tells two identical notices apart, so a flush
+/// removes the copy it sent and never a later copy with the same text.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct HeldNotice {
+    #[serde(default)]
+    pub id: u64,
+    #[serde(flatten)]
+    pub message: Message,
 }
 
 impl Held {
-    /// Remove one held copy of each of `sent`. A copy already gone (trimmed,
-    /// or removed by another flush) is skipped; notices held since stay.
-    pub fn remove_each(&mut self, sent: &[Message]) {
-        for m in sent {
-            if let Some(i) = self.messages.iter().position(|x| x == m) {
-                self.messages.remove(i);
-            }
+    /// Queue `msg` under a new id, dropping the oldest past [`HELD_MAX`].
+    pub fn push(&mut self, msg: Message) {
+        self.last_id += 1;
+        self.messages.push(HeldNotice {
+            id: self.last_id,
+            message: msg,
+        });
+        if self.messages.len() > HELD_MAX {
+            let drop = self.messages.len() - HELD_MAX;
+            self.messages.drain(..drop);
         }
+    }
+
+    /// Give an id to notices held before ids existed (0.8.2 and earlier).
+    pub fn number_old(&mut self) {
+        for n in self.messages.iter_mut().filter(|n| n.id == 0) {
+            self.last_id += 1;
+            n.id = self.last_id;
+        }
+    }
+
+    /// Remove the notices with these ids. One already gone (trimmed, or
+    /// removed by another flush) is skipped; notices held since stay.
+    pub fn remove_ids(&mut self, ids: &[u64]) {
+        self.messages.retain(|n| !ids.contains(&n.id));
     }
 
     /// The held notices as one message, newest last; `None` when empty.
     pub fn combined(&self) -> Option<Message> {
-        match self.messages.as_slice() {
-            [] => None,
-            [one] => Some(one.clone()),
-            many => Some(batch(
-                &format!("StockWise: {} notices from quiet hours", many.len()),
-                many,
-            )),
-        }
+        let messages: Vec<Message> = self.messages.iter().map(|n| n.message.clone()).collect();
+        as_one(&messages)
+    }
+}
+
+/// Held notices as one message: a single one as it is, several as a batch.
+fn as_one(messages: &[Message]) -> Option<Message> {
+    match messages {
+        [] => None,
+        [one] => Some(one.clone()),
+        many => Some(batch(
+            &format!("StockWise: {} notices from quiet hours", many.len()),
+            many,
+        )),
     }
 }
 
 /// The held notices at `part` as one message.
 fn combine(messages: &[Message], part: &[usize]) -> Option<Message> {
-    Held {
-        messages: part.iter().map(|&i| messages[i].clone()).collect(),
-    }
-    .combined()
+    let picked: Vec<Message> = part.iter().map(|&i| messages[i].clone()).collect();
+    as_one(&picked)
 }
 
 /// Whether `msg` goes to `channel` without being cut short.
@@ -807,12 +845,7 @@ impl Notifier {
     /// Keep `msg` for after the quiet hours. False if it couldn't be saved.
     fn hold(&self, msg: &Message) -> bool {
         crate::store::update::<Held, ()>(HELD_FILE, |h| {
-            h.messages.push(msg.clone());
-            // A week of quiet hours at most; the oldest go first.
-            if h.messages.len() > 200 {
-                let drop = h.messages.len() - 200;
-                h.messages.drain(..drop);
-            }
+            h.push(msg.clone());
             Ok(())
         })
         .is_ok()
@@ -826,7 +859,7 @@ impl Notifier {
     /// messages as its size limit needs, so none is cut off. A notice leaves
     /// the queue once some channel delivered it (or no channel takes its
     /// priority); one every channel failed on stays held. Notices are removed
-    /// by content, so one held while this flush was sending stays queued.
+    /// by id, so one held while this flush was sending stays queued.
     pub async fn flush_held(&self) {
         if !self.is_enabled() || self.config.is_quiet(chrono::Local::now().time()) {
             return;
@@ -837,24 +870,34 @@ impl Notifier {
         else {
             return;
         };
-        let Ok(held) = crate::store::load::<Held>(HELD_FILE) else {
+        let Ok(mut held) = crate::store::load::<Held>(HELD_FILE) else {
             return;
         };
+        if held.messages.iter().any(|n| n.id == 0) {
+            let Ok(numbered) = crate::store::update::<Held, Held>(HELD_FILE, |h| {
+                h.number_old();
+                Ok(h.clone())
+            }) else {
+                return;
+            };
+            held = numbered;
+        }
         if held.messages.is_empty() {
             return;
         }
-        let n = held.messages.len();
+        let messages: Vec<Message> = held.messages.iter().map(|n| n.message.clone()).collect();
+        let n = messages.len();
         let mut routed = vec![false; n];
         let mut delivered = vec![false; n];
         for channel in self.config.channels() {
             let eligible: Vec<usize> = (0..n)
-                .filter(|&i| self.config.routes_to(channel, held.messages[i].priority))
+                .filter(|&i| self.config.routes_to(channel, messages[i].priority))
                 .collect();
             for &i in &eligible {
                 routed[i] = true;
             }
-            for part in fit_into_messages(channel, &held.messages, &eligible) {
-                let Some(msg) = combine(&held.messages, &part) else {
+            for part in fit_into_messages(channel, &messages, &eligible) {
+                let Some(msg) = combine(&messages, &part) else {
                     continue;
                 };
                 match self.send_one(channel, &msg).await {
@@ -863,13 +906,13 @@ impl Notifier {
                 }
             }
         }
-        let done: Vec<Message> = (0..n)
+        let done: Vec<u64> = (0..n)
             .filter(|&i| delivered[i] || !routed[i])
-            .map(|i| held.messages[i].clone())
+            .map(|i| held.messages[i].id)
             .collect();
         if !done.is_empty() {
             let _ = crate::store::update::<Held, ()>(HELD_FILE, |h| {
-                h.remove_each(&done);
+                h.remove_ids(&done);
                 Ok(())
             });
         }
@@ -1441,15 +1484,70 @@ mod tests {
     #[test]
     fn a_flush_removes_only_what_it_sent() {
         let m = |t: &str| Message::new(t, "");
-        let mut held = Held {
-            messages: vec![m("a"), m("b"), m("a"), m("c")],
+        let texts = |h: &Held| {
+            h.messages
+                .iter()
+                .map(|n| n.message.title.clone())
+                .collect::<Vec<_>>()
         };
-        // While "a", "a" and "b" were being sent, "d" was held and the
-        // oldest "a" was trimmed by another process.
-        held.messages.remove(0);
-        held.messages.push(m("d"));
-        held.remove_each(&[m("a"), m("b"), m("a")]);
-        assert_eq!(held.messages, vec![m("c"), m("d")]);
+        let mut held = Held::default();
+        for t in ["a", "b", "a", "c"] {
+            held.push(m(t));
+        }
+        // The flush sends a snapshot: "a", "b" and the second "a".
+        let sent: Vec<u64> = held.messages[..3].iter().map(|n| n.id).collect();
+        // Meanwhile "d" is held.
+        held.push(m("d"));
+        held.remove_ids(&sent);
+        assert_eq!(texts(&held), ["c", "d"]);
+    }
+
+    #[test]
+    fn a_full_queue_never_loses_a_new_copy_of_a_notice_being_sent() {
+        let m = |t: &str| Message::new(t, "");
+        let mut held = Held::default();
+        held.push(m("TCS above 100"));
+        for i in 1..HELD_MAX {
+            held.push(m(&format!("notice {i}")));
+        }
+        assert_eq!(held.messages.len(), HELD_MAX);
+        // A flush starts sending the oldest notice...
+        let sent = [held.messages[0].id];
+        // ...while the same alert fires again: the full queue trims the old
+        // copy and keeps the new one.
+        held.push(m("TCS above 100"));
+        assert_eq!(held.messages.len(), HELD_MAX);
+        held.remove_ids(&sent);
+        // The new copy was not sent, so it is still held.
+        let last = held.messages.last().unwrap();
+        assert_eq!(last.message.title, "TCS above 100");
+        assert_eq!(held.messages.len(), HELD_MAX);
+    }
+
+    #[test]
+    fn held_notices_round_trip_with_their_ids() {
+        let mut held = Held::default();
+        held.push(
+            Message::new("a", "x")
+                .with_priority(Priority::High)
+                .held_in_quiet_hours(),
+        );
+        let json = serde_json::to_string(&held).unwrap();
+        let back: Held = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.last_id, 1);
+        assert_eq!(back.messages, held.messages);
+        // A file from before ids still loads.
+        let mut old: Held = serde_json::from_str(
+            r#"{"messages":[{"title":"a","body":""},{"title":"a","body":""}]}"#,
+        )
+        .unwrap();
+        assert_eq!(old.messages[0].message.priority, Priority::Normal);
+        // Its notices get distinct ids before a flush can remove any.
+        old.number_old();
+        let ids: Vec<u64> = old.messages.iter().map(|n| n.id).collect();
+        assert_eq!(ids, [1, 2]);
+        old.remove_ids(&[1]);
+        assert_eq!(old.messages.len(), 1);
     }
 
     #[test]
@@ -1471,13 +1569,12 @@ mod tests {
 
     #[test]
     fn a_batch_lists_every_notice_and_takes_the_highest_priority() {
-        let held = Held {
-            messages: vec![
-                Message::new("TCS: results tomorrow", "").with_priority(Priority::Low),
-                Message::new("INFY fell 6.1%", "Below 2σ of its usual day")
-                    .with_priority(Priority::High),
-            ],
-        };
+        let mut held = Held::default();
+        held.push(Message::new("TCS: results tomorrow", "").with_priority(Priority::Low));
+        held.push(
+            Message::new("INFY fell 6.1%", "Below 2σ of its usual day")
+                .with_priority(Priority::High),
+        );
         let m = held.combined().unwrap();
         assert!(m.title.contains("2 notices"));
         assert_eq!(
