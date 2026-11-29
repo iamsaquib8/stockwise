@@ -277,9 +277,8 @@ fn daily_series(
         s.volume.push(b.volume);
     }
     // Today's bar while the session trades is not a completed session. The
-    // cache writer keeps only finished daily bars; a today bar whose close
-    // differs from the quote's after the close (cached by an older version
-    // mid-session) is left out too.
+    // cache writer never stores today's bar (the quote gives today's close);
+    // a today bar whose close differs from the quote's is left out too.
     let mut keep = action::completed_bars(symbol, &s.dates, now);
     if keep == s.dates.len()
         && let Some(m) = crate::alerts::alert_market(symbol)

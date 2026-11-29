@@ -174,10 +174,11 @@ fn chart_from_bars(symbol: &str, bars: &[crate::db::Bar]) -> ChartData {
     }
 }
 
-/// The complete OHLCV bars of a chart (a bar missing any field is dropped).
-/// The bars safe to keep: for daily bars, never today's while its session
-/// is still trading, so a cached daily bar is always a finished one (the
-/// Action columns read them as completed sessions).
+/// The bars safe to keep: daily bars of sessions before the exchange's
+/// current session date only. Today's bar is never cached, even after the
+/// close: the chart may be a response fetched before the close and reused
+/// from the HTTP cache, and nothing in it proves its high, low and volume are
+/// final. It is cached by the first fetch on a later day, when it is.
 fn finished_bars(
     symbol: &str,
     interval: &str,
@@ -187,18 +188,16 @@ fn finished_bars(
     if interval != "1d" {
         return bars;
     }
-    let dates: Vec<chrono::NaiveDate> = bars
-        .iter()
-        .map(|b| {
-            chrono::DateTime::from_timestamp(b.ts, 0)
-                .map(|t| t.date_naive())
-                .unwrap_or_default()
-        })
-        .collect();
-    bars.truncate(crate::action::completed_bars(symbol, &dates, now));
+    let today = crate::alerts::alert_market(symbol)
+        .map(|m| crate::clock::session_date(m, now))
+        .unwrap_or_else(|| now.date_naive());
+    bars.retain(|b| {
+        chrono::DateTime::from_timestamp(b.ts, 0).is_some_and(|t| t.date_naive() < today)
+    });
     bars
 }
 
+/// The complete OHLCV bars of a chart (a bar missing any field is dropped).
 fn bars_of(chart: &ChartData) -> Vec<crate::db::Bar> {
     let (Some(ts), Some(q)) = (chart.timestamp.as_ref(), chart.indicators.quote.first()) else {
         return Vec::new();
@@ -2682,7 +2681,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_daily_bar_is_cached_only_once_its_session_has_finished() {
+    fn a_daily_bar_is_cached_only_on_a_later_day() {
         let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
         let ist = |h: u32| {
             crate::clock::at(
@@ -2704,8 +2703,19 @@ mod tests {
             finished_bars("TCS.NS", "1d", bars.clone(), ist(11)).len(),
             1
         );
+        // After the close too: the chart may be a pre-close response reused
+        // from the HTTP cache, so today's bar waits for a later day's fetch.
         assert_eq!(
             finished_bars("TCS.NS", "1d", bars.clone(), ist(16)).len(),
+            1
+        );
+        let next_morning = crate::clock::at(
+            crate::market::Market::In,
+            day + chrono::Duration::days(1),
+            chrono::NaiveTime::from_hms_opt(8, 0, 0).unwrap(),
+        );
+        assert_eq!(
+            finished_bars("TCS.NS", "1d", bars.clone(), next_morning).len(),
             2
         );
         // Intraday bars are stored as they come.

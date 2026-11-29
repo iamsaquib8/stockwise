@@ -248,6 +248,12 @@ pub struct CacheDb {
     conn: Connection,
 }
 
+/// A close on a date that both the cache and a fresh fetch hold that differs
+/// by more than this (0.01%) means the history was restated. Closes are
+/// split-adjusted only (dividends do not restate them), so the same session
+/// gives the same close; a 1:250 bonus moves every earlier close by 0.4%.
+const RESTATED: f64 = 0.0001;
+
 impl CacheDb {
     /// Open (creating if needed) the database at `path` in WAL mode.
     pub fn open(path: &Path) -> Result<Self> {
@@ -268,10 +274,12 @@ impl CacheDb {
         // Version 1: daily bars cached by earlier releases may mix closes from
         // before and after a split or bonus; drop them once (they refetch).
         let version: i64 = db.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version < 1 {
+        // Version 2: daily bars cached before today's bar stopped being
+        // written on its own day (it could come from a pre-close response).
+        if version < 2 {
             db.conn
                 .execute("DELETE FROM ohlcv_bars WHERE interval = '1d'", [])?;
-            db.conn.execute_batch("PRAGMA user_version = 1")?;
+            db.conn.execute_batch("PRAGMA user_version = 2")?;
         }
         Ok(db)
     }
@@ -888,8 +896,8 @@ impl CacheDb {
 
     /// Store a fresh fetch of `bars`, first dropping every cached bar of
     /// `symbol` and `interval` when the fetch shows the history was restated
-    /// (a split or bonus, even a 1:40 one, re-bases every earlier close): a
-    /// close on a date both hold differs by more than 0.5%. The cache then
+    /// (a split or bonus, even a 1:250 one, re-bases every earlier close): a
+    /// close on a date both hold differs by more than [`RESTATED`]. The cache then
     /// never mixes closes from before and after a corporate action.
     pub fn put_bars_rebased(&mut self, symbol: &str, interval: &str, bars: &[Bar]) -> Result<()> {
         let (Some(first), Some(last)) = (bars.first(), bars.last()) else {
@@ -898,7 +906,7 @@ impl CacheDb {
         let old = self.get_bars(symbol, interval, first.ts, last.ts)?;
         let restated = old.iter().any(|o| {
             bars.iter().find(|b| b.ts == o.ts).is_some_and(|b| {
-                b.close > 0.0 && o.close > 0.0 && (o.close / b.close - 1.0).abs() > 0.005
+                b.close > 0.0 && o.close > 0.0 && (o.close / b.close - 1.0).abs() > RESTATED
             })
         });
         // Daily bars with no date in common with the cache cannot show that
@@ -1263,6 +1271,16 @@ mod tests {
         let more: Vec<Bar> = (55..65).map(|d| bar(d, 100.0)).collect();
         db.put_bars_rebased("X.NS", "1d", &more).unwrap();
         assert_eq!(db.get_bars("X.NS", "1d", 0, i64::MAX).unwrap().len(), 25);
+        // A 1:250 bonus restates an overlapping close by only 0.4%
+        // (100.40 to 100.00): still a new basis, so the old bars go.
+        let mut small = CacheDb::open_in_memory().unwrap();
+        let before: Vec<Bar> = (0..50).map(|d| bar(d, 100.4)).collect();
+        small.put_bars_rebased("Y.NS", "1d", &before).unwrap();
+        let after: Vec<Bar> = (45..55).map(|d| bar(d, 100.0)).collect();
+        small.put_bars_rebased("Y.NS", "1d", &after).unwrap();
+        let kept = small.get_bars("Y.NS", "1d", 0, i64::MAX).unwrap();
+        assert_eq!(kept.len(), 10);
+        assert!(kept.iter().all(|b| b.close == 100.0));
     }
 
     #[test]
@@ -1332,7 +1350,7 @@ mod tests {
         };
         {
             let mut db = CacheDb::open(&path).unwrap();
-            db.conn.execute_batch("PRAGMA user_version = 0").unwrap();
+            db.conn.execute_batch("PRAGMA user_version = 1").unwrap();
             db.put_bars("X.NS", "1d", &[b]).unwrap();
             db.put_bars("X.NS", "5m", &[b]).unwrap();
         }
