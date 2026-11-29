@@ -886,7 +886,13 @@ pub fn action_for_with_earnings(
     refs: &PeReferences,
     next_earnings: Option<chrono::NaiveDate>,
 ) -> crate::action::Action {
-    let closes = (!series.close.is_empty()).then_some(series.close.as_slice());
+    // Scored as of the last completed session, like the action's technicals.
+    let now = chrono::Utc::now();
+    let cq = crate::action::completed_quote(q, now);
+    let q = cq.as_ref();
+    let symbol = q.symbol.as_deref().unwrap_or_default();
+    let done = crate::action::completed_closes(symbol, series, now);
+    let closes = (!done.is_empty()).then_some(done);
     let score = crate::longterm::score_for_longterm(q, closes);
     let mut i = crate::action::inputs_from_quote(q, series, &score, horizon.into(), today)
         .with_profile(profile);

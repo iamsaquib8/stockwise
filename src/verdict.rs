@@ -234,6 +234,10 @@ fn valuation(r: &Research) -> PillarScore {
             .or(r.quote.eps_trailing_twelve_months)
             .is_some_and(|e| e < 0.0)
     {
+        // The loss stands in for the P/E input when no P/E was counted.
+        if r.fin.trailing_pe.is_none() && r.fin.forward_pe.is_none() {
+            b.present += 1;
+        }
         b.add(-15.0, "Loss-making (negative EPS)".into());
     }
 
@@ -1169,6 +1173,20 @@ mod tests {
         r.quote.eps_trailing_twelve_months = None;
         let unknown = generate_verdict(&r, &generate_rich_insights(&r));
         assert!(pillar(&loss, "Valuation") < pillar(&unknown, "Valuation"));
+        // With no other valuation input, the loss alone still scores it.
+        let mut r = full_stock();
+        r.fin.trailing_pe = None;
+        r.fin.forward_pe = None;
+        r.fin.peg = None;
+        r.fin.pb = None;
+        r.fin.trailing_eps = Some(-5.0);
+        let only_loss = generate_verdict(&r, &generate_rich_insights(&r));
+        let v = only_loss
+            .pillars
+            .iter()
+            .find(|p| p.name == "Valuation")
+            .unwrap();
+        assert!(v.score.is_some_and(|s| s < 50.0), "{v:?}");
     }
 
     #[test]

@@ -199,6 +199,8 @@ pub fn score_for_longterm(q: &Quote, hist_closes: Option<&[f64]>) -> LongTermSco
     if q.trailing_pe.is_none_or(|pe| pe == 0.0)
         && q.eps_trailing_twelve_months.is_some_and(|e| e < 0.0)
     {
+        // The loss is valuation evidence even with no ratio to go on.
+        seen[0] = true;
         val -= 10.0;
         lowered_by.push("Loss-making (negative EPS)".into());
     }
@@ -1386,6 +1388,10 @@ mod tests {
                 .any(|r| r.contains("negative EPS")),
             "{:?}",
             with_loss.lowered_by
+        );
+        assert!(
+            with_loss.pillar_data[0],
+            "the loss counts as valuation data"
         );
         q.eps_trailing_twelve_months = None;
         let unknown = score_for_longterm(&q, None);
