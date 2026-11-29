@@ -95,6 +95,7 @@ mod selfupdate;
 mod sellpreview;
 #[cfg(feature = "server")]
 mod server;
+mod shadow;
 mod simulator;
 mod sp500;
 mod store;
@@ -2738,6 +2739,50 @@ enum SimCmd {
         #[arg(long)]
         text: bool,
     },
+    /// Paper deployments from `backtest --deploy-paper`: list, show, run, stop, remove
+    Deploy {
+        #[command(subcommand)]
+        action: DeployCmd,
+    },
+    /// A paper deployment's live Sharpe, win rate, drawdown and slippage vs its backtest
+    Drift {
+        /// Deployment name
+        name: String,
+        #[command(flatten)]
+        out: JsonOutput,
+    },
+}
+
+#[derive(Subcommand)]
+enum DeployCmd {
+    /// Every paper deployment with its live return
+    #[command(alias = "ls")]
+    List {
+        #[command(flatten)]
+        out: JsonOutput,
+    },
+    /// A deployment's settings, paper account, open positions and fills
+    Show {
+        name: String,
+        #[command(flatten)]
+        out: JsonOutput,
+    },
+    /// Fetch new closed bars and advance one deployment, or all active ones
+    Run {
+        name: Option<String>,
+        #[command(flatten)]
+        out: JsonOutput,
+    },
+    /// Stop trading a deployment; its paper account is kept
+    Stop { name: String },
+    /// Delete a deployment and its paper account
+    #[command(alias = "rm")]
+    Remove {
+        name: String,
+        /// Don't ask for confirmation
+        #[arg(short, long)]
+        yes: bool,
+    },
 }
 
 const IPO_HELP: &str = "\
@@ -3822,6 +3867,9 @@ struct BacktestFlags {
     /// `--json` prints the whole result, `--csv` the trades
     #[command(flatten)]
     out: TableOutput,
+    /// Then forward-test the strategy on paper as deployment NAME (`sim deploy`, `sim drift`)
+    #[arg(long, value_name = "NAME")]
+    deploy_paper: Option<String>,
 }
 
 impl From<BacktestFlags> for commands::BacktestOpts {
@@ -3847,6 +3895,7 @@ impl From<BacktestFlags> for commands::BacktestOpts {
             },
             capital: f.capital,
             fmt: f.out.into(),
+            deploy_paper: f.deploy_paper,
         }
     }
 }
@@ -5832,6 +5881,16 @@ async fn dispatch(
             },
             Some(SimCmd::Profile { out }) => commands::cmd_sim_profile(out.into()),
             Some(SimCmd::Card { svg, text }) => commands::cmd_sim_card(svg, text),
+            Some(SimCmd::Deploy { action }) => match action {
+                DeployCmd::List { out } => commands::cmd_sim_deploy_list(out.into()),
+                DeployCmd::Show { name, out } => commands::cmd_sim_deploy_show(&name, out.into()),
+                DeployCmd::Run { name, out } => {
+                    commands::cmd_sim_deploy_run(name.as_deref(), out.into()).await
+                }
+                DeployCmd::Stop { name } => commands::cmd_sim_deploy_stop(&name),
+                DeployCmd::Remove { name, yes } => commands::cmd_sim_deploy_remove(&name, yes),
+            },
+            Some(SimCmd::Drift { name, out }) => commands::cmd_sim_drift(&name, out.into()),
             None => commands::cmd_sim("help", None, None, m).await,
         },
         Commands::Report { what } => commands::cmd_report(&what, m).await,
@@ -7580,6 +7639,103 @@ mod tests {
             ] {
                 assert!(Cli::try_parse_from(&args).is_ok(), "{args:?} should parse");
             }
+        });
+    }
+
+    #[test]
+    fn paper_deployment_commands_parse() {
+        run_on_large_stack(|| {
+            let parse = |args: &[&str]| Cli::try_parse_from(args).map(|c| c.command);
+
+            match parse(&[
+                "stockwise",
+                "backtest",
+                "TCS",
+                "-s",
+                "rsi",
+                "--deploy-paper",
+                "rsi-tcs",
+            ]) {
+                Ok(Commands::Backtest(a)) => {
+                    assert!(a.action.is_none());
+                    assert_eq!(a.flags.deploy_paper.as_deref(), Some("rsi-tcs"));
+                    let opts: commands::BacktestOpts = a.flags.into();
+                    assert_eq!(opts.deploy_paper.as_deref(), Some("rsi-tcs"));
+                }
+                _ => panic!("backtest --deploy-paper should parse"),
+            }
+            match parse(&["stockwise", "backtest", "TCS"]) {
+                Ok(Commands::Backtest(a)) => assert!(a.flags.deploy_paper.is_none()),
+                _ => panic!("backtest TCS should parse"),
+            }
+            match parse(&[
+                "stockwise",
+                "backtest",
+                "portfolio",
+                "TCS",
+                "INFY",
+                "--deploy-paper",
+                "pair",
+            ]) {
+                Ok(Commands::Backtest(a)) => match a.action {
+                    Some(BacktestCmd::Portfolio { flags, .. }) => {
+                        assert_eq!(flags.deploy_paper.as_deref(), Some("pair"));
+                    }
+                    _ => panic!("expected backtest portfolio"),
+                },
+                _ => panic!("backtest portfolio --deploy-paper should parse"),
+            }
+            assert!(parse(&["stockwise", "backtest", "TCS", "--deploy-paper"]).is_err());
+
+            let deploy = |args: &[&str]| match parse(args) {
+                Ok(Commands::Sim {
+                    action: Some(SimCmd::Deploy { action }),
+                }) => action,
+                _ => panic!("{args:?} should parse as sim deploy"),
+            };
+            assert!(matches!(
+                deploy(&["stockwise", "sim", "deploy", "list", "--json"]),
+                DeployCmd::List { out } if out.json
+            ));
+            assert!(matches!(
+                deploy(&["stockwise", "sim", "deploy", "ls"]),
+                DeployCmd::List { .. }
+            ));
+            assert!(matches!(
+                deploy(&["stockwise", "sim", "deploy", "show", "rsi-tcs"]),
+                DeployCmd::Show { name, out } if name == "rsi-tcs" && !out.json
+            ));
+            assert!(matches!(
+                deploy(&["stockwise", "sim", "deploy", "run"]),
+                DeployCmd::Run { name: None, .. }
+            ));
+            assert!(matches!(
+                deploy(&["stockwise", "sim", "deploy", "run", "rsi-tcs", "--json"]),
+                DeployCmd::Run { name: Some(n), out } if n == "rsi-tcs" && out.json
+            ));
+            assert!(matches!(
+                deploy(&["stockwise", "sim", "deploy", "stop", "rsi-tcs"]),
+                DeployCmd::Stop { name } if name == "rsi-tcs"
+            ));
+            assert!(matches!(
+                deploy(&["stockwise", "sim", "deploy", "remove", "rsi-tcs", "--yes"]),
+                DeployCmd::Remove { name, yes: true } if name == "rsi-tcs"
+            ));
+            assert!(matches!(
+                deploy(&["stockwise", "sim", "deploy", "rm", "x"]),
+                DeployCmd::Remove { yes: false, .. }
+            ));
+            assert!(parse(&["stockwise", "sim", "deploy"]).is_err());
+            assert!(parse(&["stockwise", "sim", "deploy", "show"]).is_err());
+            assert!(parse(&["stockwise", "sim", "deploy", "stop"]).is_err());
+
+            match parse(&["stockwise", "sim", "drift", "rsi-tcs", "--json"]) {
+                Ok(Commands::Sim {
+                    action: Some(SimCmd::Drift { name, out }),
+                }) => assert_eq!((name.as_str(), out.json), ("rsi-tcs", true)),
+                _ => panic!("sim drift NAME --json should parse"),
+            }
+            assert!(parse(&["stockwise", "sim", "drift"]).is_err());
         });
     }
 

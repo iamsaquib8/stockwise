@@ -122,8 +122,11 @@ Without `-m`, a symbol that says where it trades is looked up there: see
 ### Background worker
 
 `stockwise worker start` runs the background worker (live quotes while the
-market is open, queued tasks, alerts, the post-close sync) detached until
-`worker stop` or a reboot. To have it start at every login instead:
+market is open, queued tasks, alerts, the post-close sync, and the
+[paper deployments](backtesting.md#paper-deployment-and-drift) of
+`backtest --deploy-paper`, each advanced once a new daily bar of its own has
+closed) detached until `worker stop` or a reboot. To have it start at every
+login instead:
 
 | Command | Description |
 |---------|-------------|
@@ -501,6 +504,11 @@ MF periods (`-p`) are `<n>mo`, `<n>y` or `max`, e.g. `6mo`, `3y`, `10y`. Expirie
 | `sim challenge list` / `sim challenge start NAME` / `sim challenge status` / `sim challenge end` `[--json]` | Goal-based challenges with hard and soft rules over the running replay or your live paper sessions: `beat-the-index`, `steady-hands`, `position-limit`, `stop-loss`, `sip-discipline`, `crash-survivor`, or `file:PATH.toml` |
 | `sim profile [--json]` | Badges (earned and how to earn the rest), streaks, best score per scenario, recent runs |
 | `sim card [--svg FILE] [--text]` | Your last run as a text card, or a 640 × 360 SVG image — with the paper-trading disclaimer |
+| `sim deploy list [--json]` (`ls`) | Paper deployments made by `backtest --deploy-paper NAME`: strategy, symbols, status, start, live bars, closed trades and return. See [backtesting.md](backtesting.md#paper-deployment-and-drift) |
+| `sim deploy show NAME [--json]` | One deployment: the copied strategy and settings, its own paper account (equity, invested, costs), open positions, orders queued for the next open, recent fills, and any split or bonus restatement |
+| `sim deploy run [NAME] [--json]` | Fetch new daily bars and advance one deployment, or every active one, now (the worker does it after each close). Only bars whose session has closed are used; running twice over the same bars never fills twice |
+| `sim deploy stop NAME` / `sim deploy remove NAME [--yes]` | Stop trading a deployment (its paper account is kept for `show` and `drift`) / delete it after confirmation |
+| `sim drift NAME [--json]` | Live paper results vs the backtest: return against the backtest's bootstrap P05 equity cone, Sharpe, max drawdown, win rate and decision-to-fill slippage against P05–P95 ranges for the same number of bars (fixed seed). Verdict `OK`, `DEGRADED`, or not enough live data under 20 bars. **Paper only: no order ever reaches a broker** |
 | `report <intraday\|longterm\|portfolio\|SYMBOL>` | Educational AI notes (signals, risks, what to watch) via local Ollama or an opt-in cloud model — see [ai.md](ai.md) |
 
 Every `backtest` form also takes:
@@ -515,6 +523,7 @@ Every `backtest` form also takes:
 | `--fill` | `next-open` | `next-open` or `close` (fills at the signal bar's close — look-ahead) |
 | `--capital` | `100000` | Starting capital in the stock's currency |
 | `--json` / `--csv` | | Print the whole result as JSON, or the trades as CSV |
+| `--deploy-paper NAME` | | After the backtest, keep forward-testing the same strategy, settings and costs on paper as deployment `NAME` (`backtest SYMBOL` and `backtest portfolio`; TOML strategies). See `sim deploy` and `sim drift` |
 
 Costs, fills, the metrics, walk-forward and the strategy file format are in
 [backtesting.md](backtesting.md).
@@ -2006,6 +2015,10 @@ stockwise mf screen flexi cap -s ter --json | jq '.[] | {name, ter, return_3y}'
 | `sim challenge status` | `{mode, challenge, ...}` — `mode` `replay` adds `finished: [outcome]`; `live` adds `sessions, complete, return_percent, benchmark_return_percent, max_drawdown_percent, violations`; `challenge` is null when none runs | — |
 | `sim challenge end` | replay: `{outcome, new_badges}`; live: the `sim replay end` shape plus `outcome` | — |
 | `sim profile` | `{badges: [{id, title, how, earned, run}], streaks: {disciplined: {current, best}, challenges: {current, best}}, best: {NAME: {score, grade, date}}, challenges_passed, challenges_failed, runs: [run], disclaimer}` — `earned` is null for badges not earned yet; run = the `sim replay end` shape without `debrief`/`disclaimer` | — |
+| `sim deploy list` | `[{name, status, strategy, symbols, market, currency, start_date, capital, live_bars, through, trades, open_positions, equity, return_percent}]` — `status` is `active` or `stopped`; `through` is the last live bar (null before the first) | — |
+| `sim deploy show` | `{name, status, created_at, stopped_at, market, interval, symbols, currency, start_date, capital, strategy: {name, spec, source, params, overrides}, fill, cost_model, weights, rebalance, live_bars, through, equity, return_percent, invested, costs_paid, skipped_entries, open_positions: [{symbol, short, qty, entry_date, entry_price, last_close, value, unrealised_percent}], pending_orders: [{symbol, side, opens, signal_date}], adjustments: [{symbol, date, factor}], fills: [fill], trades: [{symbol, entry_date, exit_date, qty, entry_price, exit_price, net_pnl, costs, pnl_percent, bars_held, exit_reason}], equity_curve: [{date, value}], backtest: {start, end, bars, total_return_percent, sharpe, win_rate_percent, max_drawdown_percent, trades, avg_slippage_bps}, disclaimer}` — fill = `{date, symbol, side, opens, qty, price, fill_price, reason, signal_close, slippage_bps}`: `price` before and `fill_price` after modelled slippage; `slippage_bps` against the signal bar's close, positive = adverse | — |
+| `sim deploy run` | `[{name, new_bars, new_fills, through, live_bars, equity, return_percent, error}]` — `error` only when the fetch or update failed | — |
+| `sim drift` | `{name, verdict, through, live_bars, live_trades, signal_fills, min_bars, min_trades, metrics: [{metric, live, backtest, band: {p05, p50, p95}, check}], reasons, seed, paths, strategy, symbols, status, disclaimer}` — `verdict` is `ok`, `degraded` or `insufficient_data`; `metric` is `return_percent`, `sharpe`, `max_drawdown_percent`, `win_rate_percent` or `avg_slippage_bps`; `backtest` is the whole backtest's value and `band` the range over the live sample's length (null without enough data); `check` is `ok`, `below_p05`, `above_p95` or `not_enough_data` | — |
 | `config show` | `{path, status, error, settings: [{key, value, source}]}` — `status` is `loaded`, `missing` or `invalid`; `source` is `flag`, `env`, `file` or `default` | — |
 
 ## Alert conditions

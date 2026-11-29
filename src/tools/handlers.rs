@@ -598,6 +598,7 @@ async fn backtest(src: &impl DataSource, a: &Args, m: Market) -> Result<Value> {
         fill: Fill::NextOpen,
         capital: a.f64("capital").unwrap_or(100_000.0),
         fmt: Format::Json,
+        deploy_paper: None,
     };
     let run = commands::run_single(src, a.need_str("symbol")?, period, &opts, m).await?;
     let mut v = run.json(period, &opts)?;

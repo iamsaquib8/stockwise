@@ -662,6 +662,12 @@ fn builtin(spec: &str) -> Option<(&'static str, &'static str)> {
         .map(|(n, _, text)| (*n, *text))
 }
 
+/// The bundled TOML of the built-in strategy `spec` (a name or an alias),
+/// with its canonical name. A paper deployment keeps a copy of it.
+pub fn builtin_source(spec: &str) -> Option<(&'static str, &'static str)> {
+    builtin(spec.trim())
+}
+
 /// Resolve `-s`: a built-in name, `file:PATH`, `wasm:PATH`, a path to a
 /// `.toml` or `.wasm` file, or the name of a file in [`strategies_dir`]
 /// (`NAME.toml`, else `NAME.wasm`).

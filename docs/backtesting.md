@@ -21,6 +21,7 @@ stockwise backtest portfolio TCS INFY HDFCBANK -s sma --rebalance monthly
 stockwise backtest walkforward RELIANCE -s rsi --train 1y --test 3mo
 stockwise backtest strategies                       # list built-in and your own strategies
 stockwise backtest TCS -s file:my_rules.toml        # your own strategy file
+stockwise backtest TCS -s rsi --deploy-paper rsi-tcs  # then forward-test it on paper
 ```
 
 Every form takes `--json`.
@@ -197,6 +198,86 @@ stockwise backtest walkforward RELIANCE -s rsi --train 1y --test 3mo -p 10y
 - The report ends with the Probabilistic and Deflated Sharpe of the stitched
   out-of-sample curve. The trials are the grid combinations, each run over
   the whole history.
+
+## Paper deployment and drift
+
+A backtest tells you how a strategy did. `--deploy-paper NAME` keeps trading
+it **on paper** from now on, so you can see whether it still behaves like its
+backtest before any real money is involved.
+
+```bash
+stockwise backtest TCS -s rsi --deploy-paper rsi-tcs   # backtest, then deploy on paper
+stockwise worker start                                 # advances it after each close
+stockwise sim deploy run                               # ...or advance every deployment now
+stockwise sim deploy list
+stockwise sim deploy show rsi-tcs
+stockwise sim drift rsi-tcs                            # live results vs the backtest
+```
+
+- **What is copied.** The strategy's rules (the TOML text itself, so editing
+  the file later changes nothing), the `-P` values, the symbols and market,
+  `--fill`, the cost model with `--costs`, `--brokerage` and
+  `--slippage-bps`, `--capital`, and for `backtest portfolio` the weights and
+  rebalancing. The backtest's closed bars are kept to warm up the
+  indicators. `backtest walkforward` can't be deployed (its parameters change
+  every window), and WASM plugins can't yet.
+- **Its own paper account.** Each deployment trades its own capital, apart
+  from `sim start` sessions, replays and your portfolio. **No order is ever
+  sent to a broker**: the deployment code cannot reach broker or `trade`
+  code, and a test checks its imports.
+- **Point in time.** A daily bar is used only once its session has closed:
+  at the exchange's close for NSE, NYSE and the global exchanges, 24 hours
+  after the bar opens for crypto and FX. A session still trading, or a bar
+  dated after now, is never seen. Signals are checked at each live bar's
+  close and fill by the backtest's rule — the next bar's open (or the signal
+  bar's close with `--fill close`) — with the same slippage and charges. The
+  first order can come only from the first bar that closes after you deploy.
+- **Advancing.** The worker (`stockwise worker start`) looks every 10
+  minutes, and each cron pass (`stockwise worker run --once`) looks once; a
+  deployment is advanced once a new bar of its own has closed.
+  `stockwise sim deploy run [NAME]` does it now. Bars are stored once and the paper account is
+  recomputed from them, so running twice over the same bars changes nothing
+  and never fills twice, and a later revision at the data source can't
+  rewrite a past fill. A deployment whose worker was off catches up bar by
+  bar. One exception: when the source starts quoting the stored days more
+  than 10% away from what was stored (a split or bonus issue), the stored
+  history is restated by that factor, the way a broker adjusts a position;
+  `sim deploy show` lists each restatement.
+- **Live bars are as traded.** A dividend paid after deploying is not
+  credited to the paper account.
+- `stockwise sim deploy stop NAME` stops a deployment and keeps its account
+  for `show` and `drift`; `stockwise sim deploy remove NAME` deletes it.
+
+### Drift
+
+`stockwise sim drift NAME` compares the live paper account with the
+backtest:
+
+| Metric | Degraded when |
+|---|---|
+| Return | below the backtest's P05 equity cone at this many bars |
+| Sharpe | below P05 |
+| Max drawdown | deeper than P95 |
+| Win rate | below P05 (after 5 closed live trades) |
+| Avg slippage | above P95 (after 5 signal fills) |
+
+The ranges come from 2,000 bootstrap paths that redraw the backtest's daily
+returns, after costs, for as many bars as the live sample has, so a short
+live sample gets a wide range. Win rate and slippage redraw the backtest's
+trades and fills the same way. The seed is fixed (406), so the ranges are
+the same on every run; the equity cone for the first 252 bars is computed
+once, when deploying, and stored with the deployment. Slippage here is
+decision-to-fill: the fill price after modelled slippage against the signal
+bar's close, in basis points, positive when it cost you, so overnight gaps
+count.
+
+Under 20 live bars there is no verdict: `sim drift` says there is not enough
+live data instead of guessing. With notifications set up (see
+[guide-alerts.md](guide-alerts.md)), the worker sends one notice when a
+deployment turns degraded, and another only after it has recovered and
+degraded again. A degraded verdict says live results fall outside what the
+backtest saw — often a change of market regime. It is a statistical flag,
+not a signal to buy or sell.
 
 ## Strategy files
 
@@ -563,6 +644,8 @@ stock's currency.
   out_of_sample_annualised_percent, in_sample_annualised_percent,
   in_sample_sharpe, efficiency, verdict, verdict_reason, sharpe_test, trades,
   equity`.
+- **`sim deploy show`** and **`sim drift`** (paper deployments): see the
+  shapes in [commands.md](commands.md#scripting-with---json-and---csv).
 - **`backtest strategies`**: `{builtin: [{aliases, strategy}], directory,
   user: [{path, ok, strategy | error}], skipped_plugins: [path]}`.
   `skipped_plugins` lists `.wasm` files a build without `wasm-plugins` did

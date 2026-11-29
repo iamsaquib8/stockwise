@@ -43,6 +43,8 @@ src/
     strategies.rs    sip, whatif, intraday, longterm, report
     sim.rs           sim start / status / history / settle / reset
     practice.rs      sim replay, sim challenge, sim profile, sim card
+    paper_deploy.rs  sim deploy list / show / run / stop / remove, sim drift, the worker's
+                     paper-deployment pass (explicit imports only: no order code in scope)
     worker.rs        daemon intraday / longterm loops
     portfolio.rs     portfolio show / add / sell / lots / actions / demerger / rename /
                      return-of-capital / remove / restore / list / target / xray, and rebalance;
@@ -152,6 +154,8 @@ src/
   intraday.rs, longterm.rs  Intraday signal scanner and sizing; long-term scores and Monte Carlo
   daemon.rs, daemon_status.rs  Paper-trading daemon state; its status for /metrics
   simulator.rs       Paper-trading sessions, costs, track record
+  shadow.rs          Paper deployments (`backtest --deploy-paper`): point-in-time bar store, replay
+                     through the backtest engine, bootstrap drift bands; never reaches order code
   practice/          Historical replays, challenges, scores, badges, cards (docs/simulator.md)
   worker.rs          Background worker: market-aware ticker, task executor, end-of-day sync
   views.rs           Data behind quote/history/markets/portfolio/watchlist/alerts as structs, shared by
@@ -220,7 +224,9 @@ output: table (display.rs, charts.rs) │ --json / --csv (output.rs) │ HTTP JS
 
 User data (portfolio, watchlist, alerts, goals, notes, config) is read and
 written through `store.rs`; it never goes into a cache. Live orders go only
-through `place_live_order` in `commands/trade.rs`.
+through `place_live_order` in `commands/trade.rs`; paper deployments
+(`shadow.rs`, `commands/paper_deploy.rs`) are checked by a test to import
+neither it nor any broker module.
 
 `--verbose` (or `STOCKWISE_LOG=debug|info|warn`) prints each request's host,
 status, time and whether the cache answered on stderr. See
