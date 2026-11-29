@@ -97,7 +97,7 @@ measures each logged pick from the day it was first listed:
 ```bash
 stockwise picks review                         # long-horizon lists of the last 90 days
 stockwise picks review --horizon short --since 6m
-stockwise picks review --top 15                # only the picks of the default-length list
+stockwise picks review --top 15                # only ranks 1–15 from each logged list
 stockwise picks review --json
 ```
 
