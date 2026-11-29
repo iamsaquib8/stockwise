@@ -291,7 +291,7 @@ the data directory. Add them to `args` or the client's `env`.
 
 ### Tools
 
-There are 71 tools that read, and 13 more that change your files when you
+There are 72 tools that read, and 13 more that change your files when you
 turn them on ([below](#changes-the-assistant-can-make)). Each result is JSON
 with the data, a short "not financial advice" `note`, and `truncated` when long
 lists were shortened.
@@ -331,6 +331,7 @@ Tools that take tickers accept `market` (`in`, `us`, `crypto`, `fx`,
 | `goal_retire` | Retirement corpus and SIP, withdrawal rate, survival after a 30% first-day fall, year-1 SWP vs FD tax (no outcome bands) | `goal retire --json` |
 | `goal_swp` / `goal_prepay` | Withdrawal runway (SWP vs FD tax); loan prepayment against a SIP | `goal swp\|prepay --json` |
 | `goal_list` | Your saved goals with live funded share | `goal list --json` |
+| `networth_summary` | Net worth: every portfolio plus your ledger of cash, deposits, PPF/EPF, retirement accounts, gold, property and loans, with liquid net worth and allocation by asset class | `networth --json` |
 | `alerts_list` | Your alerts checked against live data | `alert check --json` |
 | `watchlist` | Your watchlist with live prices | `watch --json` |
 | `profile` / `profile_questions` | Your investor profile and its guardrails; the onboarding questions | `profile show --json` |

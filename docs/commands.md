@@ -554,6 +554,7 @@ Data lives in the directory shown by `stockwise doctor`.
 | `import <kite\|indmoney\|groww\|upstox\|cas\|csv> <FILE> [--replace] [--sheet NAME] [--account NAME] [--password PW]` | Import broker holdings, a lot list, a tradebook (CSV or `.xlsx`: one sheet is read, the first whose header fits, or `--sheet NAME`; Excel date cells included) or a CAS (casparser JSON/CSV); re-importing updates instead of doubling (see below and [brokers.md](brokers.md#importing-holdings)). `--account` names the demat account the file belongs to, so two accounts at one broker keep separate lots. `--password` opens a password-protected CAS PDF (needs casparser on `PATH`; else `STOCKWISE_CAS_PASSWORD` or a hidden prompt) |
 | `export <portfolio\|watchlist>` | Write a CSV to the current directory |
 | `wealth` | Save today's portfolio value and show growth (run daily) |
+| `networth [--base CODE] [--as-of YYYY-MM-DD] [--offline] [--json]` | Net worth: your portfolios at live prices plus a hand-kept ledger of cash, deposits, retirement accounts, gold, property and loans, by asset class, with liquid net worth (see [below](#net-worth)) |
 | `rebalance [--inflow N [--with-sells]] [--raise N] [--cash-buffer N] [--drift N] [--min-trade N] [--brokerage N] [--fx-spread PCT] [--json]` (or `portfolio rebalance`) | Whole-share trades back to targets (or equal weight) whose cash balances: sells pay for buys, and what is left goes to the holdings furthest below target. `--inflow` invests new cash without selling (`--with-sells` adds it to a full rebalance); `--raise` sells only, to raise that much cash at the lowest tax; `--cash-buffer` keeps cash uninvested. Each sell shows its lots, STCG/LTCG and tax; each trade its costs (see [below](#rebalance)) |
 | `harvest [--carry-st N] [--carry-lt N] [--json\|--csv]` | Tax-loss and LTCG-exemption harvesting candidates, by FIFO sale in India and by lot in the US (see [below](#harvest)) |
 | `tax <in\|us\|uk> [--json\|--csv]` | Capital-gains estimate for the current tax year: realized sales and unrealized lots, each with its own holding period (see below) |
@@ -1420,6 +1421,87 @@ the quantity is synced. See [brokers.md](brokers.md#importing-holdings).
 load: each holding becomes one lot dated when it was added, and the original
 file is kept once as `portfolio.json.bak`.
 
+### Net worth
+
+> **Guide:** [Track your net worth](guide-networth.md).
+
+Most money is not in listed shares. `networth` keeps a ledger of the rest
+(bank balances, deposits, retirement accounts, gold, property, loans) in
+`networth.json` next to `portfolio.json`, written atomically and readable only
+by you, and adds it to your portfolios. Nothing connects to a bank.
+
+| Command | Description |
+|---------|-------------|
+| `networth [--base CODE] [--as-of YYYY-MM-DD] [--offline] [--json]` | Gross assets, liabilities, net worth and liquid net worth in the base currency (`--base`, default the market's: INR, or USD with `-m us`), the split by asset class with each class's share of gross assets, each portfolio's value and every ledger item. Counts the default portfolio and every named one; the global `--portfolio NAME` counts only that one. Portfolios are at live prices as `portfolio` shows them; when prices can't be fetched (or with `--offline`) at cost basis, labelled. `--as-of` accrues the ledger to another date (past or future); portfolios and exchange rates stay today's. An item whose currency has no exchange rate into the base is listed under `unconverted` and left out of the totals |
+| `networth add <KIND> <NAME> <AMOUNT> [--currency CODE] [--rate PCT] [--compounding annual\|half-yearly\|quarterly\|monthly\|simple\|fy\|payout] [--start YYYY-MM-DD] [--maturity YYYY-MM-DD] [--notes TEXT]` | Add an item. `AMOUNT` is the balance on `--start` (default today) and takes Indian units (`4.5L`, `2cr`, `50k`, `1,20,000.50`); for an RD it is the monthly instalment. `--currency` defaults to the account's country (USD for a `401k`, GBP for an `isa`, INR for `ppf`) or the market's. `--rate` is the annual rate in percent; `--compounding` defaults to the kind's (quarterly for `fd` and `rd`, `fy` for `ppf`, `epf`, `vpf`). PPF matures by default 15 financial years after the year of `--start` and an SGB 8 years after it (2.5% coupon, paid out) |
+| `networth edit <ID> [--name TEXT] [--amount AMOUNT] [--currency CODE] [--rate PCT\|none] [--compounding ...] [--start YYYY-MM-DD] [--maturity YYYY-MM-DD\|none] [--notes TEXT]` | Change an item. A new `--amount` is taken as of today unless `--start` dates it, so interest already in it is not counted twice. `none` clears a rate or maturity; `--notes ""` clears the note |
+| `networth remove <ID>` (`rm`) | Remove an item; numbers are never reused |
+| `networth list [--json\|--csv]` | Every item with its number, terms and value today, in its own currency (works offline) |
+| `networth kinds [--json]` | The kinds below with their asset class, currency, default compounding and other accepted spellings |
+
+**Kinds and asset classes.** Cash & bank: `cash`, `bank`, `hysa`,
+`money-market`. Fixed income: `fd`, `rd`, `cd`, `t-bill`, `i-bond`, `gilt`,
+`nsi` (NS&I premium bonds), `gic`. Gold: `sgb`, `gold-physical`. Retirement &
+tax-advantaged: `epf`, `vpf`, `ppf`, `nps-tier1` (`nps`), `nps-tier2`, `401k`,
+`roth-401k`, `ira`, `roth-ira`, `hsa`, `isa`, `lisa`, `sipp`,
+`workplace-pension`, `rrsp`, `tfsa`, `fhsa`, `super`, `cpf`, `srs`, `nisa`,
+`ideco`. Real estate: `real-estate`. Other: `other`. Liabilities: `mortgage`,
+`personal-loan`, `education-loan`, `car-loan`, `margin`, `credit-card`,
+`other-liability`. Real assets and liabilities are carried at the amount you
+enter, take no rate, and are updated with `networth edit`.
+
+**Liquid net worth** is liquid assets less every liability. Liquid assets are
+your listed holdings, cash and bank (`cash`, `bank`, `hysa`, `money-market`),
+marketable or instant-access government paper (`t-bill`, `gilt`, `nsi`), the
+wrappers you can withdraw from freely (`isa`, `tfsa`, `nisa`, `nps-tier2`), and
+any item on or after its maturity. Deposits before maturity (`fd`, `rd`, `cd`,
+`gic`, `i-bond`, `sgb`), locked retirement accounts, gold you hold, property
+and other assets are not liquid.
+
+**Accrual.** Amounts are kept in paise or cents and interest is worked out in
+exact fixed-point arithmetic, rounded to the paisa or cent once per item.
+
+- `annual`, `half-yearly`, `quarterly`, `monthly`: each whole period from
+  `--start` compounds at the rate divided by the periods in a year; the part
+  period after the last one earns simple interest on its actual days ÷ 365 (the
+  Indian bank convention for FDs). Period ends count from `--start` (31 January
+  → 30 April → 31 July; 29 February → 28 February → … → 29 February).
+- `simple`: the amount × rate × actual days ÷ 365. A leap year's 366 days count
+  as 366/365 of a year.
+- `fy` (PPF, EPF, VPF): interest for each month on the balance, added to it
+  every 31 March. For PPF a month earns interest only when the money is in by
+  the 5th. Interest for completed months of the current financial year is
+  included before 31 March credits it.
+- `payout` (SGB coupons, gilts, payout FDs): interest is paid out; the value
+  stays at the amount.
+- An RD is one instalment a month from `--start`, each compounding from its own
+  date; none is paid on or after maturity.
+- Nothing accrues after maturity: the item is valued at maturity and flagged
+  `matured` until you edit or remove it.
+
+`networth --json` prints `{as_of, base_currency, gross_assets, liabilities,
+net_worth, liquid_assets, liquid_net_worth, by_class: [{class, label, value,
+allocation_percent, count}], portfolios: [{name, value, basis, holdings,
+left_out}], items: [{id, name, kind, class, liability, liquid, currency,
+amount, value, value_base, rate_percent, compounding, start, maturity, status,
+notes}], unconverted: [{id, name, currency, value, liability}], notes}`.
+`basis` is `live` or `cost`; `status` is `fixed`, `accruing`, `pays_out`,
+`matured` or `before_start`. `networth list --json` prints the `items` array
+(with `value_base` null).
+
+```bash
+stockwise networth add bank "SBI savings" 1.2L
+stockwise networth add fd "HDFC FD" 2L --rate 7.25 --maturity 2027-03-31
+stockwise networth add ppf "PPF SBI" 450000 --rate 7.1 --start 2026-04-01 --maturity 2031-04-01
+stockwise networth add 401k "Fidelity 401k" 85000
+stockwise networth add mortgage "Home loan" 45L
+stockwise networth
+stockwise networth --base usd --json
+stockwise networth --as-of 2027-03-31
+stockwise networth edit 2 --amount 2.1L --start 2026-10-01
+stockwise networth remove 5
+```
+
 ## Planning
 
 | Command | Description |
@@ -1473,7 +1555,7 @@ a price level. See [ai.md](ai.md).
 | Command | Description |
 |---------|-------------|
 | `ask [QUESTION] [-i, --interactive] [-c, --continue \| --resume ID] [--sessions] [--playbook checkup\|tax-season\|earnings] [--auto] [--verbose] [--max-steps 6] [--max-tokens 100000] [--json]` | Ask in plain English; the configured model (local Ollama by default, or the cloud provider in `STOCKWISE_AI_PROVIDER`) calls the tools and answers, knowing your investor profile. Needs a model with tool calling. `-i` keeps asking until `exit`; `-c` carries on the newest saved conversation, `--resume ID` a given one, `--sessions` lists them (the newest 50, in `cache.db`). `--playbook` runs a prepared task. `--auto` lets the model change your watchlist, alerts, goals, targets, notes and profile (undo with `undo`). `--verbose` prints each tool call on stderr; `--json` prints the transcript (answer, tool calls with arguments, token usage, conversation id). The last request runs without tools, so the model must answer. Educational, not financial advice |
-| `mcp [--http ADDR] [--allow-remote] [--allow-orders] [--allow-writes] [--allow-portfolio] [--list-tools]` | [Model Context Protocol](https://modelcontextprotocol.io) server for Claude, Codex, Gemini, Antigravity, Cursor, VS Code and other assistants: 71 tools that read, seven resources (portfolio, watchlist, alerts, profile, latest picks, track record, methodology) plus a quote template, and twelve prompts. Stdio by default; `--http 127.0.0.1:8788` serves Streamable HTTP at `/mcp` (other addresses need `--allow-remote` and `STOCKWISE_API_TOKEN`). `--allow-writes` adds 11 workspace tools (watchlist, alerts, goals, targets, notes, profile and profile onboarding); `--allow-portfolio` also adds `portfolio_add` and `portfolio_sell`, which record lots. Each change is journalled for `undo`; neither works with `--allow-remote`. `--allow-orders` adds a dry-run `order_preview` that returns the `stockwise trade` command for you to run — it never places orders. `--list-tools` prints the tools and their input schemas as JSON. Cargo feature `mcp` (on by default) |
+| `mcp [--http ADDR] [--allow-remote] [--allow-orders] [--allow-writes] [--allow-portfolio] [--list-tools]` | [Model Context Protocol](https://modelcontextprotocol.io) server for Claude, Codex, Gemini, Antigravity, Cursor, VS Code and other assistants: 72 tools that read, seven resources (portfolio, watchlist, alerts, profile, latest picks, track record, methodology) plus a quote template, and twelve prompts. Stdio by default; `--http 127.0.0.1:8788` serves Streamable HTTP at `/mcp` (other addresses need `--allow-remote` and `STOCKWISE_API_TOKEN`). `--allow-writes` adds 11 workspace tools (watchlist, alerts, goals, targets, notes, profile and profile onboarding); `--allow-portfolio` also adds `portfolio_add` and `portfolio_sell`, which record lots. Each change is journalled for `undo`; neither works with `--allow-remote`. `--allow-orders` adds a dry-run `order_preview` that returns the `stockwise trade` command for you to run — it never places orders. `--list-tools` prints the tools and their input schemas as JSON. Cargo feature `mcp` (on by default) |
 | `connect [APP...] [--all] [--list] [--remove] [--allow-writes] [--allow-portfolio] [--no-skill] [--dry-run] [--json]` | Add the MCP server to AI apps: Claude Desktop and Code, Cursor, Windsurf, VS Code, Cline, Gemini CLI, Antigravity, Codex, Zed, LM Studio and opencode (Goose and Continue get lines to paste). With no app named, every app found on this computer. Only the `stockwise` entry changes and each config is backed up to `<file>.stockwise.bak`; the agent skill is installed for Claude Code and Antigravity. `--remove` takes it out again |
 | `undo [ID] [--list] [--force] [--json]` | Reverse a change an assistant made (`mcp --allow-writes`, `ask --auto`): the newest by default, or change `ID`. `--list` shows the journal. It refuses when a later change or your own edit touched the same file; `--force` undoes anyway |
 
@@ -1635,7 +1717,7 @@ stockwise backup export nightly.swbak --passphrase-fd 3 3< ~/.config/stockwise/b
 
 **What is in it**: from the data directory (`STOCKWISE_HOME`),
 `portfolio.json`, every named portfolio (`portfolios/*.json`) and wealth
-history, `goals.json`, `watchlist.json`, `alerts.json`, `notes.json`, the
+history, `goals.json`, the net-worth ledger (`networth.json`), `watchlist.json`, `alerts.json`, `notes.json`, the
 undo log (`audit.json`) and the practice files (`sim_*.json`), plus
 `config.toml`. **Left out**: caches (`cache.db*`, `cache/`, `*_cache.json`),
 lock and temp files, rotating backups (`portfolio.json.1`..`.5`, `*.bak`),

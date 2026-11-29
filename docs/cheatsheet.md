@@ -144,6 +144,7 @@ Actions are rule-based educational signals, not advice: see
 | Save a goal, track it | `stockwise goal add house --target 50L --by 2031-06` · `stockwise goal list` |
 | How long a corpus lasts | `stockwise goal swp --corpus 1cr --withdrawal 50k` |
 | Prepay a loan or invest | `stockwise goal prepay --principal 50L --loan-rate 9 --remaining-months 240 --extra 10k` |
+| Net worth: portfolios plus deposits, PPF, loans | `stockwise networth add fd "HDFC FD" 2L --rate 7.25` · `stockwise networth` |
 | What a past SIP became | `stockwise sip NIFTYBEES 5000 -p 5y` |
 | What a lump sum became | `stockwise whatif TCS 100000 2015-01-01` |
 

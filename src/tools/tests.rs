@@ -1391,3 +1391,22 @@ async fn monitor_status_runs_offline_on_fixtures() {
     let v = ctx().call("monitor_status", &json!({})).await.unwrap();
     assert!(v["data"]["thresholds"].is_object(), "{v}");
 }
+
+#[tokio::test]
+async fn networth_summary_is_personal_and_checks_its_arguments() {
+    let t = tool("networth_summary");
+    assert!(t.personal);
+    let h = hints(t);
+    assert!(h.read_only && !h.destructive);
+    // Refused before any local file is read.
+    for bad in [
+        json!({"base": "rupees"}),
+        json!({"as_of": "31-03-2027"}),
+        json!({"base": "usd", "as_of": "soon"}),
+    ] {
+        assert!(
+            call("networth_summary", bad.clone()).await.is_err(),
+            "{bad}"
+        );
+    }
+}

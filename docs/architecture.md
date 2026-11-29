@@ -51,6 +51,7 @@ src/
     checkup.rs       portfolio checkup, portfolio wrap
     taxpreview.rs    portfolio sell --preview, mf bleed
     planning.rs      tax export, portfolio benchmark, portfolio pme, goal
+    networth.rs      networth report, add / edit / remove / list / kinds
     tax_season.rs    tax reconcile, tax income, tax foreign, tax export --schedule / --audit-pack, tax advance
     holdings.rs      watch, alert, import (Kite, INDmoney, generic CSV and .xlsx, tradebooks), export,
                      wealth, harvest, tax, divcal, pcorr
@@ -104,6 +105,8 @@ src/
   income.rs          Dividend, coupon and passive-income analytics
   bleed.rs           Regular vs Direct mutual-fund cost
   goals.rs           SIP / step-up, retirement, education, SWP, prepay math; Indian amounts (1cr, 25L, 50k)
+  networth.rs        Net-worth ledger (networth.json): kinds and asset classes, exact interest
+                     accrual (FD, RD, PPF/EPF, simple), totals with the portfolios
   tax.rs             Capital-gains rules: holding periods, tax years, set-off, cess, sale-date rates,
                      advance tax and Sec. 234C (India/US/UK)
   tax_export.rs      ITR Schedule CG / 112A and Form 8949 from realized sales

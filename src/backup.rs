@@ -78,6 +78,7 @@ const DATA_FILES: &[&str] = &[
     "portfolio.json",
     "wealth_history.json",
     "goals.json",
+    "networth.json",
     "watchlist.json",
     "alerts.json",
     "notes.json",
@@ -869,6 +870,8 @@ mod tests {
         );
         put(&d.join("portfolios/kids.wealth_history.json"), b"[]");
         put(&d.join("goals.json"), b"{\"goals\":[]}");
+        put(&d.join("networth.json"), b"{\"items\":[]}");
+        put(&d.join("networth.json.lock"), b"");
         put(&d.join("watchlist.json"), b"{\"symbols\":[\"TCS.NS\"]}");
         put(&d.join("alerts.json"), b"{}");
         put(&d.join("notes.json"), b"{\"notes\":{}}");
@@ -908,6 +911,7 @@ mod tests {
                 "alerts.json",
                 "config/config.toml",
                 "goals.json",
+                "networth.json",
                 "notes.json",
                 "portfolio.json",
                 "portfolios/kids.json",
