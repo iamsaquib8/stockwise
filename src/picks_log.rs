@@ -154,7 +154,8 @@ pub struct Row {
 #[derive(Debug, Clone, Serialize)]
 pub struct ScopeSummary {
     pub scope: String,
-    /// Picks of this scope in the window, unpriced and unverified included.
+    /// Stocks of this scope's lists in the window, each from its first
+    /// listing there; unpriced and unverified included.
     pub picks: usize,
     /// Of those, the picks without any price (see [`Review::unpriced`]).
     pub unpriced: usize,
@@ -192,7 +193,9 @@ pub struct Review {
     pub mean_excess: Option<f64>,
     pub median_excess: Option<f64>,
     /// The figures by scope (index, cap tier), when the window holds lists
-    /// of more than one; empty otherwise.
+    /// of more than one; empty otherwise. A stock listed in two scopes
+    /// counts once in the totals above and in each scope's summary, from its
+    /// first listing in that scope.
     pub scopes: Vec<ScopeSummary>,
     pub methodologies: Vec<String>,
 }
@@ -234,6 +237,9 @@ pub struct Window<'a> {
     pub top: Option<usize>,
 }
 
+/// A stock's splits and bonus issues: (date, shares per share).
+pub type Splits = Vec<(NaiveDate, f64)>;
+
 /// What a review measures the picks with.
 #[derive(Debug, Clone, Copy)]
 pub struct Observed<'a> {
@@ -244,10 +250,11 @@ pub struct Observed<'a> {
     /// For a pick without a current price: its last daily close on or after
     /// the day it was listed, with that close's date.
     pub last_closes: &'a HashMap<String, (NaiveDate, f64)>,
-    /// Shares per listed share since each listing: 2.0 after a 2-for-1
-    /// split; `None` when that could not be checked; a symbol without an
-    /// entry has had none.
-    pub splits: &'a HashMap<String, Option<f64>>,
+    /// Each stock's splits and bonus issues since its first listing in the
+    /// window, as (date, shares per share): (d, 2.0) for a 2-for-1 split.
+    /// `None` when they could not be checked; a symbol without an entry has
+    /// had none. A listing counts the ones after its own date.
+    pub splits: &'a HashMap<String, Option<Splits>>,
     /// The benchmark's daily closes, for the picks measured at a last close.
     pub benchmark_closes: &'a [(NaiveDate, f64)],
 }
@@ -271,6 +278,12 @@ pub fn review(
     splits: &HashMap<String, Option<f64>>,
     benchmark: Option<Benchmark>,
 ) -> Review {
+    // A factor "since the listing" applies to every listing of the stock:
+    // dated after any of them.
+    let splits: HashMap<String, Option<Splits>> = splits
+        .iter()
+        .map(|(s, f)| (s.clone(), f.map(|f| vec![(NaiveDate::MAX, f)])))
+        .collect();
     measure(
         entries,
         Window {
@@ -284,11 +297,101 @@ pub fn review(
             prices,
             quote_dates: &HashMap::new(),
             last_closes: &HashMap::new(),
-            splits,
+            splits: &splits,
             benchmark_closes: &[],
         },
         benchmark,
     )
+}
+
+/// What became of one listing in a review.
+enum Outcome {
+    Measured(Row),
+    /// No price at all; `true` when it would have had a benchmark comparison.
+    Unpriced(bool),
+    /// Splits since listing could not be checked.
+    Unverified,
+}
+
+/// The first listing of each stock among `entries` (the earliest date; on
+/// one date, the first logged).
+fn first_listings<'e>(entries: impl Iterator<Item = &'e Entry>) -> Vec<&'e Entry> {
+    let mut first: Vec<&Entry> = Vec::new();
+    for e in entries {
+        match first.iter_mut().find(|f| f.symbol == e.symbol) {
+            Some(f) if e.date < f.date => *f = e,
+            Some(_) => {}
+            None => first.push(e),
+        }
+    }
+    first
+}
+
+/// Measure one listing `e` from its own date and logged price.
+fn outcome(e: &Entry, today: NaiveDate, seen: &Observed, benchmark: Option<Benchmark>) -> Outcome {
+    let bench_now = benchmark.and_then(|b| b.now.filter(|p| *p > 0.0));
+    let bench_then = e.benchmark_price.filter(|p| *p > 0.0);
+    // The live price now, else the last daily close since listing.
+    let live = seen.prices.get(&e.symbol).copied().filter(|p| *p > 0.0);
+    let last = seen
+        .last_closes
+        .get(&e.symbol)
+        .copied()
+        .filter(|(d, p)| *p > 0.0 && *d >= e.date);
+    let (price, last_close_on) = match (live, last) {
+        (Some(p), _) => (p, None),
+        (None, Some((d, p))) => (p, Some(d)),
+        (None, None) => (0.0, None),
+    };
+    if price <= 0.0 || e.price <= 0.0 {
+        return Outcome::Unpriced(bench_then.is_some() && bench_now.is_some());
+    }
+    // A 2-for-1 split halves the price without a loss: compare on the
+    // shares a listed share became after this listing's date.
+    let factor = match seen.splits.get(&e.symbol) {
+        None => 1.0,
+        Some(Some(events)) if events.iter().all(|(_, r)| *r > 0.0) => events
+            .iter()
+            .filter(|(d, _)| *d > e.date)
+            .map(|(_, r)| r)
+            .product::<f64>(),
+        Some(_) => return Outcome::Unverified,
+    };
+    let ret = price * factor / e.price - 1.0;
+    let bench = match last_close_on {
+        // A live price now: the benchmark's live level now.
+        None => bench_now
+            .zip(bench_then)
+            .map(|(now, then)| now / then - 1.0),
+        // A last close: the benchmark's close that day (or the session
+        // before), never one from before the pick was listed.
+        Some(day) => benchmark.and(bench_then).and_then(|then| {
+            let &(d, close) = seen
+                .benchmark_closes
+                .iter()
+                .rev()
+                .find(|(d, c)| *d <= day && *c > 0.0)?;
+            (d >= e.date).then(|| close / then - 1.0)
+        }),
+    };
+    let end_date = last_close_on
+        .or_else(|| seen.quote_dates.get(&e.symbol).copied())
+        .unwrap_or(today);
+    Outcome::Measured(Row {
+        symbol: e.symbol.clone(),
+        scope: e.universe.clone(),
+        picked_on: e.date,
+        days: (end_date - e.date).num_days(),
+        rank: e.rank,
+        score: e.score,
+        entry_price: e.price,
+        price,
+        currency: e.currency.clone(),
+        return_pct: ret,
+        benchmark_pct: bench,
+        excess_pct: bench.map(|b| ret - b),
+        last_close_on,
+    })
 }
 
 /// [`review`] over a [`Window`] with everything [`Observed`]: each quote's
@@ -302,96 +405,32 @@ pub fn measure(
     seen: Observed,
     benchmark: Option<Benchmark>,
 ) -> Review {
-    let mut first: Vec<&Entry> = Vec::new();
-    for e in entries.iter().filter(|e| {
-        e.kind == "pick"
-            && e.market == window.market
-            && e.horizon == window.horizon
-            && e.date >= window.since
-            && window.top.is_none_or(|n| e.rank <= n)
-    }) {
-        match first.iter_mut().find(|f| f.symbol == e.symbol) {
-            Some(f) if e.date < f.date => *f = e,
-            Some(_) => {}
-            None => first.push(e),
-        }
-    }
-    let bench_now = benchmark.and_then(|b| b.now.filter(|p| *p > 0.0));
+    let qualifying: Vec<&Entry> = entries
+        .iter()
+        .filter(|e| {
+            e.kind == "pick"
+                && e.market == window.market
+                && e.horizon == window.horizon
+                && e.date >= window.since
+                && window.top.is_none_or(|n| e.rank <= n)
+        })
+        .collect();
+    // The totals count each stock once, from its first listing in any scope.
+    let first = first_listings(qualifying.iter().copied());
     let mut rows = Vec::new();
-    // (symbol, scope, whether it would have had a benchmark comparison)
-    let mut unpriced: Vec<(String, String, bool)> = Vec::new();
-    let mut unverified: Vec<(String, String)> = Vec::new();
+    // (symbol, whether it would have had a benchmark comparison)
+    let mut unpriced: Vec<(String, bool)> = Vec::new();
+    let mut unverified: Vec<String> = Vec::new();
     let mut methodologies: Vec<String> = Vec::new();
     for e in &first {
         if !methodologies.contains(&e.methodology) {
             methodologies.push(e.methodology.clone());
         }
-        let bench_then = e.benchmark_price.filter(|p| *p > 0.0);
-        // The live price now, else the last daily close since listing.
-        let live = seen.prices.get(&e.symbol).copied().filter(|p| *p > 0.0);
-        let last = seen
-            .last_closes
-            .get(&e.symbol)
-            .copied()
-            .filter(|(d, p)| *p > 0.0 && *d >= e.date);
-        let (price, last_close_on) = match (live, last) {
-            (Some(p), _) => (p, None),
-            (None, Some((d, p))) => (p, Some(d)),
-            (None, None) => (0.0, None),
-        };
-        if price <= 0.0 || e.price <= 0.0 {
-            unpriced.push((
-                e.symbol.clone(),
-                e.universe.clone(),
-                bench_then.is_some() && bench_now.is_some(),
-            ));
-            continue;
+        match outcome(e, today, &seen, benchmark) {
+            Outcome::Measured(row) => rows.push(row),
+            Outcome::Unpriced(comparable) => unpriced.push((e.symbol.clone(), comparable)),
+            Outcome::Unverified => unverified.push(e.symbol.clone()),
         }
-        // A 2-for-1 split halves the price without a loss: compare on the
-        // shares a listed share became.
-        let factor = match seen.splits.get(&e.symbol) {
-            None => 1.0,
-            Some(Some(f)) if *f > 0.0 => *f,
-            Some(_) => {
-                unverified.push((e.symbol.clone(), e.universe.clone()));
-                continue;
-            }
-        };
-        let ret = price * factor / e.price - 1.0;
-        let bench = match last_close_on {
-            // A live price now: the benchmark's live level now.
-            None => bench_now
-                .zip(bench_then)
-                .map(|(now, then)| now / then - 1.0),
-            // A last close: the benchmark's close that day (or the session
-            // before), never one from before the pick was listed.
-            Some(day) => benchmark.and(bench_then).and_then(|then| {
-                let &(d, close) = seen
-                    .benchmark_closes
-                    .iter()
-                    .rev()
-                    .find(|(d, c)| *d <= day && *c > 0.0)?;
-                (d >= e.date).then(|| close / then - 1.0)
-            }),
-        };
-        let end_date = last_close_on
-            .or_else(|| seen.quote_dates.get(&e.symbol).copied())
-            .unwrap_or(today);
-        rows.push(Row {
-            symbol: e.symbol.clone(),
-            scope: e.universe.clone(),
-            picked_on: e.date,
-            days: (end_date - e.date).num_days(),
-            rank: e.rank,
-            score: e.score,
-            entry_price: e.price,
-            price,
-            currency: e.currency.clone(),
-            return_pct: ret,
-            benchmark_pct: bench,
-            excess_pct: bench.map(|b| ret - b),
-            last_close_on,
-        });
     }
     rows.sort_by(|a, b| {
         a.picked_on
@@ -402,23 +441,31 @@ pub fn measure(
     let returns: Vec<f64> = rows.iter().map(|r| r.return_pct).collect();
     let excess: Vec<f64> = rows.iter().filter_map(|r| r.excess_pct).collect();
     // An unpriced pick stays in the denominators: nothing shows it rose.
-    let unpriced_benchmarked = unpriced.iter().filter(|u| u.2).count();
-    let mut scope_names: Vec<&str> = first.iter().map(|e| e.universe.as_str()).collect();
+    let unpriced_benchmarked = unpriced.iter().filter(|u| u.1).count();
+    // Each scope's summary counts the stocks of that scope's lists, each
+    // from its first listing there: a stock listed in two scopes counts in
+    // both, at the price logged with each.
+    let mut scope_names: Vec<&str> = qualifying.iter().map(|e| e.universe.as_str()).collect();
     scope_names.sort_unstable();
     scope_names.dedup();
     let scopes = if scope_names.len() > 1 {
         scope_names
             .iter()
             .map(|scope| {
-                let r: Vec<f64> = rows
-                    .iter()
-                    .filter(|r| r.scope == *scope)
-                    .map(|r| r.return_pct)
-                    .collect();
-                let none = unpriced.iter().filter(|u| u.1 == *scope).count();
+                let listed =
+                    first_listings(qualifying.iter().copied().filter(|e| e.universe == *scope));
+                let mut r: Vec<f64> = Vec::new();
+                let mut none = 0;
+                for e in &listed {
+                    match outcome(e, today, &seen, benchmark) {
+                        Outcome::Measured(row) => r.push(row.return_pct),
+                        Outcome::Unpriced(_) => none += 1,
+                        Outcome::Unverified => {}
+                    }
+                }
                 ScopeSummary {
                     scope: scope.to_string(),
-                    picks: first.iter().filter(|e| e.universe == *scope).count(),
+                    picks: listed.len(),
                     unpriced: none,
                     hit_rate: share(r.iter().filter(|x| **x > 0.0).count(), r.len() + none),
                     mean_return: mean(&r),
@@ -449,7 +496,7 @@ pub fn measure(
         scopes,
         rows,
         unpriced: unpriced.into_iter().map(|u| u.0).collect(),
-        unverified: unverified.into_iter().map(|u| u.0).collect(),
+        unverified,
         methodologies,
     }
 }
@@ -885,6 +932,124 @@ mod tests {
         let small = &top.scopes[1];
         assert_eq!(small.scope, "India (small cap)");
         assert_eq!((small.picks, small.hit_rate), (1, Some(0.0)));
+    }
+
+    /// A stock listed first in one scope and later in another counts once in
+    /// the totals, but in each scope's summary from that scope's own first
+    /// listing.
+    #[test]
+    fn a_stock_in_two_scopes_counts_in_each_scope_summary() {
+        let mut later = entry("2026-02-02", "A.NS", 120.0);
+        later.universe = "NIFTY 50".into();
+        let log = vec![
+            entry("2026-01-05", "A.NS", 100.0),
+            entry("2026-01-05", "B.NS", 100.0),
+            later,
+        ];
+        let prices = HashMap::from([("A.NS".to_string(), 132.0), ("B.NS".to_string(), 90.0)]);
+        let r = review(
+            &log,
+            "in",
+            "long",
+            d("2026-01-01"),
+            d("2026-03-02"),
+            &prices,
+            &HashMap::new(),
+            None,
+        );
+        // Totals: two stocks, A from its first listing (+32%).
+        assert_eq!(r.picks, 2);
+        let a = r.rows.iter().find(|r| r.symbol == "A.NS").unwrap();
+        assert_eq!((a.scope.as_str(), a.entry_price), ("India", 100.0));
+        assert_eq!(r.scopes.len(), 2, "{r:?}");
+        let india = r.scopes.iter().find(|s| s.scope == "India").unwrap();
+        assert_eq!(india.picks, 2);
+        // A +32%, B −10%.
+        assert!(
+            (india.mean_return.unwrap() - 0.11).abs() < 1e-9,
+            "{india:?}"
+        );
+        let nifty = r.scopes.iter().find(|s| s.scope == "NIFTY 50").unwrap();
+        assert_eq!((nifty.picks, nifty.unpriced), (1, 0));
+        // A from its NIFTY 50 listing at 120: +10%.
+        assert!(
+            (nifty.mean_return.unwrap() - 0.10).abs() < 1e-9,
+            "{nifty:?}"
+        );
+        assert_eq!(nifty.hit_rate, Some(1.0));
+    }
+
+    /// Each listing counts only the splits after its own date: a 2-for-1
+    /// split between a stock's India and NIFTY 50 listings doubles the first
+    /// and leaves the second alone.
+    #[test]
+    fn each_listing_counts_the_splits_after_its_own_date() {
+        let mut later = entry("2026-02-02", "A.NS", 60.0);
+        later.universe = "NIFTY 50".into();
+        let log = vec![
+            entry("2026-01-05", "A.NS", 100.0),
+            entry("2026-01-05", "B.NS", 100.0),
+            later,
+        ];
+        let prices = HashMap::from([("A.NS".to_string(), 66.0), ("B.NS".to_string(), 100.0)]);
+        let splits = HashMap::from([("A.NS".to_string(), Some(vec![(d("2026-01-20"), 2.0)]))]);
+        let r = measure(
+            &log,
+            Window {
+                market: "in",
+                horizon: "long",
+                since: d("2026-01-01"),
+                top: None,
+            },
+            d("2026-03-02"),
+            Observed {
+                prices: &prices,
+                quote_dates: &HashMap::new(),
+                last_closes: &HashMap::new(),
+                splits: &splits,
+                benchmark_closes: &[],
+            },
+            None,
+        );
+        // Totals: A from 100 on 5 Jan, two shares now at 66: +32%.
+        let a = r.rows.iter().find(|r| r.symbol == "A.NS").unwrap();
+        assert!((a.return_pct - 0.32).abs() < 1e-9, "{a:?}");
+        let india = r.scopes.iter().find(|s| s.scope == "India").unwrap();
+        // A +32%, B 0%.
+        assert!(
+            (india.mean_return.unwrap() - 0.16).abs() < 1e-9,
+            "{india:?}"
+        );
+        // A from 60 on 2 Feb, after the split: +10%, not +120%.
+        let nifty = r.scopes.iter().find(|s| s.scope == "NIFTY 50").unwrap();
+        assert!(
+            (nifty.mean_return.unwrap() - 0.10).abs() < 1e-9,
+            "{nifty:?}"
+        );
+        // A split that could not be checked leaves the stock out of every
+        // figure but its count.
+        let unknown = HashMap::from([("A.NS".to_string(), None)]);
+        let r = measure(
+            &log,
+            Window {
+                market: "in",
+                horizon: "long",
+                since: d("2026-01-01"),
+                top: None,
+            },
+            d("2026-03-02"),
+            Observed {
+                prices: &prices,
+                quote_dates: &HashMap::new(),
+                last_closes: &HashMap::new(),
+                splits: &unknown,
+                benchmark_closes: &[],
+            },
+            None,
+        );
+        assert_eq!(r.unverified, ["A.NS"]);
+        let nifty = r.scopes.iter().find(|s| s.scope == "NIFTY 50").unwrap();
+        assert_eq!((nifty.picks, nifty.mean_return), (1, None));
     }
 
     #[test]
