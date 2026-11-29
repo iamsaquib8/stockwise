@@ -1592,6 +1592,23 @@ pub fn nets_same_day(symbol: &str) -> bool {
     (s.ends_with(".NS") || s.ends_with(".BO")) && !crate::offmarket::is_fund(&s)
 }
 
+/// Whether `lot` was bought on `date` itself, so a sale that day nets
+/// against it first (intraday): a real purchase date, not an estimate (a
+/// holdings snapshot dated today), and not bonus shares (allotted, not
+/// bought).
+pub fn bought_on(lot: &Lot, date: &str) -> bool {
+    lot.date == date && !lot.date_estimated && lot.source != BONUS_SOURCE
+}
+
+/// Whether every lot in `lots` is in one demat account. A sale that names no
+/// account nets a same-day buy only then: across several accounts it cannot
+/// tell whose buy it would be, so it stays first-in, first-out.
+pub fn one_account<'a>(lots: impl IntoIterator<Item = &'a Lot>) -> bool {
+    let mut keys = lots.into_iter().map(|l| l.account_key());
+    let first = keys.next();
+    keys.all(|k| k == first.flatten())
+}
+
 /// Like [`take_fifo`], but shares bought on `date` itself go first: a buy and
 /// a sell on one day net against each other (intraday) before an older lot
 /// is touched. The flag is true for the slices that came from that day.
@@ -1601,8 +1618,7 @@ pub fn nets_same_day(symbol: &str) -> bool {
 fn take_netting(lots: &mut Vec<Lot>, qty: f64, date: &str) -> (Vec<(Lot, f64, bool)>, f64) {
     let (mut same_day, mut older): (Vec<Lot>, Vec<Lot>) = std::mem::take(lots)
         .into_iter()
-        // Bonus shares are allotted, not bought: never an intraday buy.
-        .partition(|l| l.date == date && !l.date_estimated && l.source != BONUS_SOURCE);
+        .partition(|l| bought_on(l, date));
     let (netted, rest) = take_fifo(&mut same_day, qty, date);
     let (before, left) = take_fifo(&mut older, rest, date);
     older.extend(same_day);
@@ -2223,15 +2239,8 @@ impl Portfolio {
         // A sale not tied to an account cannot tell whose same-day buy it
         // would net against: across several demat accounts it stays
         // first-in, first-out.
-        let net_same_day = net_same_day && {
-            let mut keys = h
-                .lots
-                .iter()
-                .filter(|l| scope.lot(l))
-                .map(|l| l.account_key());
-            let first = keys.next();
-            account.is_some() || keys.all(|k| k == first.flatten())
-        };
+        let net_same_day = net_same_day
+            && (account.is_some() || one_account(h.lots.iter().filter(|l| scope.lot(l))));
         let taken: Vec<(Lot, f64, bool)> = scoped(&mut h.lots, &scope, |lots| {
             if net_same_day {
                 take_netting(lots, qty, date).0
@@ -2389,9 +2398,10 @@ impl Portfolio {
 
     /// The Indian bonus issues `sym`'s shares received as lots of their own
     /// (`bonus:<id>` on the lots they were given for, see
-    /// [`Split::bonus_id`]), each with its allotment date: the date of its
-    /// lot of bonus shares, held or sold; `None` when neither is left.
-    fn bonus_allotments(&self, sym: &str) -> Vec<(String, Option<String>)> {
+    /// [`Split::bonus_id`]), each with its allotment date and whether that
+    /// date is only an estimate: the date of its lot of bonus shares, held
+    /// or sold; `None` when neither is left.
+    fn bonus_allotments(&self, sym: &str) -> Vec<(String, Option<(String, bool)>)> {
         let held: &[Lot] = self.holding(sym).map_or(&[], |h| h.lots.as_slice());
         let sales = || self.realized.iter().filter(move |s| s.symbol == sym);
         let mut ids: Vec<String> = held
@@ -2415,14 +2425,14 @@ impl Portfolio {
                 let date = held
                     .iter()
                     .find(|l| l.source == BONUS_SOURCE && its_own(&l.adjustments))
-                    .map(|l| l.date.clone())
+                    .map(|l| (l.date.clone(), l.date_estimated))
                     .or_else(|| {
                         sales()
                             .find(|s| {
                                 s.bonus_shares
                                     && s.origin.as_ref().is_some_and(|o| its_own(&o.adjustments))
                             })
-                            .map(|s| s.buy_date.clone())
+                            .map(|s| (s.buy_date.clone(), s.buy_date_estimated))
                     });
                 (id, date)
             })
@@ -4109,7 +4119,7 @@ fn rotate_backups_with(
 fn catch_up_splits(
     lot: &mut Lot,
     mut ids: Vec<String>,
-    bonuses: &[(String, Option<String>)],
+    bonuses: &[(String, Option<(String, bool)>)],
 ) -> Vec<Lot> {
     ids.extend(bonuses.iter().map(|(id, _)| id.clone()));
     ids.sort();
@@ -4143,9 +4153,11 @@ fn catch_up_splits(
                     lot.adjustments.push(split.bonus_id());
                 }
                 if received > EPS {
-                    let on = allotment.as_deref().unwrap_or(date);
+                    let on = allotment.as_ref().map_or(date, |(d, _)| d.as_str());
                     let mut b = Lot::new(received, 0.0, on, BONUS_SOURCE);
-                    b.date_estimated = allotment.is_none();
+                    // Estimated when the allotment is not known, or only
+                    // estimated where it was found.
+                    b.date_estimated = allotment.as_ref().is_none_or(|(_, est)| *est);
                     b.account = lot.account_key().map(str::to_string);
                     // Already in the share count after this event.
                     b.adjustments.push(id.clone());
@@ -6751,6 +6763,38 @@ mod tests {
             (250.0, 0.0, "2026-06-17")
         );
         assert_eq!(h.shares, 250.0 + 250.0 + 50.0);
+    }
+
+    #[test]
+    fn a_restored_bonus_lot_keeps_an_estimated_allotment_date_estimated() {
+        // The bonus lot's date is only the ex-date, marked estimated (no
+        // allotment was known): the bonus shares given back to an undone
+        // sale take that date, still estimated, and join it.
+        let mut p = Portfolio::default();
+        p.add_lot("TCS.NS", lot(100.0, 1000.0, "2023-05-01"));
+        p.sell_fifo("TCS.NS", 50.0, 1200.0, "2024-01-01", "manual")
+            .unwrap();
+        p.apply_split("TCS.NS", &bonus_allotted_later());
+        let h = p.holding_mut("TCS.NS").unwrap();
+        let b = h
+            .lots
+            .iter_mut()
+            .find(|l| l.source == BONUS_SOURCE)
+            .unwrap();
+        b.date = "2026-06-15".into();
+        b.date_estimated = true;
+        p.undo_sale("TCS.NS", 1).unwrap();
+        let h = p.holding("TCS.NS").unwrap();
+        let bonus: Vec<&Lot> = h.lots.iter().filter(|l| l.source == BONUS_SOURCE).collect();
+        assert_eq!(bonus.len(), 1, "{:?}", h.lots);
+        assert_eq!(
+            (
+                bonus[0].qty,
+                bonus[0].date.as_str(),
+                bonus[0].date_estimated
+            ),
+            (100.0, "2026-06-15", true)
+        );
     }
 
     #[test]

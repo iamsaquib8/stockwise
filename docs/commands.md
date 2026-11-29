@@ -786,7 +786,7 @@ weights are of the rest. A target for a symbol not held yet gives a buy line
   holdings plus the cash left. The profile's `max_stock_weight` is a hard limit
   for single stocks (not ETFs, funds or gold bonds): a target above it is capped
   and the excess goes to the other holdings.
-- **Lots and tax.** Indian shares and funds sell oldest first. Elsewhere a sell
+- **Lots and tax.** Indian shares and funds sell oldest first (an NSE/BSE share bought that day first, as `portfolio sell` nets it). Elsewhere a sell
   takes losing lots first, then the lots with the lowest tax, and leaves lots that
   turn long-term within 45 days for last; `record` gives the `portfolio sell
   --lots` command. Each sell has its `st_gain`, `lt_gain` and `tax` (added to this

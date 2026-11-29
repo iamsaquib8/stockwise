@@ -1164,32 +1164,21 @@ pub fn us_schedule(sales: &[Sale], holdings: &[Holding], start: NaiveDate) -> Us
             Some(parts) if !parts.is_empty() => parts,
             _ => &whole,
         };
-        // Split the sale's proceeds and cost between the parts in whole
-        // cents by running share count, so the rows add up to the sale.
-        // Proceeds are net of the selling charges and the basis includes the
-        // purchase charges (Form 8949 instructions), as `tax us` counts them.
+        // The sale's proceeds and cost split between the parts in whole
+        // cents, adding up to the sale (`tax::sale_part_cents`, as the wash
+        // sales count them). Proceeds are net of the selling charges and the
+        // basis includes the purchase charges (Form 8949 instructions), as
+        // `tax us` counts them.
         let to_cents = |x: f64| (x * 100.0).round() as i64;
-        // Each total is rounded to the cent once, charges included.
-        let proceeds_total = to_cents((s.qty * s.sell_price - s.sell_charges()) * scale);
-        let cost_total = to_cents((s.qty * s.buy_price + s.buy_charges()) * scale);
-        let (mut done_qty, mut done_proceeds, mut done_cost) = (0.0, 0, 0);
+        let qtys: Vec<f64> = parts.iter().map(|p| p.qty).collect();
+        let row_cents = tax::sale_part_cents(s, &qtys, scale);
         for (n, p) in parts.iter().enumerate() {
             let long = match (date(&s.buy_date), date(&s.sell_date)) {
                 (Some(b), Some(d)) => c.is_long_term(b - chrono::Duration::days(p.days_added), d),
                 _ => false,
             };
-            done_qty += p.qty;
-            let share = |total: i64| {
-                if n + 1 == parts.len() || s.qty <= 0.0 {
-                    total
-                } else {
-                    (total as f64 * done_qty / s.qty).round() as i64
-                }
-            };
-            let (upto_proceeds, upto_cost) = (share(proceeds_total), share(cost_total));
-            let proceeds_cents = upto_proceeds - done_proceeds;
-            let cost_cents = upto_cost - done_cost + to_cents(p.basis_added * scale);
-            (done_proceeds, done_cost) = (upto_proceeds, upto_cost);
+            let (proceeds_cents, cost_cents) = row_cents[n];
+            let cost_cents = cost_cents + to_cents(p.basis_added * scale);
             let adjustment_cents = to_cents(p.disallowed * scale);
             let gain_cents = proceeds_cents - cost_cents + adjustment_cents;
             let dollars = |x: i64| x as f64 / 100.0;
@@ -2581,6 +2570,37 @@ mod tests {
         assert_eq!(s.summary.short_term_proceeds, 1497.0);
         assert_eq!(s.summary.short_term_cost, 1005.0);
         assert_eq!(s.summary.short_term_gain, sales[0].gain());
+    }
+
+    #[test]
+    fn a_wash_sale_loss_comes_from_the_rows_rounded_cents() {
+        // 0.4 shares bought at 25.00 and sold at 25.01, 0.004 of charges
+        // each way: proceeds and basis are both $10.00 on the form, so no
+        // loss to disallow and no false cent of gain after the adjustment.
+        let sales = vec![charged(
+            sale("AAPL", 0.4, ("2025-01-02", 25.00), ("2025-03-01", 25.01)),
+            0.004,
+            0.004,
+        )];
+        let held = Holding {
+            symbol: "AAPL".into(),
+            shares: 0.4,
+            avg_cost: 25.0,
+            added_at: String::new(),
+            lots: vec![crate::portfolio::Lot::new(
+                0.4,
+                25.0,
+                "2025-03-10",
+                "manual",
+            )],
+        };
+        let s = us_schedule(&sales, &[held], d("2025-01-01"));
+        assert!(s.wash_sales.is_empty(), "{:?}", s.wash_sales);
+        let r = &s.sales[0];
+        assert_eq!(
+            (r.proceeds, r.cost_basis, r.adjustment, r.gain_or_loss),
+            (10.0, 10.0, 0.0, 0.0)
+        );
     }
 
     #[test]

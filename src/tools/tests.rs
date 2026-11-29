@@ -490,6 +490,31 @@ async fn tax_and_harvest_count_a_split_the_lots_have_not_taken_yet() {
 }
 
 #[tokio::test]
+async fn a_rebalance_says_a_pending_indian_event_may_be_a_bonus() {
+    // The plan sizes sells from lots with the event counted as a split, as
+    // `tax` does, so it carries the same caveat.
+    let mut f = pending_split_fixture();
+    f.portfolio
+        .add_lot("INFY.NS", Lot::new(100.0, 1500.0, "2023-01-02", "manual"));
+    f.quotes.push(quote("INFY.NS", Some(1550.0), 0.0, "INR"));
+    let c = ToolContext::new(LongCharts(f), Market::In);
+    let reb = c
+        .call("rebalance", &json!({"inflow": 10000}))
+        .await
+        .unwrap()["data"]
+        .clone();
+    assert!(
+        reb["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("may be a bonus issue")),
+        "{}",
+        reb["warnings"]
+    );
+}
+
+#[tokio::test]
 async fn rebalance_counts_a_split_the_lots_have_not_taken_yet() {
     let mut f = pending_split_fixture();
     f.portfolio

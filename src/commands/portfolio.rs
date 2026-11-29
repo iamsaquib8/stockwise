@@ -4184,6 +4184,20 @@ pub(crate) async fn plan_inputs(
                     .collect()
             })
             .unwrap_or_default();
+        // The order `portfolio sell` takes them in: an NSE/BSE share's lots
+        // bought today first (netted as intraday) when they are all in one
+        // account, then the oldest.
+        let lots = match holding {
+            Some(h) if pf::nets_same_day(sym) && pf::one_account(&h.lots) => {
+                let day = today.to_string();
+                let (same_day, rest): (Vec<_>, Vec<_>) = lots
+                    .into_iter()
+                    .zip(&h.lots)
+                    .partition(|(_, l)| pf::bought_on(l, &day));
+                same_day.into_iter().chain(rest).map(|(i, _)| i).collect()
+            }
+            _ => lots,
+        };
         let shares = holding.map_or(0.0, |h| h.shares);
         let fees = if crate::trade_charges::auto_applies(sym) {
             Fees::IndiaDelivery
@@ -4217,9 +4231,9 @@ pub(crate) async fn plan_inputs(
             excluded.push(format!("{sym} (target not held; no price found)"));
         }
     }
-    // Pending splits, and old lots left without their 31 Jan 2018 price.
-    let mut warnings = pending.warnings();
-    warnings.extend(val.fmv_2018.notes.iter().cloned());
+    // Pending splits (an Indian one may be a bonus, counted as a split
+    // here), and old lots left without their 31 Jan 2018 price.
+    let warnings = super::holdings::tax_warnings(&pending, &val);
     Ok(PlanInputs {
         inputs,
         val,

@@ -1450,7 +1450,16 @@ pub fn plan(
                         let q = left[i][li]
                             .min(max_q)
                             .min(h.units_up(need / h.price).max(h.step()));
-                        let q = if h.is_fund { q } else { q.floor() };
+                        // The holding's whole sale stays a number of order
+                        // steps: a fund lot's fraction of a step is sold
+                        // with the next free lot (see below).
+                        let q = if h.is_fund {
+                            h.units_up(orders[i].sell + q)
+                                .min(h.units_down(h.sellable()))
+                                - orders[i].sell
+                        } else {
+                            q.floor()
+                        };
                         if q <= 1e-9 {
                             continue;
                         }
@@ -1478,13 +1487,25 @@ pub fn plan(
                 }
                 let Some((i, li, q, _)) = best else { break };
                 let h = &holdings[i];
-                left[i][li] -= q;
-                orders[i].sell += q;
-                orders[i].taken.push((li, q));
-                let l = &h.lots[li];
-                if h.taxed {
-                    running.add(q * (h.price - l.unit_cost), l.long_term);
+                // From lot `li` on, into the next free lots when `q` is more
+                // than it holds (whole order steps across fractional lots).
+                let mut rest = q;
+                for (k, l) in h.lots.iter().enumerate().skip(li) {
+                    if rest <= 1e-9 || l.locked {
+                        break;
+                    }
+                    let take = left[i][k].min(rest);
+                    if take <= 1e-9 {
+                        continue;
+                    }
+                    left[i][k] -= take;
+                    rest -= take;
+                    orders[i].taken.push((k, take));
+                    if h.taxed {
+                        running.add(take * (h.price - l.unit_cost), l.long_term);
+                    }
                 }
+                orders[i].sell += q - rest.max(0.0);
             }
             let got = raised(&orders);
             if got + 1e-6 < goal {
@@ -2336,6 +2357,39 @@ mod tests {
             plan.warnings
                 .iter()
                 .any(|w| w.contains("MF:120503") && w.contains("lock-in")),
+            "{:?}",
+            plan.warnings
+        );
+    }
+
+    #[test]
+    fn raising_cash_sells_an_orderable_total_across_fractional_fund_lots() {
+        // Two free lots of 0.5005 units at 100: 100.10 is raised by one
+        // order of 1.001 units (whole 0.001 steps across both lots), not
+        // 1.0005 units and a shortfall.
+        let today = day("2026-11-21");
+        let fund = HoldingInput {
+            symbol: "MF:122639".into(),
+            shares: 1.001,
+            value: 100.1,
+            price: 100.0,
+            is_fund: true,
+            fifo_only: true,
+            lots: vec![
+                lot(1, 0.5005, 90.0, "2022-06-01", today),
+                lot(2, 0.5005, 95.0, "2023-06-01", today),
+            ],
+            ..Default::default()
+        };
+        let mut o = PlanOptions::new(today);
+        o.raise = Some(100.1);
+        let plan = plan(&[fund], &BTreeMap::new(), &o, "INR").unwrap();
+        let it = &plan.items[0];
+        assert!((it.diff_shares - 1.001).abs() < 1e-9, "{}", it.diff_shares);
+        let lots: f64 = it.lots.iter().map(|l| l.qty).sum();
+        assert!((lots - 1.001).abs() < 1e-9, "{:?}", it.lots);
+        assert!(
+            !plan.warnings.iter().any(|w| w.contains("raises only")),
             "{:?}",
             plan.warnings
         );
