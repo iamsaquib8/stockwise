@@ -807,7 +807,10 @@ and AMFI's NAV file (funds imported from a CAS), both cached for 12 hours;
 one that can't be found is left blank and named. `tax export us` writes a
 Form 8949 worksheet instead: Part I (held one year or less) and Part II rows
 with description, dates (MM/DD/YYYY), proceeds, cost basis and gain, then the
-Schedule D totals, the $3,000 loss deduction and the carryover.
+Schedule D totals, the $3,000 loss deduction and the carryover. Recorded
+charges count as `tax us` counts them: proceeds are net of the sale's charges,
+the cost basis includes the purchase charges, and a wash sale's loss includes
+both.
 
 Wash sales (IRS Publication 550) are found from your StockWise records: a sale
 at a loss is one when shares of the same symbol were bought within 30 days
