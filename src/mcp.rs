@@ -90,6 +90,9 @@ presenting picks, cite how earlier lists did (`picks_review`, or the stockwise:/
 resource), including when they lagged the index. `fit_check` says whether a stock meets the \
 user's own rules; it is not a recommendation.
 
+The portfolio tools read the active portfolio. A user may keep several: `portfolio_summary` \
+lists their names in `portfolios`, and passing one as `portfolio` reads that portfolio instead.
+
 When the user turned them on, tools also change the local workspace (watchlist, alerts, goals, \
 target weights, the investor profile, notes) and, separately, record purchases and sales in the \
 portfolio; every change is journalled and `stockwise undo` reverts it, so say what changed and \

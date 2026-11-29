@@ -35,6 +35,12 @@ impl DataSource for LongCharts {
     fn portfolio(&self) -> Result<Portfolio> {
         self.0.portfolio()
     }
+    fn portfolio_names(&self) -> Vec<String> {
+        self.0.portfolio_names()
+    }
+    fn portfolio_named(&self, name: &str) -> Result<Portfolio> {
+        self.0.portfolio_named(name)
+    }
     fn watchlist(&self) -> Result<Watchlist> {
         self.0.watchlist()
     }
@@ -544,6 +550,154 @@ async fn rebalance_counts_a_split_the_lots_have_not_taken_yet() {
         "{}",
         reb["warnings"]
     );
+}
+
+/// The fixture with a second portfolio, `retirement`, holding only
+/// Reliance (2 shares at 1,000; the fixture prices it at 1,300).
+fn two_portfolios() -> ToolContext<LongCharts> {
+    let mut f = Fixture::default();
+    let mut retirement = Portfolio::default();
+    retirement.add("RELIANCE.NS", 2.0, 1000.0);
+    f.named = vec![("retirement".into(), retirement)];
+    ToolContext::new(LongCharts(f), Market::In)
+}
+
+#[tokio::test]
+async fn portfolio_tools_read_the_portfolio_they_name() {
+    let c = two_portfolios();
+    // Without a name: the active portfolio, and the names the model may pass.
+    let v = c.call("portfolio_summary", &json!({})).await.unwrap();
+    assert_eq!(v["data"]["portfolio"], "default");
+    assert_eq!(v["data"]["portfolios"], json!(["default", "retirement"]));
+    assert_eq!(v["data"]["totals"]["value"], 41000.0 + 7500.0);
+
+    for name in ["retirement", "Retirement"] {
+        let v = c
+            .call("portfolio_summary", &json!({"portfolio": name}))
+            .await
+            .unwrap();
+        let d = &v["data"];
+        assert_eq!(d["portfolio"], "retirement", "{name}");
+        assert_eq!(d["portfolios"], json!(["default", "retirement"]));
+        assert_eq!(d["totals"]["value"], 2600.0, "{name}");
+        assert_eq!(d["holdings"].as_array().unwrap().len(), 1);
+        assert_eq!(d["holdings"][0]["symbol"], "RELIANCE.NS");
+    }
+    // `default` names the main portfolio.
+    let v = c
+        .call("portfolio_summary", &json!({"portfolio": "default"}))
+        .await
+        .unwrap();
+    assert_eq!(v["data"]["portfolio"], "default");
+    assert_eq!(v["data"]["totals"]["value"], 41000.0 + 7500.0);
+
+    // The other portfolio tools read it too.
+    let lots = c
+        .call("holdings_lots", &json!({"portfolio": "retirement"}))
+        .await
+        .unwrap();
+    assert_eq!(lots["data"]["total_lots"], 1);
+    assert_eq!(lots["data"]["lots"][0]["symbol"], "RELIANCE.NS");
+    let e = c
+        .call(
+            "holdings_lots",
+            &json!({"portfolio": "retirement", "symbol": "TCS"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("not in the portfolio"), "{e}");
+    let tax = c
+        .call("tax_estimate", &json!({"portfolio": "retirement"}))
+        .await
+        .unwrap();
+    // The default portfolio's unpriced holding is not in this one.
+    assert_eq!(tax["data"]["unpriced"], json!([]));
+    let reb = c
+        .call(
+            "rebalance",
+            &json!({"portfolio": "retirement", "inflow": 10000}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reb["data"]["items"].as_array().unwrap().len(), 1);
+    let harv = c
+        .call("harvest", &json!({"portfolio": "retirement"}))
+        .await
+        .unwrap();
+    assert_eq!(harv["data"]["country"], "in");
+}
+
+#[tokio::test]
+async fn an_unknown_portfolio_is_an_error_that_lists_the_names() {
+    let c = two_portfolios();
+    let e = c
+        .call("portfolio_summary", &json!({"portfolio": "kids"}))
+        .await
+        .unwrap_err();
+    // What the model sees: not hidden as a local-data error.
+    let msg = client_error(&e);
+    assert!(msg.contains("No portfolio named 'kids'"), "{msg}");
+    assert!(msg.contains("default, retirement"), "{msg}");
+
+    // Every tool that takes a portfolio refuses it the same way.
+    let takes: Vec<&Tool> = TOOLS
+        .iter()
+        .filter(|t| t.params.iter().any(|p| p.name == "portfolio"))
+        .collect();
+    for name in [
+        "portfolio_summary",
+        "holdings_lots",
+        "tax_estimate",
+        "harvest",
+        "rebalance",
+    ] {
+        assert!(takes.iter().any(|t| t.name == name), "{name}");
+    }
+    for t in takes {
+        let mut args = json!({"portfolio": "kids"});
+        for p in t.params.iter().filter(|p| p.required) {
+            args[p.name] = match p.kind {
+                Kind::Str => json!("TCS"),
+                _ => json!(1),
+            };
+        }
+        let e = c.call(t.name, &args).await.unwrap_err();
+        assert!(
+            e.to_string().contains("No portfolio named 'kids'"),
+            "{}: {e}",
+            t.name
+        );
+    }
+}
+
+#[tokio::test]
+async fn portfolio_names_never_reach_a_path() {
+    let c = two_portfolios();
+    for bad in [
+        "../x",
+        "..",
+        "a/b",
+        "..\\x",
+        "retirement.json",
+        "/etc/passwd",
+    ] {
+        let e = c
+            .call("portfolio_summary", &json!({"portfolio": bad}))
+            .await
+            .unwrap_err();
+        assert!(
+            e.to_string().contains("Invalid portfolio name"),
+            "{bad}: {e}"
+        );
+    }
+    // Refused before any portfolio is listed or read, by the default
+    // `DataSource` too.
+    let e = crate::views::resolve_portfolio_name("../x", || panic!("listed for ../x")).unwrap_err();
+    assert!(e.to_string().contains("Invalid portfolio name"), "{e}");
+    let e = crate::commands::OfflineSource
+        .portfolio_named("../x")
+        .unwrap_err();
+    assert!(e.to_string().contains("Invalid portfolio name"), "{e}");
 }
 
 #[tokio::test]
