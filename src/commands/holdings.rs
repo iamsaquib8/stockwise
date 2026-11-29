@@ -1,5 +1,6 @@
 //! Your data: watchlist, alerts, import/export, wealth history, rebalancing, tax, and dividends.
 
+use super::imports::{find_col, find_col_exact, parse_csv_header, parse_csv_row};
 use super::portfolio::{ESTIMATED_DATE_HINT, Valuation, portfolio_title, value_holdings};
 use super::*;
 use crate::portfolio::{self as pf, ImportOptions, ImportOutcome, ImportRow, SyncChange};
@@ -1227,48 +1228,6 @@ pub(super) async fn apply_import_rows(
     );
     println!();
     Ok(())
-}
-
-pub(super) fn parse_csv_header(header: &str) -> Vec<String> {
-    parse_csv_row(header)
-        .iter()
-        .map(|s| s.trim().trim_matches('"').to_lowercase())
-        .collect()
-}
-
-pub(super) fn parse_csv_row(line: &str) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    for ch in line.chars() {
-        match ch {
-            '"' => in_quotes = !in_quotes,
-            ',' if !in_quotes => {
-                fields.push(current.clone());
-                current.clear();
-            }
-            _ => current.push(ch),
-        }
-    }
-    fields.push(current);
-    fields
-}
-
-/// Like [`find_col`] but the column name must match exactly, for short
-/// names such as "date" or "type" that would match too much as substrings.
-pub(super) fn find_col_exact(cols: &[String], names: &[&str]) -> Option<usize> {
-    names
-        .iter()
-        .find_map(|name| cols.iter().position(|c| c == name))
-}
-
-pub(super) fn find_col(cols: &[String], names: &[&str]) -> Option<usize> {
-    for name in names {
-        if let Some(i) = cols.iter().position(|c| c.contains(name)) {
-            return Some(i);
-        }
-    }
-    None
 }
 
 // ── Angel One Trading ──
