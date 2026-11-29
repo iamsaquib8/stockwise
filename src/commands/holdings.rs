@@ -489,27 +489,7 @@ pub async fn cmd_export(what: &str, market: Market) -> Result<()> {
             // Funds at their NAV, SGBs from NSE; no price = empty cells, never 0.
             let val = value_holdings(&client, &symbols, market, None).await?;
             let path = "portfolio_export.csv";
-            let mut csv = String::from("Symbol,Shares,Avg Cost,Current Price,Value,P&L,P&L %\n");
-            for h in &portfolio.holdings {
-                let cost = h.shares * h.avg_cost;
-                let cells = match val.price(&h.symbol) {
-                    Some(price) => {
-                        let value = h.shares * price;
-                        let pnl = value - cost;
-                        let pnl_pct = if cost > 0.0 {
-                            format!("{:.2}%", pnl / cost * 100.0)
-                        } else {
-                            String::new()
-                        };
-                        format!("{price:.2},{value:.2},{pnl:.2},{pnl_pct}")
-                    }
-                    None => ",,,".to_string(),
-                };
-                csv.push_str(&format!(
-                    "{},{:.2},{:.2},{}\n",
-                    h.symbol, h.shares, h.avg_cost, cells
-                ));
-            }
+            let csv = portfolio_export_csv(&portfolio.holdings, |s| val.price(s));
             std::fs::write(path, &csv)?;
             println!("  {} Exported portfolio to {}", "✓".green(), path.cyan());
         }
@@ -523,30 +503,88 @@ pub async fn cmd_export(what: &str, market: Market) -> Result<()> {
             let sym_refs: Vec<&str> = wl.symbols.iter().map(|s| s.as_str()).collect();
             let quotes = views::quotes_with_off_market(&client, &sym_refs).await?.0;
             let path = "watchlist_export.csv";
-            let mut csv = String::from("Symbol,Price,Change,Change %,Volume,Market Cap\n");
-            // Missing values are empty cells, never 0.
-            let num = |v: Option<f64>, places: usize| {
-                v.map_or(String::new(), |v| format!("{v:.places$}"))
-            };
-            for q in &quotes {
-                csv.push_str(&format!(
-                    "{},{},{},{},{},{}\n",
-                    q.symbol.as_deref().unwrap_or(""),
-                    num(q.regular_market_price, 2),
-                    num(q.regular_market_change, 2),
-                    q.regular_market_change_percent
-                        .map_or(String::new(), |p| format!("{p:.2}%")),
-                    q.regular_market_volume
-                        .map_or(String::new(), |v| v.to_string()),
-                    num(q.market_cap, 0)
-                ));
-            }
+            let csv = watchlist_export_csv(&quotes);
             std::fs::write(path, &csv)?;
             println!("  {} Exported watchlist to {}", "✓".green(), path.cyan());
         }
         _ => bail!("Unknown export '{}'. Use portfolio or watchlist", what),
     }
     Ok(())
+}
+
+/// `export portfolio` as CSV. A holding with no price gets empty cells,
+/// never 0. Every field goes through [`output::csv_line`], so a symbol with
+/// a comma stays in its column and one that looks like a formula is text.
+fn portfolio_export_csv(
+    holdings: &[pf::Holding],
+    price_of: impl Fn(&str) -> Option<f64>,
+) -> String {
+    let mut csv = output::csv_line(&[
+        "Symbol",
+        "Shares",
+        "Avg Cost",
+        "Current Price",
+        "Value",
+        "P&L",
+        "P&L %",
+    ]);
+    for h in holdings {
+        let cost = h.shares * h.avg_cost;
+        let [price, value, pnl, pnl_pct] = match price_of(&h.symbol) {
+            Some(price) => {
+                let value = h.shares * price;
+                let pnl = value - cost;
+                let pnl_pct = if cost > 0.0 {
+                    format!("{:.2}%", pnl / cost * 100.0)
+                } else {
+                    String::new()
+                };
+                [
+                    format!("{price:.2}"),
+                    format!("{value:.2}"),
+                    format!("{pnl:.2}"),
+                    pnl_pct,
+                ]
+            }
+            None => Default::default(),
+        };
+        csv.push_str(&output::csv_line(&[
+            h.symbol.clone(),
+            format!("{:.2}", h.shares),
+            format!("{:.2}", h.avg_cost),
+            price,
+            value,
+            pnl,
+            pnl_pct,
+        ]));
+    }
+    csv
+}
+
+/// `export watchlist` as CSV. Missing values are empty cells, never 0.
+fn watchlist_export_csv(quotes: &[crate::api::Quote]) -> String {
+    let num = |v: Option<f64>, places: usize| v.map_or(String::new(), |v| format!("{v:.places$}"));
+    let mut csv = output::csv_line(&[
+        "Symbol",
+        "Price",
+        "Change",
+        "Change %",
+        "Volume",
+        "Market Cap",
+    ]);
+    for q in quotes {
+        csv.push_str(&output::csv_line(&[
+            q.symbol.clone().unwrap_or_default(),
+            num(q.regular_market_price, 2),
+            num(q.regular_market_change, 2),
+            q.regular_market_change_percent
+                .map_or(String::new(), |p| format!("{p:.2}%")),
+            q.regular_market_volume
+                .map_or(String::new(), |v| v.to_string()),
+            num(q.market_cap, 0),
+        ]));
+    }
+    csv
 }
 
 // ── Alerts ──
@@ -3345,6 +3383,65 @@ pub async fn cmd_pcorr(market: Market) -> Result<()> {
 #[cfg(test)]
 mod divcal_pcorr_tests {
     use super::*;
+
+    fn export_holding(symbol: &str, shares: f64, avg_cost: f64) -> pf::Holding {
+        pf::Holding {
+            symbol: symbol.into(),
+            shares,
+            avg_cost,
+            added_at: String::new(),
+            lots: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn portfolio_export_quotes_fields_and_neutralizes_formulas() {
+        let holdings = [
+            export_holding("TCS.NS", 10.0, 4000.0),
+            export_holding("=HYPERLINK(\"http://x\",\"y\")", 1.0, 10.0),
+            export_holding("A,B", 2.0, 5.0),
+        ];
+        let csv = portfolio_export_csv(&holdings, |s| (s == "TCS.NS").then_some(3800.0));
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(
+            lines[0],
+            "Symbol,Shares,Avg Cost,Current Price,Value,P&L,P&L %"
+        );
+        // Negative numbers stay numbers; no price means empty cells, never 0.
+        assert_eq!(
+            lines[1],
+            "TCS.NS,10.00,4000.00,3800.00,38000.00,-2000.00,-5.00%"
+        );
+        assert_eq!(
+            lines[2],
+            "\"'=HYPERLINK(\"\"http://x\"\",\"\"y\"\")\",1.00,10.00,,,,"
+        );
+        // A comma no longer shifts the columns.
+        assert_eq!(lines[3], "\"A,B\",2.00,5.00,,,,");
+    }
+
+    #[test]
+    fn watchlist_export_quotes_fields_and_neutralizes_formulas() {
+        let quotes = [
+            crate::api::Quote {
+                symbol: Some("INFY.NS".into()),
+                regular_market_price: Some(1500.0),
+                regular_market_change: Some(-12.5),
+                regular_market_change_percent: Some(-0.83),
+                regular_market_volume: Some(1_000),
+                ..Default::default()
+            },
+            crate::api::Quote {
+                symbol: Some("@SUM(A1)".into()),
+                ..Default::default()
+            },
+        ];
+        let csv = watchlist_export_csv(&quotes);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines[0], "Symbol,Price,Change,Change %,Volume,Market Cap");
+        assert_eq!(lines[1], "INFY.NS,1500.00,-12.50,-0.83%,1000,");
+        assert_eq!(lines[2], "'@SUM(A1),,,,,");
+    }
 
     #[test]
     fn divcal_yield_is_weighted_by_value() {

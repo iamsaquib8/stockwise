@@ -1740,6 +1740,10 @@ stockwise mf screen flexi cap -s ter --json | jq '.[] | {name, ter, return_3y}'
 - CSV follows RFC 4180 quoting (fields with a comma, quote or newline are
   quoted, quotes doubled), starts with a header row, and ends lines with `\n`.
   CSV columns are the same names as the JSON row keys.
+- A CSV text cell that a spreadsheet would run as a formula (it starts with
+  `=`, `+`, `-`, `@`, tab or CR) gets a leading `'`, so it opens as text.
+  Numbers such as `-12.50` or `-5.20%` are written as they are. This applies
+  to `--csv`, `tax export` and `export` files.
 - The `--ai` section is never part of JSON or CSV output.
 - Every `--json` output that has a stock call carries an `action` object
   (`verdict`, `deep`, `portfolio`, `portfolio checkup`, `portfolio review`,
