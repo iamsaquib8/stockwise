@@ -2247,6 +2247,48 @@ mod tests {
     }
 
     #[test]
+    fn tax_csv_neutralizes_formula_symbols() {
+        // Imports accept any text as a symbol; a crafted file must not put a
+        // live formula into the schedule the user opens in a spreadsheet.
+        let formula = "=HYPERLINK(\"http://x\",\"y\")";
+        let india = india_schedule(
+            &[sale(
+                &format!("{formula}.NS"),
+                10.0,
+                ("2024-01-10", 3500.0),
+                ("2025-06-02", 4100.0),
+            )],
+            d("2025-04-01"),
+            |_| None,
+            &Default::default(),
+        );
+        assert_eq!(india.sales[0].scrip, formula);
+        let csv = india_csv(&india);
+        assert!(
+            csv.contains("112A,LTCG,,\"'=HYPERLINK(\"\"http://x\"\",\"\"y\"\")\",10,2025-06-02,"),
+            "{csv}"
+        );
+        assert!(!csv.contains(",=") && !csv.lines().any(|l| l.starts_with('=')));
+
+        let mut us = us_schedule(
+            &[sale(
+                "MSFT",
+                1.0,
+                ("2024-02-01", 100.0),
+                ("2025-03-01", 120.0),
+            )],
+            &[],
+            d("2025-01-01"),
+        );
+        us.sales[0].description = "@SUM(A1:A9)".into();
+        let csv = us_csv(&us);
+        assert!(
+            csv.contains("II,'@SUM(A1:A9),02/01/2024,03/01/2025,"),
+            "{csv}"
+        );
+    }
+
+    #[test]
     fn india_csv_has_title_rows_header_and_summary() {
         let s = india_schedule(
             &fy26_sales(),
