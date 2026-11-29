@@ -6,7 +6,8 @@
 # Environment overrides:
 #   STOCKWISE_VERSION   release tag to install (default: latest), e.g. v0.8.2
 #   STOCKWISE_INSTALL   install directory (default: $HOME/.local/bin; $PREFIX/bin on Termux)
-#   STOCKWISE_SKIP_CHECKSUM=1  install even when the .sha256 file can't be fetched
+#   STOCKWISE_SKIP_CHECKSUM=1  install even when the .sha256 file can't be
+#                              fetched or no sha256sum/shasum is installed
 #
 # The whole script is one function, called on the last line, so a download
 # cut off part-way runs nothing.
@@ -78,11 +79,17 @@ main() {
       actual=$(sha256sum "$tmp/$asset" | cut -d ' ' -f 1)
     elif command -v shasum >/dev/null 2>&1; then
       actual=$(shasum -a 256 "$tmp/$asset" | cut -d ' ' -f 1)
+    elif [ "${STOCKWISE_SKIP_CHECKSUM:-}" = "1" ]; then
+      actual=""
     else
-      die "sha256sum or shasum is required to verify $asset (set STOCKWISE_SKIP_CHECKSUM=1 to skip)"
+      die "sha256sum or shasum is required to verify $asset; install one (coreutils or perl), or set STOCKWISE_SKIP_CHECKSUM=1 to install unverified"
     fi
-    [ -n "$expected" ] && [ "$expected" = "$actual" ] || die "checksum mismatch for $asset"
-    say "Checksum verified."
+    if [ -z "$actual" ]; then
+      say "warning: no sha256sum or shasum; installing $asset unverified (STOCKWISE_SKIP_CHECKSUM=1)"
+    else
+      [ -n "$expected" ] && [ "$expected" = "$actual" ] || die "checksum mismatch for $asset"
+      say "Checksum verified."
+    fi
   elif [ "${STOCKWISE_SKIP_CHECKSUM:-}" = "1" ]; then
     say "warning: checksum file not found for $asset; installing unverified (STOCKWISE_SKIP_CHECKSUM=1)"
   else

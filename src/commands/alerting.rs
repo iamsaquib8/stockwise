@@ -613,8 +613,10 @@ pub async fn cmd_alert_watch(interval: u64, once: bool, market: Market) -> Resul
                 wait
             }
         };
-        // Wake when the quiet hours end, so what they held goes out then
-        // rather than at the next market open.
+        // The check may have run past the end of the quiet hours: send what
+        // they held now, and otherwise wake when they end, so it goes out
+        // then rather than at the next market open.
+        notifier.flush_held().await;
         let wait = notifier
             .config()
             .quiet

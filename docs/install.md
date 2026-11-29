@@ -17,7 +17,8 @@ Termux). `STOCKWISE_INSTALL=/usr/local/bin` changes the directory and
 `STOCKWISE_VERSION=v0.8.2` pins a version.
 
 If the `.sha256` file can't be downloaded, the installer stops and installs
-nothing. `STOCKWISE_SKIP_CHECKSUM=1` installs without it. The script runs
+nothing. `STOCKWISE_SKIP_CHECKSUM=1` installs without it (or without
+`sha256sum`/`shasum`, if neither is installed). The script runs
 only after it has been read to the end, so a download cut off part-way does
 nothing. When the [GitHub CLI](https://cli.github.com/) is installed and
 signed in, the installer also checks the build provenance (see below).
@@ -25,9 +26,12 @@ signed in, the installer also checks the build provenance (see below).
 ### Verify a download
 
 The checksum comes from the same release as the binary, so it only catches a
-broken download. Release files built after 0.8.2 also carry a signed build
-provenance attestation from GitHub Actions. It shows that the file was built
-by this repository's release workflow. Check any file you downloaded with:
+broken download. From the release after 0.8.2, the archives (`.tar.gz`,
+`.zip`), the `.deb` and `.rpm` packages and their `.sha256` files also carry a
+signed build provenance attestation from GitHub Actions. It shows that the
+file was built by this repository's release workflow. (The Scoop manifest
+`stockwise.json` is generated later and has none.) Check a file you
+downloaded with:
 
 ```bash
 gh attestation verify stockwise-x86_64-unknown-linux-gnu.tar.gz --repo iamsaquib8/stockwise

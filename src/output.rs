@@ -89,13 +89,15 @@ pub trait CsvRow: Serialize {
 
 /// First characters that make Excel, Google Sheets or LibreOffice read a
 /// cell as a formula.
-const FORMULA_START: [char; 6] = ['=', '+', '-', '@', '\t', '\r'];
+/// A leading line feed is included: some importers skip it and read what
+/// follows.
+const FORMULA_START: [char; 7] = ['=', '+', '-', '@', '\t', '\r', '\n'];
 
 /// Quote a CSV field per RFC 4180: fields containing a comma, double quote,
 /// CR or LF are wrapped in double quotes, with inner quotes doubled.
 ///
 /// Text that a spreadsheet would run as a formula (it starts with `=`, `+`,
-/// `-`, `@`, tab or CR) gets a leading `'` first, so it shows as text: a
+/// `-`, `@`, tab, CR or LF) gets a leading `'` first, so it shows as text: a
 /// symbol from an imported file cannot become `=HYPERLINK(...)` in an export.
 /// Numbers such as `-200.00` or `-5.20%` stay as they are, so totals still
 /// add up.
@@ -290,6 +292,8 @@ mod tests {
         assert_eq!(csv_escape("-2+3"), "'-2+3");
         assert_eq!(csv_escape("@SUM(A1)"), "'@SUM(A1)");
         assert_eq!(csv_escape("\t=1"), "'\t=1");
+        // A leading line feed is neutralized, then quoted.
+        assert_eq!(csv_escape("\n=1+1"), "\"'\n=1+1\"");
         // The prefix goes inside the RFC 4180 quotes.
         assert_eq!(csv_escape("\r=1"), "\"'\r=1\"");
         assert_eq!(

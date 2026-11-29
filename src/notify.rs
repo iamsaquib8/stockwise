@@ -23,6 +23,10 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const DISCORD_MAX: usize = 2000;
 /// Telegram rejects messages longer than this.
 const TELEGRAM_MAX: usize = 4096;
+/// Pushover's message limit, in characters.
+const PUSHOVER_MAX: usize = 1024;
+/// ntfy's message limit, in bytes.
+const NTFY_MAX_BYTES: usize = 4096;
 
 /// How urgent a notice is. Routing and quiet hours compare against it.
 #[derive(
@@ -617,12 +621,25 @@ impl NotifyConfig {
 /// Notices held during quiet hours, sent as one message afterwards.
 pub const HELD_FILE: &str = "notify_held.json";
 
+/// Locked while a process sends the held notices, so two don't both send.
+const FLUSH_LOCK: &str = "notify_held.flush";
+
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Held {
     pub messages: Vec<Message>,
 }
 
 impl Held {
+    /// Remove one held copy of each of `sent`. A copy already gone (trimmed,
+    /// or removed by another flush) is skipped; notices held since stay.
+    pub fn remove_each(&mut self, sent: &[Message]) {
+        for m in sent {
+            if let Some(i) = self.messages.iter().position(|x| x == m) {
+                self.messages.remove(i);
+            }
+        }
+    }
+
     /// The held notices as one message, newest last; `None` when empty.
     pub fn combined(&self) -> Option<Message> {
         match self.messages.as_slice() {
@@ -634,6 +651,57 @@ impl Held {
             )),
         }
     }
+}
+
+/// The held notices at `part` as one message.
+fn combine(messages: &[Message], part: &[usize]) -> Option<Message> {
+    Held {
+        messages: part.iter().map(|&i| messages[i].clone()).collect(),
+    }
+    .combined()
+}
+
+/// Whether `msg` goes to `channel` without being cut short.
+fn fits(channel: Channel, msg: &Message) -> bool {
+    let body = || {
+        if msg.body.is_empty() {
+            &msg.title
+        } else {
+            &msg.body
+        }
+    };
+    match channel {
+        Channel::Telegram => msg.text().chars().count() <= TELEGRAM_MAX,
+        Channel::Discord => msg.text().chars().count() <= DISCORD_MAX,
+        Channel::Pushover => body().chars().count() <= PUSHOVER_MAX,
+        // ntfy refuses (or attaches) a message over 4,096 bytes.
+        Channel::Ntfy => body().len() <= NTFY_MAX_BYTES,
+        Channel::Slack | Channel::Email | Channel::Desktop => true,
+    }
+}
+
+/// Split the held notices at `eligible` (in order) into groups that each fit
+/// `channel` as one message. A notice too long even alone goes on its own.
+fn fit_into_messages(
+    channel: Channel,
+    messages: &[Message],
+    eligible: &[usize],
+) -> Vec<Vec<usize>> {
+    let mut parts: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    for &i in eligible {
+        current.push(i);
+        let too_long =
+            current.len() > 1 && combine(messages, &current).is_some_and(|m| !fits(channel, &m));
+        if too_long {
+            current.pop();
+            parts.push(std::mem::replace(&mut current, vec![i]));
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    parts
 }
 
 /// Several notices as one message: each title, with its body indented.
@@ -751,42 +819,57 @@ impl Notifier {
     }
 
     /// Send what quiet hours held, if they are over. Called before every
-    /// send and by the worker loop; a failed send keeps the notices held.
+    /// send and by the worker loop.
+    ///
+    /// One process flushes at a time (others skip), so a notice is not sent
+    /// twice. Each channel gets the held notices it is routed, in as many
+    /// messages as its size limit needs, so none is cut off. A notice leaves
+    /// the queue once some channel delivered it (or no channel takes its
+    /// priority); one every channel failed on stays held. Notices are removed
+    /// by content, so one held while this flush was sending stays queued.
     pub async fn flush_held(&self) {
         if !self.is_enabled() || self.config.is_quiet(chrono::Local::now().time()) {
             return;
         }
+        let Some(_flushing) = crate::store::path(FLUSH_LOCK)
+            .ok()
+            .and_then(|p| crate::store::try_lock(&p))
+        else {
+            return;
+        };
         let Ok(held) = crate::store::load::<Held>(HELD_FILE) else {
             return;
         };
         if held.messages.is_empty() {
             return;
         }
-        // Apply each channel's priority threshold per message before combining
-        // so low-priority held notices are not promoted by a higher-priority sibling.
-        let mut any_eligible = false;
-        let mut delivered = false;
+        let n = held.messages.len();
+        let mut routed = vec![false; n];
+        let mut delivered = vec![false; n];
         for channel in self.config.channels() {
-            let eligible: Vec<Message> = held
-                .messages
-                .iter()
-                .filter(|m| self.config.routes_to(channel, m.priority))
-                .cloned()
+            let eligible: Vec<usize> = (0..n)
+                .filter(|&i| self.config.routes_to(channel, held.messages[i].priority))
                 .collect();
-            let batch_holder = Held { messages: eligible };
-            let Some(msg) = batch_holder.combined() else {
-                continue;
-            };
-            any_eligible = true;
-            match self.send_one(channel, &msg).await {
-                Ok(()) => delivered = true,
-                Err(e) => eprintln!("  ! {} notification failed: {:#}", channel, e),
+            for &i in &eligible {
+                routed[i] = true;
+            }
+            for part in fit_into_messages(channel, &held.messages, &eligible) {
+                let Some(msg) = combine(&held.messages, &part) else {
+                    continue;
+                };
+                match self.send_one(channel, &msg).await {
+                    Ok(()) => part.iter().for_each(|&i| delivered[i] = true),
+                    Err(e) => eprintln!("  ! {} notification failed: {:#}", channel, e),
+                }
             }
         }
-        if !any_eligible || delivered {
-            let sent = held.messages.len();
+        let done: Vec<Message> = (0..n)
+            .filter(|&i| delivered[i] || !routed[i])
+            .map(|i| held.messages[i].clone())
+            .collect();
+        if !done.is_empty() {
             let _ = crate::store::update::<Held, ()>(HELD_FILE, |h| {
-                h.messages.drain(..sent.min(h.messages.len()));
+                h.remove_each(&done);
                 Ok(())
             });
         }
@@ -867,7 +950,7 @@ impl Notifier {
                     "token": p.token,
                     "user": p.user,
                     "title": truncate(&msg.title, 250),
-                    "message": truncate(if msg.body.is_empty() { &msg.title } else { &msg.body }, 1024),
+                    "message": truncate(if msg.body.is_empty() { &msg.title } else { &msg.body }, PUSHOVER_MAX),
                     "priority": match msg.priority {
                         Priority::Low => -1,
                         Priority::Normal => 0,
@@ -1322,6 +1405,51 @@ mod tests {
         assert_eq!(left(12, 0), None);
         let bad = NotifyConfig::from_lookup(lookup(&[("STOCKWISE_QUIET_HOURS", "night")]));
         assert!(bad.quiet.is_none() && bad.problems[0].contains("Quiet hours"));
+    }
+
+    #[test]
+    fn held_notices_split_into_messages_each_channel_takes_whole() {
+        let held: Vec<Message> = (0..10)
+            .map(|i| {
+                Message::new(format!("ALERT{i} above 100"), "x".repeat(300))
+                    .with_priority(Priority::High)
+                    .held_in_quiet_hours()
+            })
+            .collect();
+        let all: Vec<usize> = (0..held.len()).collect();
+        for channel in [Channel::Pushover, Channel::Discord, Channel::Telegram] {
+            let parts = fit_into_messages(channel, &held, &all);
+            // Every notice once, in order.
+            assert_eq!(parts.concat(), all, "{channel}");
+            for part in &parts {
+                let msg = combine(&held, part).unwrap();
+                assert!(fits(channel, &msg), "{channel}: {} chars", msg.text().len());
+            }
+        }
+        // 10 × ~320 characters: Pushover's 1,024 needs several messages,
+        // Slack takes them all at once.
+        assert!(fit_into_messages(Channel::Pushover, &held, &all).len() >= 4);
+        assert_eq!(fit_into_messages(Channel::Slack, &held, &all).len(), 1);
+        // One notice too long even alone still goes, on its own.
+        let long = vec![Message::new("big", "y".repeat(5000)), held[0].clone()];
+        assert_eq!(
+            fit_into_messages(Channel::Pushover, &long, &[0, 1]),
+            vec![vec![0], vec![1]]
+        );
+    }
+
+    #[test]
+    fn a_flush_removes_only_what_it_sent() {
+        let m = |t: &str| Message::new(t, "");
+        let mut held = Held {
+            messages: vec![m("a"), m("b"), m("a"), m("c")],
+        };
+        // While "a", "a" and "b" were being sent, "d" was held and the
+        // oldest "a" was trimmed by another process.
+        held.messages.remove(0);
+        held.messages.push(m("d"));
+        held.remove_each(&[m("a"), m("b"), m("a")]);
+        assert_eq!(held.messages, vec![m("c"), m("d")]);
     }
 
     #[test]
