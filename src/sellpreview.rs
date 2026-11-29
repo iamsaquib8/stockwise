@@ -363,7 +363,14 @@ pub fn preview_sell(
         exit_load_total: lines.iter().map(|l| l.exit_load).sum(),
         exit_load_pct: ctx.exit_load.map(|t| t.pct),
         exit_load_days: ctx.exit_load.map(|t| t.days),
-        intraday_gain: lines.iter().filter(|l| l.intraday).map(|l| l.gain).sum(),
+        // Added up in minor units (paise, cents), converted once.
+        intraday_gain: crate::money::from_minor(
+            lines
+                .iter()
+                .filter(|l| l.intraday)
+                .map(|l| crate::money::to_minor(l.gain))
+                .sum(),
+        ),
         lines,
         tax,
         other_rules: match &ctx.rules {
@@ -722,6 +729,26 @@ mod tests {
         .unwrap();
         assert_eq!((pv.lines[0].lot_no, pv.lines[0].intraday), (1, false));
         assert_eq!(pv.intraday_gain, 0.0);
+    }
+
+    #[test]
+    fn the_intraday_gain_adds_up_in_paise() {
+        // Two same-day lots at 100.0 and 100.1 sold at 100.2: ₹0.20 + ₹0.10
+        // is exactly ₹0.30, not a float sum just off it.
+        let p = holding(
+            "X.NS",
+            &[(1.0, 100.0, "2026-11-27"), (1.0, 100.1, "2026-11-27")],
+        );
+        let ctx = TaxContext::listed(Country::India, Buckets::default());
+        let pv = preview_sell(
+            p.holding("X.NS").unwrap(),
+            2.0,
+            100.2,
+            d("2026-11-27"),
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(pv.intraday_gain, 0.3);
     }
 
     #[test]
