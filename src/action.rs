@@ -1451,6 +1451,15 @@ pub fn completed_research(
     p.dates.truncate(k);
     c.quote.regular_market_price =
         quote_close(&r.symbol, &r.quote, now).or_else(|| c.prices.close.last().copied());
+    // The quote's moving averages include the live price; with enough
+    // completed closes they are taken from those instead, as the action's
+    // own technicals are.
+    if let Some(a) = crate::technical::sma(&c.prices.close, 50) {
+        c.quote.fifty_day_average = Some(a);
+    }
+    if let Some(a) = crate::technical::sma(&c.prices.close, 200) {
+        c.quote.two_hundred_day_average = Some(a);
+    }
     c.quote.regular_market_change = None;
     c.quote.regular_market_change_percent = None;
     std::borrow::Cow::Owned(c)

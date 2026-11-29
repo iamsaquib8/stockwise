@@ -619,6 +619,54 @@ fn build_profile_notes(r: &Research, profile: &crate::config::EffectiveProfile) 
     notes
 }
 
+/// The six pillars of `r`, unweighted. Crypto, FX and indices have no
+/// earnings, balance sheet, owners or analysts: only the trend is scored.
+fn pillars_of(r: &Research, equity: bool) -> Vec<PillarScore> {
+    if equity {
+        vec![
+            valuation(r),
+            growth(r),
+            balance_sheet(r),
+            ownership(r),
+            analyst(r),
+            technical(r),
+        ]
+    } else {
+        vec![
+            no_data_pillar("Valuation", W_VALUATION, 3, NOT_EQUITY),
+            no_data_pillar("Growth & Profitability", W_GROWTH, 4, NOT_EQUITY),
+            no_data_pillar("Balance Sheet", W_BALANCE, 2, NOT_EQUITY),
+            no_data_pillar("Smart Money & Ownership", W_OWNERSHIP, 3, NOT_EQUITY),
+            no_data_pillar("Analyst Consensus", W_ANALYST, 2, NOT_EQUITY),
+            technical(r),
+        ]
+    }
+}
+
+/// The action's composite at `now`: the documented fixed weights, over
+/// pillars scored on the last completed session while the exchange trades
+/// (`action::completed_research`: no live price, no unfinished bar, and the
+/// averages from completed closes). `pillars` are `r`'s own, reused when
+/// the session is not trading.
+fn action_score_at(
+    r: &Research,
+    pillars: &[PillarScore],
+    class: AssetClass,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<f64> {
+    let completed = crate::action::completed_research(r, now);
+    let session = match &completed {
+        std::borrow::Cow::Borrowed(_) => pillars.to_vec(),
+        std::borrow::Cow::Owned(c) => pillars_of(c, class == AssetClass::Stock),
+    };
+    let standard: Vec<PillarScore> = session
+        .into_iter()
+        .zip(STANDARD_WEIGHTS)
+        .map(|(p, w)| PillarScore { weight: w, ..p })
+        .collect();
+    composite(&standard, &completed, class).0
+}
+
 /// Compute the 6-pillar score for one symbol using the active investor profile.
 pub fn generate_verdict(r: &Research, cards: &[InsightCard]) -> DecisionVerdict {
     generate_verdict_with_profile(r, cards, &crate::config::effective_profile())
@@ -644,27 +692,7 @@ pub fn generate_verdict_for(
     let class = AssetClass::of(&r.symbol);
     let equity = class == AssetClass::Stock;
 
-    let mut pillars = if equity {
-        vec![
-            valuation(r),
-            growth(r),
-            balance_sheet(r),
-            ownership(r),
-            analyst(r),
-            technical(r),
-        ]
-    } else {
-        // Crypto, FX and indices have no earnings, balance sheet, owners or
-        // analysts: only the price trend can be scored.
-        vec![
-            no_data_pillar("Valuation", W_VALUATION, 3, NOT_EQUITY),
-            no_data_pillar("Growth & Profitability", W_GROWTH, 4, NOT_EQUITY),
-            no_data_pillar("Balance Sheet", W_BALANCE, 2, NOT_EQUITY),
-            no_data_pillar("Smart Money & Ownership", W_OWNERSHIP, 3, NOT_EQUITY),
-            no_data_pillar("Analyst Consensus", W_ANALYST, 2, NOT_EQUITY),
-            technical(r),
-        ]
-    };
+    let mut pillars = pillars_of(r, equity);
 
     let weights = pillar_weights(profile);
     for (p, &w) in pillars.iter_mut().zip(weights.iter()) {
@@ -673,46 +701,7 @@ pub fn generate_verdict_for(
 
     let (overall_score, note) = composite(&pillars, r, class);
     let data_coverage = coverage(&pillars);
-    // The action's composite: fixed weights, and pillars scored on the last
-    // completed session (no live price, no unfinished bar) while it trades.
-    let completed = crate::action::completed_research(r, chrono::Utc::now());
-    let session_pillars = match &completed {
-        std::borrow::Cow::Borrowed(_) => pillars.clone(),
-        std::borrow::Cow::Owned(c) => vec![
-            if equity {
-                valuation(c)
-            } else {
-                pillars[0].clone()
-            },
-            if equity {
-                growth(c)
-            } else {
-                pillars[1].clone()
-            },
-            if equity {
-                balance_sheet(c)
-            } else {
-                pillars[2].clone()
-            },
-            if equity {
-                ownership(c)
-            } else {
-                pillars[3].clone()
-            },
-            if equity {
-                analyst(c)
-            } else {
-                pillars[4].clone()
-            },
-            technical(c),
-        ],
-    };
-    let standard: Vec<PillarScore> = session_pillars
-        .into_iter()
-        .zip(STANDARD_WEIGHTS)
-        .map(|(p, w)| PillarScore { weight: w, ..p })
-        .collect();
-    let (action_score, _) = composite(&standard, &completed, class);
+    let action_score = action_score_at(r, &pillars, class, chrono::Utc::now());
 
     let mut counts = BandCounts::default();
     for p in &pillars {
@@ -1218,6 +1207,46 @@ mod tests {
             .find(|p| p.name == "Valuation")
             .unwrap();
         assert!(v.score.is_some_and(|s| s < 50.0), "{v:?}");
+    }
+
+    #[test]
+    fn the_action_score_reads_only_the_completed_session() {
+        let mut r = full_stock();
+        r.symbol = "TEST.NS".into();
+        r.currency = Some("INR".into());
+        // 60 sessions to 2026-11-27, the last one still trading (crashing).
+        let start = chrono::NaiveDate::from_ymd_opt(2026, 9, 29).unwrap();
+        r.prices.dates = (0..r.prices.close.len() as i64)
+            .map(|k| start + chrono::Duration::days(k))
+            .collect();
+        *r.prices.dates.last_mut().unwrap() =
+            chrono::NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
+        *r.prices.close.last_mut().unwrap() = 120.0;
+        *r.prices.low.last_mut().unwrap() = 119.0;
+        r.quote.regular_market_price = Some(120.0);
+        r.quote.regular_market_previous_close = Some(r.prices.close[r.prices.close.len() - 2]);
+        let ist = |h: u32| {
+            crate::clock::at(
+                crate::market::Market::In,
+                chrono::NaiveDate::from_ymd_opt(2026, 11, 27).unwrap(),
+                chrono::NaiveTime::from_hms_opt(h, 0, 0).unwrap(),
+            )
+        };
+        let (live, closed) = (ist(11), ist(16));
+        let stock = AssetClass::Stock;
+        let a_live = action_score_at(&r, &pillars_of(&r, true), stock, live);
+        // The same as scoring the completed session itself...
+        let c = crate::action::completed_research(&r, live).into_owned();
+        assert_eq!(
+            c.quote.fifty_day_average,
+            crate::technical::sma(&c.prices.close, 50),
+            "the averages come from completed closes"
+        );
+        let expect = action_score_at(&c, &pillars_of(&c, true), stock, closed);
+        assert_eq!(a_live, expect);
+        // ...and not what the live crash would give.
+        let naive = action_score_at(&r, &pillars_of(&r, true), stock, closed);
+        assert_ne!(a_live, naive);
     }
 
     #[test]
