@@ -20,7 +20,7 @@ pub const SETUP: &[&str] = &[
     "Go to smartapi.angelone.in and create an app; note its API Key",
     "Your Client ID (Angel One login ID) and login PIN",
     "Your TOTP secret (base32, from the Angel One TOTP setup / authenticator)",
-    "Register your static IP on the SmartAPI app: orders from any other IP are rejected (SEBI retail-algo rules); reads work from anywhere",
+    "Register your static IP on the SmartAPI app: orders and GTT creation or cancellation from any other IP are rejected (SEBI retail-algo rules); reads work from anywhere",
     "Run `stockwise trade config` and fill in the file it creates",
 ];
 

@@ -499,16 +499,21 @@ fn latest_picks(log: &[crate::picks_log::Entry]) -> Value {
                 .iter()
                 .rev()
                 .find(|e| e.kind == "pick" && e.market == *market && e.horizon == *horizon)?;
-            let mut run: Vec<&crate::picks_log::Entry> = log
-                .iter()
-                .filter(|e| {
-                    e.kind == "pick"
-                        && e.market == newest.market
-                        && e.horizon == newest.horizon
-                        && e.universe == newest.universe
-                        && e.date == newest.date
-                })
-                .collect();
+            // A same-day re-run can log a stock again at a new rank: show
+            // it once, at the rank it was logged with last.
+            let mut run: Vec<&crate::picks_log::Entry> = Vec::new();
+            for e in log.iter().filter(|e| {
+                e.kind == "pick"
+                    && e.market == newest.market
+                    && e.horizon == newest.horizon
+                    && e.universe == newest.universe
+                    && e.date == newest.date
+            }) {
+                match run.iter_mut().find(|r| r.symbol == e.symbol) {
+                    Some(r) => *r = e,
+                    None => run.push(e),
+                }
+            }
             run.sort_by_key(|e| e.rank);
             Some(json!({
                 "date": newest.date,

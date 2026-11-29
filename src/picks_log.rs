@@ -55,9 +55,12 @@ pub struct Entry {
     pub top: Option<usize>,
 }
 
-/// Append `entries`; a stock already logged that day for the same kind,
-/// market and scope is not logged again, so re-running a scan does not
-/// count a pick twice.
+/// Append `entries`; a stock already logged that day at the same rank for
+/// the same kind, horizon, market and scope is not logged again, so
+/// re-running a scan does not count a pick twice. A re-run that moves it to
+/// another rank is a new observation (`picks review --top 15` must see a
+/// stock that reached rank 2 after rank 20); the review still measures each
+/// stock once.
 pub fn record(entries: Vec<Entry>) -> Result<usize> {
     crate::store::update::<Vec<Entry>, _>(FILE, |log| Ok(merge(log, entries)))
 }
@@ -72,6 +75,7 @@ fn merge(log: &mut Vec<Entry>, entries: Vec<Entry>) -> usize {
                 && o.market == e.market
                 && o.universe == e.universe
                 && o.symbol == e.symbol
+                && o.rank == e.rank
         });
         if !dup {
             log.push(e);
@@ -499,6 +503,42 @@ mod tests {
         );
         assert_eq!(added, 1);
         assert_eq!(log.len(), 2);
+    }
+
+    /// A same-day re-run that moves a stock from rank 20 to rank 2 is a new
+    /// observation: `picks review --top 15` must see the rank-2 listing.
+    #[test]
+    fn a_same_day_observation_at_another_rank_is_kept() {
+        let mut deep = entry("2026-01-05", "A.NS", 100.0);
+        deep.rank = 20;
+        let mut log = vec![deep];
+        let mut high = entry("2026-01-05", "A.NS", 101.0);
+        high.rank = 2;
+        assert_eq!(merge(&mut log, vec![high.clone()]), 1);
+        // The identical re-run is still not logged twice.
+        assert_eq!(merge(&mut log, vec![high]), 0);
+        assert_eq!(log.len(), 2);
+        let prices = HashMap::from([("A.NS".to_string(), 111.1)]);
+        let r = measure(
+            &log,
+            Window {
+                market: "in",
+                horizon: "long",
+                since: d("2026-01-01"),
+                top: Some(15),
+            },
+            d("2026-03-02"),
+            Observed {
+                prices: &prices,
+                quote_dates: &HashMap::new(),
+                last_closes: &HashMap::new(),
+                splits: &HashMap::new(),
+                benchmark_closes: &[],
+            },
+            None,
+        );
+        assert_eq!(r.rows.len(), 1, "{r:?}");
+        assert_eq!((r.rows[0].rank, r.rows[0].entry_price), (2, 101.0));
     }
 
     #[test]

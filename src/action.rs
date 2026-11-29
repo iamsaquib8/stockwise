@@ -608,7 +608,11 @@ pub fn hard_gates(i: &Inputs) -> Vec<String> {
         g.push("Altman Z-score is in the distress zone".to_string());
     }
     if i.negative_equity() {
-        g.push("Negative shareholders' equity (book value below zero)".to_string());
+        g.push(if i.book_value.is_some() {
+            "Negative shareholders' equity (book value below zero)".to_string()
+        } else {
+            "Negative shareholders' equity (debt to equity below zero)".to_string()
+        });
     }
     if !i.is_financial
         && i.loss_making()
@@ -1324,6 +1328,21 @@ pub fn completed_bars(symbol: &str, dates: &[NaiveDate], now: DateTime<Utc>) -> 
     }
 }
 
+/// The closes of the completed sessions of `bars` at `now`.
+pub fn completed_closes<'a>(
+    symbol: &str,
+    bars: &'a crate::research::Series,
+    now: DateTime<Utc>,
+) -> &'a [f64] {
+    let n = bars.close.len();
+    let k = if bars.dates.len() == n {
+        completed_bars(symbol, &bars.dates, now)
+    } else {
+        n
+    };
+    &bars.close[..k]
+}
+
 /// Technicals from the completed sessions of `bars` at `now`.
 fn completed_technicals(
     symbol: &str,
@@ -1356,6 +1375,25 @@ fn quote_close(symbol: &str, q: &crate::api::Quote, now: DateTime<Utc>) -> Optio
         q.regular_market_price
     };
     c.filter(|c| c.is_finite() && *c > 0.0)
+}
+
+/// `q` as of its last completed session at `now`: while the exchange trades,
+/// the price is the previous close (none if the quote lacks one) and the
+/// day's change is dropped. Score a quote through this before deciding an
+/// action, so an intraday move cannot change the composite either.
+pub fn completed_quote(
+    q: &crate::api::Quote,
+    now: DateTime<Utc>,
+) -> std::borrow::Cow<'_, crate::api::Quote> {
+    let symbol = q.symbol.as_deref().unwrap_or_default();
+    if !session_live(symbol, now) {
+        return std::borrow::Cow::Borrowed(q);
+    }
+    let mut c = q.clone();
+    c.regular_market_price = quote_close(symbol, q, now);
+    c.regular_market_change = None;
+    c.regular_market_change_percent = None;
+    std::borrow::Cow::Owned(c)
 }
 
 // ---------------------------------------------------------------------------
@@ -1454,6 +1492,11 @@ fn inputs_from_research_at(
     if i.tech.close.is_none() {
         i.tech.close = quote_close(&r.symbol, &r.quote, now);
     }
+    // While the session trades, the live price decides nothing: the price is
+    // the last completed close, or none (NO CALL) when there is no such close.
+    if session_live(&r.symbol, now) {
+        i.price = i.tech.close;
+    }
     if !(r.symbol.ends_with(".NS") || r.symbol.ends_with(".BO")) {
         i.tech.circuit_hits = None;
     }
@@ -1507,7 +1550,8 @@ pub(crate) fn inputs_from_quote_at(
             .as_deref()
             .is_some_and(|t| !t.eq_ignore_ascii_case("EQUITY"))
         && !fund_by_name(&symbol, q);
-    i.price = q.regular_market_price;
+    // A completed close only: while the session trades, the previous close.
+    i.price = quote_close(&symbol, q, now);
     let meta = crate::provenance::for_fundamentals(q);
     i.coverage = meta.coverage;
     i.missing = meta.missing.clone();
@@ -1537,9 +1581,13 @@ pub(crate) fn inputs_from_quote_at(
     i.pe_sector = q.sector_pe;
     i.tech = completed_technicals(&symbol, bars, now);
     // The quote's last completed close is at least as fresh as the bars
-    // (which may come from the cache), and never a live price.
-    if let Some(c) = quote_close(&symbol, q, now) {
+    // (which may come from the cache), and never a live price. With no
+    // completed close in the quote, the last completed bar stands in; with
+    // neither, there is no price and the action is NO CALL.
+    if let Some(c) = i.price {
         i.tech.close = Some(c);
+    } else {
+        i.price = i.tech.close;
     }
     if !(symbol.ends_with(".NS") || symbol.ends_with(".BO")) {
         i.tech.circuit_hits = None;
@@ -2076,6 +2124,53 @@ mod tests {
     }
 
     #[test]
+    fn a_live_price_never_stands_in_for_a_missing_close() {
+        // 11:00 IST, the quote has a live price and no previous close, and
+        // there is no price history: no completed close, so NO CALL.
+        let q = crate::api::Quote {
+            symbol: Some("GOOD.NS".into()),
+            currency: Some("INR".into()),
+            quote_type: Some("EQUITY".into()),
+            regular_market_price: Some(90.0),
+            regular_market_change: Some(-10.0),
+            ..Default::default()
+        };
+        let live = ist("2026-11-27", 11, 0);
+        let cq = completed_quote(&q, live);
+        assert_eq!(cq.regular_market_price, None);
+        assert_eq!(cq.regular_market_change, None);
+        let score = crate::longterm::score_for_longterm(&cq, None);
+        let series = crate::research::Series::default();
+        let i = inputs_from_quote_at(&cq, &series, &score, Horizon::Long, day("2026-11-27"), live);
+        assert_eq!((i.price, i.tech.close), (None, None));
+        assert_eq!(decide(&i).kind, Kind::NoCall);
+        // After the close the last price is that session's close.
+        let closed = ist("2026-11-27", 16, 0);
+        assert_eq!(completed_quote(&q, closed).regular_market_price, Some(90.0));
+        let i = inputs_from_quote_at(
+            &q,
+            &series,
+            &score,
+            Horizon::Long,
+            day("2026-11-27"),
+            closed,
+        );
+        assert_eq!(i.price, Some(90.0));
+        // While trading, a completed bar stands in for a missing previous close.
+        let mut s = crate::research::Series::default();
+        for (k, c) in [100.0, 101.0, 102.0].iter().enumerate() {
+            s.dates.push(day("2026-11-24") + Duration::days(k as i64));
+            s.open.push(*c);
+            s.high.push(*c);
+            s.low.push(*c);
+            s.close.push(*c);
+            s.volume.push(1.0);
+        }
+        let i = inputs_from_quote_at(&cq, &s, &score, Horizon::Long, day("2026-11-27"), live);
+        assert_eq!((i.price, i.tech.close), (Some(102.0), Some(102.0)));
+    }
+
+    #[test]
     fn add_stops_at_the_risk_based_size() {
         // Cap 12%, 1% risk per trade, price ₹500, invalidation ₹437.50: the
         // largest position is 1 x 500 / 62.5 = 8%. At 10% there is no room.
@@ -2113,7 +2208,10 @@ mod tests {
         i.debt_to_equity = Some(-3.0);
         let a = decide(&i);
         assert_eq!(a.kind, Kind::Avoid, "{a:?}");
-        assert!(a.reasons[0].contains("Negative shareholders' equity"));
+        assert_eq!(
+            a.reasons[0],
+            "Negative shareholders' equity (debt to equity below zero)"
+        );
         // A known positive book value wins over a stray sign.
         i.book_value = Some(100.0);
         assert_ne!(decide(&i).kind, Kind::Avoid);

@@ -57,13 +57,14 @@ fn ensure_private_dir(dir: &Path) -> std::io::Result<bool> {
         if meta.permissions().mode() & 0o077 == 0 {
             return Ok(false);
         }
-        // Never change the home directory itself (`STOCKWISE_HOME=~`), and
-        // only touch a directory owned by the same user as the home directory.
-        if let Some(home) = dirs::home_dir() {
-            if home == dir {
+        // Never change the home directory itself (`STOCKWISE_HOME=~`, or a
+        // symlink to it: compare device and inode, not paths), and only touch
+        // a directory owned by the same user as the home directory.
+        if let Some(home) = dirs::home_dir().and_then(|h| std::fs::metadata(h).ok()) {
+            if home.dev() == meta.dev() && home.ino() == meta.ino() {
                 return Ok(false);
             }
-            if std::fs::metadata(&home).is_ok_and(|h| h.uid() != meta.uid()) {
+            if home.uid() != meta.uid() {
                 return Ok(false);
             }
         }
