@@ -901,7 +901,17 @@ impl CacheDb {
                 b.close > 0.0 && o.close > 0.0 && (o.close / b.close - 1.0).abs() > 0.005
             })
         });
-        if restated {
+        // Daily bars with no date in common with the cache cannot show that
+        // both are on one basis (a bonus between them leaves no trace), so
+        // the fetch replaces the cache rather than joining it. Intraday bars
+        // are fetched a session at a time and are not read as a daily series.
+        let shared = old.iter().any(|o| bars.iter().any(|b| b.ts == o.ts));
+        let unverifiable = interval == "1d"
+            && !shared
+            && !self
+                .get_bars(symbol, interval, i64::MIN, i64::MAX)?
+                .is_empty();
+        if restated || unverifiable {
             self.conn.execute(
                 "DELETE FROM ohlcv_bars WHERE symbol=?1 AND interval=?2",
                 params![symbol, interval],
@@ -1253,6 +1263,57 @@ mod tests {
         let more: Vec<Bar> = (55..65).map(|d| bar(d, 100.0)).collect();
         db.put_bars_rebased("X.NS", "1d", &more).unwrap();
         assert_eq!(db.get_bars("X.NS", "1d", 0, i64::MAX).unwrap().len(), 25);
+    }
+
+    #[test]
+    fn a_fetch_with_no_date_in_common_replaces_the_daily_cache() {
+        let mut db = CacheDb::open_in_memory().unwrap();
+        let bar = |day: i64, close: f64| Bar {
+            ts: day * 86_400,
+            open: close,
+            high: close,
+            low: close,
+            close,
+            volume: 1.0,
+        };
+        // 45 closes at 102.5, then a fetch of only the 5 sessions after a
+        // 1:40 bonus (100): nothing shows the two share a basis.
+        let old: Vec<Bar> = (0..45).map(|d| bar(d, 102.5)).collect();
+        db.put_bars_rebased("X.NS", "1d", &old).unwrap();
+        let new: Vec<Bar> = (45..50).map(|d| bar(d, 100.0)).collect();
+        db.put_bars_rebased("X.NS", "1d", &new).unwrap();
+        let all = db.get_bars("X.NS", "1d", 0, i64::MAX).unwrap();
+        assert_eq!(all.len(), 5, "only the new basis is kept");
+        // Intraday sessions are stored side by side.
+        db.put_bars_rebased("X.NS", "5m", &old).unwrap();
+        db.put_bars_rebased("X.NS", "5m", &new).unwrap();
+        assert_eq!(db.get_bars("X.NS", "5m", 0, i64::MAX).unwrap().len(), 50);
+    }
+
+    #[test]
+    fn a_partial_bar_from_an_older_release_is_gone_even_with_a_matching_close() {
+        let dir = std::env::temp_dir().join(format!("sw-db-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.db");
+        // Saved mid-session by an older release: the final close (100) but
+        // not the final high, low or volume.
+        let partial = Bar {
+            ts: 86_400,
+            open: 98.0,
+            high: 100.5,
+            low: 97.0,
+            close: 100.0,
+            volume: 10.0,
+        };
+        {
+            let mut db = CacheDb::open(&path).unwrap();
+            db.conn.execute_batch("PRAGMA user_version = 0").unwrap();
+            db.put_bars("X.NS", "1d", &[partial]).unwrap();
+        }
+        let db = CacheDb::open(&path).unwrap();
+        assert!(db.get_bars("X.NS", "1d", 0, i64::MAX).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
