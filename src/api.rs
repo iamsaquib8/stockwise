@@ -2078,8 +2078,10 @@ impl YahooClient {
     /// next list is read when the ones before it could not be, or when the
     /// bars still jump like an unadjusted split (Yahoo's list can miss an
     /// Indian bonus). An event is applied only where the bars still show its
-    /// jump, so a list read twice adjusts nothing twice. When no list can be
-    /// read, the chart says it is unadjusted.
+    /// jump, and once: an event a later list repeats (same factor, ex-date
+    /// within a few days) is skipped, while the ones the earlier lists
+    /// lacked are applied. When no list can be read, the chart says it is
+    /// unadjusted.
     ///
     /// Returns the split-like jump left in the bars, for the caller to name.
     async fn adjust_for_splits(
@@ -2088,27 +2090,28 @@ impl YahooClient {
         chart: &mut ChartData,
         provider: Option<&providers::Provider>,
     ) -> Option<(chrono::NaiveDate, f64)> {
-        use providers::adjust::{adjust_chart, split_like_jump};
+        use providers::adjust::{adjust_chart_once, split_like_jump};
         let since = chrono::Utc::now().timestamp() - 20 * 365 * 86_400;
         let mut read = false;
-        let mut n = 0;
+        let mut applied = Vec::new();
         if let Ok(ev) = self.get_corporate_actions(symbol, since).await {
             read = true;
-            n += adjust_chart(chart, &providers::adjust::from_yahoo(&ev));
+            adjust_chart_once(chart, &providers::adjust::from_yahoo(&ev), &mut applied);
         }
         if (!read || split_like_jump(chart).is_some())
             && let Some(ev) = self.nse_split_events(symbol).await
         {
             read = true;
-            n += adjust_chart(chart, &ev);
+            adjust_chart_once(chart, &ev, &mut applied);
         }
         if (!read || split_like_jump(chart).is_some())
             && let Some(p) = provider
             && let Ok(ev) = p.splits(symbol).await
         {
             read = true;
-            n += adjust_chart(chart, &ev);
+            adjust_chart_once(chart, &ev, &mut applied);
         }
+        let n = applied.len();
         let m = chart.meta.get_or_insert_with(ChartMeta::default);
         if n > 0 {
             m.warnings.push(format!(
