@@ -707,9 +707,11 @@ async fn year_closes(symbols: &[String], year: i32) -> Vec<(String, Vec<(NaiveDa
 }
 
 /// The splits Yahoo reports since 1 Jan of `year` for each of `symbols`
-/// sold since then: Schedule FA values a lot sold before a split in the
-/// share count of the closes. A symbol that cannot be looked up is left out
-/// (only the splits recorded on its lots count).
+/// still held or sold since then: Schedule FA values a lot sold before a
+/// split, or held without having taken it yet, in the share count of the
+/// closes. Best effort (Yahoo's answer is cached for minutes): a symbol
+/// that cannot be looked up, or a run offline, keeps only the splits
+/// recorded on its lots.
 async fn sold_splits(
     portfolio: &pf::Portfolio,
     symbols: &[String],
@@ -719,10 +721,11 @@ async fn sold_splits(
     let sold: Vec<&String> = symbols
         .iter()
         .filter(|s| {
-            portfolio
-                .realized
-                .iter()
-                .any(|x| &x.symbol == *s && x.sell_date >= since)
+            portfolio.holding(s).is_some()
+                || portfolio
+                    .realized
+                    .iter()
+                    .any(|x| &x.symbol == *s && x.sell_date >= since)
         })
         .collect();
     let mut out = Vec::new();
@@ -735,7 +738,15 @@ async fn sold_splits(
     };
     let today = pf::today();
     for sym in sold {
-        if let Ok((splits, _, _)) = super::portfolio::fetch_actions(y, sym, &since).await {
+        // An open lot can be waiting for a split from before the year.
+        let from = portfolio
+            .holding(sym)
+            .into_iter()
+            .flat_map(|h| h.lots.iter().map(|l| l.units_date().to_string()))
+            .chain(std::iter::once(since.clone()))
+            .min()
+            .unwrap_or_else(|| since.clone());
+        if let Ok((splits, _, _)) = super::portfolio::fetch_actions(y, sym, &from).await {
             let past = splits.into_iter().filter(|s| s.date <= today).collect();
             out.push((sym.clone(), past));
         }

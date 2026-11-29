@@ -990,7 +990,9 @@ interest in every quarter (it has no Sec. 234C proviso).
   days), closing value on 31 December, dividends credited and sale proceeds.
   Closes are split-adjusted, so units sold before a later split are counted
   in the share count after it (10 shares sold before a 10:1 split are 100 at
-  the adjusted close); the splits come from your lots and from Yahoo.
+  the adjusted close), and so are held lots that have not taken a split yet;
+  the splits come from your lots, your sales' lots and Yahoo. A dividend is
+  shared between the lots that held it on its ex-date in that share count.
 - **Form 67**: each foreign dividend of the financial year, converted at the
   rate of the last day of the month before (Rule 128), with the tax withheld
   abroad at the `--withholding` rate from your broker's statement and the
