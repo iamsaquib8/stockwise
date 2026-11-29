@@ -1903,16 +1903,22 @@ impl YahooClient {
     pub async fn get_chart(&self, symbol: &str, range: &str, interval: &str) -> Result<ChartData> {
         if let Some(provider) = &self.provider
             && provider.supports(symbol)
-            && let Ok(mut chart) = provider.chart(symbol, range, interval).await
         {
-            if provider_bars_unadjusted(provider.kind())
+            // Unadjusted bars are adjusted as daily bars, then grouped into
+            // weeks or months: a split inside a week leaves no jump between
+            // weekly closes to find.
+            let adjust = provider_bars_unadjusted(provider.kind())
                 && is_daily_or_longer(interval)
-                && crate::market::AssetClass::of(symbol) == crate::market::AssetClass::Stock
-            {
-                self.adjust_for_splits(symbol, &mut chart, Some(provider))
-                    .await;
+                && crate::market::AssetClass::of(symbol) == crate::market::AssetClass::Stock;
+            let fetch = if adjust { "1d" } else { interval };
+            if let Ok(mut chart) = provider.chart(symbol, range, fetch).await {
+                if adjust {
+                    self.adjust_for_splits(symbol, &mut chart, Some(provider))
+                        .await;
+                    chart = providers::resample_chart(chart, interval);
+                }
+                return Ok(chart);
             }
-            return Ok(chart);
         }
         let yahoo_err = match self.yahoo_chart(symbol, range, interval).await {
             Ok(chart) => return Ok(chart),
@@ -1980,20 +1986,18 @@ impl YahooClient {
         if !self.exchange_backup_on() {
             return None;
         }
+        // A stock's daily bars are adjusted for splits before they are
+        // grouped into weeks or months (see `get_chart`).
+        let stock = crate::market::AssetClass::of(symbol) == crate::market::AssetClass::Stock;
+        let fetch = if stock { "1d" } else { interval };
         let (mut chart, source) = if providers::nse::target(symbol).is_some() {
             (
-                self.nse_client()
-                    .chart(symbol, range, interval)
-                    .await
-                    .ok()?,
+                self.nse_client().chart(symbol, range, fetch).await.ok()?,
                 crate::provenance::NSE,
             )
         } else if providers::bse::target(symbol).is_some() {
             (
-                self.bse_client()
-                    .chart(symbol, range, interval)
-                    .await
-                    .ok()?,
+                self.bse_client().chart(symbol, range, fetch).await.ok()?,
                 crate::provenance::BSE,
             )
         } else {
@@ -2005,8 +2009,9 @@ impl YahooClient {
         meta.warnings.push(format!(
             "Yahoo Finance price history unavailable; using {source} daily history."
         ));
-        if crate::market::AssetClass::of(symbol) == crate::market::AssetClass::Stock {
+        if stock {
             self.adjust_for_splits(symbol, &mut chart, None).await;
+            chart = providers::resample_chart(chart, interval);
         }
         Some(chart)
     }
@@ -3937,6 +3942,58 @@ mod fallback_tests {
             meta.warnings
                 .iter()
                 .any(|w| w.contains("using NSE daily history"))
+        );
+    }
+
+    #[tokio::test]
+    async fn weekly_bars_are_adjusted_for_a_bonus_inside_a_week() {
+        // The bonus takes effect on a Wednesday: the weekly bar holds both
+        // bases, so the daily bars are adjusted before they are grouped.
+        let today = chrono::Utc::now()
+            .with_timezone(&chrono::FixedOffset::east_opt(19_800).unwrap())
+            .date_naive();
+        let back = today - chrono::Duration::days(14);
+        let ex = back
+            - chrono::Duration::days(chrono::Datelike::weekday(&back).num_days_from_monday() as i64)
+            + chrono::Duration::days(2);
+        let actions = serde_json::json!([
+            {"exDate": ex.format("%d-%b-%Y").to_string(), "subject": "Bonus 1:1"}
+        ])
+        .to_string();
+        let server = crate::testutil::MockServer::start_routed(vec![
+            (
+                "/api/historical/cm/equity",
+                nse_history_with_bonus(today, ex),
+            ),
+            ("/api/corporates-corporateActions", actions),
+        ])
+        .await;
+        let mut client = YahooClient::for_tests_with_rewrite(
+            reqwest::Client::new(),
+            "crumb",
+            to_server(&server.url),
+        );
+        client.exchange_backup = true;
+        let _ = client.nse.set(nse_at(&server.url));
+        let chart = client.get_chart("RELIANCE.NS", "1mo", "1wk").await.unwrap();
+        let q = &chart.indicators.quote[0];
+        let opens: Vec<f64> = q.open.as_ref().unwrap().iter().flatten().copied().collect();
+        assert!(closes(&chart).len() >= 4, "{:?}", closes(&chart));
+        assert!(
+            closes(&chart)
+                .iter()
+                .chain(&opens)
+                .all(|c| (*c - 1500.0).abs() < 1e-9),
+            "closes {:?} opens {opens:?}",
+            closes(&chart)
+        );
+        let meta = chart.meta.as_ref().unwrap();
+        assert!(
+            meta.warnings
+                .iter()
+                .any(|w| w.contains("Adjusted for 1 split or bonus issue")),
+            "{:?}",
+            meta.warnings
         );
     }
 
