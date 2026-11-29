@@ -1529,8 +1529,7 @@ pub(crate) async fn harvest_summary_with(
 ) -> Result<(HarvestSummary, Valuation)> {
     let (portfolio, val, pending) = tax_view(src, portfolio, market).await?;
     let mut summary = compute_harvest_with(&portfolio, &val, market, today, carry);
-    summary.notes.extend(pending.warnings());
-    summary.notes.extend(val.fmv_2018.notes.iter().cloned());
+    summary.notes.extend(tax_warnings(&pending, &val));
     Ok((summary, val))
 }
 
@@ -2626,6 +2625,31 @@ pub(crate) async fn tax_view(
     Ok((pending.adjusted(portfolio), val, pending))
 }
 
+/// What `tax` and `harvest` say about the figures [`tax_view`] gives: the
+/// pending events (an Indian one may be a bonus issue, counted as a split
+/// meanwhile) and the old lots left without their 31 Jan 2018 price.
+pub(crate) fn tax_warnings(
+    pending: &crate::corp_actions::PendingSplits,
+    val: &Valuation,
+) -> Vec<String> {
+    let mut out = pending.warnings();
+    for (sym, splits) in &pending.by_symbol {
+        if pf::symbol_currency(sym) != Some("INR") || !splits.iter().any(|s| s.ratio() > 1.0) {
+            continue;
+        }
+        out.push(format!(
+            "{sym}: the pending event ({}) may be a bonus issue (Yahoo reports one as a split). Until \
+             `stockwise portfolio actions {sym} --apply` records it, the tax figures count it \
+             as a split: the new shares keep the older lots' cost and dates, while bonus shares \
+             would be a zero-cost purchase dated on the allotment, so the short- and long-term \
+             gains can differ.",
+            crate::corp_actions::describe(splits)
+        ));
+    }
+    out.extend(val.fmv_2018.notes.iter().cloned());
+    out
+}
+
 /// Prices for `tax`: the holdings, plus funds sold this year (their AMFI
 /// category decides the rules they are taxed under). No network when there
 /// is nothing to price.
@@ -2705,8 +2729,7 @@ pub async fn cmd_tax(country: &str, market: Market, fmt: Format) -> Result<()> {
 
     let (portfolio, val, pending) = tax_view(&views::LiveSource::new(), &portfolio, market).await?;
     // Pending splits, and old lots left without their 31 Jan 2018 price.
-    let mut warnings = pending.warnings();
-    warnings.extend(val.fmv_2018.notes.iter().cloned());
+    let warnings = tax_warnings(&pending, &val);
     // On stderr for `--json` and `--csv`, so stdout stays one document.
     if !fmt.is_table() {
         for w in &warnings {

@@ -664,8 +664,7 @@ async fn tax_estimate(src: &impl DataSource, a: &Args, m: Market) -> Result<Valu
     let today = chrono::Local::now().date_naive();
     let report = commands::tax_report(country, &p, &val, today);
     let mut v = commands::tax_json(country, &report, today);
-    let mut warnings = pending.warnings();
-    warnings.extend(val.fmv_2018.notes.iter().cloned());
+    let warnings = commands::tax_warnings(&pending, &val);
     if !warnings.is_empty() {
         v["warnings"] = json!(warnings);
     }
