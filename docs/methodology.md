@@ -262,7 +262,11 @@ NO CALL is always low confidence.
   bonus are never used), so they apply the same ATR and 20-day rules as
   `portfolio review`.
   With none cached, the invalidation price is the quote's 200-day average
-  alone; run `portfolio review` to fill the cache.
+  alone; run `portfolio review` to fill the cache. The quote's 50- and
+  200-day averages are used as the data source gives them, also while the
+  market is open: if they include the live price, an intraday move shifts
+  the 200-day average by about 1/200 of that move, and dropping them would
+  leave such holdings at NO CALL until the close.
 - **Auditor flags** come from filing titles, which only the single-stock views
   (`verdict`, `deep`, bare `stockwise SYMBOL`) fetch.
 - **Composite.** `portfolio review` uses the quote-based long-term score; the
