@@ -23,6 +23,19 @@ pub struct SplitEvent {
     pub factor: f64,
 }
 
+/// Two sources can date one event a day or two apart (an ex-date against
+/// a record or listing date, a weekend between).
+const SAME_EVENT_DAYS: i64 = 5;
+
+impl SplitEvent {
+    /// Whether `other` is this event as another source lists it: the same
+    /// factor (within 1%) and an ex-date at most [`SAME_EVENT_DAYS`] away.
+    pub fn same_as(&self, other: &SplitEvent) -> bool {
+        (self.ex_date - other.ex_date).num_days().abs() <= SAME_EVENT_DAYS
+            && (self.factor / other.factor).ln().abs() < 0.01
+    }
+}
+
 /// The share factor of an NSE corporate-action subject, for splits and
 /// bonuses only:
 ///
@@ -155,17 +168,33 @@ pub fn split_like_jump(chart: &ChartData) -> Option<(NaiveDate, f64)> {
 
 /// Adjust the bars before each event's ex-date. Returns the events applied.
 pub fn adjust_chart(chart: &mut ChartData, events: &[SplitEvent]) -> usize {
+    adjust_chart_once(chart, events, &mut Vec::new())
+}
+
+/// [`adjust_chart`] for one of several lists of the same stock's events
+/// (Yahoo's, then NSE's, ...): an event already in `applied` (the same
+/// event from an earlier list, or a duplicate in this one) is skipped, and
+/// each event applied here is added to it. The jump test alone cannot tell
+/// a repeat: after an event is applied, a genuine price move can still sit
+/// near its factor. Returns the events applied here.
+pub fn adjust_chart_once(
+    chart: &mut ChartData,
+    events: &[SplitEvent],
+    applied: &mut Vec<SplitEvent>,
+) -> usize {
     let dates = bar_dates(chart);
     let Some(q) = chart.indicators.quote.first_mut() else {
         return 0;
     };
     let closes = q.close.clone().unwrap_or_default();
-    let mut applied = 0;
+    let mut n = 0;
     for e in events.iter().filter(|e| e.factor > 0.0 && e.factor != 1.0) {
-        if !shows_jump(&dates, &closes, e.ex_date, e.factor) {
+        if applied.iter().any(|a| a.same_as(e)) || !shows_jump(&dates, &closes, e.ex_date, e.factor)
+        {
             continue;
         }
-        applied += 1;
+        n += 1;
+        applied.push(*e);
         let before = |i: usize| {
             dates
                 .get(i)
@@ -194,7 +223,7 @@ pub fn adjust_chart(chart: &mut ChartData, events: &[SplitEvent]) -> usize {
             }
         }
     }
-    applied
+    n
 }
 
 #[cfg(test)]
@@ -328,6 +357,40 @@ mod tests {
         );
         assert_eq!(n, 0);
         assert_eq!(closes(&c), vec![1500.0, 1510.0]);
+    }
+
+    #[test]
+    fn an_event_two_sources_list_is_applied_once() {
+        // Yahoo lists a 1.1 event on the second bar; NSE lists it too (once
+        // on the same day, once a day later) plus a 2:1 split on the fourth.
+        // After Yahoo's, the bars before the 1.1 event still sit near a 1.1
+        // jump (100 → 90 is a genuine fall), so only identity keeps NSE's
+        // copy from dividing them again.
+        let days = ["2024-10-21", "2024-10-22", "2024-10-23", "2024-10-24"];
+        let ev = |day: &str, factor: f64| SplitEvent {
+            ex_date: d(day),
+            factor,
+        };
+        for nse_day in ["2024-10-22", "2024-10-23"] {
+            let mut c = chart(&days, &[110.0, 90.0, 90.0, 45.0]);
+            let mut applied = Vec::new();
+            let yahoo = [ev("2024-10-22", 1.1)];
+            assert_eq!(adjust_chart_once(&mut c, &yahoo, &mut applied), 1);
+            let nse = [ev(nse_day, 1.1), ev("2024-10-24", 2.0)];
+            assert_eq!(adjust_chart_once(&mut c, &nse, &mut applied), 1);
+            let got = closes(&c);
+            let want = [50.0, 45.0, 45.0, 45.0];
+            assert!(
+                got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9),
+                "{nse_day}: {got:?}"
+            );
+            assert_eq!(applied.len(), 2);
+        }
+        // The same event twice in one list is applied once too.
+        let mut c = chart(&days, &[110.0, 90.0, 90.0, 45.0]);
+        let one = [ev("2024-10-22", 1.1), ev("2024-10-22", 1.1)];
+        assert_eq!(adjust_chart(&mut c, &one), 1);
+        assert!((closes(&c)[0] - 100.0).abs() < 1e-9, "{:?}", closes(&c));
     }
 
     #[test]
