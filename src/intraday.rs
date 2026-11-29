@@ -1223,7 +1223,7 @@ pub async fn scan_intraday_with(
         if q.regular_market_price.is_none_or(|p| p <= 0.0) {
             return (None, None);
         }
-        let (daily, intraday) = futures_util::join!(
+        let (daily, intraday) = tokio::join!(
             client.get_chart(sym, DAILY_RANGE, "1d"),
             client.get_chart(sym, "5d", SESSION_INTERVAL),
         );
