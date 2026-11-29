@@ -21,6 +21,23 @@ fn bars_per_year(symbol: &str) -> f64 {
     crate::backtest::engine::bars_per_year([symbol])
 }
 
+/// Yearly risk-free rate the Sharpe and Sortino ratios are measured over:
+/// the reference rate of the symbol's currency
+/// ([`crate::benchmark::risk_free_rate`]: INR 7%, USD and GBP 4.5%, EUR 3%,
+/// others 0).
+pub(crate) fn risk_free(currency: Option<&str>) -> f64 {
+    crate::benchmark::risk_free_rate(currency.unwrap_or_default())
+}
+
+/// How [`risk_free`] reads: "7.00% a year (INR)".
+pub(crate) fn risk_free_words(currency: Option<&str>) -> String {
+    format!(
+        "{:.2}% a year ({})",
+        risk_free(currency) * 100.0,
+        currency.unwrap_or("currency unknown")
+    )
+}
+
 /// `risk --json`: the metrics the table shows, from daily closes.
 /// Percentages are rounded to 2 decimals, ratios to 3.
 pub(crate) fn risk_json(
@@ -32,6 +49,7 @@ pub(crate) fn risk_json(
     let current = closes.last().copied().unwrap_or(f64::NAN);
     let first = closes.first().copied().unwrap_or(f64::NAN);
     let ppy = bars_per_year(symbol);
+    let rf = risk_free(currency);
     let vol = technical::annualized_volatility_with(closes, ppy);
     let pct = |v: Option<f64>| v.map(|x| round(x * 100.0, 2));
     serde_json::json!({
@@ -44,8 +62,9 @@ pub(crate) fn risk_json(
         "return_percent": round((current / first - 1.0) * 100.0, 2),
         "volatility_percent": pct(vol),
         "risk_level": vol.map(|v| risk_level(v).to_lowercase().replace(' ', "_")),
-        "sharpe": round_opt(technical::sharpe_ratio_with(closes, 0.05, ppy), 3),
-        "sortino": round_opt(technical::sortino_ratio_with(closes, 0.05, ppy), 3),
+        "risk_free_rate_percent": round(rf * 100.0, 2),
+        "sharpe": round_opt(technical::sharpe_ratio_with(closes, rf, ppy), 3),
+        "sortino": round_opt(technical::sortino_ratio_with(closes, rf, ppy), 3),
         "calmar": round_opt(technical::calmar_ratio_with(closes, ppy), 3),
         "max_drawdown": technical::max_drawdown(closes).map(|(mdd, peak, trough)| {
             serde_json::json!({
@@ -154,7 +173,9 @@ pub async fn cmd_risk(symbol: &str, period: &str, market: Market, fmt: Format) -
     }
 
     print_section("Risk-Adjusted Returns");
-    if let Some(sharpe) = technical::sharpe_ratio_with(&rc, 0.05, ppy) {
+    let rf = risk_free(cur);
+    print_kv("Risk-Free Rate", &risk_free_words(cur));
+    if let Some(sharpe) = technical::sharpe_ratio_with(&rc, rf, ppy) {
         let color = if sharpe > 1.0 {
             format!("{:.3}", sharpe).green().to_string()
         } else if sharpe > 0.0 {
@@ -171,7 +192,7 @@ pub async fn cmd_risk(symbol: &str, period: &str, market: Market, fmt: Format) -
         };
         print_kv("Interpretation", interp);
     }
-    if let Some(sortino) = technical::sortino_ratio_with(&rc, 0.05, ppy) {
+    if let Some(sortino) = technical::sortino_ratio_with(&rc, rf, ppy) {
         print_kv("Sortino Ratio", &format!("{:.3}", sortino));
     }
     if let Some(calmar) = technical::calmar_ratio_with(&rc, ppy) {

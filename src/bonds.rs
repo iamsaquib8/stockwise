@@ -4,7 +4,12 @@
 //! Conventions (as used for G-secs in India):
 //!
 //! * Coupons are paid half-yearly, on the maturity date's day of the month.
-//! * Day count is 30/360 (European: the 31st counts as the 30th).
+//! * Day count is 30/360 (European: the 31st counts as the 30th). Interest
+//!   accrues from the coupon's nominal day: a coupon on the 30th paid on the
+//!   last day of February still accrues from "the 30th", so every period is
+//!   180 days and the accrued interest never exceeds one coupon. The days to
+//!   the next coupon are what is left of the period (E − A), as in
+//!   spreadsheet `PRICE`/`YIELD` on a 30/360 basis.
 //! * Yields compound at the coupon frequency; in the final coupon period the
 //!   price discounts with simple interest, like spreadsheet `PRICE`/`YIELD`.
 //! * Prices are per 100 of face value. The clean price excludes accrued
@@ -102,21 +107,41 @@ impl Bond {
         FACE * self.coupon_pct / 100.0 / self.frequency as f64
     }
 
+    /// Days in a coupon period under 30/360 (E).
+    fn period_days(&self) -> f64 {
+        360.0 / self.frequency as f64
+    }
+
+    /// 30E/360 days from the previous coupon to `settle` (A), counted from
+    /// the coupon's nominal day: a coupon moved to the end of a short month
+    /// (the 30th paid on 28 February) accrues from the day it is due.
+    fn accrued_days(&self, settle: NaiveDate) -> Result<f64> {
+        let (prev, _, _) = self.schedule(settle)?;
+        let nominal = self.maturity.day().min(30);
+        let d1 = prev.day().min(30).max(nominal) as i64;
+        let a = days_30e_360(prev, settle) - (d1 - prev.day().min(30) as i64);
+        // On the moved coupon's own payment day nothing has accrued yet.
+        Ok(a.max(0) as f64)
+    }
+
+    /// 30/360 days from `settle` to the next coupon: what is left of the
+    /// period (E − A).
+    fn days_to_next_coupon(&self, settle: NaiveDate) -> Result<f64> {
+        Ok(self.period_days() - self.accrued_days(settle)?)
+    }
+
     /// Accrued interest per 100 face at `settle`.
     pub fn accrued(&self, settle: NaiveDate) -> Result<f64> {
-        let (prev, _, _) = self.schedule(settle)?;
-        let e = 360.0 / self.frequency as f64;
-        let a = days_30e_360(prev, settle) as f64;
-        Ok(self.coupon_per_period() * a / e)
+        Ok(self.coupon_per_period() * self.accrued_days(settle)? / self.period_days())
     }
 
     /// Dirty price per 100 face for a yield (percent) at `settle`.
     pub fn dirty_price(&self, settle: NaiveDate, ytm_pct: f64) -> Result<f64> {
-        let (_, next, n) = self.schedule(settle)?;
+        let (_, _, n) = self.schedule(settle)?;
         let f = self.frequency as f64;
         let y = ytm_pct / 100.0;
-        let e = 360.0 / f;
-        let dsc = days_30e_360(settle, next) as f64;
+        let e = self.period_days();
+        let dsc = self.days_to_next_coupon(settle)?;
         let c = self.coupon_per_period();
         if n == 1 {
             // Final period: simple interest to maturity.
@@ -204,11 +229,11 @@ impl Bond {
 
     /// (Macaulay years, modified duration) from the cash flows.
     fn durations(&self, settle: NaiveDate, ytm_pct: f64, dirty: f64) -> Result<(f64, f64)> {
-        let (_, next, n) = self.schedule(settle)?;
+        let (_, _, n) = self.schedule(settle)?;
         let f = self.frequency as f64;
         let y = ytm_pct / 100.0;
         let base = 1.0 + y / f;
-        let w = days_30e_360(settle, next) as f64 / (360.0 / f);
+        let w = self.days_to_next_coupon(settle)? / self.period_days();
         let c = self.coupon_per_period();
         let mut weighted = 0.0;
         for k in 0..n {
@@ -314,6 +339,56 @@ mod tests {
         assert!(close(a.dirty_price - a.clean_price, 2.5, 1e-12));
         assert_eq!(a.next_coupon, date(2026, 12, 15));
         assert_eq!(a.coupons_left, 4);
+    }
+
+    #[test]
+    fn a_february_coupon_accrues_from_its_nominal_day() {
+        // Coupons on the 30th: February's is paid on its last day but
+        // accrues from "the 30th", so a day before the August coupon the
+        // accrued interest is one day short of a full coupon, not more.
+        let bond = Bond::new(7.0, date(2035, 8, 30)).unwrap();
+        let settle = date(2026, 8, 29);
+        let accrued = bond.accrued(settle).unwrap();
+        assert!(close(accrued, 3.5 * 179.0 / 180.0, 1e-12), "{accrued}");
+        assert!(accrued < 3.5);
+        // Days to the next coupon are what is left of the 180-day period.
+        let at = |y: f64| bond.clean_price(settle, y).unwrap();
+        let p = at(7.0);
+        let back = bond.ytm(settle, p).unwrap();
+        assert!(close(back, 7.0, 1e-7), "{back}");
+        // Just after the February coupon accrual starts again from zero.
+        let march = date(2027, 3, 1);
+        assert!(close(bond.accrued(march).unwrap(), 3.5 / 180.0, 1e-12));
+        // Nothing has accrued on a coupon date, the moved one included.
+        for d in [date(2026, 8, 30), date(2027, 2, 28)] {
+            assert_eq!(bond.accrued(d).unwrap(), 0.0, "{d}");
+        }
+    }
+
+    #[test]
+    fn dirty_price_discounts_over_what_is_left_of_the_period() {
+        // The day before the coupon paid on 28 February (nominally the
+        // 30th): 177 of 180 days have accrued, so the cash flows are
+        // discounted over the 3 days left (E − A), not over 1 calendar-ish
+        // day that would leave the period 178 days long.
+        let bond = Bond::new(7.0, date(2035, 8, 30)).unwrap();
+        let settle = date(2027, 2, 27);
+        assert!(close(
+            bond.accrued(settle).unwrap(),
+            3.5 * 177.0 / 180.0,
+            1e-12
+        ));
+        let y = 0.07_f64;
+        let base = 1.0 + y / 2.0;
+        let w = 3.0 / 180.0;
+        let n = 18; // coupons left: Feb 2027 .. Aug 2035
+        let mut want = 0.0;
+        for k in 0..n {
+            want += 3.5 / base.powf(k as f64 + w);
+        }
+        want += 100.0 / base.powf((n - 1) as f64 + w);
+        let dirty = bond.dirty_price(settle, 7.0).unwrap();
+        assert!(close(dirty, want, 1e-9), "{dirty} vs {want}");
     }
 
     #[test]

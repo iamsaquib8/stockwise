@@ -665,6 +665,7 @@ fn risk_json_has_the_documented_keys() {
             "return_percent",
             "volatility_percent",
             "risk_level",
+            "risk_free_rate_percent",
             "sharpe",
             "sortino",
             "calmar",
@@ -677,6 +678,18 @@ fn risk_json_has_the_documented_keys() {
         keys(&v["max_drawdown"]),
         ["percent", "peak_price", "trough_price", "trading_days"]
     );
+}
+
+#[test]
+fn risk_ratios_use_the_risk_free_rate_of_the_currency() {
+    let c = closes(250);
+    let inr = risk_json("TCS.NS", Some("INR"), "1y", &c);
+    assert_eq!(inr["risk_free_rate_percent"], 7.0);
+    let want = crate::technical::sharpe_ratio_with(&c, 0.07, 252.0).unwrap();
+    assert!((inr["sharpe"].as_f64().unwrap() - want).abs() < 1e-3);
+    let usd = risk_json("AAPL", Some("USD"), "1y", &c);
+    assert_eq!(usd["risk_free_rate_percent"], 4.5);
+    assert_ne!(inr["sharpe"], usd["sharpe"]);
 }
 
 #[test]

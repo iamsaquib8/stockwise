@@ -589,7 +589,10 @@ fn bse_contract(row: &Value, prefix: &str) -> Contract {
         last: positive("Last_Trd_Price"),
         bid: positive("BidPrice"),
         ask: positive("OfferPrice"),
-        price_change: num("Change"),
+        // BSE sends `NetChange` (`C_NetChange`); `Change` is the older name.
+        price_change: num("NetChange")
+            .or_else(|| num("Net_Change"))
+            .or_else(|| num("Change")),
         volume: num("Vol_Traded").map(|x| x.max(0.0) as u64),
         open_interest: num("Open_Interest").map(|x| x.max(0.0) as u64),
         oi_change: num("Absolute_Change_OI").map(|x| x as i64),
@@ -1505,6 +1508,10 @@ mod tests {
             "no bid/offer: last price"
         );
         assert_eq!(call.oi_change, Some(0));
+        // BSE names the day's price change `NetChange` (`C_NetChange`).
+        assert_eq!(call.price_change, Some(-159.10));
+        assert_eq!(atm.put.as_ref().unwrap().price_change, Some(112.80));
+        assert_eq!(c.price_change, None, "blank: no trade");
         // After the close BSE shows no order book, so no lot size.
         assert_eq!(chain.lot_size, None);
         assert_eq!(

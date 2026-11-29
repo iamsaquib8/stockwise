@@ -1256,6 +1256,32 @@ impl Resample {
 /// day or two short of the range.
 const COVER_SLACK_DAYS: i64 = 7;
 
+/// Daily bars grouped into the bars of `interval` (weekly or monthly), the
+/// way provider charts are built; daily and intraday charts are returned as
+/// they are. The meta (source, warnings) is kept. For bars that must be
+/// adjusted for splits first: a split inside a week leaves no jump between
+/// weekly closes to find, so the daily bars are adjusted, then grouped.
+pub fn resample_chart(chart: ChartData, interval: &str) -> ChartData {
+    let Some(step) = Resample::for_interval(interval).filter(|s| *s != Resample::Day) else {
+        return chart;
+    };
+    let mut out = Series::from_chart(&chart).resample(step).into_chart("");
+    out.meta = match (chart.meta, out.meta.take()) {
+        (Some(old), Some(new)) => Some(ChartMeta {
+            regular_market_price: new.regular_market_price,
+            regular_market_day_high: new.regular_market_day_high,
+            regular_market_day_low: new.regular_market_day_low,
+            regular_market_volume: new.regular_market_volume,
+            // The new bars are stamped at 12:00 UTC on their dates.
+            gmtoffset: None,
+            ..old
+        }),
+        (_, new) => new,
+    };
+    out.events = chart.events;
+    out
+}
+
 /// First day a Yahoo `range` covers, or `None` for `max`.
 pub fn range_start(range: &str, today: NaiveDate) -> Option<NaiveDate> {
     let days = match range {
@@ -1326,6 +1352,37 @@ impl Series {
         Self {
             bars: out,
             currency: self.currency,
+        }
+    }
+
+    /// The dated bars of a chart (session dates at its `gmtoffset`).
+    fn from_chart(chart: &ChartData) -> Self {
+        let offset = chart.meta.as_ref().and_then(|m| m.gmtoffset).unwrap_or(0);
+        let q = chart.indicators.quote.first();
+        let at =
+            |v: Option<&Vec<Option<f64>>>, i: usize| v.and_then(|v| v.get(i).copied().flatten());
+        let bars = chart
+            .timestamp
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                Some(Bar {
+                    date: chrono::DateTime::from_timestamp(t + offset, 0)?.date_naive(),
+                    open: at(q.and_then(|q| q.open.as_ref()), i),
+                    high: at(q.and_then(|q| q.high.as_ref()), i),
+                    low: at(q.and_then(|q| q.low.as_ref()), i),
+                    close: at(q.and_then(|q| q.close.as_ref()), i),
+                    volume: q
+                        .and_then(|q| q.volume.as_ref())
+                        .and_then(|v| v.get(i).copied().flatten()),
+                })
+            })
+            .collect();
+        Series {
+            bars,
+            currency: chart.meta.as_ref().and_then(|m| m.currency.clone()),
         }
     }
 
@@ -2000,6 +2057,40 @@ mod tests {
         let monthly = series.resample(Resample::Month);
         assert_eq!(monthly.bars.len(), 1);
         assert_eq!(monthly.bars[0].close, Some(20.0));
+    }
+
+    #[test]
+    fn a_daily_chart_regroups_into_the_same_weekly_bars_and_keeps_its_meta() {
+        let series = Series {
+            bars: vec![
+                bar("2026-10-12", 10.0),
+                bar("2026-10-14", 14.0),
+                bar("2026-10-16", 12.0),
+                bar("2026-10-19", 20.0),
+            ],
+            currency: Some("USD".into()),
+        };
+        let daily = || {
+            let mut c = series.clone().into_chart("X");
+            let meta = c.meta.as_mut().unwrap();
+            meta.data_source = Some("NSE".into());
+            meta.warnings
+                .push("Adjusted for 1 split or bonus issue.".into());
+            c
+        };
+        let weekly = resample_chart(daily(), "1wk");
+        let direct = series.clone().resample(Resample::Week).into_chart("X");
+        assert_eq!(weekly.timestamp, direct.timestamp);
+        let (a, b) = (&weekly.indicators.quote[0], &direct.indicators.quote[0]);
+        assert_eq!((&a.open, &a.high, &a.low), (&b.open, &b.high, &b.low));
+        assert_eq!((&a.close, &a.volume), (&b.close, &b.volume));
+        let m = weekly.meta.unwrap();
+        assert_eq!(m.data_source.as_deref(), Some("NSE"));
+        assert_eq!(m.warnings.len(), 1);
+        assert_eq!(m.symbol.as_deref(), Some("X"));
+        assert_eq!(m.regular_market_day_high, Some(22.0));
+        // Daily stays daily.
+        assert_eq!(resample_chart(daily(), "1d").timestamp, daily().timestamp);
     }
 
     #[test]
