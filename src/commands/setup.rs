@@ -515,10 +515,10 @@ fn open_url(url: &str) -> Result<()> {
         c.arg(url);
         c
     } else if cfg!(windows) {
-        // `start` reads its first quoted argument as the window title, and
-        // `^` stops cmd from splitting the command at the query's `&`.
-        let mut c = Command::new("cmd");
-        c.args(["/c", "start", ""]).arg(url.replace('&', "^&"));
+        // Not `cmd /c start`: cmd would split the URL at `&` and expand
+        // `%..%`. `serve --open` uses the same handler.
+        let mut c = Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler").arg(url);
         c
     } else {
         let mut c = Command::new("xdg-open");
