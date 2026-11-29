@@ -21,6 +21,7 @@
   - [Set up alerts and the daemon](guide-alerts.md)
   - [Backtest and practise on past markets](guide-practice.md)
   - [Script it with JSON, CSV and jq](guide-scripting.md)
+  - [Prepare a family continuity dossier](guide-continuity.md)
 
 # Reference
 

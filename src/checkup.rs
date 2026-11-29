@@ -332,6 +332,11 @@ pub struct Checkup {
     /// The quote-based rule action for each holding (`crate::action`),
     /// EXIT first. Empty when the commands layer did not add them.
     pub actions: Vec<HoldingAction>,
+    /// Accounts in `continuity.json` with no nominee or beneficiary
+    /// registered (`stockwise continuity check`). Empty when none are
+    /// recorded or the commands layer did not read them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub continuity: Vec<String>,
     pub disclaimer: &'static str,
 }
 
@@ -1244,6 +1249,7 @@ pub fn evaluate(input: &CheckupInput, mut skipped: Vec<String>) -> Checkup {
         checks,
         skipped,
         actions: Vec::new(),
+        continuity: Vec::new(),
         disclaimer: DISCLAIMER,
     }
 }

@@ -858,6 +858,12 @@ fn print_checkup(c: &Checkup) {
             );
         }
     }
+    if !c.continuity.is_empty() {
+        print_section("Family continuity (`stockwise continuity check`)");
+        for line in &c.continuity {
+            println!("  {} {}", "●".red(), line);
+        }
+    }
     if !c.skipped.is_empty() {
         print_section("Not checked");
         for s in &c.skipped {
@@ -865,6 +871,15 @@ fn print_checkup(c: &Checkup) {
         }
     }
     println!("\n  {}\n", c.disclaimer.dimmed().italic());
+}
+
+/// The nominee red flags from `continuity.json` (local, never written).
+fn continuity_flags() -> Vec<String> {
+    match crate::store::data_dir_location().and_then(|d| crate::continuity::Continuity::load_at(&d))
+    {
+        Ok(c) => crate::continuity::nominee_flags(&c),
+        Err(e) => vec![format!("{}: {e:#}", crate::continuity::FILE)],
+    }
 }
 
 /// One finding in `portfolio checkup --csv`; amounts in the base currency.
@@ -940,11 +955,12 @@ pub async fn cmd_portfolio_checkup(
             }
         );
     }
-    let c = if offline {
+    let mut c = if offline {
         checkup_report(&OfflineSource, market, base, true).await?
     } else {
         checkup_report(&views::LiveSource::new(), market, base, false).await?
     };
+    c.continuity = continuity_flags();
     match fmt {
         Format::Json => output::print_json(&c),
         Format::Csv => output::print_csv(&finding_csv_rows(&c)),

@@ -81,6 +81,7 @@ const DATA_FILES: &[&str] = &[
     "watchlist.json",
     "alerts.json",
     "notes.json",
+    "continuity.json",
     "audit.json",
     "sim_history.json",
     "sim_profile.json",
@@ -608,6 +609,13 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     write_file(path, data, true)
 }
 
+/// Write `data` to `path` atomically and owner-only (0600 on Unix),
+/// whatever the permissions of a file it replaces: the `.swbak` file, the
+/// continuity dossier.
+pub(crate) fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+    write_file(path, data, false)
+}
+
 /// [`write_atomic`]; with `keep_mode` false the file is always owner-only.
 fn write_file(path: &Path, data: &[u8], keep_mode: bool) -> Result<()> {
     if let Some(dir) = path.parent() {
@@ -730,7 +738,7 @@ pub fn cmd_export(path: Option<PathBuf>, src: PassphraseSource) -> Result<()> {
         );
     }
     let sealed = seal(&pack(&files), &pass, KdfParams::default())?;
-    write_file(&path, &sealed, false)?;
+    write_private(&path, &sealed)?;
     println!(
         "\n  {} Backed up {} file(s) to {}",
         "✓".green(),
@@ -918,6 +926,12 @@ mod tests {
             ]
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn continuity_metadata_is_backed_up() {
+        assert!(is_backed_up("continuity.json"));
+        assert!(!is_backed_up("continuity.json.lock"));
     }
 
     #[test]
