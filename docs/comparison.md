@@ -18,6 +18,11 @@ Key: ✓ yes · ◐ partly · ✗ no
 | US and global stocks | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ◐ |
 | Indian mutual funds (AMFI) | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | Indian capital-gains tax, ITR-style export | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+
+[casparser](https://github.com/codereverser/casparser), not in the table
+because it does one job, also computes capital gains from mutual-fund CAS
+statements in a Schedule 112A layout; see
+[Other tools for Indian investors](#other-tools-for-indian-investors).
 | Portfolio with lots and XIRR | ✓ | ✗ | ◐ | ✓ | ✓ | ✓ | ✗ | ✗ |
 | Option chains, greeks, payoff | ✓ NSE, BSE, US | ✓ US | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ |
 | Backtesting with Indian costs | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ◐ crypto | ◐ |
@@ -42,6 +47,20 @@ redistribute. StockWise's angle is different:
 - **Scriptable.** Many commands take `--json` and tables take `--csv`, and
   `stockwise serve` exposes a local API.
 - **Free and open source** (MIT).
+
+## Other tools for Indian investors
+
+These are the tools StockWise users most often weigh it against. Each does
+something better than StockWise; here is when to pick which.
+
+| Tool | What it does better | Where StockWise adds something |
+|---|---|---|
+| [casparser](https://github.com/codereverser/casparser) | Parses CAMS and KFintech CAS PDFs locally, the reference parser for them, and reports mutual-fund capital gains (including a Schedule 112A layout) | StockWise imports casparser's JSON (`import cas FILE`), then puts those funds next to stocks from several brokers, with lot-level `harvest`, `tax advance` and one `tax export in` for both |
+| Broker MCP servers, such as Zerodha's [Kite MCP server](https://github.com/zerodha/kite-mcp-server) | Live, authoritative holdings, positions and orders for that broker, from the broker itself | One MCP server across every broker and fund you hold, with no broker login: your local portfolio files plus public market data, research and rule-based actions with their reasons |
+| Broker tax reports, such as [Zerodha Console](https://console.zerodha.com/)'s tax P&L | Free and authoritative for that broker's own trades, with its exact charges | Combines several brokers and mutual funds, applies grandfathering, set-off and the 31 March harvest window across all of them, and `tax reconcile` checks the totals against the broker's report |
+
+Use the broker's own report for the figures you file; use StockWise to see
+everything together, plan the year and check that the reports agree.
 
 ## When to use something else
 

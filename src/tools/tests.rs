@@ -748,7 +748,24 @@ fn mcp_registry_entry_runs_the_mcp_subcommand() {
     }
     // crates.io and PyPI verify ownership with this line in the README.
     let readme = repo_file("README.md").unwrap();
-    assert!(readme.contains(&format!("mcp-name: {name}")));
+    // The registry reads it from the crates.io README as visible text, and
+    // crates.io strips HTML comments: a commented-out marker does not count.
+    let marker = format!("mcp-name: {name}");
+    let visible = readme
+        .split("<!--")
+        .enumerate()
+        .map(|(i, part)| {
+            if i == 0 {
+                part
+            } else {
+                part.split_once("-->").map_or("", |(_, after)| after)
+            }
+        })
+        .any(|text| text.contains(&marker));
+    assert!(
+        visible,
+        "README must show `{marker}` outside an HTML comment"
+    );
     let docker = repo_file("Dockerfile").unwrap();
     assert!(docker.contains(&format!("io.modelcontextprotocol.server.name=\"{name}\"")));
 }
