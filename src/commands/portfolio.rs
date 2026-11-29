@@ -4448,11 +4448,7 @@ fn print_rebalance(plan: &crate::rebalance::RebalancePlan) {
                     l.qty,
                     money(l.unit_cost),
                     signed_money(l.gain, cur),
-                    if l.long_term {
-                        "long-term"
-                    } else {
-                        "short-term"
-                    }
+                    slice_term_label(l)
                 )
                 .dimmed()
             );
@@ -5296,6 +5292,18 @@ pub async fn cmd_portfolio_xray(
     Ok(())
 }
 
+/// The term a rebalance plan prints for a planned slice: intraday for an
+/// NSE/BSE lot bought today (speculative income, not a capital gain).
+fn slice_term_label(l: &crate::rebalance::LotSlice) -> &'static str {
+    if l.intraday {
+        "intraday"
+    } else if l.long_term {
+        "long-term"
+    } else {
+        "short-term"
+    }
+}
+
 /// The term `portfolio sell` prints for a recorded slice. Intraday is the
 /// Indian tax head for an NSE/BSE share bought and sold the same day
 /// (`Sale::is_intraday`, here limited to the symbols that net, as the sell
@@ -5313,6 +5321,18 @@ fn sale_term_label(s: &pf::Sale, long: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_planned_same_day_slice_reads_intraday() {
+        let slice = |intraday: bool, long_term: bool| crate::rebalance::LotSlice {
+            intraday,
+            long_term,
+            ..Default::default()
+        };
+        assert_eq!(slice_term_label(&slice(true, false)), "intraday");
+        assert_eq!(slice_term_label(&slice(false, false)), "short-term");
+        assert_eq!(slice_term_label(&slice(false, true)), "long-term");
+    }
 
     #[test]
     fn a_same_day_sale_is_intraday_only_for_an_indian_share() {

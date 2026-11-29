@@ -297,7 +297,7 @@ pub struct TradeCosts {
 }
 
 /// Shares a sell takes out of one lot.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct LotSlice {
     pub lot_no: usize,
     pub qty: f64,
