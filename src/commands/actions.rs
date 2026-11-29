@@ -1000,6 +1000,17 @@ mod tests {
                 .close
                 .is_empty()
         );
+        // With no previous close after the open, the basis cannot be shown:
+        // a live price equal to the cached close is not evidence.
+        let no_prev = QuoteBasis {
+            prev_close: None,
+            ..quote(100.0, 100.0)
+        };
+        assert!(
+            daily_series("TCS.NS", &bars, no_prev, ist(11, 0))
+                .close
+                .is_empty()
+        );
         // A cache a session behind cannot show its basis: not used.
         let behind: Vec<_> = (2..=61).rev().map(|d| bar(d, 99.0)).collect();
         assert!(
