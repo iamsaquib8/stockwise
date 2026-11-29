@@ -586,10 +586,16 @@ the evidence. Check it before trusting a list.
 - **Action** is the rule-based action of the [Actions](#actions-methodology-2)
   rules for each finalist, as if you did not hold it: BUY, WATCH, AVOID or NO
   CALL. It uses the quote-based long-term score as the composite, a year of
-  daily bars, and the scan's sector median P/E (or the scan median) as the
-  valuation reference. The rank and the action are separate: the rank is
-  relative to this scan; the action applies fixed rules, so a high rank can
-  be WATCH or AVOID. `--horizon` sets the action's horizon too.
+  daily bars, and as the valuation reference the exchange's sector P/E when
+  the quote has one, else the median trailing P/E of the profitable scanned
+  stocks of its sector (at least 3), else the median P/E of every
+  profitable stock scanned (at least 10). The bulk quote carries no sector,
+  so the sector median comes from the finalists (and the few stocks whose
+  cached quote has a sector), not the whole sector. The finalists lead a
+  first pass in which value weighs, so this median can sit below the
+  sector's own. The rank and the action are separate: the rank is relative
+  to this scan; the action applies fixed rules, so a high rank can be WATCH
+  or AVOID. `--horizon` sets the action's horizon too.
 
 ## Long-term scores (`longterm`)
 
