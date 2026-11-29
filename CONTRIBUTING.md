@@ -99,6 +99,34 @@ and fix every warning and broken link it reports.
   in `src/commands/trade.rs` — never call `Broker::place_order` or
   `Broker::gtt_create` directly.
 
+## Fuzzing
+
+The parsers that read files users bring in (`.xlsx` workbooks, casparser CAS
+JSON/CSV, Groww and Upstox exports, strategy conditions, trade dates) have fuzz
+targets in `fuzz/`. A weekly workflow (`.github/workflows/fuzz.yml`) runs each
+one for three minutes. To run one locally you need nightly Rust and
+[cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz):
+
+```bash
+rustup toolchain install nightly
+cargo install cargo-fuzz --locked
+cargo +nightly fuzz list                                            # the targets
+cargo +nightly fuzz run xlsx_read_all_sheets -- -max_total_time=60  # one minute
+```
+
+Each target starts from `fuzz/corpus/<target>/seed-*`, small copies of the test
+fixtures; the inputs the fuzzer adds to that folder are not tracked. A crash is
+saved under `fuzz/artifacts/<target>/`: replay it with
+`cargo +nightly fuzz run <target> <file>`, shrink it with
+`cargo +nightly fuzz tmin <target> <file>`, make the parser return an error
+instead, and add the input as a unit test next to the parser.
+
+StockWise has no library target, so `fuzz/src/lib.rs` compiles the parser
+files directly with `#[path]`: `src/xlsx.rs`, `src/commands/imports/parse.rs`,
+`src/backtest/rules/expr.rs` and `src/portfolio/trade_date.rs`. Keep those files
+free of `crate::` paths outside their tests; `cargo +nightly fuzz build` fails
+if one creeps in.
+
 ## Good first contributions
 
 - `--json` / `--csv` output for another command (`analyze`, `peers`, `news`,
