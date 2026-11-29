@@ -2246,7 +2246,7 @@ impl YahooClient {
             return;
         }
         if let Ok(mut db) = l2.lock() {
-            let _ = db.put_bars(symbol, interval, &bars);
+            let _ = db.put_bars_rebased(symbol, interval, &bars);
         }
     }
 

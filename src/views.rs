@@ -74,6 +74,8 @@ pub trait DataSource: Send + Sync {
                 Ok(client) if !cfg!(test) => {
                     crate::corp_actions::pending_splits(client, portfolio).await
                 }
+                // No client is no check, not a clean result.
+                Err(_) if !cfg!(test) => crate::corp_actions::PendingSplits::unreachable(portfolio),
                 _ => crate::corp_actions::PendingSplits::offline(portfolio),
             }
         }

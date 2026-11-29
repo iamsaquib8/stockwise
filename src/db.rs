@@ -264,6 +264,19 @@ impl CacheDb {
 
     /// Set pragmas and create every table and index.
     fn init(conn: Connection) -> Result<Self> {
+        let db = Self::create(conn)?;
+        // Version 1: daily bars cached by earlier releases may mix closes from
+        // before and after a split or bonus; drop them once (they refetch).
+        let version: i64 = db.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < 1 {
+            db.conn
+                .execute("DELETE FROM ohlcv_bars WHERE interval = '1d'", [])?;
+            db.conn.execute_batch("PRAGMA user_version = 1")?;
+        }
+        Ok(db)
+    }
+
+    fn create(conn: Connection) -> Result<Self> {
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         // `journal_mode` returns a row, so it cannot go through execute_batch
         // on every SQLite build; read it and ignore the answer.
@@ -873,6 +886,30 @@ impl CacheDb {
         Ok(())
     }
 
+    /// Store a fresh fetch of `bars`, first dropping every cached bar of
+    /// `symbol` and `interval` when the fetch shows the history was restated
+    /// (a split or bonus, even a 1:40 one, re-bases every earlier close): a
+    /// close on a date both hold differs by more than 0.5%. The cache then
+    /// never mixes closes from before and after a corporate action.
+    pub fn put_bars_rebased(&mut self, symbol: &str, interval: &str, bars: &[Bar]) -> Result<()> {
+        let (Some(first), Some(last)) = (bars.first(), bars.last()) else {
+            return Ok(());
+        };
+        let old = self.get_bars(symbol, interval, first.ts, last.ts)?;
+        let restated = old.iter().any(|o| {
+            bars.iter().find(|b| b.ts == o.ts).is_some_and(|b| {
+                b.close > 0.0 && o.close > 0.0 && (o.close / b.close - 1.0).abs() > 0.005
+            })
+        });
+        if restated {
+            self.conn.execute(
+                "DELETE FROM ohlcv_bars WHERE symbol=?1 AND interval=?2",
+                params![symbol, interval],
+            )?;
+        }
+        self.put_bars(symbol, interval, bars)
+    }
+
     /// Bars with `from <= ts <= to`, oldest first.
     pub fn get_bars(&self, symbol: &str, interval: &str, from: i64, to: i64) -> Result<Vec<Bar>> {
         let mut st = self.conn.prepare_cached(
@@ -1191,6 +1228,63 @@ pub fn clear(target: CacheTarget) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restated_history_replaces_every_cached_bar() {
+        let mut db = CacheDb::open_in_memory().unwrap();
+        let bar = |day: i64, close: f64| Bar {
+            ts: day * 86_400,
+            open: close,
+            high: close,
+            low: close,
+            close,
+            volume: 1.0,
+        };
+        // 50 days cached before a 1:40 bonus (closes 102.5).
+        let old: Vec<Bar> = (0..50).map(|d| bar(d, 102.5)).collect();
+        db.put_bars_rebased("X.NS", "1d", &old).unwrap();
+        // A later fetch of the last 20 days, restated to the new basis (100).
+        let new: Vec<Bar> = (40..60).map(|d| bar(d, 100.0)).collect();
+        db.put_bars_rebased("X.NS", "1d", &new).unwrap();
+        let all = db.get_bars("X.NS", "1d", 0, i64::MAX).unwrap();
+        assert_eq!(all.len(), 20, "old-basis bars are gone");
+        assert!(all.iter().all(|b| b.close == 100.0));
+        // A fetch that agrees with the cache keeps the older bars.
+        let more: Vec<Bar> = (55..65).map(|d| bar(d, 100.0)).collect();
+        db.put_bars_rebased("X.NS", "1d", &more).unwrap();
+        assert_eq!(db.get_bars("X.NS", "1d", 0, i64::MAX).unwrap().len(), 25);
+    }
+
+    #[test]
+    fn daily_bars_from_earlier_releases_are_dropped_once() {
+        let dir = std::env::temp_dir().join(format!("sw-db-v1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.db");
+        let b = Bar {
+            ts: 1,
+            open: 1.0,
+            high: 1.0,
+            low: 1.0,
+            close: 1.0,
+            volume: 1.0,
+        };
+        {
+            let mut db = CacheDb::open(&path).unwrap();
+            db.conn.execute_batch("PRAGMA user_version = 0").unwrap();
+            db.put_bars("X.NS", "1d", &[b]).unwrap();
+            db.put_bars("X.NS", "5m", &[b]).unwrap();
+        }
+        let mut db = CacheDb::open(&path).unwrap();
+        assert!(db.get_bars("X.NS", "1d", 0, 10).unwrap().is_empty());
+        assert_eq!(db.get_bars("X.NS", "5m", 0, 10).unwrap().len(), 1);
+        // Only once: bars stored now stay.
+        db.put_bars("X.NS", "1d", &[b]).unwrap();
+        drop(db);
+        let db = CacheDb::open(&path).unwrap();
+        assert_eq!(db.get_bars("X.NS", "1d", 0, 10).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn quote_cache_returns_only_fresh_rows_of_the_asked_symbols() {
