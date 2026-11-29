@@ -240,19 +240,22 @@ debt a stock had on a past date isn't available, only today's. So the actions
 can't be properly backtested without look-ahead bias, and no backtest is
 claimed.
 
-## IPO verdicts (methodology ipo-1)
+## IPO verdicts (methodology ipo-2)
 
 `stockwise ipo SYMBOL`, the Verdict column of the `stockwise ipo` board and
 the MCP tools `ipo_analyze` and `ipo_board` show the same verdict. It comes
 from one module, `src/ipo_verdict.rs`, on the listing-day model of
 `src/ipo_model.rs`; nothing else decides it. The rules are deterministic.
 When a rule or threshold below changes, `METHODOLOGY` in
-`src/ipo_verdict.rs` goes up.
+`src/ipo_verdict.rs` goes up. ipo-2 changed three rules of ipo-1: the
+negative-GMP gate needs two negative headlines, not only a negative median;
+an unknown offer-for-sale share or profit rules out APPLY; and an AVOID that
+is not a hard gate takes the general confidence rule.
 
 | Verdict | Meaning |
 |---|---|
 | APPLY | The listing case and the long-term case both pass |
-| APPLY – SELL ON LISTING | The listing case passes; valuation, the offer for sale or losses make the long-term case weak |
+| APPLY – SELL ON LISTING | The listing case passes; valuation, the offer for sale or losses (or an offer-for-sale share or profit that is unknown) make the long-term case weak |
 | WAIT | The institutional book is not final yet; the trigger says which QIB multiple by 3 PM IST on the closing day would make it APPLY |
 | AVOID | A hard gate fired, or the final book gives a weak listing case |
 | NO CALL | Data coverage below 60%, no calibrated model, or an SME issue without red flags |
@@ -302,13 +305,16 @@ peers named in the RHP are quoted live (Yahoo).
 | Loss-making | revenue growing less than 25% a year |
 | QIB subscription at close (mainboard) | below 1x |
 | Total subscription at close | below 1x |
-| Grey market premium | negative, read from two or more press headlines |
+| Grey market premium | negative median, with two or more press headlines negative |
 | SME: no QIB portion | — |
 | SME: tiny float | issue under ₹10 crore |
 | SME: promoter holding after the issue | under 50% |
 
 GMP is unofficial press chatter read from headlines by pattern; it is never
-a model input, only this red flag, and only when two headlines agree.
+a model input, only this red flag, and only when two headlines agree: the
+median of the headlines' figures is negative and at least two of them are
+negative. One negative headline next to a positive one (−6% and +2%, median
+−2%) is not a red flag.
 
 ### 4. The listing-day model
 
@@ -378,12 +384,17 @@ sd are printed with every verdict.
 5. Final book: if the expected gain is not positive, P(loss) is 25% or more,
    or the retail expected value is not positive: AVOID.
 6. Otherwise APPLY when P/E is at most 1.2× the peer median, the offer for
-   sale is at most 50% of the issue and the company is profitable; else
-   APPLY – SELL ON LISTING.
+   sale is known and at most 50% of the issue, and the company is known to
+   be profitable; else APPLY – SELL ON LISTING. An unknown offer-for-sale
+   share or profit (no profit after tax saved) counts against APPLY: the
+   long-term case can't pass on a figure that is missing, and the 75% PE/VC
+   gate can't fire on it either.
 
 **Confidence.** High: coverage 85%+, final book and P(loss) at most 10%.
-Medium: coverage 70%+ with a regime reading. Low otherwise. AVOID on a gate
-is high from 70% coverage.
+Medium: coverage 70%+ with a regime reading. Low otherwise. AVOID on a hard
+gate is high from 70% coverage (medium below). An AVOID on the listing case
+(no QIB multiple clears the model, or a weak final book) is not a gate and
+follows the general rule.
 
 ### 7. After the verdict
 
