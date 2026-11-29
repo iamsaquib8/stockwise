@@ -529,8 +529,8 @@ impl Broker for FyersClient {
             bail!("Fyers orders support NSE only");
         }
         let fetch = || async {
-            let resp = self
-                .http
+            // Public file, no credentials: the download client may follow a CDN redirect.
+            let resp = http::download_client()?
                 .get(&self.symbols)
                 .send()
                 .await

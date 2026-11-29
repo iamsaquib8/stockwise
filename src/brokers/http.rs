@@ -4,13 +4,50 @@ use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use std::time::Duration;
 
-/// HTTP client with the timeouts every broker call uses.
+/// HTTP client with the timeouts every broker call uses. It follows a
+/// redirect only to the same scheme, host and port: reqwest drops
+/// `Authorization` and cookies on a cross-host redirect, but not custom
+/// headers such as Angel's `X-PrivateKey` or Dhan's `access-token`, and a 307
+/// or 308 resends the login or order body.
 pub fn client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+    Ok(builder().redirect(same_origin_redirects()).build()?)
+}
+
+/// Client for public, unauthenticated downloads (instrument lists), which
+/// may redirect to a CDN. Never send credentials through it.
+pub fn download_client() -> Result<reqwest::Client> {
+    Ok(builder().build()?)
+}
+
+fn builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
         .user_agent(concat!("stockwise-cli/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
-        .build()?)
+}
+
+fn same_origin_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > 10 {
+            return attempt.error("too many redirects");
+        }
+        let next = attempt.url();
+        let same = attempt.previous().last().is_none_or(|prev| {
+            prev.scheme() == next.scheme()
+                && prev.host_str() == next.host_str()
+                && prev.port_or_known_default() == next.port_or_known_default()
+        });
+        if same {
+            attempt.follow()
+        } else {
+            let host = next.host_str().unwrap_or("another host").to_string();
+            let port = next.port().map(|p| format!(":{p}")).unwrap_or_default();
+            attempt.error(format!(
+                "the broker redirected to {host}{port}; StockWise does not follow a \
+                 redirect to another host with your credentials"
+            ))
+        }
+    })
 }
 
 /// Error context for a failed order request: the order may or may not have
@@ -217,6 +254,51 @@ pub fn sha256_hex(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::brokers::mock::{MockServer, Route};
+
+    #[tokio::test]
+    async fn credentials_never_follow_a_redirect_to_another_host() {
+        let other = MockServer::start(vec![
+            Route::json("POST", "/steal", "{}"),
+            Route::json("GET", "/csv", "a,b"),
+        ])
+        .await;
+        let broker = MockServer::start(vec![
+            Route::json("POST", "/order", "{}").redirect_to(&format!("{}/steal", other.url())),
+            Route::json("GET", "/moved", "{}").redirect_to("/here"),
+            Route::json("GET", "/here", "{\"ok\":true}"),
+            Route::json("GET", "/list", "").redirect_to(&format!("{}/csv", other.url())),
+        ])
+        .await;
+        let c = client().unwrap();
+        // A 307 to another port keeps the method and body: refused, no request.
+        let err = c
+            .post(format!("{}/order", broker.url()))
+            .header("access-token", "secret")
+            .body("{\"qty\":1}")
+            .send()
+            .await
+            .map_err(anyhow::Error::from)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("another host"), "{err:#}");
+        assert_eq!(other.count("POST", "/steal"), 0);
+        // A redirect on the same host is still followed.
+        let r = c
+            .get(format!("{}/moved", broker.url()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(broker.count("GET", "/here"), 1);
+        // Public downloads may move to a CDN.
+        let r = download_client()
+            .unwrap()
+            .get(format!("{}/list", broker.url()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.text().await.unwrap(), "a,b");
+    }
 
     #[test]
     fn query_param_reads_redirect_urls_and_bare_values() {

@@ -1474,7 +1474,7 @@ fn record_payments(payments: &[tax::AdvancePayment], year: i32) -> Result<(usize
     let mut ledger: AdvanceLedger = crate::store::load_from(&path)
         .with_context(|| format!("Cannot read {} (left as it is)", path.display()))?;
     let added = ledger.record(payments, year);
-    crate::store::save_to(&path, &ledger, true)?;
+    crate::store::save_to(&path, &ledger)?;
     Ok((added, ledger))
 }
 

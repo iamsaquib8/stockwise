@@ -24,9 +24,58 @@ pub fn data_dir_location() -> Result<PathBuf> {
 /// [`data_dir_location`]), created if missing.
 pub fn data_dir() -> Result<PathBuf> {
     let dir = data_dir_location()?;
-    std::fs::create_dir_all(&dir)
+    ensure_private_dir(&dir)
         .with_context(|| format!("Cannot create data directory {}", dir.display()))?;
     Ok(dir)
+}
+
+/// Create `dir` and its missing parents owner-only (0700 on Unix). The data
+/// directory holds holdings, cost basis and P&L history, which no other local
+/// user should read.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir)
+}
+
+/// Create the data directory owner-only, or tighten an existing one that
+/// group or others can open (an older StockWise created it 0755). Returns
+/// true when an existing directory was tightened.
+fn ensure_private_dir(dir: &Path) -> std::io::Result<bool> {
+    create_private_dir(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = std::fs::metadata(dir)?;
+        if meta.permissions().mode() & 0o077 == 0 {
+            return Ok(false);
+        }
+        // Never change the home directory itself (`STOCKWISE_HOME=~`), and
+        // only touch a directory owned by the same user as the home directory.
+        if let Some(home) = dirs::home_dir() {
+            if home == dir {
+                return Ok(false);
+            }
+            if std::fs::metadata(&home).is_ok_and(|h| h.uid() != meta.uid()) {
+                return Ok(false);
+            }
+        }
+        if std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_ok() {
+            eprintln!(
+                "Note: made the data directory {} owner-only (0700); it holds your portfolio.",
+                dir.display()
+            );
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Full path of `file` inside the data directory.
@@ -42,8 +91,8 @@ pub fn load<T: DeserializeOwned + Default>(file: &str) -> Result<T> {
 }
 
 /// Save `value` to `file` in the data directory. See [`save_to`].
-pub fn save<T: Serialize>(file: &str, value: &T, private: bool) -> Result<()> {
-    save_to(&path(file)?, value, private)
+pub fn save<T: Serialize>(file: &str, value: &T) -> Result<()> {
+    save_to(&path(file)?, value)
 }
 
 /// How long [`lock`] waits for another StockWise process before giving up.
@@ -64,7 +113,7 @@ pub fn lock(path: &Path) -> Result<Lock> {
 
 fn lock_for(path: &Path, timeout: std::time::Duration) -> Result<Lock> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
+        create_private_dir(dir)
             .with_context(|| format!("Cannot create directory {}", dir.display()))?;
     }
     let mut name = path.as_os_str().to_owned();
@@ -116,7 +165,7 @@ where
     let _lock = lock(path)?;
     let mut value: T = load_from(path)?;
     let out = change(&mut value)?;
-    save_to(path, &value, false)?;
+    save_to(path, &value)?;
     Ok(out)
 }
 
@@ -141,16 +190,16 @@ pub fn load_from<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
 
 /// Write `value` as pretty JSON without ever leaving a half-written file:
 /// write a temp file next to the target, flush it to disk, then rename it over
-/// the target. With `private`, the file is readable by the owner only (0600 on
-/// Unix) — used for broker credentials.
+/// the target. The file is readable by the owner only (0600 on Unix): every
+/// data file holds holdings, P&L or credentials.
 /// Distinguishes concurrent saves in one process (see [`save_to`]).
 static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-pub fn save_to<T: Serialize>(path: &Path, value: &T, private: bool) -> Result<()> {
+pub fn save_to<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let data = serde_json::to_string_pretty(value)?;
     // Named portfolios live in a subdirectory (`portfolios/NAME.json`).
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
+        create_private_dir(dir)
             .with_context(|| format!("Cannot create directory {}", dir.display()))?;
     }
     // A unique name per write, so two saves in one process (two threads, or a
@@ -167,12 +216,10 @@ pub fn save_to<T: Serialize>(path: &Path, value: &T, private: bool) -> Result<()
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    if private {
+    {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    #[cfg(not(unix))]
-    let _ = private;
 
     let mut f = opts
         .open(&tmp)
@@ -263,7 +310,7 @@ mod tests {
         let doc = Doc {
             items: vec!["AAPL".into(), "M&M.NS".into()],
         };
-        save_to(&path, &doc, false).unwrap();
+        save_to(&path, &doc).unwrap();
         assert_eq!(load_from::<Doc>(&path).unwrap(), doc);
         let leftovers: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
@@ -288,7 +335,7 @@ mod tests {
                         let doc = Doc {
                             items: vec![format!("{t}-{i}"), big.clone()],
                         };
-                        save_to(&path, &doc, false).unwrap();
+                        save_to(&path, &doc).unwrap();
                     }
                 })
             })
@@ -355,7 +402,6 @@ mod tests {
             &Doc {
                 items: vec!["a".into()],
             },
-            false,
         )
         .unwrap();
         // The slow part of a command ran on an older copy...
@@ -394,11 +440,12 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn private_save_is_owner_only() {
+    fn every_save_is_owner_only() {
         use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir("private");
-        let path = dir.join("secret.json");
-        save_to(&path, &Doc::default(), true).unwrap();
+        // A plain data file (portfolio, watchlist), not only credentials.
+        let path = dir.join("portfolio.json");
+        save_to(&path, &Doc::default()).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
 
@@ -406,5 +453,26 @@ mod tests {
         assert!(restrict_permissions(&path).unwrap());
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn data_directories_are_created_and_tightened_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = temp_dir("dirmode");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        // New: 0700, nested named-portfolio folders too.
+        let new = base.join("home");
+        assert!(!ensure_private_dir(&new).unwrap());
+        assert_eq!(mode(&new), 0o700);
+        save_to(&new.join("portfolios").join("me.json"), &Doc::default()).unwrap();
+        assert_eq!(mode(&new.join("portfolios")), 0o700);
+        // An existing 0755 directory from an older release is tightened once.
+        let old = base.join("old");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ensure_private_dir(&old).unwrap());
+        assert_eq!(mode(&old), 0o700);
+        assert!(!ensure_private_dir(&old).unwrap());
     }
 }

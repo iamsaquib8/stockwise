@@ -14,6 +14,8 @@ pub struct Route {
     pub status: u16,
     pub body: Vec<u8>,
     pub content_type: &'static str,
+    /// `Location` header, for redirect tests.
+    pub location: Option<String>,
 }
 
 impl Route {
@@ -24,6 +26,7 @@ impl Route {
             status: 200,
             body: body.as_bytes().to_vec(),
             content_type: "application/json",
+            location: None,
         }
     }
 
@@ -39,11 +42,19 @@ impl Route {
             status: 200,
             body,
             content_type,
+            location: None,
         }
     }
 
     pub fn status(mut self, status: u16) -> Self {
         self.status = status;
+        self
+    }
+
+    /// Answer with a `307 Temporary Redirect` to `location`.
+    pub fn redirect_to(mut self, location: &str) -> Self {
+        self.status = 307;
+        self.location = Some(location.into());
         self
     }
 }
@@ -106,16 +117,20 @@ impl MockServer {
                         .iter()
                         .find(|r| r.method == req.method && r.path == req.path());
                     log.lock().unwrap().push(req);
-                    let (status, body, ct) = match route {
-                        Some(r) => (r.status, r.body.clone(), r.content_type),
+                    let (status, body, ct, location) = match route {
+                        Some(r) => (r.status, r.body.clone(), r.content_type, r.location.clone()),
                         None => (
                             404,
                             b"{\"error\":\"no mock route\"}".to_vec(),
                             "application/json",
+                            None,
                         ),
                     };
+                    let location = location
+                        .map(|l| format!("Location: {l}\r\n"))
+                        .unwrap_or_default();
                     let head = format!(
-                        "HTTP/1.1 {status} X\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 {status} X\r\nContent-Type: {ct}\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
                     let _ = sock.write_all(head.as_bytes()).await;

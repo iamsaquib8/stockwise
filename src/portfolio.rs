@@ -1714,7 +1714,7 @@ impl Portfolio {
         self.save_with(
             path,
             |a: &Path, b: &Path| std::fs::rename(a, b),
-            |p: &Path| crate::store::save_to(p, self, false),
+            |p: &Path| crate::store::save_to(p, self),
         )
     }
 
@@ -6457,7 +6457,7 @@ mod tests {
         let path = dir.join("portfolio.json");
         let mut p = Portfolio::default();
         p.add_lot("TCS.NS", Lot::new(1.0, 100.0, "2024-01-01", "manual"));
-        crate::store::save_to(&path, &p, false).unwrap();
+        crate::store::save_to(&path, &p).unwrap();
         for n in 1..=BACKUPS_KEPT {
             std::fs::write(numbered_backup(&path, n), format!("v{n}")).unwrap();
         }

@@ -342,7 +342,7 @@ pub fn save_to<T: Serialize>(
         bail!("Broker config must serialize to a JSON object");
     };
     match storage {
-        Storage::File => crate::store::save_to(path, &Value::Object(doc), true),
+        Storage::File => crate::store::save_to(path, &Value::Object(doc)),
         Storage::Keyring { account } => {
             let secrets: Map<String, Value> = secret_keys
                 .iter()
@@ -351,7 +351,7 @@ pub fn save_to<T: Serialize>(
             write_verified(backend, account, &secrets)?;
             doc.insert(STORE_KEY.into(), Value::String(KEYRING.into()));
             doc.insert(ACCOUNT_KEY.into(), Value::String(account.clone()));
-            crate::store::save_to(path, &Value::Object(doc), true)
+            crate::store::save_to(path, &Value::Object(doc))
         }
     }
 }
@@ -393,7 +393,7 @@ fn move_to_keyring(
     let mut file_doc = doc.clone();
     file_doc.insert(STORE_KEY.into(), Value::String(KEYRING.into()));
     file_doc.insert(ACCOUNT_KEY.into(), Value::String(account.clone()));
-    crate::store::save_to(path, &Value::Object(file_doc), true)?;
+    crate::store::save_to(path, &Value::Object(file_doc))?;
     Ok(account)
 }
 

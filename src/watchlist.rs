@@ -38,7 +38,7 @@ impl Watchlist {
     }
 
     pub fn save(&self) -> Result<()> {
-        crate::store::save("watchlist.json", self, false)
+        crate::store::save("watchlist.json", self)
     }
 
     pub fn add(&mut self, symbol: &str) -> bool {

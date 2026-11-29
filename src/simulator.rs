@@ -230,7 +230,7 @@ impl SimHistory {
     }
 
     pub fn save(&self) -> Result<()> {
-        crate::store::save("sim_history.json", self, false)
+        crate::store::save("sim_history.json", self)
     }
 
     /// The sessions of one market (`Market::id`, e.g. `IN`). Rupee and

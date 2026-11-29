@@ -1144,7 +1144,7 @@ async fn notify_after_close(
     latest.result_cursor = state.result_cursor;
     latest.filings_seen = state.filings_seen;
     latest.filing_cursor = state.filing_cursor;
-    crate::store::save(STATE_FILE, &latest, false)?;
+    crate::store::save(STATE_FILE, &latest)?;
     Ok(NoticeCounts {
         total: sent,
         filings,
@@ -1564,7 +1564,7 @@ pub async fn run_once(market: Market) -> Result<()> {
         println!("  monitor: no held market is open (price signals run during the session)");
     }
     notifier.flush_held().await;
-    crate::store::save(STATE_FILE, &state, false)?;
+    crate::store::save(STATE_FILE, &state)?;
     match eod_due(market, now, &state) {
         Some(date) => {
             println!("  post-close sync for {date}…");
@@ -1574,7 +1574,7 @@ pub async fn run_once(market: Market) -> Result<()> {
             latest.last_eod = Some(date);
             latest.last_alert_pass = state.last_alert_pass;
             latest.last_monitor_pass = state.last_monitor_pass;
-            crate::store::save(STATE_FILE, &latest, false)?;
+            crate::store::save(STATE_FILE, &latest)?;
         }
         None => println!(
             "  post-close sync: not due (already done for this session, or the market has not closed)"
@@ -1679,7 +1679,7 @@ pub async fn run_worker(market: Market) -> Result<()> {
             state.last_alert_pass = alert_pass;
             state.last_monitor_pass = monitor_pass;
             state.last_eod = Some(date);
-            let _ = crate::store::save(STATE_FILE, &state, false);
+            let _ = crate::store::save(STATE_FILE, &state);
         }
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(5)) => {}

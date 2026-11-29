@@ -750,7 +750,7 @@ fn save_drift(report: &DriftReport) -> Result<()> {
     saved
         .reports
         .sort_by(|a, b| (a.portfolio_name(), &a.broker).cmp(&(b.portfolio_name(), &b.broker)));
-    crate::store::save_to(&path, &saved, true)
+    crate::store::save_to(&path, &saved)
 }
 
 /// The missing buys `portfolio sync --apply` adds: (symbol, broker

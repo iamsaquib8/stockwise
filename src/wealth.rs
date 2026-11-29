@@ -30,11 +30,7 @@ impl WealthHistory {
     }
 
     pub fn save(&self) -> Result<()> {
-        crate::store::save(
-            &crate::portfolio::scoped_file("wealth_history.json"),
-            self,
-            false,
-        )
+        crate::store::save(&crate::portfolio::scoped_file("wealth_history.json"), self)
     }
 
     pub fn add_snapshot(&mut self, value: f64, cost: f64, holdings: usize) {

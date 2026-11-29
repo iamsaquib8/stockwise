@@ -898,7 +898,7 @@ impl AlertStore {
     }
 
     pub fn save(&self) -> Result<()> {
-        crate::store::save("alerts.json", self, false)
+        crate::store::save("alerts.json", self)
     }
 
     pub fn add(&mut self, symbol: &str, condition: AlertCondition, target: f64) {

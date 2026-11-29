@@ -735,7 +735,7 @@ impl<'a> Calendar<'a> {
         self.cache
             .entries
             .retain(|_, e| now - e.fetched_at < KEEP_SECS);
-        let _ = crate::store::save(CACHE_FILE, &self.cache, false);
+        let _ = crate::store::save(CACHE_FILE, &self.cache);
         self.dirty = false;
     }
 }

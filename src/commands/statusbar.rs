@@ -695,7 +695,7 @@ fn save_entry(path: Option<&std::path::Path>, key: &str, snap: &Snapshot, now: D
             .is_some_and(|t| (now - t).num_seconds() < PRUNE_SECS)
     });
     cache.entries.insert(key.to_string(), snap.clone());
-    let _ = crate::store::save_to(path, &cache, false);
+    let _ = crate::store::save_to(path, &cache);
 }
 
 /// `statusbar`: print one line in `format`. Never fails for want of data or
