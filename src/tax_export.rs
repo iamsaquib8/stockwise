@@ -452,9 +452,11 @@ impl Fmv2018 {
     /// sold from ([`Sale::origin`]). A sale recorded before StockWise kept
     /// that is in the share count of its day: every event between 31 Jan
     /// 2018 and the sale must then be found in `recorded` (the symbol's lot
-    /// and sale records), as a split its shares took or as a bonus issue
-    /// they received as a lot of their own. None when one is not, or when
-    /// the sale is after the events were looked up.
+    /// and sale records, [`Fmvs::new`]) one way only: as a split some of its
+    /// shares took (`DATE:NUM:DEN`), or as a bonus issue received as a lot
+    /// of its own (`bonus:DATE:NUM:DEN`). None when one is not recorded,
+    /// when one is recorded both ways (the sale's own treatment is not
+    /// known), or when the sale is after the events were looked up.
     pub fn for_sale(&self, sale: &Sale, recorded: &[String]) -> Option<f64> {
         if let Some(o) = &sale.origin {
             return self.in_count(&o.adjustments, o.units_as_of.as_deref());
@@ -467,17 +469,18 @@ impl Fmv2018 {
             let Some((d, r)) = split_ratio(e) else {
                 continue;
             };
-            if d > sale.sell_date.as_str()
-                || recorded
-                    .iter()
-                    .any(|a| a.strip_prefix("bonus:") == Some(e.as_str()))
-            {
+            if d > sale.sell_date.as_str() {
                 continue;
             }
-            if !recorded.iter().any(|a| a == e) {
-                return None;
+            let as_bonus = recorded
+                .iter()
+                .any(|a| a.strip_prefix("bonus:") == Some(e.as_str()));
+            let as_split = recorded.iter().any(|a| a == e);
+            match (as_split, as_bonus) {
+                (true, false) => divisor *= r,
+                (false, true) => {}
+                _ => return None,
             }
-            divisor *= r;
         }
         Some(self.raw / divisor)
     }
@@ -535,21 +538,24 @@ impl Fmvs {
         prices: Vec<(String, Fmv2018)>,
         unchecked: &[String],
     ) -> Self {
+        // A lot of bonus shares starts with its own event's id, which is no
+        // evidence of a split: only the events after it are.
+        let own = |source: &str| usize::from(source == crate::portfolio::BONUS_SOURCE);
         let recorded = prices
             .iter()
             .map(|(sym, _)| {
                 let lots = portfolio
                     .holding(sym)
                     .into_iter()
-                    .flat_map(|h| h.lots.iter().flat_map(|l| l.adjustments.iter()));
+                    .flat_map(|h| h.lots.iter())
+                    .flat_map(|l| l.adjustments.iter().skip(own(&l.source)));
                 let sales = portfolio.realized.iter().filter(|s| &s.symbol == sym);
                 let records: Vec<String> = lots
-                    .chain(
-                        sales
-                            .clone()
-                            .filter_map(|s| s.origin.as_ref())
-                            .flat_map(|o| o.adjustments.iter()),
-                    )
+                    .chain(sales.clone().flat_map(|s| {
+                        s.origin
+                            .iter()
+                            .flat_map(|o| o.adjustments.iter().skip(own(&o.source)))
+                    }))
                     .chain(sales.flat_map(|s| s.bonuses.iter()))
                     .cloned()
                     .collect();
@@ -1163,9 +1169,9 @@ pub fn us_schedule(sales: &[Sale], holdings: &[Holding], start: NaiveDate) -> Us
         // Proceeds are net of the selling charges and the basis includes the
         // purchase charges (Form 8949 instructions), as `tax us` counts them.
         let to_cents = |x: f64| (x * 100.0).round() as i64;
-        let proceeds_total =
-            to_cents(s.qty * s.sell_price * scale) - to_cents(s.sell_charges() * scale);
-        let cost_total = to_cents(s.qty * s.buy_price * scale) + to_cents(s.buy_charges() * scale);
+        // Each total is rounded to the cent once, charges included.
+        let proceeds_total = to_cents((s.qty * s.sell_price - s.sell_charges()) * scale);
+        let cost_total = to_cents((s.qty * s.buy_price + s.buy_charges()) * scale);
         let (mut done_qty, mut done_proceeds, mut done_cost) = (0.0, 0, 0);
         for (n, p) in parts.iter().enumerate() {
             let long = match (date(&s.buy_date), date(&s.sell_date)) {
@@ -2578,6 +2584,20 @@ mod tests {
     }
 
     #[test]
+    fn us_basis_rounds_the_cost_and_its_charge_together() {
+        // 0.4 of a share bought at $25.01 with a $0.01 commission (0.004 of
+        // it on this sale): $10.004 + $0.004 = $10.008, so $10.01 (not
+        // $10.00 + $0.00). Proceeds likewise: $12.004 − $0.004 = $12.00.
+        let sales = vec![charged(
+            sale("AAPL", 0.4, ("2025-01-02", 25.01), ("2025-06-02", 30.01)),
+            0.004,
+            0.004,
+        )];
+        let s = us_schedule(&sales, &[], d("2025-01-01"));
+        assert_eq!((s.sales[0].proceeds, s.sales[0].cost_basis), (12.0, 10.01));
+    }
+
+    #[test]
     fn a_loss_made_by_charges_alone_is_a_wash_sale_in_full() {
         // Bought and sold at 100: the $8 of charges is the whole loss. All 10
         // shares bought back on 06/10 are replacements, so all of it is
@@ -2766,14 +2786,55 @@ mod tests {
         assert_eq!(f.for_sale(&legacy, &[]), None, "not recorded: unknown");
         let split = ["2019-06-10:2:1".to_string()];
         assert_eq!(f.for_sale(&legacy, &split), Some(500.0));
-        let bonus = [
+        let bonus = ["bonus:2019-06-10:2:1".to_string()];
+        assert_eq!(f.for_sale(&legacy, &bonus), Some(1000.0));
+        let both = [
             "bonus:2019-06-10:2:1".to_string(),
             "2019-06-10:2:1".to_string(),
         ];
-        assert_eq!(f.for_sale(&legacy, &bonus), Some(1000.0));
+        assert_eq!(f.for_sale(&legacy, &both), None, "recorded both ways");
         // An event after the sale never changed its count.
         let later = after_one_event(500.0, "2024-01-15");
         assert_eq!(later.for_sale(&legacy, &[]), Some(1000.0));
+    }
+
+    #[test]
+    fn a_legacy_sale_of_an_event_recorded_both_ways_keeps_its_cost() {
+        // The 2019 event reached one lot as a plain split (NSE unreachable)
+        // and a lot added later as a bonus: a sale recorded without its lot
+        // cannot tell which it got, so its price is not used.
+        let portfolio = |with_split_lot: bool| {
+            let mut p = Portfolio::default();
+            if with_split_lot {
+                let mut split_lot = Lot::new(20.0, 200.0, "2017-03-01", "manual");
+                split_lot.adjustments = vec!["2019-06-10:2:1".into()];
+                p.add_lot("X.NS", split_lot);
+            }
+            let mut bonus_lot = Lot::new(10.0, 400.0, "2017-04-01", "manual");
+            bonus_lot.adjustments = vec!["bonus:2019-06-10:2:1".into()];
+            let mut bonus_shares =
+                Lot::new(10.0, 0.0, "2019-06-12", crate::portfolio::BONUS_SOURCE);
+            bonus_shares.adjustments = vec!["2019-06-10:2:1".into()];
+            p.add_lot("X.NS", bonus_lot);
+            p.add_lot("X.NS", bonus_shares);
+            p.realized.push(sale(
+                "X.NS",
+                10.0,
+                ("2017-05-01", 400.0),
+                ("2023-03-01", 1500.0),
+            ));
+            p
+        };
+        let f = after_one_event(500.0, "2019-06-10");
+        let p = portfolio(true);
+        let both = Fmvs::new(&p, vec![("X.NS".into(), f.clone())], &[]);
+        assert_eq!(both.for_sale(&p.realized[0]), None);
+
+        // Recorded only as a bonus (its own lot carries the plain id): the
+        // sale kept its count, so the raw price.
+        let p = portfolio(false);
+        let bonus_only = Fmvs::new(&p, vec![("X.NS".into(), f)], &[]);
+        assert_eq!(bonus_only.for_sale(&p.realized[0]), Some(1000.0));
     }
 
     #[test]

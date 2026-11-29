@@ -1575,17 +1575,18 @@ pub fn wash_sales(
         };
         // Parts only split on other sales (a sale's own buy side is the
         // same purchase), so this sale's parts stay put while it is matched.
+        // The purchase and sale charges add to the basis and come off the
+        // proceeds, so they are in the loss: their cents are shared between
+        // the sale's parts once, by share count, adding up to the whole.
+        let weights: Vec<f64> = parts[i].iter().map(|p| p.qty).collect();
+        let charge_cents: Vec<i64> = crate::portfolio::allocate_minor_units(s.charges(), &weights)
+            .into_iter()
+            .map(cents)
+            .collect();
         for p in 0..parts[i].len() {
             let part = parts[i][p].clone();
-            // The part's share of the purchase and sale charges: they add to
-            // the basis and come off the proceeds, so they are in the loss.
-            let charges = if s.qty > 0.0 {
-                s.charges() * part.qty / s.qty
-            } else {
-                0.0
-            };
             let loss_cents =
-                cents(part.qty * (s.buy_price - s.sell_price) + charges) + part.basis_cents;
+                cents(part.qty * (s.buy_price - s.sell_price)) + charge_cents[p] + part.basis_cents;
             if loss_cents <= 0 || part.qty <= 0.0 {
                 continue;
             }
@@ -2367,6 +2368,22 @@ mod tests {
                 added_at: String::new(),
                 lots,
             }
+        }
+
+        #[test]
+        fn a_sales_charge_is_counted_once_across_its_parts() {
+            // A: 1 X bought at 30, sold at 20 on 2025-03-01 (loss $10). B: 2 X
+            // bought 2025-03-05 at 10 (one replaces A's share, so B has two
+            // parts), sold at 10 on 2025-05-01 with a $0.01 charge, and 2
+            // bought back 2025-05-10. B's loss is the $10 carried over plus
+            // the one cent of charge: $10.01, not a cent per part.
+            let a = sale("X", 1.0, ("2025-01-02", 30.0), ("2025-03-01", 20.0));
+            let mut b = sale("X", 2.0, ("2025-03-05", 10.0), ("2025-05-01", 10.0));
+            b.charges = Some(0.01);
+            let holdings = [held("X", &[(2.0, 10.0, "2025-05-10")])];
+            let w = wash_sales(&[a, b], &holdings).washes;
+            let of_b: f64 = w.iter().filter(|w| w.sale == 1).map(|w| w.disallowed).sum();
+            assert!((of_b - 10.01).abs() < 1e-9, "{of_b} from {w:?}");
         }
 
         #[test]
