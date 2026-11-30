@@ -65,6 +65,7 @@ jobs:
     if: ${{ !failure() && !cancelled() }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    # Job permissions replace the workflow's, so contents: write is repeated.
     permissions:
       contents: write # create the GitHub release and upload the binaries
       id-token: write # sign the build provenance attestation
