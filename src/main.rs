@@ -41,6 +41,7 @@ mod db;
 mod derivatives;
 mod digest;
 mod display;
+mod equity_comp;
 mod events;
 mod funds;
 mod fx_history;

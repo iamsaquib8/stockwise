@@ -1,0 +1,5 @@
+Record Type,Symbol,Purchase Date,Purchase Price,Purchased Qty.,Tax Collection Shares,Net Shares,Sellable Qty.,Est. Market Value,Grant Date,Discount Percent,Grant Date FMV,Purchase Date FMV,Qualified Plan?,Contribution Source,Pending Sale Qty.,Blocked Qty.,Transferable Date,First Sellable Date,Date,Event Type,Qty
+Purchase,ACME,30-JUN-2023,$85.00,24.1234,0,24.1234,24.1234,"$4,824.68",03-JAN-2023,15%,$100.00,$118.50,Yes,Payroll,0,0,,,,,
+Event,,,,,,,,,,,,,,,,,,,06/30/2023,PURCHASE,24.1234
+Purchase,ACME,29-DEC-2023,$93.50,20,0,20,20,"$4,000.00",03-JUL-2023,15%,$110.00,$121.00,Yes,Payroll,0,0,,,,,
+Purchase,ACME,28-JUN-2024,$102.00,15,0,15,15,"$3,000.00",02-JAN-2024,15%,$125.00,,Yes,Payroll,0,0,,,,,

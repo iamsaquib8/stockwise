@@ -1,0 +1,6 @@
+Record Type,Symbol,Plan Type,Quantity,Date Acquired,Date Sold,Proceeds Per Share,Total Proceeds,Adjusted Cost Basis Per Share,Acquisition Cost Per Share,Order Type,Vest Date,Vest Date FMV,Purchase Date,Purchase Price,Purchase Date Fair Mkt. Value,Grant Date,Grant Date FMV,Discount Percent,Qualified Plan,Grant Number
+Summary,,,58,,,,"$10,770.00",,,,,,,,,,,,,
+Sell,ACME,RS,20,08/15/2024,09/03/2024,$163.00,"$3,260.00",$163.80,$0.00,Sell Restricted Stock,08/15/2024,$163.80,,,,,,,,R0001
+Sell,ACME,RS,37,02/15/2024,02/15/2024,$152.10,"$5,627.70",$152.40,$0.00,Sell to Cover,02/15/2024,$152.40,,,,,,,,R0001
+Sell,ACME,ESPP,10,06/30/2023,07/15/2025,$210.00,"$2,100.00",$100.00,$85.00,Sell,,,06/30/2023,$85.00,$118.50,01/03/2023,$100.00,15%,Qualified,
+Sell,ACME,SO,5,01/10/2020,01/10/2025,$200.00,"$1,000.00",$40.00,$40.00,Exercise and Sell,,,,,,,,,,
