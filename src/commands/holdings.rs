@@ -1961,15 +1961,14 @@ pub async fn cmd_harvest(market: Market, fmt: Format, carry: CarriedForward) -> 
     let portfolio = Portfolio::load()?;
     if portfolio.holdings.is_empty() {
         return match fmt {
+            // The documented shape with nothing in it, as for a portfolio
+            // with holdings (and as the `harvest` AI tool returns).
             Format::Json => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "loss_candidates": [],
-                        "gain_harvest_candidates": [],
-                    }))?
-                );
-                Ok(())
+                let none = Valuation::new(Vec::new(), &[], market, None);
+                let today = chrono::Local::now().date_naive();
+                output::print_json(&compute_harvest_with(
+                    &portfolio, &none, market, today, carry,
+                ))
             }
             Format::Csv => output::print_csv::<HarvestRow>(&[]),
             Format::Table => {

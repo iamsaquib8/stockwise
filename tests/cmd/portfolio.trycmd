@@ -1,6 +1,8 @@
-An empty portfolio, then `portfolio add` (with `--force`, which skips the
-online ticker check; funds are never checked), `list`, `remove` and
-`restore`. None of these reach the network.
+An empty portfolio (its `--json` outputs keep their full shape; `harvest`
+runs with `-m us`, as for India it first looks up NSE's ETF list), then
+`portfolio add` (with `--force`, which skips the online ticker check; funds
+are never checked), `list`, `remove` and `restore`. None of these reach the
+network.
 
 ```console
 $ stockwise portfolio
@@ -27,6 +29,44 @@ $ stockwise portfolio --json
 
 $ stockwise watch --json
 []
+
+$ stockwise harvest -m us --json
+{
+  "country": "us",
+  "currency": "USD",
+  "total_st_loss_harvestable": 0.0,
+  "total_lt_loss_harvestable": 0.0,
+  "estimated_loss_tax_saved": 0.0,
+  "ltcg_exemption_limit": 0.0,
+  "ltcg_exemption_remaining": 0.0,
+  "loss_candidates": [],
+  "gain_harvest_candidates": [],
+  "fifo_blocked": [],
+  "unpriced": [],
+  "other_rules": [],
+  "other_currency": [],
+  "carried_forward": {
+    "short_term": 0.0,
+    "long_term": 0.0
+  },
+  "tax_free_gain_room": 0.0,
+  "notes": []
+}
+
+$ stockwise rebalance --json
+{
+  "total_value": 0.0,
+  "projected_value": 0.0,
+  "currency": "INR",
+  "drift_tolerance": 0.0,
+  "items": [],
+  "mode": "rebalance",
+  "sell_proceeds": 0.0,
+  "buy_cost": 0.0,
+  "costs": 0.0,
+  "net_cash": 0.0,
+  "cash_left": 0.0
+}
 
 $ stockwise portfolio add TCS 10 3000 --date 2024-01-15 --force
   ✓ Added 10 shares of TCS.NS at ₹3,000.00 (bought 2024-01-15; India, INR)
