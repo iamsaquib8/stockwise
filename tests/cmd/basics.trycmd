@@ -68,7 +68,7 @@ Portfolio:
   watch            Manage your watchlist (default: show)
   alert            Price and technical alerts (default: list)
   rebalance        Trades to rebalance your portfolio to targets or equal weight
-  tax              Capital-gains tax estimate; `tax export` writes an ITR Schedule CG / Form 8949 CSV
+  tax              Capital-gains tax estimate; `tax export` writes an ITR Schedule CG / Form 8949 / SA108 / Schedule 3 CSV
   tax reconcile    Compare realised gains with a broker's tax P&L (Zerodha, Groww, Upstox; CSV or .xlsx)
 
 Market:

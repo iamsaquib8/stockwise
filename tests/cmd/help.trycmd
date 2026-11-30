@@ -53,13 +53,13 @@ Options:
 ...
 
 $ stockwise help tax
-Capital-gains tax estimate; `tax export` writes an ITR Schedule CG / Form 8949 CSV
+Capital-gains tax estimate; `tax export` writes an ITR Schedule CG / Form 8949 / SA108 / Schedule 3 CSV
 
 Usage: stockwise[EXE] tax [OPTIONS] <COUNTRY>
        stockwise[EXE] tax <COMMAND>
 
 Commands:
-  export     Capital-gains schedule of a tax year's sales: ITR Schedule CG / 112A (in) or Form 8949 (us)
+  export     Capital-gains schedule of a tax year's sales: ITR Schedule CG / 112A (in), Form 8949 (us), SA108 (uk) or Schedule 3 (ca)
   reconcile  Compare realised gains with a broker's tax P&L (Zerodha, Groww, Upstox; CSV or .xlsx)
   income     Dividend and interest income with TDS by advance-tax quarter (ITR Schedule OS)
   foreign    Foreign assets (Schedule FA, calendar year) and foreign tax credit (Form 67)
@@ -71,9 +71,9 @@ Arguments:
           Possible values:
           - in: India (STCG/LTCG)
           - us: United States
-          - uk: United Kingdom
+          - uk: United Kingdom (Section 104 holding, same-day and 30-day rules)
+          - ca: Canada (adjusted cost base, superficial loss rule)
 
-Options:
 ...
 
 $ stockwise help networth

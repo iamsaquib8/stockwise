@@ -114,5 +114,38 @@ $ stockwise screen --fields
   Operators: < <= > >= = != · and, or, not, ( ) · a flag reads `above_200dma`, `not above_200dma` or `above_200dma = false`
   A stock that lacks a field the query uses is left out and counted, never guessed.
 
+  Presets (`stockwise screen NAME`)
+  ────────────────────────────────────────
+  undervalued          P/E under 15
+  growth               forward EPS above trailing EPS
+  dividend             yield over 2%
+  momentum             the 15 largest daily gainers
+  bluechip             market cap over $100B / ₹5L Cr
+  volume-shocker       rel_volume >= 2.5 and (day_change >= 2 or day_change <= -2)
+  52w-breakout         from_52w_high >= -2 and rel_volume >= 1.5
+  near-52w-low         from_52w_low <= 5
+  golden-cross         golden_cross
+  death-cross          death_cross
+  stage2-trend         above_50dma and dma50_to_dma200 > 0 and dma200_change_1m > 0 and from_52w_low >= 30 and from_52w_high >= -25
+  rsi-oversold         rsi < 30
+  rsi-overbought       rsi > 70
+  nr7-inside-bar       nr7 and inside_bar
+  gap-up               gap >= 2
+  gap-down             gap <= -2
+  magic-formula        pe > 0 and earnings_yield > 0 and roce > 0  ranked by magic-formula
+  quality-value        pb > 0 and roe > 0 and roce > 0 and earnings_yield > 0  ranked by quality-value
+  piotroski-strong     piotroski >= 8 and altman_z > 2.99
+  quality-moat         roe >= 15 and roce_min_3y >= 15 and debt_to_equity < 0.5
+  garp                 peg > 0 and peg <= 1.2 and forward_eps_growth >= 15 and forward_eps_growth <= 40 and debt_to_equity < 0.8
+  graham-value         pe > 0 and pe_pb < 22.5 and current_ratio >= 1.5
+  coffee-can           revenue_cagr_3y >= 10 and roce_min_3y >= 15
+  compounders          roce > 20 and revenue_cagr_3y > 20 and profit_cagr_3y > 20 and debt_to_equity < 0.5 and cfo_to_profit_3y > 80
+  analyst-consensus    analysts >= 8 and analyst_rating <= 1.8
+  sip-consistent       beta < 1 and max_drawdown_1y < 25 and roce_min_3y >= 10 and cfo_to_profit_3y >= 80
+  dividend-leaders     dividend_yield > 2 and payout_ratio >= 15 and payout_ratio <= 70
+
+  Rankings (`--rank`): magic-formula = rank of earnings_yield (highest first) + rank of roce (highest first); quality-value = rank of roce (highest first) + rank of roe (highest first) + rank of earnings_yield (highest first) + rank of pb (lowest first)
+  A screen filters and ranks reported data; a match is not a recommendation to buy or sell. StockWise is not a SEBI-registered investment adviser or research analyst; losses are possible (DISCLAIMER.md).
+
 
 ```
