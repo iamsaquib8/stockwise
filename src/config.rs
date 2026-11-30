@@ -1173,8 +1173,8 @@ pub const TEMPLATE: &str = r#"# StockWise configuration.
 
 # Saved screens: `stockwise screen quality` runs the query saved as
 # `quality`. `stockwise screen --fields` lists the fields and their units.
-# A name can't be a preset (undervalued, growth, dividend, momentum,
-# bluechip) or a field.
+# A name can't be a preset (undervalued, growth, golden-cross,
+# magic-formula, ...: `stockwise screen --fields` lists them) or a field.
 [screens]
 # quality = "roce > 20 and debt_to_equity < 0.5 and pe < 30"
 # value = "pe < 15 and pb < 2 and dividend_yield > 2"

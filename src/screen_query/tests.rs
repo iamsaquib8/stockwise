@@ -803,3 +803,396 @@ fn a_fixture_universe_screens_to_the_expected_symbols() {
     let out = run(&none, &rows, Sort::BY_MCAP, None);
     assert_eq!((out.matches.len(), out.total, out.missing), (0, 0, 0));
 }
+
+// ── Fields of #360: setups, presets and rankings ──
+
+fn num(r: &Row, f: Field) -> Option<f64> {
+    match r.get(f) {
+        Some(Value::Num(x)) => Some(x),
+        _ => None,
+    }
+}
+
+#[test]
+fn setup_and_analyst_fields_derive_from_the_quote() {
+    use Field::*;
+    let q = Quote {
+        regular_market_open: Some(112.2),
+        regular_market_previous_close: Some(110.0),
+        target_mean_price: Some(132.0),
+        recommendation_mean: Some(2.1),
+        number_of_analyst_opinions: Some(12),
+        ..full_quote()
+    };
+    let r = Row::from_quote(&q, 1e7);
+    assert_eq!(num(&r, RelVolume), Some(0.5), "1,000 against 2,000 a day");
+    assert_eq!(num(&r, Gap), Some(2.0));
+    assert_eq!(num(&r, Dma50ToDma200), Some(-16.6667), "100 against 120");
+    assert_eq!(
+        num(&r, PayoutRatio),
+        Some(52.8),
+        "2.4% yield at 22x earnings"
+    );
+    assert_eq!(num(&r, Peg), Some(1.1), "P/E 22 on 20% growth");
+    assert_eq!(num(&r, PePb), Some(66.0));
+    assert_eq!(num(&r, TargetUpside), Some(20.0));
+    assert_eq!(num(&r, AnalystRating), Some(2.1));
+    assert_eq!(num(&r, Analysts), Some(12.0));
+
+    // Nothing to divide by, a loss or no coverage: missing, never zero.
+    let bare = Quote {
+        regular_market_price: Some(50.0),
+        regular_market_volume: Some(500),
+        average_daily_volume_3_month: Some(0),
+        eps_trailing_twelve_months: Some(5.0),
+        eps_forward: Some(4.0),
+        trailing_pe: Some(10.0),
+        recommendation_mean: Some(0.0),
+        number_of_analyst_opinions: Some(0),
+        ..Default::default()
+    };
+    let r = Row::from_quote(&bare, 1e7);
+    for f in [
+        RelVolume,
+        Gap,
+        Dma50ToDma200,
+        PayoutRatio,
+        Peg,
+        PePb,
+        TargetUpside,
+        AnalystRating,
+        Analysts,
+    ] {
+        assert_eq!(r.get(f), None, "{}", f.name());
+    }
+}
+
+/// About a year of daily bars: closes fall for 230 sessions, then climb, so
+/// the 50-day average crosses above the 200-day near the end; every bar
+/// spans one point either side of its close.
+fn crossing_bars(rising: usize) -> Vec<DatedBar> {
+    let start = d("2025-11-03");
+    let mut closes: Vec<f64> = (0..230).map(|i| 200.0 - i as f64 * 0.5).collect();
+    let bottom = *closes.last().unwrap();
+    closes.extend((1..=rising).map(|i| bottom + i as f64 * 4.0));
+    closes
+        .iter()
+        .enumerate()
+        .map(|(i, c)| DatedBar {
+            date: start + chrono::Duration::days(i as i64 * 7 / 5),
+            open: Some(*c),
+            high: Some(c + 1.0),
+            low: Some(c - 1.0),
+            close: *c,
+            volume: Some(1_000),
+        })
+        .collect()
+}
+
+#[test]
+fn history_fields_read_completed_sessions_for_patterns() {
+    let all = crossing_bars(60);
+    let shows = |bars: &[DatedBar], completed: usize| {
+        let mut r = Row::default();
+        r.fill_from_bars(bars, completed);
+        r.get(Field::GoldenCross)
+    };
+    // The first length at which the golden cross shows.
+    let first = (206..all.len())
+        .find(|&n| shows(&all[..n], n) == Some(Value::Flag(true)))
+        .expect("the series crosses");
+    // The session of the cross still in progress: no pattern yet.
+    assert_eq!(shows(&all[..first], first - 1), Some(Value::Flag(false)));
+    // Four completed sessions later it still counts, five later it does not.
+    assert_eq!(shows(&all[..first + 4], first + 4), Some(Value::Flag(true)));
+    assert_eq!(
+        shows(&all[..first + 5], first + 5),
+        Some(Value::Flag(false))
+    );
+
+    // RSI and the 52-week change are the closes' as before.
+    let bars = &all[..first];
+    let mut by_bars = Row::default();
+    by_bars.fill_from_bars(bars, bars.len());
+    let mut by_closes = Row::default();
+    let dated: Vec<(NaiveDate, f64)> = bars.iter().map(|b| (b.date, b.close)).collect();
+    by_closes.fill_from_closes(&dated);
+    for f in [Field::Rsi, Field::Change52w] {
+        assert_eq!(by_bars.get(f), by_closes.get(f), "{}", f.name());
+    }
+    // Every bar is as wide as the one before: not NR7, not an inside bar.
+    assert_eq!(by_bars.get(Field::Nr7), Some(Value::Flag(false)));
+    assert_eq!(by_bars.get(Field::InsideBar), Some(Value::Flag(false)));
+    assert_eq!(by_bars.get(Field::DeathCross), Some(Value::Flag(false)));
+    assert!(num(&by_bars, Field::Dma200Change1m).is_some());
+    // From 200 down to 85.5.
+    assert_eq!(num(&by_bars, Field::MaxDrawdown1y), Some(57.25));
+    // A short history leaves the long averages unknown.
+    let mut short = Row::default();
+    short.fill_from_bars(&all[..100], 100);
+    assert_eq!(short.get(Field::GoldenCross), None);
+    assert_eq!(short.get(Field::Dma200Change1m), None);
+    assert_eq!(short.get(Field::Nr7), Some(Value::Flag(false)));
+}
+
+/// Four fiscal years with every line the annual fields read, each better
+/// than the year before.
+fn statements() -> Vec<crate::results::ResultPeriod> {
+    (0..4)
+        .map(|i| {
+            let g = 1.25f64.powi(i);
+            let k = f64::from(i);
+            let mut p = crate::results::ResultPeriod::new(d(&format!("{}-03-31", 2023 + i)));
+            p.currency = Some("INR".into());
+            p.revenue = Some(1_000.0 * g);
+            p.gross_profit = Some(400.0 * g * (1.0 + 0.01 * k));
+            p.pat = Some(100.0 * g);
+            p.ocf = Some(120.0 * g);
+            p.ebit = Some(200.0 * g);
+            p.total_assets = Some(1_000.0 + 100.0 * k);
+            p.current_assets = Some(500.0 + 60.0 * k);
+            p.current_liabilities = Some(200.0);
+            p.total_debt = Some(100.0 - 10.0 * k);
+            p.cash = Some(50.0);
+            p.retained_earnings = Some(300.0);
+            p.total_liabilities = Some(400.0);
+            p.shares = Some(100.0);
+            p
+        })
+        .collect()
+}
+
+#[test]
+fn annual_statements_fill_every_annual_field() {
+    use Field::*;
+    let cx = frameworks::AnnualCtx {
+        today: d("2026-11-30"),
+        market_cap: Some(4_000.0),
+        currency: Some("INR"),
+        financial: false,
+    };
+    let mut r = Row::default();
+    r.fill_from_annual(&statements(), &cx);
+    for f in [
+        Roce,
+        RoceMin3y,
+        RevenueCagr3y,
+        ProfitCagr3y,
+        RevenueUpYears,
+        ProfitUpYears,
+        CfoToProfit3y,
+        Piotroski,
+        AltmanZ,
+        EarningsYield,
+    ] {
+        assert!(num(&r, f).is_some(), "{}", f.name());
+    }
+    assert_eq!(num(&r, Piotroski), Some(9.0), "every signal improves");
+    assert_eq!(num(&r, RevenueCagr3y), Some(25.0));
+    assert_eq!(num(&r, RevenueUpYears), Some(3.0));
+    assert_eq!(num(&r, CfoToProfit3y), Some(120.0));
+    // EBIT 390.625 over EV 4,000 + 70 - 50.
+    assert_eq!(num(&r, EarningsYield), Some(9.717));
+    // A bank: no Altman Z, no earnings yield; the rest stands.
+    let bank = frameworks::AnnualCtx {
+        financial: true,
+        ..cx
+    };
+    let mut b = Row::default();
+    b.fill_from_annual(&statements(), &bank);
+    assert_eq!((b.get(AltmanZ), b.get(EarningsYield)), (None, None));
+    assert!(num(&b, Piotroski).is_some());
+}
+
+#[test]
+fn query_presets_are_named_queries_that_parse() {
+    let mut seen = std::collections::BTreeSet::new();
+    for p in QUERY_PRESETS {
+        let q = Query::parse(p.query).unwrap_or_else(|e| panic!("{}: {e}", p.name));
+        assert!(!q.fields().is_empty());
+        assert!(seen.insert(p.name), "{} twice", p.name);
+        assert!(is_name(p.name) && p.name == p.name.to_ascii_lowercase());
+        assert!(!PRESETS.contains(&p.name), "{}", p.name);
+        assert!(Field::lookup(p.name).is_none() && !is_keyword(p.name));
+        assert!(["technical", "framework", "investor"].contains(&p.group));
+        assert!(!p.about.is_empty());
+        // Any case, like the classic presets; a saved screen can't take it.
+        let saved = BTreeMap::new();
+        match resolve(&p.name.to_ascii_uppercase(), &saved) {
+            Ok(Spec::Builtin { preset, query }) => {
+                assert_eq!(preset.name, p.name);
+                assert_eq!(query.text(), p.query);
+            }
+            other => panic!("{}: {other:?}", p.name),
+        }
+        assert!(
+            check_saved(p.name, "pe < 10")
+                .unwrap_err()
+                .contains("preset")
+        );
+    }
+    // The classics still resolve as before.
+    assert!(matches!(
+        resolve("Growth", &BTreeMap::new()),
+        Ok(Spec::Preset("growth"))
+    ));
+    // A mistyped preset is suggested.
+    let e = resolve("golden-cros", &BTreeMap::new()).unwrap_err();
+    assert!(e.contains("did you mean `golden-cross`?"), "{e}");
+    let rank = |name: &str| QUERY_PRESETS.iter().find(|p| p.name == name).unwrap().rank;
+    assert_eq!(rank("magic-formula"), Some(Framework::MagicFormula));
+    assert_eq!(rank("quality-value"), Some(Framework::QualityValue));
+    assert_eq!(rank("golden-cross"), None);
+}
+
+fn preset_query(name: &str) -> Query {
+    let p = QUERY_PRESETS.iter().find(|p| p.name == name).unwrap();
+    Query::parse(p.query).unwrap()
+}
+
+#[test]
+fn presets_run_over_fixture_rows() {
+    use Field::*;
+    // Technical: two crossed, one did not, one has no history.
+    let mut rows = vec![Row::default(); 4];
+    for (r, mcap) in rows.iter_mut().zip([500.0, 400.0, 300.0, 200.0]) {
+        r.set_num(Mcap, Some(mcap));
+    }
+    rows[0].set_flag(GoldenCross, Some(true));
+    rows[1].set_flag(GoldenCross, Some(false));
+    rows[2].set_flag(GoldenCross, Some(true));
+    let out = run(&preset_query("golden-cross"), &rows, Sort::BY_MCAP, None);
+    assert_eq!((out.matches, out.missing), (vec![0, 2], 1));
+
+    // Dividend leaders: a yield over 2% from 15-70% of earnings.
+    let divs = [
+        row(&[(DividendYield, 3.0), (PayoutRatio, 40.0)]),
+        row(&[(DividendYield, 6.0), (PayoutRatio, 95.0)]), // paid out of more than it earns
+        row(&[(DividendYield, 1.0), (PayoutRatio, 30.0)]),
+        row(&[(DividendYield, 2.5)]), // no P/E, so no payout
+    ];
+    let out = run(
+        &preset_query("dividend-leaders"),
+        &divs,
+        Sort::BY_MCAP,
+        None,
+    );
+    assert_eq!((out.matches, out.missing), (vec![0], 1));
+
+    // Compounders: every trait, or out.
+    let traits = [
+        (Roce, 25.0),
+        (RevenueCagr3y, 22.0),
+        (ProfitCagr3y, 30.0),
+        (DebtToEquity, 0.2),
+        (CfoToProfit3y, 95.0),
+    ];
+    let mut weak = traits;
+    weak[2].1 = 12.0;
+    let comp = [row(&traits), row(&weak), row(&traits[..4])];
+    let out = run(&preset_query("compounders"), &comp, Sort::BY_MCAP, None);
+    assert_eq!((out.matches, out.missing), (vec![0], 1));
+    assert_eq!(out.missing_by_field, vec![(CfoToProfit3y, 1)]);
+
+    // Piotroski-strong needs both scores.
+    let fs = [
+        row(&[(Piotroski, 8.0), (AltmanZ, 3.4)]),
+        row(&[(Piotroski, 9.0), (AltmanZ, 2.1)]),
+        row(&[(Piotroski, 7.0)]),
+        row(&[(AltmanZ, 3.4)]),
+    ];
+    let out = run(&preset_query("piotroski-strong"), &fs, Sort::BY_MCAP, None);
+    assert_eq!((out.matches, out.missing), (vec![0], 1));
+}
+
+/// Stocks with earnings yield and ROCE, largest market cap first.
+fn magic_universe() -> Vec<Row> {
+    use Field::*;
+    [
+        (12.0, Some(30.0)), // A
+        (8.0, Some(40.0)),  // B
+        (15.0, Some(10.0)), // C
+        (10.0, Some(25.0)), // D
+        (12.0, Some(30.0)), // F: A's figures, so A's ranks
+        (20.0, None),       // E: no ROCE, out of the ranking and counted
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, (ey, roce))| {
+        let mut r = row(&[(Pe, 10.0), (Mcap, 1_000.0 - i as f64), (EarningsYield, *ey)]);
+        r.set_num(Roce, *roce);
+        r
+    })
+    .collect()
+}
+
+#[test]
+fn magic_formula_ranks_a_fixture_universe() {
+    let rows = magic_universe();
+    let q = Query::parse("pe > 0").unwrap();
+    let r = run_ranked(&q, &rows, Framework::MagicFormula, None);
+    // Earnings yield ranks C 1, A/F 2, D 4, B 5; ROCE ranks B 1, A/F 2,
+    // D 4, C 5. Totals: A 4, F 4, B 6, C 6, D 8.
+    assert_eq!(r.outcome.matches, vec![0, 4, 1, 2, 3]);
+    let places: Vec<(usize, usize)> = r.ranks.iter().map(|k| (k.position, k.score)).collect();
+    assert_eq!(places, vec![(1, 4), (1, 4), (3, 6), (3, 6), (5, 8)]);
+    assert_eq!((r.outcome.total, r.outcome.missing), (5, 1));
+    assert_eq!(r.outcome.missing_by_field, vec![(Field::Roce, 1)]);
+    // --limit cuts after ranking.
+    let top = run_ranked(&q, &rows, Framework::MagicFormula, Some(2));
+    assert_eq!(top.outcome.matches, vec![0, 4]);
+    assert_eq!((top.outcome.total, top.ranks.len()), (5, 2));
+
+    // Quality-value ranks P/B lowest first.
+    let mut qv = magic_universe();
+    let extra = [
+        (20.0, 3.0),
+        (25.0, 1.0),
+        (10.0, 5.0),
+        (15.0, 2.0),
+        (20.0, 3.0),
+        (30.0, 1.0),
+    ];
+    for (r, (roe, pb)) in qv.iter_mut().zip(extra) {
+        r.set_num(Field::Roe, Some(roe));
+        r.set_num(Field::Pb, Some(pb));
+    }
+    let r = run_ranked(&q, &qv, Framework::QualityValue, None);
+    assert_eq!(r.outcome.matches[0], 1, "B: best ROCE, ROE and P/B");
+    assert_eq!(r.outcome.missing, 1);
+    assert!(
+        Framework::QualityValue
+            .rule()
+            .contains("rank of pb (lowest first)")
+    );
+}
+
+#[test]
+fn ranked_rows_lead_with_the_rank() {
+    assert_eq!(
+        &RankedMatch::COLUMNS[..3],
+        &["rank", "rank_score", "framework"]
+    );
+    assert_eq!(&RankedMatch::COLUMNS[3..], Match::COLUMNS);
+    let q = Quote {
+        symbol: Some("X.NS".into()),
+        ..Default::default()
+    };
+    let m = RankedMatch {
+        rank: Rank {
+            position: 2,
+            score: 7,
+        },
+        framework: Framework::MagicFormula,
+        row: Match::new(&q, &Row::default()),
+    };
+    let (missing, extra) = crate::output::missing_columns(&m);
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "{missing:?} {extra:?}"
+    );
+    let v = serde_json::to_value(&m).unwrap();
+    assert_eq!(v["rank"], 2);
+    assert_eq!(v["rank_score"], 7);
+    assert_eq!(v["framework"], "magic-formula");
+}

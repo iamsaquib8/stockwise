@@ -898,6 +898,45 @@ impl ChartData {
             .filter_map(|(ts, close)| Some((bar_date(*ts, offset)?, (*close)?)))
             .collect()
     }
+
+    /// The bars of [`Self::dated_closes`] (the same dates, the same
+    /// closes) with their open, high, low and volume where the chart has them.
+    pub fn dated_bars(&self) -> Vec<DatedBar> {
+        let offset = self.meta.as_ref().and_then(|m| m.gmtoffset).unwrap_or(0);
+        let q = self.indicators.quote.first();
+        let at =
+            |v: Option<&Vec<Option<f64>>>, i: usize| v.and_then(|v| v.get(i).copied().flatten());
+        let closes = q.and_then(|q| q.close.as_ref());
+        self.timestamp
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, ts)| {
+                Some(DatedBar {
+                    date: bar_date(*ts, offset)?,
+                    open: at(q.and_then(|q| q.open.as_ref()), i),
+                    high: at(q.and_then(|q| q.high.as_ref()), i),
+                    low: at(q.and_then(|q| q.low.as_ref()), i),
+                    close: at(closes, i)?,
+                    volume: q
+                        .and_then(|q| q.volume.as_ref())
+                        .and_then(|v| v.get(i).copied().flatten()),
+                })
+            })
+            .collect()
+    }
+}
+
+/// One bar of a chart with its session date ([`ChartData::dated_bars`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DatedBar {
+    pub date: chrono::NaiveDate,
+    pub open: Option<f64>,
+    pub high: Option<f64>,
+    pub low: Option<f64>,
+    pub close: f64,
+    pub volume: Option<u64>,
 }
 
 /// Dividends and splits from the chart API, keyed by an opaque bucket

@@ -90,6 +90,23 @@ pub struct ResultPeriod {
     pub total_assets: Option<f64>,
     pub current_liabilities: Option<f64>,
     pub ebit: Option<f64>,
+    /// Balance-sheet and income lines the `screen` frameworks read
+    /// (Piotroski, Altman, earnings yield); left out of JSON when not reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gross_profit: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_assets: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_debt: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cash: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_earnings: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_liabilities: Option<f64>,
+    /// Ordinary shares outstanding at the period end (a count, not money).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shares: Option<f64>,
     pub surprise: Option<EpsSurprise>,
     pub reaction: Option<ResultReaction>,
     /// Day the result was announced, when `events` found it (unix seconds).
@@ -188,6 +205,13 @@ pub const FIELDS: &[&str] = &[
     "TotalAssets",
     "CurrentLiabilities",
     "EBIT",
+    "GrossProfit",
+    "CurrentAssets",
+    "TotalDebt",
+    "CashAndCashEquivalents",
+    "RetainedEarnings",
+    "TotalLiabilitiesNetMinorityInterest",
+    "OrdinarySharesNumber",
 ];
 
 /// Store one Yahoo timeseries value on the field it names.
@@ -211,6 +235,13 @@ fn set_field(p: &mut ResultPeriod, field: &str, v: f64) {
         "TotalAssets" => p.total_assets = Some(v),
         "CurrentLiabilities" => p.current_liabilities = Some(v),
         "EBIT" => p.ebit = Some(v),
+        "GrossProfit" => p.gross_profit = Some(v),
+        "CurrentAssets" => p.current_assets = Some(v),
+        "TotalDebt" => p.total_debt = Some(v),
+        "CashAndCashEquivalents" => p.cash = Some(v),
+        "RetainedEarnings" => p.retained_earnings = Some(v),
+        "TotalLiabilitiesNetMinorityInterest" => p.total_liabilities = Some(v),
+        "OrdinarySharesNumber" => p.shares = Some(v),
         _ => {}
     }
 }
@@ -259,16 +290,16 @@ pub fn parse_statements(results: &[Value]) -> Statements {
             else {
                 continue;
             };
-            if field != "DilutedEPS"
-                && let Some(c) = item.get("currencyCode").and_then(|c| c.as_str())
-            {
+            // Per-share figures and share counts are not amounts.
+            let money = !matches!(field, "DilutedEPS" | "OrdinarySharesNumber");
+            if money && let Some(c) = item.get("currencyCode").and_then(|c| c.as_str()) {
                 *ccy.entry(c.to_string()).or_default() += 1;
             }
             let p = map
                 .entry((date.year(), date.month()))
                 .or_insert_with(|| ResultPeriod::new(date));
             set_field(p, field, v);
-            if field != "DilutedEPS"
+            if money
                 && p.currency.is_none()
                 && let Some(c) = item.get("currencyCode").and_then(|c| c.as_str())
             {
@@ -667,7 +698,7 @@ pub struct Collected {
 }
 
 /// Banks, lenders and insurers, where revenue and margin mean something else.
-fn financial_sector(sector: &str, industry: &str) -> bool {
+pub(crate) fn financial_sector(sector: &str, industry: &str) -> bool {
     let s = format!("{sector} {industry}").to_lowercase();
     s.contains("financial") || s.contains("bank") || s.contains("insurance") || s.contains("credit")
 }
@@ -1322,7 +1353,7 @@ pub fn annual_views(all: &[ResultPeriod], n: usize, is_india: bool) -> Vec<Annua
 
 /// Days after its end that a fiscal year's ROCE still screens: 18 months, a
 /// year plus the time companies take to file their annual report.
-const ROCE_MAX_AGE_DAYS: i64 = 548;
+pub(crate) const ROCE_MAX_AGE_DAYS: i64 = 548;
 
 /// ROCE (percent) of the latest fiscal year in `annual` (oldest first), as
 /// [`annual_views`] computes it. `None` when that year lacks EBIT, total
@@ -1335,18 +1366,17 @@ pub fn latest_annual_roce(annual: &[ResultPeriod], today: NaiveDate) -> Option<f
     annual_views(annual, 1, false).pop()?.roce_pct
 }
 
-/// [`latest_annual_roce`] of `symbol` (a full symbol such as `TCS.NS`) for
-/// `screen`: the statements from `store` when fresh, else Yahoo's (no SEC
+/// The statements of `symbol` (a full symbol such as `TCS.NS`) for
+/// `screen`'s annual fields ([`latest_annual_roce`] and the frameworks of
+/// `screen_query::frameworks`): from `store` when fresh, else Yahoo's (no SEC
 /// EDGAR and no price reaction, as the season scoreboard reads them).
-pub async fn latest_roce(
+pub async fn screen_statements(
     client: &YahooClient,
     symbol: &str,
     market: Market,
     store: Option<L2>,
-    today: NaiveDate,
-) -> Result<Option<f64>> {
-    let c = collect_with(client, symbol, market, store, false, false, false).await?;
-    Ok(latest_annual_roce(&c.annual, today))
+) -> Result<Collected> {
+    collect_with(client, symbol, market, store, false, false, false).await
 }
 
 /// Compound annual growth in percent; none unless both ends are positive.

@@ -246,8 +246,8 @@ research analyst, and losses are possible ([DISCLAIMER.md](../DISCLAIMER.md)).
 | `matrix [--universe INDEX]` | Quality vs growth quadrants |
 | `picks [--universe INDEX] [--cap TIER] [--horizon long\|short] [--top N] [--min-mcap N] [--min-adv N] [--json\|--csv]` | Scores the stocks of the scan (the liquid stocks of BSE for India, the S&P 1500 for the US) that clear a size and liquidity floor (India ₹500 crore and ₹2 crore traded a day; US $1 billion and $5 million; lower floors for `--cap small` and `--cap micro`), from 0 to 100, and lists the highest. Five pillars, each a percentile rank among the stocks scanned: **value** (earnings yield, book value to price, dividend yield), **quality** (return on equity, profit margin, low debt), **growth** (forward against trailing EPS with 3+ analysts, revenue growth), **trend** and **risk** (low volatility, drawdown and beta). The leaders of a first pass get their fundamentals and a year of prices before the final ranking. `--horizon long` (default) weights value and quality; `--horizon short` gives trend 45% (3-month momentum per unit of volatility, the 50-day average, the 52-week range, rising volume) and risk 20%. Losses and negative book value rank last; figures too good to be true (P/E below 3, ROE above 80%, yield above 15%) are listed apart to check; stocks with less than 60% of their data stay out; with a positive `--top`, at most 3 per known sector (`--top 0` has no limit). Every list is logged for `picks review` (a `--top 0` run logs only the default list of 15). The finalists get an Action column with their [action](#actions) (also with `--cap small --horizon short`). Method: [methodology.md](methodology.md) |
 | `picks review [--since 90d] [--horizon long\|short] [--top N] [--json\|--csv]` | The track record: every logged pick (with `--top N`, those ranked N or better in their list) from the day it was first listed, with its return, the benchmark's return over the same days (NIFTY 50 for India, S&P 500 total return for the US) and the difference, plus the share that rose, the share that beat the benchmark, and mean and median returns. Price returns adjusted for splits since listing (a pick whose splits can't be checked is left out); dividends not included. The benchmark is measured from the level logged with each list to its level now (both live), so both legs compare the same moments; without those levels no benchmark figure is shown. A pick without a current quote is measured at its last close (marked `*`, the index to the same day); one without any price is named as unpriced and counts as not risen in the shares, outside the means. With lists of several scopes (index, cap tier), a line per scope follows. `--since` takes up to 10 years |
-| `screen <PRESET\|SAVED\|QUERY> [--universe INDEX] [--cap TIER] [--sort FIELD[:asc\|desc]] [--limit N] [--json\|--csv]` | A preset: `undervalued` (P/E<15), `growth` (forward EPS > trailing), `dividend` (yield>2%), `momentum` (top gainers), `bluechip` (>$100B / >₹5L Cr); a screen saved in `config.toml`; or a query such as `"roce > 20 and pe < 25 and mcap > 5000"` (see [Screen queries](#screen-queries)). `--sort` orders the matches by a field (largest first unless `:asc`) and `--limit` keeps the first N, for presets too. The table shows the first 50 matches (or `--limit`); `--json` and `--csv` carry them all |
-| `screen --fields [--json\|--csv]` | The fields a query can use: name, unit, source and meaning, then your saved screens |
+| `screen <PRESET\|SAVED\|QUERY> [--universe INDEX] [--cap TIER] [--sort FIELD[:asc\|desc] \| --rank FRAMEWORK] [--limit N] [--json\|--csv]` | A classic preset: `undervalued` (P/E<15), `growth` (forward EPS > trailing), `dividend` (yield>2%), `momentum` (top gainers), `bluechip` (>$100B / >₹5L Cr); a setup, framework or investor preset such as `golden-cross`, `magic-formula` or `compounders` (see [Screen presets and rankings](#screen-presets-and-rankings)); a screen saved in `config.toml`; or a query such as `"roce > 20 and pe < 25 and mcap > 5000"` (see [Screen queries](#screen-queries)). `--sort` orders the matches by a field (largest first unless `:asc`), `--rank magic-formula\|quality-value` ranks a query's matches by a framework instead, and `--limit` keeps the first N, for presets too. The table shows the first 50 matches (or `--limit`); `--json` and `--csv` carry them all |
+| `screen --fields [--json\|--csv]` | The fields a query can use: name, unit, source and meaning, then the presets with their rules and your saved screens |
 | `dividends <SYMBOL> [--json]` | Yield, income projection, 10-year DRIP growth |
 
 **Default India universe:** without `--universe`, an India scan covers every
@@ -340,12 +340,18 @@ stockwise screen --fields          # every field, its unit and where it comes fr
 - **Fields** come from the data StockWise already fetches. Quote fields
   (`price`, `day_change`, `pe`, `forward_pe`, `pb`, `mcap`,
   `dividend_yield`, `eps`, `forward_eps_growth`, `from_52w_high`,
-  `from_52w_low`, `above_50dma`, `above_200dma`, `volume`, `avg_volume`) cost
+  `from_52w_low`, `above_50dma`, `above_200dma`, `volume`, `avg_volume`,
+  `rel_volume`, `gap`, `dma50_to_dma200`, `payout_ratio`, `peg`, `pe_pb`) cost
   nothing extra. Fundamentals (`roe`, `debt_to_equity`, `profit_margin`,
-  `revenue_growth`, `earnings_growth`, `current_ratio`, `beta`), a year of
-  prices (`rsi`, `change_52w`) and annual statements (`roce`, as
+  `revenue_growth`, `earnings_growth`, `current_ratio`, `beta`,
+  `target_upside`, `analyst_rating`, `analysts`), a year of prices (`rsi`,
+  `change_52w`, `golden_cross`, `death_cross`, `nr7`, `inside_bar`,
+  `dma200_change_1m`, `max_drawdown_1y`) and annual statements (`roce`, as
   `results --annual` computes it, from a fiscal year that ended in the last
-  18 months)
+  18 months, and `roce_min_3y`, `revenue_cagr_3y`, `profit_cagr_3y`,
+  `revenue_up_years`, `profit_up_years`, `cfo_to_profit_3y`, `piotroski`,
+  `altman_z`, `earnings_yield`; see [Screen presets and
+  rankings](#screen-presets-and-rankings))
   take a request per stock, so the screen fetches them only for the stocks
   the quote fields leave in, at most 500 (the largest first), six at a time.
   Put a quote field in the query to make a large universe fast.
@@ -383,7 +389,111 @@ stockwise screen --fields          # every field, its unit and where it comes fr
 With `--json` or `--csv`, a query screen gives one row per match:
 `symbol, name, currency, cap_tier, market_cap` (as Yahoo reports it), then
 every field in its `--fields` unit, `null` (empty in CSV) when the stock lacks
-it or the screen did not need to fetch it. Presets keep their own shape.
+it or the screen did not need to fetch it. A ranked screen leads each row with
+`rank`, `rank_score` and `framework`. The classic presets keep their own
+shape; the other presets are queries and give query rows.
+
+### Screen presets and rankings
+
+Besides the five classic presets, `screen` has presets that are named
+queries over the fields above. Each prints its rule as the title, works with
+`--universe`, `--cap`, `--sort`, `--limit`, `--json` and `--csv`, and counts
+stocks that lack a field instead of guessing. `stockwise screen --fields`
+lists them with their rules. They are filters over reported data, not
+recommendations: a match is not a call to buy or sell ([DISCLAIMER.md](../DISCLAIMER.md)).
+
+```bash
+stockwise screen golden-cross --universe nifty500
+stockwise screen magic-formula --limit 30          # ranked, Greenblatt
+stockwise screen "roce_min_3y > 15 and pe > 0" --rank quality-value -m us --csv
+stockwise screen piotroski-strong --cap mid --json
+```
+
+| Preset | Rule |
+|---|---|
+| `volume-shocker` | `rel_volume >= 2.5 and (day_change >= 2 or day_change <= -2)` |
+| `52w-breakout` | `from_52w_high >= -2 and rel_volume >= 1.5` |
+| `near-52w-low` | `from_52w_low <= 5` |
+| `golden-cross` / `death-cross` | `golden_cross` / `death_cross` |
+| `stage2-trend` | `above_50dma and dma50_to_dma200 > 0 and dma200_change_1m > 0 and from_52w_low >= 30 and from_52w_high >= -25` |
+| `rsi-oversold` / `rsi-overbought` | `rsi < 30` / `rsi > 70` |
+| `nr7-inside-bar` | `nr7 and inside_bar` |
+| `gap-up` / `gap-down` | `gap >= 2` / `gap <= -2` |
+| `magic-formula` | `pe > 0 and earnings_yield > 0 and roce > 0`, ranked by `magic-formula` |
+| `quality-value` | `pb > 0 and roe > 0 and roce > 0 and earnings_yield > 0`, ranked by `quality-value` |
+| `piotroski-strong` | `piotroski >= 8 and altman_z > 2.99` |
+| `quality-moat` | `roe >= 15 and roce_min_3y >= 15 and debt_to_equity < 0.5` |
+| `garp` | `peg > 0 and peg <= 1.2 and forward_eps_growth >= 15 and forward_eps_growth <= 40 and debt_to_equity < 0.8` |
+| `graham-value` | `pe > 0 and pe_pb < 22.5 and current_ratio >= 1.5` |
+| `coffee-can` | `revenue_cagr_3y >= 10 and roce_min_3y >= 15` |
+| `compounders` | `roce > 20 and revenue_cagr_3y > 20 and profit_cagr_3y > 20 and debt_to_equity < 0.5 and cfo_to_profit_3y > 80` |
+| `analyst-consensus` | `analysts >= 8 and analyst_rating <= 1.8` |
+| `sip-consistent` | `beta < 1 and max_drawdown_1y < 25 and roce_min_3y >= 10 and cfo_to_profit_3y >= 80` |
+| `dividend-leaders` | `dividend_yield > 2 and payout_ratio >= 15 and payout_ratio <= 70` |
+
+How the fields are computed:
+
+- **Setups.** `rel_volume` is today's volume over the 3-month daily average
+  (while the market is open, the volume so far); `gap` is today's open
+  against the previous close; `dma50_to_dma200` compares the 50-day and
+  200-day averages of the quote. From a year of daily bars: `golden_cross`
+  (`death_cross`) is true when the 50-day simple average of closes crossed
+  above (below) the 200-day one within the last 5 sessions and is still on
+  that side; `nr7` when the last session's high-low range is narrower than
+  each of the 6 before; `inside_bar` when its high and low lie within the
+  session before's and its range is narrower; `dma200_change_1m` is the
+  200-day average against 21 sessions earlier. These read completed sessions
+  only, so a session in progress never makes a pattern. `max_drawdown_1y` is
+  the largest fall from a peak over 52 weeks of closes, in percent.
+- **Valuation and analysts.** `payout_ratio` is the dividend yield times the
+  trailing P/E (dividends over trailing earnings); `peg` is the trailing P/E
+  over `forward_eps_growth`; `pe_pb` is P/E times P/B. `target_upside`,
+  `analyst_rating` (Yahoo's 1-5 mean, 1 strong buy) and `analysts` are the
+  analysts' figures from Yahoo, not StockWise's view.
+- **Annual statements** are the fiscal years `results --annual` reads (Yahoo,
+  about four years), the latest ended within 18 months and the years in a
+  row. `roce_min_3y` is the lowest ROCE of the last 3; `revenue_cagr_3y` and
+  `profit_cagr_3y` are the 3-year CAGRs of the `results --annual` CAGR row;
+  `revenue_up_years` and `profit_up_years` count the years in a row, to the
+  latest, that rose over the year before; `cfo_to_profit_3y` is operating
+  cash flow over net profit, each summed over 3 years.
+- **Piotroski F-score** (`piotroski`, 0-9): the nine signals of Piotroski
+  (2000) on the last two fiscal years: ROA above zero, operating cash flow
+  above zero, ROA up, cash flow above net profit, debt over assets down (no
+  debt in either year counts as down), current ratio up, no new shares (up to
+  0.5% more is allowed for employee options), gross margin up (the operating
+  margin of both years when gross profit is not reported for both) and asset
+  turnover up. Ratios use year-end total assets. The score is given only when
+  all nine signals have their data; otherwise the stock is counted as missing
+  `piotroski`.
+- **Altman Z** (`altman_z`): the 1968 model, `1.2 X1 + 1.4 X2 + 3.3 X3 + 0.6
+  X4 + 0.999 X5` (working capital, retained earnings, EBIT and revenue over
+  total assets; market cap over total liabilities). Above 2.99 is the safe
+  zone, below 1.81 distress. Only with all five ratios, and none for banks
+  and insurers.
+- **Earnings yield** (`earnings_yield`): EBIT of the latest fiscal year over
+  enterprise value (market cap plus total debt less cash). None for banks
+  and insurers, without debt or cash on the statements, or when the
+  statements are in another currency than the listing (nothing is
+  converted; the same holds for `altman_z`).
+
+**Rankings** (`--rank`, or the `magic-formula` and `quality-value` presets):
+each factor ranks the matches that have every factor (1 for the best value,
+equal values share the better rank), the ranks add up, and the lowest total
+comes first; equal totals share a place and keep market-cap order. Matches
+without a factor are left out of the ranking and counted. `magic-formula`
+(Greenblatt) adds the ranks of `earnings_yield` and `roce` (ROCE stands in
+for his return on capital); `quality-value` adds the ranks of `roce`, `roe`
+and `earnings_yield` (highest first) and `pb` (lowest first). `--rank`
+replaces `--sort`, works with queries, saved screens and the query presets,
+and the table gains a `#` column.
+
+Not offered, because StockWise has no data for them: relative-strength
+ranks (`high-rs`, CANSLIM), time-of-day volume, pocket pivots, Bollinger
+squeezes, 5-10 year statement histories, dividend history, streaks and cash
+cover, institutional or promoter holding trends, and an ETF screener (ETF
+expense ratios, assets and holdings are not in the data StockWise reads;
+`mf screen equity etf -s ter` ranks Indian ETFs by expense ratio).
 
 ## Funds & F&O
 
@@ -2047,8 +2157,8 @@ stockwise mf screen flexi cap -s ter --json | jq '.[] | {name, ter, return_3y}'
 | `returns` | `{symbol, currency, price, returns: [{period, label, start_price, end_price, return_percent, annualized_percent, growth_of_100000}]}` — `annualized_percent` is `null` for spans under a year | period |
 | `movers` | `{gainers: [row], losers: [row]}`, row = `{side, rank, symbol, price, change_percent, volume, currency, cap_tier}` | stock, gainers then losers |
 | `sectors` | `[{sector, symbol, price, change_percent, currency}]`, best first | sector |
-| `screen` (preset) | `[{symbol, name, price, change_percent, pe, market_cap, dividend_yield, currency, cap_tier}]` | match |
-| `screen` (query or saved screen) | `[{symbol, name, currency, cap_tier, market_cap, price, day_change, pe, forward_pe, pb, mcap, dividend_yield, eps, forward_eps_growth, from_52w_high, from_52w_low, above_50dma, above_200dma, volume, avg_volume, roe, debt_to_equity, profit_margin, revenue_growth, earnings_growth, current_ratio, beta, rsi, change_52w, roce}]` — each field in its `screen --fields` unit (percent, ₹ crore or millions for `mcap`, a ratio for `debt_to_equity`), `null` when the stock lacks it or the screen did not fetch it; how many stocks were left out for missing data goes to stderr | match |
+| `screen` (classic preset) | `[{symbol, name, price, change_percent, pe, market_cap, dividend_yield, currency, cap_tier}]` | match |
+| `screen` (query, query preset or saved screen) | `[{symbol, name, currency, cap_tier, market_cap, price, day_change, pe, forward_pe, pb, mcap, dividend_yield, eps, forward_eps_growth, from_52w_high, from_52w_low, above_50dma, above_200dma, volume, avg_volume, roe, debt_to_equity, profit_margin, revenue_growth, earnings_growth, current_ratio, beta, rsi, change_52w, roce, rel_volume, gap, dma50_to_dma200, payout_ratio, peg, pe_pb, target_upside, analyst_rating, analysts, golden_cross, death_cross, nr7, inside_bar, dma200_change_1m, max_drawdown_1y, roce_min_3y, revenue_cagr_3y, profit_cagr_3y, revenue_up_years, profit_up_years, cfo_to_profit_3y, piotroski, altman_z, earnings_yield}]` — each field in its `screen --fields` unit (percent, ₹ crore or millions for `mcap`, a ratio for `debt_to_equity`), `null` when the stock lacks it or the screen did not fetch it; how many stocks were left out for missing data goes to stderr. A ranked screen (`--rank`, `magic-formula`, `quality-value`) starts each row with `rank` (1 is first; equal totals share it), `rank_score` (the sum of the factor ranks) and `framework` | match |
 | `screen --fields` | `[{name, kind, unit, source, description, aliases}]` — `kind` is `number` or `flag`; `source` is `quote`, `fundamentals`, `history` or `annual` | field |
 | `dividends` | `{symbol, currency, price, pays_dividend, dividend_yield_percent, annual_dividend_per_share, income: [{invested, shares, annual_income, monthly_income}], drip: [{year, shares, growth_percent}]}` | — |
 | `backtest` | `{symbol, currency, strategy, period, interval, bars, start, end, fill, capital, start_value, end_value, total_return_percent, cagr_percent, max_drawdown_percent, sharpe, sortino, exposure_percent, trade_count, win_rate_percent, avg_win_percent, avg_loss_percent, profit_factor, costs_paid, gross_return_percent, buy_hold_return_percent, alpha_percent, skipped_entries, costs, cost_model, rules, trades: [trade], equity: [{date, value}]}` — returns are after costs except `gross_return_percent`; `portfolio` and `walkforward` shapes are in [backtesting.md](backtesting.md#json-output). trade = `{symbol, entry_date, exit_date, qty, entry_price, exit_price, gross_pnl, costs, net_pnl, pnl_percent, bars_held, exit_reason}` | trade (every form) |

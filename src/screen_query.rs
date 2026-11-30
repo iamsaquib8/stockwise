@@ -23,8 +23,16 @@
 //! only when every field the query uses is present and the query holds. A
 //! row that lacks one is left out and counted as missing data, unless the
 //! fields it has already rule it out. Nothing is guessed.
+//!
+//! Presets are named queries ([`QUERY_PRESETS`]: technical setups, quant
+//! frameworks, investor screens), next to the five classic ones. A
+//! [`Framework`] (`--rank magic-formula`) ranks the matches of a query by
+//! several fields at once. [`frameworks`] computes the technical and annual
+//! fields. A screen is a filter over reported data, never a recommendation.
 
-use crate::api::Quote;
+pub mod frameworks;
+
+use crate::api::{DatedBar, Quote};
 use crate::market::Market;
 use crate::output::CsvRow;
 use chrono::NaiveDate;
@@ -139,6 +147,30 @@ pub enum Field {
     Rsi,
     Change52w,
     Roce,
+    RelVolume,
+    Gap,
+    Dma50ToDma200,
+    PayoutRatio,
+    Peg,
+    PePb,
+    TargetUpside,
+    AnalystRating,
+    Analysts,
+    GoldenCross,
+    DeathCross,
+    Nr7,
+    InsideBar,
+    Dma200Change1m,
+    MaxDrawdown1y,
+    RoceMin3y,
+    RevenueCagr3y,
+    ProfitCagr3y,
+    RevenueUpYears,
+    ProfitUpYears,
+    CfoToProfit3y,
+    Piotroski,
+    AltmanZ,
+    EarningsYield,
 }
 
 /// One field: its name in a query, unit, source and meaning.
@@ -172,13 +204,13 @@ const fn number(
     }
 }
 
-const fn flag(field: Field, name: &'static str, about: &'static str) -> FieldInfo {
+const fn flag(field: Field, name: &'static str, source: Source, about: &'static str) -> FieldInfo {
     FieldInfo {
         field,
         name,
         kind: Kind::Flag,
         unit: "true/false",
-        source: Source::Quote,
+        source,
         style: Style::Flag,
         about,
     }
@@ -280,11 +312,13 @@ pub const FIELDS: &[FieldInfo] = &[
     flag(
         Field::Above50dma,
         "above_50dma",
+        Source::Quote,
         "Price above its 50-day average",
     ),
     flag(
         Field::Above200dma,
         "above_200dma",
+        Source::Quote,
         "Price above its 200-day average",
     ),
     number(
@@ -383,6 +417,190 @@ pub const FIELDS: &[FieldInfo] = &[
         Style::Percent,
         "Return on capital employed, latest fiscal year (EBIT over total assets less current liabilities)",
     ),
+    number(
+        Field::RelVolume,
+        "rel_volume",
+        "x",
+        Source::Quote,
+        Style::Ratio,
+        "Shares traded today over the 3-month daily average (a session in progress counts what has traded so far)",
+    ),
+    number(
+        Field::Gap,
+        "gap",
+        "%",
+        Source::Quote,
+        Style::Percent,
+        "Today's open against the previous close",
+    ),
+    number(
+        Field::Dma50ToDma200,
+        "dma50_to_dma200",
+        "%",
+        Source::Quote,
+        Style::Percent,
+        "50-day average against the 200-day average (above 0 when the 50-day is higher)",
+    ),
+    number(
+        Field::PayoutRatio,
+        "payout_ratio",
+        "%",
+        Source::Quote,
+        Style::Percent,
+        "Dividend yield times trailing P/E: the share of trailing earnings paid as dividends",
+    ),
+    number(
+        Field::Peg,
+        "peg",
+        "x",
+        Source::Quote,
+        Style::Ratio,
+        "Trailing P/E over forward_eps_growth (both above zero)",
+    ),
+    number(
+        Field::PePb,
+        "pe_pb",
+        "x",
+        Source::Quote,
+        Style::Ratio,
+        "P/E times P/B (Graham's ceiling is 22.5)",
+    ),
+    number(
+        Field::TargetUpside,
+        "target_upside",
+        "%",
+        Source::Fundamentals,
+        Style::Percent,
+        "Analysts' mean price target against the price (their view, not StockWise's)",
+    ),
+    number(
+        Field::AnalystRating,
+        "analyst_rating",
+        "1-5, 1 = strong buy",
+        Source::Fundamentals,
+        Style::Ratio,
+        "Analysts' mean recommendation on Yahoo's scale: 1 strong buy, 3 hold, 5 sell",
+    ),
+    number(
+        Field::Analysts,
+        "analysts",
+        "analysts",
+        Source::Fundamentals,
+        Style::Whole,
+        "Analysts behind the rating and the price target",
+    ),
+    flag(
+        Field::GoldenCross,
+        "golden_cross",
+        Source::History,
+        "The 50-day average crossed above the 200-day in the last 5 completed sessions and is still above",
+    ),
+    flag(
+        Field::DeathCross,
+        "death_cross",
+        Source::History,
+        "The 50-day average crossed below the 200-day in the last 5 completed sessions and is still below",
+    ),
+    flag(
+        Field::Nr7,
+        "nr7",
+        Source::History,
+        "The last completed session's high-low range is narrower than each of the 6 before it",
+    ),
+    flag(
+        Field::InsideBar,
+        "inside_bar",
+        Source::History,
+        "The last completed session's high and low lie within the session before's",
+    ),
+    number(
+        Field::Dma200Change1m,
+        "dma200_change_1m",
+        "%",
+        Source::History,
+        Style::Percent,
+        "200-day average of completed sessions against 21 sessions before (above 0 while it rises)",
+    ),
+    number(
+        Field::MaxDrawdown1y,
+        "max_drawdown_1y",
+        "%",
+        Source::History,
+        Style::Percent,
+        "Largest fall from a peak over 52 weeks of daily closes (25 = fell a quarter)",
+    ),
+    number(
+        Field::RoceMin3y,
+        "roce_min_3y",
+        "%",
+        Source::Annual,
+        Style::Percent,
+        "Lowest ROCE of the last 3 fiscal years (each as `roce`)",
+    ),
+    number(
+        Field::RevenueCagr3y,
+        "revenue_cagr_3y",
+        "%",
+        Source::Annual,
+        Style::Percent,
+        "Revenue growth a year over 3 fiscal years (CAGR, as `results --annual`)",
+    ),
+    number(
+        Field::ProfitCagr3y,
+        "profit_cagr_3y",
+        "%",
+        Source::Annual,
+        Style::Percent,
+        "Net-profit growth a year over 3 fiscal years (CAGR; both ends above zero)",
+    ),
+    number(
+        Field::RevenueUpYears,
+        "revenue_up_years",
+        "years",
+        Source::Annual,
+        Style::Whole,
+        "Fiscal years in a row, to the latest, with revenue above the year before (statements reach about 4 years)",
+    ),
+    number(
+        Field::ProfitUpYears,
+        "profit_up_years",
+        "years",
+        Source::Annual,
+        Style::Whole,
+        "Fiscal years in a row, to the latest, with net profit above the year before",
+    ),
+    number(
+        Field::CfoToProfit3y,
+        "cfo_to_profit_3y",
+        "%",
+        Source::Annual,
+        Style::Percent,
+        "Operating cash flow over net profit, each summed over the last 3 fiscal years",
+    ),
+    number(
+        Field::Piotroski,
+        "piotroski",
+        "0-9",
+        Source::Annual,
+        Style::Whole,
+        "Piotroski F-score of the last 2 fiscal years; only when all 9 signals have their data",
+    ),
+    number(
+        Field::AltmanZ,
+        "altman_z",
+        "score",
+        Source::Annual,
+        Style::Ratio,
+        "Altman Z (1968) of the latest fiscal year: above 2.99 safe, below 1.81 distress; none for banks and insurers",
+    ),
+    number(
+        Field::EarningsYield,
+        "earnings_yield",
+        "%",
+        Source::Annual,
+        Style::Percent,
+        "EBIT of the latest fiscal year over enterprise value (market cap plus debt less cash); none for banks and insurers",
+    ),
 ];
 
 const FIELD_COUNT: usize = FIELDS.len();
@@ -392,12 +610,16 @@ const ALIASES: &[(&str, Field)] = &[
     ("market_cap", Field::Mcap),
     ("de", Field::DebtToEquity),
     ("div_yield", Field::DividendYield),
+    ("rvol", Field::RelVolume),
+    ("f_score", Field::Piotroski),
 ];
 
 /// Words with a meaning of their own; never a field or a saved screen's name.
 const KEYWORDS: &[&str] = &["and", "or", "not", "true", "false"];
 
-/// The preset screens (`screen growth`), which a saved screen can't shadow.
+/// The five classic preset screens (`screen growth`), which keep their own
+/// output; the query presets are [`QUERY_PRESETS`]. A saved screen can
+/// shadow neither.
 pub const PRESETS: &[&str] = crate::market::SCREENER_CATEGORIES;
 
 impl Field {
@@ -517,9 +739,17 @@ impl Value {
 
 /// The fields of one stock in their query units; `None` where the data is
 /// missing or not fetched.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     values: [Option<Value>; FIELD_COUNT],
+}
+
+impl Default for Row {
+    fn default() -> Row {
+        Row {
+            values: [None; FIELD_COUNT],
+        }
+    }
 }
 
 /// Days of slack at the start of a "1y" history: the first session of the
@@ -583,6 +813,51 @@ impl Row {
         self.set_num(EarningsGrowth, pct(q.earnings_quarterly_growth));
         self.set_num(CurrentRatio, q.current_ratio);
         self.set_num(Beta, q.beta);
+        let ratio = |a: Option<f64>, b: Option<f64>| match (a, pos(b)) {
+            (Some(a), Some(b)) => Some(a / b),
+            _ => None,
+        };
+        let change = |a: Option<f64>, b: Option<f64>| ratio(pos(a), b).map(|r| (r - 1.0) * 100.0);
+        let pe = pos(q.trailing_pe);
+        self.set_num(
+            RelVolume,
+            ratio(
+                q.regular_market_volume.map(|v| v as f64),
+                q.average_daily_volume_3_month.map(|v| v as f64),
+            ),
+        );
+        self.set_num(
+            Gap,
+            change(q.regular_market_open, q.regular_market_previous_close),
+        );
+        self.set_num(
+            Dma50ToDma200,
+            change(q.fifty_day_average, q.two_hundred_day_average),
+        );
+        self.set_num(
+            PayoutRatio,
+            match (q.dividend_yield_fraction(), pe) {
+                (Some(y), Some(pe)) if y >= 0.0 => Some(y * pe * 100.0),
+                _ => None,
+            },
+        );
+        let growth = match self.get(ForwardEpsGrowth) {
+            Some(Value::Num(g)) => Some(g),
+            _ => None,
+        };
+        self.set_num(Peg, ratio(pe, growth));
+        self.set_num(PePb, pe.zip(pos(q.price_to_book)).map(|(a, b)| a * b));
+        self.set_num(TargetUpside, change(q.target_mean_price, price));
+        self.set_num(
+            AnalystRating,
+            q.recommendation_mean.filter(|r| (1.0..=5.0).contains(r)),
+        );
+        self.set_num(
+            Analysts,
+            q.number_of_analyst_opinions
+                .filter(|n| *n > 0)
+                .map(f64::from),
+        );
     }
 
     /// RSI and the 52-week change from about a year of dated daily closes,
@@ -591,6 +866,59 @@ impl Row {
         let closes: Vec<f64> = dated.iter().map(|(_, c)| *c).collect();
         self.set_num(Field::Rsi, crate::technical::rsi(&closes, RSI_PERIOD));
         self.set_num(Field::Change52w, change_over_year(dated));
+    }
+
+    /// Every history field from about a year of daily bars (oldest first),
+    /// of which the first `completed` are sessions that are over. RSI, the
+    /// 52-week change and the drawdown read every close, as the price does;
+    /// the crosses, NR7, the inside bar and the 200-day slope read completed
+    /// sessions only, so a session in progress never makes a pattern.
+    pub fn fill_from_bars(&mut self, bars: &[DatedBar], completed: usize) {
+        use frameworks as fw;
+        let dated: Vec<(NaiveDate, f64)> = bars.iter().map(|b| (b.date, b.close)).collect();
+        self.fill_from_closes(&dated);
+        self.set_num(Field::MaxDrawdown1y, fw::max_drawdown_year(&dated));
+        let done = &bars[..completed.min(bars.len())];
+        let closes: Vec<f64> = done.iter().map(|b| b.close).collect();
+        self.set_flag(Field::GoldenCross, fw::dma_cross(&closes, true));
+        self.set_flag(Field::DeathCross, fw::dma_cross(&closes, false));
+        self.set_flag(Field::Nr7, fw::nr7(done));
+        self.set_flag(Field::InsideBar, fw::inside_bar(done));
+        self.set_num(Field::Dma200Change1m, fw::dma200_change(&closes));
+    }
+
+    /// Every annual field from the fiscal years of `annual` (oldest first,
+    /// as `results --annual` reads them): ROCE as before, then the
+    /// multi-year fields and the frameworks of [`frameworks`].
+    pub fn fill_from_annual(
+        &mut self,
+        annual: &[crate::results::ResultPeriod],
+        cx: &frameworks::AnnualCtx<'_>,
+    ) {
+        use frameworks as fw;
+        let today = cx.today;
+        self.set_num(
+            Field::Roce,
+            crate::results::latest_annual_roce(annual, today),
+        );
+        self.set_num(Field::RoceMin3y, fw::roce_min(annual, 3, today));
+        let (revenue, profit) = fw::cagr_3y(annual, today);
+        self.set_num(Field::RevenueCagr3y, revenue);
+        self.set_num(Field::ProfitCagr3y, profit);
+        self.set_num(
+            Field::RevenueUpYears,
+            fw::up_years(annual, today, |p| p.revenue),
+        );
+        self.set_num(Field::ProfitUpYears, fw::up_years(annual, today, |p| p.pat));
+        self.set_num(Field::CfoToProfit3y, fw::cfo_to_profit(annual, 3, today));
+        self.set_num(
+            Field::Piotroski,
+            fw::piotroski(annual, today)
+                .and_then(|p| p.score())
+                .map(f64::from),
+        );
+        self.set_num(Field::AltmanZ, fw::altman_z(annual, cx));
+        self.set_num(Field::EarningsYield, fw::earnings_yield(annual, cx));
     }
 
     pub fn get(&self, field: Field) -> Option<Value> {
@@ -604,6 +932,11 @@ impl Row {
         self.values[field as usize] = value
             .filter(|x| x.is_finite())
             .map(|x| Value::Num(crate::output::round(x, 4)));
+    }
+
+    /// Set a flag field.
+    pub fn set_flag(&mut self, field: Field, value: Option<bool>) {
+        self.values[field as usize] = value.map(Value::Flag);
     }
 }
 
@@ -1444,14 +1777,416 @@ pub fn run(query: &Query, rows: &[Row], sort: Sort, limit: Option<usize>) -> Out
 }
 
 // ───────────────────────────────────────────────────────────────
+// Ranking frameworks
+// ───────────────────────────────────────────────────────────────
+
+/// A published ranking rule (`screen --rank`): each factor ranks the
+/// matches, the ranks add up, and the lowest total ranks first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Framework {
+    /// Greenblatt's Magic Formula: rank of earnings_yield plus rank of roce
+    MagicFormula,
+    /// Quality and value: ranks of roce, roe and earnings_yield (highest first) and pb (lowest first)
+    QualityValue,
+}
+
+/// One ranking factor: a number field, and which end is best.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Factor {
+    pub field: Field,
+    pub higher_is_better: bool,
+}
+
+const fn best_high(field: Field) -> Factor {
+    Factor {
+        field,
+        higher_is_better: true,
+    }
+}
+
+impl Framework {
+    pub fn name(self) -> &'static str {
+        match self {
+            Framework::MagicFormula => "magic-formula",
+            Framework::QualityValue => "quality-value",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Framework::MagicFormula => "Magic Formula (Greenblatt)",
+            Framework::QualityValue => "Quality and value composite",
+        }
+    }
+
+    pub fn factors(self) -> &'static [Factor] {
+        const MAGIC_FORMULA: &[Factor] = &[best_high(Field::EarningsYield), best_high(Field::Roce)];
+        const QUALITY_VALUE: &[Factor] = &[
+            best_high(Field::Roce),
+            best_high(Field::Roe),
+            best_high(Field::EarningsYield),
+            Factor {
+                field: Field::Pb,
+                higher_is_better: false,
+            },
+        ];
+        match self {
+            Framework::MagicFormula => MAGIC_FORMULA,
+            Framework::QualityValue => QUALITY_VALUE,
+        }
+    }
+
+    /// The rule in words: `rank of earnings_yield (highest first) + rank of
+    /// roce (highest first)`.
+    pub fn rule(self) -> String {
+        let parts: Vec<String> = self
+            .factors()
+            .iter()
+            .map(|f| {
+                format!(
+                    "rank of {} ({} first)",
+                    f.field.name(),
+                    if f.higher_is_better {
+                        "highest"
+                    } else {
+                        "lowest"
+                    }
+                )
+            })
+            .collect();
+        parts.join(" + ")
+    }
+}
+
+/// A match's place in a ranking: `position` 1 is the best, tied totals
+/// share a position; `score` is the sum of the factor ranks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rank {
+    pub position: usize,
+    pub score: usize,
+}
+
+/// Rank the rows of `idx` by `fw`. Each factor ranks the rows that have
+/// every factor (1 for the best value; equal values share the better rank),
+/// the ranks add up and the lowest total comes first; equal totals keep the
+/// order of `idx`. Returns the ranked rows, and the rows left out for
+/// lacking a factor.
+pub fn rank(rows: &[Row], idx: &[usize], fw: Framework) -> (Vec<(usize, Rank)>, Vec<usize>) {
+    let factors = fw.factors();
+    let mut have: Vec<(usize, Vec<f64>)> = Vec::new();
+    let mut lack = Vec::new();
+    for &i in idx {
+        let values: Option<Vec<f64>> = factors
+            .iter()
+            .map(|f| match rows[i].get(f.field) {
+                Some(Value::Num(x)) => Some(x),
+                _ => None,
+            })
+            .collect();
+        match values {
+            Some(v) => have.push((i, v)),
+            None => lack.push(i),
+        }
+    }
+    let mut score = vec![0usize; have.len()];
+    for (j, f) in factors.iter().enumerate() {
+        let better = |a: f64, b: f64| {
+            if f.higher_is_better { a > b } else { a < b }
+        };
+        let mut sorted: Vec<f64> = have.iter().map(|(_, v)| v[j]).collect();
+        sorted.sort_by(|a, b| {
+            if f.higher_is_better {
+                b.total_cmp(a)
+            } else {
+                a.total_cmp(b)
+            }
+        });
+        for (k, (_, v)) in have.iter().enumerate() {
+            score[k] += 1 + sorted.partition_point(|w| better(*w, v[j]));
+        }
+    }
+    let mut order: Vec<usize> = (0..have.len()).collect();
+    order.sort_by_key(|&k| score[k]);
+    let mut totals = score.clone();
+    totals.sort_unstable();
+    let ranked = order
+        .into_iter()
+        .map(|k| {
+            let position = 1 + totals.partition_point(|t| *t < score[k]);
+            (
+                have[k].0,
+                Rank {
+                    position,
+                    score: score[k],
+                },
+            )
+        })
+        .collect();
+    (ranked, lack)
+}
+
+/// What a ranked query made of a scan: the matches in rank order, cut to
+/// the limit, with their ranks. Matches without every factor are left out
+/// and counted with the missing data.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RankedOutcome {
+    pub outcome: Outcome,
+    /// The rank of each of `outcome.matches`.
+    pub ranks: Vec<Rank>,
+}
+
+/// Judge every row, rank the matches by `fw` (ties in market-cap order) and
+/// keep the first `limit`.
+pub fn run_ranked(
+    query: &Query,
+    rows: &[Row],
+    fw: Framework,
+    limit: Option<usize>,
+) -> RankedOutcome {
+    let base = run(query, rows, Sort::BY_MCAP, None);
+    let (mut ranked, lack) = rank(rows, &base.matches, fw);
+    let mut by_field: BTreeMap<Field, usize> = base.missing_by_field.into_iter().collect();
+    for &i in &lack {
+        for f in fw.factors() {
+            if rows[i].get(f.field).is_none() {
+                *by_field.entry(f.field).or_default() += 1;
+            }
+        }
+    }
+    let total = ranked.len();
+    if let Some(n) = limit {
+        ranked.truncate(n);
+    }
+    let mut missing_by_field: Vec<(Field, usize)> = by_field.into_iter().collect();
+    missing_by_field.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    RankedOutcome {
+        outcome: Outcome {
+            matches: ranked.iter().map(|(i, _)| *i).collect(),
+            total,
+            missing: base.missing + lack.len(),
+            missing_by_field,
+        },
+        ranks: ranked.iter().map(|(_, r)| *r).collect(),
+    }
+}
+
+// ───────────────────────────────────────────────────────────────
 // Presets, saved screens and the command-line argument
 // ───────────────────────────────────────────────────────────────
+
+/// What every screen preset, framework and ranking is: a filter over
+/// reported data, never a call to buy or sell.
+pub const DISCLAIMER: &str = "A screen filters and ranks reported data; a match is not a \
+     recommendation to buy or sell. StockWise is not a SEBI-registered investment adviser or \
+     research analyst; losses are possible (DISCLAIMER.md).";
+
+/// A built-in screen that is a query: its rule is the query, printed with
+/// the results, over the same fields a typed query uses.
+#[derive(Debug)]
+pub struct Preset {
+    pub name: &'static str,
+    /// `technical`, `framework` or `investor`.
+    pub group: &'static str,
+    pub query: &'static str,
+    /// The ranking the preset applies unless `--sort` or `--rank` is given.
+    pub rank: Option<Framework>,
+    /// What the rule means and what it leaves out for lack of data.
+    pub about: &'static str,
+}
+
+const fn preset(
+    name: &'static str,
+    group: &'static str,
+    query: &'static str,
+    about: &'static str,
+) -> Preset {
+    Preset {
+        name,
+        group,
+        query,
+        rank: None,
+        about,
+    }
+}
+
+/// The query presets, after the five classic ones of [`PRESETS`].
+pub const QUERY_PRESETS: &[Preset] = &[
+    preset(
+        "volume-shocker",
+        "technical",
+        "rel_volume >= 2.5 and (day_change >= 2 or day_change <= -2)",
+        "Volume of 2.5x the 3-month average with a move of 2% either way; while the market \
+         is open the volume so far counts",
+    ),
+    preset(
+        "52w-breakout",
+        "technical",
+        "from_52w_high >= -2 and rel_volume >= 1.5",
+        "Within 2% of the 52-week high on 1.5x the average volume",
+    ),
+    preset(
+        "near-52w-low",
+        "technical",
+        "from_52w_low <= 5",
+        "Within 5% of the 52-week low",
+    ),
+    preset(
+        "golden-cross",
+        "technical",
+        "golden_cross",
+        "The 50-day average crossed above the 200-day in the last 5 completed sessions",
+    ),
+    preset(
+        "death-cross",
+        "technical",
+        "death_cross",
+        "The 50-day average crossed below the 200-day in the last 5 completed sessions",
+    ),
+    preset(
+        "stage2-trend",
+        "technical",
+        "above_50dma and dma50_to_dma200 > 0 and dma200_change_1m > 0 and from_52w_low >= 30 \
+         and from_52w_high >= -25",
+        "A stage-2 trend template after Minervini: price over the 50-day average, the 50-day \
+         over a rising 200-day, 30% above the 52-week low and within 25% of the high (no \
+         150-day average or relative-strength rank)",
+    ),
+    preset(
+        "rsi-oversold",
+        "technical",
+        "rsi < 30",
+        "RSI (14) of daily closes under 30",
+    ),
+    preset(
+        "rsi-overbought",
+        "technical",
+        "rsi > 70",
+        "RSI (14) of daily closes over 70",
+    ),
+    preset(
+        "nr7-inside-bar",
+        "technical",
+        "nr7 and inside_bar",
+        "Volatility contraction: the narrowest range of 7 completed sessions, inside the \
+         session before",
+    ),
+    preset(
+        "gap-up",
+        "technical",
+        "gap >= 2",
+        "Opened 2% or more above the previous close",
+    ),
+    preset(
+        "gap-down",
+        "technical",
+        "gap <= -2",
+        "Opened 2% or more below the previous close",
+    ),
+    Preset {
+        rank: Some(Framework::MagicFormula),
+        ..preset(
+            "magic-formula",
+            "framework",
+            "pe > 0 and earnings_yield > 0 and roce > 0",
+            "Greenblatt's Magic Formula: profitable stocks ranked by earnings yield (EBIT over \
+             enterprise value) plus return on capital (ROCE); banks and insurers have no \
+             earnings yield",
+        )
+    },
+    Preset {
+        rank: Some(Framework::QualityValue),
+        ..preset(
+            "quality-value",
+            "framework",
+            "pb > 0 and roe > 0 and roce > 0 and earnings_yield > 0",
+            "Quality (ROCE, ROE) and value (earnings yield, low P/B) ranked together",
+        )
+    },
+    preset(
+        "piotroski-strong",
+        "framework",
+        "piotroski >= 8 and altman_z > 2.99",
+        "Piotroski F-score of 8 or 9 (of 9) and an Altman Z in the safe zone",
+    ),
+    preset(
+        "quality-moat",
+        "framework",
+        "roe >= 15 and roce_min_3y >= 15 and debt_to_equity < 0.5",
+        "Buffett-inspired quality: ROE of 15%+, ROCE of 15%+ in each of the last 3 fiscal \
+         years, debt under half of equity (no free-cash-flow or margin-stability test)",
+    ),
+    preset(
+        "garp",
+        "framework",
+        "peg > 0 and peg <= 1.2 and forward_eps_growth >= 15 and forward_eps_growth <= 40 \
+         and debt_to_equity < 0.8",
+        "Lynch-inspired growth at a reasonable price: PEG of 1.2 or less on 15-40% expected \
+         EPS growth, debt under 0.8x equity",
+    ),
+    preset(
+        "graham-value",
+        "framework",
+        "pe > 0 and pe_pb < 22.5 and current_ratio >= 1.5",
+        "Graham's defensive test: P/E times P/B under 22.5 and a current ratio of 1.5+ (no \
+         10-year earnings record: the statements reach about 4 years)",
+    ),
+    preset(
+        "coffee-can",
+        "framework",
+        "revenue_cagr_3y >= 10 and roce_min_3y >= 15",
+        "Revenue growth of 10%+ a year with ROCE of 15%+ in each year, over the 3 fiscal \
+         years the statements reach (the original asks for 10)",
+    ),
+    preset(
+        "compounders",
+        "investor",
+        "roce > 20 and revenue_cagr_3y > 20 and profit_cagr_3y > 20 and debt_to_equity < 0.5 \
+         and cfo_to_profit_3y > 80",
+        "Historical compounder traits, not a forecast: ROCE over 20%, revenue and profit up \
+         20%+ a year for 3 years, debt under half of equity, cash flow behind the profit",
+    ),
+    preset(
+        "analyst-consensus",
+        "investor",
+        "analysts >= 8 and analyst_rating <= 1.8",
+        "Broad coverage (8+ analysts) with a mean rating of 1.8 or better on Yahoo's 1-5 \
+         scale: the analysts' view, not StockWise's",
+    ),
+    preset(
+        "sip-consistent",
+        "investor",
+        "beta < 1 and max_drawdown_1y < 25 and roce_min_3y >= 10 and cfo_to_profit_3y >= 80",
+        "Steadiness facts for long-horizon buyers: beta under 1, a fall under 25% from any \
+         peak in a year, ROCE of 10%+ each of 3 years, cash flow behind the profit (no \
+         multi-year rolling returns: one year of prices is read)",
+    ),
+    preset(
+        "dividend-leaders",
+        "investor",
+        "dividend_yield > 2 and payout_ratio >= 15 and payout_ratio <= 70",
+        "A yield over 2% paid from 15-70% of trailing earnings (no dividend history or \
+         cash-cover test: not in the data)",
+    ),
+];
+
+/// Every preset's name: the classic five, then the query presets.
+pub fn preset_names() -> impl Iterator<Item = &'static str> {
+    PRESETS
+        .iter()
+        .copied()
+        .chain(QUERY_PRESETS.iter().map(|p| p.name))
+}
 
 /// What `stockwise screen ARG` runs.
 #[derive(Clone, Debug)]
 pub enum Spec {
-    /// A built-in preset, by its lower-case name.
+    /// A classic preset, by its lower-case name.
     Preset(&'static str),
+    /// A query preset of [`QUERY_PRESETS`].
+    Builtin {
+        preset: &'static Preset,
+        query: Query,
+    },
     /// A screen saved in config.toml `[screens]`.
     Saved { name: String, query: Query },
     /// A query typed on the command line.
@@ -1472,6 +2207,14 @@ pub fn resolve(arg: &str, saved: &BTreeMap<String, String>) -> Result<Spec, Stri
     if let Some(p) = PRESETS.iter().find(|p| p.eq_ignore_ascii_case(word)) {
         return Ok(Spec::Preset(p));
     }
+    if let Some(p) = QUERY_PRESETS
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(word))
+    {
+        return Query::parse(p.query)
+            .map(|query| Spec::Builtin { preset: p, query })
+            .map_err(|e| format!("preset `{}`: {e}", p.name));
+    }
     if let Some((name, text)) = saved.iter().find(|(n, _)| n.eq_ignore_ascii_case(word)) {
         return Query::parse(text)
             .map(|query| Spec::Saved {
@@ -1484,7 +2227,7 @@ pub fn resolve(arg: &str, saved: &BTreeMap<String, String>) -> Result<Spec, Stri
         Ok(q) => Ok(Spec::Query(q)),
         // One unknown word: as likely a mistyped preset or saved screen.
         Err(_) if is_name(word) && Field::lookup(word).is_none() && !is_keyword(word) => {
-            let mut names: Vec<&str> = PRESETS.to_vec();
+            let mut names: Vec<&str> = preset_names().collect();
             names.extend(saved.keys().map(String::as_str));
             for n in field_names() {
                 names.push(n);
@@ -1503,7 +2246,7 @@ pub fn resolve(arg: &str, saved: &BTreeMap<String, String>) -> Result<Spec, Stri
             Err(format!(
                 "`{word}` is not a preset, a saved screen or a query{hint}. Presets: {}{saved_list}; \
                  a query compares fields, e.g. \"roce > 20 and pe < 25\" (`stockwise screen --fields`)",
-                PRESETS.join(", ")
+                preset_names().collect::<Vec<_>>().join(", ")
             ))
         }
         Err(e) => Err(e.to_string()),
@@ -1530,10 +2273,9 @@ pub fn check_saved(name: &str, query: &str) -> Result<(), String> {
     if !is_name(name) {
         return Err("a screen's name uses letters, digits, `_` and `-` only".into());
     }
-    if PRESETS.iter().any(|p| p.eq_ignore_ascii_case(name)) {
+    if preset_names().any(|p| p.eq_ignore_ascii_case(name)) {
         return Err(format!(
-            "`{name}` is a preset's name ({}); pick another",
-            PRESETS.join(", ")
+            "`{name}` is a preset's name (`stockwise screen --fields` lists them); pick another"
         ));
     }
     if Field::lookup(name).is_some() || is_keyword(name) {
@@ -1572,11 +2314,9 @@ impl Match {
             row: row.clone(),
         }
     }
-}
 
-impl Serialize for Match {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut m = s.serialize_map(Some(5 + FIELD_COUNT))?;
+    /// The identity, then every field, onto a map being serialized.
+    fn entries<M: SerializeMap>(&self, m: &mut M) -> Result<(), M::Error> {
         m.serialize_entry("symbol", &self.symbol)?;
         m.serialize_entry("name", &self.name)?;
         m.serialize_entry("currency", &self.currency)?;
@@ -1589,6 +2329,14 @@ impl Serialize for Match {
                 None => m.serialize_entry(f.name, &Option::<f64>::None)?,
             }
         }
+        Ok(())
+    }
+}
+
+impl Serialize for Match {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut m = s.serialize_map(Some(5 + FIELD_COUNT))?;
+        self.entries(&mut m)?;
         m.end()
     }
 }
@@ -1625,6 +2373,112 @@ impl CsvRow for Match {
         "rsi",
         "change_52w",
         "roce",
+        "rel_volume",
+        "gap",
+        "dma50_to_dma200",
+        "payout_ratio",
+        "peg",
+        "pe_pb",
+        "target_upside",
+        "analyst_rating",
+        "analysts",
+        "golden_cross",
+        "death_cross",
+        "nr7",
+        "inside_bar",
+        "dma200_change_1m",
+        "max_drawdown_1y",
+        "roce_min_3y",
+        "revenue_cagr_3y",
+        "profit_cagr_3y",
+        "revenue_up_years",
+        "profit_up_years",
+        "cfo_to_profit_3y",
+        "piotroski",
+        "altman_z",
+        "earnings_yield",
+    ];
+}
+
+/// A match of a ranked screen (`--rank`): its place and rank total, then
+/// the [`Match`] columns.
+#[derive(Debug)]
+pub struct RankedMatch {
+    pub rank: Rank,
+    pub framework: Framework,
+    pub row: Match,
+}
+
+impl Serialize for RankedMatch {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut m = s.serialize_map(Some(8 + FIELD_COUNT))?;
+        m.serialize_entry("rank", &self.rank.position)?;
+        m.serialize_entry("rank_score", &self.rank.score)?;
+        m.serialize_entry("framework", self.framework.name())?;
+        self.row.entries(&mut m)?;
+        m.end()
+    }
+}
+
+impl CsvRow for RankedMatch {
+    const COLUMNS: &'static [&'static str] = &[
+        "rank",
+        "rank_score",
+        "framework",
+        "symbol",
+        "name",
+        "currency",
+        "cap_tier",
+        "market_cap",
+        "price",
+        "day_change",
+        "pe",
+        "forward_pe",
+        "pb",
+        "mcap",
+        "dividend_yield",
+        "eps",
+        "forward_eps_growth",
+        "from_52w_high",
+        "from_52w_low",
+        "above_50dma",
+        "above_200dma",
+        "volume",
+        "avg_volume",
+        "roe",
+        "debt_to_equity",
+        "profit_margin",
+        "revenue_growth",
+        "earnings_growth",
+        "current_ratio",
+        "beta",
+        "rsi",
+        "change_52w",
+        "roce",
+        "rel_volume",
+        "gap",
+        "dma50_to_dma200",
+        "payout_ratio",
+        "peg",
+        "pe_pb",
+        "target_upside",
+        "analyst_rating",
+        "analysts",
+        "golden_cross",
+        "death_cross",
+        "nr7",
+        "inside_bar",
+        "dma200_change_1m",
+        "max_drawdown_1y",
+        "roce_min_3y",
+        "revenue_cagr_3y",
+        "profit_cagr_3y",
+        "revenue_up_years",
+        "profit_up_years",
+        "cfo_to_profit_3y",
+        "piotroski",
+        "altman_z",
+        "earnings_yield",
     ];
 }
 
