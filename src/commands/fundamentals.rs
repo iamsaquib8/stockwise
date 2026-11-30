@@ -84,6 +84,53 @@ fn print_unified_research_footer(
     }
 }
 
+/// `analyze --json` (shape in docs/commands.md): `r` is `None` when the
+/// research data could not be fetched.
+pub(crate) fn analyze_json(
+    resolved: &str,
+    q: &crate::api::Quote,
+    verdict: Option<&crate::verdict::DecisionVerdict>,
+    r: Option<&crate::research::Research>,
+    cards: &[insights::InsightCard],
+) -> serde_json::Value {
+    let scorecard = r.map(scorecard::generate_scorecard_report);
+    serde_json::json!({
+        "symbol": resolved,
+        "action": verdict.map(|v| &v.action),
+        "quote": market::quote_json(q),
+        "verdict": verdict,
+        "scorecard": scorecard,
+        "insights": cards,
+        "meta": r.map(|r| &r.meta),
+    })
+}
+
+/// `deep --json` (shape in docs/commands.md): `r` is `None` when the research
+/// data could not be fetched; `action` is then a NO CALL.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn deep_json(
+    resolved: &str,
+    period: &str,
+    q: &crate::api::Quote,
+    action: &crate::action::Action,
+    verdict: Option<&crate::verdict::DecisionVerdict>,
+    r: Option<&crate::research::Research>,
+    cards: &[insights::InsightCard],
+    meta: &crate::provenance::Meta,
+) -> serde_json::Value {
+    let scorecard = r.map(scorecard::generate_scorecard_report);
+    serde_json::json!({
+        "symbol": resolved,
+        "action": action,
+        "period": period,
+        "quote": market::quote_json(q),
+        "verdict": verdict,
+        "scorecard": scorecard,
+        "insights": cards,
+        "meta": meta,
+    })
+}
+
 pub async fn cmd_analyze(symbol: &str, market: Market, json: bool) -> Result<()> {
     let resolved = market::resolve_symbol(symbol, market);
     let client = YahooClient::new().await?;
@@ -116,17 +163,13 @@ pub async fn cmd_analyze(symbol: &str, market: Market, json: bool) -> Result<()>
     });
 
     if json {
-        let scorecard = r_opt.as_ref().map(scorecard::generate_scorecard_report);
-        let out = serde_json::json!({
-            "symbol": resolved,
-            "action": verdict.as_ref().map(|v| &v.action),
-            "quote": market::quote_json(q),
-            "verdict": verdict,
-            "scorecard": scorecard,
-            "insights": cards,
-            "meta": r_opt.as_ref().map(|r| &r.meta),
-        });
-        return output::print_json(&out);
+        return output::print_json(&analyze_json(
+            &resolved,
+            q,
+            verdict.as_ref(),
+            r_opt.as_ref(),
+            &cards,
+        ));
     }
 
     let name = q
@@ -1122,18 +1165,16 @@ pub async fn cmd_deep(symbol: &str, period: &str, market: Market, json: bool) ->
         .unwrap_or_else(fallback_action);
 
     if json {
-        let scorecard = r_opt.as_ref().map(scorecard::generate_scorecard_report);
-        let out = serde_json::json!({
-            "symbol": resolved,
-            "action": deep_action,
-            "period": period,
-            "quote": market::quote_json(q),
-            "verdict": deep_verdict,
-            "scorecard": scorecard,
-            "insights": cards,
-            "meta": meta,
-        });
-        return output::print_json(&out);
+        return output::print_json(&deep_json(
+            &resolved,
+            period,
+            q,
+            &deep_action,
+            deep_verdict.as_ref(),
+            r_opt.as_ref(),
+            &cards,
+            &meta,
+        ));
     }
 
     let cur = q.currency.as_deref();
