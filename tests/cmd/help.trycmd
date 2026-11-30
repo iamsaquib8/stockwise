@@ -1,0 +1,149 @@
+`help <group>` for the main command groups: the usage line and the
+subcommand list. The global options after them are elided.
+
+```console
+$ stockwise help portfolio
+Track holdings, lots and P&L (default: show)
+
+Usage: stockwise[EXE] portfolio [OPTIONS]
+       stockwise[EXE] portfolio <COMMAND>
+
+Commands:
+  export             Export lots, sales and dividends as a beancount or hledger journal
+  add                Add a purchase as a new lot
+  sell               Record a sale: oldest lots first (FIFO), realized P&L kept for `tax`
+  lots               A holding's lots, sales and dividends; --lot N fixes or deletes a lot, --undo-sale N puts a sale back
+  actions            Splits, reverse splits, bonuses, demergers/spin-offs, merger fractions, rights issues and dividends since you bought; --apply records them (journalled, --undo takes them back)
+  demerger           Record a demerger or spin-off: PARENT lots keep their dates and part of their cost, new CHILD lots get the rest with the same purchase dates
+  rename             Rename a holding (a new ticker for the same company), keeping lots, sales and dividends
+  return-of-capital  Record a return of capital: cuts the cost of the lots held on the ex-date
+  sync               Compare your lots with a broker's holdings (read-only) and report the drift with suggested fixes; --apply adds missing buys. Without BROKER: the last daily report
+  remove             Remove a holding and its lots without recording a sale
+  restore            List the last 5 saved versions of the portfolio, or bring version N back
+  show               Show holdings with live P&L and XIRR
+  list               List your portfolios (see --portfolio)
+  benchmark          Time-weighted return vs NIFTY 50 / S&P 500: alpha, beta, attribution by holding and sector
+  pme                Public Market Equivalent (Index Twin): mirror exact cash flows into a benchmark index
+  target             Target allocation weights and drift tolerance for rebalancing
+  rebalance          Trades to rebalance your portfolio to targets or equal weight
+  analyze            Dashboard: holdings by market, currency, cap tier and sector, tax terms, risk and observations (readings, not recommendations)
+  review             Rule-based action for every holding, sorted EXIT, TRIM, ADD, HOLD, with reasons, invalidation level, review date, size and tax notes
+  checkup            Scan for readings worth a look in six lenses (concentration, forensic flags, valuation, downside, fees and tax, goals), ranked by the money at stake. Observations, not advice
+  wrap               Year in review: return vs benchmark, winners and laggards, cash flows, diversification and tax readiness. Default: the current Indian FY for a rupee portfolio, else the current calendar year
+  xray               Portfolio X-Ray: look-through overlap, market-cap and sector concentration
+  income             12-month dividend, coupon & passive-income calendar and Yield-on-Cost (YoC)
+  dividends          Alias for `portfolio income`
+  help               Print this message or the help of the given subcommand(s)
+
+Options:
+...
+
+$ stockwise help config
+Your defaults: config file path, effective settings, template (default: show)
+
+Usage: stockwise[EXE] config [OPTIONS] [COMMAND]
+
+Commands:
+  path  Print the config file path (it may not exist yet)
+  show  Effective settings and where each comes from: flag, env, config file, or default
+  init  Write a commented config template to the config file path
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+...
+
+$ stockwise help tax
+Capital-gains tax estimate; `tax export` writes an ITR Schedule CG / Form 8949 CSV
+
+Usage: stockwise[EXE] tax [OPTIONS] <COUNTRY>
+       stockwise[EXE] tax <COMMAND>
+
+Commands:
+  export     Capital-gains schedule of a tax year's sales: ITR Schedule CG / 112A (in) or Form 8949 (us)
+  reconcile  Compare realised gains with a broker's tax P&L (Zerodha, Groww, Upstox; CSV or .xlsx)
+  income     Dividend and interest income with TDS by advance-tax quarter (ITR Schedule OS)
+  foreign    Foreign assets (Schedule FA, calendar year) and foreign tax credit (Form 67)
+  advance    Advance tax quarterly instalment schedule under Section 211 / 234C (India)
+  help       Print this message or the help of the given subcommand(s)
+
+Arguments:
+  <COUNTRY>
+          Possible values:
+          - in: India (STCG/LTCG)
+          - us: United States
+          - uk: United Kingdom
+
+Options:
+...
+
+$ stockwise help networth
+Net worth: your portfolios plus a ledger of cash, deposits, retirement accounts, gold, property and loans
+
+Usage: stockwise[EXE] networth [OPTIONS]
+       stockwise[EXE] networth <COMMAND>
+
+Commands:
+  add     Add an item: a bank balance, deposit, retirement account, gold, property or loan
+  edit    Change an item: its name, amount, rate, dates or notes
+  remove  Remove an item from the ledger
+  list    Every item with its number, terms and value today
+  kinds   The kinds of item, their asset class, currency and default compounding
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+...
+
+$ stockwise help continuity
+Family continuity: where each account is, nominees, red flags and a printable dossier
+
+Usage: stockwise[EXE] continuity [OPTIONS] <COMMAND>
+
+Commands:
+  add        Record an account: institution, masked id, jurisdiction, type, nominee, claim notes
+  edit       Change an account's fields (an empty value clears one)
+  remove     Remove an account's record
+  list       The recorded accounts (default: table)
+  household  Executor, tax adviser and where the backup and its passphrase are kept (no flags: show)
+  check      Red flags: no nominee, holdings no account covers, US estate-tax exposure (exit 1 on a red flag)
+  export     Write a printable dossier with no secrets: accounts, contacts, allocation, restore steps
+  help       Print this message or the help of the given subcommand(s)
+
+Options:
+...
+
+$ stockwise help backup
+Encrypted, portable backup of your data: export to a .swbak file, restore from one
+
+Usage: stockwise[EXE] backup [OPTIONS] <COMMAND>
+
+Commands:
+  export   Write portfolios, goals, watchlist, alerts, notes and config.toml to an encrypted file
+  restore  Check a backup, show what it would change, keep <file>.bak copies, then restore it
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+...
+
+$ stockwise help sim
+Paper-trading simulator — practise without real money
+
+Usage: stockwise[EXE] sim [OPTIONS] [COMMAND]
+
+Commands:
+  start      Start a paper session with the bot's picks
+  status     Live P&L of the open session, after estimated charges
+  settle     Settle open sessions from each day's 5-minute bars (stop or target first?)
+  history    Past sessions, charges paid and a paper-record rating
+  reset      Delete all simulator history (a backup is kept)
+  replay     Historical replay: trade a past market day by day, the future hidden
+  challenge  Goal-based challenges over a replay or live paper sessions
+  profile    Your badges, streaks and best scores
+  card       Shareable card of your last finished run (text, or SVG with --svg)
+  deploy     Paper deployments from `backtest --deploy-paper`: list, show, run, stop, remove
+  drift      A paper deployment's live Sharpe, win rate, drawdown and slippage vs its backtest
+  help       Print this message or the help of the given subcommand(s)
+
+Options:
+...
+
+```

@@ -1,0 +1,30 @@
+{
+  "version": 2,
+  "holdings": [
+    {
+      "symbol": "AAPL",
+      "shares": 6.0,
+      "avg_cost": 150.0,
+      "added_at": "2023-01-10",
+      "lots": [
+        { "qty": 6.0, "price": 150.0, "date": "2023-01-10", "source": "manual" }
+      ]
+    },
+    {
+      "symbol": "TCS.NS",
+      "shares": 6.0,
+      "avg_cost": 3000.0,
+      "added_at": "2024-01-15",
+      "lots": [
+        { "qty": 6.0, "price": 3000.0, "date": "2024-01-15", "source": "manual" }
+      ]
+    }
+  ],
+  "realized": [
+    { "symbol": "AAPL", "qty": 4.0, "buy_date": "2023-01-10", "buy_price": 150.0, "sell_date": "2024-03-15", "sell_price": 172.5, "source": "manual" },
+    { "symbol": "MSFT", "qty": 2.0, "buy_date": "2024-01-02", "buy_price": 370.0, "sell_date": "2024-08-05", "sell_price": 395.0, "source": "manual" },
+    { "symbol": "NVDA", "qty": 10.0, "buy_date": "2024-06-20", "buy_price": 130.0, "sell_date": "2024-09-06", "sell_price": 102.5, "source": "manual" },
+    { "symbol": "TCS.NS", "qty": 4.0, "buy_date": "2024-01-15", "buy_price": 3000.0, "sell_date": "2025-02-10", "sell_price": 3600.0, "source": "manual" },
+    { "symbol": "INFY.NS", "qty": 50.0, "buy_date": "2024-05-02", "buy_price": 1400.0, "sell_date": "2024-12-12", "sell_price": 1950.0, "source": "manual" }
+  ]
+}

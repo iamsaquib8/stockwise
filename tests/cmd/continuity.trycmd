@@ -1,0 +1,165 @@
+Family continuity on the fixture portfolio in `continuity.in/`: record two
+accounts, list them, check them (a missing nominee is a red flag: exit 1)
+and export the dossier. Values are at cost: there are no cached prices.
+
+```console
+$ stockwise continuity list
+
+────────────────────────────────────────────────────────────
+  Family continuity — accounts
+────────────────────────────────────────────────────────────
+  No accounts recorded. Add one:
+  stockwise continuity add zerodha --institution Zerodha --nominee yes --link-portfolio default
+
+
+$ stockwise continuity add zerodha --institution Zerodha --account-id 1234567890 --jurisdiction IN --wrapper demat --nominee yes --link-portfolio default
+
+  ✓ Recorded account zerodha
+  Account id stored as ••••7890: only the last 4 digits are kept.
+  `stockwise continuity check` lists what is still missing.
+
+
+$ stockwise continuity add vanguard --institution Vanguard --jurisdiction US --wrapper brokerage --nominee no
+
+  ✓ Recorded account vanguard
+  `stockwise continuity check` lists what is still missing.
+
+
+$ stockwise continuity list
+
+────────────────────────────────────────────────────────────
+  Family continuity — accounts
+────────────────────────────────────────────────────────────
+  Account          Institution            Id         Where Type         Nominee   Holds
+  zerodha          Zerodha                ••••7890   IN    demat        yes       default
+  vanguard         Vanguard               –          US    brokerage    NO        –
+
+
+$ stockwise continuity list --json
+{
+  "version": 1,
+  "accounts": [
+    {
+      "name": "zerodha",
+      "institution": "Zerodha",
+      "account_masked_id": "••••7890",
+      "jurisdiction": "IN",
+      "wrapper_type": "demat",
+      "nominee_or_beneficiary_registered": true,
+      "portfolio": "default",
+      "updated": "[..]"
+    },
+    {
+      "name": "vanguard",
+      "institution": "Vanguard",
+      "jurisdiction": "US",
+      "wrapper_type": "brokerage",
+      "nominee_or_beneficiary_registered": false,
+      "updated": "[..]"
+    }
+  ]
+}
+
+$ stockwise continuity check
+? 1
+
+────────────────────────────────────────────────────────────
+  Family continuity — check
+────────────────────────────────────────────────────────────
+  ✓ Zerodha (zerodha): nominee or beneficiary registered
+  ✗ Vanguard (vanguard): no nominee or beneficiary registered. Without one, the family usually needs a succession certificate, probate or a court order to claim.
+      fix: register one with Vanguard, then `stockwise continuity edit vanguard --nominee yes`
+  ✓ Portfolio `default`: every holding is linked to an account
+  ✓ US-situated shares worth about USD 900 (valued at cost: no cached prices) are not above the USD 60,000 threshold for non-US persons.
+  · No executor or trusted person named.
+      fix: stockwise continuity household --executor "Name, phone"
+  · No tax adviser or CA contact recorded.
+      fix: stockwise continuity household --tax-adviser "Name, firm, phone"
+  · Where the encrypted backup is kept is not recorded.
+      fix: stockwise continuity household --backup-location "..."
+  · Where the backup passphrase is kept is not recorded.
+      fix: stockwise continuity household --passphrase-location "..."
+
+  US-situated shares (estate tax for non-US persons)
+  ────────────────────────────────────────
+  AAPL           default           USD 900  at cost
+  Total                            USD 900  threshold USD 60,000
+
+  1 problem(s) across 2 account(s).
+
+  Educational information, not legal, tax or estate advice. Nominee, beneficiary and estate-tax rules differ by country and change: confirm them with each institution and a qualified adviser. StockWise is not a SEBI-registered investment adviser or research analyst.
+
+
+  Error: 1 continuity red flag(s); see the report above
+
+
+$ stockwise continuity export -o -
+<!-- stockwise:continuity-dossier v1 -->
+# Family continuity dossier
+
+Prepared on [..] with StockWise [..]. It lists where the investment accounts are, who to contact, and how to restore the encrypted StockWise backup. It holds **no passwords, PINs, API keys, tokens or passphrases**, and account numbers show only their last 4 digits.
+
+## Who to contact
+
+| | |
+|---|---|
+| Executor or trusted person | Not recorded |
+| Tax adviser or CA | Not recorded |
+| Encrypted backup (.swbak) kept at | Not recorded |
+| Backup passphrase kept at (never written here) | Not recorded |
+
+## Accounts
+
+| Account | Institution | Account id | Jurisdiction | Type | Nominee or beneficiary | StockWise data |
+|---|---|---|---|---|---|---|
+| zerodha | Zerodha | ••••7890 | IN | demat | Registered | portfolio default |
+| vanguard | Vanguard | – | US | brokerage | NOT registered | not linked |
+
+### Zerodha (zerodha)
+
+- Contact and claim notes: Not recorded
+- Nominee or beneficiary: Registered
+- Details last updated: [..]
+- Holdings in StockWise: 2
+
+| Currency | Asset class | Holdings | Cost | Approx. value | Share of currency |
+|---|---|---:|---:|---:|---:|
+| INR | Shares | 1 | INR 18,000 | INR 18,000 | 100.0% |
+| USD | Shares | 1 | USD 900 | USD 900 | 100.0% |
+
+### Vanguard (vanguard)
+
+- Contact and claim notes: Not recorded
+- Nominee or beneficiary: NOT registered
+- Details last updated: [..]
+- Holdings in StockWise: none recorded
+
+## Approximate allocation
+
+No prices are cached on this computer, so values are at cost. Amounts in different currencies are not converted or added up.
+
+| Currency | Asset class | Holdings | Cost | Approx. value | Share of currency |
+|---|---|---:|---:|---:|---:|
+| INR | Shares | 1 | INR 18,000 | INR 18,000 | 100.0% |
+| USD | Shares | 1 | USD 900 | USD 900 | 100.0% |
+
+## Checks
+
+- **Red flag:** Vanguard (vanguard): no nominee or beneficiary registered. Without one, the family usually needs a succession certificate, probate or a court order to claim.
+- **Note:** No executor or trusted person named.
+- **Note:** No tax adviser or CA contact recorded.
+- **Note:** Where the encrypted backup is kept is not recorded.
+- **Note:** Where the backup passphrase is kept is not recorded.
+- 3 check(s) passed. Run `stockwise continuity check` for the current state.
+
+## Restore the StockWise data from the backup
+...
+
+$ stockwise continuity export -o dossier.md
+
+  ✓ Wrote the dossier to dossier.md (owner-only)
+  2 account(s), 1 red flag(s). It holds no passwords, keys or tokens; it does list institutions and approximate amounts.
+  Print it, or keep it with your will, and export it again after a change.
+
+
+```

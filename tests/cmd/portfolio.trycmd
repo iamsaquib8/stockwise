@@ -1,0 +1,124 @@
+An empty portfolio (its `--json` outputs keep their full shape; `harvest`
+runs with `-m us`, as for India it first looks up NSE's ETF list), then
+`portfolio add` (with `--force`, which skips the online ticker check; funds
+are never checked), `list`, `remove` and `restore`. None of these reach the
+network.
+
+```console
+$ stockwise portfolio
+
+  Portfolio is empty. Use 'stockwise portfolio add <SYMBOL> <SHARES> <COST>' to add holdings.
+
+$ stockwise portfolio --json
+{
+  "holdings": [],
+  "totals": {
+    "cost_basis": 0.0,
+    "value": 0.0,
+    "pnl": 0.0,
+    "pnl_percent": 0.0,
+    "currency": "INR",
+    "fx_effect": 0.0,
+    "cost_at_today_fx": []
+  },
+  "unpriced": [],
+  "unconverted": [],
+  "notes": [],
+  "warnings": []
+}
+
+$ stockwise watch --json
+[]
+
+$ stockwise harvest -m us --json
+{
+  "country": "us",
+  "currency": "USD",
+  "total_st_loss_harvestable": 0.0,
+  "total_lt_loss_harvestable": 0.0,
+  "estimated_loss_tax_saved": 0.0,
+  "ltcg_exemption_limit": 0.0,
+  "ltcg_exemption_remaining": 0.0,
+  "loss_candidates": [],
+  "gain_harvest_candidates": [],
+  "fifo_blocked": [],
+  "unpriced": [],
+  "other_rules": [],
+  "other_currency": [],
+  "carried_forward": {
+    "short_term": 0.0,
+    "long_term": 0.0
+  },
+  "tax_free_gain_room": 0.0,
+  "notes": []
+}
+
+$ stockwise rebalance --json
+{
+  "total_value": 0.0,
+  "projected_value": 0.0,
+  "currency": "INR",
+  "drift_tolerance": 0.0,
+  "items": [],
+  "mode": "rebalance",
+  "sell_proceeds": 0.0,
+  "buy_cost": 0.0,
+  "costs": 0.0,
+  "net_cash": 0.0,
+  "cash_left": 0.0
+}
+
+$ stockwise portfolio add TCS 10 3000 --date 2024-01-15 --force
+  ✓ Added 10 shares of TCS.NS at ₹3,000.00 (bought 2024-01-15; India, INR)
+
+$ stockwise portfolio add INFY 5 1500 --date 2023-06-01 --force
+  ✓ Added 5 shares of INFY.NS at ₹1,500.00 (bought 2023-06-01; India, INR)
+
+$ stockwise portfolio add MF:120503 100 50 --date 2022-04-01
+  ✓ Added 100 units of MF:120503 at ₹50.00 (bought 2022-04-01)
+
+$ stockwise portfolio list
+
+────────────────────────────────────────────────────────────
+  Portfolios
+────────────────────────────────────────────────────────────
+  * default                3 holdings     3 lots     0 sales  portfolio.json
+
+  Use one with --portfolio NAME (or STOCKWISE_PORTFOLIO=NAME); adding a holding to a new name creates it.
+
+
+$ stockwise portfolio remove INFY
+  ✓ Removed INFY.NS from portfolio
+  The previous version is kept: `stockwise portfolio restore` lists the backups.
+  To record a sale (and its P&L for `tax`), use `stockwise portfolio sell` instead.
+
+$ stockwise portfolio remove NOPE
+? 1
+
+  Error: NOPE.NS is not in your portfolio
+
+
+$ stockwise portfolio list
+
+────────────────────────────────────────────────────────────
+  Portfolios
+────────────────────────────────────────────────────────────
+  * default                2 holdings     2 lots     0 sales  portfolio.json
+
+  Use one with --portfolio NAME (or STOCKWISE_PORTFOLIO=NAME); adding a holding to a new name creates it.
+
+
+$ stockwise portfolio restore
+
+────────────────────────────────────────────────────────────
+  Backups
+────────────────────────────────────────────────────────────
+    # Saved                Holdings  Sales
+    1 [..]            3      0
+    2 [..]            2      0
+    3 [..]            1      0
+
+  `stockwise portfolio restore N` brings one back; the current version becomes backup 1.
+
+
+```

@@ -1,0 +1,33 @@
+{
+  "version": 2,
+  "holdings": [
+    {
+      "symbol": "TCS.NS",
+      "shares": 10.0,
+      "avg_cost": 3000.0,
+      "added_at": "[..]",
+      "lots": [
+        {
+          "qty": 10.0,
+          "price": 3000.0,
+          "date": "2024-01-15",
+          "source": "manual"
+        }
+      ]
+    },
+    {
+      "symbol": "MF:120503",
+      "shares": 100.0,
+      "avg_cost": 50.0,
+      "added_at": "[..]",
+      "lots": [
+        {
+          "qty": 100.0,
+          "price": 50.0,
+          "date": "2022-04-01",
+          "source": "manual"
+        }
+      ]
+    }
+  ]
+}

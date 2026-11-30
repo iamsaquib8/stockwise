@@ -1,0 +1,14 @@
+{
+  "version": 2,
+  "holdings": [
+    {
+      "symbol": "TCS.NS",
+      "shares": 10.0,
+      "avg_cost": 3000.0,
+      "added_at": "2024-01-15",
+      "lots": [
+        { "qty": 10.0, "price": 3000.0, "date": "2024-01-15", "source": "manual" }
+      ]
+    }
+  ]
+}

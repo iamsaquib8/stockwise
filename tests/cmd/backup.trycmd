@@ -1,0 +1,39 @@
+`backup export` and a dry-run `backup restore` (the passphrase from
+`STOCKWISE_BACKUP_PASSPHRASE`), a wrong passphrase and a too-short one.
+
+```console
+$ STOCKWISE_BACKUP_PASSPHRASE=correct-horse-battery stockwise backup export test.swbak
+
+  Data directory: .
+
+  ✓ Backed up 2 file(s) to test.swbak
+    config/config.toml
+    portfolio.json
+
+  Keep the passphrase safe: without it the backup cannot be opened.
+
+$ STOCKWISE_BACKUP_PASSPHRASE=correct-horse-battery stockwise backup restore --dry-run test.swbak
+
+  Data directory: .
+
+  Backup test.swbak holds 2 file(s):
+    same    config.toml
+    same    ./portfolio.json
+
+  0 file(s) would change. Dry run: nothing written.
+
+$ STOCKWISE_BACKUP_PASSPHRASE=wrong-passphrase stockwise backup restore --dry-run test.swbak
+? 1
+
+  Error: Cannot decrypt the backup: the passphrase is wrong, or the file was changed or damaged.
+
+
+$ STOCKWISE_BACKUP_PASSPHRASE=short stockwise backup export short.swbak
+? 1
+
+  Data directory: .
+
+  Error: Use a passphrase of at least 8 characters.
+
+
+```

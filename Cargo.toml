@@ -121,6 +121,12 @@ wasm-plugins = ["dep:wasmi"]
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+# CLI snapshot tests (tests/cli_snapshots.rs over tests/cmd/).
+trycmd = "1.2"
+
+[target.'cfg(unix)'.dev-dependencies]
+# tests/cli_snapshots.rs: an owner-only umask for the scratch directories.
+libc = "0.2"
 
 [profile.test]
 opt-level = 1

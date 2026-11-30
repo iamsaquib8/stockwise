@@ -20,6 +20,8 @@ alerts.json
 alerts.json.*
 watchlist.json
 watchlist.json.*
+# ...except the made-up fixtures of the CLI snapshot tests.
+!tests/cmd/*/portfolio.json
 *.age
 
 # Machine learning model weights & large binary caches

@@ -78,7 +78,8 @@ and fix every warning and broken link it reports.
 - Keep PRs focused: one issue per PR, ideally under about 400 changed lines, with
   `Closes #N` in the description. Split larger work into a series.
 - Review your own diff before asking for review, and never merge with failing CI.
-- Add tests for new behavior — CLI parsing tests live in `src/main.rs`, pure logic tests next to the code.
+- Add tests for new behavior — CLI parsing tests live in `src/main.rs`, pure logic tests next to the code,
+  and output snapshots of offline commands in `tests/cmd/` (see "CLI snapshot tests").
 - Update `docs/` and `README.md`, and add a changelog fragment (see "Changelog entries"), when behavior
   changes.
 - New commands: add the variant to `Commands` and to the `GROUPS` help table in
@@ -98,6 +99,36 @@ and fix every warning and broken link it reports.
 - Anything that can place a live order or GTT must go through `place_live_order`
   in `src/commands/trade.rs` — never call `Broker::place_order` or
   `Broker::gtt_create` directly.
+
+## CLI snapshot tests
+
+`tests/cli_snapshots.rs` runs the real binary over the cases in `tests/cmd/`
+with [trycmd](https://docs.rs/trycmd). Each `<case>.trycmd` file lists
+`$ stockwise ...` commands with their expected output (stdout and stderr
+together) and exit code (`? 1`; none means success). The commands of one file
+run in order in a scratch copy of `<case>.in/` (an empty `config.toml` plus any
+fixtures), which is both the data directory and the config file's folder;
+`<case>.out/` turns that scratch copy on, and any file in it is compared with
+the file the commands left behind.
+
+Only offline commands belong there: every proxy variable points at a local
+port that refuses connections and counts them, and the test fails if any
+command tried to reach the network. Colour, language and time zone are fixed
+and your own `STOCKWISE_*` variables are cleared.
+
+When you change output on purpose, update the snapshots and review the diff
+before committing:
+
+```bash
+TRYCMD=overwrite cargo test --test cli_snapshots
+cargo test --test cli_snapshots -- cli_snapshots trycmd=portfolio   # one case file
+```
+
+In an expected line, `[..]` matches any text and `...` on its own line matches
+any number of lines: use them for today's date, the version and long output
+the case does not test. `[EXE]` stands for `.exe` on Windows (clap's usage
+lines print the binary's file name). Overwriting keeps them where the output
+still matches.
 
 ## Fuzzing
 
