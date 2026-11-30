@@ -55,6 +55,7 @@ src/
     planning.rs      tax export, portfolio benchmark, portfolio pme, goal
     networth.rs      networth report, add / edit / remove / list / kinds
     tax_season.rs    tax reconcile, tax income, tax foreign, tax export --schedule / --audit-pack, tax advance
+    tax_pooled.rs    tax uk, tax ca, tax export uk|ca; the pooled cost of a UK/Canadian sale preview
     holdings.rs      watch, alert, import (Kite, INDmoney, generic CSV and .xlsx, tradebooks), export,
                      wealth, harvest, tax, divcal, pcorr
     imports.rs       Groww / Upstox and CAS (casparser JSON/CSV) imports; the parsers and the
@@ -99,6 +100,7 @@ src/
   corp_actions.rs    Splits and bonuses not yet applied to lots; broker holdings drift
   trade_charges.rs   portfolio add/sell --charges (auto estimate for NSE/BSE delivery trades)
   sellpreview.rs     FIFO lots, tax and LTCG countdown for a sale that is not recorded
+  lot_method.rs      Lot methods for a sale (FIFO, LIFO, HIFO, MinTax) and which countries allow them
   portfolio_analysis.rs  Figures behind portfolio analyze
   checkup.rs, wrap.rs    portfolio checkup lenses; portfolio wrap year in review
   xray.rs            Look-through overlap, asset-class, market-cap and sector split
@@ -113,8 +115,13 @@ src/
   networth.rs        Net-worth ledger (networth.json): kinds and asset classes, exact interest
                      accrual (FD, RD, PPF/EPF, simple), totals with the portfolios
   tax.rs             Capital-gains rules: holding periods, tax years, set-off, cess, sale-date rates,
-                     advance tax and Sec. 234C (India/US/UK)
+                     advance tax and Sec. 234C (India/US/UK/Canada)
   tax_export.rs      ITR Schedule CG / 112A and Form 8949 from realized sales
+  tax_pool.rs        A symbol's purchases and sales rebuilt from the ledger, in one share count,
+                     for the pooling countries
+  tax_uk.rs          UK share identification (same day, 30 days, Section 104 holding), annual
+                     exempt amount and rates by date; SA108 worksheet
+  tax_ca.rs          Canadian adjusted cost base and superficial loss rule; Schedule 3 worksheet
   tax_reconcile.rs   Broker tax P&L parser (Zerodha, Groww, Upstox) and sale-by-sale matcher
   tax_income.rs      Dividends and interest with TDS (Schedule OS)
   tax_foreign.rs     Schedule FA and Form 67

@@ -1473,6 +1473,10 @@ pub(crate) struct HarvestSummary {
     pub(crate) tax_free_gain_room: f64,
     /// Rules to keep in mind when acting on the rows.
     pub(crate) notes: Vec<String>,
+    /// US: the lot method the loss sales follow (`--lot-method` or the
+    /// configured `lot_method`); absent when each losing lot is sold by number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) lot_method: Option<&'static str>,
 }
 
 /// Capital losses brought forward from earlier years (`harvest --carry-st
@@ -1524,8 +1528,20 @@ pub(crate) async fn harvest_summary_with(
     today: chrono::NaiveDate,
     carry: CarriedForward,
 ) -> Result<(HarvestSummary, Valuation)> {
+    harvest_summary_by(src, portfolio, market, today, carry, None).await
+}
+
+/// [`harvest_summary_with`] with a lot method for the US loss sales.
+pub(crate) async fn harvest_summary_by(
+    src: &impl views::DataSource,
+    portfolio: &Portfolio,
+    market: Market,
+    today: chrono::NaiveDate,
+    carry: CarriedForward,
+    method: Option<crate::lot_method::LotMethod>,
+) -> Result<(HarvestSummary, Valuation)> {
     let (portfolio, val, pending) = tax_view(src, portfolio, market).await?;
-    let mut summary = compute_harvest_with(&portfolio, &val, market, today, carry);
+    let mut summary = compute_harvest_by(&portfolio, &val, market, today, carry, method);
     summary.notes.extend(tax_warnings(&pending, &val));
     Ok((summary, val))
 }
@@ -1610,11 +1626,34 @@ pub(crate) fn compute_harvest_with(
     today: chrono::NaiveDate,
     carry: CarriedForward,
 ) -> HarvestSummary {
-    let country = match market {
+    compute_harvest_by(portfolio, val, market, today, carry, None)
+}
+
+/// The country whose rules `harvest` applies in `market`.
+fn harvest_country(market: Market) -> Country {
+    match market {
         Market::Us => Country::Us,
         _ => Country::India,
-    };
-    compute_harvest_in(portfolio, val, country, today, carry)
+    }
+}
+
+/// [`compute_harvest_with`] with a lot method for the US loss sales.
+pub(crate) fn compute_harvest_by(
+    portfolio: &Portfolio,
+    val: &Valuation,
+    market: Market,
+    today: chrono::NaiveDate,
+    carry: CarriedForward,
+    method: Option<crate::lot_method::LotMethod>,
+) -> HarvestSummary {
+    compute_harvest_in_by(
+        portfolio,
+        val,
+        harvest_country(market),
+        today,
+        carry,
+        method,
+    )
 }
 
 /// [`compute_harvest_with`] under `country`'s rules (India or the US), for
@@ -1626,6 +1665,22 @@ pub(crate) fn compute_harvest_in(
     today: chrono::NaiveDate,
     carry: CarriedForward,
 ) -> HarvestSummary {
+    compute_harvest_in_by(portfolio, val, country, today, carry, None)
+}
+
+/// [`compute_harvest_in`] with the US loss sales taking their lots in
+/// `method`'s order ([`crate::lot_method`]): only a loss that order reaches
+/// is shown, as India's first-in, first-out sales are. `None` sells each
+/// losing lot by number (specific identification). India ignores `method`.
+pub(crate) fn compute_harvest_in_by(
+    portfolio: &Portfolio,
+    val: &Valuation,
+    country: Country,
+    today: chrono::NaiveDate,
+    carry: CarriedForward,
+    method: Option<crate::lot_method::LotMethod>,
+) -> HarvestSummary {
+    let method = method.filter(|_| country != Country::India);
     let report = tax_report(country, portfolio, val, today);
     let realized = report.realized.plus(carry.buckets());
     let realized_est = tax::estimate(country, realized);
@@ -1698,11 +1753,21 @@ pub(crate) fn compute_harvest_in(
         // The sale that harvests the most loss. India sells FIFO, so reaching
         // a losing lot means selling every older lot first; the US allows
         // choosing the lots, so only the losing ones are sold.
-        let sale = if country == Country::India {
+        let sale = if country == Country::India || method.is_some() {
+            // The lots in the order the sale takes them: first-in,
+            // first-out in India, the lot method's order in the US.
+            let order: Vec<usize> = match method {
+                Some(m) if country != Country::India => {
+                    crate::lot_method::order(&h.lots, m, today, price, Some(country))
+                }
+                _ => (0..lots.len()).collect(),
+            };
+            let fifo = order.iter().enumerate().all(|(k, i)| k == *i);
             let (mut shares, mut cost, mut st, mut lt) = (0.0, 0.0, 0.0, 0.0);
             let mut best: Option<HarvestSale> = None;
             let mut first_loss: Option<(f64, f64, f64)> = None;
-            for (n, (qty, lot_cost, gain, long)) in lots.iter().enumerate() {
+            for (n, &i) in order.iter().enumerate() {
+                let (qty, lot_cost, gain, long) = &lots[i];
                 shares += qty;
                 cost += lot_cost;
                 if *long {
@@ -1719,11 +1784,12 @@ pub(crate) fn compute_harvest_in(
                         cost,
                         st,
                         lt,
-                        lots: (1..=n + 1).collect(),
+                        lots: order[..=n].iter().map(|i| i + 1).collect(),
                     });
                 }
             }
             if best.is_none()
+                && fifo
                 && let Some((shares_to_sell, net_result, lot_loss)) = first_loss
             {
                 fifo_blocked.push(FifoBlockedRow {
@@ -1790,7 +1856,10 @@ pub(crate) fn compute_harvest_in(
             if country == Country::Us {
                 row.recent_buy = recent_buy(portfolio, h, &lots, today);
                 row.wash_sale_window_end = Some(tax::wash_sale_window_end(today).to_string());
-                let fifo_prefix = sale.lots.iter().enumerate().all(|(i, n)| *n == i + 1);
+                // With a lot method the lots are always named: a plain
+                // `portfolio sell` would follow the configured method.
+                let fifo_prefix =
+                    method.is_none() && sale.lots.iter().enumerate().all(|(i, n)| *n == i + 1);
                 if !fifo_prefix {
                     let list = sale
                         .lots
@@ -1919,11 +1988,16 @@ pub(crate) fn compute_harvest_in(
         );
     }
     if country == Country::Us && !loss_candidates.is_empty() {
-        notes.push(
-            "Losses are sold by lot (specific identification): record each sale with the \
-             `--lots` shown, so the ledger matches what the broker reports."
+        notes.push(match method {
+            Some(m) => format!(
+                "Loss sales take the lots {}: record each sale with the `--lots` shown, \
+                 and tell the broker which lots you sell.",
+                m.describe()
+            ),
+            None => "Losses are sold by lot (specific identification): record each sale \
+                     with the `--lots` shown, so the ledger matches what the broker reports."
                 .to_string(),
-        );
+        });
     }
 
     HarvestSummary {
@@ -1931,11 +2005,13 @@ pub(crate) fn compute_harvest_in(
             Country::India => "in",
             Country::Us => "us",
             Country::Uk => "uk",
+            Country::Ca => "ca",
         },
         currency: match country {
             Country::India => "INR",
             Country::Us => "USD",
             Country::Uk => "GBP",
+            Country::Ca => "CAD",
         },
         total_st_loss_harvestable: round(total_st_loss, 2),
         total_lt_loss_harvestable: round(total_lt_loss, 2),
@@ -1954,10 +2030,28 @@ pub(crate) fn compute_harvest_in(
         unpriced: report.unpriced,
         other_rules,
         other_currency,
+        lot_method: method.map(|m| m.name()),
     }
 }
 
-pub async fn cmd_harvest(market: Market, fmt: Format, carry: CarriedForward) -> Result<()> {
+pub async fn cmd_harvest(
+    market: Market,
+    fmt: Format,
+    carry: CarriedForward,
+    lot_method: Option<crate::lot_method::LotMethod>,
+) -> Result<()> {
+    // India sells first-in, first-out; a US loss sale follows the method
+    // asked for, else the configured one.
+    let country = harvest_country(market);
+    if let Some(why) =
+        lot_method.and_then(|m| crate::lot_method::refusal(m, Some(country), "harvest"))
+    {
+        bail!(why);
+    }
+    let method = match country {
+        Country::Us => lot_method.or_else(crate::lot_method::LotMethod::configured),
+        _ => None,
+    };
     let portfolio = Portfolio::load()?;
     if portfolio.holdings.is_empty() {
         return match fmt {
@@ -1980,8 +2074,15 @@ pub async fn cmd_harvest(market: Market, fmt: Format, carry: CarriedForward) -> 
     }
 
     let today = chrono::Local::now().date_naive();
-    let (summary, val) =
-        harvest_summary_with(&views::LiveSource::new(), &portfolio, market, today, carry).await?;
+    let (summary, val) = harvest_summary_by(
+        &views::LiveSource::new(),
+        &portfolio,
+        market,
+        today,
+        carry,
+        method,
+    )
+    .await?;
 
     match fmt {
         Format::Json => return output::print_json(&summary),
@@ -2709,8 +2810,12 @@ pub(crate) async fn grandfathering_prices(portfolio: &Portfolio) -> tax_export::
 /// everything today would add. Every lot uses its own purchase date.
 pub async fn cmd_tax(country: &str, market: Market, fmt: Format) -> Result<()> {
     let Some(country) = Country::parse(country) else {
-        bail!("Unsupported country '{}'. Use in, us, or uk", country);
+        bail!("Unsupported country '{}'. Use in, us, uk or ca", country);
     };
+    // The UK and Canada pool identical shares rather than match lots.
+    if matches!(country, Country::Uk | Country::Ca) {
+        return super::tax_pooled::cmd_tax_pooled(country, market, fmt).await;
+    }
     let portfolio = Portfolio::load()?;
     let today = chrono::Local::now().date_naive();
     let (year_start, year_end) = country.tax_year(today);
@@ -2948,14 +3053,16 @@ pub async fn cmd_tax(country: &str, market: Market, fmt: Format) -> Result<()> {
         let mut unsupported: Vec<&str> = other_currency
             .iter()
             .filter_map(|s| market::exchange_of(s))
-            .filter(|x| x.info().tax.is_none())
+            .filter(|x| {
+                x.info().tax.is_none() && Country::for_currency(x.info().currency).is_none()
+            })
             .map(|x| x.info().country)
             .collect();
         unsupported.sort_unstable();
         unsupported.dedup();
         if !unsupported.is_empty() {
             println!(
-                "  {} StockWise has no capital-gains rules for {} listings (only India, the US and the UK).",
+                "  {} StockWise has no capital-gains rules for {} listings (only India, the US, the UK and Canada).",
                 "!".yellow(),
                 unsupported.join(", ")
             );
@@ -3016,6 +3123,10 @@ pub async fn cmd_tax(country: &str, market: Market, fmt: Format) -> Result<()> {
         Country::Uk => {
             "ESTIMATE at the 24% higher rate (18% for basic-rate taxpayers). HMRC uses share pooling \
              (Section 104) and the 30-day rule rather than FIFO. Consult an accountant."
+        }
+        Country::Ca => {
+            "ESTIMATE: half of the net gain at the top federal rate (33%), before provincial tax. \
+             The CRA uses the average cost (ACB) of identical shares rather than FIFO. Consult an accountant."
         }
     };
     println!("  {}", caveat.dimmed().italic());

@@ -881,6 +881,7 @@ pub(crate) fn analysis_report(g: &Gathered, _market: Market) -> AnalyzeReport {
                 Country::India => "India",
                 Country::Us => "United States",
                 Country::Uk => "United Kingdom",
+                Country::Ca => "Canada",
             },
             // `tax_report` works in the country's own currency, whatever
             // `--base` says.

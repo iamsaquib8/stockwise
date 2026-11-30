@@ -245,7 +245,12 @@ pub async fn cmd_tax_export(
 ) -> Result<()> {
     let country = match Country::parse(country) {
         Some(c @ (Country::India | Country::Us)) => c,
-        _ => bail!("`tax export` covers in (ITR Schedule CG) and us (Form 8949)"),
+        Some(c @ (Country::Uk | Country::Ca)) => {
+            return super::tax_pooled::tax_export_pooled(c, fy, out, json);
+        }
+        None => bail!(
+            "`tax export` covers in (ITR Schedule CG), us (Form 8949), uk (SA108) and ca (Schedule 3)"
+        ),
     };
     let today = chrono::Local::now().date_naive();
     let start = match fy {

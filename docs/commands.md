@@ -605,7 +605,7 @@ Data lives in the directory shown by `stockwise doctor`.
 |---------|-------------|
 | `portfolio` / `portfolio show [--base inr\|usd] [--json\|--csv]` (`p`) | Holdings with live P&L, XIRR and allocation; mutual funds at AMFI's NAV and SGBs from NSE ([below](#mutual-funds-and-sgbs)); holdings without a price show N/A. Mixed INR/USD holdings are totalled in `--base` (default: the market's currency). An Action column shows each stock's [action](#actions) (`HOLD (med)`, `NO CALL`) |
 | `portfolio add <SYMBOL> <SHARES> <COST> [--date YYYY-MM-DD] [--currency CODE] [--charges AMT\|auto] [--force] [-m MARKET]` | Add a purchase as a new lot (default date: today). `--charges` records brokerage, taxes and fees paid, in total; `auto` estimates an NSE/BSE delivery buy's STT, stamp duty, exchange, SEBI and GST charges (not brokerage). `-m` picks the market for a bare ticker (`portfolio add VOD 300 70 -m uk` → `VOD.L`), and the confirmation names the market and its currency. `--currency INR` takes a price paid in another currency and converts it at that day's exchange rate (the pair's close on or before the purchase date) into the currency the instrument is quoted in; the rate used is printed, and the purchase is refused when Yahoo Finance gives no quote currency. A ticker Yahoo does not know is refused with "did you mean" names; `--force` saves it anyway (also on `watch add` and `alert add`). A mutual fund is `MF:<AMFI code>` or `MF:<ISIN>` (units and NAV per unit), kept as typed in every market |
-| `portfolio sell <SYMBOL> <SHARES> [PRICE] [--date YYYY-MM-DD] [--lots N,N] [--charges AMT\|auto] [--preview]` | Record a sale, oldest lots first (FIFO; an NSE/BSE share bought the same day goes first, as intraday). `--preview` shows the lots, tax and LTCG countdown and records nothing. `--charges` makes realized P&L net of the sale's costs (`auto` estimates them for an NSE/BSE delivery sell; not with `--preview`). Price defaults to the live price (a fund's latest NAV); a past `--date` needs a price. Refused while a split or bonus before the sale isn't applied to your lots. `--lots 3,1` sells from those lots (numbers from `portfolio lots`) in that order — specific identification for US and UK shares; Indian shares and funds always sell oldest first |
+| `portfolio sell <SYMBOL> <SHARES> [PRICE] [--date YYYY-MM-DD] [--lots N,N \| --lot-method fifo\|lifo\|hifo\|mintax] [--charges AMT\|auto] [--preview]` | Record a sale, oldest lots first (FIFO; an NSE/BSE share bought the same day goes first, as intraday). `--preview` shows the lots, tax and LTCG countdown and records nothing (with `--lots` or another method, also what FIFO would have added). `--lot-method` picks the lots where tax follows the lot sold (US shares; see [lot methods](#lot-methods)); the default is `lot_method` in the config, else FIFO. A UK or Canadian share's preview costs the sale at the pooled cost (see [below](#uk-and-canada-pooled-shares)). `--charges` makes realized P&L net of the sale's costs (`auto` estimates them for an NSE/BSE delivery sell; not with `--preview`). Price defaults to the live price (a fund's latest NAV); a past `--date` needs a price. Refused while a split or bonus before the sale isn't applied to your lots. `--lots 3,1` sells from those lots (numbers from `portfolio lots`) in that order — specific identification for US and UK shares; Indian shares and funds always sell oldest first |
 | `portfolio lots <SYMBOL> [--lot N [--date YYYY-MM-DD] [--qty Q] [--price P] \| --delete] [--undo-sale N] [--json]` | Lots, sales, dividends and XIRR of one holding, each numbered; `--json` prints the stored `{symbol, lots, sales, dividends}`. `--lot N` corrects a lot's date, quantity or price, or `--delete`s it without recording a sale; `--undo-sale N` drops sale N from the realised gains and puts its shares back as the lot they came from |
 | `portfolio restore [N]` | Lists the last five saved versions of the portfolio (`portfolio.json.1` is the newest), or brings version N back. The version it replaces becomes backup 1, so a restore can be undone |
 | `portfolio actions [SYMBOL] [--apply] [--undo] [--journal]` | Splits, reverse splits, bonuses, demergers and spin-offs (built-in table: Indian demergers, US spin-offs from Form 8937), cash for fractional merger shares, rights issues (reported only) and dividends since your purchases, including positions you have sold (from Yahoo; Indian bonus issues checked against NSE). Shows them; `--apply` adjusts lots, adds zero-cost lots for Indian bonus shares, adds lots of a demerged company at the official share of cost, records the cash for a merger fraction as a sale, records dividends, and is safe to repeat. Every `--apply` is journalled: `--journal` lists the entries, `--undo` takes back the newest |
@@ -632,9 +632,9 @@ Data lives in the directory shown by `stockwise doctor`.
 | `wealth` | Save today's portfolio value and show growth (run daily) |
 | `networth [--base CODE] [--as-of YYYY-MM-DD] [--offline] [--json]` | Net worth: your portfolios at live prices plus a hand-kept ledger of cash, deposits, retirement accounts, gold, property and loans, by asset class, with liquid net worth (see [below](#net-worth)) |
 | `rebalance [--inflow N [--with-sells]] [--raise N] [--cash-buffer N] [--drift N] [--min-trade N] [--brokerage N] [--fx-spread PCT] [--json]` (or `portfolio rebalance`) | Whole-share trades back to targets (or equal weight) whose cash balances: sells pay for buys, and what is left goes to the holdings furthest below target. `--inflow` invests new cash without selling (`--with-sells` adds it to a full rebalance); `--raise` sells only, to raise that much cash at the lowest tax; `--cash-buffer` keeps cash uninvested. Each sell shows its lots, STCG/LTCG and tax; each trade its costs (see [below](#rebalance)) |
-| `harvest [--carry-st N] [--carry-lt N] [--json\|--csv]` | Tax-loss and LTCG-exemption harvesting candidates, by FIFO sale in India and by lot in the US (see [below](#harvest)) |
-| `tax <in\|us\|uk> [--json\|--csv]` | Capital-gains estimate for the current tax year: realized sales and unrealized lots, each with its own holding period (see below) |
-| `tax export [in\|us] [--fy 2025-26] [--out FILE] [--json]` | Capital-gains schedule of a tax year's sales: an ITR Schedule CG / 112A CSV for India, a Form 8949 worksheet for the US (see [below](#tax-export)) |
+| `harvest [--carry-st N] [--carry-lt N] [--lot-method fifo\|lifo\|hifo\|mintax] [--json\|--csv]` | Tax-loss and LTCG-exemption harvesting candidates, by FIFO sale in India and by lot in the US; with `--lot-method` (or `lot_method` in the config) a US loss sale takes its lots in that method's order (see [below](#harvest)) |
+| `tax <in\|us\|uk\|ca> [--json\|--csv]` | Capital-gains estimate for the current tax year: realized sales and unrealized lots, each with its own holding period; for the UK and Canada, disposals matched under their pooling rules (see below) |
+| `tax export [in\|us\|uk\|ca] [--fy 2025-26] [--out FILE] [--json]` | Capital-gains schedule of a tax year's sales: an ITR Schedule CG / 112A CSV for India, a Form 8949 worksheet for the US, an SA108 worksheet for the UK, a Schedule 3 worksheet for Canada (see [below](#tax-export)) |
 | `tax export in [--schedule cg\|os\|fa\|form67] [--slab 30] [--withholding PCT] [--fy 2025-26] [--out FILE] [--json]` | India: Schedule OS (dividends and interest with TDS), Schedule FA Table A3 (foreign assets, calendar year) or Form 67 (foreign tax credit) instead of Schedule CG (see [below](#dividend-and-interest-income-schedule-os) and [Schedule FA](#foreign-assets-schedule-fa-and-form-67)) |
 | `tax export in --audit-pack DIR [--fy 2025-26]` | One workpaper CSV per rupee sale (lot, dates, cost, 31 Jan 2018 FMV, gain, rule applied), `summary.csv` and the Schedule CG CSV in `DIR`, written whole (see [below](#audit-pack)) |
 | `tax reconcile <FILE> [--broker zerodha\|groww\|upstox\|other] [--fy 2025-26] [--all-accounts] [--json\|--csv]` | Compare realised gains with a broker's tax P&L (CSV or `.xlsx`) sale by sale, with the likely reason for each difference and STCG/LTCG totals (see [below](#tax-reconcile)) |
@@ -653,7 +653,9 @@ Data lives in the directory shown by `stockwise doctor`.
 Every purchase is a lot: quantity, price, date and where it came from
 (`manual`, `import:kite`, `broker:angel`, ...). `portfolio sell` takes shares
 from the oldest lots first — FIFO, as Indian demat accounts and the IRS
-default work — and keeps each slice as a realized sale.
+default work — and keeps each slice as a realized sale. US shares can be sold
+by another [lot method](#lot-methods); the UK and Canada pool shares instead
+(see [below](#uk-and-canada-pooled-shares)).
 
 `tax` classifies every lot by its own purchase date (long-term after more than
 12 months for India and the US) and shows realized gains (sales this tax year)
@@ -747,6 +749,77 @@ applies:
   against another crypto gain) and no carry-forward. The 1% TDS under Sec. 194S
   on the sale value is shown so you can match it with Form 26AS.
 
+### Lot methods
+
+Where tax follows the lot sold (US shares: specific identification, Treas.
+Reg. § 1.1012-1(c)), `portfolio sell --lot-method`, `sell --preview` and
+`harvest` take the lots in one of these orders:
+
+| Method | Order |
+|---|---|
+| `fifo` | Oldest lots first (the default, and the IRS default when no lot is named) |
+| `lifo` | Newest lots first |
+| `hifo` | Highest cost per share first (purchase charges included), oldest first among equals |
+| `mintax` | Least tax per share first at the country's rates and holding periods: losses (a short-term loss before a long-term one), then gains, smallest tax first — so a long-term gain goes before a short-term gain of the same size |
+
+`--lots 3,1` names the lots by hand instead. `lot_method = "hifo"` in
+`config.toml` (or `STOCKWISE_LOT_METHOD`) makes a method the default; the flag
+wins. A sale is recorded with the lots the method picked (as `--lots` would),
+and the confirmation names them. Tell your broker which lots you sell (a
+standing instruction or at the sale), or its 1099-B will not match.
+`sell --preview` with another method prints what FIFO would have added and the
+difference.
+
+Indian shares and fund units are first-in, first-out by law (Income-tax Act
+s. 45(2A) for demat securities): `--lot-method` other than `fifo` is refused for
+them, and a configured method is set aside with a note. UK and Canadian shares
+are refused too: their tax pools identical shares at average cost, whichever lot
+the ledger takes (next section).
+
+### UK and Canada: pooled shares
+
+`tax uk` and `tax ca` do not match a sale to a lot. They rebuild every
+purchase and sale of each symbol from the ledger (open lots and recorded
+sales; splits recorded on them put every quantity in today's share count) and
+apply the country's rules. Shares are counted in millionths and money in pence
+or cents, so pooling is exact; a pool's cost is apportioned to a sale with one
+rounding to the penny or cent.
+
+**UK** (TCGA 1992 s. 104–106A; HMRC helpsheet HS284): a disposal is matched
+with shares bought **the same day**, then shares bought in **the 30 days after**
+(earliest first; an earlier disposal first), then the **Section 104 holding** at
+its average cost. All of one day's purchases count as one purchase and one
+day's sales as one disposal. Shares matched under the 30-day rule never join
+the holding. Gains and losses of the tax year (6 April to 5 April) net; the
+annual exempt amount is £3,000 from 2024-25 (£6,000 in 2023-24, £12,300 in
+2020-21 to 2022-23, back to 2016-17). Rates on shares: 10% / 20% (basic /
+higher) for disposals before 30 October 2024, 18% / 24% from that day. In
+2024-25 the gains are reported by period, and losses and the exempt amount go
+against the later (higher-rate) gains first. The estimate is at the higher
+rates, with the basic-rate figure beside it (which applies depends on your
+income). Years before 2016-17 are not modelled.
+
+**Canada** (Income Tax Act s. 38, 40(2)(g), 47, 53(1)(f), 54; CRA guide T4037):
+identical shares share one adjusted cost base (ACB): a purchase adds its cost
+and charges, a sale takes `ACB × shares sold / shares held`. A loss is
+**superficial** when the same shares are bought in the 30 days before or after
+the sale and still held 30 days after: CRA's proration denies (least of shares
+sold, shares bought in the 61 days, shares held at the end) ÷ shares sold of
+the loss, and the denied loss is added to the ACB (on the day the substitute
+shares were bought). Half of the net gain is taxable — the two-thirds rate
+proposed in Budget 2024 was cancelled on 21 March 2025 — and the estimate uses
+the top federal rate (33%), without provincial tax. A net loss is shown as the
+net capital loss (half) to carry over. On one day, purchases come before sales;
+trade dates are used (the CRA counts settlement dates).
+
+Both cover shares quoted in the country's currency only (pence-quoted London
+shares are converted to pounds); other currencies are listed and left out.
+Purchases in an ISA, SIPP, TFSA or RRSP, or by a spouse, are not seen (they can
+make a 30-day match or a superficial loss): keep sheltered accounts in another
+portfolio. `--json` gives `sales` (each with its `matches`: `same-day`,
+`30-day`, `section-104`), `realized`, `holdings` (pool cost, value, gain),
+`if_sold_today` and `pools`; `--csv` gives the holdings.
+
 ### Mutual funds and SGBs
 
 > **Guide:** [Import your trades](guide-portfolio.md#3-import-mutual-funds-from-a-cas) shows how to load a CAS.
@@ -816,7 +889,11 @@ so only the losing lots are offered.
 
 For the US the row's `lots` names the lots sold, and the screen prints the
 command that records the sale exactly (`portfolio sell AAPL 8 --lots 2`), so the
-ledger books the same loss as the broker. For India a note says to buy back on
+ledger books the same loss as the broker. With `--lot-method` (or `lot_method`
+in the config) a US loss sale takes the lots in that [method's order](#lot-methods)
+instead, as India's FIFO sales do: only a loss that order reaches is offered,
+`lot_method` in `--json` names the method, and with `fifo` a losing lot behind
+gains shows in `fifo_blocked`. India refuses any method but `fifo`. For India a note says to buy back on
 the next trading day: a same-day sell and buy nets out as an intraday trade.
 
 The LTCG step-up row is the exact share count, oldest lots first and long-term
@@ -920,14 +997,28 @@ stocks are checked (crypto such as `BTC-USD` is left out); row amounts are split
 in whole cents, so the rows add up to the Schedule D totals. Purchases in accounts StockWise does not know about (an
 IRA, a spouse's account) are not seen.
 
+`tax export uk` writes an SA108 worksheet: one line per disposal (one company,
+one day) with proceeds, allowable costs (the matched cost plus the costs of the
+sale) and the gain, a line per match under it (same day, 30-day with the
+purchase date, s104 pool), the year's totals (gains, losses, annual exempt
+amount used, taxable gain, tax at the higher and basic rates, loss to carry
+forward, and the taxable gain of each rate period) and the Section 104 holdings
+left. SA108 takes whole pounds. `tax export ca` writes a Schedule 3 worksheet:
+proceeds of disposition, ACB, outlays and expenses, gain or loss and the
+superficial loss denied, then the totals, the taxable capital gain (half), the
+net capital loss and each holding's ACB. Both read only local files and use the
+rules under [UK and Canada](#uk-and-canada-pooled-shares).
+
 ```bash
 stockwise tax export in --fy 2025-26 --out cg-2025-26.csv   # file + summary on screen
 stockwise tax export in --fy AY2026-27 > cg.csv            # same year, by assessment year
 stockwise tax export us --fy 2025 --json | jq '.summary'
+stockwise tax export uk --fy 2024-25 --out sa108-2024-25.csv
+stockwise tax export ca --fy 2025 --json | jq '.summary'
 ```
 
-`--fy` takes `2025-26`, `2025-2026` or `AY2026-27` (India) and `2025` (US);
-the default is the current tax year. Without `--out` the CSV (or `--json`)
+`--fy` takes `2025-26`, `2025-2026` or `AY2026-27` (India), `2025-26` (UK) and
+`2025` (US, Canada); the default is the current tax year. Without `--out` the CSV (or `--json`)
 goes to stdout. It is an **estimate — verify it with your broker's tax P&L**:
 it only knows sales StockWise recorded (`portfolio sell`, tradebook and CAS
 imports) at their recorded prices, without brokerage or STT. Shares bought on

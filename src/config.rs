@@ -196,7 +196,7 @@ pub struct ProfileConfig {
     pub max_smallcap_weight: Option<f64>,
     /// Portfolio capital risked per trade in `stoploss`, in percent (`0.05..=20`).
     pub risk_per_trade: Option<f64>,
-    /// Country of tax residence: `in`, `us` or `uk`. Decides holding
+    /// Country of tax residence: `in`, `us`, `uk` or `ca`. Decides holding
     /// periods and rules in `portfolio analyze`; the ticker market does not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub residence: Option<String>,
@@ -230,7 +230,7 @@ impl ProfileConfig {
         if let Some(r) = &self.residence
             && crate::tax::Country::parse(r).is_none()
         {
-            anyhow::bail!("`profile.residence`: expected `in`, `us` or `uk`, got `{r}`");
+            anyhow::bail!("`profile.residence`: expected `in`, `us`, `uk` or `ca`, got `{r}`");
         }
         if let Some(tr) = &self.tax_regime {
             TaxRegime::parse(tr).map_err(|e| anyhow::anyhow!("`profile.tax_regime`: {e}"))?;
@@ -563,6 +563,9 @@ pub struct Config {
     /// Market-data provider: `yahoo` (default), `alphavantage`, `massive`
     /// or `twelvedata`. API keys stay in environment variables.
     pub data_provider: Option<String>,
+    /// Lots a sale takes where tax follows the lot (US shares): `fifo`
+    /// (default), `lifo`, `hifo` or `mintax`. Indian shares stay FIFO.
+    pub lot_method: Option<String>,
     /// Investor profile and personal guardrails (`[profile]`).
     #[serde(default)]
     pub profile: ProfileConfig,
@@ -600,6 +603,7 @@ static EMPTY: Config = Config {
     portfolio: None,
     ai_provider: None,
     data_provider: None,
+    lot_method: None,
     profile: ProfileConfig {
         mode: None,
         risk: None,
@@ -812,6 +816,7 @@ impl Config {
             ("portfolio", &self.portfolio),
             ("ai_provider", &self.ai_provider),
             ("data_provider", &self.data_provider),
+            ("lot_method", &self.lot_method),
         ] {
             if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
                 bail!("`{}` is empty — remove the line to use the default", key);
@@ -848,6 +853,14 @@ impl Config {
             bail!(
                 "`data_provider` = \"{}\" is not a provider; use yahoo, alphavantage, massive, twelvedata, finnhub, fmp, nse, bse or exchange",
                 p
+            );
+        }
+        if let Some(m) = &self.lot_method
+            && crate::lot_method::LotMethod::parse(m).is_none()
+        {
+            bail!(
+                "`lot_method` = \"{}\" is not a lot method; use fifo, lifo, hifo or mintax",
+                m
             );
         }
         let known: Vec<String> = crate::notify::ENV_VARS
@@ -1094,6 +1107,13 @@ pub const TEMPLATE: &str = r#"# StockWise configuration.
 # STOCKWISE_KEYLESS_BACKUPS=off turns that off.
 # data_provider = "yahoo"
 
+# Lots a sale takes where tax follows the lot sold (US shares): "fifo"
+# (oldest first, the default), "lifo", "hifo" (highest cost first) or
+# "mintax" (least tax first). Indian shares are always first-in, first-out;
+# UK and Canadian shares are pooled at average cost. Env: STOCKWISE_LOT_METHOD.
+# Flag: --lot-method on `portfolio sell` and `harvest`.
+# lot_method = "fifo"
+
 # Default --period per command. Periods: 1d 5d 1w 1mo 3mo 6mo ytd 1y 2y 5y 10y max.
 [periods]
 # deep = "3mo"
@@ -1156,7 +1176,7 @@ pub const TEMPLATE: &str = r#"# StockWise configuration.
 # tax_slab = 30
 # tax_regime = "new"
 # Country of tax residence for holding periods and tax rules in
-# `portfolio analyze`: "in", "us" or "uk". Without it the market is assumed.
+# `portfolio analyze`: "in", "us", "uk" or "ca". Without it the market is assumed.
 # residence = "in"
 # horizon_years = 10
 # max_stock_weight = 12.0
@@ -1191,7 +1211,7 @@ pub struct ProfileUpdate {
     pub max_stock_weight: Option<f64>,
     pub max_smallcap_weight: Option<f64>,
     pub risk_per_trade: Option<f64>,
-    /// Country of tax residence: `in`, `us` or `uk`.
+    /// Country of tax residence: `in`, `us`, `uk` or `ca`.
     pub residence: Option<crate::tax::Country>,
 }
 
@@ -1201,6 +1221,7 @@ pub fn residence_code(c: crate::tax::Country) -> String {
         crate::tax::Country::India => "in",
         crate::tax::Country::Us => "us",
         crate::tax::Country::Uk => "uk",
+        crate::tax::Country::Ca => "ca",
     }
     .to_string()
 }

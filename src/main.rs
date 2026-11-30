@@ -61,6 +61,7 @@ mod ipo_log;
 mod ipo_model;
 mod ipo_verdict;
 mod longterm;
+mod lot_method;
 mod market;
 #[cfg(feature = "mcp")]
 mod mcp;
@@ -101,10 +102,13 @@ mod simulator;
 mod sp500;
 mod store;
 mod tax;
+mod tax_ca;
 mod tax_export;
 mod tax_foreign;
 mod tax_income;
+mod tax_pool;
 mod tax_reconcile;
+mod tax_uk;
 mod technical;
 #[cfg(test)]
 mod testutil;
@@ -1065,10 +1069,15 @@ less every liability. The ledger stays in networth.json in your data folder."
         /// Long-term capital loss brought forward from earlier years
         #[arg(long, value_name = "AMOUNT")]
         carry_lt: Option<f64>,
+        /// US: the lots a loss sale takes (fifo, lifo, hifo, mintax), so only
+        /// losses that method reaches are shown [default: config
+        /// `lot_method`, else each losing lot by number]. India is FIFO only
+        #[arg(long, value_enum, ignore_case = true)]
+        lot_method: Option<crate::lot_method::LotMethod>,
         #[command(flatten)]
         out: TableOutput,
     },
-    /// Capital-gains tax estimate; `tax export` writes an ITR Schedule CG / Form 8949 CSV
+    /// Capital-gains tax estimate; `tax export` writes an ITR Schedule CG / Form 8949 / SA108 / Schedule 3 CSV
     #[command(
         args_conflicts_with_subcommands = true,
         subcommand_negates_reqs = true,
@@ -1076,6 +1085,9 @@ less every liability. The ledger stays in networth.json in your data folder."
 stockwise tax in                                  this tax year's estimate\n  \
 stockwise tax export in --fy 2025-26 --out cg.csv ITR Schedule CG / 112A CSV\n  \
 stockwise tax export us --fy 2025 --json          Form 8949 rows as JSON\n  \
+stockwise tax uk                                  Section 104 holdings, same-day and 30-day rules\n  \
+stockwise tax export uk --fy 2024-25              SA108 worksheet CSV\n  \
+stockwise tax export ca --fy 2025 --json          Schedule 3 with ACB and superficial losses\n  \
 stockwise tax advance                             advance tax quarterly instalments (in)\n  \
 stockwise tax advance --fy 2025-26 --paid 25000   track shortfall and 234C interest\n  \
 stockwise tax reconcile taxpnl.xlsx               compare with Zerodha/Groww/Upstox tax P&L\n  \
@@ -1630,19 +1642,20 @@ enum PortfolioCmd {
         /// Sale date, YYYY-MM-DD (default: today)
         #[arg(long)]
         date: Option<String>,
-        /// Show the FIFO lots, tax and LTCG countdown without recording the sale
+        /// Show the lots, tax and LTCG countdown without recording the sale
         #[arg(long, alias = "dry-run")]
         preview: bool,
         /// Sell from these lots, in this order (numbers from `portfolio lots`;
         /// e.g. 3,1): specific identification for US/UK shares. Indian shares
         /// and funds always sell oldest first
-        #[arg(
-            long,
-            value_delimiter = ',',
-            value_name = "N,N",
-            conflicts_with = "preview"
-        )]
+        #[arg(long, value_delimiter = ',', value_name = "N,N")]
         lots: Vec<usize>,
+        /// Which lots the sale takes where tax follows the lot (US shares):
+        /// fifo, lifo, hifo or mintax [default: config `lot_method`, else
+        /// fifo]. Indian shares are first-in, first-out by law; UK and
+        /// Canadian shares are pooled
+        #[arg(long, value_enum, ignore_case = true, conflicts_with = "lots")]
+        lot_method: Option<crate::lot_method::LotMethod>,
         /// Brokerage, taxes and fees paid on the sale, in total; realized P&L is net of them.
         /// `auto` estimates an NSE/BSE delivery sell's STT, exchange, SEBI,
         /// GST and DP charges (no brokerage). Not with --preview, whose
@@ -1977,16 +1990,18 @@ const BENCHMARK_PERIODS: [&str; 9] = ["1mo", "3mo", "6mo", "ytd", "1y", "2y", "5
 
 #[derive(Subcommand)]
 enum TaxCmd {
-    /// Capital-gains schedule of a tax year's sales: ITR Schedule CG / 112A (in) or Form 8949 (us)
+    /// Capital-gains schedule of a tax year's sales: ITR Schedule CG / 112A (in), Form 8949 (us), SA108 (uk) or Schedule 3 (ca)
     #[command(
         after_help = "An estimate from the sales StockWise recorded (`portfolio sell`, \
 tradebook and CAS imports) — verify it with your broker's tax P&L before filing."
     )]
     Export {
-        /// `in` (ITR Schedule CG / 112A) or `us` (Form 8949) [default: in; us with -m us]
+        /// `in` (ITR Schedule CG / 112A), `us` (Form 8949), `uk` (SA108) or
+        /// `ca` (Schedule 3) [default: in; us with -m us]
         #[arg(value_enum, ignore_case = true)]
         country: Option<ExportCountry>,
-        /// Tax year: 2025-26 or AY2026-27 for India, 2025 for the US [default: the current one]
+        /// Tax year: 2025-26 or AY2026-27 for India, 2025-26 for the UK, 2025
+        /// for the US and Canada [default: the current one]
         #[arg(long, value_name = "YEAR")]
         fy: Option<String>,
         /// Write the file here and print a summary, instead of printing it
@@ -2248,6 +2263,11 @@ enum ExportCountry {
     /// United States: Form 8949 and Schedule D totals
     #[value(alias = "usa")]
     Us,
+    /// United Kingdom: SA108 worksheet (same day, 30 days, Section 104)
+    Uk,
+    /// Canada: Schedule 3 worksheet (adjusted cost base, superficial losses)
+    #[value(alias = "canada")]
+    Ca,
 }
 
 #[derive(Subcommand)]
@@ -2536,7 +2556,7 @@ fn goal_duration(s: &str) -> Result<u32, String> {
 }
 
 fn residence_arg(s: &str) -> Result<tax::Country, String> {
-    tax::Country::parse(s).ok_or_else(|| format!("expected in, us or uk, got `{s}`"))
+    tax::Country::parse(s).ok_or_else(|| format!("expected in, us, uk or ca, got `{s}`"))
 }
 
 fn slab_pct(s: &str) -> Result<f64, String> {
@@ -3075,7 +3095,7 @@ enum ProfileCmd {
         /// Maximum risk per trade as a percentage of capital (0.0 < risk <= 100.0)
         #[arg(long = "risk-per-trade", value_name = "PCT", value_parser = risk_pct_arg)]
         risk_per_trade: Option<f64>,
-        /// Country of tax residence (in, us, uk): decides holding periods and tax rules
+        /// Country of tax residence (in, us, uk, ca): decides holding periods and tax rules
         #[arg(long, value_name = "COUNTRY", value_parser = residence_arg)]
         residence: Option<tax::Country>,
         #[command(flatten)]
@@ -4016,8 +4036,11 @@ enum TaxCountry {
     /// United States
     #[value(alias = "usa")]
     Us,
-    /// United Kingdom
+    /// United Kingdom (Section 104 holding, same-day and 30-day rules)
     Uk,
+    /// Canada (adjusted cost base, superficial loss rule)
+    #[value(alias = "canada")]
+    Ca,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -5946,10 +5969,20 @@ async fn dispatch(
                 price,
                 date,
                 preview,
+                lots,
+                lot_method,
                 ..
             }) if preview => {
-                commands::cmd_portfolio_sell_preview(&symbol, shares, price, date.as_deref(), m)
-                    .await
+                commands::cmd_portfolio_sell_preview(
+                    &symbol,
+                    shares,
+                    price,
+                    date.as_deref(),
+                    &lots,
+                    lot_method,
+                    m,
+                )
+                .await
             }
             Some(PortfolioCmd::Sell {
                 symbol,
@@ -5958,6 +5991,7 @@ async fn dispatch(
                 date,
                 charges,
                 lots,
+                lot_method,
                 ..
             }) => {
                 commands::cmd_portfolio_sell(
@@ -5967,6 +6001,7 @@ async fn dispatch(
                     date.as_deref(),
                     charges,
                     &lots,
+                    lot_method,
                     m,
                 )
                 .await
@@ -6247,6 +6282,7 @@ async fn dispatch(
         Commands::Harvest {
             carry_st,
             carry_lt,
+            lot_method,
             out,
         } => {
             for v in [carry_st, carry_lt].into_iter().flatten() {
@@ -6263,7 +6299,7 @@ async fn dispatch(
             if m == Market::In {
                 crate::offmarket::load_etf_categories().await;
             }
-            commands::cmd_harvest(m, out.into(), carry).await
+            commands::cmd_harvest(m, out.into(), carry, lot_method).await
         }
         Commands::Tax {
             action,
@@ -8510,7 +8546,7 @@ mod tests {
         for args in [
             vec!["stockwise", "goal", "sip", "--target", "1cr"],
             vec!["stockwise", "tax"],
-            vec!["stockwise", "tax", "export", "uk"],
+            vec!["stockwise", "tax", "export", "de"],
             vec!["stockwise", "tax", "export", "in", "--csv"],
             vec!["stockwise", "portfolio", "benchmark", "-p", "5d"],
             vec!["stockwise", "portfolio", "--json", "benchmark"],
@@ -9258,6 +9294,145 @@ mod tests {
         assert_eq!(out.or(show), Format::Csv);
         assert_eq!(Format::from(JsonOutput { json: true }), Format::Json);
         assert_eq!(Format::from(TableOutput::default()), Format::Table);
+    }
+
+    #[test]
+    fn lot_methods_and_pooled_tax_countries_parse() {
+        use crate::lot_method::LotMethod;
+        let sell = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let Commands::Portfolio {
+                action:
+                    Some(PortfolioCmd::Sell {
+                        lots,
+                        lot_method,
+                        preview,
+                        ..
+                    }),
+                ..
+            } = cli.command
+            else {
+                panic!("expected portfolio sell");
+            };
+            (lots, lot_method, preview)
+        };
+        assert_eq!(
+            sell(&[
+                "stockwise",
+                "portfolio",
+                "sell",
+                "AAPL",
+                "10",
+                "--lot-method",
+                "hifo",
+                "--preview"
+            ]),
+            (Vec::new(), Some(LotMethod::Hifo), true)
+        );
+        for name in ["mintax", "min-tax", "MinTax"] {
+            assert_eq!(
+                sell(&[
+                    "stockwise",
+                    "portfolio",
+                    "sell",
+                    "AAPL",
+                    "10",
+                    "--lot-method",
+                    name
+                ])
+                .1,
+                Some(LotMethod::MinTax)
+            );
+        }
+        // Lots named by hand now preview too.
+        assert_eq!(
+            sell(&[
+                "stockwise",
+                "portfolio",
+                "sell",
+                "AAPL",
+                "10",
+                "--lots",
+                "2,1",
+                "--preview"
+            ]),
+            (vec![2, 1], None, true)
+        );
+        assert_eq!(
+            sell(&["stockwise", "portfolio", "sell", "AAPL", "10"]),
+            (Vec::new(), None, false)
+        );
+        // Naming lots and a method at once, or an unknown method, is refused.
+        for bad in [
+            &[
+                "stockwise",
+                "portfolio",
+                "sell",
+                "AAPL",
+                "10",
+                "--lots",
+                "1",
+                "--lot-method",
+                "lifo",
+            ][..],
+            &[
+                "stockwise",
+                "portfolio",
+                "sell",
+                "AAPL",
+                "10",
+                "--lot-method",
+                "average",
+            ][..],
+        ] {
+            assert!(!parses(bad), "{bad:?} should be rejected");
+        }
+
+        let cli = Cli::try_parse_from(["stockwise", "harvest", "--lot-method", "fifo"]).unwrap();
+        let Commands::Harvest { lot_method, .. } = cli.command else {
+            panic!("expected harvest");
+        };
+        assert_eq!(lot_method, Some(LotMethod::Fifo));
+        let cli = Cli::try_parse_from(["stockwise", "harvest"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Harvest {
+                lot_method: None,
+                ..
+            }
+        ));
+
+        for (arg, name) in [("uk", "uk"), ("ca", "ca"), ("canada", "ca")] {
+            let cli = Cli::try_parse_from(["stockwise", "tax", arg, "--json"]).unwrap();
+            let Commands::Tax {
+                action: None,
+                country: Some(c),
+                ..
+            } = cli.command
+            else {
+                panic!("expected tax {arg}");
+            };
+            assert_eq!(value_name(c), name);
+        }
+        for (arg, fy) in [("uk", "2024-25"), ("ca", "2025")] {
+            let cli =
+                Cli::try_parse_from(["stockwise", "tax", "export", arg, "--fy", fy, "--json"])
+                    .unwrap();
+            let Commands::Tax {
+                action:
+                    Some(TaxCmd::Export {
+                        country: Some(c),
+                        fy: Some(year),
+                        json: true,
+                        ..
+                    }),
+                ..
+            } = cli.command
+            else {
+                panic!("expected tax export {arg}");
+            };
+            assert_eq!((value_name(c).as_str(), year.as_str()), (arg, fy));
+        }
     }
 
     #[test]
