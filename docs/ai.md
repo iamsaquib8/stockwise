@@ -297,6 +297,15 @@ with the data, a short "not financial advice" `note`, and `truncated` when long
 lists were shortened.
 Tools that take tickers accept `market` (`in`, `us`, `crypto`, `fx`,
 `commodity`, `uk`, `de`, `jp`, `hk`, `sg`, `ca`, `au`).
+The tools that read your portfolio (`portfolio_summary`, `holdings_lots`,
+`tax_estimate`, `tax_advance`, `harvest`, `rebalance`, `portfolio_analyze`,
+`portfolio_checkup`, `portfolio_review`, `portfolio_wrap`, `portfolio_pme`,
+`portfolio_sell_preview`, `mf_bleed`, `income_calendar`, `stock_action`,
+`fit_check` and `calendar`) accept `portfolio` to read a named portfolio
+instead of the active one, so "how is my retirement portfolio doing?" needs no
+restart. `default` is the main portfolio; `portfolio_summary` says which one it
+read (`portfolio`) and lists every name (`portfolios`), and an unknown name is
+an error that lists them.
 
 | Tool | What it returns | Same as |
 |------|-----------------|---------|

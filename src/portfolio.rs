@@ -4056,6 +4056,21 @@ pub fn list_names() -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// Every portfolio a request may name: `default` first, then the saved
+/// named portfolios, and the active one, listed even before its file is
+/// first saved. An unreadable data directory lists only those two.
+pub fn available_names() -> Vec<String> {
+    let active = active().unwrap_or("default");
+    let mut names = vec!["default".to_string()];
+    let saved = list_names().unwrap_or_default();
+    for n in saved.into_iter().chain([active.to_string()]) {
+        if !names.iter().any(|x| x.eq_ignore_ascii_case(&n)) {
+            names.push(n);
+        }
+    }
+    names
+}
+
 /// `<file>.<n>`: the `n`th newest earlier version of a portfolio file.
 pub fn numbered_backup(path: &Path, n: usize) -> PathBuf {
     let mut s = path.as_os_str().to_owned();

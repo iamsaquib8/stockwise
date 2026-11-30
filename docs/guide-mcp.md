@@ -123,7 +123,7 @@ Other settings go in `args` or in the client's `env`:
 | Setting | How |
 |---|---|
 | Market for bare tickers | `"args": ["mcp", "-m", "us"]` or `STOCKWISE_MARKET` |
-| A named portfolio | `"args": ["mcp", "--portfolio", "NAME"]` |
+| A named portfolio | `"args": ["mcp", "--portfolio", "NAME"]` (the active one; the portfolio tools can also read another by name) |
 | Data folder | `STOCKWISE_HOME` |
 
 ## 2. Check that it works

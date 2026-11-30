@@ -112,6 +112,12 @@ pub fn lock(path: &Path) -> Result<Lock> {
     lock_for(path, LOCK_TIMEOUT)
 }
 
+/// [`lock`] without waiting: `None` when another process holds it (or it
+/// can't be taken), for work that one process at a time is enough to do.
+pub fn try_lock(path: &Path) -> Option<Lock> {
+    lock_for(path, std::time::Duration::ZERO).ok()
+}
+
 fn lock_for(path: &Path, timeout: std::time::Duration) -> Result<Lock> {
     if let Some(dir) = path.parent() {
         create_private_dir(dir)
@@ -392,6 +398,16 @@ mod tests {
         // Once the first writer is done the lock is free again.
         drop(held);
         assert!(lock_for(&path, std::time::Duration::from_millis(100)).is_ok());
+    }
+
+    #[test]
+    fn try_lock_skips_while_another_holder_has_it() {
+        let dir = temp_dir("try-lock");
+        let path = dir.join("held.json");
+        let first = try_lock(&path).expect("free lock");
+        assert!(try_lock(&path).is_none(), "second holder must skip");
+        drop(first);
+        assert!(try_lock(&path).is_some());
     }
 
     #[test]

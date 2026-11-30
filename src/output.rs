@@ -87,14 +87,43 @@ pub trait CsvRow: Serialize {
     const COLUMNS: &'static [&'static str];
 }
 
+/// First characters that make Excel, Google Sheets or LibreOffice read a
+/// cell as a formula.
+/// A leading line feed is included: some importers skip it and read what
+/// follows.
+const FORMULA_START: [char; 7] = ['=', '+', '-', '@', '\t', '\r', '\n'];
+
 /// Quote a CSV field per RFC 4180: fields containing a comma, double quote,
 /// CR or LF are wrapped in double quotes, with inner quotes doubled.
+///
+/// Text that a spreadsheet would run as a formula (it starts with `=`, `+`,
+/// `-`, `@`, tab, CR or LF) gets a leading `'` first, so it shows as text: a
+/// symbol from an imported file cannot become `=HYPERLINK(...)` in an export.
+/// Numbers such as `-200.00` or `-5.20%` stay as they are, so totals still
+/// add up.
 pub fn csv_escape(field: &str) -> Cow<'_, str> {
+    let field: Cow<'_, str> = if field.starts_with(FORMULA_START) && !is_number(field) {
+        Cow::Owned(format!("'{field}"))
+    } else {
+        Cow::Borrowed(field)
+    };
     if field.contains([',', '"', '\n', '\r']) {
         Cow::Owned(format!("\"{}\"", field.replace('"', "\"\"")))
     } else {
-        Cow::Borrowed(field)
+        field
     }
+}
+
+/// A plain number a spreadsheet reads as a value: an optional sign, digits
+/// with an optional decimal point and exponent, and an optional trailing `%`.
+/// `inf` and `NaN`, which Rust would parse, are text.
+fn is_number(field: &str) -> bool {
+    let body = field.strip_suffix('%').unwrap_or(field);
+    body.bytes().any(|b| b.is_ascii_digit())
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E'))
+        && body.parse::<f64>().is_ok()
 }
 
 /// One CSV record, newline-terminated.
@@ -254,6 +283,45 @@ mod tests {
         assert_eq!(csv_escape("two\nlines"), "\"two\nlines\"");
         assert_eq!(csv_escape("cr\rhere"), "\"cr\rhere\"");
         assert_eq!(csv_escape("\""), "\"\"\"\"");
+    }
+
+    #[test]
+    fn spreadsheet_formulas_become_text() {
+        assert_eq!(csv_escape("=1+1"), "'=1+1");
+        assert_eq!(csv_escape("+SUM(A1:A9)"), "'+SUM(A1:A9)");
+        assert_eq!(csv_escape("-2+3"), "'-2+3");
+        assert_eq!(csv_escape("@SUM(A1)"), "'@SUM(A1)");
+        assert_eq!(csv_escape("\t=1"), "'\t=1");
+        // A leading line feed is neutralized, then quoted.
+        assert_eq!(csv_escape("\n=1+1"), "\"'\n=1+1\"");
+        // The prefix goes inside the RFC 4180 quotes.
+        assert_eq!(csv_escape("\r=1"), "\"'\r=1\"");
+        assert_eq!(
+            csv_escape("=HYPERLINK(\"http://x\",\"y\")"),
+            "\"'=HYPERLINK(\"\"http://x\"\",\"\"y\"\")\""
+        );
+        // Rust parses these as numbers; a spreadsheet does not.
+        assert_eq!(csv_escape("-inf"), "'-inf");
+        assert_eq!(csv_escape("+NaN"), "'+NaN");
+        assert_eq!(csv_escape("-5%+A1"), "'-5%+A1");
+    }
+
+    #[test]
+    fn numbers_and_plain_text_are_unchanged() {
+        assert_eq!(csv_escape("-200.00"), "-200.00");
+        assert_eq!(csv_escape("+5"), "+5");
+        assert_eq!(csv_escape("-5.20%"), "-5.20%");
+        assert_eq!(csv_escape("-1.5e-7"), "-1.5e-7");
+        assert_eq!(csv_escape("RELIANCE.NS"), "RELIANCE.NS");
+        assert_eq!(csv_escape("M&M.NS"), "M&M.NS");
+        // Only the first character counts.
+        assert_eq!(csv_escape("BAJAJ-AUTO.NS"), "BAJAJ-AUTO.NS");
+        assert_eq!(csv_escape("1+1"), "1+1");
+        assert_eq!(
+            csv_line(&["=1", "-3.50", "TCS"]),
+            "'=1,-3.50,TCS\n",
+            "csv_line goes through csv_escape"
+        );
     }
 
     #[test]

@@ -1,7 +1,9 @@
-//! `config path|show|init`: the optional config file.
+//! `config path|show|init`: the optional config file. `profile`: the
+//! investor profile. `feedback`: a pre-filled GitHub issue form.
 
 use super::*;
 use crate::config::{self, Source};
+use std::path::Path;
 
 /// `config path`: where the config file is (or would be).
 pub fn cmd_config_path() -> Result<()> {
@@ -411,4 +413,283 @@ pub fn cmd_profile_reset() -> Result<()> {
         path.display()
     );
     Ok(())
+}
+
+// ── feedback ───────────────────────────────────────────────────────────────
+
+/// Which GitHub issue form `stockwise feedback` opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum FeedbackKind {
+    /// Bug report, with the version, OS and install method filled in
+    Bug,
+    /// Feature request
+    Idea,
+}
+
+impl FeedbackKind {
+    /// The issue form in `.github/ISSUE_TEMPLATE/`.
+    fn template(self) -> &'static str {
+        match self {
+            FeedbackKind::Bug => "bug_report.yml",
+            FeedbackKind::Idea => "feature_request.yml",
+        }
+    }
+}
+
+/// How the binary at `exe` was most likely installed, from its path alone
+/// (resolve symlinks first: pipx and Homebrew link into `bin` directories).
+/// A guess for a bug report; `stockwise update --check` uses the fuller
+/// [`crate::selfupdate::detect_channel`], which also reads the environment.
+pub(crate) fn install_method(exe: &Path) -> &'static str {
+    // Forward slashes and one case, so Windows paths match too.
+    let p = exe.to_string_lossy().replace('\\', "/").to_lowercase();
+    let dir = p.rsplit_once('/').map_or("", |(d, _)| d);
+    if p.contains("/.cargo/bin/") {
+        "cargo"
+    } else if p.starts_with("/opt/homebrew/")
+        || p.contains("/cellar/")
+        || p.starts_with("/home/linuxbrew/")
+    {
+        "Homebrew"
+    } else if p.contains("/pipx/venvs/") || p.contains("/uv/tools/") {
+        "PyPI"
+    } else if dir == "/usr/bin" {
+        "deb/rpm"
+    } else if p.contains("/.local/bin/") {
+        "install.sh"
+    } else {
+        "unknown"
+    }
+}
+
+/// `std::env::consts::OS` as people write it.
+fn os_label(os: &str) -> &str {
+    match os {
+        "macos" => "macOS",
+        "linux" => "Linux",
+        "windows" => "Windows",
+        "freebsd" => "FreeBSD",
+        "android" => "Android",
+        other => other,
+    }
+}
+
+/// The bug form's `version` value: `0.9.0 (macOS aarch64, cargo)`.
+pub(crate) fn feedback_version(version: &str, os: &str, arch: &str, install: &str) -> String {
+    format!("{version} ({} {arch}, {install})", os_label(os))
+}
+
+/// [`feedback_version`] for the running binary.
+fn current_feedback_version() -> String {
+    let install = std::env::current_exe()
+        .map(|exe| std::fs::canonicalize(&exe).unwrap_or(exe))
+        .map_or("unknown", |exe| install_method(&exe));
+    feedback_version(
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        install,
+    )
+}
+
+/// The new-issue URL. GitHub fills an issue-form field from the query
+/// parameter named after its id; only the bug form has a `version` field.
+/// Nothing else goes in: no symbols, portfolio data or config values.
+pub(crate) fn feedback_url(kind: FeedbackKind, version: &str) -> String {
+    let url = format!(
+        "https://github.com/{}/issues/new?template={}",
+        crate::selfupdate::REPO,
+        kind.template()
+    );
+    match kind {
+        FeedbackKind::Bug => format!("{url}&version={}", crate::research::url_encode(version)),
+        FeedbackKind::Idea => url,
+    }
+}
+
+/// Open `url` with the system's default handler and wait for the launcher.
+fn open_url(url: &str) -> Result<()> {
+    use std::process::{Command, Stdio};
+    let mut cmd = if cfg!(target_os = "macos") {
+        let mut c = Command::new("open");
+        c.arg(url);
+        c
+    } else if cfg!(windows) {
+        // Not `cmd /c start`: cmd would split the URL at `&` and expand
+        // `%..%`. `serve --open` uses the same handler.
+        let mut c = Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler").arg(url);
+        c
+    } else {
+        let mut c = Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let status = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .with_context(|| format!("cannot run `{program}`"))?;
+    if !status.success() {
+        bail!("`{program}` {status}");
+    }
+    Ok(())
+}
+
+/// `stockwise feedback [bug|idea] [--print]`: open a GitHub issue form with
+/// the version, OS/arch and install method filled in. Nothing is sent: the
+/// user reads the form and submits it, or not. `--print` (or a browser that
+/// does not start) prints the URL instead.
+pub fn cmd_feedback(kind: FeedbackKind, print: bool) -> Result<()> {
+    let url = feedback_url(kind, &current_feedback_version());
+    if print {
+        println!("{url}");
+        return Ok(());
+    }
+    let form = match kind {
+        FeedbackKind::Bug => "bug report form, with your version, OS and install method filled in",
+        FeedbackKind::Idea => "feature request form",
+    };
+    match open_url(&url) {
+        Ok(()) => {
+            println!("  {} Opened the {form}.", "✓".green());
+            println!(
+                "  {}",
+                "Nothing is sent until you submit it in your browser.".dimmed()
+            );
+            println!("  {}", url.dimmed());
+        }
+        Err(e) => {
+            eprintln!(
+                "  {} Could not open a browser ({e:#}). Open this link instead:",
+                "!".yellow()
+            );
+            println!("{url}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Undo `url_encode`.
+    fn decode(s: &str) -> String {
+        let bytes = s.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap());
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    /// The query parameters of `url`, in order.
+    fn query(url: &str) -> Vec<(String, String)> {
+        let (_, q) = url.split_once('?').expect("a query string");
+        q.split('&')
+            .map(|kv| {
+                let (k, v) = kv.split_once('=').expect("key=value");
+                (k.to_string(), v.to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bug_url_holds_only_the_template_and_an_encoded_version() {
+        let version = feedback_version("0.9.0", "macos", "aarch64", "cargo");
+        assert_eq!(version, "0.9.0 (macOS aarch64, cargo)");
+        let url = feedback_url(FeedbackKind::Bug, &version);
+        assert!(url.starts_with("https://github.com/iamsaquib8/stockwise/issues/new?"));
+        let params = query(&url);
+        let keys: Vec<&str> = params.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["template", "version"]);
+        assert_eq!(params[0].1, "bug_report.yml");
+        let encoded = &params[1].1;
+        assert_eq!(encoded, "0.9.0%20%28macOS%20aarch64%2C%20cargo%29");
+        assert!(
+            encoded
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.~%".contains(&b)),
+            "unencoded character in {encoded}"
+        );
+        assert_eq!(decode(encoded), version);
+    }
+
+    #[test]
+    fn idea_url_names_only_the_feature_request_form() {
+        // feature_request.yml has no `version` field to fill.
+        let url = feedback_url(FeedbackKind::Idea, "0.9.0 (Linux x86_64, PyPI)");
+        assert_eq!(
+            query(&url),
+            [("template".to_string(), "feature_request.yml".to_string())]
+        );
+    }
+
+    #[test]
+    fn running_binary_version_names_this_build() {
+        let v = current_feedback_version();
+        assert!(v.starts_with(&format!("{} (", env!("CARGO_PKG_VERSION"))));
+        assert!(v.contains(std::env::consts::ARCH) && v.ends_with(')'));
+    }
+
+    #[test]
+    fn install_method_from_the_executable_path() {
+        for (path, method) in [
+            ("/Users/me/.cargo/bin/stockwise", "cargo"),
+            ("/home/me/.cargo/bin/stockwise", "cargo"),
+            (r"C:\Users\me\.cargo\bin\stockwise.exe", "cargo"),
+            (
+                "/opt/homebrew/Cellar/stockwise/0.9.0/bin/stockwise",
+                "Homebrew",
+            ),
+            ("/opt/homebrew/bin/stockwise", "Homebrew"),
+            (
+                "/usr/local/Cellar/stockwise/0.9.0/bin/stockwise",
+                "Homebrew",
+            ),
+            (
+                "/home/linuxbrew/.linuxbrew/Cellar/stockwise/0.9.0/bin/stockwise",
+                "Homebrew",
+            ),
+            ("/home/me/.local/pipx/venvs/stockwise/bin/stockwise", "PyPI"),
+            (
+                "/home/me/.local/share/pipx/venvs/stockwise/bin/stockwise",
+                "PyPI",
+            ),
+            (
+                "/home/me/.local/share/uv/tools/stockwise/bin/stockwise",
+                "PyPI",
+            ),
+            (
+                r"C:\Users\me\AppData\Roaming\uv\tools\stockwise\Scripts\stockwise.exe",
+                "PyPI",
+            ),
+            ("/usr/bin/stockwise", "deb/rpm"),
+            ("/home/me/.local/bin/stockwise", "install.sh"),
+            ("/usr/local/bin/stockwise", "unknown"),
+            ("/data/data/com.termux/files/usr/bin/stockwise", "unknown"),
+            ("/home/me/src/stockwise/target/release/stockwise", "unknown"),
+            ("stockwise", "unknown"),
+        ] {
+            assert_eq!(install_method(Path::new(path)), method, "{path}");
+        }
+    }
+
+    #[test]
+    fn os_labels_read_like_the_os_names() {
+        assert_eq!(os_label("macos"), "macOS");
+        assert_eq!(os_label("linux"), "Linux");
+        assert_eq!(os_label("windows"), "Windows");
+        assert_eq!(os_label("openbsd"), "openbsd");
+    }
 }

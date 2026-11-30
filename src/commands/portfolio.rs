@@ -1031,20 +1031,11 @@ pub(crate) async fn load_portfolio_report_named(
     base: Option<&str>,
     portfolio_name: Option<&str>,
 ) -> Result<PortfolioReport> {
-    let portfolio = match pick_portfolio(portfolio_name, pf::active())? {
-        PortfolioPick::Active => src.portfolio().map_err(|e| e.context(views::LocalData))?,
-        PortfolioPick::File(name) => {
-            // A missing file loads as an empty portfolio: refuse a name
-            // that was never saved rather than show an empty book.
-            if let Some(n) = &name
-                && !pf::list_names()
-                    .map_err(|e| e.context(views::LocalData))?
-                    .contains(n)
-            {
-                return Err(views::NotFound(format!("No portfolio named '{}'", n)).into());
-            }
-            Portfolio::load_named(name.as_deref()).map_err(|e| e.context(views::LocalData))?
-        }
+    // A name that was never saved is refused (`NotFound`), not shown as an
+    // empty book.
+    let portfolio = match portfolio_name.map(str::trim).filter(|n| !n.is_empty()) {
+        None => src.portfolio().map_err(|e| e.context(views::LocalData))?,
+        Some(n) => src.portfolio_named(n)?,
     };
     let symbols: Vec<String> = portfolio
         .holdings

@@ -99,6 +99,15 @@ async fn initialize_advertises_tools_resources_and_prompts() {
         .unwrap();
     // It fetches live prices, so it reaches outside the machine.
     assert_eq!(personal["annotations"]["openWorldHint"], true);
+    // Any named portfolio, optional: the active one without it.
+    let schema = &personal["inputSchema"];
+    assert_eq!(schema["properties"]["portfolio"]["type"], "string");
+    assert!(
+        !schema["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("portfolio"))
+    );
     let lots = list.iter().find(|t| t["name"] == "holdings_lots").unwrap();
     assert_eq!(lots["annotations"]["openWorldHint"], false);
     let checkup = list

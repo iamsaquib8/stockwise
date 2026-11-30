@@ -1336,6 +1336,23 @@ The download is verified against its SHA-256 checksum before the binary is repla
         check: bool,
     },
 
+    /// Report a bug or suggest an idea: opens a GitHub issue form with your version and OS filled in
+    #[command(after_help = "Examples:\n  \
+stockwise feedback            # bug report form\n  \
+stockwise feedback idea       # feature request form\n  \
+stockwise feedback --print    # print the link instead of opening a browser\n\n\
+Only the StockWise version, OS/architecture and install method go in the link \
+(never symbols, portfolio data or settings). Nothing is sent until you submit the \
+form in your browser.")]
+    Feedback {
+        /// Which form to open
+        #[arg(value_enum, default_value_t = commands::FeedbackKind::Bug)]
+        kind: commands::FeedbackKind,
+        /// Print the link instead of opening a browser
+        #[arg(long)]
+        print: bool,
+    },
+
     /// Print a shell completion script (bash, zsh, fish, powershell, elvish)
     Completions {
         #[arg(value_enum, ignore_case = true)]
@@ -3940,6 +3957,7 @@ const GROUPS: &[(&str, &[&str])] = &[
             "config",
             "backup",
             "update",
+            "feedback",
             "completions",
             "man",
             "help",
@@ -4940,6 +4958,7 @@ async fn async_main() {
                 | Commands::Doctor { .. }
                 | Commands::Backup { .. }
                 | Commands::Update { .. }
+                | Commands::Feedback { .. }
                 | Commands::Completions { .. }
         )
     {
@@ -6395,6 +6414,7 @@ async fn dispatch(
         },
 
         Commands::Update { check } => commands::cmd_update(check).await,
+        Commands::Feedback { kind, print } => commands::cmd_feedback(kind, print),
         Commands::Completions { shell } => {
             clap_complete::generate(
                 shell,

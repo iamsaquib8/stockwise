@@ -5,8 +5,8 @@
 //! Each message has a [`Priority`]. `STOCKWISE_NOTIFY_ROUTES` sends a channel
 //! only messages at or above a priority (`desktop=high,telegram=low`), and
 //! `STOCKWISE_QUIET_HOURS` (`22:00-07:00`, this machine's local time) holds
-//! everything below high priority until the quiet hours end, then sends the
-//! held notices as one message.
+//! everything below high priority, and every alert the user set, until the
+//! quiet hours end, then sends the held notices as one message.
 //!
 //! Every channel is opt-in and configured with environment variables (see
 //! [`NotifyConfig::from_lookup`] for the names). Secrets — the Telegram bot
@@ -23,6 +23,10 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const DISCORD_MAX: usize = 2000;
 /// Telegram rejects messages longer than this.
 const TELEGRAM_MAX: usize = 4096;
+/// Pushover's message limit, in characters.
+const PUSHOVER_MAX: usize = 1024;
+/// ntfy's message limit, in bytes.
+const NTFY_MAX_BYTES: usize = 4096;
 
 /// How urgent a notice is. Routing and quiet hours compare against it.
 #[derive(
@@ -43,7 +47,8 @@ pub enum Priority {
     Low,
     #[default]
     Normal,
-    /// Large moves, alerts the user set, new lows: sent even in quiet hours.
+    /// Large moves, alerts the user set, new lows. Sent even in quiet hours,
+    /// except alerts the user set ([`Message::held_in_quiet_hours`]).
     High,
 }
 
@@ -73,6 +78,10 @@ pub struct Message {
     pub body: String,
     #[serde(default)]
     pub priority: Priority,
+    /// Held in quiet hours whatever its priority: a price alert at 03:00
+    /// waits for the morning, but keeps its priority for routing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quiet_hold: bool,
 }
 
 impl Message {
@@ -81,11 +90,18 @@ impl Message {
             title: title.into(),
             body: body.into(),
             priority: Priority::Normal,
+            quiet_hold: false,
         }
     }
 
     pub fn with_priority(mut self, priority: Priority) -> Self {
         self.priority = priority;
+        self
+    }
+
+    /// Hold this message in quiet hours even at high priority.
+    pub fn held_in_quiet_hours(mut self) -> Self {
+        self.quiet_hold = true;
         self
     }
 
@@ -227,6 +243,18 @@ impl QuietHours {
         } else {
             t >= self.start || t < self.end
         }
+    }
+
+    /// Time left until the quiet hours end, when `t` is inside them.
+    pub fn until_end(&self, t: chrono::NaiveTime) -> Option<Duration> {
+        use chrono::Timelike;
+        if !self.contains(t) {
+            return None;
+        }
+        let secs = (i64::from(self.end.num_seconds_from_midnight())
+            - i64::from(t.num_seconds_from_midnight()))
+        .rem_euclid(86_400);
+        Some(Duration::from_secs(secs.unsigned_abs()))
     }
 }
 
@@ -578,32 +606,140 @@ impl NotifyConfig {
         self.routes.get(&channel).is_none_or(|min| priority >= *min)
     }
 
-    /// Whether a message of `priority` is held at local time `t`.
-    pub fn holds(&self, priority: Priority, t: chrono::NaiveTime) -> bool {
-        priority < Priority::High && self.quiet.is_some_and(|q| q.contains(t))
+    /// Whether local time `t` is inside the quiet hours.
+    pub fn is_quiet(&self, t: chrono::NaiveTime) -> bool {
+        self.quiet.is_some_and(|q| q.contains(t))
+    }
+
+    /// Whether `msg` is held at local time `t`: below high priority, or an
+    /// alert the user set, inside the quiet hours.
+    pub fn holds(&self, msg: &Message, t: chrono::NaiveTime) -> bool {
+        (msg.priority < Priority::High || msg.quiet_hold) && self.is_quiet(t)
     }
 }
 
 /// Notices held during quiet hours, sent as one message afterwards.
 pub const HELD_FILE: &str = "notify_held.json";
 
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+/// Locked while a process sends the held notices, so two don't both send.
+const FLUSH_LOCK: &str = "notify_held.flush";
+
+/// At most this many notices are held (a week of quiet hours); the oldest
+/// go first.
+const HELD_MAX: usize = 200;
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Held {
-    pub messages: Vec<Message>,
+    /// The id the last held notice got.
+    #[serde(default)]
+    pub last_id: u64,
+    pub messages: Vec<HeldNotice>,
+}
+
+/// One held notice. The id tells two identical notices apart, so a flush
+/// removes the copy it sent and never a later copy with the same text.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct HeldNotice {
+    #[serde(default)]
+    pub id: u64,
+    #[serde(flatten)]
+    pub message: Message,
 }
 
 impl Held {
-    /// The held notices as one message, newest last; `None` when empty.
-    pub fn combined(&self) -> Option<Message> {
-        match self.messages.as_slice() {
-            [] => None,
-            [one] => Some(one.clone()),
-            many => Some(batch(
-                &format!("StockWise: {} notices from quiet hours", many.len()),
-                many,
-            )),
+    /// Queue `msg` under a new id, dropping the oldest past [`HELD_MAX`].
+    pub fn push(&mut self, msg: Message) {
+        self.last_id += 1;
+        self.messages.push(HeldNotice {
+            id: self.last_id,
+            message: msg,
+        });
+        if self.messages.len() > HELD_MAX {
+            let drop = self.messages.len() - HELD_MAX;
+            self.messages.drain(..drop);
         }
     }
+
+    /// Give an id to notices held before ids existed (0.8.2 and earlier).
+    pub fn number_old(&mut self) {
+        for n in self.messages.iter_mut().filter(|n| n.id == 0) {
+            self.last_id += 1;
+            n.id = self.last_id;
+        }
+    }
+
+    /// Remove the notices with these ids. One already gone (trimmed, or
+    /// removed by another flush) is skipped; notices held since stay.
+    pub fn remove_ids(&mut self, ids: &[u64]) {
+        self.messages.retain(|n| !ids.contains(&n.id));
+    }
+
+    /// The held notices as one message, newest last; `None` when empty.
+    pub fn combined(&self) -> Option<Message> {
+        let messages: Vec<Message> = self.messages.iter().map(|n| n.message.clone()).collect();
+        as_one(&messages)
+    }
+}
+
+/// Held notices as one message: a single one as it is, several as a batch.
+fn as_one(messages: &[Message]) -> Option<Message> {
+    match messages {
+        [] => None,
+        [one] => Some(one.clone()),
+        many => Some(batch(
+            &format!("StockWise: {} notices from quiet hours", many.len()),
+            many,
+        )),
+    }
+}
+
+/// The held notices at `part` as one message.
+fn combine(messages: &[Message], part: &[usize]) -> Option<Message> {
+    let picked: Vec<Message> = part.iter().map(|&i| messages[i].clone()).collect();
+    as_one(&picked)
+}
+
+/// Whether `msg` goes to `channel` without being cut short.
+fn fits(channel: Channel, msg: &Message) -> bool {
+    let body = || {
+        if msg.body.is_empty() {
+            &msg.title
+        } else {
+            &msg.body
+        }
+    };
+    match channel {
+        Channel::Telegram => msg.text().chars().count() <= TELEGRAM_MAX,
+        Channel::Discord => msg.text().chars().count() <= DISCORD_MAX,
+        Channel::Pushover => body().chars().count() <= PUSHOVER_MAX,
+        // ntfy refuses (or attaches) a message over 4,096 bytes.
+        Channel::Ntfy => body().len() <= NTFY_MAX_BYTES,
+        Channel::Slack | Channel::Email | Channel::Desktop => true,
+    }
+}
+
+/// Split the held notices at `eligible` (in order) into groups that each fit
+/// `channel` as one message. A notice too long even alone goes on its own.
+fn fit_into_messages(
+    channel: Channel,
+    messages: &[Message],
+    eligible: &[usize],
+) -> Vec<Vec<usize>> {
+    let mut parts: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    for &i in eligible {
+        current.push(i);
+        let too_long =
+            current.len() > 1 && combine(messages, &current).is_some_and(|m| !fits(channel, &m));
+        if too_long {
+            current.pop();
+            parts.push(std::mem::replace(&mut current, vec![i]));
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    parts
 }
 
 /// Several notices as one message: each title, with its body indented.
@@ -690,15 +826,16 @@ impl Notifier {
     /// notification that can't be delivered must never stop the work.
     /// Returns false only when channels are configured and every one failed.
     ///
-    /// In quiet hours a message below high priority is held (and counts as
-    /// delivered); the first send after the quiet hours sends the held ones
-    /// first, as one message.
+    /// In quiet hours a message below high priority, or one marked
+    /// [`Message::held_in_quiet_hours`], is held (and counts as delivered);
+    /// the first send after the quiet hours sends the held ones first, as one
+    /// message.
     pub async fn send_logged(&self, msg: &Message) -> bool {
         if !self.is_enabled() {
             return true;
         }
         let now = chrono::Local::now().time();
-        if self.config.holds(msg.priority, now) {
+        if self.config.holds(msg, now) {
             return self.hold(msg);
         }
         self.flush_held().await;
@@ -708,58 +845,74 @@ impl Notifier {
     /// Keep `msg` for after the quiet hours. False if it couldn't be saved.
     fn hold(&self, msg: &Message) -> bool {
         crate::store::update::<Held, ()>(HELD_FILE, |h| {
-            h.messages.push(msg.clone());
-            // A week of quiet hours at most; the oldest go first.
-            if h.messages.len() > 200 {
-                let drop = h.messages.len() - 200;
-                h.messages.drain(..drop);
-            }
+            h.push(msg.clone());
             Ok(())
         })
         .is_ok()
     }
 
     /// Send what quiet hours held, if they are over. Called before every
-    /// send and by the worker loop; a failed send keeps the notices held.
+    /// send and by the worker loop.
+    ///
+    /// One process flushes at a time (others skip), so a notice is not sent
+    /// twice. Each channel gets the held notices it is routed, in as many
+    /// messages as its size limit needs, so none is cut off. A notice leaves
+    /// the queue once some channel delivered it (or no channel takes its
+    /// priority); one every channel failed on stays held. Notices are removed
+    /// by id, so one held while this flush was sending stays queued.
     pub async fn flush_held(&self) {
-        if !self.is_enabled()
-            || self
-                .config
-                .holds(Priority::Normal, chrono::Local::now().time())
-        {
+        if !self.is_enabled() || self.config.is_quiet(chrono::Local::now().time()) {
             return;
         }
-        let Ok(held) = crate::store::load::<Held>(HELD_FILE) else {
+        let Some(_flushing) = crate::store::path(FLUSH_LOCK)
+            .ok()
+            .and_then(|p| crate::store::try_lock(&p))
+        else {
             return;
         };
+        let Ok(mut held) = crate::store::load::<Held>(HELD_FILE) else {
+            return;
+        };
+        if held.messages.iter().any(|n| n.id == 0) {
+            let Ok(numbered) = crate::store::update::<Held, Held>(HELD_FILE, |h| {
+                h.number_old();
+                Ok(h.clone())
+            }) else {
+                return;
+            };
+            held = numbered;
+        }
         if held.messages.is_empty() {
             return;
         }
-        // Apply each channel's priority threshold per message before combining
-        // so low-priority held notices are not promoted by a higher-priority sibling.
-        let mut any_eligible = false;
-        let mut delivered = false;
+        let messages: Vec<Message> = held.messages.iter().map(|n| n.message.clone()).collect();
+        let n = messages.len();
+        let mut routed = vec![false; n];
+        let mut delivered = vec![false; n];
         for channel in self.config.channels() {
-            let eligible: Vec<Message> = held
-                .messages
-                .iter()
-                .filter(|m| self.config.routes_to(channel, m.priority))
-                .cloned()
+            let eligible: Vec<usize> = (0..n)
+                .filter(|&i| self.config.routes_to(channel, messages[i].priority))
                 .collect();
-            let batch_holder = Held { messages: eligible };
-            let Some(msg) = batch_holder.combined() else {
-                continue;
-            };
-            any_eligible = true;
-            match self.send_one(channel, &msg).await {
-                Ok(()) => delivered = true,
-                Err(e) => eprintln!("  ! {} notification failed: {:#}", channel, e),
+            for &i in &eligible {
+                routed[i] = true;
+            }
+            for part in fit_into_messages(channel, &messages, &eligible) {
+                let Some(msg) = combine(&messages, &part) else {
+                    continue;
+                };
+                match self.send_one(channel, &msg).await {
+                    Ok(()) => part.iter().for_each(|&i| delivered[i] = true),
+                    Err(e) => eprintln!("  ! {} notification failed: {:#}", channel, e),
+                }
             }
         }
-        if !any_eligible || delivered {
-            let sent = held.messages.len();
+        let done: Vec<u64> = (0..n)
+            .filter(|&i| delivered[i] || !routed[i])
+            .map(|i| held.messages[i].id)
+            .collect();
+        if !done.is_empty() {
             let _ = crate::store::update::<Held, ()>(HELD_FILE, |h| {
-                h.messages.drain(..sent.min(h.messages.len()));
+                h.remove_ids(&done);
                 Ok(())
             });
         }
@@ -840,7 +993,7 @@ impl Notifier {
                     "token": p.token,
                     "user": p.user,
                     "title": truncate(&msg.title, 250),
-                    "message": truncate(if msg.body.is_empty() { &msg.title } else { &msg.body }, 1024),
+                    "message": truncate(if msg.body.is_empty() { &msg.title } else { &msg.body }, PUSHOVER_MAX),
                     "priority": match msg.priority {
                         Priority::Low => -1,
                         Priority::Normal => 0,
@@ -1273,12 +1426,128 @@ mod tests {
 
         let cfg = NotifyConfig::from_lookup(lookup(&[("STOCKWISE_QUIET_HOURS", "22:00-07:00")]));
         assert_eq!(cfg.quiet, Some(q));
-        assert!(cfg.holds(Priority::Normal, t(23, 0)));
-        assert!(cfg.holds(Priority::Low, t(6, 59)));
-        assert!(!cfg.holds(Priority::High, t(23, 0)));
-        assert!(!cfg.holds(Priority::Normal, t(9, 0)));
+        let at = |p| Message::new("x", "").with_priority(p);
+        assert!(cfg.holds(&at(Priority::Normal), t(23, 0)));
+        assert!(cfg.holds(&at(Priority::Low), t(6, 59)));
+        assert!(!cfg.holds(&at(Priority::High), t(23, 0)));
+        assert!(!cfg.holds(&at(Priority::Normal), t(9, 0)));
+        // An alert the user set waits for the morning, at any priority.
+        let alert = at(Priority::High).held_in_quiet_hours();
+        assert!(cfg.holds(&alert, t(3, 0)));
+        assert!(cfg.holds(&alert, t(22, 0)));
+        assert!(!cfg.holds(&alert, t(7, 0)));
+        assert!(!cfg.holds(&alert, t(12, 0)));
+        // Without quiet hours nothing is held.
+        assert!(!NotifyConfig::default().holds(&alert, t(3, 0)));
+
+        let left = |h, m| q.until_end(t(h, m)).map(|d| d.as_secs() / 60);
+        assert_eq!(left(23, 0), Some(8 * 60));
+        assert_eq!(left(6, 30), Some(30));
+        assert_eq!(left(22, 0), Some(9 * 60));
+        assert_eq!(left(7, 0), None);
+        assert_eq!(left(12, 0), None);
         let bad = NotifyConfig::from_lookup(lookup(&[("STOCKWISE_QUIET_HOURS", "night")]));
         assert!(bad.quiet.is_none() && bad.problems[0].contains("Quiet hours"));
+    }
+
+    #[test]
+    fn held_notices_split_into_messages_each_channel_takes_whole() {
+        let held: Vec<Message> = (0..10)
+            .map(|i| {
+                Message::new(format!("ALERT{i} above 100"), "x".repeat(300))
+                    .with_priority(Priority::High)
+                    .held_in_quiet_hours()
+            })
+            .collect();
+        let all: Vec<usize> = (0..held.len()).collect();
+        for channel in [Channel::Pushover, Channel::Discord, Channel::Telegram] {
+            let parts = fit_into_messages(channel, &held, &all);
+            // Every notice once, in order.
+            assert_eq!(parts.concat(), all, "{channel}");
+            for part in &parts {
+                let msg = combine(&held, part).unwrap();
+                assert!(fits(channel, &msg), "{channel}: {} chars", msg.text().len());
+            }
+        }
+        // 10 × ~320 characters: Pushover's 1,024 needs several messages,
+        // Slack takes them all at once.
+        assert!(fit_into_messages(Channel::Pushover, &held, &all).len() >= 4);
+        assert_eq!(fit_into_messages(Channel::Slack, &held, &all).len(), 1);
+        // One notice too long even alone still goes, on its own.
+        let long = vec![Message::new("big", "y".repeat(5000)), held[0].clone()];
+        assert_eq!(
+            fit_into_messages(Channel::Pushover, &long, &[0, 1]),
+            vec![vec![0], vec![1]]
+        );
+    }
+
+    #[test]
+    fn a_flush_removes_only_what_it_sent() {
+        let m = |t: &str| Message::new(t, "");
+        let texts = |h: &Held| {
+            h.messages
+                .iter()
+                .map(|n| n.message.title.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut held = Held::default();
+        for t in ["a", "b", "a", "c"] {
+            held.push(m(t));
+        }
+        // The flush sends a snapshot: "a", "b" and the second "a".
+        let sent: Vec<u64> = held.messages[..3].iter().map(|n| n.id).collect();
+        // Meanwhile "d" is held.
+        held.push(m("d"));
+        held.remove_ids(&sent);
+        assert_eq!(texts(&held), ["c", "d"]);
+    }
+
+    #[test]
+    fn a_full_queue_never_loses_a_new_copy_of_a_notice_being_sent() {
+        let m = |t: &str| Message::new(t, "");
+        let mut held = Held::default();
+        held.push(m("TCS above 100"));
+        for i in 1..HELD_MAX {
+            held.push(m(&format!("notice {i}")));
+        }
+        assert_eq!(held.messages.len(), HELD_MAX);
+        // A flush starts sending the oldest notice...
+        let sent = [held.messages[0].id];
+        // ...while the same alert fires again: the full queue trims the old
+        // copy and keeps the new one.
+        held.push(m("TCS above 100"));
+        assert_eq!(held.messages.len(), HELD_MAX);
+        held.remove_ids(&sent);
+        // The new copy was not sent, so it is still held.
+        let last = held.messages.last().unwrap();
+        assert_eq!(last.message.title, "TCS above 100");
+        assert_eq!(held.messages.len(), HELD_MAX);
+    }
+
+    #[test]
+    fn held_notices_round_trip_with_their_ids() {
+        let mut held = Held::default();
+        held.push(
+            Message::new("a", "x")
+                .with_priority(Priority::High)
+                .held_in_quiet_hours(),
+        );
+        let json = serde_json::to_string(&held).unwrap();
+        let back: Held = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.last_id, 1);
+        assert_eq!(back.messages, held.messages);
+        // A file from before ids still loads.
+        let mut old: Held = serde_json::from_str(
+            r#"{"messages":[{"title":"a","body":""},{"title":"a","body":""}]}"#,
+        )
+        .unwrap();
+        assert_eq!(old.messages[0].message.priority, Priority::Normal);
+        // Its notices get distinct ids before a flush can remove any.
+        old.number_old();
+        let ids: Vec<u64> = old.messages.iter().map(|n| n.id).collect();
+        assert_eq!(ids, [1, 2]);
+        old.remove_ids(&[1]);
+        assert_eq!(old.messages.len(), 1);
     }
 
     #[test]
@@ -1300,13 +1569,12 @@ mod tests {
 
     #[test]
     fn a_batch_lists_every_notice_and_takes_the_highest_priority() {
-        let held = Held {
-            messages: vec![
-                Message::new("TCS: results tomorrow", "").with_priority(Priority::Low),
-                Message::new("INFY fell 6.1%", "Below 2σ of its usual day")
-                    .with_priority(Priority::High),
-            ],
-        };
+        let mut held = Held::default();
+        held.push(Message::new("TCS: results tomorrow", "").with_priority(Priority::Low));
+        held.push(
+            Message::new("INFY fell 6.1%", "Below 2σ of its usual day")
+                .with_priority(Priority::High),
+        );
         let m = held.combined().unwrap();
         assert!(m.title.contains("2 notices"));
         assert_eq!(

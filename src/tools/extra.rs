@@ -27,13 +27,15 @@ fn universe(a: &Args, m: Market) -> Result<Option<market::Universe>> {
         .map_err(|_| anyhow::anyhow!("Unknown universe '{}'", u))
 }
 
-pub(super) async fn run<D: DataSource>(
+/// `src` is the context's data source, or that source with the portfolio
+/// the caller named ([`views::WithPortfolio`]).
+pub(super) async fn run<D: DataSource, S: DataSource>(
     ctx: &ToolContext<D>,
+    src: &S,
     name: &str,
     a: &Args,
     m: Market,
 ) -> Result<Value> {
-    let src = &ctx.source;
     match name {
         "portfolio_analyze" => {
             let base = a.str("base").map(str::to_ascii_uppercase);
@@ -44,16 +46,19 @@ pub(super) async fn run<D: DataSource>(
         }
         "portfolio_checkup" => {
             let base = a.str("base").map(str::to_ascii_uppercase);
-            let report = if a.bool("offline") {
-                crate::commands::checkup_report(
-                    &crate::commands::OfflineSource,
-                    m,
-                    base.as_deref(),
-                    true,
-                )
-                .await?
-            } else {
-                crate::commands::checkup_report(src, m, base.as_deref(), false).await?
+            let offline = crate::commands::OfflineSource;
+            let report = match (a.bool("offline"), a.str("portfolio")) {
+                (false, _) => {
+                    crate::commands::checkup_report(src, m, base.as_deref(), false).await?
+                }
+                (true, None) => {
+                    crate::commands::checkup_report(&offline, m, base.as_deref(), true).await?
+                }
+                // The named portfolio, priced from the stored snapshots.
+                (true, Some(_)) => {
+                    let named = views::WithPortfolio::new(&offline, src.portfolio()?);
+                    crate::commands::checkup_report(&named, m, base.as_deref(), true).await?
+                }
             };
             Ok(serde_json::to_value(report)?)
         }
@@ -76,15 +81,19 @@ pub(super) async fn run<D: DataSource>(
             let mut v = crate::verdict::generate_verdict_for(&r, &cards, &profile, horizon);
             // The holding context comes from the caller's workspace: its
             // portfolio file and notes when it has one, else the data
-            // source's portfolio that the other read tools see. When that
-            // portfolio cannot be read, holding status is unknown and the
-            // action is a no call that says why.
-            let (portfolio, notes) = match &ctx.workspace {
-                Some(w) => (
-                    crate::portfolio::Portfolio::load_from(&w.portfolio),
-                    Some(w.dir.join(crate::notes::FILE)),
-                ),
-                None => (src.portfolio(), None),
+            // source's portfolio that the other read tools see. A portfolio
+            // the caller named comes from the data source either way. When
+            // that portfolio cannot be read, holding status is unknown and
+            // the action is a no call that says why.
+            let notes = ctx
+                .workspace
+                .as_ref()
+                .map(|w| w.dir.join(crate::notes::FILE));
+            let portfolio = match &ctx.workspace {
+                Some(w) if a.str("portfolio").is_none() => {
+                    crate::portfolio::Portfolio::load_from(&w.portfolio)
+                }
+                _ => src.portfolio(),
             };
             crate::commands::apply_holding_in(&mut v, &r, m, &profile, portfolio.as_ref(), || {
                 match notes {
@@ -212,7 +221,7 @@ pub(super) async fn run<D: DataSource>(
             );
             Ok(serde_json::to_value(plan)?)
         }
-        "fit_check" => fit_check(ctx, a, m).await,
+        "fit_check" => fit_check(ctx, src, a, m).await,
         "changes_list" => {
             let journal = match &ctx.workspace {
                 Some(w) => crate::audit::Journal::new(&w.dir),
@@ -340,8 +349,12 @@ fn rule(name: &str, detail: String) -> Value {
 }
 
 /// Whether a stock meets the user's own rules.
-async fn fit_check<D: DataSource>(ctx: &ToolContext<D>, a: &Args, m: Market) -> Result<Value> {
-    let src = &ctx.source;
+async fn fit_check<D: DataSource, S: DataSource>(
+    ctx: &ToolContext<D>,
+    src: &S,
+    a: &Args,
+    m: Market,
+) -> Result<Value> {
     let sym = market::resolve_symbol(a.need_str("symbol")?.trim(), m);
     let amount = a.f64("amount").unwrap_or(0.0);
     let profile = super::current_profile(ctx);

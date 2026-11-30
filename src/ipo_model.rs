@@ -673,23 +673,32 @@ pub fn samples_from_csv(text: &str) -> (Vec<Sample>, Vec<String>) {
     (out, errors)
 }
 
-/// The rows as CSV, for `ipo_calibration.csv`.
+/// The rows as CSV, for `ipo_calibration.csv`. Fields go through
+/// [`crate::output::csv_line`], so a symbol cannot become a spreadsheet
+/// formula.
 pub fn samples_to_csv(rows: &[Sample]) -> String {
-    let mut o = String::from(
-        "symbol,listing_date,issue_price,qib_x,nii_x,retail_x,listing_open,listing_close\n",
-    );
+    use crate::output::csv_line;
+    let mut o = csv_line(&[
+        "symbol",
+        "listing_date",
+        "issue_price",
+        "qib_x",
+        "nii_x",
+        "retail_x",
+        "listing_open",
+        "listing_close",
+    ]);
     for s in rows {
-        o.push_str(&format!(
-            "{},{},{},{},{},{},{},{}\n",
-            s.symbol,
-            s.listing_date,
-            s.issue_price,
-            s.qib_x,
-            s.nii_x,
-            s.retail_x,
-            s.listing_open,
-            s.listing_close
-        ));
+        o.push_str(&csv_line(&[
+            s.symbol.clone(),
+            s.listing_date.to_string(),
+            s.issue_price.to_string(),
+            s.qib_x.to_string(),
+            s.nii_x.to_string(),
+            s.retail_x.to_string(),
+            s.listing_open.to_string(),
+            s.listing_close.to_string(),
+        ]));
     }
     o
 }

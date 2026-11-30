@@ -161,6 +161,11 @@ export STOCKWISE_QUIET_HOURS=22:00-07:00
 export STOCKWISE_NOTIFY_ROUTES=desktop=high,telegram=low
 ```
 
+In quiet hours an alert that fires (a crypto or FX alert at 03:00, say) still
+prints in the terminal, but its notification waits. When the quiet hours end,
+everything they held arrives as one message. `alert watch --once` from cron
+sends the held message on its first run after the quiet hours.
+
 ### A Telegram bot you can ask
 
 With the Telegram token and chat id set, `stockwise telegram` answers `/today`,

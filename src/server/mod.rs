@@ -324,18 +324,9 @@ async fn portfolio<D: DataSource>(
 
 /// `GET /api/portfolios` — active portfolio name and all available named portfolios.
 async fn portfolios() -> ApiResult {
-    let active = crate::portfolio::active().unwrap_or("default");
-    let mut names = vec!["default".to_string()];
-    let extra = crate::portfolio::list_names().unwrap_or_default();
-    // The active one is listed even before its file is first saved.
-    for n in extra.into_iter().chain([active.to_string()]) {
-        if !names.iter().any(|x| x.eq_ignore_ascii_case(&n)) {
-            names.push(n);
-        }
-    }
     json(serde_json::json!({
-        "active": active,
-        "portfolios": names,
+        "active": crate::portfolio::active().unwrap_or("default"),
+        "portfolios": crate::portfolio::available_names(),
     }))
 }
 

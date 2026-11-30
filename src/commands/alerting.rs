@@ -247,18 +247,24 @@ fn plain_price(price: f64, currency: Option<&str>) -> String {
     format!("{}{:.2}", market::currency_symbol(currency), price)
 }
 
+/// The notification for a pass's triggers. High priority for routing, but
+/// held in quiet hours: a crypto or FX alert at 03:00 arrives in the morning.
 fn trigger_message(triggers: &[Trigger]) -> Option<Message> {
-    match triggers {
-        [] => None,
-        [t] => Some(Message::new(format!("StockWise alert: {}", t.text()), "")),
-        many => Some(Message::new(
+    let msg = match triggers {
+        [] => return None,
+        [t] => Message::new(format!("StockWise alert: {}", t.text()), ""),
+        many => Message::new(
             format!("StockWise: {} alerts triggered", many.len()),
             many.iter()
                 .map(Trigger::text)
                 .collect::<Vec<_>>()
                 .join("\n"),
-        )),
-    }
+        ),
+    };
+    Some(
+        msg.with_priority(crate::notify::Priority::High)
+            .held_in_quiet_hours(),
+    )
 }
 
 /// The result of one pass over the alerts.
@@ -503,6 +509,8 @@ pub async fn cmd_alert_watch(interval: u64, once: bool, market: Market) -> Resul
 
     if once {
         print_header("Alert Watch — single pass");
+        // A cron run after the quiet hours sends what they held.
+        notifier.flush_held().await;
         let now = Utc::now();
         let pass = check_alerts(&mut feed, &mut state, market, now, true, true).await?;
         if pass.total == 0 {
@@ -544,6 +552,8 @@ pub async fn cmd_alert_watch(interval: u64, once: bool, market: Market) -> Resul
             println!("\n  {} Alert watch stopped.", "✓".green());
             return Ok(());
         }
+        // Notices held for quiet hours go out once they end.
+        notifier.flush_held().await;
         let now = Utc::now();
         let pass = tokio::select! {
             r = check_alerts(&mut feed, &mut state, market, now, false, false) => Some(r),
@@ -603,6 +613,15 @@ pub async fn cmd_alert_watch(interval: u64, once: bool, market: Market) -> Resul
                 wait
             }
         };
+        // The check may have run past the end of the quiet hours: send what
+        // they held now, and otherwise wake when they end, so it goes out
+        // then rather than at the next market open.
+        notifier.flush_held().await;
+        let wait = notifier
+            .config()
+            .quiet
+            .and_then(|q| q.until_end(chrono::Local::now().time()))
+            .map_or(wait, |left| wait.min(left + Duration::from_secs(1)));
         tokio::select! {
             _ = tokio::time::sleep(wait) => {}
             _ = shutdown.wait() => {}
@@ -650,10 +669,17 @@ async fn report_triggers(
         );
     }
     if let Some(msg) = trigger_message(triggers) {
-        if notifier
-            .send_logged(&msg.with_priority(crate::notify::Priority::High))
-            .await
+        if notifier.is_enabled()
+            && let Some(q) = notifier.config().quiet
+            && notifier.config().holds(&msg, chrono::Local::now().time())
         {
+            println!(
+                "  {} Quiet hours ({}): notification held until they end.",
+                "☾".dimmed(),
+                q
+            );
+        }
+        if notifier.send_logged(&msg).await {
             crate::digest::log_alerts(&triggers.iter().map(Trigger::text).collect::<Vec<_>>());
         } else {
             for t in triggers {
@@ -695,7 +721,7 @@ pub async fn cmd_notify(action: &str) -> Result<()> {
     }
     if let Some(q) = cfg.quiet {
         println!(
-            "  {} Quiet hours {} — notices below high priority wait until they end",
+            "  {} Quiet hours {} — alerts and notices below high priority wait until they end",
             "☾".dimmed(),
             q
         );
@@ -930,6 +956,11 @@ mod tests {
         assert_eq!(two.title, "StockWise: 2 alerts triggered");
         assert_eq!(two.body.lines().count(), 2);
         assert!(trigger_message(&[]).is_none());
+        // Routed as high priority, but held in quiet hours (#121).
+        for m in [&one, &two] {
+            assert_eq!(m.priority, crate::notify::Priority::High);
+            assert!(m.quiet_hold);
+        }
     }
 
     #[test]
