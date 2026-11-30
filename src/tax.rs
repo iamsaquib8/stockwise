@@ -950,7 +950,8 @@ pub fn compute_advance_tax_with_income(
             } else {
                 AdvanceTaxStatus::Upcoming
             }
-        } else if basis_cutoff < 0.005 {
+        } else if basis_cutoff < 0.005 || !sec_208_applicable {
+            // Under the Sec. 208 threshold no advance tax is payable at all.
             AdvanceTaxStatus::NothingDue
         } else if covered {
             AdvanceTaxStatus::Paid
@@ -2007,6 +2008,14 @@ mod tests {
         assert!(!schedule.sec_208_applicable);
         assert!(close(schedule.total_tax_estimated, 8_320.0));
         assert_eq!(schedule.sec_208_threshold, 10_000.0);
+
+        // After the year, with nothing paid: still nothing due, never overdue.
+        let after = compute_advance_tax(&sales, d("2025-04-01"), d("2026-05-01"), &[]);
+        assert!(!after.sec_208_applicable);
+        for q in &after.quarters {
+            assert_eq!(q.status, AdvanceTaxStatus::NothingDue, "{}", q.quarter);
+            assert_eq!(q.sec_234c_interest, 0.0);
+        }
     }
 
     #[test]
