@@ -1751,26 +1751,40 @@ struct ScreenCtx<'a> {
     unit: f64,
 }
 
-/// `--sort`, `--limit` and the output format of one screen.
+/// `--sort`, `--rank`, `--limit` and the output format of one screen.
 #[derive(Clone, Copy)]
 struct ScreenOpts {
     sort: Option<crate::screen_query::Sort>,
+    rank: Option<crate::screen_query::Framework>,
     limit: Option<usize>,
     fmt: Format,
 }
 
+/// The rows (by index) each per-stock source was already fetched for, so a
+/// later step (the sort field, a ranking) does not ask again.
+type Fetched = std::collections::HashSet<(usize, crate::screen_query::Source)>;
+
+#[allow(clippy::too_many_arguments)]
 pub async fn cmd_screen(
     spec: crate::screen_query::Spec,
     market: Market,
     universe: Option<market::Universe>,
     cap: Option<market::CapFilter>,
     sort: Option<crate::screen_query::Sort>,
+    rank: Option<crate::screen_query::Framework>,
     limit: Option<usize>,
     fmt: Format,
 ) -> Result<()> {
     use crate::screen_query::Spec;
     market.require_stocks("screen")?;
     check_universe(market, universe)?;
+    if let (Spec::Preset(category), Some(fw)) = (&spec, rank) {
+        bail!(
+            "--rank {} ranks a query screen; `{category}` is a classic preset with its own \
+             order. Write it as a query, or use --sort",
+            fw.name()
+        );
+    }
     let client = YahooClient::new().await?;
     let scan = scan_symbols(&client, market, universe).await?;
     let quotes = scan_quotes(&client, market, &scan, cap, false).await?;
@@ -1788,16 +1802,30 @@ pub async fn cmd_screen(
             title
         }
     };
-    let opts = ScreenOpts { sort, limit, fmt };
+    let opts = ScreenOpts {
+        sort,
+        rank,
+        limit,
+        fmt,
+    };
     match spec {
         Spec::Preset(category) => screen_preset(&cx, category, &quotes, with_scope, opts).await,
+        Spec::Builtin { preset, query } => {
+            let title = with_scope(format!("Screen {}: {}", preset.name, query.text()));
+            // A preset's own ranking, unless --sort or --rank says otherwise.
+            let opts = ScreenOpts {
+                rank: rank.or(preset.rank.filter(|_| sort.is_none())),
+                ..opts
+            };
+            screen_query_run(&cx, &query, quotes, title, Some(preset.about), opts).await
+        }
         Spec::Saved { name, query } => {
             let title = with_scope(format!("Screen {name}: {}", query.text()));
-            screen_query_run(&cx, &query, quotes, title, opts).await
+            screen_query_run(&cx, &query, quotes, title, None, opts).await
         }
         Spec::Query(query) => {
             let title = with_scope(format!("Screen: {}", query.text()));
-            screen_query_run(&cx, &query, quotes, title, opts).await
+            screen_query_run(&cx, &query, quotes, title, None, opts).await
         }
     }
 }
@@ -1818,7 +1846,8 @@ async fn screen_preset(
     let mut idx: Vec<usize> = (0..picked.len()).collect();
     let mut extra = Vec::new();
     if let Some(s) = opts.sort {
-        fill_screen_fields(cx, &mut picked, &mut rows, &idx, &[s.field]).await;
+        let mut fetched = Fetched::new();
+        fill_screen_fields(cx, &mut picked, &mut rows, &idx, &[s.field], &mut fetched).await;
         crate::screen_query::order(&mut idx, &rows, s);
         if !in_screen_table(s.field) {
             extra.push(s.field);
@@ -1847,6 +1876,7 @@ async fn screen_preset(
         &rows,
         &idx,
         &extra,
+        None,
         opts.limit.unwrap_or(SCREEN_ROWS),
     );
     println!(
@@ -1863,14 +1893,18 @@ async fn screen_preset(
 /// A query screen: the quote fields judge every stock of the scan; the
 /// per-stock sources (fundamentals, then a year of prices, then annual
 /// statements) are fetched only for the stocks the cheaper fields leave in.
+/// With a ranking (`--rank`, or a framework preset), the matches are then
+/// ranked by its factors. `about` is a preset's description.
 async fn screen_query_run(
     cx: &ScreenCtx<'_>,
     query: &crate::screen_query::Query,
     mut quotes: Vec<crate::api::Quote>,
     title: String,
+    about: Option<&str>,
     opts: ScreenOpts,
 ) -> Result<()> {
     use crate::screen_query::{Field, Row, Sort, Source, Truth, Verdict};
+    let mut fetched = Fetched::new();
     let mut rows: Vec<Row> = quotes.iter().map(|q| Row::from_quote(q, cx.unit)).collect();
     let mut live: Vec<usize> = (0..rows.len())
         .filter(|&i| query.truth(&rows[i]) != Truth::No)
@@ -1885,18 +1919,32 @@ async fn screen_query_run(
         if need.is_empty() || live.is_empty() {
             continue;
         }
-        fill_screen_fields(cx, &mut quotes, &mut rows, &live, &need).await;
+        fill_screen_fields(cx, &mut quotes, &mut rows, &live, &need, &mut fetched).await;
         live.retain(|&i| query.truth(&rows[i]) != Truth::No);
     }
     let sort = opts.sort.unwrap_or(Sort::BY_MCAP);
-    // The sort field of the matches, when the query did not need it.
+    // The sort field (or the ranking's factors) of the matches, when the
+    // query did not need them.
     let matched: Vec<usize> = live
         .iter()
         .copied()
         .filter(|&i| query.judge(&rows[i]) == Verdict::Match)
         .collect();
-    fill_screen_fields(cx, &mut quotes, &mut rows, &matched, &[sort.field]).await;
-    let outcome = crate::screen_query::run(query, &rows, sort, opts.limit);
+    let mut need = vec![sort.field];
+    if let Some(fw) = opts.rank {
+        need.extend(fw.factors().iter().map(|f| f.field));
+    }
+    fill_screen_fields(cx, &mut quotes, &mut rows, &matched, &need, &mut fetched).await;
+    let (outcome, ranks) = match opts.rank {
+        Some(fw) => {
+            let r = crate::screen_query::run_ranked(query, &rows, fw, opts.limit);
+            (r.outcome, Some(r.ranks))
+        }
+        None => (
+            crate::screen_query::run(query, &rows, sort, opts.limit),
+            None,
+        ),
+    };
     let missing_note = (outcome.missing > 0).then(|| {
         let fields: Vec<String> = outcome
             .missing_by_field
@@ -1919,6 +1967,21 @@ async fn screen_query_run(
             .iter()
             .map(|&i| crate::screen_query::Match::new(&quotes[i], &rows[i]))
             .collect();
+        if let (Some(fw), Some(ranks)) = (opts.rank, &ranks) {
+            let ranked: Vec<crate::screen_query::RankedMatch> = rows
+                .into_iter()
+                .zip(ranks)
+                .map(|(row, rank)| crate::screen_query::RankedMatch {
+                    rank: *rank,
+                    framework: fw,
+                    row,
+                })
+                .collect();
+            return match opts.fmt {
+                Format::Csv => output::print_csv(&ranked),
+                _ => output::print_json(&ranked),
+            };
+        }
         return match opts.fmt {
             Format::Csv => output::print_csv(&rows),
             _ => output::print_json(&rows),
@@ -1926,14 +1989,23 @@ async fn screen_query_run(
     }
 
     print_header(&title);
+    if let Some(about) = about {
+        println!("  {}", about.dimmed());
+    }
     let mut extra: Vec<Field> = query
         .fields()
         .iter()
         .copied()
         .filter(|f| !in_screen_table(*f))
         .collect();
-    if !in_screen_table(sort.field) && !extra.contains(&sort.field) {
-        extra.push(sort.field);
+    let mut add = |f: Field| {
+        if !in_screen_table(f) && !extra.contains(&f) {
+            extra.push(f);
+        }
+    };
+    match opts.rank {
+        Some(fw) => fw.factors().iter().for_each(|f| add(f.field)),
+        None => add(sort.field),
     }
     if outcome.matches.is_empty() {
         println!("  {}", "No stocks match this screen.".dimmed());
@@ -1943,6 +2015,7 @@ async fn screen_query_run(
             &rows,
             &outcome.matches,
             &extra,
+            ranks.as_deref(),
             opts.limit.unwrap_or(SCREEN_ROWS),
         );
     }
@@ -1955,6 +2028,26 @@ async fn screen_query_run(
     );
     if let Some(note) = &missing_note {
         println!("  {} {}", "ⓘ".dimmed(), note.dimmed());
+    }
+    if let Some(fw) = opts.rank {
+        println!(
+            "  {} {}",
+            "ⓘ".dimmed(),
+            format!(
+                "Ranked by {}: {} among the matches with every factor; the lowest total \
+                 ranks first and equal totals share a place",
+                fw.title(),
+                fw.rule()
+            )
+            .dimmed()
+        );
+    }
+    if about.is_some() || opts.rank.is_some() {
+        println!(
+            "  {} {}",
+            "ⓘ".dimmed(),
+            crate::screen_query::DISCLAIMER.dimmed()
+        );
     }
     screen_ai(query.text(), &quotes, &outcome.matches).await;
     println!();
@@ -1977,12 +2070,14 @@ fn limit_note(shown: usize, total: usize) -> String {
 }
 
 /// The screen table: symbol, price, change, P/E, market cap and cap tier,
-/// then a column per field in `extra`; at most `max_rows` rows.
+/// then a column per field in `extra`; at most `max_rows` rows. With
+/// `ranks` (one per row of `idx`), a first column gives each row's place.
 fn print_screen_table(
     quotes: &[crate::api::Quote],
     rows: &[crate::screen_query::Row],
     idx: &[usize],
     extra: &[crate::screen_query::Field],
+    ranks: Option<&[crate::screen_query::Rank]>,
     max_rows: usize,
 ) {
     let width = |f: crate::screen_query::Field| f.name().len().max(8);
@@ -1990,8 +2085,14 @@ fn print_screen_table(
         .iter()
         .map(|f| format!(" {:>w$}", f.name().bold(), w = width(*f)))
         .collect();
+    let rank_head = if ranks.is_some() {
+        format!("{:>4} ", "#".bold())
+    } else {
+        String::new()
+    };
     println!(
-        "  {:<14} {:>10} {:>10} {:>10} {:>14} {:>6}{}",
+        "  {}{:<14} {:>10} {:>10} {:>10} {:>14} {:>6}{}",
+        rank_head,
         "Symbol".bold(),
         "Price".bold(),
         "Change %".bold(),
@@ -2000,10 +2101,12 @@ fn print_screen_table(
         "Cap".bold(),
         head
     );
-    let rule = 69 + extra.iter().map(|f| width(*f) + 1).sum::<usize>();
+    let rule = 69
+        + extra.iter().map(|f| width(*f) + 1).sum::<usize>()
+        + if ranks.is_some() { 5 } else { 0 };
     println!("  {}", "─".repeat(rule).dimmed());
 
-    for &i in idx.iter().take(max_rows) {
+    for (k, &i) in idx.iter().enumerate().take(max_rows) {
         let q = &quotes[i];
         let sym = q.symbol.as_deref().unwrap_or("???");
         let cur = q.currency.as_deref();
@@ -2017,8 +2120,14 @@ fn print_screen_table(
             .iter()
             .map(|f| format!(" {:>w$}", f.cell(rows[i].get(*f)), w = width(*f)))
             .collect();
+        let place = match ranks.and_then(|r| r.get(k)) {
+            Some(r) => format!("{:>4} ", r.position),
+            None if ranks.is_some() => format!("{:>4} ", "—"),
+            None => String::new(),
+        };
         println!(
-            "  {:<14} {:>10} {:>10} {:>10} {:>14} {:>6}{}",
+            "  {}{:<14} {:>10} {:>10} {:>10} {:>14} {:>6}{}",
+            place,
             sym.cyan(),
             format_price(q.regular_market_price.unwrap_or(0.0), cur),
             pct_str,
@@ -2066,14 +2175,16 @@ async fn screen_ai(label: &str, quotes: &[crate::api::Quote], idx: &[usize]) {
 }
 
 /// Fetch the per-stock sources of `need` for the rows of `todo` that lack
-/// one of those fields, cheapest source first. A failed request leaves the
-/// field missing, so the stock counts as missing data.
+/// one of those fields, cheapest source first, once per row and source (see
+/// `fetched`). A failed request leaves the field missing, so the stock
+/// counts as missing data.
 async fn fill_screen_fields(
     cx: &ScreenCtx<'_>,
     quotes: &mut [crate::api::Quote],
     rows: &mut [crate::screen_query::Row],
     todo: &[usize],
     need: &[crate::screen_query::Field],
+    fetched: &mut Fetched,
 ) {
     use crate::screen_query::{Field, Source};
     use futures_util::StreamExt;
@@ -2086,6 +2197,7 @@ async fn fill_screen_fields(
         let mut todo: Vec<usize> = todo
             .iter()
             .copied()
+            .filter(|&i| !fetched.contains(&(i, source)))
             .filter(|&i| fields.iter().any(|f| rows[i].get(*f).is_none()))
             .collect();
         if todo.is_empty() {
@@ -2109,6 +2221,7 @@ async fn fill_screen_fields(
             source.fetching(),
             todo.len()
         );
+        fetched.extend(todo.iter().map(|&i| (i, source)));
         let client = cx.client;
         let jobs: Vec<(usize, crate::api::Quote)> =
             todo.iter().map(|&i| (i, quotes[i].clone())).collect();
@@ -2132,22 +2245,25 @@ async fn fill_screen_fields(
                 }
             }
             Source::History => {
-                let done: Vec<(usize, Option<Vec<(chrono::NaiveDate, f64)>>)> =
+                let now = chrono::Utc::now();
+                let done: Vec<(usize, Option<(Vec<crate::api::DatedBar>, usize)>)> =
                     futures_util::stream::iter(jobs.into_iter().map(|(i, q)| async move {
                         let sym = q.symbol.unwrap_or_default();
-                        let closes = client
-                            .get_chart(&sym, "1y", "1d")
-                            .await
-                            .ok()
-                            .map(|c| c.dated_closes());
-                        (i, closes)
+                        let bars = client.get_chart(&sym, "1y", "1d").await.ok().map(|c| {
+                            let bars = c.dated_bars();
+                            let dates: Vec<chrono::NaiveDate> =
+                                bars.iter().map(|b| b.date).collect();
+                            let completed = crate::action::completed_bars(&sym, &dates, now);
+                            (bars, completed)
+                        });
+                        (i, bars)
                     }))
                     .buffer_unordered(SCREEN_CONCURRENCY)
                     .collect()
                     .await;
-                for (i, closes) in done {
-                    match closes {
-                        Some(c) => rows[i].fill_from_closes(&c),
+                for (i, bars) in done {
+                    match bars {
+                        Some((b, completed)) => rows[i].fill_from_bars(&b, completed),
                         None => failed += 1,
                     }
                 }
@@ -2155,20 +2271,34 @@ async fn fill_screen_fields(
             Source::Annual => {
                 let market = cx.market;
                 let today = chrono::Local::now().date_naive();
-                let done: Vec<(usize, Result<Option<f64>>)> =
+                let done: Vec<(usize, Result<crate::results::Collected>)> =
                     futures_util::stream::iter(jobs.into_iter().map(|(i, q)| async move {
                         let sym = q.symbol.unwrap_or_default();
                         let store = crate::results::default_store();
-                        let roce =
-                            crate::results::latest_roce(client, &sym, market, store, today).await;
-                        (i, roce)
+                        let c =
+                            crate::results::screen_statements(client, &sym, market, store).await;
+                        (i, c)
                     }))
                     .buffer_unordered(SCREEN_CONCURRENCY)
                     .collect()
                     .await;
-                for (i, roce) in done {
-                    match roce {
-                        Ok(v) => rows[i].set_num(Field::Roce, v),
+                for (i, c) in done {
+                    match c {
+                        Ok(c) => {
+                            let q = &quotes[i];
+                            let financial = c.is_financial
+                                || crate::results::financial_sector(
+                                    q.sector.as_deref().unwrap_or(""),
+                                    q.industry.as_deref().unwrap_or(""),
+                                );
+                            let actx = crate::screen_query::frameworks::AnnualCtx {
+                                today,
+                                market_cap: q.market_cap,
+                                currency: q.currency.as_deref(),
+                                financial,
+                            };
+                            rows[i].fill_from_annual(&c.annual, &actx);
+                        }
                         Err(_) => failed += 1,
                     }
                 }
@@ -2239,6 +2369,35 @@ pub fn cmd_screen_fields(market: Market, fmt: Format) -> Result<()> {
         "A stock that lacks a field the query uses is left out and counted, never guessed."
             .dimmed()
     );
+    print_section("Presets (`stockwise screen NAME`)");
+    for (name, rule) in [
+        ("undervalued", "P/E under 15"),
+        ("growth", "forward EPS above trailing EPS"),
+        ("dividend", "yield over 2%"),
+        ("momentum", "the 15 largest daily gainers"),
+        ("bluechip", "market cap over $100B / ₹5L Cr"),
+    ] {
+        println!("  {:<20} {}", name.cyan(), rule);
+    }
+    for p in crate::screen_query::QUERY_PRESETS {
+        let rank = p
+            .rank
+            .map(|fw| format!("  ranked by {}", fw.name()))
+            .unwrap_or_default();
+        println!("  {:<20} {}{}", p.name.cyan(), p.query, rank.dimmed());
+    }
+    println!(
+        "\n  Rankings (`--rank`): {}",
+        [
+            crate::screen_query::Framework::MagicFormula,
+            crate::screen_query::Framework::QualityValue
+        ]
+        .iter()
+        .map(|fw| format!("{} = {}", fw.name(), fw.rule()))
+        .collect::<Vec<_>>()
+        .join("; ")
+    );
+    println!("  {}", crate::screen_query::DISCLAIMER.dimmed());
     let saved = &crate::config::get().screens;
     if !saved.is_empty() {
         print_section("Saved screens (config.toml [screens])");

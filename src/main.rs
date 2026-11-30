@@ -725,6 +725,9 @@ flows, bulk/block deals, F&O ban list, OI build-up and cross-market movers.")]
     /// "roce > 20 and pe < 25"
     #[command(after_help = "Examples:\n  \
 stockwise screen growth                    a preset: undervalued, growth, dividend, momentum, bluechip\n  \
+stockwise screen golden-cross              a setup or framework preset (`screen --fields` lists them)\n  \
+stockwise screen magic-formula --limit 20  ranked by earnings yield plus ROCE (Greenblatt)\n  \
+stockwise screen \"roce > 15 and pe > 0\" --rank quality-value\n  \
 stockwise screen \"roce > 20 and pe < 25 and mcap > 5000\" --universe nifty500\n  \
 stockwise screen \"pe < 15 and (dividend_yield > 2 or not above_200dma)\" --sort pe:asc --limit 20\n  \
 stockwise screen quality                   a saved screen: [screens] quality = \"...\" in config.toml\n  \
@@ -732,7 +735,8 @@ stockwise screen --fields                  the fields a query can use, with thei
 Operators: < <= > >= = != and, or, not, parentheses. A stock that lacks a field the query\n\
 uses is left out and counted, never guessed.")]
     Screen {
-        /// A preset (undervalued, growth, dividend, momentum, bluechip), a saved screen from
+        /// A preset (undervalued, growth, dividend, momentum, bluechip, or a setup, framework or
+        /// investor preset such as golden-cross or magic-formula), a saved screen from
         /// config.toml [screens], or a query such as "roce > 20 and pe < 25"
         #[arg(
             value_name = "SCREEN",
@@ -750,6 +754,10 @@ uses is left out and counted, never guessed.")]
         /// Order the matches by a field, largest first unless `:asc` (roce:desc, pe:asc)
         #[arg(long, value_name = "FIELD[:asc|desc]", value_parser = screen_query::Sort::parse)]
         sort: Option<screen_query::Sort>,
+        /// Rank the matches by a framework instead: magic-formula (earnings yield + ROCE) or
+        /// quality-value (ROCE + ROE + earnings yield + low P/B)
+        #[arg(long, value_enum, ignore_case = true, conflicts_with = "sort")]
+        rank: Option<screen_query::Framework>,
         /// Show at most N matches
         #[arg(
             long,
@@ -758,7 +766,7 @@ uses is left out and counted, never guessed.")]
         )]
         limit: Option<usize>,
         /// List the fields a query can use, with their units, and the saved screens
-        #[arg(long, conflicts_with_all = ["screen", "universe", "cap", "sort", "limit"])]
+        #[arg(long, conflicts_with_all = ["screen", "universe", "cap", "sort", "rank", "limit"])]
         fields: bool,
         #[command(flatten)]
         out: TableOutput,
@@ -5577,12 +5585,13 @@ async fn dispatch(
             universe,
             cap,
             sort,
+            rank,
             limit,
             fields,
             out,
         } => match screen {
             Some(spec) if !fields => {
-                commands::cmd_screen(spec, m, universe, cap, sort, limit, out.into()).await
+                commands::cmd_screen(spec, m, universe, cap, sort, rank, limit, out.into()).await
             }
             _ => commands::cmd_screen_fields(m, out.into()),
         },
@@ -9079,6 +9088,68 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(e.contains("did you mean `growth`?"), "{e}");
+    }
+
+    #[test]
+    fn screen_takes_framework_presets_and_a_ranking() {
+        use screen_query::{Framework, Spec};
+        let screen = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Commands::Screen {
+                screen, sort, rank, ..
+            } => (screen, sort, rank),
+            _ => panic!("not screen"),
+        };
+        let (spec, sort, rank) = screen(&["stockwise", "screen", "Magic-Formula", "--limit", "20"]);
+        match spec {
+            Some(Spec::Builtin { preset, .. }) => {
+                assert_eq!(preset.name, "magic-formula");
+                assert_eq!(preset.rank, Some(Framework::MagicFormula));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(sort.is_none() && rank.is_none());
+        let (spec, _, rank) = screen(&[
+            "stockwise",
+            "screen",
+            "roce > 15 and pe > 0",
+            "--rank",
+            "quality-value",
+        ]);
+        assert!(matches!(spec, Some(Spec::Query(_))));
+        assert_eq!(rank, Some(Framework::QualityValue));
+        for args in [
+            vec!["stockwise", "screen", "golden-cross", "--cap", "large"],
+            vec![
+                "stockwise",
+                "screen",
+                "52w-breakout",
+                "--universe",
+                "nifty500",
+            ],
+            vec!["stockwise", "screen", "piotroski >= 8", "--json"],
+            vec!["stockwise", "screen", "garp", "--csv"],
+            vec!["stockwise", "screen", "coffee-can", "--sort", "roce_min_3y"],
+            vec!["stockwise", "screen", "pe > 0", "--rank", "MAGIC-FORMULA"],
+            vec!["stockwise", "screen", "nr7 and not inside_bar"],
+        ] {
+            assert!(parses(&args), "{args:?}");
+        }
+        for args in [
+            vec!["stockwise", "screen", "pe > 0", "--rank", "graham"],
+            vec![
+                "stockwise",
+                "screen",
+                "pe > 0",
+                "--rank",
+                "magic-formula",
+                "--sort",
+                "pe",
+            ],
+            vec!["stockwise", "screen", "--fields", "--rank", "magic-formula"],
+            vec!["stockwise", "screen", "golden_cross > 1"],
+        ] {
+            assert!(!parses(&args), "{args:?} should fail");
+        }
     }
 
     #[test]
