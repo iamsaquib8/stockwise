@@ -120,6 +120,13 @@ pub(crate) fn setting_rows(
                 .unwrap_or_else(|| "yahoo".into()),
             config::setting_source("STOCKWISE_DATA_PROVIDER", |c| c.data_provider.as_ref()),
         ),
+        row(
+            "lot_method",
+            crate::lot_method::LotMethod::configured()
+                .unwrap_or_default()
+                .name(),
+            config::setting_source(crate::lot_method::ENV_VAR, |c| c.lot_method.as_ref()),
+        ),
     ];
     let eff_profile = config::effective_profile();
     rows.push(row(

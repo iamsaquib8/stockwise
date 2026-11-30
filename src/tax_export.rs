@@ -36,7 +36,7 @@ fn date(s: &str) -> Option<NaiveDate> {
 
 /// The tax year named by `label`, as the date it starts on. India and the
 /// UK take `2025-26` (also `2025-2026`, `FY2025-26`, or `AY2026-27` for the
-/// assessment year); the US takes `2025` (also `TY2025`).
+/// assessment year); the US and Canada take `2025` (also `TY2025`).
 pub fn parse_tax_year(country: Country, label: &str) -> Option<NaiveDate> {
     let s: String = label
         .trim()
@@ -54,13 +54,13 @@ pub fn parse_tax_year(country: Country, label: &str) -> Option<NaiveDate> {
         ),
     };
     let start: i32 = match country {
-        Country::Us if !assessment => {
+        Country::Us | Country::Ca if !assessment => {
             if rest.len() != 4 {
                 return None;
             }
             rest.parse().ok()?
         }
-        Country::Us => return None,
+        Country::Us | Country::Ca => return None,
         Country::India | Country::Uk => {
             let (a, b) = rest.split_once(['-', '/'])?;
             if a.len() != 4 {
@@ -83,7 +83,7 @@ pub fn parse_tax_year(country: Country, label: &str) -> Option<NaiveDate> {
         return None;
     }
     match country {
-        Country::Us => NaiveDate::from_ymd_opt(start, 1, 1),
+        Country::Us | Country::Ca => NaiveDate::from_ymd_opt(start, 1, 1),
         Country::India => NaiveDate::from_ymd_opt(start, 4, 1),
         Country::Uk => NaiveDate::from_ymd_opt(start, 4, 6),
     }

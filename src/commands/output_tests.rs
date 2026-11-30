@@ -1995,3 +1995,215 @@ fn carried_forward_losses_widen_the_tax_free_room() {
     assert_eq!(h.gain_harvest_candidates[0].shares, 145.0);
     assert_eq!(h.carried_forward.long_term, 20_000.0);
 }
+
+// ── Lot methods and pooled countries (#390) ──
+
+fn us_valued(p: &Portfolio, quotes: Vec<Quote>) -> Valuation {
+    let symbols: Vec<String> = p.holdings.iter().map(|h| h.symbol.clone()).collect();
+    let quotes = quotes
+        .into_iter()
+        .map(|q| Quote {
+            currency: Some("USD".into()),
+            ..q
+        })
+        .collect();
+    Valuation::new(quotes, &symbols, Market::Us, None)
+}
+
+/// `harvest --lot-method`: a US loss sale takes its lots in the method's
+/// order, so only a loss that order reaches is shown. FIFO here sells the
+/// gain first and books a net gain (shown as blocked); HIFO sells the
+/// losing lot first; no method sells each losing lot by number, unchanged.
+#[test]
+fn us_harvest_follows_the_lot_method() {
+    use crate::lot_method::LotMethod;
+    // AAPL: 10 @ 100 (a gain) and 8 @ 200 (the loss), price 150.
+    let p = lots(&[
+        ("AAPL", 10.0, 100.0, "2025-01-06"),
+        ("AAPL", 8.0, 200.0, "2026-03-02"),
+    ]);
+    let val = us_valued(&p, vec![quote("AAPL", Some(150.0), None)]);
+    let today = day("2026-11-01");
+    let carry = super::holdings::CarriedForward::default();
+    let by = |m| super::holdings::compute_harvest_in_by(&p, &val, Country::Us, today, carry, m);
+
+    let fifo = by(Some(LotMethod::Fifo));
+    assert!(fifo.loss_candidates.is_empty());
+    assert_eq!(fifo.fifo_blocked.len(), 1);
+    assert_eq!(fifo.fifo_blocked[0].net_result, 100.0);
+    assert_eq!(fifo.lot_method, Some("fifo"));
+
+    let hifo = by(Some(LotMethod::Hifo));
+    let row = &hifo.loss_candidates[0];
+    assert_eq!((row.shares, row.pnl), (8.0, -400.0));
+    assert_eq!(row.lots.as_deref(), Some("2"));
+    assert_eq!(
+        row.record.as_deref(),
+        Some("stockwise portfolio sell AAPL 8 --lots 2")
+    );
+    assert!(hifo.notes.iter().any(|n| n.contains("highest-cost")));
+
+    // No method: as before, and nothing new in the JSON.
+    let none = by(None);
+    let plain = super::holdings::compute_harvest(&p, &val, Market::Us, today);
+    assert_eq!(
+        serde_json::to_value(&none).unwrap(),
+        serde_json::to_value(&plain).unwrap()
+    );
+    assert!(
+        serde_json::to_value(&none)
+            .unwrap()
+            .get("lot_method")
+            .is_none()
+    );
+}
+
+/// India sells first-in, first-out whatever method is passed in.
+#[test]
+fn indian_harvest_ignores_a_lot_method() {
+    use crate::lot_method::LotMethod;
+    let p = lots(&[
+        ("TCS.NS", 10.0, 3000.0, "2025-01-06"),
+        ("TCS.NS", 8.0, 4500.0, "2026-03-02"),
+    ]);
+    let val = valued(&p, vec![quote("TCS.NS", Some(3500.0), None)]);
+    let today = day("2026-11-01");
+    let carry = super::holdings::CarriedForward::default();
+    let with = super::holdings::compute_harvest_in_by(
+        &p,
+        &val,
+        Country::India,
+        today,
+        carry,
+        Some(LotMethod::Hifo),
+    );
+    let plain = super::holdings::compute_harvest(&p, &val, Market::In, today);
+    assert_eq!(
+        serde_json::to_value(&with).unwrap(),
+        serde_json::to_value(&plain).unwrap()
+    );
+}
+
+/// `sell --preview --lot-method`: the lots come in the method's order, and
+/// the tax is lower than oldest-first; recording the sale with the lot
+/// numbers the method picks books the same gain.
+#[test]
+fn preview_with_a_lot_method_takes_its_lots_and_records_the_same() {
+    use crate::lot_method::{self as lm, LotMethod};
+    use crate::sellpreview::{TaxContext, preview_sell, preview_sell_in};
+    let mut p = lots(&[
+        ("MSFT", 10.0, 100.0, "2024-01-08"),
+        ("MSFT", 10.0, 400.0, "2026-02-02"),
+        ("MSFT", 10.0, 250.0, "2026-05-04"),
+    ]);
+    let h = p.holding("MSFT").unwrap().clone();
+    let sold = day("2026-11-02");
+    let ctx = TaxContext::listed(Country::Us, tax::Buckets::default());
+    let order = lm::order(&h.lots, LotMethod::Hifo, sold, 300.0, Some(Country::Us));
+    let hifo = preview_sell_in(&h, 15.0, 300.0, sold, &ctx, Some(&order)).unwrap();
+    let lot_nos: Vec<usize> = hifo.lines.iter().map(|l| l.lot_no).collect();
+    assert_eq!(lot_nos, [2, 3]);
+    // 10 × (300 − 400) + 5 × (300 − 250) = −750: a loss, no tax.
+    assert_eq!(hifo.gain, -750.0);
+    let fifo = preview_sell(&h, 15.0, 300.0, sold, &ctx).unwrap();
+    assert_eq!(fifo.lines[0].lot_no, 1);
+    assert!(fifo.tax.unwrap().total > hifo.tax.unwrap().total);
+    // Plain FIFO JSON has no `pooled` key.
+    assert!(serde_json::to_value(&fifo).unwrap().get("pooled").is_none());
+    // Record it the way `portfolio sell --lot-method hifo` does.
+    let picked = lm::lots_for(
+        &h.lots,
+        15.0,
+        LotMethod::Hifo,
+        sold,
+        300.0,
+        Some(Country::Us),
+    );
+    assert_eq!(picked, [2, 3]);
+    let sales = p
+        .sell_specific("MSFT", 15.0, 300.0, "2026-11-02", "manual", &picked)
+        .unwrap();
+    let booked: f64 = sales.iter().map(|s| s.gain()).sum();
+    assert!((booked - hifo.gain).abs() < 1e-9);
+    // Named lots preview in the order given.
+    let named = preview_sell_in(&h, 12.0, 300.0, sold, &ctx, Some(&[2, 0])).unwrap();
+    let lot_nos: Vec<usize> = named.lines.iter().map(|l| l.lot_no).collect();
+    assert_eq!(lot_nos, [3, 1]);
+    assert!(preview_sell_in(&h, 12.0, 300.0, sold, &ctx, Some(&[2, 2])).is_err());
+    assert!(preview_sell_in(&h, 25.0, 300.0, sold, &ctx, Some(&[2])).is_err());
+}
+
+/// `sell --preview` of a London share costs the sale at the Section 104
+/// holding, not the FIFO lot: HS284 Example 3's first sale, recorded as
+/// lots in pence. The 700 shares cost £2,930.67 of the £6,280 pool (the
+/// FIFO lot would say £2,905), gain £329.33 after £100 of costs; under the
+/// £3,000 exempt amount there is no tax.
+#[test]
+fn pooled_preview_uses_the_section_104_cost() {
+    let mut p = Portfolio::default();
+    let mut a = Lot::new(1_000.0, 400.0, "2016-04-15", "test");
+    a.charges = Some(15_000.0);
+    let mut b = Lot::new(500.0, 410.0, "2019-09-16", "test");
+    b.charges = Some(8_000.0);
+    p.add_lot("LOB.L", a);
+    p.add_lot("LOB.L", b);
+    let (sale, realized) = super::tax_pooled::pooled_sale(
+        &p,
+        Country::Uk,
+        "LOB.L",
+        "GBp",
+        700.0,
+        480.0,
+        day("2024-05-20"),
+    )
+    .unwrap();
+    assert_eq!(sale.proceeds, 3_360.0);
+    assert_eq!(sale.cost, 2_930.67);
+    assert_eq!(sale.gain, 429.33);
+    assert!(realized.is_empty());
+    // With the £100 of costs recorded on the sale itself, the gain is
+    // HS284's £329.33.
+    let mut recorded = p.clone();
+    recorded
+        .sell_fifo("LOB.L", 700.0, 480.0, "2024-05-20", "manual")
+        .unwrap();
+    recorded.realized[0].add_charges(10_000.0);
+    let ledger = crate::tax_pool::trades_for(&recorded, Country::Uk, |_| Some("GBp".into()));
+    let s = crate::tax_uk::schedule(&ledger, day("2024-04-06")).unwrap();
+    assert_eq!(s.sales[0].gain, 329.33);
+    assert_eq!(s.pools[0].cost, 3_349.33);
+    // The preview's tax goes through the UK estimate with the pooled gain.
+    let mut ctx = crate::sellpreview::TaxContext::listed(Country::Uk, realized);
+    ctx.scale = 0.01;
+    ctx.pooled = Some(sale);
+    let h = p.holding("LOB.L").unwrap();
+    let pv = crate::sellpreview::preview_sell(h, 700.0, 480.0, day("2024-05-20"), &ctx).unwrap();
+    let t = pv.tax.unwrap();
+    assert_eq!(t.st_gain, 429.33);
+    assert_eq!(t.total, 0.0);
+    assert!(pv.pooled.is_some());
+}
+
+/// `sell --preview` of a Toronto share: a loss with the same shares bought
+/// in the 30 days before is partly superficial.
+#[test]
+fn pooled_preview_flags_a_superficial_loss() {
+    let p = lots(&[
+        ("RY.TO", 40.0, 100.0, "2026-01-05"),
+        ("RY.TO", 30.0, 100.0, "2026-10-20"),
+    ]);
+    let (sale, _) = super::tax_pooled::pooled_sale(
+        &p,
+        Country::Ca,
+        "RY.TO",
+        "CAD",
+        50.0,
+        80.0,
+        day("2026-11-02"),
+    )
+    .unwrap();
+    // $1,000 loss; S 50, P 30, B 20: 20/50 of it ($400) is superficial.
+    assert_eq!(sale.superficial_loss, 400.0);
+    assert_eq!(sale.gain, -600.0);
+    assert_eq!(sale.cost, 5_000.0);
+}

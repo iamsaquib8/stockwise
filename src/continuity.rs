@@ -1007,6 +1007,7 @@ fn residence_code(c: Country) -> &'static str {
         Country::India => "in",
         Country::Us => "us",
         Country::Uk => "uk",
+        Country::Ca => "ca",
     }
 }
 

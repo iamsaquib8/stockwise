@@ -121,6 +121,7 @@ mod setup;
 mod sim;
 mod statusbar;
 mod strategies;
+mod tax_pooled;
 mod tax_season;
 mod taxpreview;
 mod technicals;

@@ -5,6 +5,7 @@
 use super::holdings::{tax_report, tax_valuation};
 use super::portfolio::{ESTIMATED_DATE_HINT, Valuation, held_symbol, signed_money, value_holdings};
 use super::*;
+use crate::lot_method::LotMethod;
 use crate::offmarket::{self, IndiaClass, PriceSource};
 use crate::portfolio::{self as pf};
 use crate::sellpreview::{self, ExitLoadTerms, Rules, SellPreview, TaxContext};
@@ -19,16 +20,18 @@ pub(crate) struct PreviewOutcome {
     /// The currency of the tax figures.
     pub tax_currency: &'static str,
     pub notes: Vec<String>,
+    /// The lot method the sale used, when not plain FIFO.
+    pub lot_method: Option<LotMethod>,
+    /// The lots were named by hand (`--lots`).
+    pub named_lots: bool,
+    /// The tax the same sale would add oldest lots first, when another
+    /// method or named lots picked the lots.
+    pub fifo_tax: Option<f64>,
 }
 
-/// The country whose rules fit a quote currency (INR, USD, GBP).
+/// The country whose rules fit a quote currency (INR, USD, GBP, CAD).
 fn country_for_currency(currency: Option<&str>) -> Option<Country> {
-    match currency? {
-        "INR" => Some(Country::India),
-        "USD" => Some(Country::Us),
-        "GBP" | "GBp" => Some(Country::Uk),
-        _ => None,
-    }
+    Country::for_currency(currency?)
 }
 
 /// The live price (a fund's NAV) to sell at, and its currency.
@@ -59,6 +62,35 @@ pub(crate) async fn build_sell_preview(
     price_currency: Option<String>,
     date: chrono::NaiveDate,
     market: Market,
+) -> Result<PreviewOutcome> {
+    build_sell_preview_with(
+        portfolio,
+        resolved,
+        qty,
+        price,
+        price_currency,
+        date,
+        market,
+        None,
+        &[],
+    )
+    .await
+}
+
+/// [`build_sell_preview`] with the lots picked by `method` (else the
+/// configured `lot_method`, where the country allows one) or named in
+/// `lots` (1-based).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn build_sell_preview_with(
+    portfolio: &Portfolio,
+    resolved: &str,
+    qty: f64,
+    price: f64,
+    price_currency: Option<String>,
+    date: chrono::NaiveDate,
+    market: Market,
+    method: Option<LotMethod>,
+    lots: &[usize],
 ) -> Result<PreviewOutcome> {
     let Some(holding) = portfolio.holding(resolved) else {
         bail!("{resolved} is not in your portfolio");
@@ -108,22 +140,69 @@ pub(crate) async fn build_sell_preview(
         ));
     }
     let report = tax_report(country, portfolio, &val, date);
-    let ctx = TaxContext {
+    let mut ctx = TaxContext {
         country,
         rules,
         realized: report.realized,
         scale: scale.unwrap_or(1.0),
         fmv_2018: val.fmv_2018(resolved).cloned(),
         exit_load,
+        pooled: None,
     };
-    let preview =
-        sellpreview::preview_sell(holding, qty, price, date, &ctx).map_err(anyhow::Error::msg)?;
+    // The UK and Canada tax the sale at the pooled cost of identical
+    // shares, whichever lots the ledger takes.
+    if matches!(country, Country::Uk | Country::Ca)
+        && ctx.rules == Rules::Listed
+        && let Some(cur) = cur
+        && let Some((sale, realized)) =
+            super::tax_pooled::pooled_sale(portfolio, country, resolved, cur, qty, price, date)
+    {
+        ctx.realized = realized;
+        ctx.pooled = Some(sale);
+    }
+    // Which lots: named, a method, or oldest first.
+    let lot_country = cur.and_then(Country::for_currency);
+    let (method, order) = if !lots.is_empty() {
+        if crate::lot_method::matching(lot_country) == crate::lot_method::Matching::FifoOnly {
+            bail!(
+                "Indian shares and funds are sold first-in, first-out (demat and AMC rules); \
+                 --lots is for US and UK shares. Drop --lots to sell {resolved} oldest first."
+            );
+        }
+        (
+            None,
+            Some(lots.iter().map(|n| n.saturating_sub(1)).collect::<Vec<_>>()),
+        )
+    } else {
+        let (m, note) =
+            crate::lot_method::resolve(method, LotMethod::configured(), lot_country, resolved)
+                .map_err(anyhow::Error::msg)?;
+        notes.extend(note);
+        if m == LotMethod::Fifo {
+            (None, None)
+        } else {
+            let order = crate::lot_method::order(&holding.lots, m, date, price, lot_country);
+            (Some(m), Some(order))
+        }
+    };
+    let preview = sellpreview::preview_sell_in(holding, qty, price, date, &ctx, order.as_deref())
+        .map_err(anyhow::Error::msg)?;
+    // What oldest-first would have added, for comparison.
+    let fifo_tax = match (&order, &preview.tax) {
+        (Some(_), Some(_)) => sellpreview::preview_sell(holding, qty, price, date, &ctx)
+            .ok()
+            .and_then(|p| p.tax.map(|t| t.total)),
+        _ => None,
+    };
     Ok(PreviewOutcome {
         preview,
         country,
         quote_currency,
         tax_currency: country.tax_currency(),
         notes,
+        lot_method: method,
+        named_lots: !lots.is_empty(),
+        fifo_tax,
     })
 }
 
@@ -132,6 +211,8 @@ pub async fn cmd_portfolio_sell_preview(
     shares: f64,
     price: Option<f64>,
     date: Option<&str>,
+    lots: &[usize],
+    method: Option<LotMethod>,
     market: Market,
 ) -> Result<()> {
     let portfolio = Portfolio::load()?;
@@ -151,7 +232,10 @@ pub async fn cmd_portfolio_sell_preview(
         ),
         None => live_sale_price(&resolved, market).await?,
     };
-    let out = build_sell_preview(&portfolio, &resolved, shares, price, cur, date, market).await?;
+    let out = build_sell_preview_with(
+        &portfolio, &resolved, shares, price, cur, date, market, method, lots,
+    )
+    .await?;
     print_sell_preview(&out);
     Ok(())
 }
@@ -166,7 +250,11 @@ pub(crate) fn print_sell_preview(out: &PreviewOutcome) {
     let tc = Some(out.tax_currency);
     let terms = out.country.long_term_months().is_some();
     print_header(&format!("Sell preview — {} (nothing is saved)", pv.symbol));
-    let order = if pv.same_day_first {
+    let order = if let Some(m) = out.lot_method {
+        m.describe()
+    } else if out.named_lots {
+        "from the lots named, in that order"
+    } else if pv.same_day_first {
         "the same day's buys first (intraday), then the oldest lots"
     } else {
         "oldest lots first (FIFO)"
@@ -240,6 +328,25 @@ pub(crate) fn print_sell_preview(out: &PreviewOutcome) {
         );
     }
 
+    if let Some(p) = &pv.pooled {
+        print_section(&format!("{} cost — {}", out.country.name(), p.method));
+        print_kv("Proceeds", &money(p.proceeds, tc));
+        print_kv("Cost (pooled)", &money(p.cost, tc));
+        print_kv("Gain/loss", &signed_money(p.gain, tc));
+        if p.superficial_loss > 0.0 {
+            print_kv(
+                "Superficial loss (denied)",
+                &format!(
+                    "{} — shares bought in the 30 days before; added to their ACB",
+                    money(p.superficial_loss, tc)
+                ),
+            );
+        }
+        println!(
+            "  {}",
+            "The lots above are what the ledger records; the tax uses the pooled cost.".dimmed()
+        );
+    }
     match (&pv.tax, &pv.other_rules) {
         (Some(t), _) => {
             print_section(&format!(
@@ -294,6 +401,22 @@ pub(crate) fn print_sell_preview(out: &PreviewOutcome) {
                 );
             }
             print_kv("TOTAL TAX ADDED", &money(t.total, tc).bold().to_string());
+            if let Some(fifo) = out.fifo_tax {
+                let saved = fifo - t.total;
+                print_kv(
+                    "Oldest lots first (FIFO)",
+                    &format!(
+                        "{} — {} {}",
+                        money(fifo, tc),
+                        if saved >= 0.0 {
+                            "this saves"
+                        } else {
+                            "this costs"
+                        },
+                        money(saved.abs(), tc)
+                    ),
+                );
+            }
             println!(
                 "  {}",
                 "Estimate on top of gains already recorded this tax year; surcharge and your slab \
@@ -355,14 +478,21 @@ pub(crate) fn print_sell_preview(out: &PreviewOutcome) {
 
 /// JSON for MCP and `--json`-style callers.
 pub(crate) fn sell_preview_json(out: &PreviewOutcome) -> serde_json::Value {
-    serde_json::json!({
+    let mut v = serde_json::json!({
         "preview": true,
         "country": out.country.name(),
         "quote_currency": out.quote_currency,
         "tax_currency": out.tax_currency,
         "result": out.preview,
         "notes": out.notes,
-    })
+    });
+    if let Some(m) = out.lot_method {
+        v["lot_method"] = serde_json::json!(m.name());
+    }
+    if let Some(fifo) = out.fifo_tax {
+        v["fifo_tax"] = serde_json::json!(fifo);
+    }
+    v
 }
 
 // ── mf bleed ──

@@ -64,6 +64,10 @@ pub struct TaxContext {
     pub fmv_2018: Option<tax_export::Fmv2018>,
     /// Set for mutual funds: the exit-load window to check.
     pub exit_load: Option<ExitLoadTerms>,
+    /// UK and Canada: the sale costed as their tax pools identical shares
+    /// (Section 104 holding; adjusted cost base). The tax uses this gain,
+    /// not the lots', and `realized` holds the year's pooled results.
+    pub pooled: Option<PooledSale>,
 }
 
 impl TaxContext {
@@ -75,8 +79,23 @@ impl TaxContext {
             scale: 1.0,
             fmv_2018: None,
             exit_load: None,
+            pooled: None,
         }
     }
+}
+
+/// A sale costed under pooling rules (UK, Canada), in the tax currency.
+#[derive(Debug, Clone, Serialize)]
+pub struct PooledSale {
+    /// How the cost was found: the UK's matching rules or Canada's ACB.
+    pub method: &'static str,
+    pub proceeds: f64,
+    /// The cost the rules give the shares sold, with the sale's costs.
+    pub cost: f64,
+    pub gain: f64,
+    /// Canada: the part of a loss that purchases in the 30 days before the
+    /// sale make superficial (denied), as far as the records show.
+    pub superficial_loss: f64,
 }
 
 /// One slice of a lot that would be sold.
@@ -159,6 +178,9 @@ pub struct SellPreview {
     /// sell` does within one demat account), rather than oldest first.
     #[serde(skip)]
     pub same_day_first: bool,
+    /// UK and Canada: the sale under their pooling rules (the tax uses it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pooled: Option<PooledSale>,
 }
 
 /// The first day a lot bought on `bought` is long-term: the day after the
@@ -241,6 +263,72 @@ pub fn sale_slices(
     Ok(out)
 }
 
+/// Like [`sale_slices`], but from the lots `order` lists (0-based, in that
+/// order): a lot method ([`crate::lot_method`]) or lots named by hand, as
+/// `Portfolio::sell_specific` records them. A lot received after `date`, or
+/// listed twice, is refused, as is a quantity the lots do not hold.
+pub fn sale_slices_in(
+    holding: &Holding,
+    qty: f64,
+    date: &str,
+    order: &[usize],
+) -> Result<Vec<(usize, Lot, f64, bool)>, String> {
+    if qty <= EPS || !qty.is_finite() {
+        return Err("Quantity to sell must be positive".into());
+    }
+    let lots = &holding.lots;
+    let mut seen = Vec::new();
+    for &i in order {
+        let Some(lot) = lots.get(i) else {
+            return Err(format!(
+                "{} has no lot #{} (it has {})",
+                holding.symbol,
+                i + 1,
+                lots.len()
+            ));
+        };
+        if seen.contains(&i) {
+            return Err(format!("Lot #{} is listed twice", i + 1));
+        }
+        if lot.held_from() > date {
+            return Err(format!(
+                "Lot #{} of {} was received on {}, after the sale date {}",
+                i + 1,
+                holding.symbol,
+                lot.held_from(),
+                date
+            ));
+        }
+        seen.push(i);
+    }
+    let available: f64 = order.iter().map(|&i| lots[i].qty).sum();
+    if qty > available + EPS {
+        return Err(format!(
+            "Cannot sell {qty} {} from those lots: they hold {available}",
+            holding.symbol
+        ));
+    }
+    let intraday = |l: &Lot| {
+        crate::portfolio::nets_same_day(&holding.symbol) && crate::portfolio::bought_on(l, date)
+    };
+    let mut remaining = qty;
+    let mut out = Vec::new();
+    for &i in order {
+        if remaining <= EPS {
+            break;
+        }
+        let lot = &lots[i];
+        let take = if remaining >= lot.qty - EPS {
+            lot.qty
+        } else {
+            remaining
+        };
+        out.push((i + 1, lot.clone(), take, intraday(lot)));
+        remaining -= take;
+    }
+    Ok(out)
+}
+
 /// Preview selling `qty` of `holding` at `price` on `date`.
 pub fn preview_sell(
     holding: &Holding,
@@ -249,14 +337,31 @@ pub fn preview_sell(
     date: NaiveDate,
     ctx: &TaxContext,
 ) -> Result<SellPreview, String> {
+    preview_sell_in(holding, qty, price, date, ctx, None)
+}
+
+/// [`preview_sell`] taking the lots `order` lists (0-based, in that order)
+/// instead of FIFO: a lot method or lots named by hand.
+pub fn preview_sell_in(
+    holding: &Holding,
+    qty: f64,
+    price: f64,
+    date: NaiveDate,
+    ctx: &TaxContext,
+    order: Option<&[usize]>,
+) -> Result<SellPreview, String> {
     if price < 0.0 || !price.is_finite() {
         return Err("Sale price can't be negative".into());
     }
     let date_s = date.to_string();
-    let slices = sale_slices(holding, qty, &date_s)?;
+    let slices = match order {
+        Some(order) => sale_slices_in(holding, qty, &date_s, order)?,
+        None => sale_slices(holding, qty, &date_s)?,
+    };
     // The order `sale_slices` followed: the same day's buys first only when
     // the sale nets them (one demat account) and there are some.
-    let same_day_first = crate::portfolio::nets_same_day(&holding.symbol)
+    let same_day_first = order.is_none()
+        && crate::portfolio::nets_same_day(&holding.symbol)
         && crate::portfolio::one_account(&holding.lots)
         && holding
             .lots
@@ -319,7 +424,15 @@ pub fn preview_sell(
     let total_of =
         |sale: Buckets| -> tax::Estimate { tax::estimate(country, ctx.realized.plus(sale)) };
 
-    let sale_buckets = buckets_of(None);
+    // Pooled countries tax the sale at the pool's cost, not the lots'.
+    let sale_buckets = match &ctx.pooled {
+        Some(p) => {
+            let mut b = Buckets::default();
+            b.add(p.gain, false);
+            b
+        }
+        None => buckets_of(None),
+    };
     let tax = (ctx.rules == Rules::Listed).then(|| {
         let before = tax::estimate(country, ctx.realized);
         let after = total_of(sale_buckets);
@@ -397,6 +510,7 @@ pub fn preview_sell(
             Rules::Listed => None,
         },
         countdown,
+        pooled: ctx.pooled.clone(),
     })
 }
 
