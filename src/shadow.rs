@@ -29,6 +29,8 @@ use crate::backtest::engine::{
     self, Asset, ExitReason, Fill, Rebalance, SimConfig, SimResult, Weights,
 };
 use crate::backtest::rules::{self, Signals, StrategyDef};
+pub use crate::backtest::stats::Band;
+use crate::backtest::stats::{Rng, band, max_drawdown_pct};
 use crate::backtest::{self, Bars, day};
 use crate::market::{AssetClass, Market};
 use crate::{clock, money, store, views};
@@ -233,6 +235,12 @@ fn check_copyable(def: &StrategyDef) -> Result<()> {
             def.source
         );
     }
+    if let Some(s) = def.regime_symbols().first() {
+        bail!(
+            "--deploy-paper can't deploy a [regime] filter on another symbol ({s}) yet: a \
+             deployment stores the traded symbols' bars only"
+        );
+    }
     Ok(())
 }
 
@@ -308,24 +316,6 @@ pub struct Adjustment {
     pub date: String,
     /// New price / old price (0.5 for a 2-for-1 split).
     pub factor: f64,
-}
-
-/// Fifth, fiftieth and ninety-fifth percentiles.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-pub struct Band {
-    pub p05: f64,
-    pub p50: f64,
-    pub p95: f64,
-}
-
-impl Band {
-    fn map(self, f: impl Fn(f64) -> f64) -> Band {
-        Band {
-            p05: f(self.p05),
-            p50: f(self.p50),
-            p95: f(self.p95),
-        }
-    }
 }
 
 /// What drift compares the live account with, from the backtest.
@@ -1551,50 +1541,9 @@ pub fn fmt_metric(metric: &str, v: f64) -> String {
 }
 
 // ── Bootstrap ──
-
-/// SplitMix64: small, fast, and the same sequence on every platform and
-/// release (a library generator may change its algorithm).
-struct Rng(u64);
-
-impl Rng {
-    /// Stream `stream` of `seed`: path `p` draws the same returns whatever
-    /// the horizon, so a band at `n` bars matches the cone at `n`.
-    fn new(seed: u64, stream: u64) -> Rng {
-        Rng(seed ^ stream.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    /// Uniform in `0..n` (`n` > 0).
-    fn index(&mut self, n: usize) -> usize {
-        ((u128::from(self.next_u64()) * n as u128) >> 64) as usize
-    }
-}
-
-/// Linear-interpolated percentile `q` (0–1) of sorted values.
-fn percentile(sorted: &[f64], q: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let pos = q * (sorted.len() - 1) as f64;
-    let (lo, hi) = (pos.floor() as usize, pos.ceil() as usize);
-    sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo as f64)
-}
-
-fn band(values: &mut [f64]) -> Band {
-    values.sort_by(f64::total_cmp);
-    Band {
-        p05: percentile(values, 0.05),
-        p50: percentile(values, 0.50),
-        p95: percentile(values, 0.95),
-    }
-}
+//
+// The generator, percentiles and drawdown are shared with the backtester's
+// Monte Carlo (`backtest::stats`).
 
 fn mean(v: &[f64]) -> Option<f64> {
     (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
@@ -1606,19 +1555,6 @@ fn returns(curve: &[f64]) -> Vec<f64> {
         .filter(|w| w[0] != 0.0)
         .map(|w| w[1] / w[0] - 1.0)
         .collect()
-}
-
-/// Largest fall from a peak, in percent (positive).
-fn max_drawdown_pct(curve: &[f64]) -> f64 {
-    let mut peak = f64::NEG_INFINITY;
-    let mut worst = 0.0_f64;
-    for &v in curve {
-        peak = peak.max(v);
-        if peak > 0.0 {
-            worst = worst.max((peak - v) / peak);
-        }
-    }
-    worst * 100.0
 }
 
 /// Equity multiple 1..=`horizon` bars ahead: [`PATHS`] paths that draw the

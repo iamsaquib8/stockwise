@@ -3790,6 +3790,8 @@ stockwise backtest INFY -s macd                       one stock, Indian costs, n
 stockwise backtest TCS -s rsi -P oversold=25 --json   override a parameter, JSON output\n  \
 stockwise backtest portfolio TCS INFY HDFCBANK -s sma --rebalance monthly\n  \
 stockwise backtest walkforward RELIANCE -s rsi --train 1y --test 3mo\n  \
+stockwise backtest cpcv RELIANCE -s rsi -p 10y        purged cross-validation, PBO\n  \
+stockwise backtest --universe nifty50 -s sma          every member, and all together\n  \
 stockwise backtest strategies                         built-in and your own strategies\n\n\
 Strategy files, costs and fills: docs/backtesting.md"
 )]
@@ -3797,8 +3799,12 @@ struct BacktestArgs {
     #[command(subcommand)]
     action: Option<BacktestCmd>,
     /// Ticker, e.g. INFY (India) or AAPL with -m us
-    #[arg(required = true)]
+    #[arg(required_unless_present = "universe")]
     symbol: Option<String>,
+    /// Backtest every member of an NSE index instead of one symbol: each alone, then all
+    /// together as an equal-weight portfolio
+    #[arg(long, value_enum, ignore_case = true, conflicts_with = "symbol")]
+    universe: Option<market::Universe>,
     #[arg(short, long, default_value = "2y", value_parser = PERIODS)]
     period: String,
     #[command(flatten)]
@@ -3834,6 +3840,28 @@ enum BacktestCmd {
         /// Test window after each train window: 1mo, 3mo, 6mo
         #[arg(long, default_value = "3mo", value_parser = backtest::walkforward::Window::parse)]
         test: backtest::walkforward::Window,
+        #[arg(short, long, default_value = "5y", value_parser = PERIODS)]
+        period: String,
+        #[command(flatten)]
+        flags: BacktestFlags,
+    },
+    /// Combinatorially purged cross-validation: out-of-sample Sharpe paths and the
+    /// probability of backtest overfitting (PBO)
+    Cpcv {
+        /// Ticker, e.g. RELIANCE
+        symbol: String,
+        /// Contiguous groups the history is cut into
+        #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u16).range(2..=50))]
+        groups: u16,
+        /// Groups tested in each split (the rest train)
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u16).range(1..=49))]
+        test_groups: u16,
+        /// Train bars dropped before each test group
+        #[arg(long, value_name = "BARS", default_value_t = backtest::cpcv::DEFAULT_PURGE)]
+        purge: usize,
+        /// Train bars dropped after each test group [default: 1% of the bars]
+        #[arg(long, value_name = "BARS")]
+        embargo: Option<usize>,
         #[arg(short, long, default_value = "5y", value_parser = PERIODS)]
         period: String,
         #[command(flatten)]
@@ -3885,6 +3913,16 @@ struct BacktestFlags {
     /// Then forward-test the strategy on paper as deployment NAME (`sim deploy`, `sim drift`)
     #[arg(long, value_name = "NAME")]
     deploy_paper: Option<String>,
+    /// Yearly interest on idle cash, in percent (overrides the strategy's [cash] yield_pct)
+    #[arg(long, value_name = "PCT", value_parser = cash_sweep_pct)]
+    cash_sweep: Option<f64>,
+    /// Enter only while this holds: "CONDITION", "SYMBOL: CONDITION" or "[SYMBOL] weekly:
+    /// CONDITION", e.g. "^NSEI: close > sma(200)" (repeatable; all must hold)
+    #[arg(long, value_name = "FILTER", value_parser = backtest::rules::RegimeFilter::parse_cli)]
+    regime: Vec<backtest::rules::RegimeFilter>,
+    /// Add bootstrap bands (P05/P50/P95, fixed seed) of final equity, CAGR and drawdown
+    #[arg(long)]
+    monte_carlo: bool,
 }
 
 impl From<BacktestFlags> for commands::BacktestOpts {
@@ -3911,6 +3949,9 @@ impl From<BacktestFlags> for commands::BacktestOpts {
             capital: f.capital,
             fmt: f.out.into(),
             deploy_paper: f.deploy_paper,
+            cash_sweep_pct: f.cash_sweep,
+            regime: f.regime,
+            monte_carlo: f.monte_carlo,
         }
     }
 }
@@ -3964,6 +4005,15 @@ fn capital(s: &str) -> Result<f64, String> {
     match s.parse::<f64>() {
         Ok(v) if v > 0.0 && v <= 1e12 => Ok(v),
         _ => Err(format!("`{s}` must be a number above 0 and at most 1e12")),
+    }
+}
+
+fn cash_sweep_pct(s: &str) -> Result<f64, String> {
+    match s.trim().trim_end_matches('%').parse::<f64>() {
+        Ok(v) if (0.0..100.0).contains(&v) => Ok(v),
+        _ => Err(format!(
+            "`{s}` must be a yearly rate from 0 to below 100, e.g. 6.5"
+        )),
     }
 }
 
@@ -5794,15 +5844,35 @@ async fn dispatch(
                 commands::cmd_backtest_walkforward(&symbol, train, test, &period, flags.into(), m)
                     .await
             }
+            Some(BacktestCmd::Cpcv {
+                symbol,
+                groups,
+                test_groups,
+                purge,
+                embargo,
+                period,
+                flags,
+            }) => {
+                let settings = backtest::cpcv::Settings {
+                    groups: groups.into(),
+                    test_groups: test_groups.into(),
+                    purge,
+                    embargo,
+                };
+                commands::cmd_backtest_cpcv(&symbol, settings, &period, flags.into(), m).await
+            }
             Some(BacktestCmd::Strategies { files, json }) => {
                 commands::cmd_backtest_strategies(&files, json)
             }
-            None => {
-                let symbol = args
-                    .symbol
-                    .expect("clap requires a symbol without a subcommand");
-                commands::cmd_backtest(&symbol, &args.period, args.flags.into(), m).await
-            }
+            None => match (args.universe, args.symbol) {
+                (Some(u), _) => {
+                    commands::cmd_backtest_universe(u, &args.period, args.flags.into()).await
+                }
+                (None, symbol) => {
+                    let symbol = symbol.expect("clap requires a symbol without --universe");
+                    commands::cmd_backtest(&symbol, &args.period, args.flags.into(), m).await
+                }
+            },
         },
         Commands::Sip {
             symbol,
@@ -7895,6 +7965,131 @@ mod tests {
                 ],
                 vec!["stockwise", "backtest", "TCS", "portfolio"],
                 vec!["stockwise", "backtest", "TCS", "--json", "--csv"],
+            ] {
+                assert!(Cli::try_parse_from(&args).is_err(), "{args:?} should fail");
+            }
+        });
+    }
+
+    /// #394: CPCV, universe runs, Monte Carlo, regime filters, cash sweep.
+    #[test]
+    fn backtest_engine_v2_flags_parse() {
+        run_on_large_stack(|| {
+            let parse = |args: &[&str]| Cli::try_parse_from(args).map(|c| c.command);
+
+            match parse(&[
+                "stockwise",
+                "backtest",
+                "TCS",
+                "--monte-carlo",
+                "--cash-sweep",
+                "6.5",
+                "--regime",
+                "^NSEI: close > sma(200)",
+                "--regime",
+                "weekly: close > sma(10)",
+            ]) {
+                Ok(Commands::Backtest(a)) => {
+                    let opts: commands::BacktestOpts = a.flags.into();
+                    assert!(opts.monte_carlo);
+                    assert_eq!(opts.cash_sweep_pct, Some(6.5));
+                    assert_eq!(opts.regime.len(), 2);
+                    assert_eq!(opts.regime[0].symbol.as_deref(), Some("^NSEI"));
+                    assert_eq!(opts.regime[1].timeframe, backtest::rules::Timeframe::Weekly);
+                }
+                _ => panic!("backtest with the v2 flags should parse"),
+            }
+            match parse(&["stockwise", "backtest", "TCS"]) {
+                Ok(Commands::Backtest(a)) => {
+                    let opts: commands::BacktestOpts = a.flags.into();
+                    assert!(!opts.monte_carlo && opts.regime.is_empty());
+                    assert_eq!(opts.cash_sweep_pct, None);
+                    assert!(a.universe.is_none());
+                }
+                _ => panic!("backtest TCS should parse"),
+            }
+
+            match parse(&[
+                "stockwise",
+                "backtest",
+                "--universe",
+                "nifty50",
+                "-s",
+                "sma",
+            ]) {
+                Ok(Commands::Backtest(a)) => {
+                    assert!(a.action.is_none() && a.symbol.is_none());
+                    assert_eq!(a.universe, Some(market::Universe::Nifty50));
+                    assert_eq!(a.flags.strategy, "sma");
+                }
+                _ => panic!("backtest --universe should parse"),
+            }
+
+            match parse(&["stockwise", "backtest", "cpcv", "RELIANCE", "-p", "10y"]) {
+                Ok(Commands::Backtest(a)) => match a.action {
+                    Some(BacktestCmd::Cpcv {
+                        symbol,
+                        groups,
+                        test_groups,
+                        purge,
+                        embargo,
+                        period,
+                        ..
+                    }) => {
+                        assert_eq!(symbol, "RELIANCE");
+                        assert_eq!((groups, test_groups), (6, 2));
+                        assert_eq!(purge, backtest::cpcv::DEFAULT_PURGE);
+                        assert_eq!(embargo, None);
+                        assert_eq!(period, "10y");
+                    }
+                    _ => panic!("expected backtest cpcv"),
+                },
+                _ => panic!("backtest cpcv should parse"),
+            }
+            match parse(&[
+                "stockwise",
+                "backtest",
+                "cpcv",
+                "TCS",
+                "--groups",
+                "10",
+                "--test-groups",
+                "3",
+                "--purge",
+                "0",
+                "--embargo",
+                "12",
+                "--json",
+            ]) {
+                Ok(Commands::Backtest(a)) => match a.action {
+                    Some(BacktestCmd::Cpcv {
+                        groups,
+                        test_groups,
+                        purge,
+                        embargo,
+                        flags,
+                        ..
+                    }) => {
+                        assert_eq!((groups, test_groups, purge), (10, 3, 0));
+                        assert_eq!(embargo, Some(12));
+                        assert!(flags.out.json);
+                    }
+                    _ => panic!("expected backtest cpcv"),
+                },
+                _ => panic!("backtest cpcv with settings should parse"),
+            }
+
+            for args in [
+                // A symbol and a universe, or neither.
+                vec!["stockwise", "backtest", "TCS", "--universe", "nifty50"],
+                vec!["stockwise", "backtest", "--universe", "sensex"],
+                vec!["stockwise", "backtest", "TCS", "--cash-sweep", "100"],
+                vec!["stockwise", "backtest", "TCS", "--cash-sweep", "-1"],
+                vec!["stockwise", "backtest", "TCS", "--regime", "close >"],
+                vec!["stockwise", "backtest", "TCS", "--regime", "A B: close > 1"],
+                vec!["stockwise", "backtest", "cpcv"],
+                vec!["stockwise", "backtest", "cpcv", "TCS", "--groups", "1"],
+                vec!["stockwise", "backtest", "cpcv", "TCS", "--test-groups", "0"],
             ] {
                 assert!(Cli::try_parse_from(&args).is_err(), "{args:?} should fail");
             }

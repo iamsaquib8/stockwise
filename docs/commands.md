@@ -550,6 +550,8 @@ MF periods (`-p`) are `<n>mo`, `<n>y` or `max`, e.g. `6mo`, `3y`, `10y`. Expirie
 | `backtest <SYMBOL> [-s STRATEGY] [-P NAME=VALUE] [-p] [--json\|--csv]` | Backtest one stock after costs: net and gross return, buy & hold, CAGR, drawdown, Sharpe/Sortino, exposure, trades. Fills at the next bar's open. Strategies: `rsi` (default), `macd`, `sma`, `bb`, `vwap`, `mr`, or your own TOML file. Default `2y` |
 | `backtest portfolio <SYMBOLS...> [-s] [--weights equal\|inverse-vol\|0.5,0.3,...] [--rebalance none\|monthly\|quarterly] [--json\|--csv]` | One strategy across several stocks sharing the capital; combined equity curve and per-symbol contribution |
 | `backtest walkforward <SYMBOL> [-s] [--train 1y] [--test 3mo] [--json\|--csv]` (`wf`) | Tunes the strategy's `[grid]` on rolling train windows and reports only the unseen test windows, with an overfitting verdict. Default `5y` |
+| `backtest cpcv <SYMBOL> [-s] [--groups 6] [--test-groups 2] [--purge 5] [--embargo BARS] [--json\|--csv]` | Combinatorially purged cross-validation: cuts history into `--groups` groups, tunes the `[grid]` on every combination of all but `--test-groups` of them (dropping `--purge` bars before and `--embargo` bars, default 1%, after each test group), and reports the out-of-sample Sharpe of every split, P05/P50/P95 over the stitched out-of-sample paths, and the probability of backtest overfitting (PBO). `--csv` prints the splits. Default `5y`. See [backtesting.md](backtesting.md#purged-cross-validation-cpcv) |
+| `backtest --universe <INDEX> [-s] [-p] [--json\|--csv]` | Every member of an NSE index (`nifty50`, `nifty100`, `banknifty`, `nifty500`, ...) backtested alone with the whole capital, a summary across members (share profitable and beating buy and hold, median return and Sharpe), and all members as one equal-weight portfolio. `--csv` prints one row per member. Today's members: survivorship bias. See [backtesting.md](backtesting.md#universe-backtests) |
 | `backtest strategies [FILES...] [--json]` | List built-in and your own strategies, or check strategy files (exit 1 on errors) |
 | `sip <SYMBOL> <AMOUNT> [-p] [--json]` | Monthly SIP/DCA simulation with value-vs-invested chart and XIRR. Default `5y` |
 | `whatif <SYMBOL> <AMOUNT> <YYYY-MM-DD> [--json]` | What a lump sum on a past date is worth today |
@@ -591,6 +593,9 @@ Every `backtest` form also takes:
 | `--capital` | `100000` | Starting capital in the stock's currency |
 | `--json` / `--csv` | | Print the whole result as JSON, or the trades as CSV |
 | `--deploy-paper NAME` | | After the backtest, keep forward-testing the same strategy, settings and costs on paper as deployment `NAME` (`backtest SYMBOL` and `backtest portfolio`; TOML strategies). See `sim deploy` and `sim drift` |
+| `--cash-sweep PCT` | | Yearly interest on idle cash, compounded per calendar day (replaces the strategy's `[cash] yield_pct`). Shown as *Interest on Idle Cash* |
+| `--regime FILTER` | | Enter only while a condition holds at the close (repeatable; all must hold): `"CONDITION"` on the traded symbol, `"SYMBOL: CONDITION"` on another (`"^NSEI: close > sma(200)"`, `"^INDIAVIX: close < 25"`), or `"weekly: CONDITION"` on finished weekly bars. Exits are never blocked. Also `[regime]` in a strategy file; see [backtesting.md](backtesting.md#regime-filters) |
+| `--monte-carlo` | | Add P05/P50/P95 bands of final equity, CAGR and max drawdown from 2,000 resamplings of the daily returns and of the trades (fixed seed). `backtest SYMBOL`, `portfolio`, `walkforward` and `--universe` |
 
 Costs, fills, the metrics, walk-forward and the strategy file format are in
 [backtesting.md](backtesting.md).

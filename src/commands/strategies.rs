@@ -288,7 +288,17 @@ pub async fn cmd_intraday(
     market.require_bot_support("intraday")?;
     // Load the optional rule first so a bad file fails before any scanning.
     let rule = match strategy {
-        Some(s) => Some(backtest::rules::load(s)?.compile()?),
+        Some(s) => {
+            let def = backtest::rules::load(s)?;
+            if let Some(sym) = def.regime_symbols().first() {
+                bail!(
+                    "intraday -s takes strategies whose [regime] reads the traded symbol only; \
+                     {} reads {sym}",
+                    def.name
+                );
+            }
+            Some(def.compile()?)
+        }
         None => None,
     };
     let csym = market.currency_symbol();

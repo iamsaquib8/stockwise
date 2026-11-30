@@ -20,6 +20,10 @@
 //! [tax]                      # optional: tax on realised gains
 //! country = "in"
 //!
+//! [[regime]]                 # optional: enter only while this holds
+//! symbol = "^NSEI"           # another symbol's bars; omit for the traded one
+//! condition = "close > sma(200)"
+//!
 //! [params]                   # defaults, referenced as $name
 //! period = 14
 //! oversold = 30
@@ -39,14 +43,15 @@
 //! A WASM plugin (`-s wasm:PATH`, see [`super::plugin`]) is a strategy too:
 //! it declares its parameters and grid, and computes the signals itself.
 
-use super::Bars;
 use super::engine::{Direction, Execution, Sizing, TaxDrag};
 use super::indicators::{self, Series};
 use super::plugin::{self, Plugin};
+use super::{Bars, day};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 mod expr;
 
@@ -141,6 +146,8 @@ struct StrategyFile {
     position: Option<PositionFile>,
     cash: Option<CashFile>,
     tax: Option<TaxFile>,
+    /// `[regime]` (one table) or `[[regime]]` (several, all must hold).
+    regime: Option<toml::Value>,
 }
 
 /// `[position]`: direction and sizing.
@@ -289,6 +296,164 @@ fn execution(source: &str, f: &StrategyFile) -> Result<Execution> {
     Ok(x)
 }
 
+/// One `[regime]` table.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegimeFile {
+    symbol: Option<String>,
+    timeframe: Option<String>,
+    condition: String,
+}
+
+/// `[regime]` or `[[regime]]` as filters.
+fn regime_filters(source: &str, v: Option<toml::Value>) -> Result<Vec<RegimeFilter>> {
+    let tables = match v {
+        None => return Ok(Vec::new()),
+        Some(toml::Value::Array(a)) => a,
+        Some(t @ toml::Value::Table(_)) => vec![t],
+        Some(_) => bail!("{source}: `regime` must be a [regime] table or [[regime]] tables"),
+    };
+    tables
+        .into_iter()
+        .map(|t| {
+            let f = RegimeFile::deserialize(t).map_err(|e| anyhow!("{source}: [regime] {e}"))?;
+            RegimeFilter::new(f.symbol.as_deref(), f.timeframe.as_deref(), &f.condition)
+                .map_err(|e| anyhow!("{source}: [regime] {e:#}"))
+        })
+        .collect()
+}
+
+/// The bars a regime condition is evaluated on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Timeframe {
+    /// Daily bars. A day sees the regime bar of the same date, or the last
+    /// one before it.
+    Daily,
+    /// Weekly bars (Monday to Sunday) built from the daily ones. A day sees
+    /// the last week that ended before its own week began, never the week
+    /// in progress.
+    Weekly,
+}
+
+/// A condition that must hold at a bar's close for its entry signal to
+/// count (`[regime]` in a strategy file, or `--regime`). It reads another
+/// symbol's daily bars (a benchmark index, India VIX) or the traded
+/// symbol's own, daily or weekly. Exits are never blocked.
+#[derive(Debug, Clone, Serialize)]
+pub struct RegimeFilter {
+    /// Whose bars the condition reads; `None` for the traded symbol.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    pub timeframe: Timeframe,
+    pub condition: String,
+    #[serde(skip)]
+    ast: BoolExpr,
+}
+
+impl RegimeFilter {
+    pub fn new(
+        symbol: Option<&str>,
+        timeframe: Option<&str>,
+        condition: &str,
+    ) -> Result<RegimeFilter> {
+        let symbol = match symbol.map(str::trim) {
+            None => None,
+            Some("") => bail!("`symbol` is empty; leave it out to read the traded symbol"),
+            Some(s) if s.chars().any(char::is_whitespace) => {
+                bail!("`symbol` `{s}` contains a space")
+            }
+            Some(s) => Some(s.to_string()),
+        };
+        let timeframe = match timeframe.map(|t| t.trim().to_ascii_lowercase()).as_deref() {
+            None | Some("daily" | "1d") => Timeframe::Daily,
+            Some("weekly" | "1wk") => Timeframe::Weekly,
+            Some(o) => bail!("timeframe `{o}`: use \"daily\" or \"weekly\""),
+        };
+        let condition = condition.trim();
+        let ast =
+            parse_condition(condition).with_context(|| format!("condition \"{condition}\""))?;
+        Ok(RegimeFilter {
+            symbol,
+            timeframe,
+            condition: condition.to_string(),
+            ast,
+        })
+    }
+
+    /// `--regime`: `CONDITION` (the traded symbol, daily), or
+    /// `[SYMBOL] [daily|weekly]: CONDITION`, e.g. `^NSEI: close > sma(200)`
+    /// or `weekly: close > sma(10)`.
+    pub fn parse_cli(s: &str) -> Result<RegimeFilter, String> {
+        let usage = || {
+            format!(
+                "`{s}`: use [SYMBOL] [weekly]: CONDITION, e.g. \"^NSEI: close > sma(200)\" or \
+                 \"weekly: close > sma(10)\""
+            )
+        };
+        let (head, condition) = s.split_once(':').unwrap_or(("", s));
+        let (mut symbol, mut timeframe) = (None, None);
+        for tok in head.split_whitespace() {
+            match tok.to_ascii_lowercase().as_str() {
+                "daily" | "1d" | "weekly" | "1wk" if timeframe.is_none() => timeframe = Some(tok),
+                _ if symbol.is_none() => symbol = Some(tok),
+                _ => return Err(usage()),
+            }
+        }
+        if condition.trim().is_empty() {
+            return Err(usage());
+        }
+        RegimeFilter::new(symbol, timeframe, condition).map_err(|e| format!("`{s}`: {e:#}"))
+    }
+
+    /// `^NSEI: close > sma(200)`, `weekly: close > sma(10)`.
+    pub fn describe(&self) -> String {
+        let mut head: Vec<&str> = self.symbol.iter().map(String::as_str).collect();
+        if self.timeframe == Timeframe::Weekly {
+            head.push("weekly");
+        }
+        if head.is_empty() {
+            self.condition.clone()
+        } else {
+            format!("{}: {}", head.join(" "), self.condition)
+        }
+    }
+}
+
+/// Week number (weeks start on Monday) of a day since the epoch.
+fn week(day: i64) -> i64 {
+    // 1970-01-05, day 4, was a Monday.
+    (day - 4).div_euclid(7)
+}
+
+/// Weekly bars from daily ones (Monday to Sunday), with each one's week
+/// number: the first open, the highest high, the lowest low, the last close
+/// and the summed volume. A week's bar is dated by its first day.
+pub(crate) fn weekly_bars(b: &Bars) -> (Bars, Vec<i64>) {
+    let (mut w, mut keys) = (Bars::default(), Vec::new());
+    for i in 0..b.len() {
+        let k = week(day(b.time[i]));
+        if keys.last() == Some(&k) {
+            let j = w.len() - 1;
+            w.high[j] = w.high[j].max(b.high[i]);
+            w.low[j] = w.low[j].min(b.low[i]);
+            w.close[j] = b.close[i];
+            w.volume[j] = w.volume[j].saturating_add(b.volume[i]);
+        } else {
+            w.push(
+                b.time[i],
+                b.open[i],
+                b.high[i],
+                b.low[i],
+                b.close[i],
+                b.volume[i],
+            );
+            keys.push(k);
+        }
+    }
+    (w, keys)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum Conditions {
@@ -322,9 +487,16 @@ pub struct StrategyDef {
     /// when the file sets any of them.
     #[serde(skip_serializing_if = "Execution::is_default")]
     pub execution: Execution,
+    /// Entry filters (`[regime]`, `--regime`): all must hold for an entry.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub regime: Vec<RegimeFilter>,
     /// Set for a WASM plugin, whose signals replace `entry` and `exit`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plugin: Option<Plugin>,
+    /// Daily bars of the symbols the regime filters read, by symbol as
+    /// written ([`StrategyDef::attach_regime_bars`]).
+    #[serde(skip)]
+    regime_bars: BTreeMap<String, Arc<Bars>>,
     #[serde(skip)]
     entry_ast: Vec<BoolExpr>,
     #[serde(skip)]
@@ -335,8 +507,9 @@ impl StrategyDef {
     /// Parse and fully validate a strategy file: syntax, parameters, the grid,
     /// and every indicator for the defaults and each grid combination.
     pub fn parse(text: &str, default_name: &str, source: &str) -> Result<StrategyDef> {
-        let file: StrategyFile = toml::from_str(text).map_err(|e| anyhow!("{source}: {e}"))?;
+        let mut file: StrategyFile = toml::from_str(text).map_err(|e| anyhow!("{source}: {e}"))?;
         let execution = execution(source, &file)?;
+        let regime = regime_filters(source, file.regime.take())?;
         let name = file
             .name
             .map(|n| n.trim().to_string())
@@ -371,7 +544,11 @@ impl StrategyDef {
 
         check_params(source, &file.params, &file.grid)?;
         let mut used = Vec::new();
-        for e in entry_ast.iter().chain(&exit_ast) {
+        for e in entry_ast
+            .iter()
+            .chain(&exit_ast)
+            .chain(regime.iter().map(|r| &r.ast))
+        {
             e.params(&mut used);
         }
         for p in &used {
@@ -391,7 +568,9 @@ impl StrategyDef {
             params: file.params,
             grid: file.grid,
             execution,
+            regime,
             plugin: None,
+            regime_bars: BTreeMap::new(),
             entry_ast,
             exit_ast,
         }
@@ -425,7 +604,9 @@ impl StrategyDef {
             params: meta.params,
             grid: meta.grid,
             execution: Execution::default(),
+            regime: Vec::new(),
             plugin: Some(plugin),
+            regime_bars: BTreeMap::new(),
             entry_ast: Vec::new(),
             exit_ast: Vec::new(),
         }
@@ -466,6 +647,43 @@ impl StrategyDef {
         Ok(def)
     }
 
+    /// The same strategy with more entry filters (`--regime`), checked like
+    /// the file's own.
+    pub fn with_regime(&self, filters: &[RegimeFilter]) -> Result<StrategyDef> {
+        let mut def = self.clone();
+        for f in filters {
+            let mut used = Vec::new();
+            f.ast.params(&mut used);
+            if let Some(p) = used.iter().find(|p| !def.params.contains_key(*p)) {
+                bail!(
+                    "--regime \"{}\": `${p}` is not a parameter of strategy `{}`",
+                    f.condition,
+                    def.name
+                );
+            }
+            def.regime.push(f.clone());
+        }
+        def.checked()
+    }
+
+    /// Symbols the regime filters read, other than the traded one, each once.
+    pub fn regime_symbols(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for s in self.regime.iter().filter_map(|r| r.symbol.as_deref()) {
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    /// Give the regime filters that read `symbol` its daily bars. Until
+    /// they are attached, computing signals fails rather than ignoring the
+    /// filter.
+    pub fn attach_regime_bars(&mut self, symbol: &str, bars: Bars) {
+        self.regime_bars.insert(symbol.to_string(), Arc::new(bars));
+    }
+
     /// Every parameter set in the grid (the defaults when there is no grid).
     pub fn grid_combos(&self) -> Vec<BTreeMap<String, f64>> {
         let mut combos = vec![self.params.clone()];
@@ -490,6 +708,25 @@ impl StrategyDef {
 
     /// Bind `params` into the conditions, or start the plugin with them.
     pub fn compile_with(&self, params: &BTreeMap<String, f64>) -> Result<Strategy> {
+        let regime = self
+            .regime
+            .iter()
+            .map(|r| {
+                let mut inds = Vec::new();
+                let cond = bind_cond(&r.ast, params, &mut inds)
+                    .with_context(|| format!("{}: [regime] \"{}\"", self.source, r.condition))?;
+                Ok(BoundRegime {
+                    symbol: r.symbol.clone(),
+                    timeframe: r.timeframe,
+                    bars: r
+                        .symbol
+                        .as_ref()
+                        .and_then(|s| self.regime_bars.get(s).cloned()),
+                    inds,
+                    cond,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         if let Some(p) = &self.plugin {
             p.check(params)?;
             return Ok(Strategy {
@@ -501,6 +738,7 @@ impl StrategyDef {
                 inds: Vec::new(),
                 entry: Vec::new(),
                 exit: Vec::new(),
+                regime,
                 plugin: Some(p.clone()),
             });
         }
@@ -525,6 +763,7 @@ impl StrategyDef {
             inds,
             entry,
             exit,
+            regime,
             plugin: None,
         })
     }
@@ -812,34 +1051,127 @@ pub struct Strategy {
     inds: Vec<Ind>,
     entry: Vec<Cond>,
     exit: Vec<Cond>,
+    regime: Vec<BoundRegime>,
     plugin: Option<Plugin>,
 }
 
 impl Strategy {
     /// Evaluate entry and exit at every bar. A condition is false while any
-    /// indicator it uses is still warming up. Only a plugin can fail.
+    /// indicator it uses is still warming up. An entry also needs every
+    /// regime filter to hold. Fails for a plugin error, or a regime filter
+    /// whose symbol's bars were not attached.
     pub fn signals(&self, bars: &Bars) -> Result<Signals> {
-        if let Some(p) = &self.plugin {
-            return p.signals(&self.params, bars);
-        }
-        let data: Vec<Series> = self.inds.iter().map(|i| i.compute(bars)).collect();
-        let all = |conds: &[Cond], i: usize| {
-            !conds.is_empty() && conds.iter().all(|c| c.eval(i, &data) == Some(true))
+        self.signals_counted(bars).map(|(s, _)| s)
+    }
+
+    /// [`Strategy::signals`], and how many entry signals the regime filters
+    /// turned off.
+    pub fn signals_counted(&self, bars: &Bars) -> Result<(Signals, usize)> {
+        let mut signals = if let Some(p) = &self.plugin {
+            p.signals(&self.params, bars)?
+        } else {
+            let data: Vec<Series> = self.inds.iter().map(|i| i.compute(bars)).collect();
+            let all = |conds: &[Cond], i: usize| {
+                !conds.is_empty() && conds.iter().all(|c| c.eval(i, &data) == Some(true))
+            };
+            let n = bars.len();
+            Signals {
+                entry: (0..n).map(|i| all(&self.entry, i)).collect(),
+                exit: (0..n).map(|i| all(&self.exit, i)).collect(),
+            }
         };
-        let n = bars.len();
-        Ok(Signals {
-            entry: (0..n).map(|i| all(&self.entry, i)).collect(),
-            exit: (0..n).map(|i| all(&self.exit, i)).collect(),
-        })
+        if self.regime.is_empty() {
+            return Ok((signals, 0));
+        }
+        let mut open = vec![true; bars.len()];
+        for r in &self.regime {
+            r.apply(bars, &mut open)?;
+        }
+        let mut blocked = 0;
+        for (e, ok) in signals.entry.iter_mut().zip(open) {
+            if *e && !ok {
+                *e = false;
+                blocked += 1;
+            }
+        }
+        Ok((signals, blocked))
     }
 
     /// Bars of history the slowest indicator (or the plugin) needs before
-    /// its first value.
+    /// its first value, counting regime filters on the traded symbol's own
+    /// bars (a week as five bars).
     pub fn lookback(&self) -> usize {
+        let own = self
+            .regime
+            .iter()
+            .filter(|r| r.symbol.is_none())
+            .map(|r| {
+                let n = r.inds.iter().map(Ind::lookback).max().unwrap_or(0);
+                match r.timeframe {
+                    Timeframe::Daily => n,
+                    Timeframe::Weekly => (n + 1) * 5,
+                }
+            })
+            .max()
+            .unwrap_or(0);
         if let Some(p) = &self.plugin {
-            return p.lookback();
+            return p.lookback().max(own);
         }
-        self.inds.iter().map(Ind::lookback).max().unwrap_or(0)
+        self.inds
+            .iter()
+            .map(Ind::lookback)
+            .max()
+            .unwrap_or(0)
+            .max(own)
+    }
+}
+
+/// A regime filter with its parameters bound.
+#[derive(Debug, Clone)]
+struct BoundRegime {
+    symbol: Option<String>,
+    timeframe: Timeframe,
+    /// The symbol's daily bars; `None` until attached, or for the traded
+    /// symbol.
+    bars: Option<Arc<Bars>>,
+    inds: Vec<Ind>,
+    cond: Cond,
+}
+
+impl BoundRegime {
+    /// Clear `open[i]` for each bar of `target` at whose close the filter
+    /// did not hold, or had no value yet.
+    fn apply(&self, target: &Bars, open: &mut [bool]) -> Result<()> {
+        let source: &Bars = match (&self.symbol, &self.bars) {
+            (None, _) => target,
+            (Some(_), Some(b)) => b,
+            (Some(s), None) => bail!("[regime] reads {s}, but its price history was not loaded"),
+        };
+        let weekly = self.timeframe == Timeframe::Weekly;
+        let (resampled, keys) = if weekly {
+            let (w, keys) = weekly_bars(source);
+            (Some(w), keys)
+        } else {
+            (None, source.time.iter().map(|t| day(*t)).collect())
+        };
+        let series = resampled.as_ref().unwrap_or(source);
+        let data: Vec<Series> = self.inds.iter().map(|i| i.compute(series)).collect();
+        let state: Vec<Option<bool>> = (0..series.len())
+            .map(|i| self.cond.eval(i, &data))
+            .collect();
+        // As-of join: the last regime bar that had closed by the target
+        // bar's close.
+        let (mut j, mut last) = (0, None);
+        for (i, t) in target.time.iter().enumerate() {
+            let d = day(*t);
+            let closed = |key: i64| if weekly { key < week(d) } else { key <= d };
+            while j < keys.len() && closed(keys[j]) {
+                last = Some(j);
+                j += 1;
+            }
+            open[i] &= last.is_some_and(|k| state[k] == Some(true));
+        }
+        Ok(())
     }
 }
 
@@ -1378,6 +1710,199 @@ mod tests {
         );
         assert!(parse_param_override("oversold").is_err());
         assert!(parse_param_override("x=abc").is_err());
+    }
+
+    // ── Regime filters (#394) ──
+
+    const ALWAYS: &str = "entry = \"close > 0\"\nexit = \"close < 0\"\n";
+
+    #[test]
+    fn regime_tables_parse_one_or_many() {
+        let one = def(&format!(
+            "{ALWAYS}[regime]\nsymbol = \"^NSEI\"\ncondition = \"close > sma(200)\""
+        ))
+        .unwrap();
+        assert_eq!(one.regime.len(), 1);
+        assert_eq!(one.regime[0].symbol.as_deref(), Some("^NSEI"));
+        assert_eq!(one.regime[0].timeframe, Timeframe::Daily);
+        assert_eq!(one.regime_symbols(), ["^NSEI"]);
+        let many = def(&format!(
+            "{ALWAYS}[[regime]]\nsymbol = \"^NSEI\"\ncondition = \"close > sma(200)\"\n\
+             [[regime]]\nsymbol = \"^INDIAVIX\"\ncondition = \"close < 25\"\n\
+             [[regime]]\ntimeframe = \"weekly\"\ncondition = \"close > sma($len)\"\n\
+             [params]\nlen = 10"
+        ))
+        .unwrap();
+        assert_eq!(many.regime.len(), 3);
+        assert_eq!(many.regime[2].symbol, None);
+        assert_eq!(many.regime[2].timeframe, Timeframe::Weekly);
+        assert_eq!(many.regime_symbols(), ["^NSEI", "^INDIAVIX"]);
+        // Shown in JSON only when set.
+        let json = serde_json::to_value(&many).unwrap();
+        assert_eq!(json["regime"][2]["timeframe"], "weekly");
+        assert!(serde_json::to_value(load("rsi").unwrap()).unwrap()["regime"].is_null());
+        assert_eq!(
+            many.regime[0].describe(),
+            "^NSEI: close > sma(200)".to_string()
+        );
+        assert_eq!(many.regime[2].describe(), "weekly: close > sma($len)");
+    }
+
+    /// The `[[regime]]` example in docs/backtesting.md is a valid file.
+    #[test]
+    fn documented_regime_example_parses() {
+        let Ok(doc) = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/backtesting.md"),
+        ) else {
+            return;
+        };
+        let section = &doc[doc.find("### Regime filters").unwrap()..];
+        let start = section.find("```toml\n").unwrap() + "```toml\n".len();
+        let block = &section[start..start + section[start..].find("```").unwrap()];
+        let d = def(&format!("{ALWAYS}[params]\nweeks = 10\n{block}"))
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(d.regime.len(), 3);
+        assert_eq!(d.regime_symbols(), ["^NSEI", "^INDIAVIX"]);
+    }
+
+    #[test]
+    fn regime_errors_name_the_problem() {
+        let e = |rest: &str| err(&format!("{ALWAYS}{rest}"));
+        assert!(e("[regime]\ncondition = \"rsx(3) > 1\"").contains("unknown indicator `rsx`"));
+        assert!(e("[regime]\nconditon = \"close > 1\"").contains("unknown field `conditon`"));
+        assert!(
+            e("[regime]\ntimeframe = \"monthly\"\ncondition = \"close > 1\"").contains("monthly")
+        );
+        assert!(e("[regime]\nsymbol = \"\"\ncondition = \"close > 1\"").contains("empty"));
+        assert!(e("[regime]\ncondition = \"close > $x\"").contains("`$x` is used"));
+        assert!(e("regime = 5").contains("[[regime]]"));
+    }
+
+    #[test]
+    fn regime_flags_parse() {
+        let r = RegimeFilter::parse_cli("^NSEI: close > sma(200)").unwrap();
+        assert_eq!(
+            (r.symbol.as_deref(), r.timeframe),
+            (Some("^NSEI"), Timeframe::Daily)
+        );
+        let r = RegimeFilter::parse_cli("weekly: close > sma(10)").unwrap();
+        assert_eq!((r.symbol, r.timeframe), (None, Timeframe::Weekly));
+        let r = RegimeFilter::parse_cli("NIFTY Weekly: close > sma(40)").unwrap();
+        assert_eq!(
+            (r.symbol.as_deref(), r.timeframe),
+            (Some("NIFTY"), Timeframe::Weekly)
+        );
+        let r = RegimeFilter::parse_cli("close > sma(50)").unwrap();
+        assert_eq!((r.symbol, r.condition.as_str()), (None, "close > sma(50)"));
+        assert!(RegimeFilter::parse_cli("A B: close > 1").is_err());
+        assert!(RegimeFilter::parse_cli("^NSEI:").is_err());
+        assert!(RegimeFilter::parse_cli("^NSEI: close >").is_err());
+        // A `$param` must belong to the strategy.
+        let rsi = load("rsi").unwrap();
+        let f = RegimeFilter::parse_cli("rsi($period) > 40").unwrap();
+        assert_eq!(rsi.with_regime(&[f]).unwrap().regime.len(), 1);
+        let f = RegimeFilter::parse_cli("close > sma($nope)").unwrap();
+        assert!(format!("{:#}", rsi.with_regime(&[f]).unwrap_err()).contains("`$nope`"));
+    }
+
+    #[test]
+    fn a_regime_on_another_symbol_blocks_entries_while_it_is_off() {
+        // The traded symbol wants in on every bar; the index is above 100
+        // on days 0-4 and 10-14 only.
+        let traded = bars(&[50.0; 15]);
+        let index: Vec<f64> = (0..15)
+            .map(|i| if (5..10).contains(&i) { 90.0 } else { 110.0 })
+            .collect();
+        let mut d = def(&format!(
+            "{ALWAYS}[regime]\nsymbol = \"IDX\"\ncondition = \"close > 100\""
+        ))
+        .unwrap();
+        // Until the index's bars are attached, signals fail loudly.
+        let e = d.compile().unwrap().signals(&traded).unwrap_err();
+        assert!(format!("{e:#}").contains("IDX"));
+        d.attach_regime_bars("IDX", bars(&index));
+        let (s, blocked) = d.compile().unwrap().signals_counted(&traded).unwrap();
+        let want: Vec<bool> = (0..15).map(|i| !(5..10).contains(&i)).collect();
+        assert_eq!(s.entry, want);
+        assert_eq!(blocked, 5);
+        assert!(s.exit.iter().all(|x| !x)); // exits are never touched
+
+        // A day without an index bar sees the last one before it; a day
+        // before the index's first bar sees nothing, so it can't enter.
+        let late = Bars::from_closes(&[110.0; 3]).slice(1..3);
+        let mut d2 = d.clone();
+        d2.attach_regime_bars("IDX", late);
+        let s = d2.compile().unwrap().signals(&traded).unwrap();
+        assert_eq!(&s.entry[..3], [false, true, true]);
+        assert!(s.entry[3..].iter().all(|e| *e));
+
+        // In the engine: the same rules trade without the filter, and never
+        // with one that is always off.
+        use crate::backtest::costs::CostModel;
+        use crate::backtest::engine::{Asset, Fill, SimConfig, simulate};
+        let rising = bars(&(0..15).map(|i| 50.0 + i as f64).collect::<Vec<_>>());
+        let cfg = SimConfig::single(10_000.0, Fill::NextOpen, CostModel::none());
+        let trades = |d: &StrategyDef| {
+            let s = d.compile().unwrap().signals(&rising).unwrap();
+            let assets = [Asset {
+                symbol: "T",
+                bars: &rising,
+                signals: &s,
+            }];
+            simulate(&assets, &cfg).trades.len()
+        };
+        let base = "entry = \"close > 0\"\nexit = \"close > 1000\"\nstop_loss_pct = 50\n";
+        assert_eq!(trades(&def(base).unwrap()), 1);
+        let mut off = def(&format!(
+            "{base}[regime]\nsymbol = \"IDX\"\ncondition = \"close < 0\""
+        ))
+        .unwrap();
+        off.attach_regime_bars("IDX", bars(&index));
+        assert_eq!(trades(&off), 0);
+    }
+
+    #[test]
+    fn weekly_bars_aggregate_by_monday_week() {
+        // 2024-01-01 is a Monday: ten daily bars span two weeks (Mon-Sun,
+        // Mon-Wed).
+        let mut b = bars(&(1..=10).map(f64::from).collect::<Vec<_>>());
+        b.high = b.close.iter().map(|c| c + 0.5).collect();
+        let (w, keys) = weekly_bars(&b);
+        assert_eq!(w.len(), 2);
+        assert_eq!(keys[1], keys[0] + 1);
+        assert_eq!(w.open, [1.0, 8.0]);
+        assert_eq!(w.close, [7.0, 10.0]);
+        assert_eq!(w.high, [7.5, 10.5]);
+        assert_eq!(w.low, [1.0, 8.0]);
+        assert_eq!(w.volume, [7_000, 3_000]);
+        assert_eq!(w.time[1], b.time[7]);
+    }
+
+    #[test]
+    fn a_weekly_regime_sees_only_finished_weeks() {
+        // Weekly closes of 1 for two weeks, then 100 from week 3 (Jan 15).
+        let closes: Vec<f64> = (0..28).map(|i| if i < 14 { 1.0 } else { 100.0 }).collect();
+        let d = def(&format!(
+            "{ALWAYS}[regime]\ntimeframe = \"weekly\"\ncondition = \"close > 50\""
+        ))
+        .unwrap();
+        let s = d.compile().unwrap().signals(&bars(&closes)).unwrap();
+        // Week 3's own bars can't know week 3's close: they see week 2 (1).
+        // Week 4 sees week 3 (100). The first week sees nothing at all.
+        let want: Vec<bool> = (0..28).map(|i| i >= 21).collect();
+        assert_eq!(s.entry, want);
+        // A weekly look-back counts five daily bars a week.
+        let slow = def(&format!(
+            "{ALWAYS}[regime]\ntimeframe = \"weekly\"\ncondition = \"close > sma(10)\""
+        ))
+        .unwrap();
+        assert_eq!(slow.compile().unwrap().lookback(), 55);
+        // Another symbol's regime does not count towards the look-back.
+        let other = def(&format!(
+            "{ALWAYS}[regime]\nsymbol = \"X\"\ncondition = \"close > sma(200)\""
+        ))
+        .unwrap();
+        assert_eq!(other.compile().unwrap().lookback(), 1);
     }
 
     /// The original hard-coded strategies, kept to prove the bundled TOML
