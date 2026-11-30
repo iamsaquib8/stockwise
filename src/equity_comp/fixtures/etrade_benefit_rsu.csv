@@ -1,0 +1,12 @@
+Record Type,Symbol,Grant Date,Settlement Type,Granted Qty.,Withheld Qty.,Vested Qty.,Sellable Qty.,Grant Number,Date,Event Type,Qty. or Amount,Vest Period,Vest Date,Vested Qty.,Released Qty,Total Taxes Paid,Taxable Gain
+Grant,ACME,15-FEB-2023,Stock,400,74,200,126,R0001,,,,,,,,,
+Event,,,,,,,,R0001,02/15/2024,Shares vested,100,,,,,,
+Event,,,,,,,,R0001,02/15/2024,Shares released,63,,,,,,
+Event,,,,,,,,R0001,08/15/2024,Shares released,63,,,,,,
+Event,,,,,,,,R0001,08/15/2024,Shares sold,20,,,,,,
+Vest Schedule,,,,,,,,R0001,,,,1,02/15/2024,100,100,"$5,632.00",
+Tax Withholding,,,,,,,,R0001,,,,1,,,,,"$15,240.00"
+Vest Schedule,,,,,,,,R0001,,,,2,08/15/2024,100,100,"$6,060.00",
+Tax Withholding,,,,,,,,R0001,,,,2,,,,,"$16,380.00"
+Vest Schedule,,,,,,,,R0001,,,,3,02/15/2027,0,0,,
+Vest Schedule,,,,,,,,R0001,,,,4,08/15/2027,0,0,,

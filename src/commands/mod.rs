@@ -95,6 +95,7 @@ mod commodities;
 mod context;
 mod continuity;
 mod doctor;
+mod equity_comp;
 mod fno;
 mod fundamentals;
 mod funds;
@@ -153,6 +154,12 @@ pub use commodities::*;
 pub use context::*;
 pub use continuity::*;
 pub use doctor::cmd_doctor;
+#[cfg(test)]
+pub use equity_comp::GrantCmd as EquityGrantCmd;
+pub use equity_comp::{
+    EquityCompCmd, EquityFormat, EquityImportArgs, EquityReportArgs, cmd_equity_import,
+    run_equity_comp,
+};
 pub use fno::*;
 pub use fundamentals::*;
 pub use funds::*;

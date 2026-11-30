@@ -1,0 +1,7 @@
+ACME Corp - Releases Report (report run on 01-Dec-2025)
+Employee Number,Participant,Grant Name,Grant Date,Release Type,Symbol,Release Date,Release Price,Currency,Issued,Released,Net Withheld,Sold
+,,,,,,,,,(Units),(Units),(Units),(Units)
+100001,Test Participant,RSU 2023,2023-03-01,Vest,ACME,2024-03-01,$61.25,USD,64,100,36,0
+100001,Test Participant,RSU 2023,2023-03-01,Vest,ACME,2024-09-01,$58.40,USD,,100,36,0
+100001,Test Participant,RSU 2023,2023-03-01,Vest,ACME,2025-03-01,,USD,64,100,36,0
+*** Values are shown in the currency of the award.

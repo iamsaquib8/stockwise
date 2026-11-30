@@ -1,0 +1,10 @@
+type,symbol,date,shares,fmv,withheld,net_shares,cover_price,price,offering_date,offering_fmv,discount_pct,acquired,plan,fees,reported_basis,sell_to_cover,grant_id,inr_rate
+grant,ACME,2023-02-15,400,,,,,,,,,,rsu,,,,R-1001,
+vest,ACME,2024-02-15,100,152.40,37,63,152.10,,,,,,,,,,R-1001,
+vest,ACME,2024-05-15,25,161.05,9,16,160.90,,,,,,,,,,R-1001,
+espp,ACME,2024-06-28,18.5,170.00,,,,127.50,2024-01-02,150.00,15,,,,,,,
+sale,ACME,2025-03-03,40,,,,,190.00,,,,2024-02-15,rsu,1.20,0,,R-1001,
+sale,ACME,2026-07-01,10,,,,,200.00,,,,2024-06-28,espp,0.50,127.50,,,
+scheduled,ACME,2027-02-15,25,,,,,,,,,,,,,,R-1001,
+vest,ACME,2027-05-15,25,,,,,,,,,,,,,,R-1001,
+vest,ACME,2024-08-15,25,,,,,,,,,,,,,,R-1001,
