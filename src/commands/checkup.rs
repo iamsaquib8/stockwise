@@ -955,12 +955,17 @@ pub async fn cmd_portfolio_checkup(
             }
         );
     }
-    let mut c = if offline {
-        checkup_report(&OfflineSource, market, base, true).await?
+    let run = if offline {
+        run_checkup(&OfflineSource, market, base, true, true).await?
     } else {
-        checkup_report(&views::LiveSource::new(), market, base, false).await?
+        run_checkup(&views::LiveSource::new(), market, base, false, true).await?
     };
+    let mut c = run.checkup;
     c.continuity = continuity_flags();
+    // Employer stock and unvested RSUs, when `equity-comp` has them.
+    if let Some(facts) = super::equity_comp::checkup_facts(&run.analysis) {
+        ck::add_employer_check(&mut c, &facts);
+    }
     match fmt {
         Format::Json => output::print_json(&c),
         Format::Csv => output::print_csv(&finding_csv_rows(&c)),

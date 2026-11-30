@@ -79,6 +79,7 @@ const DATA_FILES: &[&str] = &[
     "wealth_history.json",
     "goals.json",
     "networth.json",
+    "equity_comp.json",
     "watchlist.json",
     "alerts.json",
     "notes.json",

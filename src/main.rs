@@ -1029,6 +1029,9 @@ stockwise options TCS                     expected moves (same as `options moves
         /// accounts at one broker keep separate lots
         #[arg(long, value_name = "NAME")]
         account: Option<String>,
+        /// For `equity-comp`: the stock-plan export's layout (see `equity-comp import --help`)
+        #[arg(long, value_enum, ignore_case = true)]
+        format: Option<commands::EquityFormat>,
     },
 
     /// Snapshot portfolio value over time (run daily)
@@ -1052,6 +1055,26 @@ less every liability. The ledger stays in networth.json in your data folder."
         action: Option<commands::NetworthCmd>,
         #[command(flatten)]
         report: commands::NetworthReportArgs,
+    },
+    /// RSU, ESPP and employer stock: vests, cost basis, ESPP dispositions, concentration
+    #[command(
+        name = "equity-comp",
+        args_conflicts_with_subcommands = true,
+        after_help = "Examples:\n  \
+stockwise equity-comp import BenefitHistory.xlsx --format etrade\n  \
+stockwise equity-comp import vests.csv --format generic --account etrade\n  \
+stockwise equity-comp grant add GOOGL 400 --start 2025-02-15 --months 48 --every 3 --cliff 12\n  \
+stockwise equity-comp employer GOOGL --warn-pct 10 --high-pct 20\n  \
+stockwise equity-comp                    grants, vests to come, sales with adjusted basis\n  \
+stockwise equity-comp --residence in     India: perquisite and cost in rupees, 24 months\n\n\
+Vested net shares become portfolio lots at their FMV on the vest or purchase date. Records\n\
+stay in equity_comp.json in your data folder. Estimates, not tax advice."
+    )]
+    EquityComp {
+        #[command(subcommand)]
+        action: Option<commands::EquityCompCmd>,
+        #[command(flatten)]
+        report: commands::EquityReportArgs,
     },
     /// Trades to rebalance your portfolio to targets or equal weight
     Rebalance {
@@ -4007,6 +4030,8 @@ enum ImportSource {
     Cas,
     /// Any CSV with symbol, quantity and average-price columns
     Csv,
+    /// RSU/ESPP stock-plan export (E*TRADE, Schwab, Fidelity, Shareworks, generic); needs --format
+    EquityComp,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -4151,6 +4176,7 @@ const GROUPS: &[(&str, &[&str])] = &[
             "import",
             "wealth",
             "networth",
+            "equity-comp",
             "rebalance",
             "harvest",
             "tax",
@@ -6209,7 +6235,20 @@ async fn dispatch(
             sheet,
             password,
             account,
+            format,
         } => {
+            if matches!(source, ImportSource::EquityComp) {
+                let Some(format) = format else {
+                    anyhow::bail!(
+                        "`import equity-comp` needs --format etrade|schwab|fidelity|shareworks|generic"
+                    );
+                };
+                let args = commands::EquityImportArgs::basic(file, format, account, sheet, replace);
+                return commands::cmd_equity_import(args, m).await;
+            }
+            if format.is_some() {
+                anyhow::bail!("--format is for `import equity-comp` only");
+            }
             let account = commands::account_name(account.as_deref())?;
             if matches!(source, ImportSource::Cas) {
                 commands::cmd_import_cas(
@@ -6240,6 +6279,9 @@ async fn dispatch(
                 config::Source::Flag | config::Source::Env
             );
             commands::run_networth(action, report, m, one).await
+        }
+        Commands::EquityComp { action, report } => {
+            commands::run_equity_comp(action, report, m).await
         }
         Commands::Rebalance { opts } => {
             let (args, json) = opts.into_args()?;
@@ -6993,7 +7035,8 @@ mod tests {
             .unwrap();
         let page = String::from_utf8(page).unwrap();
         for sub in Cli::command().get_subcommands() {
-            let reference = format!("stockwise\\-{}(1)", sub.get_name());
+            // roff escapes every hyphen: `equity-comp` is `equity\-comp`.
+            let reference = format!("stockwise\\-{}(1)", sub.get_name().replace('-', "\\-"));
             assert!(page.contains(&reference), "man page is missing {reference}");
         }
     }
@@ -7553,6 +7596,7 @@ mod tests {
                 "docs/guide-actions.md",
                 "docs/guide-daily.md",
                 "docs/guide-picks.md",
+                "docs/guide-equity-comp.md",
             ] {
                 checked += check_doc_blocks(file);
             }
@@ -9953,6 +9997,138 @@ mod tests {
             panic!("`C` must not parse as a command");
         };
         assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
+    }
+
+    #[test]
+    fn equity_comp_commands_parse() {
+        use commands::{EquityCompCmd, EquityFormat, EquityReportArgs};
+        let parse = |args: &[&str]| -> (Option<EquityCompCmd>, EquityReportArgs) {
+            let mut argv = vec!["stockwise", "equity-comp"];
+            argv.extend_from_slice(args);
+            match Cli::try_parse_from(&argv) {
+                Ok(Cli {
+                    command: Commands::EquityComp { action, report },
+                    ..
+                }) => (action, report),
+                Ok(_) => panic!("{argv:?} is not equity-comp"),
+                Err(e) => panic!("{argv:?} does not parse:\n{e}"),
+            }
+        };
+        let (action, report) = parse(&[]);
+        assert!(action.is_none() && !report.json && !report.offline);
+        let (_, report) = parse(&[
+            "--residence",
+            "IN",
+            "--base",
+            "inr",
+            "--warn-pct",
+            "12.5",
+            "--high-pct",
+            "25",
+            "--offline",
+            "--json",
+        ]);
+        assert_eq!(report.base.as_deref(), Some("INR"));
+        assert_eq!((report.warn_pct, report.high_pct), (Some(12.5), Some(25.0)));
+        assert!(report.residence.is_some() && report.json && report.offline);
+
+        let (action, _) = parse(&[
+            "import",
+            "G&L_Expanded.xlsx",
+            "--format",
+            "etrade",
+            "--account",
+            "work",
+            "--espp-discount",
+            "15",
+            "--replace",
+        ]);
+        let Some(EquityCompCmd::Import(args)) = action else {
+            panic!("{action:?}")
+        };
+        assert_eq!(args.format, EquityFormat::Etrade);
+        assert_eq!(args.account.as_deref(), Some("work"));
+        assert_eq!(
+            args.espp_discount.map(|d| d.to_string()).as_deref(),
+            Some("15")
+        );
+        assert!(args.replace && !args.no_lots);
+        let (action, _) = parse(&[
+            "import",
+            "r.csv",
+            "--format",
+            "shareworks",
+            "--symbol",
+            "ACME",
+            "--no-lots",
+        ]);
+        assert!(
+            matches!(action, Some(EquityCompCmd::Import(a)) if a.no_lots && a.symbol.as_deref() == Some("ACME"))
+        );
+        // --format is required, and an out-of-range discount is refused.
+        assert!(Cli::try_parse_from(["stockwise", "equity-comp", "import", "x.csv"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "stockwise",
+                "equity-comp",
+                "import",
+                "x.csv",
+                "--format",
+                "generic",
+                "--espp-discount",
+                "150"
+            ])
+            .is_err()
+        );
+
+        let (action, _) = parse(&[
+            "grant",
+            "add",
+            "GOOGL",
+            "400",
+            "--start",
+            "2025-02-15",
+            "--cliff",
+            "12",
+        ]);
+        let Some(EquityCompCmd::Grant(commands::EquityGrantCmd::Add {
+            months,
+            every,
+            cliff,
+            ..
+        })) = action
+        else {
+            panic!("{action:?}")
+        };
+        assert_eq!((months, every, cliff), (48, 3, 12));
+        assert!(matches!(
+            parse(&["grant", "rm", "G1"]).0,
+            Some(EquityCompCmd::Grant(
+                commands::EquityGrantCmd::Remove { .. }
+            ))
+        ));
+        assert!(matches!(
+            parse(&["employer", "GOOGL", "--warn-pct", "10"]).0,
+            Some(EquityCompCmd::Employer { .. })
+        ));
+        // Also as an import source, with --format.
+        let cli = Cli::try_parse_from([
+            "stockwise",
+            "import",
+            "equity-comp",
+            "vests.csv",
+            "--format",
+            "generic",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Import {
+                source: ImportSource::EquityComp,
+                format: Some(EquityFormat::Generic),
+                ..
+            }
+        ));
     }
 
     #[test]

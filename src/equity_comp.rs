@@ -1255,7 +1255,7 @@ pub fn report(ledger: &Ledger, residence: Residence, today: NaiveDate, rates: Ra
     }
     if b.realized.iter().any(|r| r.basis_flag.is_some()) {
         notes.push(
-            "Sales flagged below have a broker-reported basis under the adjusted basis (Form 8949 code B).".into(),
+            "Flagged sales have a broker-reported basis under the adjusted basis: report the difference as an adjustment on Form 8949 (code B).".into(),
         );
     }
     if india {
@@ -1272,7 +1272,7 @@ pub fn report(ledger: &Ledger, residence: Residence, today: NaiveDate, rates: Ra
     }
     if residence == Residence::Other {
         notes.push(
-            "Your tax residence has no equity-compensation rules here: basis is the FMV at vest or purchase, and US ESPP disposition rules are not applied. Set `stockwise profile --residence us|in` if one applies.".into(),
+            "Your tax residence has no equity-compensation rules here: basis is the FMV at vest or purchase, and US ESPP disposition rules are not applied. Set `stockwise profile set --residence us` (or `in`) if one applies.".into(),
         );
     }
 
@@ -1307,7 +1307,7 @@ pub fn schedule(
     every: u32,
     cliff: u32,
 ) -> Result<Vec<(NaiveDate, Dec)>> {
-    if every == 0 || months == 0 || months % every != 0 {
+    if every == 0 || months == 0 || !months.is_multiple_of(every) {
         bail!("--months ({months}) must be a positive multiple of --every ({every})");
     }
     if cliff > months {
@@ -1786,6 +1786,35 @@ mod tests {
         let out = sync_portfolio(&mut p, &b, Residence::Us, &no_rates, true);
         assert!(out.skipped.is_empty());
         assert!((p.holding("ACME").unwrap().shares - 55.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn report_json_shape() {
+        let l = ledger_of(
+            "type,symbol,date,shares,fmv\nvest,ACME,2024-03-15,10,100\nscheduled,ACME,2027-03-15,10,\n",
+        );
+        let rep = report(&l, Residence::Us, d("2026-11-30"), &no_rates);
+        let v = serde_json::to_value(&rep).unwrap();
+        for k in [
+            "residence",
+            "as_of",
+            "employer",
+            "grants",
+            "upcoming",
+            "vests",
+            "purchases",
+            "holdings",
+            "realized",
+            "notes",
+            "disclaimer",
+        ] {
+            assert!(v.get(k).is_some(), "{k} missing from {v}");
+        }
+        assert_eq!(v["employer"], "ACME");
+        assert_eq!(v["vests"][0]["income"], 1000.0);
+        assert_eq!(v["vests"][0]["shares"], "10");
+        assert_eq!(v["upcoming"][0]["days"], 105);
+        assert_eq!(v["holdings"][0]["long_term_from"], "2025-03-16");
     }
 
     #[test]

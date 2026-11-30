@@ -627,10 +627,11 @@ Data lives in the directory shown by `stockwise doctor`.
 | `alert [list] [--json\|--csv]` / `alert add <SYMBOL> <CONDITION> <NUMBER> [--period N] [--on-close] [--cross] [--force]` / `alert check [--json\|--csv]` / `alert remove <N>` | Price and technical alerts — conditions below; `alert list` shows each condition in words |
 | `alert watch [--interval 60] [--once]` | Check alerts while their market is open and notify each trigger once (see [notifications](bots.md#notifications)). `--once` checks every alert once and exits, for cron |
 | `calendar [SYMBOLS...] [--days 30] [--holdings\|--watchlist] [--json\|--csv]` | Upcoming results, ex-dividend and dividend payment dates, splits and bonus issues for your holdings and watchlist (or the named symbols), sorted by date, with today and the next 7 days marked. See [the calendar](#results-and-corporate-calendar) |
-| `import <kite\|indmoney\|groww\|upstox\|cas\|csv> <FILE> [--replace] [--sheet NAME] [--account NAME] [--password PW]` | Import broker holdings, a lot list, a tradebook (CSV or `.xlsx`: one sheet is read, the first whose header fits, or `--sheet NAME`; Excel date cells included) or a CAS (casparser JSON/CSV); re-importing updates instead of doubling (see below and [brokers.md](brokers.md#importing-holdings)). `--account` names the demat account the file belongs to, so two accounts at one broker keep separate lots. `--password` opens a password-protected CAS PDF (needs casparser on `PATH`; else `STOCKWISE_CAS_PASSWORD` or a hidden prompt) |
+| `import <kite\|indmoney\|groww\|upstox\|cas\|csv\|equity-comp> <FILE> [--replace] [--sheet NAME] [--account NAME] [--password PW] [--format F]` | Import broker holdings, a lot list, a tradebook (CSV or `.xlsx`: one sheet is read, the first whose header fits, or `--sheet NAME`; Excel date cells included) or a CAS (casparser JSON/CSV); re-importing updates instead of doubling (see below and [brokers.md](brokers.md#importing-holdings)). `--account` names the demat account the file belongs to, so two accounts at one broker keep separate lots. `--password` opens a password-protected CAS PDF (needs casparser on `PATH`; else `STOCKWISE_CAS_PASSWORD` or a hidden prompt). `import equity-comp FILE --format F` is [`equity-comp import`](#equity-compensation) |
 | `export <portfolio\|watchlist>` | Write a CSV to the current directory |
 | `wealth` | Save today's portfolio value and show growth (run daily) |
 | `networth [--base CODE] [--as-of YYYY-MM-DD] [--offline] [--json]` | Net worth: your portfolios at live prices plus a hand-kept ledger of cash, deposits, retirement accounts, gold, property and loans, by asset class, with liquid net worth (see [below](#net-worth)) |
+| `equity-comp [--residence us\|in] [--offline] [--json]` / `equity-comp import <FILE> --format etrade\|schwab\|fidelity\|shareworks\|generic` / `equity-comp grant add <SYMBOL> <SHARES> --start YYYY-MM-DD` / `equity-comp employer <SYMBOL>` | RSU, ESPP and employer stock: grants and vests to come, the cost basis of every sale (FMV at vest; US ESPP qualifying or disqualifying), the $0 Form 1099-B basis flag, India's perquisite cost, and how much of the portfolio is your employer (see [below](#equity-compensation)) |
 | `rebalance [--inflow N [--with-sells]] [--raise N] [--cash-buffer N] [--drift N] [--min-trade N] [--brokerage N] [--fx-spread PCT] [--json]` (or `portfolio rebalance`) | Whole-share trades back to targets (or equal weight) whose cash balances: sells pay for buys, and what is left goes to the holdings furthest below target. `--inflow` invests new cash without selling (`--with-sells` adds it to a full rebalance); `--raise` sells only, to raise that much cash at the lowest tax; `--cash-buffer` keeps cash uninvested. Each sell shows its lots, STCG/LTCG and tax; each trade its costs (see [below](#rebalance)) |
 | `harvest [--carry-st N] [--carry-lt N] [--json\|--csv]` | Tax-loss and LTCG-exemption harvesting candidates, by FIFO sale in India and by lot in the US (see [below](#harvest)) |
 | `tax <in\|us\|uk> [--json\|--csv]` | Capital-gains estimate for the current tax year: realized sales and unrealized lots, each with its own holding period (see below) |
@@ -1236,7 +1237,9 @@ findings in six lenses:
    profile's `max_stock_weight` (12% unless set), counting shares held through
    funds whose holdings are known; small and micro caps together above
    `max_smallcap_weight`; two funds sharing more than 35% of their holdings;
-   fewer than 5 effective bets (1 / HHI of the look-through weights).
+   fewer than 5 effective bets (1 / HHI of the look-through weights); and
+   employer stock (from [`equity-comp`](#equity-compensation)) at or above its
+   warning line (10% unless set), counting unvested shares at today's price.
 2. **Forensic and fundamental flags**: Piotroski F-Score of 3 or less (with
    at least 7 of 9 signals evaluated), Altman Z in the distress zone,
    operating cash flow below 0.7× net profit, promoter shares pledged, a
@@ -1616,6 +1619,56 @@ the SIP once a year; `--savings` already invested grows at the same return
 and lowers the SIP. In retirement the expense rises with inflation once a
 year and the corpus earns `--return-post` until it runs out at the end of the
 last year. Returns are assumptions, not promises.
+
+### Equity compensation
+
+> **Guide:** [RSUs, ESPP and employer stock](guide-equity-comp.md).
+
+`equity-comp` keeps the RSU vests, ESPP purchases and sales from your stock
+plan in `equity_comp.json` next to `portfolio.json` (per portfolio), works
+out the cost basis of every share, and turns the shares deposited into
+portfolio lots. Nothing connects to a broker: you import the export you
+download.
+
+| Command | Description |
+|---------|-------------|
+| `equity-comp [--residence us\|in] [--base CODE] [--offline] [--warn-pct PCT] [--high-pct PCT] [--json]` | The report: employer-stock concentration (share of the portfolio, of net worth when `networth` has items, and counting unvested shares at today's price, against `--warn-pct` (default 10) and `--high-pct` (default 20)); grants with vested and unvested shares; vests to come; RSU vests with the income at vest; ESPP purchases with their discount and the first day a sale qualifies; shares held with their basis, long-term date and ESPP qualifying countdown; and every sale with its adjusted basis, ordinary income, gain, term, ESPP disposition and any Form 1099-B basis flag. `--residence` picks whose rules apply (default `[profile] residence`, else the market's); `in` adds the perquisite and the cost and gain in rupees. `--offline` uses stored prices and no reference exchange rates |
+| `equity-comp import <FILE> --format etrade\|schwab\|fidelity\|shareworks\|generic [--account NAME] [--symbol TICKER] [--sheet NAME] [--espp-discount PCT] [--replace] [--no-lots] [--residence us\|in]` | Read a stock-plan export (CSV, or every tab of an `.xlsx` workbook; `--sheet` reads one). Rows missing the value at vest or purchase are listed with the reason and not imported; nothing is imported at a zero basis. Importing the same file again adds nothing. Then the shares deposited become portfolio lots in `--account` (default the format's name, e.g. `etrade`) at their FMV and date, and the sales are recorded against them (sell-to-cover sales are not portfolio sales: those shares never reached the account). Lots of the same symbol in that account from elsewhere stop the rebuild unless `--replace`; `--no-lots` records the events only. `--symbol` names the ticker for files without one (Shareworks reports). `--espp-discount` fills the plan discount for purchases whose file lacks it (needed for a qualifying disposition) |
+| `equity-comp employer <SYMBOL> [--warn-pct PCT] [--high-pct PCT]` | Name your employer's ticker (needed when more than one is recorded) and save the concentration thresholds |
+| `equity-comp grant add <SYMBOL> <SHARES> --start YYYY-MM-DD [--months 48] [--every 3] [--cliff 0] [--id NAME]` | Enter an RSU grant by hand: equal parts in whole shares (the last takes the remainder) every `--every` months over `--months` from `--start`; the parts before `--cliff` months vest together on it. Only vest dates after today are kept, as the unvested schedule |
+| `equity-comp grant remove <ID>` (`rm`) | Remove a grant entered by hand and its vests to come |
+| `equity-comp grant list [--json]` | Grants with shares granted, vested and still to vest, and the next vest |
+
+**Rules.** An RSU share's basis is its fair market value (FMV) on the vest
+date, which was taxed as wages (US) or as a perquisite (India, Sec.
+17(2)(vi); the cost of acquisition under Sec. 49(2AA)). A US ESPP sale more
+than 2 years after the offering date and more than 1 year after the purchase
+is a qualifying disposition: ordinary income is the lesser of the discount at
+the offering date (Form 3922 box 3 less box 8, or the offering FMV less the
+plan discount) and the actual gain, never below zero. Any other sale is
+disqualifying: ordinary income is the FMV at purchase less the price paid,
+even at a loss. The adjusted basis is the price paid plus that income (IRS
+Publication 525). Form 1099-B often shows $0 or only the price paid as the
+basis; a sale whose reported basis is more than $1 below the adjusted basis is
+flagged with both, for Form 8949 adjustment code B. In India the shares are
+not listed on an Indian exchange, so a gain is long-term after 24 months;
+rupee amounts use the rate in the file (`inr_rate`, the employer's) or the ECB
+reference rate for the day, which is close to but not the SBI TT buying rate
+the rules ask for.
+
+**Formats.** `generic` is StockWise's own CSV (columns in the
+[guide](guide-equity-comp.md#the-generic-csv)). `etrade` reads the Benefit
+History workbook (ESPP and Restricted Stock tabs) and the Gains & Losses
+"Download Expanded" file; `schwab` the Equity Award Center transactions CSV;
+`fidelity` a NetBenefits stock-plan transaction history; `shareworks` the
+releases, ESPP purchase and sales reports. The broker layouts follow public
+descriptions of those exports and open-source parsers of them, not files
+checked by StockWise: they are best effort, a file without the expected
+columns is refused with the missing column names, and the generic CSV always
+works. JSON shapes: `equity-comp --json` has `residence`, `as_of`, `employer`,
+`grants`, `upcoming`, `vests`, `purchases`, `holdings`, `realized` (amounts in
+major units; shares and prices as exact decimal strings), `concentration`,
+`notes` and `disclaimer`.
 
 ### Family continuity
 

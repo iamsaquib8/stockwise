@@ -54,6 +54,8 @@ src/
     taxpreview.rs    portfolio sell --preview, mf bleed
     planning.rs      tax export, portfolio benchmark, portfolio pme, goal
     networth.rs      networth report, add / edit / remove / list / kinds
+    equity_comp.rs   equity-comp report, import, employer, grant add / remove / list; the
+                     employer-stock facts for portfolio checkup
     tax_season.rs    tax reconcile, tax income, tax foreign, tax export --schedule / --audit-pack, tax advance
     holdings.rs      watch, alert, import (Kite, INDmoney, generic CSV and .xlsx, tradebooks), export,
                      wealth, harvest, tax, divcal, pcorr
@@ -112,6 +114,10 @@ src/
   goals.rs           SIP / step-up, retirement, education, SWP, prepay math; Indian amounts (1cr, 25L, 50k)
   networth.rs        Net-worth ledger (networth.json): kinds and asset classes, exact interest
                      accrual (FD, RD, PPF/EPF, simple), totals with the portfolios
+  equity_comp.rs     RSU / ESPP ledger (`equity_comp.json`): FMV basis at vest, US Sec. 423
+                     qualifying / disqualifying splits, the $0 1099-B basis flag, India perquisite
+                     cost, sales matched to lots, portfolio lots, employer concentration; the
+                     stock-plan export parsers are in equity_comp/parse.rs (no crate dependencies)
   tax.rs             Capital-gains rules: holding periods, tax years, set-off, cess, sale-date rates,
                      advance tax and Sec. 234C (India/US/UK)
   tax_export.rs      ITR Schedule CG / 112A and Form 8949 from realized sales
