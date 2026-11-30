@@ -39,7 +39,7 @@ src/
     commodities.rs   commodity
     bonds.rs         bonds yields, list, calc
     income.rs        income
-    backtests.rs     backtest (single, portfolio, walkforward, strategies)
+    backtests.rs     backtest (single, portfolio, walkforward, cpcv, --universe, strategies)
     strategies.rs    sip, whatif, intraday, longterm, report
     sim.rs           sim start / status / history / settle / reset
     practice.rs      sim replay, sim challenge, sim profile, sim card
@@ -152,8 +152,9 @@ src/
   ipo_fallback.rs    BSE public-issue data filling NSE IPO gaps field by field, with provenance
   technical.rs       Indicators and statistics (SMA, EMA, RSI, MACD, BB, ATR, VWAP, OBV, VaR, Sharpe, XIRR)
   backtest/          Backtesting engine (docs/backtesting.md): rules.rs (rules/expr.rs: the condition
-                     parser), indicators.rs, costs.rs, engine.rs, walkforward.rs, stats.rs,
-                     regression.rs, plugin.rs (WASM, `wasm-plugins`)
+                     parser), indicators.rs, costs.rs, engine.rs, walkforward.rs, cpcv.rs
+                     (purged cross-validation, PBO), universe.rs (index members), stats.rs
+                     (PSR/DSR, Monte Carlo), regression.rs, plugin.rs (WASM, `wasm-plugins`)
   intraday.rs, longterm.rs  Intraday signal scanner and sizing; long-term scores and Monte Carlo
   daemon.rs, daemon_status.rs  Paper-trading daemon state; its status for /metrics
   simulator.rs       Paper-trading sessions, costs, track record

@@ -774,6 +774,9 @@ fn backtest_json_and_trade_rows() {
         capital: 100_000.0,
         fmt: Format::Json,
         deploy_paper: None,
+        cash_sweep_pct: None,
+        regime: Vec::new(),
+        monte_carlo: false,
     };
     let v = single_json(
         "X.NS",

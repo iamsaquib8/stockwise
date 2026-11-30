@@ -7,11 +7,15 @@
 //! - [`engine`]: the simulator for one symbol or a portfolio — next-open
 //!   fills, stops and targets, rebalancing — and performance metrics.
 //! - [`walkforward`]: rolling train/test parameter optimisation.
-//! - [`stats`]: Probabilistic and Deflated Sharpe ratios.
+//! - [`cpcv`]: combinatorially purged cross-validation and the probability
+//!   of backtest overfitting.
+//! - [`universe`]: one strategy over an index's members.
+//! - [`stats`]: Probabilistic and Deflated Sharpe ratios, Monte Carlo bands.
 //! - [`indicators`]: whole-series indicators matching `technical.rs`.
 //! - [`plugin`]: sandboxed WASM strategy plugins (`wasm-plugins` feature).
 
 pub mod costs;
+pub mod cpcv;
 pub mod engine;
 pub mod indicators;
 pub mod plugin;
@@ -19,6 +23,7 @@ pub mod plugin;
 mod regression;
 pub mod rules;
 pub mod stats;
+pub mod universe;
 pub mod walkforward;
 
 use std::ops::Range;
