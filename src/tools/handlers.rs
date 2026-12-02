@@ -112,6 +112,7 @@ async fn dispatch<D: DataSource, S: DataSource>(
         "goal_swp" => goal_swp(a, m),
         "goal_prepay" => goal_prepay(a, m),
         "goal_list" => goal_list(src, m).await,
+        "networth_summary" => networth_summary(src, a, m).await,
         "alerts_list" => Ok(json!({ "alerts": views::alerts(src).await? })),
         "watchlist" => Ok(json!({ "watchlist": views::watchlist(src).await? })),
         "profile" => Ok(serde_json::to_value(super::current_profile(ctx))?),
@@ -597,6 +598,10 @@ async fn backtest(src: &impl DataSource, a: &Args, m: Market) -> Result<Value> {
         fill: Fill::NextOpen,
         capital: a.f64("capital").unwrap_or(100_000.0),
         fmt: Format::Json,
+        deploy_paper: None,
+        cash_sweep_pct: None,
+        regime: Vec::new(),
+        monte_carlo: false,
     };
     let run = commands::run_single(src, a.need_str("symbol")?, period, &opts, m).await?;
     let mut v = run.json(period, &opts)?;
@@ -989,6 +994,22 @@ async fn goal_list(src: &impl DataSource, m: Market) -> Result<Value> {
     let mut v = serde_json::to_value(&rows)?;
     round_json(&mut v);
     Ok(json!({"goal": "list", "currency": commands::market_currency(m), "goals": v}))
+}
+
+/// `networth --json`: every portfolio plus the net-worth ledger.
+async fn networth_summary(src: &impl DataSource, a: &Args, m: Market) -> Result<Value> {
+    let base = a
+        .str("base")
+        .map(crate::currency_code)
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
+    let as_of = a
+        .str("as_of")
+        .map(crate::networth::parse_date)
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
+    let report = commands::networth_report(src, m, base.as_deref(), as_of, false, false).await?;
+    Ok(serde_json::to_value(&report)?)
 }
 
 fn round_json(v: &mut Value) {

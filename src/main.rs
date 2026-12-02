@@ -32,6 +32,7 @@ mod commodity;
 mod conditions;
 mod config;
 mod connect;
+mod continuity;
 mod corp_actions;
 mod crossmarket;
 mod daemon;
@@ -40,6 +41,7 @@ mod db;
 mod derivatives;
 mod digest;
 mod display;
+mod equity_comp;
 mod events;
 mod funds;
 mod fx_history;
@@ -60,12 +62,14 @@ mod ipo_log;
 mod ipo_model;
 mod ipo_verdict;
 mod longterm;
+mod lot_method;
 mod market;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod money;
 mod monitor;
 mod netlog;
+mod networth;
 mod news;
 mod nifty500;
 mod notes;
@@ -89,18 +93,23 @@ mod rebalance;
 mod research;
 mod results;
 mod scorecard;
+mod screen_query;
 mod selfupdate;
 mod sellpreview;
 #[cfg(feature = "server")]
 mod server;
+mod shadow;
 mod simulator;
 mod sp500;
 mod store;
 mod tax;
+mod tax_ca;
 mod tax_export;
 mod tax_foreign;
 mod tax_income;
+mod tax_pool;
 mod tax_reconcile;
+mod tax_uk;
 mod technical;
 #[cfg(test)]
 mod testutil;
@@ -717,10 +726,29 @@ flows, bulk/block deals, F&O ban list, OI build-up and cross-market movers.")]
         #[command(flatten)]
         out: TableOutput,
     },
-    /// Screen the market's stocks by a preset
+    /// Screen the market's stocks by a preset, a saved screen or a query such as
+    /// "roce > 20 and pe < 25"
+    #[command(after_help = "Examples:\n  \
+stockwise screen growth                    a preset: undervalued, growth, dividend, momentum, bluechip\n  \
+stockwise screen golden-cross              a setup or framework preset (`screen --fields` lists them)\n  \
+stockwise screen magic-formula --limit 20  ranked by earnings yield plus ROCE (Greenblatt)\n  \
+stockwise screen \"roce > 15 and pe > 0\" --rank quality-value\n  \
+stockwise screen \"roce > 20 and pe < 25 and mcap > 5000\" --universe nifty500\n  \
+stockwise screen \"pe < 15 and (dividend_yield > 2 or not above_200dma)\" --sort pe:asc --limit 20\n  \
+stockwise screen quality                   a saved screen: [screens] quality = \"...\" in config.toml\n  \
+stockwise screen --fields                  the fields a query can use, with their units\n\n\
+Operators: < <= > >= = != and, or, not, parentheses. A stock that lacks a field the query\n\
+uses is left out and counted, never guessed.")]
     Screen {
-        #[arg(value_enum, ignore_case = true)]
-        category: ScreenCategory,
+        /// A preset (undervalued, growth, dividend, momentum, bluechip, or a setup, framework or
+        /// investor preset such as golden-cross or magic-formula), a saved screen from
+        /// config.toml [screens], or a query such as "roce > 20 and pe < 25"
+        #[arg(
+            value_name = "SCREEN",
+            required_unless_present = "fields",
+            value_parser = screen_query::parse_arg
+        )]
+        screen: Option<screen_query::Spec>,
         /// India: an NSE index (nifty50 ... smallcap250), `bse` (main board) or `all` (every
         /// BSE stock) instead of the liquid stocks of BSE
         #[arg(long, value_enum, ignore_case = true)]
@@ -728,6 +756,23 @@ flows, bulk/block deals, F&O ban list, OI build-up and cross-market movers.")]
         /// Only this market-cap tier: all, mega, large, mid, small or micro
         #[arg(long, value_enum, ignore_case = true)]
         cap: Option<market::CapFilter>,
+        /// Order the matches by a field, largest first unless `:asc` (roce:desc, pe:asc)
+        #[arg(long, value_name = "FIELD[:asc|desc]", value_parser = screen_query::Sort::parse)]
+        sort: Option<screen_query::Sort>,
+        /// Rank the matches by a framework instead: magic-formula (earnings yield + ROCE) or
+        /// quality-value (ROCE + ROE + earnings yield + low P/B)
+        #[arg(long, value_enum, ignore_case = true, conflicts_with = "sort")]
+        rank: Option<screen_query::Framework>,
+        /// Show at most N matches
+        #[arg(
+            long,
+            value_name = "N",
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
+        )]
+        limit: Option<usize>,
+        /// List the fields a query can use, with their units, and the saved screens
+        #[arg(long, conflicts_with_all = ["screen", "universe", "cap", "sort", "rank", "limit"])]
+        fields: bool,
         #[command(flatten)]
         out: TableOutput,
     },
@@ -996,10 +1041,53 @@ stockwise options TCS                     expected moves (same as `options moves
         /// accounts at one broker keep separate lots
         #[arg(long, value_name = "NAME")]
         account: Option<String>,
+        /// For `equity-comp`: the stock-plan export's layout (see `equity-comp import --help`)
+        #[arg(long, value_enum, ignore_case = true)]
+        format: Option<commands::EquityFormat>,
     },
 
     /// Snapshot portfolio value over time (run daily)
     Wealth,
+    /// Net worth: your portfolios plus a ledger of cash, deposits, retirement accounts, gold, property and loans
+    #[command(
+        args_conflicts_with_subcommands = true,
+        after_help = "Examples:\n  \
+stockwise networth add ppf \"PPF SBI\" 450000 --rate 7.1\n  \
+stockwise networth add fd \"HDFC FD\" 2L --rate 7.25 --maturity 2027-03-31\n  \
+stockwise networth add 401k \"Fidelity 401k\" 85000\n  \
+stockwise networth add mortgage \"Home loan\" 45L\n  \
+stockwise networth                       totals by asset class with your portfolios\n  \
+stockwise networth --as-of 2027-03-31    accrue deposits to a date\n  \
+stockwise networth list                  every item with its number\n\n\
+Liquid net worth counts cash, listed holdings, liquid kinds and matured items,\n\
+less every liability. The ledger stays in networth.json in your data folder."
+    )]
+    Networth {
+        #[command(subcommand)]
+        action: Option<commands::NetworthCmd>,
+        #[command(flatten)]
+        report: commands::NetworthReportArgs,
+    },
+    /// RSU, ESPP and employer stock: vests, cost basis, ESPP dispositions, concentration
+    #[command(
+        name = "equity-comp",
+        args_conflicts_with_subcommands = true,
+        after_help = "Examples:\n  \
+stockwise equity-comp import BenefitHistory.xlsx --format etrade\n  \
+stockwise equity-comp import vests.csv --format generic --account etrade\n  \
+stockwise equity-comp grant add GOOGL 400 --start 2025-02-15 --months 48 --every 3 --cliff 12\n  \
+stockwise equity-comp employer GOOGL --warn-pct 10 --high-pct 20\n  \
+stockwise equity-comp                    grants, vests to come, sales with adjusted basis\n  \
+stockwise equity-comp --residence in     India: perquisite and cost in rupees, 24 months\n\n\
+Vested net shares become portfolio lots at their FMV on the vest or purchase date. Records\n\
+stay in equity_comp.json in your data folder. Estimates, not tax advice."
+    )]
+    EquityComp {
+        #[command(subcommand)]
+        action: Option<commands::EquityCompCmd>,
+        #[command(flatten)]
+        report: commands::EquityReportArgs,
+    },
     /// Trades to rebalance your portfolio to targets or equal weight
     Rebalance {
         #[command(flatten)]
@@ -1013,10 +1101,15 @@ stockwise options TCS                     expected moves (same as `options moves
         /// Long-term capital loss brought forward from earlier years
         #[arg(long, value_name = "AMOUNT")]
         carry_lt: Option<f64>,
+        /// US: the lots a loss sale takes (fifo, lifo, hifo, mintax), so only
+        /// losses that method reaches are shown [default: config
+        /// `lot_method`, else each losing lot by number]. India is FIFO only
+        #[arg(long, value_enum, ignore_case = true)]
+        lot_method: Option<crate::lot_method::LotMethod>,
         #[command(flatten)]
         out: TableOutput,
     },
-    /// Capital-gains tax estimate; `tax export` writes an ITR Schedule CG / Form 8949 CSV
+    /// Capital-gains tax estimate; `tax export` writes an ITR Schedule CG / Form 8949 / SA108 / Schedule 3 CSV
     #[command(
         args_conflicts_with_subcommands = true,
         subcommand_negates_reqs = true,
@@ -1024,6 +1117,9 @@ stockwise options TCS                     expected moves (same as `options moves
 stockwise tax in                                  this tax year's estimate\n  \
 stockwise tax export in --fy 2025-26 --out cg.csv ITR Schedule CG / 112A CSV\n  \
 stockwise tax export us --fy 2025 --json          Form 8949 rows as JSON\n  \
+stockwise tax uk                                  Section 104 holdings, same-day and 30-day rules\n  \
+stockwise tax export uk --fy 2024-25              SA108 worksheet CSV\n  \
+stockwise tax export ca --fy 2025 --json          Schedule 3 with ACB and superficial losses\n  \
 stockwise tax advance                             advance tax quarterly instalments (in)\n  \
 stockwise tax advance --fy 2025-26 --paid 25000   track shortfall and 234C interest\n  \
 stockwise tax reconcile taxpnl.xlsx               compare with Zerodha/Groww/Upstox tax P&L\n  \
@@ -1281,6 +1377,20 @@ STOCKWISE_BACKUP_PASSPHRASE. Broker tokens, caches and notification secrets are 
     Backup {
         #[command(subcommand)]
         action: BackupCmd,
+    },
+
+    /// Family continuity: where each account is, nominees, red flags and a printable dossier
+    #[command(after_help = "Examples:\n  \
+stockwise continuity add zerodha --institution Zerodha --account-id 1208160012345678 \
+--jurisdiction IN --wrapper demat --nominee yes --link-portfolio default\n  \
+stockwise continuity household --executor \"Asha Rao, +91 98200 00000\"\n  \
+stockwise continuity check\n  \
+stockwise continuity export --output dossier.html --redact-amounts\n\n\
+Only the last 4 digits of an account id are kept. Text that looks like a password, key or \
+token is refused. Works offline from local files.")]
+    Continuity {
+        #[command(subcommand)]
+        action: ContinuityCmd,
     },
 
     /// Investor profile mode (passive, active, ultra) and personal guardrails
@@ -1564,19 +1674,20 @@ enum PortfolioCmd {
         /// Sale date, YYYY-MM-DD (default: today)
         #[arg(long)]
         date: Option<String>,
-        /// Show the FIFO lots, tax and LTCG countdown without recording the sale
+        /// Show the lots, tax and LTCG countdown without recording the sale
         #[arg(long, alias = "dry-run")]
         preview: bool,
         /// Sell from these lots, in this order (numbers from `portfolio lots`;
         /// e.g. 3,1): specific identification for US/UK shares. Indian shares
         /// and funds always sell oldest first
-        #[arg(
-            long,
-            value_delimiter = ',',
-            value_name = "N,N",
-            conflicts_with = "preview"
-        )]
+        #[arg(long, value_delimiter = ',', value_name = "N,N")]
         lots: Vec<usize>,
+        /// Which lots the sale takes where tax follows the lot (US shares):
+        /// fifo, lifo, hifo or mintax [default: config `lot_method`, else
+        /// fifo]. Indian shares are first-in, first-out by law; UK and
+        /// Canadian shares are pooled
+        #[arg(long, value_enum, ignore_case = true, conflicts_with = "lots")]
+        lot_method: Option<crate::lot_method::LotMethod>,
         /// Brokerage, taxes and fees paid on the sale, in total; realized P&L is net of them.
         /// `auto` estimates an NSE/BSE delivery sell's STT, exchange, SEBI,
         /// GST and DP charges (no brokerage). Not with --preview, whose
@@ -1911,16 +2022,18 @@ const BENCHMARK_PERIODS: [&str; 9] = ["1mo", "3mo", "6mo", "ytd", "1y", "2y", "5
 
 #[derive(Subcommand)]
 enum TaxCmd {
-    /// Capital-gains schedule of a tax year's sales: ITR Schedule CG / 112A (in) or Form 8949 (us)
+    /// Capital-gains schedule of a tax year's sales: ITR Schedule CG / 112A (in), Form 8949 (us), SA108 (uk) or Schedule 3 (ca)
     #[command(
         after_help = "An estimate from the sales StockWise recorded (`portfolio sell`, \
 tradebook and CAS imports) — verify it with your broker's tax P&L before filing."
     )]
     Export {
-        /// `in` (ITR Schedule CG / 112A) or `us` (Form 8949) [default: in; us with -m us]
+        /// `in` (ITR Schedule CG / 112A), `us` (Form 8949), `uk` (SA108) or
+        /// `ca` (Schedule 3) [default: in; us with -m us]
         #[arg(value_enum, ignore_case = true)]
         country: Option<ExportCountry>,
-        /// Tax year: 2025-26 or AY2026-27 for India, 2025 for the US [default: the current one]
+        /// Tax year: 2025-26 or AY2026-27 for India, 2025-26 for the UK, 2025
+        /// for the US and Canada [default: the current one]
         #[arg(long, value_name = "YEAR")]
         fy: Option<String>,
         /// Write the file here and print a summary, instead of printing it
@@ -2053,6 +2166,119 @@ enum BackupCmd {
     },
 }
 
+/// Account fields `continuity add` and `continuity edit` share.
+#[derive(Args, Clone, Default)]
+struct ContinuityFields {
+    /// Account number or id: only its last 4 digits are kept (••••1234)
+    #[arg(long, value_name = "ID")]
+    account_id: Option<String>,
+    /// Where the account is held: IN, US, UK, ...
+    #[arg(long, value_name = "CODE")]
+    jurisdiction: Option<String>,
+    /// Account type: demat, brokerage, ira, 401k, isa, sipp, nps, ppf, epf, bank, ...
+    #[arg(long, value_name = "TYPE")]
+    wrapper: Option<String>,
+    /// Whether a nominee or beneficiary is registered with the institution
+    #[arg(long, value_name = "yes|no", value_parser = clap::builder::BoolishValueParser::new())]
+    nominee: Option<bool>,
+    /// How to reach the institution or start a claim (passwords and keys are refused)
+    #[arg(long, value_name = "TEXT")]
+    notes: Option<String>,
+    /// The StockWise portfolio this account holds: `default` or a named one
+    #[arg(long, value_name = "NAME", value_parser = portfolio_name)]
+    link_portfolio: Option<String>,
+    /// Only that portfolio's lots saved under this broker account (zerodha, groww, ...)
+    #[arg(long, value_name = "KEY")]
+    lot_account: Option<String>,
+}
+
+impl ContinuityFields {
+    fn into_change(self, institution: Option<String>, unlink: bool) -> continuity::AccountChange {
+        continuity::AccountChange {
+            institution,
+            account_id: self.account_id,
+            jurisdiction: self.jurisdiction,
+            wrapper_type: self.wrapper,
+            nominee: self.nominee,
+            notes: self.notes,
+            portfolio: if unlink {
+                Some(None)
+            } else {
+                self.link_portfolio.map(Some)
+            },
+            lot_account: self.lot_account,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum ContinuityCmd {
+    /// Record an account: institution, masked id, jurisdiction, type, nominee, claim notes
+    Add {
+        /// Short name for the account, e.g. zerodha or vanguard-ira
+        name: String,
+        /// Bank, broker, depository or fund house
+        #[arg(long, value_name = "TEXT")]
+        institution: String,
+        #[command(flatten)]
+        fields: ContinuityFields,
+    },
+    /// Change an account's fields (an empty value clears one)
+    Edit {
+        name: String,
+        /// Bank, broker, depository or fund house
+        #[arg(long, value_name = "TEXT")]
+        institution: Option<String>,
+        #[command(flatten)]
+        fields: ContinuityFields,
+        /// Stop linking the account to a portfolio
+        #[arg(long, conflicts_with_all = ["link_portfolio", "lot_account"])]
+        unlink_portfolio: bool,
+    },
+    /// Remove an account's record
+    Remove { name: String },
+    /// The recorded accounts (default: table)
+    List {
+        #[command(flatten)]
+        out: JsonOutput,
+    },
+    /// Executor, tax adviser and where the backup and its passphrase are kept (no flags: show)
+    Household {
+        /// Executor or trusted person: name and how to reach them
+        #[arg(long, value_name = "TEXT")]
+        executor: Option<String>,
+        /// Tax adviser or chartered accountant: name and how to reach them
+        #[arg(long, value_name = "TEXT")]
+        tax_adviser: Option<String>,
+        /// Where the encrypted .swbak backups are kept
+        #[arg(long, value_name = "TEXT")]
+        backup_location: Option<String>,
+        /// Where the backup passphrase is kept (never the passphrase itself)
+        #[arg(long, value_name = "TEXT")]
+        passphrase_location: Option<String>,
+    },
+    /// Red flags: no nominee, holdings no account covers, US estate-tax exposure (exit 1 on a red flag)
+    Check {
+        #[command(flatten)]
+        out: JsonOutput,
+    },
+    /// Write a printable dossier with no secrets: accounts, contacts, allocation, restore steps
+    Export {
+        /// File to write (`-` for standard output) [default: stockwise-dossier-YYYY-MM-DD.md]
+        #[arg(short, long, value_name = "PATH")]
+        output: Option<std::path::PathBuf>,
+        /// md or html [default: from the --output extension, else md]
+        #[arg(long, value_enum, ignore_case = true)]
+        format: Option<continuity::DossierFormat>,
+        /// Leave amounts out: shares of each currency and holding counts only
+        #[arg(long)]
+        redact_amounts: bool,
+        /// Replace an existing file that is not a dossier
+        #[arg(long)]
+        force: bool,
+    },
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum JournalFormat {
     /// beancount (.beancount)
@@ -2069,6 +2295,11 @@ enum ExportCountry {
     /// United States: Form 8949 and Schedule D totals
     #[value(alias = "usa")]
     Us,
+    /// United Kingdom: SA108 worksheet (same day, 30 days, Section 104)
+    Uk,
+    /// Canada: Schedule 3 worksheet (adjusted cost base, superficial losses)
+    #[value(alias = "canada")]
+    Ca,
 }
 
 #[derive(Subcommand)]
@@ -2357,7 +2588,7 @@ fn goal_duration(s: &str) -> Result<u32, String> {
 }
 
 fn residence_arg(s: &str) -> Result<tax::Country, String> {
-    tax::Country::parse(s).ok_or_else(|| format!("expected in, us or uk, got `{s}`"))
+    tax::Country::parse(s).ok_or_else(|| format!("expected in, us, uk or ca, got `{s}`"))
 }
 
 fn slab_pct(s: &str) -> Result<f64, String> {
@@ -2588,6 +2819,50 @@ enum SimCmd {
         /// Also print the text card (the default without --svg)
         #[arg(long)]
         text: bool,
+    },
+    /// Paper deployments from `backtest --deploy-paper`: list, show, run, stop, remove
+    Deploy {
+        #[command(subcommand)]
+        action: DeployCmd,
+    },
+    /// A paper deployment's live Sharpe, win rate, drawdown and slippage vs its backtest
+    Drift {
+        /// Deployment name
+        name: String,
+        #[command(flatten)]
+        out: JsonOutput,
+    },
+}
+
+#[derive(Subcommand)]
+enum DeployCmd {
+    /// Every paper deployment with its live return
+    #[command(alias = "ls")]
+    List {
+        #[command(flatten)]
+        out: JsonOutput,
+    },
+    /// A deployment's settings, paper account, open positions and fills
+    Show {
+        name: String,
+        #[command(flatten)]
+        out: JsonOutput,
+    },
+    /// Fetch new closed bars and advance one deployment, or all active ones
+    Run {
+        name: Option<String>,
+        #[command(flatten)]
+        out: JsonOutput,
+    },
+    /// Stop trading a deployment; its paper account is kept
+    Stop { name: String },
+    /// Delete a deployment and its paper account
+    #[command(alias = "rm")]
+    Remove {
+        name: String,
+        /// Don't ask for confirmation
+        #[arg(short, long)]
+        yes: bool,
     },
 }
 
@@ -2852,7 +3127,7 @@ enum ProfileCmd {
         /// Maximum risk per trade as a percentage of capital (0.0 < risk <= 100.0)
         #[arg(long = "risk-per-trade", value_name = "PCT", value_parser = risk_pct_arg)]
         risk_per_trade: Option<f64>,
-        /// Country of tax residence (in, us, uk): decides holding periods and tax rules
+        /// Country of tax residence (in, us, uk, ca): decides holding periods and tax rules
         #[arg(long, value_name = "COUNTRY", value_parser = residence_arg)]
         residence: Option<tax::Country>,
         #[command(flatten)]
@@ -3557,20 +3832,6 @@ enum GttCmd {
     },
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum ScreenCategory {
-    /// P/E below 15
-    Undervalued,
-    /// Forward EPS above trailing EPS
-    Growth,
-    /// Dividend yield above 2%
-    Dividend,
-    /// Top daily gainers
-    Momentum,
-    /// Market cap above $100B / ₹5L Cr
-    Bluechip,
-}
-
 /// `backtest SYMBOL` runs one stock; the subcommands run the other forms.
 #[derive(Args)]
 #[command(
@@ -3581,6 +3842,8 @@ stockwise backtest INFY -s macd                       one stock, Indian costs, n
 stockwise backtest TCS -s rsi -P oversold=25 --json   override a parameter, JSON output\n  \
 stockwise backtest portfolio TCS INFY HDFCBANK -s sma --rebalance monthly\n  \
 stockwise backtest walkforward RELIANCE -s rsi --train 1y --test 3mo\n  \
+stockwise backtest cpcv RELIANCE -s rsi -p 10y        purged cross-validation, PBO\n  \
+stockwise backtest --universe nifty50 -s sma          every member, and all together\n  \
 stockwise backtest strategies                         built-in and your own strategies\n\n\
 Strategy files, costs and fills: docs/backtesting.md"
 )]
@@ -3588,8 +3851,12 @@ struct BacktestArgs {
     #[command(subcommand)]
     action: Option<BacktestCmd>,
     /// Ticker, e.g. INFY (India) or AAPL with -m us
-    #[arg(required = true)]
+    #[arg(required_unless_present = "universe")]
     symbol: Option<String>,
+    /// Backtest every member of an NSE index instead of one symbol: each alone, then all
+    /// together as an equal-weight portfolio
+    #[arg(long, value_enum, ignore_case = true, conflicts_with = "symbol")]
+    universe: Option<market::Universe>,
     #[arg(short, long, default_value = "2y", value_parser = PERIODS)]
     period: String,
     #[command(flatten)]
@@ -3625,6 +3892,28 @@ enum BacktestCmd {
         /// Test window after each train window: 1mo, 3mo, 6mo
         #[arg(long, default_value = "3mo", value_parser = backtest::walkforward::Window::parse)]
         test: backtest::walkforward::Window,
+        #[arg(short, long, default_value = "5y", value_parser = PERIODS)]
+        period: String,
+        #[command(flatten)]
+        flags: BacktestFlags,
+    },
+    /// Combinatorially purged cross-validation: out-of-sample Sharpe paths and the
+    /// probability of backtest overfitting (PBO)
+    Cpcv {
+        /// Ticker, e.g. RELIANCE
+        symbol: String,
+        /// Contiguous groups the history is cut into
+        #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u16).range(2..=50))]
+        groups: u16,
+        /// Groups tested in each split (the rest train)
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u16).range(1..=49))]
+        test_groups: u16,
+        /// Train bars dropped before each test group
+        #[arg(long, value_name = "BARS", default_value_t = backtest::cpcv::DEFAULT_PURGE)]
+        purge: usize,
+        /// Train bars dropped after each test group [default: 1% of the bars]
+        #[arg(long, value_name = "BARS")]
+        embargo: Option<usize>,
         #[arg(short, long, default_value = "5y", value_parser = PERIODS)]
         period: String,
         #[command(flatten)]
@@ -3673,6 +3962,19 @@ struct BacktestFlags {
     /// `--json` prints the whole result, `--csv` the trades
     #[command(flatten)]
     out: TableOutput,
+    /// Then forward-test the strategy on paper as deployment NAME (`sim deploy`, `sim drift`)
+    #[arg(long, value_name = "NAME")]
+    deploy_paper: Option<String>,
+    /// Yearly interest on idle cash, in percent (overrides the strategy's [cash] yield_pct)
+    #[arg(long, value_name = "PCT", value_parser = cash_sweep_pct)]
+    cash_sweep: Option<f64>,
+    /// Enter only while this holds: "CONDITION", "SYMBOL: CONDITION" or "[SYMBOL] weekly:
+    /// CONDITION", e.g. "^NSEI: close > sma(200)" (repeatable; all must hold)
+    #[arg(long, value_name = "FILTER", value_parser = backtest::rules::RegimeFilter::parse_cli)]
+    regime: Vec<backtest::rules::RegimeFilter>,
+    /// Add bootstrap bands (P05/P50/P95, fixed seed) of final equity, CAGR and drawdown
+    #[arg(long)]
+    monte_carlo: bool,
 }
 
 impl From<BacktestFlags> for commands::BacktestOpts {
@@ -3698,6 +4000,10 @@ impl From<BacktestFlags> for commands::BacktestOpts {
             },
             capital: f.capital,
             fmt: f.out.into(),
+            deploy_paper: f.deploy_paper,
+            cash_sweep_pct: f.cash_sweep,
+            regime: f.regime,
+            monte_carlo: f.monte_carlo,
         }
     }
 }
@@ -3754,6 +4060,15 @@ fn capital(s: &str) -> Result<f64, String> {
     }
 }
 
+fn cash_sweep_pct(s: &str) -> Result<f64, String> {
+    match s.trim().trim_end_matches('%').parse::<f64>() {
+        Ok(v) if (0.0..100.0).contains(&v) => Ok(v),
+        _ => Err(format!(
+            "`{s}` must be a yearly rate from 0 to below 100, e.g. 6.5"
+        )),
+    }
+}
+
 fn slippage_bps(s: &str) -> Result<f64, String> {
     match s.parse::<f64>() {
         Ok(v) if (0.0..=1000.0).contains(&v) => Ok(v),
@@ -3793,6 +4108,8 @@ enum ImportSource {
     Cas,
     /// Any CSV with symbol, quantity and average-price columns
     Csv,
+    /// RSU/ESPP stock-plan export (E*TRADE, Schwab, Fidelity, Shareworks, generic); needs --format
+    EquityComp,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -3803,8 +4120,11 @@ enum TaxCountry {
     /// United States
     #[value(alias = "usa")]
     Us,
-    /// United Kingdom
+    /// United Kingdom (Section 104 holding, same-day and 30-day rules)
     Uk,
+    /// Canada (adjusted cost base, superficial loss rule)
+    #[value(alias = "canada")]
+    Ca,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -3936,6 +4256,8 @@ const GROUPS: &[(&str, &[&str])] = &[
             "export",
             "import",
             "wealth",
+            "networth",
+            "equity-comp",
             "rebalance",
             "harvest",
             "tax",
@@ -3944,7 +4266,7 @@ const GROUPS: &[(&str, &[&str])] = &[
             "pcorr",
         ],
     ),
-    ("Planning", &["goal"]),
+    ("Planning", &["goal", "continuity"]),
     ("AI assistants", &["ask", "mcp", "connect", "undo"]),
     ("Interfaces", &["tui", "serve", "statusbar"]),
     ("Live trading", &["trade"]),
@@ -5359,11 +5681,20 @@ async fn dispatch(
             commands::cmd_picks(m, universe, cap, floors, horizon, top, out.into()).await
         }
         Commands::Screen {
-            category,
+            screen,
             universe,
             cap,
+            sort,
+            rank,
+            limit,
+            fields,
             out,
-        } => commands::cmd_screen(&value_name(category), m, universe, cap, out.into()).await,
+        } => match screen {
+            Some(spec) if !fields => {
+                commands::cmd_screen(spec, m, universe, cap, sort, rank, limit, out.into()).await
+            }
+            _ => commands::cmd_screen_fields(m, out.into()),
+        },
         Commands::Results {
             symbol,
             quarters,
@@ -5572,15 +5903,35 @@ async fn dispatch(
                 commands::cmd_backtest_walkforward(&symbol, train, test, &period, flags.into(), m)
                     .await
             }
+            Some(BacktestCmd::Cpcv {
+                symbol,
+                groups,
+                test_groups,
+                purge,
+                embargo,
+                period,
+                flags,
+            }) => {
+                let settings = backtest::cpcv::Settings {
+                    groups: groups.into(),
+                    test_groups: test_groups.into(),
+                    purge,
+                    embargo,
+                };
+                commands::cmd_backtest_cpcv(&symbol, settings, &period, flags.into(), m).await
+            }
             Some(BacktestCmd::Strategies { files, json }) => {
                 commands::cmd_backtest_strategies(&files, json)
             }
-            None => {
-                let symbol = args
-                    .symbol
-                    .expect("clap requires a symbol without a subcommand");
-                commands::cmd_backtest(&symbol, &args.period, args.flags.into(), m).await
-            }
+            None => match (args.universe, args.symbol) {
+                (Some(u), _) => {
+                    commands::cmd_backtest_universe(u, &args.period, args.flags.into()).await
+                }
+                (None, symbol) => {
+                    let symbol = symbol.expect("clap requires a symbol without --universe");
+                    commands::cmd_backtest(&symbol, &args.period, args.flags.into(), m).await
+                }
+            },
         },
         Commands::Sip {
             symbol,
@@ -5682,6 +6033,16 @@ async fn dispatch(
             },
             Some(SimCmd::Profile { out }) => commands::cmd_sim_profile(out.into()),
             Some(SimCmd::Card { svg, text }) => commands::cmd_sim_card(svg, text),
+            Some(SimCmd::Deploy { action }) => match action {
+                DeployCmd::List { out } => commands::cmd_sim_deploy_list(out.into()),
+                DeployCmd::Show { name, out } => commands::cmd_sim_deploy_show(&name, out.into()),
+                DeployCmd::Run { name, out } => {
+                    commands::cmd_sim_deploy_run(name.as_deref(), out.into()).await
+                }
+                DeployCmd::Stop { name } => commands::cmd_sim_deploy_stop(&name),
+                DeployCmd::Remove { name, yes } => commands::cmd_sim_deploy_remove(&name, yes),
+            },
+            Some(SimCmd::Drift { name, out }) => commands::cmd_sim_drift(&name, out.into()),
             None => commands::cmd_sim("help", None, None, m).await,
         },
         Commands::Report { what } => commands::cmd_report(&what, m).await,
@@ -5714,10 +6075,20 @@ async fn dispatch(
                 price,
                 date,
                 preview,
+                lots,
+                lot_method,
                 ..
             }) if preview => {
-                commands::cmd_portfolio_sell_preview(&symbol, shares, price, date.as_deref(), m)
-                    .await
+                commands::cmd_portfolio_sell_preview(
+                    &symbol,
+                    shares,
+                    price,
+                    date.as_deref(),
+                    &lots,
+                    lot_method,
+                    m,
+                )
+                .await
             }
             Some(PortfolioCmd::Sell {
                 symbol,
@@ -5726,6 +6097,7 @@ async fn dispatch(
                 date,
                 charges,
                 lots,
+                lot_method,
                 ..
             }) => {
                 commands::cmd_portfolio_sell(
@@ -5735,6 +6107,7 @@ async fn dispatch(
                     date.as_deref(),
                     charges,
                     &lots,
+                    lot_method,
                     m,
                 )
                 .await
@@ -5976,7 +6349,20 @@ async fn dispatch(
             sheet,
             password,
             account,
+            format,
         } => {
+            if matches!(source, ImportSource::EquityComp) {
+                let Some(format) = format else {
+                    anyhow::bail!(
+                        "`import equity-comp` needs --format etrade|schwab|fidelity|shareworks|generic"
+                    );
+                };
+                let args = commands::EquityImportArgs::basic(file, format, account, sheet, replace);
+                return commands::cmd_equity_import(args, m).await;
+            }
+            if format.is_some() {
+                anyhow::bail!("--format is for `import equity-comp` only");
+            }
             let account = commands::account_name(account.as_deref())?;
             if matches!(source, ImportSource::Cas) {
                 commands::cmd_import_cas(
@@ -6001,6 +6387,16 @@ async fn dispatch(
             }
         }
         Commands::Wealth => commands::cmd_wealth(m).await,
+        Commands::Networth { action, report } => {
+            let one = matches!(
+                sources.portfolio,
+                config::Source::Flag | config::Source::Env
+            );
+            commands::run_networth(action, report, m, one).await
+        }
+        Commands::EquityComp { action, report } => {
+            commands::run_equity_comp(action, report, m).await
+        }
         Commands::Rebalance { opts } => {
             let (args, json) = opts.into_args()?;
             commands::cmd_rebalance(&args, json, m).await
@@ -6008,6 +6404,7 @@ async fn dispatch(
         Commands::Harvest {
             carry_st,
             carry_lt,
+            lot_method,
             out,
         } => {
             for v in [carry_st, carry_lt].into_iter().flatten() {
@@ -6024,7 +6421,7 @@ async fn dispatch(
             if m == Market::In {
                 crate::offmarket::load_etf_categories().await;
             }
-            commands::cmd_harvest(m, out.into(), carry).await
+            commands::cmd_harvest(m, out.into(), carry, lot_method).await
         }
         Commands::Tax {
             action,
@@ -6385,6 +6782,42 @@ async fn dispatch(
                 } => backup::cmd_restore(&path, dry_run, src(passphrase_fd)),
             }
         }
+        Commands::Continuity { action } => match action {
+            ContinuityCmd::Add {
+                name,
+                institution,
+                fields,
+            } => commands::cmd_continuity_add(&name, fields.into_change(Some(institution), false)),
+            ContinuityCmd::Edit {
+                name,
+                institution,
+                fields,
+                unlink_portfolio,
+            } => commands::cmd_continuity_edit(
+                &name,
+                fields.into_change(institution, unlink_portfolio),
+            ),
+            ContinuityCmd::Remove { name } => commands::cmd_continuity_remove(&name),
+            ContinuityCmd::List { out } => commands::cmd_continuity_list(out.json),
+            ContinuityCmd::Household {
+                executor,
+                tax_adviser,
+                backup_location,
+                passphrase_location,
+            } => commands::cmd_continuity_household(continuity::HouseholdChange {
+                executor,
+                tax_adviser,
+                backup_location,
+                passphrase_location,
+            }),
+            ContinuityCmd::Check { out } => commands::cmd_continuity_check(out.json),
+            ContinuityCmd::Export {
+                output,
+                format,
+                redact_amounts,
+                force,
+            } => commands::cmd_continuity_export(output, format, redact_amounts, force),
+        },
         Commands::Today {
             days,
             no_news,
@@ -6717,7 +7150,8 @@ mod tests {
             .unwrap();
         let page = String::from_utf8(page).unwrap();
         for sub in Cli::command().get_subcommands() {
-            let reference = format!("stockwise\\-{}(1)", sub.get_name());
+            // roff escapes every hyphen: `equity-comp` is `equity\-comp`.
+            let reference = format!("stockwise\\-{}(1)", sub.get_name().replace('-', "\\-"));
             assert!(page.contains(&reference), "man page is missing {reference}");
         }
     }
@@ -6816,6 +7250,170 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(&args).is_err(), "{args:?} should fail");
         }
+    }
+
+    #[test]
+    fn continuity_commands_parse() {
+        run_on_large_stack(|| {
+            for args in [
+                vec![
+                    "stockwise",
+                    "continuity",
+                    "add",
+                    "zerodha",
+                    "--institution",
+                    "Zerodha",
+                    "--account-id",
+                    "1208160012345678",
+                    "--jurisdiction",
+                    "IN",
+                    "--wrapper",
+                    "demat",
+                    "--nominee",
+                    "yes",
+                    "--notes",
+                    "support@zerodha.com",
+                    "--link-portfolio",
+                    "default",
+                    "--lot-account",
+                    "zerodha",
+                ],
+                vec![
+                    "stockwise",
+                    "continuity",
+                    "edit",
+                    "zerodha",
+                    "--nominee",
+                    "no",
+                ],
+                vec![
+                    "stockwise",
+                    "continuity",
+                    "edit",
+                    "zerodha",
+                    "--unlink-portfolio",
+                ],
+                vec!["stockwise", "continuity", "edit", "zerodha", "--notes", ""],
+                vec!["stockwise", "continuity", "remove", "zerodha"],
+                vec!["stockwise", "continuity", "list"],
+                vec!["stockwise", "continuity", "list", "--json"],
+                vec!["stockwise", "continuity", "household"],
+                vec![
+                    "stockwise",
+                    "continuity",
+                    "household",
+                    "--executor",
+                    "Asha",
+                    "--tax-adviser",
+                    "CA Mehta",
+                    "--backup-location",
+                    "Drive",
+                    "--passphrase-location",
+                    "1Password",
+                ],
+                vec!["stockwise", "continuity", "check"],
+                vec!["stockwise", "continuity", "check", "--json"],
+                vec!["stockwise", "continuity", "export"],
+                vec![
+                    "stockwise",
+                    "continuity",
+                    "export",
+                    "--output",
+                    "dossier.md",
+                    "--redact-amounts",
+                ],
+                vec![
+                    "stockwise",
+                    "continuity",
+                    "export",
+                    "-o",
+                    "d.html",
+                    "--format",
+                    "HTML",
+                    "--force",
+                ],
+                vec!["stockwise", "continuity", "export", "--format", "markdown"],
+            ] {
+                assert!(Cli::try_parse_from(&args).is_ok(), "{args:?} should parse");
+            }
+            for args in [
+                // A new account needs its institution.
+                vec!["stockwise", "continuity", "add", "zerodha"],
+                vec!["stockwise", "continuity", "add", "--institution", "Zerodha"],
+                vec![
+                    "stockwise",
+                    "continuity",
+                    "add",
+                    "x",
+                    "--institution",
+                    "X",
+                    "--nominee",
+                    "maybe",
+                ],
+                vec![
+                    "stockwise",
+                    "continuity",
+                    "edit",
+                    "x",
+                    "--unlink-portfolio",
+                    "--link-portfolio",
+                    "us",
+                ],
+                vec![
+                    "stockwise",
+                    "continuity",
+                    "add",
+                    "x",
+                    "--institution",
+                    "X",
+                    "--link-portfolio",
+                    "bad name",
+                ],
+                vec!["stockwise", "continuity", "export", "--format", "pdf"],
+                vec!["stockwise", "continuity", "check", "--csv"],
+                vec!["stockwise", "continuity"],
+            ] {
+                assert!(Cli::try_parse_from(&args).is_err(), "{args:?} should fail");
+            }
+            let cli = Cli::try_parse_from([
+                "stockwise",
+                "continuity",
+                "edit",
+                "zerodha",
+                "--nominee",
+                "no",
+                "--link-portfolio",
+                "Default",
+            ])
+            .unwrap();
+            let Commands::Continuity {
+                action:
+                    ContinuityCmd::Edit {
+                        name,
+                        institution,
+                        fields,
+                        unlink_portfolio,
+                    },
+            } = cli.command
+            else {
+                panic!("not continuity edit");
+            };
+            assert_eq!(name, "zerodha");
+            assert!(institution.is_none() && !unlink_portfolio);
+            let change = fields.into_change(institution, unlink_portfolio);
+            assert_eq!(change.nominee, Some(false));
+            assert_eq!(change.portfolio, Some(Some("default".to_string())));
+            let cli =
+                Cli::try_parse_from(["stockwise", "continuity", "export", "-o", "x.html"]).unwrap();
+            let Commands::Continuity {
+                action: ContinuityCmd::Export { output, format, .. },
+            } = cli.command
+            else {
+                panic!("not continuity export");
+            };
+            assert_eq!(output.as_deref(), Some(std::path::Path::new("x.html")));
+            assert!(format.is_none());
+        });
     }
 
     #[test]
@@ -7104,13 +7702,16 @@ mod tests {
                 "docs/guide-tax.md",
                 "docs/guide-research.md",
                 "docs/guide-rebalance.md",
+                "docs/guide-networth.md",
                 "docs/guide-mcp.md",
                 "docs/guide-alerts.md",
                 "docs/guide-practice.md",
                 "docs/guide-scripting.md",
+                "docs/guide-continuity.md",
                 "docs/guide-actions.md",
                 "docs/guide-daily.md",
                 "docs/guide-picks.md",
+                "docs/guide-equity-comp.md",
             ] {
                 checked += check_doc_blocks(file);
             }
@@ -7221,6 +7822,103 @@ mod tests {
             ] {
                 assert!(Cli::try_parse_from(&args).is_ok(), "{args:?} should parse");
             }
+        });
+    }
+
+    #[test]
+    fn paper_deployment_commands_parse() {
+        run_on_large_stack(|| {
+            let parse = |args: &[&str]| Cli::try_parse_from(args).map(|c| c.command);
+
+            match parse(&[
+                "stockwise",
+                "backtest",
+                "TCS",
+                "-s",
+                "rsi",
+                "--deploy-paper",
+                "rsi-tcs",
+            ]) {
+                Ok(Commands::Backtest(a)) => {
+                    assert!(a.action.is_none());
+                    assert_eq!(a.flags.deploy_paper.as_deref(), Some("rsi-tcs"));
+                    let opts: commands::BacktestOpts = a.flags.into();
+                    assert_eq!(opts.deploy_paper.as_deref(), Some("rsi-tcs"));
+                }
+                _ => panic!("backtest --deploy-paper should parse"),
+            }
+            match parse(&["stockwise", "backtest", "TCS"]) {
+                Ok(Commands::Backtest(a)) => assert!(a.flags.deploy_paper.is_none()),
+                _ => panic!("backtest TCS should parse"),
+            }
+            match parse(&[
+                "stockwise",
+                "backtest",
+                "portfolio",
+                "TCS",
+                "INFY",
+                "--deploy-paper",
+                "pair",
+            ]) {
+                Ok(Commands::Backtest(a)) => match a.action {
+                    Some(BacktestCmd::Portfolio { flags, .. }) => {
+                        assert_eq!(flags.deploy_paper.as_deref(), Some("pair"));
+                    }
+                    _ => panic!("expected backtest portfolio"),
+                },
+                _ => panic!("backtest portfolio --deploy-paper should parse"),
+            }
+            assert!(parse(&["stockwise", "backtest", "TCS", "--deploy-paper"]).is_err());
+
+            let deploy = |args: &[&str]| match parse(args) {
+                Ok(Commands::Sim {
+                    action: Some(SimCmd::Deploy { action }),
+                }) => action,
+                _ => panic!("{args:?} should parse as sim deploy"),
+            };
+            assert!(matches!(
+                deploy(&["stockwise", "sim", "deploy", "list", "--json"]),
+                DeployCmd::List { out } if out.json
+            ));
+            assert!(matches!(
+                deploy(&["stockwise", "sim", "deploy", "ls"]),
+                DeployCmd::List { .. }
+            ));
+            assert!(matches!(
+                deploy(&["stockwise", "sim", "deploy", "show", "rsi-tcs"]),
+                DeployCmd::Show { name, out } if name == "rsi-tcs" && !out.json
+            ));
+            assert!(matches!(
+                deploy(&["stockwise", "sim", "deploy", "run"]),
+                DeployCmd::Run { name: None, .. }
+            ));
+            assert!(matches!(
+                deploy(&["stockwise", "sim", "deploy", "run", "rsi-tcs", "--json"]),
+                DeployCmd::Run { name: Some(n), out } if n == "rsi-tcs" && out.json
+            ));
+            assert!(matches!(
+                deploy(&["stockwise", "sim", "deploy", "stop", "rsi-tcs"]),
+                DeployCmd::Stop { name } if name == "rsi-tcs"
+            ));
+            assert!(matches!(
+                deploy(&["stockwise", "sim", "deploy", "remove", "rsi-tcs", "--yes"]),
+                DeployCmd::Remove { name, yes: true } if name == "rsi-tcs"
+            ));
+            assert!(matches!(
+                deploy(&["stockwise", "sim", "deploy", "rm", "x"]),
+                DeployCmd::Remove { yes: false, .. }
+            ));
+            assert!(parse(&["stockwise", "sim", "deploy"]).is_err());
+            assert!(parse(&["stockwise", "sim", "deploy", "show"]).is_err());
+            assert!(parse(&["stockwise", "sim", "deploy", "stop"]).is_err());
+
+            match parse(&["stockwise", "sim", "drift", "rsi-tcs", "--json"]) {
+                Ok(Commands::Sim {
+                    action: Some(SimCmd::Drift { name, out }),
+                }) => assert_eq!((name.as_str(), out.json), ("rsi-tcs", true)),
+                _ => panic!("sim drift NAME --json should parse"),
+            }
+            assert!(parse(&["stockwise", "sim", "drift"]).is_err());
         });
     }
 
@@ -7357,6 +8055,131 @@ mod tests {
                 ],
                 vec!["stockwise", "backtest", "TCS", "portfolio"],
                 vec!["stockwise", "backtest", "TCS", "--json", "--csv"],
+            ] {
+                assert!(Cli::try_parse_from(&args).is_err(), "{args:?} should fail");
+            }
+        });
+    }
+
+    /// #394: CPCV, universe runs, Monte Carlo, regime filters, cash sweep.
+    #[test]
+    fn backtest_engine_v2_flags_parse() {
+        run_on_large_stack(|| {
+            let parse = |args: &[&str]| Cli::try_parse_from(args).map(|c| c.command);
+
+            match parse(&[
+                "stockwise",
+                "backtest",
+                "TCS",
+                "--monte-carlo",
+                "--cash-sweep",
+                "6.5",
+                "--regime",
+                "^NSEI: close > sma(200)",
+                "--regime",
+                "weekly: close > sma(10)",
+            ]) {
+                Ok(Commands::Backtest(a)) => {
+                    let opts: commands::BacktestOpts = a.flags.into();
+                    assert!(opts.monte_carlo);
+                    assert_eq!(opts.cash_sweep_pct, Some(6.5));
+                    assert_eq!(opts.regime.len(), 2);
+                    assert_eq!(opts.regime[0].symbol.as_deref(), Some("^NSEI"));
+                    assert_eq!(opts.regime[1].timeframe, backtest::rules::Timeframe::Weekly);
+                }
+                _ => panic!("backtest with the v2 flags should parse"),
+            }
+            match parse(&["stockwise", "backtest", "TCS"]) {
+                Ok(Commands::Backtest(a)) => {
+                    let opts: commands::BacktestOpts = a.flags.into();
+                    assert!(!opts.monte_carlo && opts.regime.is_empty());
+                    assert_eq!(opts.cash_sweep_pct, None);
+                    assert!(a.universe.is_none());
+                }
+                _ => panic!("backtest TCS should parse"),
+            }
+
+            match parse(&[
+                "stockwise",
+                "backtest",
+                "--universe",
+                "nifty50",
+                "-s",
+                "sma",
+            ]) {
+                Ok(Commands::Backtest(a)) => {
+                    assert!(a.action.is_none() && a.symbol.is_none());
+                    assert_eq!(a.universe, Some(market::Universe::Nifty50));
+                    assert_eq!(a.flags.strategy, "sma");
+                }
+                _ => panic!("backtest --universe should parse"),
+            }
+
+            match parse(&["stockwise", "backtest", "cpcv", "RELIANCE", "-p", "10y"]) {
+                Ok(Commands::Backtest(a)) => match a.action {
+                    Some(BacktestCmd::Cpcv {
+                        symbol,
+                        groups,
+                        test_groups,
+                        purge,
+                        embargo,
+                        period,
+                        ..
+                    }) => {
+                        assert_eq!(symbol, "RELIANCE");
+                        assert_eq!((groups, test_groups), (6, 2));
+                        assert_eq!(purge, backtest::cpcv::DEFAULT_PURGE);
+                        assert_eq!(embargo, None);
+                        assert_eq!(period, "10y");
+                    }
+                    _ => panic!("expected backtest cpcv"),
+                },
+                _ => panic!("backtest cpcv should parse"),
+            }
+            match parse(&[
+                "stockwise",
+                "backtest",
+                "cpcv",
+                "TCS",
+                "--groups",
+                "10",
+                "--test-groups",
+                "3",
+                "--purge",
+                "0",
+                "--embargo",
+                "12",
+                "--json",
+            ]) {
+                Ok(Commands::Backtest(a)) => match a.action {
+                    Some(BacktestCmd::Cpcv {
+                        groups,
+                        test_groups,
+                        purge,
+                        embargo,
+                        flags,
+                        ..
+                    }) => {
+                        assert_eq!((groups, test_groups, purge), (10, 3, 0));
+                        assert_eq!(embargo, Some(12));
+                        assert!(flags.out.json);
+                    }
+                    _ => panic!("expected backtest cpcv"),
+                },
+                _ => panic!("backtest cpcv with settings should parse"),
+            }
+
+            for args in [
+                // A symbol and a universe, or neither.
+                vec!["stockwise", "backtest", "TCS", "--universe", "nifty50"],
+                vec!["stockwise", "backtest", "--universe", "sensex"],
+                vec!["stockwise", "backtest", "TCS", "--cash-sweep", "100"],
+                vec!["stockwise", "backtest", "TCS", "--cash-sweep", "-1"],
+                vec!["stockwise", "backtest", "TCS", "--regime", "close >"],
+                vec!["stockwise", "backtest", "TCS", "--regime", "A B: close > 1"],
+                vec!["stockwise", "backtest", "cpcv"],
+                vec!["stockwise", "backtest", "cpcv", "TCS", "--groups", "1"],
+                vec!["stockwise", "backtest", "cpcv", "TCS", "--test-groups", "0"],
             ] {
                 assert!(Cli::try_parse_from(&args).is_err(), "{args:?} should fail");
             }
@@ -7972,7 +8795,7 @@ mod tests {
         for args in [
             vec!["stockwise", "goal", "sip", "--target", "1cr"],
             vec!["stockwise", "tax"],
-            vec!["stockwise", "tax", "export", "uk"],
+            vec!["stockwise", "tax", "export", "de"],
             vec!["stockwise", "tax", "export", "in", "--csv"],
             vec!["stockwise", "portfolio", "benchmark", "-p", "5d"],
             vec!["stockwise", "portfolio", "--json", "benchmark"],
@@ -8440,6 +9263,172 @@ mod tests {
     }
 
     #[test]
+    fn screen_takes_a_preset_or_a_query_with_sort_and_limit() {
+        use screen_query::{Field, Sort, Spec};
+        let screen = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Commands::Screen {
+                screen,
+                sort,
+                limit,
+                fields,
+                ..
+            } => (screen, sort, limit, fields),
+            _ => panic!("not screen"),
+        };
+        let (spec, sort, limit, fields) = screen(&[
+            "stockwise",
+            "screen",
+            "roce > 20 and pe < 25 and mcap > 5000",
+            "--universe",
+            "nifty500",
+            "--sort",
+            "roce:desc",
+            "--limit",
+            "10",
+        ]);
+        match spec {
+            Some(Spec::Query(q)) => {
+                assert_eq!(q.fields(), &[Field::Roce, Field::Pe, Field::Mcap]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            sort,
+            Some(Sort {
+                field: Field::Roce,
+                descending: true
+            })
+        );
+        assert_eq!((limit, fields), (Some(10), false));
+        // A preset keeps working, any case, and takes --sort and --limit too.
+        let (spec, sort, limit, _) = screen(&[
+            "stockwise",
+            "screen",
+            "Growth",
+            "--sort",
+            "pe:asc",
+            "--limit",
+            "5",
+        ]);
+        assert!(matches!(spec, Some(Spec::Preset("growth"))));
+        assert_eq!(
+            sort.map(|s| (s.field, s.descending)),
+            Some((Field::Pe, false))
+        );
+        assert_eq!(limit, Some(5));
+        let (spec, sort, limit, fields) = screen(&["stockwise", "screen", "--fields"]);
+        assert!(spec.is_none() && sort.is_none() && limit.is_none() && fields);
+
+        for args in [
+            vec!["stockwise", "screen", "dividend"],
+            vec!["stockwise", "screen", "above_200dma", "--csv"],
+            vec!["stockwise", "screen", "not (pe < 10 or pb < 1)", "--json"],
+            vec!["stockwise", "screen", "--fields", "--json"],
+            vec!["stockwise", "screen", "--fields", "--csv"],
+            vec!["stockwise", "screen", "pe < 15", "--sort", "dividend_yield"],
+            vec![
+                "stockwise",
+                "screen",
+                "momentum",
+                "--cap",
+                "small",
+                "--limit",
+                "3",
+            ],
+        ] {
+            assert!(parses(&args), "{args:?}");
+        }
+        for args in [
+            vec!["stockwise", "screen"],
+            vec!["stockwise", "screen", "--fields", "growth"],
+            vec!["stockwise", "screen", "--fields", "--sort", "pe"],
+            vec!["stockwise", "screen", "growth", "--limit", "0"],
+            vec!["stockwise", "screen", "growth", "--limit", "many"],
+            vec!["stockwise", "screen", "growth", "--sort", "roc:desc"],
+            vec!["stockwise", "screen", "growth", "--sort", "pe:up"],
+            vec!["stockwise", "screen", "roc > 20"],
+            vec!["stockwise", "screen", "pe < 25 and"],
+        ] {
+            assert!(!parses(&args), "{args:?} should fail");
+        }
+        // The error points at the bad token and suggests the field.
+        let e = Cli::try_parse_from(["stockwise", "screen", "pe < 25 and roc > 20"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("unknown field `roc` at column 13"), "{e}");
+        assert!(e.contains("did you mean `roce`?"), "{e}");
+        assert!(e.contains("\n              ^^^"), "{e}");
+        let e = Cli::try_parse_from(["stockwise", "screen", "growht"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("did you mean `growth`?"), "{e}");
+    }
+
+    #[test]
+    fn screen_takes_framework_presets_and_a_ranking() {
+        use screen_query::{Framework, Spec};
+        let screen = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Commands::Screen {
+                screen, sort, rank, ..
+            } => (screen, sort, rank),
+            _ => panic!("not screen"),
+        };
+        let (spec, sort, rank) = screen(&["stockwise", "screen", "Magic-Formula", "--limit", "20"]);
+        match spec {
+            Some(Spec::Builtin { preset, .. }) => {
+                assert_eq!(preset.name, "magic-formula");
+                assert_eq!(preset.rank, Some(Framework::MagicFormula));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(sort.is_none() && rank.is_none());
+        let (spec, _, rank) = screen(&[
+            "stockwise",
+            "screen",
+            "roce > 15 and pe > 0",
+            "--rank",
+            "quality-value",
+        ]);
+        assert!(matches!(spec, Some(Spec::Query(_))));
+        assert_eq!(rank, Some(Framework::QualityValue));
+        for args in [
+            vec!["stockwise", "screen", "golden-cross", "--cap", "large"],
+            vec![
+                "stockwise",
+                "screen",
+                "52w-breakout",
+                "--universe",
+                "nifty500",
+            ],
+            vec!["stockwise", "screen", "piotroski >= 8", "--json"],
+            vec!["stockwise", "screen", "garp", "--csv"],
+            vec!["stockwise", "screen", "coffee-can", "--sort", "roce_min_3y"],
+            vec!["stockwise", "screen", "pe > 0", "--rank", "MAGIC-FORMULA"],
+            vec!["stockwise", "screen", "nr7 and not inside_bar"],
+        ] {
+            assert!(parses(&args), "{args:?}");
+        }
+        for args in [
+            vec!["stockwise", "screen", "pe > 0", "--rank", "graham"],
+            vec![
+                "stockwise",
+                "screen",
+                "pe > 0",
+                "--rank",
+                "magic-formula",
+                "--sort",
+                "pe",
+            ],
+            vec!["stockwise", "screen", "--fields", "--rank", "magic-formula"],
+            vec!["stockwise", "screen", "golden_cross > 1"],
+        ] {
+            assert!(!parses(&args), "{args:?} should fail");
+        }
+    }
+
+    #[test]
     fn scans_take_an_nse_universe() {
         for args in [
             vec!["stockwise", "movers", "--universe", "nifty50"],
@@ -8616,6 +9605,145 @@ mod tests {
         assert_eq!(out.or(show), Format::Csv);
         assert_eq!(Format::from(JsonOutput { json: true }), Format::Json);
         assert_eq!(Format::from(TableOutput::default()), Format::Table);
+    }
+
+    #[test]
+    fn lot_methods_and_pooled_tax_countries_parse() {
+        use crate::lot_method::LotMethod;
+        let sell = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let Commands::Portfolio {
+                action:
+                    Some(PortfolioCmd::Sell {
+                        lots,
+                        lot_method,
+                        preview,
+                        ..
+                    }),
+                ..
+            } = cli.command
+            else {
+                panic!("expected portfolio sell");
+            };
+            (lots, lot_method, preview)
+        };
+        assert_eq!(
+            sell(&[
+                "stockwise",
+                "portfolio",
+                "sell",
+                "AAPL",
+                "10",
+                "--lot-method",
+                "hifo",
+                "--preview"
+            ]),
+            (Vec::new(), Some(LotMethod::Hifo), true)
+        );
+        for name in ["mintax", "min-tax", "MinTax"] {
+            assert_eq!(
+                sell(&[
+                    "stockwise",
+                    "portfolio",
+                    "sell",
+                    "AAPL",
+                    "10",
+                    "--lot-method",
+                    name
+                ])
+                .1,
+                Some(LotMethod::MinTax)
+            );
+        }
+        // Lots named by hand now preview too.
+        assert_eq!(
+            sell(&[
+                "stockwise",
+                "portfolio",
+                "sell",
+                "AAPL",
+                "10",
+                "--lots",
+                "2,1",
+                "--preview"
+            ]),
+            (vec![2, 1], None, true)
+        );
+        assert_eq!(
+            sell(&["stockwise", "portfolio", "sell", "AAPL", "10"]),
+            (Vec::new(), None, false)
+        );
+        // Naming lots and a method at once, or an unknown method, is refused.
+        for bad in [
+            &[
+                "stockwise",
+                "portfolio",
+                "sell",
+                "AAPL",
+                "10",
+                "--lots",
+                "1",
+                "--lot-method",
+                "lifo",
+            ][..],
+            &[
+                "stockwise",
+                "portfolio",
+                "sell",
+                "AAPL",
+                "10",
+                "--lot-method",
+                "average",
+            ][..],
+        ] {
+            assert!(!parses(bad), "{bad:?} should be rejected");
+        }
+
+        let cli = Cli::try_parse_from(["stockwise", "harvest", "--lot-method", "fifo"]).unwrap();
+        let Commands::Harvest { lot_method, .. } = cli.command else {
+            panic!("expected harvest");
+        };
+        assert_eq!(lot_method, Some(LotMethod::Fifo));
+        let cli = Cli::try_parse_from(["stockwise", "harvest"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Harvest {
+                lot_method: None,
+                ..
+            }
+        ));
+
+        for (arg, name) in [("uk", "uk"), ("ca", "ca"), ("canada", "ca")] {
+            let cli = Cli::try_parse_from(["stockwise", "tax", arg, "--json"]).unwrap();
+            let Commands::Tax {
+                action: None,
+                country: Some(c),
+                ..
+            } = cli.command
+            else {
+                panic!("expected tax {arg}");
+            };
+            assert_eq!(value_name(c), name);
+        }
+        for (arg, fy) in [("uk", "2024-25"), ("ca", "2025")] {
+            let cli =
+                Cli::try_parse_from(["stockwise", "tax", "export", arg, "--fy", fy, "--json"])
+                    .unwrap();
+            let Commands::Tax {
+                action:
+                    Some(TaxCmd::Export {
+                        country: Some(c),
+                        fy: Some(year),
+                        json: true,
+                        ..
+                    }),
+                ..
+            } = cli.command
+            else {
+                panic!("expected tax export {arg}");
+            };
+            assert_eq!((value_name(c).as_str(), year.as_str()), (arg, fy));
+        }
     }
 
     #[test]
@@ -9310,5 +10438,293 @@ mod tests {
             panic!("`C` must not parse as a command");
         };
         assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
+    }
+
+    #[test]
+    fn equity_comp_commands_parse() {
+        use commands::{EquityCompCmd, EquityFormat, EquityReportArgs};
+        let parse = |args: &[&str]| -> (Option<EquityCompCmd>, EquityReportArgs) {
+            let mut argv = vec!["stockwise", "equity-comp"];
+            argv.extend_from_slice(args);
+            match Cli::try_parse_from(&argv) {
+                Ok(Cli {
+                    command: Commands::EquityComp { action, report },
+                    ..
+                }) => (action, report),
+                Ok(_) => panic!("{argv:?} is not equity-comp"),
+                Err(e) => panic!("{argv:?} does not parse:\n{e}"),
+            }
+        };
+        let (action, report) = parse(&[]);
+        assert!(action.is_none() && !report.json && !report.offline);
+        let (_, report) = parse(&[
+            "--residence",
+            "IN",
+            "--base",
+            "inr",
+            "--warn-pct",
+            "12.5",
+            "--high-pct",
+            "25",
+            "--offline",
+            "--json",
+        ]);
+        assert_eq!(report.base.as_deref(), Some("INR"));
+        assert_eq!((report.warn_pct, report.high_pct), (Some(12.5), Some(25.0)));
+        assert!(report.residence.is_some() && report.json && report.offline);
+
+        let (action, _) = parse(&[
+            "import",
+            "G&L_Expanded.xlsx",
+            "--format",
+            "etrade",
+            "--account",
+            "work",
+            "--espp-discount",
+            "15",
+            "--replace",
+        ]);
+        let Some(EquityCompCmd::Import(args)) = action else {
+            panic!("{action:?}")
+        };
+        assert_eq!(args.format, EquityFormat::Etrade);
+        assert_eq!(args.account.as_deref(), Some("work"));
+        assert_eq!(
+            args.espp_discount.map(|d| d.to_string()).as_deref(),
+            Some("15")
+        );
+        assert!(args.replace && !args.no_lots);
+        let (action, _) = parse(&[
+            "import",
+            "r.csv",
+            "--format",
+            "shareworks",
+            "--symbol",
+            "ACME",
+            "--no-lots",
+        ]);
+        assert!(
+            matches!(action, Some(EquityCompCmd::Import(a)) if a.no_lots && a.symbol.as_deref() == Some("ACME"))
+        );
+        // --format is required, and an out-of-range discount is refused.
+        assert!(Cli::try_parse_from(["stockwise", "equity-comp", "import", "x.csv"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "stockwise",
+                "equity-comp",
+                "import",
+                "x.csv",
+                "--format",
+                "generic",
+                "--espp-discount",
+                "150"
+            ])
+            .is_err()
+        );
+
+        let (action, _) = parse(&[
+            "grant",
+            "add",
+            "GOOGL",
+            "400",
+            "--start",
+            "2025-02-15",
+            "--cliff",
+            "12",
+        ]);
+        let Some(EquityCompCmd::Grant(commands::EquityGrantCmd::Add {
+            months,
+            every,
+            cliff,
+            ..
+        })) = action
+        else {
+            panic!("{action:?}")
+        };
+        assert_eq!((months, every, cliff), (48, 3, 12));
+        assert!(matches!(
+            parse(&["grant", "rm", "G1"]).0,
+            Some(EquityCompCmd::Grant(
+                commands::EquityGrantCmd::Remove { .. }
+            ))
+        ));
+        assert!(matches!(
+            parse(&["employer", "GOOGL", "--warn-pct", "10"]).0,
+            Some(EquityCompCmd::Employer { .. })
+        ));
+        // Also as an import source, with --format.
+        let cli = Cli::try_parse_from([
+            "stockwise",
+            "import",
+            "equity-comp",
+            "vests.csv",
+            "--format",
+            "generic",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Import {
+                source: ImportSource::EquityComp,
+                format: Some(EquityFormat::Generic),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn networth_commands_parse() {
+        use commands::{NetworthCmd, NetworthReportArgs};
+        use networth::{Compounding, Rate, Setting};
+        let parse = |args: &[&str]| -> (Option<NetworthCmd>, NetworthReportArgs) {
+            let mut argv = vec!["stockwise", "networth"];
+            argv.extend_from_slice(args);
+            match Cli::try_parse_from(&argv) {
+                Ok(Cli {
+                    command: Commands::Networth { action, report },
+                    ..
+                }) => (action, report),
+                Ok(_) => panic!("{argv:?} is not networth"),
+                Err(e) => panic!("{argv:?} does not parse:\n{e}"),
+            }
+        };
+        let date = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+
+        // The report, with its options.
+        let (action, report) = parse(&[]);
+        assert!(action.is_none());
+        assert!(report.base.is_none() && report.as_of.is_none() && !report.json && !report.offline);
+        let (_, report) = parse(&[
+            "--base",
+            "usd",
+            "--as-of",
+            "2027-03-31",
+            "--offline",
+            "--json",
+        ]);
+        assert_eq!(report.base.as_deref(), Some("USD"));
+        assert_eq!(report.as_of, Some(date("2027-03-31")));
+        assert!(report.json && report.offline);
+
+        // add: kind by alias, Indian units, exact rate, kind-specific terms.
+        let (action, _) = parse(&[
+            "add",
+            "fd",
+            "HDFC FD",
+            "2L",
+            "--rate",
+            "7.25",
+            "--maturity",
+            "2027-03-31",
+            "--compounding",
+            "Quarterly",
+            "--start",
+            "2025-01-01",
+            "--notes",
+            "joint",
+        ]);
+        let Some(NetworthCmd::Add {
+            kind,
+            name,
+            amount,
+            terms,
+        }) = action
+        else {
+            panic!("expected networth add");
+        };
+        assert_eq!(kind.key(), "fd");
+        assert_eq!((name.as_str(), amount), ("HDFC FD", 20_000_000));
+        assert_eq!(terms.rate, Some(Rate(72_500)));
+        assert_eq!(terms.compounding, Some(Compounding::Quarterly));
+        assert_eq!(terms.start, Some(date("2025-01-01")));
+        assert_eq!(terms.maturity, Some(date("2027-03-31")));
+        assert_eq!(terms.notes.as_deref(), Some("joint"));
+        let (action, _) = parse(&["add", "Roth_IRA", "Roth", "42,000.50", "--currency", "usd"]);
+        let Some(NetworthCmd::Add {
+            kind,
+            amount,
+            terms,
+            ..
+        }) = action
+        else {
+            panic!("expected networth add");
+        };
+        assert_eq!((kind.key(), amount), ("roth-ira", 4_200_050));
+        assert_eq!(terms.currency.as_deref(), Some("USD"));
+        let (action, _) = parse(&["add", "ppf", "PPF SBI", "450000", "--compounding", "fy"]);
+        assert!(matches!(
+            action,
+            Some(NetworthCmd::Add { terms, .. }) if terms.compounding == Some(Compounding::Fy)
+        ));
+
+        // edit: set and clear.
+        let (action, _) = parse(&[
+            "edit",
+            "3",
+            "--amount",
+            "2.1L",
+            "--rate",
+            "none",
+            "--maturity",
+            "none",
+            "--name",
+            "SBI FD",
+        ]);
+        let Some(NetworthCmd::Edit {
+            id,
+            amount,
+            rate,
+            maturity,
+            name,
+            ..
+        }) = action
+        else {
+            panic!("expected networth edit");
+        };
+        assert_eq!((id, amount), (3, Some(21_000_000)));
+        assert_eq!(rate, Some(Setting(None)));
+        assert_eq!(maturity, Some(Setting(None)));
+        assert_eq!(name.as_deref(), Some("SBI FD"));
+        let (action, _) = parse(&["edit", "3", "--rate", "7.1", "--maturity", "2036-04-01"]);
+        let Some(NetworthCmd::Edit { rate, maturity, .. }) = action else {
+            panic!("expected networth edit");
+        };
+        assert_eq!(rate, Some(Setting(Some(Rate(71_000)))));
+        assert_eq!(maturity, Some(Setting(Some(date("2036-04-01")))));
+
+        // remove (and its alias), list, kinds.
+        for verb in ["remove", "rm"] {
+            let (action, _) = parse(&[verb, "4"]);
+            assert!(matches!(action, Some(NetworthCmd::Remove { id: 4 })));
+        }
+        let (action, _) = parse(&["list", "--csv"]);
+        assert!(matches!(action, Some(NetworthCmd::List { out }) if out.csv && !out.json));
+        let (action, _) = parse(&["kinds", "--json"]);
+        assert!(matches!(action, Some(NetworthCmd::Kinds { json: true })));
+
+        // Refused: unknown kind, bad amount or rate, a future start, report
+        // options on an action, a missing amount.
+        for args in [
+            vec!["add", "spaceship", "X", "100"],
+            vec!["add", "fd", "X", "0"],
+            vec!["add", "fd", "X", "-5"],
+            vec!["add", "fd", "X", "lots"],
+            vec!["add", "fd", "X", "100", "--rate", "75"],
+            vec!["add", "fd", "X", "100", "--start", "2999-01-01"],
+            vec!["add", "fd", "X", "100", "--compounding", "daily"],
+            vec!["add", "fd", "X", "100", "--currency", "rupees"],
+            vec!["add", "fd", "X"],
+            vec!["edit", "x", "--amount", "5"],
+            vec!["list", "--json", "--csv"],
+            vec!["--as-of", "31-03-2027"],
+            vec!["--json", "list"],
+        ] {
+            let mut argv = vec!["stockwise", "networth"];
+            argv.extend(args.iter().copied());
+            assert!(
+                Cli::try_parse_from(&argv).is_err(),
+                "{argv:?} should be rejected"
+            );
+        }
     }
 }

@@ -17,10 +17,13 @@
   - [File your Indian capital-gains tax](guide-tax.md)
   - [Check a stock or fund fast](guide-research.md)
   - [Rebalance to target weights](guide-rebalance.md)
+  - [Track your net worth](guide-networth.md)
+  - [RSUs, ESPP and employer stock](guide-equity-comp.md)
   - [Use StockWise from Claude, Gemini, Codex or Cursor](guide-mcp.md)
   - [Set up alerts and the daemon](guide-alerts.md)
   - [Backtest and practise on past markets](guide-practice.md)
   - [Script it with JSON, CSV and jq](guide-scripting.md)
+  - [Prepare a family continuity dossier](guide-continuity.md)
 
 # Reference
 

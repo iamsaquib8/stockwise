@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: download-stats
@@ -27,8 +27,14 @@ jobs:
     name: collect
     if: github.repository == 'iamsaquib8/stockwise'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # push the results to the `stats` branch
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The Commit step pushes with the checkout's credentials.
+          persist-credentials: true
 
       - name: Check out the stats branch
         run: |

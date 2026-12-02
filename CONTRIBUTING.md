@@ -78,7 +78,8 @@ and fix every warning and broken link it reports.
 - Keep PRs focused: one issue per PR, ideally under about 400 changed lines, with
   `Closes #N` in the description. Split larger work into a series.
 - Review your own diff before asking for review, and never merge with failing CI.
-- Add tests for new behavior — CLI parsing tests live in `src/main.rs`, pure logic tests next to the code.
+- Add tests for new behavior — CLI parsing tests live in `src/main.rs`, pure logic tests next to the code,
+  and output snapshots of offline commands in `tests/cmd/` (see "CLI snapshot tests").
 - Update `docs/` and `README.md`, and add a changelog fragment (see "Changelog entries"), when behavior
   changes.
 - New commands: add the variant to `Commands` and to the `GROUPS` help table in
@@ -98,6 +99,64 @@ and fix every warning and broken link it reports.
 - Anything that can place a live order or GTT must go through `place_live_order`
   in `src/commands/trade.rs` — never call `Broker::place_order` or
   `Broker::gtt_create` directly.
+
+## CLI snapshot tests
+
+`tests/cli_snapshots.rs` runs the real binary over the cases in `tests/cmd/`
+with [trycmd](https://docs.rs/trycmd). Each `<case>.trycmd` file lists
+`$ stockwise ...` commands with their expected output (stdout and stderr
+together) and exit code (`? 1`; none means success). The commands of one file
+run in order in a scratch copy of `<case>.in/` (an empty `config.toml` plus any
+fixtures), which is both the data directory and the config file's folder;
+`<case>.out/` turns that scratch copy on, and any file in it is compared with
+the file the commands left behind.
+
+Only offline commands belong there: every proxy variable points at a local
+port that refuses connections and counts them, and the test fails if any
+command tried to reach the network. Colour, language and time zone are fixed
+and your own `STOCKWISE_*` variables are cleared.
+
+When you change output on purpose, update the snapshots and review the diff
+before committing:
+
+```bash
+TRYCMD=overwrite cargo test --test cli_snapshots
+cargo test --test cli_snapshots -- cli_snapshots trycmd=portfolio   # one case file
+```
+
+In an expected line, `[..]` matches any text and `...` on its own line matches
+any number of lines: use them for today's date, the version and long output
+the case does not test. `[EXE]` stands for `.exe` on Windows (clap's usage
+lines print the binary's file name). Overwriting keeps them where the output
+still matches.
+
+## Fuzzing
+
+The parsers that read files users bring in (`.xlsx` workbooks, casparser CAS
+JSON/CSV, Groww and Upstox exports, strategy conditions, trade dates) have fuzz
+targets in `fuzz/`. A weekly workflow (`.github/workflows/fuzz.yml`) runs each
+one for three minutes. To run one locally you need nightly Rust and
+[cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz):
+
+```bash
+rustup toolchain install nightly
+cargo install cargo-fuzz --locked
+cargo +nightly fuzz list                                            # the targets
+cargo +nightly fuzz run xlsx_read_all_sheets -- -max_total_time=60  # one minute
+```
+
+Each target starts from `fuzz/corpus/<target>/seed-*`, small copies of the test
+fixtures; the inputs the fuzzer adds to that folder are not tracked. A crash is
+saved under `fuzz/artifacts/<target>/`: replay it with
+`cargo +nightly fuzz run <target> <file>`, shrink it with
+`cargo +nightly fuzz tmin <target> <file>`, make the parser return an error
+instead, and add the input as a unit test next to the parser.
+
+StockWise has no library target, so `fuzz/src/lib.rs` compiles the parser
+files directly with `#[path]`: `src/xlsx.rs`, `src/commands/imports/parse.rs`,
+`src/backtest/rules/expr.rs` and `src/portfolio/trade_date.rs`. Keep those files
+free of `crate::` paths outside their tests; `cargo +nightly fuzz build` fails
+if one creeps in.
 
 ## Good first contributions
 
@@ -145,6 +204,17 @@ Do not edit `CHANGELOG.md` in a pull request: add one small file to
 `python3 scripts/changelog.py check` validates the files (CI runs it). Maintainers
 cut a release with `python3 scripts/changelog.py release X.Y.Z`; see
 [changelog.d/README.md](changelog.d/README.md).
+
+## CI workflows
+
+The workflows in `.github/workflows/` pin every action to a full commit SHA
+with its version in a comment (`uses: actions/checkout@<sha> # v7.0.1`), start
+from a read-only token, and give write scopes only to the jobs that publish.
+Dependabot updates the pinned SHAs weekly; `dtolnay/rust-toolchain` is pinned to
+a commit of its `stable` branch and bumped by hand. Changes to the workflows are
+checked by [zizmor](https://docs.zizmor.sh); justified exceptions go in
+`.github/zizmor.yml`. CI runs cargo with `--locked`, so a pull request that
+changes dependencies in `Cargo.toml` must include the updated `Cargo.lock`.
 
 ## Commit messages
 

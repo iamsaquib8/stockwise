@@ -1,0 +1,116 @@
+The version, the curated quickstart (bare `stockwise`), the core-command help
+and the start of a completion script.
+
+```console
+$ stockwise --version
+stockwise [..]
+
+$ stockwise
+
+  StockWise — Terminal Stock Research, Portfolio, F&O & Tax Workbench
+  ──────────────────────────────────────────────────────────────────
+
+  New here? Run stockwise init to pick a market and import your holdings.
+
+  Quick Lookup:  stockwise <SYMBOL>  (e.g. `stockwise RELIANCE` or `stockwise AAPL -m us`)
+
+  Stock Research & Scores
+    quote <SYM>          Live price, 52W range, valuation & circuit limits
+    verdict <SYM>        6-pillar score (0–100) with data coverage; not a recommendation
+    insights <SYM>       9-dimension fundamental cards & shareholding split
+    score <SYM>          Piotroski 9-Point F-Score & Altman Z-Score breakdown
+    events <SYM>         Corporate filings, dividends, splits & price reaction
+    deep <SYM>           All-in-one deep dive (fundamentals + technicals + verdict)
+
+  Markets, F&O & IPOs
+    markets              Global, US & Indian indices (--global, --crypto, --fx)
+    options oi <SYM>     Option chain OI walls, PCR, Max Pain & LB/SC/SB/LU build-up
+    ipo                  Indian Mainboard & SME IPO board, subscription, GMP & demand scores
+    screen <TYPE>        Screen by undervalued, growth, dividend, momentum, bluechip
+
+  Portfolio, Rebalancing & Tax
+    portfolio            Live holdings, FIFO lots, XIRR & multi-currency valuation
+    import <BROKER>      Import CSV/.xlsx from Zerodha, Groww, Upstox, Angel, CAS
+    rebalance            Target allocation drift & inflow-only (--inflow) rebalance
+    tax [in|us|uk]       Capital gains estimate, `tax export` & `tax advance` (234C)
+    harvest              Lot-level tax-loss & ₹1.25L LTCG exemption harvesting
+
+  Interactive & AI Surfaces
+    tui                  Full-screen terminal workstation (Watchlist, Portfolio, Charts)
+    serve --open         Local Web UI research & portfolio workbench
+    ask "<QUERY>"        Ask an AI agent grounded in live StockWise tools
+    mcp                  Model Context Protocol server for Claude / Cursor / IDEs
+
+  Run `stockwise --help` for the core commands, `stockwise --help-all` for every command, or `stockwise doctor` to check setup.
+
+$ stockwise --help
+StockWise — quotes, analysis, screeners, backtests, paper trading, and portfolio tracking for US and Indian (NSE/BSE) stocks, from your terminal.
+
+The Indian market is the default: `stockwise quote TCS` looks up TCS.NS. Use `-m us` (or set STOCKWISE_MARKET=us) for US stocks.
+
+Not financial advice. See DISCLAIMER.md.
+
+Usage: stockwise[EXE] [OPTIONS] <COMMAND>
+
+Start here:
+  init             First run: pick a market, import holdings, optionally connect an AI assistant
+  quote            Real-time quote for one or more stocks
+  deep             Everything about a stock in one command
+  today            What changed in your portfolio today and why, the market backdrop and a news feed
+  hot              What's hot: your hottest holdings and watchlist names, then the market
+  markets          Major market indices (US + India)
+  search           Find a ticker by company name
+  doctor           Check your setup: data, network, providers, cache, AI, notifications, worker, MCP apps, profile
+
+Portfolio:
+  portfolio        Track holdings, lots and P&L (default: show)
+  portfolio review Rule-based action for every holding, sorted EXIT, TRIM, ADD, HOLD, with reasons, invalidation level, review date, size and tax notes
+  watch            Manage your watchlist (default: show)
+  alert            Price and technical alerts (default: list)
+  rebalance        Trades to rebalance your portfolio to targets or equal weight
+  tax              Capital-gains tax estimate; `tax export` writes an ITR Schedule CG / Form 8949 / SA108 / Schedule 3 CSV
+  tax reconcile    Compare realised gains with a broker's tax P&L (Zerodha, Groww, Upstox; CSV or .xlsx)
+
+Market:
+  picks            Stocks ranked against each other on value, quality, growth, trend and risk; `picks review` shows how past lists did
+  picks review     How past lists did: each logged pick since it was first listed, against the benchmark
+  screen           Screen the market's stocks by a preset, a saved screen or a query such as "roce > 20 and pe < 25"
+  news             Recent news headlines and exchange/SEC filings for a stock
+
+Analysis:
+  verdict          Rule-based action (BUY / WATCH / AVOID, or ADD / HOLD / TRIM / EXIT for a holding) and the 6-pillar score (0-100) behind it
+  analyze          Fundamental analysis with plain-English insights
+  backtest         Backtest a strategy: one stock, a portfolio, or walk-forward
+
+AI assistants:
+  ask              Ask in plain English; the AI model answers with StockWise's tools, knowing your profile
+  connect          Connect StockWise to AI apps and coding agents (Claude, ChatGPT Codex, Gemini, Antigravity, Cursor, VS Code, ...): adds the MCP server and the skill
+  mcp              MCP server for AI assistants (Claude, Codex, Gemini, Antigravity, Cursor) over stdio or HTTP
+
+Interfaces:
+  tui              Full-screen live dashboard: indices, watchlist, portfolio, alerts, charts
+  serve            Read-only web dashboard, JSON API and Prometheus metrics over HTTP
+
+  Showing the core commands. Run `stockwise --help-all` for all [..], or `stockwise <command> --help` for one.
+
+Options:
+...
+
+$ stockwise completions bash
+_stockwise() {
+    local i cur prev opts cmd
+    COMPREPLY=()
+    if [[ "${BASH_VERSINFO[0]}" -ge 4 ]]; then
+        cur="$2"
+    else
+        cur="${COMP_WORDS[COMP_CWORD]}"
+    fi
+    prev="$3"
+    cmd=""
+    opts=""
+...
+else
+    complete -F _stockwise -o bashdefault -o default stockwise
+fi
+
+```

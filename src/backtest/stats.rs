@@ -8,7 +8,11 @@
 //!   variants and keeping the best one inflates the Sharpe ratio; the DSR
 //!   takes that selection back out.
 //!
-//! Both describe the historical sample only. They are not a forecast.
+//! - Monte Carlo: the backtest's daily returns, or its trades, drawn again
+//!   with replacement (fixed seed) to show the spread of final equity, CAGR
+//!   and drawdown that the same edge could have produced in another order.
+//!
+//! All of these describe the historical sample only. They are not a forecast.
 //!
 //! References:
 //! - D. H. Bailey and M. López de Prado, "The Sharpe Ratio Efficient
@@ -17,11 +21,11 @@
 //!   Correcting for Selection Bias, Backtest Overfitting and Non-Normality",
 //!   Journal of Portfolio Management 40(5), 2014 (DSR, eqs. 1-2 there).
 
-use super::Bars;
-use super::engine::{self, Asset, SimConfig, SimResult};
+use super::engine::{self, Asset, SimConfig, SimResult, Trade};
 use super::rules::StrategyDef;
+use super::{Bars, date};
 use anyhow::Result;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Euler-Mascheroni constant γ.
 const EULER_GAMMA: f64 = std::f64::consts::EULER_GAMMA;
@@ -301,6 +305,220 @@ fn sample_variance(v: &[f64]) -> Option<f64> {
     Some(v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0))
 }
 
+// ── Bootstrap ──
+
+/// SplitMix64: small, fast, and the same sequence on every platform and
+/// release (a library generator may change its algorithm).
+pub(crate) struct Rng(u64);
+
+impl Rng {
+    /// Stream `stream` of `seed`: path `p` draws the same returns whatever
+    /// the horizon, so a band at `n` bars matches the cone at `n`.
+    pub(crate) fn new(seed: u64, stream: u64) -> Rng {
+        Rng(seed ^ stream.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform in `0..n` (`n` > 0).
+    pub(crate) fn index(&mut self, n: usize) -> usize {
+        ((u128::from(self.next_u64()) * n as u128) >> 64) as usize
+    }
+}
+
+/// Fifth, fiftieth and ninety-fifth percentiles.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Band {
+    pub p05: f64,
+    pub p50: f64,
+    pub p95: f64,
+}
+
+impl Band {
+    pub(crate) fn map(self, f: impl Fn(f64) -> f64) -> Band {
+        Band {
+            p05: f(self.p05),
+            p50: f(self.p50),
+            p95: f(self.p95),
+        }
+    }
+}
+
+/// Linear-interpolated percentile `q` (0–1) of sorted values.
+fn percentile(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let pos = q * (sorted.len() - 1) as f64;
+    let (lo, hi) = (pos.floor() as usize, pos.ceil() as usize);
+    sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo as f64)
+}
+
+/// P05, P50 and P95 of `values` (sorted in place).
+pub(crate) fn band(values: &mut [f64]) -> Band {
+    values.sort_by(f64::total_cmp);
+    Band {
+        p05: percentile(values, 0.05),
+        p50: percentile(values, 0.50),
+        p95: percentile(values, 0.95),
+    }
+}
+
+/// Largest fall from a peak, in percent (positive).
+pub(crate) fn max_drawdown_pct(curve: &[f64]) -> f64 {
+    let mut peak = f64::NEG_INFINITY;
+    let mut worst = 0.0_f64;
+    for &v in curve {
+        peak = peak.max(v);
+        if peak > 0.0 {
+            worst = worst.max((peak - v) / peak);
+        }
+    }
+    worst * 100.0
+}
+
+// ── Monte Carlo ──
+
+/// Paths behind every Monte Carlo band.
+pub const MONTE_CARLO_PATHS: usize = 2_000;
+/// Seed of the Monte Carlo bootstrap, so the bands never change between runs.
+pub const MONTE_CARLO_SEED: u64 = 394;
+
+/// What a backtest's result could have been with the same returns in
+/// another order and mix (`--monte-carlo`).
+#[derive(Debug, Clone, Serialize)]
+pub struct MonteCarlo {
+    pub seed: u64,
+    pub paths: usize,
+    /// Each path draws the equity curve's daily returns with replacement,
+    /// as many as the backtest had. `None` under two daily returns.
+    pub daily: Option<Outcomes>,
+    /// Each path draws the closed trades with replacement, as many as the
+    /// backtest had, each as its net P&L after tax over the account's value
+    /// at the close before it opened. Interest on idle cash is left out;
+    /// drawdown is measured from trade to trade. `None` without trades.
+    pub trades: Option<Outcomes>,
+}
+
+/// P05 / P50 / P95 over the paths.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Outcomes {
+    /// Draws per path: daily returns, or trades.
+    pub draws: usize,
+    pub final_equity: Band,
+    /// Over the backtest's calendar span; `None` under three months, as for
+    /// the backtest's own CAGR.
+    #[serde(rename = "cagr_percent")]
+    pub cagr_pct: Option<Band>,
+    #[serde(rename = "max_drawdown_percent")]
+    pub max_drawdown_pct: Band,
+    /// Share of paths that end below the starting capital, in percent.
+    #[serde(rename = "loss_probability_percent")]
+    pub loss_probability_pct: f64,
+}
+
+/// Monte Carlo bands for an equity curve that started at `capital`, with
+/// its `trades`. Deterministic: the same inputs and `seed` give the same
+/// bands.
+pub fn monte_carlo(
+    capital: f64,
+    times: &[i64],
+    equity: &[f64],
+    trades: &[Trade],
+    seed: u64,
+    paths: usize,
+) -> MonteCarlo {
+    let years = match (times.first(), times.last()) {
+        (Some(a), Some(b)) => (b - a) as f64 / (365.25 * 86_400.0),
+        _ => 0.0,
+    };
+    let mut curve = Vec::with_capacity(equity.len() + 1);
+    curve.push(capital);
+    curve.extend_from_slice(equity);
+    let daily: Vec<f64> = curve
+        .windows(2)
+        .filter(|w| w[0] != 0.0)
+        .map(|w| w[1] / w[0] - 1.0)
+        .collect();
+    MonteCarlo {
+        seed,
+        paths,
+        daily: (daily.len() >= 2).then(|| outcomes(&daily, capital, years, seed, 0, paths)),
+        trades: {
+            let r = trade_returns(capital, times, equity, trades);
+            (!r.is_empty()).then(|| outcomes(&r, capital, years, seed, 1, paths))
+        },
+    }
+}
+
+/// Each trade's net P&L after tax as a share of the account's value at the
+/// close before its entry (the capital, for a trade entered on the first day).
+fn trade_returns(capital: f64, times: &[i64], equity: &[f64], trades: &[Trade]) -> Vec<f64> {
+    let dates: Vec<String> = times.iter().map(|t| date(*t)).collect();
+    trades
+        .iter()
+        .filter_map(|t| {
+            let before = dates.partition_point(|d| d.as_str() < t.entry_date.as_str());
+            let base = match before {
+                0 => capital,
+                i => equity.get(i - 1).copied().unwrap_or(capital),
+            };
+            (base > 0.0).then(|| (t.net_pnl - t.tax) / base)
+        })
+        .collect()
+}
+
+/// Bands of `paths` paths that each compound `returns.len()` draws from
+/// `returns` (stream `tag` of `seed`).
+fn outcomes(
+    returns: &[f64],
+    capital: f64,
+    years: f64,
+    seed: u64,
+    tag: u64,
+    paths: usize,
+) -> Outcomes {
+    let n = returns.len();
+    let (mut finals, mut cagrs, mut drawdowns) = (
+        Vec::with_capacity(paths),
+        Vec::with_capacity(paths),
+        Vec::with_capacity(paths),
+    );
+    let mut losses = 0usize;
+    let mut curve = Vec::with_capacity(n + 1);
+    for p in 0..paths {
+        let mut rng = Rng::new(seed, (tag << 32) | p as u64);
+        curve.clear();
+        curve.push(1.0);
+        let mut v = 1.0_f64;
+        for _ in 0..n {
+            v = (v * (1.0 + returns[rng.index(n)])).max(0.0);
+            curve.push(v);
+        }
+        finals.push(capital * v);
+        losses += usize::from(v < 1.0);
+        cagrs.push(if v > 0.0 {
+            (v.powf(1.0 / years) - 1.0) * 100.0
+        } else {
+            -100.0
+        });
+        drawdowns.push(max_drawdown_pct(&curve));
+    }
+    Outcomes {
+        draws: n,
+        final_equity: band(&mut finals),
+        cagr_pct: (years >= 0.25).then(|| band(&mut cagrs)),
+        max_drawdown_pct: band(&mut drawdowns),
+        loss_probability_pct: losses as f64 / paths.max(1) as f64 * 100.0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,6 +635,100 @@ mod tests {
             grid_trials(&pinned, &[("X", &bars)], &cfg).unwrap().len(),
             1
         );
+    }
+
+    fn trade(entry: &str, net_pnl: f64) -> Trade {
+        Trade {
+            symbol: "T".into(),
+            entry_date: entry.into(),
+            exit_date: entry.into(),
+            qty: 1.0,
+            entry_price: 100.0,
+            exit_price: 100.0,
+            gross_pnl: net_pnl,
+            costs: 0.0,
+            net_pnl,
+            return_pct: 0.0,
+            bars_held: 1,
+            exit_reason: engine::ExitReason::Signal,
+            tax: 0.0,
+        }
+    }
+
+    /// Daily bar times from 2024-01-01.
+    fn days(n: usize) -> Vec<i64> {
+        (0..n as i64).map(|i| 1_704_067_200 + i * 86_400).collect()
+    }
+
+    #[test]
+    fn monte_carlo_is_deterministic_and_ordered() {
+        let equity: Vec<f64> = (1..=300)
+            .map(|i| 100_000.0 * (1.0 + 0.0008 * i as f64 + 0.02 * (i as f64 * 0.7).sin()))
+            .collect();
+        let times = days(300);
+        let trades = [
+            trade("2024-02-01", 1_500.0),
+            trade("2024-04-01", -800.0),
+            trade("2024-07-01", 2_400.0),
+        ];
+        let a = monte_carlo(100_000.0, &times, &equity, &trades, 7, 500);
+        let b = monte_carlo(100_000.0, &times, &equity, &trades, 7, 500);
+        // Same seed, same bands.
+        assert_eq!(
+            serde_json::to_value(&a).unwrap(),
+            serde_json::to_value(&b).unwrap()
+        );
+        // Another seed draws other paths.
+        let c = monte_carlo(100_000.0, &times, &equity, &trades, 8, 500);
+        assert_ne!(a.daily.unwrap().final_equity, c.daily.unwrap().final_equity);
+        let d = a.daily.unwrap();
+        assert_eq!(d.draws, 300);
+        for band in [d.final_equity, d.max_drawdown_pct, d.cagr_pct.unwrap()] {
+            assert!(band.p05 <= band.p50 && band.p50 <= band.p95, "{band:?}");
+        }
+        assert!((0.0..=100.0).contains(&d.loss_probability_pct));
+        let t = a.trades.unwrap();
+        assert_eq!(t.draws, 3);
+        assert!(t.final_equity.p05 <= t.final_equity.p95);
+    }
+
+    #[test]
+    fn monte_carlo_of_a_constant_return_has_no_spread() {
+        // +1% a day for 100 days: every path is the same.
+        let equity: Vec<f64> = (1..=100).map(|i| 1_000.0 * 1.01f64.powi(i)).collect();
+        let mc = monte_carlo(1_000.0, &days(100), &equity, &[], 3, 200);
+        let d = mc.daily.unwrap();
+        let end = 1_000.0 * 1.01f64.powi(100);
+        for v in [d.final_equity.p05, d.final_equity.p50, d.final_equity.p95] {
+            assert!((v - end).abs() < 1e-6, "{v} vs {end}");
+        }
+        assert_eq!(d.max_drawdown_pct, Band::default());
+        assert_eq!(d.loss_probability_pct, 0.0);
+        // 99 calendar days span 0.27 years: enough to annualise.
+        assert!(d.cagr_pct.is_some());
+        // No trades: no trade bands.
+        assert!(mc.trades.is_none());
+        // Too short to annualise: no CAGR band.
+        let short = monte_carlo(1_000.0, &days(10), &equity[..10], &[], 3, 50);
+        assert!(short.daily.unwrap().cagr_pct.is_none());
+    }
+
+    #[test]
+    fn a_trade_counts_against_the_account_before_it_opened() {
+        let times = days(4); // 2024-01-01 .. 2024-01-04
+        let equity = [1_000.0, 2_000.0, 2_000.0, 2_200.0];
+        let r = trade_returns(
+            1_000.0,
+            &times,
+            &equity,
+            &[trade("2024-01-01", 100.0), trade("2024-01-03", 200.0)],
+        );
+        // Opened on the first day: against the capital. On the third day:
+        // against the second day's close.
+        assert_eq!(r, [0.1, 0.1]);
+        let mut taxed = trade("2024-01-03", 200.0);
+        taxed.tax = 40.0;
+        assert_eq!(trade_returns(1_000.0, &times, &equity, &[taxed]), [0.08]);
     }
 
     #[test]

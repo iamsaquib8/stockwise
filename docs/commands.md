@@ -122,8 +122,11 @@ Without `-m`, a symbol that says where it trades is looked up there: see
 ### Background worker
 
 `stockwise worker start` runs the background worker (live quotes while the
-market is open, queued tasks, alerts, the post-close sync) detached until
-`worker stop` or a reboot. To have it start at every login instead:
+market is open, queued tasks, alerts, the post-close sync, and the
+[paper deployments](backtesting.md#paper-deployment-and-drift) of
+`backtest --deploy-paper`, each advanced once a new daily bar of its own has
+closed) detached until `worker stop` or a reboot. To have it start at every
+login instead:
 
 | Command | Description |
 |---------|-------------|
@@ -243,7 +246,8 @@ research analyst, and losses are possible ([DISCLAIMER.md](../DISCLAIMER.md)).
 | `matrix [--universe INDEX]` | Quality vs growth quadrants |
 | `picks [--universe INDEX] [--cap TIER] [--horizon long\|short] [--top N] [--min-mcap N] [--min-adv N] [--json\|--csv]` | Scores the stocks of the scan (the liquid stocks of BSE for India, the S&P 1500 for the US) that clear a size and liquidity floor (India ₹500 crore and ₹2 crore traded a day; US $1 billion and $5 million; lower floors for `--cap small` and `--cap micro`), from 0 to 100, and lists the highest. Five pillars, each a percentile rank among the stocks scanned: **value** (earnings yield, book value to price, dividend yield), **quality** (return on equity, profit margin, low debt), **growth** (forward against trailing EPS with 3+ analysts, revenue growth), **trend** and **risk** (low volatility, drawdown and beta). The leaders of a first pass get their fundamentals and a year of prices before the final ranking. `--horizon long` (default) weights value and quality; `--horizon short` gives trend 45% (3-month momentum per unit of volatility, the 50-day average, the 52-week range, rising volume) and risk 20%. Losses and negative book value rank last; figures too good to be true (P/E below 3, ROE above 80%, yield above 15%) are listed apart to check; stocks with less than 60% of their data stay out; with a positive `--top`, at most 3 per known sector (`--top 0` has no limit). Every list is logged for `picks review` (a `--top 0` run logs only the default list of 15). The finalists get an Action column with their [action](#actions) (also with `--cap small --horizon short`). Method: [methodology.md](methodology.md) |
 | `picks review [--since 90d] [--horizon long\|short] [--top N] [--json\|--csv]` | The track record: every logged pick (with `--top N`, those ranked N or better in their list) from the day it was first listed, with its return, the benchmark's return over the same days (NIFTY 50 for India, S&P 500 total return for the US) and the difference, plus the share that rose, the share that beat the benchmark, and mean and median returns. Price returns adjusted for splits since listing (a pick whose splits can't be checked is left out); dividends not included. The benchmark is measured from the level logged with each list to its level now (both live), so both legs compare the same moments; without those levels no benchmark figure is shown. A pick without a current quote is measured at its last close (marked `*`, the index to the same day); one without any price is named as unpriced and counts as not risen in the shares, outside the means. With lists of several scopes (index, cap tier), a line per scope follows. `--since` takes up to 10 years |
-| `screen <CATEGORY> [--universe INDEX] [--cap TIER] [--json\|--csv]` | `undervalued` (P/E<15), `growth` (forward EPS > trailing), `dividend` (yield>2%), `momentum` (top gainers), `bluechip` (>$100B / >₹5L Cr). The table shows the first 50 matches; `--json` and `--csv` carry them all |
+| `screen <PRESET\|SAVED\|QUERY> [--universe INDEX] [--cap TIER] [--sort FIELD[:asc\|desc] \| --rank FRAMEWORK] [--limit N] [--json\|--csv]` | A classic preset: `undervalued` (P/E<15), `growth` (forward EPS > trailing), `dividend` (yield>2%), `momentum` (top gainers), `bluechip` (>$100B / >₹5L Cr); a setup, framework or investor preset such as `golden-cross`, `magic-formula` or `compounders` (see [Screen presets and rankings](#screen-presets-and-rankings)); a screen saved in `config.toml`; or a query such as `"roce > 20 and pe < 25 and mcap > 5000"` (see [Screen queries](#screen-queries)). `--sort` orders the matches by a field (largest first unless `:asc`), `--rank magic-formula\|quality-value` ranks a query's matches by a framework instead, and `--limit` keeps the first N, for presets too. The table shows the first 50 matches (or `--limit`); `--json` and `--csv` carry them all |
+| `screen --fields [--json\|--csv]` | The fields a query can use: name, unit, source and meaning, then the presets with their rules and your saved screens |
 | `dividends <SYMBOL> [--json]` | Yield, income projection, 10-year DRIP growth |
 
 **Default India universe:** without `--universe`, an India scan covers every
@@ -314,6 +318,182 @@ regulatory classification.
 warm` or the worker has stored most of the market's list, with no request at
 all; otherwise they scan live. There is no per-sector drilldown command yet,
 so `--cap` has nothing to filter there.
+
+### Screen queries
+
+Anything after `screen` that is not a preset or a saved screen is a query:
+conditions on fields joined with `and`, `or` and `not`, grouped with
+parentheses. `not` binds tightest, then `and`, then `or`.
+
+```bash
+stockwise screen "roce > 20 and pe < 25 and mcap > 5000" --universe nifty500
+stockwise screen "pe < 15 and (dividend_yield > 2 or not above_200dma)" --sort pe:asc --limit 20
+stockwise screen "debt_to_equity < 0.5 and roe >= 15% and rsi < 40" -m us --json
+stockwise screen --fields          # every field, its unit and where it comes from
+```
+
+- **Comparisons:** `<`, `<=`, `>`, `>=`, `=` (or `==`) and `!=` (or `<>`),
+  field first: `pe < 25`, `from_52w_high > -10`. A percentage may carry a `%`
+  (`roe > 15%`), nothing else may. Flags such as `above_200dma` stand alone
+  (`above_200dma`, `not above_200dma`) or compare with `true`/`false`.
+  Keywords and field names ignore case.
+- **Fields** come from the data StockWise already fetches. Quote fields
+  (`price`, `day_change`, `pe`, `forward_pe`, `pb`, `mcap`,
+  `dividend_yield`, `eps`, `forward_eps_growth`, `from_52w_high`,
+  `from_52w_low`, `above_50dma`, `above_200dma`, `volume`, `avg_volume`,
+  `rel_volume`, `gap`, `dma50_to_dma200`, `payout_ratio`, `peg`, `pe_pb`) cost
+  nothing extra. Fundamentals (`roe`, `debt_to_equity`, `profit_margin`,
+  `revenue_growth`, `earnings_growth`, `current_ratio`, `beta`,
+  `target_upside`, `analyst_rating`, `analysts`), a year of prices (`rsi`,
+  `change_52w`, `golden_cross`, `death_cross`, `nr7`, `inside_bar`,
+  `dma200_change_1m`, `max_drawdown_1y`) and annual statements (`roce`, as
+  `results --annual` computes it, from a fiscal year that ended in the last
+  18 months, and `roce_min_3y`, `revenue_cagr_3y`, `profit_cagr_3y`,
+  `revenue_up_years`, `profit_up_years`, `cfo_to_profit_3y`, `piotroski`,
+  `altman_z`, `earnings_yield`; see [Screen presets and
+  rankings](#screen-presets-and-rankings))
+  take a request per stock, so the screen fetches them only for the stocks
+  the quote fields leave in, at most 500 (the largest first), six at a time.
+  Put a quote field in the query to make a large universe fast.
+  `mcap` is in ₹ crore in India and millions of the listing currency
+  elsewhere; percentages are percent (`dividend_yield > 2` is 2%) and
+  `debt_to_equity` is a ratio (`0.5`).
+- **Missing data is never guessed.** A stock that lacks a field the query
+  uses is left out, and the output says how many were and which fields they
+  lacked (on stderr with `--json`/`--csv`). A stock whose known fields
+  already rule it out (P/E 40 for `pe < 25 and roce > 20`) is simply not a
+  match.
+- **Order:** largest market cap first, or `--sort FIELD[:asc|desc]`; stocks
+  without the sort field go last. The table adds a column for each field the
+  query uses beyond price, change, P/E and market cap.
+- **Errors** name the column of the bad token and draw a caret under it; an
+  unknown field suggests the closest one:
+
+  ```text
+  error: invalid value 'pe < 25 and roc > 20' for '[SCREEN]': unknown field `roc` at column 13; did you mean `roce`?
+    pe < 25 and roc > 20
+                ^^^
+  ```
+
+- **Saved screens** live in `config.toml` under `[screens]` and run by name:
+
+  ```toml
+  [screens]
+  quality = "roce > 20 and debt_to_equity < 0.5 and pe < 30"
+  ```
+
+  `stockwise screen quality` then runs it (the title names it). A name uses
+  letters, digits, `_` and `-` and can't be a preset or a field; a query
+  that doesn't parse stops the config file from loading, with the caret.
+
+With `--json` or `--csv`, a query screen gives one row per match:
+`symbol, name, currency, cap_tier, market_cap` (as Yahoo reports it), then
+every field in its `--fields` unit, `null` (empty in CSV) when the stock lacks
+it or the screen did not need to fetch it. A ranked screen leads each row with
+`rank`, `rank_score` and `framework`. The classic presets keep their own
+shape; the other presets are queries and give query rows.
+
+### Screen presets and rankings
+
+Besides the five classic presets, `screen` has presets that are named
+queries over the fields above. Each prints its rule as the title, works with
+`--universe`, `--cap`, `--sort`, `--limit`, `--json` and `--csv`, and counts
+stocks that lack a field instead of guessing. `stockwise screen --fields`
+lists them with their rules. They are filters over reported data, not
+recommendations: a match is not a call to buy or sell ([DISCLAIMER.md](../DISCLAIMER.md)).
+
+```bash
+stockwise screen golden-cross --universe nifty500
+stockwise screen magic-formula --limit 30          # ranked, Greenblatt
+stockwise screen "roce_min_3y > 15 and pe > 0" --rank quality-value -m us --csv
+stockwise screen piotroski-strong --cap mid --json
+```
+
+| Preset | Rule |
+|---|---|
+| `volume-shocker` | `rel_volume >= 2.5 and (day_change >= 2 or day_change <= -2)` |
+| `52w-breakout` | `from_52w_high >= -2 and rel_volume >= 1.5` |
+| `near-52w-low` | `from_52w_low <= 5` |
+| `golden-cross` / `death-cross` | `golden_cross` / `death_cross` |
+| `stage2-trend` | `above_50dma and dma50_to_dma200 > 0 and dma200_change_1m > 0 and from_52w_low >= 30 and from_52w_high >= -25` |
+| `rsi-oversold` / `rsi-overbought` | `rsi < 30` / `rsi > 70` |
+| `nr7-inside-bar` | `nr7 and inside_bar` |
+| `gap-up` / `gap-down` | `gap >= 2` / `gap <= -2` |
+| `magic-formula` | `pe > 0 and earnings_yield > 0 and roce > 0`, ranked by `magic-formula` |
+| `quality-value` | `pb > 0 and roe > 0 and roce > 0 and earnings_yield > 0`, ranked by `quality-value` |
+| `piotroski-strong` | `piotroski >= 8 and altman_z > 2.99` |
+| `quality-moat` | `roe >= 15 and roce_min_3y >= 15 and debt_to_equity < 0.5` |
+| `garp` | `peg > 0 and peg <= 1.2 and forward_eps_growth >= 15 and forward_eps_growth <= 40 and debt_to_equity < 0.8` |
+| `graham-value` | `pe > 0 and pe_pb < 22.5 and current_ratio >= 1.5` |
+| `coffee-can` | `revenue_cagr_3y >= 10 and roce_min_3y >= 15` |
+| `compounders` | `roce > 20 and revenue_cagr_3y > 20 and profit_cagr_3y > 20 and debt_to_equity < 0.5 and cfo_to_profit_3y > 80` |
+| `analyst-consensus` | `analysts >= 8 and analyst_rating <= 1.8` |
+| `sip-consistent` | `beta < 1 and max_drawdown_1y < 25 and roce_min_3y >= 10 and cfo_to_profit_3y >= 80` |
+| `dividend-leaders` | `dividend_yield > 2 and payout_ratio >= 15 and payout_ratio <= 70` |
+
+How the fields are computed:
+
+- **Setups.** `rel_volume` is today's volume over the 3-month daily average
+  (while the market is open, the volume so far); `gap` is today's open
+  against the previous close; `dma50_to_dma200` compares the 50-day and
+  200-day averages of the quote. From a year of daily bars: `golden_cross`
+  (`death_cross`) is true when the 50-day simple average of closes crossed
+  above (below) the 200-day one within the last 5 sessions and is still on
+  that side; `nr7` when the last session's high-low range is narrower than
+  each of the 6 before; `inside_bar` when its high and low lie within the
+  session before's and its range is narrower; `dma200_change_1m` is the
+  200-day average against 21 sessions earlier. These read completed sessions
+  only, so a session in progress never makes a pattern. `max_drawdown_1y` is
+  the largest fall from a peak over 52 weeks of closes, in percent.
+- **Valuation and analysts.** `payout_ratio` is the dividend yield times the
+  trailing P/E (dividends over trailing earnings); `peg` is the trailing P/E
+  over `forward_eps_growth`; `pe_pb` is P/E times P/B. `target_upside`,
+  `analyst_rating` (Yahoo's 1-5 mean, 1 strong buy) and `analysts` are the
+  analysts' figures from Yahoo, not StockWise's view.
+- **Annual statements** are the fiscal years `results --annual` reads (Yahoo,
+  about four years), the latest ended within 18 months and the years in a
+  row. `roce_min_3y` is the lowest ROCE of the last 3; `revenue_cagr_3y` and
+  `profit_cagr_3y` are the 3-year CAGRs of the `results --annual` CAGR row;
+  `revenue_up_years` and `profit_up_years` count the years in a row, to the
+  latest, that rose over the year before; `cfo_to_profit_3y` is operating
+  cash flow over net profit, each summed over 3 years.
+- **Piotroski F-score** (`piotroski`, 0-9): the nine signals of Piotroski
+  (2000) on the last two fiscal years: ROA above zero, operating cash flow
+  above zero, ROA up, cash flow above net profit, debt over assets down (no
+  debt in either year counts as down), current ratio up, no new shares (up to
+  0.5% more is allowed for employee options), gross margin up (the operating
+  margin of both years when gross profit is not reported for both) and asset
+  turnover up. Ratios use year-end total assets. The score is given only when
+  all nine signals have their data; otherwise the stock is counted as missing
+  `piotroski`.
+- **Altman Z** (`altman_z`): the 1968 model, `1.2 X1 + 1.4 X2 + 3.3 X3 + 0.6
+  X4 + 0.999 X5` (working capital, retained earnings, EBIT and revenue over
+  total assets; market cap over total liabilities). Above 2.99 is the safe
+  zone, below 1.81 distress. Only with all five ratios, and none for banks
+  and insurers.
+- **Earnings yield** (`earnings_yield`): EBIT of the latest fiscal year over
+  enterprise value (market cap plus total debt less cash). None for banks
+  and insurers, without debt or cash on the statements, or when the
+  statements are in another currency than the listing (nothing is
+  converted; the same holds for `altman_z`).
+
+**Rankings** (`--rank`, or the `magic-formula` and `quality-value` presets):
+each factor ranks the matches that have every factor (1 for the best value,
+equal values share the better rank), the ranks add up, and the lowest total
+comes first; equal totals share a place and keep market-cap order. Matches
+without a factor are left out of the ranking and counted. `magic-formula`
+(Greenblatt) adds the ranks of `earnings_yield` and `roce` (ROCE stands in
+for his return on capital); `quality-value` adds the ranks of `roce`, `roe`
+and `earnings_yield` (highest first) and `pb` (lowest first). `--rank`
+replaces `--sort`, works with queries, saved screens and the query presets,
+and the table gains a `#` column.
+
+Not offered, because StockWise has no data for them: relative-strength
+ranks (`high-rs`, CANSLIM), time-of-day volume, pocket pivots, Bollinger
+squeezes, 5-10 year statement histories, dividend history, streaks and cash
+cover, institutional or promoter holding trends, and an ETF screener (ETF
+expense ratios, assets and holdings are not in the data StockWise reads;
+`mf screen equity etf -s ter` ranks Indian ETFs by expense ratio).
 
 ## Funds & F&O
 
@@ -480,6 +660,8 @@ MF periods (`-p`) are `<n>mo`, `<n>y` or `max`, e.g. `6mo`, `3y`, `10y`. Expirie
 | `backtest <SYMBOL> [-s STRATEGY] [-P NAME=VALUE] [-p] [--json\|--csv]` | Backtest one stock after costs: net and gross return, buy & hold, CAGR, drawdown, Sharpe/Sortino, exposure, trades. Fills at the next bar's open. Strategies: `rsi` (default), `macd`, `sma`, `bb`, `vwap`, `mr`, or your own TOML file. Default `2y` |
 | `backtest portfolio <SYMBOLS...> [-s] [--weights equal\|inverse-vol\|0.5,0.3,...] [--rebalance none\|monthly\|quarterly] [--json\|--csv]` | One strategy across several stocks sharing the capital; combined equity curve and per-symbol contribution |
 | `backtest walkforward <SYMBOL> [-s] [--train 1y] [--test 3mo] [--json\|--csv]` (`wf`) | Tunes the strategy's `[grid]` on rolling train windows and reports only the unseen test windows, with an overfitting verdict. Default `5y` |
+| `backtest cpcv <SYMBOL> [-s] [--groups 6] [--test-groups 2] [--purge 5] [--embargo BARS] [--json\|--csv]` | Combinatorially purged cross-validation: cuts history into `--groups` groups, tunes the `[grid]` on every combination of all but `--test-groups` of them (dropping `--purge` bars before and `--embargo` bars, default 1%, after each test group), and reports the out-of-sample Sharpe of every split, P05/P50/P95 over the stitched out-of-sample paths, and the probability of backtest overfitting (PBO). `--csv` prints the splits. Default `5y`. See [backtesting.md](backtesting.md#purged-cross-validation-cpcv) |
+| `backtest --universe <INDEX> [-s] [-p] [--json\|--csv]` | Every member of an NSE index (`nifty50`, `nifty100`, `banknifty`, `nifty500`, ...) backtested alone with the whole capital, a summary across members (share profitable and beating buy and hold, median return and Sharpe), and all members as one equal-weight portfolio. `--csv` prints one row per member. Today's members: survivorship bias. See [backtesting.md](backtesting.md#universe-backtests) |
 | `backtest strategies [FILES...] [--json]` | List built-in and your own strategies, or check strategy files (exit 1 on errors) |
 | `sip <SYMBOL> <AMOUNT> [-p] [--json]` | Monthly SIP/DCA simulation with value-vs-invested chart and XIRR. Default `5y` |
 | `whatif <SYMBOL> <AMOUNT> <YYYY-MM-DD> [--json]` | What a lump sum on a past date is worth today |
@@ -501,6 +683,11 @@ MF periods (`-p`) are `<n>mo`, `<n>y` or `max`, e.g. `6mo`, `3y`, `10y`. Expirie
 | `sim challenge list` / `sim challenge start NAME` / `sim challenge status` / `sim challenge end` `[--json]` | Goal-based challenges with hard and soft rules over the running replay or your live paper sessions: `beat-the-index`, `steady-hands`, `position-limit`, `stop-loss`, `sip-discipline`, `crash-survivor`, or `file:PATH.toml` |
 | `sim profile [--json]` | Badges (earned and how to earn the rest), streaks, best score per scenario, recent runs |
 | `sim card [--svg FILE] [--text]` | Your last run as a text card, or a 640 × 360 SVG image — with the paper-trading disclaimer |
+| `sim deploy list [--json]` (`ls`) | Paper deployments made by `backtest --deploy-paper NAME`: strategy, symbols, status, start, live bars, closed trades and return. See [backtesting.md](backtesting.md#paper-deployment-and-drift) |
+| `sim deploy show NAME [--json]` | One deployment: the copied strategy and settings, its own paper account (equity, invested, costs), open positions, orders queued for the next open, recent fills, and any split or bonus restatement |
+| `sim deploy run [NAME] [--json]` | Fetch new daily bars and advance one deployment, or every active one, now (the worker does it after each close). Only bars whose session has closed are used; running twice over the same bars never fills twice |
+| `sim deploy stop NAME` / `sim deploy remove NAME [--yes]` | Stop trading a deployment (its paper account is kept for `show` and `drift`) / delete it after confirmation |
+| `sim drift NAME [--json]` | Live paper results vs the backtest: return against the backtest's bootstrap P05 equity cone, Sharpe, max drawdown, win rate and decision-to-fill slippage against P05–P95 ranges for the same number of bars (fixed seed). Verdict `OK`, `DEGRADED`, or not enough live data under 20 bars. **Paper only: no order ever reaches a broker** |
 | `report <intraday\|longterm\|portfolio\|SYMBOL>` | Educational AI notes (signals, risks, what to watch) via local Ollama or an opt-in cloud model — see [ai.md](ai.md) |
 
 Every `backtest` form also takes:
@@ -515,6 +702,10 @@ Every `backtest` form also takes:
 | `--fill` | `next-open` | `next-open` or `close` (fills at the signal bar's close — look-ahead) |
 | `--capital` | `100000` | Starting capital in the stock's currency |
 | `--json` / `--csv` | | Print the whole result as JSON, or the trades as CSV |
+| `--deploy-paper NAME` | | After the backtest, keep forward-testing the same strategy, settings and costs on paper as deployment `NAME` (`backtest SYMBOL` and `backtest portfolio`; TOML strategies). See `sim deploy` and `sim drift` |
+| `--cash-sweep PCT` | | Yearly interest on idle cash, compounded per calendar day (replaces the strategy's `[cash] yield_pct`). Shown as *Interest on Idle Cash* |
+| `--regime FILTER` | | Enter only while a condition holds at the close (repeatable; all must hold): `"CONDITION"` on the traded symbol, `"SYMBOL: CONDITION"` on another (`"^NSEI: close > sma(200)"`, `"^INDIAVIX: close < 25"`), or `"weekly: CONDITION"` on finished weekly bars. Exits are never blocked. Also `[regime]` in a strategy file; see [backtesting.md](backtesting.md#regime-filters) |
+| `--monte-carlo` | | Add P05/P50/P95 bands of final equity, CAGR and max drawdown from 2,000 resamplings of the daily returns and of the trades (fixed seed). `backtest SYMBOL`, `portfolio`, `walkforward` and `--universe` |
 
 Costs, fills, the metrics, walk-forward and the strategy file format are in
 [backtesting.md](backtesting.md).
@@ -529,7 +720,7 @@ Data lives in the directory shown by `stockwise doctor`.
 |---------|-------------|
 | `portfolio` / `portfolio show [--base inr\|usd] [--json\|--csv]` (`p`) | Holdings with live P&L, XIRR and allocation; mutual funds at AMFI's NAV and SGBs from NSE ([below](#mutual-funds-and-sgbs)); holdings without a price show N/A. Mixed INR/USD holdings are totalled in `--base` (default: the market's currency). An Action column shows each stock's [action](#actions) (`HOLD (med)`, `NO CALL`) |
 | `portfolio add <SYMBOL> <SHARES> <COST> [--date YYYY-MM-DD] [--currency CODE] [--charges AMT\|auto] [--force] [-m MARKET]` | Add a purchase as a new lot (default date: today). `--charges` records brokerage, taxes and fees paid, in total; `auto` estimates an NSE/BSE delivery buy's STT, stamp duty, exchange, SEBI and GST charges (not brokerage). `-m` picks the market for a bare ticker (`portfolio add VOD 300 70 -m uk` → `VOD.L`), and the confirmation names the market and its currency. `--currency INR` takes a price paid in another currency and converts it at that day's exchange rate (the pair's close on or before the purchase date) into the currency the instrument is quoted in; the rate used is printed, and the purchase is refused when Yahoo Finance gives no quote currency. A ticker Yahoo does not know is refused with "did you mean" names; `--force` saves it anyway (also on `watch add` and `alert add`). A mutual fund is `MF:<AMFI code>` or `MF:<ISIN>` (units and NAV per unit), kept as typed in every market |
-| `portfolio sell <SYMBOL> <SHARES> [PRICE] [--date YYYY-MM-DD] [--lots N,N] [--charges AMT\|auto] [--preview]` | Record a sale, oldest lots first (FIFO; an NSE/BSE share bought the same day goes first, as intraday). `--preview` shows the lots, tax and LTCG countdown and records nothing. `--charges` makes realized P&L net of the sale's costs (`auto` estimates them for an NSE/BSE delivery sell; not with `--preview`). Price defaults to the live price (a fund's latest NAV); a past `--date` needs a price. Refused while a split or bonus before the sale isn't applied to your lots. `--lots 3,1` sells from those lots (numbers from `portfolio lots`) in that order — specific identification for US and UK shares; Indian shares and funds always sell oldest first |
+| `portfolio sell <SYMBOL> <SHARES> [PRICE] [--date YYYY-MM-DD] [--lots N,N \| --lot-method fifo\|lifo\|hifo\|mintax] [--charges AMT\|auto] [--preview]` | Record a sale, oldest lots first (FIFO; an NSE/BSE share bought the same day goes first, as intraday). `--preview` shows the lots, tax and LTCG countdown and records nothing (with `--lots` or another method, also what FIFO would have added). `--lot-method` picks the lots where tax follows the lot sold (US shares; see [lot methods](#lot-methods)); the default is `lot_method` in the config, else FIFO. A UK or Canadian share's preview costs the sale at the pooled cost (see [below](#uk-and-canada-pooled-shares)). `--charges` makes realized P&L net of the sale's costs (`auto` estimates them for an NSE/BSE delivery sell; not with `--preview`). Price defaults to the live price (a fund's latest NAV); a past `--date` needs a price. Refused while a split or bonus before the sale isn't applied to your lots. `--lots 3,1` sells from those lots (numbers from `portfolio lots`) in that order — specific identification for US and UK shares; Indian shares and funds always sell oldest first |
 | `portfolio lots <SYMBOL> [--lot N [--date YYYY-MM-DD] [--qty Q] [--price P] \| --delete] [--undo-sale N] [--json]` | Lots, sales, dividends and XIRR of one holding, each numbered; `--json` prints the stored `{symbol, lots, sales, dividends}`. `--lot N` corrects a lot's date, quantity or price, or `--delete`s it without recording a sale; `--undo-sale N` drops sale N from the realised gains and puts its shares back as the lot they came from |
 | `portfolio restore [N]` | Lists the last five saved versions of the portfolio (`portfolio.json.1` is the newest), or brings version N back. The version it replaces becomes backup 1, so a restore can be undone |
 | `portfolio actions [SYMBOL] [--apply] [--undo] [--journal]` | Splits, reverse splits, bonuses, demergers and spin-offs (built-in table: Indian demergers, US spin-offs from Form 8937), cash for fractional merger shares, rights issues (reported only) and dividends since your purchases, including positions you have sold (from Yahoo; Indian bonus issues checked against NSE). Shows them; `--apply` adjusts lots, adds zero-cost lots for Indian bonus shares, adds lots of a demerged company at the official share of cost, records the cash for a merger fraction as a sale, records dividends, and is safe to repeat. Every `--apply` is journalled: `--journal` lists the entries, `--undo` takes back the newest |
@@ -551,13 +742,15 @@ Data lives in the directory shown by `stockwise doctor`.
 | `alert [list] [--json\|--csv]` / `alert add <SYMBOL> <CONDITION> <NUMBER> [--period N] [--on-close] [--cross] [--force]` / `alert check [--json\|--csv]` / `alert remove <N>` | Price and technical alerts — conditions below; `alert list` shows each condition in words |
 | `alert watch [--interval 60] [--once]` | Check alerts while their market is open and notify each trigger once (see [notifications](bots.md#notifications)). `--once` checks every alert once and exits, for cron |
 | `calendar [SYMBOLS...] [--days 30] [--holdings\|--watchlist] [--json\|--csv]` | Upcoming results, ex-dividend and dividend payment dates, splits and bonus issues for your holdings and watchlist (or the named symbols), sorted by date, with today and the next 7 days marked. See [the calendar](#results-and-corporate-calendar) |
-| `import <kite\|indmoney\|groww\|upstox\|cas\|csv> <FILE> [--replace] [--sheet NAME] [--account NAME] [--password PW]` | Import broker holdings, a lot list, a tradebook (CSV or `.xlsx`: one sheet is read, the first whose header fits, or `--sheet NAME`; Excel date cells included) or a CAS (casparser JSON/CSV); re-importing updates instead of doubling (see below and [brokers.md](brokers.md#importing-holdings)). `--account` names the demat account the file belongs to, so two accounts at one broker keep separate lots. `--password` opens a password-protected CAS PDF (needs casparser on `PATH`; else `STOCKWISE_CAS_PASSWORD` or a hidden prompt) |
+| `import <kite\|indmoney\|groww\|upstox\|cas\|csv\|equity-comp> <FILE> [--replace] [--sheet NAME] [--account NAME] [--password PW] [--format F]` | Import broker holdings, a lot list, a tradebook (CSV or `.xlsx`: one sheet is read, the first whose header fits, or `--sheet NAME`; Excel date cells included) or a CAS (casparser JSON/CSV); re-importing updates instead of doubling (see below and [brokers.md](brokers.md#importing-holdings)). `--account` names the demat account the file belongs to, so two accounts at one broker keep separate lots. `--password` opens a password-protected CAS PDF (needs casparser on `PATH`; else `STOCKWISE_CAS_PASSWORD` or a hidden prompt). `import equity-comp FILE --format F` is [`equity-comp import`](#equity-compensation) |
 | `export <portfolio\|watchlist>` | Write a CSV to the current directory |
 | `wealth` | Save today's portfolio value and show growth (run daily) |
+| `networth [--base CODE] [--as-of YYYY-MM-DD] [--offline] [--json]` | Net worth: your portfolios at live prices plus a hand-kept ledger of cash, deposits, retirement accounts, gold, property and loans, by asset class, with liquid net worth (see [below](#net-worth)) |
+| `equity-comp [--residence us\|in] [--offline] [--json]` / `equity-comp import <FILE> --format etrade\|schwab\|fidelity\|shareworks\|generic` / `equity-comp grant add <SYMBOL> <SHARES> --start YYYY-MM-DD` / `equity-comp employer <SYMBOL>` | RSU, ESPP and employer stock: grants and vests to come, the cost basis of every sale (FMV at vest; US ESPP qualifying or disqualifying), the $0 Form 1099-B basis flag, India's perquisite cost, and how much of the portfolio is your employer (see [below](#equity-compensation)) |
 | `rebalance [--inflow N [--with-sells]] [--raise N] [--cash-buffer N] [--drift N] [--min-trade N] [--brokerage N] [--fx-spread PCT] [--json]` (or `portfolio rebalance`) | Whole-share trades back to targets (or equal weight) whose cash balances: sells pay for buys, and what is left goes to the holdings furthest below target. `--inflow` invests new cash without selling (`--with-sells` adds it to a full rebalance); `--raise` sells only, to raise that much cash at the lowest tax; `--cash-buffer` keeps cash uninvested. Each sell shows its lots, STCG/LTCG and tax; each trade its costs (see [below](#rebalance)) |
-| `harvest [--carry-st N] [--carry-lt N] [--json\|--csv]` | Tax-loss and LTCG-exemption harvesting candidates, by FIFO sale in India and by lot in the US (see [below](#harvest)) |
-| `tax <in\|us\|uk> [--json\|--csv]` | Capital-gains estimate for the current tax year: realized sales and unrealized lots, each with its own holding period (see below) |
-| `tax export [in\|us] [--fy 2025-26] [--out FILE] [--json]` | Capital-gains schedule of a tax year's sales: an ITR Schedule CG / 112A CSV for India, a Form 8949 worksheet for the US (see [below](#tax-export)) |
+| `harvest [--carry-st N] [--carry-lt N] [--lot-method fifo\|lifo\|hifo\|mintax] [--json\|--csv]` | Tax-loss and LTCG-exemption harvesting candidates, by FIFO sale in India and by lot in the US; with `--lot-method` (or `lot_method` in the config) a US loss sale takes its lots in that method's order (see [below](#harvest)) |
+| `tax <in\|us\|uk\|ca> [--json\|--csv]` | Capital-gains estimate for the current tax year: realized sales and unrealized lots, each with its own holding period; for the UK and Canada, disposals matched under their pooling rules (see below) |
+| `tax export [in\|us\|uk\|ca] [--fy 2025-26] [--out FILE] [--json]` | Capital-gains schedule of a tax year's sales: an ITR Schedule CG / 112A CSV for India, a Form 8949 worksheet for the US, an SA108 worksheet for the UK, a Schedule 3 worksheet for Canada (see [below](#tax-export)) |
 | `tax export in [--schedule cg\|os\|fa\|form67] [--slab 30] [--withholding PCT] [--fy 2025-26] [--out FILE] [--json]` | India: Schedule OS (dividends and interest with TDS), Schedule FA Table A3 (foreign assets, calendar year) or Form 67 (foreign tax credit) instead of Schedule CG (see [below](#dividend-and-interest-income-schedule-os) and [Schedule FA](#foreign-assets-schedule-fa-and-form-67)) |
 | `tax export in --audit-pack DIR [--fy 2025-26]` | One workpaper CSV per rupee sale (lot, dates, cost, 31 Jan 2018 FMV, gain, rule applied), `summary.csv` and the Schedule CG CSV in `DIR`, written whole (see [below](#audit-pack)) |
 | `tax reconcile <FILE> [--broker zerodha\|groww\|upstox\|other] [--fy 2025-26] [--all-accounts] [--json\|--csv]` | Compare realised gains with a broker's tax P&L (CSV or `.xlsx`) sale by sale, with the likely reason for each difference and STCG/LTCG totals (see [below](#tax-reconcile)) |
@@ -576,7 +769,9 @@ Data lives in the directory shown by `stockwise doctor`.
 Every purchase is a lot: quantity, price, date and where it came from
 (`manual`, `import:kite`, `broker:angel`, ...). `portfolio sell` takes shares
 from the oldest lots first — FIFO, as Indian demat accounts and the IRS
-default work — and keeps each slice as a realized sale.
+default work — and keeps each slice as a realized sale. US shares can be sold
+by another [lot method](#lot-methods); the UK and Canada pool shares instead
+(see [below](#uk-and-canada-pooled-shares)).
 
 `tax` classifies every lot by its own purchase date (long-term after more than
 12 months for India and the US) and shows realized gains (sales this tax year)
@@ -670,6 +865,77 @@ applies:
   against another crypto gain) and no carry-forward. The 1% TDS under Sec. 194S
   on the sale value is shown so you can match it with Form 26AS.
 
+### Lot methods
+
+Where tax follows the lot sold (US shares: specific identification, Treas.
+Reg. § 1.1012-1(c)), `portfolio sell --lot-method`, `sell --preview` and
+`harvest` take the lots in one of these orders:
+
+| Method | Order |
+|---|---|
+| `fifo` | Oldest lots first (the default, and the IRS default when no lot is named) |
+| `lifo` | Newest lots first |
+| `hifo` | Highest cost per share first (purchase charges included), oldest first among equals |
+| `mintax` | Least tax per share first at the country's rates and holding periods: losses (a short-term loss before a long-term one), then gains, smallest tax first — so a long-term gain goes before a short-term gain of the same size |
+
+`--lots 3,1` names the lots by hand instead. `lot_method = "hifo"` in
+`config.toml` (or `STOCKWISE_LOT_METHOD`) makes a method the default; the flag
+wins. A sale is recorded with the lots the method picked (as `--lots` would),
+and the confirmation names them. Tell your broker which lots you sell (a
+standing instruction or at the sale), or its 1099-B will not match.
+`sell --preview` with another method prints what FIFO would have added and the
+difference.
+
+Indian shares and fund units are first-in, first-out by law (Income-tax Act
+s. 45(2A) for demat securities): `--lot-method` other than `fifo` is refused for
+them, and a configured method is set aside with a note. UK and Canadian shares
+are refused too: their tax pools identical shares at average cost, whichever lot
+the ledger takes (next section).
+
+### UK and Canada: pooled shares
+
+`tax uk` and `tax ca` do not match a sale to a lot. They rebuild every
+purchase and sale of each symbol from the ledger (open lots and recorded
+sales; splits recorded on them put every quantity in today's share count) and
+apply the country's rules. Shares are counted in millionths and money in pence
+or cents, so pooling is exact; a pool's cost is apportioned to a sale with one
+rounding to the penny or cent.
+
+**UK** (TCGA 1992 s. 104–106A; HMRC helpsheet HS284): a disposal is matched
+with shares bought **the same day**, then shares bought in **the 30 days after**
+(earliest first; an earlier disposal first), then the **Section 104 holding** at
+its average cost. All of one day's purchases count as one purchase and one
+day's sales as one disposal. Shares matched under the 30-day rule never join
+the holding. Gains and losses of the tax year (6 April to 5 April) net; the
+annual exempt amount is £3,000 from 2024-25 (£6,000 in 2023-24, £12,300 in
+2020-21 to 2022-23, back to 2016-17). Rates on shares: 10% / 20% (basic /
+higher) for disposals before 30 October 2024, 18% / 24% from that day. In
+2024-25 the gains are reported by period, and losses and the exempt amount go
+against the later (higher-rate) gains first. The estimate is at the higher
+rates, with the basic-rate figure beside it (which applies depends on your
+income). Years before 2016-17 are not modelled.
+
+**Canada** (Income Tax Act s. 38, 40(2)(g), 47, 53(1)(f), 54; CRA guide T4037):
+identical shares share one adjusted cost base (ACB): a purchase adds its cost
+and charges, a sale takes `ACB × shares sold / shares held`. A loss is
+**superficial** when the same shares are bought in the 30 days before or after
+the sale and still held 30 days after: CRA's proration denies (least of shares
+sold, shares bought in the 61 days, shares held at the end) ÷ shares sold of
+the loss, and the denied loss is added to the ACB (on the day the substitute
+shares were bought). Half of the net gain is taxable — the two-thirds rate
+proposed in Budget 2024 was cancelled on 21 March 2025 — and the estimate uses
+the top federal rate (33%), without provincial tax. A net loss is shown as the
+net capital loss (half) to carry over. On one day, purchases come before sales;
+trade dates are used (the CRA counts settlement dates).
+
+Both cover shares quoted in the country's currency only (pence-quoted London
+shares are converted to pounds); other currencies are listed and left out.
+Purchases in an ISA, SIPP, TFSA or RRSP, or by a spouse, are not seen (they can
+make a 30-day match or a superficial loss): keep sheltered accounts in another
+portfolio. `--json` gives `sales` (each with its `matches`: `same-day`,
+`30-day`, `section-104`), `realized`, `holdings` (pool cost, value, gain),
+`if_sold_today` and `pools`; `--csv` gives the holdings.
+
 ### Mutual funds and SGBs
 
 > **Guide:** [Import your trades](guide-portfolio.md#3-import-mutual-funds-from-a-cas) shows how to load a CAS.
@@ -739,7 +1005,11 @@ so only the losing lots are offered.
 
 For the US the row's `lots` names the lots sold, and the screen prints the
 command that records the sale exactly (`portfolio sell AAPL 8 --lots 2`), so the
-ledger books the same loss as the broker. For India a note says to buy back on
+ledger books the same loss as the broker. With `--lot-method` (or `lot_method`
+in the config) a US loss sale takes the lots in that [method's order](#lot-methods)
+instead, as India's FIFO sales do: only a loss that order reaches is offered,
+`lot_method` in `--json` names the method, and with `fifo` a losing lot behind
+gains shows in `fifo_blocked`. India refuses any method but `fifo`. For India a note says to buy back on
 the next trading day: a same-day sell and buy nets out as an intraday trade.
 
 The LTCG step-up row is the exact share count, oldest lots first and long-term
@@ -843,14 +1113,28 @@ stocks are checked (crypto such as `BTC-USD` is left out); row amounts are split
 in whole cents, so the rows add up to the Schedule D totals. Purchases in accounts StockWise does not know about (an
 IRA, a spouse's account) are not seen.
 
+`tax export uk` writes an SA108 worksheet: one line per disposal (one company,
+one day) with proceeds, allowable costs (the matched cost plus the costs of the
+sale) and the gain, a line per match under it (same day, 30-day with the
+purchase date, s104 pool), the year's totals (gains, losses, annual exempt
+amount used, taxable gain, tax at the higher and basic rates, loss to carry
+forward, and the taxable gain of each rate period) and the Section 104 holdings
+left. SA108 takes whole pounds. `tax export ca` writes a Schedule 3 worksheet:
+proceeds of disposition, ACB, outlays and expenses, gain or loss and the
+superficial loss denied, then the totals, the taxable capital gain (half), the
+net capital loss and each holding's ACB. Both read only local files and use the
+rules under [UK and Canada](#uk-and-canada-pooled-shares).
+
 ```bash
 stockwise tax export in --fy 2025-26 --out cg-2025-26.csv   # file + summary on screen
 stockwise tax export in --fy AY2026-27 > cg.csv            # same year, by assessment year
 stockwise tax export us --fy 2025 --json | jq '.summary'
+stockwise tax export uk --fy 2024-25 --out sa108-2024-25.csv
+stockwise tax export ca --fy 2025 --json | jq '.summary'
 ```
 
-`--fy` takes `2025-26`, `2025-2026` or `AY2026-27` (India) and `2025` (US);
-the default is the current tax year. Without `--out` the CSV (or `--json`)
+`--fy` takes `2025-26`, `2025-2026` or `AY2026-27` (India), `2025-26` (UK) and
+`2025` (US, Canada); the default is the current tax year. Without `--out` the CSV (or `--json`)
 goes to stdout. It is an **estimate — verify it with your broker's tax P&L**:
 it only knows sales StockWise recorded (`portfolio sell`, tradebook and CAS
 imports) at their recorded prices, without brokerage or STT. Shares bought on
@@ -1159,7 +1443,9 @@ findings in six lenses:
    profile's `max_stock_weight` (12% unless set), counting shares held through
    funds whose holdings are known; small and micro caps together above
    `max_smallcap_weight`; two funds sharing more than 35% of their holdings;
-   fewer than 5 effective bets (1 / HHI of the look-through weights).
+   fewer than 5 effective bets (1 / HHI of the look-through weights); and
+   employer stock (from [`equity-comp`](#equity-compensation)) at or above its
+   warning line (10% unless set), counting unvested shares at today's price.
 2. **Forensic and fundamental flags**: Piotroski F-Score of 3 or less (with
    at least 7 of 9 signals evaluated), Altman Z in the distress zone,
    operating cash flow below 0.7× net profit, promoter shares pledged, a
@@ -1193,7 +1479,10 @@ disclosures. It skips statements and Regular-plan costs. `--json` prints
 rule, severity, symbol, observed, exposure, at_stake, weight_pct, inspect,
 impact}], checks: [{rule, lens, clean}], clean, evaluated, skipped,
 disclaimer}`; `--csv` prints one row per finding in rank order. The MCP tool
-`portfolio_checkup` returns the JSON. Amounts are ranked in the base
+`portfolio_checkup` returns the JSON. Accounts recorded with
+[`continuity`](#family-continuity) that have no nominee or beneficiary
+registered are listed under "Family continuity" (JSON: `continuity`, left out
+when there are none; the MCP tool leaves it out). Amounts are ranked in the base
 currency: tax, fund and goal amounts are converted at today's rate, and a
 source without a rate is listed under "Not checked". A check only counts as
 run when its data was there: unknown cap tiers, funds without disclosed
@@ -1420,6 +1709,87 @@ the quantity is synced. See [brokers.md](brokers.md#importing-holdings).
 load: each holding becomes one lot dated when it was added, and the original
 file is kept once as `portfolio.json.bak`.
 
+### Net worth
+
+> **Guide:** [Track your net worth](guide-networth.md).
+
+Most money is not in listed shares. `networth` keeps a ledger of the rest
+(bank balances, deposits, retirement accounts, gold, property, loans) in
+`networth.json` next to `portfolio.json`, written atomically and readable only
+by you, and adds it to your portfolios. Nothing connects to a bank.
+
+| Command | Description |
+|---------|-------------|
+| `networth [--base CODE] [--as-of YYYY-MM-DD] [--offline] [--json]` | Gross assets, liabilities, net worth and liquid net worth in the base currency (`--base`, default the market's: INR, or USD with `-m us`), the split by asset class with each class's share of gross assets, each portfolio's value and every ledger item. Counts the default portfolio and every named one; the global `--portfolio NAME` counts only that one. Portfolios are at live prices as `portfolio` shows them; when prices can't be fetched (or with `--offline`) at cost basis, labelled. `--as-of` accrues the ledger to another date (past or future); portfolios and exchange rates stay today's. An item whose currency has no exchange rate into the base is listed under `unconverted` and left out of the totals |
+| `networth add <KIND> <NAME> <AMOUNT> [--currency CODE] [--rate PCT] [--compounding annual\|half-yearly\|quarterly\|monthly\|simple\|fy\|payout] [--start YYYY-MM-DD] [--maturity YYYY-MM-DD] [--notes TEXT]` | Add an item. `AMOUNT` is the balance on `--start` (default today) and takes Indian units (`4.5L`, `2cr`, `50k`, `1,20,000.50`); for an RD it is the monthly instalment. `--currency` defaults to the account's country (USD for a `401k`, GBP for an `isa`, INR for `ppf`) or the market's. `--rate` is the annual rate in percent; `--compounding` defaults to the kind's (quarterly for `fd` and `rd`, `fy` for `ppf`, `epf`, `vpf`). PPF matures by default 15 financial years after the year of `--start` and an SGB 8 years after it (2.5% coupon, paid out) |
+| `networth edit <ID> [--name TEXT] [--amount AMOUNT] [--currency CODE] [--rate PCT\|none] [--compounding ...] [--start YYYY-MM-DD] [--maturity YYYY-MM-DD\|none] [--notes TEXT]` | Change an item. A new `--amount` is taken as of today unless `--start` dates it, so interest already in it is not counted twice. `none` clears a rate or maturity; `--notes ""` clears the note |
+| `networth remove <ID>` (`rm`) | Remove an item; numbers are never reused |
+| `networth list [--json\|--csv]` | Every item with its number, terms and value today, in its own currency (works offline) |
+| `networth kinds [--json]` | The kinds below with their asset class, currency, default compounding and other accepted spellings |
+
+**Kinds and asset classes.** Cash & bank: `cash`, `bank`, `hysa`,
+`money-market`. Fixed income: `fd`, `rd`, `cd`, `t-bill`, `i-bond`, `gilt`,
+`nsi` (NS&I premium bonds), `gic`. Gold: `sgb`, `gold-physical`. Retirement &
+tax-advantaged: `epf`, `vpf`, `ppf`, `nps-tier1` (`nps`), `nps-tier2`, `401k`,
+`roth-401k`, `ira`, `roth-ira`, `hsa`, `isa`, `lisa`, `sipp`,
+`workplace-pension`, `rrsp`, `tfsa`, `fhsa`, `super`, `cpf`, `srs`, `nisa`,
+`ideco`. Real estate: `real-estate`. Other: `other`. Liabilities: `mortgage`,
+`personal-loan`, `education-loan`, `car-loan`, `margin`, `credit-card`,
+`other-liability`. Real assets and liabilities are carried at the amount you
+enter, take no rate, and are updated with `networth edit`.
+
+**Liquid net worth** is liquid assets less every liability. Liquid assets are
+your listed holdings, cash and bank (`cash`, `bank`, `hysa`, `money-market`),
+marketable or instant-access government paper (`t-bill`, `gilt`, `nsi`), the
+wrappers you can withdraw from freely (`isa`, `tfsa`, `nisa`, `nps-tier2`), and
+any item on or after its maturity. Deposits before maturity (`fd`, `rd`, `cd`,
+`gic`, `i-bond`, `sgb`), locked retirement accounts, gold you hold, property
+and other assets are not liquid.
+
+**Accrual.** Amounts are kept in paise or cents and interest is worked out in
+exact fixed-point arithmetic, rounded to the paisa or cent once per item.
+
+- `annual`, `half-yearly`, `quarterly`, `monthly`: each whole period from
+  `--start` compounds at the rate divided by the periods in a year; the part
+  period after the last one earns simple interest on its actual days ÷ 365 (the
+  Indian bank convention for FDs). Period ends count from `--start` (31 January
+  → 30 April → 31 July; 29 February → 28 February → … → 29 February).
+- `simple`: the amount × rate × actual days ÷ 365. A leap year's 366 days count
+  as 366/365 of a year.
+- `fy` (PPF, EPF, VPF): interest for each month on the balance, added to it
+  every 31 March. For PPF a month earns interest only when the money is in by
+  the 5th. Interest for completed months of the current financial year is
+  included before 31 March credits it.
+- `payout` (SGB coupons, gilts, payout FDs): interest is paid out; the value
+  stays at the amount.
+- An RD is one instalment a month from `--start`, each compounding from its own
+  date; none is paid on or after maturity.
+- Nothing accrues after maturity: the item is valued at maturity and flagged
+  `matured` until you edit or remove it.
+
+`networth --json` prints `{as_of, base_currency, gross_assets, liabilities,
+net_worth, liquid_assets, liquid_net_worth, by_class: [{class, label, value,
+allocation_percent, count}], portfolios: [{name, value, basis, holdings,
+left_out}], items: [{id, name, kind, class, liability, liquid, currency,
+amount, value, value_base, rate_percent, compounding, start, maturity, status,
+notes}], unconverted: [{id, name, currency, value, liability}], notes}`.
+`basis` is `live` or `cost`; `status` is `fixed`, `accruing`, `pays_out`,
+`matured` or `before_start`. `networth list --json` prints the `items` array
+(with `value_base` null).
+
+```bash
+stockwise networth add bank "SBI savings" 1.2L
+stockwise networth add fd "HDFC FD" 2L --rate 7.25 --maturity 2027-03-31
+stockwise networth add ppf "PPF SBI" 450000 --rate 7.1 --start 2026-04-01 --maturity 2031-04-01
+stockwise networth add 401k "Fidelity 401k" 85000
+stockwise networth add mortgage "Home loan" 45L
+stockwise networth
+stockwise networth --base usd --json
+stockwise networth --as-of 2027-03-31
+stockwise networth edit 2 --amount 2.1L --start 2026-10-01
+stockwise networth remove 5
+```
+
 ## Planning
 
 | Command | Description |
@@ -1456,6 +1826,144 @@ and lowers the SIP. In retirement the expense rises with inflation once a
 year and the corpus earns `--return-post` until it runs out at the end of the
 last year. Returns are assumptions, not promises.
 
+### Equity compensation
+
+> **Guide:** [RSUs, ESPP and employer stock](guide-equity-comp.md).
+
+`equity-comp` keeps the RSU vests, ESPP purchases and sales from your stock
+plan in `equity_comp.json` next to `portfolio.json` (per portfolio), works
+out the cost basis of every share, and turns the shares deposited into
+portfolio lots. Nothing connects to a broker: you import the export you
+download.
+
+| Command | Description |
+|---------|-------------|
+| `equity-comp [--residence us\|in] [--base CODE] [--offline] [--warn-pct PCT] [--high-pct PCT] [--json]` | The report: employer-stock concentration (share of the portfolio, of net worth when `networth` has items, and counting unvested shares at today's price, against `--warn-pct` (default 10) and `--high-pct` (default 20)); grants with vested and unvested shares; vests to come; RSU vests with the income at vest; ESPP purchases with their discount and the first day a sale qualifies; shares held with their basis, long-term date and ESPP qualifying countdown; and every sale with its adjusted basis, ordinary income, gain, term, ESPP disposition and any Form 1099-B basis flag. `--residence` picks whose rules apply (default `[profile] residence`, else the market's); `in` adds the perquisite and the cost and gain in rupees. `--offline` uses stored prices and no reference exchange rates |
+| `equity-comp import <FILE> --format etrade\|schwab\|fidelity\|shareworks\|generic [--account NAME] [--symbol TICKER] [--sheet NAME] [--espp-discount PCT] [--replace] [--no-lots] [--residence us\|in]` | Read a stock-plan export (CSV, or every tab of an `.xlsx` workbook; `--sheet` reads one). Rows missing the value at vest or purchase are listed with the reason and not imported; nothing is imported at a zero basis. Importing the same file again adds nothing. Then the shares deposited become portfolio lots in `--account` (default the format's name, e.g. `etrade`) at their FMV and date, and the sales are recorded against them (sell-to-cover sales are not portfolio sales: those shares never reached the account). Lots of the same symbol in that account from elsewhere stop the rebuild unless `--replace`; `--no-lots` records the events only. `--symbol` names the ticker for files without one (Shareworks reports). `--espp-discount` fills the plan discount for purchases whose file lacks it (needed for a qualifying disposition) |
+| `equity-comp employer <SYMBOL> [--warn-pct PCT] [--high-pct PCT]` | Name your employer's ticker (needed when more than one is recorded) and save the concentration thresholds |
+| `equity-comp grant add <SYMBOL> <SHARES> --start YYYY-MM-DD [--months 48] [--every 3] [--cliff 0] [--id NAME]` | Enter an RSU grant by hand: equal parts in whole shares (the last takes the remainder) every `--every` months over `--months` from `--start`; the parts before `--cliff` months vest together on it. Only vest dates after today are kept, as the unvested schedule |
+| `equity-comp grant remove <ID>` (`rm`) | Remove a grant entered by hand and its vests to come |
+| `equity-comp grant list [--json]` | Grants with shares granted, vested and still to vest, and the next vest |
+
+**Rules.** An RSU share's basis is its fair market value (FMV) on the vest
+date, which was taxed as wages (US) or as a perquisite (India, Sec.
+17(2)(vi); the cost of acquisition under Sec. 49(2AA)). A US ESPP sale more
+than 2 years after the offering date and more than 1 year after the purchase
+is a qualifying disposition: ordinary income is the lesser of the discount at
+the offering date (Form 3922 box 3 less box 8, or the offering FMV less the
+plan discount) and the actual gain, never below zero. Any other sale is
+disqualifying: ordinary income is the FMV at purchase less the price paid,
+even at a loss. The adjusted basis is the price paid plus that income (IRS
+Publication 525). Form 1099-B often shows $0 or only the price paid as the
+basis; a sale whose reported basis is more than $1 below the adjusted basis is
+flagged with both, for Form 8949 adjustment code B. In India the shares are
+not listed on an Indian exchange, so a gain is long-term after 24 months;
+rupee amounts use the rate in the file (`inr_rate`, the employer's) or the ECB
+reference rate for the day, which is close to but not the SBI TT buying rate
+the rules ask for.
+
+**Formats.** `generic` is StockWise's own CSV (columns in the
+[guide](guide-equity-comp.md#the-generic-csv)). `etrade` reads the Benefit
+History workbook (ESPP and Restricted Stock tabs) and the Gains & Losses
+"Download Expanded" file; `schwab` the Equity Award Center transactions CSV;
+`fidelity` a NetBenefits stock-plan transaction history; `shareworks` the
+releases, ESPP purchase and sales reports. The broker layouts follow public
+descriptions of those exports and open-source parsers of them, not files
+checked by StockWise: they are best effort, a file without the expected
+columns is refused with the missing column names, and the generic CSV always
+works. JSON shapes: `equity-comp --json` has `residence`, `as_of`, `employer`,
+`grants`, `upcoming`, `vests`, `purchases`, `holdings`, `realized` (amounts in
+major units; shares and prices as exact decimal strings), `concentration`,
+`notes` and `disclaimer`.
+
+### Family continuity
+
+> **Guide:** [Prepare a family continuity dossier](guide-continuity.md).
+
+`stockwise continuity` records where each account is held, whether a nominee
+or beneficiary is registered, and who the family should call, then writes a
+printable dossier so a spouse, family member or executor can find every
+account and restore the encrypted [backup](#backups). It runs offline from
+local files and never holds a secret.
+
+| Command | Description |
+|---------|-------------|
+| `continuity add NAME --institution TEXT [--account-id ID] [--jurisdiction CODE] [--wrapper TYPE] [--nominee yes\|no] [--notes TEXT] [--link-portfolio NAME] [--lot-account KEY]` | Record an account. `NAME` is a short name (`zerodha`, `vanguard-ira`). `--account-id` keeps only the last 4 digits (`••••5678`). `--wrapper` is the account type (demat, brokerage, ira, 401k, isa, sipp, nps, ppf, epf, bank). `--nominee` defaults to `no`, so an account counts as unprotected until you say otherwise. `--link-portfolio` names the StockWise portfolio the account holds (`default` or a named one); `--lot-account` narrows that to the lots saved under one broker account (`zerodha`, `groww`), for a portfolio that spans brokers |
+| `continuity edit NAME [same flags] [--institution TEXT] [--unlink-portfolio]` | Change an account; an empty value (`--notes ""`) clears a field |
+| `continuity remove NAME` | Delete an account's record |
+| `continuity list [--json]` | The recorded accounts: institution, masked id, jurisdiction, type, nominee, linked portfolio, notes |
+| `continuity household [--executor TEXT] [--tax-adviser TEXT] [--backup-location TEXT] [--passphrase-location TEXT]` | The executor or trusted person, the tax adviser or CA, where the `.swbak` backups are kept and where the passphrase is kept (never the passphrase). Without flags, shows them |
+| `continuity check [--json]` | Red flags and gaps (below). Exits 1 when a red flag is raised |
+| `continuity export [--output PATH] [--format md\|html] [--redact-amounts] [--force]` | Write the dossier (below). Default file `stockwise-dossier-YYYY-MM-DD.md`; `--output -` prints it |
+
+```bash
+stockwise continuity add zerodha --institution "Zerodha" --account-id 1208160012345678 --jurisdiction IN --wrapper demat --nominee yes --link-portfolio default --lot-account zerodha
+stockwise continuity add vested --institution "Vested (DriveWealth)" --jurisdiction US --wrapper brokerage --nominee no --link-portfolio us
+stockwise continuity household --executor "Asha Rao, +91 98200 00000" --backup-location "Google Drive > Family > StockWise"
+stockwise continuity check
+stockwise continuity export --output dossier.html --redact-amounts
+```
+
+**What is stored**: `continuity.json` in the data directory, written
+atomically and owner-only like the other data files, and included in
+[backups](#backups). An account number given to `--account-id` is cut to its
+last 4 digits before it is saved. Free text (`--institution`, `--notes`, the
+household fields) is refused when it looks like a secret: `password: ...`,
+`PIN = ...`, `token: ...` and similar, an environment variable assignment
+(`NAME_KEY=value`), a well-known key or token prefix (`sk-`, `ghp_`, a JWT), or
+a long random-looking string. It is also refused when it holds a number of 9 or
+more digits (an account, card or ID number); write phone numbers with their
+country code (`+91 98765 43210`), which are allowed. A file edited by hand goes
+through the same filter when it is shown or exported: a secret becomes
+`[removed: ...]` and long numbers keep their last 4 digits.
+
+**`check`** reports, in `doctor` style (`✓` ok, `!` warning, `✗` red flag):
+
+- each account with **no nominee or beneficiary registered** (a red flag);
+- each portfolio with holdings that **no account covers**: every lot belongs
+  to the account that links its portfolio and lot account, else to the one
+  that links the whole portfolio; the rest are listed with the `add` command
+  that covers them (a warning), and an account linking a portfolio that has no
+  file is a warning too;
+- **US estate-tax exposure**: US-situated shares (bare US tickers such as
+  `AAPL`, `BRK-B` or `VOO`, in any portfolio) worth **more than USD 60,000**,
+  the exemption for non-US persons under IRC 2101–2108. At exactly 60,000
+  nothing is flagged. The residence comes from `[profile] residence`
+  (`stockwise profile set --residence in`): `in` or `uk` above the threshold is
+  a red flag (the estate may need to file Form 706-NA), `us` is a note (the
+  threshold is for non-US persons), and with no residence set the check asks
+  for it instead of guessing. ADRs of non-US companies and US-listed funds
+  domiciled abroad may not count, and a treaty (US-UK, for one) can change the
+  threshold;
+- household fields not recorded yet (notes, not problems).
+
+Values come from the last prices cached on this computer (stored daily closes,
+market snapshots and fund NAVs), else from cost; nothing is fetched. `--json`
+prints `{ok, problems, accounts, checks: [{rule, status, subject, detail,
+fix}], us_estate: {residence, applies, us_situs_usd, threshold_usd, exceeds,
+holdings: [{portfolio, symbol, value_usd, priced_on}], valued_at_cost},
+disclaimer}`, where `status` is `ok`, `info`, `warn` or `fail`; `ok` is false
+when any check failed. Red flags exit 1 after the report (on stdout), like
+`doctor`. `portfolio checkup` lists the same nominee red flags under "Family
+continuity" (JSON: `continuity`, an array of lines, left out when empty).
+
+**`export`** writes a self-contained dossier: who to contact (executor, tax
+adviser, where the backup and the passphrase are kept), each account with its
+institution, masked id, jurisdiction, type, nominee status and claim notes,
+the approximate allocation of each account and of everything by currency and
+asset class (shares, ETFs, mutual funds, gold bonds, crypto; amounts in
+different currencies are never converted or added up), the check's red flags,
+and step-by-step instructions for `backup restore` (install, find the file and
+the passphrase, `--dry-run`, restore, what the backup never holds). `--format`
+picks Markdown or a printable HTML page with inline styles and no scripts or
+external files; without it the `--output` extension decides (`.html`, `.htm`),
+else Markdown. `--redact-amounts` leaves out costs and values and keeps each
+class's share of its currency and the holding counts. The file is written
+atomically and owner-only (0600). It replaces an earlier dossier, but not
+another file unless you pass `--force`. The dossier is built only from
+`continuity.json` and the portfolio files: it never reads broker files,
+notification secrets in `config.toml`, API keys or the environment.
+
 ## AI assistants
 
 > **Guide:** [Use StockWise from Claude, Gemini, Codex or Cursor](guide-mcp.md).
@@ -1473,7 +1981,7 @@ a price level. See [ai.md](ai.md).
 | Command | Description |
 |---------|-------------|
 | `ask [QUESTION] [-i, --interactive] [-c, --continue \| --resume ID] [--sessions] [--playbook checkup\|tax-season\|earnings] [--auto] [--verbose] [--max-steps 6] [--max-tokens 100000] [--json]` | Ask in plain English; the configured model (local Ollama by default, or the cloud provider in `STOCKWISE_AI_PROVIDER`) calls the tools and answers, knowing your investor profile. Needs a model with tool calling. `-i` keeps asking until `exit`; `-c` carries on the newest saved conversation, `--resume ID` a given one, `--sessions` lists them (the newest 50, in `cache.db`). `--playbook` runs a prepared task. `--auto` lets the model change your watchlist, alerts, goals, targets, notes and profile (undo with `undo`). `--verbose` prints each tool call on stderr; `--json` prints the transcript (answer, tool calls with arguments, token usage, conversation id). The last request runs without tools, so the model must answer. Educational, not financial advice |
-| `mcp [--http ADDR] [--allow-remote] [--allow-orders] [--allow-writes] [--allow-portfolio] [--list-tools]` | [Model Context Protocol](https://modelcontextprotocol.io) server for Claude, Codex, Gemini, Antigravity, Cursor, VS Code and other assistants: 71 tools that read, seven resources (portfolio, watchlist, alerts, profile, latest picks, track record, methodology) plus a quote template, and twelve prompts. Stdio by default; `--http 127.0.0.1:8788` serves Streamable HTTP at `/mcp` (other addresses need `--allow-remote` and `STOCKWISE_API_TOKEN`). `--allow-writes` adds 11 workspace tools (watchlist, alerts, goals, targets, notes, profile and profile onboarding); `--allow-portfolio` also adds `portfolio_add` and `portfolio_sell`, which record lots. Each change is journalled for `undo`; neither works with `--allow-remote`. `--allow-orders` adds a dry-run `order_preview` that returns the `stockwise trade` command for you to run — it never places orders. `--list-tools` prints the tools and their input schemas as JSON. Cargo feature `mcp` (on by default) |
+| `mcp [--http ADDR] [--allow-remote] [--allow-orders] [--allow-writes] [--allow-portfolio] [--list-tools]` | [Model Context Protocol](https://modelcontextprotocol.io) server for Claude, Codex, Gemini, Antigravity, Cursor, VS Code and other assistants: 72 tools that read, seven resources (portfolio, watchlist, alerts, profile, latest picks, track record, methodology) plus a quote template, and twelve prompts. Stdio by default; `--http 127.0.0.1:8788` serves Streamable HTTP at `/mcp` (other addresses need `--allow-remote` and `STOCKWISE_API_TOKEN`). `--allow-writes` adds 11 workspace tools (watchlist, alerts, goals, targets, notes, profile and profile onboarding); `--allow-portfolio` also adds `portfolio_add` and `portfolio_sell`, which record lots. Each change is journalled for `undo`; neither works with `--allow-remote`. `--allow-orders` adds a dry-run `order_preview` that returns the `stockwise trade` command for you to run — it never places orders. `--list-tools` prints the tools and their input schemas as JSON. Cargo feature `mcp` (on by default) |
 | `connect [APP...] [--all] [--list] [--remove] [--allow-writes] [--allow-portfolio] [--no-skill] [--dry-run] [--json]` | Add the MCP server to AI apps: Claude Desktop and Code, Cursor, Windsurf, VS Code, Cline, Gemini CLI, Antigravity, Codex, Zed, LM Studio and opencode (Goose and Continue get lines to paste). With no app named, every app found on this computer. Only the `stockwise` entry changes and each config is backed up to `<file>.stockwise.bak`; the agent skill is installed for Claude Code and Antigravity. `--remove` takes it out again |
 | `undo [ID] [--list] [--force] [--json]` | Reverse a change an assistant made (`mcp --allow-writes`, `ask --auto`): the newest by default, or change `ID`. `--list` shows the journal. It refuses when a later change or your own edit touched the same file; `--force` undoes anyway |
 
@@ -1636,7 +2144,9 @@ stockwise backup export nightly.swbak --passphrase-fd 3 3< ~/.config/stockwise/b
 
 **What is in it**: from the data directory (`STOCKWISE_HOME`),
 `portfolio.json`, every named portfolio (`portfolios/*.json`) and wealth
-history, `goals.json`, `watchlist.json`, `alerts.json`, `notes.json`, the
+history, `goals.json`, the net-worth ledger (`networth.json`), `watchlist.json`,
+`alerts.json`, `notes.json`, the [continuity](#family-continuity) accounts
+(`continuity.json`), the
 undo log (`audit.json`) and the practice files (`sim_*.json`), plus
 `config.toml`. **Left out**: caches (`cache.db*`, `cache/`, `*_cache.json`),
 lock and temp files, rotating backups (`portfolio.json.1`..`.5`, `*.bak`),
@@ -1725,7 +2235,11 @@ stockwise mf screen flexi cap -s ter --json | jq '.[] | {name, ter, return_3y}'
   or a CSV header with no rows.
 - Keys are stable `snake_case`. The exceptions are `quote --json` and
   `search --json`, which pass Yahoo's own fields through (camelCase, unchanged
-  since 0.3); their `--csv` uses snake_case columns.
+  since 0.3); their `--csv` uses snake_case columns. The `quote` object inside
+  `analyze --json` and `deep --json` is the same Yahoo quote. Values are
+  `snake_case` words too, except the scorecard's `rating` (`VeryStrong`,
+  `Moderate`, `Weak`) and `zone` (`Safe`, `Grey`, `Distress`), the action
+  `kind` (`BUY`, `NO_CALL`, ...) and the option sentiments (`Bullish`).
 - A value that isn't available is `null` in JSON and an empty cell in CSV —
   never `0`. A holding without a live price keeps its row but is left out of
   totals and listed in `unpriced`.
@@ -1734,8 +2248,10 @@ stockwise mf screen flexi cap -s ter --json | jq '.[] | {name, ter, return_3y}'
   one also appears as its `_percent` twin right after it (`weight_pct` and
   `weight_percent`); use the `_percent` name in new scripts, as the `_pct`
   names go in 1.0. `dividend_yield`
-  in `quote`, `compare` and `screen` is a fraction as Yahoo reports it (`0.012`
-  = 1.2%). Prices are as Yahoo returns them; derived money values are rounded
+  in `quote`, `compare` and preset `screen` rows is a fraction as Yahoo reports
+  it (`0.012` = 1.2%); a query `screen` row gives every field in its
+  `screen --fields` unit, so its `dividend_yield` is in percent (`1.2`).
+  Prices are as Yahoo returns them; derived money values are rounded
   to 2 decimals, indicators to 4.
 - Dates are `YYYY-MM-DD`; `history` bar times are RFC 3339 in UTC.
 - CSV follows RFC 4180 quoting (fields with a comma, quote or newline are
@@ -1789,7 +2305,9 @@ stockwise mf screen flexi cap -s ter --json | jq '.[] | {name, ter, return_3y}'
 | `returns` | `{symbol, currency, price, returns: [{period, label, start_price, end_price, return_percent, annualized_percent, growth_of_100000}]}` — `annualized_percent` is `null` for spans under a year | period |
 | `movers` | `{gainers: [row], losers: [row]}`, row = `{side, rank, symbol, price, change_percent, volume, currency, cap_tier}` | stock, gainers then losers |
 | `sectors` | `[{sector, symbol, price, change_percent, currency}]`, best first | sector |
-| `screen` | `[{symbol, name, price, change_percent, pe, market_cap, dividend_yield, currency, cap_tier}]` | match |
+| `screen` (classic preset) | `[{symbol, name, price, change_percent, pe, market_cap, dividend_yield, currency, cap_tier}]` | match |
+| `screen` (query, query preset or saved screen) | `[{symbol, name, currency, cap_tier, market_cap, price, day_change, pe, forward_pe, pb, mcap, dividend_yield, eps, forward_eps_growth, from_52w_high, from_52w_low, above_50dma, above_200dma, volume, avg_volume, roe, debt_to_equity, profit_margin, revenue_growth, earnings_growth, current_ratio, beta, rsi, change_52w, roce, rel_volume, gap, dma50_to_dma200, payout_ratio, peg, pe_pb, target_upside, analyst_rating, analysts, golden_cross, death_cross, nr7, inside_bar, dma200_change_1m, max_drawdown_1y, roce_min_3y, revenue_cagr_3y, profit_cagr_3y, revenue_up_years, profit_up_years, cfo_to_profit_3y, piotroski, altman_z, earnings_yield}]` — each field in its `screen --fields` unit (percent, ₹ crore or millions for `mcap`, a ratio for `debt_to_equity`), `null` when the stock lacks it or the screen did not fetch it; how many stocks were left out for missing data goes to stderr. A ranked screen (`--rank`, `magic-formula`, `quality-value`) starts each row with `rank` (1 is first; equal totals share it), `rank_score` (the sum of the factor ranks) and `framework` | match |
+| `screen --fields` | `[{name, kind, unit, source, description, aliases}]` — `kind` is `number` or `flag`; `source` is `quote`, `fundamentals`, `history` or `annual` | field |
 | `dividends` | `{symbol, currency, price, pays_dividend, dividend_yield_percent, annual_dividend_per_share, income: [{invested, shares, annual_income, monthly_income}], drip: [{year, shares, growth_percent}]}` | — |
 | `backtest` | `{symbol, currency, strategy, period, interval, bars, start, end, fill, capital, start_value, end_value, total_return_percent, cagr_percent, max_drawdown_percent, sharpe, sortino, exposure_percent, trade_count, win_rate_percent, avg_win_percent, avg_loss_percent, profit_factor, costs_paid, gross_return_percent, buy_hold_return_percent, alpha_percent, skipped_entries, costs, cost_model, rules, trades: [trade], equity: [{date, value}]}` — returns are after costs except `gross_return_percent`; `portfolio` and `walkforward` shapes are in [backtesting.md](backtesting.md#json-output). trade = `{symbol, entry_date, exit_date, qty, entry_price, exit_price, gross_pnl, costs, net_pnl, pnl_percent, bars_held, exit_reason}` | trade (every form) |
 | `sip` | `{symbol, currency, period, interval, monthly_amount, months, total_invested, final_value, profit, total_return_percent, xirr_percent, total_units, avg_cost, current_price}` | — |
@@ -1804,10 +2322,14 @@ stockwise mf screen flexi cap -s ter --json | jq '.[] | {name, ter, return_3y}'
 | `portfolio xray` | `{portfolio_name, base_currency, total_value, effective_holdings: [{symbol, name, direct_value, direct_weight_pct, fund_value, fund_weight_pct, total_value, effective_weight_pct, is_concentrated, via_funds: [{fund_symbol, value, weight_in_fund_pct, effective_weight_pct}]}], concentrations_above_10pct: [effective_holding], market_cap_breakdown: {large_cap_value, large_cap_pct, mid_cap_value, mid_cap_pct, small_cap_value, small_cap_pct, unclassified_value, unclassified_pct}, sector_allocation: [{sector, value, weight_pct}], asset_class_split: {equity_value, equity_pct, debt_value, debt_pct, commodity_value, commodity_pct, cash_value, cash_pct}, funds_analyzed: [{symbol, name, look_through_available, holdings_count, coverage_pct}]}` | effective holding |
 | `tax export` | `{country, tax_year, period_start, period_end, currency, disclaimer, sales: [sale], summary, other_currency: [symbol], virtual_digital_assets: [symbol], intraday_sales, intraday_gain, other_rules: [symbol], notes: [text]}` (`virtual_digital_assets`, `intraday_sales`, `intraday_gain` and `other_rules` for India only) — India: sale = `{section, term, isin, scrip, symbol, quantity, sale_date, sale_price, sale_value, purchase_date, purchase_price, cost, actual_cost, fmv_31_jan_2018, holding_days, gain, grandfathered, purchase_date_estimated}`, summary = `{stcg_111a_sale_value, stcg_111a_cost, stcg_gains, stcg_losses, ltcg_112a_sale_value, ltcg_112a_cost, ltcg_gains, ltcg_losses, st_loss_set_off_against_ltcg, taxable_stcg, ltcg_after_set_off, ltcg_exemption, taxable_ltcg, taxable_stcg_before_23_jul_2024, taxable_ltcg_before_23_jul_2024, stcg_tax, ltcg_tax, cess, total_tax, st_loss_carried_forward, lt_loss_carried_forward}`; US: sale = `{part, description, symbol, quantity, date_acquired, date_sold, proceeds, cost_basis, code, adjustment, gain_or_loss, date_acquired_estimated, holding_days_added}` (`code` is `W` for a wash sale, `adjustment` the disallowed loss, `holding_days_added` the days carried over from washed shares), summary = `{short_term_proceeds, short_term_cost, short_term_adjustment, short_term_gain, long_term_proceeds, long_term_cost, long_term_adjustment, long_term_gain, net_gain, taxable_short_term, taxable_long_term, loss_deductible_this_year, loss_carryover, short_term_tax, long_term_tax, total_tax}`, and after `summary` the US adds `wash_sales: [{sale, part, symbol, sell_date, qty, loss, replacement_qty, disallowed, replacements: [{date, date_estimated, qty, basis_added, days_added, sale}]}]` (`sale` is the index in the portfolio's realized sales and `part` the row of that sale; a replacement's `sale` is null while it is still held) | — (the CSV is the schedule itself, see [Tax export](#tax-export)) |
 | `harvest` | `{country, currency, total_st_loss_harvestable, total_lt_loss_harvestable, estimated_loss_tax_saved, ltcg_exemption_limit, ltcg_exemption_remaining, loss_candidates: [row], gain_harvest_candidates: [row], fifo_blocked: [{symbol, shares_to_sell, net_result, lot_loss}], unpriced: [symbol], other_rules: [{symbol, reason}], other_currency: [symbol], carried_forward: {short_term, long_term}, tax_free_gain_room, notes: [string]}`, row = `{symbol, shares, avg_cost, price, pnl, pnl_pct, st_pnl, lt_pnl, estimated_tax_saved, harvest_type, recent_buy, wash_sale_window_end, lots}` — `harvest_type` is `tax_loss` or `ltcg_exemption_step_up`; `recent_buy` and `wash_sale_window_end` are set for US loss candidates only (see [harvest](#harvest)); for India `shares`, `st_pnl` and `lt_pnl` describe the whole FIFO sale that reaches the losing lot; `fifo_blocked` holdings would book a net gain (`net_result` > 0) if sold up to the losing lot, so they are not offered as losses; `lots` is set when a US loss sells other lots than the oldest (record it with `portfolio sell --lots`); a step-up row's `shares` is the exact count whose gain fits `tax_free_gain_room`; `other_currency` and `other_rules` holdings are left out | row |
-| `rebalance` | `{total_value, projected_value, currency, inflow, drift_tolerance, mode, raise, cash_buffer, sell_proceeds, buy_cost, costs, net_cash, cash_left, tax: {st_gain, lt_gain, tax, fifo_tax, saved_vs_fifo, untaxed_gain}, excluded: [symbol], max_stock_weight, warnings: [string], items: [{symbol, current_value, current_pct, target_pct, projected_value, projected_pct, price, diff_value, diff_shares, action_type, action_display, is_fund, is_etf, held, asset_class, sector, lots: [{lot_no, qty, bought, unit_cost, gain, long_term, long_term_on}], st_gain, lt_gain, tax, costs: {stt, stamp, exchange, brokerage, dp, fx_spread, total}, record, notes}]}` — `mode` is `rebalance`, `buy_only` or `raise`; `action_type` is `buy`, `sell` or `ok`; `diff_value` is negative for sells; with `--inflow` alone nothing is sold; empty and zero fields are left out | item |
+| `rebalance` / `portfolio rebalance` | `{total_value, projected_value, currency, inflow, drift_tolerance, mode, raise, cash_buffer, sell_proceeds, buy_cost, costs, net_cash, cash_left, tax: {st_gain, lt_gain, tax, fifo_tax, saved_vs_fifo, untaxed_gain}, excluded: [symbol], max_stock_weight, warnings: [string], items: [{symbol, current_value, current_pct, target_pct, projected_value, projected_pct, price, diff_value, diff_shares, action_type, action_display, is_fund, is_etf, held, asset_class, sector, lots: [{lot_no, qty, bought, unit_cost, gain, long_term, long_term_on}], st_gain, lt_gain, tax, costs: {stt, stamp, exchange, brokerage, dp, fx_spread, total}, record, notes}]}` — `mode` is `rebalance`, `buy_only` or `raise`; `action_type` is `buy`, `sell` or `ok`; `diff_value` is negative for sells; with `--inflow` alone nothing is sold; empty and zero fields are left out | item |
 | `portfolio target drift` | `{currency, total_value, absolute_band_pct, relative_band_pct, rows: [{key, kind, current_pct, target_pct, drift_pct, relative_drift_pct, band_pct, status}], warnings, excluded}` — `kind` is `symbol`, `sector`, `asset_class` or `untargeted`; `status` is `ok`, `over` or `under` | — |
-| `verdict` | `{symbol, name, price, currency, overall_score, data_coverage, pillar_bands: {strong, moderate, weak, no_data}, pillars: [{name, score, weight, band, inputs_present, inputs_possible, summary}], note, bull_points: [text], bear_points: [text], next_catalyst, warnings: [text], disclaimer}` — `score` and `overall_score` are 0–100 and `null` when there is no data (then `band` is `no_data` and the pillar is left out of the composite); `band` is `strong` (65+), `moderate` (45–64), `weak` or `no_data`; `weight` is a share of 1; `data_coverage` is the share of input data present, in percent; `note` says why there is no composite | — |
-| `score` / `scorecard` | `{symbol, name, currency, price, market_cap, sector, industry, piotroski: {score, max_score, evaluated, rating, rating_label, profitability_score, leverage_score, efficiency_score, criteria: [{id, category, name, formula, formatted_value, passed, points, explanation, evaluated}]}, altman: {z_score, zone, zone_label, formula_str, is_financial, note, missing_factors, components, z_double_prime, z_double_prime_zone, z_double_prime_components, z_double_prime_formula_str}, evaluation_date}` — `evaluated` counts the signals that had data (`score` out of `evaluated`, not always out of 9); `rating` is `null` unless all nine ran; `z_score` is `null` with the missing ratios in `missing_factors` | — |
+| `verdict` | `{symbol, name, price, currency, overall_score, action_score?, data_coverage, pillar_bands: {strong, moderate, weak, no_data}, pillars: [{name, score, weight, band, inputs_present, inputs_possible, summary}], note, bull_points: [text], bear_points: [text], next_catalyst, warnings: [text], profile_notes?: [text], meta, action, disclaimer}`, meta = `{sources: [text], as_of?, history_as_of?, missing: [text], warnings: [text], coverage, field_sources?: {FIELD: source}}` — `score` and `overall_score` are 0–100 and `null` when there is no data (then `band` is `no_data` and the pillar is left out of the composite); `band` is `strong` (65+), `moderate` (45–64), `weak` or `no_data`; `weight` is a share of 1; `data_coverage` and `meta.coverage` are the share of input data present, in percent; `note` says why there is no composite; `action_score` is the composite at the documented fixed weights, on the last completed session, that the `action` is decided from (your profile may re-weight `overall_score`, never the action); `profile_notes` are your profile's guardrail notes; `action` is the object described above the table; keys marked `?` are left out when empty | — |
+| `insights` | `{symbol, name, price, currency, shareholding: [{date, promoter, fii, dii, mf, retail, pledged}], insights: [{impact, category, title, description, metric, importance}]}` — `shareholding` is the quarterly pattern in percent, oldest first (Indian stocks; `[]` elsewhere), `pledged` is a flag; `impact` is `positive`, `negative` or `neutral`; `category` is `ownership`, `growth`, `profitability`, `valuation`, `health`, `analysts`, `technicals`, `dividends` or `newsflow`; `metric` is the figure behind the card as text, or `null`; `importance` is 1–5 | — |
+| `events` | `{symbol, name, days, digest: {positive, negative, neutral, flow}, upcoming: [{ts, label}], events: [{ts, kind, sentiment, headline, summary, facts: [text], supporting: [text], publishers: [text], official, figures: [text], reaction, importance, link}]}`, reaction = `{session, stock, bench, excess, volume_x, since}` or `null` — `ts` is Unix seconds (UTC), not a date; `kind` is `results`, `orders`, `analyst`, `corporate_action`, `deal`, `management`, `regulatory`, `capital`, `insider`, `product`, `price_move` or `other`; `sentiment` and `flow` run from -1 to 1; `importance` is a relative weight (higher matters more); `session` is the trading day that reacted (`YYYY-MM-DD`); `stock`, `bench`, `excess` (stock less index) and `since` (to the latest close) are fractions (`0.012` = 1.2%); `volume_x` is the session's volume over its 20-day average; newest first | event: `date, kind, official, sentiment, importance, stock_reaction_pct, headline` (`kind` as printed, such as `ORDER WIN`; `stock_reaction_pct` in percent) |
+| `score` / `scorecard` | `{symbol, name, currency, price, market_cap, sector, industry, piotroski: {score, max_score, evaluated, rating, rating_label, profitability_score, leverage_score, efficiency_score, criteria: [{id, category, name, formula, formatted_value, passed, points, explanation, evaluated}]}, altman: {z_score, zone, zone_label, formula_str, is_financial, note, missing_factors, components, z_double_prime, z_double_prime_zone, z_double_prime_components, z_double_prime_formula_str}, evaluation_date}` — `evaluated` counts the signals that had data (`score` out of `evaluated`, not always out of 9); `rating` is `null` unless all nine ran, else `VeryStrong`, `Moderate` or `Weak`; `z_score` is `null` with the missing ratios in `missing_factors`; `zone` and `z_double_prime_zone` are `Safe`, `Grey`, `Distress` or `null`; components = `[{factor, name, formula, weight, raw_value, weighted_value, formatted_value}]` (also `z_double_prime_components`); `evaluation_date` is `YYYY-MM-DD`. The command is `fundamental score` (`score` for short) | — |
+| `analyze` | `{symbol, action, quote, verdict, scorecard, insights: [card], meta}` — `quote` is Yahoo's quote (camelCase, as `quote --json`) plus `cap_tier`; `verdict` is the `verdict` object, `action` its action (for a holding, the holding's), `scorecard` the `score` object, `insights` the `insights` cards and `meta` the verdict's `meta`; when the research data cannot be fetched, `action`, `verdict`, `scorecard` and `meta` are `null` and `insights` is `[]` | — |
+| `deep` | `{symbol, action, period, quote, verdict, scorecard, insights: [card], meta}` — as `analyze`, plus `period` (the chart period); `action` is always an object: a `NO_CALL` when the research data cannot be fetched (then `verdict` and `scorecard` are `null`), and `meta` then carries the warning | — |
 | `options oi` | `{symbol, source, underlying, currency, expiry, expiries, lot_size, pcr: {call_oi, put_oi, call_volume, put_volume, oi_ratio, volume_ratio}, pcr_sentiment, max_pain, top_calls: [wall], top_puts: [wall], breakdown: {calls: {long_buildup_oi, short_covering_oi, short_buildup_oi, long_unwinding_oi, neutral_oi, long_buildup_count, ...}, puts: {...}}, calls_sentiment, puts_sentiment}`, wall = `{strike, open_interest, share_pct, oi_change, price_change, last_price, buildup}` — `buildup` is `long_buildup`, `short_covering`, `short_buildup`, `long_unwinding` or `null` (on screen `LB`, `SC`, `SB`, `LU`); `calls_sentiment` and `puts_sentiment` read each side for the underlying (put buying is bearish, put writing bullish); `pcr_sentiment`, `calls_sentiment` and `puts_sentiment` are words such as `Bullish` | — |
 | `tax advance` | `{fy_label, fy_start, fy_end, as_of, total_stcg, total_ltcg, total_tax_estimated, sec_208_threshold, sec_208_applicable, total_paid, payments: [{date, amount}], assumed_on_time, ignored_before_year, total_sec_234c_interest, sec_234b_applicable, quarters: [{quarter, due_date, cutoff_date, stcg_quarter, ltcg_quarter, stcg_cumulative, ltcg_cumulative, cumulative_tax_estimated, required_cumulative_pct, min_cumulative_tax_required, quarter_tax_payable, paid, shortfall, sec_234c_interest, status}]}` — `paid` is what was paid on or before that due date; `status` is `paid`, `pending`, `upcoming`, `overdue` or `nothingdue` | quarter row |
 | `goal sip` | `{target, years, months, annual_return_pct, effective_annual_pct, step_up_pct, savings, savings_future_value, monthly_sip, final_monthly_sip, total_invested, gains, lump_sum_today, schedule: [{year, monthly_sip, invested, value}], monthly_schedule: [{month, monthly_sip, invested, value, lots_long_term}], regime: {kind, name, return_pct, vol_pct, source}, glide, target_today, inflation_pct, real_value_today, real_value_cpi_pct, net_target, tax: {kind, slab_pct, exit_load_pct, short_term_lots, long_term_lots, short_term_gain, long_term_gain, exit_load, tax}, net_after_tax, monthly_sip_for_net_target, percentiles: {p10, p50, p90, success_prob_pct, basis, gross: {p10, p50, p90}, net}, sensitivity: [{return_pct, monthly_sip}], mismatch, tax_compare: [{kind, net_after_tax}], warnings: [text], goal, currency}` — `goal` is `sip`, `retire`, `education`, `swp`, `prepay`, `emergency`, `list` or `show`; `monthly_schedule` only up to 24 months; `glide`, `target_today`, `real_value_today`, `mismatch` and `tax_compare` only when they apply | — |
@@ -1831,7 +2353,11 @@ stockwise mf screen flexi cap -s ter --json | jq '.[] | {name, ter, return_3y}'
 | `sim challenge status` | `{mode, challenge, ...}` — `mode` `replay` adds `finished: [outcome]`; `live` adds `sessions, complete, return_percent, benchmark_return_percent, max_drawdown_percent, violations`; `challenge` is null when none runs | — |
 | `sim challenge end` | replay: `{outcome, new_badges}`; live: the `sim replay end` shape plus `outcome` | — |
 | `sim profile` | `{badges: [{id, title, how, earned, run}], streaks: {disciplined: {current, best}, challenges: {current, best}}, best: {NAME: {score, grade, date}}, challenges_passed, challenges_failed, runs: [run], disclaimer}` — `earned` is null for badges not earned yet; run = the `sim replay end` shape without `debrief`/`disclaimer` | — |
-| `config show` | `{path, status, error, settings: [{key, value, source}]}` — `status` is `loaded`, `missing` or `invalid`; `source` is `flag`, `env`, `file` or `default` | — |
+| `sim deploy list` | `[{name, status, strategy, symbols, market, currency, start_date, capital, live_bars, through, trades, open_positions, equity, return_percent}]` — `status` is `active` or `stopped`; `through` is the last live bar (null before the first) | — |
+| `sim deploy show` | `{name, status, created_at, stopped_at, market, interval, symbols, currency, start_date, capital, strategy: {name, spec, source, params, overrides}, fill, cost_model, weights, rebalance, live_bars, through, equity, return_percent, invested, costs_paid, skipped_entries, open_positions: [{symbol, short, qty, entry_date, entry_price, last_close, value, unrealised_percent}], pending_orders: [{symbol, side, opens, signal_date}], adjustments: [{symbol, date, factor}], fills: [fill], trades: [{symbol, entry_date, exit_date, qty, entry_price, exit_price, net_pnl, costs, pnl_percent, bars_held, exit_reason}], equity_curve: [{date, value}], backtest: {start, end, bars, total_return_percent, sharpe, win_rate_percent, max_drawdown_percent, trades, avg_slippage_bps}, disclaimer}` — fill = `{date, symbol, side, opens, qty, price, fill_price, reason, signal_close, slippage_bps}`: `price` before and `fill_price` after modelled slippage; `slippage_bps` against the signal bar's close, positive = adverse | — |
+| `sim deploy run` | `[{name, new_bars, new_fills, through, live_bars, equity, return_percent, error}]` — `error` only when the fetch or update failed | — |
+| `sim drift` | `{name, verdict, through, live_bars, live_trades, signal_fills, min_bars, min_trades, metrics: [{metric, live, backtest, band: {p05, p50, p95}, check}], reasons, seed, paths, strategy, symbols, status, disclaimer}` — `verdict` is `ok`, `degraded` or `insufficient_data`; `metric` is `return_percent`, `sharpe`, `max_drawdown_percent`, `win_rate_percent` or `avg_slippage_bps`; `backtest` is the whole backtest's value and `band` the range over the live sample's length (null without enough data); `check` is `ok`, `below_p05`, `above_p95` or `not_enough_data` | — |
+| `config show` | `{path, status, error, profile, settings: [{key, value, source}]}` — `status` is `loaded`, `missing` or `invalid`; `source` is `flag`, `env`, `file` or `default`; `profile` is the effective investor profile, each setting with its `_source` | — |
 
 ## Alert conditions
 
@@ -2085,6 +2611,9 @@ email_to = "me@example.com"
 
 [portfolio_markets]                 # market per named portfolio (`stockwise use NAME MARKET --bind`)
 us-tech = "us"
+
+[screens]                           # saved screens: `stockwise screen quality`
+quality = "roce > 20 and debt_to_equity < 0.5 and pe < 30"
 ```
 
 | Key | Overridden by | Built-in default |
@@ -2103,6 +2632,7 @@ us-tech = "us"
 | `data_provider` | `STOCKWISE_DATA_PROVIDER` | `yahoo` |
 | `[periods] <command>` | `-p` | per command, see `<command> --help` |
 | `[notify] <key>` | `STOCKWISE_<KEY>` | none (see [notifications](bots.md#notifications)) |
+| `[screens] <name>` | a query typed after `screen` | none; see [Screen queries](#screen-queries) |
 
 `[periods]` accepts the commands that take `-p`: `deep`, `technical`,
 `history`, `risk`, `patterns`, `support`, `fibs`, `volume`, `gaps`,

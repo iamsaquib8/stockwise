@@ -1,0 +1,151 @@
+Commands that work from built-in data alone: the goal planner, the backtest
+strategy list, the replay scenarios, paper deployments and the screen fields.
+
+```console
+$ stockwise goal sip --target 1cr --years 15
+
+────────────────────────────────────────────────────────────
+  Goal: ₹1.00 Cr in 15 years
+────────────────────────────────────────────────────────────
+  Return basis                 Long-term growth — 12% a year
+  Expected return              12% a year
+  Effective yearly rate        12% a year
+  Monthly SIP needed           ₹21,011 a month
+  Total invested               ₹37.82L
+  Wealth gained                ₹62.18L
+  Or a lump sum today          ₹18.27L
+
+  Tax: equity
+  ────────────────────────────────────────
+  Gross corpus                 ₹1.00 Cr
+  Tax + exit load              ₹7.93L + ₹2,447
+  Net in hand (after tax)      ₹92.05L
+  Lots under / over 12m        11 / 169
+  SIP for target after tax     ₹22,830 a month
+
+  Outcome range (P10 / median / P90)
+  ────────────────────────────────────────
+  Value                        ₹59.67L / ₹99.83L / ₹1.77 Cr
+  After tax                    ₹56.96L / ₹91.87L / ₹1.59 Cr
+  Chance of reaching target    50%
+  SIP at 10/12/14%             ₹24,899 / ₹21,011 / ₹17,693
+  Worth today (at 6% CPI)      ₹41.73L
+
+  Year by year
+  ────────────────────────────────────────
+   Year          Monthly SIP       Invested          Value
+      1              ₹21,011         ₹2.52L         ₹2.68L
+      2              ₹21,011         ₹5.04L         ₹5.69L
+      3              ₹21,011         ₹7.56L         ₹9.05L
+      4              ₹21,011        ₹10.09L        ₹12.82L
+      5              ₹21,011        ₹12.61L        ₹17.04L
+      6              ₹21,011        ₹15.13L        ₹21.77L
+      7              ₹21,011        ₹17.65L        ₹27.06L
+      8              ₹21,011        ₹20.17L        ₹32.99L
+      9              ₹21,011        ₹22.69L        ₹39.63L
+     10              ₹21,011        ₹25.21L        ₹47.07L
+     11              ₹21,011        ₹27.74L        ₹55.40L
+     12              ₹21,011        ₹30.26L        ₹64.74L
+     13              ₹21,011        ₹32.78L        ₹75.19L
+     14              ₹21,011        ₹35.30L        ₹86.89L
+     15              ₹21,011        ₹37.82L       ₹1.00 Cr
+
+  Assumes the same return every year, SIPs at the start of each month and a monthly rate that compounds to the annual return ((1 + annual)^(1/12) − 1: 12% a year is 0.949% a month). Tax and exit load are estimates at redemption; outcome ranges are simulated, not forecasts. Returns are not guaranteed — not financial advice.
+
+
+$ stockwise backtest strategies
+
+────────────────────────────────────────────────────────────
+  Backtest Strategies
+────────────────────────────────────────────────────────────
+
+  Built-in
+  ────────────────────────────────────────
+  rsi      RSI(14) mean reversion: buy below 30, sell above 70
+  macd     MACD(12, 26, 9) histogram crosses zero
+  sma      SMA(20) crosses SMA(50) (also sma_crossover)
+  bb       Bollinger Bands(20, 2): buy below the lower band, sell above the upper (also bollinger)
+  vwap     Close crosses VWAP
+  mr       Close 3% below SMA(20) buys, 3% above sells (also mean_reversion)
+
+  Yours
+  ────────────────────────────────────────
+  Folder: ./strategies
+  No strategy files yet. Copy one from examples/strategies/ to get started.
+
+  Run one with `stockwise backtest SYMBOL -s NAME`. Format: docs/backtesting.md
+
+
+$ stockwise sim replay list --json
+[
+  {
+    "name": "covid-crash-2020",
+    "title": "The COVID crash",
+    "market": "in",
+    "from": "2020-02-03",
+    "to": "2020-06-30",
+    "benchmark": "^NSEI",
+    "benchmark_name": "NIFTY 50",
+    "capital": 100000.0,
+    "stocks": 20,
+    "description": "February 2020. Indian stocks are close to their all-time highs and the Union Budget has just been presented. A new virus spreading in China is in the news. You have ₹1,00,000 of paper money and twenty NIFTY 50 stocks to choose from."
+  },
+...
+
+$ stockwise sim deploy list
+
+────────────────────────────────────────────────────────────
+  Paper Deployments
+────────────────────────────────────────────────────────────
+
+  None yet. Forward-test a backtested strategy on paper:
+  stockwise backtest TCS -s rsi --deploy-paper rsi-tcs
+
+
+$ stockwise screen --fields
+
+────────────────────────────────────────────────────────────
+  Screen fields — India
+────────────────────────────────────────────────────────────
+  Field                Unit                       Source        Meaning
+  ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  price                listing currency           quote         Last price
+...
+  Operators: < <= > >= = != · and, or, not, ( ) · a flag reads `above_200dma`, `not above_200dma` or `above_200dma = false`
+  A stock that lacks a field the query uses is left out and counted, never guessed.
+
+  Presets (`stockwise screen NAME`)
+  ────────────────────────────────────────
+  undervalued          P/E under 15
+  growth               forward EPS above trailing EPS
+  dividend             yield over 2%
+  momentum             the 15 largest daily gainers
+  bluechip             market cap over $100B / ₹5L Cr
+  volume-shocker       rel_volume >= 2.5 and (day_change >= 2 or day_change <= -2)
+  52w-breakout         from_52w_high >= -2 and rel_volume >= 1.5
+  near-52w-low         from_52w_low <= 5
+  golden-cross         golden_cross
+  death-cross          death_cross
+  stage2-trend         above_50dma and dma50_to_dma200 > 0 and dma200_change_1m > 0 and from_52w_low >= 30 and from_52w_high >= -25
+  rsi-oversold         rsi < 30
+  rsi-overbought       rsi > 70
+  nr7-inside-bar       nr7 and inside_bar
+  gap-up               gap >= 2
+  gap-down             gap <= -2
+  magic-formula        pe > 0 and earnings_yield > 0 and roce > 0  ranked by magic-formula
+  quality-value        pb > 0 and roe > 0 and roce > 0 and earnings_yield > 0  ranked by quality-value
+  piotroski-strong     piotroski >= 8 and altman_z > 2.99
+  quality-moat         roe >= 15 and roce_min_3y >= 15 and debt_to_equity < 0.5
+  garp                 peg > 0 and peg <= 1.2 and forward_eps_growth >= 15 and forward_eps_growth <= 40 and debt_to_equity < 0.8
+  graham-value         pe > 0 and pe_pb < 22.5 and current_ratio >= 1.5
+  coffee-can           revenue_cagr_3y >= 10 and roce_min_3y >= 15
+  compounders          roce > 20 and revenue_cagr_3y > 20 and profit_cagr_3y > 20 and debt_to_equity < 0.5 and cfo_to_profit_3y > 80
+  analyst-consensus    analysts >= 8 and analyst_rating <= 1.8
+  sip-consistent       beta < 1 and max_drawdown_1y < 25 and roce_min_3y >= 10 and cfo_to_profit_3y >= 80
+  dividend-leaders     dividend_yield > 2 and payout_ratio >= 15 and payout_ratio <= 70
+
+  Rankings (`--rank`): magic-formula = rank of earnings_yield (highest first) + rank of roce (highest first); quality-value = rank of roce (highest first) + rank of roe (highest first) + rank of earnings_yield (highest first) + rank of pb (lowest first)
+  A screen filters and ranks reported data; a match is not a recommendation to buy or sell. StockWise is not a SEBI-registered investment adviser or research analyst; losses are possible (DISCLAIMER.md).
+
+
+```

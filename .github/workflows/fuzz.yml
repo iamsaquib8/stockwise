@@ -1,0 +1,64 @@
+name: Fuzz
+
+# Weekly fuzzing of the parsers that read files users bring in: .xlsx
+# workbooks, casparser CAS JSON/CSV, Groww and Upstox exports, strategy
+# conditions and trade dates (targets in fuzz/fuzz_targets/). Each target runs
+# for three minutes from its seeds in fuzz/corpus/. A crash fails the job and
+# uploads the input: reproduce it with
+# `cargo +nightly fuzz run TARGET fuzz/artifacts/TARGET/FILE`, fix the parser
+# and add the input as a unit test next to it. See "Fuzzing" in CONTRIBUTING.md.
+
+on:
+  schedule:
+    - cron: "41 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - xlsx_read_all_sheets
+          - import_parse_cas
+          - import_parse_groww
+          - import_parse_upstox
+          - strategy_parse
+          - trade_date
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-11-15
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Fuzz for three minutes
+        env:
+          TARGET: ${{ matrix.target }}
+        # -timeout: an input that takes longer than 25 s counts as a hang.
+        run: cargo fuzz run "$TARGET" -- -max_total_time=180 -timeout=25
+      - name: Upload the failing input
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/
+          if-no-files-found: ignore

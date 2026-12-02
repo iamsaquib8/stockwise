@@ -1,0 +1,1 @@
+macd_hist(12, 26, 9) * -2.5 + bb_upper(20, 2) / 3 >= highest(55) || volume <= lowest(10) && vwap crosses_below .5

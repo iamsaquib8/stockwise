@@ -1,0 +1,125 @@
+`tax export us` (the Form 8949 worksheet) needs no prices: the fixture
+portfolio in `tax.in/` has US sales in 2024 (short- and long-term, a
+loss) and Indian sales, which the US schedule lists as not in USD.
+(`tax advance` and `tax export in` are left out: they look up NSE's ETF
+and equity lists online.)
+
+```console
+$ stockwise tax export us --fy 2024
+StockWise Form 8949 worksheet,estimate — verify with your broker's tax P&L
+Tax year,Tax year 2024
+Currency,USD
+
+Part,(a) Description of property,(b) Date acquired,(c) Date sold or disposed of,(d) Proceeds,(e) Cost or other basis,(f) Code(s),(g) Amount of adjustment,(h) Gain or (loss),Date acquired estimated
+I,2 sh MSFT,01/02/2024,08/05/2024,790.00,740.00,,,50.00,No
+I,10 sh NVDA,06/20/2024,09/06/2024,1025.00,1300.00,,,-275.00,No
+II,4 sh AAPL,01/10/2023,03/15/2024,690.00,600.00,,,90.00,No
+
+Schedule D,Amount (USD)
+Short-term proceeds,1815.00
+Short-term cost basis,2040.00
+Short-term adjustments (g),0.00
+Short-term gain or (loss),-225.00
+Long-term proceeds,690.00
+Long-term cost basis,600.00
+Long-term adjustments (g),0.00
+Long-term gain or (loss),90.00
+Net gain or (loss),-135.00
+Taxable short-term gain,0.00
+Taxable long-term gain,0.00
+"Loss deductible this year (max $3,000)",135.00
+Loss carryover,0.00
+Estimated short-term tax,0.00
+Estimated long-term tax,0.00
+Estimated total tax,0.00
+
+Notes
+"Tax at the top rates (37% short-term, 20% long-term), before state tax and NIIT"
+"Check box A/D (basis reported to the IRS), B/E or C/F on Form 8949 against your 1099-B; column (g) holds only wash-sale adjustments (code W) found in your StockWise records"
+Not included (not USD): INFY.NS
+
+$ stockwise tax export us --fy 2024 --json
+{
+  "country": "United States",
+  "tax_year": "Tax year 2024",
+  "period_start": "2024-01-01",
+  "period_end": "2024-12-31",
+  "currency": "USD",
+  "disclaimer": "estimate — verify with your broker's tax P&L",
+  "sales": [
+    {
+      "part": "I",
+      "description": "2 sh MSFT",
+      "symbol": "MSFT",
+      "quantity": 2.0,
+      "date_acquired": "01/02/2024",
+      "date_sold": "08/05/2024",
+      "proceeds": 790.0,
+      "cost_basis": 740.0,
+      "code": "",
+      "adjustment": 0.0,
+      "gain_or_loss": 50.0,
+      "date_acquired_estimated": false,
+      "holding_days_added": 0
+    },
+    {
+      "part": "I",
+      "description": "10 sh NVDA",
+      "symbol": "NVDA",
+      "quantity": 10.0,
+      "date_acquired": "06/20/2024",
+      "date_sold": "09/06/2024",
+      "proceeds": 1025.0,
+      "cost_basis": 1300.0,
+      "code": "",
+      "adjustment": 0.0,
+      "gain_or_loss": -275.0,
+      "date_acquired_estimated": false,
+      "holding_days_added": 0
+    },
+    {
+      "part": "II",
+      "description": "4 sh AAPL",
+      "symbol": "AAPL",
+      "quantity": 4.0,
+      "date_acquired": "01/10/2023",
+      "date_sold": "03/15/2024",
+      "proceeds": 690.0,
+      "cost_basis": 600.0,
+      "code": "",
+      "adjustment": 0.0,
+      "gain_or_loss": 90.0,
+      "date_acquired_estimated": false,
+      "holding_days_added": 0
+    }
+  ],
+  "summary": {
+    "short_term_proceeds": 1815.0,
+    "short_term_cost": 2040.0,
+    "short_term_adjustment": 0.0,
+    "short_term_gain": -225.0,
+    "long_term_proceeds": 690.0,
+    "long_term_cost": 600.0,
+    "long_term_adjustment": 0.0,
+    "long_term_gain": 90.0,
+    "net_gain": -135.0,
+    "taxable_short_term": 0.0,
+    "taxable_long_term": 0.0,
+    "loss_deductible_this_year": 135.0,
+    "loss_carryover": 0.0,
+    "short_term_tax": 0.0,
+    "long_term_tax": 0.0,
+    "total_tax": 0.0
+  },
+  "wash_sales": [],
+  "other_currency": [
+    "INFY.NS"
+  ],
+  "notes": [
+    "Tax at the top rates (37% short-term, 20% long-term), before state tax and NIIT",
+    "Check box A/D (basis reported to the IRS), B/E or C/F on Form 8949 against your 1099-B; column (g) holds only wash-sale adjustments (code W) found in your StockWise records",
+    "Not included (not USD): INFY.NS"
+  ]
+}
+
+```

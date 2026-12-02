@@ -1,0 +1,1 @@
+rsi($period) < $oversold and not (close > sma(200) or ema(12) crosses above ema(26))

@@ -113,6 +113,9 @@ pub enum Rule {
     SmallcapWeight,
     FundOverlap,
     EffectiveBets,
+    /// Employer stock (RSU, ESPP) and the shares still to vest
+    /// (`equity-comp`), added by the commands layer.
+    EmployerStock,
     WeakPiotroski,
     AltmanDistress,
     CashConversion,
@@ -135,7 +138,9 @@ impl Rule {
     pub fn lens(self) -> Lens {
         use Rule::*;
         match self {
-            StockWeight | SmallcapWeight | FundOverlap | EffectiveBets => Lens::Concentration,
+            StockWeight | SmallcapWeight | FundOverlap | EffectiveBets | EmployerStock => {
+                Lens::Concentration
+            }
             WeakPiotroski | AltmanDistress | CashConversion | PromoterPledge
             | PromoterStakeDrop | EarningsContraction => Lens::Forensic,
             StretchedValuation => Lens::Valuation,
@@ -332,6 +337,11 @@ pub struct Checkup {
     /// The quote-based rule action for each holding (`crate::action`),
     /// EXIT first. Empty when the commands layer did not add them.
     pub actions: Vec<HoldingAction>,
+    /// Accounts in `continuity.json` with no nominee or beneficiary
+    /// registered (`stockwise continuity check`). Empty when none are
+    /// recorded or the commands layer did not read them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub continuity: Vec<String>,
     pub disclaimer: &'static str,
 }
 
@@ -1244,14 +1254,118 @@ pub fn evaluate(input: &CheckupInput, mut skipped: Vec<String>) -> Checkup {
         checks,
         skipped,
         actions: Vec::new(),
+        continuity: Vec::new(),
         disclaimer: DISCLAIMER,
     }
+}
+
+/// Employer stock as `equity-comp` records it: the vested shares held and
+/// the shares still to vest, valued in the base currency.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EmployerFacts {
+    pub symbol: String,
+    pub value: f64,
+    /// Share of the portfolio, percent.
+    pub weight_pct: f64,
+    pub unvested_value: Option<f64>,
+    /// Vested plus unvested over the portfolio plus unvested, percent.
+    pub with_unvested_pct: Option<f64>,
+    pub warn_pct: f64,
+    pub high_pct: f64,
+}
+
+/// Add the employer-stock check to `c`: a finding when the employer's
+/// share (with unvested shares, when that is higher) reaches the warning
+/// line, high from the high line. Counted once in the pass rate.
+pub fn add_employer_check(c: &mut Checkup, f: &EmployerFacts) {
+    let top = f.weight_pct.max(f.with_unvested_pct.unwrap_or(0.0));
+    let clean = top < f.warn_pct;
+    c.checks.retain(|x| x.rule != Rule::EmployerStock);
+    c.findings.retain(|x| x.rule != Rule::EmployerStock);
+    c.checks.push(Check {
+        rule: Rule::EmployerStock,
+        lens: Lens::Concentration,
+        clean,
+    });
+    c.checks.sort_by_key(|x| x.rule);
+    if !clean {
+        let severity = if top >= f.high_pct {
+            Severity::High
+        } else {
+            Severity::Medium
+        };
+        let mut observed = format!("Employer stock is {:.1}% of the portfolio", f.weight_pct);
+        if let Some(w) = f.with_unvested_pct {
+            observed.push_str(&format!(", {w:.1}% counting unvested shares"));
+        }
+        observed.push_str(&format!(
+            " (noted from {:.0}%, high from {:.0}%): pay and savings ride on one company.",
+            f.warn_pct, f.high_pct
+        ));
+        let exposure = f.value + f.unvested_value.unwrap_or(0.0);
+        c.findings.push(Finding {
+            lens: Lens::Concentration,
+            rule: Rule::EmployerStock,
+            severity,
+            symbol: Some(f.symbol.clone()),
+            observed,
+            exposure,
+            at_stake: Some(f.value),
+            weight_pct: Some(f.weight_pct),
+            inspect: "stockwise equity-comp".into(),
+            impact: exposure.max(0.0) * severity.weight(),
+        });
+        rank(&mut c.findings);
+    }
+    c.evaluated = c.checks.len();
+    c.clean = c.checks.iter().filter(|x| x.clean).count();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::NaiveDate;
+
+    #[test]
+    fn employer_stock_check_counts_once_and_ranks() {
+        let mut c = evaluate(&CheckupInput::default(), Vec::new());
+        let before = c.evaluated;
+        let facts = EmployerFacts {
+            symbol: "ACME".into(),
+            value: 30_000.0,
+            weight_pct: 15.0,
+            unvested_value: Some(40_000.0),
+            with_unvested_pct: Some(50.0),
+            warn_pct: 10.0,
+            high_pct: 20.0,
+        };
+        add_employer_check(&mut c, &facts);
+        add_employer_check(&mut c, &facts);
+        assert_eq!(c.evaluated, before + 1);
+        let f: Vec<&Finding> = c
+            .findings
+            .iter()
+            .filter(|f| f.rule == Rule::EmployerStock)
+            .collect();
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].severity, Severity::High);
+        assert_eq!(f[0].lens, Lens::Concentration);
+        assert!(f[0].observed.contains("50.0% counting unvested"));
+        // Under the line: clean, no finding.
+        let quiet = EmployerFacts {
+            weight_pct: 4.0,
+            with_unvested_pct: None,
+            unvested_value: None,
+            ..facts
+        };
+        add_employer_check(&mut c, &quiet);
+        assert!(c.findings.iter().all(|f| f.rule != Rule::EmployerStock));
+        assert!(
+            c.checks
+                .iter()
+                .any(|x| x.rule == Rule::EmployerStock && x.clean)
+        );
+    }
 
     fn h(sym: &str, value: f64, total: f64) -> HoldingFacts {
         HoldingFacts {

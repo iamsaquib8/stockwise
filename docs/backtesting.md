@@ -2,8 +2,9 @@
 
 `stockwise backtest` replays a strategy over daily price history and reports
 what it would have made **after trading costs**. It can test one stock, a
-portfolio of stocks sharing one pot of capital, or run a walk-forward test
-that tunes parameters on old data and scores them only on newer data.
+portfolio of stocks sharing one pot of capital, every member of an NSE
+index, or run a walk-forward test or a purged cross-validation that tunes
+parameters on some data and scores them only on data they did not see.
 Strategies are small TOML files; the six built-ins are files too.
 
 > Backtests describe the past. They are not predictions and not financial
@@ -19,8 +20,14 @@ stockwise backtest TCS -s rsi -P oversold=25        # change a parameter
 stockwise backtest AAPL -m us -s sma -p 5y          # US stock, US cost model
 stockwise backtest portfolio TCS INFY HDFCBANK -s sma --rebalance monthly
 stockwise backtest walkforward RELIANCE -s rsi --train 1y --test 3mo
+stockwise backtest cpcv RELIANCE -s rsi -p 10y      # purged cross-validation and PBO
+stockwise backtest --universe nifty50 -s sma        # every NIFTY 50 member, then all together
+stockwise backtest TCS -s rsi --monte-carlo         # P05/P50/P95 bands of the result
+stockwise backtest TCS -s rsi --regime "^NSEI: close > sma(200)"  # enter only in an uptrend
+stockwise backtest TCS -s rsi --cash-sweep 6.5      # idle cash earns 6.5% a year
 stockwise backtest strategies                       # list built-in and your own strategies
 stockwise backtest TCS -s file:my_rules.toml        # your own strategy file
+stockwise backtest TCS -s rsi --deploy-paper rsi-tcs  # then forward-test it on paper
 ```
 
 Every form takes `--json`.
@@ -37,8 +44,9 @@ Every form takes `--json`.
   only exists once the bar is over, so it flatters results.
 - **Long only, whole shares, by default.** An entry buys as many whole
   shares as the cash allows after costs; an exit sells them all. Cash earns
-  nothing. If the capital can't buy one share the entry is skipped and
-  counted. A strategy file can change each of these: see
+  nothing (`--cash-sweep PCT` or `[cash]` changes that). If the capital
+  can't buy one share the entry is skipped and counted. A strategy file can
+  change each of these: see
   [Position sizing, shorts, cash and tax](#position-sizing-shorts-cash-and-tax).
 - **Entry and exit on the same bar** cancel: no new position is opened, and
   an open one is closed.
@@ -115,7 +123,29 @@ each run over the same bars with the same costs. A combination that never
 trades counts as a trial with a Sharpe ratio of 0. A parameter fixed with
 `-P` counts as one value. Trying ideas outside the grid (other
 strategies, other symbols) also inflates results, and the number cannot see
-those.
+those; [CPCV](#purged-cross-validation-cpcv) measures selection bias from
+another angle.
+
+### Monte Carlo
+
+`--monte-carlo` (with `backtest SYMBOL`, `portfolio`, `walkforward` and
+`--universe`) asks how much of the result was the order and mix of good and
+bad days. It draws 2,000 alternative histories from the backtest's own
+results, with replacement and a fixed seed (394), so the bands are the same
+on every run:
+
+- **Daily returns**: each path draws as many daily returns of the equity
+  curve (after costs) as the backtest had.
+- **Trades**: each path draws as many closed trades as the backtest had,
+  each as its net P&L after tax over the account's value at the close
+  before it opened. Interest on idle cash is left out, and drawdown is
+  measured from trade to trade, so it is coarser than the daily one.
+
+For each, the report shows P05, P50 and P95 of the final equity, CAGR (when
+the backtest spans three months or more) and maximum drawdown, and the share
+of paths that end below the starting capital. The draws are independent, so
+streaks and volatility clusters are broken up; the bands show the spread
+that luck and order alone could give the same edge, not a forecast.
 
 ## Portfolio backtests
 
@@ -198,6 +228,166 @@ stockwise backtest walkforward RELIANCE -s rsi --train 1y --test 3mo -p 10y
   out-of-sample curve. The trials are the grid combinations, each run over
   the whole history.
 
+## Purged cross-validation (CPCV)
+
+Walk-forward gives one out-of-sample path: one ordering of history.
+Combinatorially purged cross-validation (López de Prado, *Advances in
+Financial Machine Learning*, 2018, ch. 12) gives many:
+
+```bash
+stockwise backtest cpcv RELIANCE -s rsi -p 10y
+stockwise backtest cpcv TCS -s trend_pullback --groups 10 --test-groups 3 --embargo 20
+```
+
+1. History after the strategy's warm-up is cut into `--groups` N contiguous
+   groups (default 6) of near-equal size, at least 20 bars each.
+2. Every choice of `--test-groups` k of them (default 2) is a **split**: those
+   k groups are tested, the other N − k train. That makes C(N, k) splits (15
+   by default; at most 1,000).
+3. Every parameter set of the strategy's `[grid]` is backtested once over
+   the whole history, after costs. In each split the set with the best
+   Sharpe ratio on the train bars is chosen, and its Sharpe ratio on the test
+   bars is out of sample. Sharpe ratios here are annualised from the daily
+   returns of the bars in the set; a set that never traded there scores 0.
+4. **Purge and embargo.** The `--purge` train bars (default 5) just before
+   each test group are dropped, because a position opened there is still open
+   inside the test group. The `--embargo` train bars just after each test
+   group (default 1% of the bars, rounded up) are dropped too, because their
+   returns still depend on positions and indicator values from the test
+   group.
+5. **Paths.** Each group is tested in C(N − 1, k − 1) splits. Taking the j-th
+   of those for every group stitches φ = k/N · C(N, k) complete out-of-sample
+   paths through the history (5 by default), each traded with parameters
+   chosen without seeing that stretch. The report shows P05, P50 and P95 of
+   their Sharpe ratios and returns, and how many have a Sharpe ratio above 0.
+6. **Probability of backtest overfitting (PBO)** (Bailey, Borwein, López de
+   Prado and Zhu, *The Probability of Backtest Overfitting*, 2017): in each
+   split, the chosen set's out-of-sample rank among all sets gives ω = rank ÷
+   (sets + 1) and the logit λ = ln(ω / (1 − ω)). PBO is the share of splits
+   with λ ≤ 0: the in-sample winner ranked in the bottom half out of sample.
+   Near 0, the selection carries over to unseen data; 50% or more, picking
+   the best backtest is no better than picking at random. With `--test-groups`
+   equal to half of `--groups` this is the paper's CSCV estimate. A strategy
+   without a `[grid]` has nothing to select, so it has no PBO.
+
+The report lists each split with its test groups, the chosen parameters, and
+the in- and out-of-sample Sharpe and rank. `--csv` prints the splits.
+Positions switching parameters between groups of a path is assumed to cost
+nothing.
+
+## Universe backtests
+
+```bash
+stockwise backtest --universe nifty50 -s sma
+stockwise backtest --universe banknifty -s rsi -p 5y --csv
+```
+
+`--universe` runs the strategy over every member of an NSE index (`nifty50`,
+`niftynext50`, `nifty100`, `banknifty`, `niftyit`, `nifty500`, `midcap150`,
+`smallcap250`; members from NSE, as in `screen --universe`). The BSE-wide
+`bse` and `all` are refused: thousands of stocks are too many to fetch for a
+backtest.
+
+- **Each member alone.** Every member is backtested on its own with the
+  whole capital, exactly as `backtest SYMBOL` would. The report lists them
+  best first, with net and buy-and-hold return, Sharpe, max drawdown, trades
+  and win rate, and sums them up: the share of members that made money and
+  that beat buy and hold, the median and mean return, the median buy-and-hold
+  return, Sharpe and drawdown.
+- **All together.** The members then trade as one equal-weight portfolio
+  through the same engine as `backtest portfolio ... --weights equal`: each
+  gets a sleeve of capital ÷ members and trades its own signals, without
+  rebalancing. With whole shares, a sleeve smaller than one share's price
+  skips its entries (counted); raise `--capital` for a large index.
+- Members with fewer bars than the strategy needs, no price history, or
+  prices in another currency are skipped and listed.
+- **Survivorship bias.** The member list is today's. Stocks that left the
+  index or were delisted during the period are not in it, so results lean
+  towards survivors.
+
+`--csv` prints one row per member. `--monte-carlo` applies to the
+equal-weight portfolio.
+
+## Paper deployment and drift
+
+A backtest tells you how a strategy did. `--deploy-paper NAME` keeps trading
+it **on paper** from now on, so you can see whether it still behaves like its
+backtest before any real money is involved.
+
+```bash
+stockwise backtest TCS -s rsi --deploy-paper rsi-tcs   # backtest, then deploy on paper
+stockwise worker start                                 # advances it after each close
+stockwise sim deploy run                               # ...or advance every deployment now
+stockwise sim deploy list
+stockwise sim deploy show rsi-tcs
+stockwise sim drift rsi-tcs                            # live results vs the backtest
+```
+
+- **What is copied.** The strategy's rules (the TOML text itself, so editing
+  the file later changes nothing), the `-P` values, the symbols and market,
+  `--fill`, the cost model with `--costs`, `--brokerage` and
+  `--slippage-bps`, `--capital`, and for `backtest portfolio` the weights and
+  rebalancing. The backtest's closed bars are kept to warm up the
+  indicators. `backtest walkforward` can't be deployed (its parameters change
+  every window), and WASM plugins can't yet.
+- **Its own paper account.** Each deployment trades its own capital, apart
+  from `sim start` sessions, replays and your portfolio. **No order is ever
+  sent to a broker**: the deployment code cannot reach broker or `trade`
+  code, and a test checks its imports.
+- **Point in time.** A daily bar is used only once its session has closed:
+  at the exchange's close for NSE, NYSE and the global exchanges, 24 hours
+  after the bar opens for crypto and FX. A session still trading, or a bar
+  dated after now, is never seen. Signals are checked at each live bar's
+  close and fill by the backtest's rule — the next bar's open (or the signal
+  bar's close with `--fill close`) — with the same slippage and charges. The
+  first order can come only from the first bar that closes after you deploy.
+- **Advancing.** The worker (`stockwise worker start`) looks every 10
+  minutes, and each cron pass (`stockwise worker run --once`) looks once; a
+  deployment is advanced once a new bar of its own has closed.
+  `stockwise sim deploy run [NAME]` does it now. Bars are stored once and the paper account is
+  recomputed from them, so running twice over the same bars changes nothing
+  and never fills twice, and a later revision at the data source can't
+  rewrite a past fill. A deployment whose worker was off catches up bar by
+  bar. One exception: when the source starts quoting the stored days more
+  than 10% away from what was stored (a split or bonus issue), the stored
+  history is restated by that factor, the way a broker adjusts a position;
+  `sim deploy show` lists each restatement.
+- **Live bars are as traded.** A dividend paid after deploying is not
+  credited to the paper account.
+- `stockwise sim deploy stop NAME` stops a deployment and keeps its account
+  for `show` and `drift`; `stockwise sim deploy remove NAME` deletes it.
+
+### Drift
+
+`stockwise sim drift NAME` compares the live paper account with the
+backtest:
+
+| Metric | Degraded when |
+|---|---|
+| Return | below the backtest's P05 equity cone at this many bars |
+| Sharpe | below P05 |
+| Max drawdown | deeper than P95 |
+| Win rate | below P05 (after 5 closed live trades) |
+| Avg slippage | above P95 (after 5 signal fills) |
+
+The ranges come from 2,000 bootstrap paths that redraw the backtest's daily
+returns, after costs, for as many bars as the live sample has, so a short
+live sample gets a wide range. Win rate and slippage redraw the backtest's
+trades and fills the same way. The seed is fixed (406), so the ranges are
+the same on every run; the equity cone for the first 252 bars is computed
+once, when deploying, and stored with the deployment. Slippage here is
+decision-to-fill: the fill price after modelled slippage against the signal
+bar's close, in basis points, positive when it cost you, so overnight gaps
+count.
+
+Under 20 live bars there is no verdict: `sim drift` says there is not enough
+live data instead of guessing. With notifications set up (see
+[guide-alerts.md](guide-alerts.md)), the worker sends one notice when a
+deployment turns degraded, and another only after it has recovered and
+degraded again. A degraded verdict says live results fall outside what the
+backtest saw — often a change of market regime. It is a statistical flag,
+not a signal to buy or sell.
+
 ## Strategy files
 
 `-s` takes:
@@ -251,6 +441,7 @@ dip = [30, 35, 40]
 | `[params]` | Default parameter values; override with `-P name=value` (repeatable). A `-P` value also fixes that parameter for walk-forward |
 | `[grid]` | For each parameter, the values walk-forward tries (at most 500 combinations) |
 | `trailing_stop_pct`, `trailing_atr_mult`, `atr_period`, `[position]`, `[cash]`, `[tax]` | Optional; see [below](#position-sizing-shorts-cash-and-tax) |
+| `[regime]` / `[[regime]]` | Optional entry filters on another symbol or a weekly timeframe; see [Regime filters](#regime-filters) |
 
 Unknown keys are errors, so a typo like `stop_los_pct` is caught.
 
@@ -294,7 +485,7 @@ long_term_days = 365          # days held before a gain is long-term
 | `[position] sizing` | `all-in` (default): all of the sleeve's cash. `fixed-fraction`: `fraction_pct` percent of the sleeve's value. `atr-risk`: shares = sleeve value × `risk_pct` ÷ (`atr_mult` × ATR), capped by the cash |
 | `[position] fractional` | `true` allows fractional quantities (US shares, ETFs, crypto). Default `false`: whole shares |
 | `[position] borrow_rate_pct` | Yearly fee for borrowing shares, charged each calendar day on the previous close's value. Needs `side = "short"` |
-| `[cash] yield_pct` | Yearly interest on cash not in a position, compounded per calendar day |
+| `[cash] yield_pct` | Yearly interest on cash not in a position, compounded per calendar day. `--cash-sweep PCT` sets it from the command line (and replaces the file's) |
 | `[tax] country` | Short- and long-term rates and holding period from StockWise's tax engine: India 20% / 12.5% after 12 months, US 37% / 20% after 12 months, UK 24% |
 | `[tax] short_term_pct`, `long_term_pct`, `long_term_days` | Your own rates and holding period; they override `country`. Without `country`, both rates are needed and `long_term_days` defaults to 365 |
 
@@ -326,6 +517,55 @@ How they trade:
 - **Gross return** leaves out trading costs, borrow fees and tax. Interest
   stays in.
 
+### Regime filters
+
+A regime filter is a condition that must hold at a bar's close for that
+bar's entry signal to count. It never blocks an exit. One `[regime]` table,
+or several `[[regime]]` tables that must all hold:
+
+```toml
+[[regime]]
+symbol = "^NSEI"                   # NIFTY 50 above its 200-day average
+condition = "close > sma(200)"
+
+[[regime]]
+symbol = "^INDIAVIX"               # and India VIX below 25
+condition = "close < 25"
+
+[[regime]]
+timeframe = "weekly"               # and the stock's own weekly trend is up
+condition = "close > sma($weeks)"
+```
+
+| Key | |
+|-----|---|
+| `condition` | A condition in the [usual language](#conditions), evaluated on the regime series. `$params` from `[params]` work, and `[grid]` tunes them like any other |
+| `symbol` | The symbol whose daily bars the condition reads, e.g. `^NSEI`, `^INDIAVIX`, `^GSPC`, `NIFTY` (resolved as on the command line). Leave it out to read the traded symbol's own bars |
+| `timeframe` | `daily` (default) or `weekly`: weekly bars (Monday to Sunday) built from the daily ones |
+
+- **Daily**: a day sees the regime symbol's bar of the same date, or its last
+  bar before that date when it did not trade that day. With the default
+  next-open fills, the order is placed after both closes. With `--fill
+  close` a regime symbol that closes later than the traded one (a US index
+  for an Indian stock) is a few hours of look-ahead.
+- **Weekly** (multi-timeframe confirmation): a day sees the last *finished*
+  week, never the week in progress, so a weekly condition confirms a daily
+  entry with no look-ahead. A weekly look-back counts as five daily bars.
+- Until a regime series has enough bars for its indicators, the filter is
+  off and entries are blocked. The regime symbol's history is fetched for a
+  longer period than `-p` (2y → 5y, 5y → 10y, longer → max) so a 200-day
+  average has a value from the start. Its prices are as traded, not adjusted
+  for dividends.
+- `--regime FILTER` (repeatable) adds filters from the command line:
+  `"CONDITION"` reads the traded symbol, `"SYMBOL: CONDITION"` another one,
+  and `weekly` before the colon picks weekly bars: `--regime "^NSEI: close >
+  sma(200)" --regime "weekly: close > sma(10)"`.
+- The report shows the filters and how many entry signals they blocked
+  (`regime_blocked_entries` in JSON). Walk-forward, CPCV and `--universe`
+  apply them to every parameter set and member.
+- `--deploy-paper` takes filters on the traded symbol only, and not from
+  `--regime` (the deployment copies the strategy file); `intraday -s` too.
+
 ### Conditions
 
 A condition compares two values:
@@ -339,7 +579,9 @@ A condition compares two values:
 Combine conditions with `and`, `or`, `not` (or `&&`, `||`) and parentheses.
 Values can be numbers, `$params`, the series below, and `+ - * /` between
 them: `close < sma(20) * (1 - $band_pct / 100)`. Keywords and indicator names
-are case-insensitive; parameter names are not.
+are case-insensitive; parameter names are not. One condition can have up to
+256 numbers, names, operators and parentheses; split a longer one into several
+entries of `entry` or `exit`.
 
 | Series | |
 |--------|---|
@@ -563,6 +805,38 @@ stock's currency.
   out_of_sample_annualised_percent, in_sample_annualised_percent,
   in_sample_sharpe, efficiency, verdict, verdict_reason, sharpe_test, trades,
   equity`.
+- **`backtest cpcv`**: `symbol, currency, strategy, period, interval, fill,
+  capital, cost_model, rules, groups, test_groups, purge_bars, embargo_bars,
+  start, end, bars, combos`, `splits: [{test_groups, params, train_bars,
+  test_bars, in_sample_sharpe, out_of_sample_sharpe, out_of_sample_rank,
+  logit}]` (test groups numbered from 1; rank 1 is the worst; `logit` is null
+  with one parameter set), `paths: [{sharpe, return_percent,
+  max_drawdown_percent}]`, `path_sharpe` and `path_return_percent` (each
+  `{p05, p50, p95}`), `positive_paths_percent` and `pbo` (0–1, null with one
+  parameter set). Sharpe ratios are annualised.
+- **`backtest --universe`**: `universe, strategy, period, interval, fill,
+  capital, cost_model, rules, members, skipped: [{symbol, reason}]`,
+  `summary` (`{symbols, profitable_percent, beat_buy_hold_percent,
+  median_return_percent, mean_return_percent, median_buy_hold_return_percent,
+  median_sharpe, median_max_drawdown_percent, trade_count}`), `per_symbol:
+  [{symbol, start, end, bars, total_return_percent, cagr_percent,
+  max_drawdown_percent, sharpe, trade_count, win_rate_percent,
+  buy_hold_return_percent, alpha_percent, costs_paid, skipped_entries,
+  regime_blocked_entries}]` (the `--csv` columns) and `portfolio` (the
+  equal-weight portfolio's metrics, `buy_hold_return_percent, alpha_percent,
+  skipped_entries, costs, equity`).
+- **New keys, only when used** (every form above that runs a backtest):
+  `regime_blocked_entries` (entry signals the regime filters turned off;
+  `backtest SYMBOL` and `portfolio`) when the strategy has a regime filter,
+  `rules.regime: [{symbol, timeframe, condition}]`, and with `--monte-carlo`,
+  `monte_carlo: {seed, paths, daily, trades}` where `daily` and `trades` are
+  each `{draws, final_equity, cagr_percent, max_drawdown_percent,
+  loss_probability_percent}` (bands are `{p05, p50, p95}`; `cagr_percent` is
+  null under three months; `trades` is null without trades). `--cash-sweep`
+  shows as `rules.execution.cash_yield_pct` and the interest as
+  `cash_interest`.
+- **`sim deploy show`** and **`sim drift`** (paper deployments): see the
+  shapes in [commands.md](commands.md#scripting-with---json-and---csv).
 - **`backtest strategies`**: `{builtin: [{aliases, strategy}], directory,
   user: [{path, ok, strategy | error}], skipped_plugins: [path]}`.
   `skipped_plugins` lists `.wasm` files a build without `wasm-plugins` did
@@ -585,7 +859,15 @@ done
 - Sizing modes `vol-target` and `half-kelly`, portfolio exposure caps, and
   board-lot rounding are not modelled yet.
 - Daily bars only. Intraday costs (`--costs in-intraday`) can be applied, but
-  positions are still held from one daily bar to another.
+  positions are still held from one daily bar to another. Weekly bars exist
+  only inside a `timeframe = "weekly"` regime filter; signals and fills stay
+  daily.
+- Regime conditions read one series each; a condition that mixes two
+  symbols (`^NSEI` above its average *and* VIX below 25) is written as two
+  filters. Point-in-time fundamentals are not in the condition language.
+- `--universe` takes today's NSE index members (survivorship bias), Indian
+  stocks only. There is no empirical base-rate atlas to compare a result
+  with yet.
 - Dividends are not credited; symbols that were delisted are not in Yahoo's
   data (survivorship bias).
 - WASM plugins are **experimental** and opt-in (`--features wasm-plugins`);

@@ -1,0 +1,78 @@
+Usage errors exit with 2 and suggest the closest command, flag or screen
+field; with `--json` the error is a JSON object (on stderr). Runtime errors
+exit with 1.
+
+```console
+$ stockwise frobnicate
+? 2
+error: unrecognized subcommand 'frobnicate'
+
+  tip: some similar subcommands exist: 'rebalance', 'forecast'
+
+Usage: stockwise[EXE] [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+
+$ stockwise portfolio lsit
+? 2
+error: unrecognized subcommand 'lsit'
+
+  tip: a similar subcommand exists: 'list'
+
+Usage: stockwise[EXE] portfolio [OPTIONS]
+       stockwise[EXE] portfolio <COMMAND>
+
+For more information, try '--help'.
+
+$ stockwise portfolio --bogus
+? 2
+error: unexpected argument '--bogus' found
+
+Usage: stockwise[EXE] portfolio [OPTIONS]
+       stockwise[EXE] portfolio <COMMAND>
+
+For more information, try '--help'.
+
+$ stockwise config show --jsno
+? 2
+error: unexpected argument '--jsno' found
+
+  tip: a similar argument exists: '--json'
+
+Usage: stockwise[EXE] config show --json
+
+For more information, try '--help'.
+
+$ stockwise config show --json --bogus
+? 2
+{"error":{"message":"unexpected argument '--bogus' found","exit_code":2}}
+
+$ stockwise screen "rocee > 20"
+? 2
+error: invalid value 'rocee > 20' for '[SCREEN]': unknown field `rocee` at column 1; did you mean `roce`?
+  rocee > 20
+  ^^^^^
+
+For more information, try '--help'.
+
+$ stockwise screen "roce >> 20"
+? 2
+error: invalid value 'roce >> 20' for '[SCREEN]': expected a number after `>`, found `>` at column 7
+  roce >> 20
+        ^
+
+For more information, try '--help'.
+
+$ stockwise portfolio remove NOPE
+? 1
+
+  Error: NOPE.NS is not in your portfolio
+
+
+$ stockwise sim drift nope
+? 1
+
+  Error: No paper deployment named `nope`. `stockwise sim deploy list` shows them
+
+
+```

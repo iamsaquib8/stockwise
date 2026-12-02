@@ -127,6 +127,15 @@ The price defaults to the live quote (a fund's latest AMFI NAV). A past
 `--date` needs a price. The same preview is the MCP tool
 `portfolio_sell_preview`. These are arithmetic on your records, not advice.
 
+Indian shares always sell oldest first: the law fixes the cost and holding
+period of demat shares first-in, first-out (s. 45(2A)), so `--lot-method` is
+refused for them. For US shares you can pick the lots: `--lots 3,1`, or
+`--lot-method lifo|hifo|mintax` (see
+[lot methods](commands.md#lot-methods)); the preview then also shows what FIFO
+would have added. UK and Canadian shares are taxed at the pooled cost of the
+shares (`tax uk`, `tax ca`; see
+[UK and Canada](commands.md#uk-and-canada-pooled-shares)).
+
 ## Regular vs Direct fund cost
 
 ```

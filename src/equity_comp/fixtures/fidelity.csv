@@ -1,0 +1,8 @@
+Stock Plan Transaction History
+Participant: (synthetic test data)
+
+Transaction Date,Transaction Type,Symbol,Grant ID,Shares,Fair Market Value,Shares Withheld,Net Shares,Purchase Price,Offering Date,Offering Date FMV,Sale Price,Date Acquired,Fees
+03/01/2024,RSU Release,ACME,G-77,40,$212.30,15,25,,,,,,
+06/30/2024,ESPP Purchase,ACME,,9.874,$220.00,,,$180.20,01/02/2024,$212.00,,,
+09/12/2024,Sale,ACME,G-77,10,,,,,,,$230.15,03/01/2024,$0.04
+06/01/2027,Scheduled Vest,ACME,G-77,40,,,,,,,,,

@@ -1,4 +1,5 @@
-//! Backtests: one symbol, a portfolio, walk-forward, and the strategy list.
+//! Backtests: one symbol, a portfolio, walk-forward, CPCV, an index's
+//! members, and the strategy list.
 
 use super::*;
 use backtest::costs::{Brokerage, CostModel, CostPreset};
@@ -6,9 +7,10 @@ use backtest::engine::{
     self, Asset, Fill, Metrics, Rebalance, SimConfig, SimResult, Trade, Weights,
 };
 use backtest::plugin;
-use backtest::rules::{self, StrategyDef};
-use backtest::stats::{self, SharpeTest};
-use backtest::{Bars, walkforward};
+use backtest::rules::{self, RegimeFilter, StrategyDef};
+use backtest::stats::{self, MonteCarlo, SharpeTest};
+use backtest::{Bars, cpcv, universe, walkforward};
+use futures_util::StreamExt;
 use serde_json::json;
 
 /// Settings shared by every form of `backtest`.
@@ -23,11 +25,78 @@ pub struct BacktestOpts {
     pub capital: f64,
     /// `--json` (the full result) or `--csv` (the trades).
     pub fmt: Format,
+    /// `--deploy-paper NAME`: register the backtest as a paper deployment.
+    pub deploy_paper: Option<String>,
+    /// `--cash-sweep PCT`: yearly interest on idle cash, in place of the
+    /// strategy file's `[cash] yield_pct`.
+    pub cash_sweep_pct: Option<f64>,
+    /// `--regime`: entry filters on top of the strategy file's `[regime]`.
+    pub regime: Vec<RegimeFilter>,
+    /// `--monte-carlo`: bootstrap bands of the result.
+    pub monte_carlo: bool,
 }
 
 impl BacktestOpts {
+    /// The strategy with `-P`, `--cash-sweep` and `--regime` applied.
     fn strategy(&self) -> Result<StrategyDef> {
-        rules::load(&self.strategy)?.with_params(&self.params)
+        let mut def = rules::load(&self.strategy)?.with_params(&self.params)?;
+        if let Some(y) = self.cash_sweep_pct {
+            def.execution.cash_yield_pct = y;
+        }
+        if !self.regime.is_empty() {
+            def = def.with_regime(&self.regime)?;
+        }
+        Ok(def)
+    }
+
+    /// A paper deployment copies the strategy file, so settings that exist
+    /// only on the command line can't go with it.
+    fn check_deployable(&self) -> Result<()> {
+        if self.deploy_paper.is_some() && (self.cash_sweep_pct.is_some() || !self.regime.is_empty())
+        {
+            bail!(
+                "--deploy-paper copies the strategy file: put --cash-sweep and --regime in it as \
+                 [cash] yield_pct and [regime] instead"
+            );
+        }
+        Ok(())
+    }
+
+    /// Refuse `--deploy-paper` and `--monte-carlo` where `form` has no use
+    /// for them.
+    fn refuse(&self, form: &str, deploy: bool, monte_carlo: bool) -> Result<()> {
+        if deploy && self.deploy_paper.is_some() {
+            bail!(
+                "--deploy-paper works with `backtest SYMBOL` and `backtest portfolio`, not {form}"
+            );
+        }
+        if monte_carlo && self.monte_carlo {
+            bail!(
+                "--monte-carlo works with `backtest SYMBOL`, `portfolio`, `walkforward` and \
+                 `--universe`, not {form}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Monte Carlo bands of an equity curve, when `--monte-carlo` asks.
+    fn monte_carlo(
+        &self,
+        capital: f64,
+        times: &[i64],
+        equity: &[f64],
+        trades: &[Trade],
+    ) -> Option<MonteCarlo> {
+        self.monte_carlo.then(|| {
+            stats::monte_carlo(
+                capital,
+                times,
+                equity,
+                trades,
+                stats::MONTE_CARLO_SEED,
+                stats::MONTE_CARLO_PATHS,
+            )
+        })
     }
 
     fn cost_model(&self, symbol: &str, currency: Option<&str>) -> Result<CostModel> {
@@ -79,6 +148,41 @@ async fn fetch_bars(
         );
     }
     Ok((bars, currency))
+}
+
+/// Longer history for a regime symbol than the backtest's period, so its
+/// indicators (a 200-day average) have a value from the first bar on.
+fn regime_period(period: &str) -> &'static str {
+    match period {
+        "1d" | "5d" | "1w" | "1mo" | "3mo" | "6mo" | "ytd" | "1y" => "2y",
+        "2y" => "5y",
+        "5y" => "10y",
+        _ => "max",
+    }
+}
+
+/// Fetch the daily bars of every symbol the strategy's regime filters read.
+/// Prices are as traded (index levels, VIX), not dividend-adjusted.
+async fn attach_regime(
+    client: &impl views::DataSource,
+    def: &mut StrategyDef,
+    period: &str,
+    market: Market,
+) -> Result<()> {
+    let symbols: Vec<String> = def.regime_symbols().iter().map(|s| s.to_string()).collect();
+    for symbol in symbols {
+        let resolved = market::resolve_symbol(&symbol, market);
+        let chart = client
+            .chart(&resolved, regime_period(period), "1d")
+            .await
+            .with_context(|| format!("No price history for the [regime] symbol {resolved}"))?;
+        let bars = Bars::from_chart(&chart);
+        if bars.is_empty() {
+            bail!("No price history for the [regime] symbol {resolved}");
+        }
+        def.attach_regime_bars(&symbol, bars);
+    }
+    Ok(())
 }
 
 /// Refuse to backtest on fewer bars than the strategy needs to warm up.
@@ -190,6 +294,17 @@ fn print_strategy(def: &StrategyDef) {
     }
     if let Some(p) = describe_position(x) {
         print_kv("Position", &p);
+    }
+    if !def.regime.is_empty() {
+        let filters: Vec<String> = def
+            .regime
+            .iter()
+            .map(|r| rules::render(&r.describe(), &def.params))
+            .collect();
+        print_kv(
+            "Regime Filter",
+            &format!("enter only while {}", filters.join(" and ")),
+        );
     }
     if x.cash_yield_pct > 0.0 {
         print_kv("Idle Cash", &format!("earns {}% a year", x.cash_yield_pct));
@@ -304,6 +419,84 @@ fn print_carry(r: &SimResult, cur: Option<&str>) {
     if r.tax > 0.0 {
         print_kv("Tax on Gains", &format_price(r.tax, cur));
     }
+}
+
+fn money_band(b: &stats::Band, cur: Option<&str>) -> String {
+    format!(
+        "P05 {} · P50 {} · P95 {}",
+        money(b.p05, cur),
+        money(b.p50, cur),
+        money(b.p95, cur)
+    )
+}
+
+fn pct_band(b: &stats::Band) -> String {
+    format!(
+        "P05 {:+.2}% · P50 {:+.2}% · P95 {:+.2}%",
+        b.p05, b.p50, b.p95
+    )
+}
+
+/// `--monte-carlo`: bands of final equity, CAGR and drawdown.
+fn print_monte_carlo(mc: Option<&MonteCarlo>, cur: Option<&str>) {
+    let Some(mc) = mc else { return };
+    print_section(&format!(
+        "Monte Carlo ({} paths, seed {})",
+        mc.paths, mc.seed
+    ));
+    for (label, o) in [("daily returns", &mc.daily), ("trades", &mc.trades)] {
+        let Some(o) = o else {
+            print_kv(
+                &format!("Resampled {label}"),
+                &"too few to resample".dimmed().to_string(),
+            );
+            continue;
+        };
+        print_kv(
+            &format!("Final Equity ({label})"),
+            &money_band(&o.final_equity, cur),
+        );
+        if let Some(c) = &o.cagr_pct {
+            print_kv(&format!("CAGR ({label})"), &pct_band(c));
+        }
+        print_kv(
+            &format!("Max Drawdown ({label})"),
+            &format!(
+                "P05 {:.2}% · P50 {:.2}% · P95 {:.2}%",
+                o.max_drawdown_pct.p05, o.max_drawdown_pct.p50, o.max_drawdown_pct.p95
+            ),
+        );
+        print_kv(
+            &format!("Ends Below Capital ({label})"),
+            &format!("{:.0}% of paths", o.loss_probability_pct),
+        );
+    }
+    println!(
+        "  {}",
+        "Draws with replacement from this backtest's own results: the spread luck and order \
+         alone could give the same edge, not a forecast."
+            .dimmed()
+    );
+}
+
+/// How many entry signals the regime filters turned off.
+fn print_regime_blocked(def: &StrategyDef, blocked: usize) {
+    if !def.regime.is_empty() {
+        print_kv("Blocked by Regime", &format!("{blocked} entry signal(s)"));
+    }
+}
+
+/// JSON fields for the regime filter and Monte Carlo, present only when
+/// they apply.
+fn v2_json(def: &StrategyDef, regime_blocked: usize, mc: Option<&MonteCarlo>) -> serde_json::Value {
+    let mut o = serde_json::Map::new();
+    if !def.regime.is_empty() {
+        o.insert("regime_blocked_entries".into(), json!(regime_blocked));
+    }
+    if let Some(mc) = mc {
+        o.insert("monte_carlo".into(), json!(mc));
+    }
+    serde_json::Value::Object(o)
 }
 
 /// JSON fields for cash interest, tax and the Sharpe test, present only
@@ -534,12 +727,15 @@ pub(crate) struct SingleRun {
     pub(crate) gross: SimResult,
     pub(crate) buy_hold_pct: f64,
     pub(crate) sharpe_test: Option<SharpeTest>,
+    /// Entry signals the regime filters turned off.
+    pub(crate) regime_blocked: usize,
+    pub(crate) monte_carlo: Option<MonteCarlo>,
 }
 
 impl SingleRun {
     /// `backtest SYMBOL --json`.
     pub(crate) fn json(&self, period: &str, opts: &BacktestOpts) -> Result<serde_json::Value> {
-        single_json(
+        let mut out = single_json(
             &self.resolved,
             self.currency.as_deref(),
             period,
@@ -551,7 +747,12 @@ impl SingleRun {
             &self.gross.metrics(),
             self.buy_hold_pct,
             self.sharpe_test.as_ref(),
-        )
+        )?;
+        extend(
+            &mut out,
+            v2_json(&self.def, self.regime_blocked, self.monte_carlo.as_ref()),
+        )?;
+        Ok(out)
     }
 }
 
@@ -563,9 +764,10 @@ pub(crate) async fn run_single(
     opts: &BacktestOpts,
     market: Market,
 ) -> Result<SingleRun> {
-    let def = opts.strategy()?;
+    let mut def = opts.strategy()?;
     let resolved = market::resolve_symbol(symbol, market);
     let (bars, currency) = fetch_bars(src, &resolved, period, market).await?;
+    attach_regime(src, &mut def, period, market).await?;
     check_history(&bars, &resolved, period, def.compile()?.lookback() + 10)?;
 
     let costs = opts.cost_model(&resolved, currency.as_deref())?;
@@ -575,6 +777,12 @@ pub(crate) async fn run_single(
     let buy_hold_pct = backtest::buy_and_hold_pct(&bars).unwrap_or(0.0);
     let trials = stats::grid_trials(&def, &[(&resolved, &bars)], &cfg)?;
     let sharpe_test = stats::sharpe_test(&stats::curve(&net), &trials, cfg.periods_per_year);
+    let regime_blocked = if def.regime.is_empty() {
+        0
+    } else {
+        def.compile()?.signals_counted(&bars)?.1
+    };
+    let monte_carlo = opts.monte_carlo(net.capital, &net.times, &net.equity, &net.trades);
     Ok(SingleRun {
         resolved,
         currency,
@@ -585,7 +793,39 @@ pub(crate) async fn run_single(
         gross,
         buy_hold_pct,
         sharpe_test,
+        regime_blocked,
+        monte_carlo,
     })
+}
+
+/// `--deploy-paper NAME` after `backtest SYMBOL`: keep forward-testing the
+/// strategy on paper (`sim deploy`, `sim drift`).
+fn deploy_single(
+    name: &str,
+    run: &SingleRun,
+    opts: &BacktestOpts,
+    market: Market,
+) -> Result<crate::shadow::Deployment> {
+    let symbols = std::slice::from_ref(&run.resolved);
+    let cfg = opts.sim_config(&run.def, run.costs.clone(), symbols);
+    crate::shadow::register(
+        crate::shadow::Registration {
+            name,
+            market,
+            symbols,
+            currency: run.currency.as_deref(),
+            strategy: crate::shadow::StrategyCopy::from_def(
+                &opts.strategy,
+                &opts.params,
+                &run.def,
+            )?,
+            def: &run.def,
+            cfg: &cfg,
+            bars: vec![&run.bars],
+            result: &run.net,
+        },
+        chrono::Utc::now(),
+    )
 }
 
 pub async fn cmd_backtest(
@@ -595,11 +835,23 @@ pub async fn cmd_backtest(
     market: Market,
 ) -> Result<()> {
     // Strategy errors need no network.
-    opts.strategy()?;
+    let def = opts.strategy()?;
+    opts.check_deployable()?;
+    if let Some(name) = &opts.deploy_paper {
+        crate::shadow::check_new(name, &def)?;
+    }
     let client = YahooClient::new().await?;
     let run = run_single(&client, symbol, period, &opts, market).await?;
+    let deployed = match &opts.deploy_paper {
+        Some(name) => Some(deploy_single(name, &run, &opts, market)?),
+        None => None,
+    };
     if opts.fmt == Format::Json {
-        return output::print_json(&run.json(period, &opts)?);
+        output::print_json(&run.json(period, &opts)?)?;
+        if let Some(d) = &deployed {
+            print_deployed(d, opts.fmt);
+        }
+        return Ok(());
     }
     let SingleRun {
         resolved,
@@ -611,12 +863,18 @@ pub async fn cmd_backtest(
         gross,
         buy_hold_pct: bh,
         sharpe_test,
+        regime_blocked,
+        monte_carlo,
     } = run;
     let cur = currency.as_deref();
     let (m, gm) = (net.metrics(), gross.metrics());
 
     if opts.fmt == Format::Csv {
-        return output::print_csv(&net.trades);
+        output::print_csv(&net.trades)?;
+        if let Some(d) = &deployed {
+            print_deployed(d, opts.fmt);
+        }
+        return Ok(());
     }
 
     print_header(&format!(
@@ -648,7 +906,12 @@ pub async fn cmd_backtest(
 
     print_section("Trade Statistics");
     print_trade_stats(&m, net.skipped_entries);
+    print_regime_blocked(&def, regime_blocked);
     print_trades(&net.trades, cur, false);
+    print_monte_carlo(monte_carlo.as_ref(), cur);
+    if let Some(d) = &deployed {
+        print_deployed(d, opts.fmt);
+    }
 
     let mut ai = crate::ai::AiClient::connect().await;
     if ai.auto_available().await {
@@ -685,8 +948,8 @@ pub async fn cmd_backtest_portfolio(
     opts: BacktestOpts,
     market: Market,
 ) -> Result<()> {
-    let def = opts.strategy()?;
-    let strategy = def.compile()?;
+    let mut def = opts.strategy()?;
+    let lookback = def.compile()?.lookback();
     let resolved = resolve_symbols(symbols, market);
     for (i, s) in resolved.iter().enumerate() {
         if resolved[..i].contains(s) {
@@ -708,14 +971,20 @@ pub async fn cmd_backtest_portfolio(
              trailing 63 days at each rebalance"
         );
     }
+    opts.check_deployable()?;
+    if let Some(name) = &opts.deploy_paper {
+        crate::shadow::check_new(name, &def)?;
+    }
 
     let client = YahooClient::new().await?;
     let mut data = Vec::new();
     for s in &resolved {
         let (bars, cur) = fetch_bars(&client, s, period, market).await?;
-        check_history(&bars, s, period, strategy.lookback() + 10)?;
+        check_history(&bars, s, period, lookback + 10)?;
         data.push((bars, cur));
     }
+    attach_regime(&client, &mut def, period, market).await?;
+    let strategy = def.compile()?;
     let currency = data[0].1.clone();
     if data.iter().any(|(_, c)| *c != currency) {
         let list: Vec<String> = resolved
@@ -729,15 +998,18 @@ pub async fn cmd_backtest_portfolio(
         );
     }
     let cur = currency.as_deref();
-    let signals = resolved
+    let (signals, blocked): (Vec<_>, Vec<usize>) = resolved
         .iter()
         .zip(&data)
         .map(|(s, (b, _))| {
             strategy
-                .signals(b)
+                .signals_counted(b)
                 .with_context(|| format!("signals for {s}"))
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .unzip();
+    let regime_blocked: usize = blocked.iter().sum();
     let assets: Vec<Asset> = resolved
         .iter()
         .zip(&data)
@@ -775,14 +1047,40 @@ pub async fn cmd_backtest_portfolio(
     let trials = stats::grid_trials(&def, &data_refs, &cfg)?;
     let sharpe_test = stats::sharpe_test(&stats::curve(&net), &trials, cfg.periods_per_year);
     let (m, gm) = (net.metrics(), gross.metrics());
+    let monte_carlo = opts.monte_carlo(net.capital, &net.times, &net.equity, &net.trades);
     let bh: f64 = data
         .iter()
         .zip(&initial)
         .map(|((b, _), w)| w * backtest::buy_and_hold_pct(b).unwrap_or(0.0))
         .sum();
+    let deployed = match &opts.deploy_paper {
+        Some(name) => Some(crate::shadow::register(
+            crate::shadow::Registration {
+                name,
+                market,
+                symbols: &resolved,
+                currency: cur,
+                strategy: crate::shadow::StrategyCopy::from_def(
+                    &opts.strategy,
+                    &opts.params,
+                    &def,
+                )?,
+                def: &def,
+                cfg: &cfg,
+                bars: data.iter().map(|(b, _)| b).collect(),
+                result: &net,
+            },
+            chrono::Utc::now(),
+        )?),
+        None => None,
+    };
 
     if opts.fmt == Format::Csv {
-        return output::print_csv(&net.trades);
+        output::print_csv(&net.trades)?;
+        if let Some(d) = &deployed {
+            print_deployed(d, opts.fmt);
+        }
+        return Ok(());
     }
     if opts.fmt == Format::Json {
         let mut out = json!({
@@ -814,7 +1112,15 @@ pub async fn cmd_backtest_portfolio(
             }),
         )?;
         extend(&mut out, extras_json(&net, sharpe_test.as_ref()))?;
-        return output::print_json(&out);
+        extend(
+            &mut out,
+            v2_json(&def, regime_blocked, monte_carlo.as_ref()),
+        )?;
+        output::print_json(&out)?;
+        if let Some(d) = &deployed {
+            print_deployed(d, opts.fmt);
+        }
+        return Ok(());
     }
 
     print_header(&format!(
@@ -852,6 +1158,7 @@ pub async fn cmd_backtest_portfolio(
     print_risk(&m);
     print_sharpe_test(sharpe_test.as_ref());
     print_trade_stats(&m, net.skipped_entries);
+    print_regime_blocked(&def, regime_blocked);
 
     print_section("Per Symbol");
     println!(
@@ -883,6 +1190,10 @@ pub async fn cmd_backtest_portfolio(
         );
     }
     print_trades(&net.trades, cur, true);
+    print_monte_carlo(monte_carlo.as_ref(), cur);
+    if let Some(d) = &deployed {
+        print_deployed(d, opts.fmt);
+    }
     footer();
     Ok(())
 }
@@ -905,10 +1216,17 @@ pub async fn cmd_backtest_walkforward(
     opts: BacktestOpts,
     market: Market,
 ) -> Result<()> {
-    let def = opts.strategy()?;
+    if opts.deploy_paper.is_some() {
+        bail!(
+            "--deploy-paper works with `backtest SYMBOL` and `backtest portfolio`: walk-forward \
+             changes parameters every window, so there is no single rulebook to deploy"
+        );
+    }
+    let mut def = opts.strategy()?;
     let resolved = market::resolve_symbol(symbol, market);
     let client = YahooClient::new().await?;
     let (bars, currency) = fetch_bars(&client, &resolved, period, market).await?;
+    attach_regime(&client, &mut def, period, market).await?;
     let cur = currency.as_deref();
     let costs = opts.cost_model(&resolved, cur)?;
     let cfg = opts.sim_config(&def, costs.clone(), std::slice::from_ref(&resolved));
@@ -918,6 +1236,7 @@ pub async fn cmd_backtest_walkforward(
         test.bars(cfg.periods_per_year),
     );
     let wf = walkforward::run(&def, &resolved, &bars, train, test, &cfg)?;
+    let monte_carlo = opts.monte_carlo(opts.capital, &wf.times, &wf.equity, &wf.trades);
 
     if opts.fmt == Format::Csv {
         return output::print_csv(&wf.trades);
@@ -939,6 +1258,9 @@ pub async fn cmd_backtest_walkforward(
             &mut out,
             json!({ "equity": equity_json(&wf.times, &wf.equity) }),
         )?;
+        if let Some(mc) = &monte_carlo {
+            extend(&mut out, json!({ "monte_carlo": mc }))?;
+        }
         return output::print_json(&out);
     }
 
@@ -1070,6 +1392,469 @@ pub async fn cmd_backtest_walkforward(
     };
     print_kv("Verdict", &format!("{verdict} — {}", wf.verdict_reason));
     print_sharpe_test(wf.sharpe_test.as_ref());
+    print_monte_carlo(monte_carlo.as_ref(), cur);
+    footer();
+    Ok(())
+}
+
+// ── backtest cpcv ──
+
+/// `backtest cpcv --csv`: one row per split.
+#[derive(Serialize)]
+struct SplitCsv {
+    split: usize,
+    /// Test groups, numbered from 1, space-separated.
+    test_groups: String,
+    /// `name=value` pairs, space-separated.
+    params: String,
+    train_bars: usize,
+    test_bars: usize,
+    in_sample_sharpe: f64,
+    out_of_sample_sharpe: f64,
+    out_of_sample_rank: f64,
+    logit: Option<f64>,
+}
+
+impl CsvRow for SplitCsv {
+    const COLUMNS: &'static [&'static str] = &[
+        "split",
+        "test_groups",
+        "params",
+        "train_bars",
+        "test_bars",
+        "in_sample_sharpe",
+        "out_of_sample_sharpe",
+        "out_of_sample_rank",
+        "logit",
+    ];
+}
+
+pub async fn cmd_backtest_cpcv(
+    symbol: &str,
+    settings: cpcv::Settings,
+    period: &str,
+    opts: BacktestOpts,
+    market: Market,
+) -> Result<()> {
+    opts.refuse("`backtest cpcv`", true, true)?;
+    let mut def = opts.strategy()?;
+    let resolved = market::resolve_symbol(symbol, market);
+    let client = YahooClient::new().await?;
+    let (bars, currency) = fetch_bars(&client, &resolved, period, market).await?;
+    attach_regime(&client, &mut def, period, market).await?;
+    let cur = currency.as_deref();
+    let costs = opts.cost_model(&resolved, cur)?;
+    let cfg = opts.sim_config(&def, costs.clone(), std::slice::from_ref(&resolved));
+    let cv = cpcv::run(&def, &resolved, &bars, &cfg, settings)?;
+
+    if opts.fmt == Format::Csv {
+        let rows: Vec<SplitCsv> = cv
+            .splits
+            .iter()
+            .enumerate()
+            .map(|(i, s)| SplitCsv {
+                split: i + 1,
+                test_groups: s
+                    .test_groups
+                    .iter()
+                    .map(|g| g.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                params: rules::format_params(&s.params),
+                train_bars: s.train_bars,
+                test_bars: s.test_bars,
+                in_sample_sharpe: s.in_sample_sharpe,
+                out_of_sample_sharpe: s.out_of_sample_sharpe,
+                out_of_sample_rank: s.out_of_sample_rank,
+                logit: s.logit,
+            })
+            .collect();
+        return output::print_csv(&rows);
+    }
+    if opts.fmt == Format::Json {
+        let mut out = json!({
+            "symbol": resolved,
+            "currency": currency,
+            "strategy": def.name,
+            "period": period,
+            "interval": "1d",
+            "fill": opts.fill,
+            "capital": opts.capital,
+            "cost_model": costs,
+            "rules": def,
+        });
+        extend(&mut out, &cv)?;
+        return output::print_json(&out);
+    }
+
+    print_header(&format!(
+        "Purged Cross-Validation: {} — {} ({})",
+        resolved, def.name, period
+    ));
+    print_strategy(&def);
+    print_kv(
+        "Splits",
+        &format!(
+            "{} groups of ~{} bars, {} tested at a time: {} splits, {} paths ({} → {})",
+            cv.groups,
+            cv.bars / cv.groups,
+            cv.test_groups,
+            cv.splits.len(),
+            cv.paths.len(),
+            cv.start,
+            cv.end
+        ),
+    );
+    print_kv(
+        "Purge / Embargo",
+        &format!(
+            "{} / {} bars dropped from training before / after each test group",
+            cv.purge_bars, cv.embargo_bars
+        ),
+    );
+    print_kv(
+        "Parameter Sets",
+        &format!("{} tried in every split", cv.combos),
+    );
+    if def.grid.is_empty() {
+        print_kv(
+            "Note",
+            &"no [grid] in this strategy — nothing is chosen, so this checks stability only"
+                .yellow()
+                .to_string(),
+        );
+    }
+    print_settings(&opts, &costs, cur);
+
+    print_section("Splits (train → test)");
+    let tuned: Vec<&String> = def.grid.keys().collect();
+    println!(
+        "  {:<12} {:<26} {:>7} {:>8} {:>9}",
+        "Test groups".bold(),
+        "Chosen".bold(),
+        "IS Shp".bold(),
+        "OOS Shp".bold(),
+        "OOS rank".bold(),
+    );
+    for s in &cv.splits {
+        let groups: Vec<String> = s.test_groups.iter().map(|g| g.to_string()).collect();
+        let chosen: Vec<String> = tuned
+            .iter()
+            .map(|k| format!("{k}={}", s.params[*k]))
+            .collect();
+        let chosen = if chosen.is_empty() {
+            "—".to_string()
+        } else {
+            chosen.join(" ")
+        };
+        let oos = format!("{:>8.2}", s.out_of_sample_sharpe);
+        let oos = if s.out_of_sample_sharpe >= 0.0 {
+            oos.green()
+        } else {
+            oos.red()
+        };
+        println!(
+            "  {:<12} {:<26} {:>7.2} {} {:>9}",
+            groups.join(","),
+            chosen,
+            s.in_sample_sharpe,
+            oos,
+            format!("{:.1}/{}", s.out_of_sample_rank, cv.combos),
+        );
+    }
+
+    print_section("Out-of-Sample Paths");
+    let b = &cv.path_sharpe;
+    print_kv(
+        "Path Sharpe",
+        &format!("P05 {:.2} · P50 {:.2} · P95 {:.2}", b.p05, b.p50, b.p95),
+    );
+    print_kv("Path Return", &pct_band(&cv.path_return_percent));
+    print_kv(
+        "Paths with Sharpe > 0",
+        &format!(
+            "{} of {} ({:.0}%)",
+            cv.paths.iter().filter(|p| p.sharpe > 0.0).count(),
+            cv.paths.len(),
+            cv.positive_paths_percent
+        ),
+    );
+
+    print_section("Overfitting Check");
+    match cv.pbo {
+        Some(p) => {
+            let low = cv
+                .splits
+                .iter()
+                .filter(|s| s.logit.is_some_and(|l| l <= 0.0))
+                .count();
+            let text = format!(
+                "{:.0}% — in {low} of {} splits the train-set winner ranked in the bottom half \
+                 out of sample",
+                p * 100.0,
+                cv.splits.len()
+            );
+            let text = if p > 0.5 {
+                text.red().to_string()
+            } else {
+                text
+            };
+            print_kv("Prob. of Overfitting (PBO)", &text);
+        }
+        None => print_kv(
+            "Prob. of Overfitting (PBO)",
+            &"N/A — one parameter set, nothing was selected"
+                .dimmed()
+                .to_string(),
+        ),
+    }
+    footer();
+    Ok(())
+}
+
+// ── backtest --universe ──
+
+/// Most members fetched at once.
+const UNIVERSE_CONCURRENCY: usize = 6;
+
+pub async fn cmd_backtest_universe(
+    universe: market::Universe,
+    period: &str,
+    opts: BacktestOpts,
+) -> Result<()> {
+    opts.refuse("`backtest --universe`", true, false)?;
+    if universe.bse_groups().is_some() {
+        bail!(
+            "--universe {} covers thousands of BSE stocks; backtest an NSE index instead \
+             (nifty50, nifty100, nifty500, banknifty, ...)",
+            universe.nse_index()
+        );
+    }
+    // The universes are NSE indices: their members are NSE symbols.
+    let market = Market::In;
+    let mut def = opts.strategy()?;
+    let need = def.compile()?.lookback() + 10;
+    let client = YahooClient::new().await?;
+    let members = super::markets::scan_symbols(&client, market, Some(universe))
+        .await?
+        .symbols;
+    attach_regime(&client, &mut def, period, market).await?;
+    if opts.fmt == Format::Table {
+        eprintln!(
+            "  {} Backtesting {} {} members over {period}…",
+            "ⓘ".dimmed(),
+            members.len(),
+            universe.nse_index()
+        );
+    }
+    let fetched: Vec<(String, Result<(Bars, Option<String>)>)> =
+        futures_util::stream::iter(members.iter().map(|s| {
+            let client = &client;
+            async move { (s.clone(), fetch_bars(client, s, period, market).await) }
+        }))
+        .buffered(UNIVERSE_CONCURRENCY)
+        .collect()
+        .await;
+    let mut skipped: Vec<serde_json::Value> = Vec::new();
+    let mut data: Vec<(String, Bars)> = Vec::new();
+    for (symbol, r) in fetched {
+        let reason = match r {
+            Err(e) => format!("{e:#}"),
+            Ok((_, cur)) if cur.as_deref().is_some_and(|c| c != "INR") => {
+                format!("priced in {}", cur.unwrap_or_default())
+            }
+            Ok((bars, _)) if bars.len() < need.max(50) => {
+                format!(
+                    "{} daily bars; the strategy needs {}",
+                    bars.len(),
+                    need.max(50)
+                )
+            }
+            Ok((bars, _)) => {
+                data.push((symbol, bars));
+                continue;
+            }
+        };
+        skipped.push(json!({ "symbol": symbol, "reason": reason }));
+    }
+    let Some((first, _)) = data.first() else {
+        bail!(
+            "None of the {} members of {} has enough price history over {period}",
+            members.len(),
+            universe.nse_index()
+        );
+    };
+    let costs = opts.cost_model(first, Some("INR"))?;
+    let symbols: Vec<String> = data.iter().map(|(s, _)| s.clone()).collect();
+    let cfg = opts.sim_config(&def, costs.clone(), &symbols);
+    let refs: Vec<(&str, &Bars)> = data.iter().map(|(s, b)| (s.as_str(), b)).collect();
+    let u = universe::run(&def, &refs, &cfg)?;
+    let pf = u.portfolio.metrics();
+    let monte_carlo = opts.monte_carlo(
+        u.portfolio.capital,
+        &u.portfolio.times,
+        &u.portfolio.equity,
+        &u.portfolio.trades,
+    );
+
+    if opts.fmt == Format::Csv {
+        return output::print_csv(&u.rows);
+    }
+    if opts.fmt == Format::Json {
+        let mut portfolio = serde_json::to_value(&pf)?;
+        extend(
+            &mut portfolio,
+            json!({
+                "buy_hold_return_percent": u.portfolio_buy_hold_pct,
+                "alpha_percent": pf.total_return_pct - u.portfolio_buy_hold_pct,
+                "skipped_entries": u.portfolio.skipped_entries,
+                "costs": u.portfolio.costs,
+                "equity": equity_json(&u.portfolio.times, &u.portfolio.equity),
+            }),
+        )?;
+        let mut out = json!({
+            "universe": universe.nse_index(),
+            "strategy": def.name,
+            "period": period,
+            "interval": "1d",
+            "fill": opts.fill,
+            "capital": opts.capital,
+            "cost_model": costs,
+            "rules": def,
+            "members": members.len(),
+            "skipped": skipped,
+            "summary": u.summary,
+            "per_symbol": u.rows,
+            "portfolio": portfolio,
+        });
+        if let Some(mc) = &monte_carlo {
+            extend(&mut out, json!({ "monte_carlo": mc }))?;
+        }
+        return output::print_json(&out);
+    }
+
+    let cur = Some("INR");
+    print_header(&format!(
+        "Universe Backtest: {} — {} ({})",
+        universe.nse_index(),
+        def.name,
+        period
+    ));
+    print_strategy(&def);
+    print_settings(&opts, &costs, cur);
+    print_kv(
+        "Members",
+        &format!(
+            "{} backtested, {} skipped; each alone with the whole capital, then all together",
+            u.rows.len(),
+            skipped.len()
+        ),
+    );
+
+    let s = &u.summary;
+    print_section("Across Members (each alone)");
+    print_kv(
+        "Made Money",
+        &format!("{:.0}% of members", s.profitable_percent),
+    );
+    print_kv(
+        "Beat Buy & Hold",
+        &format!("{:.0}% of members", s.beat_buy_hold_percent),
+    );
+    print_kv(
+        "Median / Mean Return",
+        &format!(
+            "{} / {}",
+            signed_pct(s.median_return_percent),
+            signed_pct(s.mean_return_percent)
+        ),
+    );
+    print_kv(
+        "Median Buy & Hold",
+        &signed_pct(s.median_buy_hold_return_percent),
+    );
+    print_kv(
+        "Median Sharpe / Max DD",
+        &format!(
+            "{} / -{:.2}%",
+            ratio(s.median_sharpe),
+            s.median_max_drawdown_percent
+        ),
+    );
+    print_kv("Trades", &s.trade_count.to_string());
+
+    print_section("Per Symbol (best first)");
+    println!(
+        "  {:<16} {:>9} {:>9} {:>7} {:>8} {:>7} {:>6}",
+        "Symbol".bold(),
+        "Net".bold(),
+        "B&H".bold(),
+        "Sharpe".bold(),
+        "Max DD".bold(),
+        "Trades".bold(),
+        "Win %".bold(),
+    );
+    let mut rows: Vec<&universe::Row> = u.rows.iter().collect();
+    rows.sort_by(|a, b| b.total_return_percent.total_cmp(&a.total_return_percent));
+    for r in rows {
+        let net = format!("{:>9}", format!("{:+.2}%", r.total_return_percent));
+        let net = if r.total_return_percent >= 0.0 {
+            net.green()
+        } else {
+            net.red()
+        };
+        println!(
+            "  {:<16} {} {:>9} {:>7} {:>8} {:>7} {:>6}",
+            r.symbol,
+            net,
+            format!("{:+.2}%", r.buy_hold_return_percent),
+            r.sharpe.map_or("—".into(), |v| format!("{v:.2}")),
+            format!("-{:.1}%", r.max_drawdown_percent),
+            r.trade_count,
+            r.win_rate_percent
+                .map_or("—".into(), |w| format!("{w:.0}%")),
+        );
+    }
+
+    print_section(&format!(
+        "Equal-Weight Portfolio ({} sleeves)",
+        u.rows.len()
+    ));
+    print_kv(
+        "Net Return (after costs)",
+        &signed_pct(pf.total_return_pct).bold().to_string(),
+    );
+    print_kv(
+        "Buy & Hold (same weights)",
+        &signed_pct(u.portfolio_buy_hold_pct),
+    );
+    print_carry(&u.portfolio, cur);
+    print_risk(&pf);
+    print_trade_stats(&pf, u.portfolio.skipped_entries);
+    if !skipped.is_empty() {
+        let list: Vec<&str> = skipped
+            .iter()
+            .filter_map(|v| v["symbol"].as_str())
+            .take(10)
+            .collect();
+        print_kv(
+            "Skipped Members",
+            &format!(
+                "{}{}",
+                list.join(", "),
+                if skipped.len() > 10 { ", …" } else { "" }
+            )
+            .dimmed()
+            .to_string(),
+        );
+    }
+    print_monte_carlo(monte_carlo.as_ref(), cur);
+    println!(
+        "\n  {}",
+        "Members are today's: stocks that left the index or were delisted are missing, so \
+         results lean towards survivors."
+            .yellow()
+    );
     footer();
     Ok(())
 }
@@ -1231,4 +2016,98 @@ fn report_files(results: &[(String, Result<StrategyDef>)], json: bool) -> Result
         bail!("{bad} strategy file(s) have errors");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts() -> BacktestOpts {
+        BacktestOpts {
+            strategy: "rsi".into(),
+            params: Vec::new(),
+            costs: CostPreset::None,
+            brokerage: None,
+            slippage_bps: None,
+            fill: Fill::NextOpen,
+            capital: 10_000.0,
+            fmt: Format::Json,
+            deploy_paper: None,
+            cash_sweep_pct: None,
+            regime: Vec::new(),
+            monte_carlo: false,
+        }
+    }
+
+    #[test]
+    fn cash_sweep_flag_sets_the_idle_cash_rate() {
+        let plain = opts().strategy().unwrap();
+        assert_eq!(plain.execution.cash_yield_pct, 0.0);
+        let o = BacktestOpts {
+            cash_sweep_pct: Some(10.0),
+            ..opts()
+        };
+        let def = o.strategy().unwrap();
+        assert_eq!(def.execution.cash_yield_pct, 10.0);
+        // 366 flat bars, 365 calendar days: rsi never fires, so all the
+        // cash earns 10%.
+        let bars = Bars::from_closes(&[100.0; 366]);
+        let cfg = o.sim_config(&def, CostModel::none(), &["X.NS".to_string()]);
+        let r = single("X.NS", &bars, &def, &cfg).unwrap();
+        assert!(r.trades.is_empty());
+        assert!((r.interest - 1_000.0).abs() < 1e-6);
+        assert!((r.equity[365] - 11_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn regime_flags_join_the_strategy_and_block_paper_deployment() {
+        let f = RegimeFilter::parse_cli("^NSEI: close > sma(200)").unwrap();
+        let o = BacktestOpts {
+            regime: vec![f],
+            ..opts()
+        };
+        let def = o.strategy().unwrap();
+        assert_eq!(def.regime_symbols(), ["^NSEI"]);
+        assert!(o.check_deployable().is_ok());
+        let deploy = BacktestOpts {
+            deploy_paper: Some("x".into()),
+            ..o
+        };
+        let e = format!("{:#}", deploy.check_deployable().unwrap_err());
+        assert!(e.contains("[regime]"));
+        let mc = BacktestOpts {
+            monte_carlo: true,
+            ..opts()
+        };
+        assert!(mc.refuse("`backtest cpcv`", true, true).is_err());
+        assert!(opts().refuse("`backtest cpcv`", true, true).is_ok());
+    }
+
+    #[test]
+    fn regime_symbols_fetch_more_history() {
+        assert_eq!(regime_period("1y"), "2y");
+        assert_eq!(regime_period("2y"), "5y");
+        assert_eq!(regime_period("5y"), "10y");
+        assert_eq!(regime_period("10y"), "max");
+        assert_eq!(regime_period("max"), "max");
+    }
+
+    #[test]
+    fn monte_carlo_and_regime_keys_appear_only_when_used() {
+        let def = opts().strategy().unwrap();
+        assert_eq!(v2_json(&def, 0, None), json!({}));
+        let o = BacktestOpts {
+            monte_carlo: true,
+            regime: vec![RegimeFilter::parse_cli("weekly: close > sma(10)").unwrap()],
+            ..opts()
+        };
+        let def = o.strategy().unwrap();
+        let mc = o.monte_carlo(100.0, &[0, 86_400, 172_800], &[101.0, 99.0, 102.0], &[]);
+        let v = v2_json(&def, 3, mc.as_ref());
+        assert_eq!(v["regime_blocked_entries"], 3);
+        assert_eq!(v["monte_carlo"]["seed"], stats::MONTE_CARLO_SEED);
+        assert_eq!(v["monte_carlo"]["paths"], stats::MONTE_CARLO_PATHS);
+        assert!(v["monte_carlo"]["trades"].is_null());
+        assert_eq!(v["monte_carlo"]["daily"]["draws"], 3);
+    }
 }

@@ -1,0 +1,45 @@
+`config path`, `config show` (text and JSON) and `config init`, which writes
+the commented template once and refuses to overwrite it.
+
+```console
+$ stockwise config path
+config.toml
+
+$ stockwise config show
+
+────────────────────────────────────────────────────────────
+  StockWise config
+────────────────────────────────────────────────────────────
+  Config file                  config.toml (loaded)
+
+  Setting                      Value                                    Source
+  ────────────────────────────────────────────────────────────────────────────────
+  market                       in                                       default
+  ai                           false                                    default
+  model                        qwen3:14b                                default
+  ollama_host                  http://localhost:11434                   default
+  redis_url                    off                                      env
+  home                         .                                        env
+  lang                         en                                       env
+...
+  Precedence: flag > environment variable > config file > default.
+
+
+$ stockwise config show --json
+{
+  "path": "config.toml",
+  "status": "loaded",
+  "error": null,
+...
+
+$ stockwise config init --force
+  ✓ Wrote config.toml
+  Every line is commented out; uncomment one to change a default. `stockwise config show` prints the effective values.
+
+$ stockwise config init
+? 1
+
+  Error: config.toml already exists — edit it, or pass --force to replace it with the template
+
+
+```

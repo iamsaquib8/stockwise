@@ -1,0 +1,44 @@
+name: Workflow lint
+
+# Static analysis of the GitHub Actions workflows with zizmor
+# (https://docs.zizmor.sh): excessive permissions, unpinned actions, template
+# injection, persisted credentials, cache poisoning. Any finding fails the
+# check; justified exceptions live in .github/zizmor.yml.
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/**"
+      - ".github/dependabot.yml"
+      - ".github/zizmor.yml"
+  pull_request:
+    paths:
+      - ".github/workflows/**"
+      - ".github/dependabot.yml"
+      - ".github/zizmor.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zizmor-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  zizmor:
+    name: zizmor
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          # The action verifies the wheel for this version by hash.
+          version: 1.33.1
+          # Report as annotations on the pull request; no code-scanning upload,
+          # so the job needs no security-events: write.
+          advanced-security: false
+          annotations: true

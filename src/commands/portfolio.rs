@@ -2118,8 +2118,10 @@ pub async fn cmd_portfolio_sell(
     date: Option<&str>,
     charges: Option<crate::trade_charges::ChargesArg>,
     lots: &[usize],
+    lot_method: Option<crate::lot_method::LotMethod>,
     market: Market,
 ) -> Result<()> {
+    use crate::lot_method::{self as lm, LotMethod};
     use crate::trade_charges::{self as tc, ChargesArg};
     if let Some(ChargesArg::Amount(c)) = charges
         && !(c >= 0.0 && c.is_finite())
@@ -2140,6 +2142,23 @@ pub async fn cmd_portfolio_sell(
             resolved
         );
     }
+    // Which lots a sale without --lots takes: --lot-method, else the
+    // configured `lot_method` where the country allows one, else FIFO.
+    let lot_country = if offmarket::is_off_market(&resolved) {
+        Some(tax::Country::India)
+    } else {
+        pf::symbol_currency(&resolved).and_then(tax::Country::for_currency)
+    };
+    let method = if lots.is_empty() {
+        let (m, note) = lm::resolve(lot_method, LotMethod::configured(), lot_country, &resolved)
+            .map_err(anyhow::Error::msg)?;
+        if let Some(n) = note {
+            println!("  {} {}", "·".dimmed(), n.dimmed());
+        }
+        m
+    } else {
+        LotMethod::Fifo
+    };
     let today = pf::today();
     let date = match date {
         Some(d) => pf::parse_date(d)?.to_string(),
@@ -2242,12 +2261,22 @@ pub async fn cmd_portfolio_sell(
     // The checks above ran on the portfolio as loaded; sell from the file as
     // it is now, so a change made meanwhile is kept (and a sale that no
     // longer fits is refused).
-    let sales = Portfolio::update(|p| {
+    let sold_on = pf::parse_date(&date)?;
+    let (sales, picked) = Portfolio::update(|p| {
         let n = p.realized.len();
-        let mut sales = if lots.is_empty() {
-            p.sell_fifo(&resolved, shares, price, &date, "manual")?
-        } else {
+        // A lot method sells by lot number, as --lots does.
+        let picked: Vec<usize> = match p.holding(&resolved) {
+            Some(h) if lots.is_empty() && method != LotMethod::Fifo => {
+                lm::lots_for(&h.lots, shares, method, sold_on, price, lot_country)
+            }
+            _ => Vec::new(),
+        };
+        let mut sales = if !lots.is_empty() {
             p.sell_specific(&resolved, shares, price, &date, "manual", lots)?
+        } else if !picked.is_empty() {
+            p.sell_specific(&resolved, shares, price, &date, "manual", &picked)?
+        } else {
+            p.sell_fifo(&resolved, shares, price, &date, "manual")?
         };
         // The sale's own charges, shared by the lots it sold from.
         // Whole paise (cents, pence) per lot, adding up to the fee exactly.
@@ -2259,11 +2288,23 @@ pub async fn cmd_portfolio_sell(
                 saved.add_charges(part);
             }
         }
-        Ok(sales)
+        Ok((sales, picked))
     })?;
 
     let cur = cur.as_deref();
-    let which = if lots.is_empty() && sales.iter().any(|s| s.intraday) {
+    let lot_list = |nos: &[usize]| {
+        format!(
+            "lot{} {}",
+            if nos.len() == 1 { "" } else { "s" },
+            nos.iter()
+                .map(|n| format!("#{n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let which = if !picked.is_empty() {
+        format!("{}: {}", method.describe(), lot_list(&picked))
+    } else if lots.is_empty() && sales.iter().any(|s| s.intraday) {
         "the same day's buys first, as intraday, then the oldest lots".to_string()
     } else if lots.is_empty() {
         "oldest lots first".to_string()

@@ -10,6 +10,8 @@ pub enum Country {
     India,
     Us,
     Uk,
+    /// Canada: adjusted cost base pooling (`tax_ca`).
+    Ca,
 }
 
 impl Country {
@@ -18,6 +20,7 @@ impl Country {
             "in" | "india" => Some(Self::India),
             "us" | "usa" => Some(Self::Us),
             "uk" => Some(Self::Uk),
+            "ca" | "canada" => Some(Self::Ca),
             _ => None,
         }
     }
@@ -27,6 +30,7 @@ impl Country {
             Self::India => "India",
             Self::Us => "United States",
             Self::Uk => "United Kingdom",
+            Self::Ca => "Canada",
         }
     }
 
@@ -35,25 +39,29 @@ impl Country {
             Self::India => "₹",
             Self::Us => "$",
             Self::Uk => "£",
+            Self::Ca => "C$",
         }
     }
 
     /// Months a share must be held for a gain to be long-term; `None` where
-    /// the holding period doesn't matter (UK).
+    /// the holding period doesn't matter (UK, Canada).
     pub fn long_term_months(self) -> Option<u32> {
         match self {
             Self::India | Self::Us => Some(12),
-            Self::Uk => None,
+            Self::Uk | Self::Ca => None,
         }
     }
 
     /// Short-term rate in percent: India Sec. 111A; US top ordinary-income
-    /// bracket; UK higher-rate CGT (18% for basic-rate taxpayers).
+    /// bracket; UK higher-rate CGT (18% for basic-rate taxpayers); Canada
+    /// the top federal rate, on the taxable half of the gain
+    /// ([`CA_INCLUSION_RATE`]).
     pub fn st_rate(self) -> f64 {
         match self {
             Self::India => 20.0,
             Self::Us => 37.0,
             Self::Uk => 24.0,
+            Self::Ca => CA_TOP_FEDERAL_RATE,
         }
     }
 
@@ -63,6 +71,7 @@ impl Country {
             Self::India => 12.5,
             Self::Us => 20.0,
             Self::Uk => 24.0,
+            Self::Ca => CA_TOP_FEDERAL_RATE,
         }
     }
 
@@ -70,7 +79,7 @@ impl Country {
     pub fn exemption(self) -> f64 {
         match self {
             Self::India => 125_000.0,
-            Self::Us => 0.0,
+            Self::Us | Self::Ca => 0.0,
             Self::Uk => 3_000.0,
         }
     }
@@ -79,7 +88,9 @@ impl Country {
     /// for holdings in another currency (taxed under other rules).
     pub fn currency_scale(self, currency: &str) -> Option<f64> {
         match (self, currency) {
-            (Self::India, "INR") | (Self::Us, "USD") | (Self::Uk, "GBP") => Some(1.0),
+            (Self::India, "INR") | (Self::Us, "USD") | (Self::Uk, "GBP") | (Self::Ca, "CAD") => {
+                Some(1.0)
+            }
             (Self::Uk, "GBp") => Some(0.01),
             _ => None,
         }
@@ -90,16 +101,30 @@ impl Country {
             Self::India => "INR",
             Self::Us => "USD",
             Self::Uk => "GBP",
+            Self::Ca => "CAD",
+        }
+    }
+
+    /// The country whose rules fit a quote currency (INR, USD, GBP or GBp,
+    /// CAD); `None` for other currencies.
+    pub fn for_currency(currency: &str) -> Option<Self> {
+        match currency {
+            "INR" => Some(Self::India),
+            "USD" => Some(Self::Us),
+            "GBP" | "GBp" => Some(Self::Uk),
+            "CAD" => Some(Self::Ca),
+            _ => None,
         }
     }
 
     /// First and last day of the tax year containing `today`. India runs
-    /// April–March; the UK year starts on 6 April; the US uses the calendar year.
+    /// April–March; the UK year starts on 6 April; the US and Canada use the
+    /// calendar year.
     pub fn tax_year(self, today: NaiveDate) -> (NaiveDate, NaiveDate) {
         let y = today.year();
         let ymd = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).expect("valid date");
         match self {
-            Self::Us => (ymd(y, 1, 1), ymd(y, 12, 31)),
+            Self::Us | Self::Ca => (ymd(y, 1, 1), ymd(y, 12, 31)),
             Self::India => {
                 let start = if today.month() >= 4 { y } else { y - 1 };
                 (ymd(start, 4, 1), ymd(start + 1, 3, 31))
@@ -115,12 +140,13 @@ impl Country {
         }
     }
 
-    /// "FY 2026-27" (India), "Tax year 2026-27" (UK), "Tax year 2026" (US).
+    /// "FY 2026-27" (India), "Tax year 2026-27" (UK), "Tax year 2026" (US,
+    /// Canada).
     pub fn tax_year_label(self, today: NaiveDate) -> String {
         let (start, _) = self.tax_year(today);
         let y = start.year();
         match self {
-            Self::Us => format!("Tax year {}", y),
+            Self::Us | Self::Ca => format!("Tax year {}", y),
             Self::Uk => format!("Tax year {}-{:02}", y, (y + 1) % 100),
             Self::India => format!("FY {}-{:02}", y, (y + 1) % 100),
         }
@@ -244,7 +270,34 @@ pub fn estimate(country: Country, b: Buckets) -> Estimate {
         Country::India => india(b),
         Country::Us => us(b),
         Country::Uk => uk(b),
+        Country::Ca => ca(b),
     }
+}
+
+/// Canada: the share of a net capital gain that is taxable (Income Tax Act
+/// s. 38). The rise to two thirds proposed in Budget 2024 was deferred to
+/// 2026 and then cancelled on 21 March 2025, so one half applies throughout.
+pub const CA_INCLUSION_RATE: f64 = 0.5;
+
+/// Canada: the top federal income-tax rate in percent (33% since 2016),
+/// applied to the taxable half of a gain. Provincial tax is left out.
+pub const CA_TOP_FEDERAL_RATE: f64 = 33.0;
+
+/// Canada: no holding-period split. Gains and losses of the year net; half
+/// of a net gain is taxable ([`CA_INCLUSION_RATE`]), at the top federal
+/// rate. A net loss carries forward (as an allowable capital loss, half of
+/// it, against taxable capital gains of other years). `st_taxable` is the
+/// taxable capital gain; `st_carry` the whole net loss.
+fn ca(b: Buckets) -> Estimate {
+    let net = b.st_gain + b.lt_gain - b.st_loss - b.lt_loss;
+    let mut e = Estimate::default();
+    if net < 0.0 {
+        e.st_carry = -net;
+        return e;
+    }
+    e.st_taxable = net * CA_INCLUSION_RATE;
+    e.st_tax = e.st_taxable * CA_TOP_FEDERAL_RATE / 100.0;
+    e
 }
 
 /// Health and education cess on income tax in India (Finance Act 2018, Sec.
@@ -950,7 +1003,8 @@ pub fn compute_advance_tax_with_income(
             } else {
                 AdvanceTaxStatus::Upcoming
             }
-        } else if basis_cutoff < 0.005 {
+        } else if basis_cutoff < 0.005 || !sec_208_applicable {
+            // Under the Sec. 208 threshold no advance tax is payable at all.
             AdvanceTaxStatus::NothingDue
         } else if covered {
             AdvanceTaxStatus::Paid
@@ -2007,6 +2061,14 @@ mod tests {
         assert!(!schedule.sec_208_applicable);
         assert!(close(schedule.total_tax_estimated, 8_320.0));
         assert_eq!(schedule.sec_208_threshold, 10_000.0);
+
+        // After the year, with nothing paid: still nothing due, never overdue.
+        let after = compute_advance_tax(&sales, d("2025-04-01"), d("2026-05-01"), &[]);
+        assert!(!after.sec_208_applicable);
+        for q in &after.quarters {
+            assert_eq!(q.status, AdvanceTaxStatus::NothingDue, "{}", q.quarter);
+            assert_eq!(q.sec_234c_interest, 0.0);
+        }
     }
 
     #[test]

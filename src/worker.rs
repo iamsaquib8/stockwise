@@ -1207,6 +1207,8 @@ async fn deliver_after_close(
 
 /// How often the worker runs the intraday monitor pass.
 const MONITOR_EVERY: i64 = 15 * 60;
+/// How often the worker looks for paper deployments that are due.
+const SHADOW_EVERY: i64 = 10 * 60;
 
 /// Whether any held symbol's market is open at `now`.
 fn held_market_open(now: chrono::DateTime<Utc>) -> bool {
@@ -1564,6 +1566,10 @@ pub async fn run_once(market: Market) -> Result<()> {
         println!("  monitor: no held market is open (price signals run during the session)");
     }
     notifier.flush_held().await;
+    match crate::commands::shadow_pass(&client).await {
+        Ok(summary) => println!("  paper deployments: {summary}"),
+        Err(e) => println!("  paper deployments: failed: {e:#}"),
+    }
     crate::store::save(STATE_FILE, &state)?;
     match eod_due(market, now, &state) {
         Some(date) => {
@@ -1621,6 +1627,7 @@ pub async fn run_worker(market: Market) -> Result<()> {
         market.label()
     );
     let mut next_flush = Utc::now() + chrono::Duration::seconds(300);
+    let mut next_shadow = Utc::now();
     loop {
         let now = Utc::now();
         // `check_alerts` skips each alert whose own market is closed, so this
@@ -1664,6 +1671,17 @@ pub async fn run_worker(market: Market) -> Result<()> {
         if now >= next_flush {
             crate::notify::Notifier::from_env().flush_held().await;
             next_flush = now + chrono::Duration::seconds(300);
+        }
+        // Paper deployments (`backtest --deploy-paper`): each one is
+        // advanced once a new bar of its own has closed. Paper only.
+        if now >= next_shadow {
+            next_shadow = now + chrono::Duration::seconds(SHADOW_EVERY);
+            if crate::shadow::any_due(now.timestamp())
+                && let Ok(client) = YahooClient::new().await
+                && let Err(e) = crate::commands::shadow_pass(&client).await
+            {
+                eprintln!("paper deployment pass failed: {e:#}");
+            }
         }
         if let Some(date) = eod_due(market, now, &state) {
             let has_work = Portfolio::load().is_ok_and(|p| !p.holdings.is_empty())

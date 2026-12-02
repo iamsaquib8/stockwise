@@ -773,6 +773,10 @@ fn backtest_json_and_trade_rows() {
         fill: Fill::NextOpen,
         capital: 100_000.0,
         fmt: Format::Json,
+        deploy_paper: None,
+        cash_sweep_pct: None,
+        regime: Vec::new(),
+        monte_carlo: false,
     };
     let v = single_json(
         "X.NS",
@@ -885,6 +889,19 @@ fn inline_rows_match_their_columns() {
         currency: None,
         cap_tier: "unknown",
     });
+    let quote = crate::api::Quote {
+        symbol: Some("TCS.NS".into()),
+        regular_market_price: Some(3_500.0),
+        two_hundred_day_average: Some(3_400.0),
+        ..Default::default()
+    };
+    assert_columns(&crate::screen_query::Match::new(
+        &quote,
+        &crate::screen_query::Row::from_quote(&quote, 1e7),
+    ));
+    for row in crate::screen_query::field_rows(crate::market::Market::In) {
+        assert_columns(&row);
+    }
     assert_columns(&super::holdings::AlertRow {
         index: 0,
         symbol: "TCS.NS".into(),
@@ -1977,4 +1994,1164 @@ fn carried_forward_losses_widen_the_tax_free_room() {
     assert!((h.tax_free_gain_room - 145_000.0).abs() < 0.02);
     assert_eq!(h.gain_harvest_candidates[0].shares, 145.0);
     assert_eq!(h.carried_forward.long_term, 20_000.0);
+}
+
+// ── Lot methods and pooled countries (#390) ──
+
+fn us_valued(p: &Portfolio, quotes: Vec<Quote>) -> Valuation {
+    let symbols: Vec<String> = p.holdings.iter().map(|h| h.symbol.clone()).collect();
+    let quotes = quotes
+        .into_iter()
+        .map(|q| Quote {
+            currency: Some("USD".into()),
+            ..q
+        })
+        .collect();
+    Valuation::new(quotes, &symbols, Market::Us, None)
+}
+
+/// `harvest --lot-method`: a US loss sale takes its lots in the method's
+/// order, so only a loss that order reaches is shown. FIFO here sells the
+/// gain first and books a net gain (shown as blocked); HIFO sells the
+/// losing lot first; no method sells each losing lot by number, unchanged.
+#[test]
+fn us_harvest_follows_the_lot_method() {
+    use crate::lot_method::LotMethod;
+    // AAPL: 10 @ 100 (a gain) and 8 @ 200 (the loss), price 150.
+    let p = lots(&[
+        ("AAPL", 10.0, 100.0, "2025-01-06"),
+        ("AAPL", 8.0, 200.0, "2026-03-02"),
+    ]);
+    let val = us_valued(&p, vec![quote("AAPL", Some(150.0), None)]);
+    let today = day("2026-11-01");
+    let carry = super::holdings::CarriedForward::default();
+    let by = |m| super::holdings::compute_harvest_in_by(&p, &val, Country::Us, today, carry, m);
+
+    let fifo = by(Some(LotMethod::Fifo));
+    assert!(fifo.loss_candidates.is_empty());
+    assert_eq!(fifo.fifo_blocked.len(), 1);
+    assert_eq!(fifo.fifo_blocked[0].net_result, 100.0);
+    assert_eq!(fifo.lot_method, Some("fifo"));
+
+    let hifo = by(Some(LotMethod::Hifo));
+    let row = &hifo.loss_candidates[0];
+    assert_eq!((row.shares, row.pnl), (8.0, -400.0));
+    assert_eq!(row.lots.as_deref(), Some("2"));
+    assert_eq!(
+        row.record.as_deref(),
+        Some("stockwise portfolio sell AAPL 8 --lots 2")
+    );
+    assert!(hifo.notes.iter().any(|n| n.contains("highest-cost")));
+
+    // No method: as before, and nothing new in the JSON.
+    let none = by(None);
+    let plain = super::holdings::compute_harvest(&p, &val, Market::Us, today);
+    assert_eq!(
+        serde_json::to_value(&none).unwrap(),
+        serde_json::to_value(&plain).unwrap()
+    );
+    assert!(
+        serde_json::to_value(&none)
+            .unwrap()
+            .get("lot_method")
+            .is_none()
+    );
+}
+
+/// India sells first-in, first-out whatever method is passed in.
+#[test]
+fn indian_harvest_ignores_a_lot_method() {
+    use crate::lot_method::LotMethod;
+    let p = lots(&[
+        ("TCS.NS", 10.0, 3000.0, "2025-01-06"),
+        ("TCS.NS", 8.0, 4500.0, "2026-03-02"),
+    ]);
+    let val = valued(&p, vec![quote("TCS.NS", Some(3500.0), None)]);
+    let today = day("2026-11-01");
+    let carry = super::holdings::CarriedForward::default();
+    let with = super::holdings::compute_harvest_in_by(
+        &p,
+        &val,
+        Country::India,
+        today,
+        carry,
+        Some(LotMethod::Hifo),
+    );
+    let plain = super::holdings::compute_harvest(&p, &val, Market::In, today);
+    assert_eq!(
+        serde_json::to_value(&with).unwrap(),
+        serde_json::to_value(&plain).unwrap()
+    );
+}
+
+/// `sell --preview --lot-method`: the lots come in the method's order, and
+/// the tax is lower than oldest-first; recording the sale with the lot
+/// numbers the method picks books the same gain.
+#[test]
+fn preview_with_a_lot_method_takes_its_lots_and_records_the_same() {
+    use crate::lot_method::{self as lm, LotMethod};
+    use crate::sellpreview::{TaxContext, preview_sell, preview_sell_in};
+    let mut p = lots(&[
+        ("MSFT", 10.0, 100.0, "2024-01-08"),
+        ("MSFT", 10.0, 400.0, "2026-02-02"),
+        ("MSFT", 10.0, 250.0, "2026-05-04"),
+    ]);
+    let h = p.holding("MSFT").unwrap().clone();
+    let sold = day("2026-11-02");
+    let ctx = TaxContext::listed(Country::Us, tax::Buckets::default());
+    let order = lm::order(&h.lots, LotMethod::Hifo, sold, 300.0, Some(Country::Us));
+    let hifo = preview_sell_in(&h, 15.0, 300.0, sold, &ctx, Some(&order)).unwrap();
+    let lot_nos: Vec<usize> = hifo.lines.iter().map(|l| l.lot_no).collect();
+    assert_eq!(lot_nos, [2, 3]);
+    // 10 × (300 − 400) + 5 × (300 − 250) = −750: a loss, no tax.
+    assert_eq!(hifo.gain, -750.0);
+    let fifo = preview_sell(&h, 15.0, 300.0, sold, &ctx).unwrap();
+    assert_eq!(fifo.lines[0].lot_no, 1);
+    assert!(fifo.tax.unwrap().total > hifo.tax.unwrap().total);
+    // Plain FIFO JSON has no `pooled` key.
+    assert!(serde_json::to_value(&fifo).unwrap().get("pooled").is_none());
+    // Record it the way `portfolio sell --lot-method hifo` does.
+    let picked = lm::lots_for(
+        &h.lots,
+        15.0,
+        LotMethod::Hifo,
+        sold,
+        300.0,
+        Some(Country::Us),
+    );
+    assert_eq!(picked, [2, 3]);
+    let sales = p
+        .sell_specific("MSFT", 15.0, 300.0, "2026-11-02", "manual", &picked)
+        .unwrap();
+    let booked: f64 = sales.iter().map(|s| s.gain()).sum();
+    assert!((booked - hifo.gain).abs() < 1e-9);
+    // Named lots preview in the order given.
+    let named = preview_sell_in(&h, 12.0, 300.0, sold, &ctx, Some(&[2, 0])).unwrap();
+    let lot_nos: Vec<usize> = named.lines.iter().map(|l| l.lot_no).collect();
+    assert_eq!(lot_nos, [3, 1]);
+    assert!(preview_sell_in(&h, 12.0, 300.0, sold, &ctx, Some(&[2, 2])).is_err());
+    assert!(preview_sell_in(&h, 25.0, 300.0, sold, &ctx, Some(&[2])).is_err());
+}
+
+/// `sell --preview` of a London share costs the sale at the Section 104
+/// holding, not the FIFO lot: HS284 Example 3's first sale, recorded as
+/// lots in pence. The 700 shares cost £2,930.67 of the £6,280 pool (the
+/// FIFO lot would say £2,905), gain £329.33 after £100 of costs; under the
+/// £3,000 exempt amount there is no tax.
+#[test]
+fn pooled_preview_uses_the_section_104_cost() {
+    let mut p = Portfolio::default();
+    let mut a = Lot::new(1_000.0, 400.0, "2016-04-15", "test");
+    a.charges = Some(15_000.0);
+    let mut b = Lot::new(500.0, 410.0, "2019-09-16", "test");
+    b.charges = Some(8_000.0);
+    p.add_lot("LOB.L", a);
+    p.add_lot("LOB.L", b);
+    let (sale, realized) = super::tax_pooled::pooled_sale(
+        &p,
+        Country::Uk,
+        "LOB.L",
+        "GBp",
+        700.0,
+        480.0,
+        day("2024-05-20"),
+    )
+    .unwrap();
+    assert_eq!(sale.proceeds, 3_360.0);
+    assert_eq!(sale.cost, 2_930.67);
+    assert_eq!(sale.gain, 429.33);
+    assert!(realized.is_empty());
+    // With the £100 of costs recorded on the sale itself, the gain is
+    // HS284's £329.33.
+    let mut recorded = p.clone();
+    recorded
+        .sell_fifo("LOB.L", 700.0, 480.0, "2024-05-20", "manual")
+        .unwrap();
+    recorded.realized[0].add_charges(10_000.0);
+    let ledger = crate::tax_pool::trades_for(&recorded, Country::Uk, |_| Some("GBp".into()));
+    let s = crate::tax_uk::schedule(&ledger, day("2024-04-06")).unwrap();
+    assert_eq!(s.sales[0].gain, 329.33);
+    assert_eq!(s.pools[0].cost, 3_349.33);
+    // The preview's tax goes through the UK estimate with the pooled gain.
+    let mut ctx = crate::sellpreview::TaxContext::listed(Country::Uk, realized);
+    ctx.scale = 0.01;
+    ctx.pooled = Some(sale);
+    let h = p.holding("LOB.L").unwrap();
+    let pv = crate::sellpreview::preview_sell(h, 700.0, 480.0, day("2024-05-20"), &ctx).unwrap();
+    let t = pv.tax.unwrap();
+    assert_eq!(t.st_gain, 429.33);
+    assert_eq!(t.total, 0.0);
+    assert!(pv.pooled.is_some());
+}
+
+/// `sell --preview` of a Toronto share: a loss with the same shares bought
+/// in the 30 days before is partly superficial.
+#[test]
+fn pooled_preview_flags_a_superficial_loss() {
+    let p = lots(&[
+        ("RY.TO", 40.0, 100.0, "2026-01-05"),
+        ("RY.TO", 30.0, 100.0, "2026-10-20"),
+    ]);
+    let (sale, _) = super::tax_pooled::pooled_sale(
+        &p,
+        Country::Ca,
+        "RY.TO",
+        "CAD",
+        50.0,
+        80.0,
+        day("2026-11-02"),
+    )
+    .unwrap();
+    // $1,000 loss; S 50, P 30, B 20: 20/50 of it ($400) is superficial.
+    assert_eq!(sale.superficial_loss, 400.0);
+    assert_eq!(sale.gain, -600.0);
+    assert_eq!(sale.cost, 5_000.0);
+}
+
+// ── Shapes of the research, derivatives and tax-planning `--json` outputs ──
+//
+// The same objects are what the MCP and `ask` tools return (`verdict`,
+// `scorecard`, `insights`, `events`, `options_oi`, `harvest`, `rebalance`),
+// so a renamed, added or retyped field must fail here and be documented in
+// the Shapes table of docs/commands.md.
+
+/// The JSON type of a value, for [`assert_shape`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum J {
+    Str,
+    Num,
+    Bool,
+    Arr,
+    Obj,
+    Null,
+}
+
+fn json_type(v: &serde_json::Value) -> J {
+    match v {
+        serde_json::Value::String(_) => J::Str,
+        serde_json::Value::Number(_) => J::Num,
+        serde_json::Value::Bool(_) => J::Bool,
+        serde_json::Value::Array(_) => J::Arr,
+        serde_json::Value::Object(_) => J::Obj,
+        serde_json::Value::Null => J::Null,
+    }
+}
+
+const STR: &[J] = &[J::Str];
+const NUM: &[J] = &[J::Num];
+const BOOL: &[J] = &[J::Bool];
+const ARR: &[J] = &[J::Arr];
+const OBJ: &[J] = &[J::Obj];
+const STR_OR_NULL: &[J] = &[J::Str, J::Null];
+const NUM_OR_NULL: &[J] = &[J::Num, J::Null];
+const OBJ_OR_NULL: &[J] = &[J::Obj, J::Null];
+
+/// Checks that `v` is an object with exactly the documented keys, in their
+/// order, each of one of the allowed types. A key ending in `?` may be left
+/// out (the serializer skips it when empty); every other key must be there,
+/// and a key not in the list fails as undocumented.
+fn assert_shape(what: &str, v: &serde_json::Value, fields: &[(&str, &[J])]) {
+    let obj = v
+        .as_object()
+        .unwrap_or_else(|| panic!("{what}: not an object: {v}"));
+    let documented: Vec<&str> = fields
+        .iter()
+        .map(|(k, _)| k.trim_end_matches('?'))
+        .collect();
+    for key in obj.keys() {
+        assert!(
+            documented.contains(&key.as_str()),
+            "{what}: `{key}` is not in the documented shape {documented:?}"
+        );
+    }
+    for (key, types) in fields {
+        let name = key.trim_end_matches('?');
+        match obj.get(name) {
+            Some(value) => assert!(
+                types.contains(&json_type(value)),
+                "{what}.{name}: {value} is not one of {types:?}"
+            ),
+            None => assert!(key.ends_with('?'), "{what}: `{name}` is missing"),
+        }
+    }
+    let order: Vec<&str> = documented
+        .iter()
+        .copied()
+        .filter(|k| obj.contains_key(*k))
+        .collect();
+    assert_eq!(keys(v), order, "{what}: keys out of the documented order");
+}
+
+/// The first element of the array at `v[key]`, which must not be empty.
+fn first<'a>(v: &'a serde_json::Value, key: &str) -> &'a serde_json::Value {
+    v[key]
+        .as_array()
+        .and_then(|a| a.first())
+        .unwrap_or_else(|| panic!("`{key}` is empty or not an array: {}", v[key]))
+}
+
+/// The `action` object every stock call carries.
+const ACTION: &[(&str, &[J])] = &[
+    ("kind", STR),
+    ("label", STR),
+    ("confidence", STR),
+    ("reasons", ARR),
+    ("invalidation_price", NUM_OR_NULL),
+    ("review_by", STR_OR_NULL),
+    ("size_hint", OBJ_OR_NULL),
+    ("tax_note", STR_OR_NULL),
+    ("horizon", STR),
+    ("held", BOOL),
+    ("coverage", NUM),
+    ("missing?", ARR),
+    ("currency", STR),
+    ("methodology", STR),
+    ("disclaimer", STR),
+];
+
+/// `meta`: where the data came from (`provenance::Meta`).
+const META: &[(&str, &[J])] = &[
+    ("sources", ARR),
+    ("as_of?", STR),
+    ("history_as_of?", STR),
+    ("missing", ARR),
+    ("warnings", ARR),
+    ("coverage", NUM),
+    ("field_sources?", OBJ),
+];
+
+const INSIGHT_CARD: &[(&str, &[J])] = &[
+    ("impact", STR),
+    ("category", STR),
+    ("title", STR),
+    ("description", STR),
+    ("metric", STR_OR_NULL),
+    ("importance", NUM),
+];
+
+/// A listed Indian stock with every input the verdict, insights, events and
+/// scorecard read: quote, ratios, two years of statements, two quarters of
+/// shareholding, an insider buy, 80 daily bars (and the index's), a news
+/// item during the session of 2026-10-27, and results due in ten days.
+fn research_fixture() -> crate::research::Research {
+    use crate::research::{Headline, Holding, InsiderTxn, Period, Research};
+    let mut r = Research::default();
+    r.symbol = "TCS.NS".into();
+    r.base = "TCS".into();
+    r.is_india = true;
+    r.name = "Tata Consultancy Services Limited".into();
+    r.short_name = "Tata Consultancy Services".into();
+    r.currency = Some("INR".into());
+    r.sector = Some("Technology".into());
+    r.industry = Some("Information Technology Services".into());
+    r.quote.symbol = Some("TCS.NS".into());
+    r.quote.regular_market_price = Some(3_200.0);
+    r.quote.fifty_day_average = Some(3_100.0);
+    r.quote.two_hundred_day_average = Some(3_000.0);
+    r.quote.market_cap = Some(11_600_000_000_000.0);
+    r.quote.currency = Some("INR".into());
+    r.fin.peg = Some(1.1);
+    r.fin.trailing_pe = Some(24.0);
+    r.fin.forward_pe = Some(22.0);
+    r.fin.pb = Some(12.0);
+    r.fin.revenue_growth = Some(0.08);
+    r.fin.earnings_growth = Some(0.10);
+    r.fin.profit_margin = Some(0.19);
+    r.fin.gross_margin = Some(0.42);
+    r.fin.roe = Some(0.50);
+    r.fin.roa = Some(0.25);
+    r.fin.de = Some(9.0);
+    r.fin.current_ratio = Some(2.4);
+    r.fin.inst_pct = Some(0.24);
+    r.fin.rec_mean = Some(2.1);
+    r.fin.target_mean = Some(3_600.0);
+    r.fin.shares = Some(3_620_000_000.0);
+    r.fin.ocf = Some(480_000_000_000.0);
+    let year = |end: &str, scale: f64| Period {
+        end: day(end),
+        revenue: Some(2_400_000_000_000.0 * scale),
+        net_income: Some(460_000_000_000.0 * scale),
+        operating_income: Some(600_000_000_000.0 * scale),
+        ebit: Some(610_000_000_000.0 * scale),
+        ocf: Some(480_000_000_000.0 * scale),
+        equity: Some(900_000_000_000.0 * scale),
+        total_debt: Some(80_000_000_000.0),
+        total_assets: Some(1_500_000_000_000.0 * scale),
+        gross_profit: Some(1_000_000_000_000.0 * scale),
+        current_assets: Some(1_000_000_000_000.0 * scale),
+        current_liabilities: Some(420_000_000_000.0 * scale),
+        retained_earnings: Some(800_000_000_000.0 * scale),
+        working_capital: Some(580_000_000_000.0 * scale),
+        shares_outstanding: Some(3_620_000_000.0),
+        total_liabilities: Some(600_000_000_000.0 * scale),
+        ..Default::default()
+    };
+    r.annual = vec![year("2025-03-31", 0.92), year("2026-03-31", 1.0)];
+    let holding = |date: &str, fii: f64| Holding {
+        date: day(date),
+        promoter: Some(71.8),
+        fii: Some(fii),
+        dii: Some(10.4),
+        mf: Some(5.1),
+        retail: Some(5.6),
+        pledged: Some(false),
+    };
+    r.holdings = vec![holding("2026-06-30", 11.9), holding("2026-09-30", 12.6)];
+    let at = |date: &str, hour: u32| {
+        day(date)
+            .and_hms_opt(hour, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp()
+    };
+    r.insiders = vec![InsiderTxn {
+        ts: at("2026-10-01", 6),
+        name: "A Director".into(),
+        relation: "Director".into(),
+        is_buy: true,
+        shares: 1_000.0,
+        value: 3_000_000.0,
+    }];
+    // 80 weekdays up to Friday 2026-10-30, a steady climb with a jump on the 27th.
+    let mut dates = Vec::new();
+    let mut d = day("2026-10-30");
+    while dates.len() < 80 {
+        if !matches!(
+            chrono::Datelike::weekday(&d),
+            chrono::Weekday::Sat | chrono::Weekday::Sun
+        ) {
+            dates.push(d);
+        }
+        d -= chrono::Duration::days(1);
+    }
+    dates.reverse();
+    let close: Vec<f64> = dates
+        .iter()
+        .enumerate()
+        .map(|(i, d)| 2_900.0 + i as f64 * 3.0 + if *d >= day("2026-10-27") { 60.0 } else { 0.0 })
+        .collect();
+    r.prices.dates = dates.clone();
+    r.prices.open = close.clone();
+    r.prices.high = close.iter().map(|c| c + 10.0).collect();
+    r.prices.low = close.iter().map(|c| c - 10.0).collect();
+    r.prices.volume = vec![2_000_000.0; close.len()];
+    r.prices.close = close;
+    r.bench.dates = dates;
+    r.bench.close = (0..80).map(|i| 24_000.0 + i as f64 * 5.0).collect();
+    r.bench_name = "NIFTY 50".into();
+    r.news = vec![Headline {
+        ts: at("2026-10-27", 5),
+        title: "TCS bags mega order from a European insurer".into(),
+        summary: Some("The multi-year deal is worth about $1 billion.".into()),
+        publisher: "Business Line".into(),
+        link: Some("https://example.com/tcs-order".into()),
+        official: false,
+        category: None,
+    }];
+    r.now = at("2026-10-30", 12);
+    r.days = 60;
+    r.calendar.next_earnings = Some(r.now + 10 * 86_400);
+    r.calendar.eps_estimate = Some(34.5);
+    r.meta = crate::provenance::Meta::from_source("Yahoo Finance");
+    r.meta.as_of = Some("2026-10-30T10:00:00Z".into());
+    r.meta.history_as_of = Some("2026-10-30".into());
+    r.meta.record("Shareholding", "NSE");
+    r.meta.coverage = 100.0;
+    r
+}
+
+#[test]
+fn verdict_json_has_the_documented_keys() {
+    let r = research_fixture();
+    let cards = crate::insights::generate_rich_insights(&r);
+    let v = crate::verdict::generate_verdict_for(
+        &r,
+        &cards,
+        &crate::config::EffectiveProfile::default(),
+        crate::action::Horizon::Long,
+    );
+    let json = serde_json::to_value(&v).unwrap();
+    assert_shape(
+        "verdict",
+        &json,
+        &[
+            ("symbol", STR),
+            ("name", STR),
+            ("price", NUM),
+            ("currency", STR),
+            ("overall_score", NUM_OR_NULL),
+            ("action_score?", NUM),
+            ("data_coverage", NUM),
+            ("pillar_bands", OBJ),
+            ("pillars", ARR),
+            ("note", STR_OR_NULL),
+            ("bull_points", ARR),
+            ("bear_points", ARR),
+            ("next_catalyst", STR_OR_NULL),
+            ("warnings", ARR),
+            ("profile_notes?", ARR),
+            ("meta", OBJ),
+            ("action", OBJ),
+            ("disclaimer", STR),
+        ],
+    );
+    assert_shape(
+        "verdict.pillar_bands",
+        &json["pillar_bands"],
+        &[
+            ("strong", NUM),
+            ("moderate", NUM),
+            ("weak", NUM),
+            ("no_data", NUM),
+        ],
+    );
+    assert_eq!(json["pillars"].as_array().unwrap().len(), 6);
+    assert_shape(
+        "verdict.pillars[0]",
+        first(&json, "pillars"),
+        &[
+            ("name", STR),
+            ("score", NUM_OR_NULL),
+            ("weight", NUM),
+            ("band", STR),
+            ("inputs_present", NUM),
+            ("inputs_possible", NUM),
+            ("summary", STR),
+        ],
+    );
+    for p in json["pillars"].as_array().unwrap() {
+        let band = p["band"].as_str().unwrap();
+        assert!(
+            ["strong", "moderate", "weak", "no_data"].contains(&band),
+            "{band}"
+        );
+    }
+    assert_shape("verdict.meta", &json["meta"], META);
+    assert_shape("verdict.action", &json["action"], ACTION);
+    crate::action::testing::assert_action_well_formed(&json.to_string());
+}
+
+#[test]
+fn insights_json_has_the_documented_keys() {
+    let r = research_fixture();
+    let cards = crate::insights::generate_rich_insights(&r);
+    let json = super::research::insights_json(&r, &cards);
+    assert_shape(
+        "insights",
+        &json,
+        &[
+            ("symbol", STR),
+            ("name", STR),
+            ("price", NUM_OR_NULL),
+            ("currency", STR_OR_NULL),
+            ("shareholding", ARR),
+            ("insights", ARR),
+        ],
+    );
+    assert_shape(
+        "insights.shareholding[0]",
+        first(&json, "shareholding"),
+        &[
+            ("date", STR),
+            ("promoter", NUM_OR_NULL),
+            ("fii", NUM_OR_NULL),
+            ("dii", NUM_OR_NULL),
+            ("mf", NUM_OR_NULL),
+            ("retail", NUM_OR_NULL),
+            ("pledged", &[J::Bool, J::Null]),
+        ],
+    );
+    for card in json["insights"].as_array().unwrap() {
+        assert_shape("insights.insights[]", card, INSIGHT_CARD);
+        let impact = card["impact"].as_str().unwrap();
+        assert!(["positive", "negative", "neutral"].contains(&impact));
+        let category = card["category"].as_str().unwrap();
+        assert!(
+            category.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+            "{category}"
+        );
+        assert!((1..=5).contains(&card["importance"].as_u64().unwrap()));
+    }
+    assert!(json["insights"].as_array().unwrap().len() > 3);
+}
+
+#[test]
+fn events_json_has_the_documented_keys() {
+    let r = research_fixture();
+    let evts = crate::events::build_events(&r);
+    let upcoming = crate::events::upcoming(&r);
+    let json = super::research::events_json(&r, 60, &evts, &upcoming);
+    assert_shape(
+        "events",
+        &json,
+        &[
+            ("symbol", STR),
+            ("name", STR),
+            ("days", NUM),
+            ("digest", OBJ),
+            ("upcoming", ARR),
+            ("events", ARR),
+        ],
+    );
+    assert_shape(
+        "events.digest",
+        &json["digest"],
+        &[
+            ("positive", NUM),
+            ("negative", NUM),
+            ("neutral", NUM),
+            ("flow", NUM),
+        ],
+    );
+    assert_shape(
+        "events.upcoming[0]",
+        first(&json, "upcoming"),
+        &[("ts", NUM), ("label", STR)],
+    );
+    let event_fields: &[(&str, &[J])] = &[
+        ("ts", NUM),
+        ("kind", STR),
+        ("sentiment", NUM),
+        ("headline", STR),
+        ("summary", STR_OR_NULL),
+        ("facts", ARR),
+        ("supporting", ARR),
+        ("publishers", ARR),
+        ("official", BOOL),
+        ("figures", ARR),
+        ("reaction", OBJ_OR_NULL),
+        ("importance", NUM),
+        ("link", STR_OR_NULL),
+    ];
+    for e in json["events"].as_array().unwrap() {
+        assert_shape("events.events[]", e, event_fields);
+    }
+    let order = json["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "orders")
+        .expect("the order win is an event");
+    assert_shape(
+        "events.events[].reaction",
+        &order["reaction"],
+        &[
+            ("session", STR),
+            ("stock", NUM),
+            ("bench", NUM_OR_NULL),
+            ("excess", NUM_OR_NULL),
+            ("volume_x", NUM_OR_NULL),
+            ("since", NUM_OR_NULL),
+        ],
+    );
+    assert_eq!(order["reaction"]["session"], "2026-10-27");
+}
+
+const SCORECARD: &[(&str, &[J])] = &[
+    ("symbol", STR),
+    ("name", STR),
+    ("currency", STR_OR_NULL),
+    ("price", NUM_OR_NULL),
+    ("market_cap", NUM_OR_NULL),
+    ("sector", STR_OR_NULL),
+    ("industry", STR_OR_NULL),
+    ("piotroski", OBJ),
+    ("altman", OBJ),
+    ("evaluation_date", STR),
+];
+
+fn assert_scorecard_shape(what: &str, json: &serde_json::Value) {
+    assert_shape(what, json, SCORECARD);
+    let p = &json["piotroski"];
+    assert_shape(
+        &format!("{what}.piotroski"),
+        p,
+        &[
+            ("score", NUM),
+            ("max_score", NUM),
+            ("evaluated", NUM),
+            ("rating", STR_OR_NULL),
+            ("rating_label", STR),
+            ("profitability_score", NUM),
+            ("leverage_score", NUM),
+            ("efficiency_score", NUM),
+            ("criteria", ARR),
+        ],
+    );
+    assert_eq!(p["criteria"].as_array().unwrap().len(), 9);
+    assert_shape(
+        &format!("{what}.piotroski.criteria[0]"),
+        first(p, "criteria"),
+        &[
+            ("id", STR),
+            ("category", STR),
+            ("name", STR),
+            ("formula", STR),
+            ("formatted_value", STR),
+            ("passed", BOOL),
+            ("points", NUM),
+            ("explanation", STR),
+            ("evaluated", BOOL),
+        ],
+    );
+    let a = &json["altman"];
+    assert_shape(
+        &format!("{what}.altman"),
+        a,
+        &[
+            ("z_score", NUM_OR_NULL),
+            ("zone", STR_OR_NULL),
+            ("zone_label", STR_OR_NULL),
+            ("formula_str", STR),
+            ("is_financial", BOOL),
+            ("note", STR_OR_NULL),
+            ("missing_factors", ARR),
+            ("components", ARR),
+            ("z_double_prime", NUM_OR_NULL),
+            ("z_double_prime_zone", STR_OR_NULL),
+            ("z_double_prime_components", ARR),
+            ("z_double_prime_formula_str", STR),
+        ],
+    );
+    let component: &[(&str, &[J])] = &[
+        ("factor", STR),
+        ("name", STR),
+        ("formula", STR),
+        ("weight", NUM),
+        ("raw_value", NUM_OR_NULL),
+        ("weighted_value", NUM_OR_NULL),
+        ("formatted_value", STR),
+    ];
+    assert_shape(
+        &format!("{what}.altman.components[0]"),
+        first(a, "components"),
+        component,
+    );
+    assert_shape(
+        &format!("{what}.altman.z_double_prime_components[0]"),
+        first(a, "z_double_prime_components"),
+        component,
+    );
+}
+
+#[test]
+fn scorecard_json_has_the_documented_keys() {
+    let r = research_fixture();
+    let report = crate::scorecard::generate_scorecard_report(&r);
+    let json = serde_json::to_value(&report).unwrap();
+    assert_scorecard_shape("score", &json);
+    // Every signal ran: a rating, in the enum's own spelling (documented).
+    assert_eq!(json["piotroski"]["evaluated"], 9);
+    let rating = json["piotroski"]["rating"].as_str().unwrap();
+    assert!(
+        ["VeryStrong", "Moderate", "Weak"].contains(&rating),
+        "{rating}"
+    );
+    let zone = json["altman"]["zone"].as_str().unwrap();
+    assert!(["Safe", "Grey", "Distress"].contains(&zone), "{zone}");
+}
+
+#[test]
+fn analyze_and_deep_json_have_the_documented_keys() {
+    let r = research_fixture();
+    let cards = crate::insights::generate_rich_insights(&r);
+    let v = crate::verdict::generate_verdict_for(
+        &r,
+        &cards,
+        &crate::config::EffectiveProfile::default(),
+        crate::action::Horizon::Long,
+    );
+    let q = r.quote.clone();
+    let analyze = super::fundamentals::analyze_json("TCS.NS", &q, Some(&v), Some(&r), &cards);
+    let top: &[(&str, &[J])] = &[
+        ("symbol", STR),
+        ("action", OBJ_OR_NULL),
+        ("quote", OBJ),
+        ("verdict", OBJ_OR_NULL),
+        ("scorecard", OBJ_OR_NULL),
+        ("insights", ARR),
+        ("meta", OBJ_OR_NULL),
+    ];
+    assert_shape("analyze", &analyze, top);
+    assert_shape("analyze.action", &analyze["action"], ACTION);
+    assert_eq!(analyze["verdict"], serde_json::to_value(&v).unwrap());
+    assert_scorecard_shape("analyze.scorecard", &analyze["scorecard"]);
+    assert_shape("analyze.meta", &analyze["meta"], META);
+    // `quote` is Yahoo's quote object (camelCase) plus `cap_tier`.
+    assert_eq!(analyze["quote"]["regularMarketPrice"], 3_200.0);
+    assert!(analyze["quote"]["cap_tier"].is_string());
+    crate::action::testing::assert_action_well_formed(&analyze.to_string());
+
+    // Without research data: the quote only, everything else null.
+    let bare = super::fundamentals::analyze_json("TCS.NS", &q, None, None, &[]);
+    assert_shape("analyze (no research)", &bare, top);
+    for k in ["action", "verdict", "scorecard", "meta"] {
+        assert!(bare[k].is_null(), "{k}: {}", bare[k]);
+    }
+
+    let deep = super::fundamentals::deep_json(
+        "TCS.NS",
+        "3mo",
+        &q,
+        &v.action,
+        Some(&v),
+        Some(&r),
+        &cards,
+        &r.meta,
+    );
+    let deep_top: &[(&str, &[J])] = &[
+        ("symbol", STR),
+        ("action", OBJ),
+        ("period", STR),
+        ("quote", OBJ),
+        ("verdict", OBJ_OR_NULL),
+        ("scorecard", OBJ_OR_NULL),
+        ("insights", ARR),
+        ("meta", OBJ),
+    ];
+    assert_shape("deep", &deep, deep_top);
+    assert_shape("deep.action", &deep["action"], ACTION);
+    assert_scorecard_shape("deep.scorecard", &deep["scorecard"]);
+    assert_shape("deep.meta", &deep["meta"], META);
+    for card in deep["insights"].as_array().unwrap() {
+        assert_shape("deep.insights[]", card, INSIGHT_CARD);
+    }
+    crate::action::testing::assert_action_well_formed(&deep.to_string());
+
+    // Without research data `deep` still carries an action: a NO CALL.
+    let none = crate::action::Action::undecided("INR");
+    let bare = super::fundamentals::deep_json(
+        "TCS.NS",
+        "3mo",
+        &q,
+        &none,
+        None,
+        None,
+        &[],
+        &crate::provenance::Meta::default(),
+    );
+    assert_shape("deep (no research)", &bare, deep_top);
+    assert_eq!(bare["action"]["kind"], "NO_CALL");
+}
+
+#[test]
+fn options_oi_json_has_the_documented_keys() {
+    let raw: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/bse_sensex_chain.json")).unwrap();
+    let chain = crate::derivatives::parse_bse_chain(&raw, "SENSEX", day("2026-10-29")).unwrap();
+    let json = super::oi_json(&chain, 3);
+    assert_shape(
+        "options oi",
+        &json,
+        &[
+            ("symbol", STR),
+            ("source", STR),
+            ("underlying", NUM_OR_NULL),
+            ("currency", STR_OR_NULL),
+            ("expiry", STR),
+            ("expiries", ARR),
+            ("lot_size", NUM_OR_NULL),
+            ("pcr", OBJ),
+            ("pcr_sentiment", STR_OR_NULL),
+            ("max_pain", NUM_OR_NULL),
+            ("top_calls", ARR),
+            ("top_puts", ARR),
+            ("breakdown", OBJ),
+            ("calls_sentiment", STR),
+            ("puts_sentiment", STR),
+        ],
+    );
+    assert_eq!(json["source"], "bse");
+    assert_shape(
+        "options oi.pcr",
+        &json["pcr"],
+        &[
+            ("call_oi", NUM),
+            ("put_oi", NUM),
+            ("call_volume", NUM),
+            ("put_volume", NUM),
+            ("oi_ratio", NUM_OR_NULL),
+            ("volume_ratio", NUM_OR_NULL),
+        ],
+    );
+    let wall: &[(&str, &[J])] = &[
+        ("strike", NUM),
+        ("open_interest", NUM),
+        ("share_pct", NUM),
+        ("oi_change", NUM_OR_NULL),
+        ("price_change", NUM_OR_NULL),
+        ("last_price", NUM_OR_NULL),
+        ("buildup", STR_OR_NULL),
+    ];
+    assert_shape("options oi.top_calls[0]", first(&json, "top_calls"), wall);
+    assert_shape("options oi.top_puts[0]", first(&json, "top_puts"), wall);
+    let side: &[(&str, &[J])] = &[
+        ("long_buildup_oi", NUM),
+        ("short_covering_oi", NUM),
+        ("short_buildup_oi", NUM),
+        ("long_unwinding_oi", NUM),
+        ("neutral_oi", NUM),
+        ("long_buildup_count", NUM),
+        ("short_covering_count", NUM),
+        ("short_buildup_count", NUM),
+        ("long_unwinding_count", NUM),
+    ];
+    assert_shape(
+        "options oi.breakdown",
+        &json["breakdown"],
+        &[("calls", OBJ), ("puts", OBJ)],
+    );
+    assert_shape(
+        "options oi.breakdown.calls",
+        &json["breakdown"]["calls"],
+        side,
+    );
+    assert_shape(
+        "options oi.breakdown.puts",
+        &json["breakdown"]["puts"],
+        side,
+    );
+}
+
+#[test]
+fn harvest_json_has_the_documented_keys() {
+    // TCS: an old lot at a gain before a new one at a loss (FIFO-blocked);
+    // INFY: a short-term loss; HDFCBANK: a long-term gain to step up;
+    // GOLDBEES: taxed under other rules; AAPL: in dollars; GONE: no price.
+    let p = lots(&[
+        ("TCS.NS", 10.0, 1_000.0, "2020-01-01"),
+        ("TCS.NS", 2.0, 5_000.0, "2026-06-01"),
+        ("INFY.NS", 20.0, 2_000.0, "2026-05-01"),
+        ("HDFCBANK.NS", 50.0, 1_000.0, "2021-01-04"),
+        ("GOLDBEES.NS", 100.0, 50.0, "2024-01-02"),
+        ("AAPL", 5.0, 150.0, "2024-01-02"),
+        ("GONE.NS", 5.0, 100.0, "2024-01-02"),
+    ]);
+    let mut aapl = quote("AAPL", Some(200.0), Some(0.0));
+    aapl.currency = Some("USD".into());
+    let val = valued(
+        &p,
+        vec![
+            quote("TCS.NS", Some(3_000.0), Some(0.0)),
+            quote("INFY.NS", Some(1_500.0), Some(0.0)),
+            quote("HDFCBANK.NS", Some(1_600.0), Some(0.0)),
+            quote("GOLDBEES.NS", Some(80.0), Some(0.0)),
+            aapl,
+        ],
+    );
+    let h = super::holdings::compute_harvest(&p, &val, Market::In, day("2026-11-01"));
+    let json = serde_json::to_value(&h).unwrap();
+    assert_shape(
+        "harvest",
+        &json,
+        &[
+            ("country", STR),
+            ("currency", STR),
+            ("total_st_loss_harvestable", NUM),
+            ("total_lt_loss_harvestable", NUM),
+            ("estimated_loss_tax_saved", NUM),
+            ("ltcg_exemption_limit", NUM),
+            ("ltcg_exemption_remaining", NUM),
+            ("loss_candidates", ARR),
+            ("gain_harvest_candidates", ARR),
+            ("fifo_blocked", ARR),
+            ("unpriced", ARR),
+            ("other_rules", ARR),
+            ("other_currency", ARR),
+            ("carried_forward", OBJ),
+            ("tax_free_gain_room", NUM),
+            ("notes", ARR),
+        ],
+    );
+    let row: &[(&str, &[J])] = &[
+        ("symbol", STR),
+        ("shares", NUM),
+        ("avg_cost", NUM),
+        ("price", NUM),
+        ("pnl", NUM),
+        ("pnl_pct", NUM),
+        ("st_pnl", NUM),
+        ("lt_pnl", NUM),
+        ("estimated_tax_saved", NUM),
+        ("harvest_type", STR),
+        ("recent_buy", STR_OR_NULL),
+        ("wash_sale_window_end", STR_OR_NULL),
+        ("lots", STR_OR_NULL),
+    ];
+    let loss = first(&json, "loss_candidates");
+    assert_shape("harvest.loss_candidates[0]", loss, row);
+    assert_eq!(loss["harvest_type"], "tax_loss");
+    let gain = first(&json, "gain_harvest_candidates");
+    assert_shape("harvest.gain_harvest_candidates[0]", gain, row);
+    assert_eq!(gain["harvest_type"], "ltcg_exemption_step_up");
+    assert_shape(
+        "harvest.fifo_blocked[0]",
+        first(&json, "fifo_blocked"),
+        &[
+            ("symbol", STR),
+            ("shares_to_sell", NUM),
+            ("net_result", NUM),
+            ("lot_loss", NUM),
+        ],
+    );
+    assert_shape(
+        "harvest.other_rules[0]",
+        first(&json, "other_rules"),
+        &[("symbol", STR), ("reason", STR)],
+    );
+    assert_eq!(json["unpriced"], serde_json::json!(["GONE.NS"]));
+    assert_eq!(json["other_currency"], serde_json::json!(["AAPL"]));
+    assert_shape(
+        "harvest.carried_forward",
+        &json["carried_forward"],
+        &[("short_term", NUM), ("long_term", NUM)],
+    );
+}
+
+#[tokio::test]
+async fn rebalance_json_has_the_documented_keys() {
+    use crate::views::fixtures::{Fixture, quote as fixture_quote};
+    // TCS is 80% of the portfolio against a 30% target: with new cash and
+    // sells allowed, the plan sells TCS (the old lot first, so a long-term
+    // gain and its tax) and buys INFY.
+    let p = lots(&[
+        ("TCS.NS", 100.0, 1_000.0, "2021-01-04"),
+        ("TCS.NS", 20.0, 2_500.0, "2026-02-02"),
+        ("INFY.NS", 50.0, 1_500.0, "2024-01-02"),
+    ]);
+    let mut src = Fixture::default();
+    src.quotes = vec![
+        fixture_quote("TCS.NS", Some(3_000.0), 0.0, "INR"),
+        fixture_quote("INFY.NS", Some(1_600.0), 0.0, "INR"),
+    ];
+    let args = super::portfolio::RebalanceArgs {
+        targets: vec![("TCS.NS".into(), 30.0), ("INFY.NS".into(), 70.0)],
+        inflow: Some(10_000.0),
+        with_sells: true,
+        ..Default::default()
+    };
+    let (plan, _) =
+        super::portfolio::rebalance_plan_on(&src, &p, &args, Market::In, None, day("2026-11-02"))
+            .await
+            .unwrap();
+    let json = serde_json::to_value(&plan).unwrap();
+    assert_shape(
+        "rebalance",
+        &json,
+        &[
+            ("total_value", NUM),
+            ("projected_value", NUM),
+            ("currency", STR),
+            ("inflow?", NUM),
+            ("drift_tolerance", NUM),
+            ("items", ARR),
+            ("warnings?", ARR),
+            ("mode", STR),
+            ("raise?", NUM),
+            ("cash_buffer?", NUM),
+            ("sell_proceeds", NUM),
+            ("buy_cost", NUM),
+            ("costs", NUM),
+            ("net_cash", NUM),
+            ("cash_left", NUM),
+            ("tax?", OBJ),
+            ("excluded?", ARR),
+            ("max_stock_weight?", NUM),
+        ],
+    );
+    assert_eq!(json["mode"], "rebalance");
+    assert!(json["tax"].is_object(), "{json}");
+    assert_shape(
+        "rebalance.tax",
+        &json["tax"],
+        &[
+            ("st_gain", NUM),
+            ("lt_gain", NUM),
+            ("tax", NUM),
+            ("fifo_tax?", NUM),
+            ("saved_vs_fifo?", NUM),
+            ("untaxed_gain?", NUM),
+        ],
+    );
+    let item: &[(&str, &[J])] = &[
+        ("symbol", STR),
+        ("current_value", NUM),
+        ("current_pct", NUM),
+        ("target_pct", NUM),
+        ("projected_value", NUM),
+        ("projected_pct", NUM),
+        ("price", NUM),
+        ("diff_value", NUM),
+        ("diff_shares", NUM),
+        ("action_type", STR),
+        ("action_display", STR),
+        ("is_fund", BOOL),
+        ("sector?", STR),
+        ("held", BOOL),
+        ("is_etf", BOOL),
+        ("asset_class", STR),
+        ("lots?", ARR),
+        ("st_gain?", NUM),
+        ("lt_gain?", NUM),
+        ("tax?", NUM),
+        ("costs", OBJ),
+        ("record?", STR),
+        ("notes?", ARR),
+    ];
+    let items = json["items"].as_array().unwrap();
+    for i in items {
+        assert_shape("rebalance.items[]", i, item);
+        assert!(["buy", "sell", "ok"].contains(&i["action_type"].as_str().unwrap()));
+    }
+    let sell = items
+        .iter()
+        .find(|i| i["action_type"] == "sell")
+        .expect("TCS is sold");
+    assert_shape(
+        "rebalance.items[].costs",
+        &sell["costs"],
+        &[
+            ("stt", NUM),
+            ("stamp", NUM),
+            ("exchange", NUM),
+            ("brokerage", NUM),
+            ("dp", NUM),
+            ("fx_spread", NUM),
+            ("total", NUM),
+        ],
+    );
+    assert_shape(
+        "rebalance.items[].lots[0]",
+        first(sell, "lots"),
+        &[
+            ("lot_no", NUM),
+            ("qty", NUM),
+            ("bought", STR),
+            ("unit_cost", NUM),
+            ("gain", NUM),
+            ("long_term", BOOL),
+            ("long_term_on?", STR),
+            ("intraday?", BOOL),
+        ],
+    );
+    assert!(items.iter().any(|i| i["action_type"] == "buy"));
+
+    // An empty portfolio: the same top-level shape, nothing in it.
+    let empty = serde_json::to_value(crate::rebalance::RebalancePlan::empty("INR")).unwrap();
+    assert_eq!(
+        keys(&empty),
+        [
+            "total_value",
+            "projected_value",
+            "currency",
+            "drift_tolerance",
+            "items",
+            "mode",
+            "sell_proceeds",
+            "buy_cost",
+            "costs",
+            "net_cash",
+            "cash_left",
+        ]
+    );
 }

@@ -12,7 +12,7 @@ readme = "README.md"
 license = "MIT"
 keywords = ["stocks", "portfolio", "tax", "india", "mcp"]
 categories = ["command-line-utilities", "finance"]
-exclude = ["assets/", "docs/*", "!docs/methodology.md", "site/", ".github/", "*.tape", "install.sh", "packaging/", "Dockerfile", ".dockerignore", "flake.nix", "flake.lock", "pyproject.toml", "scripts/"]
+exclude = ["assets/", "docs/*", "!docs/methodology.md", "site/", ".github/", "*.tape", "install.sh", "packaging/", "Dockerfile", ".dockerignore", "flake.nix", "flake.lock", "pyproject.toml", "scripts/", "fuzz/"]
 
 # `cargo binstall stockwise` downloads the prebuilt release binary instead of
 # compiling. Asset names must match .github/workflows/release.yml.
@@ -121,6 +121,12 @@ wasm-plugins = ["dep:wasmi"]
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+# CLI snapshot tests (tests/cli_snapshots.rs over tests/cmd/).
+trycmd = "1.2"
+
+[target.'cfg(unix)'.dev-dependencies]
+# tests/cli_snapshots.rs: an owner-only umask for the scratch directories.
+libc = "0.2"
 
 [profile.test]
 opt-level = 1

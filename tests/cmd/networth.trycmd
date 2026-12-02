@@ -1,0 +1,173 @@
+The net-worth ledger: add a deposit, PPF, a loan and cash, list them, and
+report net worth `--offline` on a fixed `--as-of` date.
+
+```console
+$ stockwise networth add fd "HDFC FD" 2L --rate 7.25 --start 2024-04-01 --maturity 2036-03-31
+  ✓ Added #1 HDFC FD (Fixed deposit, fixed income): ₹2,00,000.00 at 7.25% compounded quarterly from 2024-04-01, matures 2036-03-31
+    Value today: [..]
+
+$ stockwise networth add ppf "PPF SBI" 450000 --rate 7.1 --start 2024-04-01
+  ✓ Added #2 PPF SBI (Public Provident Fund, retirement & tax-advantaged): ₹4,50,000.00 at 7.1% credited each 31 March from 2024-04-01, matures 2040-04-01
+    Maturity 2040-04-01: 15 financial years after the one --start falls in; for an account opened earlier, set the date on your passbook with `stockwise networth edit 2 --maturity YYYY-MM-DD`.
+    Value today: [..]
+
+$ stockwise networth add mortgage "Home loan" 45L --start 2024-04-01
+  ✓ Added #3 Home loan (Mortgage, liability): ₹45,00,000.00 as of 2024-04-01
+
+$ stockwise networth add cash Savings 1.5L --start 2024-04-01
+  ✓ Added #4 Savings (Cash, cash & bank): ₹1,50,000.00 as of 2024-04-01
+    No --rate: carried at its amount. Add one with `stockwise networth edit 4 --rate PCT`.
+
+$ stockwise networth list
+
+────────────────────────────────────────────────────────────
+  Net-worth ledger
+────────────────────────────────────────────────────────────
+    # Name      Kind                 Value  Status
+    1 HDFC FD   fd[..]  accruing 7.25% quarterly, matures 2036-03-31
+    2 PPF SBI   ppf[..]  accruing 7.1% fy, matures 2040-04-01
+    3 Home loan mortgage    -₹45,00,000.00  fixed
+    4 Savings   cash          ₹1,50,000.00  fixed
+
+
+$ stockwise networth --offline --as-of 2025-04-01
+
+────────────────────────────────────────────────────────────
+  Net worth · INR · as of 2025-04-01
+────────────────────────────────────────────────────────────
+  Asset class                                   Value    Share
+  Cash & bank                            ₹1,50,000.00    17.7%
+  Fixed income                           ₹2,14,899.00    25.4%
+  Retirement & tax-advantaged            ₹4,81,950.00    56.9%
+  ────────────────────────────────────────────────────────────
+  Gross assets                           ₹8,46,849.00
+  Liabilities                          -₹45,00,000.00
+  Net worth                            -₹36,53,151.00
+  Liquid net worth                     -₹43,50,000.00
+
+  Ledger
+  ────────────────────────────────────────
+    # Name      Kind                 Value            In INR  Status
+    1 HDFC FD   fd            ₹2,14,899.00      ₹2,14,899.00  accruing 7.25% quarterly, matures 2036-03-31
+    2 PPF SBI   ppf           ₹4,81,950.00      ₹4,81,950.00  accruing 7.1% fy, matures 2040-04-01
+    3 Home loan mortgage    -₹45,00,000.00    -₹45,00,000.00  fixed
+    4 Savings   cash          ₹1,50,000.00      ₹1,50,000.00  fixed
+
+  • Ledger items are valued on 2025-04-01; portfolios and exchange rates are today's.
+  Liquid net worth: cash, listed holdings, the kinds marked liquid in `networth kinds` and matured items, less every liability.
+
+
+$ stockwise networth --offline --as-of 2025-04-01 --json
+{
+  "as_of": "2025-04-01",
+  "base_currency": "INR",
+  "gross_assets": 846849.0,
+  "liabilities": 4500000.0,
+  "net_worth": -3653151.0,
+  "liquid_assets": 150000.0,
+  "liquid_net_worth": -4350000.0,
+  "by_class": [
+    {
+      "class": "cash",
+      "label": "Cash & bank",
+      "value": 150000.0,
+      "allocation_percent": 17.71,
+      "count": 1
+    },
+    {
+      "class": "fixed_income",
+      "label": "Fixed income",
+      "value": 214899.0,
+      "allocation_percent": 25.38,
+      "count": 1
+    },
+    {
+      "class": "retirement",
+      "label": "Retirement & tax-advantaged",
+      "value": 481950.0,
+      "allocation_percent": 56.91,
+      "count": 1
+    }
+  ],
+  "portfolios": [],
+  "items": [
+    {
+      "id": 1,
+      "name": "HDFC FD",
+      "kind": "fd",
+      "class": "fixed_income",
+      "liability": false,
+      "liquid": false,
+      "currency": "INR",
+      "amount": 200000.0,
+      "value": 214899.0,
+      "value_base": 214899.0,
+      "rate_percent": 7.25,
+      "compounding": "quarterly",
+      "start": "2024-04-01",
+      "maturity": "2036-03-31",
+      "status": "accruing",
+      "notes": null
+    },
+    {
+      "id": 2,
+      "name": "PPF SBI",
+      "kind": "ppf",
+      "class": "retirement",
+      "liability": false,
+      "liquid": false,
+      "currency": "INR",
+      "amount": 450000.0,
+      "value": 481950.0,
+      "value_base": 481950.0,
+      "rate_percent": 7.1,
+      "compounding": "fy",
+      "start": "2024-04-01",
+      "maturity": "2040-04-01",
+      "status": "accruing",
+      "notes": null
+    },
+    {
+      "id": 3,
+      "name": "Home loan",
+      "kind": "mortgage",
+      "class": "liability",
+      "liability": true,
+      "liquid": false,
+      "currency": "INR",
+      "amount": 4500000.0,
+      "value": 4500000.0,
+      "value_base": 4500000.0,
+      "rate_percent": null,
+      "compounding": null,
+      "start": "2024-04-01",
+      "maturity": null,
+      "status": "fixed",
+      "notes": null
+    },
+    {
+      "id": 4,
+      "name": "Savings",
+      "kind": "cash",
+      "class": "cash",
+      "liability": false,
+      "liquid": true,
+      "currency": "INR",
+      "amount": 150000.0,
+      "value": 150000.0,
+      "value_base": 150000.0,
+      "rate_percent": null,
+      "compounding": null,
+      "start": "2024-04-01",
+      "maturity": null,
+      "status": "fixed",
+      "notes": null
+    }
+  ],
+  "unconverted": [],
+  "notes": [
+    "Ledger items are valued on 2025-04-01; portfolios and exchange rates are today's."
+  ]
+}
+
+```

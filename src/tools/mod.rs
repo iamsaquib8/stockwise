@@ -1431,6 +1431,30 @@ pub const TOOLS: &[Tool] = &[
         personal: true,
     },
     Tool {
+        name: "networth_summary",
+        title: "Net worth",
+        description: "The user's net worth: every StockWise portfolio at current prices (cost basis \
+                      when prices are unavailable: see `basis`) plus their own ledger of cash, \
+                      deposits, PPF/EPF, retirement accounts, gold, property and loans with interest \
+                      accrued. Gross assets, liabilities, net worth, liquid net worth, allocation by \
+                      asset class and each item. Items without an exchange rate are listed in \
+                      `unconverted` and left out of the totals, never guessed.",
+        params: &[
+            opt(
+                "base",
+                Kind::Str,
+                "Currency for the totals, a 3-letter code such as inr or usd (default: the market's)",
+            ),
+            opt(
+                "as_of",
+                Kind::Str,
+                "Accrue the ledger to this date, YYYY-MM-DD (default: today); portfolios stay at today's prices",
+            ),
+            MARKET,
+        ],
+        personal: true,
+    },
+    Tool {
         name: "alerts_list",
         title: "Price alerts",
         description: "The user's alerts (price, RSI, moving-average crosses, breakouts, results \

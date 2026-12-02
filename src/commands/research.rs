@@ -27,6 +27,38 @@ impl CsvRow for EventCsvRow {
     ];
 }
 
+/// `events --json` (shape in docs/commands.md).
+pub(crate) fn events_json(
+    r: &research::Research,
+    days: i64,
+    evts: &[events::Event],
+    upcoming: &[events::Upcoming],
+) -> serde_json::Value {
+    serde_json::json!({
+        "symbol": r.symbol,
+        "name": r.name,
+        "days": days,
+        "digest": events::digest(evts),
+        "upcoming": upcoming,
+        "events": evts,
+    })
+}
+
+/// `insights --json` (shape in docs/commands.md).
+pub(crate) fn insights_json(
+    r: &research::Research,
+    cards: &[insights::InsightCard],
+) -> serde_json::Value {
+    serde_json::json!({
+        "symbol": r.symbol,
+        "name": r.name,
+        "price": r.price(),
+        "currency": r.currency,
+        "shareholding": r.holdings,
+        "insights": cards,
+    })
+}
+
 pub async fn cmd_events(
     symbol: &str,
     days: i64,
@@ -48,18 +80,7 @@ pub async fn cmd_events(
 
     let upcoming = events::upcoming(&r);
     match fmt {
-        Format::Json => {
-            let digest = events::digest(&evts);
-            let out = serde_json::json!({
-                "symbol": r.symbol,
-                "name": r.name,
-                "days": days,
-                "digest": digest,
-                "upcoming": upcoming,
-                "events": evts,
-            });
-            return output::print_json(&out);
-        }
+        Format::Json => return output::print_json(&events_json(&r, days, &evts, &upcoming)),
         Format::Csv => {
             let rows: Vec<EventCsvRow> = evts
                 .iter()
@@ -129,15 +150,7 @@ pub async fn cmd_insights(symbol: &str, market: Market, json: bool) -> Result<()
     let cards = insights::generate_rich_insights(&r);
 
     if json {
-        let out = serde_json::json!({
-            "symbol": r.symbol,
-            "name": r.name,
-            "price": r.price(),
-            "currency": r.currency,
-            "shareholding": r.holdings,
-            "insights": cards,
-        });
-        return output::print_json(&out);
+        return output::print_json(&insights_json(&r, &cards));
     }
 
     print_header(&format!("Insights: {} ({})", r.symbol, r.name));

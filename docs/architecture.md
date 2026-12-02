@@ -39,10 +39,12 @@ src/
     commodities.rs   commodity
     bonds.rs         bonds yields, list, calc
     income.rs        income
-    backtests.rs     backtest (single, portfolio, walkforward, strategies)
+    backtests.rs     backtest (single, portfolio, walkforward, cpcv, --universe, strategies)
     strategies.rs    sip, whatif, intraday, longterm, report
     sim.rs           sim start / status / history / settle / reset
     practice.rs      sim replay, sim challenge, sim profile, sim card
+    paper_deploy.rs  sim deploy list / show / run / stop / remove, sim drift, the worker's
+                     paper-deployment pass (explicit imports only: no order code in scope)
     worker.rs        daemon intraday / longterm loops
     portfolio.rs     portfolio show / add / sell / lots / actions / demerger / rename /
                      return-of-capital / remove / restore / list / target / xray, and rebalance;
@@ -51,10 +53,15 @@ src/
     checkup.rs       portfolio checkup, portfolio wrap
     taxpreview.rs    portfolio sell --preview, mf bleed
     planning.rs      tax export, portfolio benchmark, portfolio pme, goal
+    networth.rs      networth report, add / edit / remove / list / kinds
+    equity_comp.rs   equity-comp report, import, employer, grant add / remove / list; the
+                     employer-stock facts for portfolio checkup
     tax_season.rs    tax reconcile, tax income, tax foreign, tax export --schedule / --audit-pack, tax advance
+    tax_pooled.rs    tax uk, tax ca, tax export uk|ca; the pooled cost of a UK/Canadian sale preview
     holdings.rs      watch, alert, import (Kite, INDmoney, generic CSV and .xlsx, tradebooks), export,
                      wealth, harvest, tax, divcal, pcorr
-    imports.rs       Groww / Upstox and CAS (casparser JSON/CSV) import parsers
+    imports.rs       Groww / Upstox and CAS (casparser JSON/CSV) imports; the parsers and the
+                     CSV helpers are in imports/parse.rs (no crate dependencies, fuzzed)
     casbridge.rs     import cas FILE.pdf through casparser
     alerting.rs      alert watch loop, notify status / test
     trade.rs         live orders for every broker: place_live_order (validation, preview, cap, confirmation)
@@ -62,6 +69,7 @@ src/
     broker_sync.rs   trade sync, trade gtt list status changes, portfolio sync
     interfaces.rs    tui and serve (behind the `tui` / `server` cargo features)
     assistant.rs     ask, mcp, undo, connect
+    continuity.rs    continuity add / edit / remove / list / household / check / export
     output_tests.rs  --json / --csv shape tests (the shapes in docs/commands.md)
   action.rs          Rule-based actions: BUY / WATCH / AVOID, ADD / HOLD / TRIM / EXIT, NO CALL
                      (see "Actions" below)
@@ -76,6 +84,7 @@ src/
   events.rs          Key-events timeline: de-duplicated, categorised, with the price reaction
   scorecard.rs       Piotroski F-score and Altman Z (Z'') with every criterion and formula
   results.rs, results/  Quarterly and annual results, earnings-season scoreboard
+  screen_query.rs    `screen` queries: fields, tokenizer, parser, three-valued matching, sort
   conditions.rs      Market readings: trend, volatility, breadth, valuation
   insider.rs         Insider trades from the regulator's filings
   news.rs            Headlines and exchange filings per stock; the merged feed for holdings and watchlist
@@ -93,6 +102,7 @@ src/
   corp_actions.rs    Splits and bonuses not yet applied to lots; broker holdings drift
   trade_charges.rs   portfolio add/sell --charges (auto estimate for NSE/BSE delivery trades)
   sellpreview.rs     FIFO lots, tax and LTCG countdown for a sale that is not recorded
+  lot_method.rs      Lot methods for a sale (FIFO, LIFO, HIFO, MinTax) and which countries allow them
   portfolio_analysis.rs  Figures behind portfolio analyze
   checkup.rs, wrap.rs    portfolio checkup lenses; portfolio wrap year in review
   xray.rs            Look-through overlap, asset-class, market-cap and sector split
@@ -104,15 +114,28 @@ src/
   income.rs          Dividend, coupon and passive-income analytics
   bleed.rs           Regular vs Direct mutual-fund cost
   goals.rs           SIP / step-up, retirement, education, SWP, prepay math; Indian amounts (1cr, 25L, 50k)
+  networth.rs        Net-worth ledger (networth.json): kinds and asset classes, exact interest
+                     accrual (FD, RD, PPF/EPF, simple), totals with the portfolios
+  equity_comp.rs     RSU / ESPP ledger (`equity_comp.json`): FMV basis at vest, US Sec. 423
+                     qualifying / disqualifying splits, the $0 1099-B basis flag, India perquisite
+                     cost, sales matched to lots, portfolio lots, employer concentration; the
+                     stock-plan export parsers are in equity_comp/parse.rs (no crate dependencies)
   tax.rs             Capital-gains rules: holding periods, tax years, set-off, cess, sale-date rates,
-                     advance tax and Sec. 234C (India/US/UK)
+                     advance tax and Sec. 234C (India/US/UK/Canada)
   tax_export.rs      ITR Schedule CG / 112A and Form 8949 from realized sales
+  tax_pool.rs        A symbol's purchases and sales rebuilt from the ledger, in one share count,
+                     for the pooling countries
+  tax_uk.rs          UK share identification (same day, 30 days, Section 104 holding), annual
+                     exempt amount and rates by date; SA108 worksheet
+  tax_ca.rs          Canadian adjusted cost base and superficial loss rule; Schedule 3 worksheet
   tax_reconcile.rs   Broker tax P&L parser (Zerodha, Groww, Upstox) and sale-by-sale matcher
   tax_income.rs      Dividends and interest with TDS (Schedule OS)
   tax_foreign.rs     Schedule FA and Form 67
   fx_history.rs      Historical exchange rates for costing foreign purchases
   pta_export.rs      portfolio export as a beancount or hledger journal
   backup.rs          backup export / restore (passphrase-encrypted .swbak)
+  continuity.rs      Family continuity accounts (`continuity.json`), id masking and secret filter,
+                     nominee / coverage / US estate-tax checks, the Markdown and HTML dossier
   selfupdate.rs      update: how the binary was installed, newer release, in-place replace
   api.rs             Yahoo Finance client (session, quotes, charts, search), cache, rate limit,
                      retries; NSE requests share one session; routes to a provider
@@ -141,11 +164,15 @@ src/
   ipo_log.rs         IPO verdict log (`ipo_signal_log.json`) and `ipo review`
   ipo_fallback.rs    BSE public-issue data filling NSE IPO gaps field by field, with provenance
   technical.rs       Indicators and statistics (SMA, EMA, RSI, MACD, BB, ATR, VWAP, OBV, VaR, Sharpe, XIRR)
-  backtest/          Backtesting engine (docs/backtesting.md): rules.rs, indicators.rs, costs.rs,
-                     engine.rs, walkforward.rs, stats.rs, regression.rs, plugin.rs (WASM, `wasm-plugins`)
+  backtest/          Backtesting engine (docs/backtesting.md): rules.rs (rules/expr.rs: the condition
+                     parser), indicators.rs, costs.rs, engine.rs, walkforward.rs, cpcv.rs
+                     (purged cross-validation, PBO), universe.rs (index members), stats.rs
+                     (PSR/DSR, Monte Carlo), regression.rs, plugin.rs (WASM, `wasm-plugins`)
   intraday.rs, longterm.rs  Intraday signal scanner and sizing; long-term scores and Monte Carlo
   daemon.rs, daemon_status.rs  Paper-trading daemon state; its status for /metrics
   simulator.rs       Paper-trading sessions, costs, track record
+  shadow.rs          Paper deployments (`backtest --deploy-paper`): point-in-time bar store, replay
+                     through the backtest engine, bootstrap drift bands; never reaches order code
   practice/          Historical replays, challenges, scores, badges, cards (docs/simulator.md)
   worker.rs          Background worker: market-aware ticker, task executor, end-of-day sync
   views.rs           Data behind quote/history/markets/portfolio/watchlist/alerts as structs, shared by
@@ -172,6 +199,7 @@ src/
   watchlist.rs, wealth.rs  Data models persisted via store.rs
   testutil.rs        Mock HTTP server for tests
   fixtures/          Parser fixtures (exchange pages, XBRL, broker tax P&L files)
+fuzz/                Fuzz targets for the parsers of user files (a separate crate; see CONTRIBUTING.md)
 ```
 
 Adding a command: define it in `Commands` in `main.rs` (and in the `GROUPS`
@@ -214,7 +242,9 @@ output: table (display.rs, charts.rs) │ --json / --csv (output.rs) │ HTTP JS
 
 User data (portfolio, watchlist, alerts, goals, notes, config) is read and
 written through `store.rs`; it never goes into a cache. Live orders go only
-through `place_live_order` in `commands/trade.rs`.
+through `place_live_order` in `commands/trade.rs`; paper deployments
+(`shadow.rs`, `commands/paper_deploy.rs`) are checked by a test to import
+neither it nor any broker module.
 
 `--verbose` (or `STOCKWISE_LOG=debug|info|warn`) prints each request's host,
 status, time and whether the cache answered on stderr. See
