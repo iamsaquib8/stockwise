@@ -40,8 +40,8 @@
 
 use anyhow::{Context, Result, bail};
 use argon2::{Algorithm, Argon2, Params, Version};
+use chacha20poly1305::XChaCha20Poly1305;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use colored::Colorize;
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -370,7 +370,7 @@ pub fn seal(plaintext: &[u8], passphrase: &str, p: KdfParams) -> Result<Vec<u8>>
     let cipher = XChaCha20Poly1305::new((&key).into());
     let body = cipher
         .encrypt(
-            XNonce::from_slice(&nonce),
+            (&nonce).into(),
             Payload {
                 msg: plaintext,
                 aad: &head,
@@ -412,13 +412,15 @@ pub fn open(bytes: &[u8], passphrase: &str) -> Result<Vec<u8>> {
         bail!("The backup header asks for unreasonable key-derivation costs; the file is damaged.");
     }
     let salt = &bytes[24..24 + SALT_LEN];
-    let nonce = &bytes[24 + SALT_LEN..HEADER_LEN];
+    let nonce: &[u8; NONCE_LEN] = bytes[24 + SALT_LEN..HEADER_LEN]
+        .try_into()
+        .expect("24-byte nonce");
     let key = derive_key(passphrase, salt, p)
         .context("The backup header is damaged (invalid key-derivation parameters).")?;
     let cipher = XChaCha20Poly1305::new((&key).into());
     cipher
         .decrypt(
-            XNonce::from_slice(nonce),
+            nonce.into(),
             Payload {
                 msg: &bytes[HEADER_LEN..],
                 aad: &bytes[..HEADER_LEN],
