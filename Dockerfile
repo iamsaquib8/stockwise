@@ -9,7 +9,7 @@
 # every release tag (see .github/workflows/release.yml).
 
 # Dependabot keeps both base images current (.github/dependabot.yml).
-FROM rust:1.99-slim-trixie AS build
+FROM rust:1.100-slim-trixie AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
