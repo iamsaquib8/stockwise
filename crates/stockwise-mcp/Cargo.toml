@@ -11,6 +11,9 @@ description = "Model Context Protocol (MCP) server and multi-client installer fo
 [dependencies]
 stockwise-types = { workspace = true }
 stockwise-bus = { workspace = true }
+stockwise-vault = { workspace = true }
+stockwise-venues = { workspace = true }
+stockwise-engine = { workspace = true }
 anyhow = { workspace = true }
 axum = { workspace = true }
 rmcp = { workspace = true }

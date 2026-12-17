@@ -2476,7 +2476,10 @@ dependencies = [
  "serde",
  "serde_json",
  "stockwise-bus",
+ "stockwise-engine",
  "stockwise-types",
+ "stockwise-vault",
+ "stockwise-venues",
  "toml",
 ]
 
@@ -2487,7 +2490,10 @@ dependencies = [
  "anyhow",
  "ratatui",
  "stockwise-bus",
+ "stockwise-engine",
  "stockwise-types",
+ "stockwise-vault",
+ "stockwise-venues",
 ]
 
 [[package]]
