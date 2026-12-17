@@ -58,3 +58,5 @@ desktop.ini
 .claude/
 .gemini/
 *.log
+.worktrees/
+.superpowers/

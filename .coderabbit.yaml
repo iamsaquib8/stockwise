@@ -1,51 +1,59 @@
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 #
-# CodeRabbit review settings. Rules mirror CLAUDE.md (recommendations policy) and DISCLAIMER.md.
-language: en-US
+# CodeRabbit configuration for StockWise — 100% pure-Rust 1.97 algorithmic trading,
+# local time-series market vault, multi-venue streaming/execution engine, TUI & MCP server.
+language: "en-US"
+tone_instructions: "Review as a principal Rust quantitative trading systems engineer. Be concise, direct, and uncompromising on exact Decimal financial math, deterministic replay ordering, live RiskGate execution safety, secret redaction, and clean-room Rust idioms."
 early_access: false
+
 reviews:
-  profile: chill
+  profile: "assertive"
+  request_changes_workflow: true
   high_level_summary: true
   poem: false
-  review_status: false
-  collapse_walkthrough: true
-  request_changes_workflow: false
+  review_status: true
+  collapse_walkthrough: false
+  sequence_diagrams: true
+  assess_linked_issues: true
   path_filters:
+    - "!**/target/**"
     - "!Cargo.lock"
-    - "!changelog.d/**"
+    - "!**/*.lock"
+    - "!**/*.swv"
+    - "!.worktrees/**"
+    - "!.superpowers/**"
     - "!site/**"
     - "!assets/**"
-    - "!**/fixtures/**"
   path_instructions:
-    - path: "src/**/*.rs"
+    - path: "{crates/**/*.rs,src/**/*.rs}"
       instructions: |
-        Pure Rust, 2024 edition. CI already enforces `cargo fmt`, `cargo clippy -D warnings`
-        and `cargo test`: do not comment on formatting or lints.
-        - Money is integer minor units (i64) or rust_decimal::Decimal. Flag f64 used for money;
-          f64 is fine for analytical ratios (XIRR, Sharpe, beta).
-        - Recommendations policy: actions (BUY/WATCH/AVOID, ADD/HOLD/TRIM/EXIT) come only
-          from src/action.rs. Flag any action, call or price level (entry, stop, target,
-          invalidation) produced anywhere else, including AI prompts and MCP tool text.
-        - Flag an action shown without its reasons or disclaimer, a BUY, ADD, HOLD or TRIM
-          without its invalidation price, and any action other than NO CALL given when data
-          coverage is below 60%.
-        - Flag a change to a rule or threshold in src/action.rs that does not bump
-          METHODOLOGY and update the "Actions" section of docs/methodology.md.
-        - No telemetry; user data stays local. Portfolio math, tax and backup work offline
-          from local files: flag new network calls on those paths, or secrets written to
-          logs or URLs.
-        - Flag committed raw market-data series (OHLCV) outside test fixtures.
-        - Use anyhow::Result in the binary; do not add unwrap/expect on user input or I/O.
-    - path: "tests/**"
+        Pure Rust 1.97 (2024 edition). CI enforces `cargo fmt`, `cargo clippy -D warnings`, and `cargo test --workspace`; focus on correctness, invariants, safety, and architecture rather than formatting:
+        1. Exact Financial Arithmetic: Flag ANY `f64` or `f32` used for prices, order quantities, notional values, fills, cash balances, lot cost bases, or fees. Require `rust_decimal::Decimal` or fixed-scale `i64` minor units with deterministic remainder conservation (`sum(parts) == total`). `f64` is permitted strictly for statistical ratios (Sharpe, PSR, DSR, PBO, drawdown %, volatility) with explicit `.clamp()` bounds and `Option<f64>` warmup checks.
+        2. Signed Position & Lot Invariants: Verify long-to-short and short-to-long flips through zero split pro-rata fees accurately and never underflow unsigned types or corrupt average unit cost.
+        3. Determinism & Zero Backtest-to-Live Skew: Flag direct wall-clock calls (`Utc::now()`, `Instant::now()`, `SystemTime::now()`) or non-deterministic `HashMap` iteration inside `Strategy`, `ReplayQueue`, indicators, or `ReplayBackplane`—require `Clock` trait injection and deterministic `(ts_ns, priority, seq)` ordering.
+        4. Live Execution Safety & Secret Hygiene: Flag any path allowing implicit live order routing without explicit `--live` and pre-trade `RiskGate` checks (`max_order_notional`, `max_position_weight_pct`, `max_daily_loss`, `kill_switch`). Flag raw secret strings outside redacted `Secret` wrappers or OS `keyring`, and flag `unwrap()`/`expect()` on untrusted network, file, or user input.
+        5. Error Boundaries: Library crates (`crates/stockwise-*`) must expose typed `thiserror` error enums at public boundaries; `anyhow::Result` with `.with_context(|| ...)` belongs in the CLI binary and async venue supervisors.
+        6. Clean-Room & Non-Advisory Compliance: Flag any borrowed external framework identifiers, committed raw exchange OHLCV/tick dumps outside tiny synthetic fixtures, or discretionary buy/sell advice and invented price targets in CLI/MCP text.
+    - path: "{Cargo.toml,crates/**/Cargo.toml}"
       instructions: |
-        Integration tests run the real binary against a scratch STOCKWISE_HOME. Flag tests that
-        touch the network, the real data directory, or leave child processes running.
+        - Enforce zero Python/FFI runtime dependencies and keep workspace crate names prefixed with `stockwise-*` for `crates.io` publishing compatibility.
+        - Flag reintroduction of removed legacy dependencies (`redis`, `lettre`, tax/personal-finance crates) or unpinned/wildcard versions.
+    - path: "crates/stockwise-vault/**/*.rs"
+      instructions: |
+        - Check little-endian binary framing, `SWV1` magic/version validation, CRC32 integrity checks, alignment safety (no UB transmuting unaligned byte slices), and clean truncation/corruption error recovery.
+    - path: "crates/stockwise-venues/**/*.rs"
+      instructions: |
+        - Verify bounded channels, explicit HTTP/WebSocket connect & read timeouts, exponential backoff reconnects, rate-limit handling, and zero secret leakage in URLs, error chains, or `Debug` logs.
+    - path: "{tests/**,crates/**/tests/**}"
+      instructions: |
+        - Tests must be deterministic, offline (zero live network calls or real OS keyring mutation—use `MemoryKeyring` and scratch temp directories), and assert exact Decimal/minor-unit expectations.
     - path: "docs/**"
-      instructions: "Check that commands, flags and output shown match the code."
+      instructions: "Verify CLI commands, flags, `stockwise.toml` keys, and architectural diagrams match the current 7-crate workspace."
   auto_review:
     enabled: true
     drafts: false
     base_branches:
-      - main
+      - "main"
+
 chat:
   auto_reply: true
