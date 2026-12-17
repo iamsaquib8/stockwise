@@ -1,0 +1,23 @@
+[package]
+name = "stockwise-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Unified Strategy runtime, Decimal CostModel, portfolio ledger, RiskGate, and quantitative statistics for StockWise."
+
+[dependencies]
+stockwise-types = { workspace = true }
+stockwise-bus = { workspace = true }
+anyhow = { workspace = true }
+rayon = { workspace = true }
+rust_decimal = { workspace = true }
+rust_decimal_macros = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+wasmi = { workspace = true, optional = true }
+
+[features]
+wasm-plugins = ["dep:wasmi"]

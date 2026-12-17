@@ -1,0 +1,15 @@
+[package]
+name = "stockwise-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-friction ratatui live trading terminal and statusbar renderer for StockWise."
+
+[dependencies]
+stockwise-types = { workspace = true }
+stockwise-bus = { workspace = true }
+anyhow = { workspace = true }
+ratatui = { workspace = true }

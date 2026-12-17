@@ -1,18 +1,69 @@
-[package]
-name = "stockwise"
-version = "0.8.2"
+[workspace]
+members = ["crates/*"]
+exclude = ["examples/wasm-strategy-rsi"]
+
+[workspace.package]
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.97"
 authors = ["iamsaquib8 <saquibulhassan6@gmail.com>"]
-description = "Stock market toolkit for your terminal — NSE/BSE and US stocks, mutual funds, F&O, crypto and FX: quotes, charts, backtests, portfolio with lots and XIRR, Indian capital-gains tax, paper trading and an MCP server for AI assistants."
 documentation = "https://iamsaquib8.github.io/stockwise/"
 homepage = "https://github.com/iamsaquib8/stockwise"
 repository = "https://github.com/iamsaquib8/stockwise"
-readme = "README.md"
 license = "MIT"
-keywords = ["stocks", "portfolio", "tax", "india", "mcp"]
+
+[workspace.dependencies]
+stockwise-types = { path = "crates/stockwise-types", version = "0.9.0" }
+stockwise-bus = { path = "crates/stockwise-bus", version = "0.9.0" }
+stockwise-vault = { path = "crates/stockwise-vault", version = "0.9.0" }
+stockwise-venues = { path = "crates/stockwise-venues", version = "0.9.0" }
+stockwise-engine = { path = "crates/stockwise-engine", version = "0.9.0" }
+stockwise-tui = { path = "crates/stockwise-tui", version = "0.9.0" }
+stockwise-mcp = { path = "crates/stockwise-mcp", version = "0.9.0" }
+
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "matched-path"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+clap_complete = "4"
+clap_mangen = { version = "0.3", features = ["env"] }
+colored = "3"
+dirs = "7"
+flate2 = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+keyring = "4"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
+rayon = "1.10"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "cookies"] }
+rmcp = { version = "3.7", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
+rpassword = "7"
+rusqlite = { version = "0.43", features = ["bundled"] }
+rust_decimal = { version = "1.36", features = ["serde-with-str"] }
+rust_decimal_macros = "1.36"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+wasmi = { version = "2", default-features = false, features = ["std", "validate", "stable", "auto-dispatch", "wat"] }
+
+[package]
+name = "stockwise"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Pure-Rust algorithmic trading engine, local market-data vault, live terminal desk, and MCP server across crypto, US, and Indian markets."
+documentation.workspace = true
+homepage.workspace = true
+repository.workspace = true
+readme = "README.md"
+license.workspace = true
+keywords = ["trading", "algotrading", "quant", "tui", "mcp"]
 categories = ["command-line-utilities", "finance"]
-exclude = ["assets/", "docs/*", "!docs/methodology.md", "site/", ".github/", "*.tape", "install.sh", "packaging/", "Dockerfile", ".dockerignore", "flake.nix", "flake.lock", "pyproject.toml", "scripts/", "fuzz/"]
+exclude = ["assets/", "docs/*", "!docs/methodology.md", "site/", ".github/", "*.tape", "install.sh", "packaging/", "Dockerfile", ".dockerignore", "flake.nix", "flake.lock", "scripts/"]
 
 # `cargo binstall stockwise` downloads the prebuilt release binary instead of
 # compiling. Asset names must match .github/workflows/release.yml.
@@ -25,15 +76,14 @@ pkg-fmt = "tgz"
 pkg-fmt = "zip"
 
 # `.deb` and `.rpm` release assets, built by packaging/linux/build-packages.sh
-# (cargo-deb, cargo-generate-rpm). It writes the man pages and shell
-# completions into target/pkg/ from the binary first.
+# (cargo-deb, cargo-generate-rpm).
 [package.metadata.deb]
 maintainer = "iamsaquib8 <saquibulhassan6@gmail.com>"
 copyright = "2026, iamsaquib8"
 license-file = ["LICENSE", "0"]
 extended-description = """\
-One binary, no API keys or account needed; your portfolio stays in local \
-files. For education and information, not financial advice."""
+Pure-Rust algorithmic trading engine, local market-data vault, live terminal \
+desk, and MCP server. For education and information, not financial advice."""
 section = "utils"
 priority = "optional"
 depends = "$auto"
@@ -49,7 +99,7 @@ assets = [
 ]
 
 [package.metadata.generate-rpm]
-summary = "Stock market toolkit for your terminal: NSE/BSE and US stocks"
+summary = "Pure-Rust algorithmic trading engine, market-data vault, TUI, and MCP server"
 assets = [
     { source = "target/release/stockwise", dest = "/usr/bin/stockwise", mode = "755" },
     { source = "LICENSE", dest = "/usr/share/licenses/stockwise/LICENSE", mode = "644", doc = true },
@@ -63,70 +113,31 @@ assets = [
 ]
 
 [dependencies]
-clap = { version = "4", features = ["derive", "env"] }
-clap_complete = "4"
-reqwest = { version = "0.12", features = ["json", "rustls-tls", "cookies"], default-features = false }
-tokio = { version = "1", features = ["full"] }
-# Runs the tool calls of one `ask` turn together, results in call order.
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
-colored = "3"
-dirs = "7"
-chrono = { version = "0.4", features = ["serde"] }
-anyhow = "1"
-redis = { version = "1.7", features = ["tokio-comp"] }
-# `cache.db`: statically linked SQLite (WAL) for the persistent L2 cache.
-rusqlite = { version = "0.43", features = ["bundled"] }
-toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
-clap_mangen = { version = "0.3", features = ["env"] }
-# Email notifications over SMTP (rustls, no OpenSSL).
-lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "smtp-transport", "tokio1-rustls-tls"] }
-# Desktop notifications, behind the `desktop-notify` feature.
-notify-rust = { version = "4.11", optional = true }
-# `tui` feature: interactive dashboard (crossterm is re-exported by ratatui).
-ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"], optional = true }
-# `server` feature: read-only JSON API and Prometheus metrics.
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "matched-path"], optional = true }
-# Broker integrations: dyn-compatible async trait, OS keyring for secrets,
-# SHA-256 for Kite/Fyers login checksums, gzip for Upstox instrument files,
-# hidden prompt for pasted access tokens.
-async-trait = "0.1"
-keyring = "4"
-sha2 = "0.11"
-flate2 = "1"
-rpassword = "7"
-# `backup export|restore`: passphrase-encrypted archives (Argon2id key
-# derivation, XChaCha20-Poly1305 encryption) with a random salt and nonce.
-argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
-chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
-getrandom = "0.4"
-# `wasm-plugins` feature: sandboxed WASM strategy plugins. wasmi is a pure-Rust
-# interpreter with fuel metering; `wat` lets plugins and tests be WAT text.
-wasmi = { version = "2", default-features = false, features = ["std", "validate", "stable", "auto-dispatch", "wat"], optional = true }
-# `mcp` feature: `stockwise mcp`, the Model Context Protocol server, over stdio
-# and Streamable HTTP. The official Rust SDK without its proc macros.
-rmcp = { version = "3.7", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"], optional = true }
+stockwise-types = { workspace = true }
+stockwise-bus = { workspace = true }
+stockwise-vault = { workspace = true }
+stockwise-venues = { workspace = true }
+stockwise-engine = { workspace = true }
+stockwise-tui = { workspace = true }
+stockwise-mcp = { workspace = true }
+
+anyhow = { workspace = true }
+clap = { workspace = true }
+dirs = { workspace = true }
+rust_decimal = { workspace = true }
+rust_decimal_macros = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
 
 [features]
 default = ["tui", "server", "mcp"]
-tui = ["dep:ratatui"]
-server = ["dep:axum"]
-# `stockwise mcp`; its HTTP mode shares the `serve` bind and token checks.
-mcp = ["dep:rmcp", "server"]
-# `cargo install stockwise --features desktop-notify` for desktop notifications.
-desktop-notify = ["dep:notify-rust"]
-# `cargo install stockwise --features wasm-plugins` for `backtest -s wasm:PATH`.
-wasm-plugins = ["dep:wasmi"]
-
-[dev-dependencies]
-tower = { version = "0.5", features = ["util"] }
-# CLI snapshot tests (tests/cli_snapshots.rs over tests/cmd/).
-trycmd = "1.2"
-
-[target.'cfg(unix)'.dev-dependencies]
-# tests/cli_snapshots.rs: an owner-only umask for the scratch directories.
-libc = "0.2"
+tui = []
+server = []
+mcp = ["server"]
+wasm-plugins = ["stockwise-engine/wasm-plugins"]
 
 [profile.test]
 opt-level = 1
@@ -134,7 +145,5 @@ opt-level = 1
 [profile.release]
 opt-level = 3
 lto = true
-# Smaller binary (symbols are stripped) and better inlining across crates.
-# `panic` stays "unwind": the broken-pipe hook and tokio task panics need it.
 codegen-units = 1
 strip = "symbols"
