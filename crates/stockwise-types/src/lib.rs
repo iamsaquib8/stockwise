@@ -2,11 +2,19 @@
 
 pub mod error;
 pub mod instrument;
+pub mod market;
 pub mod money;
+pub mod order;
+pub mod position;
+pub mod risk;
 
 pub use error::*;
 pub use instrument::*;
+pub use market::*;
 pub use money::*;
+pub use order::*;
+pub use position::*;
+pub use risk::*;
 
 /// Crate identifier used during workspace initialization checks.
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
@@ -14,10 +22,56 @@ pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rust_decimal_macros::dec;
 
     #[test]
     fn workspace_compiles() {
         assert_eq!(env!("CARGO_PKG_NAME"), "stockwise-types");
         assert_eq!(CRATE_NAME, "stockwise-types");
+    }
+
+    #[test]
+    fn crate_root_reexports_all_task2_and_task3_domain_types() {
+        let id: InstrumentId = "BINANCE:BTCUSDT".parse().unwrap();
+        let px = Price::try_new(dec!(64000)).unwrap();
+        let qty = Qty::new(dec!(0.5));
+        let tick = Tick {
+            instrument: id.clone(),
+            ts_ns: 1,
+            last: px,
+            size: qty,
+            bid: Some(px),
+            ask: Some(px),
+            session: SessionState::Regular,
+        };
+        let _evt = MarketEvent::Tick(tick);
+        let _intent = OrderIntent::Submit {
+            client_order_id: "o1".into(),
+            instrument: id.clone(),
+            side: Side::Buy,
+            qty,
+            order_type: OrderType::Limit { price: px },
+            tif: TimeInForce::Gtc,
+        };
+        let mut pos = Position::new(id.clone(), Currency::USDT, dec!(1));
+        let fill = Fill {
+            client_order_id: "o1".into(),
+            venue_order_id: "v1".into(),
+            instrument: id,
+            side: Side::Buy,
+            fill_price: px,
+            fill_qty: qty,
+            fee: Money::new(dec!(0.00125000), Currency::USDT),
+            ts_ns: 2,
+        };
+        pos.apply_fill(&fill).unwrap();
+        let _lot: Lot = pos.lots[0];
+        let _exec = ExecutionEvent::Filled(fill);
+        let _limits = RiskLimits {
+            max_order_notional: dec!(100000),
+            max_position_weight_pct: dec!(20),
+            max_daily_loss: dec!(5000),
+            kill_switch_armed: false,
+        };
     }
 }
