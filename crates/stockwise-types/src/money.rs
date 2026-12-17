@@ -28,20 +28,20 @@ impl Currency {
     pub const USDC: Self = Self(*b"USDC\0\0\0\0", 8);
 
     /// Construct a `Currency` from a 1..=8 ASCII alphanumeric ticker and minor scale (`<= 28`).
-    pub fn try_new(code: &str, minor_scale: u8) -> Option<Self> {
+    pub fn try_new(code: &str, minor_scale: u8) -> Result<Self, TypesError> {
         let trimmed = code.trim();
         if trimmed.is_empty()
             || trimmed.len() > 8
             || minor_scale > 28
             || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric())
         {
-            return None;
+            return Err(TypesError::InvalidCurrency(format!("{code}:{minor_scale}")));
         }
         let mut buf = [0_u8; 8];
         for (dst, src) in buf.iter_mut().zip(trimmed.bytes()) {
             *dst = src.to_ascii_uppercase();
         }
-        Some(Self(buf, minor_scale))
+        Ok(Self(buf, minor_scale))
     }
 
     /// Canonical uppercase ASCII currency code (e.g. `"USD"`, `"INR"`, `"USDT"`).
@@ -53,6 +53,22 @@ impl Currency {
     /// Number of decimal digits in one major unit (`2` for USD/INR, `8` for BTC/crypto quote scales).
     pub const fn minor_scale(&self) -> u32 {
         self.1 as u32
+    }
+
+    fn default_minor_scale(upper_code: &str) -> u8 {
+        match upper_code {
+            // Standard crypto quote & base scales
+            "USDT" | "BTC" | "USDC" | "ETH" | "SOL" | "BNB" | "FDUSD" => 8,
+            // ISO-4217 zero-decimal currencies
+            "BIF" | "CLP" | "DJF" | "GNF" | "ISK" | "JPY" | "KMF" | "KRW" | "PYG" | "RWF"
+            | "UGX" | "VND" | "VUV" | "XAF" | "XOF" | "XPF" => 0,
+            // ISO-4217 three-decimal currencies
+            "BHD" | "IQD" | "JOD" | "KWD" | "LYD" | "OMR" | "TND" => 3,
+            // ISO-4217 four-decimal currencies
+            "CLF" | "UYW" => 4,
+            // Default ISO-4217 2-decimal minor unit (USD, INR, EUR, GBP, etc.)
+            _ => 2,
+        }
     }
 }
 
@@ -69,29 +85,57 @@ impl fmt::Display for Currency {
 }
 
 impl FromStr for Currency {
-    type Err = String;
+    type Err = TypesError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let upper = s.trim().to_ascii_uppercase();
-        match upper.as_str() {
-            "USD" => Ok(Self::USD),
-            "INR" => Ok(Self::INR),
-            "USDT" => Ok(Self::USDT),
-            "EUR" => Ok(Self::EUR),
-            "GBP" => Ok(Self::GBP),
-            "BTC" => Ok(Self::BTC),
-            "USDC" => Ok(Self::USDC),
-            "ETH" | "SOL" | "BNB" | "FDUSD" => {
-                Self::try_new(&upper, 8).ok_or_else(|| format!("invalid currency code: {s:?}"))
-            }
-            _ => Self::try_new(&upper, 2).ok_or_else(|| format!("invalid currency code: {s:?}")),
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Err(TypesError::InvalidCurrency(s.to_string()));
         }
+        if let Some((code_part, scale_part)) = trimmed.split_once(':') {
+            if code_part.is_empty()
+                || scale_part.is_empty()
+                || !code_part.bytes().all(|b| b.is_ascii_alphanumeric())
+                || !scale_part.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(TypesError::InvalidCurrency(s.to_string()));
+            }
+            let scale: u8 = scale_part
+                .parse()
+                .map_err(|_| TypesError::InvalidCurrency(s.to_string()))?;
+            Self::try_new(code_part, scale).map_err(|_| TypesError::InvalidCurrency(s.to_string()))
+        } else {
+            let upper = trimmed.to_ascii_uppercase();
+            let scale = Self::default_minor_scale(&upper);
+            Self::try_new(&upper, scale).map_err(|_| TypesError::InvalidCurrency(s.to_string()))
+        }
+    }
+}
+
+impl TryFrom<String> for Currency {
+    type Error = TypesError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl TryFrom<&str> for Currency {
+    type Error = TypesError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
     }
 }
 
 impl Serialize for Currency {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.code())
+        let code = self.code();
+        if self.1 == Self::default_minor_scale(code) {
+            serializer.serialize_str(code)
+        } else {
+            serializer.collect_str(&format_args!("{code}:{}", self.1))
+        }
     }
 }
 
@@ -472,6 +516,86 @@ mod tests {
         assert_eq!(json, "\"USDT\"");
         let parsed: Currency = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, Currency::USDT);
+    }
+
+    #[test]
+    fn currency_from_str_uses_types_error_and_preserves_custom_scales() {
+        // Default ISO-4217 and crypto scales serialize as plain ticker codes and round-trip losslessly
+        for (input, expected_code, expected_scale, expected_json) in [
+            ("usd", "USD", 2_u32, "\"USD\""),
+            ("usdt", "USDT", 8_u32, "\"USDT\""),
+            ("jpy", "JPY", 0_u32, "\"JPY\""),
+            ("krw", "KRW", 0_u32, "\"KRW\""),
+            ("kwd", "KWD", 3_u32, "\"KWD\""),
+            ("bhd", "BHD", 3_u32, "\"BHD\""),
+        ] {
+            let c: Currency = input.parse().unwrap();
+            assert_eq!(c.code(), expected_code);
+            assert_eq!(c.minor_scale(), expected_scale);
+            let json = serde_json::to_string(&c).unwrap();
+            assert_eq!(json, expected_json);
+            let roundtripped: Currency = serde_json::from_str(&json).unwrap();
+            assert_eq!(roundtripped, c);
+        }
+
+        // Custom-scale currencies preserve minor_scale across FromStr and serde_json (including inside Money)
+        let dai = Currency::try_new("dai", 8).unwrap();
+        assert_eq!(dai.code(), "DAI");
+        assert_eq!(dai.minor_scale(), 8);
+        let dai_json = serde_json::to_string(&dai).unwrap();
+        assert_eq!(dai_json, "\"DAI:8\"");
+        assert_eq!(serde_json::from_str::<Currency>(&dai_json).unwrap(), dai);
+        assert_eq!("DAI:8".parse::<Currency>().unwrap(), dai);
+
+        let usd6 = Currency::try_new("USD", 6).unwrap();
+        let m_usd6 = Money::from_minor_i64(1_500_000, usd6);
+        let m_json = serde_json::to_string(&m_usd6).unwrap();
+        let m_decoded: Money = serde_json::from_str(&m_json).unwrap();
+        assert_eq!(m_decoded, m_usd6);
+        assert_eq!(m_decoded.currency.minor_scale(), 6);
+        assert_eq!(m_decoded.to_minor_i64(), 1_500_000);
+
+        // Invalid inputs return typed TypesError::InvalidCurrency
+        assert!(matches!(
+            "".parse::<Currency>(),
+            Err(TypesError::InvalidCurrency(_))
+        ));
+        assert!(matches!(
+            "TOOLONGCODE".parse::<Currency>(),
+            Err(TypesError::InvalidCurrency(_))
+        ));
+        assert!(matches!(
+            "USD$".parse::<Currency>(),
+            Err(TypesError::InvalidCurrency(_))
+        ));
+        assert!(matches!(
+            "USD:29".parse::<Currency>(),
+            Err(TypesError::InvalidCurrency(_))
+        ));
+        assert!(matches!(
+            "USD:".parse::<Currency>(),
+            Err(TypesError::InvalidCurrency(_))
+        ));
+        assert!(matches!(
+            "USD:abc".parse::<Currency>(),
+            Err(TypesError::InvalidCurrency(_))
+        ));
+        assert!(matches!(
+            "USD :6".parse::<Currency>(),
+            Err(TypesError::InvalidCurrency(_))
+        ));
+        assert!(matches!(
+            "DAI:8:2".parse::<Currency>(),
+            Err(TypesError::InvalidCurrency(_))
+        ));
+        assert!(matches!(
+            Currency::try_new("", 2),
+            Err(TypesError::InvalidCurrency(_))
+        ));
+        assert!(matches!(
+            Currency::try_new("USD", 29),
+            Err(TypesError::InvalidCurrency(_))
+        ));
     }
 
     #[test]

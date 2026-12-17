@@ -11,6 +11,10 @@ pub enum TypesError {
     #[error("invalid instrument id: {0:?}")]
     InvalidInstrumentId(String),
 
+    /// A `Currency` code or explicit minor-scale specification was invalid.
+    #[error("invalid currency: {0:?}")]
+    InvalidCurrency(String),
+
     /// A `Price` was zero or negative.
     #[error("price must be strictly positive, got {0}")]
     NonPositivePrice(Decimal),
