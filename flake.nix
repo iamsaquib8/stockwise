@@ -17,47 +17,36 @@
         "aarch64-darwin"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
-      crate = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package;
+      manifest = builtins.fromTOML (builtins.readFile ./Cargo.toml);
+      crate = manifest.package;
+      wsPkg = manifest.workspace.package;
     in
     {
       packages = forAllSystems (pkgs: {
         stockwise = pkgs.rustPlatform.buildRustPackage {
           pname = crate.name;
-          inherit (crate) version;
+          inherit (wsPkg) version;
 
           src = pkgs.lib.fileset.toSource {
             root = ./.;
             fileset = pkgs.lib.fileset.unions [
               ./Cargo.toml
               ./Cargo.lock
+              ./crates
               ./src
               # Built-in backtest strategies, embedded with include_str!.
               ./examples/strategies
               # The `serve` web dashboard, embedded with include_str!.
               ./web
-              # The agent skill `stockwise connect` installs, embedded with include_str!.
-              ./skills/stockwise/SKILL.md
               # The scoring methodology the MCP server serves, embedded with include_str!.
               ./docs/methodology.md
             ];
           };
           cargoLock.lockFile = ./Cargo.lock;
 
-          nativeBuildInputs = [ pkgs.installShellFiles ];
-
-          # Man pages and completions come from the binary itself, so they always
-          # match the CLI definition.
-          postInstall = pkgs.lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
-            $out/bin/stockwise man --dir man
-            installManPage man/*.1
-            installShellCompletion --cmd stockwise \
-              --bash <($out/bin/stockwise completions bash) \
-              --fish <($out/bin/stockwise completions fish) \
-              --zsh <($out/bin/stockwise completions zsh)
-          '';
-
           meta = {
-            inherit (crate) description homepage;
+            inherit (crate) description;
+            inherit (wsPkg) homepage;
             changelog = "https://github.com/iamsaquib8/stockwise/blob/main/CHANGELOG.md";
             license = pkgs.lib.licenses.mit;
             mainProgram = "stockwise";

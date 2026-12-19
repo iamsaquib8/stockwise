@@ -12,6 +12,7 @@
 FROM rust:1.99-slim-trixie AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
 COPY src ./src
 # Built-in backtest strategies, the `serve` web dashboard and the agent skill
 # (`stockwise connect`), embedded at compile time.

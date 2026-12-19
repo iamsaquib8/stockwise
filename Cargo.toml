@@ -92,10 +92,6 @@ assets = [
     ["README.md", "usr/share/doc/stockwise/", "644"],
     ["CHANGELOG.md", "usr/share/doc/stockwise/", "644"],
     ["DISCLAIMER.md", "usr/share/doc/stockwise/", "644"],
-    ["target/pkg/man/*.1.gz", "usr/share/man/man1/", "644"],
-    ["target/pkg/completions/stockwise.bash", "usr/share/bash-completion/completions/stockwise", "644"],
-    ["target/pkg/completions/_stockwise", "usr/share/zsh/vendor-completions/", "644"],
-    ["target/pkg/completions/stockwise.fish", "usr/share/fish/vendor_completions.d/", "644"],
 ]
 
 [package.metadata.generate-rpm]
@@ -106,10 +102,6 @@ assets = [
     { source = "README.md", dest = "/usr/share/doc/stockwise/README.md", mode = "644", doc = true },
     { source = "CHANGELOG.md", dest = "/usr/share/doc/stockwise/CHANGELOG.md", mode = "644", doc = true },
     { source = "DISCLAIMER.md", dest = "/usr/share/doc/stockwise/DISCLAIMER.md", mode = "644", doc = true },
-    { source = "target/pkg/man/*.1.gz", dest = "/usr/share/man/man1/", mode = "644", doc = true },
-    { source = "target/pkg/completions/stockwise.bash", dest = "/usr/share/bash-completion/completions/stockwise", mode = "644" },
-    { source = "target/pkg/completions/_stockwise", dest = "/usr/share/zsh/site-functions/_stockwise", mode = "644" },
-    { source = "target/pkg/completions/stockwise.fish", dest = "/usr/share/fish/vendor_completions.d/stockwise.fish", mode = "644" },
 ]
 
 [dependencies]
