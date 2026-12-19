@@ -1,6 +1,9 @@
 //! StockWise binary entrypoint linking all 7 workspace crates.
 
+mod cli;
+
 use anyhow::Result;
+use clap::Parser;
 
 /// Linked workspace crates compiled into the `stockwise` binary.
 pub const LINKED_CRATES: [&str; 7] = [
@@ -16,7 +19,8 @@ pub const LINKED_CRATES: [&str; 7] = [
 #[tokio::main]
 async fn main() -> Result<()> {
     let _ = LINKED_CRATES;
-    Ok(())
+    let args = cli::Cli::parse();
+    cli::dispatch(&args)
 }
 
 #[cfg(test)]
