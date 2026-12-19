@@ -1,6 +1,6 @@
 //! Secret wrapper and storage backends (OS keyring + in-memory test store).
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Mutex;
@@ -39,7 +39,7 @@ pub enum SecretError {
 }
 
 /// A secret string whose `Debug` implementation never reveals its plaintext value.
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
 pub struct Secret(String);
 
@@ -82,7 +82,8 @@ impl fmt::Debug for Secret {
 /// Returns `true` for a non-blank value that does not start with [`PLACEHOLDER_PREFIX`].
 #[must_use]
 pub fn is_real(value: &str) -> bool {
-    !value.trim().is_empty() && !value.starts_with(PLACEHOLDER_PREFIX)
+    let trimmed = value.trim();
+    !trimmed.is_empty() && !trimmed.starts_with(PLACEHOLDER_PREFIX)
 }
 
 /// Pluggable venue credential store (OS keyring in production, [`MemoryKeyring`] in tests).
@@ -272,5 +273,14 @@ mod tests {
         let err = kr.set("acct", "val").unwrap_err();
         assert!(matches!(err, SecretError::WriteFailed(ref a) if a == "acct"));
         assert_eq!(kr.get("acct").unwrap(), None);
+    }
+
+    #[test]
+    fn is_real_trims_before_placeholder_check() {
+        assert!(!is_real(" YOUR_KEY"));
+        assert!(!is_real("  "));
+        assert!(is_real("  live_tok "));
+        assert!(!is_real("YOUR_TOKEN"));
+        assert!(!is_real(""));
     }
 }

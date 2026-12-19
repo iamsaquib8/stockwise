@@ -174,6 +174,30 @@ impl ConfigLot {
     }
 }
 
+/// Optional terminal display toggles declared via `[display]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayConfig {
+    /// Show the top portfolio summary header.
+    pub summary: bool,
+    /// Show declarative holdings P&L columns.
+    pub holdings: bool,
+    /// Show fundamentals strip (open, prev_close, day_range, 52w_range, volume).
+    pub fundamentals_strip: bool,
+    /// Show L2 order book / depth-of-market panel.
+    pub orderbook: bool,
+}
+
+impl Default for DisplayConfig {
+    fn default() -> Self {
+        Self {
+            summary: true,
+            holdings: true,
+            fundamentals_strip: true,
+            orderbook: true,
+        }
+    }
+}
+
 /// Fully validated declarative workspace configuration (`stockwise.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceConfig {
@@ -185,6 +209,8 @@ pub struct WorkspaceConfig {
     pub default_mode: ExecutionMode,
     /// Default watchlist sort ordering.
     pub sort: SortMode,
+    /// Terminal display section toggles.
+    pub display: DisplayConfig,
     /// Named watchlist groups.
     pub groups: Vec<WatchGroup>,
     /// Declarative portfolio opening lots (long and short).
@@ -200,6 +226,7 @@ impl Default for WorkspaceConfig {
             currency: Currency::USD,
             default_mode: ExecutionMode::Paper,
             sort: SortMode::ChangePct,
+            display: DisplayConfig::default(),
             groups: Vec::new(),
             lots: Vec::new(),
             risk: RiskLimits {
@@ -246,6 +273,18 @@ impl WorkspaceConfig {
         let sort = match raw.sort {
             None => defaults.sort,
             Some(ref sm) => sm.parse::<SortMode>()?,
+        };
+
+        let display = match raw.display {
+            None => defaults.display,
+            Some(d) => DisplayConfig {
+                summary: d.summary.unwrap_or(defaults.display.summary),
+                holdings: d.holdings.unwrap_or(defaults.display.holdings),
+                fundamentals_strip: d
+                    .fundamentals_strip
+                    .unwrap_or(defaults.display.fundamentals_strip),
+                orderbook: d.orderbook.unwrap_or(defaults.display.orderbook),
+            },
         };
 
         let mut groups = Vec::with_capacity(raw.groups.len());
@@ -342,6 +381,7 @@ impl WorkspaceConfig {
             currency,
             default_mode,
             sort,
+            display,
             groups,
             lots,
             risk,
@@ -413,11 +453,21 @@ struct RawWorkspaceConfig {
     currency: Option<String>,
     default_mode: Option<String>,
     sort: Option<String>,
+    display: Option<RawDisplayConfig>,
     #[serde(default)]
     groups: Vec<RawWatchGroup>,
     #[serde(default)]
     lots: Vec<RawConfigLot>,
     risk: Option<RawRiskLimits>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDisplayConfig {
+    summary: Option<bool>,
+    holdings: Option<bool>,
+    fundamentals_strip: Option<bool>,
+    orderbook: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -665,6 +715,14 @@ mod tests {
                     fees = "1.00"
                 "#,
             ),
+            (
+                "display unknown key",
+                r#"
+                    [display]
+                    summary = true
+                    heatmap = false
+                "#,
+            ),
         ];
 
         for (label, raw) in cases {
@@ -676,5 +734,64 @@ mod tests {
                 "expected ConfigError::Toml for {label}: {raw}"
             );
         }
+    }
+
+    #[test]
+    fn config_parses_spec_section_5_4_verbatim() {
+        let raw = r#"
+refresh_ms = 1000
+currency = "USD"
+default_mode = "paper" # never "live" implicitly
+
+[display]
+summary = true
+holdings = true
+fundamentals_strip = true # open, prev_close, day_range, 52w_range, volume
+orderbook = true
+
+[[groups]]
+name = "core"
+watch = ["AAPL", "NVDA", "BTC-USD", "RELIANCE.NS"]
+
+[[groups]]
+name = "crypto-arb"
+watch = ["BINANCE:BTCUSDT", "COINBASE:BTC-USD", "BINANCE:SOLUSDT"]
+
+[[lots]]
+symbol = "NVDA"
+qty = "25"
+unit_cost = "118.40"
+fee = "1.00"
+
+[risk]
+max_order_notional = "5000.00"
+max_position_weight_pct = "20.0"
+max_daily_loss = "500.00"
+"#;
+        let cfg = WorkspaceConfig::load_from_str(raw).unwrap();
+        assert_eq!(cfg.refresh_ms, 1000);
+        assert_eq!(cfg.currency, Currency::USD);
+        assert_eq!(cfg.default_mode, ExecutionMode::Paper);
+        assert_eq!(
+            cfg.display,
+            DisplayConfig {
+                summary: true,
+                holdings: true,
+                fundamentals_strip: true,
+                orderbook: true,
+            }
+        );
+        assert_eq!(cfg.groups.len(), 2);
+        assert_eq!(cfg.groups[0].name, "core");
+        assert_eq!(cfg.groups[0].watch.len(), 4);
+        assert_eq!(cfg.groups[1].name, "crypto-arb");
+        assert_eq!(cfg.groups[1].watch.len(), 3);
+        assert_eq!(cfg.lots.len(), 1);
+        assert_eq!(cfg.lots[0].qty.as_decimal(), dec!(25));
+        assert_eq!(cfg.lots[0].unit_cost.as_decimal(), dec!(118.40));
+        assert_eq!(cfg.lots[0].fee, dec!(1.00));
+        assert_eq!(cfg.risk.max_order_notional, dec!(5000.00));
+        assert_eq!(cfg.risk.max_position_weight_pct, dec!(20.0));
+        assert_eq!(cfg.risk.max_daily_loss, dec!(500.00));
     }
 }

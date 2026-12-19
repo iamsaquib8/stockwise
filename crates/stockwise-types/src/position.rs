@@ -4,7 +4,7 @@ use crate::error::TypesError;
 use crate::instrument::InstrumentId;
 use crate::money::{Currency, Money, Price, Qty, Side};
 use crate::order::Fill;
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 
 /// Open FIFO tax/accounting lot carrying signed quantity (`> 0` long, `< 0` short),
@@ -266,22 +266,34 @@ fn split_fee_minor(
     if fee.is_zero() {
         return Ok((Decimal::ZERO, Decimal::ZERO));
     }
-    let scale = currency.minor_scale();
-    let mut rounded = fee.round_dp(scale);
-    rounded.rescale(scale);
-    if rounded.scale() < scale
-        || rounded.mantissa() < i128::from(i64::MIN)
-        || rounded.mantissa() > i128::from(i64::MAX)
-    {
-        return Err(TypesError::ArithmeticOverflow);
-    }
+    let currency_scale = currency.minor_scale();
+    let fee_scale = fee.normalize().scale();
+    let mut scale = currency_scale.max(fee_scale).min(28);
+    let rounded = loop {
+        let mut r = if scale < fee_scale {
+            fee.round_dp_with_strategy(scale, RoundingStrategy::ToZero)
+        } else {
+            fee
+        };
+        r.rescale(scale);
+        if r.scale() == scale
+            && r.mantissa() >= i128::from(i64::MIN)
+            && r.mantissa() <= i128::from(i64::MAX)
+        {
+            break r;
+        }
+        if scale <= currency_scale {
+            return Err(TypesError::ArithmeticOverflow);
+        }
+        scale -= 1;
+    };
     let total_minor = rounded.mantissa() as i64;
     let weights = decimal_pair_weights(a_qty, b_qty)?;
     let parts = Money::apportion_minor(total_minor, &weights)?;
-    let part_a = Money::from_minor_i64(parts[0], currency).amount;
-    let reconstructed = Money::from_minor_i64(total_minor, currency).amount;
+    let part_a = Decimal::new(parts[0], scale);
+    let reconstructed = Decimal::new(total_minor, scale);
     let part_b = if reconstructed == fee {
-        Money::from_minor_i64(parts[1], currency).amount
+        Decimal::new(parts[1], scale)
     } else {
         fee.checked_sub(part_a)
             .ok_or(TypesError::ArithmeticOverflow)?
@@ -622,5 +634,30 @@ mod tests {
         assert_eq!(pos.net_qty(), dec!(-0.250));
         assert_eq!(pos.lots.len(), 1);
         assert_eq!(pos.lots[0].fee, dec!(0.00000005));
+    }
+
+    #[test]
+    fn split_fee_minor_preserves_sign_for_sub_minor_usd_fees_and_rebates() {
+        // Positive sub-minor regulatory fee: $0.016 split 99:1 must not round to $0.02 and flip residual negative.
+        let (a, b) = split_fee_minor(dec!(0.016), Currency::USD, dec!(99), dec!(1)).unwrap();
+        assert!(a >= Decimal::ZERO, "part_a should be non-negative: {a}");
+        assert!(b >= Decimal::ZERO, "part_b should be non-negative: {b}");
+        assert_eq!(a + b, dec!(0.016));
+        assert_eq!(a, dec!(0.016));
+        assert_eq!(b, dec!(0));
+
+        // Symmetric negative rebate: -$0.016 split 99:1 keeps both parts non-positive and sums exactly.
+        let (ra, rb) = split_fee_minor(dec!(-0.016), Currency::USD, dec!(99), dec!(1)).unwrap();
+        assert!(
+            ra <= Decimal::ZERO,
+            "rebate part_a should be non-positive: {ra}"
+        );
+        assert!(
+            rb <= Decimal::ZERO,
+            "rebate part_b should be non-positive: {rb}"
+        );
+        assert_eq!(ra + rb, dec!(-0.016));
+        assert_eq!(ra, dec!(-0.016));
+        assert_eq!(rb, dec!(0));
     }
 }

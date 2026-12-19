@@ -121,6 +121,9 @@ fn clients_with_overrides(
         }
     };
     let code_user = app("Code").join("User");
+    let codex_dir = codex_home
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"));
     vec![
         Client {
             id: "claude-desktop",
@@ -217,13 +220,8 @@ fn clients_with_overrides(
             id: "codex",
             name: "OpenAI Codex CLI",
             format: Format::CodexToml,
-            paths: vec![
-                codex_home
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| home.join(".codex"))
-                    .join("config.toml"),
-            ],
-            marker: Some(home.join(".codex")),
+            paths: vec![codex_dir.join("config.toml")],
+            marker: Some(codex_dir),
             skills: None,
             hint: "",
         },
@@ -652,6 +650,23 @@ mod tests {
         assert_eq!(
             v["mcpServers"]["stockwise"]["command"],
             "/usr/local/bin/stockwise"
+        );
+    }
+
+    #[test]
+    fn codex_marker_respects_codex_home_override() {
+        let tmp = TempHome::new("codex-home");
+        let custom = tmp.0.join("custom-codex");
+        let list = clients_with_overrides(&tmp.0, Some(&custom), None, None);
+        let codex = list.iter().find(|c| c.id == "codex").unwrap();
+        assert_eq!(codex.marker.as_deref(), Some(custom.as_path()));
+        assert_eq!(codex.paths, vec![custom.join("config.toml")]);
+
+        let default_list = clients_with_overrides(&tmp.0, None, None, None);
+        let default_codex = default_list.iter().find(|c| c.id == "codex").unwrap();
+        assert_eq!(
+            default_codex.marker.as_deref(),
+            Some(tmp.0.join(".codex").as_path())
         );
     }
 }

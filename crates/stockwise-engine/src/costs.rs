@@ -19,6 +19,9 @@ impl Brokerage {
     /// Compute exact unrounded brokerage for `turnover`.
     #[must_use]
     pub fn on(&self, turnover: Decimal) -> Decimal {
+        if turnover.is_zero() {
+            return Decimal::ZERO;
+        }
         let pct_fee = self.pct.map(|p| turnover * p / dec!(100));
         match (self.flat, pct_fee) {
             (Some(f), Some(p)) => f.min(p),
@@ -165,6 +168,9 @@ impl CostModel {
     /// Compute exact unrounded itemized charges for an order `turnover`.
     #[must_use]
     pub fn charges(&self, side: Side, turnover: Decimal) -> Charges {
+        if turnover.is_zero() {
+            return Charges::default();
+        }
         let pct = |rate: Decimal| turnover * rate / dec!(100);
         let brokerage = self.brokerage.on(turnover);
         let exchange = pct(self.exchange_pct);
@@ -201,6 +207,9 @@ impl CostModel {
         currency: Currency,
     ) -> Money {
         let turnover = price.as_decimal() * qty.as_decimal().abs() * multiplier;
+        if turnover.is_zero() {
+            return Money::new(Decimal::ZERO, currency);
+        }
         let total = self.charges(side, turnover).total();
         let scale = currency.minor_scale();
         let mut rounded =
@@ -339,5 +348,47 @@ mod tests {
             Currency::USDT,
         );
         assert_eq!(crypto_fee, Money::new(dec!(32.00000000), Currency::USDT));
+    }
+
+    #[test]
+    fn zero_qty_and_turnover_incur_no_fees_or_flat_brokerage() {
+        let px = Price::try_new(dec!(1000)).unwrap();
+        let zero_qty = Qty::new(dec!(0));
+
+        // in_delivery sell must not charge dp_per_sell (15.93) on zero qty/turnover.
+        let del = CostModel::in_delivery();
+        assert_eq!(del.charges(Side::Sell, Decimal::ZERO), Charges::default());
+        assert_eq!(
+            del.compute_fees(Side::Sell, px, zero_qty, dec!(1), Currency::INR),
+            Money::new(Decimal::ZERO, Currency::INR)
+        );
+        assert_eq!(
+            del.compute_fees(
+                Side::Sell,
+                px,
+                Qty::new(dec!(10)),
+                Decimal::ZERO,
+                Currency::INR
+            ),
+            Money::new(Decimal::ZERO, Currency::INR)
+        );
+
+        // Flat-only brokerage (pct = None) must return zero when turnover is zero.
+        let flat_only = Brokerage {
+            flat: Some(dec!(20)),
+            pct: None,
+        };
+        assert_eq!(flat_only.on(Decimal::ZERO), Decimal::ZERO);
+        assert_eq!(flat_only.on(dec!(1000)), dec!(20));
+
+        let flat_model = CostModel {
+            name: "flat-only".into(),
+            brokerage: flat_only,
+            ..CostModel::none()
+        };
+        assert_eq!(
+            flat_model.compute_fees(Side::Buy, px, zero_qty, dec!(1), Currency::USD),
+            Money::new(Decimal::ZERO, Currency::USD)
+        );
     }
 }
