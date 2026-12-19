@@ -407,6 +407,7 @@ fn parse_exact_decimal(field: &str, input: &ExactDecimalInput) -> Result<Decimal
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawWorkspaceConfig {
     refresh_ms: Option<u64>,
     currency: Option<String>,
@@ -420,6 +421,7 @@ struct RawWorkspaceConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawWatchGroup {
     name: String,
     #[serde(default)]
@@ -427,6 +429,7 @@ struct RawWatchGroup {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawConfigLot {
     symbol: String,
     qty: ExactDecimalInput,
@@ -435,6 +438,7 @@ struct RawConfigLot {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawRiskLimits {
     max_order_notional: Option<ExactDecimalInput>,
     max_position_weight_pct: Option<ExactDecimalInput>,
@@ -623,5 +627,54 @@ mod tests {
         assert!(cfg.groups.is_empty());
         assert!(cfg.lots.is_empty());
         assert!(cfg.risk.validate().is_ok());
+    }
+
+    #[test]
+    fn config_rejects_unknown_keys_at_all_levels() {
+        let cases = [
+            ("top-level typo", r#"default_mod = "live""#),
+            (
+                "risk kill_switch typo",
+                r#"
+                    [risk]
+                    kill_switch = true
+                "#,
+            ),
+            (
+                "risk notional typo",
+                r#"
+                    [risk]
+                    max_order_notion = "500"
+                "#,
+            ),
+            (
+                "group unknown key",
+                r#"
+                    [[groups]]
+                    name = "core"
+                    tickers = ["AAPL"]
+                "#,
+            ),
+            (
+                "lot unknown key",
+                r#"
+                    [[lots]]
+                    symbol = "AAPL"
+                    qty = "5"
+                    unit_cost = "100.00"
+                    fees = "1.00"
+                "#,
+            ),
+        ];
+
+        for (label, raw) in cases {
+            assert!(
+                matches!(
+                    WorkspaceConfig::load_from_str(raw),
+                    Err(ConfigError::Toml(_))
+                ),
+                "expected ConfigError::Toml for {label}: {raw}"
+            );
+        }
     }
 }
