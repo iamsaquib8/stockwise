@@ -120,6 +120,44 @@ fn default_symbols_or_fallback(symbols: &[String]) -> Vec<String> {
     }
 }
 
+fn default_backtest_symbols_or_fallback(symbols: &[String]) -> Vec<String> {
+    if symbols.is_empty() {
+        // Homogeneous default basket so single-cost-model replay works out of the box.
+        vec!["AAPL".into(), "NVDA".into()]
+    } else {
+        symbols.to_vec()
+    }
+}
+
+async fn fetch_open_position_marks(
+    router: &KeylessRouter,
+    paper: &PaperBackplane,
+    currency: Currency,
+    existing: &BTreeMap<InstrumentId, Price>,
+) -> Result<BTreeMap<InstrumentId, Price>> {
+    let mut marks = existing.clone();
+    for pos in paper.positions()? {
+        if pos.currency != currency
+            || pos.net_qty().is_zero()
+            || marks.contains_key(&pos.instrument)
+        {
+            continue;
+        }
+        let px = router
+            .fetch_quote(&pos.instrument)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to fetch live mark price for open position {}",
+                    pos.instrument
+                )
+            })?
+            .last;
+        marks.insert(pos.instrument, px);
+    }
+    Ok(marks)
+}
+
 fn parse_ids(symbols: &[String]) -> Result<Vec<InstrumentId>> {
     symbols
         .iter()
@@ -585,7 +623,7 @@ pub async fn run_backtest(
             "`--cpcv` requires a multi-trial parameter sweep (Phase 5 optimizer); run without `--cpcv` or use `--walkforward` / `--monte-carlo`"
         );
     }
-    let list = default_symbols_or_fallback(symbols);
+    let list = default_backtest_symbols_or_fallback(symbols);
     let raw_ids = parse_ids(&list)?;
     // Deduplicate instruments while preserving first-seen order.
     let mut seen = std::collections::BTreeSet::new();
@@ -858,12 +896,16 @@ pub async fn run_paper_order(
     };
 
     let mut paper = open_paper_backplane(cfg.currency)?;
-    let event = paper.execute_order(
+    let mut initial_marks = BTreeMap::new();
+    initial_marks.insert(id.clone(), ref_price);
+    let marks = fetch_open_position_marks(&router, &paper, cfg.currency, &initial_marks).await?;
+    let event = paper.execute_order_with_marks(
         &intent,
         ref_price,
         cfg.currency,
         &cost_model_for(&id),
         &cfg.risk,
+        &marks,
     )?;
     emit_execution_event(format, &event, true)?;
     if let ExecutionEvent::Rejected {
@@ -1105,12 +1147,27 @@ pub async fn run_live_or_paper(
                         other => other,
                     };
                     let ref_px = last_prices[id];
-                    match paper.execute_order(
+                    let marks = match fetch_open_position_marks(
+                        &router,
+                        &paper,
+                        cfg.currency,
+                        &last_prices,
+                    )
+                    .await
+                    {
+                        Ok(m) => m,
+                        Err(e) => {
+                            eprintln!("paper mark fetch error: {e}");
+                            continue;
+                        }
+                    };
+                    match paper.execute_order_with_marks(
                         &namespaced,
                         ref_px,
                         cfg.currency,
                         &cost_model_for(id),
                         &cfg.risk,
+                        &marks,
                     ) {
                         Ok(exec) => {
                             emit_execution_event(format, &exec, first_csv_exec)?;

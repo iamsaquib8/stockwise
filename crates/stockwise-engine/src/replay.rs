@@ -238,13 +238,19 @@ fn try_slip(cost_model: &CostModel, side: Side, base: Price) -> Result<Price, En
         })
 }
 
-fn match_book_depth(
-    book: &mut stockwise_types::OrderBookL2,
+struct BookMatchPreview {
+    fill_price: Price,
+    fill_qty: Qty,
+    consumed: Vec<(usize, Decimal)>,
+}
+
+fn preview_book_depth(
+    book: &stockwise_types::OrderBookL2,
     side: Side,
     limit: Option<Price>,
     qty: Qty,
     tif: TimeInForce,
-) -> Option<(Price, Qty)> {
+) -> Option<BookMatchPreview> {
     let mut levels: Vec<(usize, Price, Decimal)> = match side {
         Side::Buy => book
             .asks
@@ -294,7 +300,18 @@ fn match_book_depth(
     }
     let avg_px = notional.checked_div(filled)?;
     let fill_price = Price::try_new(avg_px).ok()?;
+    Some(BookMatchPreview {
+        fill_price,
+        fill_qty: Qty::new(filled),
+        consumed,
+    })
+}
 
+fn commit_book_depth(
+    book: &mut stockwise_types::OrderBookL2,
+    side: Side,
+    consumed: Vec<(usize, Decimal)>,
+) {
     let book_levels = match side {
         Side::Buy => &mut book.asks,
         Side::Sell => &mut book.bids,
@@ -303,8 +320,18 @@ fn match_book_depth(
         let next = book_levels[idx].qty.as_decimal() - take;
         book_levels[idx].qty = Qty::new(next.max(Decimal::ZERO));
     }
+}
 
-    Some((fill_price, Qty::new(filled)))
+fn match_book_depth(
+    book: &mut stockwise_types::OrderBookL2,
+    side: Side,
+    limit: Option<Price>,
+    qty: Qty,
+    tif: TimeInForce,
+) -> Option<(Price, Qty)> {
+    let preview = preview_book_depth(book, side, limit, qty, tif)?;
+    commit_book_depth(book, side, preview.consumed);
+    Some((preview.fill_price, preview.fill_qty))
 }
 
 fn immediate_fill_at_price(
@@ -861,11 +888,39 @@ pub fn run_replay(
                                     let matched = if instrument == inst
                                         && let MarketEvent::BookSnapshot(book) = &mut working_event
                                     {
-                                        match match_book_depth(book, side, None, qty, tif) {
-                                            Some((book_px, fill_qty)) => Some((
-                                                try_slip(&cfg.cost_model, side, book_px)?,
-                                                fill_qty,
-                                            )),
+                                        match preview_book_depth(book, side, None, qty, tif) {
+                                            Some(preview) => {
+                                                let exec_px = try_slip(
+                                                    &cfg.cost_model,
+                                                    side,
+                                                    preview.fill_price,
+                                                )?;
+                                                let exec_notional = preview
+                                                    .fill_qty
+                                                    .as_decimal()
+                                                    .checked_mul(exec_px.as_decimal())
+                                                    .and_then(|v| v.checked_mul(multiplier))
+                                                    .ok_or(EngineError::Overflow(
+                                                        "executable book notional",
+                                                    ))?;
+                                                if exec_notional
+                                                    > cfg.risk_limits.max_order_notional
+                                                {
+                                                    immediate_execs.push(
+                                                        ExecutionEvent::Rejected {
+                                                            client_order_id,
+                                                            reason: RiskRejectReason::OrderNotionalExceeded {
+                                                                notional: exec_notional,
+                                                                limit: cfg.risk_limits.max_order_notional,
+                                                            }
+                                                            .to_string(),
+                                                        },
+                                                    );
+                                                    continue;
+                                                }
+                                                commit_book_depth(book, side, preview.consumed);
+                                                Some((exec_px, preview.fill_qty))
+                                            }
                                             None => None,
                                         }
                                     } else {
@@ -1831,5 +1886,61 @@ mod tests {
         assert_eq!(res.fills[0].client_order_id, "stop-amend-r1");
         assert_eq!(res.fills[0].ts_ns, 4_000);
         assert!(res.fills[0].fill_price.as_decimal() <= dec!(104));
+    }
+
+    #[test]
+    fn replay_rejects_market_book_sweep_exceeding_max_order_notional_and_preserves_depth() {
+        use stockwise_types::{BookLevel, OrderBookL2};
+        let inst: InstrumentId = "BINANCE:BTCUSDT".parse().unwrap();
+        let book = OrderBookL2 {
+            instrument: inst.clone(),
+            ts_ns: 1_000,
+            bids: vec![BookLevel {
+                price: Price::try_new(dec!(99)).unwrap(),
+                qty: Qty::new(dec!(10)),
+            }],
+            asks: vec![
+                BookLevel {
+                    price: Price::try_new(dec!(101)).unwrap(),
+                    qty: Qty::new(dec!(1)),
+                },
+                BookLevel {
+                    price: Price::try_new(dec!(1000)).unwrap(),
+                    qty: Qty::new(dec!(4)),
+                },
+            ],
+        };
+        let events = vec![MarketEvent::BookSnapshot(book)];
+        let mut cfg = base_cfg(false);
+        cfg.cost_model = CostModel::none();
+        cfg.risk_limits.max_order_notional = dec!(500);
+        // Order 1 sweeps 5 shares (1@101 + 4@1000 = 4101 > 500) -> MUST reject without consuming depth.
+        let sweep = OrderIntent::Submit {
+            client_order_id: "sweep-too-big".into(),
+            instrument: inst.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(5)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Ioc,
+        };
+        // Order 2 buys 1 share @ 101 (<= 500) -> MUST still find the 1@101 level intact!
+        let small = OrderIntent::Submit {
+            client_order_id: "small-ok".into(),
+            instrument: inst,
+            side: Side::Buy,
+            qty: Qty::new(dec!(1)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Ioc,
+        };
+        let mut strat = ScriptedStrategy {
+            name: "book-notional-guard".into(),
+            actions: vec![(0, sweep), (0, small)],
+            seen: 0,
+            exec_count: 0,
+        };
+        let res = run_replay(&mut strat, &events, &cfg).unwrap();
+        assert_eq!(res.fills.len(), 1);
+        assert_eq!(res.fills[0].client_order_id, "small-ok");
+        assert_eq!(res.fills[0].fill_price, Price::try_new(dec!(101)).unwrap());
     }
 }

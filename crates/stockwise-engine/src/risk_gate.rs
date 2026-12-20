@@ -323,7 +323,7 @@ impl RiskGate {
                     eval_px
                 };
                 let working_current_notional = if has_working {
-                    cur_qty
+                    effective_cur_qty
                         .abs()
                         .checked_mul(weight_px.as_decimal())
                         .and_then(|v| v.checked_mul(multiplier))
@@ -998,6 +998,59 @@ mod tests {
                 Currency::USD,
                 &ledger,
                 &marks,
+                2,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn risk_gate_allows_order_reducing_both_filled_and_working_exposure() {
+        let mut ledger = PortfolioLedger::new();
+        let aapl: InstrumentId = "ALPACA:AAPL".parse().unwrap();
+        ledger
+            .deposit(Money::new(dec!(50_000), Currency::USD))
+            .unwrap();
+        ledger
+            .apply_fill(
+                &Fill {
+                    client_order_id: "open-1".into(),
+                    venue_order_id: "v-1".into(),
+                    instrument: aapl.clone(),
+                    side: Side::Buy,
+                    fill_price: Price::try_new(dec!(100)).unwrap(),
+                    fill_qty: Qty::new(dec!(200)),
+                    fee: Money::new(Decimal::ZERO, Currency::USD),
+                    ts_ns: 1,
+                },
+                Currency::USD,
+                dec!(1),
+            )
+            .unwrap();
+        // Long 200 filled, working Buy 100 (effective = 300). Max position weight 50%.
+        // Sell 50 reduces filled 200 -> 150 and effective 300 -> 250; must be allowed.
+        let mut limits = base_limits();
+        limits.max_order_notional = dec!(50_000);
+        limits.max_position_weight_pct = dec!(50);
+        let mut gate = RiskGate::new(limits);
+        let marks = BTreeMap::from([(aapl.clone(), Price::try_new(dec!(100)).unwrap())]);
+        let sell = OrderIntent::Submit {
+            client_order_id: "reduce-1".into(),
+            instrument: aapl,
+            side: Side::Sell,
+            qty: Qty::new(dec!(50)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Day,
+        };
+        assert!(
+            gate.check_order_with_working(
+                &sell,
+                Some(Price::try_new(dec!(100)).unwrap()),
+                dec!(1),
+                Currency::USD,
+                &ledger,
+                &marks,
+                dec!(100),
                 2,
             )
             .is_ok()
