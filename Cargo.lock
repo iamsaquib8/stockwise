@@ -2885,11 +2885,14 @@ version = "0.9.0"
 dependencies = [
  "anyhow",
  "ratatui",
+ "rust_decimal",
+ "rust_decimal_macros",
  "stockwise-bus",
  "stockwise-engine",
  "stockwise-types",
  "stockwise-vault",
  "stockwise-venues",
+ "tokio",
 ]
 
 [[package]]
