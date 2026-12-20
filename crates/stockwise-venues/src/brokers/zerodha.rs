@@ -78,18 +78,27 @@ pub fn build_submit_form(intent: &OrderIntent) -> Result<Vec<(String, String)>, 
         ));
     };
 
-    let exchange = if instrument.venue() == "BSE" {
-        "BSE"
-    } else {
-        "NSE"
+    let exchange = match instrument.venue() {
+        "NSE" => "NSE",
+        "BSE" => "BSE",
+        other => {
+            return Err(VenueError::Unsupported(format!(
+                "zerodha exchange '{other}' is not supported (expected NSE or BSE)"
+            )));
+        }
     };
     let tx_type = match side {
         Side::Buy => "BUY",
         Side::Sell => "SELL",
     };
     let validity = match tif {
+        TimeInForce::Day => "DAY",
         TimeInForce::Ioc => "IOC",
-        _ => "DAY",
+        other => {
+            return Err(VenueError::Unsupported(format!(
+                "zerodha time-in-force '{other:?}' is not supported (expected Day or Ioc)"
+            )));
+        }
     };
     let mut fields = vec![
         ("exchange".to_string(), exchange.to_string()),
@@ -159,6 +168,34 @@ pub fn parse_order_response(
         client_order_id: client_order_id.to_string(),
         venue_order_id,
     })
+}
+
+/// Parse a Zerodha cancel order JSON response (`{"status":"success",...}`).
+pub fn parse_cancel_response(
+    body: &str,
+    client_order_id: &str,
+) -> Result<ExecutionEvent, VenueError> {
+    let val: Value = serde_json::from_str(body)
+        .map_err(|e| VenueError::Parse(format!("zerodha cancel: {e}")))?;
+    match val.get("status").and_then(Value::as_str) {
+        Some("success") => Ok(ExecutionEvent::Cancelled {
+            client_order_id: client_order_id.to_string(),
+        }),
+        Some("error") => {
+            let reason = val
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("kite cancel rejected")
+                .to_string();
+            Err(VenueError::Rejected {
+                venue: "zerodha".to_string(),
+                reason,
+            })
+        }
+        _ => Err(VenueError::Parse(
+            "zerodha cancel missing or unexpected status".to_string(),
+        )),
+    }
 }
 
 /// Parse Zerodha `GET /portfolio/positions` JSON response using the `data.net` array.
@@ -299,10 +336,8 @@ impl ExecutionVenue for ZerodhaVenue {
             .send()
             .await
             .map_err(|e| map_reqwest_error(self.id(), e))?;
-        let _ = read_checked_body(self.id(), resp).await?;
-        Ok(ExecutionEvent::Cancelled {
-            client_order_id: client_order_id.to_string(),
-        })
+        let body = read_checked_body(self.id(), resp).await?;
+        parse_cancel_response(&body, client_order_id)
     }
 
     async fn positions(&self) -> Result<Vec<Position>, VenueError> {

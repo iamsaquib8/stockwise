@@ -73,8 +73,13 @@ pub fn build_submit_body(intent: &OrderIntent) -> Result<Value, VenueError> {
         Side::Sell => -1,
     };
     let validity = match tif {
+        TimeInForce::Day => "DAY",
         TimeInForce::Ioc => "IOC",
-        _ => "DAY",
+        other => {
+            return Err(VenueError::Unsupported(format!(
+                "fyers time-in-force '{other:?}' is not supported (expected Day or Ioc)"
+            )));
+        }
     };
     let (type_code, limit_px, stop_px) = match order_type {
         OrderType::Limit { price } => (1, price.as_decimal().to_string(), "0".to_string()),
@@ -130,6 +135,34 @@ pub fn parse_order_response(
         client_order_id: client_order_id.to_string(),
         venue_order_id,
     })
+}
+
+/// Parse a Fyers cancel order JSON response into [`ExecutionEvent`].
+pub fn parse_cancel_response(
+    body: &str,
+    client_order_id: &str,
+) -> Result<ExecutionEvent, VenueError> {
+    let val: Value =
+        serde_json::from_str(body).map_err(|e| VenueError::Parse(format!("fyers cancel: {e}")))?;
+    match val.get("s").and_then(Value::as_str) {
+        Some("ok") => Ok(ExecutionEvent::Cancelled {
+            client_order_id: client_order_id.to_string(),
+        }),
+        Some("error") => {
+            let reason = val
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("fyers cancel rejected")
+                .to_string();
+            Err(VenueError::Rejected {
+                venue: "fyers".to_string(),
+                reason,
+            })
+        }
+        _ => Err(VenueError::Parse(
+            "fyers cancel missing or unexpected 's' status".to_string(),
+        )),
+    }
 }
 
 /// Parse Fyers `GET /api/v3/positions` response using `netPositions`.
@@ -277,10 +310,8 @@ impl ExecutionVenue for FyersVenue {
             .send()
             .await
             .map_err(|e| map_reqwest_error(self.id(), e))?;
-        let _ = read_checked_body(self.id(), resp).await?;
-        Ok(ExecutionEvent::Cancelled {
-            client_order_id: client_order_id.to_string(),
-        })
+        let body = read_checked_body(self.id(), resp).await?;
+        parse_cancel_response(&body, client_order_id)
     }
 
     async fn positions(&self) -> Result<Vec<Position>, VenueError> {

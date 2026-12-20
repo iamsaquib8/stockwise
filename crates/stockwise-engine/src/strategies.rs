@@ -234,8 +234,8 @@ impl Strategy for RsiReversionStrategy {
 
 #[derive(Debug, Clone)]
 struct BreakoutWindow {
-    highs: VecDeque<f64>,
-    lows: VecDeque<f64>,
+    highs: VecDeque<Decimal>,
+    lows: VecDeque<Decimal>,
 }
 
 /// Donchian-style channel breakout strategy with zero lookahead.
@@ -282,26 +282,22 @@ impl Strategy for BreakoutStrategy {
             return Vec::new();
         }
         let (high, low, close) = match &env.payload {
-            MarketEvent::Bar(bar) => {
-                let (Some(h), Some(l), Some(c)) = (
-                    bar.high.as_decimal().to_f64(),
-                    bar.low.as_decimal().to_f64(),
-                    bar.close.as_decimal().to_f64(),
-                ) else {
-                    return Vec::new();
-                };
-                (h, l, c)
+            MarketEvent::Bar(bar) => (
+                bar.high.as_decimal(),
+                bar.low.as_decimal(),
+                bar.close.as_decimal(),
+            ),
+            MarketEvent::Tick(tick) => {
+                let p = tick.last.as_decimal();
+                (p, p, p)
             }
-            other => {
-                let Some(p) = event_price_f64(other) else {
+            MarketEvent::BookSnapshot(book) => {
+                let Some(p) = book.mid() else {
                     return Vec::new();
                 };
                 (p, p, p)
             }
         };
-        if !high.is_finite() || !low.is_finite() || !close.is_finite() {
-            return Vec::new();
-        }
         let inst = env.payload.instrument().clone();
         let win = self
             .windows
@@ -313,8 +309,12 @@ impl Strategy for BreakoutStrategy {
 
         // Evaluate strictly against prior lookback bars before inserting the current bar.
         let intents = if win.highs.len() == self.lookback {
-            let prior_high = win.highs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let prior_low = win.lows.iter().copied().fold(f64::INFINITY, f64::min);
+            let Some(prior_high) = win.highs.iter().copied().max() else {
+                return Vec::new();
+            };
+            let Some(prior_low) = win.lows.iter().copied().min() else {
+                return Vec::new();
+            };
             let cur_qty = ctx
                 .ledger
                 .position(&inst)
@@ -443,6 +443,49 @@ mod tests {
         for (i, c) in [100, 102, 101, 102, 105].iter().enumerate() {
             intents.extend(strat.on_event(&bar_event(&inst, i as i64 + 1, *c), &ctx));
         }
+        assert_eq!(intents.len(), 1);
+        assert!(matches!(
+            intents[0],
+            OrderIntent::Submit {
+                side: Side::Buy,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn breakout_uses_exact_decimal_comparison() {
+        let inst: InstrumentId = "BINANCE:BTCUSDT".parse().unwrap();
+        let mut strat = BreakoutStrategy::new("bo-dec", 2, Qty::new(dec!(1)));
+        let clock = SimulatedClock::new(0);
+        let ledger = PortfolioLedger::new();
+        let prices = BTreeMap::new();
+        let ctx = StrategyContext::new(&clock, &ledger, &prices);
+
+        let dec_bar = |ts: i64, raw: &str| {
+            let px = Price::try_new(raw.parse::<Decimal>().unwrap()).unwrap();
+            let bar = Bar {
+                instrument: inst.clone(),
+                open_ts_ns: ts,
+                close_ts_ns: ts,
+                open: px,
+                high: px,
+                low: px,
+                close: px,
+                volume: dec!(1),
+            };
+            EventEnvelope::new(
+                MonotonicSeq(ts as u64),
+                ts,
+                EventPriority::Market,
+                MarketEvent::Bar(bar),
+            )
+        };
+
+        assert!(strat.on_event(&dec_bar(1, "100"), &ctx).is_empty());
+        assert!(strat.on_event(&dec_bar(2, "100"), &ctx).is_empty());
+        // 100.00000000000000001 rounds to 100.0 in f64 but is strictly > 100 in Decimal.
+        let intents = strat.on_event(&dec_bar(3, "100.00000000000000001"), &ctx);
         assert_eq!(intents.len(), 1);
         assert!(matches!(
             intents[0],

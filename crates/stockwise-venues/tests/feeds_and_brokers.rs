@@ -34,10 +34,18 @@ fn binance_symbol_normalization_and_quote_bars_book_parsing() {
     let btc_usdt: InstrumentId = "BINANCE:BTCUSDT".parse().unwrap();
     let eth_usdc: InstrumentId = "BINANCE:ETH-USDC".parse().unwrap();
     let sol_slash: InstrumentId = "AUTO:SOL/USDT".parse().unwrap();
+    let bnb_dash: InstrumentId = "AUTO:BNB-USD".parse().unwrap();
+    let f_dash: InstrumentId = "AUTO:F-USD".parse().unwrap();
+    let btc_busd: InstrumentId = "BINANCE:BTCBUSD".parse().unwrap();
+    let eth_fdusd: InstrumentId = "BINANCE:ETHFDUSD".parse().unwrap();
     assert_eq!(binance::normalize_symbol(&btc_dash), "BTCUSDT");
     assert_eq!(binance::normalize_symbol(&btc_usdt), "BTCUSDT");
     assert_eq!(binance::normalize_symbol(&eth_usdc), "ETHUSDC");
     assert_eq!(binance::normalize_symbol(&sol_slash), "SOLUSDT");
+    assert_eq!(binance::normalize_symbol(&bnb_dash), "BNBUSDT");
+    assert_eq!(binance::normalize_symbol(&f_dash), "FUSDT");
+    assert_eq!(binance::normalize_symbol(&btc_busd), "BTCBUSD");
+    assert_eq!(binance::normalize_symbol(&eth_fdusd), "ETHFDUSD");
 
     let quote_json = r#"{
         "symbol": "BTCUSDT",
@@ -71,7 +79,42 @@ fn binance_symbol_normalization_and_quote_bars_book_parsing() {
     let book = binance::parse_book_json(depth_json, &btc_usdt, 2_000).unwrap();
     assert_eq!(book.best_bid().unwrap().as_decimal(), dec!(64120.12345678));
     assert_eq!(book.best_ask().unwrap().as_decimal(), dec!(64121.87654321));
+    assert_eq!(book.bids.len(), 2);
+    assert_eq!(book.asks.len(), 2);
     assert!(book.validate_not_crossed().is_ok());
+
+    let trimmed =
+        binance::parse_book_json_with_depth(depth_json, &btc_usdt, 2_000, Some(1)).unwrap();
+    assert_eq!(trimmed.bids.len(), 1);
+    assert_eq!(trimmed.asks.len(), 1);
+    assert_eq!(
+        trimmed.best_bid().unwrap().as_decimal(),
+        dec!(64120.12345678)
+    );
+    assert_eq!(
+        trimmed.best_ask().unwrap().as_decimal(),
+        dec!(64121.87654321)
+    );
+
+    let empty = binance::parse_book_json_with_depth(depth_json, &btc_usdt, 2_000, Some(0)).unwrap();
+    assert!(empty.bids.is_empty());
+    assert!(empty.asks.is_empty());
+
+    // Extreme prices near Decimal::MAX must not panic on midpoint calculation.
+    let max_d = rust_decimal::Decimal::MAX;
+    let max_minus_two = max_d - dec!(2);
+    let extreme_quote = format!(
+        r#"{{"symbol":"BTCUSDT","bidPrice":"{max_minus_two}","bidQty":"1","askPrice":"{max_d}","askQty":"1"}}"#
+    );
+    let extreme_tick = binance::parse_quote_json(&extreme_quote, &btc_usdt, 3_000).unwrap();
+    assert_eq!(extreme_tick.last.as_decimal(), max_d - dec!(1));
+
+    let identical_max_quote = format!(
+        r#"{{"symbol":"BTCUSDT","bidPrice":"{max_d}","bidQty":"1","askPrice":"{max_d}","askQty":"1"}}"#
+    );
+    let identical_max_tick =
+        binance::parse_quote_json(&identical_max_quote, &btc_usdt, 4_000).unwrap();
+    assert_eq!(identical_max_tick.last.as_decimal(), max_d);
 
     assert_eq!(binance::map_interval("1m").unwrap(), "1m");
     assert_eq!(binance::map_interval("5m").unwrap(), "5m");
@@ -235,6 +278,12 @@ fn reconnect_policy_backoff_is_deterministic_and_capped() {
     assert_eq!(policy.delay_for_attempt(100), Duration::from_millis(4_000));
     assert!(policy.should_retry(4));
     assert!(!policy.should_retry(5));
+
+    // When base_delay_ms > max_delay_ms, clamp strictly to max_delay_ms.
+    let clamped = ReconnectPolicy::new(5_000, 1_000, Some(3));
+    assert_eq!(clamped.delay_for_attempt(0), Duration::from_millis(1_000));
+    assert_eq!(clamped.delay_for_attempt(2), Duration::from_millis(1_000));
+    assert_eq!(clamped.delay_for_attempt(50), Duration::from_millis(1_000));
 }
 
 #[test]
@@ -294,6 +343,44 @@ async fn ibkr_venue_reports_disconnected_when_tws_not_listening() {
     );
     let err = venue.positions().await.unwrap_err();
     assert!(matches!(err, VenueError::Disconnected(_)));
+}
+
+#[tokio::test]
+async fn ibkr_venue_reports_unsupported_when_reachable_without_handshake() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accept_task = tokio::spawn(async move {
+        for _ in 0..4 {
+            let _ = listener.accept().await;
+        }
+    });
+
+    let venue = IbkrVenue::from_config(
+        IbkrConfig {
+            host: "127.0.0.1".to_string(),
+            port: Some(port),
+            client_id: 7,
+        },
+        true,
+    );
+    let intent = sample_limit_intent("NASDAQ", "AAPL", "cid-ib-live");
+    assert!(matches!(
+        venue.submit(&intent).await.unwrap_err(),
+        VenueError::Unsupported(_)
+    ));
+    assert!(matches!(
+        venue.cancel("cid-ib-live").await.unwrap_err(),
+        VenueError::Unsupported(_)
+    ));
+    assert!(matches!(
+        venue.positions().await.unwrap_err(),
+        VenueError::Unsupported(_)
+    ));
+    assert!(matches!(
+        venue.balances().await.unwrap_err(),
+        VenueError::Unsupported(_)
+    ));
+    accept_task.abort();
 }
 
 #[test]
@@ -479,9 +566,7 @@ fn venue_catalog_has_all_10_and_open_execution_venue_requires_keyring_auth() {
     );
 
     let kr = MemoryKeyring::new();
-    for id in [
-        "alpaca", "ibkr", "zerodha", "angel", "upstox", "dhan", "fyers",
-    ] {
+    for id in ["alpaca", "ibkr"] {
         let err = open_execution_venue(id, &kr, true)
             .err()
             .unwrap_or_else(|| panic!("expected AuthMissing({id}), got Ok"));
@@ -490,11 +575,42 @@ fn venue_catalog_has_all_10_and_open_execution_venue_requires_keyring_auth() {
             "expected AuthMissing({id}), got {err:?}"
         );
     }
+    for id in ["zerodha", "angel", "upstox", "dhan", "fyers"] {
+        let err = open_execution_venue(id, &kr, false)
+            .err()
+            .unwrap_or_else(|| panic!("expected AuthMissing({id}), got Ok"));
+        assert!(
+            matches!(err, VenueError::AuthMissing(ref v) if v == id),
+            "expected AuthMissing({id}), got {err:?}"
+        );
+        let paper_err = open_execution_venue(id, &kr, true)
+            .err()
+            .unwrap_or_else(|| panic!("expected Unsupported({id} paper), got Ok"));
+        assert!(
+            matches!(paper_err, VenueError::Unsupported(_)),
+            "expected Unsupported({id} paper), got {paper_err:?}"
+        );
+    }
 
     assert!(matches!(
         open_execution_venue("unknown_broker", &kr, true),
         Err(VenueError::Unsupported(_))
     ));
+
+    // Confirm paper=true is still rejected for live-only venues even with valid credentials.
+    kr.set(
+        &venue_account_key("zerodha"),
+        r#"{"api_key":"K_TEST","access_token":"T_TEST"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        open_execution_venue("zerodha", &kr, true),
+        Err(VenueError::Unsupported(_))
+    ));
+    assert_eq!(
+        open_execution_venue("zerodha", &kr, false).unwrap().id(),
+        "zerodha"
+    );
 
     // Store valid Alpaca JSON and confirm live/paper routing works.
     kr.set(
@@ -504,4 +620,261 @@ fn venue_catalog_has_all_10_and_open_execution_venue_requires_keyring_auth() {
     .unwrap();
     let venue = open_execution_venue("alpaca", &kr, true).unwrap();
     assert_eq!(venue.id(), "alpaca");
+}
+
+fn sample_intent_with_tif(
+    venue: &str,
+    symbol: &str,
+    client_id: &str,
+    tif: TimeInForce,
+) -> OrderIntent {
+    OrderIntent::Submit {
+        client_order_id: client_id.to_string(),
+        instrument: InstrumentId::try_new(venue, symbol).unwrap(),
+        side: Side::Buy,
+        qty: Qty::new(dec!(2)),
+        order_type: OrderType::StopLimit {
+            trigger: Price::try_new(dec!(120.50)).unwrap(),
+            limit: Price::try_new(dec!(123.45)).unwrap(),
+        },
+        tif,
+    }
+}
+
+#[test]
+fn alpaca_filled_order_and_incomplete_position_validation() {
+    let filled_json = r#"{
+        "id": "alp-fill-1",
+        "client_order_id": "a-fill-1",
+        "status": "filled",
+        "symbol": "AAPL",
+        "side": "buy",
+        "filled_qty": "2",
+        "filled_avg_price": "123.45",
+        "filled_at": "2026-01-01T15:30:00Z"
+    }"#;
+    let evt = alpaca::parse_order_response(filled_json, "fallback").unwrap();
+    match evt {
+        ExecutionEvent::Filled(fill) => {
+            assert_eq!(fill.client_order_id, "a-fill-1");
+            assert_eq!(fill.venue_order_id, "alp-fill-1");
+            assert_eq!(fill.instrument.to_string(), "ALPACA:AAPL");
+            assert_eq!(fill.side, Side::Buy);
+            assert_eq!(fill.fill_qty.as_decimal(), dec!(2));
+            assert_eq!(fill.fill_price.as_decimal(), dec!(123.45));
+            assert!(fill.ts_ns > 0);
+        }
+        other => panic!("expected ExecutionEvent::Filled, got {other:?}"),
+    }
+
+    // status == "filled" with zero filled_qty falls back to Accepted.
+    let zero_fill_json = r#"{
+        "id": "alp-zero-1",
+        "client_order_id": "a-zero-1",
+        "status": "filled",
+        "filled_qty": "0",
+        "filled_avg_price": null
+    }"#;
+    assert!(matches!(
+        alpaca::parse_order_response(zero_fill_json, "fallback").unwrap(),
+        ExecutionEvent::Accepted { venue_order_id, .. } if venue_order_id == "alp-zero-1"
+    ));
+
+    // Incomplete nonzero positions must be rejected instead of returning empty flat positions.
+    assert!(matches!(
+        alpaca::parse_positions_response(r#"[{"symbol":"NVDA","qty":"5","side":"long"}]"#),
+        Err(VenueError::Parse(_))
+    ));
+    assert!(matches!(
+        alpaca::parse_positions_response(
+            r#"[{"symbol":"NVDA","qty":"5","side":"long","avg_entry_price":null}]"#
+        ),
+        Err(VenueError::Parse(_))
+    ));
+    assert!(matches!(
+        alpaca::parse_positions_response(
+            r#"[{"symbol":"NVDA","side":"long","avg_entry_price":"120.00"}]"#
+        ),
+        Err(VenueError::Parse(_))
+    ));
+}
+
+#[test]
+fn indian_brokers_reject_unsupported_exchange_and_tif_and_validate_cancel() {
+    // Zerodha exchange rejection
+    assert!(matches!(
+        zerodha::build_submit_form(&sample_limit_intent("NYSE", "INFY", "z-bad-ex")),
+        Err(VenueError::Unsupported(_))
+    ));
+
+    // Reject unsupported TimeInForce (Gtc, Fok) across all 5 Indian brokers.
+    for tif in [TimeInForce::Gtc, TimeInForce::Fok] {
+        let intent = sample_intent_with_tif("NSE", "INFY", "cid-tif", tif);
+        assert!(matches!(
+            zerodha::build_submit_form(&intent),
+            Err(VenueError::Unsupported(_))
+        ));
+        assert!(matches!(
+            angel::build_submit_body(&intent),
+            Err(VenueError::Unsupported(_))
+        ));
+        assert!(matches!(
+            dhan::build_submit_body("cid", &intent),
+            Err(VenueError::Unsupported(_))
+        ));
+        assert!(matches!(
+            fyers::build_submit_body(&intent),
+            Err(VenueError::Unsupported(_))
+        ));
+        assert!(matches!(
+            upstox::build_submit_body(&intent),
+            Err(VenueError::Unsupported(_))
+        ));
+    }
+
+    // Angel One positions status:false must return Rejected.
+    assert!(matches!(
+        angel::parse_positions_response(r#"{"status":false,"message":"invalid token","data":null}"#),
+        Err(VenueError::Rejected { venue, reason }) if venue == "angel" && reason == "invalid token"
+    ));
+
+    // Cancel response validation across all 5 Indian brokers.
+    assert_eq!(
+        zerodha::parse_cancel_response(r#"{"status":"success","data":{"order_id":"1"}}"#, "z1")
+            .unwrap(),
+        ExecutionEvent::Cancelled {
+            client_order_id: "z1".into()
+        }
+    );
+    assert!(matches!(
+        zerodha::parse_cancel_response(r#"{"status":"error","message":"already filled"}"#, "z1"),
+        Err(VenueError::Rejected { venue, .. }) if venue == "zerodha"
+    ));
+    assert!(matches!(
+        zerodha::parse_cancel_response(r#"{}"#, "z1"),
+        Err(VenueError::Parse(_))
+    ));
+
+    assert_eq!(
+        angel::parse_cancel_response(r#"{"status":true,"data":{"orderid":"a1"}}"#, "a1").unwrap(),
+        ExecutionEvent::Cancelled {
+            client_order_id: "a1".into()
+        }
+    );
+    assert!(matches!(
+        angel::parse_cancel_response(r#"{"status":false,"message":"cannot cancel"}"#, "a1"),
+        Err(VenueError::Rejected { venue, .. }) if venue == "angel"
+    ));
+    assert!(matches!(
+        angel::parse_cancel_response(r#"{"data":{}}"#, "a1"),
+        Err(VenueError::Parse(_))
+    ));
+
+    assert_eq!(
+        dhan::parse_cancel_response(r#"{"orderId":"d1","orderStatus":"CANCELLED"}"#, "d1").unwrap(),
+        ExecutionEvent::Cancelled {
+            client_order_id: "d1".into()
+        }
+    );
+    assert!(matches!(
+        dhan::parse_cancel_response(
+            r#"{"orderId":"d1","orderStatus":"REJECTED","omsErrorDescription":"closed"}"#,
+            "d1"
+        ),
+        Err(VenueError::Rejected { venue, .. }) if venue == "dhan"
+    ));
+    assert!(matches!(
+        dhan::parse_cancel_response(r#"{"orderId":"d1","orderStatus":"PENDING"}"#, "d1"),
+        Err(VenueError::Rejected { venue, .. }) if venue == "dhan"
+    ));
+
+    assert_eq!(
+        fyers::parse_cancel_response(r#"{"s":"ok","id":"f1"}"#, "f1").unwrap(),
+        ExecutionEvent::Cancelled {
+            client_order_id: "f1".into()
+        }
+    );
+    assert!(matches!(
+        fyers::parse_cancel_response(r#"{"s":"error","message":"order not found"}"#, "f1"),
+        Err(VenueError::Rejected { venue, .. }) if venue == "fyers"
+    ));
+    assert!(matches!(
+        fyers::parse_cancel_response(r#"{"id":"f1"}"#, "f1"),
+        Err(VenueError::Parse(_))
+    ));
+
+    assert_eq!(
+        upstox::parse_cancel_response(r#"{"status":"success","data":{"order_id":"u1"}}"#, "u1")
+            .unwrap(),
+        ExecutionEvent::Cancelled {
+            client_order_id: "u1".into()
+        }
+    );
+    assert!(matches!(
+        upstox::parse_cancel_response(
+            r#"{"status":"error","errors":[{"message":"cancel denied"}]}"#,
+            "u1"
+        ),
+        Err(VenueError::Rejected { venue, .. }) if venue == "upstox"
+    ));
+    assert!(matches!(
+        upstox::parse_cancel_response(r#"{"data":{}}"#, "u1"),
+        Err(VenueError::Parse(_))
+    ));
+}
+
+#[test]
+fn upstox_numeric_payload_and_position_multiplier_and_price_fallback() {
+    let intent = sample_intent_with_tif("NSE", "TCS", "u-num-1", TimeInForce::Day);
+    let body = upstox::build_submit_body(&intent).unwrap();
+    assert_eq!(body["quantity"].as_i64(), Some(2));
+    assert!(body["price"].is_number());
+    assert!(body["trigger_price"].is_number());
+    assert_eq!(body["price"].as_f64(), Some(123.45));
+    assert_eq!(body["trigger_price"].as_f64(), Some(120.5));
+
+    // Fractional quantity must be rejected for Upstox.
+    let frac_intent = OrderIntent::Submit {
+        client_order_id: "u-frac".to_string(),
+        instrument: InstrumentId::try_new("NSE", "TCS").unwrap(),
+        side: Side::Buy,
+        qty: Qty::new(dec!(1.5)),
+        order_type: OrderType::Market,
+        tif: TimeInForce::Day,
+    };
+    assert!(matches!(
+        upstox::build_submit_body(&frac_intent),
+        Err(VenueError::Rejected { venue, .. }) if venue == "upstox"
+    ));
+
+    let positions_json = r#"{
+        "status": "success",
+        "data": [
+            {
+                "exchange": "NFO",
+                "tradingsymbol": "NIFTY26DECFUT",
+                "quantity": 50,
+                "multiplier": 25,
+                "average_price": null,
+                "buy_price": 24100.5,
+                "sell_price": 0
+            },
+            {
+                "exchange": "NSE",
+                "tradingsymbol": "INFY",
+                "quantity": -10,
+                "multiplier": 1,
+                "average_price": null,
+                "buy_price": 0,
+                "sell_price": 1525.25
+            }
+        ]
+    }"#;
+    let positions = upstox::parse_positions_response(positions_json).unwrap();
+    assert_eq!(positions.len(), 2);
+    assert_eq!(positions[0].multiplier, dec!(25));
+    assert_eq!(positions[0].lots[0].unit_cost.as_decimal(), dec!(24100.5));
+    assert_eq!(positions[1].multiplier, dec!(1));
+    assert_eq!(positions[1].lots[0].qty.as_decimal(), dec!(-10));
+    assert_eq!(positions[1].lots[0].unit_cost.as_decimal(), dec!(1525.25));
 }

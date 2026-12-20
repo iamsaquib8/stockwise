@@ -97,8 +97,13 @@ pub fn build_submit_body(intent: &OrderIntent) -> Result<Value, VenueError> {
         Side::Sell => "SELL",
     };
     let duration = match tif {
+        TimeInForce::Day => "DAY",
         TimeInForce::Ioc => "IOC",
-        _ => "DAY",
+        other => {
+            return Err(VenueError::Unsupported(format!(
+                "angel time-in-force '{other:?}' is not supported (expected Day or Ioc)"
+            )));
+        }
     };
     let (ord_type, price, trigger) = match order_type {
         OrderType::Market => ("MARKET", "0".to_string(), "0".to_string()),
@@ -160,10 +165,49 @@ pub fn parse_order_response(
     })
 }
 
+/// Parse an Angel One cancel order JSON response into [`ExecutionEvent`].
+pub fn parse_cancel_response(
+    body: &str,
+    client_order_id: &str,
+) -> Result<ExecutionEvent, VenueError> {
+    let val: Value =
+        serde_json::from_str(body).map_err(|e| VenueError::Parse(format!("angel cancel: {e}")))?;
+    match val.get("status").and_then(Value::as_bool) {
+        Some(true) => Ok(ExecutionEvent::Cancelled {
+            client_order_id: client_order_id.to_string(),
+        }),
+        Some(false) => {
+            let reason = val
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("angel cancel rejected")
+                .to_string();
+            Err(VenueError::Rejected {
+                venue: "angel".to_string(),
+                reason,
+            })
+        }
+        None => Err(VenueError::Parse(
+            "angel cancel missing boolean 'status' field".to_string(),
+        )),
+    }
+}
+
 /// Parse Angel One `getPosition` response into [`Position`]s.
 pub fn parse_positions_response(body: &str) -> Result<Vec<Position>, VenueError> {
     let val: Value = serde_json::from_str(body)
         .map_err(|e| VenueError::Parse(format!("angel positions: {e}")))?;
+    if val.get("status").and_then(Value::as_bool) == Some(false) {
+        let reason = val
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("angel positions request rejected")
+            .to_string();
+        return Err(VenueError::Rejected {
+            venue: "angel".to_string(),
+            reason,
+        });
+    }
     let Some(rows) = val.pointer("/data").and_then(Value::as_array) else {
         return Ok(Vec::new());
     };
@@ -301,10 +345,8 @@ impl ExecutionVenue for AngelVenue {
             .send()
             .await
             .map_err(|e| map_reqwest_error(self.id(), e))?;
-        let _ = read_checked_body(self.id(), resp).await?;
-        Ok(ExecutionEvent::Cancelled {
-            client_order_id: client_order_id.to_string(),
-        })
+        let body = read_checked_body(self.id(), resp).await?;
+        parse_cancel_response(&body, client_order_id)
     }
 
     async fn positions(&self) -> Result<Vec<Position>, VenueError> {

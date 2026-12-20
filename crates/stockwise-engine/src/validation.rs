@@ -58,19 +58,26 @@ pub fn walk_forward_splits(
     test_len: usize,
     step: usize,
 ) -> Vec<SplitRange> {
-    if train_len == 0 || test_len == 0 || step == 0 || train_len + test_len > n_bars {
+    let Some(window_len) = train_len.checked_add(test_len) else {
+        return Vec::new();
+    };
+    if train_len == 0 || test_len == 0 || step == 0 || window_len > n_bars {
         return Vec::new();
     }
     let mut splits = Vec::new();
     let mut train_start = 0usize;
-    while train_start + train_len + test_len <= n_bars {
+    while let Some(test_end) = train_start.checked_add(window_len)
+        && test_end <= n_bars
+    {
         let train_end = train_start + train_len;
-        let test_end = train_end + test_len;
         splits.push(SplitRange {
             train: train_start..train_end,
             test: train_end..test_end,
         });
-        train_start = train_start.saturating_add(step);
+        let Some(next_start) = train_start.checked_add(step) else {
+            break;
+        };
+        train_start = next_start;
     }
     splits
 }
@@ -514,6 +521,13 @@ mod tests {
         })
         .unwrap();
         assert_eq!(report.folds.len(), 3);
+
+        // Checked arithmetic prevents overflow when step == usize::MAX or train_len + test_len overflows.
+        let single = walk_forward_splits(30, 10, 5, usize::MAX);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].train, 0..10);
+        assert_eq!(single[0].test, 10..15);
+        assert!(walk_forward_splits(usize::MAX, usize::MAX, 1, 1).is_empty());
     }
 
     #[test]

@@ -78,8 +78,13 @@ pub fn build_submit_body(client_id: &str, intent: &OrderIntent) -> Result<Value,
         Side::Sell => "SELL",
     };
     let validity = match tif {
+        TimeInForce::Day => "DAY",
         TimeInForce::Ioc => "IOC",
-        _ => "DAY",
+        other => {
+            return Err(VenueError::Unsupported(format!(
+                "dhan time-in-force '{other:?}' is not supported (expected Day or Ioc)"
+            )));
+        }
     };
     let (ord_type, price, trigger) = match order_type {
         OrderType::Market => ("MARKET", "0".to_string(), "0".to_string()),
@@ -144,6 +149,55 @@ pub fn parse_order_response(
         client_order_id: client_order_id.to_string(),
         venue_order_id,
     })
+}
+
+/// Parse a Dhan cancel order JSON response into [`ExecutionEvent`].
+pub fn parse_cancel_response(
+    body: &str,
+    client_order_id: &str,
+) -> Result<ExecutionEvent, VenueError> {
+    let val: Value =
+        serde_json::from_str(body).map_err(|e| VenueError::Parse(format!("dhan cancel: {e}")))?;
+    let status = val
+        .get("orderStatus")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_uppercase);
+    match status.as_deref() {
+        Some("CANCELLED" | "CANCELED") => Ok(ExecutionEvent::Cancelled {
+            client_order_id: client_order_id.to_string(),
+        }),
+        Some("REJECTED") => {
+            let reason = val
+                .get("omsErrorDescription")
+                .or_else(|| val.get("errorMessage"))
+                .and_then(Value::as_str)
+                .unwrap_or("dhan cancel rejected")
+                .to_string();
+            Err(VenueError::Rejected {
+                venue: "dhan".to_string(),
+                reason,
+            })
+        }
+        Some(other) => Err(VenueError::Rejected {
+            venue: "dhan".to_string(),
+            reason: format!("unexpected cancel orderStatus '{other}'"),
+        }),
+        None => {
+            if let Some(reason) = val
+                .get("omsErrorDescription")
+                .or_else(|| val.get("errorMessage"))
+                .and_then(Value::as_str)
+            {
+                return Err(VenueError::Rejected {
+                    venue: "dhan".to_string(),
+                    reason: reason.to_string(),
+                });
+            }
+            Err(VenueError::Parse(
+                "dhan cancel missing orderStatus".to_string(),
+            ))
+        }
+    }
 }
 
 /// Parse Dhan `GET /v2/positions` response into [`Position`]s.
@@ -271,10 +325,8 @@ impl ExecutionVenue for DhanVenue {
             .send()
             .await
             .map_err(|e| map_reqwest_error(self.id(), e))?;
-        let _ = read_checked_body(self.id(), resp).await?;
-        Ok(ExecutionEvent::Cancelled {
-            client_order_id: client_order_id.to_string(),
-        })
+        let body = read_checked_body(self.id(), resp).await?;
+        parse_cancel_response(&body, client_order_id)
     }
 
     async fn positions(&self) -> Result<Vec<Position>, VenueError> {

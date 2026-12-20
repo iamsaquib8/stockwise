@@ -94,11 +94,10 @@ impl ReconnectPolicy {
     /// `min(base_delay_ms * 2^attempt, max_delay_ms)`.
     #[must_use]
     pub fn delay_for_attempt(&self, attempt: u32) -> Duration {
-        let cap = self.max_delay_ms.max(self.base_delay_ms);
         let shift = attempt.min(63);
         let multiplier = 1_u64 << shift;
         let scaled = self.base_delay_ms.saturating_mul(multiplier);
-        Duration::from_millis(scaled.min(cap))
+        Duration::from_millis(scaled.min(self.max_delay_ms))
     }
 
     /// Returns `true` when another retry is permitted after `attempt` failures.

@@ -18,17 +18,26 @@ pub const DEFAULT_BASE_URL: &str = "https://api.binance.com";
 /// Normalize an [`InstrumentId`] into a Binance spot symbol (e.g. `BTC-USD` / `BTCUSDT` -> `BTCUSDT`).
 #[must_use]
 pub fn normalize_symbol(instrument: &InstrumentId) -> String {
-    let cleaned = instrument
-        .symbol()
-        .to_ascii_uppercase()
-        .replace(['-', '/', '_'], "");
-    if let Some(base) = cleaned.strip_suffix("USD") {
-        // Guard against stripping "USD" from "USDT", "USDC", "BUSD", "FDUSD"
-        if !base.is_empty() && !base.ends_with('B') && !base.ends_with('F') {
-            return format!("{base}USDT");
+    let upper = instrument.symbol().to_ascii_uppercase();
+    // When a quote separator is present (e.g. `BNB-USD`, `F/USD`), inspect the quote
+    // token directly so base symbols ending in `B`/`F` are not confused with `BUSD`/`FDUSD`.
+    if let Some((base, quote)) = upper.rsplit_once(['-', '/', '_']) {
+        let base_clean = base.replace(['-', '/', '_'], "");
+        if quote == "USD" && !base_clean.is_empty() {
+            return format!("{base_clean}USDT");
         }
+        return format!("{base_clean}{quote}");
     }
-    cleaned
+    // Preserve whole stablecoin quote suffixes (`BUSD`, `FDUSD`) on unseparated symbols.
+    if upper.ends_with("BUSD") || upper.ends_with("FDUSD") {
+        return upper;
+    }
+    if let Some(base) = upper.strip_suffix("USD")
+        && !base.is_empty()
+    {
+        return format!("{base}USDT");
+    }
+    upper
 }
 
 /// Map canonical StockWise bar resolution strings to Binance kline intervals.
@@ -72,7 +81,26 @@ pub fn parse_quote_json(
     let ask = parse_price_str(&parsed.ask_price, "askPrice")?;
     let bid_qty = parse_qty_str(&parsed.bid_qty, "bidQty")?;
     let ask_qty = parse_qty_str(&parsed.ask_qty, "askQty")?;
-    let mid_dec = (bid.as_decimal() + ask.as_decimal()) / Decimal::TWO;
+    let bid_d = bid.as_decimal();
+    let ask_d = ask.as_decimal();
+    let mid_dec = if let Some(sum) = bid_d.checked_add(ask_d) {
+        sum.checked_div(Decimal::TWO)
+            .ok_or_else(|| VenueError::Parse("binance quote mid overflow".to_string()))?
+    } else {
+        let (lo, hi) = if bid_d <= ask_d {
+            (bid_d, ask_d)
+        } else {
+            (ask_d, bid_d)
+        };
+        let diff = hi
+            .checked_sub(lo)
+            .ok_or_else(|| VenueError::Parse("binance quote mid overflow".to_string()))?;
+        let half_diff = diff
+            .checked_div(Decimal::TWO)
+            .ok_or_else(|| VenueError::Parse("binance quote mid overflow".to_string()))?;
+        lo.checked_add(half_diff)
+            .ok_or_else(|| VenueError::Parse("binance quote mid overflow".to_string()))?
+    };
     let last = stockwise_types::Price::try_new(mid_dec)
         .map_err(|e| VenueError::Parse(format!("binance quote mid: {e}")))?;
     let size = if bid_qty.as_decimal() >= ask_qty.as_decimal() {
@@ -147,10 +175,24 @@ pub fn parse_book_json(
     instrument: &InstrumentId,
     ts_ns: i64,
 ) -> Result<OrderBookL2, VenueError> {
+    parse_book_json_with_depth(body, instrument, ts_ns, None)
+}
+
+/// Parse a Binance `/api/v3/depth` JSON response, trimming each side to at most `depth` levels.
+pub fn parse_book_json_with_depth(
+    body: &str,
+    instrument: &InstrumentId,
+    ts_ns: i64,
+    depth: Option<usize>,
+) -> Result<OrderBookL2, VenueError> {
     let parsed: DepthResponse =
         serde_json::from_str(body).map_err(|e| VenueError::Parse(format!("binance depth: {e}")))?;
-    let bids = parse_levels(&parsed.bids, "bid")?;
-    let asks = parse_levels(&parsed.asks, "ask")?;
+    let mut bids = parse_levels(&parsed.bids, "bid")?;
+    let mut asks = parse_levels(&parsed.asks, "ask")?;
+    if let Some(max_levels) = depth {
+        bids.truncate(max_levels);
+        asks.truncate(max_levels);
+    }
     let book = OrderBookL2 {
         instrument: instrument.clone(),
         ts_ns,
@@ -274,6 +316,6 @@ impl MarketFeed for BinanceFeed {
             .await
             .map_err(|e| map_reqwest_error(self.id(), e))?;
         let body = read_checked_body(self.id(), resp).await?;
-        parse_book_json(&body, instrument, now_ts_ns())
+        parse_book_json_with_depth(&body, instrument, now_ts_ns(), Some(depth))
     }
 }

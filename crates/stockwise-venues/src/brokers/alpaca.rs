@@ -13,8 +13,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fmt;
 use stockwise_types::{
-    Currency, ExecutionEvent, InstrumentId, Lot, Money, OrderIntent, OrderType, Position, Qty,
-    Side, TimeInForce,
+    Currency, ExecutionEvent, Fill, InstrumentId, Lot, Money, OrderIntent, OrderType, Position,
+    Qty, Side, TimeInForce,
 };
 
 /// Alpaca paper-trading REST base URL.
@@ -148,6 +148,61 @@ pub fn parse_order_response(
         .and_then(Value::as_str)
         .ok_or_else(|| VenueError::Parse("alpaca order missing 'id'".to_string()))?
         .to_string();
+    if status == "filled" {
+        let filled_qty_opt = val
+            .get("filled_qty")
+            .filter(|v| !v.is_null())
+            .map(|v| parse_decimal_value(v, "filled_qty"))
+            .transpose()?;
+        let filled_px_opt = val
+            .get("filled_avg_price")
+            .filter(|v| !v.is_null())
+            .map(|v| parse_price_value(v, "filled_avg_price"))
+            .transpose()?;
+        if let (Some(fill_qty), Some(fill_price)) = (filled_qty_opt, filled_px_opt)
+            && fill_qty > Decimal::ZERO
+        {
+            let symbol = val
+                .get("symbol")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    VenueError::Parse("alpaca filled order missing 'symbol'".to_string())
+                })?;
+            let instrument = InstrumentId::try_new("ALPACA", symbol)
+                .map_err(|e| VenueError::Parse(format!("alpaca filled order symbol: {e}")))?;
+            let side = match val
+                .get("side")
+                .and_then(Value::as_str)
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("buy") => Side::Buy,
+                Some("sell") => Side::Sell,
+                other => {
+                    return Err(VenueError::Parse(format!(
+                        "alpaca filled order missing or invalid 'side': {other:?}"
+                    )));
+                }
+            };
+            let ts_ns = val
+                .get("filled_at")
+                .and_then(Value::as_str)
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .and_then(|dt| dt.timestamp_nanos_opt())
+                .unwrap_or_else(now_ts_ns);
+            return Ok(ExecutionEvent::Filled(Fill {
+                client_order_id,
+                venue_order_id,
+                instrument,
+                side,
+                fill_price,
+                fill_qty: Qty::new(fill_qty),
+                fee: Money::new(Decimal::ZERO, Currency::USD),
+                ts_ns,
+            }));
+        }
+    }
     Ok(ExecutionEvent::Accepted {
         client_order_id,
         venue_order_id,
@@ -179,9 +234,15 @@ pub fn parse_positions_response(body: &str) -> Result<Vec<Position>, VenueError>
             qty
         };
         let mut pos = Position::new(instrument, Currency::USD, Decimal::ONE);
-        if !signed_qty.is_zero()
-            && let Some(px_val) = row.get("avg_entry_price")
-        {
+        if !signed_qty.is_zero() {
+            let px_val = row
+                .get("avg_entry_price")
+                .filter(|v| !v.is_null())
+                .ok_or_else(|| {
+                    VenueError::Parse(format!(
+                        "alpaca position '{symbol}' has nonzero qty {signed_qty} but missing avg_entry_price"
+                    ))
+                })?;
             let unit_cost = parse_price_value(px_val, "avg_entry_price")?;
             pos.lots.push(Lot {
                 qty: Qty::new(signed_qty),

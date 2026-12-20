@@ -166,6 +166,15 @@ pub fn load_credentials<T: DeserializeOwned>(
         .map_err(|_| VenueError::Parse(format!("invalid credential JSON for venue '{venue_id}'")))
 }
 
+fn reject_paper(id: &str, paper: bool) -> Result<(), VenueError> {
+    if paper {
+        return Err(VenueError::Unsupported(format!(
+            "execution venue '{id}' does not support paper trading"
+        )));
+    }
+    Ok(())
+}
+
 /// Open an authenticated [`ExecutionVenue`] by identifier using credentials stored in `backend`.
 pub fn open_execution_venue(
     id: &str,
@@ -182,22 +191,27 @@ pub fn open_execution_venue(
             Ok(Box::new(IbkrVenue::from_config(cfg, paper)))
         }
         "zerodha" => {
+            reject_paper("zerodha", paper)?;
             let creds: ZerodhaCredentials = load_credentials("zerodha", backend)?;
             Ok(Box::new(ZerodhaVenue::new(creds)?))
         }
         "angel" => {
+            reject_paper("angel", paper)?;
             let creds: AngelCredentials = load_credentials("angel", backend)?;
             Ok(Box::new(AngelVenue::new(creds)?))
         }
         "upstox" => {
+            reject_paper("upstox", paper)?;
             let creds: UpstoxCredentials = load_credentials("upstox", backend)?;
             Ok(Box::new(UpstoxVenue::new(creds)?))
         }
         "dhan" => {
+            reject_paper("dhan", paper)?;
             let creds: DhanCredentials = load_credentials("dhan", backend)?;
             Ok(Box::new(DhanVenue::new(creds)?))
         }
         "fyers" => {
+            reject_paper("fyers", paper)?;
             let creds: FyersCredentials = load_credentials("fyers", backend)?;
             Ok(Box::new(FyersVenue::new(creds)?))
         }

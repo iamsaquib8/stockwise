@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS segments (
     kind TEXT NOT NULL,
     period TEXT NOT NULL,
     rel_path TEXT NOT NULL,
+    price_scale INTEGER NOT NULL,
+    qty_scale INTEGER NOT NULL,
     record_count INTEGER NOT NULL,
     min_ts_ns INTEGER NOT NULL,
     max_ts_ns INTEGER NOT NULL,
@@ -100,9 +102,56 @@ impl Catalog {
     fn init(conn: Connection) -> Result<Self, VaultError> {
         conn.execute_batch(SCHEMA_SQL)
             .map_err(|err| sqlite_err("initialize catalog schema".to_string(), err))?;
+        Self::migrate_segment_scales(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    fn migrate_segment_scales(conn: &Connection) -> Result<(), VaultError> {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(segments)")
+            .map_err(|err| sqlite_err("inspect segments schema".to_string(), err))?;
+        let columns: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|err| sqlite_err("query segments columns".to_string(), err))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| sqlite_err("read segments column name".to_string(), err))?;
+        drop(stmt);
+
+        let has_price = columns.iter().any(|c| c == "price_scale");
+        let has_qty = columns.iter().any(|c| c == "qty_scale");
+        if has_price && has_qty {
+            return Ok(());
+        }
+
+        if !has_price {
+            conn.execute_batch(
+                "ALTER TABLE segments ADD COLUMN price_scale INTEGER NOT NULL DEFAULT 0;",
+            )
+            .map_err(|err| sqlite_err("add segments.price_scale column".to_string(), err))?;
+        }
+        if !has_qty {
+            conn.execute_batch(
+                "ALTER TABLE segments ADD COLUMN qty_scale INTEGER NOT NULL DEFAULT 0;",
+            )
+            .map_err(|err| sqlite_err("add segments.qty_scale column".to_string(), err))?;
+        }
+        conn.execute_batch(
+            "UPDATE segments
+             SET price_scale = COALESCE(
+                     (SELECT i.price_scale FROM instruments i
+                      WHERE i.venue = segments.venue AND i.symbol = segments.symbol),
+                     price_scale
+                 ),
+                 qty_scale = COALESCE(
+                     (SELECT i.qty_scale FROM instruments i
+                      WHERE i.venue = segments.venue AND i.symbol = segments.symbol),
+                     qty_scale
+                 );",
+        )
+        .map_err(|err| sqlite_err("backfill per-segment scales".to_string(), err))?;
+        Ok(())
     }
 
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, VaultError> {
@@ -195,11 +244,13 @@ impl Catalog {
 
         tx.execute(
             "INSERT INTO segments (
-                 venue, symbol, kind, period, rel_path,
+                 venue, symbol, kind, period, rel_path, price_scale, qty_scale,
                  record_count, min_ts_ns, max_ts_ns, crc32, byte_len, updated_at_ns
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT (venue, symbol, kind, period) DO UPDATE SET
                  rel_path = excluded.rel_path,
+                 price_scale = excluded.price_scale,
+                 qty_scale = excluded.qty_scale,
                  record_count = excluded.record_count,
                  min_ts_ns = excluded.min_ts_ns,
                  max_ts_ns = excluded.max_ts_ns,
@@ -212,6 +263,8 @@ impl Catalog {
                 meta.kind.as_str(),
                 meta.period,
                 meta.rel_path,
+                i64::from(meta.price_scale),
+                i64::from(meta.qty_scale),
                 record_count,
                 meta.min_ts_ns,
                 meta.max_ts_ns,
@@ -239,10 +292,9 @@ impl Catalog {
                 let mut stmt = conn
                     .prepare(
                         "SELECT s.venue, s.symbol, s.kind, s.period, s.rel_path,
-                                i.price_scale, i.qty_scale, s.record_count,
+                                s.price_scale, s.qty_scale, s.record_count,
                                 s.min_ts_ns, s.max_ts_ns, s.crc32, s.byte_len, s.updated_at_ns
                          FROM segments s
-                         JOIN instruments i ON i.venue = s.venue AND i.symbol = s.symbol
                          WHERE s.venue = ?1 AND s.symbol = ?2
                          ORDER BY s.venue, s.symbol, s.kind, s.period",
                     )
@@ -260,10 +312,9 @@ impl Catalog {
                 let mut stmt = conn
                     .prepare(
                         "SELECT s.venue, s.symbol, s.kind, s.period, s.rel_path,
-                                i.price_scale, i.qty_scale, s.record_count,
+                                s.price_scale, s.qty_scale, s.record_count,
                                 s.min_ts_ns, s.max_ts_ns, s.crc32, s.byte_len, s.updated_at_ns
                          FROM segments s
-                         JOIN instruments i ON i.venue = s.venue AND i.symbol = s.symbol
                          ORDER BY s.venue, s.symbol, s.kind, s.period",
                     )
                     .map_err(|err| sqlite_err("prepare list_segments".to_string(), err))?;
@@ -296,10 +347,9 @@ impl Catalog {
         let mut stmt = conn
             .prepare(
                 "SELECT s.venue, s.symbol, s.kind, s.period, s.rel_path,
-                        i.price_scale, i.qty_scale, s.record_count,
+                        s.price_scale, s.qty_scale, s.record_count,
                         s.min_ts_ns, s.max_ts_ns, s.crc32, s.byte_len, s.updated_at_ns
                  FROM segments s
-                 JOIN instruments i ON i.venue = s.venue AND i.symbol = s.symbol
                  WHERE s.venue = ?1
                    AND s.symbol = ?2
                    AND s.kind = ?3
@@ -489,6 +539,96 @@ mod tests {
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].record_count, 25);
         assert_eq!(after[0].crc32, 0xFFFF_0001);
+    }
+
+    #[test]
+    fn catalog_preserves_distinct_per_segment_scales() {
+        let cat = Catalog::open_in_memory().unwrap();
+        let btc: InstrumentId = "BINANCE:BTCUSDT".parse().unwrap();
+
+        let mut jan = meta(&btc, SegmentKind::Bars1m, "2026-01", 100, 200, 0x1111);
+        jan.price_scale = 2;
+        jan.qty_scale = 4;
+
+        let mut feb = meta(&btc, SegmentKind::Bars1m, "2026-02", 201, 300, 0x2222);
+        feb.price_scale = 3;
+        feb.qty_scale = 6;
+
+        cat.upsert_segment(&jan).unwrap();
+        cat.upsert_segment(&feb).unwrap();
+
+        let listed = cat.list_segments(Some(&btc)).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!((listed[0].price_scale, listed[0].qty_scale), (2, 4));
+        assert_eq!((listed[1].price_scale, listed[1].qty_scale), (3, 6));
+
+        let found = cat
+            .find_segments(&btc, SegmentKind::Bars1m, 100, 300)
+            .unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!((found[0].price_scale, found[0].qty_scale), (2, 4));
+        assert_eq!((found[1].price_scale, found[1].qty_scale), (3, 6));
+
+        // Updating February keeps January's scales intact
+        feb.price_scale = 5;
+        feb.qty_scale = 8;
+        cat.upsert_segment(&feb).unwrap();
+        let after = cat.list_segments(Some(&btc)).unwrap();
+        assert_eq!((after[0].price_scale, after[0].qty_scale), (2, 4));
+        assert_eq!((after[1].price_scale, after[1].qty_scale), (5, 8));
+    }
+
+    #[test]
+    fn catalog_migrates_legacy_segments_table_without_scale_columns() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "stockwise-vault-migrate-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("catalog.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE instruments (
+                     venue TEXT NOT NULL,
+                     symbol TEXT NOT NULL,
+                     price_scale INTEGER NOT NULL,
+                     qty_scale INTEGER NOT NULL,
+                     PRIMARY KEY (venue, symbol)
+                 );
+                 CREATE TABLE segments (
+                     venue TEXT NOT NULL,
+                     symbol TEXT NOT NULL,
+                     kind TEXT NOT NULL,
+                     period TEXT NOT NULL,
+                     rel_path TEXT NOT NULL,
+                     record_count INTEGER NOT NULL,
+                     min_ts_ns INTEGER NOT NULL,
+                     max_ts_ns INTEGER NOT NULL,
+                     crc32 INTEGER NOT NULL,
+                     byte_len INTEGER NOT NULL,
+                     updated_at_ns INTEGER NOT NULL,
+                     PRIMARY KEY (venue, symbol, kind, period)
+                 );
+                 INSERT INTO instruments VALUES ('ALPACA', 'AAPL', 2, 4);
+                 INSERT INTO segments VALUES (
+                     'ALPACA', 'AAPL', 'bars_1d', '2026-01',
+                     'segments/ALPACA/AAPL/bars_1d/2026-01.swv',
+                     1, 100, 200, 42, 88, 999
+                 );",
+            )
+            .unwrap();
+        }
+        let cat = Catalog::open(&db_path).unwrap();
+        let rows = cat.list_segments(None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].price_scale, rows[0].qty_scale), (2, 4));
+        drop(cat);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -6,7 +6,50 @@ use crate::ledger::PortfolioLedger;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::collections::{BTreeMap, BTreeSet};
-use stockwise_types::{Currency, InstrumentId, OrderIntent, OrderType, Price, RiskLimits};
+use stockwise_types::{
+    Currency, InstrumentId, OrderIntent, OrderType, Price, Qty, RiskLimits, Side, TimeInForce,
+};
+
+fn is_strictly_reducing(cur_qty: Decimal, projected_qty: Decimal) -> bool {
+    if cur_qty > Decimal::ZERO {
+        projected_qty >= Decimal::ZERO && projected_qty < cur_qty
+    } else if cur_qty < Decimal::ZERO {
+        projected_qty <= Decimal::ZERO && projected_qty > cur_qty
+    } else {
+        false
+    }
+}
+
+fn total_daily_pnl(
+    ledger: &PortfolioLedger,
+    currency: Currency,
+    target_instrument: &InstrumentId,
+    reference_price: Option<Price>,
+    marks: &BTreeMap<InstrumentId, Price>,
+) -> Result<Decimal, RiskRejectReason> {
+    let mut total = ledger.daily_pnl(currency);
+    for pos in ledger.positions.values() {
+        if pos.currency != currency || pos.net_qty().is_zero() {
+            continue;
+        }
+        let mark = marks.get(&pos.instrument).copied().or_else(|| {
+            if pos.instrument == *target_instrument {
+                reference_price
+            } else {
+                None
+            }
+        });
+        if let Some(m) = mark {
+            let unreal = pos
+                .checked_unrealized_pnl(m)
+                .map_err(|e| RiskRejectReason::InvalidOrder(e.to_string()))?;
+            total = total
+                .checked_add(unreal)
+                .ok_or_else(|| RiskRejectReason::InvalidOrder("daily pnl overflow".into()))?;
+        }
+    }
+    Ok(total)
+}
 
 /// Stateful pre-trade risk gate shared by replay, paper, and live backplanes.
 #[derive(Debug, Clone)]
@@ -62,7 +105,10 @@ impl RiskGate {
     /// Evaluate `intent` against all configured risk controls.
     ///
     /// - `Cancel` intents always pass so open exposure can be unwound even when halted.
+    /// - Strictly position-reducing `Submit` intents (moving `net_qty` closer to 0 without
+    ///   flipping past 0) are permitted even when the kill switch is armed or daily loss is breached.
     /// - `Market` submit intents require `reference_price: Some(_)` and never bypass checks.
+    /// - Daily loss checks include unrealized P&L when marks are available.
     /// - Approved `Submit` intents update the per-instrument throttle clock to `now_ns`.
     #[allow(clippy::too_many_arguments)]
     pub fn check_order(
@@ -87,6 +133,11 @@ impl RiskGate {
                 new_limit,
                 ..
             } => {
+                if multiplier <= Decimal::ZERO {
+                    return Err(RiskRejectReason::InvalidOrder(format!(
+                        "multiplier must be positive, got {multiplier}"
+                    )));
+                }
                 if self.limits.kill_switch_armed {
                     return Err(RiskRejectReason::KillSwitchArmed);
                 }
@@ -94,6 +145,14 @@ impl RiskGate {
                     && !allow.contains(instrument)
                 {
                     return Err(RiskRejectReason::SymbolNotAllowed(instrument.clone()));
+                }
+                let daily_pnl =
+                    total_daily_pnl(ledger, currency, instrument, reference_price, marks)?;
+                if daily_pnl <= -self.limits.max_daily_loss {
+                    return Err(RiskRejectReason::DailyLossExceeded {
+                        daily_pnl,
+                        limit: self.limits.max_daily_loss,
+                    });
                 }
                 if let Some(qty) = new_qty {
                     let px = new_limit.or(reference_price).ok_or_else(|| {
@@ -127,7 +186,20 @@ impl RiskGate {
                         "multiplier must be positive, got {multiplier}"
                     )));
                 }
-                if self.limits.kill_switch_armed {
+
+                let cur_qty = ledger
+                    .position(instrument)
+                    .map_or(Decimal::ZERO, |p| p.net_qty());
+                let signed_order = side
+                    .sign()
+                    .checked_mul(qty.as_decimal())
+                    .ok_or_else(|| RiskRejectReason::InvalidOrder("qty overflow".into()))?;
+                let projected_qty = cur_qty.checked_add(signed_order).ok_or_else(|| {
+                    RiskRejectReason::InvalidOrder("position qty overflow".into())
+                })?;
+                let reducing = is_strictly_reducing(cur_qty, projected_qty);
+
+                if self.limits.kill_switch_armed && !reducing {
                     return Err(RiskRejectReason::KillSwitchArmed);
                 }
                 if let Some(allow) = &self.symbol_allowlist
@@ -158,12 +230,15 @@ impl RiskGate {
                     }
                 }
 
-                let daily_pnl = ledger.daily_pnl(currency);
-                if daily_pnl <= -self.limits.max_daily_loss {
-                    return Err(RiskRejectReason::DailyLossExceeded {
-                        daily_pnl,
-                        limit: self.limits.max_daily_loss,
-                    });
+                if !reducing {
+                    let daily_pnl =
+                        total_daily_pnl(ledger, currency, instrument, reference_price, marks)?;
+                    if daily_pnl <= -self.limits.max_daily_loss {
+                        return Err(RiskRejectReason::DailyLossExceeded {
+                            daily_pnl,
+                            limit: self.limits.max_daily_loss,
+                        });
+                    }
                 }
 
                 let notional = qty
@@ -178,16 +253,6 @@ impl RiskGate {
                     });
                 }
 
-                let cur_qty = ledger
-                    .position(instrument)
-                    .map_or(Decimal::ZERO, |p| p.net_qty());
-                let signed_order = side
-                    .sign()
-                    .checked_mul(qty.as_decimal())
-                    .ok_or_else(|| RiskRejectReason::InvalidOrder("qty overflow".into()))?;
-                let projected_qty = cur_qty.checked_add(signed_order).ok_or_else(|| {
-                    RiskRejectReason::InvalidOrder("position qty overflow".into())
-                })?;
                 let current_notional = cur_qty
                     .abs()
                     .checked_mul(eval_px.as_decimal())
@@ -238,6 +303,64 @@ impl RiskGate {
                 Ok(())
             }
         }
+    }
+
+    /// Evaluate an [`OrderIntent::Amend`] against the full effective resulting order by
+    /// combining any unchanged fields from the existing resting order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_amend(
+        &mut self,
+        intent: &OrderIntent,
+        existing_side: Side,
+        existing_qty: Qty,
+        existing_order_type: OrderType,
+        reference_price: Option<Price>,
+        multiplier: Decimal,
+        currency: Currency,
+        ledger: &PortfolioLedger,
+        marks: &BTreeMap<InstrumentId, Price>,
+        now_ns: i64,
+    ) -> Result<(), RiskRejectReason> {
+        intent
+            .validate()
+            .map_err(|e| RiskRejectReason::InvalidOrder(e.to_string()))?;
+        let OrderIntent::Amend {
+            client_order_id,
+            instrument,
+            new_qty,
+            new_limit,
+        } = intent
+        else {
+            return Err(RiskRejectReason::InvalidOrder(
+                "check_amend requires OrderIntent::Amend".into(),
+            ));
+        };
+        let effective_qty = new_qty.unwrap_or(existing_qty);
+        let effective_order_type = match (existing_order_type, new_limit) {
+            (OrderType::StopLimit { trigger, .. }, Some(limit)) => OrderType::StopLimit {
+                trigger,
+                limit: *limit,
+            },
+            (_, Some(price)) => OrderType::Limit { price: *price },
+            (other, None) => other,
+        };
+        let effective = OrderIntent::Submit {
+            client_order_id: client_order_id.clone(),
+            instrument: instrument.clone(),
+            side: existing_side,
+            qty: effective_qty,
+            order_type: effective_order_type,
+            tif: TimeInForce::Gtc,
+        };
+        self.check_order(
+            &effective,
+            reference_price,
+            multiplier,
+            currency,
+            ledger,
+            marks,
+            now_ns,
+        )
     }
 }
 
@@ -458,5 +581,276 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, RiskRejectReason::DailyLossExceeded { .. }));
+    }
+
+    #[test]
+    fn risk_gate_permits_strictly_reducing_orders_under_kill_switch_and_daily_loss() {
+        let aapl: InstrumentId = "ALPACA:AAPL".parse().unwrap();
+        let px = Price::try_new(dec!(100)).unwrap();
+        let mut marks = BTreeMap::new();
+        marks.insert(aapl.clone(), px);
+
+        let mut ledger = funded_ledger();
+        // Open long 10 @ 100
+        ledger
+            .apply_fill(
+                &Fill {
+                    client_order_id: "open-long".into(),
+                    venue_order_id: "v1".into(),
+                    instrument: aapl.clone(),
+                    side: Side::Buy,
+                    fill_price: px,
+                    fill_qty: Qty::new(dec!(10)),
+                    fee: Money::zero(Currency::USD),
+                    ts_ns: 1,
+                },
+                Currency::USD,
+                dec!(1),
+            )
+            .unwrap();
+
+        // Arm kill switch
+        let mut limits = base_limits();
+        limits.kill_switch_armed = true;
+        let mut gate = RiskGate::new(limits);
+
+        // Partial sell (6) and exact close (10) are allowed
+        let sell_partial = OrderIntent::Submit {
+            client_order_id: "r1".into(),
+            instrument: aapl.clone(),
+            side: Side::Sell,
+            qty: Qty::new(dec!(6)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Ioc,
+        };
+        assert!(
+            gate.check_order(
+                &sell_partial,
+                Some(px),
+                dec!(1),
+                Currency::USD,
+                &ledger,
+                &marks,
+                2
+            )
+            .is_ok()
+        );
+        let sell_flat = OrderIntent::Submit {
+            client_order_id: "r2".into(),
+            instrument: aapl.clone(),
+            side: Side::Sell,
+            qty: Qty::new(dec!(10)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Ioc,
+        };
+        assert!(
+            gate.check_order(
+                &sell_flat,
+                Some(px),
+                dec!(1),
+                Currency::USD,
+                &ledger,
+                &marks,
+                3
+            )
+            .is_ok()
+        );
+
+        // Flipping past zero (sell 11) is rejected under kill switch
+        let sell_flip = OrderIntent::Submit {
+            client_order_id: "r3".into(),
+            instrument: aapl.clone(),
+            side: Side::Sell,
+            qty: Qty::new(dec!(11)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Ioc,
+        };
+        assert_eq!(
+            gate.check_order(
+                &sell_flip,
+                Some(px),
+                dec!(1),
+                Currency::USD,
+                &ledger,
+                &marks,
+                4
+            )
+            .unwrap_err(),
+            RiskRejectReason::KillSwitchArmed
+        );
+
+        // Increasing long position is rejected under kill switch
+        assert_eq!(
+            gate.check_order(
+                &market_buy(&aapl, dec!(1)),
+                Some(px),
+                dec!(1),
+                Currency::USD,
+                &ledger,
+                &marks,
+                5
+            )
+            .unwrap_err(),
+            RiskRejectReason::KillSwitchArmed
+        );
+
+        // Test short reduction when daily loss is breached
+        let mut short_ledger = funded_ledger();
+        short_ledger
+            .apply_fill(
+                &Fill {
+                    client_order_id: "open-short".into(),
+                    venue_order_id: "vs1".into(),
+                    instrument: aapl.clone(),
+                    side: Side::Sell,
+                    fill_price: px,
+                    fill_qty: Qty::new(dec!(10)),
+                    fee: Money::zero(Currency::USD),
+                    ts_ns: 1,
+                },
+                Currency::USD,
+                dec!(1),
+            )
+            .unwrap();
+        // Unrealized loss on short at mark=210 => -1100 <= -1000 max_daily_loss
+        let mut loss_marks = BTreeMap::new();
+        let high_px = Price::try_new(dec!(210)).unwrap();
+        loss_marks.insert(aapl.clone(), high_px);
+        let mut active_gate = RiskGate::new(base_limits());
+        // Increasing short is blocked by unrealized daily loss
+        let sell_more = OrderIntent::Submit {
+            client_order_id: "s-more".into(),
+            instrument: aapl.clone(),
+            side: Side::Sell,
+            qty: Qty::new(dec!(1)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Ioc,
+        };
+        assert!(matches!(
+            active_gate
+                .check_order(
+                    &sell_more,
+                    Some(high_px),
+                    dec!(1),
+                    Currency::USD,
+                    &short_ledger,
+                    &loss_marks,
+                    10
+                )
+                .unwrap_err(),
+            RiskRejectReason::DailyLossExceeded { .. }
+        ));
+        // Covering short (buy 10) is permitted
+        assert!(
+            active_gate
+                .check_order(
+                    &market_buy(&aapl, dec!(10)),
+                    Some(high_px),
+                    dec!(1),
+                    Currency::USD,
+                    &short_ledger,
+                    &loss_marks,
+                    11
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn risk_gate_check_amend_evaluates_full_effective_order() {
+        let aapl: InstrumentId = "ALPACA:AAPL".parse().unwrap();
+        let ledger = funded_ledger();
+        let marks = BTreeMap::new();
+        let mut limits = base_limits();
+        limits.max_order_notional = dec!(1000);
+        let mut gate = RiskGate::new(limits);
+
+        // Existing order: buy 10 @ 90 (= 900 <= 1000).
+        // Amend only limit price to 120 => effective notional 10 * 120 = 1200 > 1000 -> rejected!
+        let amend_px = OrderIntent::Amend {
+            client_order_id: "ord-1".into(),
+            instrument: aapl.clone(),
+            new_qty: None,
+            new_limit: Some(Price::try_new(dec!(120)).unwrap()),
+        };
+        let err = gate
+            .check_amend(
+                &amend_px,
+                Side::Buy,
+                Qty::new(dec!(10)),
+                OrderType::Limit {
+                    price: Price::try_new(dec!(90)).unwrap(),
+                },
+                Some(Price::try_new(dec!(95)).unwrap()),
+                dec!(1),
+                Currency::USD,
+                &ledger,
+                &marks,
+                1,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            RiskRejectReason::OrderNotionalExceeded {
+                notional,
+                limit
+            } if notional == dec!(1200) && limit == dec!(1000)
+        ));
+
+        // Amend only qty to 12 with existing limit 90 => 12 * 90 = 1080 > 1000 -> rejected!
+        let amend_qty = OrderIntent::Amend {
+            client_order_id: "ord-1".into(),
+            instrument: aapl.clone(),
+            new_qty: Some(Qty::new(dec!(12))),
+            new_limit: None,
+        };
+        let err = gate
+            .check_amend(
+                &amend_qty,
+                Side::Buy,
+                Qty::new(dec!(10)),
+                OrderType::Limit {
+                    price: Price::try_new(dec!(90)).unwrap(),
+                },
+                Some(Price::try_new(dec!(50)).unwrap()),
+                dec!(1),
+                Currency::USD,
+                &ledger,
+                &marks,
+                2,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            RiskRejectReason::OrderNotionalExceeded {
+                notional,
+                limit
+            } if notional == dec!(1080) && limit == dec!(1000)
+        ));
+
+        // Valid amend: qty 8 @ 90 = 720 <= 1000 -> ok
+        let amend_ok = OrderIntent::Amend {
+            client_order_id: "ord-1".into(),
+            instrument: aapl,
+            new_qty: Some(Qty::new(dec!(8))),
+            new_limit: None,
+        };
+        assert!(
+            gate.check_amend(
+                &amend_ok,
+                Side::Buy,
+                Qty::new(dec!(10)),
+                OrderType::Limit {
+                    price: Price::try_new(dec!(90)).unwrap(),
+                },
+                Some(Price::try_new(dec!(95)).unwrap()),
+                dec!(1),
+                Currency::USD,
+                &ledger,
+                &marks,
+                3,
+            )
+            .is_ok()
+        );
     }
 }

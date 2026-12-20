@@ -9,6 +9,7 @@ use crate::traits::{ExecutionVenue, VenueError};
 use async_trait::async_trait;
 use reqwest::Client;
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fmt;
@@ -45,6 +46,15 @@ impl fmt::Debug for UpstoxCredentials {
     }
 }
 
+fn decimal_to_json_number(d: Decimal, field: &str) -> Result<Value, VenueError> {
+    let num: serde_json::Number = d
+        .normalize()
+        .to_string()
+        .parse()
+        .map_err(|e| VenueError::Parse(format!("upstox numeric '{field}': {e}")))?;
+    Ok(Value::Number(num))
+}
+
 /// Build the JSON payload for `POST /v2/order/place`.
 pub fn build_submit_body(intent: &OrderIntent) -> Result<Value, VenueError> {
     intent.validate().map_err(|e| VenueError::Rejected {
@@ -70,9 +80,27 @@ pub fn build_submit_body(intent: &OrderIntent) -> Result<Value, VenueError> {
         Side::Sell => "SELL",
     };
     let validity = match tif {
+        TimeInForce::Day => "DAY",
         TimeInForce::Ioc => "IOC",
-        _ => "DAY",
+        other => {
+            return Err(VenueError::Unsupported(format!(
+                "upstox time-in-force '{other:?}' is not supported (expected Day or Ioc)"
+            )));
+        }
     };
+    let qty_dec = qty.as_decimal().normalize();
+    let qty_int = if qty_dec.is_integer() {
+        qty_dec.to_i64().filter(|&q| q > 0)
+    } else {
+        None
+    }
+    .ok_or_else(|| VenueError::Rejected {
+        venue: "upstox".into(),
+        reason: format!(
+            "upstox quantity must be a positive integer, got {}",
+            qty.as_decimal()
+        ),
+    })?;
     let (ord_type, price, trigger) = match order_type {
         OrderType::Market => ("MARKET", Decimal::ZERO, Decimal::ZERO),
         OrderType::Limit { price } => ("LIMIT", price.as_decimal(), Decimal::ZERO),
@@ -82,16 +110,16 @@ pub fn build_submit_body(intent: &OrderIntent) -> Result<Value, VenueError> {
 
     let instrument_token = format!("{}:{}", instrument.venue(), instrument.symbol());
     Ok(json!({
-        "quantity": qty.as_decimal().to_string(),
+        "quantity": qty_int,
         "product": "D",
         "validity": validity,
-        "price": price.to_string(),
+        "price": decimal_to_json_number(price, "price")?,
         "tag": client_order_id.chars().take(20).collect::<String>(),
         "instrument_token": instrument_token,
         "order_type": ord_type,
         "transaction_type": tx_type,
         "disclosed_quantity": 0,
-        "trigger_price": trigger.to_string(),
+        "trigger_price": decimal_to_json_number(trigger, "trigger_price")?,
         "is_amo": false,
     }))
 }
@@ -125,6 +153,34 @@ pub fn parse_order_response(
     })
 }
 
+/// Parse an Upstox cancel order JSON response into [`ExecutionEvent`].
+pub fn parse_cancel_response(
+    body: &str,
+    client_order_id: &str,
+) -> Result<ExecutionEvent, VenueError> {
+    let val: Value =
+        serde_json::from_str(body).map_err(|e| VenueError::Parse(format!("upstox cancel: {e}")))?;
+    match val.get("status").and_then(Value::as_str) {
+        Some("success") => Ok(ExecutionEvent::Cancelled {
+            client_order_id: client_order_id.to_string(),
+        }),
+        Some("error") => {
+            let reason = val
+                .pointer("/errors/0/message")
+                .and_then(Value::as_str)
+                .unwrap_or("upstox cancel rejected")
+                .to_string();
+            Err(VenueError::Rejected {
+                venue: "upstox".to_string(),
+                reason,
+            })
+        }
+        _ => Err(VenueError::Parse(
+            "upstox cancel missing or unexpected 'status' field".to_string(),
+        )),
+    }
+}
+
 /// Parse Upstox `GET /v2/portfolio/short-term-positions` response into [`Position`]s.
 pub fn parse_positions_response(body: &str) -> Result<Vec<Position>, VenueError> {
     let val: Value = serde_json::from_str(body)
@@ -153,18 +209,47 @@ pub fn parse_positions_response(body: &str) -> Result<Vec<Position>, VenueError>
             })?;
         let instrument = InstrumentId::try_new(exch, sym)
             .map_err(|e| VenueError::Parse(format!("upstox position symbol: {e}")))?;
-        let mut pos = Position::new(instrument, Currency::INR, Decimal::ONE);
-        if let Some(avg_val) = row.get("average_price") {
+        let multiplier = match row.get("multiplier").filter(|v| !v.is_null()) {
+            Some(v) => {
+                let m = parse_decimal_value(v, "multiplier")?;
+                if m <= Decimal::ZERO {
+                    return Err(VenueError::Parse(format!(
+                        "upstox position multiplier must be positive, got {m}"
+                    )));
+                }
+                m
+            }
+            None => Decimal::ONE,
+        };
+        let mut pos = Position::new(instrument, Currency::INR, multiplier);
+        let mut resolved_price = None;
+        if let Some(avg_val) = row.get("average_price").filter(|v| !v.is_null()) {
             let d = parse_decimal_value(avg_val, "average_price")?;
             if d > Decimal::ZERO {
-                let unit_cost = parse_price_value(avg_val, "average_price")?;
-                pos.lots.push(Lot {
-                    qty: Qty::new(qty),
-                    unit_cost,
-                    fee: Decimal::ZERO,
-                    opened_ts_ns: ts_ns,
-                });
+                resolved_price = Some((avg_val, "average_price"));
             }
+        }
+        if resolved_price.is_none() {
+            let fallback_field = if qty > Decimal::ZERO {
+                "buy_price"
+            } else {
+                "sell_price"
+            };
+            if let Some(fb_val) = row.get(fallback_field).filter(|v| !v.is_null()) {
+                let d = parse_decimal_value(fb_val, fallback_field)?;
+                if d > Decimal::ZERO {
+                    resolved_price = Some((fb_val, fallback_field));
+                }
+            }
+        }
+        if let Some((px_val, field)) = resolved_price {
+            let unit_cost = parse_price_value(px_val, field)?;
+            pos.lots.push(Lot {
+                qty: Qty::new(qty),
+                unit_cost,
+                fee: Decimal::ZERO,
+                opened_ts_ns: ts_ns,
+            });
         }
         out.push(pos);
     }
@@ -260,10 +345,8 @@ impl ExecutionVenue for UpstoxVenue {
             .send()
             .await
             .map_err(|e| map_reqwest_error(self.id(), e))?;
-        let _ = read_checked_body(self.id(), resp).await?;
-        Ok(ExecutionEvent::Cancelled {
-            client_order_id: client_order_id.to_string(),
-        })
+        let body = read_checked_body(self.id(), resp).await?;
+        parse_cancel_response(&body, client_order_id)
     }
 
     async fn positions(&self) -> Result<Vec<Position>, VenueError> {

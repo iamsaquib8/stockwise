@@ -20,9 +20,11 @@ pub const BAR_RECORD_LEN: usize = 56;
 
 /// Fixed payload record width in bytes for [`SegmentKind::Ticks`].
 ///
-/// Layout (little-endian): `ts_ns: i64`, `bid_m: i64`, `ask_m: i64`, `last_m: i64`, `size_m: i64`.
-/// A value of `0` encodes absence for `bid_m`, `ask_m`, or `last_m`.
-pub const TICK_RECORD_LEN: usize = 40;
+/// Layout (little-endian): `ts_ns: i64`, `bid_m: i64`, `ask_m: i64`, `last_m: i64`,
+/// `size_m: i64`, `session: u8` (`0` = Regular, `1` = PreMarket, `2` = PostMarket,
+/// `3` = Closed), `pad: [u8; 7]`.
+/// A value of `0` encodes absence for `bid_m` or `ask_m`.
+pub const TICK_RECORD_LEN: usize = 48;
 
 /// Fixed payload record width in bytes for [`SegmentKind::BookL2`].
 ///
@@ -355,6 +357,8 @@ pub fn write_ticks_segment(
         payload.extend_from_slice(&ask_m.to_le_bytes());
         payload.extend_from_slice(&last_m.to_le_bytes());
         payload.extend_from_slice(&size_m.to_le_bytes());
+        payload.push(encode_session_state(tick.session));
+        payload.extend_from_slice(&[0_u8; 7]);
     }
 
     let checksum = crc32(&payload);
@@ -391,6 +395,8 @@ pub fn read_ticks_segment(path: &Path, instrument: &InstrumentId) -> Result<Vec<
         let ask_m = read_i64_le(&chunk[16..24])?;
         let last_m = read_i64_le(&chunk[24..32])?;
         let size_m = read_i64_le(&chunk[32..40])?;
+        let session = decode_session_state(chunk[40])?;
+        // bytes 41..48 are reserved zero padding
 
         let bid = if bid_m == 0 {
             None
@@ -412,7 +418,7 @@ pub fn read_ticks_segment(path: &Path, instrument: &InstrumentId) -> Result<Vec<
             size,
             bid,
             ask,
-            session: SessionState::Regular,
+            session,
         };
         tick.validate_l1()?;
         ticks.push(tick);
@@ -532,6 +538,29 @@ pub fn verify_segment_file(path: &Path) -> Result<(SwvHeader, u64), VaultError> 
         });
     }
     Ok((header, final_total))
+}
+
+fn encode_session_state(session: SessionState) -> u8 {
+    match session {
+        SessionState::Regular => 0,
+        SessionState::PreMarket => 1,
+        SessionState::PostMarket => 2,
+        SessionState::Closed => 3,
+    }
+}
+
+fn decode_session_state(code: u8) -> Result<SessionState, VaultError> {
+    match code {
+        0 => Ok(SessionState::Regular),
+        1 => Ok(SessionState::PreMarket),
+        2 => Ok(SessionState::PostMarket),
+        3 => Ok(SessionState::Closed),
+        other => Err(VaultError::InvalidRecord {
+            reason: format!(
+                "invalid tick session state {other}: expected 0 (Regular), 1 (PreMarket), 2 (PostMarket), or 3 (Closed)"
+            ),
+        }),
+    }
 }
 
 pub(crate) fn ensure_bar_kind(kind: SegmentKind) -> Result<(), VaultError> {
@@ -874,6 +903,56 @@ mod tests {
         let (decoded_hdr, decoded_recs) = read_book_l2_segment(&book_path).unwrap();
         assert_eq!(decoded_hdr, b_hdr);
         assert_eq!(decoded_recs, records);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ticks_preserve_all_session_states_and_reject_invalid_code() {
+        let dir = temp_dir("sessions");
+        let id: InstrumentId = "NSE:RELIANCE".parse().unwrap();
+        let sessions = [
+            SessionState::Regular,
+            SessionState::PreMarket,
+            SessionState::PostMarket,
+            SessionState::Closed,
+        ];
+        assert_eq!(encode_session_state(SessionState::Regular), 0);
+        assert_eq!(encode_session_state(SessionState::PreMarket), 1);
+        assert_eq!(encode_session_state(SessionState::PostMarket), 2);
+        assert_eq!(encode_session_state(SessionState::Closed), 3);
+
+        let ticks: Vec<Tick> = sessions
+            .iter()
+            .enumerate()
+            .map(|(idx, &session)| Tick {
+                instrument: id.clone(),
+                ts_ns: 10_000 + idx as i64,
+                last: Price::try_new(dec!(2500.25)).unwrap(),
+                size: Qty::new(dec!(10)),
+                bid: Some(Price::try_new(dec!(2500.00)).unwrap()),
+                ask: Some(Price::try_new(dec!(2500.50)).unwrap()),
+                session,
+            })
+            .collect();
+
+        let path = dir.join("sessions.swv");
+        let (_hdr, byte_len) = write_ticks_segment(&path, 2, 0, &ticks).unwrap();
+        assert_eq!(byte_len, (SWV_HEADER_LEN + 4 * TICK_RECORD_LEN) as u64);
+        let decoded = read_ticks_segment(&path, &id).unwrap();
+        assert_eq!(decoded, ticks);
+
+        // Corrupt session byte with invalid code and recompute header CRC32
+        let mut raw = fs::read(&path).unwrap();
+        raw[SWV_HEADER_LEN + 40] = 9;
+        let new_crc = crc32(&raw[SWV_HEADER_LEN..]);
+        raw[16..20].copy_from_slice(&new_crc.to_le_bytes());
+        let bad_path = dir.join("bad_session.swv");
+        fs::write(&bad_path, &raw).unwrap();
+        assert!(matches!(
+            read_ticks_segment(&bad_path, &id),
+            Err(VaultError::InvalidRecord { .. })
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

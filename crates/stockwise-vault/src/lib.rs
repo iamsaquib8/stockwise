@@ -130,6 +130,17 @@ pub enum VaultError {
         actual: u32,
     },
 
+    /// Segment header decimal scale differed from the scale recorded in the catalog.
+    #[error("SWV {field} scale mismatch: expected {expected}, got {actual}")]
+    ScaleMismatch {
+        /// Header field name (`"price_scale"` or `"qty_scale"`).
+        field: &'static str,
+        /// Scale recorded in the catalog metadata.
+        expected: u8,
+        /// Scale found in the segment header.
+        actual: u8,
+    },
+
     /// Scaling a `Decimal` value to an `i64` mantissa overflowed.
     #[error("integer overflow converting {field} value {value} at scale {scale}")]
     Overflow {

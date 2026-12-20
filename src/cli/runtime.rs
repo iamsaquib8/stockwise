@@ -191,10 +191,19 @@ fn make_client_order_id(prefix: &str) -> String {
     format!("{prefix}-{ns}")
 }
 
-fn statusbar_cache_path() -> PathBuf {
+fn statusbar_cache_path(symbols: &[String]) -> PathBuf {
+    let mut key: Vec<String> = symbols.iter().map(|s| s.to_ascii_uppercase()).collect();
+    key.sort();
+    // FNV-1a 64-bit hash keeps cache paths short, safe, and keyed by the exact symbol set.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.join(",").bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let name = format!("statusbar-{hash:016x}.txt");
     dirs::cache_dir()
-        .map(|d| d.join("stockwise").join("statusbar.txt"))
-        .unwrap_or_else(|| PathBuf::from(".stockwise-statusbar.txt"))
+        .map(|d| d.join("stockwise").join(&name))
+        .unwrap_or_else(|| PathBuf::from(format!(".stockwise-{name}")))
 }
 
 /// Execute `stockwise watch [SYMBOLS...] [--stream]`.
@@ -209,6 +218,7 @@ pub async fn run_watch(
     let router = KeylessRouter::new().context("failed to initialize keyless feed router")?;
     let interval = Duration::from_millis(cfg.refresh_ms.max(250));
 
+    let mut first_csv_batch = true;
     loop {
         let mut rows = Vec::with_capacity(ids.len());
         let mut errors = Vec::new();
@@ -230,7 +240,8 @@ pub async fn run_watch(
                 Err(err) => errors.push(format!("{id}: {err}")),
             }
         }
-        emit_quotes(format, &rows, &errors)?;
+        emit_quotes(format, &rows, &errors, first_csv_batch)?;
+        first_csv_batch = false;
         if !stream {
             if rows.is_empty() && !errors.is_empty() {
                 bail!("all quotes failed: {}", errors.join("; "));
@@ -244,13 +255,20 @@ pub async fn run_watch(
     }
 }
 
-fn emit_quotes(format: OutputFormat, rows: &[QuoteRow], errors: &[String]) -> Result<()> {
+fn emit_quotes(
+    format: OutputFormat,
+    rows: &[QuoteRow],
+    errors: &[String],
+    include_csv_header: bool,
+) -> Result<()> {
     match format {
         OutputFormat::Json => {
             println!("{}", serde_json::to_string_pretty(rows)?);
         }
         OutputFormat::Csv => {
-            println!("symbol,venue,last,bid,ask,spread,size,ts_ns");
+            if include_csv_header {
+                println!("symbol,venue,last,bid,ask,spread,size,ts_ns");
+            }
             for r in rows {
                 println!(
                     "{},{},{},{},{},{},{},{}",
@@ -289,9 +307,10 @@ fn emit_quotes(format: OutputFormat, rows: &[QuoteRow], errors: &[String]) -> Re
     Ok(())
 }
 
-/// Execute `stockwise statusbar` (cached `<5ms` fast path if fresh within 5s).
+/// Execute `stockwise statusbar` (cached `<5ms` fast path keyed by requested symbols, fresh 5s).
 pub async fn run_statusbar(symbols: &[String], format: OutputFormat) -> Result<()> {
-    let cache = statusbar_cache_path();
+    let list = default_symbols_or_fallback(symbols);
+    let cache = statusbar_cache_path(&list);
     if format == OutputFormat::Human
         && let Ok(meta) = std::fs::metadata(&cache)
         && let Ok(modified) = meta.modified()
@@ -302,7 +321,6 @@ pub async fn run_statusbar(symbols: &[String], format: OutputFormat) -> Result<(
         return Ok(());
     }
 
-    let list = default_symbols_or_fallback(symbols);
     let ids = parse_ids(&list)?;
     let router = KeylessRouter::new().context("failed to initialize keyless feed router")?;
     let mut parts = Vec::new();
@@ -334,7 +352,7 @@ pub async fn run_statusbar(symbols: &[String], format: OutputFormat) -> Result<(
 
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&rows)?),
-        OutputFormat::Csv => emit_quotes(OutputFormat::Csv, &rows, &[])?,
+        OutputFormat::Csv => emit_quotes(OutputFormat::Csv, &rows, &[], true)?,
         OutputFormat::Human => print!("{line}"),
     }
     Ok(())
@@ -392,10 +410,16 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             let secs = duration_secs.unwrap_or(10);
             let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
             let mut collected: BTreeMap<InstrumentId, Vec<_>> = BTreeMap::new();
+            let mut errors = Vec::new();
             loop {
                 for id in &ids {
-                    if let Ok(tick) = router.fetch_quote(id).await {
-                        collected.entry(id.clone()).or_default().push(tick);
+                    match router.fetch_quote(id).await {
+                        Ok(tick) => collected.entry(id.clone()).or_default().push(tick),
+                        Err(e) => {
+                            if errors.len() < 10 {
+                                errors.push(format!("{id}: {e}"));
+                            }
+                        }
                     }
                 }
                 if tokio::time::Instant::now() >= deadline {
@@ -405,6 +429,9 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
                     _ = tokio::signal::ctrl_c() => break,
                     _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                 }
+            }
+            if collected.is_empty() && !errors.is_empty() {
+                bail!("vault record failed on all feeds: {}", errors.join("; "));
             }
             let mut all_written = Vec::new();
             let mut total_ticks = 0usize;
@@ -435,7 +462,7 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
                 .map(|s| s.parse::<InstrumentId>())
                 .transpose()
                 .context("invalid symbol filter")?;
-            let results = vault.verify_all(filter.as_ref());
+            let results = vault.verify_all(filter.as_ref())?;
             emit_verify(format, &results)?;
             let failed = results.iter().filter(|r| !r.ok).count();
             if failed > 0 {
@@ -549,29 +576,40 @@ pub async fn run_backtest(
     strategy_spec: &str,
     symbols: &[String],
     walkforward: bool,
+    cpcv: bool,
     monte_carlo: Option<u32>,
     format: OutputFormat,
 ) -> Result<()> {
+    if cpcv {
+        bail!(
+            "`--cpcv` requires a multi-trial parameter sweep (Phase 5 optimizer); run without `--cpcv` or use `--walkforward` / `--monte-carlo`"
+        );
+    }
     let list = default_symbols_or_fallback(symbols);
-    let sym = &list[0];
-    let id: InstrumentId = sym
-        .parse()
-        .with_context(|| format!("invalid symbol `{sym}`"))?;
+    let ids = parse_ids(&list)?;
 
     let vault = Vault::open(&Vault::default_dir())?;
-    let mut bars = vault.read_bars(&id, SegmentKind::Bars1d, i64::MIN, i64::MAX)?;
-    if bars.is_empty() {
-        let router = KeylessRouter::new()?;
-        bars = router
-            .fetch_bars(&id, "1d", 500)
-            .await
-            .with_context(|| format!("no local vault bars and failed to fetch {id}"))?;
-        let _ = vault.write_bars(&id, SegmentKind::Bars1d, &bars);
+    let mut events = Vec::new();
+    let mut total_bars = 0usize;
+    for id in &ids {
+        let mut bars = vault.read_bars(id, SegmentKind::Bars1d, i64::MIN, i64::MAX)?;
+        if bars.is_empty() {
+            let router = KeylessRouter::new()?;
+            bars = router
+                .fetch_bars(id, "1d", 500)
+                .await
+                .with_context(|| format!("no local vault bars and failed to fetch {id}"))?;
+            let _ = vault.write_bars(id, SegmentKind::Bars1d, &bars);
+        }
+        if bars.len() < 5 {
+            bail!("insufficient bars for backtest on {id}: got {}", bars.len());
+        }
+        total_bars += bars.len();
+        events.extend(bars.into_iter().map(MarketEvent::Bar));
     }
-    if bars.len() < 5 {
-        bail!("insufficient bars for backtest on {id}: got {}", bars.len());
-    }
-    let events: Vec<MarketEvent> = bars.iter().cloned().map(MarketEvent::Bar).collect();
+    // Merge all requested symbol streams deterministically by (open_ts_ns, instrument).
+    events.sort_by_key(|e| (e.ts_ns(), e.instrument().to_string()));
+    let id = ids[0].clone();
     let replay_cfg = ReplayConfig {
         initial_cash: Money::new(DEFAULT_PAPER_CASH, cfg.currency),
         cost_model: cost_model_for(&id),
@@ -584,7 +622,13 @@ pub async fn run_backtest(
     let result = run_replay(strat.as_mut(), &events, &replay_cfg)
         .with_context(|| format!("backtest replay failed for `{strategy_spec}`"))?;
 
-    let wf = if walkforward && events.len() >= 40 {
+    let wf = if walkforward {
+        if events.len() < 40 {
+            bail!(
+                "`--walkforward` requires at least 40 bars across selected symbols; got {}",
+                events.len()
+            );
+        }
         let train = (events.len() / 2).max(20);
         let test = (events.len() / 5).max(10);
         let spec_owned = strategy_spec.to_string();
@@ -608,21 +652,21 @@ pub async fn run_backtest(
             .equity_curve
             .windows(2)
             .filter_map(|w| {
-                let prev = w[0].1.to_string().parse::<f64>().ok()?;
-                let curr = w[1].1.to_string().parse::<f64>().ok()?;
-                if prev > 0.0 {
-                    Some((curr - prev) / prev)
-                } else {
-                    None
+                let prev = w[0].1;
+                if prev <= Decimal::ZERO {
+                    return None;
                 }
+                let diff = w[1].1.checked_sub(prev)?;
+                let ratio = diff.checked_div(prev)?;
+                ratio.to_string().parse::<f64>().ok()
             })
             .collect();
         monte_carlo_bootstrap(&rets, iters as usize, 42)
     });
 
     let report = BacktestOutput {
-        symbol: id.to_string(),
-        bars: bars.len(),
+        symbol: list.join(","),
+        bars: total_bars,
         result,
         walk_forward: wf,
         monte_carlo: mc,
@@ -632,10 +676,10 @@ pub async fn run_backtest(
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
         OutputFormat::Csv => {
             println!(
-                "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees"
+                "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct"
             );
             println!(
-                "{},{},{},{},{:.4},{:.4},{},{},{},{}",
+                "{},{},{},{},{:.4},{:.4},{},{},{},{},{},{},{},{},{}",
                 csv_escape(&report.symbol),
                 csv_escape(&report.result.strategy),
                 report.bars,
@@ -653,7 +697,32 @@ pub async fn run_backtest(
                     .win_rate
                     .map(|v| format!("{v:.4}"))
                     .unwrap_or_default(),
-                report.result.total_fees
+                report.result.total_fees,
+                report
+                    .walk_forward
+                    .as_ref()
+                    .map(|w| w.folds.len().to_string())
+                    .unwrap_or_default(),
+                report
+                    .walk_forward
+                    .as_ref()
+                    .map(|w| format!("{:.4}", w.avg_oos_return_pct))
+                    .unwrap_or_default(),
+                report
+                    .monte_carlo
+                    .as_ref()
+                    .map(|m| format!("{:.4}", m.return_p5_pct))
+                    .unwrap_or_default(),
+                report
+                    .monte_carlo
+                    .as_ref()
+                    .map(|m| format!("{:.4}", m.return_p50_pct))
+                    .unwrap_or_default(),
+                report
+                    .monte_carlo
+                    .as_ref()
+                    .map(|m| format!("{:.4}", m.return_p95_pct))
+                    .unwrap_or_default(),
             );
         }
         OutputFormat::Human => {
@@ -766,18 +835,38 @@ pub async fn run_paper_order(
         &cost_model_for(&id),
         &cfg.risk,
     )?;
-    emit_execution_event(format, &event)
+    emit_execution_event(format, &event, true)?;
+    if let ExecutionEvent::Rejected {
+        client_order_id,
+        reason,
+    } = event
+    {
+        bail!("order {client_order_id} rejected: {reason}");
+    }
+    Ok(())
 }
 
 pub fn run_paper_cancel(cfg: &WorkspaceConfig, order_id: &str, format: OutputFormat) -> Result<()> {
     let mut paper = open_paper_backplane(cfg.currency)?;
     let event = paper.cancel_order(order_id)?;
-    emit_execution_event(format, &event)
+    emit_execution_event(format, &event, true)?;
+    if let ExecutionEvent::Rejected {
+        client_order_id,
+        reason,
+    } = event
+    {
+        bail!("cancel {client_order_id} rejected: {reason}");
+    }
+    Ok(())
 }
 
-pub fn run_paper_status(cfg: &WorkspaceConfig, format: OutputFormat) -> Result<()> {
+pub fn run_paper_status(
+    cfg: &WorkspaceConfig,
+    order_id: Option<&str>,
+    format: OutputFormat,
+) -> Result<()> {
     let paper = open_paper_backplane(cfg.currency)?;
-    let fills = paper.recent_fills(25)?;
+    let fills = paper.recent_fills_filtered(order_id, 25)?;
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&fills)?),
         OutputFormat::Csv => {
@@ -869,11 +958,17 @@ pub fn run_paper_positions(cfg: &WorkspaceConfig, format: OutputFormat) -> Resul
     Ok(())
 }
 
-fn emit_execution_event(format: OutputFormat, event: &ExecutionEvent) -> Result<()> {
+fn emit_execution_event(
+    format: OutputFormat,
+    event: &ExecutionEvent,
+    include_csv_header: bool,
+) -> Result<()> {
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(event)?),
         OutputFormat::Csv => {
-            println!("event");
+            if include_csv_header {
+                println!("event");
+            }
             println!("{}", csv_escape(&format!("{event:?}")));
         }
         OutputFormat::Human => match event {
@@ -939,7 +1034,9 @@ pub async fn run_live_or_paper(
     }
 
     let mut paper = open_paper_backplane(cfg.currency)?;
+    let run_prefix = make_client_order_id("run");
     let mut seq = 0u64;
+    let mut first_csv_exec = true;
     let mut last_prices = BTreeMap::new();
     eprintln!(
         "running strategy `{}` in PAPER mode on {} (Ctrl+C to stop)...",
@@ -959,16 +1056,35 @@ pub async fn run_live_or_paper(
                     strat.on_event(&env, &ctx)
                 };
                 for intent in intents {
+                    let namespaced = match intent {
+                        OrderIntent::Submit {
+                            client_order_id,
+                            instrument,
+                            side,
+                            qty,
+                            order_type,
+                            tif,
+                        } => OrderIntent::Submit {
+                            client_order_id: format!("{run_prefix}-{client_order_id}"),
+                            instrument,
+                            side,
+                            qty,
+                            order_type,
+                            tif,
+                        },
+                        other => other,
+                    };
                     let ref_px = last_prices[id];
                     match paper.execute_order(
-                        &intent,
+                        &namespaced,
                         ref_px,
                         cfg.currency,
                         &cost_model_for(id),
                         &cfg.risk,
                     ) {
                         Ok(exec) => {
-                            emit_execution_event(format, &exec)?;
+                            emit_execution_event(format, &exec, first_csv_exec)?;
+                            first_csv_exec = false;
                             let exec_env = EventEnvelope::new(
                                 MonotonicSeq(seq),
                                 clock.now_ns(),
@@ -1013,6 +1129,13 @@ pub fn run_venue_login(venue_id: &str) -> Result<()> {
         bail!("no credentials provided on stdin");
     }
     serde_json::from_str::<serde_json::Value>(trimmed).context("credentials must be valid JSON")?;
+    // Validate venue-specific credential schema offline before overwriting OS keyring.
+    if meta.supports_execution {
+        let mem = stockwise_venues::MemoryKeyring::new();
+        mem.set(&venue_account_key(&id), trimmed)?;
+        open_execution_venue(&id, &mem, meta.supports_paper)
+            .with_context(|| format!("invalid credential schema for venue `{id}`"))?;
+    }
     let kr = OsKeyring;
     kr.available().context("OS keyring unavailable")?;
     kr.set(&venue_account_key(&id), trimmed)
@@ -1043,11 +1166,17 @@ pub async fn run_venue_test(venue_id: &str, format: OutputFormat) -> Result<()> 
         }
         other => {
             let kr = OsKeyring;
-            match open_execution_venue(other, &kr, true) {
-                Ok(v) => (
-                    true,
-                    format!("credentials valid and `{}` initialized", v.id()),
-                ),
+            let supports_paper = build_venue_catalog()
+                .iter()
+                .any(|m| m.id == other && m.supports_paper);
+            match open_execution_venue(other, &kr, supports_paper) {
+                Ok(v) => match v.balances().await {
+                    Ok(b) => (
+                        true,
+                        format!("authenticated `{}` ({} balance row(s))", v.id(), b.len()),
+                    ),
+                    Err(e) => (false, format!("auth check failed for `{}`: {e}", v.id())),
+                },
                 Err(e) => (false, format!("{e}")),
             }
         }

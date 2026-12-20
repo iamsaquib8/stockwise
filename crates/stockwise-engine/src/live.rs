@@ -57,7 +57,7 @@ pub struct LiveBackplane<R: LiveOrderRouter> {
     confirmation: LiveConfirmation,
     risk_gate: RiskGate,
     ledger: PortfolioLedger,
-    open_orders: BTreeMap<String, InstrumentId>,
+    open_orders: BTreeMap<String, (InstrumentId, Decimal)>,
 }
 
 impl<R: LiveOrderRouter> LiveBackplane<R> {
@@ -149,22 +149,87 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
         }
 
         let exec = self.router.submit(intent).await?;
-        match &exec {
-            ExecutionEvent::Accepted {
-                client_order_id, ..
-            } => {
-                self.open_orders
-                    .insert(client_order_id.clone(), intent.instrument().clone());
+        match (intent, &exec) {
+            (
+                OrderIntent::Submit {
+                    instrument, qty, ..
+                },
+                ExecutionEvent::Accepted {
+                    client_order_id, ..
+                },
+            ) => {
+                self.open_orders.insert(
+                    client_order_id.clone(),
+                    (instrument.clone(), qty.as_decimal()),
+                );
             }
-            ExecutionEvent::Filled(fill) => {
-                self.open_orders.remove(&fill.client_order_id);
+            (OrderIntent::Submit { qty, .. }, ExecutionEvent::Filled(fill)) => {
+                let prev_rem = self
+                    .open_orders
+                    .get(&fill.client_order_id)
+                    .map_or(qty.as_decimal(), |(_, rem)| *rem);
+                let next_rem = prev_rem
+                    .checked_sub(fill.fill_qty.as_decimal())
+                    .unwrap_or(Decimal::ZERO);
+                if next_rem > Decimal::ZERO {
+                    self.open_orders.insert(
+                        fill.client_order_id.clone(),
+                        (fill.instrument.clone(), next_rem),
+                    );
+                } else {
+                    self.open_orders.remove(&fill.client_order_id);
+                }
                 self.ledger.apply_fill(fill, currency, multiplier)?;
             }
-            ExecutionEvent::Cancelled { client_order_id }
-            | ExecutionEvent::Rejected {
-                client_order_id, ..
-            } => {
+            (
+                OrderIntent::Submit { .. },
+                ExecutionEvent::Cancelled { client_order_id }
+                | ExecutionEvent::Rejected {
+                    client_order_id, ..
+                },
+            ) => {
                 self.open_orders.remove(client_order_id);
+            }
+            (
+                OrderIntent::Amend { new_qty, .. },
+                ExecutionEvent::Accepted {
+                    client_order_id, ..
+                },
+            ) => {
+                if let Some(q) = new_qty
+                    && let Some((_, rem)) = self.open_orders.get_mut(client_order_id)
+                {
+                    *rem = q.as_decimal();
+                }
+            }
+            (OrderIntent::Cancel { .. }, ExecutionEvent::Accepted { .. }) => {
+                // Keep existing open order tracked until venue confirms cancellation.
+            }
+            (
+                OrderIntent::Cancel { .. } | OrderIntent::Amend { .. },
+                ExecutionEvent::Filled(fill),
+            ) => {
+                if let Some((_, rem)) = self.open_orders.get_mut(&fill.client_order_id) {
+                    *rem = rem
+                        .checked_sub(fill.fill_qty.as_decimal())
+                        .unwrap_or(Decimal::ZERO);
+                    if *rem <= Decimal::ZERO {
+                        self.open_orders.remove(&fill.client_order_id);
+                    }
+                }
+                self.ledger.apply_fill(fill, currency, multiplier)?;
+            }
+            (
+                OrderIntent::Cancel { .. } | OrderIntent::Amend { .. },
+                ExecutionEvent::Cancelled { client_order_id },
+            ) => {
+                self.open_orders.remove(client_order_id);
+            }
+            (
+                OrderIntent::Cancel { .. } | OrderIntent::Amend { .. },
+                ExecutionEvent::Rejected { .. },
+            ) => {
+                // Rejected cancel/amend leaves the original order open at the venue.
             }
         }
         Ok(exec)
@@ -192,20 +257,41 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
     }
 
     /// Arm the kill switch and send cancellation requests for every tracked open order.
+    ///
+    /// Continues sweeping all remaining open orders even when individual cancellations fail,
+    /// returning an error summarizing every failed cancellation.
     pub async fn emergency_cancel_all(&mut self) -> Result<Vec<ExecutionEvent>, EngineError> {
         self.risk_gate.set_kill_switch(true);
         let pending: Vec<(String, InstrumentId)> = self
             .open_orders
             .iter()
-            .map(|(cid, inst)| (cid.clone(), inst.clone()))
+            .map(|(cid, (inst, _))| (cid.clone(), inst.clone()))
             .collect();
         let mut results = Vec::with_capacity(pending.len());
+        let mut errors = Vec::new();
         for (cid, inst) in pending {
-            let ev = self.router.cancel(&cid, &inst).await?;
-            self.open_orders.remove(&cid);
-            results.push(ev);
+            match self.router.cancel(&cid, &inst).await {
+                Ok(ev) => {
+                    if matches!(ev, ExecutionEvent::Cancelled { .. }) {
+                        self.open_orders.remove(&cid);
+                    }
+                    results.push(ev);
+                }
+                Err(err) => {
+                    errors.push(format!("{cid}: {err}"));
+                }
+            }
         }
-        Ok(results)
+        if errors.is_empty() {
+            Ok(results)
+        } else {
+            Err(EngineError::VenueError(format!(
+                "emergency_cancel_all failed for {} of {} order(s): {}",
+                errors.len(),
+                results.len() + errors.len(),
+                errors.join("; ")
+            )))
+        }
     }
 }
 
@@ -424,5 +510,206 @@ mod tests {
         assert_eq!(live2.open_order_count(), 0);
         assert!(live2.risk_gate().limits().kill_switch_armed);
         assert_eq!(*accept_router.cancelled.lock().unwrap(), vec!["l-lim"]);
+    }
+
+    #[test]
+    fn live_backplane_tracks_partial_fills_and_keeps_orders_on_rejected_cancel_or_amend() {
+        #[derive(Clone, Default)]
+        struct ScriptedRouter {
+            next_submit: Arc<Mutex<Option<ExecutionEvent>>>,
+            cancel_result: Arc<Mutex<Option<Result<ExecutionEvent, EngineError>>>>,
+            cancelled: Arc<Mutex<Vec<String>>>,
+            fail_cancel_id: Option<String>,
+        }
+
+        #[async_trait]
+        impl LiveOrderRouter for ScriptedRouter {
+            fn venue_id(&self) -> &str {
+                "scripted-live"
+            }
+
+            async fn submit(&self, intent: &OrderIntent) -> Result<ExecutionEvent, EngineError> {
+                Ok(self
+                    .next_submit
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap_or(ExecutionEvent::Accepted {
+                        client_order_id: intent.client_order_id().to_string(),
+                        venue_order_id: "sv-1".into(),
+                    }))
+            }
+
+            async fn cancel(
+                &self,
+                client_order_id: &str,
+                _instrument: &InstrumentId,
+            ) -> Result<ExecutionEvent, EngineError> {
+                self.cancelled
+                    .lock()
+                    .unwrap()
+                    .push(client_order_id.to_string());
+                if self.fail_cancel_id.as_deref() == Some(client_order_id) {
+                    return Err(EngineError::VenueError("network timeout".into()));
+                }
+                if let Some(res) = self.cancel_result.lock().unwrap().take() {
+                    return res;
+                }
+                Ok(ExecutionEvent::Cancelled {
+                    client_order_id: client_order_id.to_string(),
+                })
+            }
+
+            async fn positions(&self) -> Result<Vec<Position>, EngineError> {
+                Ok(Vec::new())
+            }
+
+            async fn balances(&self) -> Result<Vec<Money>, EngineError> {
+                Ok(vec![Money::new(dec!(50000), Currency::USD)])
+            }
+        }
+
+        let conf = LiveConfirmation {
+            live: true,
+            yes_live: true,
+        };
+        let inst: InstrumentId = "ALPACA:AAPL".parse().unwrap();
+        let px = Price::try_new(dec!(100)).unwrap();
+
+        // 1. Partial fills keep order open until remaining <= 0.
+        let router = ScriptedRouter::default();
+        let mut live = LiveBackplane::new(router.clone(), conf, base_limits()).unwrap();
+        block_on_simple(live.reconcile_balances()).unwrap();
+        let submit = OrderIntent::Submit {
+            client_order_id: "p-1".into(),
+            instrument: inst.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(10)),
+            order_type: OrderType::Limit { price: px },
+            tif: TimeInForce::Gtc,
+        };
+        *router.next_submit.lock().unwrap() = Some(ExecutionEvent::Filled(Fill {
+            client_order_id: "p-1".into(),
+            venue_order_id: "sv-1".into(),
+            instrument: inst.clone(),
+            side: Side::Buy,
+            fill_price: px,
+            fill_qty: Qty::new(dec!(4)),
+            fee: Money::zero(Currency::USD),
+            ts_ns: 1,
+        }));
+        block_on_simple(live.submit_order(
+            &submit,
+            Some(px),
+            Currency::USD,
+            dec!(1),
+            &BTreeMap::new(),
+            1,
+        ))
+        .unwrap();
+        assert_eq!(live.open_order_count(), 1);
+        assert_eq!(live.open_orders.get("p-1").unwrap().1, dec!(6));
+
+        // 2. Rejected cancel and rejected amend keep the order tracked.
+        let cancel_intent = OrderIntent::Cancel {
+            client_order_id: "p-1".into(),
+            instrument: inst.clone(),
+        };
+        *router.next_submit.lock().unwrap() = Some(ExecutionEvent::Rejected {
+            client_order_id: "p-1".into(),
+            reason: "too late to cancel".into(),
+        });
+        block_on_simple(live.submit_order(
+            &cancel_intent,
+            Some(px),
+            Currency::USD,
+            dec!(1),
+            &BTreeMap::new(),
+            2,
+        ))
+        .unwrap();
+        assert_eq!(live.open_order_count(), 1);
+
+        let amend_intent = OrderIntent::Amend {
+            client_order_id: "p-1".into(),
+            instrument: inst.clone(),
+            new_qty: Some(Qty::new(dec!(8))),
+            new_limit: None,
+        };
+        *router.next_submit.lock().unwrap() = Some(ExecutionEvent::Rejected {
+            client_order_id: "p-1".into(),
+            reason: "amend rejected".into(),
+        });
+        block_on_simple(live.submit_order(
+            &amend_intent,
+            Some(px),
+            Currency::USD,
+            dec!(1),
+            &BTreeMap::new(),
+            3,
+        ))
+        .unwrap();
+        assert_eq!(live.open_order_count(), 1);
+        assert_eq!(live.open_orders.get("p-1").unwrap().1, dec!(6));
+
+        // Remaining fill closes out the tracked open order.
+        *router.next_submit.lock().unwrap() = Some(ExecutionEvent::Filled(Fill {
+            client_order_id: "p-1".into(),
+            venue_order_id: "sv-1".into(),
+            instrument: inst.clone(),
+            side: Side::Buy,
+            fill_price: px,
+            fill_qty: Qty::new(dec!(6)),
+            fee: Money::zero(Currency::USD),
+            ts_ns: 4,
+        }));
+        block_on_simple(live.submit_order(
+            &submit,
+            Some(px),
+            Currency::USD,
+            dec!(1),
+            &BTreeMap::new(),
+            4,
+        ))
+        .unwrap();
+        assert_eq!(live.open_order_count(), 0);
+
+        // 3. emergency_cancel_all sweeps every remaining order even when one fails.
+        let sweep_router = ScriptedRouter {
+            fail_cancel_id: Some("a-fail".into()),
+            ..ScriptedRouter::default()
+        };
+        let mut live_sweep = LiveBackplane::new(sweep_router.clone(), conf, base_limits()).unwrap();
+        block_on_simple(live_sweep.reconcile_balances()).unwrap();
+        for cid in ["a-fail", "b-ok", "c-ok"] {
+            let ord = OrderIntent::Submit {
+                client_order_id: cid.into(),
+                instrument: inst.clone(),
+                side: Side::Buy,
+                qty: Qty::new(dec!(2)),
+                order_type: OrderType::Limit { price: px },
+                tif: TimeInForce::Gtc,
+            };
+            block_on_simple(live_sweep.submit_order(
+                &ord,
+                Some(px),
+                Currency::USD,
+                dec!(1),
+                &BTreeMap::new(),
+                10,
+            ))
+            .unwrap();
+        }
+        assert_eq!(live_sweep.open_order_count(), 3);
+        let err = block_on_simple(live_sweep.emergency_cancel_all()).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("a-fail"), "unexpected error: {msg}");
+        assert!(live_sweep.risk_gate().limits().kill_switch_armed);
+        assert_eq!(
+            *sweep_router.cancelled.lock().unwrap(),
+            vec!["a-fail", "b-ok", "c-ok"]
+        );
+        assert_eq!(live_sweep.open_order_count(), 1);
+        assert!(live_sweep.open_orders.contains_key("a-fail"));
     }
 }

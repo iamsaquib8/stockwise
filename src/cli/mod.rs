@@ -602,7 +602,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
         Some(Command::Backtest {
             strategy,
             walkforward,
-            cpcv: _,
+            cpcv,
             monte_carlo,
             symbols,
         }) => {
@@ -615,6 +615,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 strategy,
                 &watch_list,
                 *walkforward,
+                *cpcv,
                 *monte_carlo,
                 format,
             )
@@ -677,7 +678,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 .await
             }
             OrderCommand::Cancel { order_id } => runtime::run_paper_cancel(&cfg, order_id, format),
-            OrderCommand::Status { order_id: _ } => runtime::run_paper_status(&cfg, format),
+            OrderCommand::Status { order_id } => {
+                runtime::run_paper_status(&cfg, order_id.as_deref(), format)
+            }
             OrderCommand::Positions => runtime::run_paper_positions(&cfg, format),
         },
         Some(Command::Venue { action }) => match action {

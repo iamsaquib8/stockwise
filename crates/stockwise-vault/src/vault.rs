@@ -12,6 +12,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use stockwise_types::{Bar, InstrumentId, Tick, TypesError};
 
@@ -34,6 +35,7 @@ pub struct Vault {
     root: PathBuf,
     segments_dir: PathBuf,
     catalog: Catalog,
+    write_lock: Mutex<()>,
 }
 
 impl Vault {
@@ -49,6 +51,7 @@ impl Vault {
             root: root.to_path_buf(),
             segments_dir,
             catalog,
+            write_lock: Mutex::new(()),
         })
     }
 
@@ -100,15 +103,17 @@ impl Vault {
             partitions.entry(period).or_default().push(bar.clone());
         }
 
+        let _writer = self.lock_writer()?;
         let mut written = Vec::with_capacity(partitions.len());
         let updated_at_ns = now_unix_ns();
         for (period, incoming) in partitions {
             let rel_path = self.relative_segment_path(instrument, kind, &period)?;
             let abs_path = self.resolve_segment_path(&rel_path)?;
+            let existed = abs_path.exists();
 
             // Merge idempotently with any existing monthly segment keyed by open_ts_ns.
             let mut merged_map: BTreeMap<i64, Bar> = BTreeMap::new();
-            if abs_path.exists() {
+            if existed {
                 for existing in read_bars_segment(&abs_path, instrument)? {
                     merged_map.insert(existing.open_ts_ns, existing);
                 }
@@ -142,7 +147,7 @@ impl Vault {
                 byte_len,
                 updated_at_ns,
             };
-            self.catalog.upsert_segment(&meta)?;
+            self.upsert_segment_with_recovery(&meta, &abs_path, existed)?;
             written.push(meta);
         }
         Ok(written)
@@ -200,14 +205,16 @@ impl Vault {
             partitions.entry(period).or_default().push(tick.clone());
         }
 
+        let _writer = self.lock_writer()?;
         let mut written = Vec::with_capacity(partitions.len());
         let updated_at_ns = now_unix_ns();
         for (period, incoming) in partitions {
             let rel_path = self.relative_segment_path(instrument, SegmentKind::Ticks, &period)?;
             let abs_path = self.resolve_segment_path(&rel_path)?;
+            let existed = abs_path.exists();
 
             let mut merged = Vec::new();
-            if abs_path.exists() {
+            if existed {
                 merged.extend(read_ticks_segment(&abs_path, instrument)?);
             }
             merged.extend(incoming);
@@ -218,6 +225,7 @@ impl Vault {
                     t.size.as_decimal(),
                     t.bid.map(|p| p.as_decimal()),
                     t.ask.map(|p| p.as_decimal()),
+                    t.session,
                 )
             });
             merged.dedup();
@@ -243,7 +251,7 @@ impl Vault {
                 byte_len,
                 updated_at_ns,
             };
-            self.catalog.upsert_segment(&meta)?;
+            self.upsert_segment_with_recovery(&meta, &abs_path, existed)?;
             written.push(meta);
         }
         Ok(written)
@@ -278,6 +286,7 @@ impl Vault {
                 t.size.as_decimal(),
                 t.bid.map(|p| p.as_decimal()),
                 t.ask.map(|p| p.as_decimal()),
+                t.session,
             )
         });
         Ok(ticks)
@@ -293,12 +302,12 @@ impl Vault {
 
     /// Verify integrity (path safety, existence, exact length, header metadata match, and CRC32)
     /// for all cataloged segments matching `filter`.
-    #[must_use]
-    pub fn verify_all(&self, filter: Option<&InstrumentId>) -> Vec<VerifyResult> {
-        let Ok(segments) = self.catalog.list_segments(filter) else {
-            return Vec::new();
-        };
-        segments
+    pub fn verify_all(
+        &self,
+        filter: Option<&InstrumentId>,
+    ) -> Result<Vec<VerifyResult>, VaultError> {
+        let segments = self.catalog.list_segments(filter)?;
+        Ok(segments
             .into_iter()
             .map(|segment| {
                 let res = self.verify_one(&segment);
@@ -315,7 +324,7 @@ impl Vault {
                     },
                 }
             })
-            .collect()
+            .collect())
     }
 
     fn verify_one(&self, meta: &SegmentMeta) -> Result<(), VaultError> {
@@ -325,6 +334,20 @@ impl Vault {
             return Err(VaultError::UnexpectedSegmentKind {
                 expected: meta.kind,
                 actual: header.kind,
+            });
+        }
+        if header.price_scale != meta.price_scale {
+            return Err(VaultError::ScaleMismatch {
+                field: "price_scale",
+                expected: meta.price_scale,
+                actual: header.price_scale,
+            });
+        }
+        if header.qty_scale != meta.qty_scale {
+            return Err(VaultError::ScaleMismatch {
+                field: "qty_scale",
+                expected: meta.qty_scale,
+                actual: header.qty_scale,
             });
         }
         if header.crc32 != meta.crc32 {
@@ -337,6 +360,48 @@ impl Vault {
             return Err(VaultError::PayloadLengthMismatch {
                 expected: meta.byte_len,
                 actual: byte_len,
+            });
+        }
+        Ok(())
+    }
+
+    fn lock_writer(&self) -> Result<std::sync::MutexGuard<'_, ()>, VaultError> {
+        self.write_lock.lock().map_err(|_| VaultError::Io {
+            context: "lock vault writer".to_string(),
+            message: "mutex poisoned".to_string(),
+        })
+    }
+
+    fn upsert_segment_with_recovery(
+        &self,
+        meta: &SegmentMeta,
+        abs_path: &Path,
+        existed: bool,
+    ) -> Result<(), VaultError> {
+        if let Err(err) = self.catalog.upsert_segment(meta) {
+            let recovery = if !existed {
+                match fs::remove_file(abs_path) {
+                    Ok(()) => "removed newly written segment file".to_string(),
+                    Err(rm_err) => format!(
+                        "failed to remove orphaned segment file {}: {rm_err}",
+                        abs_path.display()
+                    ),
+                }
+            } else {
+                format!(
+                    "existing segment file {} was replaced on disk (crc32=0x{:08X}, records={}, bytes={}) before catalog update failed; retry write to reconcile catalog",
+                    abs_path.display(),
+                    meta.crc32,
+                    meta.record_count,
+                    meta.byte_len
+                )
+            };
+            return Err(VaultError::Sqlite {
+                context: format!(
+                    "upsert_segment failed for {} after writing segment ({recovery})",
+                    meta.rel_path
+                ),
+                message: err.to_string(),
             });
         }
         Ok(())
@@ -443,54 +508,38 @@ impl Vault {
     }
 }
 
-/// Sanitize an arbitrary venue/symbol/period string into a single traversal-safe path component.
+/// Injectively encode an arbitrary venue/symbol/period string into a single traversal-safe
+/// path component.
 ///
-/// Replaces any character outside `[A-Za-z0-9._-]` with `_`, collapses `..` sequences, and
-/// replaces leading/trailing `.` characters so the result can never traverse parent directories.
+/// Unreserved bytes `[A-Za-z0-9_-]` and interior single `.` characters are kept verbatim.
+/// All other bytes (including `/`, `\`, `%`, whitespace, and non-ASCII bytes) and any leading,
+/// trailing, or consecutive `.` bytes are percent-encoded as uppercase `%XX`. Because `%` is
+/// always encoded as `%25`, distinct inputs never collide on the same segment path and the
+/// output can never traverse parent directories.
 pub fn sanitize_path_component(raw: &str) -> Result<String, VaultError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.trim().is_empty() {
         return Err(VaultError::InvalidPath {
             path: raw.to_string(),
         });
     }
-    let mut sanitized: String = trimmed
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '.' || ch == '_' || ch == '-' {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    while sanitized.contains("..") {
-        sanitized = sanitized.replace("..", "_");
-    }
-    let mut bytes = sanitized.into_bytes();
-    for b in &mut bytes {
-        if *b == b'.' {
-            *b = b'_';
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let bytes = raw.as_bytes();
+    let mut encoded = String::with_capacity(bytes.len());
+    for (i, &b) in bytes.iter().enumerate() {
+        let is_safe_dot = b == b'.'
+            && i > 0
+            && i + 1 < bytes.len()
+            && bytes[i - 1] != b'.'
+            && bytes[i + 1] != b'.';
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || is_safe_dot {
+            encoded.push(b as char);
         } else {
-            break;
+            encoded.push('%');
+            encoded.push(HEX[usize::from(b >> 4)] as char);
+            encoded.push(HEX[usize::from(b & 0x0F)] as char);
         }
     }
-    for b in bytes.iter_mut().rev() {
-        if *b == b'.' {
-            *b = b'_';
-        } else {
-            break;
-        }
-    }
-    let cleaned = String::from_utf8(bytes).map_err(|_| VaultError::InvalidPath {
-        path: raw.to_string(),
-    })?;
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
-        return Err(VaultError::InvalidPath {
-            path: raw.to_string(),
-        });
-    }
-    Ok(cleaned)
+    Ok(encoded)
 }
 
 /// Detect gaps between consecutive bar `open_ts_ns` timestamps exceeding `expected_step_ns`.
@@ -759,7 +808,7 @@ mod tests {
         assert_eq!(vault.list_segments(Some(&btc)).unwrap().len(), 2);
 
         // Verify passes initially
-        let report = vault.verify_all(Some(&btc));
+        let report = vault.verify_all(Some(&btc)).unwrap();
         assert_eq!(report.len(), 2);
         assert!(report.iter().all(|r| r.ok && r.error.is_none()));
 
@@ -786,7 +835,7 @@ mod tests {
         let mut raw = fs::read(&feb_path).unwrap();
         raw[SWV_HEADER_LEN + 8] ^= 0x80;
         fs::write(&feb_path, &raw).unwrap();
-        let bad_report = vault.verify_all(Some(&btc));
+        let bad_report = vault.verify_all(Some(&btc)).unwrap();
         assert_eq!(bad_report.iter().filter(|r| !r.ok).count(), 1);
         assert!(bad_report.iter().any(|r| r.error.is_some()));
 
@@ -829,7 +878,7 @@ mod tests {
         assert_eq!(read_back[0].ts_ns, t1);
         assert_eq!(read_back[1].ts_ns, t2);
         assert_eq!(read_back[1].ask, None);
-        assert!(vault.verify_all(Some(&eth)).iter().all(|r| r.ok));
+        assert!(vault.verify_all(Some(&eth)).unwrap().iter().all(|r| r.ok));
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -877,5 +926,242 @@ mod tests {
                 (2 * step, "ALPACA:MSFT".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn sanitize_path_component_is_injective_and_isolates_colliding_symbols() {
+        assert_eq!(sanitize_path_component("BTC/USD").unwrap(), "BTC%2FUSD");
+        assert_eq!(sanitize_path_component("BTC_USD").unwrap(), "BTC_USD");
+        assert_eq!(sanitize_path_component("BTC%2FUSD").unwrap(), "BTC%252FUSD");
+        assert_eq!(sanitize_path_component("a..b").unwrap(), "a%2E%2Eb");
+        assert_eq!(sanitize_path_component(".").unwrap(), "%2E");
+        assert_eq!(sanitize_path_component("..").unwrap(), "%2E%2E");
+
+        let root = temp_vault_dir("injective");
+        let vault = Vault::open(&root).unwrap();
+        let slash_id = InstrumentId::try_new("COINBASE", "BTC/USD").unwrap();
+        let under_id = InstrumentId::try_new("COINBASE", "BTC_USD").unwrap();
+        let t = ts_utc(2026, 6, 1, 10, 0);
+        let step = 60 * NANOS_PER_SEC;
+
+        let slash_bars = vec![make_bar(&slash_id, t, step, dec!(70000.00))];
+        let under_bars = vec![make_bar(&under_id, t, step, dec!(71000.00))];
+        let m1 = vault
+            .write_bars(&slash_id, SegmentKind::Bars1m, &slash_bars)
+            .unwrap();
+        let m2 = vault
+            .write_bars(&under_id, SegmentKind::Bars1m, &under_bars)
+            .unwrap();
+        assert_ne!(m1[0].rel_path, m2[0].rel_path);
+        assert_eq!(
+            vault
+                .read_bars(&slash_id, SegmentKind::Bars1m, t, t)
+                .unwrap(),
+            slash_bars
+        );
+        assert_eq!(
+            vault
+                .read_bars(&under_id, SegmentKind::Bars1m, t, t)
+                .unwrap(),
+            under_bars
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_one_detects_price_and_qty_scale_tampering_and_keeps_per_month_scales() {
+        let root = temp_vault_dir("scale-verify");
+        let vault = Vault::open(&root).unwrap();
+        let btc: InstrumentId = "BINANCE:BTCUSDT".parse().unwrap();
+        let step = 60 * NANOS_PER_SEC;
+
+        // January uses price_scale=2, qty_scale=2; February uses price_scale=3, qty_scale=4
+        let t_jan = ts_utc(2026, 1, 15, 12, 0);
+        let t_feb = ts_utc(2026, 2, 15, 12, 0);
+        let jan_bar = Bar {
+            instrument: btc.clone(),
+            open_ts_ns: t_jan,
+            close_ts_ns: t_jan + step,
+            open: Price::try_new(dec!(100.12)).unwrap(),
+            high: Price::try_new(dec!(105.00)).unwrap(),
+            low: Price::try_new(dec!(99.00)).unwrap(),
+            close: Price::try_new(dec!(101.50)).unwrap(),
+            volume: dec!(10.25),
+        };
+        let feb_bar = Bar {
+            instrument: btc.clone(),
+            open_ts_ns: t_feb,
+            close_ts_ns: t_feb + step,
+            open: Price::try_new(dec!(100.125)).unwrap(),
+            high: Price::try_new(dec!(105.000)).unwrap(),
+            low: Price::try_new(dec!(99.000)).unwrap(),
+            close: Price::try_new(dec!(101.500)).unwrap(),
+            volume: dec!(10.1234),
+        };
+        let metas = vault
+            .write_bars(&btc, SegmentKind::Bars1m, &[jan_bar, feb_bar])
+            .unwrap();
+        assert_eq!((metas[0].price_scale, metas[0].qty_scale), (2, 2));
+        assert_eq!((metas[1].price_scale, metas[1].qty_scale), (3, 4));
+        assert!(vault.verify_all(Some(&btc)).unwrap().iter().all(|r| r.ok));
+
+        // Tamper header price_scale on January (payload & CRC32 still valid!)
+        let jan_path = root.join(&metas[0].rel_path);
+        let orig = fs::read(&jan_path).unwrap();
+        let mut bad_price = orig.clone();
+        bad_price[5] = 4;
+        fs::write(&jan_path, &bad_price).unwrap();
+        let r_price = vault.verify_all(Some(&btc)).unwrap();
+        let jan_res = r_price
+            .iter()
+            .find(|r| r.segment.period == "2026-01")
+            .unwrap();
+        assert!(!jan_res.ok);
+        assert!(
+            jan_res
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("price_scale scale mismatch")
+        );
+
+        // Tamper header qty_scale on January
+        let mut bad_qty = orig;
+        bad_qty[6] = 5;
+        fs::write(&jan_path, &bad_qty).unwrap();
+        let r_qty = vault.verify_all(Some(&btc)).unwrap();
+        let jan_res = r_qty
+            .iter()
+            .find(|r| r.segment.period == "2026-01")
+            .unwrap();
+        assert!(!jan_res.ok);
+        assert!(
+            jan_res
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("qty_scale scale mismatch")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_all_propagates_catalog_errors_and_write_bars_cleans_orphan_on_failure() {
+        let root = temp_vault_dir("cat-err");
+        let vault = Vault::open(&root).unwrap();
+        let id: InstrumentId = "ALPACA:NVDA".parse().unwrap();
+        let t = ts_utc(2026, 7, 1, 9, 30);
+        let bar = make_bar(&id, t, 60 * NANOS_PER_SEC, dec!(120.50));
+
+        // Break catalog schema via a separate SQLite connection
+        let conn = rusqlite::Connection::open(root.join("catalog.db")).unwrap();
+        conn.execute_batch("DROP TABLE segments;").unwrap();
+        drop(conn);
+
+        assert!(matches!(
+            vault.verify_all(None),
+            Err(VaultError::Sqlite { .. })
+        ));
+
+        let err = vault
+            .write_bars(&id, SegmentKind::Bars1m, &[bar])
+            .unwrap_err();
+        assert!(matches!(err, VaultError::Sqlite { .. }));
+        assert!(
+            err.to_string()
+                .contains("removed newly written segment file")
+        );
+
+        let expected_file = root
+            .join("segments")
+            .join("ALPACA")
+            .join("NVDA")
+            .join("bars_1m")
+            .join("2026-07.swv");
+        assert!(!expected_file.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vault_ticks_preserve_distinct_sessions_at_same_timestamp() {
+        let root = temp_vault_dir("tick-sessions");
+        let vault = Vault::open(&root).unwrap();
+        let id: InstrumentId = "ALPACA:AAPL".parse().unwrap();
+        let t = ts_utc(2026, 8, 3, 9, 30);
+        let ticks = vec![
+            Tick {
+                instrument: id.clone(),
+                ts_ns: t,
+                last: Price::try_new(dec!(200.00)).unwrap(),
+                size: Qty::new(dec!(10)),
+                bid: Some(Price::try_new(dec!(199.95)).unwrap()),
+                ask: Some(Price::try_new(dec!(200.05)).unwrap()),
+                session: SessionState::PreMarket,
+            },
+            Tick {
+                instrument: id.clone(),
+                ts_ns: t,
+                last: Price::try_new(dec!(200.00)).unwrap(),
+                size: Qty::new(dec!(10)),
+                bid: Some(Price::try_new(dec!(199.95)).unwrap()),
+                ask: Some(Price::try_new(dec!(200.05)).unwrap()),
+                session: SessionState::Regular,
+            },
+            Tick {
+                instrument: id.clone(),
+                ts_ns: t + 1,
+                last: Price::try_new(dec!(200.10)).unwrap(),
+                size: Qty::new(dec!(5)),
+                bid: None,
+                ask: None,
+                session: SessionState::PostMarket,
+            },
+            Tick {
+                instrument: id.clone(),
+                ts_ns: t + 2,
+                last: Price::try_new(dec!(200.10)).unwrap(),
+                size: Qty::new(dec!(0)),
+                bid: None,
+                ask: None,
+                session: SessionState::Closed,
+            },
+        ];
+        vault.write_ticks(&id, &ticks).unwrap();
+        let read_back = vault.read_ticks(&id, t, t + 2).unwrap();
+        assert_eq!(read_back, ticks);
+        assert!(vault.verify_all(Some(&id)).unwrap().iter().all(|r| r.ok));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vault_serializes_concurrent_write_bars_without_losing_updates() {
+        let root = temp_vault_dir("concurrent");
+        let vault = Vault::open(&root).unwrap();
+        let id: InstrumentId = "BINANCE:SOLUSDT".parse().unwrap();
+        let step = 60 * NANOS_PER_SEC;
+        let base = ts_utc(2026, 9, 1, 0, 0);
+
+        std::thread::scope(|s| {
+            for thread_idx in 0..4_i64 {
+                let v = &vault;
+                let inst = &id;
+                s.spawn(move || {
+                    for offset in 0..5_i64 {
+                        let ts = base + (thread_idx * 5 + offset) * step;
+                        let bar = make_bar(inst, ts, step, dec!(150) + Decimal::from(offset));
+                        v.write_bars(inst, SegmentKind::Bars1m, &[bar]).unwrap();
+                    }
+                });
+            }
+        });
+
+        let read_back = vault
+            .read_bars(&id, SegmentKind::Bars1m, base, base + 25 * step)
+            .unwrap();
+        assert_eq!(read_back.len(), 20);
+        assert!(vault.verify_all(Some(&id)).unwrap().iter().all(|r| r.ok));
+        let _ = fs::remove_dir_all(&root);
     }
 }
