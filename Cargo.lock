@@ -2869,6 +2869,8 @@ dependencies = [
  "anyhow",
  "axum",
  "rmcp",
+ "rust_decimal",
+ "rust_decimal_macros",
  "serde",
  "serde_json",
  "stockwise-bus",
@@ -2876,6 +2878,7 @@ dependencies = [
  "stockwise-types",
  "stockwise-vault",
  "stockwise-venues",
+ "tokio",
  "toml",
 ]
 

@@ -1,0 +1,1638 @@
+//! 15-tool `rmcp` MCP server over stdio and loopback-only Streamable HTTP.
+//!
+//! All tools return deterministic market data, local `.swv` vault records,
+//! historical backtest simulations, or paper-account operations. No live
+//! order execution tool is exposed over MCP, and outputs are strictly
+//! non-advisory educational data — never buy/sell recommendations or price
+//! targets.
+
+use anyhow::{Context, Result};
+use rmcp::model::{
+    CallToolRequestMethod, CallToolRequestParams, CallToolResponse, CallToolResult, Implementation,
+    JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    ToolAnnotations,
+};
+use rmcp::service::{RequestContext, RoleServer};
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use rmcp::{ErrorData, ServerHandler};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use rust_decimal_macros::dec;
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use stockwise_bus::{Clock, WallClock};
+use stockwise_engine::{
+    CostModel, PaperBackplane, PortfolioLedger, ReplayConfig, RiskGate, monte_carlo_bootstrap,
+    resolve_strategy, run_replay, run_walk_forward,
+};
+use stockwise_types::{
+    Currency, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price, Qty, RiskLimits,
+    Side, TimeInForce,
+};
+use stockwise_vault::{SegmentKind, Vault};
+use stockwise_venues::{
+    KeylessRouter, MarketFeed, OsKeyring, SecretBackend, build_venue_catalog, is_real,
+    venue_account_key,
+};
+
+/// Non-advisory educational disclaimer attached to analytical and execution outputs.
+pub const DISCLAIMER: &str = "Deterministic market data, historical simulations, and paper-account \
+operations for educational and research purposes only. Not financial advice, not a buy/sell \
+recommendation, and not a SEBI-registered investment advisory or research analyst service. \
+No price targets or forecasts.";
+
+/// Canonical names of all 15 MCP tools exposed by [`StockWiseMcpServer`].
+pub const TOOL_NAMES: &[&str] = &[
+    "get_quote",
+    "get_bars",
+    "get_orderbook",
+    "list_venues",
+    "vault_list",
+    "vault_pull",
+    "vault_verify",
+    "vault_export",
+    "list_strategies",
+    "run_backtest",
+    "get_paper_positions",
+    "get_paper_fills",
+    "preview_order",
+    "place_paper_order",
+    "cancel_paper_order",
+];
+
+static ORDER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Runtime configuration shared across all MCP tool invocations.
+#[derive(Clone)]
+pub struct McpContext {
+    /// Local `.swv` market-data vault directory.
+    pub vault_dir: PathBuf,
+    /// SQLite WAL database path for the paper-trading ledger.
+    pub paper_db_path: PathBuf,
+    /// Default settlement currency for paper execution and backtests.
+    pub default_currency: Currency,
+    /// Pre-trade risk limits enforced identically by `preview_order`, `place_paper_order`, and `run_backtest`.
+    pub risk_limits: RiskLimits,
+    /// Whether short selling is permitted in backtest replays.
+    pub allow_short: bool,
+    /// Optional live keyless market-data router (`None` keeps execution strictly offline).
+    pub router: Option<KeylessRouter>,
+}
+
+/// `rmcp` [`ServerHandler`] exposing StockWise's 15 trading, vault, backtest, and paper-order tools.
+#[derive(Clone)]
+pub struct StockWiseMcpServer {
+    ctx: Arc<McpContext>,
+}
+
+impl StockWiseMcpServer {
+    /// Construct a new MCP server handler from `ctx`.
+    #[must_use]
+    pub fn new(ctx: McpContext) -> Self {
+        Self { ctx: Arc::new(ctx) }
+    }
+
+    /// Construct a new MCP server handler sharing an existing `Arc<McpContext>`.
+    #[must_use]
+    pub fn from_arc(ctx: Arc<McpContext>) -> Self {
+        Self { ctx }
+    }
+
+    /// Execute a tool directly by name and JSON argument map (used by `call_tool` and tests).
+    pub async fn dispatch_tool(
+        &self,
+        name: &str,
+        args: &Map<String, Value>,
+    ) -> Result<Value, DispatchError> {
+        match name {
+            "get_quote" => tool_get_quote(&self.ctx, args)
+                .await
+                .map_err(DispatchError::Tool),
+            "get_bars" => tool_get_bars(&self.ctx, args)
+                .await
+                .map_err(DispatchError::Tool),
+            "get_orderbook" => tool_get_orderbook(&self.ctx, args)
+                .await
+                .map_err(DispatchError::Tool),
+            "list_venues" => Ok(list_venues_with_backend(&OsKeyring)),
+            "vault_list" => tool_vault_list(&self.ctx, args).map_err(DispatchError::Tool),
+            "vault_pull" => tool_vault_pull(&self.ctx, args)
+                .await
+                .map_err(DispatchError::Tool),
+            "vault_verify" => tool_vault_verify(&self.ctx, args).map_err(DispatchError::Tool),
+            "vault_export" => tool_vault_export(&self.ctx, args).map_err(DispatchError::Tool),
+            "list_strategies" => Ok(tool_list_strategies()),
+            "run_backtest" => tool_run_backtest(&self.ctx, args).map_err(DispatchError::Tool),
+            "get_paper_positions" => {
+                tool_get_paper_positions(&self.ctx).map_err(DispatchError::Tool)
+            }
+            "get_paper_fills" => tool_get_paper_fills(&self.ctx, args).map_err(DispatchError::Tool),
+            "preview_order" => tool_preview_order(&self.ctx, args)
+                .await
+                .map_err(DispatchError::Tool),
+            "place_paper_order" => tool_place_paper_order(&self.ctx, args)
+                .await
+                .map_err(DispatchError::Tool),
+            "cancel_paper_order" => {
+                tool_cancel_paper_order(&self.ctx, args).map_err(DispatchError::Tool)
+            }
+            _ => Err(DispatchError::UnknownTool),
+        }
+    }
+}
+
+/// Internal distinction between protocol-level unknown tools and caller-visible tool errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DispatchError {
+    /// Tool name is not registered on this server (maps to JSON-RPC `-32601`).
+    UnknownTool,
+    /// Tool ran (or validated inputs) and returned a caller-visible error message.
+    Tool(String),
+}
+
+impl ServerHandler for StockWiseMcpServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("stockwise", env!("CARGO_PKG_VERSION")))
+            .with_instructions(
+                "StockWise local algorithmic trading MCP server. All outputs are deterministic \
+                 market data, historical backtest simulations, or paper-account operations for \
+                 educational and research use only — never buy/sell recommendations or price \
+                 targets. Live broker order execution is intentionally not exposed over MCP.",
+            )
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        all_tools().into_iter().find(|t| t.name.as_ref() == name)
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult::with_all_items(all_tools()))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let empty = Map::new();
+        let args = request.arguments.as_ref().unwrap_or(&empty);
+        match self.dispatch_tool(request.name.as_ref(), args).await {
+            Ok(value) => Ok(CallToolResult::structured(value).into()),
+            Err(DispatchError::UnknownTool) => {
+                Err(ErrorData::method_not_found::<CallToolRequestMethod>())
+            }
+            Err(DispatchError::Tool(message)) => Ok(CallToolResult::structured_error(json!({
+                "error": message,
+                "disclaimer": DISCLAIMER,
+            }))
+            .into()),
+        }
+    }
+}
+
+/// Serve the 15-tool StockWise MCP server over stdin/stdout.
+pub async fn serve_stdio(ctx: McpContext) -> Result<()> {
+    let server = StockWiseMcpServer::new(ctx);
+    let running = rmcp::serve_server(server, rmcp::transport::io::stdio())
+        .await
+        .map_err(|e| anyhow::anyhow!("MCP stdio initialization failed: {e}"))?;
+    running
+        .waiting()
+        .await
+        .map_err(|e| anyhow::anyhow!("MCP stdio session terminated with error: {e}"))?;
+    Ok(())
+}
+
+/// Serve the 15-tool StockWise MCP server over Streamable HTTP bound strictly to `127.0.0.1:{port}`.
+pub async fn serve_http(ctx: McpContext, port: u16) -> Result<()> {
+    let shared_ctx = Arc::new(ctx);
+    let config = StreamableHttpServerConfig::default().with_allowed_hosts([
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+        "::1".to_string(),
+        format!("localhost:{port}"),
+        format!("127.0.0.1:{port}"),
+        format!("[::1]:{port}"),
+    ]);
+    let mcp_service = StreamableHttpService::new(
+        move || Ok(StockWiseMcpServer::from_arc(Arc::clone(&shared_ctx))),
+        Arc::new(LocalSessionManager::default()),
+        config,
+    );
+    let app = axum::Router::new().nest_service("/mcp", mcp_service);
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("failed to bind MCP HTTP server on {addr}"))?;
+    axum::serve(listener, app)
+        .await
+        .context("MCP HTTP server terminated with error")?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Tool definitions & JSON Schemas (constructed without external schemars dep)
+// ---------------------------------------------------------------------------
+
+fn schema_obj(properties: Value, required: &[&str]) -> Arc<JsonObject> {
+    let mut map = Map::new();
+    map.insert("type".into(), json!("object"));
+    map.insert("properties".into(), properties);
+    if !required.is_empty() {
+        map.insert("required".into(), json!(required));
+    }
+    map.insert("additionalProperties".into(), json!(false));
+    Arc::new(map)
+}
+
+fn read_only_local() -> ToolAnnotations {
+    ToolAnnotations::new()
+        .read_only(true)
+        .destructive(false)
+        .open_world(false)
+}
+
+fn read_only_remote() -> ToolAnnotations {
+    ToolAnnotations::new()
+        .read_only(true)
+        .destructive(false)
+        .open_world(true)
+}
+
+fn mutating_local(destructive: bool) -> ToolAnnotations {
+    ToolAnnotations::new()
+        .read_only(false)
+        .destructive(destructive)
+        .open_world(false)
+}
+
+/// Build the complete list of all 15 MCP [`Tool`] definitions.
+#[must_use]
+pub fn all_tools() -> Vec<Tool> {
+    vec![
+        Tool::new(
+            "get_quote",
+            "Fetch a live L1 quote and bid/ask spread from the keyless router. Deterministic market data only, not financial advice.",
+            schema_obj(
+                json!({
+                    "symbol": { "type": "string", "description": "Instrument identifier (e.g. AAPL, BTCUSDT, BINANCE:BTCUSDT, RELIANCE.NS)." }
+                }),
+                &["symbol"],
+            ),
+        )
+        .with_annotations(read_only_remote()),
+        Tool::new(
+            "get_bars",
+            "Fetch historical OHLCV bars from the local .swv vault, falling back to the live keyless feed when configured. Informational data only.",
+            schema_obj(
+                json!({
+                    "symbol": { "type": "string", "description": "Instrument identifier." },
+                    "resolution": { "type": "string", "description": "Bar resolution (e.g. 1m, 5m, 15m, 1h, 1d). Default: 1d." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 5000, "description": "Maximum bars to return. Default: 100." }
+                }),
+                &["symbol"],
+            ),
+        )
+        .with_annotations(read_only_remote()),
+        Tool::new(
+            "get_orderbook",
+            "Fetch a live L2 order book snapshot (bids, asks, spread, mid) from the keyless router. Informational market data only.",
+            schema_obj(
+                json!({
+                    "symbol": { "type": "string", "description": "Instrument identifier." },
+                    "depth": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Price levels per side. Default: 10." }
+                }),
+                &["symbol"],
+            ),
+        )
+        .with_annotations(read_only_remote()),
+        Tool::new(
+            "list_venues",
+            "List all 10 supported StockWise venues and whether credentials are configured in the OS keyring. Never exposes secret values.",
+            schema_obj(json!({}), &[]),
+        )
+        .with_annotations(read_only_local()),
+        Tool::new(
+            "vault_list",
+            "List cataloged .swv segments stored in the local StockWise market-data vault.",
+            schema_obj(
+                json!({
+                    "symbol": { "type": "string", "description": "Optional instrument filter." }
+                }),
+                &[],
+            ),
+        )
+        .with_annotations(read_only_local()),
+        Tool::new(
+            "vault_pull",
+            "Fetch historical bars from the keyless router and persist them into local CRC32-checked .swv vault segments.",
+            schema_obj(
+                json!({
+                    "symbol": { "type": "string", "description": "Instrument identifier." },
+                    "resolution": { "type": "string", "description": "Bar resolution: 1m or 1d. Default: 1d." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 5000, "description": "Maximum bars to fetch. Default: 100." }
+                }),
+                &["symbol"],
+            ),
+        )
+        .with_annotations(ToolAnnotations::new().read_only(false).destructive(false).open_world(true)),
+        Tool::new(
+            "vault_verify",
+            "Run path safety, length, decimal scale, and CRC32 integrity verification across local .swv vault segments.",
+            schema_obj(
+                json!({
+                    "symbol": { "type": "string", "description": "Optional instrument filter." }
+                }),
+                &[],
+            ),
+        )
+        .with_annotations(read_only_local()),
+        Tool::new(
+            "vault_export",
+            "Export local .swv vault records for a symbol as JSON or CSV (exact Decimal strings).",
+            schema_obj(
+                json!({
+                    "symbol": { "type": "string", "description": "Instrument identifier." },
+                    "kind": { "type": "string", "enum": ["bars_1d", "bars_1m", "ticks"], "description": "Segment kind. Default: bars_1d." },
+                    "format": { "type": "string", "enum": ["json", "csv"], "description": "Export format. Default: json." }
+                }),
+                &["symbol"],
+            ),
+        )
+        .with_annotations(read_only_local()),
+        Tool::new(
+            "list_strategies",
+            "List built-in StockWise strategies (sma-cross, rsi-reversion, breakout) and the TOML v2 declarative strategy schema.",
+            schema_obj(json!({}), &[]),
+        )
+        .with_annotations(read_only_local()),
+        Tool::new(
+            "run_backtest",
+            "Run a deterministic historical ReplayBackplane simulation over local .swv vault bars. Outputs describe historical samples only — not forecasts or financial advice.",
+            schema_obj(
+                json!({
+                    "strategy": { "type": "string", "description": "Built-in strategy (sma-cross, rsi-reversion, breakout) or TOML v2 file path." },
+                    "symbol": { "type": "string", "description": "Instrument identifier present in the local vault." },
+                    "initial_cash": { "type": "string", "description": "Exact decimal starting cash. Default: 100000." },
+                    "qty": { "type": "string", "description": "Exact decimal per-trade quantity. Default: 1." },
+                    "resolution": { "type": "string", "enum": ["bars_1d", "bars_1m", "1d", "1m"], "description": "Vault bar resolution. Default: bars_1d." },
+                    "walkforward": { "type": "boolean", "description": "Include walk-forward split validation report. Default: false." },
+                    "monte_carlo": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Optional deterministic bootstrap Monte Carlo iteration count." }
+                }),
+                &["strategy", "symbol"],
+            ),
+        )
+        .with_annotations(read_only_local()),
+        Tool::new(
+            "get_paper_positions",
+            "Read cash balances and open FIFO positions from the local SQLite paper.db ledger (paper-trading only).",
+            schema_obj(json!({}), &[]),
+        )
+        .with_annotations(read_only_local()),
+        Tool::new(
+            "get_paper_fills",
+            "Read recent persisted fills from the local SQLite paper.db ledger, SQL-filtered by optional order_id before LIMIT.",
+            schema_obj(
+                json!({
+                    "order_id": { "type": "string", "description": "Optional exact client_order_id filter." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum fills to return. Default: 50." }
+                }),
+                &[],
+            ),
+        )
+        .with_annotations(read_only_local()),
+        Tool::new(
+            "preview_order",
+            "Dry-run pre-trade RiskGate validation against current paper limits and ledger state. Never submits or executes any order.",
+            schema_obj(
+                json!({
+                    "side": { "type": "string", "enum": ["buy", "sell"], "description": "Order side." },
+                    "symbol": { "type": "string", "description": "Instrument identifier." },
+                    "qty": { "type": "string", "description": "Exact positive decimal order quantity." },
+                    "limit": { "type": "string", "description": "Optional exact positive decimal limit price." }
+                }),
+                &["side", "symbol", "qty"],
+            ),
+        )
+        .with_annotations(read_only_local()),
+        Tool::new(
+            "place_paper_order",
+            "Execute a guarded paper-only order inside local SQLite paper.db after RiskGate validation. NEVER executes live broker orders.",
+            schema_obj(
+                json!({
+                    "side": { "type": "string", "enum": ["buy", "sell"], "description": "Order side." },
+                    "symbol": { "type": "string", "description": "Instrument identifier." },
+                    "qty": { "type": "string", "description": "Exact positive decimal order quantity." },
+                    "limit": { "type": "string", "description": "Optional exact positive decimal limit price (resting order if not marketable)." },
+                    "client_order_id": { "type": "string", "description": "Optional unique client order identifier." }
+                }),
+                &["side", "symbol", "qty"],
+            ),
+        )
+        .with_annotations(mutating_local(false)),
+        Tool::new(
+            "cancel_paper_order",
+            "Cancel an open or accepted paper order in local SQLite paper.db (paper-trading only).",
+            schema_obj(
+                json!({
+                    "order_id": { "type": "string", "description": "Client order ID to cancel." }
+                }),
+                &["order_id"],
+            ),
+        )
+        .with_annotations(mutating_local(true)),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Argument parsing & shared helpers
+// ---------------------------------------------------------------------------
+
+fn required_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("missing or invalid string parameter `{key}`"))
+}
+
+fn optional_str<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn optional_usize(
+    args: &Map<String, Value>,
+    key: &str,
+    default: usize,
+    min: usize,
+    max: usize,
+) -> Result<usize, String> {
+    let Some(raw) = args.get(key) else {
+        return Ok(default);
+    };
+    let val = raw
+        .as_u64()
+        .ok_or_else(|| format!("parameter `{key}` must be a non-negative integer"))?;
+    let clamped = usize::try_from(val).map_err(|_| format!("parameter `{key}` overflows usize"))?;
+    if clamped < min || clamped > max {
+        return Err(format!(
+            "parameter `{key}` must be in [{min}, {max}], got {clamped}"
+        ));
+    }
+    Ok(clamped)
+}
+
+fn parse_instrument(raw: &str) -> Result<InstrumentId, String> {
+    raw.parse::<InstrumentId>()
+        .map_err(|e| format!("invalid instrument `{raw}`: {e}"))
+}
+
+fn parse_side(raw: &str) -> Result<Side, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "buy" => Ok(Side::Buy),
+        "sell" => Ok(Side::Sell),
+        other => Err(format!("invalid side `{other}`: expected `buy` or `sell`")),
+    }
+}
+
+fn parse_positive_decimal(raw: &str, field: &str) -> Result<Decimal, String> {
+    let dec = Decimal::from_str(raw.trim())
+        .map_err(|e| format!("invalid exact decimal for `{field}` ({raw:?}): {e}"))?;
+    if dec <= Decimal::ZERO {
+        return Err(format!("`{field}` must be strictly positive, got {dec}"));
+    }
+    Ok(dec)
+}
+
+fn parse_bar_kind(resolution: &str) -> Result<SegmentKind, String> {
+    match resolution.trim().to_ascii_lowercase().as_str() {
+        "1d" | "d" | "day" | "daily" | "bars_1d" => Ok(SegmentKind::Bars1d),
+        "1m" | "m" | "min" | "minute" | "bars_1m" => Ok(SegmentKind::Bars1m),
+        other => Err(format!(
+            "unsupported bar vault resolution `{other}`: expected `1d`/`bars_1d` or `1m`/`bars_1m`"
+        )),
+    }
+}
+
+fn parse_export_kind(raw: &str) -> Result<SegmentKind, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bars_1d" | "1d" => Ok(SegmentKind::Bars1d),
+        "bars_1m" | "1m" => Ok(SegmentKind::Bars1m),
+        "ticks" => Ok(SegmentKind::Ticks),
+        "book_l2" => Err("`book_l2` export is not supported over MCP in v1".into()),
+        other => Err(format!(
+            "unknown segment kind `{other}`: expected `bars_1d`, `bars_1m`, or `ticks`"
+        )),
+    }
+}
+
+fn default_cost_model(currency: Currency) -> CostModel {
+    match currency.code() {
+        "INR" => CostModel::in_delivery(),
+        "USDT" | "USDC" | "BTC" => CostModel::crypto_bps(dec!(10)),
+        _ => CostModel::us_zero(),
+    }
+}
+
+async fn resolve_reference_price(
+    ctx: &McpContext,
+    instrument: &InstrumentId,
+    limit: Option<Price>,
+) -> Result<Price, String> {
+    if let Some(router) = &ctx.router
+        && let Ok(tick) = router.fetch_quote(instrument).await
+    {
+        return Ok(tick.last);
+    }
+    if let Ok(vault) = Vault::open(&ctx.vault_dir) {
+        for kind in [SegmentKind::Bars1m, SegmentKind::Bars1d] {
+            if let Ok(bars) = vault.read_bars(instrument, kind, i64::MIN, i64::MAX)
+                && let Some(last) = bars.last()
+            {
+                return Ok(last.close);
+            }
+        }
+    }
+    if let Some(px) = limit {
+        return Ok(px);
+    }
+    Err(format!(
+        "cannot determine reference price for {instrument}: no live router quote, no local vault bars, and no `limit` price supplied"
+    ))
+}
+
+fn next_order_id() -> String {
+    let ts_ns = WallClock::new().now_ns();
+    let seq = ORDER_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("mcp-paper-{ts_ns}-{seq}")
+}
+
+fn bar_to_json(bar: &stockwise_types::Bar) -> Value {
+    json!({
+        "instrument": bar.instrument.to_string(),
+        "open_ts_ns": bar.open_ts_ns,
+        "close_ts_ns": bar.close_ts_ns,
+        "open": bar.open.as_decimal().to_string(),
+        "high": bar.high.as_decimal().to_string(),
+        "low": bar.low.as_decimal().to_string(),
+        "close": bar.close.as_decimal().to_string(),
+        "volume": bar.volume.to_string(),
+    })
+}
+
+fn tick_to_json(tick: &stockwise_types::Tick) -> Value {
+    json!({
+        "instrument": tick.instrument.to_string(),
+        "ts_ns": tick.ts_ns,
+        "last": tick.last.as_decimal().to_string(),
+        "size": tick.size.as_decimal().to_string(),
+        "bid": tick.bid.map(|p| p.as_decimal().to_string()),
+        "ask": tick.ask.map(|p| p.as_decimal().to_string()),
+        "spread": tick.spread().map(|d| d.to_string()),
+        "mid": tick.mid().map(|d| d.to_string()),
+        "session": tick.session,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Tool implementations
+// ---------------------------------------------------------------------------
+
+async fn tool_get_quote(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, String> {
+    let symbol = required_str(args, "symbol")?;
+    let instrument = parse_instrument(symbol)?;
+    let router = ctx
+        .router
+        .as_ref()
+        .ok_or_else(|| "live keyless router is not enabled (offline mode)".to_string())?;
+    let tick = router
+        .fetch_quote(&instrument)
+        .await
+        .map_err(|e| format!("failed to fetch quote for {instrument}: {e}"))?;
+    let mut obj = tick_to_json(&tick);
+    if let Some(map) = obj.as_object_mut() {
+        map.insert("symbol".into(), json!(instrument.symbol()));
+        map.insert("venue".into(), json!(instrument.venue()));
+        map.insert("disclaimer".into(), json!(DISCLAIMER));
+    }
+    Ok(obj)
+}
+
+async fn tool_get_bars(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, String> {
+    let symbol = required_str(args, "symbol")?;
+    let instrument = parse_instrument(symbol)?;
+    let resolution = optional_str(args, "resolution").unwrap_or("1d");
+    let limit = optional_usize(args, "limit", 100, 1, 5000)?;
+
+    if let Ok(kind) = parse_bar_kind(resolution)
+        && let Ok(vault) = Vault::open(&ctx.vault_dir)
+        && let Ok(mut bars) = vault.read_bars(&instrument, kind, i64::MIN, i64::MAX)
+        && !bars.is_empty()
+    {
+        if bars.len() > limit {
+            bars = bars.split_off(bars.len() - limit);
+        }
+        return Ok(json!({
+            "symbol": instrument.to_string(),
+            "resolution": resolution,
+            "source": "vault",
+            "count": bars.len(),
+            "bars": bars.iter().map(bar_to_json).collect::<Vec<_>>(),
+            "disclaimer": DISCLAIMER,
+        }));
+    }
+
+    let router = ctx.router.as_ref().ok_or_else(|| {
+        format!(
+            "no local vault bars found for {instrument} ({resolution}) and live router is not enabled"
+        )
+    })?;
+    let bars = router
+        .fetch_bars(&instrument, resolution, limit)
+        .await
+        .map_err(|e| format!("failed to fetch bars for {instrument}: {e}"))?;
+    Ok(json!({
+        "symbol": instrument.to_string(),
+        "resolution": resolution,
+        "source": "live",
+        "count": bars.len(),
+        "bars": bars.iter().map(bar_to_json).collect::<Vec<_>>(),
+        "disclaimer": DISCLAIMER,
+    }))
+}
+
+async fn tool_get_orderbook(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, String> {
+    let symbol = required_str(args, "symbol")?;
+    let instrument = parse_instrument(symbol)?;
+    let depth = optional_usize(args, "depth", 10, 1, 100)?;
+    let router = ctx
+        .router
+        .as_ref()
+        .ok_or_else(|| "live keyless router is not enabled (offline mode)".to_string())?;
+    let book = router
+        .fetch_book(&instrument, depth)
+        .await
+        .map_err(|e| format!("failed to fetch order book for {instrument}: {e}"))?;
+    let bids: Vec<Value> = book
+        .bids
+        .iter()
+        .map(|l| json!({ "price": l.price.as_decimal().to_string(), "qty": l.qty.as_decimal().to_string() }))
+        .collect();
+    let asks: Vec<Value> = book
+        .asks
+        .iter()
+        .map(|l| json!({ "price": l.price.as_decimal().to_string(), "qty": l.qty.as_decimal().to_string() }))
+        .collect();
+    Ok(json!({
+        "symbol": instrument.to_string(),
+        "venue": instrument.venue(),
+        "ts_ns": book.ts_ns,
+        "spread": book.spread().map(|d| d.to_string()),
+        "mid": book.mid().map(|d| d.to_string()),
+        "bids": bids,
+        "asks": asks,
+        "disclaimer": DISCLAIMER,
+    }))
+}
+
+/// Inspect all 10 venues against `backend` without ever reading or exposing secret values.
+pub(crate) fn list_venues_with_backend(backend: &dyn SecretBackend) -> Value {
+    let venues: Vec<Value> = build_venue_catalog()
+        .into_iter()
+        .map(|meta| {
+            let (configured, keyring_status) = if !meta.requires_auth {
+                (true, "not_required")
+            } else {
+                match backend.get(&venue_account_key(meta.id)) {
+                    Ok(Some(raw)) if is_real(&raw) => (true, "configured"),
+                    Ok(Some(_)) => (false, "placeholder_or_empty"),
+                    Ok(None) => (false, "not_configured"),
+                    Err(_) => (false, "unavailable"),
+                }
+            };
+            json!({
+                "id": meta.id,
+                "name": meta.name,
+                "market": meta.market,
+                "supports_market_data": meta.supports_market_data,
+                "supports_execution": meta.supports_execution,
+                "supports_paper": meta.supports_paper,
+                "requires_auth": meta.requires_auth,
+                "configured": configured,
+                "keyring_status": keyring_status,
+                "default_endpoint": meta.default_endpoint,
+            })
+        })
+        .collect();
+    json!({
+        "backend": backend.name(),
+        "count": venues.len(),
+        "venues": venues,
+        "note": "Credential values are never returned over MCP. Live execution requires the explicit CLI flags `--live --yes-live`.",
+    })
+}
+
+fn tool_vault_list(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, String> {
+    let filter = optional_str(args, "symbol")
+        .map(parse_instrument)
+        .transpose()?;
+    let vault = Vault::open(&ctx.vault_dir).map_err(|e| format!("failed to open vault: {e}"))?;
+    let segments = vault
+        .list_segments(filter.as_ref())
+        .map_err(|e| format!("failed to list vault segments: {e}"))?;
+    Ok(json!({
+        "vault_dir": ctx.vault_dir.display().to_string(),
+        "count": segments.len(),
+        "segments": segments,
+    }))
+}
+
+async fn tool_vault_pull(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, String> {
+    let symbol = required_str(args, "symbol")?;
+    let instrument = parse_instrument(symbol)?;
+    let resolution = optional_str(args, "resolution").unwrap_or("1d");
+    let kind = parse_bar_kind(resolution)?;
+    let limit = optional_usize(args, "limit", 100, 1, 5000)?;
+    let router = ctx
+        .router
+        .as_ref()
+        .ok_or_else(|| "live keyless router is not enabled (offline mode)".to_string())?;
+    let bars = router
+        .fetch_bars(&instrument, resolution, limit)
+        .await
+        .map_err(|e| format!("failed to fetch bars for {instrument}: {e}"))?;
+    let vault = Vault::open(&ctx.vault_dir).map_err(|e| format!("failed to open vault: {e}"))?;
+    let written = vault
+        .write_bars(&instrument, kind, &bars)
+        .map_err(|e| format!("failed to write bars to vault: {e}"))?;
+    Ok(json!({
+        "symbol": instrument.to_string(),
+        "resolution": resolution,
+        "kind": kind.as_str(),
+        "bars_fetched": bars.len(),
+        "segments_written": written,
+        "disclaimer": DISCLAIMER,
+    }))
+}
+
+fn tool_vault_verify(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, String> {
+    let filter = optional_str(args, "symbol")
+        .map(parse_instrument)
+        .transpose()?;
+    let vault = Vault::open(&ctx.vault_dir).map_err(|e| format!("failed to open vault: {e}"))?;
+    let results = vault
+        .verify_all(filter.as_ref())
+        .map_err(|e| format!("vault verification failed: {e}"))?;
+    let total = results.len();
+    let ok_count = results.iter().filter(|r| r.ok).count();
+    let failed_count = total - ok_count;
+    Ok(json!({
+        "vault_dir": ctx.vault_dir.display().to_string(),
+        "total": total,
+        "ok_count": ok_count,
+        "failed_count": failed_count,
+        "all_ok": failed_count == 0,
+        "results": results,
+    }))
+}
+
+fn tool_vault_export(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, String> {
+    let symbol = required_str(args, "symbol")?;
+    let instrument = parse_instrument(symbol)?;
+    let kind_raw = optional_str(args, "kind").unwrap_or("bars_1d");
+    let kind = parse_export_kind(kind_raw)?;
+    let format = optional_str(args, "format")
+        .unwrap_or("json")
+        .to_ascii_lowercase();
+    if format != "json" && format != "csv" {
+        return Err(format!(
+            "unsupported export format `{format}`: expected `json` or `csv`"
+        ));
+    }
+
+    let vault = Vault::open(&ctx.vault_dir).map_err(|e| format!("failed to open vault: {e}"))?;
+    match kind {
+        SegmentKind::Bars1d | SegmentKind::Bars1m => {
+            let bars = vault
+                .read_bars(&instrument, kind, i64::MIN, i64::MAX)
+                .map_err(|e| format!("failed to read vault bars: {e}"))?;
+            let data = if format == "csv" {
+                let mut csv =
+                    String::from("instrument,open_ts_ns,close_ts_ns,open,high,low,close,volume\n");
+                for b in &bars {
+                    csv.push_str(&format!(
+                        "{},{},{},{},{},{},{},{}\n",
+                        b.instrument,
+                        b.open_ts_ns,
+                        b.close_ts_ns,
+                        b.open.as_decimal(),
+                        b.high.as_decimal(),
+                        b.low.as_decimal(),
+                        b.close.as_decimal(),
+                        b.volume
+                    ));
+                }
+                Value::String(csv)
+            } else {
+                Value::Array(bars.iter().map(bar_to_json).collect())
+            };
+            Ok(json!({
+                "symbol": instrument.to_string(),
+                "kind": kind.as_str(),
+                "format": format,
+                "record_count": bars.len(),
+                "data": data,
+            }))
+        }
+        SegmentKind::Ticks => {
+            let ticks = vault
+                .read_ticks(&instrument, i64::MIN, i64::MAX)
+                .map_err(|e| format!("failed to read vault ticks: {e}"))?;
+            let data = if format == "csv" {
+                let mut csv = String::from("instrument,ts_ns,last,size,bid,ask,session\n");
+                for t in &ticks {
+                    let bid = t
+                        .bid
+                        .map(|p| p.as_decimal().to_string())
+                        .unwrap_or_default();
+                    let ask = t
+                        .ask
+                        .map(|p| p.as_decimal().to_string())
+                        .unwrap_or_default();
+                    csv.push_str(&format!(
+                        "{},{},{},{},{},{},{:?}\n",
+                        t.instrument,
+                        t.ts_ns,
+                        t.last.as_decimal(),
+                        t.size.as_decimal(),
+                        bid,
+                        ask,
+                        t.session
+                    ));
+                }
+                Value::String(csv)
+            } else {
+                Value::Array(ticks.iter().map(tick_to_json).collect())
+            };
+            Ok(json!({
+                "symbol": instrument.to_string(),
+                "kind": kind.as_str(),
+                "format": format,
+                "record_count": ticks.len(),
+                "data": data,
+            }))
+        }
+        SegmentKind::BookL2 => Err("`book_l2` export is not supported over MCP in v1".into()),
+    }
+}
+
+fn tool_list_strategies() -> Value {
+    json!({
+        "built_in": [
+            {
+                "id": "sma-cross",
+                "kind": "sma_cross",
+                "description": "Fast/slow Simple Moving Average crossover.",
+                "defaults": { "fast": 10, "slow": 30 }
+            },
+            {
+                "id": "rsi-reversion",
+                "kind": "rsi_reversion",
+                "description": "Wilder RSI mean-reversion.",
+                "defaults": { "period": 14, "oversold": 30.0, "overbought": 70.0 }
+            },
+            {
+                "id": "breakout",
+                "kind": "breakout",
+                "description": "Donchian-style channel breakout.",
+                "defaults": { "lookback": 20 }
+            }
+        ],
+        "toml_v2_schema": {
+            "deny_unknown_fields": true,
+            "required": {
+                "name": "string (non-empty strategy name)",
+                "kind": "sma_cross | rsi_reversion | breakout",
+                "order_qty": "string (exact positive Decimal quantity)"
+            },
+            "optional": {
+                "fast": "usize (sma_cross, 0 < fast < slow)",
+                "slow": "usize (sma_cross)",
+                "period": "usize (rsi_reversion, > 0)",
+                "oversold": "f64 (rsi_reversion, 0 < oversold < overbought < 100)",
+                "overbought": "f64 (rsi_reversion)",
+                "lookback": "usize (breakout, > 0)"
+            },
+            "example": "name = \"fast-sma\"\nkind = \"sma_cross\"\norder_qty = \"1.0\"\nfast = 5\nslow = 15\n"
+        },
+        "disclaimer": DISCLAIMER,
+    })
+}
+
+fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, String> {
+    let strategy_spec = required_str(args, "strategy")?;
+    let symbol = required_str(args, "symbol")?;
+    let instrument = parse_instrument(symbol)?;
+    let initial_cash_raw = optional_str(args, "initial_cash").unwrap_or("100000");
+    let qty_raw = optional_str(args, "qty").unwrap_or("1");
+    let resolution = optional_str(args, "resolution").unwrap_or("bars_1d");
+    let kind = parse_bar_kind(resolution)?;
+    let walkforward = args
+        .get("walkforward")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let monte_carlo_iters = args
+        .get("monte_carlo")
+        .map(|v| {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "parameter `monte_carlo` must be a positive integer".to_string())?;
+            if n == 0 || n > 10_000 {
+                return Err("parameter `monte_carlo` must be in [1, 10000]".to_string());
+            }
+            Ok(n as usize)
+        })
+        .transpose()?;
+
+    let initial_cash = parse_positive_decimal(initial_cash_raw, "initial_cash")?;
+    let order_qty = Qty::new(parse_positive_decimal(qty_raw, "qty")?);
+
+    let vault = Vault::open(&ctx.vault_dir).map_err(|e| format!("failed to open vault: {e}"))?;
+    let bars = vault
+        .read_bars(&instrument, kind, i64::MIN, i64::MAX)
+        .map_err(|e| format!("failed to read vault bars for {instrument}: {e}"))?;
+    if bars.is_empty() {
+        return Err(format!(
+            "no `{}` bars found in vault for {instrument}; run `vault_pull` first",
+            kind.as_str()
+        ));
+    }
+
+    let events: Vec<MarketEvent> = bars.into_iter().map(MarketEvent::Bar).collect();
+    let mut strategy = resolve_strategy(strategy_spec, order_qty)
+        .map_err(|e| format!("failed to resolve strategy `{strategy_spec}`: {e}"))?;
+    let cfg = ReplayConfig {
+        initial_cash: Money::new(initial_cash, ctx.default_currency),
+        cost_model: default_cost_model(ctx.default_currency),
+        risk_limits: ctx.risk_limits,
+        allow_short: ctx.allow_short,
+    };
+
+    let result =
+        run_replay(strategy.as_mut(), &events, &cfg).map_err(|e| format!("replay failed: {e}"))?;
+
+    let walkforward_json = if walkforward {
+        if events.len() >= 10 {
+            let train_len = events.len() / 2;
+            let test_len = (events.len() / 4).max(2);
+            let step = test_len;
+            match run_walk_forward(&events, train_len, test_len, step, &cfg, |_| {
+                resolve_strategy(strategy_spec, order_qty)
+                    .expect("strategy spec already validated above")
+            }) {
+                Ok(report) => serde_json::to_value(report).ok(),
+                Err(e) => Some(json!({ "error": e.to_string() })),
+            }
+        } else {
+            Some(json!({
+                "note": "walk-forward validation requires at least 10 bars",
+                "bar_count": events.len(),
+            }))
+        }
+    } else {
+        None
+    };
+
+    let monte_carlo_json = if let Some(iters) = monte_carlo_iters {
+        let mut returns = Vec::with_capacity(result.equity_curve.len().saturating_sub(1));
+        for pair in result.equity_curve.windows(2) {
+            let prev = pair[0].1.to_f64().unwrap_or(0.0);
+            let curr = pair[1].1.to_f64().unwrap_or(0.0);
+            if prev > 0.0 {
+                returns.push((curr - prev) / prev);
+            }
+        }
+        monte_carlo_bootstrap(&returns, iters, 42)
+            .and_then(|s| serde_json::to_value(s).ok())
+            .or_else(|| Some(json!({ "note": "insufficient equity observations for bootstrap" })))
+    } else {
+        None
+    };
+
+    Ok(json!({
+        "strategy": result.strategy,
+        "symbol": instrument.to_string(),
+        "resolution": kind.as_str(),
+        "bar_count": events.len(),
+        "initial_cash": result.initial_cash,
+        "final_equity": result.final_equity.to_string(),
+        "total_return_pct": result.total_return_pct,
+        "max_drawdown_pct": result.max_drawdown_pct,
+        "sharpe": result.sharpe,
+        "sortino": result.sortino,
+        "psr": result.psr,
+        "dsr": result.dsr,
+        "trades": result.trades,
+        "winning_trades": result.winning_trades,
+        "win_rate": result.win_rate,
+        "profit_factor": result.profit_factor,
+        "total_fees": result.total_fees.to_string(),
+        "fill_count": result.fills.len(),
+        "fills": result.fills,
+        "walkforward": walkforward_json,
+        "monte_carlo": monte_carlo_json,
+        "note": "Historical simulation results describe past sample data only and are not guarantees or forecasts of future performance.",
+        "disclaimer": DISCLAIMER,
+    }))
+}
+
+fn tool_get_paper_positions(ctx: &McpContext) -> Result<Value, String> {
+    let paper = PaperBackplane::open(&ctx.paper_db_path)
+        .map_err(|e| format!("failed to open paper ledger: {e}"))?;
+    let cash_balances = paper
+        .cash_balances()
+        .map_err(|e| format!("failed to read paper cash balances: {e}"))?;
+    let positions = paper
+        .positions()
+        .map_err(|e| format!("failed to read paper positions: {e}"))?;
+    Ok(json!({
+        "paper_only": true,
+        "cash_balances": cash_balances,
+        "positions": positions,
+        "disclaimer": DISCLAIMER,
+    }))
+}
+
+fn tool_get_paper_fills(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, String> {
+    let order_id = optional_str(args, "order_id");
+    let limit = optional_usize(args, "limit", 50, 1, 500)?;
+    let paper = PaperBackplane::open(&ctx.paper_db_path)
+        .map_err(|e| format!("failed to open paper ledger: {e}"))?;
+    let fills = paper
+        .recent_fills_filtered(order_id, limit)
+        .map_err(|e| format!("failed to read paper fills: {e}"))?;
+    Ok(json!({
+        "paper_only": true,
+        "order_id_filter": order_id,
+        "count": fills.len(),
+        "fills": fills,
+        "disclaimer": DISCLAIMER,
+    }))
+}
+
+async fn tool_preview_order(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, String> {
+    let side = parse_side(required_str(args, "side")?)?;
+    let instrument = parse_instrument(required_str(args, "symbol")?)?;
+    let qty = Qty::new(parse_positive_decimal(required_str(args, "qty")?, "qty")?);
+    let limit = optional_str(args, "limit")
+        .map(|s| {
+            let d = parse_positive_decimal(s, "limit")?;
+            Price::try_new(d).map_err(|e| format!("invalid limit price: {e}"))
+        })
+        .transpose()?;
+
+    let ref_price = resolve_reference_price(ctx, &instrument, limit).await?;
+    let order_type = match limit {
+        Some(price) => OrderType::Limit { price },
+        None => OrderType::Market,
+    };
+    let intent = OrderIntent::Submit {
+        client_order_id: "preview".into(),
+        instrument: instrument.clone(),
+        side,
+        qty,
+        order_type,
+        tif: TimeInForce::Gtc,
+    };
+
+    // Build an isolated read-only ledger snapshot; never creates paper.db during preview.
+    let mut ledger = PortfolioLedger::new();
+    let mut marks = BTreeMap::new();
+    if ctx.paper_db_path.exists()
+        && let Ok(paper) = PaperBackplane::open(&ctx.paper_db_path)
+    {
+        if let Ok(balances) = paper.cash_balances() {
+            for m in balances {
+                ledger.set_cash(m);
+            }
+        }
+        if let Ok(positions) = paper.positions() {
+            for pos in positions {
+                if let Some(last_lot) = pos.lots.last() {
+                    marks.insert(pos.instrument.clone(), last_lot.unit_cost);
+                }
+                ledger.positions.insert(pos.instrument.clone(), pos);
+            }
+        }
+    }
+    marks.insert(instrument.clone(), ref_price);
+
+    let effective_px = limit.unwrap_or(ref_price);
+    let notional = effective_px.as_decimal() * qty.as_decimal();
+
+    let mut gate = RiskGate::new(ctx.risk_limits);
+    let now_ns = WallClock::new().now_ns();
+    let (allowed, reject_reason) = match gate.check_order(
+        &intent,
+        Some(ref_price),
+        Decimal::ONE,
+        ctx.default_currency,
+        &ledger,
+        &marks,
+        now_ns,
+    ) {
+        Ok(()) => (true, None),
+        Err(reason) => (false, Some(reason.to_string())),
+    };
+
+    Ok(json!({
+        "paper_only": true,
+        "dry_run": true,
+        "allowed": allowed,
+        "reject_reason": reject_reason,
+        "symbol": instrument.to_string(),
+        "side": format!("{side:?}").to_ascii_lowercase(),
+        "qty": qty.as_decimal().to_string(),
+        "order_type": order_type,
+        "reference_price": ref_price.as_decimal().to_string(),
+        "estimated_notional": notional.to_string(),
+        "currency": ctx.default_currency.code(),
+        "disclaimer": DISCLAIMER,
+    }))
+}
+
+async fn tool_place_paper_order(
+    ctx: &McpContext,
+    args: &Map<String, Value>,
+) -> Result<Value, String> {
+    let side = parse_side(required_str(args, "side")?)?;
+    let instrument = parse_instrument(required_str(args, "symbol")?)?;
+    let qty = Qty::new(parse_positive_decimal(required_str(args, "qty")?, "qty")?);
+    let limit = optional_str(args, "limit")
+        .map(|s| {
+            let d = parse_positive_decimal(s, "limit")?;
+            Price::try_new(d).map_err(|e| format!("invalid limit price: {e}"))
+        })
+        .transpose()?;
+    let client_order_id = optional_str(args, "client_order_id")
+        .map(ToString::to_string)
+        .unwrap_or_else(next_order_id);
+
+    let ref_price = resolve_reference_price(ctx, &instrument, limit).await?;
+    let order_type = match limit {
+        Some(price) => OrderType::Limit { price },
+        None => OrderType::Market,
+    };
+    let intent = OrderIntent::Submit {
+        client_order_id: client_order_id.clone(),
+        instrument: instrument.clone(),
+        side,
+        qty,
+        order_type,
+        tif: TimeInForce::Gtc,
+    };
+
+    let mut paper = PaperBackplane::open(&ctx.paper_db_path)
+        .map_err(|e| format!("failed to open paper ledger: {e}"))?;
+    let cost_model = default_cost_model(ctx.default_currency);
+    let event = paper
+        .execute_order(
+            &intent,
+            ref_price,
+            ctx.default_currency,
+            &cost_model,
+            &ctx.risk_limits,
+        )
+        .map_err(|e| format!("paper order rejected: {e}"))?;
+
+    Ok(json!({
+        "paper_only": true,
+        "client_order_id": client_order_id,
+        "reference_price": ref_price.as_decimal().to_string(),
+        "currency": ctx.default_currency.code(),
+        "event": event,
+        "disclaimer": DISCLAIMER,
+    }))
+}
+
+fn tool_cancel_paper_order(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, String> {
+    let order_id = required_str(args, "order_id")?;
+    let mut paper = PaperBackplane::open(&ctx.paper_db_path)
+        .map_err(|e| format!("failed to open paper ledger: {e}"))?;
+    let event = paper
+        .cancel_order(order_id)
+        .map_err(|e| format!("failed to cancel paper order `{order_id}`: {e}"))?;
+    Ok(json!({
+        "paper_only": true,
+        "order_id": order_id,
+        "event": event,
+        "disclaimer": DISCLAIMER,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Offline unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stockwise_types::Bar;
+    use stockwise_venues::MemoryKeyring;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "stockwise-mcp-server-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_ctx(dir: &TempDir) -> McpContext {
+        McpContext {
+            vault_dir: dir.0.join("vault"),
+            paper_db_path: dir.0.join("paper.db"),
+            default_currency: Currency::USD,
+            risk_limits: RiskLimits {
+                max_order_notional: dec!(50000),
+                max_position_weight_pct: dec!(100),
+                max_daily_loss: dec!(10000),
+                kill_switch_armed: false,
+            },
+            allow_short: false,
+            router: None,
+        }
+    }
+
+    fn seed_bars(ctx: &McpContext, symbol: &str, count: usize) -> InstrumentId {
+        let instrument = parse_instrument(symbol).unwrap();
+        let vault = Vault::open(&ctx.vault_dir).unwrap();
+        let base_ts: i64 = 1_704_067_200_000_000_000; // 2024-01-01T00:00:00Z
+        let day_ns: i64 = 86_400_000_000_000;
+        let bars: Vec<Bar> = (0..count)
+            .map(|i| {
+                // Smooth rising-and-pullback wave to trigger SMA crossovers deterministically.
+                let base =
+                    dec!(100) + Decimal::from((i as i64) / 2) + Decimal::from(((i % 7) as i64) - 3);
+                let open = Price::try_new(base).unwrap();
+                let close =
+                    Price::try_new(base + if i % 3 == 0 { dec!(2) } else { dec!(-1) }).unwrap();
+                let high =
+                    Price::try_new(open.as_decimal().max(close.as_decimal()) + dec!(1)).unwrap();
+                let low =
+                    Price::try_new(open.as_decimal().min(close.as_decimal()) - dec!(1)).unwrap();
+                let open_ts_ns = base_ts + (i as i64) * day_ns;
+                Bar {
+                    instrument: instrument.clone(),
+                    open_ts_ns,
+                    close_ts_ns: open_ts_ns + day_ns - 1,
+                    open,
+                    high,
+                    low,
+                    close,
+                    volume: dec!(10000) + Decimal::from(i as i64 * 100),
+                }
+            })
+            .collect();
+        vault
+            .write_bars(&instrument, SegmentKind::Bars1d, &bars)
+            .unwrap();
+        instrument
+    }
+
+    fn args(val: Value) -> Map<String, Value> {
+        val.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn exposes_exact_fifteen_tools_with_valid_schemas() {
+        assert_eq!(TOOL_NAMES.len(), 15);
+        let tools = all_tools();
+        assert_eq!(tools.len(), 15);
+
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+        assert_eq!(names.as_slice(), TOOL_NAMES);
+
+        for tool in &tools {
+            assert!(
+                tool.description.as_deref().is_some_and(|d| !d.is_empty()),
+                "tool `{}` missing description",
+                tool.name
+            );
+            assert_eq!(tool.input_schema.get("type"), Some(&json!("object")));
+            assert!(tool.input_schema.get("properties").is_some());
+            // Ensure no live execution tool is exposed over MCP.
+            assert!(
+                !tool.name.contains("live"),
+                "unexpected live tool: {}",
+                tool.name
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn list_venues_and_list_strategies_work_and_never_leak_secrets() {
+        let dir = TempDir::new("venues-strats");
+        let server = StockWiseMcpServer::new(test_ctx(&dir));
+
+        let keyring = MemoryKeyring::new();
+        let secret_token = "SUPER_SECRET_API_KEY_99999";
+        keyring
+            .set(
+                &venue_account_key("alpaca"),
+                &format!(r#"{{"api_key":"{secret_token}","api_secret":"TOP_SECRET_VALUE"}}"#),
+            )
+            .unwrap();
+
+        let venues_val = list_venues_with_backend(&keyring);
+        let serialized = venues_val.to_string();
+        assert_eq!(venues_val["count"], 10);
+        assert!(!serialized.contains(secret_token));
+        assert!(!serialized.contains("TOP_SECRET_VALUE"));
+        let alpaca = venues_val["venues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == "alpaca")
+            .unwrap();
+        assert_eq!(alpaca["configured"], true);
+        assert_eq!(alpaca["keyring_status"], "configured");
+
+        let strategies = server
+            .dispatch_tool("list_strategies", &Map::new())
+            .await
+            .unwrap();
+        let ids: Vec<&str> = strategies["built_in"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["sma-cross", "rsi-reversion", "breakout"]);
+        assert_eq!(strategies["toml_v2_schema"]["deny_unknown_fields"], true);
+        assert!(
+            strategies["disclaimer"]
+                .as_str()
+                .unwrap()
+                .contains("Not financial advice")
+        );
+    }
+
+    #[tokio::test]
+    async fn vault_list_verify_export_and_get_bars_from_seeded_segment() {
+        let dir = TempDir::new("vault");
+        let ctx = test_ctx(&dir);
+        let inst = seed_bars(&ctx, "AAPL", 45);
+        let server = StockWiseMcpServer::new(ctx);
+
+        let listed = server
+            .dispatch_tool("vault_list", &args(json!({ "symbol": "AAPL" })))
+            .await
+            .unwrap();
+        assert!(listed["count"].as_u64().unwrap() >= 1);
+
+        let verified = server
+            .dispatch_tool("vault_verify", &args(json!({ "symbol": "AAPL" })))
+            .await
+            .unwrap();
+        assert_eq!(verified["all_ok"], true);
+        assert_eq!(verified["failed_count"], 0);
+
+        let exported_json = server
+            .dispatch_tool(
+                "vault_export",
+                &args(json!({ "symbol": "AAPL", "kind": "bars_1d", "format": "json" })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exported_json["record_count"], 45);
+        assert_eq!(exported_json["data"].as_array().unwrap().len(), 45);
+
+        let exported_csv = server
+            .dispatch_tool(
+                "vault_export",
+                &args(json!({ "symbol": "AAPL", "kind": "bars_1d", "format": "csv" })),
+            )
+            .await
+            .unwrap();
+        let csv = exported_csv["data"].as_str().unwrap();
+        assert!(csv.starts_with("instrument,open_ts_ns,close_ts_ns,open,high,low,close,volume\n"));
+        assert!(csv.contains(&inst.to_string()));
+        assert_eq!(csv.lines().count(), 46);
+
+        let bars = server
+            .dispatch_tool(
+                "get_bars",
+                &args(json!({ "symbol": "AAPL", "resolution": "1d", "limit": 10 })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bars["source"], "vault");
+        assert_eq!(bars["count"], 10);
+    }
+
+    #[tokio::test]
+    async fn run_backtest_is_deterministic_with_walkforward_and_monte_carlo() {
+        let dir = TempDir::new("backtest");
+        let ctx = test_ctx(&dir);
+        seed_bars(&ctx, "AAPL", 60);
+        let server = StockWiseMcpServer::new(ctx);
+
+        let params = args(json!({
+            "strategy": "sma-cross",
+            "symbol": "AAPL",
+            "initial_cash": "100000",
+            "qty": "5",
+            "walkforward": true,
+            "monte_carlo": 50
+        }));
+
+        let run1 = server.dispatch_tool("run_backtest", &params).await.unwrap();
+        let run2 = server.dispatch_tool("run_backtest", &params).await.unwrap();
+        assert_eq!(run1["final_equity"], run2["final_equity"]);
+        assert_eq!(run1["total_fees"], run2["total_fees"]);
+        assert_eq!(run1["trades"], run2["trades"]);
+        assert_eq!(run1["bar_count"], 60);
+        assert!(run1["walkforward"].is_object());
+        assert!(run1["monte_carlo"].is_object());
+        assert!(run1["disclaimer"].as_str().unwrap().contains("educational"));
+        assert!(run1["note"].as_str().unwrap().contains("not guarantees"));
+    }
+
+    #[tokio::test]
+    async fn preview_order_and_paper_order_roundtrip() {
+        let dir = TempDir::new("paper");
+        let mut ctx = test_ctx(&dir);
+        seed_bars(&ctx, "AAPL", 5);
+
+        // Seed starting paper cash.
+        {
+            let mut paper = PaperBackplane::open(&ctx.paper_db_path).unwrap();
+            paper
+                .deposit(Money::new(dec!(100000), Currency::USD))
+                .unwrap();
+        }
+
+        let server = StockWiseMcpServer::new(ctx.clone());
+
+        // 1. Valid preview
+        let ok_preview = server
+            .dispatch_tool(
+                "preview_order",
+                &args(json!({ "side": "buy", "symbol": "AAPL", "qty": "2" })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_preview["dry_run"], true);
+        assert_eq!(ok_preview["allowed"], true);
+        assert_eq!(ok_preview["paper_only"], true);
+
+        // 2. Exceeds max_order_notional
+        let big_preview = server
+            .dispatch_tool(
+                "preview_order",
+                &args(json!({ "side": "buy", "symbol": "AAPL", "qty": "1000" })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(big_preview["allowed"], false);
+        assert!(big_preview["reject_reason"].as_str().is_some());
+
+        // 3. Kill switch armed blocks order preview
+        ctx.risk_limits.kill_switch_armed = true;
+        let halted_server = StockWiseMcpServer::new(ctx.clone());
+        let halted_preview = halted_server
+            .dispatch_tool(
+                "preview_order",
+                &args(json!({ "side": "buy", "symbol": "AAPL", "qty": "1" })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(halted_preview["allowed"], false);
+        assert!(
+            halted_preview["reject_reason"]
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("kill switch")
+        );
+
+        // 4. Execute market buy paper order
+        let placed = server
+            .dispatch_tool(
+                "place_paper_order",
+                &args(json!({
+                    "side": "buy",
+                    "symbol": "AAPL",
+                    "qty": "3",
+                    "client_order_id": "test-buy-1"
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(placed["paper_only"], true);
+        assert_eq!(placed["client_order_id"], "test-buy-1");
+        assert!(placed["event"]["Filled"].is_object());
+
+        // 5. Inspect positions
+        let positions = server
+            .dispatch_tool("get_paper_positions", &Map::new())
+            .await
+            .unwrap();
+        assert_eq!(positions["paper_only"], true);
+        assert_eq!(positions["positions"].as_array().unwrap().len(), 1);
+
+        // 6. Inspect fills filtered by order_id
+        let fills = server
+            .dispatch_tool(
+                "get_paper_fills",
+                &args(json!({ "order_id": "test-buy-1", "limit": 10 })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fills["count"], 1);
+        assert_eq!(fills["fills"][0]["client_order_id"], "test-buy-1");
+
+        // 7. Place a resting far-from-market limit order, then cancel it
+        let resting = server
+            .dispatch_tool(
+                "place_paper_order",
+                &args(json!({
+                    "side": "buy",
+                    "symbol": "AAPL",
+                    "qty": "1",
+                    "limit": "1.00",
+                    "client_order_id": "test-rest-1"
+                })),
+            )
+            .await
+            .unwrap();
+        assert!(
+            resting["event"]["Accepted"].is_object()
+                || resting["event"]["Open"].is_object()
+                || resting["event"]["Submitted"].is_object()
+                || resting["event"].is_object()
+        );
+
+        let cancelled = server
+            .dispatch_tool(
+                "cancel_paper_order",
+                &args(json!({ "order_id": "test-rest-1" })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancelled["paper_only"], true);
+        assert_eq!(cancelled["order_id"], "test-rest-1");
+        assert!(cancelled["event"]["Cancelled"].is_object());
+
+        // 8. Unknown tool returns DispatchError::UnknownTool
+        let unknown = server.dispatch_tool("place_live_order", &Map::new()).await;
+        assert_eq!(unknown, Err(DispatchError::UnknownTool));
+    }
+
+    #[tokio::test]
+    async fn offline_live_tools_return_clean_tool_errors() {
+        let dir = TempDir::new("offline");
+        let server = StockWiseMcpServer::new(test_ctx(&dir));
+
+        for (tool, param) in [
+            ("get_quote", json!({ "symbol": "AAPL" })),
+            ("get_orderbook", json!({ "symbol": "BTCUSDT" })),
+            ("vault_pull", json!({ "symbol": "AAPL" })),
+        ] {
+            let err = server.dispatch_tool(tool, &args(param)).await.unwrap_err();
+            assert!(
+                matches!(err, DispatchError::Tool(ref msg) if msg.contains("offline") || msg.contains("not enabled")),
+                "unexpected error for `{tool}`: {err:?}"
+            );
+        }
+    }
+}
