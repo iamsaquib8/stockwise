@@ -1,8 +1,10 @@
 name: Packaging
 
-# Checks the package manifests, the .deb/.rpm, the PyPI wheel, the Android
-# (Termux) build, the Docker image and the Nix expressions when they, or the
-# crate files they build from, change. Releases use the same files.
+# Checks the package manifests, the .deb/.rpm, the Android (Termux) build,
+# the Docker image and the Nix expressions when they, or the crate files they
+# build from, change. Releases use the same files.
+# Note: packaging/nixpkgs/package.nix and packaging/termux/build.sh build the
+# currently released tag (v0.8.2) until v0.9.0 is tagged.
 on:
   pull_request:
     paths:
@@ -11,10 +13,11 @@ on:
       - ".dockerignore"
       - "flake.nix"
       - "flake.lock"
-      - "pyproject.toml"
       - "install.sh"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "crates/**"
+      - "src/**"
       - ".github/workflows/packaging.yml"
       - ".github/workflows/release.yml"
   workflow_dispatch:
@@ -97,10 +100,8 @@ jobs:
       - name: Smoke test
         run: |
           docker run --rm stockwise:ci --version
-          docker run --rm stockwise:ci man | grep -q SUBCOMMANDS
-          # The non-root user can write the /data volume, and it persists.
-          docker run --rm -v stockwise-ci:/data stockwise:ci watch add TCS
-          docker run --rm -v stockwise-ci:/data stockwise:ci watch add TCS | grep -q "already in watchlist"
+          docker run --rm stockwise:ci --help | grep -q "venue"
+          docker run --rm -v stockwise-ci:/data stockwise:ci venue ls --json | grep -q "binance"
           test "$(docker image inspect stockwise:ci --format '{{.Config.User}}')" = nonroot
           docker image ls stockwise:ci
 
@@ -134,7 +135,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-11-15
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -149,17 +150,13 @@ jobs:
           dpkg-deb --info dist/stockwise_amd64.deb
           sudo apt-get install -y ./dist/stockwise_amd64.deb
           stockwise --version
-          man -w stockwise-backtest
-          test -s /usr/share/bash-completion/completions/stockwise
           sudo apt-get remove -y stockwise
       - name: Install the .rpm on Fedora and Rocky Linux 9
         run: |
           for image in fedora:latest rockylinux/rockylinux:9; do
             docker run --rm -v "$PWD/dist:/dist:ro" "$image" sh -euxc '
               dnf install -y /dist/stockwise-x86_64.rpm
-              stockwise --version
-              rpm -ql stockwise | grep -q /usr/share/man/man1/stockwise.1.gz
-              test -s /usr/share/zsh/site-functions/_stockwise'
+              stockwise --version'
           done
       - name: Install the .deb on Debian 12
         run: |
@@ -172,34 +169,6 @@ jobs:
           name: linux-packages
           path: dist/
 
-  pypi:
-    name: PyPI wheel and sdist
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # A debug build is enough to check the packaging.
-      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        with:
-          maturin-version: v1.15.0
-          rust-toolchain: stable
-          manylinux: auto
-          args: --locked --out dist
-      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        with:
-          maturin-version: v1.15.0
-          rust-toolchain: stable
-          command: sdist
-          args: --out dist
-      - run: pipx run twine check --strict dist/*
-      - name: Install the wheel and run it
-        run: |
-          pipx install "$(ls dist/*.whl)"
-          stockwise --version
-          STOCKWISE_HOME="$(mktemp -d)" stockwise doctor
-
   android:
     name: Android (Termux) build
     runs-on: ubuntu-latest
@@ -208,7 +177,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-11-15
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
         with:
           toolchain: stable
           targets: aarch64-linux-android

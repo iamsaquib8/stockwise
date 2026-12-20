@@ -1,0 +1,821 @@
+//! Declarative `stockwise.toml` configuration loader and strict safety guards.
+
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use stockwise_types::{Currency, InstrumentId, Lot, Price, Qty, RiskLimits, TypesError};
+use thiserror::Error;
+
+/// Default market refresh interval in milliseconds.
+pub const DEFAULT_REFRESH_MS: u64 = 1000;
+
+/// Default maximum gross notional per order in safe paper mode.
+pub const DEFAULT_MAX_ORDER_NOTIONAL: Decimal = dec!(100000);
+
+/// Default maximum position weight percentage in safe paper mode.
+pub const DEFAULT_MAX_POSITION_WEIGHT_PCT: Decimal = dec!(25);
+
+/// Default maximum daily loss limit in safe paper mode.
+pub const DEFAULT_MAX_DAILY_LOSS: Decimal = dec!(5000);
+
+/// Execution mode for strategy runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExecutionMode {
+    /// Simulated execution against the local paper backplane (always default).
+    #[default]
+    Paper,
+    /// Explicit live broker/exchange execution (never allowed as config default).
+    Live,
+}
+
+impl ExecutionMode {
+    /// Lowercase canonical string label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Paper => "paper",
+            Self::Live => "live",
+        }
+    }
+}
+
+impl fmt::Display for ExecutionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Default watchlist ordering in TUI and `watch` views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortMode {
+    /// Sort by intraday percentage change.
+    #[default]
+    ChangePct,
+    /// Sort alphabetically by symbol.
+    Alpha,
+    /// Sort by position market value.
+    Value,
+    /// Preserve declarative config ordering.
+    Custom,
+}
+
+impl FromStr for SortMode {
+    type Err = ConfigError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "change_pct" | "change-pct" | "changepct" => Ok(Self::ChangePct),
+            "alpha" => Ok(Self::Alpha),
+            "value" => Ok(Self::Value),
+            "custom" => Ok(Self::Custom),
+            _ => Err(ConfigError::InvalidSortMode(raw.to_string())),
+        }
+    }
+}
+
+/// Typed errors returned while loading or validating `stockwise.toml`.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    /// `default_mode = "live"` is forbidden; live execution must always be explicit per invocation.
+    #[error("default_mode = \"live\" is forbidden; live execution must be explicitly opted in")]
+    ImplicitLiveForbidden,
+
+    /// File I/O failure when reading a configuration file.
+    #[error("failed to read configuration file: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// TOML syntax or schema deserialization error.
+    #[error("invalid TOML configuration: {0}")]
+    Toml(#[from] toml::de::Error),
+
+    /// Invalid instrument symbol in a watch group or lot.
+    #[error("invalid symbol {raw:?}: {source}")]
+    InvalidSymbol {
+        /// Original raw symbol string.
+        raw: String,
+        /// Underlying `stockwise-types` error.
+        #[source]
+        source: TypesError,
+    },
+
+    /// Invalid or out-of-range decimal field (e.g. non-numeric, zero lot qty, non-positive price).
+    #[error("invalid decimal for `{field}`: {raw:?}")]
+    InvalidDecimal {
+        /// Dotted configuration field name.
+        field: String,
+        /// Raw value or reason.
+        raw: String,
+    },
+
+    /// Invalid base currency code.
+    #[error("invalid currency {raw:?}: {source}")]
+    InvalidCurrency {
+        /// Raw currency string.
+        raw: String,
+        /// Underlying `stockwise-types` error.
+        #[source]
+        source: TypesError,
+    },
+
+    /// Unknown `default_mode` value.
+    #[error("invalid default_mode {0:?}: expected \"paper\"")]
+    InvalidMode(String),
+
+    /// Unknown `sort` mode value.
+    #[error("invalid sort mode {0:?}: expected change_pct, alpha, value, or custom")]
+    InvalidSortMode(String),
+
+    /// Invalid refresh interval (`refresh_ms = 0`).
+    #[error("refresh_ms must be strictly positive, got {0}")]
+    InvalidRefreshMs(u64),
+
+    /// Risk limit validation failure from `stockwise-types`.
+    #[error("invalid risk configuration: {0}")]
+    InvalidRiskLimit(#[from] TypesError),
+}
+
+/// Named watchlist group declared via `[[groups]]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchGroup {
+    /// Group display name.
+    pub name: String,
+    /// Canonical instruments in this group.
+    pub watch: Vec<InstrumentId>,
+}
+
+/// Declarative long or short opening lot declared via `[[lots]]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigLot {
+    /// Canonical instrument identifier.
+    pub symbol: InstrumentId,
+    /// Signed lot quantity (`> 0` long, `< 0` short).
+    pub qty: Qty,
+    /// Strictly positive entry price per unit.
+    pub unit_cost: Price,
+    /// Non-negative opening fee (defaults to `0`).
+    pub fee: Decimal,
+}
+
+impl ConfigLot {
+    /// Convert this declarative lot into a `stockwise_types::Lot` stamped with `opened_ts_ns`.
+    #[must_use]
+    pub const fn to_lot(&self, opened_ts_ns: i64) -> Lot {
+        Lot {
+            qty: self.qty,
+            unit_cost: self.unit_cost,
+            fee: self.fee,
+            opened_ts_ns,
+        }
+    }
+}
+
+/// Optional terminal display toggles declared via `[display]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayConfig {
+    /// Show the top portfolio summary header.
+    pub summary: bool,
+    /// Show declarative holdings P&L columns.
+    pub holdings: bool,
+    /// Show fundamentals strip (open, prev_close, day_range, 52w_range, volume).
+    pub fundamentals_strip: bool,
+    /// Show L2 order book / depth-of-market panel.
+    pub orderbook: bool,
+}
+
+impl Default for DisplayConfig {
+    fn default() -> Self {
+        Self {
+            summary: true,
+            holdings: true,
+            fundamentals_strip: true,
+            orderbook: true,
+        }
+    }
+}
+
+/// Fully validated declarative workspace configuration (`stockwise.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawWorkspaceConfig")]
+pub struct WorkspaceConfig {
+    /// UI and quote polling interval in milliseconds (`> 0`).
+    pub refresh_ms: u64,
+    /// Default reporting currency.
+    pub currency: Currency,
+    /// Default execution mode (always [`ExecutionMode::Paper`]).
+    pub default_mode: ExecutionMode,
+    /// Default watchlist sort ordering.
+    pub sort: SortMode,
+    /// Terminal display section toggles.
+    pub display: DisplayConfig,
+    /// Named watchlist groups.
+    pub groups: Vec<WatchGroup>,
+    /// Declarative portfolio opening lots (long and short).
+    pub lots: Vec<ConfigLot>,
+    /// Pre-trade and intraday risk limits.
+    pub risk: RiskLimits,
+}
+
+impl Default for WorkspaceConfig {
+    fn default() -> Self {
+        Self {
+            refresh_ms: DEFAULT_REFRESH_MS,
+            currency: Currency::USD,
+            default_mode: ExecutionMode::Paper,
+            sort: SortMode::ChangePct,
+            display: DisplayConfig::default(),
+            groups: Vec::new(),
+            lots: Vec::new(),
+            risk: RiskLimits {
+                max_order_notional: DEFAULT_MAX_ORDER_NOTIONAL,
+                max_position_weight_pct: DEFAULT_MAX_POSITION_WEIGHT_PCT,
+                max_daily_loss: DEFAULT_MAX_DAILY_LOSS,
+                kill_switch_armed: false,
+            },
+        }
+    }
+}
+
+impl TryFrom<RawWorkspaceConfig> for WorkspaceConfig {
+    type Error = ConfigError;
+
+    fn try_from(raw: RawWorkspaceConfig) -> Result<Self, Self::Error> {
+        Self::from_raw(raw)
+    }
+}
+
+impl WorkspaceConfig {
+    /// Parse and validate a declarative TOML configuration string.
+    pub fn load_from_str(s: &str) -> Result<Self, ConfigError> {
+        let raw: RawWorkspaceConfig = toml::from_str(s)?;
+        Self::from_raw(raw)
+    }
+
+    fn from_raw(raw: RawWorkspaceConfig) -> Result<Self, ConfigError> {
+        let defaults = Self::default();
+
+        let refresh_ms = raw.refresh_ms.unwrap_or(defaults.refresh_ms);
+        if refresh_ms == 0 {
+            return Err(ConfigError::InvalidRefreshMs(0));
+        }
+
+        let default_mode = match raw.default_mode {
+            None => ExecutionMode::Paper,
+            Some(ref mode) => match mode.trim().to_ascii_lowercase().as_str() {
+                "paper" => ExecutionMode::Paper,
+                "live" => return Err(ConfigError::ImplicitLiveForbidden),
+                _ => return Err(ConfigError::InvalidMode(mode.clone())),
+            },
+        };
+
+        let currency = match raw.currency {
+            None => defaults.currency,
+            Some(ref c) => {
+                c.parse::<Currency>()
+                    .map_err(|source| ConfigError::InvalidCurrency {
+                        raw: c.clone(),
+                        source,
+                    })?
+            }
+        };
+
+        let sort = match raw.sort {
+            None => defaults.sort,
+            Some(ref sm) => sm.parse::<SortMode>()?,
+        };
+
+        let display = match raw.display {
+            None => defaults.display,
+            Some(d) => DisplayConfig {
+                summary: d.summary.unwrap_or(defaults.display.summary),
+                holdings: d.holdings.unwrap_or(defaults.display.holdings),
+                fundamentals_strip: d
+                    .fundamentals_strip
+                    .unwrap_or(defaults.display.fundamentals_strip),
+                orderbook: d.orderbook.unwrap_or(defaults.display.orderbook),
+            },
+        };
+
+        let mut groups = Vec::with_capacity(raw.groups.len());
+        for g in raw.groups {
+            let mut watch = Vec::with_capacity(g.watch.len());
+            for sym in g.watch {
+                let id = sym
+                    .parse::<InstrumentId>()
+                    .map_err(|source| ConfigError::InvalidSymbol { raw: sym, source })?;
+                watch.push(id);
+            }
+            groups.push(WatchGroup {
+                name: g.name,
+                watch,
+            });
+        }
+
+        let mut lots = Vec::with_capacity(raw.lots.len());
+        for (idx, l) in raw.lots.into_iter().enumerate() {
+            let symbol =
+                l.symbol
+                    .parse::<InstrumentId>()
+                    .map_err(|source| ConfigError::InvalidSymbol {
+                        raw: l.symbol,
+                        source,
+                    })?;
+
+            let qty_dec = parse_exact_decimal(&format!("lots[{idx}].qty"), &l.qty)?;
+            if qty_dec.is_zero() {
+                return Err(ConfigError::InvalidDecimal {
+                    field: format!("lots[{idx}].qty"),
+                    raw: "0 (lot quantity must be non-zero)".to_string(),
+                });
+            }
+            let qty = Qty::new(qty_dec);
+
+            let cost_dec = parse_exact_decimal(&format!("lots[{idx}].unit_cost"), &l.unit_cost)?;
+            let unit_cost = Price::try_new(cost_dec).map_err(|_| ConfigError::InvalidDecimal {
+                field: format!("lots[{idx}].unit_cost"),
+                raw: format!("{cost_dec} (price must be strictly positive)"),
+            })?;
+
+            let fee = match l.fee {
+                None => Decimal::ZERO,
+                Some(raw_fee) => {
+                    let parsed = parse_exact_decimal(&format!("lots[{idx}].fee"), &raw_fee)?;
+                    if parsed < Decimal::ZERO {
+                        return Err(ConfigError::InvalidDecimal {
+                            field: format!("lots[{idx}].fee"),
+                            raw: format!("{parsed} (fee must be non-negative)"),
+                        });
+                    }
+                    parsed
+                }
+            };
+
+            lots.push(ConfigLot {
+                symbol,
+                qty,
+                unit_cost,
+                fee,
+            });
+        }
+
+        let risk = match raw.risk {
+            None => defaults.risk,
+            Some(r) => {
+                let max_order_notional = match r.max_order_notional {
+                    None => defaults.risk.max_order_notional,
+                    Some(v) => parse_exact_decimal("risk.max_order_notional", &v)?,
+                };
+                let max_position_weight_pct = match r.max_position_weight_pct {
+                    None => defaults.risk.max_position_weight_pct,
+                    Some(v) => parse_exact_decimal("risk.max_position_weight_pct", &v)?,
+                };
+                let max_daily_loss = match r.max_daily_loss {
+                    None => defaults.risk.max_daily_loss,
+                    Some(v) => parse_exact_decimal("risk.max_daily_loss", &v)?,
+                };
+                RiskLimits {
+                    max_order_notional,
+                    max_position_weight_pct,
+                    max_daily_loss,
+                    kill_switch_armed: r
+                        .kill_switch_armed
+                        .unwrap_or(defaults.risk.kill_switch_armed),
+                }
+            }
+        };
+        risk.validate()?;
+
+        Ok(Self {
+            refresh_ms,
+            currency,
+            default_mode,
+            sort,
+            display,
+            groups,
+            lots,
+            risk,
+        })
+    }
+
+    /// Read and validate configuration from an explicit file path.
+    pub fn load_from_path(path: &Path) -> Result<Self, ConfigError> {
+        let content = std::fs::read_to_string(path)?;
+        Self::load_from_str(&content)
+    }
+
+    /// Candidate default configuration file locations in lookup precedence order.
+    #[must_use]
+    pub fn default_config_paths() -> Vec<PathBuf> {
+        let mut paths = vec![PathBuf::from("stockwise.toml")];
+        if let Some(cfg_dir) = dirs::config_dir() {
+            paths.push(cfg_dir.join("stockwise").join("config.toml"));
+        }
+        paths
+    }
+
+    /// Load the first existing default config (`./stockwise.toml` or `~/.config/stockwise/config.toml`),
+    /// returning safe paper defaults when neither exists.
+    /// Broken symlinks fail loudly with [`ConfigError::Io`] instead of falling back to defaults.
+    pub fn load_default() -> Result<Self, ConfigError> {
+        for path in Self::default_config_paths() {
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => return Self::load_from_path(&path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(ConfigError::Io(e)),
+            }
+        }
+        Ok(Self::default())
+    }
+
+    /// Collect all configured watchlist symbols across all groups in order.
+    #[must_use]
+    pub fn all_watch_symbols(&self) -> Vec<InstrumentId> {
+        self.groups
+            .iter()
+            .flat_map(|g| g.watch.iter().cloned())
+            .collect()
+    }
+}
+
+/// Exact decimal input accepted in TOML (string or integer — never binary float).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum ExactDecimalInput {
+    Str(String),
+    Int(i64),
+}
+
+fn parse_exact_decimal(field: &str, input: &ExactDecimalInput) -> Result<Decimal, ConfigError> {
+    match input {
+        ExactDecimalInput::Str(s) => {
+            let trimmed = s.trim();
+            Decimal::from_str(trimmed).map_err(|_| ConfigError::InvalidDecimal {
+                field: field.to_string(),
+                raw: s.clone(),
+            })
+        }
+        ExactDecimalInput::Int(i) => Ok(Decimal::from(*i)),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWorkspaceConfig {
+    refresh_ms: Option<u64>,
+    currency: Option<String>,
+    default_mode: Option<String>,
+    sort: Option<String>,
+    display: Option<RawDisplayConfig>,
+    #[serde(default)]
+    groups: Vec<RawWatchGroup>,
+    #[serde(default)]
+    lots: Vec<RawConfigLot>,
+    risk: Option<RawRiskLimits>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDisplayConfig {
+    summary: Option<bool>,
+    holdings: Option<bool>,
+    fundamentals_strip: Option<bool>,
+    orderbook: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWatchGroup {
+    name: String,
+    #[serde(default)]
+    watch: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfigLot {
+    symbol: String,
+    qty: ExactDecimalInput,
+    unit_cost: ExactDecimalInput,
+    fee: Option<ExactDecimalInput>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRiskLimits {
+    max_order_notional: Option<ExactDecimalInput>,
+    max_position_weight_pct: Option<ExactDecimalInput>,
+    max_daily_loss: Option<ExactDecimalInput>,
+    kill_switch_armed: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+    use std::path::Path;
+
+    #[test]
+    fn config_parses_groups_long_and_short_lots_and_risk_limits() {
+        let raw = r#"
+            refresh_ms = 1000
+            currency = "USD"
+            default_mode = "paper"
+            sort = "value"
+
+            [[groups]]
+            name = "core"
+            watch = ["AAPL", "BINANCE:BTCUSDT", "RELIANCE.NS"]
+
+            [[lots]]
+            symbol = "NVDA"
+            qty = "25"
+            unit_cost = "118.40"
+            fee = "1.00"
+
+            [[lots]]
+            symbol = "TSLA"
+            qty = "-10"
+            unit_cost = "250.00"
+
+            [risk]
+            max_order_notional = "50000"
+            max_position_weight_pct = "20"
+            max_daily_loss = "2500"
+            kill_switch_armed = false
+        "#;
+        let cfg = WorkspaceConfig::load_from_str(raw).unwrap();
+        assert_eq!(cfg.refresh_ms, 1000);
+        assert_eq!(cfg.currency, Currency::USD);
+        assert_eq!(cfg.default_mode, ExecutionMode::Paper);
+        assert_eq!(cfg.sort, SortMode::Value);
+        assert_eq!(cfg.groups.len(), 1);
+        assert_eq!(cfg.groups[0].name, "core");
+        assert_eq!(cfg.groups[0].watch.len(), 3);
+        assert_eq!(cfg.groups[0].watch[0].to_string(), "AUTO:AAPL");
+        assert_eq!(cfg.groups[0].watch[1].to_string(), "BINANCE:BTCUSDT");
+        assert_eq!(cfg.groups[0].watch[2].to_string(), "AUTO:RELIANCE.NS");
+        assert!(cfg.lots[0].qty.is_long());
+        assert_eq!(cfg.lots[0].fee, dec!(1.00));
+        assert!(cfg.lots[1].qty.is_short());
+        assert_eq!(cfg.lots[1].fee, dec!(0));
+        assert_eq!(cfg.risk.max_order_notional, dec!(50000));
+        assert_eq!(cfg.risk.max_position_weight_pct, dec!(20));
+        assert_eq!(cfg.risk.max_daily_loss, dec!(2500));
+        assert!(!cfg.risk.kill_switch_armed);
+
+        let converted = cfg.lots[0].to_lot(42);
+        assert_eq!(converted.opened_ts_ns, 42);
+        assert_eq!(converted.qty.as_decimal(), dec!(25));
+        assert_eq!(cfg.all_watch_symbols().len(), 3);
+    }
+
+    #[test]
+    fn config_rejects_implicit_live_default_mode() {
+        for raw in [
+            r#"default_mode = "live""#,
+            r#"default_mode = "LIVE""#,
+            r#"default_mode = "  LiVe  ""#,
+        ] {
+            assert!(
+                matches!(
+                    WorkspaceConfig::load_from_str(raw),
+                    Err(ConfigError::ImplicitLiveForbidden)
+                ),
+                "expected ImplicitLiveForbidden for {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_rejects_invalid_symbol_decimal_price_and_risk_limits() {
+        let bad_sym = r#"
+            [[groups]]
+            name = "bad"
+            watch = ["BINANCE:"]
+        "#;
+        assert!(matches!(
+            WorkspaceConfig::load_from_str(bad_sym),
+            Err(ConfigError::InvalidSymbol { .. })
+        ));
+
+        let bad_qty = r#"
+            [[lots]]
+            symbol = "AAPL"
+            qty = "not-a-number"
+            unit_cost = "100.00"
+        "#;
+        assert!(matches!(
+            WorkspaceConfig::load_from_str(bad_qty),
+            Err(ConfigError::InvalidDecimal { .. })
+        ));
+
+        let zero_qty = r#"
+            [[lots]]
+            symbol = "AAPL"
+            qty = "0"
+            unit_cost = "100.00"
+        "#;
+        assert!(matches!(
+            WorkspaceConfig::load_from_str(zero_qty),
+            Err(ConfigError::InvalidDecimal { .. })
+        ));
+
+        let neg_price = r#"
+            [[lots]]
+            symbol = "AAPL"
+            qty = "5"
+            unit_cost = "-10.00"
+        "#;
+        assert!(matches!(
+            WorkspaceConfig::load_from_str(neg_price),
+            Err(ConfigError::InvalidDecimal { .. })
+        ));
+
+        let bad_fee = r#"
+            [[lots]]
+            symbol = "AAPL"
+            qty = "5"
+            unit_cost = "100.00"
+            fee = "-1.00"
+        "#;
+        assert!(matches!(
+            WorkspaceConfig::load_from_str(bad_fee),
+            Err(ConfigError::InvalidDecimal { .. })
+        ));
+
+        let bad_risk = r#"
+            [risk]
+            max_order_notional = "0"
+        "#;
+        assert!(matches!(
+            WorkspaceConfig::load_from_str(bad_risk),
+            Err(ConfigError::InvalidRiskLimit(_))
+        ));
+
+        let bad_mode = r#"default_mode = "yolo""#;
+        assert!(matches!(
+            WorkspaceConfig::load_from_str(bad_mode),
+            Err(ConfigError::InvalidMode(_))
+        ));
+
+        let bad_refresh = r#"refresh_ms = 0"#;
+        assert!(matches!(
+            WorkspaceConfig::load_from_str(bad_refresh),
+            Err(ConfigError::InvalidRefreshMs(0))
+        ));
+
+        let float_cost = r#"
+            [[lots]]
+            symbol = "AAPL"
+            qty = "5"
+            unit_cost = 100.25
+        "#;
+        assert!(matches!(
+            WorkspaceConfig::load_from_str(float_cost),
+            Err(ConfigError::Toml(_))
+        ));
+
+        let missing = WorkspaceConfig::load_from_path(Path::new("/nonexistent/stockwise.toml"));
+        assert!(matches!(missing, Err(ConfigError::Io(_))));
+    }
+
+    #[test]
+    fn config_empty_string_uses_safe_paper_defaults() {
+        let cfg = WorkspaceConfig::load_from_str("").unwrap();
+        assert_eq!(cfg.default_mode, ExecutionMode::Paper);
+        assert_eq!(cfg.currency, Currency::USD);
+        assert_eq!(cfg.refresh_ms, 1000);
+        assert_eq!(cfg.sort, SortMode::ChangePct);
+        assert!(cfg.groups.is_empty());
+        assert!(cfg.lots.is_empty());
+        assert!(cfg.risk.validate().is_ok());
+    }
+
+    #[test]
+    fn config_rejects_unknown_keys_at_all_levels() {
+        let cases = [
+            ("top-level typo", r#"default_mod = "live""#),
+            (
+                "risk kill_switch typo",
+                r#"
+                    [risk]
+                    kill_switch = true
+                "#,
+            ),
+            (
+                "risk notional typo",
+                r#"
+                    [risk]
+                    max_order_notion = "500"
+                "#,
+            ),
+            (
+                "group unknown key",
+                r#"
+                    [[groups]]
+                    name = "core"
+                    tickers = ["AAPL"]
+                "#,
+            ),
+            (
+                "lot unknown key",
+                r#"
+                    [[lots]]
+                    symbol = "AAPL"
+                    qty = "5"
+                    unit_cost = "100.00"
+                    fees = "1.00"
+                "#,
+            ),
+            (
+                "display unknown key",
+                r#"
+                    [display]
+                    summary = true
+                    heatmap = false
+                "#,
+            ),
+        ];
+
+        for (label, raw) in cases {
+            assert!(
+                matches!(
+                    WorkspaceConfig::load_from_str(raw),
+                    Err(ConfigError::Toml(_))
+                ),
+                "expected ConfigError::Toml for {label}: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_parses_spec_section_5_4_verbatim() {
+        let raw = r#"
+refresh_ms = 1000
+currency = "USD"
+default_mode = "paper" # never "live" implicitly
+
+[display]
+summary = true
+holdings = true
+fundamentals_strip = true # open, prev_close, day_range, 52w_range, volume
+orderbook = true
+
+[[groups]]
+name = "core"
+watch = ["AAPL", "NVDA", "BTC-USD", "RELIANCE.NS"]
+
+[[groups]]
+name = "crypto-arb"
+watch = ["BINANCE:BTCUSDT", "COINBASE:BTC-USD", "BINANCE:SOLUSDT"]
+
+[[lots]]
+symbol = "NVDA"
+qty = "25"
+unit_cost = "118.40"
+fee = "1.00"
+
+[risk]
+max_order_notional = "5000.00"
+max_position_weight_pct = "20.0"
+max_daily_loss = "500.00"
+"#;
+        let cfg = WorkspaceConfig::load_from_str(raw).unwrap();
+        assert_eq!(cfg.refresh_ms, 1000);
+        assert_eq!(cfg.currency, Currency::USD);
+        assert_eq!(cfg.default_mode, ExecutionMode::Paper);
+        assert_eq!(
+            cfg.display,
+            DisplayConfig {
+                summary: true,
+                holdings: true,
+                fundamentals_strip: true,
+                orderbook: true,
+            }
+        );
+        assert_eq!(cfg.groups.len(), 2);
+        assert_eq!(cfg.groups[0].name, "core");
+        assert_eq!(cfg.groups[0].watch.len(), 4);
+        assert_eq!(cfg.groups[1].name, "crypto-arb");
+        assert_eq!(cfg.groups[1].watch.len(), 3);
+        assert_eq!(cfg.lots.len(), 1);
+        assert_eq!(cfg.lots[0].qty.as_decimal(), dec!(25));
+        assert_eq!(cfg.lots[0].unit_cost.as_decimal(), dec!(118.40));
+        assert_eq!(cfg.lots[0].fee, dec!(1.00));
+        assert_eq!(cfg.risk.max_order_notional, dec!(5000.00));
+        assert_eq!(cfg.risk.max_position_weight_pct, dec!(20.0));
+        assert_eq!(cfg.risk.max_daily_loss, dec!(500.00));
+    }
+
+    #[test]
+    fn workspace_config_deserialize_enforces_invariants() {
+        let err = serde_json::from_str::<WorkspaceConfig>(r#"{"default_mode":"live"}"#);
+        assert!(err.is_err());
+        let err_unknown = serde_json::from_str::<WorkspaceConfig>(r#"{"unknown_key":123}"#);
+        assert!(err_unknown.is_err());
+    }
+}

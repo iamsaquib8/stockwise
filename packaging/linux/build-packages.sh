@@ -31,14 +31,7 @@ cd "$(dirname "$0")/../.."
 bin="target/$target/release/stockwise"
 [ -x "$bin" ] || die "no binary at $bin; run cargo build --release --target $target first"
 
-pkg=target/pkg
-rm -rf "$pkg"
-mkdir -p "$pkg/man" "$pkg/completions" "$out"
-"$bin" man --dir "$pkg/man" > /dev/null
-gzip -9n "$pkg"/man/*.1
-"$bin" completions bash > "$pkg/completions/stockwise.bash"
-"$bin" completions zsh > "$pkg/completions/_stockwise"
-"$bin" completions fish > "$pkg/completions/stockwise.fish"
+mkdir -p "$out"
 
 deb="$out/stockwise_$deb_arch.deb"
 rpm="$out/stockwise-$rpm_arch.rpm"

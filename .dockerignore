@@ -2,8 +2,5 @@
 *
 !Cargo.toml
 !Cargo.lock
+!crates/
 !src/
-!examples/
-!web/
-!skills/
-!docs/methodology.md

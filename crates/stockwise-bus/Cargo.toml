@@ -1,0 +1,16 @@
+[package]
+name = "stockwise-bus"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Deterministic clocks, monotonic event envelopes, historical replay heap, and live broadcast bus for StockWise."
+
+[dependencies]
+stockwise-types = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
