@@ -1,6 +1,24 @@
 //! Local chunked binary `.swv` market-data vault and SQLite WAL catalog for StockWise.
 
+pub mod catalog;
+pub mod crc32;
+pub mod segment;
+pub mod vault;
+
+pub use catalog::{Catalog, SegmentMeta};
+pub use crc32::{Crc32, crc32};
+pub use segment::{
+    BAR_RECORD_LEN, BOOK_L2_RECORD_LEN, BookL2Record, MAX_SCALE, TICK_RECORD_LEN,
+    decimal_to_mantissa, infer_bars_scales, infer_ticks_scales, mantissa_to_decimal,
+    read_bars_segment, read_book_l2_segment, read_ticks_as_events, read_ticks_segment, record_len,
+    verify_segment_file, write_bars_segment, write_book_l2_segment, write_ticks_segment,
+};
+pub use vault::{Vault, VerifyResult, detect_bar_gaps, merge_bar_streams, sanitize_path_component};
+
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::str::FromStr;
+use stockwise_types::TypesError;
 use thiserror::Error;
 
 /// Crate identifier used during workspace initialization checks.
@@ -26,7 +44,42 @@ pub enum SegmentKind {
     Bars1d = 4,
 }
 
-/// Typed error boundary for `.swv` vault segment parsing and validation.
+impl SegmentKind {
+    /// Canonical lowercase identifier used in vault paths and SQLite catalog rows.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ticks => "ticks",
+            Self::BookL2 => "book_l2",
+            Self::Bars1m => "bars_1m",
+            Self::Bars1d => "bars_1d",
+        }
+    }
+}
+
+impl fmt::Display for SegmentKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SegmentKind {
+    type Err = VaultError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "ticks" => Ok(Self::Ticks),
+            "book_l2" => Ok(Self::BookL2),
+            "bars_1m" => Ok(Self::Bars1m),
+            "bars_1d" => Ok(Self::Bars1d),
+            other => Err(VaultError::InvalidRecord {
+                reason: format!("unknown segment kind name: {other:?}"),
+            }),
+        }
+    }
+}
+
+/// Typed error boundary for `.swv` vault segment parsing, storage, and catalog operations.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum VaultError {
     /// Segment header magic did not match [`SWV_MAGIC`].
@@ -46,9 +99,107 @@ pub enum VaultError {
         scale: u8,
     },
 
-    /// Header buffer was shorter than [`SWV_HEADER_LEN`].
-    #[error("truncated SWV header: expected {SWV_HEADER_LEN} bytes, got {0}")]
+    /// Header or segment payload was shorter than expected.
+    #[error("truncated SWV data: got {0} bytes")]
     Truncated(usize),
+
+    /// Segment file length exceeded the byte length declared in its header.
+    #[error("SWV payload length mismatch: expected {expected} bytes, got {actual} bytes")]
+    PayloadLengthMismatch {
+        /// Expected total file length in bytes (header + records).
+        expected: u64,
+        /// Actual total file length in bytes.
+        actual: u64,
+    },
+
+    /// Segment payload kind did not match the caller's expected [`SegmentKind`].
+    #[error("unexpected SWV segment kind: expected {expected}, got {actual}")]
+    UnexpectedSegmentKind {
+        /// Kind required by the operation.
+        expected: SegmentKind,
+        /// Kind found in the header or argument.
+        actual: SegmentKind,
+    },
+
+    /// Computed payload CRC32 differed from the checksum stored in [`SwvHeader`].
+    #[error("SWV CRC32 mismatch: expected 0x{expected:08X}, got 0x{actual:08X}")]
+    CrcMismatch {
+        /// CRC32 stored in the segment header.
+        expected: u32,
+        /// CRC32 computed from the payload bytes.
+        actual: u32,
+    },
+
+    /// Scaling a `Decimal` value to an `i64` mantissa overflowed.
+    #[error("integer overflow converting {field} value {value} at scale {scale}")]
+    Overflow {
+        /// Field name being encoded.
+        field: &'static str,
+        /// Decimal value formatted as string.
+        value: String,
+        /// Target decimal scale.
+        scale: u8,
+    },
+
+    /// Scaling a `Decimal` value to a coarser scale would silently lose precision.
+    #[error("precision loss converting {field} value {value} to scale {scale}")]
+    PrecisionLoss {
+        /// Field name being encoded.
+        field: &'static str,
+        /// Decimal value formatted as string.
+        value: String,
+        /// Target decimal scale.
+        scale: u8,
+    },
+
+    /// A segment record failed domain or layout validation.
+    #[error("invalid vault record: {reason}")]
+    InvalidRecord {
+        /// Description of the violated invariant.
+        reason: String,
+    },
+
+    /// A path component or segment path failed traversal/safety checks.
+    #[error("invalid vault path: {path}")]
+    InvalidPath {
+        /// Rejected path or component string.
+        path: String,
+    },
+
+    /// A UTC nanosecond timestamp could not be converted to a calendar period.
+    #[error("invalid UTC timestamp in nanoseconds: {0}")]
+    InvalidTimestamp(i64),
+
+    /// Filesystem I/O failure.
+    #[error("vault I/O error ({context}): {message}")]
+    Io {
+        /// Operation context (path/action).
+        context: String,
+        /// Error message from `std::io::Error`.
+        message: String,
+    },
+
+    /// SQLite catalog failure.
+    #[error("vault catalog SQLite error ({context}): {message}")]
+    Sqlite {
+        /// Operation context.
+        context: String,
+        /// Error message from `rusqlite::Error`.
+        message: String,
+    },
+
+    /// JSON serialization/deserialization failure.
+    #[error("vault JSON error ({context}): {message}")]
+    Json {
+        /// Operation context.
+        context: String,
+        /// Error message from `serde_json::Error`.
+        message: String,
+    },
+
+    /// Domain validation error propagated from `stockwise-types`.
+    #[error(transparent)]
+    Types(#[from] TypesError),
 }
 
 /// Fixed 32-byte little-endian header at the start of every `.swv` segment file.

@@ -1,0 +1,510 @@
+//! SQLite WAL catalog indexing instruments and `.swv` segment metadata.
+
+use crate::{SegmentKind, VaultError};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::Mutex;
+use stockwise_types::InstrumentId;
+
+const SCHEMA_SQL: &str = "
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS instruments (
+    venue TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    price_scale INTEGER NOT NULL,
+    qty_scale INTEGER NOT NULL,
+    PRIMARY KEY (venue, symbol)
+);
+
+CREATE TABLE IF NOT EXISTS segments (
+    venue TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    period TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    record_count INTEGER NOT NULL,
+    min_ts_ns INTEGER NOT NULL,
+    max_ts_ns INTEGER NOT NULL,
+    crc32 INTEGER NOT NULL,
+    byte_len INTEGER NOT NULL,
+    updated_at_ns INTEGER NOT NULL,
+    PRIMARY KEY (venue, symbol, kind, period),
+    FOREIGN KEY (venue, symbol) REFERENCES instruments (venue, symbol) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_segments_lookup
+    ON segments (venue, symbol, kind, min_ts_ns, max_ts_ns);
+";
+
+/// Catalog metadata describing a single `.swv` segment file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentMeta {
+    /// Canonical instrument identifier (`VENUE:SYMBOL`).
+    pub instrument: InstrumentId,
+    /// Segment payload layout kind.
+    pub kind: SegmentKind,
+    /// UTC monthly partition key (`YYYY-MM`).
+    pub period: String,
+    /// Vault-relative POSIX path to the `.swv` file.
+    pub rel_path: String,
+    /// Fixed decimal scale for integer price mantissas (`0..=28`).
+    pub price_scale: u8,
+    /// Fixed decimal scale for integer quantity mantissas (`0..=28`).
+    pub qty_scale: u8,
+    /// Number of fixed-width records in this segment.
+    pub record_count: u64,
+    /// Minimum timestamp (UTC ns) covered by this segment.
+    pub min_ts_ns: i64,
+    /// Maximum timestamp (UTC ns) covered by this segment.
+    pub max_ts_ns: i64,
+    /// IEEE CRC-32 checksum over the segment payload bytes.
+    pub crc32: u32,
+    /// Total file size in bytes (header + payload).
+    pub byte_len: u64,
+    /// Last catalog update timestamp in UTC nanoseconds.
+    pub updated_at_ns: i64,
+}
+
+/// Thread-safe handle to the SQLite WAL vault catalog (`catalog.db`).
+#[derive(Debug)]
+pub struct Catalog {
+    conn: Mutex<Connection>,
+}
+
+impl Catalog {
+    /// Open (or create) the SQLite WAL catalog at `path` and initialize its schema.
+    pub fn open(path: &Path) -> Result<Self, VaultError> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|err| VaultError::Io {
+                context: format!("create catalog dir {}", parent.display()),
+                message: err.to_string(),
+            })?;
+        }
+        let conn = Connection::open(path)
+            .map_err(|err| sqlite_err(format!("open catalog {}", path.display()), err))?;
+        Self::init(conn)
+    }
+
+    /// Open an isolated in-memory SQLite catalog (primarily for tests).
+    pub fn open_in_memory() -> Result<Self, VaultError> {
+        let conn = Connection::open_in_memory()
+            .map_err(|err| sqlite_err("open in-memory catalog".to_string(), err))?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self, VaultError> {
+        conn.execute_batch(SCHEMA_SQL)
+            .map_err(|err| sqlite_err("initialize catalog schema".to_string(), err))?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, VaultError> {
+        self.conn.lock().map_err(|_| VaultError::Sqlite {
+            context: "lock catalog connection".to_string(),
+            message: "mutex poisoned".to_string(),
+        })
+    }
+
+    /// Return the active SQLite `journal_mode` pragma value (e.g. `"wal"` or `"memory"`).
+    pub fn journal_mode(&self) -> Result<String, VaultError> {
+        let conn = self.lock_conn()?;
+        conn.query_row("PRAGMA journal_mode;", [], |row| row.get(0))
+            .map_err(|err| sqlite_err("query journal_mode".to_string(), err))
+    }
+
+    /// Look up the stored `(price_scale, qty_scale)` for an instrument, if registered.
+    pub fn get_instrument_scales(
+        &self,
+        instrument: &InstrumentId,
+    ) -> Result<Option<(u8, u8)>, VaultError> {
+        let conn = self.lock_conn()?;
+        let row: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT price_scale, qty_scale FROM instruments WHERE venue = ?1 AND symbol = ?2",
+                params![instrument.venue(), instrument.symbol()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|err| sqlite_err("get_instrument_scales".to_string(), err))?;
+        match row {
+            Some((ps, qs)) => Ok(Some((
+                parse_scale(ps, "price_scale")?,
+                parse_scale(qs, "qty_scale")?,
+            ))),
+            None => Ok(None),
+        }
+    }
+
+    /// Atomically upsert an instrument and its segment metadata row.
+    pub fn upsert_segment(&self, meta: &SegmentMeta) -> Result<(), VaultError> {
+        if meta.price_scale > 28 {
+            return Err(VaultError::InvalidScale {
+                field: "price_scale",
+                scale: meta.price_scale,
+            });
+        }
+        if meta.qty_scale > 28 {
+            return Err(VaultError::InvalidScale {
+                field: "qty_scale",
+                scale: meta.qty_scale,
+            });
+        }
+        if meta.record_count > 0 && meta.min_ts_ns > meta.max_ts_ns {
+            return Err(VaultError::InvalidRecord {
+                reason: format!(
+                    "segment min_ts_ns {} exceeds max_ts_ns {}",
+                    meta.min_ts_ns, meta.max_ts_ns
+                ),
+            });
+        }
+        let record_count =
+            i64::try_from(meta.record_count).map_err(|_| VaultError::InvalidRecord {
+                reason: format!("record_count {} exceeds SQLite i64::MAX", meta.record_count),
+            })?;
+        let byte_len = i64::try_from(meta.byte_len).map_err(|_| VaultError::InvalidRecord {
+            reason: format!("byte_len {} exceeds SQLite i64::MAX", meta.byte_len),
+        })?;
+        let crc_i64 = i64::from(meta.crc32);
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|err| sqlite_err("begin upsert transaction".to_string(), err))?;
+
+        tx.execute(
+            "INSERT INTO instruments (venue, symbol, price_scale, qty_scale)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (venue, symbol) DO UPDATE SET
+                 price_scale = excluded.price_scale,
+                 qty_scale = excluded.qty_scale",
+            params![
+                meta.instrument.venue(),
+                meta.instrument.symbol(),
+                i64::from(meta.price_scale),
+                i64::from(meta.qty_scale),
+            ],
+        )
+        .map_err(|err| sqlite_err("upsert instrument".to_string(), err))?;
+
+        tx.execute(
+            "INSERT INTO segments (
+                 venue, symbol, kind, period, rel_path,
+                 record_count, min_ts_ns, max_ts_ns, crc32, byte_len, updated_at_ns
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT (venue, symbol, kind, period) DO UPDATE SET
+                 rel_path = excluded.rel_path,
+                 record_count = excluded.record_count,
+                 min_ts_ns = excluded.min_ts_ns,
+                 max_ts_ns = excluded.max_ts_ns,
+                 crc32 = excluded.crc32,
+                 byte_len = excluded.byte_len,
+                 updated_at_ns = excluded.updated_at_ns",
+            params![
+                meta.instrument.venue(),
+                meta.instrument.symbol(),
+                meta.kind.as_str(),
+                meta.period,
+                meta.rel_path,
+                record_count,
+                meta.min_ts_ns,
+                meta.max_ts_ns,
+                crc_i64,
+                byte_len,
+                meta.updated_at_ns,
+            ],
+        )
+        .map_err(|err| sqlite_err("upsert segment".to_string(), err))?;
+
+        tx.commit()
+            .map_err(|err| sqlite_err("commit upsert transaction".to_string(), err))?;
+        Ok(())
+    }
+
+    /// List all cataloged segments, optionally filtered to a single [`InstrumentId`].
+    pub fn list_segments(
+        &self,
+        symbol_filter: Option<&InstrumentId>,
+    ) -> Result<Vec<SegmentMeta>, VaultError> {
+        let conn = self.lock_conn()?;
+        let mut results = Vec::new();
+        match symbol_filter {
+            Some(id) => {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT s.venue, s.symbol, s.kind, s.period, s.rel_path,
+                                i.price_scale, i.qty_scale, s.record_count,
+                                s.min_ts_ns, s.max_ts_ns, s.crc32, s.byte_len, s.updated_at_ns
+                         FROM segments s
+                         JOIN instruments i ON i.venue = s.venue AND i.symbol = s.symbol
+                         WHERE s.venue = ?1 AND s.symbol = ?2
+                         ORDER BY s.venue, s.symbol, s.kind, s.period",
+                    )
+                    .map_err(|err| sqlite_err("prepare list_segments filtered".to_string(), err))?;
+                let rows = stmt
+                    .query_map(params![id.venue(), id.symbol()], read_raw_segment_row)
+                    .map_err(|err| sqlite_err("query list_segments filtered".to_string(), err))?;
+                for row in rows {
+                    results.push(row_to_meta(
+                        row.map_err(|err| sqlite_err("read segment row".to_string(), err))?,
+                    )?);
+                }
+            }
+            None => {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT s.venue, s.symbol, s.kind, s.period, s.rel_path,
+                                i.price_scale, i.qty_scale, s.record_count,
+                                s.min_ts_ns, s.max_ts_ns, s.crc32, s.byte_len, s.updated_at_ns
+                         FROM segments s
+                         JOIN instruments i ON i.venue = s.venue AND i.symbol = s.symbol
+                         ORDER BY s.venue, s.symbol, s.kind, s.period",
+                    )
+                    .map_err(|err| sqlite_err("prepare list_segments".to_string(), err))?;
+                let rows = stmt
+                    .query_map([], read_raw_segment_row)
+                    .map_err(|err| sqlite_err("query list_segments".to_string(), err))?;
+                for row in rows {
+                    results.push(row_to_meta(
+                        row.map_err(|err| sqlite_err("read segment row".to_string(), err))?,
+                    )?);
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    /// Find segments for `instrument` and `kind` whose `[min_ts_ns, max_ts_ns]` overlaps
+    /// `[from_ts_ns, to_ts_ns]`.
+    pub fn find_segments(
+        &self,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+        from_ts_ns: i64,
+        to_ts_ns: i64,
+    ) -> Result<Vec<SegmentMeta>, VaultError> {
+        if from_ts_ns > to_ts_ns {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.venue, s.symbol, s.kind, s.period, s.rel_path,
+                        i.price_scale, i.qty_scale, s.record_count,
+                        s.min_ts_ns, s.max_ts_ns, s.crc32, s.byte_len, s.updated_at_ns
+                 FROM segments s
+                 JOIN instruments i ON i.venue = s.venue AND i.symbol = s.symbol
+                 WHERE s.venue = ?1
+                   AND s.symbol = ?2
+                   AND s.kind = ?3
+                   AND s.max_ts_ns >= ?4
+                   AND s.min_ts_ns <= ?5
+                 ORDER BY s.period, s.min_ts_ns",
+            )
+            .map_err(|err| sqlite_err("prepare find_segments".to_string(), err))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    instrument.venue(),
+                    instrument.symbol(),
+                    kind.as_str(),
+                    from_ts_ns,
+                    to_ts_ns
+                ],
+                read_raw_segment_row,
+            )
+            .map_err(|err| sqlite_err("query find_segments".to_string(), err))?;
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(row_to_meta(
+                row.map_err(|err| sqlite_err("read segment row".to_string(), err))?,
+            )?);
+        }
+        Ok(results)
+    }
+}
+
+struct RawSegmentRow {
+    venue: String,
+    symbol: String,
+    kind: String,
+    period: String,
+    rel_path: String,
+    price_scale: i64,
+    qty_scale: i64,
+    record_count: i64,
+    min_ts_ns: i64,
+    max_ts_ns: i64,
+    crc32: i64,
+    byte_len: i64,
+    updated_at_ns: i64,
+}
+
+fn read_raw_segment_row(row: &Row<'_>) -> rusqlite::Result<RawSegmentRow> {
+    Ok(RawSegmentRow {
+        venue: row.get(0)?,
+        symbol: row.get(1)?,
+        kind: row.get(2)?,
+        period: row.get(3)?,
+        rel_path: row.get(4)?,
+        price_scale: row.get(5)?,
+        qty_scale: row.get(6)?,
+        record_count: row.get(7)?,
+        min_ts_ns: row.get(8)?,
+        max_ts_ns: row.get(9)?,
+        crc32: row.get(10)?,
+        byte_len: row.get(11)?,
+        updated_at_ns: row.get(12)?,
+    })
+}
+
+fn row_to_meta(raw: RawSegmentRow) -> Result<SegmentMeta, VaultError> {
+    let instrument = InstrumentId::try_new(&raw.venue, &raw.symbol)?;
+    let kind: SegmentKind = raw.kind.parse()?;
+    let price_scale = parse_scale(raw.price_scale, "price_scale")?;
+    let qty_scale = parse_scale(raw.qty_scale, "qty_scale")?;
+    let record_count = u64::try_from(raw.record_count).map_err(|_| VaultError::InvalidRecord {
+        reason: format!("negative record_count in catalog: {}", raw.record_count),
+    })?;
+    let crc32 = u32::try_from(raw.crc32).map_err(|_| VaultError::InvalidRecord {
+        reason: format!("out-of-range crc32 in catalog: {}", raw.crc32),
+    })?;
+    let byte_len = u64::try_from(raw.byte_len).map_err(|_| VaultError::InvalidRecord {
+        reason: format!("negative byte_len in catalog: {}", raw.byte_len),
+    })?;
+    Ok(SegmentMeta {
+        instrument,
+        kind,
+        period: raw.period,
+        rel_path: raw.rel_path,
+        price_scale,
+        qty_scale,
+        record_count,
+        min_ts_ns: raw.min_ts_ns,
+        max_ts_ns: raw.max_ts_ns,
+        crc32,
+        byte_len,
+        updated_at_ns: raw.updated_at_ns,
+    })
+}
+
+fn parse_scale(raw: i64, field: &'static str) -> Result<u8, VaultError> {
+    let s = u8::try_from(raw).map_err(|_| VaultError::InvalidScale {
+        field,
+        scale: u8::MAX,
+    })?;
+    if s > 28 {
+        return Err(VaultError::InvalidScale { field, scale: s });
+    }
+    Ok(s)
+}
+
+fn sqlite_err(context: String, err: rusqlite::Error) -> VaultError {
+    VaultError::Sqlite {
+        context,
+        message: err.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn meta(
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+        period: &str,
+        min_ts_ns: i64,
+        max_ts_ns: i64,
+        crc32: u32,
+    ) -> SegmentMeta {
+        SegmentMeta {
+            instrument: instrument.clone(),
+            kind,
+            period: period.to_string(),
+            rel_path: format!(
+                "segments/{}/{}/{}/{period}.swv",
+                instrument.venue(),
+                instrument.symbol(),
+                kind.as_str()
+            ),
+            price_scale: 2,
+            qty_scale: 4,
+            record_count: 10,
+            min_ts_ns,
+            max_ts_ns,
+            crc32,
+            byte_len: 592,
+            updated_at_ns: 9_999,
+        }
+    }
+
+    #[test]
+    fn catalog_in_memory_upsert_update_list_and_find() {
+        let cat = Catalog::open_in_memory().unwrap();
+        let btc: InstrumentId = "BINANCE:BTCUSDT".parse().unwrap();
+        let aapl: InstrumentId = "ALPACA:AAPL".parse().unwrap();
+
+        let jan = meta(&btc, SegmentKind::Bars1m, "2026-01", 100, 200, 0xCAFE_BABE);
+        let feb = meta(&btc, SegmentKind::Bars1m, "2026-02", 201, 400, 0xDEAD_BEEF);
+        let aapl_jan = meta(&aapl, SegmentKind::Bars1d, "2026-01", 100, 500, 0x1234_5678);
+
+        cat.upsert_segment(&jan).unwrap();
+        cat.upsert_segment(&feb).unwrap();
+        cat.upsert_segment(&aapl_jan).unwrap();
+
+        assert_eq!(cat.list_segments(None).unwrap().len(), 3);
+        assert_eq!(cat.list_segments(Some(&btc)).unwrap().len(), 2);
+        assert_eq!(cat.get_instrument_scales(&btc).unwrap(), Some((2, 4)));
+
+        // Range overlap query
+        let hit = cat
+            .find_segments(&btc, SegmentKind::Bars1m, 150, 250)
+            .unwrap();
+        assert_eq!(hit.len(), 2);
+        assert_eq!(hit[0].period, "2026-01");
+        assert_eq!(hit[1].period, "2026-02");
+
+        let only_feb = cat
+            .find_segments(&btc, SegmentKind::Bars1m, 201, 300)
+            .unwrap();
+        assert_eq!(only_feb.len(), 1);
+        assert_eq!(only_feb[0].period, "2026-02");
+
+        // Upsert overwrites cleanly (including high-bit u32 CRC32)
+        let mut feb_updated = feb;
+        feb_updated.record_count = 25;
+        feb_updated.crc32 = 0xFFFF_0001;
+        cat.upsert_segment(&feb_updated).unwrap();
+        let after = cat
+            .find_segments(&btc, SegmentKind::Bars1m, 201, 400)
+            .unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].record_count, 25);
+        assert_eq!(after[0].crc32, 0xFFFF_0001);
+    }
+
+    #[test]
+    fn catalog_file_enables_wal_mode() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "stockwise-vault-cat-{}-{nanos}",
+            std::process::id()
+        ));
+        let db_path = dir.join("catalog.db");
+        let cat = Catalog::open(&db_path).unwrap();
+        assert_eq!(cat.journal_mode().unwrap().to_ascii_lowercase(), "wal");
+        drop(cat);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

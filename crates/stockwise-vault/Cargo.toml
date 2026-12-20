@@ -12,6 +12,13 @@ description = "Local binary .swv time-series market-data vault and SQLite WAL ca
 stockwise-types = { workspace = true }
 stockwise-bus = { workspace = true }
 anyhow = { workspace = true }
+chrono = { workspace = true }
+dirs = { workspace = true }
 rusqlite = { workspace = true }
+rust_decimal = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+rust_decimal_macros = { workspace = true }
