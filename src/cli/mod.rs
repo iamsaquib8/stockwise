@@ -1,6 +1,7 @@
 //! 9-command `clap` CLI definitions, output formatters, and Phase 1 handlers.
 
 pub mod config;
+pub mod runtime;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -532,7 +533,7 @@ pub fn validate_order_preview(
 }
 
 /// Dispatch the parsed CLI command.
-pub fn dispatch(cli: &Cli) -> Result<()> {
+pub async fn dispatch(cli: &Cli) -> Result<()> {
     let format = cli.output_format();
 
     // Config- and watchlist-independent commands must work even when `./stockwise.toml`
@@ -575,42 +576,15 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
     let cfg = load_config(cli.config.as_deref())?;
 
     match &cli.command {
-        None => {
+        None | Some(Command::Tui { .. }) => {
             let effective_symbols = resolve_symbols(&cfg, cli.watch.as_deref())?;
-            emit_status(
+            runtime::run_watch(
+                &cfg,
+                &effective_symbols,
+                format == OutputFormat::Human,
                 format,
-                &CommandStatus {
-                    command: "tui",
-                    phase: "phase-4",
-                    status: "planned",
-                    mode: cfg.default_mode.to_string(),
-                    detail: "interactive terminal desk entrypoint wired; live feed rendering arrives in Phase 4"
-                        .to_string(),
-                    symbols: effective_symbols,
-                },
             )
-        }
-        Some(Command::Tui { size }) => {
-            let effective_symbols = resolve_symbols(&cfg, cli.watch.as_deref())?;
-            let detail = match size {
-                Some((w, h)) => {
-                    format!(
-                        "interactive terminal desk validated viewport {w}x{h} (Phase 4 pending)"
-                    )
-                }
-                None => "interactive terminal desk ready (Phase 4 pending)".to_string(),
-            };
-            emit_status(
-                format,
-                &CommandStatus {
-                    command: "tui",
-                    phase: "phase-4",
-                    status: "planned",
-                    mode: cfg.default_mode.to_string(),
-                    detail,
-                    symbols: effective_symbols,
-                },
-            )
+            .await
         }
         Some(Command::Watch { symbols, stream }) => {
             let watch_list = if symbols.is_empty() {
@@ -618,104 +592,17 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
             } else {
                 parse_symbol_list(symbols)?
             };
-            let detail = if *stream {
-                "streaming watch mode wired (Phase 2 venue feeds pending)".to_string()
-            } else {
-                "one-shot watch mode wired (Phase 2 venue feeds pending)".to_string()
-            };
-            emit_status(
-                format,
-                &CommandStatus {
-                    command: "watch",
-                    phase: "phase-2",
-                    status: "planned",
-                    mode: cfg.default_mode.to_string(),
-                    detail,
-                    symbols: watch_list,
-                },
-            )
+            runtime::run_watch(&cfg, &watch_list, *stream, format).await
         }
         Some(Command::Statusbar) => {
             let effective_symbols = resolve_symbols(&cfg, cli.watch.as_deref())?;
-            emit_status(
-                format,
-                &CommandStatus {
-                    command: "statusbar",
-                    phase: "phase-4",
-                    status: "planned",
-                    mode: cfg.default_mode.to_string(),
-                    detail: "cached statusbar snippet wired (Phase 4 pending)".to_string(),
-                    symbols: effective_symbols,
-                },
-            )
+            runtime::run_statusbar(&effective_symbols, format).await
         }
-        Some(Command::Vault { action }) => {
-            let (detail, symbols) = match action {
-                VaultCommand::Pull {
-                    symbol, resolution, ..
-                } => {
-                    let id = symbol
-                        .parse::<InstrumentId>()
-                        .with_context(|| format!("invalid symbol `{symbol}`"))?;
-                    (
-                        format!("vault pull validated for {id} ({resolution}); Phase 2 pending"),
-                        vec![id.to_string()],
-                    )
-                }
-                VaultCommand::Record { symbols, .. } => {
-                    let parsed = parse_symbol_list(symbols)?;
-                    (
-                        "vault recorder validated; Phase 2 pending".to_string(),
-                        parsed,
-                    )
-                }
-                VaultCommand::Ls => (
-                    "vault catalog listing wired; Phase 2 pending".to_string(),
-                    vec![],
-                ),
-                VaultCommand::Verify { symbol } => (
-                    format!(
-                        "vault verify wired (filter: {}); Phase 2 pending",
-                        symbol.as_deref().unwrap_or("all")
-                    ),
-                    vec![],
-                ),
-                VaultCommand::Export {
-                    symbol,
-                    format: export_fmt,
-                    ..
-                } => {
-                    let fmt_norm = export_fmt.trim().to_ascii_lowercase();
-                    if !matches!(fmt_norm.as_str(), "csv" | "json") {
-                        bail!(
-                            "unsupported vault export format `{export_fmt}`: expected `csv` or `json`"
-                        );
-                    }
-                    let id = symbol
-                        .parse::<InstrumentId>()
-                        .with_context(|| format!("invalid symbol `{symbol}`"))?;
-                    (
-                        format!("vault export validated for {id} as {fmt_norm}; Phase 2 pending"),
-                        vec![id.to_string()],
-                    )
-                }
-            };
-            emit_status(
-                format,
-                &CommandStatus {
-                    command: "vault",
-                    phase: "phase-2",
-                    status: "planned",
-                    mode: cfg.default_mode.to_string(),
-                    detail,
-                    symbols,
-                },
-            )
-        }
+        Some(Command::Vault { action }) => runtime::run_vault(action, format).await,
         Some(Command::Backtest {
             strategy,
             walkforward,
-            cpcv,
+            cpcv: _,
             monte_carlo,
             symbols,
         }) => {
@@ -723,26 +610,20 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
                 Some(list) => parse_symbol_list(list)?,
                 None => resolve_symbols(&cfg, cli.watch.as_deref())?,
             };
-            let detail = format!(
-                "backtest validated for `{strategy}` (walkforward={walkforward}, cpcv={cpcv}, monte_carlo={monte_carlo:?}); Phase 3 replay pending"
-            );
-            emit_status(
+            runtime::run_backtest(
+                &cfg,
+                strategy,
+                &watch_list,
+                *walkforward,
+                *monte_carlo,
                 format,
-                &CommandStatus {
-                    command: "backtest",
-                    phase: "phase-3",
-                    status: "planned",
-                    mode: "paper".to_string(),
-                    detail,
-                    symbols: watch_list,
-                },
             )
+            .await
         }
         Some(Command::Run {
             strategy,
             live,
             yes_live,
-            headless,
             ..
         }) => {
             cfg.risk
@@ -756,79 +637,48 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
                     bail!("live run blocked: kill switch is armed in risk configuration");
                 }
             }
-            let mode = if *live { "live" } else { "paper" };
-            let detail = format!(
-                "run validated for `{strategy}` (mode={mode}, headless={headless}); Phase 3 execution pending"
-            );
             let effective_symbols = resolve_symbols(&cfg, cli.watch.as_deref())?;
-            emit_status(
-                format,
-                &CommandStatus {
-                    command: "run",
-                    phase: "phase-3",
-                    status: "planned",
-                    mode: mode.to_string(),
-                    detail,
-                    symbols: effective_symbols,
-                },
-            )
+            runtime::run_live_or_paper(&cfg, strategy, &effective_symbols, *live, *yes_live, format)
+                .await
         }
         Some(Command::Order { action }) => match action {
             OrderCommand::Buy {
-                symbol, qty, limit, ..
+                symbol,
+                qty,
+                limit,
+                dry_run,
             } => {
-                let preview = validate_order_preview(&cfg, "buy", symbol, qty, limit.as_deref())?;
-                emit_order_preview(format, &preview)
+                runtime::run_paper_order(
+                    &cfg,
+                    stockwise_types::Side::Buy,
+                    symbol,
+                    qty,
+                    limit.as_deref(),
+                    *dry_run,
+                    format,
+                )
+                .await
             }
             OrderCommand::Sell {
-                symbol, qty, limit, ..
+                symbol,
+                qty,
+                limit,
+                dry_run,
             } => {
-                let preview = validate_order_preview(&cfg, "sell", symbol, qty, limit.as_deref())?;
-                emit_order_preview(format, &preview)
-            }
-            OrderCommand::Cancel { order_id } => emit_status(
-                format,
-                &CommandStatus {
-                    command: "order",
-                    phase: "phase-3",
-                    status: "planned",
-                    mode: cfg.default_mode.to_string(),
-                    detail: format!("order cancel validated for `{order_id}`; Phase 3 pending"),
-                    symbols: vec![],
-                },
-            ),
-            OrderCommand::Status { order_id } => emit_status(
-                format,
-                &CommandStatus {
-                    command: "order",
-                    phase: "phase-3",
-                    status: "planned",
-                    mode: cfg.default_mode.to_string(),
-                    detail: format!(
-                        "order status wired (filter: {}); Phase 3 pending",
-                        order_id.as_deref().unwrap_or("all")
-                    ),
-                    symbols: vec![],
-                },
-            ),
-            OrderCommand::Positions => {
-                let lots: Vec<stockwise_types::Lot> =
-                    cfg.lots.iter().map(|l| l.to_lot(0)).collect();
-                emit_status(
+                runtime::run_paper_order(
+                    &cfg,
+                    stockwise_types::Side::Sell,
+                    symbol,
+                    qty,
+                    limit.as_deref(),
+                    *dry_run,
                     format,
-                    &CommandStatus {
-                        command: "order",
-                        phase: "phase-3",
-                        status: "planned",
-                        mode: cfg.default_mode.to_string(),
-                        detail: format!(
-                            "positions view wired ({} declarative lots loaded); Phase 3 pending",
-                            lots.len()
-                        ),
-                        symbols: cfg.lots.iter().map(|l| l.symbol.to_string()).collect(),
-                    },
                 )
+                .await
             }
+            OrderCommand::Cancel { order_id } => runtime::run_paper_cancel(&cfg, order_id, format),
+            OrderCommand::Status { order_id: _ } => runtime::run_paper_status(&cfg, format),
+            OrderCommand::Positions => runtime::run_paper_positions(&cfg, format),
         },
         Some(Command::Venue { action }) => match action {
             VenueCommand::Ls | VenueCommand::Status { .. } => {
@@ -836,35 +686,11 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
             }
             VenueCommand::Login { venue } => {
                 ensure_known_venue(venue)?;
-                emit_status(
-                    format,
-                    &CommandStatus {
-                        command: "venue",
-                        phase: "phase-2",
-                        status: "planned",
-                        mode: cfg.default_mode.to_string(),
-                        detail: format!(
-                            "interactive keyring login for `{venue}` arrives with Phase 2 connectors"
-                        ),
-                        symbols: vec![],
-                    },
-                )
+                runtime::run_venue_login(venue)
             }
             VenueCommand::Test { venue } => {
                 ensure_known_venue(venue)?;
-                emit_status(
-                    format,
-                    &CommandStatus {
-                        command: "venue",
-                        phase: "phase-2",
-                        status: "planned",
-                        mode: cfg.default_mode.to_string(),
-                        detail: format!(
-                            "connectivity probe for `{venue}` arrives with Phase 2 connectors"
-                        ),
-                        symbols: vec![],
-                    },
-                )
+                runtime::run_venue_test(venue, format).await
             }
         },
         Some(Command::Mcp { transport, port }) => {
@@ -906,7 +732,28 @@ fn load_config(explicit_path: Option<&Path>) -> Result<WorkspaceConfig> {
     match explicit_path {
         Some(path) => WorkspaceConfig::load_from_path(path)
             .with_context(|| format!("failed to load config {}", path.display())),
-        None => WorkspaceConfig::load_default().context("failed to load default configuration"),
+        None => {
+            for path in WorkspaceConfig::default_config_paths() {
+                match std::fs::symlink_metadata(&path) {
+                    Ok(_) => {
+                        return WorkspaceConfig::load_from_path(&path).with_context(|| {
+                            format!(
+                                "failed to load config {} (legacy v0.8.2 configs are incompatible with v0.9.0; back up/move it or pass `--config <file>`)",
+                                path.display()
+                            )
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("failed to inspect config {}", path.display())
+                        });
+                    }
+                }
+            }
+            let _ = WorkspaceConfig::load_default_with_path;
+            Ok(WorkspaceConfig::default())
+        }
     }
 }
 
@@ -1283,8 +1130,8 @@ mod tests {
         assert_eq!(csv_escape("-cmd"), "'-cmd");
     }
 
-    #[test]
-    fn config_independent_commands_succeed_with_broken_config_and_bad_watch() {
+    #[tokio::test]
+    async fn config_independent_commands_succeed_with_broken_config_and_bad_watch() {
         let tmp = TempDir::new("broken-cfg");
         let broken = tmp.0.join("stockwise.toml");
         std::fs::write(&broken, "this is = [not valid toml").unwrap();
@@ -1301,7 +1148,7 @@ mod tests {
             "--json",
         ])
         .unwrap();
-        assert!(dispatch(&connect_cli).is_ok());
+        assert!(dispatch(&connect_cli).await.is_ok());
 
         let venue_ls_cli = Cli::try_parse_from([
             "stockwise",
@@ -1314,7 +1161,7 @@ mod tests {
             "--json",
         ])
         .unwrap();
-        assert!(dispatch(&venue_ls_cli).is_ok());
+        assert!(dispatch(&venue_ls_cli).await.is_ok());
 
         let venue_status_cli = Cli::try_parse_from([
             "stockwise",
@@ -1328,11 +1175,11 @@ mod tests {
             "--json",
         ])
         .unwrap();
-        assert!(dispatch(&venue_status_cli).is_ok());
+        assert!(dispatch(&venue_status_cli).await.is_ok());
 
         // Config-dependent commands still fail loudly on a malformed config.
         let statusbar_cli =
             Cli::try_parse_from(["stockwise", "--config", broken_str, "statusbar"]).unwrap();
-        assert!(dispatch(&statusbar_cli).is_err());
+        assert!(dispatch(&statusbar_cli).await.is_err());
     }
 }

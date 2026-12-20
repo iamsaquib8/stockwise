@@ -20,7 +20,7 @@ pub const LINKED_CRATES: [&str; 7] = [
 async fn main() -> Result<()> {
     let _ = LINKED_CRATES;
     let args = cli::Cli::parse();
-    cli::dispatch(&args)
+    cli::dispatch(&args).await
 }
 
 #[cfg(test)]

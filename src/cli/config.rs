@@ -163,6 +163,7 @@ pub struct ConfigLot {
 
 impl ConfigLot {
     /// Convert this declarative lot into a `stockwise_types::Lot` stamped with `opened_ts_ns`.
+    #[cfg_attr(not(test), expect(dead_code))]
     #[must_use]
     pub const fn to_lot(&self, opened_ts_ns: i64) -> Lot {
         Lot {
@@ -420,15 +421,15 @@ impl WorkspaceConfig {
     /// Load the first existing default config (`./stockwise.toml` or `~/.config/stockwise/config.toml`),
     /// returning safe paper defaults when neither exists.
     /// Broken symlinks fail loudly with [`ConfigError::Io`] instead of falling back to defaults.
-    pub fn load_default() -> Result<Self, ConfigError> {
+    pub fn load_default_with_path() -> Result<(Self, Option<PathBuf>), ConfigError> {
         for path in Self::default_config_paths() {
             match std::fs::symlink_metadata(&path) {
-                Ok(_) => return Self::load_from_path(&path),
+                Ok(_) => return Ok((Self::load_from_path(&path)?, Some(path))),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(ConfigError::Io(e)),
             }
         }
-        Ok(Self::default())
+        Ok((Self::default(), None))
     }
 
     /// Collect all configured watchlist symbols across all groups in order.
