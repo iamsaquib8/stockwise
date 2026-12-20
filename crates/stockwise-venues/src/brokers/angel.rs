@@ -120,6 +120,7 @@ pub fn build_submit_body(intent: &OrderIntent) -> Result<Value, VenueError> {
         ),
     };
 
+    let qty_int = super::checked_integer_qty("angel", qty)?;
     Ok(json!({
         "variety": "NORMAL",
         "tradingsymbol": instrument.symbol(),
@@ -131,7 +132,7 @@ pub fn build_submit_body(intent: &OrderIntent) -> Result<Value, VenueError> {
         "duration": duration,
         "price": price,
         "triggerprice": trigger,
-        "quantity": qty.as_decimal().to_string(),
+        "quantity": qty_int.to_string(),
         "ordertag": client_order_id.chars().take(20).collect::<String>(),
     }))
 }

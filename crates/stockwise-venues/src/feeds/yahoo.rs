@@ -19,7 +19,7 @@ pub const DEFAULT_BASE_URL: &str = "https://query1.finance.yahoo.com";
 #[must_use]
 pub fn normalize_symbol(instrument: &InstrumentId) -> String {
     let symbol = instrument.symbol().to_ascii_uppercase();
-    if symbol.contains('.') {
+    if symbol.contains('.') || symbol.starts_with('^') {
         return symbol;
     }
     match instrument.venue() {
@@ -27,6 +27,21 @@ pub fn normalize_symbol(instrument: &InstrumentId) -> String {
         "BSE" => format!("{symbol}.BO"),
         _ => symbol,
     }
+}
+
+/// Percent-encode URL-path-sensitive characters in Yahoo tickers (e.g. `M&M.NS` -> `M%26M.NS`,
+/// `^NSEI` -> `%5ENSEI`) while leaving alphanumeric, `.`, `-`, and `_` untouched.
+fn encode_yahoo_path_symbol(symbol: &str) -> String {
+    let mut out = String::with_capacity(symbol.len());
+    for b in symbol.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 /// Map canonical StockWise bar resolution and requested bar count to Yahoo `(interval, range)`.
@@ -234,7 +249,7 @@ impl MarketFeed for YahooFeed {
     }
 
     async fn fetch_quote(&self, instrument: &InstrumentId) -> Result<Tick, VenueError> {
-        let sym = normalize_symbol(instrument);
+        let sym = encode_yahoo_path_symbol(&normalize_symbol(instrument));
         let resp = self
             .client
             .get(format!("{}/v8/finance/chart/{sym}", self.base_url))
@@ -252,7 +267,7 @@ impl MarketFeed for YahooFeed {
         resolution: &str,
         limit: usize,
     ) -> Result<Vec<Bar>, VenueError> {
-        let sym = normalize_symbol(instrument);
+        let sym = encode_yahoo_path_symbol(&normalize_symbol(instrument));
         let (interval, range) = map_interval_and_range(resolution, limit)?;
         let resp = self
             .client

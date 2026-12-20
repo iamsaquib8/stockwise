@@ -955,3 +955,48 @@ async fn build_http_client_does_not_follow_cross_origin_redirects_with_broker_he
     );
     second_task.abort();
 }
+
+#[test]
+fn all_indian_brokers_reject_fractional_quantities_and_yahoo_normalizes_indices() {
+    let frac = OrderIntent::Submit {
+        client_order_id: "in-frac".to_string(),
+        instrument: InstrumentId::try_new("NSE", "RELIANCE").unwrap(),
+        side: Side::Buy,
+        qty: Qty::new(dec!(1.5)),
+        order_type: OrderType::Market,
+        tif: TimeInForce::Day,
+    };
+    assert!(matches!(
+        zerodha::build_submit_form(&frac),
+        Err(VenueError::Rejected { venue, .. }) if venue == "zerodha"
+    ));
+    assert!(matches!(
+        angel::build_submit_body(&frac),
+        Err(VenueError::Rejected { venue, .. }) if venue == "angel"
+    ));
+    assert!(matches!(
+        dhan::build_submit_body("cid", &frac),
+        Err(VenueError::Rejected { venue, .. }) if venue == "dhan"
+    ));
+    assert!(matches!(
+        fyers::build_submit_body(&frac),
+        Err(VenueError::Rejected { venue, .. }) if venue == "fyers"
+    ));
+    assert!(matches!(
+        upstox::build_submit_body(&frac),
+        Err(VenueError::Rejected { venue, .. }) if venue == "upstox"
+    ));
+
+    assert_eq!(
+        yahoo::normalize_symbol(&InstrumentId::try_new("NSE", "M&M").unwrap()),
+        "M&M.NS"
+    );
+    assert_eq!(
+        yahoo::normalize_symbol(&InstrumentId::try_new("NSE", "^NSEI").unwrap()),
+        "^NSEI"
+    );
+    assert_eq!(
+        yahoo::normalize_symbol(&"^BSESN".parse().unwrap()),
+        "^BSESN"
+    );
+}

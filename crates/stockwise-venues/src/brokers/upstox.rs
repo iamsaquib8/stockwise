@@ -9,7 +9,6 @@ use crate::traits::{ExecutionVenue, VenueError};
 use async_trait::async_trait;
 use reqwest::Client;
 use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fmt;
@@ -88,19 +87,7 @@ pub fn build_submit_body(intent: &OrderIntent) -> Result<Value, VenueError> {
             )));
         }
     };
-    let qty_dec = qty.as_decimal().normalize();
-    let qty_int = if qty_dec.is_integer() {
-        qty_dec.to_i64().filter(|&q| q > 0)
-    } else {
-        None
-    }
-    .ok_or_else(|| VenueError::Rejected {
-        venue: "upstox".into(),
-        reason: format!(
-            "upstox quantity must be a positive integer, got {}",
-            qty.as_decimal()
-        ),
-    })?;
+    let qty_int = super::checked_integer_qty("upstox", qty)?;
     let (ord_type, price, trigger) = match order_type {
         OrderType::Market => ("MARKET", Decimal::ZERO, Decimal::ZERO),
         OrderType::Limit { price } => ("LIMIT", price.as_decimal(), Decimal::ZERO),

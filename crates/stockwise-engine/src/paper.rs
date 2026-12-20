@@ -359,6 +359,32 @@ impl PaperBackplane {
         Ok(())
     }
 
+    /// Seed initial `money` into the paper cash ledger only when no balance row exists yet
+    /// for `money.currency`. Returns `true` if seeded, `false` if the currency was already initialized.
+    pub fn ensure_currency_cash(&mut self, money: Money) -> Result<bool, EngineError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let encoded_ccy = encode_currency(money.currency);
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM cash WHERE currency = ?1",
+                params![&encoded_ccy],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_some() {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO cash (currency, amount) VALUES (?1, ?2)",
+            params![encoded_ccy, money.amount.to_string()],
+        )?;
+        tx.commit()?;
+        self.ledger.set_cash(money);
+        Ok(true)
+    }
+
     /// Validate `intent` against `risk`, simulate execution with `cost_model`, persist atomically
     /// to SQLite, and return the resulting [`ExecutionEvent`].
     pub fn execute_order(

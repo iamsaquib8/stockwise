@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{CostModel, PaperBackplane};
 use stockwise_types::{
-    Bar, Currency, ExecutionEvent, InstrumentId, OrderBookL2, OrderIntent, OrderType, Price, Qty,
-    RiskLimits, Side, Tick, TimeInForce,
+    Bar, ExecutionEvent, InstrumentId, OrderBookL2, OrderIntent, OrderType, Price, Qty, RiskLimits,
+    Side, Tick, TimeInForce,
 };
 use stockwise_venues::{KeylessRouter, MarketFeed, VenueError};
 use tokio::sync::mpsc;
@@ -212,7 +212,17 @@ fn handle_submit_order(
         return;
     };
 
-    let currency = infer_currency(&inst, state.currency);
+    let currency = inst.infer_currency(state.currency);
+    let effective_cost = if inst.is_indian_market()
+        || inst.venue() == "BINANCE"
+        || inst.venue() == "COINBASE"
+        || inst.symbol().ends_with("USDT")
+        || inst.symbol().ends_with("-USD")
+    {
+        CostModel::for_instrument(&inst)
+    } else {
+        cost_model.clone()
+    };
     let ts_ns = WallClock::new().now_ns();
     let client_order_id = format!("tui-{ts_ns}-{order_seq}");
     let (order_type, tif) = match limit_px {
@@ -232,7 +242,7 @@ fn handle_submit_order(
         &intent,
         reference_price,
         currency,
-        cost_model,
+        &effective_cost,
         risk_limits,
         &marks,
     ) {
@@ -270,20 +280,6 @@ fn set_ticket_error(state: &mut DeskState, msg: String) {
     if let Some(ticket) = state.order_ticket.as_mut() {
         ticket.error = Some(msg);
         ticket.status = None;
-    }
-}
-
-fn infer_currency(inst: &InstrumentId, fallback: Currency) -> Currency {
-    let sym = inst.symbol();
-    let venue = inst.venue();
-    if venue == "BINANCE" || sym.ends_with("USDT") {
-        Currency::USDT
-    } else if venue == "COINBASE" || sym.ends_with("-USD") {
-        Currency::USD
-    } else if venue == "NSE" || venue == "BSE" || sym.ends_with(".NS") || sym.ends_with(".BO") {
-        Currency::INR
-    } else {
-        fallback
     }
 }
 

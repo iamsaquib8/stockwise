@@ -91,11 +91,12 @@ pub fn build_submit_body(intent: &OrderIntent) -> Result<Value, VenueError> {
             trigger.as_decimal().to_string(),
         ),
     };
+    let qty_int = super::checked_integer_qty("fyers", qty)?;
     let symbol = format!("{}:{}", instrument.venue(), instrument.symbol());
 
     Ok(json!({
         "symbol": symbol,
-        "qty": qty.as_decimal().to_string(),
+        "qty": qty_int.to_string(),
         "type": type_code,
         "side": side_code,
         "productType": "CNC",

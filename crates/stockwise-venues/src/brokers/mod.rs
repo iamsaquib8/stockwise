@@ -20,6 +20,28 @@ use crate::secrets::{SecretBackend, venue_account_key};
 use crate::traits::{ExecutionVenue, VenueError};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use stockwise_types::Qty;
+
+/// Validate that `qty` is a strictly positive whole-share integer for Indian cash equities
+/// (`NSE`/`BSE`), returning it as `i64`.
+pub(crate) fn checked_integer_qty(venue: &str, qty: &Qty) -> Result<i64, VenueError> {
+    let normalized = qty.as_decimal().normalize();
+    let value = if normalized.is_integer() {
+        normalized.to_string().parse::<i64>().ok()
+    } else {
+        None
+    };
+    match value {
+        Some(n) if n > 0 => Ok(n),
+        _ => Err(VenueError::Rejected {
+            venue: venue.to_string(),
+            reason: format!(
+                "{venue} quantity must be a positive integer, got {}",
+                qty.as_decimal()
+            ),
+        }),
+    }
+}
 
 /// Static capability metadata describing a supported StockWise venue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
