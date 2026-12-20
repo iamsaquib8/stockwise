@@ -2,14 +2,15 @@
 
 use crate::catalog::{Catalog, SegmentMeta};
 use crate::segment::{
-    ensure_bar_kind, infer_bars_scales, infer_ticks_scales, read_bars_segment, read_ticks_segment,
-    verify_segment_file, write_bars_segment, write_ticks_segment,
+    ensure_bar_kind, infer_bars_scales, infer_ticks_scales, read_bars_segment,
+    read_book_l2_segment, read_ticks_segment, verify_segment_file, write_bars_segment,
+    write_ticks_segment,
 };
 use crate::{SegmentKind, VaultError};
 use chrono::{DateTime, Datelike};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -46,7 +47,7 @@ impl Vault {
             context: format!("create vault segments dir {}", segments_dir.display()),
             message: err.to_string(),
         })?;
-        let catalog = Catalog::open(&root.join("catalog.db"))?;
+        let catalog = Catalog::open_with_root(&root.join("catalog.db"), Some(root))?;
         Ok(Self {
             root: root.to_path_buf(),
             segments_dir,
@@ -110,9 +111,15 @@ impl Vault {
             let rel_path = self.relative_segment_path(instrument, kind, &period)?;
             let abs_path = self.resolve_segment_path(&rel_path)?;
             let existed = abs_path.exists();
+            let legacy = self.find_legacy_segment_path(instrument, kind, &period, &rel_path)?;
 
-            // Merge idempotently with any existing monthly segment keyed by open_ts_ns.
+            // Merge idempotently with any legacy and/or current monthly segment keyed by open_ts_ns.
             let mut merged_map: BTreeMap<i64, Bar> = BTreeMap::new();
+            if let Some((_, ref legacy_abs)) = legacy {
+                for existing in read_bars_segment(legacy_abs, instrument)? {
+                    merged_map.insert(existing.open_ts_ns, existing);
+                }
+            }
             if existed {
                 for existing in read_bars_segment(&abs_path, instrument)? {
                     merged_map.insert(existing.open_ts_ns, existing);
@@ -148,6 +155,7 @@ impl Vault {
                 updated_at_ns,
             };
             self.upsert_segment_with_recovery(&meta, &abs_path, existed)?;
+            self.cleanup_superseded_legacy(legacy.as_ref(), &meta)?;
             written.push(meta);
         }
         Ok(written)
@@ -212,8 +220,13 @@ impl Vault {
             let rel_path = self.relative_segment_path(instrument, SegmentKind::Ticks, &period)?;
             let abs_path = self.resolve_segment_path(&rel_path)?;
             let existed = abs_path.exists();
+            let legacy =
+                self.find_legacy_segment_path(instrument, SegmentKind::Ticks, &period, &rel_path)?;
 
             let mut merged = Vec::new();
+            if let Some((_, ref legacy_abs)) = legacy {
+                merged.extend(read_ticks_segment(legacy_abs, instrument)?);
+            }
             if existed {
                 merged.extend(read_ticks_segment(&abs_path, instrument)?);
             }
@@ -252,6 +265,7 @@ impl Vault {
                 updated_at_ns,
             };
             self.upsert_segment_with_recovery(&meta, &abs_path, existed)?;
+            self.cleanup_superseded_legacy(legacy.as_ref(), &meta)?;
             written.push(meta);
         }
         Ok(written)
@@ -464,47 +478,274 @@ impl Vault {
         ))
     }
 
-    fn resolve_segment_path(&self, rel_path: &str) -> Result<PathBuf, VaultError> {
-        let rel = Path::new(rel_path);
-        if rel.is_absolute() {
-            return Err(VaultError::InvalidPath {
-                path: rel_path.to_string(),
-            });
-        }
-        let mut components = rel.components();
-        let first = components.next();
-        if first != Some(Component::Normal("segments".as_ref())) {
-            return Err(VaultError::InvalidPath {
-                path: rel_path.to_string(),
-            });
-        }
-        let mut resolved = self.root.join("segments");
-        let mut count = 0_usize;
-        for comp in components {
-            match comp {
-                Component::Normal(part) => {
-                    let s = part.to_string_lossy();
-                    if s.contains("..") || s.contains('/') || s.contains('\\') {
-                        return Err(VaultError::InvalidPath {
-                            path: rel_path.to_string(),
-                        });
-                    }
-                    resolved.push(part);
-                    count += 1;
+    /// Discover `.swv` segment files under `segments/` that are not indexed in `catalog.db`.
+    ///
+    /// Supports crash recovery when a writer terminates after atomically renaming a `.swv`
+    /// segment into place but before committing its catalog row. Temporary `*.tmp` files are
+    /// ignored. Returned vault-relative POSIX paths are sorted for determinism.
+    pub fn find_orphan_segments(&self) -> Result<Vec<String>, VaultError> {
+        let indexed: BTreeSet<String> = self
+            .catalog
+            .list_segments(None)?
+            .into_iter()
+            .map(|m| m.rel_path)
+            .collect();
+        let mut found = Vec::new();
+        collect_swv_rel_paths(&self.root, &self.segments_dir, &mut found)?;
+        found.retain(|rel| !indexed.contains(rel));
+        found.sort();
+        Ok(found)
+    }
+
+    /// Verify and re-index any unindexed `.swv` segment files under `segments/` into `catalog.db`.
+    ///
+    /// Recovers segments left on disk after a hard crash between atomic rename and catalog
+    /// commit. Each orphan path must match `segments/<venue>/<symbol>/<kind>/<period>.swv` with
+    /// percent-encoded components produced by [`sanitize_path_component`].
+    pub fn recover_orphans(&self) -> Result<Vec<SegmentMeta>, VaultError> {
+        let _writer = self.lock_writer()?;
+        let orphans = self.find_orphan_segments()?;
+        let updated_at_ns = now_unix_ns();
+        let mut recovered = Vec::with_capacity(orphans.len());
+
+        for rel_path in orphans {
+            let abs_path = self.resolve_segment_path(&rel_path)?;
+            let (instrument, kind, period) = parse_segment_rel_path(&rel_path)?;
+            let (header, byte_len) = verify_segment_file(&abs_path)?;
+            if header.kind != kind {
+                return Err(VaultError::UnexpectedSegmentKind {
+                    expected: kind,
+                    actual: header.kind,
+                });
+            }
+            let (min_ts_ns, max_ts_ns) = match kind {
+                SegmentKind::Bars1m | SegmentKind::Bars1d => {
+                    let bars = read_bars_segment(&abs_path, &instrument)?;
+                    let min_ts = bars.iter().map(|b| b.open_ts_ns).min().unwrap_or(0);
+                    let max_ts = bars.iter().map(|b| b.close_ts_ns).max().unwrap_or(min_ts);
+                    (min_ts, max_ts)
                 }
-                _ => {
+                SegmentKind::Ticks => {
+                    let ticks = read_ticks_segment(&abs_path, &instrument)?;
+                    let min_ts = ticks.iter().map(|t| t.ts_ns).min().unwrap_or(0);
+                    let max_ts = ticks.iter().map(|t| t.ts_ns).max().unwrap_or(min_ts);
+                    (min_ts, max_ts)
+                }
+                SegmentKind::BookL2 => {
+                    let (_, records) = read_book_l2_segment(&abs_path)?;
+                    let min_ts = records.iter().map(|r| r.ts_ns).min().unwrap_or(0);
+                    let max_ts = records.iter().map(|r| r.ts_ns).max().unwrap_or(min_ts);
+                    (min_ts, max_ts)
+                }
+            };
+            let meta = SegmentMeta {
+                instrument,
+                kind,
+                period,
+                rel_path,
+                price_scale: header.price_scale,
+                qty_scale: header.qty_scale,
+                record_count: header.record_count,
+                min_ts_ns,
+                max_ts_ns,
+                crc32: header.crc32,
+                byte_len,
+                updated_at_ns,
+            };
+            self.catalog.upsert_segment(&meta)?;
+            recovered.push(meta);
+        }
+        Ok(recovered)
+    }
+
+    fn find_legacy_segment_path(
+        &self,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+        period: &str,
+        current_rel_path: &str,
+    ) -> Result<Option<(String, PathBuf)>, VaultError> {
+        let Some(prev) = self.catalog.get_segment(instrument, kind, period)? else {
+            return Ok(None);
+        };
+        if prev.rel_path == current_rel_path {
+            return Ok(None);
+        }
+        let abs = self.resolve_segment_path(&prev.rel_path)?;
+        if abs.exists() {
+            Ok(Some((prev.rel_path, abs)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn cleanup_superseded_legacy(
+        &self,
+        legacy: Option<&(String, PathBuf)>,
+        meta: &SegmentMeta,
+    ) -> Result<(), VaultError> {
+        let Some((legacy_rel, legacy_abs)) = legacy else {
+            return Ok(());
+        };
+        // Avoid removing a legacy file still referenced by another catalog row (e.g. a pre-fix
+        // sanitizer collision).
+        let shared = self.catalog.is_rel_path_shared(
+            legacy_rel,
+            &meta.instrument,
+            meta.kind,
+            &meta.period,
+        )?;
+        if !shared {
+            let _ = fs::remove_file(legacy_abs);
+        }
+        Ok(())
+    }
+
+    fn resolve_segment_path(&self, rel_path: &str) -> Result<PathBuf, VaultError> {
+        resolve_segment_path(&self.root, rel_path)
+    }
+}
+
+pub(crate) fn resolve_segment_path(root: &Path, rel_path: &str) -> Result<PathBuf, VaultError> {
+    let segments_dir = root.join("segments");
+    let rel = Path::new(rel_path);
+    if rel.is_absolute() {
+        return Err(VaultError::InvalidPath {
+            path: rel_path.to_string(),
+        });
+    }
+    let mut components = rel.components();
+    let first = components.next();
+    if first != Some(Component::Normal("segments".as_ref())) {
+        return Err(VaultError::InvalidPath {
+            path: rel_path.to_string(),
+        });
+    }
+    let mut resolved = segments_dir.clone();
+    let mut count = 0_usize;
+    for comp in components {
+        match comp {
+            Component::Normal(part) => {
+                let s = part.to_string_lossy();
+                if s.contains("..") || s.contains('/') || s.contains('\\') {
                     return Err(VaultError::InvalidPath {
                         path: rel_path.to_string(),
                     });
                 }
+                resolved.push(part);
+                count += 1;
+            }
+            _ => {
+                return Err(VaultError::InvalidPath {
+                    path: rel_path.to_string(),
+                });
             }
         }
-        if count != 4 || !resolved.starts_with(&self.segments_dir) {
-            return Err(VaultError::InvalidPath {
-                path: rel_path.to_string(),
-            });
+    }
+    if count != 4 || !resolved.starts_with(&segments_dir) {
+        return Err(VaultError::InvalidPath {
+            path: rel_path.to_string(),
+        });
+    }
+    Ok(resolved)
+}
+
+fn collect_swv_rel_paths(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), VaultError> {
+    let entries = fs::read_dir(dir).map_err(|err| VaultError::Io {
+        context: format!("read vault dir {}", dir.display()),
+        message: err.to_string(),
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|err| VaultError::Io {
+            context: format!("read dir entry in {}", dir.display()),
+            message: err.to_string(),
+        })?;
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|err| VaultError::Io {
+            context: format!("stat dir entry {}", path.display()),
+            message: err.to_string(),
+        })?;
+        if file_type.is_dir() {
+            collect_swv_rel_paths(root, &path, out)?;
+        } else if file_type.is_file() && path.extension().and_then(|e| e.to_str()) == Some("swv") {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|_| VaultError::InvalidPath {
+                    path: path.display().to_string(),
+                })?;
+            let mut parts = Vec::new();
+            for comp in rel.components() {
+                let s = comp
+                    .as_os_str()
+                    .to_str()
+                    .ok_or_else(|| VaultError::InvalidPath {
+                        path: rel.display().to_string(),
+                    })?;
+                parts.push(s);
+            }
+            out.push(parts.join("/"));
         }
-        Ok(resolved)
+    }
+    Ok(())
+}
+
+fn parse_segment_rel_path(
+    rel_path: &str,
+) -> Result<(InstrumentId, SegmentKind, String), VaultError> {
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    if parts.len() != 5 || parts[0] != "segments" {
+        return Err(VaultError::InvalidPath {
+            path: rel_path.to_string(),
+        });
+    }
+    let venue = decode_path_component(parts[1])?;
+    let symbol = decode_path_component(parts[2])?;
+    let kind: SegmentKind = parts[3].parse()?;
+    let file_stem = parts[4]
+        .strip_suffix(".swv")
+        .ok_or_else(|| VaultError::InvalidPath {
+            path: rel_path.to_string(),
+        })?;
+    let period = decode_path_component(file_stem)?;
+    let instrument = InstrumentId::try_new(&venue, &symbol)?;
+    Ok((instrument, kind, period))
+}
+
+fn decode_path_component(encoded: &str) -> Result<String, VaultError> {
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(VaultError::InvalidPath {
+                    path: encoded.to_string(),
+                });
+            }
+            let hi = hex_nibble(bytes[i + 1]).ok_or_else(|| VaultError::InvalidPath {
+                path: encoded.to_string(),
+            })?;
+            let lo = hex_nibble(bytes[i + 2]).ok_or_else(|| VaultError::InvalidPath {
+                path: encoded.to_string(),
+            })?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| VaultError::InvalidPath {
+        path: encoded.to_string(),
+    })
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
     }
 }
 
@@ -1054,18 +1295,20 @@ mod tests {
         let t = ts_utc(2026, 7, 1, 9, 30);
         let bar = make_bar(&id, t, 60 * NANOS_PER_SEC, dec!(120.50));
 
-        // Break catalog schema via a separate SQLite connection
+        // First test post-write upsert failure via a BEFORE INSERT trigger so orphan cleanup runs
         let conn = rusqlite::Connection::open(root.join("catalog.db")).unwrap();
-        conn.execute_batch("DROP TABLE segments;").unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_segment_insert
+             BEFORE INSERT ON segments
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated upsert failure');
+             END;",
+        )
+        .unwrap();
         drop(conn);
 
-        assert!(matches!(
-            vault.verify_all(None),
-            Err(VaultError::Sqlite { .. })
-        ));
-
         let err = vault
-            .write_bars(&id, SegmentKind::Bars1m, &[bar])
+            .write_bars(&id, SegmentKind::Bars1m, std::slice::from_ref(&bar))
             .unwrap_err();
         assert!(matches!(err, VaultError::Sqlite { .. }));
         assert!(
@@ -1079,6 +1322,21 @@ mod tests {
             .join("NVDA")
             .join("bars_1m")
             .join("2026-07.swv");
+        assert!(!expected_file.exists());
+
+        // Break catalog schema via a separate SQLite connection
+        let conn = rusqlite::Connection::open(root.join("catalog.db")).unwrap();
+        conn.execute_batch("DROP TABLE segments;").unwrap();
+        drop(conn);
+
+        assert!(matches!(
+            vault.verify_all(None),
+            Err(VaultError::Sqlite { .. })
+        ));
+        assert!(matches!(
+            vault.write_bars(&id, SegmentKind::Bars1m, &[bar]),
+            Err(VaultError::Sqlite { .. })
+        ));
         assert!(!expected_file.exists());
 
         let _ = fs::remove_dir_all(&root);
@@ -1162,6 +1420,239 @@ mod tests {
             .unwrap();
         assert_eq!(read_back.len(), 20);
         assert!(vault.verify_all(Some(&id)).unwrap().iter().all(|r| r.ok));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_bars_and_ticks_merge_and_retire_legacy_rel_path() {
+        let root = temp_vault_dir("legacy-rel-path");
+        let vault = Vault::open(&root).unwrap();
+        let id = InstrumentId::try_new("COINBASE", "BTC/USD").unwrap();
+        let step = 60 * NANOS_PER_SEC;
+        let t1 = ts_utc(2026, 6, 1, 10, 0);
+        let t2 = ts_utc(2026, 6, 1, 10, 1);
+
+        // Seed legacy unencoded bar segment + catalog entry
+        let legacy_bar = make_bar(&id, t1, step, dec!(70000.00));
+        let legacy_bar_rel = "segments/COINBASE/BTC_USD_LEGACY/bars_1m/2026-06.swv";
+        let legacy_bar_abs = root.join(legacy_bar_rel);
+        let (bar_hdr, bar_len) = write_bars_segment(
+            &legacy_bar_abs,
+            SegmentKind::Bars1m,
+            2,
+            2,
+            std::slice::from_ref(&legacy_bar),
+        )
+        .unwrap();
+        vault
+            .catalog()
+            .upsert_segment(&SegmentMeta {
+                instrument: id.clone(),
+                kind: SegmentKind::Bars1m,
+                period: "2026-06".to_string(),
+                rel_path: legacy_bar_rel.to_string(),
+                price_scale: bar_hdr.price_scale,
+                qty_scale: bar_hdr.qty_scale,
+                record_count: bar_hdr.record_count,
+                min_ts_ns: legacy_bar.open_ts_ns,
+                max_ts_ns: legacy_bar.close_ts_ns,
+                crc32: bar_hdr.crc32,
+                byte_len: bar_len,
+                updated_at_ns: 1,
+            })
+            .unwrap();
+
+        // Seed legacy unencoded tick segment + catalog entry
+        let legacy_tick = Tick {
+            instrument: id.clone(),
+            ts_ns: t1,
+            last: Price::try_new(dec!(70000.00)).unwrap(),
+            size: Qty::new(dec!(0.5)),
+            bid: Some(Price::try_new(dec!(69999.50)).unwrap()),
+            ask: Some(Price::try_new(dec!(70000.50)).unwrap()),
+            session: SessionState::Regular,
+        };
+        let legacy_tick_rel = "segments/COINBASE/BTC_USD_LEGACY/ticks/2026-06.swv";
+        let legacy_tick_abs = root.join(legacy_tick_rel);
+        let (tick_hdr, tick_len) =
+            write_ticks_segment(&legacy_tick_abs, 2, 1, std::slice::from_ref(&legacy_tick))
+                .unwrap();
+        vault
+            .catalog()
+            .upsert_segment(&SegmentMeta {
+                instrument: id.clone(),
+                kind: SegmentKind::Ticks,
+                period: "2026-06".to_string(),
+                rel_path: legacy_tick_rel.to_string(),
+                price_scale: tick_hdr.price_scale,
+                qty_scale: tick_hdr.qty_scale,
+                record_count: tick_hdr.record_count,
+                min_ts_ns: legacy_tick.ts_ns,
+                max_ts_ns: legacy_tick.ts_ns,
+                crc32: tick_hdr.crc32,
+                byte_len: tick_len,
+                updated_at_ns: 1,
+            })
+            .unwrap();
+
+        // New writes must merge legacy history into the new percent-encoded paths and remove legacy files
+        let new_bar = make_bar(&id, t2, step, dec!(70100.00));
+        let bar_metas = vault
+            .write_bars(&id, SegmentKind::Bars1m, std::slice::from_ref(&new_bar))
+            .unwrap();
+        assert_eq!(
+            bar_metas[0].rel_path,
+            "segments/COINBASE/BTC%2FUSD/bars_1m/2026-06.swv"
+        );
+        assert!(!legacy_bar_abs.exists());
+        assert_eq!(
+            vault.read_bars(&id, SegmentKind::Bars1m, t1, t2).unwrap(),
+            vec![legacy_bar, new_bar]
+        );
+
+        let new_tick = Tick {
+            instrument: id.clone(),
+            ts_ns: t2,
+            last: Price::try_new(dec!(70100.00)).unwrap(),
+            size: Qty::new(dec!(0.25)),
+            bid: None,
+            ask: None,
+            session: SessionState::Regular,
+        };
+        let tick_metas = vault
+            .write_ticks(&id, std::slice::from_ref(&new_tick))
+            .unwrap();
+        assert_eq!(
+            tick_metas[0].rel_path,
+            "segments/COINBASE/BTC%2FUSD/ticks/2026-06.swv"
+        );
+        assert!(!legacy_tick_abs.exists());
+        assert_eq!(
+            vault.read_ticks(&id, t1, t2).unwrap(),
+            vec![legacy_tick, new_tick]
+        );
+        assert!(vault.verify_all(Some(&id)).unwrap().iter().all(|r| r.ok));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_bars_keeps_shared_legacy_file_when_another_row_references_it() {
+        let root = temp_vault_dir("legacy-shared");
+        let vault = Vault::open(&root).unwrap();
+        let slash_id = InstrumentId::try_new("COINBASE", "BTC/USD").unwrap();
+        let under_id = InstrumentId::try_new("COINBASE", "BTC_USD").unwrap();
+        let step = 60 * NANOS_PER_SEC;
+        let t1 = ts_utc(2026, 6, 1, 10, 0);
+        let t2 = ts_utc(2026, 6, 1, 10, 1);
+
+        let shared_rel = "segments/COINBASE/BTC_USD/bars_1m/2026-06.swv";
+        let shared_abs = root.join(shared_rel);
+        let existing_bar = make_bar(&under_id, t1, step, dec!(71000.00));
+        let (hdr, byte_len) =
+            write_bars_segment(&shared_abs, SegmentKind::Bars1m, 2, 2, &[existing_bar]).unwrap();
+        for inst in [&under_id, &slash_id] {
+            vault
+                .catalog()
+                .upsert_segment(&SegmentMeta {
+                    instrument: inst.clone(),
+                    kind: SegmentKind::Bars1m,
+                    period: "2026-06".to_string(),
+                    rel_path: shared_rel.to_string(),
+                    price_scale: hdr.price_scale,
+                    qty_scale: hdr.qty_scale,
+                    record_count: hdr.record_count,
+                    min_ts_ns: t1,
+                    max_ts_ns: t1 + step,
+                    crc32: hdr.crc32,
+                    byte_len,
+                    updated_at_ns: 1,
+                })
+                .unwrap();
+        }
+
+        let new_slash_bar = make_bar(&slash_id, t2, step, dec!(70500.00));
+        vault
+            .write_bars(&slash_id, SegmentKind::Bars1m, &[new_slash_bar])
+            .unwrap();
+        assert!(shared_abs.exists());
+        assert_eq!(
+            vault
+                .read_bars(&slash_id, SegmentKind::Bars1m, t1, t2)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            vault
+                .read_bars(&under_id, SegmentKind::Bars1m, t1, t2)
+                .unwrap()
+                .len(),
+            1
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn find_and_recover_orphan_segments_after_simulated_crash() {
+        let root = temp_vault_dir("orphans");
+        let vault = Vault::open(&root).unwrap();
+        let slash_id = InstrumentId::try_new("COINBASE", "BTC/USD").unwrap();
+        let eth_id: InstrumentId = "BINANCE:ETHUSDT".parse().unwrap();
+        let step = 60 * NANOS_PER_SEC;
+        let t = ts_utc(2026, 10, 1, 12, 0);
+
+        // Simulate crash after rename and before catalog commit
+        let bar = make_bar(&slash_id, t, step, dec!(80000.25));
+        let bar_rel = vault
+            .relative_segment_path(&slash_id, SegmentKind::Bars1m, "2026-10")
+            .unwrap();
+        write_bars_segment(
+            &root.join(&bar_rel),
+            SegmentKind::Bars1m,
+            2,
+            2,
+            std::slice::from_ref(&bar),
+        )
+        .unwrap();
+
+        let tick = Tick {
+            instrument: eth_id.clone(),
+            ts_ns: t,
+            last: Price::try_new(dec!(4100.50)).unwrap(),
+            size: Qty::new(dec!(2.5)),
+            bid: Some(Price::try_new(dec!(4100.00)).unwrap()),
+            ask: Some(Price::try_new(dec!(4101.00)).unwrap()),
+            session: SessionState::Regular,
+        };
+        let tick_rel = vault
+            .relative_segment_path(&eth_id, SegmentKind::Ticks, "2026-10")
+            .unwrap();
+        write_ticks_segment(&root.join(&tick_rel), 2, 1, std::slice::from_ref(&tick)).unwrap();
+
+        // Stray .tmp file must be ignored
+        let tmp_file = root
+            .join("segments")
+            .join("BINANCE")
+            .join("ETHUSDT")
+            .join("ticks")
+            .join(".2026-10.swv.99.0.tmp");
+        fs::write(&tmp_file, b"partial").unwrap();
+
+        assert!(vault.verify_all(None).unwrap().is_empty());
+        let orphans = vault.find_orphan_segments().unwrap();
+        assert_eq!(orphans, vec![tick_rel.clone(), bar_rel.clone()]);
+
+        let recovered = vault.recover_orphans().unwrap();
+        assert_eq!(recovered.len(), 2);
+        assert!(vault.find_orphan_segments().unwrap().is_empty());
+        assert_eq!(
+            vault
+                .read_bars(&slash_id, SegmentKind::Bars1m, t, t)
+                .unwrap(),
+            vec![bar]
+        );
+        assert_eq!(vault.read_ticks(&eth_id, t, t).unwrap(), vec![tick]);
+        assert!(vault.verify_all(None).unwrap().iter().all(|r| r.ok));
         let _ = fs::remove_dir_all(&root);
     }
 }

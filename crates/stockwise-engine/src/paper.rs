@@ -204,13 +204,14 @@ fn match_paper_order(
 
 fn build_marks(
     ledger: &PortfolioLedger,
+    currency: Currency,
     target_instrument: &InstrumentId,
     reference_price: Price,
     extra_marks: Option<&BTreeMap<InstrumentId, Price>>,
-) -> BTreeMap<InstrumentId, Price> {
+) -> Result<BTreeMap<InstrumentId, Price>, EngineError> {
     let mut marks = BTreeMap::new();
     for pos in ledger.positions.values() {
-        if pos.net_qty().is_zero() {
+        if pos.currency != currency || pos.net_qty().is_zero() {
             continue;
         }
         if let Some(m) = extra_marks
@@ -220,12 +221,12 @@ fn build_marks(
             marks.insert(pos.instrument.clone(), m);
         } else if pos.instrument == *target_instrument {
             marks.insert(pos.instrument.clone(), reference_price);
-        } else if let Some(last_lot) = pos.lots.last() {
-            marks.insert(pos.instrument.clone(), last_lot.unit_cost);
+        } else {
+            return Err(EngineError::MissingReferencePrice(pos.instrument.clone()));
         }
     }
     marks.insert(target_instrument.clone(), reference_price);
-    marks
+    Ok(marks)
 }
 
 fn load_ledger_from_conn(
@@ -368,7 +369,15 @@ impl PaperBackplane {
         cost_model: &CostModel,
         risk: &RiskLimits,
     ) -> Result<ExecutionEvent, EngineError> {
-        self.execute_order_inner(intent, reference_price, currency, cost_model, risk, None)
+        self.execute_order_inner(
+            intent,
+            reference_price,
+            currency,
+            cost_model,
+            risk,
+            None,
+            WallClock::new().now_ns(),
+        )
     }
 
     /// Same as [`Self::execute_order`], accepting live mark prices for other open positions.
@@ -388,9 +397,34 @@ impl PaperBackplane {
             cost_model,
             risk,
             Some(marks),
+            WallClock::new().now_ns(),
         )
     }
 
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn execute_order_at(
+        &mut self,
+        intent: &OrderIntent,
+        reference_price: Price,
+        currency: Currency,
+        cost_model: &CostModel,
+        risk: &RiskLimits,
+        extra_marks: Option<&BTreeMap<InstrumentId, Price>>,
+        now_ns: i64,
+    ) -> Result<ExecutionEvent, EngineError> {
+        self.execute_order_inner(
+            intent,
+            reference_price,
+            currency,
+            cost_model,
+            risk,
+            extra_marks,
+            now_ns,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn execute_order_inner(
         &mut self,
         intent: &OrderIntent,
@@ -399,9 +433,9 @@ impl PaperBackplane {
         cost_model: &CostModel,
         risk: &RiskLimits,
         extra_marks: Option<&BTreeMap<InstrumentId, Price>>,
+        now_ns: i64,
     ) -> Result<ExecutionEvent, EngineError> {
         risk.validate()?;
-        let now_ns = WallClock::new().now_ns();
         let today_day = utc_day_index(now_ns);
 
         match intent {
@@ -463,7 +497,8 @@ impl PaperBackplane {
                 let existing_qty = Qty::new(decode_decimal(&qty_raw, "orders.qty")?);
                 let existing_order_type: OrderType = serde_json::from_str(&ot_raw)?;
 
-                let marks = build_marks(&ledger, instrument, reference_price, extra_marks);
+                let marks =
+                    build_marks(&ledger, currency, instrument, reference_price, extra_marks)?;
                 let mut gate = RiskGate::new(*risk);
                 if let Err(reason) = gate.check_amend(
                     intent,
@@ -530,17 +565,54 @@ impl PaperBackplane {
                     format!("paper-{seq}")
                 };
 
-                let marks = build_marks(&ledger, instrument, reference_price, extra_marks);
+                let marks =
+                    build_marks(&ledger, currency, instrument, reference_price, extra_marks)?;
                 let mut gate = RiskGate::new(*risk);
-                if let Err(reason) = gate.check_order(
-                    intent,
-                    Some(reference_price),
-                    Decimal::ONE,
-                    currency,
-                    &ledger,
-                    &marks,
-                    now_ns,
-                ) {
+                let mut reject_reason = gate
+                    .check_order(
+                        intent,
+                        Some(reference_price),
+                        Decimal::ONE,
+                        currency,
+                        &ledger,
+                        &marks,
+                        now_ns,
+                    )
+                    .err();
+
+                let match_outcome = if reject_reason.is_none() {
+                    let outcome =
+                        match_paper_order(*order_type, *side, reference_price, cost_model)?;
+                    if let (MatchOutcome::Fill { fill_price }, OrderType::Stop { .. }) =
+                        (&outcome, order_type)
+                    {
+                        let exec_intent = OrderIntent::Submit {
+                            client_order_id: client_order_id.clone(),
+                            instrument: instrument.clone(),
+                            side: *side,
+                            qty: *qty,
+                            order_type: OrderType::Market,
+                            tif: *tif,
+                        };
+                        let mut exec_gate = RiskGate::new(*risk);
+                        reject_reason = exec_gate
+                            .check_order(
+                                &exec_intent,
+                                Some(*fill_price),
+                                Decimal::ONE,
+                                currency,
+                                &ledger,
+                                &marks,
+                                now_ns,
+                            )
+                            .err();
+                    }
+                    Some(outcome)
+                } else {
+                    None
+                };
+
+                if let Some(reason) = reject_reason {
                     let venue_order_id = next_venue_id(&mut fill_seq);
                     let ot_json = serde_json::to_string(order_type)?;
                     let tif_json = serde_json::to_string(tif)?;
@@ -569,7 +641,7 @@ impl PaperBackplane {
 
                 let venue_order_id = next_venue_id(&mut fill_seq);
                 let tif_json = serde_json::to_string(tif)?;
-                match match_paper_order(*order_type, *side, reference_price, cost_model)? {
+                match match_outcome.expect("match_outcome computed when reject_reason is None") {
                     MatchOutcome::Rest { stored_order_type } => {
                         let ot_json = serde_json::to_string(&stored_order_type)?;
                         tx.execute(
@@ -833,7 +905,11 @@ impl PaperBackplane {
     }
 
     fn reload_ledger(&mut self) -> Result<(), EngineError> {
-        let today_day = utc_day_index(WallClock::new().now_ns());
+        self.reload_ledger_at(WallClock::new().now_ns())
+    }
+
+    fn reload_ledger_at(&mut self, now_ns: i64) -> Result<(), EngineError> {
+        let today_day = utc_day_index(now_ns);
         let (ledger, fill_seq) = load_ledger_from_conn(&self.conn, today_day)?;
         self.ledger = ledger;
         self.fill_seq = fill_seq;
@@ -1167,6 +1243,8 @@ mod tests {
 
     #[test]
     fn paper_backplane_serializes_concurrent_handles_and_restores_daily_pnl() {
+        // Pin a fixed midday UTC timestamp so the test never flakes across midnight.
+        const TEST_NOW_NS: i64 = 20_000 * NS_PER_UTC_DAY + 12 * 3_600 * 1_000_000_000;
         let dir = std::env::temp_dir().join(format!(
             "stockwise_paper_conc_{}_{}",
             std::process::id(),
@@ -1205,20 +1283,24 @@ mod tests {
             order_type: OrderType::Market,
             tif: TimeInForce::Ioc,
         };
-        h1.execute_order(
+        h1.execute_order_at(
             &buy1,
             Price::try_new(dec!(100)).unwrap(),
             Currency::USD,
             &CostModel::none(),
             &risk,
+            None,
+            TEST_NOW_NS,
         )
         .unwrap();
-        h1.execute_order(
+        h1.execute_order_at(
             &sell1,
             Price::try_new(dec!(85)).unwrap(),
             Currency::USD,
             &CostModel::none(),
             &risk,
+            None,
+            TEST_NOW_NS,
         )
         .unwrap();
 
@@ -1232,12 +1314,14 @@ mod tests {
             tif: TimeInForce::Ioc,
         };
         let ev = h2
-            .execute_order(
+            .execute_order_at(
                 &buy2,
                 Price::try_new(dec!(200)).unwrap(),
                 Currency::USD,
                 &CostModel::none(),
                 &risk,
+                None,
+                TEST_NOW_NS,
             )
             .unwrap();
         assert!(matches!(ev, ExecutionEvent::Rejected { .. }));
@@ -1256,22 +1340,25 @@ mod tests {
             tif: TimeInForce::Ioc,
         };
         let ev = h2
-            .execute_order(
+            .execute_order_at(
                 &buy3,
                 Price::try_new(dec!(200)).unwrap(),
                 Currency::USD,
                 &CostModel::none(),
                 &wide_risk,
+                None,
+                TEST_NOW_NS,
             )
             .unwrap();
         assert!(matches!(ev, ExecutionEvent::Filled(_)));
         assert_eq!(h2.ledger().cash_balance(Currency::USD).amount, dec!(9450));
 
-        // Verify reload_ledger restores today's daily realized P&L (-150) and ignores yesterday's.
-        let reopened = PaperBackplane::open(&db_path).unwrap();
+        // Verify reload_ledger_at restores the pinned day's daily realized P&L (-150).
+        let mut reopened = PaperBackplane::open(&db_path).unwrap();
+        reopened.reload_ledger_at(TEST_NOW_NS).unwrap();
         assert_eq!(reopened.ledger().daily_pnl(Currency::USD), dec!(-150));
 
-        // Multi-symbol position weight check with fallback unit_cost mark works without missing price error.
+        // Multi-symbol order without a live mark for open MSFT must fail with MissingReferencePrice.
         let buy_aapl_again = OrderIntent::Submit {
             client_order_id: "c-buy-4".into(),
             instrument: aapl,
@@ -1280,23 +1367,41 @@ mod tests {
             order_type: OrderType::Market,
             tif: TimeInForce::Ioc,
         };
-        let ev = h2
-            .execute_order(
+        let err = h2
+            .execute_order_at(
                 &buy_aapl_again,
                 Price::try_new(dec!(100)).unwrap(),
                 Currency::USD,
                 &CostModel::none(),
                 &wide_risk,
+                None,
+                TEST_NOW_NS,
+            )
+            .unwrap_err();
+        assert!(matches!(err, EngineError::MissingReferencePrice(ref i) if *i == msft));
+
+        // Providing live mark for open MSFT via marks succeeds.
+        let mut marks = BTreeMap::new();
+        marks.insert(msft, Price::try_new(dec!(200)).unwrap());
+        let ev = h2
+            .execute_order_at(
+                &buy_aapl_again,
+                Price::try_new(dec!(100)).unwrap(),
+                Currency::USD,
+                &CostModel::none(),
+                &wide_risk,
+                Some(&marks),
+                TEST_NOW_NS,
             )
             .unwrap();
         assert!(matches!(ev, ExecutionEvent::Filled(_)));
 
         // Move old fills back by 2 UTC days and verify reload resets daily_pnl to 0.
-        let two_days_ago = WallClock::new().now_ns() - 2 * NS_PER_UTC_DAY;
+        let two_days_ago = TEST_NOW_NS - 2 * NS_PER_UTC_DAY;
         h2.conn
             .execute("UPDATE fills SET ts_ns = ?1", params![two_days_ago])
             .unwrap();
-        h2.reload_ledger().unwrap();
+        h2.reload_ledger_at(TEST_NOW_NS).unwrap();
         assert_eq!(h2.ledger().daily_pnl(Currency::USD), dec!(0));
 
         // Verify fills_for_order & recent_fills_filtered filter BEFORE limiting.
@@ -1308,5 +1413,70 @@ mod tests {
         assert_eq!(filtered_lim[0].client_order_id, "c-buy-1");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paper_backplane_authorizes_triggered_stop_at_execution_price() {
+        let mut paper = PaperBackplane::open_in_memory().unwrap();
+        paper
+            .deposit(Money::new(dec!(50000), Currency::USD))
+            .unwrap();
+        let inst: InstrumentId = "ALPACA:AAPL".parse().unwrap();
+        let risk = RiskLimits {
+            max_order_notional: dec!(1500),
+            max_position_weight_pct: dec!(100),
+            max_daily_loss: dec!(10000),
+            kill_switch_armed: false,
+        };
+
+        // Stop triggered at 100, fills at gap-up reference price 200 -> 10 * 200 = 2000 > 1500 -> rejected!
+        let stop_buy = OrderIntent::Submit {
+            client_order_id: "stp-gap-1".into(),
+            instrument: inst.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(10)),
+            order_type: OrderType::Stop {
+                trigger: Price::try_new(dec!(100)).unwrap(),
+            },
+            tif: TimeInForce::Gtc,
+        };
+        let ev = paper
+            .execute_order(
+                &stop_buy,
+                Price::try_new(dec!(200)).unwrap(),
+                Currency::USD,
+                &CostModel::none(),
+                &risk,
+            )
+            .unwrap();
+        match ev {
+            ExecutionEvent::Rejected { reason, .. } => {
+                assert!(reason.contains("2000"), "unexpected reason: {reason}");
+            }
+            other => panic!("expected Rejection on gap-up stop fill, got {other:?}"),
+        }
+        assert!(paper.recent_fills(10).unwrap().is_empty());
+
+        // Untriggered stop (ref = 90 < trigger = 100) still rests because 10 * 100 <= 1500.
+        let stop_rest = OrderIntent::Submit {
+            client_order_id: "stp-rest-ok".into(),
+            instrument: inst,
+            side: Side::Buy,
+            qty: Qty::new(dec!(10)),
+            order_type: OrderType::Stop {
+                trigger: Price::try_new(dec!(100)).unwrap(),
+            },
+            tif: TimeInForce::Gtc,
+        };
+        let ev = paper
+            .execute_order(
+                &stop_rest,
+                Price::try_new(dec!(90)).unwrap(),
+                Currency::USD,
+                &CostModel::none(),
+                &risk,
+            )
+            .unwrap();
+        assert!(matches!(ev, ExecutionEvent::Accepted { .. }));
     }
 }

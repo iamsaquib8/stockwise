@@ -51,6 +51,19 @@ fn total_daily_pnl(
     Ok(total)
 }
 
+fn effective_amend_order_type(
+    existing_order_type: OrderType,
+    new_limit: Option<Price>,
+) -> OrderType {
+    match (existing_order_type, new_limit) {
+        (OrderType::Stop { trigger } | OrderType::StopLimit { trigger, .. }, Some(limit)) => {
+            OrderType::StopLimit { trigger, limit }
+        }
+        (_, Some(price)) => OrderType::Limit { price },
+        (other, None) => other,
+    }
+}
+
 /// Stateful pre-trade risk gate shared by replay, paper, and live backplanes.
 #[derive(Debug, Clone)]
 pub struct RiskGate {
@@ -119,6 +132,32 @@ impl RiskGate {
         currency: Currency,
         ledger: &PortfolioLedger,
         marks: &BTreeMap<InstrumentId, Price>,
+        now_ns: i64,
+    ) -> Result<(), RiskRejectReason> {
+        self.check_order_with_working(
+            intent,
+            reference_price,
+            multiplier,
+            currency,
+            ledger,
+            marks,
+            Decimal::ZERO,
+            now_ns,
+        )
+    }
+
+    /// Evaluate `intent` against all configured risk controls while accounting for
+    /// `working_signed_qty` (remaining open buys minus sells) on the same instrument.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_order_with_working(
+        &mut self,
+        intent: &OrderIntent,
+        reference_price: Option<Price>,
+        multiplier: Decimal,
+        currency: Currency,
+        ledger: &PortfolioLedger,
+        marks: &BTreeMap<InstrumentId, Price>,
+        working_signed_qty: Decimal,
         now_ns: i64,
     ) -> Result<(), RiskRejectReason> {
         intent
@@ -197,7 +236,16 @@ impl RiskGate {
                 let projected_qty = cur_qty.checked_add(signed_order).ok_or_else(|| {
                     RiskRejectReason::InvalidOrder("position qty overflow".into())
                 })?;
-                let reducing = is_strictly_reducing(cur_qty, projected_qty);
+                let effective_cur_qty =
+                    cur_qty.checked_add(working_signed_qty).ok_or_else(|| {
+                        RiskRejectReason::InvalidOrder("working position qty overflow".into())
+                    })?;
+                let effective_projected_qty =
+                    effective_cur_qty.checked_add(signed_order).ok_or_else(|| {
+                        RiskRejectReason::InvalidOrder("effective projected qty overflow".into())
+                    })?;
+                let reducing = is_strictly_reducing(cur_qty, projected_qty)
+                    && is_strictly_reducing(effective_cur_qty, effective_projected_qty);
 
                 if self.limits.kill_switch_armed && !reducing {
                     return Err(RiskRejectReason::KillSwitchArmed);
@@ -268,13 +316,49 @@ impl RiskGate {
                         RiskRejectReason::InvalidOrder("projected notional overflow".into())
                     })?;
 
+                let has_working = !working_signed_qty.is_zero();
+                let weight_px = if has_working {
+                    reference_price.unwrap_or(eval_px)
+                } else {
+                    eval_px
+                };
+                let working_current_notional = if has_working {
+                    cur_qty
+                        .abs()
+                        .checked_mul(weight_px.as_decimal())
+                        .and_then(|v| v.checked_mul(multiplier))
+                        .ok_or_else(|| {
+                            RiskRejectReason::InvalidOrder(
+                                "current working notional overflow".into(),
+                            )
+                        })?
+                } else {
+                    current_notional
+                };
+                let working_projected_notional = if has_working {
+                    effective_projected_qty
+                        .abs()
+                        .checked_mul(weight_px.as_decimal())
+                        .and_then(|v| v.checked_mul(multiplier))
+                        .ok_or_else(|| {
+                            RiskRejectReason::InvalidOrder(
+                                "projected working notional overflow".into(),
+                            )
+                        })?
+                } else {
+                    projected_notional
+                };
+                let worst_projected_notional = projected_notional.max(working_projected_notional);
+
                 // Always allow orders that strictly reduce gross exposure.
-                if projected_notional > current_notional {
+                if projected_notional > current_notional
+                    || working_projected_notional > working_current_notional
+                {
                     let equity = if marks.contains_key(instrument) {
                         ledger.equity(currency, marks)
                     } else {
                         let mut with_ref = marks.clone();
-                        with_ref.insert(instrument.clone(), eval_px);
+                        with_ref.insert(instrument.clone(), weight_px);
                         ledger.equity(currency, &with_ref)
                     }
                     .map_err(|e| RiskRejectReason::InvalidOrder(e.to_string()))?;
@@ -285,7 +369,7 @@ impl RiskGate {
                             limit_pct: self.limits.max_position_weight_pct,
                         });
                     }
-                    let projected_weight_pct = projected_notional
+                    let projected_weight_pct = worst_projected_notional
                         .checked_mul(dec!(100))
                         .and_then(|v| v.checked_div(equity))
                         .ok_or_else(|| {
@@ -336,14 +420,7 @@ impl RiskGate {
             ));
         };
         let effective_qty = new_qty.unwrap_or(existing_qty);
-        let effective_order_type = match (existing_order_type, new_limit) {
-            (OrderType::StopLimit { trigger, .. }, Some(limit)) => OrderType::StopLimit {
-                trigger,
-                limit: *limit,
-            },
-            (_, Some(price)) => OrderType::Limit { price: *price },
-            (other, None) => other,
-        };
+        let effective_order_type = effective_amend_order_type(existing_order_type, *new_limit);
         let effective = OrderIntent::Submit {
             client_order_id: client_order_id.clone(),
             instrument: instrument.clone(),
@@ -849,6 +926,79 @@ mod tests {
                 &ledger,
                 &marks,
                 3,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn risk_gate_check_amend_preserves_stop_trigger_as_stop_limit() {
+        let aapl: InstrumentId = "ALPACA:AAPL".parse().unwrap();
+        let trigger = Price::try_new(dec!(100)).unwrap();
+        let new_lim = Price::try_new(dec!(120)).unwrap();
+        let ok_lim = Price::try_new(dec!(95)).unwrap();
+
+        let eff = effective_amend_order_type(OrderType::Stop { trigger }, Some(new_lim));
+        assert_eq!(
+            eff,
+            OrderType::StopLimit {
+                trigger,
+                limit: new_lim,
+            }
+        );
+
+        let ledger = funded_ledger();
+        let marks = BTreeMap::new();
+        let mut limits = base_limits();
+        limits.max_order_notional = dec!(1000);
+        let mut gate = RiskGate::new(limits);
+
+        let amend_over = OrderIntent::Amend {
+            client_order_id: "stp-1".into(),
+            instrument: aapl.clone(),
+            new_qty: None,
+            new_limit: Some(new_lim),
+        };
+        let err = gate
+            .check_amend(
+                &amend_over,
+                Side::Buy,
+                Qty::new(dec!(10)),
+                OrderType::Stop { trigger },
+                Some(Price::try_new(dec!(90)).unwrap()),
+                dec!(1),
+                Currency::USD,
+                &ledger,
+                &marks,
+                1,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            RiskRejectReason::OrderNotionalExceeded {
+                notional,
+                limit
+            } if notional == dec!(1200) && limit == dec!(1000)
+        ));
+
+        let amend_ok = OrderIntent::Amend {
+            client_order_id: "stp-1".into(),
+            instrument: aapl,
+            new_qty: None,
+            new_limit: Some(ok_lim),
+        };
+        assert!(
+            gate.check_amend(
+                &amend_ok,
+                Side::Buy,
+                Qty::new(dec!(10)),
+                OrderType::Stop { trigger },
+                Some(Price::try_new(dec!(90)).unwrap()),
+                dec!(1),
+                Currency::USD,
+                &ledger,
+                &marks,
+                2,
             )
             .is_ok()
         );

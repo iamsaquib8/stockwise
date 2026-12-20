@@ -1,8 +1,9 @@
 //! SQLite WAL catalog indexing instruments and `.swv` segment metadata.
 
 use crate::{SegmentKind, VaultError};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::path::Path;
 use std::sync::Mutex;
 use stockwise_types::InstrumentId;
@@ -79,6 +80,13 @@ pub struct Catalog {
 impl Catalog {
     /// Open (or create) the SQLite WAL catalog at `path` and initialize its schema.
     pub fn open(path: &Path) -> Result<Self, VaultError> {
+        Self::open_with_root(path, None)
+    }
+
+    /// Open (or create) the SQLite WAL catalog at `path`, optionally providing the vault root
+    /// so legacy migrations can recover exact per-segment `(price_scale, qty_scale)` values from
+    /// each `.swv` file's 32-byte `SWV1` header.
+    pub fn open_with_root(path: &Path, vault_root: Option<&Path>) -> Result<Self, VaultError> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -89,35 +97,42 @@ impl Catalog {
         }
         let conn = Connection::open(path)
             .map_err(|err| sqlite_err(format!("open catalog {}", path.display()), err))?;
-        Self::init(conn)
+        Self::init(conn, vault_root)
     }
 
     /// Open an isolated in-memory SQLite catalog (primarily for tests).
     pub fn open_in_memory() -> Result<Self, VaultError> {
         let conn = Connection::open_in_memory()
             .map_err(|err| sqlite_err("open in-memory catalog".to_string(), err))?;
-        Self::init(conn)
+        Self::init(conn, None)
     }
 
-    fn init(conn: Connection) -> Result<Self, VaultError> {
+    fn init(mut conn: Connection, vault_root: Option<&Path>) -> Result<Self, VaultError> {
         conn.execute_batch(SCHEMA_SQL)
             .map_err(|err| sqlite_err("initialize catalog schema".to_string(), err))?;
-        Self::migrate_segment_scales(&conn)?;
+        Self::migrate_segment_scales(&mut conn, vault_root)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
     }
 
-    fn migrate_segment_scales(conn: &Connection) -> Result<(), VaultError> {
-        let mut stmt = conn
-            .prepare("PRAGMA table_info(segments)")
-            .map_err(|err| sqlite_err("inspect segments schema".to_string(), err))?;
-        let columns: Vec<String> = stmt
-            .query_map([], |row| row.get::<_, String>(1))
-            .map_err(|err| sqlite_err("query segments columns".to_string(), err))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|err| sqlite_err("read segments column name".to_string(), err))?;
-        drop(stmt);
+    fn migrate_segment_scales(
+        conn: &mut Connection,
+        vault_root: Option<&Path>,
+    ) -> Result<(), VaultError> {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| sqlite_err("begin scale migration transaction".to_string(), err))?;
+
+        let columns: Vec<String> = {
+            let mut stmt = tx
+                .prepare("PRAGMA table_info(segments)")
+                .map_err(|err| sqlite_err("inspect segments schema".to_string(), err))?;
+            stmt.query_map([], |row| row.get::<_, String>(1))
+                .map_err(|err| sqlite_err("query segments columns".to_string(), err))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| sqlite_err("read segments column name".to_string(), err))?
+        };
 
         let has_price = columns.iter().any(|c| c == "price_scale");
         let has_qty = columns.iter().any(|c| c == "qty_scale");
@@ -126,31 +141,97 @@ impl Catalog {
         }
 
         if !has_price {
-            conn.execute_batch(
+            tx.execute_batch(
                 "ALTER TABLE segments ADD COLUMN price_scale INTEGER NOT NULL DEFAULT 0;",
             )
             .map_err(|err| sqlite_err("add segments.price_scale column".to_string(), err))?;
+            tx.execute_batch(
+                "UPDATE segments
+                 SET price_scale = COALESCE(
+                         (SELECT i.price_scale FROM instruments i
+                          WHERE i.venue = segments.venue AND i.symbol = segments.symbol),
+                         price_scale
+                     );",
+            )
+            .map_err(|err| sqlite_err("backfill segments.price_scale".to_string(), err))?;
         }
         if !has_qty {
-            conn.execute_batch(
+            tx.execute_batch(
                 "ALTER TABLE segments ADD COLUMN qty_scale INTEGER NOT NULL DEFAULT 0;",
             )
             .map_err(|err| sqlite_err("add segments.qty_scale column".to_string(), err))?;
+            tx.execute_batch(
+                "UPDATE segments
+                 SET qty_scale = COALESCE(
+                         (SELECT i.qty_scale FROM instruments i
+                          WHERE i.venue = segments.venue AND i.symbol = segments.symbol),
+                         qty_scale
+                     );",
+            )
+            .map_err(|err| sqlite_err("backfill segments.qty_scale".to_string(), err))?;
         }
-        conn.execute_batch(
-            "UPDATE segments
-             SET price_scale = COALESCE(
-                     (SELECT i.price_scale FROM instruments i
-                      WHERE i.venue = segments.venue AND i.symbol = segments.symbol),
-                     price_scale
-                 ),
-                 qty_scale = COALESCE(
-                     (SELECT i.qty_scale FROM instruments i
-                      WHERE i.venue = segments.venue AND i.symbol = segments.symbol),
-                     qty_scale
-                 );",
-        )
-        .map_err(|err| sqlite_err("backfill per-segment scales".to_string(), err))?;
+
+        if let Some(root) = vault_root {
+            let legacy_rows: Vec<(String, String, String, String, String)> = {
+                let mut stmt = tx
+                    .prepare("SELECT venue, symbol, kind, period, rel_path FROM segments")
+                    .map_err(|err| {
+                        sqlite_err("prepare legacy segments header scan".to_string(), err)
+                    })?;
+                stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                })
+                .map_err(|err| {
+                    sqlite_err("query legacy segments for header scan".to_string(), err)
+                })?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| {
+                    sqlite_err("read legacy segment row for header scan".to_string(), err)
+                })?
+            };
+
+            for (venue, symbol, kind, period, rel_path) in legacy_rows {
+                if let Some((hdr_price_scale, hdr_qty_scale)) =
+                    read_segment_header_scales(root, &rel_path, &kind)
+                {
+                    if !has_price {
+                        tx.execute(
+                            "UPDATE segments SET price_scale = ?1
+                             WHERE venue = ?2 AND symbol = ?3 AND kind = ?4 AND period = ?5",
+                            params![i64::from(hdr_price_scale), venue, symbol, kind, period],
+                        )
+                        .map_err(|err| {
+                            sqlite_err(
+                                "backfill segment price_scale from SWV1 header".to_string(),
+                                err,
+                            )
+                        })?;
+                    }
+                    if !has_qty {
+                        tx.execute(
+                            "UPDATE segments SET qty_scale = ?1
+                             WHERE venue = ?2 AND symbol = ?3 AND kind = ?4 AND period = ?5",
+                            params![i64::from(hdr_qty_scale), venue, symbol, kind, period],
+                        )
+                        .map_err(|err| {
+                            sqlite_err(
+                                "backfill segment qty_scale from SWV1 header".to_string(),
+                                err,
+                            )
+                        })?;
+                    }
+                }
+            }
+        }
+
+        tx.commit()
+            .map_err(|err| sqlite_err("commit scale migration transaction".to_string(), err))?;
         Ok(())
     }
 
@@ -278,6 +359,62 @@ impl Catalog {
         tx.commit()
             .map_err(|err| sqlite_err("commit upsert transaction".to_string(), err))?;
         Ok(())
+    }
+
+    /// Look up a single cataloged segment by its primary key `(instrument, kind, period)`.
+    pub fn get_segment(
+        &self,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+        period: &str,
+    ) -> Result<Option<SegmentMeta>, VaultError> {
+        let conn = self.lock_conn()?;
+        let row = conn
+            .query_row(
+                "SELECT s.venue, s.symbol, s.kind, s.period, s.rel_path,
+                        s.price_scale, s.qty_scale, s.record_count,
+                        s.min_ts_ns, s.max_ts_ns, s.crc32, s.byte_len, s.updated_at_ns
+                 FROM segments s
+                 WHERE s.venue = ?1 AND s.symbol = ?2 AND s.kind = ?3 AND s.period = ?4",
+                params![
+                    instrument.venue(),
+                    instrument.symbol(),
+                    kind.as_str(),
+                    period
+                ],
+                read_raw_segment_row,
+            )
+            .optional()
+            .map_err(|err| sqlite_err("get_segment".to_string(), err))?;
+        row.map(row_to_meta).transpose()
+    }
+
+    /// Return `true` if any catalog row other than `(instrument, kind, period)` references
+    /// `rel_path`.
+    pub fn is_rel_path_shared(
+        &self,
+        rel_path: &str,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+        period: &str,
+    ) -> Result<bool, VaultError> {
+        let conn = self.lock_conn()?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM segments
+                 WHERE rel_path = ?1
+                   AND NOT (venue = ?2 AND symbol = ?3 AND kind = ?4 AND period = ?5)",
+                params![
+                    rel_path,
+                    instrument.venue(),
+                    instrument.symbol(),
+                    kind.as_str(),
+                    period
+                ],
+                |row| row.get(0),
+            )
+            .map_err(|err| sqlite_err("is_rel_path_shared".to_string(), err))?;
+        Ok(count > 0)
     }
 
     /// List all cataloged segments, optionally filtered to a single [`InstrumentId`].
@@ -455,6 +592,22 @@ fn parse_scale(raw: i64, field: &'static str) -> Result<u8, VaultError> {
     Ok(s)
 }
 
+fn read_segment_header_scales(
+    root: &Path,
+    rel_path: &str,
+    expected_kind: &str,
+) -> Option<(u8, u8)> {
+    let abs_path = crate::vault::resolve_segment_path(root, rel_path).ok()?;
+    let mut file = std::fs::File::open(abs_path).ok()?;
+    let mut buf = [0_u8; crate::SWV_HEADER_LEN];
+    file.read_exact(&mut buf).ok()?;
+    let header = crate::SwvHeader::decode_slice(&buf).ok()?;
+    if header.kind.as_str() != expected_kind {
+        return None;
+    }
+    Some((header.price_scale, header.qty_scale))
+}
+
 fn sqlite_err(context: String, err: rusqlite::Error) -> VaultError {
     VaultError::Sqlite {
         context,
@@ -627,6 +780,146 @@ mod tests {
         let rows = cat.list_segments(None).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].price_scale, rows[0].qty_scale), (2, 4));
+        drop(cat);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_migration_rolls_back_atomically_on_failure() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "stockwise-vault-migrate-rollback-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("catalog.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE instruments (
+                     venue TEXT NOT NULL,
+                     symbol TEXT NOT NULL,
+                     price_scale INTEGER NOT NULL,
+                     qty_scale INTEGER NOT NULL,
+                     PRIMARY KEY (venue, symbol)
+                 );
+                 CREATE TABLE segments (
+                     venue TEXT NOT NULL,
+                     symbol TEXT NOT NULL,
+                     kind TEXT NOT NULL,
+                     period TEXT NOT NULL,
+                     rel_path TEXT NOT NULL,
+                     record_count INTEGER NOT NULL,
+                     min_ts_ns INTEGER NOT NULL,
+                     max_ts_ns INTEGER NOT NULL,
+                     crc32 INTEGER NOT NULL,
+                     byte_len INTEGER NOT NULL,
+                     updated_at_ns INTEGER NOT NULL,
+                     PRIMARY KEY (venue, symbol, kind, period)
+                 );
+                 INSERT INTO instruments VALUES ('ALPACA', 'AAPL', 2, 4);
+                 INSERT INTO segments VALUES (
+                     'ALPACA', 'AAPL', 'bars_1d', '2026-01',
+                     'segments/ALPACA/AAPL/bars_1d/2026-01.swv',
+                     1, 100, 200, 42, 88, 999
+                 );
+                 CREATE TRIGGER fail_scale_backfill
+                 BEFORE UPDATE ON segments
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated backfill failure');
+                 END;",
+            )
+            .unwrap();
+        }
+
+        let err = Catalog::open(&db_path).unwrap_err();
+        assert!(matches!(err, VaultError::Sqlite { .. }));
+
+        let conn = Connection::open(&db_path).unwrap();
+        let mut stmt = conn.prepare("PRAGMA table_info(segments)").unwrap();
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(!cols.iter().any(|c| c == "price_scale"));
+        assert!(!cols.iter().any(|c| c == "qty_scale"));
+        drop(stmt);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_migration_recovers_scales_from_swv_headers_with_fallback() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "stockwise-vault-migrate-hdr-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write_hdr = |rel: &str, kind: SegmentKind, ps: u8, qs: u8| {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let hdr = crate::SwvHeader::try_new(kind, ps, qs, 0, 0).unwrap();
+            std::fs::write(&p, hdr.try_encode().unwrap()).unwrap();
+        };
+
+        let rel_jan = "segments/ALPACA/AAPL/bars_1m/2026-01.swv";
+        let rel_feb = "segments/ALPACA/AAPL/bars_1m/2026-02.swv";
+        let rel_mar = "segments/ALPACA/AAPL/bars_1m/2026-03.swv"; // intentionally missing on disk
+        let rel_apr = "segments/ALPACA/AAPL/bars_1m/2026-04.swv"; // mismatched header kind
+        write_hdr(rel_jan, SegmentKind::Bars1m, 2, 2);
+        write_hdr(rel_feb, SegmentKind::Bars1m, 3, 4);
+        write_hdr(rel_apr, SegmentKind::Ticks, 7, 8);
+
+        let db_path = dir.join("catalog.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE instruments (
+                     venue TEXT NOT NULL,
+                     symbol TEXT NOT NULL,
+                     price_scale INTEGER NOT NULL,
+                     qty_scale INTEGER NOT NULL,
+                     PRIMARY KEY (venue, symbol)
+                 );
+                 CREATE TABLE segments (
+                     venue TEXT NOT NULL,
+                     symbol TEXT NOT NULL,
+                     kind TEXT NOT NULL,
+                     period TEXT NOT NULL,
+                     rel_path TEXT NOT NULL,
+                     record_count INTEGER NOT NULL,
+                     min_ts_ns INTEGER NOT NULL,
+                     max_ts_ns INTEGER NOT NULL,
+                     crc32 INTEGER NOT NULL,
+                     byte_len INTEGER NOT NULL,
+                     updated_at_ns INTEGER NOT NULL,
+                     PRIMARY KEY (venue, symbol, kind, period)
+                 );
+                 INSERT INTO instruments VALUES ('ALPACA', 'AAPL', 5, 6);
+                 INSERT INTO segments VALUES ('ALPACA', 'AAPL', 'bars_1m', '2026-01', '{rel_jan}', 0, 0, 0, 0, 32, 1);
+                 INSERT INTO segments VALUES ('ALPACA', 'AAPL', 'bars_1m', '2026-02', '{rel_feb}', 0, 0, 0, 0, 32, 1);
+                 INSERT INTO segments VALUES ('ALPACA', 'AAPL', 'bars_1m', '2026-03', '{rel_mar}', 0, 0, 0, 0, 32, 1);
+                 INSERT INTO segments VALUES ('ALPACA', 'AAPL', 'bars_1m', '2026-04', '{rel_apr}', 0, 0, 0, 0, 32, 1);"
+            ))
+            .unwrap();
+        }
+
+        let cat = Catalog::open_with_root(&db_path, Some(&dir)).unwrap();
+        let rows = cat.list_segments(None).unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!((rows[0].price_scale, rows[0].qty_scale), (2, 2));
+        assert_eq!((rows[1].price_scale, rows[1].qty_scale), (3, 4));
+        assert_eq!((rows[2].price_scale, rows[2].qty_scale), (5, 6));
+        assert_eq!((rows[3].price_scale, rows[3].qty_scale), (5, 6));
         drop(cat);
         let _ = std::fs::remove_dir_all(&dir);
     }

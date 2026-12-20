@@ -830,8 +830,8 @@ fn upstox_numeric_payload_and_position_multiplier_and_price_fallback() {
     assert_eq!(body["quantity"].as_i64(), Some(2));
     assert!(body["price"].is_number());
     assert!(body["trigger_price"].is_number());
-    assert_eq!(body["price"].as_f64(), Some(123.45));
-    assert_eq!(body["trigger_price"].as_f64(), Some(120.5));
+    assert_eq!(body["price"].to_string(), "123.45");
+    assert_eq!(body["trigger_price"].to_string(), "120.5");
 
     // Fractional quantity must be rejected for Upstox.
     let frac_intent = OrderIntent::Submit {

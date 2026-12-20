@@ -239,40 +239,43 @@ fn try_slip(cost_model: &CostModel, side: Side, base: Price) -> Result<Price, En
 }
 
 fn match_book_depth(
-    book: &stockwise_types::OrderBookL2,
+    book: &mut stockwise_types::OrderBookL2,
     side: Side,
     limit: Option<Price>,
     qty: Qty,
     tif: TimeInForce,
 ) -> Option<(Price, Qty)> {
-    let mut levels: Vec<(Price, Decimal)> = match side {
+    let mut levels: Vec<(usize, Price, Decimal)> = match side {
         Side::Buy => book
             .asks
             .iter()
-            .filter(|l| {
+            .enumerate()
+            .filter(|(_, l)| {
                 l.qty.as_decimal() > Decimal::ZERO && limit.is_none_or(|lim| l.price <= lim)
             })
-            .map(|l| (l.price, l.qty.as_decimal()))
+            .map(|(i, l)| (i, l.price, l.qty.as_decimal()))
             .collect(),
         Side::Sell => book
             .bids
             .iter()
-            .filter(|l| {
+            .enumerate()
+            .filter(|(_, l)| {
                 l.qty.as_decimal() > Decimal::ZERO && limit.is_none_or(|lim| l.price >= lim)
             })
-            .map(|l| (l.price, l.qty.as_decimal()))
+            .map(|(i, l)| (i, l.price, l.qty.as_decimal()))
             .collect(),
     };
     match side {
-        Side::Buy => levels.sort_by_key(|(px, _)| *px),
-        Side::Sell => levels.sort_by(|(px_a, _), (px_b, _)| px_b.cmp(px_a)),
+        Side::Buy => levels.sort_by_key(|(_, px, _)| *px),
+        Side::Sell => levels.sort_by(|(_, px_a, _), (_, px_b, _)| px_b.cmp(px_a)),
     }
 
     let want = qty.as_decimal();
     let mut remaining = want;
     let mut filled = Decimal::ZERO;
     let mut notional = Decimal::ZERO;
-    for (px, avail) in levels {
+    let mut consumed = Vec::new();
+    for (idx, px, avail) in levels {
         if remaining <= Decimal::ZERO {
             break;
         }
@@ -280,6 +283,7 @@ fn match_book_depth(
         filled += take;
         notional += take * px.as_decimal();
         remaining -= take;
+        consumed.push((idx, take));
     }
 
     if filled <= Decimal::ZERO {
@@ -290,7 +294,61 @@ fn match_book_depth(
     }
     let avg_px = notional.checked_div(filled)?;
     let fill_price = Price::try_new(avg_px).ok()?;
+
+    let book_levels = match side {
+        Side::Buy => &mut book.asks,
+        Side::Sell => &mut book.bids,
+    };
+    for (idx, take) in consumed {
+        let next = book_levels[idx].qty.as_decimal() - take;
+        book_levels[idx].qty = Qty::new(next.max(Decimal::ZERO));
+    }
+
     Some((fill_price, Qty::new(filled)))
+}
+
+fn immediate_fill_at_price(
+    order_type: OrderType,
+    side: Side,
+    qty: Qty,
+    ref_px: Option<Price>,
+    cost_model: &CostModel,
+) -> Result<Option<(Price, Qty)>, EngineError> {
+    let Some(px) = ref_px else {
+        return Ok(None);
+    };
+    match order_type {
+        OrderType::Limit { price: limit } => {
+            let marketable = match side {
+                Side::Buy => px <= limit,
+                Side::Sell => px >= limit,
+            };
+            Ok(marketable.then_some((px, qty)))
+        }
+        OrderType::Stop { trigger } => {
+            let triggered = match side {
+                Side::Buy => px >= trigger,
+                Side::Sell => px <= trigger,
+            };
+            if triggered {
+                Ok(Some((try_slip(cost_model, side, px)?, qty)))
+            } else {
+                Ok(None)
+            }
+        }
+        OrderType::StopLimit { trigger, limit } => {
+            let triggered = match side {
+                Side::Buy => px >= trigger,
+                Side::Sell => px <= trigger,
+            };
+            let marketable = match side {
+                Side::Buy => px <= limit,
+                Side::Sell => px >= limit,
+            };
+            Ok((triggered && marketable).then_some((px, qty)))
+        }
+        OrderType::Market => Ok(Some((try_slip(cost_model, side, px)?, qty))),
+    }
 }
 
 fn immediate_fill_for_tif(
@@ -298,7 +356,7 @@ fn immediate_fill_for_tif(
     side: Side,
     qty: Qty,
     tif: TimeInForce,
-    event: &MarketEvent,
+    event: &mut MarketEvent,
     cost_model: &CostModel,
 ) -> Result<Option<(Price, Qty)>, EngineError> {
     match (order_type, event) {
@@ -643,6 +701,7 @@ pub fn run_replay(
 
                 // 3. Route emitted intents through RiskGate + matching + CostModel + Ledger.
                 let mut immediate_execs = Vec::new();
+                let mut working_event = market_event.clone();
                 for intent in intents {
                     match intent {
                         OrderIntent::Cancel {
@@ -805,52 +864,85 @@ pub fn run_replay(
                             let venue_order_id = next_venue_id();
                             match order_type {
                                 OrderType::Market => {
-                                    let base_px = ref_px.ok_or_else(|| {
-                                        EngineError::MissingReferencePrice(instrument.clone())
-                                    })?;
-                                    let fill_px = try_slip(&cfg.cost_model, side, base_px)?;
-                                    let closing = is_closing_fill(&ledger, &instrument, side);
-                                    let fee = cfg
-                                        .cost_model
-                                        .compute_fees(side, fill_px, qty, multiplier, currency);
-                                    let fill = Fill {
-                                        client_order_id,
-                                        venue_order_id,
-                                        instrument,
-                                        side,
-                                        fill_price: fill_px,
-                                        fill_qty: qty,
-                                        fee,
-                                        ts_ns: env.ts_ns,
-                                    };
-                                    let realized =
-                                        ledger.apply_fill(&fill, currency, multiplier)?;
-                                    total_fees = total_fees
-                                        .checked_add(fee.amount)
-                                        .ok_or(EngineError::Overflow("total fees"))?;
-                                    if closing {
-                                        trades += 1;
-                                        if realized > Decimal::ZERO {
-                                            winning_trades += 1;
-                                            gross_profit += realized;
-                                        } else if realized < Decimal::ZERO {
-                                            gross_loss += realized.abs();
+                                    let matched = if instrument == inst
+                                        && let MarketEvent::BookSnapshot(book) = &mut working_event
+                                    {
+                                        match match_book_depth(book, side, None, qty, tif) {
+                                            Some((book_px, fill_qty)) => Some((
+                                                try_slip(&cfg.cost_model, side, book_px)?,
+                                                fill_qty,
+                                            )),
+                                            None => None,
                                         }
+                                    } else {
+                                        let base_px = ref_px.ok_or_else(|| {
+                                            EngineError::MissingReferencePrice(instrument.clone())
+                                        })?;
+                                        Some((try_slip(&cfg.cost_model, side, base_px)?, qty))
+                                    };
+                                    if let Some((fill_px, fill_qty)) = matched {
+                                        let closing = is_closing_fill(&ledger, &instrument, side);
+                                        let fee = cfg.cost_model.compute_fees(
+                                            side, fill_px, fill_qty, multiplier, currency,
+                                        );
+                                        let fill = Fill {
+                                            client_order_id: client_order_id.clone(),
+                                            venue_order_id,
+                                            instrument,
+                                            side,
+                                            fill_price: fill_px,
+                                            fill_qty,
+                                            fee,
+                                            ts_ns: env.ts_ns,
+                                        };
+                                        let realized =
+                                            ledger.apply_fill(&fill, currency, multiplier)?;
+                                        total_fees = total_fees
+                                            .checked_add(fee.amount)
+                                            .ok_or(EngineError::Overflow("total fees"))?;
+                                        if closing {
+                                            trades += 1;
+                                            if realized > Decimal::ZERO {
+                                                winning_trades += 1;
+                                                gross_profit += realized;
+                                            } else if realized < Decimal::ZERO {
+                                                gross_loss += realized.abs();
+                                            }
+                                        }
+                                        immediate_execs.push(ExecutionEvent::Filled(fill));
+                                        if fill_qty.as_decimal() < qty.as_decimal() {
+                                            immediate_execs.push(ExecutionEvent::Cancelled {
+                                                client_order_id,
+                                            });
+                                        }
+                                    } else {
+                                        immediate_execs
+                                            .push(ExecutionEvent::Cancelled { client_order_id });
                                     }
-                                    immediate_execs.push(ExecutionEvent::Filled(fill));
                                 }
                                 OrderType::Limit { .. }
                                 | OrderType::Stop { .. }
                                 | OrderType::StopLimit { .. } => {
                                     if matches!(tif, TimeInForce::Ioc | TimeInForce::Fok) {
-                                        if let Some((fill_px, fill_qty)) = immediate_fill_for_tif(
-                                            order_type,
-                                            side,
-                                            qty,
-                                            tif,
-                                            &market_event,
-                                            &cfg.cost_model,
-                                        )? {
+                                        let matched = if instrument == inst {
+                                            immediate_fill_for_tif(
+                                                order_type,
+                                                side,
+                                                qty,
+                                                tif,
+                                                &mut working_event,
+                                                &cfg.cost_model,
+                                            )?
+                                        } else {
+                                            immediate_fill_at_price(
+                                                order_type,
+                                                side,
+                                                qty,
+                                                ref_px,
+                                                &cfg.cost_model,
+                                            )?
+                                        };
+                                        if let Some((fill_px, fill_qty)) = matched {
                                             let closing =
                                                 is_closing_fill(&ledger, &instrument, side);
                                             let fee = cfg.cost_model.compute_fees(
@@ -1558,5 +1650,147 @@ mod tests {
         assert_eq!(huge_res.final_equity, huge + dec!(100));
         assert!(huge_res.total_return_pct > 0.0);
         assert!((huge_res.total_return_pct - 1e-14).abs() < 1e-20);
+    }
+
+    #[test]
+    fn replay_consumes_book_depth_across_immediate_orders_on_same_snapshot() {
+        use stockwise_types::{BookLevel, OrderBookL2};
+        let inst: InstrumentId = "BINANCE:BTCUSDT".parse().unwrap();
+        let book = MarketEvent::BookSnapshot(OrderBookL2 {
+            instrument: inst.clone(),
+            ts_ns: 1_000,
+            bids: vec![BookLevel {
+                price: Price::try_new(dec!(99)).unwrap(),
+                qty: Qty::new(dec!(10)),
+            }],
+            asks: vec![BookLevel {
+                price: Price::try_new(dec!(100)).unwrap(),
+                qty: Qty::new(dec!(4)),
+            }],
+        });
+        let mut cfg = base_cfg(false);
+        cfg.cost_model = CostModel::none();
+        cfg.initial_cash = Money::new(dec!(100000), Currency::USDT);
+
+        // Two FOK buys for 4 shares each on a 4-share ask level: only the first may fill.
+        // A failed FOK for 10 emitted before them must NOT consume any liquidity.
+        let fok_too_big = OrderIntent::Submit {
+            client_order_id: "fok-big".into(),
+            instrument: inst.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(10)),
+            order_type: OrderType::Limit {
+                price: Price::try_new(dec!(100)).unwrap(),
+            },
+            tif: TimeInForce::Fok,
+        };
+        let fok_1 = OrderIntent::Submit {
+            client_order_id: "fok-1".into(),
+            instrument: inst.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(4)),
+            order_type: OrderType::Limit {
+                price: Price::try_new(dec!(100)).unwrap(),
+            },
+            tif: TimeInForce::Fok,
+        };
+        let fok_2 = OrderIntent::Submit {
+            client_order_id: "fok-2".into(),
+            instrument: inst.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(4)),
+            order_type: OrderType::Limit {
+                price: Price::try_new(dec!(100)).unwrap(),
+            },
+            tif: TimeInForce::Fok,
+        };
+        let mut s_fok = ScriptedStrategy {
+            name: "fok-depth".into(),
+            actions: vec![(0, fok_too_big), (0, fok_1), (0, fok_2)],
+            seen: 0,
+            exec_count: 0,
+        };
+        let r_fok = run_replay(&mut s_fok, std::slice::from_ref(&book), &cfg).unwrap();
+        assert_eq!(r_fok.fills.len(), 1);
+        assert_eq!(r_fok.fills[0].client_order_id, "fok-1");
+        assert_eq!(r_fok.fills[0].fill_qty.as_decimal(), dec!(4));
+
+        // A Market buy for 2 followed by a FOK buy for 4 must only fill the Market buy (leaving 2).
+        let mkt_2 = OrderIntent::Submit {
+            client_order_id: "mkt-2".into(),
+            instrument: inst.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(2)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Ioc,
+        };
+        let fok_4 = OrderIntent::Submit {
+            client_order_id: "fok-4".into(),
+            instrument: inst,
+            side: Side::Buy,
+            qty: Qty::new(dec!(4)),
+            order_type: OrderType::Limit {
+                price: Price::try_new(dec!(100)).unwrap(),
+            },
+            tif: TimeInForce::Fok,
+        };
+        let mut s_mix = ScriptedStrategy {
+            name: "mkt-depth".into(),
+            actions: vec![(0, mkt_2), (0, fok_4)],
+            seen: 0,
+            exec_count: 0,
+        };
+        let r_mix = run_replay(&mut s_mix, &[book], &cfg).unwrap();
+        assert_eq!(r_mix.fills.len(), 1);
+        assert_eq!(r_mix.fills[0].client_order_id, "mkt-2");
+        assert_eq!(r_mix.fills[0].fill_qty.as_decimal(), dec!(2));
+    }
+
+    #[test]
+    fn replay_matches_cross_instrument_immediate_order_against_own_last_price() {
+        let aapl: InstrumentId = "ALPACA:AAPL".parse().unwrap();
+        let msft: InstrumentId = "ALPACA:MSFT".parse().unwrap();
+        // MSFT trades at 500, then AAPL trades at 100.
+        let events = vec![
+            make_bar(&msft, 1_000, 500, 505, 495, 500),
+            make_bar(&aapl, 2_000, 100, 101, 99, 100),
+        ];
+        let mut cfg = base_cfg(false);
+        cfg.cost_model = CostModel::none();
+        cfg.risk_limits.max_order_notional = dec!(50000);
+
+        // During AAPL's bar @ 100 (idx 1):
+        // - IOC Buy MSFT @ 150 must NOT fill against AAPL's 100 bar (MSFT's last price is 500).
+        // - IOC Buy MSFT @ 510 MUST fill against MSFT's last price (500), not AAPL's 100.
+        let msft_miss = OrderIntent::Submit {
+            client_order_id: "msft-miss".into(),
+            instrument: msft.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(1)),
+            order_type: OrderType::Limit {
+                price: Price::try_new(dec!(150)).unwrap(),
+            },
+            tif: TimeInForce::Ioc,
+        };
+        let msft_hit = OrderIntent::Submit {
+            client_order_id: "msft-hit".into(),
+            instrument: msft,
+            side: Side::Buy,
+            qty: Qty::new(dec!(1)),
+            order_type: OrderType::Limit {
+                price: Price::try_new(dec!(510)).unwrap(),
+            },
+            tif: TimeInForce::Ioc,
+        };
+        let mut strat = ScriptedStrategy {
+            name: "cross-inst-ioc".into(),
+            actions: vec![(1, msft_miss), (1, msft_hit)],
+            seen: 0,
+            exec_count: 0,
+        };
+        let res = run_replay(&mut strat, &events, &cfg).unwrap();
+        assert_eq!(res.fills.len(), 1);
+        assert_eq!(res.fills[0].client_order_id, "msft-hit");
+        assert_eq!(res.fills[0].fill_price, Price::try_new(dec!(500)).unwrap());
     }
 }

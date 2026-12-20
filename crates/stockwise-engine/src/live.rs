@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use rust_decimal::Decimal;
 use std::collections::BTreeMap;
 use stockwise_types::{
-    Currency, ExecutionEvent, InstrumentId, Money, OrderIntent, Position, Price, RiskLimits,
+    Currency, ExecutionEvent, InstrumentId, Money, OrderIntent, Position, Price, RiskLimits, Side,
 };
 
 /// Explicit dual confirmation required before live order routing can be constructed or invoked.
@@ -57,7 +57,7 @@ pub struct LiveBackplane<R: LiveOrderRouter> {
     confirmation: LiveConfirmation,
     risk_gate: RiskGate,
     ledger: PortfolioLedger,
-    open_orders: BTreeMap<String, (InstrumentId, Decimal)>,
+    open_orders: BTreeMap<String, (InstrumentId, Side, Decimal)>,
 }
 
 impl<R: LiveOrderRouter> LiveBackplane<R> {
@@ -133,13 +133,32 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
         if !self.confirmation.is_confirmed() {
             return Err(EngineError::LiveNotConfirmed);
         }
-        if let Err(reason) = self.risk_gate.check_order(
+        let working_signed_qty = if let OrderIntent::Submit { instrument, .. } = intent {
+            let mut sum = Decimal::ZERO;
+            for (inst, ord_side, rem) in self.open_orders.values() {
+                if inst == instrument {
+                    let signed = ord_side
+                        .sign()
+                        .checked_mul(*rem)
+                        .ok_or(EngineError::Overflow("working signed order qty"))?;
+                    sum = sum
+                        .checked_add(signed)
+                        .ok_or(EngineError::Overflow("working signed exposure"))?;
+                }
+            }
+            sum
+        } else {
+            Decimal::ZERO
+        };
+
+        if let Err(reason) = self.risk_gate.check_order_with_working(
             intent,
             reference_price,
             multiplier,
             currency,
             &self.ledger,
             marks,
+            working_signed_qty,
             now_ns,
         ) {
             return Err(EngineError::RiskRejected {
@@ -152,7 +171,10 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
         match (intent, &exec) {
             (
                 OrderIntent::Submit {
-                    instrument, qty, ..
+                    instrument,
+                    side,
+                    qty,
+                    ..
                 },
                 ExecutionEvent::Accepted {
                     client_order_id, ..
@@ -160,21 +182,21 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
             ) => {
                 self.open_orders.insert(
                     client_order_id.clone(),
-                    (instrument.clone(), qty.as_decimal()),
+                    (instrument.clone(), *side, qty.as_decimal()),
                 );
             }
-            (OrderIntent::Submit { qty, .. }, ExecutionEvent::Filled(fill)) => {
+            (OrderIntent::Submit { side, qty, .. }, ExecutionEvent::Filled(fill)) => {
                 let prev_rem = self
                     .open_orders
                     .get(&fill.client_order_id)
-                    .map_or(qty.as_decimal(), |(_, rem)| *rem);
+                    .map_or(qty.as_decimal(), |(_, _, rem)| *rem);
                 let next_rem = prev_rem
                     .checked_sub(fill.fill_qty.as_decimal())
                     .unwrap_or(Decimal::ZERO);
                 if next_rem > Decimal::ZERO {
                     self.open_orders.insert(
                         fill.client_order_id.clone(),
-                        (fill.instrument.clone(), next_rem),
+                        (fill.instrument.clone(), *side, next_rem),
                     );
                 } else {
                     self.open_orders.remove(&fill.client_order_id);
@@ -197,7 +219,7 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
                 },
             ) => {
                 if let Some(q) = new_qty
-                    && let Some((_, rem)) = self.open_orders.get_mut(client_order_id)
+                    && let Some((_, _, rem)) = self.open_orders.get_mut(client_order_id)
                 {
                     *rem = q.as_decimal();
                 }
@@ -209,7 +231,7 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
                 OrderIntent::Cancel { .. } | OrderIntent::Amend { .. },
                 ExecutionEvent::Filled(fill),
             ) => {
-                if let Some((_, rem)) = self.open_orders.get_mut(&fill.client_order_id) {
+                if let Some((_, _, rem)) = self.open_orders.get_mut(&fill.client_order_id) {
                     *rem = rem
                         .checked_sub(fill.fill_qty.as_decimal())
                         .unwrap_or(Decimal::ZERO);
@@ -265,7 +287,7 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
         let pending: Vec<(String, InstrumentId)> = self
             .open_orders
             .iter()
-            .map(|(cid, (inst, _))| (cid.clone(), inst.clone()))
+            .map(|(cid, (inst, _, _))| (cid.clone(), inst.clone()))
             .collect();
         let mut results = Vec::with_capacity(pending.len());
         let mut errors = Vec::new();
@@ -301,7 +323,7 @@ mod tests {
     use crate::error::RiskRejectReason;
     use rust_decimal_macros::dec;
     use std::sync::{Arc, Mutex};
-    use stockwise_types::{Fill, OrderType, Qty, Side, TimeInForce};
+    use stockwise_types::{Fill, OrderType, Qty, TimeInForce};
 
     #[derive(Clone, Default)]
     struct MockRouter {
@@ -608,7 +630,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(live.open_order_count(), 1);
-        assert_eq!(live.open_orders.get("p-1").unwrap().1, dec!(6));
+        assert_eq!(live.open_orders.get("p-1").unwrap().2, dec!(6));
 
         // 2. Rejected cancel and rejected amend keep the order tracked.
         let cancel_intent = OrderIntent::Cancel {
@@ -650,7 +672,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(live.open_order_count(), 1);
-        assert_eq!(live.open_orders.get("p-1").unwrap().1, dec!(6));
+        assert_eq!(live.open_orders.get("p-1").unwrap().2, dec!(6));
 
         // Remaining fill closes out the tracked open order.
         *router.next_submit.lock().unwrap() = Some(ExecutionEvent::Filled(Fill {
@@ -711,5 +733,153 @@ mod tests {
         );
         assert_eq!(live_sweep.open_order_count(), 1);
         assert!(live_sweep.open_orders.contains_key("a-fail"));
+    }
+
+    #[test]
+    fn live_backplane_counts_working_orders_for_reducing_and_weight_checks() {
+        let conf = LiveConfirmation {
+            live: true,
+            yes_live: true,
+        };
+        let inst: InstrumentId = "ALPACA:AAPL".parse().unwrap();
+        let px = Price::try_new(dec!(100)).unwrap();
+        let mut marks = BTreeMap::new();
+        marks.insert(inst.clone(), px);
+
+        // 1. Two individually reducing sells cannot collectively flip past zero under kill switch.
+        let router = MockRouter {
+            accept_only: true,
+            ..MockRouter::default()
+        };
+        let mut live = LiveBackplane::new(router.clone(), conf, base_limits()).unwrap();
+        block_on_simple(live.reconcile_balances()).unwrap();
+        live.ledger
+            .apply_fill(
+                &Fill {
+                    client_order_id: "seed-long".into(),
+                    venue_order_id: "v-seed".into(),
+                    instrument: inst.clone(),
+                    side: Side::Buy,
+                    fill_price: px,
+                    fill_qty: Qty::new(dec!(10)),
+                    fee: Money::zero(Currency::USD),
+                    ts_ns: 1,
+                },
+                Currency::USD,
+                dec!(1),
+            )
+            .unwrap();
+        live.risk_gate_mut().set_kill_switch(true);
+
+        let sell_6a = OrderIntent::Submit {
+            client_order_id: "s-6a".into(),
+            instrument: inst.clone(),
+            side: Side::Sell,
+            qty: Qty::new(dec!(6)),
+            order_type: OrderType::Limit { price: px },
+            tif: TimeInForce::Gtc,
+        };
+        let sell_6b = OrderIntent::Submit {
+            client_order_id: "s-6b".into(),
+            instrument: inst.clone(),
+            side: Side::Sell,
+            qty: Qty::new(dec!(6)),
+            order_type: OrderType::Limit { price: px },
+            tif: TimeInForce::Gtc,
+        };
+        let sell_4 = OrderIntent::Submit {
+            client_order_id: "s-4".into(),
+            instrument: inst.clone(),
+            side: Side::Sell,
+            qty: Qty::new(dec!(4)),
+            order_type: OrderType::Limit { price: px },
+            tif: TimeInForce::Gtc,
+        };
+
+        block_on_simple(live.submit_order(&sell_6a, Some(px), Currency::USD, dec!(1), &marks, 2))
+            .unwrap();
+        assert_eq!(live.open_order_count(), 1);
+
+        let err = block_on_simple(live.submit_order(
+            &sell_6b,
+            Some(px),
+            Currency::USD,
+            dec!(1),
+            &marks,
+            3,
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            EngineError::RiskRejected {
+                reason: RiskRejectReason::KillSwitchArmed,
+                ..
+            }
+        ));
+        assert_eq!(router.submitted.lock().unwrap().len(), 1);
+
+        // Selling remaining 4 brings effective position (10 - 6 - 4) to 0 and is allowed.
+        block_on_simple(live.submit_order(&sell_4, Some(px), Currency::USD, dec!(1), &marks, 4))
+            .unwrap();
+        assert_eq!(live.open_order_count(), 2);
+
+        // 2. Pending working buys count toward projected position weight using reference_price.
+        let router_w = MockRouter {
+            accept_only: true,
+            ..MockRouter::default()
+        };
+        let mut limits_w = base_limits();
+        limits_w.max_order_notional = dec!(30000);
+        limits_w.max_position_weight_pct = dec!(50); // 25,000 max on 50,000 cash
+        let mut live_w = LiveBackplane::new(router_w.clone(), conf, limits_w).unwrap();
+        block_on_simple(live_w.reconcile_balances()).unwrap();
+
+        let buy_150 = OrderIntent::Submit {
+            client_order_id: "b-150".into(),
+            instrument: inst.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(150)),
+            order_type: OrderType::Limit {
+                price: Price::try_new(dec!(80)).unwrap(),
+            },
+            tif: TimeInForce::Gtc,
+        };
+        let buy_150_b = OrderIntent::Submit {
+            client_order_id: "b-150-b".into(),
+            instrument: inst,
+            side: Side::Buy,
+            qty: Qty::new(dec!(150)),
+            order_type: OrderType::Limit {
+                price: Price::try_new(dec!(80)).unwrap(),
+            },
+            tif: TimeInForce::Gtc,
+        };
+        block_on_simple(live_w.submit_order(
+            &buy_150,
+            Some(px),
+            Currency::USD,
+            dec!(1),
+            &marks,
+            10,
+        ))
+        .unwrap();
+        // Working 150 + new 150 = 300 shares @ ref_px 100 = 30,000 (60% > 50%) -> rejected!
+        let err = block_on_simple(live_w.submit_order(
+            &buy_150_b,
+            Some(px),
+            Currency::USD,
+            dec!(1),
+            &marks,
+            11,
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            EngineError::RiskRejected {
+                reason: RiskRejectReason::PositionWeightExceeded { .. },
+                ..
+            }
+        ));
+        assert_eq!(router_w.submitted.lock().unwrap().len(), 1);
     }
 }

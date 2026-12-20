@@ -586,7 +586,26 @@ pub async fn run_backtest(
         );
     }
     let list = default_symbols_or_fallback(symbols);
-    let ids = parse_ids(&list)?;
+    let raw_ids = parse_ids(&list)?;
+    // Deduplicate instruments while preserving first-seen order.
+    let mut seen = std::collections::BTreeSet::new();
+    let ids: Vec<InstrumentId> = raw_ids
+        .into_iter()
+        .filter(|id| seen.insert(id.clone()))
+        .collect();
+    let base_cost_model = cost_model_for(&ids[0]);
+    for id in &ids[1..] {
+        let model = cost_model_for(id);
+        if model.name != base_cost_model.name {
+            bail!(
+                "cannot mix instruments with different cost models in one replay (`{}` uses `{}`, `{}` uses `{}`); run separate backtests per market",
+                ids[0],
+                base_cost_model.name,
+                id,
+                model.name
+            );
+        }
+    }
 
     let vault = Vault::open(&Vault::default_dir())?;
     let mut events = Vec::new();
@@ -599,7 +618,9 @@ pub async fn run_backtest(
                 .fetch_bars(id, "1d", 500)
                 .await
                 .with_context(|| format!("no local vault bars and failed to fetch {id}"))?;
-            let _ = vault.write_bars(id, SegmentKind::Bars1d, &bars);
+            if let Err(err) = vault.write_bars(id, SegmentKind::Bars1d, &bars) {
+                eprintln!("warning: failed to persist fetched bars for {id} into vault: {err}");
+            }
         }
         if bars.len() < 5 {
             bail!("insufficient bars for backtest on {id}: got {}", bars.len());
@@ -609,10 +630,9 @@ pub async fn run_backtest(
     }
     // Merge all requested symbol streams deterministically by (open_ts_ns, instrument).
     events.sort_by_key(|e| (e.ts_ns(), e.instrument().to_string()));
-    let id = ids[0].clone();
     let replay_cfg = ReplayConfig {
         initial_cash: Money::new(DEFAULT_PAPER_CASH, cfg.currency),
-        cost_model: cost_model_for(&id),
+        cost_model: base_cost_model,
         risk_limits: cfg.risk,
         allow_short: false,
     };
@@ -664,8 +684,9 @@ pub async fn run_backtest(
         monte_carlo_bootstrap(&rets, iters as usize, 42)
     });
 
+    let dedup_symbols: Vec<String> = ids.iter().map(ToString::to_string).collect();
     let report = BacktestOutput {
-        symbol: list.join(","),
+        symbol: dedup_symbols.join(","),
         bars: total_bars,
         result,
         walk_forward: wf,
@@ -796,17 +817,36 @@ pub async fn run_paper_order(
         }
         None => OrderType::Market,
     };
-    let ref_price = match order_type {
-        OrderType::Limit { price } => price,
-        _ => {
-            let router = KeylessRouter::new()?;
-            router
-                .fetch_quote(&id)
-                .await
-                .with_context(|| format!("failed to fetch live reference price for {id}"))?
-                .last
-        }
-    };
+    if dry_run {
+        // Preview uses explicit limit price if provided, otherwise fetches live reference quote.
+        let preview_price = match order_type {
+            OrderType::Limit { price } => price,
+            _ => {
+                KeylessRouter::new()?
+                    .fetch_quote(&id)
+                    .await
+                    .with_context(|| format!("failed to fetch live reference price for {id}"))?
+                    .last
+            }
+        };
+        let preview = crate::cli::validate_order_preview(
+            cfg,
+            if side == Side::Buy { "buy" } else { "sell" },
+            symbol_raw,
+            qty_raw,
+            Some(&preview_price.to_string()),
+        )?;
+        return crate::cli::emit_order_preview(format, &preview);
+    }
+
+    // Always use a live market quote as reference_price for paper execution so an unmarketable
+    // limit order cannot masquerade as market data and self-fill at its own limit price.
+    let router = KeylessRouter::new()?;
+    let ref_price = router
+        .fetch_quote(&id)
+        .await
+        .with_context(|| format!("failed to fetch live reference price for {id}"))?
+        .last;
 
     let intent = OrderIntent::Submit {
         client_order_id: make_client_order_id("cli"),
@@ -816,16 +856,6 @@ pub async fn run_paper_order(
         order_type,
         tif: TimeInForce::Day,
     };
-    if dry_run {
-        let preview = crate::cli::validate_order_preview(
-            cfg,
-            if side == Side::Buy { "buy" } else { "sell" },
-            symbol_raw,
-            qty_raw,
-            Some(&ref_price.to_string()),
-        )?;
-        return crate::cli::emit_order_preview(format, &preview);
-    }
 
     let mut paper = open_paper_backplane(cfg.currency)?;
     let event = paper.execute_order(
