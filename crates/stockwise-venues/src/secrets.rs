@@ -12,6 +12,12 @@ pub const SERVICE: &str = "stockwise";
 /// Prefix marking unconfigured template placeholder values.
 pub const PLACEHOLDER_PREFIX: &str = "YOUR_";
 
+/// Canonical keyring account key for a venue credential entry.
+#[must_use]
+pub fn venue_account_key(venue_id: &str) -> String {
+    format!("venue:{venue_id}")
+}
+
 /// Typed error boundary for venue secret storage backends.
 #[derive(Debug, Error)]
 pub enum SecretError {

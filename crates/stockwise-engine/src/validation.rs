@@ -1,0 +1,581 @@
+//! Walk-forward validation, Combinatorially Purged Cross-Validation (CPCV / PBO),
+//! and deterministic bootstrap Monte Carlo stress testing.
+
+use crate::error::EngineError;
+use crate::replay::{ReplayConfig, ReplayResult, run_replay};
+use crate::strategy::Strategy;
+use serde::{Deserialize, Serialize};
+use std::ops::Range;
+use stockwise_types::MarketEvent;
+
+/// Maximum number of CPCV splits evaluated in a single call to bound combinatorial runtime.
+pub const MAX_CPCV_SPLITS: usize = 1_000;
+
+/// Single rolling train/test index split for walk-forward evaluation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitRange {
+    /// In-sample training bar slice.
+    pub train: Range<usize>,
+    /// Out-of-sample test bar slice.
+    pub test: Range<usize>,
+}
+
+/// Metrics for one completed walk-forward fold.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalkForwardFold {
+    /// Zero-based fold index.
+    pub fold: usize,
+    /// In-sample training slice.
+    pub train: Range<usize>,
+    /// Out-of-sample testing slice.
+    pub test: Range<usize>,
+    /// Replay result on the training window.
+    pub in_sample: ReplayResult,
+    /// Replay result on the unseen test window.
+    pub out_of_sample: ReplayResult,
+}
+
+/// Aggregated walk-forward validation report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalkForwardReport {
+    /// Per-fold IS and OOS replay results.
+    pub folds: Vec<WalkForwardFold>,
+    /// Mean in-sample return across folds (percent).
+    pub avg_is_return_pct: f64,
+    /// Mean out-of-sample return across folds (percent).
+    pub avg_oos_return_pct: f64,
+    /// Mean in-sample Sharpe ratio across folds with defined Sharpe.
+    pub avg_is_sharpe: Option<f64>,
+    /// Mean out-of-sample Sharpe ratio across folds with defined Sharpe.
+    pub avg_oos_sharpe: Option<f64>,
+}
+
+/// Generate deterministic rolling walk-forward train/test splits.
+#[must_use]
+pub fn walk_forward_splits(
+    n_bars: usize,
+    train_len: usize,
+    test_len: usize,
+    step: usize,
+) -> Vec<SplitRange> {
+    let Some(window_len) = train_len.checked_add(test_len) else {
+        return Vec::new();
+    };
+    if train_len == 0 || test_len == 0 || step == 0 || window_len > n_bars {
+        return Vec::new();
+    }
+    let mut splits = Vec::new();
+    let mut train_start = 0usize;
+    while let Some(test_end) = train_start.checked_add(window_len)
+        && test_end <= n_bars
+    {
+        let train_end = train_start + train_len;
+        splits.push(SplitRange {
+            train: train_start..train_end,
+            test: train_end..test_end,
+        });
+        let Some(next_start) = train_start.checked_add(step) else {
+            break;
+        };
+        train_start = next_start;
+    }
+    splits
+}
+
+/// Execute walk-forward validation across `events`, instantiating a fresh strategy per window.
+pub fn run_walk_forward<F>(
+    events: &[MarketEvent],
+    train_len: usize,
+    test_len: usize,
+    step: usize,
+    cfg: &ReplayConfig,
+    mut make_strategy: F,
+) -> Result<WalkForwardReport, EngineError>
+where
+    F: FnMut(usize) -> Box<dyn Strategy>,
+{
+    let splits = walk_forward_splits(events.len(), train_len, test_len, step);
+    let mut folds = Vec::with_capacity(splits.len());
+    let mut is_returns = Vec::with_capacity(splits.len());
+    let mut oos_returns = Vec::with_capacity(splits.len());
+    let mut is_sharpes = Vec::new();
+    let mut oos_sharpes = Vec::new();
+
+    for (idx, split) in splits.into_iter().enumerate() {
+        let mut is_strat = make_strategy(idx);
+        let in_sample = run_replay(is_strat.as_mut(), &events[split.train.clone()], cfg)?;
+        let mut oos_strat = make_strategy(idx);
+        let out_of_sample = run_replay(oos_strat.as_mut(), &events[split.test.clone()], cfg)?;
+
+        is_returns.push(in_sample.total_return_pct);
+        oos_returns.push(out_of_sample.total_return_pct);
+        if let Some(s) = in_sample.sharpe {
+            is_sharpes.push(s);
+        }
+        if let Some(s) = out_of_sample.sharpe {
+            oos_sharpes.push(s);
+        }
+        folds.push(WalkForwardFold {
+            fold: idx,
+            train: split.train,
+            test: split.test,
+            in_sample,
+            out_of_sample,
+        });
+    }
+
+    let mean = |xs: &[f64]| {
+        if xs.is_empty() {
+            0.0
+        } else {
+            xs.iter().sum::<f64>() / xs.len() as f64
+        }
+    };
+    let opt_mean = |xs: &[f64]| (!xs.is_empty()).then(|| mean(xs));
+
+    Ok(WalkForwardReport {
+        folds,
+        avg_is_return_pct: mean(&is_returns),
+        avg_oos_return_pct: mean(&oos_returns),
+        avg_is_sharpe: opt_mean(&is_sharpes),
+        avg_oos_sharpe: opt_mean(&oos_sharpes),
+    })
+}
+
+/// Combinatorially Purged Cross-Validation (CPCV) & Probability of Backtest Overfitting summary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PboResult {
+    /// Probability of backtest overfitting in `[0.0, 1.0]`.
+    pub pbo: f64,
+    /// Number of combinatorial splits evaluated (`C(n_groups, n_groups / 2)`).
+    pub n_splits: usize,
+    /// Number of contiguous time groups.
+    pub n_groups: usize,
+    /// Number of candidate strategy return series.
+    pub n_trials: usize,
+    /// Relative-rank logits `ln(omega / (1 - omega))` per split (`<= 0` means below median OOS).
+    pub logits: Vec<f64>,
+    /// Out-of-sample annualized Sharpe ratio of the IS winner for each split.
+    pub oos_sharpes: Vec<f64>,
+    /// Median OOS Sharpe ratio across all splits.
+    pub median_oos_sharpe: f64,
+}
+
+/// Binomial coefficient `C(n, k)` (saturating at `usize::MAX`).
+fn binomial(n: usize, k: usize) -> usize {
+    if k > n {
+        return 0;
+    }
+    let k = k.min(n - k);
+    let mut c: u128 = 1;
+    for i in 0..k {
+        c = c.saturating_mul((n - i) as u128) / (i + 1) as u128;
+        if c > usize::MAX as u128 {
+            return usize::MAX;
+        }
+    }
+    c as usize
+}
+
+/// Lexicographic generation of all `k`-subsets of `0..n`.
+fn combinations(n: usize, k: usize) -> Vec<Vec<usize>> {
+    let mut out = Vec::new();
+    if k == 0 || k > n {
+        return out;
+    }
+    let mut c: Vec<usize> = (0..k).collect();
+    loop {
+        out.push(c.clone());
+        let Some(i) = (0..k).rev().find(|&i| c[i] != i + n - k) else {
+            return out;
+        };
+        c[i] += 1;
+        for j in i + 1..k {
+            c[j] = c[j - 1] + 1;
+        }
+    }
+}
+
+/// Cut `0..len` into `n` contiguous groups whose lengths differ by at most one.
+fn group_ranges(len: usize, n: usize) -> Vec<Range<usize>> {
+    let (size, extra) = (len / n, len % n);
+    let mut start = 0usize;
+    (0..n)
+        .map(|g| {
+            let end = start + size + usize::from(g < extra);
+            let r = start..end;
+            start = end;
+            r
+        })
+        .collect()
+}
+
+fn runs(mask: &[bool]) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for (i, &k) in mask.iter().chain(std::iter::once(&false)).enumerate() {
+        match (k, start) {
+            (true, None) => start = Some(i),
+            (false, Some(s)) => {
+                out.push(s..i);
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn train_ranges(
+    groups: &[Range<usize>],
+    test: &[usize],
+    purge: usize,
+    embargo: usize,
+) -> Vec<Range<usize>> {
+    let Some(last) = groups.last() else {
+        return Vec::new();
+    };
+    let hi = last.end;
+    let mut keep = vec![true; hi];
+    for &g in test {
+        let r = &groups[g];
+        let purged = r.start.saturating_sub(purge)..r.start;
+        let embargoed = r.end..r.end.saturating_add(embargo).min(hi);
+        for i in r.clone().chain(purged).chain(embargoed) {
+            keep[i] = false;
+        }
+    }
+    runs(&keep)
+}
+
+fn test_ranges(groups: &[Range<usize>], test: &[usize]) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for &g in test {
+        let r = groups[g].clone();
+        match out.last_mut() {
+            Some(prev) if prev.end == r.start => prev.end = r.end,
+            _ => out.push(r),
+        }
+    }
+    out
+}
+
+fn sharpe_over(r: &[f64], ranges: &[Range<usize>]) -> f64 {
+    let n: usize = ranges.iter().map(Range::len).sum();
+    if n < 2 {
+        return 0.0;
+    }
+    let values = || ranges.iter().flat_map(|g| r[g.clone()].iter().copied());
+    let mean = values().sum::<f64>() / n as f64;
+    let var = values().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1) as f64;
+    if var.is_finite() && var > 0.0 {
+        mean / var.sqrt() * 252.0_f64.sqrt()
+    } else {
+        0.0
+    }
+}
+
+/// Average-tie rank in `1..=values.len()` (`1` = lowest).
+fn average_rank(values: &[f64], idx: usize) -> f64 {
+    let v = values[idx];
+    let below = values.iter().filter(|x| **x < v).count();
+    let tied = values.iter().filter(|x| **x == v).count().saturating_sub(1);
+    1.0 + below as f64 + tied as f64 / 2.0
+}
+
+/// Compute CSCV/CPCV Probability of Backtest Overfitting (PBO) with zero purge/embargo.
+#[must_use]
+pub fn cpcv_pbo(trial_returns: &[Vec<f64>], n_groups: usize) -> Option<PboResult> {
+    cpcv_pbo_purged(trial_returns, n_groups, 0, 0)
+}
+
+/// Compute Combinatorially Purged Cross-Validation (CPCV) PBO with explicit `purge` and `embargo` bars.
+#[must_use]
+pub fn cpcv_pbo_purged(
+    trial_returns: &[Vec<f64>],
+    n_groups: usize,
+    purge: usize,
+    embargo: usize,
+) -> Option<PboResult> {
+    let n_trials = trial_returns.len();
+    if n_trials < 2 || n_groups < 2 || !n_groups.is_multiple_of(2) {
+        return None;
+    }
+    let t = trial_returns[0].len();
+    if t < n_groups
+        || trial_returns
+            .iter()
+            .any(|s| s.len() != t || s.iter().any(|x| !x.is_finite()))
+    {
+        return None;
+    }
+    let test_groups = n_groups / 2;
+    let total_splits = binomial(n_groups, test_groups);
+    if total_splits == 0 || total_splits > MAX_CPCV_SPLITS {
+        return None;
+    }
+
+    let groups = group_ranges(t, n_groups);
+    let splits = combinations(n_groups, test_groups);
+    let mut logits = Vec::with_capacity(splits.len());
+    let mut oos_sharpes = Vec::with_capacity(splits.len());
+    let mut underperform = 0usize;
+
+    for test in &splits {
+        let tr = train_ranges(&groups, test, purge, embargo);
+        let te = test_ranges(&groups, test);
+        if tr.is_empty() || te.is_empty() {
+            continue;
+        }
+        let is_sr: Vec<f64> = trial_returns.iter().map(|s| sharpe_over(s, &tr)).collect();
+        let oos_sr: Vec<f64> = trial_returns.iter().map(|s| sharpe_over(s, &te)).collect();
+
+        // Deterministic argmax (lowest index breaks exact ties).
+        let mut best = 0usize;
+        for (i, &sr) in is_sr.iter().enumerate().skip(1) {
+            if sr > is_sr[best] {
+                best = i;
+            }
+        }
+        let rank = average_rank(&oos_sr, best);
+        let omega = (rank / (n_trials as f64 + 1.0)).clamp(1e-12, 1.0 - 1e-12);
+        let logit = (omega / (1.0 - omega)).ln();
+        if logit <= 0.0 {
+            underperform += 1;
+        }
+        logits.push(logit);
+        oos_sharpes.push(oos_sr[best]);
+    }
+
+    let n_splits = logits.len();
+    if n_splits == 0 {
+        return None;
+    }
+    let mut sorted_oos = oos_sharpes.clone();
+    sorted_oos.sort_by(f64::total_cmp);
+    let median_oos_sharpe = percentile_sorted(&sorted_oos, 0.5);
+    let pbo = (underperform as f64 / n_splits as f64).clamp(0.0, 1.0);
+
+    Some(PboResult {
+        pbo,
+        n_splits,
+        n_groups,
+        n_trials,
+        logits,
+        oos_sharpes,
+        median_oos_sharpe,
+    })
+}
+
+/// Deterministic bootstrap Monte Carlo summary percentiles.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MonteCarloSummary {
+    /// Number of bootstrap paths simulated.
+    pub iterations: usize,
+    /// Seed used for the SplitMix64 PRNG.
+    pub seed: u64,
+    /// 5th percentile cumulative terminal return (percent).
+    pub return_p5_pct: f64,
+    /// 50th percentile (median) cumulative terminal return (percent).
+    pub return_p50_pct: f64,
+    /// 95th percentile cumulative terminal return (percent).
+    pub return_p95_pct: f64,
+    /// 5th percentile maximum drawdown (percent, non-negative).
+    pub max_drawdown_p5_pct: f64,
+    /// 50th percentile (median) maximum drawdown (percent, non-negative).
+    pub max_drawdown_p50_pct: f64,
+    /// 95th percentile maximum drawdown (percent, non-negative).
+    pub max_drawdown_p95_pct: f64,
+}
+
+#[derive(Debug, Clone)]
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_usize(&mut self, bound: usize) -> usize {
+        (self.next_u64() as usize) % bound
+    }
+}
+
+fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let idx = p.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+    let lo = idx.floor() as usize;
+    let hi = idx.ceil() as usize;
+    let frac = idx - lo as f64;
+    sorted[lo] + frac * (sorted[hi] - sorted[lo])
+}
+
+/// Run deterministic bootstrap Monte Carlo resampling on period `returns`.
+#[must_use]
+pub fn monte_carlo_bootstrap(
+    returns: &[f64],
+    iterations: usize,
+    seed: u64,
+) -> Option<MonteCarloSummary> {
+    if returns.is_empty() || iterations == 0 || returns.iter().any(|r| !r.is_finite()) {
+        return None;
+    }
+    let mut rng = SplitMix64(seed);
+    let n = returns.len();
+    let mut total_returns = Vec::with_capacity(iterations);
+    let mut max_drawdowns = Vec::with_capacity(iterations);
+
+    for _ in 0..iterations {
+        let mut eq = 1.0_f64;
+        let mut peak = 1.0_f64;
+        let mut max_dd = 0.0_f64;
+        for _ in 0..n {
+            let r = returns[rng.next_usize(n)];
+            eq = (eq * (1.0 + r)).max(0.0);
+            if eq > peak {
+                peak = eq;
+            }
+            if peak > 0.0 {
+                let dd = ((peak - eq) / peak * 100.0).clamp(0.0, 100.0);
+                if dd > max_dd {
+                    max_dd = dd;
+                }
+            }
+        }
+        total_returns.push((eq - 1.0) * 100.0);
+        max_drawdowns.push(max_dd);
+    }
+
+    total_returns.sort_by(f64::total_cmp);
+    max_drawdowns.sort_by(f64::total_cmp);
+
+    Some(MonteCarloSummary {
+        iterations,
+        seed,
+        return_p5_pct: percentile_sorted(&total_returns, 0.05),
+        return_p50_pct: percentile_sorted(&total_returns, 0.50),
+        return_p95_pct: percentile_sorted(&total_returns, 0.95),
+        max_drawdown_p5_pct: percentile_sorted(&max_drawdowns, 0.05),
+        max_drawdown_p50_pct: percentile_sorted(&max_drawdowns, 0.50),
+        max_drawdown_p95_pct: percentile_sorted(&max_drawdowns, 0.95),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::costs::CostModel;
+    use crate::strategies::SmaCrossStrategy;
+    use rust_decimal::Decimal;
+    use rust_decimal_macros::dec;
+    use stockwise_types::{Bar, Currency, InstrumentId, Money, Price, Qty, RiskLimits};
+
+    #[test]
+    fn walk_forward_splits_and_runs_folds() {
+        let splits = walk_forward_splits(30, 10, 5, 5);
+        assert_eq!(splits.len(), 4);
+        assert_eq!(splits[0].train, 0..10);
+        assert_eq!(splits[0].test, 10..15);
+        assert_eq!(splits[3].train, 15..25);
+        assert_eq!(splits[3].test, 25..30);
+        assert!(walk_forward_splits(10, 8, 5, 1).is_empty());
+
+        let inst: InstrumentId = "ALPACA:MSFT".parse().unwrap();
+        let events: Vec<MarketEvent> = (0..25)
+            .map(|i| {
+                let p = Decimal::from(100 + (i % 7));
+                MarketEvent::Bar(Bar {
+                    instrument: inst.clone(),
+                    open_ts_ns: i,
+                    close_ts_ns: i,
+                    open: Price::try_new(p).unwrap(),
+                    high: Price::try_new(p + dec!(1)).unwrap(),
+                    low: Price::try_new(p - dec!(1)).unwrap(),
+                    close: Price::try_new(p).unwrap(),
+                    volume: dec!(100),
+                })
+            })
+            .collect();
+        let cfg = ReplayConfig {
+            initial_cash: Money::new(dec!(50000), Currency::USD),
+            cost_model: CostModel::us_zero(),
+            risk_limits: RiskLimits {
+                max_order_notional: dec!(25000),
+                max_position_weight_pct: dec!(50),
+                max_daily_loss: dec!(5000),
+                kill_switch_armed: false,
+            },
+            allow_short: false,
+        };
+        let report = run_walk_forward(&events, 10, 5, 5, &cfg, |_| {
+            Box::new(SmaCrossStrategy::new("wf-sma", 2, 4, Qty::new(dec!(5))))
+        })
+        .unwrap();
+        assert_eq!(report.folds.len(), 3);
+
+        // Checked arithmetic prevents overflow when step == usize::MAX or train_len + test_len overflows.
+        let single = walk_forward_splits(30, 10, 5, usize::MAX);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].train, 0..10);
+        assert_eq!(single[0].test, 10..15);
+        assert!(walk_forward_splits(usize::MAX, usize::MAX, 1, 1).is_empty());
+    }
+
+    #[test]
+    fn cpcv_pbo_distinguishes_consistent_edge_and_rejects_invalid_inputs() {
+        assert_eq!(cpcv_pbo(&[vec![0.01; 20]], 4), None); // single trial
+        assert_eq!(cpcv_pbo(&[vec![0.01; 20], vec![0.0; 20]], 3), None); // odd groups
+
+        // Trial 0 consistently outperforms Trial 1 & 2 across every group -> PBO = 0.0
+        let good = (0..40)
+            .map(|i| if i % 2 == 0 { 0.02 } else { 0.01 })
+            .collect::<Vec<_>>();
+        let flat = (0..40)
+            .map(|i| if i % 2 == 0 { 0.001 } else { -0.001 })
+            .collect::<Vec<_>>();
+        let bad = (0..40)
+            .map(|i| if i % 2 == 0 { -0.01 } else { -0.02 })
+            .collect::<Vec<_>>();
+        let res = cpcv_pbo(&[good, flat, bad], 4).unwrap();
+        assert_eq!(res.n_splits, 6); // C(4, 2)
+        assert_eq!(res.pbo, 0.0);
+        assert!(res.median_oos_sharpe > 0.0);
+
+        // Regime-flipping trials: winner in first half loses in second half -> high PBO
+        let flip_a: Vec<f64> = (0..40)
+            .map(|i| {
+                let s = if i % 2 == 0 { 0.02 } else { 0.01 };
+                if i < 20 { s } else { -s }
+            })
+            .collect();
+        let flip_b: Vec<f64> = flip_a.iter().map(|x| -x).collect();
+        let overfit = cpcv_pbo(&[flip_a, flip_b], 2).unwrap();
+        assert_eq!(overfit.pbo, 1.0);
+    }
+
+    #[test]
+    fn monte_carlo_bootstrap_is_reproducible_and_ordered() {
+        let returns = [0.01, -0.005, 0.02, -0.01, 0.005, 0.015, -0.008, 0.012];
+        let a = monte_carlo_bootstrap(&returns, 500, 42).unwrap();
+        let b = monte_carlo_bootstrap(&returns, 500, 42).unwrap();
+        assert_eq!(a, b);
+        assert!(a.return_p5_pct <= a.return_p50_pct);
+        assert!(a.return_p50_pct <= a.return_p95_pct);
+        assert!(a.max_drawdown_p5_pct <= a.max_drawdown_p50_pct);
+        assert!(a.max_drawdown_p50_pct <= a.max_drawdown_p95_pct);
+
+        let c = monte_carlo_bootstrap(&returns, 500, 99).unwrap();
+        assert_ne!(a.return_p50_pct, c.return_p50_pct);
+        assert_eq!(monte_carlo_bootstrap(&[], 10, 1), None);
+        assert_eq!(monte_carlo_bootstrap(&returns, 0, 1), None);
+    }
+}

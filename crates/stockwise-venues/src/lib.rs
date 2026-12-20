@@ -1,13 +1,24 @@
 //! Multi-venue `MarketFeed` and `ExecutionVenue` traits, OS keyring secrets, and connectors.
 
+pub mod brokers;
+pub mod feeds;
+pub mod http;
 pub mod secrets;
 pub mod traits;
 
+pub use brokers::{
+    AlpacaCredentials, AlpacaVenue, AngelCredentials, AngelVenue, DhanCredentials, DhanVenue,
+    FyersCredentials, FyersVenue, IbkrConfig, IbkrVenue, UpstoxCredentials, UpstoxVenue,
+    VenueMetadata, ZerodhaCredentials, ZerodhaVenue, build_venue_catalog, kite_checksum,
+    load_credentials, open_execution_venue,
+};
+pub use feeds::{BinanceFeed, CoinbaseFeed, KeylessRouter, YahooFeed, route_venue};
+pub use http::{USER_AGENT, build_http_client, sha256_hex};
 pub use secrets::{
     MemoryKeyring, OsKeyring, PLACEHOLDER_PREFIX, SERVICE, Secret, SecretBackend, SecretError,
-    is_real,
+    is_real, venue_account_key,
 };
-pub use traits::{ExecutionVenue, MarketFeed};
+pub use traits::{ExecutionVenue, MarketFeed, ReconnectPolicy, VenueError};
 
 /// Crate identifier used during workspace initialization checks.
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");

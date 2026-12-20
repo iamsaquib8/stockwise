@@ -1,12 +1,42 @@
-//! Unified strategy runtime, `Decimal` cost models, and quantitative statistics for StockWise.
+//! Unified strategy runtime, streaming indicators, `Decimal` cost models,
+//! portfolio ledger, pre-trade risk gate, replay/paper/live backplanes, and
+//! quantitative validation statistics for StockWise.
 
 pub mod costs;
+pub mod error;
+pub mod indicators;
+pub mod ledger;
+pub mod live;
+pub mod paper;
+pub mod replay;
+pub mod risk_gate;
 pub mod stats;
+pub mod strategies;
 pub mod strategy;
+pub mod toml_strategy;
+pub mod validation;
 
 pub use costs::{Brokerage, Charges, CostModel};
+pub use error::{EngineError, RiskRejectReason};
+pub use indicators::{
+    AtrState, BollingerBands, BollingerState, EmaState, MacdState, MacdValue, RsiState, SmaState,
+    VwapState,
+};
+pub use ledger::PortfolioLedger;
+pub use live::{LiveBackplane, LiveConfirmation, LiveOrderRouter};
+pub use paper::PaperBackplane;
+pub use replay::{ReplayConfig, ReplayResult, run_replay};
+pub use risk_gate::RiskGate;
 pub use stats::{deflated_sharpe, expected_max_sharpe, norm_cdf, norm_ppf, probabilistic_sharpe};
-pub use strategy::Strategy;
+pub use strategies::{BreakoutStrategy, RsiReversionStrategy, SmaCrossStrategy, event_price_f64};
+pub use strategy::{Strategy, StrategyContext};
+pub use toml_strategy::{
+    StrategyKind, TomlStrategySpec, load_toml_strategy, parse_toml_strategy, resolve_strategy,
+};
+pub use validation::{
+    MAX_CPCV_SPLITS, MonteCarloSummary, PboResult, SplitRange, WalkForwardFold, WalkForwardReport,
+    cpcv_pbo, cpcv_pbo_purged, monte_carlo_bootstrap, run_walk_forward, walk_forward_splits,
+};
 
 /// Crate identifier used during workspace initialization checks.
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
