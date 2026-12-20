@@ -16,3 +16,6 @@ stockwise-venues = { workspace = true }
 stockwise-engine = { workspace = true }
 anyhow = { workspace = true }
 ratatui = { workspace = true }
+rust_decimal = { workspace = true }
+rust_decimal_macros = { workspace = true }
+tokio = { workspace = true }

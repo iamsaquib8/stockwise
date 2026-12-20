@@ -1282,3 +1282,67 @@ pub async fn run_venue_test(venue_id: &str, format: OutputFormat) -> Result<()> 
     }
     Ok(())
 }
+
+/// Launch the interactive tabbed `ratatui` live trading desk (`stockwise` / `stockwise tui`).
+pub async fn run_tui(cfg: &WorkspaceConfig, symbols: &[String]) -> Result<()> {
+    let list = default_symbols_or_fallback(symbols);
+    let ids = parse_ids(&list)?;
+    let groups = if cfg.groups.is_empty() || !symbols.is_empty() {
+        vec![stockwise_tui::WatchGroupState {
+            name: "watch".to_string(),
+            symbols: ids,
+            rows: Vec::new(),
+        }]
+    } else {
+        cfg.groups
+            .iter()
+            .map(|g| stockwise_tui::WatchGroupState {
+                name: g.name.clone(),
+                symbols: g.watch.clone(),
+                rows: Vec::new(),
+            })
+            .collect()
+    };
+    let state = stockwise_tui::DeskState {
+        tab: stockwise_tui::DeskTab::Watchlist,
+        active_group: 0,
+        groups,
+        selected_row: 0,
+        sort: stockwise_tui::SortOrder::ChangePct,
+        currency: cfg.currency,
+        refresh_ms: cfg.refresh_ms,
+        kill_switch_armed: cfg.risk.kill_switch_armed,
+        status_line: "Connecting to keyless feeds...".to_string(),
+        last_updated: None,
+        bars: Vec::new(),
+        book: None,
+        paper_cash: Vec::new(),
+        paper_positions: Vec::new(),
+        recent_fills: Vec::new(),
+        order_ticket: None,
+        should_quit: false,
+    };
+    let router = KeylessRouter::new().context("failed to initialize keyless feed router")?;
+    let paper_path = paper_db_path();
+    // Ensure default paper cash is seeded before opening the desk.
+    let _ = open_paper_backplane(cfg.currency)?;
+    stockwise_tui::run_desk(state, router, cfg.risk, CostModel::us_zero(), paper_path).await
+}
+
+/// Launch the 15-tool `rmcp` MCP server (`stdio` or loopback-only streamable HTTP).
+pub async fn run_mcp(cfg: &WorkspaceConfig, transport: &str, port: Option<u16>) -> Result<()> {
+    let router = KeylessRouter::new().ok();
+    let ctx = stockwise_mcp::McpContext {
+        vault_dir: Vault::default_dir(),
+        paper_db_path: paper_db_path(),
+        default_currency: cfg.currency,
+        risk_limits: cfg.risk,
+        allow_short: false,
+        router,
+    };
+    match transport {
+        "stdio" => stockwise_mcp::serve_stdio(ctx).await,
+        "http" => stockwise_mcp::serve_http(ctx, port.unwrap_or(8787)).await,
+        other => bail!("unsupported MCP transport `{other}`: expected `stdio` or `http`"),
+    }
+}

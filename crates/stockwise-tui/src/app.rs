@@ -1,0 +1,775 @@
+//! Pure application state, sorting, exact `Decimal` P&L helpers, and key handling for the TUI desk.
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::str::FromStr;
+use stockwise_types::{
+    Bar, Currency, Fill, InstrumentId, Money, OrderBookL2, Position, Price, Side, Tick,
+};
+
+/// Active tab on the StockWise terminal desk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeskTab {
+    /// Tab `1`: Live multi-group watchlist with exact `Decimal` P&L.
+    #[default]
+    Watchlist,
+    /// Tab `2`: Selected instrument OHLC chart with streaming SMA/EMA/RSI indicators.
+    Chart,
+    /// Tab `3`: Level-2 side-by-side Depth-of-Market order book.
+    OrderBook,
+    /// Tab `4`: Paper cash balances, open positions, recent fills, and risk gate status.
+    Execution,
+}
+
+impl DeskTab {
+    /// All desk tabs in numeric hotkey order (`1`–`4`).
+    pub const ALL: [Self; 4] = [
+        Self::Watchlist,
+        Self::Chart,
+        Self::OrderBook,
+        Self::Execution,
+    ];
+
+    /// Numeric tab index (`1`–`4`).
+    #[must_use]
+    pub const fn number(self) -> u8 {
+        match self {
+            Self::Watchlist => 1,
+            Self::Chart => 2,
+            Self::OrderBook => 3,
+            Self::Execution => 4,
+        }
+    }
+
+    /// Short display label used in the top tab strip.
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Watchlist => "Watch",
+            Self::Chart => "Chart",
+            Self::OrderBook => "Book",
+            Self::Execution => "Exec",
+        }
+    }
+}
+
+/// Sort order applied to the active watchlist group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortOrder {
+    /// Descending by intraday percentage change (`None` last).
+    #[default]
+    ChangePct,
+    /// Descending by absolute mark-to-market position value (`None` last).
+    Value,
+    /// Ascending alphabetically by symbol, then venue.
+    Alpha,
+    /// Original configured insertion order.
+    Custom,
+}
+
+impl SortOrder {
+    /// Concise display label for the summary strip.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ChangePct => "CHG%",
+            Self::Value => "VALUE",
+            Self::Alpha => "ALPHA",
+            Self::Custom => "CUSTOM",
+        }
+    }
+
+    /// Cycle to the next sort order (`ChangePct -> Value -> Alpha -> Custom -> ChangePct`).
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::ChangePct => Self::Value,
+            Self::Value => Self::Alpha,
+            Self::Alpha => Self::Custom,
+            Self::Custom => Self::ChangePct,
+        }
+    }
+}
+
+/// Single watchlist row carrying live quote fields and exact `Decimal` position metrics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchRow {
+    /// Canonical instrument identifier (`VENUE:SYMBOL`).
+    pub instrument: InstrumentId,
+    /// Display venue identifier (e.g. `"BINANCE"`, `"COINBASE"`, `"YAHOO"`).
+    pub venue: String,
+    /// Last traded / mark price (`> 0`).
+    pub last: Price,
+    /// Best bid price, if quoted.
+    pub bid: Option<Price>,
+    /// Best ask price, if quoted.
+    pub ask: Option<Price>,
+    /// Top-of-book spread (`ask - bid`), if both sides exist.
+    pub spread: Option<Decimal>,
+    /// Previous session close price for change % calculation.
+    pub prev_close: Option<Price>,
+    /// Percentage change versus `prev_close` (`((last - prev_close) / prev_close) * 100`).
+    pub change_pct: Option<Decimal>,
+    /// Signed net open position quantity (`> 0` long, `< 0` short, `0` flat).
+    pub qty: Decimal,
+    /// Quantity-weighted average entry cost per unit, if a position is open.
+    pub avg_cost: Option<Price>,
+    /// Signed mark-to-market position value (`qty * last * multiplier`).
+    pub market_value: Option<Decimal>,
+    /// Exact unrealized P&L (`(last - avg_cost) * qty` or fee-adjusted `Position::unrealized_pnl`).
+    pub unrealized_pnl: Option<Decimal>,
+    /// Last transient fetch error for this symbol, if any.
+    pub error: Option<String>,
+}
+
+impl WatchRow {
+    /// Construct a flat watchlist row with the given last price.
+    #[must_use]
+    pub fn new(instrument: InstrumentId, venue: impl Into<String>, last: Price) -> Self {
+        Self {
+            instrument,
+            venue: venue.into(),
+            last,
+            bid: None,
+            ask: None,
+            spread: None,
+            prev_close: None,
+            change_pct: None,
+            qty: Decimal::ZERO,
+            avg_cost: None,
+            market_value: None,
+            unrealized_pnl: None,
+            error: None,
+        }
+    }
+
+    /// Recompute `spread`, `change_pct`, `market_value`, and `unrealized_pnl` using exact `Decimal`.
+    ///
+    /// For short positions (`qty < 0`), `(last - avg_cost) * qty` naturally yields positive P&L
+    /// when `last < avg_cost` and negative P&L when `last > avg_cost`.
+    pub fn recompute_metrics(&mut self) {
+        self.spread = match (self.bid, self.ask) {
+            (Some(bid), Some(ask)) => ask.as_decimal().checked_sub(bid.as_decimal()),
+            _ => None,
+        };
+        self.change_pct = self.prev_close.and_then(|pc| {
+            let base = pc.as_decimal();
+            if base <= Decimal::ZERO {
+                return None;
+            }
+            self.last
+                .as_decimal()
+                .checked_sub(base)?
+                .checked_mul(dec!(100))?
+                .checked_div(base)
+        });
+        if self.qty.is_zero() {
+            self.market_value = None;
+            self.unrealized_pnl = None;
+        } else {
+            self.market_value = self.qty.checked_mul(self.last.as_decimal());
+            self.unrealized_pnl = self.avg_cost.and_then(|avg| {
+                self.last
+                    .as_decimal()
+                    .checked_sub(avg.as_decimal())?
+                    .checked_mul(self.qty)
+            });
+        }
+    }
+
+    /// Apply a live L1 quote [`Tick`] and refresh derived exact `Decimal` metrics.
+    pub fn apply_tick(&mut self, tick: &Tick) {
+        self.last = tick.last;
+        self.bid = tick.bid;
+        self.ask = tick.ask;
+        self.error = None;
+        self.recompute_metrics();
+    }
+
+    /// Synchronize lot-derived fields from an open or flat [`Position`].
+    pub fn apply_position(&mut self, pos: &Position) {
+        let net_qty = pos.net_qty();
+        self.qty = net_qty;
+        if net_qty.is_zero() {
+            self.avg_cost = None;
+            self.market_value = None;
+            self.unrealized_pnl = None;
+        } else {
+            self.avg_cost = pos.avg_unit_cost().and_then(|avg| Price::try_new(avg).ok());
+            self.market_value = pos.checked_market_value(self.last).ok();
+            self.unrealized_pnl = pos.checked_unrealized_pnl(self.last).ok();
+        }
+    }
+}
+
+/// Named watchlist group holding ordered target instruments and their live rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchGroupState {
+    /// Group tab name (e.g. `"Crypto"`, `"US Tech"`, `"India"`).
+    pub name: String,
+    /// Configured instrument order (`SortOrder::Custom`).
+    pub symbols: Vec<InstrumentId>,
+    /// Live rows for this group.
+    pub rows: Vec<WatchRow>,
+}
+
+/// Guarded paper order ticket modal state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderTicket {
+    /// Editable canonical instrument string (e.g. `"BINANCE:BTCUSDT"`).
+    pub symbol: String,
+    /// Order direction (`Side::Buy` or `Side::Sell`).
+    pub side: Side,
+    /// Editable quantity string (`> 0`).
+    pub qty: String,
+    /// Editable limit price string (empty means `OrderType::Market`).
+    pub limit: String,
+    /// Currently focused input field (`0`: Symbol, `1`: Qty, `2`: Limit).
+    pub focused_field: usize,
+    /// Validation or risk-gate rejection message shown inside the modal.
+    pub error: Option<String>,
+    /// Informational submission status shown inside the modal.
+    pub status: Option<String>,
+}
+
+impl OrderTicket {
+    /// Number of editable text fields in the ticket (`Symbol`, `Qty`, `Limit`).
+    pub const FIELD_COUNT: usize = 3;
+
+    /// Initialize an order ticket pre-populated with `instrument` and optional reference price.
+    #[must_use]
+    pub fn for_instrument(instrument: &InstrumentId, reference: Option<Price>) -> Self {
+        Self {
+            symbol: instrument.to_string(),
+            side: Side::Buy,
+            qty: String::new(),
+            limit: reference
+                .map(|p| p.as_decimal().normalize().to_string())
+                .unwrap_or_default(),
+            focused_field: 1,
+            error: None,
+            status: None,
+        }
+    }
+
+    fn focused_buf_mut(&mut self) -> &mut String {
+        match self.focused_field {
+            0 => &mut self.symbol,
+            1 => &mut self.qty,
+            _ => &mut self.limit,
+        }
+    }
+
+    fn validate_and_build(&mut self) -> Option<DeskCommand> {
+        let symbol = self.symbol.trim().to_ascii_uppercase();
+        if symbol.is_empty() {
+            self.error = Some("Symbol is required".into());
+            self.status = None;
+            return None;
+        }
+        if InstrumentId::from_str(&symbol).is_err() {
+            self.error = Some(format!("Invalid instrument id: {symbol}"));
+            self.status = None;
+            return None;
+        }
+        let qty = match Decimal::from_str(self.qty.trim()) {
+            Ok(q) if q > Decimal::ZERO => q,
+            _ => {
+                self.error = Some("Qty must be a positive decimal".into());
+                self.status = None;
+                return None;
+            }
+        };
+        let limit_raw = self.limit.trim();
+        let limit = if limit_raw.is_empty() {
+            None
+        } else {
+            match Decimal::from_str(limit_raw) {
+                Ok(p) if p > Decimal::ZERO => Some(p),
+                _ => {
+                    self.error = Some("Limit price must be positive (or blank for MKT)".into());
+                    self.status = None;
+                    return None;
+                }
+            }
+        };
+        self.error = None;
+        self.status = Some("Submitting paper order...".into());
+        Some(DeskCommand::SubmitOrder {
+            symbol,
+            side: self.side,
+            qty,
+            limit,
+        })
+    }
+}
+
+/// Side-effect command returned by [`DeskState::handle_key`] for the live runner to execute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeskCommand {
+    /// Submit a paper order through `PaperBackplane`.
+    SubmitOrder {
+        /// Canonical instrument string.
+        symbol: String,
+        /// Buy or Sell side.
+        side: Side,
+        /// Strictly positive order quantity.
+        qty: Decimal,
+        /// Optional limit price (`None` = market order).
+        limit: Option<Decimal>,
+    },
+    /// Emergency kill switch toggled to armed (`true`) or disarmed (`false`).
+    KillSwitchToggled(bool),
+    /// Active selected instrument changed; runner should load bars and L2 book.
+    SelectInstrument(InstrumentId),
+    /// Force an immediate refresh of quotes, bars, and order book.
+    RefreshNow,
+}
+
+/// Complete state snapshot rendered by `crate::ui::draw`.
+#[derive(Debug, Clone)]
+pub struct DeskState {
+    /// Currently visible desk tab.
+    pub tab: DeskTab,
+    /// Index into `groups` for the active watchlist group.
+    pub active_group: usize,
+    /// Configured watchlist groups.
+    pub groups: Vec<WatchGroupState>,
+    /// Selected row index within the active group's `sorted_rows()`.
+    pub selected_row: usize,
+    /// Active watchlist sort order.
+    pub sort: SortOrder,
+    /// Default display and order currency.
+    pub currency: Currency,
+    /// Periodic live refresh interval in milliseconds.
+    pub refresh_ms: u64,
+    /// Emergency kill-switch status (`true` renders prominent red `HALTED` banner).
+    pub kill_switch_armed: bool,
+    /// Short status/feedback message displayed in the header and execution panel.
+    pub status_line: String,
+    /// Last successful refresh timestamp label (e.g. `"14:23:05Z"`).
+    pub last_updated: Option<String>,
+    /// Historical OHLCV bars loaded for the selected instrument.
+    pub bars: Vec<Bar>,
+    /// Latest Level-2 order book snapshot for the selected instrument, if supported.
+    pub book: Option<OrderBookL2>,
+    /// Persisted paper cash balances.
+    pub paper_cash: Vec<Money>,
+    /// Persisted open paper positions.
+    pub paper_positions: Vec<Position>,
+    /// Most recent persisted paper fills (newest first).
+    pub recent_fills: Vec<Fill>,
+    /// Active modal order ticket, if opened.
+    pub order_ticket: Option<OrderTicket>,
+    /// Signal for the runner event loop to exit cleanly.
+    pub should_quit: bool,
+}
+
+impl DeskState {
+    /// Return the currently active watchlist group, if any.
+    #[must_use]
+    pub fn active_group_state(&self) -> Option<&WatchGroupState> {
+        self.groups.get(self.active_group)
+    }
+
+    /// Return rows of the active group sorted according to `self.sort`.
+    #[must_use]
+    pub fn sorted_rows(&self) -> Vec<&WatchRow> {
+        let Some(group) = self.active_group_state() else {
+            return Vec::new();
+        };
+        let mut rows: Vec<&WatchRow> = group.rows.iter().collect();
+        match self.sort {
+            SortOrder::ChangePct => rows.sort_by(|a, b| {
+                cmp_opt_desc(a.change_pct, b.change_pct)
+                    .then_with(|| a.instrument.cmp(&b.instrument))
+            }),
+            SortOrder::Value => rows.sort_by(|a, b| {
+                cmp_opt_desc(
+                    a.market_value.map(|v| v.abs()),
+                    b.market_value.map(|v| v.abs()),
+                )
+                .then_with(|| a.instrument.cmp(&b.instrument))
+            }),
+            SortOrder::Alpha => rows.sort_by(|a, b| {
+                a.instrument
+                    .symbol()
+                    .cmp(b.instrument.symbol())
+                    .then_with(|| a.instrument.venue().cmp(b.instrument.venue()))
+            }),
+            SortOrder::Custom => {}
+        }
+        rows
+    }
+
+    /// Return the currently selected [`WatchRow`] inside the active sorted view.
+    #[must_use]
+    pub fn selected_watch_row(&self) -> Option<&WatchRow> {
+        let rows = self.sorted_rows();
+        rows.get(self.selected_row).copied()
+    }
+
+    /// Return the currently selected [`InstrumentId`], if any.
+    #[must_use]
+    pub fn selected_instrument(&self) -> Option<InstrumentId> {
+        self.selected_watch_row()
+            .map(|row| row.instrument.clone())
+            .or_else(|| {
+                self.active_group_state()
+                    .and_then(|g| g.symbols.get(self.selected_row).cloned())
+            })
+    }
+
+    /// Sum of signed mark-to-market values across rows in the active group.
+    #[must_use]
+    pub fn total_positions_value(&self) -> Decimal {
+        let Some(group) = self.active_group_state() else {
+            return Decimal::ZERO;
+        };
+        group
+            .rows
+            .iter()
+            .filter_map(|r| r.market_value)
+            .fold(Decimal::ZERO, |acc, v| acc + v)
+    }
+
+    /// Sum of unrealized P&L across rows in the active group.
+    #[must_use]
+    pub fn total_unrealized_pnl(&self) -> Decimal {
+        let Some(group) = self.active_group_state() else {
+            return Decimal::ZERO;
+        };
+        group
+            .rows
+            .iter()
+            .filter_map(|r| r.unrealized_pnl)
+            .fold(Decimal::ZERO, |acc, v| acc + v)
+    }
+
+    /// Advance to the next tab (wrapping from `Execution` to `Watchlist`).
+    pub fn next_tab(&mut self) {
+        self.tab = match self.tab {
+            DeskTab::Watchlist => DeskTab::Chart,
+            DeskTab::Chart => DeskTab::OrderBook,
+            DeskTab::OrderBook => DeskTab::Execution,
+            DeskTab::Execution => DeskTab::Watchlist,
+        };
+    }
+
+    /// Move to the previous tab (wrapping from `Watchlist` to `Execution`).
+    pub fn prev_tab(&mut self) {
+        self.tab = match self.tab {
+            DeskTab::Watchlist => DeskTab::Execution,
+            DeskTab::Chart => DeskTab::Watchlist,
+            DeskTab::OrderBook => DeskTab::Chart,
+            DeskTab::Execution => DeskTab::OrderBook,
+        };
+    }
+
+    /// Directly activate `tab`.
+    pub fn set_tab(&mut self, tab: DeskTab) {
+        self.tab = tab;
+    }
+
+    /// Switch to the next watchlist group (wrapping around) and reset row selection.
+    pub fn next_group(&mut self) {
+        if self.groups.is_empty() {
+            return;
+        }
+        self.active_group = (self.active_group + 1) % self.groups.len();
+        self.selected_row = 0;
+    }
+
+    /// Switch to the previous watchlist group (wrapping around) and reset row selection.
+    pub fn prev_group(&mut self) {
+        if self.groups.is_empty() {
+            return;
+        }
+        self.active_group = (self.active_group + self.groups.len() - 1) % self.groups.len();
+        self.selected_row = 0;
+    }
+
+    /// Move row selection by signed `delta`, clamped to the active group's row count.
+    pub fn move_selection(&mut self, delta: isize) {
+        let len = self.sorted_rows().len();
+        if len == 0 {
+            self.selected_row = 0;
+            return;
+        }
+        let max_idx = (len - 1) as isize;
+        let next = (self.selected_row as isize)
+            .saturating_add(delta)
+            .clamp(0, max_idx);
+        self.selected_row = next as usize;
+    }
+
+    /// Cycle sort order and clamp selection within bounds.
+    pub fn cycle_sort(&mut self) {
+        self.sort = self.sort.next();
+        self.move_selection(0);
+    }
+
+    /// Apply a live L1 quote [`Tick`] to matching rows across all groups.
+    pub fn apply_quote(&mut self, tick: &Tick) {
+        for group in &mut self.groups {
+            for row in &mut group.rows {
+                if row.instrument == tick.instrument {
+                    row.apply_tick(tick);
+                }
+            }
+        }
+    }
+
+    /// Record a transient quote fetch error for `instrument` without discarding its last good price.
+    pub fn apply_quote_error(&mut self, instrument: &InstrumentId, message: String) {
+        for group in &mut self.groups {
+            for row in &mut group.rows {
+                if row.instrument == *instrument {
+                    row.error = Some(message.clone());
+                }
+            }
+        }
+    }
+
+    /// Synchronize exact position quantities, average costs, market values, and fee-adjusted
+    /// unrealized P&L across all groups from `positions`.
+    pub fn sync_positions(&mut self, positions: &[Position]) {
+        let by_inst: BTreeMap<&InstrumentId, &Position> =
+            positions.iter().map(|p| (&p.instrument, p)).collect();
+        for group in &mut self.groups {
+            for row in &mut group.rows {
+                if let Some(pos) = by_inst.get(&row.instrument) {
+                    row.apply_position(pos);
+                } else {
+                    row.qty = Decimal::ZERO;
+                    row.avg_cost = None;
+                    row.market_value = None;
+                    row.unrealized_pnl = None;
+                }
+            }
+        }
+    }
+
+    /// Build a live mark-price map from all known watchlist rows for risk-gate valuation.
+    #[must_use]
+    pub fn marks_map(&self) -> BTreeMap<InstrumentId, Price> {
+        let mut marks = BTreeMap::new();
+        for group in &self.groups {
+            for row in &group.rows {
+                marks.insert(row.instrument.clone(), row.last);
+            }
+        }
+        marks
+    }
+
+    /// Toggle the emergency kill switch and return its new armed state.
+    pub fn toggle_kill_switch(&mut self) -> bool {
+        self.kill_switch_armed = !self.kill_switch_armed;
+        self.status_line = if self.kill_switch_armed {
+            "HALTED: Kill switch ARMED — new risk-increasing orders blocked".into()
+        } else {
+            "Kill switch disarmed — PAPER mode ready".into()
+        };
+        self.kill_switch_armed
+    }
+
+    /// Open the guarded order ticket modal pre-filled from the selected instrument.
+    pub fn open_order_ticket(&mut self) {
+        let ticket = match self.selected_watch_row() {
+            Some(row) => OrderTicket::for_instrument(&row.instrument, Some(row.last)),
+            None => match self.selected_instrument() {
+                Some(inst) => OrderTicket::for_instrument(&inst, None),
+                None => OrderTicket {
+                    symbol: String::new(),
+                    side: Side::Buy,
+                    qty: String::new(),
+                    limit: String::new(),
+                    focused_field: 0,
+                    error: None,
+                    status: None,
+                },
+            },
+        };
+        self.order_ticket = Some(ticket);
+    }
+
+    /// Close the order ticket modal without submitting.
+    pub fn close_order_ticket(&mut self) {
+        self.order_ticket = None;
+    }
+
+    /// Process a terminal [`KeyEvent`] and emit an optional side-effect [`DeskCommand`].
+    pub fn handle_key(&mut self, key: KeyEvent) -> Option<DeskCommand> {
+        if key.kind == KeyEventKind::Release {
+            return None;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c')) {
+            self.should_quit = true;
+            return None;
+        }
+
+        if self.order_ticket.is_some() {
+            return self.handle_ticket_key(key);
+        }
+
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Char('Q') => {
+                self.should_quit = true;
+                None
+            }
+            KeyCode::Char('1') => {
+                self.set_tab(DeskTab::Watchlist);
+                None
+            }
+            KeyCode::Char('2') => {
+                self.set_tab(DeskTab::Chart);
+                self.selected_instrument()
+                    .map(DeskCommand::SelectInstrument)
+            }
+            KeyCode::Char('3') => {
+                self.set_tab(DeskTab::OrderBook);
+                self.selected_instrument()
+                    .map(DeskCommand::SelectInstrument)
+            }
+            KeyCode::Char('4') => {
+                self.set_tab(DeskTab::Execution);
+                None
+            }
+            KeyCode::Char('[') => {
+                self.prev_tab();
+                None
+            }
+            KeyCode::Char(']') => {
+                self.next_tab();
+                None
+            }
+            KeyCode::Tab => {
+                self.next_group();
+                self.selected_instrument()
+                    .map(DeskCommand::SelectInstrument)
+            }
+            KeyCode::BackTab => {
+                self.prev_group();
+                self.selected_instrument()
+                    .map(DeskCommand::SelectInstrument)
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                let prev = self.selected_row;
+                self.move_selection(1);
+                if self.selected_row != prev {
+                    self.selected_instrument()
+                        .map(DeskCommand::SelectInstrument)
+                } else {
+                    None
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                let prev = self.selected_row;
+                self.move_selection(-1);
+                if self.selected_row != prev {
+                    self.selected_instrument()
+                        .map(DeskCommand::SelectInstrument)
+                } else {
+                    None
+                }
+            }
+            KeyCode::Char('s') | KeyCode::Char('S') => {
+                self.cycle_sort();
+                self.status_line = format!("Sorted by {}", self.sort.label());
+                None
+            }
+            KeyCode::Char('o') | KeyCode::Char('O') => {
+                self.open_order_ticket();
+                None
+            }
+            KeyCode::Char('!') => {
+                let armed = self.toggle_kill_switch();
+                Some(DeskCommand::KillSwitchToggled(armed))
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                self.status_line = "Refreshing quotes, bars, and depth...".into();
+                Some(DeskCommand::RefreshNow)
+            }
+            KeyCode::Enter if self.tab == DeskTab::Watchlist => {
+                self.set_tab(DeskTab::Chart);
+                self.selected_instrument()
+                    .map(DeskCommand::SelectInstrument)
+            }
+            _ => None,
+        }
+    }
+
+    fn handle_ticket_key(&mut self, key: KeyEvent) -> Option<DeskCommand> {
+        let ticket = self.order_ticket.as_mut()?;
+        let ctrl_or_alt = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+
+        match key.code {
+            KeyCode::Esc => {
+                self.order_ticket = None;
+                None
+            }
+            KeyCode::Tab | KeyCode::Down => {
+                ticket.focused_field = (ticket.focused_field + 1) % OrderTicket::FIELD_COUNT;
+                None
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                ticket.focused_field = (ticket.focused_field + OrderTicket::FIELD_COUNT - 1)
+                    % OrderTicket::FIELD_COUNT;
+                None
+            }
+            KeyCode::Enter => ticket.validate_and_build(),
+            KeyCode::Backspace => {
+                ticket.focused_buf_mut().pop();
+                ticket.error = None;
+                None
+            }
+            KeyCode::Char(c @ ('b' | 'B')) if ticket.focused_field != 0 || ctrl_or_alt => {
+                let _ = c;
+                ticket.side = Side::Buy;
+                ticket.error = None;
+                None
+            }
+            KeyCode::Char(c @ ('s' | 'S')) if ticket.focused_field != 0 || ctrl_or_alt => {
+                let _ = c;
+                ticket.side = Side::Sell;
+                ticket.error = None;
+                None
+            }
+            KeyCode::Char(c) if !ctrl_or_alt => {
+                match ticket.focused_field {
+                    0 if c.is_ascii_graphic() => {
+                        ticket.symbol.push(c.to_ascii_uppercase());
+                        ticket.error = None;
+                    }
+                    1 => {
+                        if c.is_ascii_digit() || (c == '.' && !ticket.qty.contains('.')) {
+                            ticket.qty.push(c);
+                            ticket.error = None;
+                        }
+                    }
+                    2 if c.is_ascii_digit() || (c == '.' && !ticket.limit.contains('.')) => {
+                        ticket.limit.push(c);
+                        ticket.error = None;
+                    }
+                    _ => {}
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+fn cmp_opt_desc(a: Option<Decimal>, b: Option<Decimal>) -> Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => y.cmp(&x),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}

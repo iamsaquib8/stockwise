@@ -1,5 +1,13 @@
 //! Zero-friction `ratatui` live trading desk and terminal utilities for StockWise.
 
+pub mod app;
+pub mod runner;
+pub mod ui;
+
+pub use app::{DeskCommand, DeskState, DeskTab, OrderTicket, SortOrder, WatchGroupState, WatchRow};
+pub use runner::run_desk;
+pub use ui::draw;
+
 use anyhow::{Context, Result, bail};
 
 /// Crate identifier used during workspace initialization checks.
@@ -30,6 +38,169 @@ impl Drop for RestoreGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use rust_decimal_macros::dec;
+    use stockwise_types::{
+        Bar, BookLevel, Currency, Fill, InstrumentId, Money, OrderBookL2, Position, Price, Qty,
+        SessionState, Side, Tick,
+    };
+
+    fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+        let buf = terminal.backend().buffer();
+        let area = buf.area;
+        let mut out = String::new();
+        for y in 0..area.height {
+            for x in 0..area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn sample_state() -> DeskState {
+        let btc: InstrumentId = "BINANCE:BTCUSDT".parse().unwrap();
+        let eth: InstrumentId = "BINANCE:ETHUSDT".parse().unwrap();
+        let aapl: InstrumentId = "YAHOO:AAPL".parse().unwrap();
+
+        let mut btc_row = WatchRow::new(
+            btc.clone(),
+            "BINANCE",
+            Price::try_new(dec!(65000.00)).unwrap(),
+        );
+        btc_row.bid = Some(Price::try_new(dec!(64999.50)).unwrap());
+        btc_row.ask = Some(Price::try_new(dec!(65000.50)).unwrap());
+        btc_row.prev_close = Some(Price::try_new(dec!(62500.00)).unwrap());
+        btc_row.qty = dec!(0.5);
+        btc_row.avg_cost = Some(Price::try_new(dec!(60000.00)).unwrap());
+        btc_row.recompute_metrics();
+
+        let mut eth_row = WatchRow::new(
+            eth.clone(),
+            "BINANCE",
+            Price::try_new(dec!(3200.00)).unwrap(),
+        );
+        eth_row.bid = Some(Price::try_new(dec!(3199.00)).unwrap());
+        eth_row.ask = Some(Price::try_new(dec!(3201.00)).unwrap());
+        eth_row.prev_close = Some(Price::try_new(dec!(3300.00)).unwrap());
+        eth_row.qty = dec!(-2);
+        eth_row.avg_cost = Some(Price::try_new(dec!(3400.00)).unwrap());
+        eth_row.recompute_metrics();
+
+        let mut aapl_row =
+            WatchRow::new(aapl.clone(), "YAHOO", Price::try_new(dec!(195.25)).unwrap());
+        aapl_row.prev_close = Some(Price::try_new(dec!(192.00)).unwrap());
+        aapl_row.recompute_metrics();
+
+        let bars: Vec<Bar> = (0..30)
+            .map(|i| {
+                let base = dec!(60000) + rust_decimal::Decimal::from(i * 150);
+                let delta = if i % 3 == 0 { dec!(-120) } else { dec!(180) };
+                let open = base;
+                let close = base + delta;
+                let high = open.max(close) + dec!(100);
+                let low = open.min(close) - dec!(90);
+                Bar {
+                    instrument: btc.clone(),
+                    open_ts_ns: i64::from(i) * 86_400_000_000_000,
+                    close_ts_ns: (i64::from(i) + 1) * 86_400_000_000_000,
+                    open: Price::try_new(open).unwrap(),
+                    high: Price::try_new(high).unwrap(),
+                    low: Price::try_new(low).unwrap(),
+                    close: Price::try_new(close).unwrap(),
+                    volume: dec!(1000) + rust_decimal::Decimal::from(i * 40),
+                }
+            })
+            .collect();
+
+        let book = OrderBookL2 {
+            instrument: btc.clone(),
+            ts_ns: 1_700_000_000_000_000_000,
+            bids: vec![
+                BookLevel {
+                    price: Price::try_new(dec!(64999.50)).unwrap(),
+                    qty: Qty::new(dec!(1.5)),
+                },
+                BookLevel {
+                    price: Price::try_new(dec!(64998.00)).unwrap(),
+                    qty: Qty::new(dec!(3.25)),
+                },
+            ],
+            asks: vec![
+                BookLevel {
+                    price: Price::try_new(dec!(65000.50)).unwrap(),
+                    qty: Qty::new(dec!(2.0)),
+                },
+                BookLevel {
+                    price: Price::try_new(dec!(65002.00)).unwrap(),
+                    qty: Qty::new(dec!(4.5)),
+                },
+            ],
+        };
+
+        let mut pos_long = Position::new(btc.clone(), Currency::USDT, dec!(1));
+        let fill_btc = Fill {
+            client_order_id: "c1".into(),
+            venue_order_id: "paper-1".into(),
+            instrument: btc.clone(),
+            side: Side::Buy,
+            fill_price: Price::try_new(dec!(60000.00)).unwrap(),
+            fill_qty: Qty::new(dec!(0.5)),
+            fee: Money::new(dec!(0.00), Currency::USDT),
+            ts_ns: 1_700_000_000_000_000_000,
+        };
+        pos_long.apply_fill(&fill_btc).unwrap();
+
+        let mut pos_short = Position::new(eth.clone(), Currency::USDT, dec!(1));
+        let fill_eth = Fill {
+            client_order_id: "c2".into(),
+            venue_order_id: "paper-2".into(),
+            instrument: eth.clone(),
+            side: Side::Sell,
+            fill_price: Price::try_new(dec!(3400.00)).unwrap(),
+            fill_qty: Qty::new(dec!(2)),
+            fee: Money::new(dec!(0.00), Currency::USDT),
+            ts_ns: 1_700_000_010_000_000_000,
+        };
+        pos_short.apply_fill(&fill_eth).unwrap();
+
+        DeskState {
+            tab: DeskTab::Watchlist,
+            active_group: 0,
+            groups: vec![
+                WatchGroupState {
+                    name: "Crypto".into(),
+                    symbols: vec![btc.clone(), eth.clone()],
+                    rows: vec![btc_row, eth_row],
+                },
+                WatchGroupState {
+                    name: "US Equities".into(),
+                    symbols: vec![aapl],
+                    rows: vec![aapl_row],
+                },
+            ],
+            selected_row: 0,
+            sort: SortOrder::ChangePct,
+            currency: Currency::USDT,
+            refresh_ms: 5_000,
+            kill_switch_armed: false,
+            status_line: "Ready".into(),
+            last_updated: Some("12:00:00Z".into()),
+            bars,
+            book: Some(book),
+            paper_cash: vec![Money::new(dec!(100000.00), Currency::USDT)],
+            paper_positions: vec![pos_long, pos_short],
+            recent_fills: vec![fill_eth, fill_btc],
+            order_ticket: None,
+            should_quit: false,
+        }
+    }
 
     #[test]
     fn tui_links_core() {
@@ -54,5 +225,210 @@ mod tests {
         assert!(parse_size("120x201").is_err());
         assert!(parse_size("120").is_err());
         assert!(parse_size("axb").is_err());
+    }
+
+    #[test]
+    fn render_all_tabs_modal_and_kill_switch_at_120x40_and_80x24() {
+        for (w, h) in [(120_u16, 40_u16), (80_u16, 24_u16)] {
+            let mut state = sample_state();
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+
+            for tab in DeskTab::ALL {
+                state.set_tab(tab);
+                terminal.draw(|f| draw(f, &state)).unwrap();
+                let rendered = buffer_text(&terminal);
+                assert!(rendered.contains("StockWise v0.9"));
+                assert!(rendered.contains("PAPER"));
+                match tab {
+                    DeskTab::Watchlist => {
+                        assert!(rendered.contains("BTCUSDT"));
+                        assert!(rendered.contains("ETHUSDT"));
+                    }
+                    DeskTab::Chart => {
+                        assert!(rendered.contains("SMA(20)"));
+                        assert!(rendered.contains("EMA(9)"));
+                        assert!(rendered.contains("RSI(14)"));
+                    }
+                    DeskTab::OrderBook => {
+                        assert!(rendered.contains("BIDS"));
+                        assert!(rendered.contains("ASKS"));
+                    }
+                    DeskTab::Execution => {
+                        assert!(rendered.contains("Paper Cash"));
+                        assert!(rendered.contains("RiskGate"));
+                    }
+                }
+            }
+
+            // Order ticket modal overlay
+            state.set_tab(DeskTab::Watchlist);
+            state.open_order_ticket();
+            terminal.draw(|f| draw(f, &state)).unwrap();
+            let modal_text = buffer_text(&terminal);
+            assert!(modal_text.contains("PAPER ORDER TICKET"));
+            state.close_order_ticket();
+
+            // Kill-switch HALTED banner
+            state.toggle_kill_switch();
+            terminal.draw(|f| draw(f, &state)).unwrap();
+            let halted_text = buffer_text(&terminal);
+            assert!(halted_text.contains("HALTED"));
+        }
+    }
+
+    #[test]
+    fn render_empty_desk_state_without_panic() {
+        let empty = DeskState {
+            tab: DeskTab::Watchlist,
+            active_group: 0,
+            groups: Vec::new(),
+            selected_row: 0,
+            sort: SortOrder::ChangePct,
+            currency: Currency::USD,
+            refresh_ms: 5_000,
+            kill_switch_armed: false,
+            status_line: String::new(),
+            last_updated: None,
+            bars: Vec::new(),
+            book: None,
+            paper_cash: Vec::new(),
+            paper_positions: Vec::new(),
+            recent_fills: Vec::new(),
+            order_ticket: None,
+            should_quit: false,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        for tab in DeskTab::ALL {
+            let mut s = empty.clone();
+            s.set_tab(tab);
+            terminal.draw(|f| draw(f, &s)).unwrap();
+        }
+    }
+
+    #[test]
+    fn keybindings_drive_tabs_groups_selection_sort_ticket_kill_switch_and_quit() {
+        let mut state = sample_state();
+
+        // Tab switching 1-4
+        state.handle_key(key(KeyCode::Char('2')));
+        assert_eq!(state.tab, DeskTab::Chart);
+        state.handle_key(key(KeyCode::Char('3')));
+        assert_eq!(state.tab, DeskTab::OrderBook);
+        state.handle_key(key(KeyCode::Char('4')));
+        assert_eq!(state.tab, DeskTab::Execution);
+        state.handle_key(key(KeyCode::Char('1')));
+        assert_eq!(state.tab, DeskTab::Watchlist);
+
+        // Selection movement j/k clamped cleanly
+        assert_eq!(state.selected_row, 0);
+        let cmd = state.handle_key(key(KeyCode::Char('j')));
+        assert!(matches!(cmd, Some(DeskCommand::SelectInstrument(_))));
+        assert_eq!(state.selected_row, 1);
+        state.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(state.selected_row, 1);
+        state.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(state.selected_row, 0);
+
+        // Group cycling Tab / BackTab
+        let _ = state.handle_key(key(KeyCode::Tab));
+        assert_eq!(state.active_group, 1);
+        assert_eq!(state.selected_row, 0);
+        let _ = state.handle_key(key(KeyCode::BackTab));
+        assert_eq!(state.active_group, 0);
+
+        // Sort cycling
+        assert_eq!(state.sort, SortOrder::ChangePct);
+        state.handle_key(key(KeyCode::Char('s')));
+        assert_eq!(state.sort, SortOrder::Value);
+        state.handle_key(key(KeyCode::Char('s')));
+        assert_eq!(state.sort, SortOrder::Alpha);
+        state.handle_key(key(KeyCode::Char('s')));
+        assert_eq!(state.sort, SortOrder::Custom);
+        state.handle_key(key(KeyCode::Char('s')));
+        assert_eq!(state.sort, SortOrder::ChangePct);
+
+        // Order ticket open, type qty, toggle sell, submit
+        state.handle_key(key(KeyCode::Char('o')));
+        assert!(state.order_ticket.is_some());
+        state.handle_key(key(KeyCode::Char('s')));
+        state.handle_key(key(KeyCode::Char('1')));
+        state.handle_key(key(KeyCode::Char('.')));
+        state.handle_key(key(KeyCode::Char('5')));
+        let submit = state.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            submit,
+            Some(DeskCommand::SubmitOrder {
+                symbol: "BINANCE:BTCUSDT".into(),
+                side: Side::Sell,
+                qty: dec!(1.5),
+                limit: Some(dec!(65000)),
+            })
+        );
+        state.handle_key(key(KeyCode::Esc));
+        assert!(state.order_ticket.is_none());
+
+        // Kill switch toggle
+        let ks = state.handle_key(key(KeyCode::Char('!')));
+        assert_eq!(ks, Some(DeskCommand::KillSwitchToggled(true)));
+        assert!(state.kill_switch_armed);
+
+        // Quit
+        assert!(!state.should_quit);
+        state.handle_key(key(KeyCode::Char('q')));
+        assert!(state.should_quit);
+    }
+
+    #[test]
+    fn exact_decimal_unrealized_pnl_for_long_and_short_lots() {
+        let btc: InstrumentId = "BINANCE:BTCUSDT".parse().unwrap();
+        let eth: InstrumentId = "BINANCE:ETHUSDT".parse().unwrap();
+
+        // Long: +0.5 BTC bought @ 60,000.00, mark moves to 65,123.45 -> +2,561.725
+        let mut long_row =
+            WatchRow::new(btc.clone(), "BINANCE", Price::try_new(dec!(60000)).unwrap());
+        long_row.qty = dec!(0.5);
+        long_row.avg_cost = Some(Price::try_new(dec!(60000)).unwrap());
+        long_row.apply_tick(&Tick {
+            instrument: btc,
+            ts_ns: 1,
+            last: Price::try_new(dec!(65123.45)).unwrap(),
+            size: Qty::ZERO,
+            bid: Some(Price::try_new(dec!(65123.40)).unwrap()),
+            ask: Some(Price::try_new(dec!(65123.50)).unwrap()),
+            session: SessionState::Regular,
+        });
+        assert_eq!(long_row.spread, Some(dec!(0.10)));
+        assert_eq!(long_row.market_value, Some(dec!(32561.725)));
+        assert_eq!(long_row.unrealized_pnl, Some(dec!(2561.725)));
+
+        // Short profitable: -2 ETH sold @ 3,400.00, mark drops to 3,200.00 -> +400.00
+        let mut short_row =
+            WatchRow::new(eth.clone(), "BINANCE", Price::try_new(dec!(3400)).unwrap());
+        short_row.qty = dec!(-2);
+        short_row.avg_cost = Some(Price::try_new(dec!(3400)).unwrap());
+        short_row.apply_tick(&Tick {
+            instrument: eth.clone(),
+            ts_ns: 2,
+            last: Price::try_new(dec!(3200.00)).unwrap(),
+            size: Qty::ZERO,
+            bid: Some(Price::try_new(dec!(3199.50)).unwrap()),
+            ask: Some(Price::try_new(dec!(3200.50)).unwrap()),
+            session: SessionState::Regular,
+        });
+        assert_eq!(short_row.market_value, Some(dec!(-6400.00)));
+        assert_eq!(short_row.unrealized_pnl, Some(dec!(400.00)));
+
+        // Short losing: mark rallies to 3,550.25 -> -300.50
+        short_row.apply_tick(&Tick {
+            instrument: eth,
+            ts_ns: 3,
+            last: Price::try_new(dec!(3550.25)).unwrap(),
+            size: Qty::ZERO,
+            bid: None,
+            ask: None,
+            session: SessionState::Regular,
+        });
+        assert_eq!(short_row.market_value, Some(dec!(-7100.50)));
+        assert_eq!(short_row.unrealized_pnl, Some(dec!(-300.50)));
     }
 }

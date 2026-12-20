@@ -1,8 +1,12 @@
 //! Model Context Protocol (MCP) server and AI host installer for StockWise.
 
 pub mod connect;
+pub mod server;
 
 pub use connect::{CLIENT_IDS, Client, ConnectReport, Format, SKILL, clients, register_client};
+pub use server::{
+    DISCLAIMER, McpContext, StockWiseMcpServer, TOOL_NAMES, all_tools, serve_http, serve_stdio,
+};
 
 /// Crate identifier used during workspace initialization checks.
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");

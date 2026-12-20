@@ -578,13 +578,11 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
     match &cli.command {
         None | Some(Command::Tui { .. }) => {
             let effective_symbols = resolve_symbols(&cfg, cli.watch.as_deref())?;
-            runtime::run_watch(
-                &cfg,
-                &effective_symbols,
-                format == OutputFormat::Human,
-                format,
-            )
-            .await
+            if format == OutputFormat::Human {
+                runtime::run_tui(&cfg, &effective_symbols).await
+            } else {
+                runtime::run_watch(&cfg, &effective_symbols, false, format).await
+            }
         }
         Some(Command::Watch { symbols, stream }) => {
             let watch_list = if symbols.is_empty() {
@@ -707,25 +705,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             if *port == Some(0) {
                 bail!("`--port` must be in 1..=65535");
             }
-            let detail = match port {
-                Some(p) => {
-                    format!(
-                        "MCP server wired (transport={transport_norm}, port={p}); Phase 5 pending"
-                    )
-                }
-                None => format!("MCP server wired (transport={transport_norm}); Phase 5 pending"),
-            };
-            emit_status(
-                format,
-                &CommandStatus {
-                    command: "mcp",
-                    phase: "phase-5",
-                    status: "planned",
-                    mode: cfg.default_mode.to_string(),
-                    detail,
-                    symbols: vec![],
-                },
-            )
+            runtime::run_mcp(&cfg, &transport_norm, *port).await
         }
         Some(Command::Connect { .. }) => unreachable!("handled before loading config"),
     }
