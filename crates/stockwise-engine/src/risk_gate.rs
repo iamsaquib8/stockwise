@@ -51,7 +51,7 @@ fn total_daily_pnl(
     Ok(total)
 }
 
-fn effective_amend_order_type(
+pub(crate) fn effective_amend_order_type(
     existing_order_type: OrderType,
     new_limit: Option<Price>,
 ) -> OrderType {

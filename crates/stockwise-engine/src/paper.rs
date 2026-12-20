@@ -525,13 +525,10 @@ impl PaperBackplane {
                     )?;
                 }
                 if let Some(lim) = new_limit {
-                    let updated_ot = match existing_order_type {
-                        OrderType::StopLimit { trigger, .. } => OrderType::StopLimit {
-                            trigger,
-                            limit: *lim,
-                        },
-                        _ => OrderType::Limit { price: *lim },
-                    };
+                    let updated_ot = crate::risk_gate::effective_amend_order_type(
+                        existing_order_type,
+                        Some(*lim),
+                    );
                     let ot_json = serde_json::to_string(&updated_ot)?;
                     tx.execute(
                         "UPDATE orders SET order_type = ?1 WHERE client_order_id = ?2",
@@ -1239,6 +1236,71 @@ mod tests {
             )
             .unwrap();
         assert_eq!(saved_qty, "8");
+    }
+
+    #[test]
+    fn paper_amend_stop_with_new_limit_preserves_trigger_as_stop_limit() {
+        let mut paper = PaperBackplane::open_in_memory().unwrap();
+        paper
+            .deposit(Money::new(dec!(10000), Currency::USD))
+            .unwrap();
+        let inst: InstrumentId = "ALPACA:AAPL".parse().unwrap();
+        let ref_px = Price::try_new(dec!(100)).unwrap();
+
+        let stop_order = OrderIntent::Submit {
+            client_order_id: "stop-amend-1".into(),
+            instrument: inst.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(2)),
+            order_type: OrderType::Stop {
+                trigger: Price::try_new(dec!(105)).unwrap(),
+            },
+            tif: TimeInForce::Day,
+        };
+        let ev = paper
+            .execute_order(
+                &stop_order,
+                ref_px,
+                Currency::USD,
+                &CostModel::none(),
+                &test_risk(),
+            )
+            .unwrap();
+        assert!(matches!(ev, ExecutionEvent::Accepted { .. }));
+
+        let amend = OrderIntent::Amend {
+            client_order_id: "stop-amend-1".into(),
+            instrument: inst,
+            new_qty: None,
+            new_limit: Some(Price::try_new(dec!(106)).unwrap()),
+        };
+        let ev = paper
+            .execute_order(
+                &amend,
+                ref_px,
+                Currency::USD,
+                &CostModel::none(),
+                &test_risk(),
+            )
+            .unwrap();
+        assert!(matches!(ev, ExecutionEvent::Accepted { .. }));
+
+        let ot_json: String = paper
+            .conn
+            .query_row(
+                "SELECT order_type FROM orders WHERE client_order_id = 'stop-amend-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let saved_ot: OrderType = serde_json::from_str(&ot_json).unwrap();
+        assert_eq!(
+            saved_ot,
+            OrderType::StopLimit {
+                trigger: Price::try_new(dec!(105)).unwrap(),
+                limit: Price::try_new(dec!(106)).unwrap(),
+            }
+        );
     }
 
     #[test]

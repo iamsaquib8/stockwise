@@ -759,16 +759,10 @@ pub fn run_replay(
                                 continue;
                             }
                             let eff_qty = new_qty.unwrap_or(existing_qty);
-                            let eff_ot = match (existing_ot, new_limit) {
-                                (OrderType::StopLimit { trigger, .. }, Some(lim)) => {
-                                    OrderType::StopLimit {
-                                        trigger,
-                                        limit: lim,
-                                    }
-                                }
-                                (_, Some(lim)) => OrderType::Limit { price: lim },
-                                (other, None) => other,
-                            };
+                            let eff_ot = crate::risk_gate::effective_amend_order_type(
+                                existing_ot,
+                                new_limit,
+                            );
                             if let Some(eval_px) = eval_price_for_order(eff_ot, ref_px)
                                 && let Err(reason) = check_resting_weight(
                                     &resting,
@@ -1792,5 +1786,50 @@ mod tests {
         assert_eq!(res.fills.len(), 1);
         assert_eq!(res.fills[0].client_order_id, "msft-hit");
         assert_eq!(res.fills[0].fill_price, Price::try_new(dec!(500)).unwrap());
+    }
+
+    #[test]
+    fn replay_amend_stop_with_new_limit_preserves_trigger_as_stop_limit() {
+        let inst: InstrumentId = "ALPACA:AAPL".parse().unwrap();
+        // Bar 0: price 100 (submits Buy Stop @ 105).
+        // Bar 1: price 100 (amends with new_limit = 104 -> StopLimit { trigger: 105, limit: 104 }).
+        //        If trigger were dropped and it became Limit @ 104, bar 2 (high=103, low=99) would fill it!
+        // Bar 2: high=103, low=99 (below trigger 105) -> must NOT fill.
+        // Bar 3: high=106, low=102 (triggers 105, fills at <=104).
+        let events = vec![
+            make_bar(&inst, 1_000, 100, 101, 99, 100),
+            make_bar(&inst, 2_000, 100, 101, 99, 100),
+            make_bar(&inst, 3_000, 100, 103, 99, 102),
+            make_bar(&inst, 4_000, 102, 106, 102, 103),
+        ];
+        let mut cfg = base_cfg(false);
+        cfg.cost_model = CostModel::none();
+        let submit = OrderIntent::Submit {
+            client_order_id: "stop-amend-r1".into(),
+            instrument: inst.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(1)),
+            order_type: OrderType::Stop {
+                trigger: Price::try_new(dec!(105)).unwrap(),
+            },
+            tif: TimeInForce::Day,
+        };
+        let amend = OrderIntent::Amend {
+            client_order_id: "stop-amend-r1".into(),
+            instrument: inst,
+            new_qty: None,
+            new_limit: Some(Price::try_new(dec!(104)).unwrap()),
+        };
+        let mut strat = ScriptedStrategy {
+            name: "stop-amend-replay".into(),
+            actions: vec![(0, submit), (1, amend)],
+            seen: 0,
+            exec_count: 0,
+        };
+        let res = run_replay(&mut strat, &events, &cfg).unwrap();
+        assert_eq!(res.fills.len(), 1);
+        assert_eq!(res.fills[0].client_order_id, "stop-amend-r1");
+        assert_eq!(res.fills[0].ts_ns, 4_000);
+        assert!(res.fills[0].fill_price.as_decimal() <= dec!(104));
     }
 }

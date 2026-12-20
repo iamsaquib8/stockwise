@@ -877,4 +877,81 @@ fn upstox_numeric_payload_and_position_multiplier_and_price_fallback() {
     assert_eq!(positions[1].multiplier, dec!(1));
     assert_eq!(positions[1].lots[0].qty.as_decimal(), dec!(-10));
     assert_eq!(positions[1].lots[0].unit_cost.as_decimal(), dec!(1525.25));
+
+    // Nonzero quantity with no valid positive basis must error rather than emit an empty-lot position.
+    let missing_basis_json = r#"{
+        "status": "success",
+        "data": [
+            {
+                "exchange": "BSE",
+                "tradingsymbol": "FCONSUMER",
+                "quantity": 1,
+                "multiplier": 1,
+                "average_price": null,
+                "buy_price": 0,
+                "sell_price": 0
+            }
+        ]
+    }"#;
+    assert!(matches!(
+        upstox::parse_positions_response(missing_basis_json),
+        Err(VenueError::Parse(msg)) if msg.contains("FCONSUMER")
+    ));
+}
+
+#[tokio::test]
+async fn build_http_client_does_not_follow_cross_origin_redirects_with_broker_headers() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let second_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second_addr = second_listener.local_addr().unwrap();
+    let second_hit = Arc::new(AtomicBool::new(false));
+    let second_hit_clone = Arc::clone(&second_hit);
+
+    let second_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = second_listener.accept().await {
+            second_hit_clone.store(true, Ordering::SeqCst);
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await;
+        }
+    });
+
+    let first_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let first_addr = first_listener.local_addr().unwrap();
+    let location = format!("http://{second_addr}/steal");
+
+    let first_task = tokio::spawn(async move {
+        let (mut sock, _) = first_listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = sock.read(&mut buf).await;
+        let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let client = stockwise_venues::http::build_http_client(5).unwrap();
+    let resp = client
+        .get(format!("http://{first_addr}/v2/positions"))
+        .header("APCA-API-SECRET-KEY", "secret-alpaca")
+        .header("X-PrivateKey", "secret-angel")
+        .header("access-token", "secret-dhan")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+    first_task.await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !second_hit.load(Ordering::SeqCst),
+        "redirect target must never receive broker credential headers"
+    );
+    second_task.abort();
 }

@@ -242,15 +242,23 @@ pub fn parse_positions_response(body: &str) -> Result<Vec<Position>, VenueError>
                 }
             }
         }
-        if let Some((px_val, field)) = resolved_price {
-            let unit_cost = parse_price_value(px_val, field)?;
-            pos.lots.push(Lot {
-                qty: Qty::new(qty),
-                unit_cost,
-                fee: Decimal::ZERO,
-                opened_ts_ns: ts_ns,
-            });
-        }
+        let Some((px_val, field)) = resolved_price else {
+            return Err(VenueError::Parse(format!(
+                "upstox position for {exch}:{sym} has nonzero qty {qty} but no valid positive average_price or {}",
+                if qty > Decimal::ZERO {
+                    "buy_price"
+                } else {
+                    "sell_price"
+                }
+            )));
+        };
+        let unit_cost = parse_price_value(px_val, field)?;
+        pos.lots.push(Lot {
+            qty: Qty::new(qty),
+            unit_cost,
+            fee: Decimal::ZERO,
+            opened_ts_ns: ts_ns,
+        });
         out.push(pos);
     }
     Ok(out)
