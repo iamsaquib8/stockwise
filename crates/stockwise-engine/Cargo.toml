@@ -12,11 +12,15 @@ description = "Unified Strategy runtime, Decimal CostModel, portfolio ledger, Ri
 stockwise-types = { workspace = true }
 stockwise-bus = { workspace = true }
 anyhow = { workspace = true }
+async-trait = { workspace = true }
 rayon = { workspace = true }
+rusqlite = { workspace = true }
 rust_decimal = { workspace = true }
 rust_decimal_macros = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
+toml = { workspace = true }
 wasmi = { workspace = true, optional = true }
 
 [features]

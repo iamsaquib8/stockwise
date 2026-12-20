@@ -1,19 +1,56 @@
-//! Unified strategy interface shared by historical replay, paper trading, and live execution.
+//! Write-once strategy contract shared by historical replay, paper trading, and live execution.
 
-use stockwise_bus::Clock;
-use stockwise_types::{ExecutionEvent, InstrumentId, MarketEvent, OrderIntent};
+use crate::ledger::PortfolioLedger;
+use std::collections::BTreeMap;
+use stockwise_bus::{Clock, EventEnvelope};
+use stockwise_types::{ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, Price};
 
-/// Deterministic trading strategy consuming normalized market and execution events.
+/// Read-only execution context provided to a [`Strategy`] on every event callback.
+pub struct StrategyContext<'a> {
+    /// Deterministic simulation or live wall clock.
+    pub clock: &'a dyn Clock,
+    /// Current multi-currency portfolio ledger snapshot.
+    pub ledger: &'a PortfolioLedger,
+    last_prices: &'a BTreeMap<InstrumentId, Price>,
+}
+
+impl<'a> StrategyContext<'a> {
+    /// Construct a new [`StrategyContext`].
+    #[must_use]
+    pub const fn new(
+        clock: &'a dyn Clock,
+        ledger: &'a PortfolioLedger,
+        last_prices: &'a BTreeMap<InstrumentId, Price>,
+    ) -> Self {
+        Self {
+            clock,
+            ledger,
+            last_prices,
+        }
+    }
+
+    /// Return the latest observed price for `inst`, if any market event has been seen.
+    #[must_use]
+    pub fn last_price(&self, inst: &InstrumentId) -> Option<Price> {
+        self.last_prices.get(inst).copied()
+    }
+}
+
+/// Deterministic trading strategy consuming sequenced market and execution events.
+///
+/// The exact same implementation runs unchanged in `ReplayBackplane`, `PaperBackplane`,
+/// and `LiveBackplane`.
 pub trait Strategy: Send {
-    /// Stable strategy identifier used for telemetry and order tagging.
-    fn id(&self) -> &str;
+    /// Stable strategy identifier used for telemetry, reports, and client order ID prefixes.
+    fn name(&self) -> &str;
 
-    /// Instruments whose market events this strategy subscribes to.
-    fn subscriptions(&self) -> &[InstrumentId];
+    /// React to a sequenced market event and optionally emit [`OrderIntent`] instructions.
+    fn on_event(
+        &mut self,
+        env: &EventEnvelope<MarketEvent>,
+        ctx: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent>;
 
-    /// React to a normalized market event at the current simulation/wall `clock`.
-    fn on_market(&mut self, event: &MarketEvent, clock: &dyn Clock) -> Vec<OrderIntent>;
-
-    /// React to an execution event (ack, partial/full fill, cancel, reject) from the backplane.
-    fn on_execution(&mut self, event: &ExecutionEvent, clock: &dyn Clock) -> Vec<OrderIntent>;
+    /// React to a sequenced execution event (ack, fill, cancel, reject).
+    fn on_execution(&mut self, _env: &EventEnvelope<ExecutionEvent>, _ctx: &StrategyContext<'_>) {}
 }

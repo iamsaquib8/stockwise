@@ -1,0 +1,455 @@
+//! Deterministic built-in trading strategies implementing [`Strategy`].
+
+use crate::indicators::{RsiState, SmaState};
+use crate::strategy::{Strategy, StrategyContext};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use std::collections::{BTreeMap, VecDeque};
+use stockwise_bus::EventEnvelope;
+use stockwise_types::{InstrumentId, MarketEvent, OrderIntent, OrderType, Qty, Side, TimeInForce};
+
+/// Extract a reference close/last price from a normalized [`MarketEvent`].
+#[must_use]
+pub fn event_price_f64(event: &MarketEvent) -> Option<f64> {
+    let dec = match event {
+        MarketEvent::Bar(bar) => bar.close.as_decimal(),
+        MarketEvent::Tick(tick) => tick.last.as_decimal(),
+        MarketEvent::BookSnapshot(book) => book.mid()?,
+    };
+    dec.to_f64().filter(|v| v.is_finite())
+}
+
+fn next_order_id(prefix: &str, seq: &mut u64) -> String {
+    *seq = seq.saturating_add(1);
+    format!("{prefix}-{seq}")
+}
+
+fn market_submit(id: String, instrument: InstrumentId, side: Side, qty: Qty) -> OrderIntent {
+    OrderIntent::Submit {
+        client_order_id: id,
+        instrument,
+        side,
+        qty,
+        order_type: OrderType::Market,
+        tif: TimeInForce::Ioc,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SmaCrossState {
+    fast: SmaState,
+    slow: SmaState,
+    prev_fast_above: Option<bool>,
+}
+
+/// Fast/slow Simple Moving Average crossover strategy.
+#[derive(Debug, Clone)]
+pub struct SmaCrossStrategy {
+    name: String,
+    fast_period: usize,
+    slow_period: usize,
+    order_qty: Qty,
+    seq: u64,
+    states: BTreeMap<InstrumentId, SmaCrossState>,
+}
+
+impl SmaCrossStrategy {
+    /// Construct an SMA crossover strategy with custom name, periods, and order quantity.
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        fast_period: usize,
+        slow_period: usize,
+        order_qty: Qty,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            fast_period,
+            slow_period,
+            order_qty,
+            seq: 0,
+            states: BTreeMap::new(),
+        }
+    }
+
+    /// Default `"sma-cross"` preset (`fast = 10`, `slow = 30`).
+    #[must_use]
+    pub fn default_with_qty(order_qty: Qty) -> Self {
+        Self::new("sma-cross", 10, 30, order_qty)
+    }
+}
+
+impl Strategy for SmaCrossStrategy {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn on_event(
+        &mut self,
+        env: &EventEnvelope<MarketEvent>,
+        ctx: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        if self.fast_period == 0
+            || self.slow_period == 0
+            || self.fast_period >= self.slow_period
+            || self.order_qty.as_decimal() <= Decimal::ZERO
+        {
+            return Vec::new();
+        }
+        let Some(price) = event_price_f64(&env.payload) else {
+            return Vec::new();
+        };
+        let inst = env.payload.instrument().clone();
+        let state = self
+            .states
+            .entry(inst.clone())
+            .or_insert_with(|| SmaCrossState {
+                fast: SmaState::new(self.fast_period),
+                slow: SmaState::new(self.slow_period),
+                prev_fast_above: None,
+            });
+        let fast_val = state.fast.update(price);
+        let slow_val = state.slow.update(price);
+        let (Some(f), Some(s)) = (fast_val, slow_val) else {
+            return Vec::new();
+        };
+        let fast_above = f > s;
+        let prev = state.prev_fast_above.replace(fast_above);
+        let Some(was_above) = prev else {
+            return Vec::new();
+        };
+        let cur_qty = ctx
+            .ledger
+            .position(&inst)
+            .map_or(Decimal::ZERO, |p| p.net_qty());
+
+        if fast_above && !was_above && cur_qty <= Decimal::ZERO {
+            vec![market_submit(
+                next_order_id(&self.name, &mut self.seq),
+                inst,
+                Side::Buy,
+                self.order_qty,
+            )]
+        } else if !fast_above && was_above && cur_qty > Decimal::ZERO {
+            vec![market_submit(
+                next_order_id(&self.name, &mut self.seq),
+                inst,
+                Side::Sell,
+                Qty::new(cur_qty),
+            )]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// Wilder RSI mean-reversion strategy.
+#[derive(Debug, Clone)]
+pub struct RsiReversionStrategy {
+    name: String,
+    period: usize,
+    oversold: f64,
+    overbought: f64,
+    order_qty: Qty,
+    seq: u64,
+    states: BTreeMap<InstrumentId, RsiState>,
+}
+
+impl RsiReversionStrategy {
+    /// Construct an RSI mean-reversion strategy with custom thresholds and order quantity.
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        period: usize,
+        oversold: f64,
+        overbought: f64,
+        order_qty: Qty,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            period,
+            oversold,
+            overbought,
+            order_qty,
+            seq: 0,
+            states: BTreeMap::new(),
+        }
+    }
+
+    /// Default `"rsi-reversion"` preset (`period = 14`, `oversold = 30`, `overbought = 70`).
+    #[must_use]
+    pub fn default_with_qty(order_qty: Qty) -> Self {
+        Self::new("rsi-reversion", 14, 30.0, 70.0, order_qty)
+    }
+}
+
+impl Strategy for RsiReversionStrategy {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn on_event(
+        &mut self,
+        env: &EventEnvelope<MarketEvent>,
+        ctx: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        if self.period == 0 || self.order_qty.as_decimal() <= Decimal::ZERO {
+            return Vec::new();
+        }
+        let Some(price) = event_price_f64(&env.payload) else {
+            return Vec::new();
+        };
+        let inst = env.payload.instrument().clone();
+        let state = self
+            .states
+            .entry(inst.clone())
+            .or_insert_with(|| RsiState::new(self.period));
+        let Some(rsi) = state.update(price) else {
+            return Vec::new();
+        };
+        let cur_qty = ctx
+            .ledger
+            .position(&inst)
+            .map_or(Decimal::ZERO, |p| p.net_qty());
+
+        if rsi <= self.oversold && cur_qty <= Decimal::ZERO {
+            vec![market_submit(
+                next_order_id(&self.name, &mut self.seq),
+                inst,
+                Side::Buy,
+                self.order_qty,
+            )]
+        } else if rsi >= self.overbought && cur_qty > Decimal::ZERO {
+            vec![market_submit(
+                next_order_id(&self.name, &mut self.seq),
+                inst,
+                Side::Sell,
+                Qty::new(cur_qty),
+            )]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BreakoutWindow {
+    highs: VecDeque<f64>,
+    lows: VecDeque<f64>,
+}
+
+/// Donchian-style channel breakout strategy with zero lookahead.
+#[derive(Debug, Clone)]
+pub struct BreakoutStrategy {
+    name: String,
+    lookback: usize,
+    order_qty: Qty,
+    seq: u64,
+    windows: BTreeMap<InstrumentId, BreakoutWindow>,
+}
+
+impl BreakoutStrategy {
+    /// Construct a channel breakout strategy with the given prior `lookback` window.
+    #[must_use]
+    pub fn new(name: impl Into<String>, lookback: usize, order_qty: Qty) -> Self {
+        Self {
+            name: name.into(),
+            lookback,
+            order_qty,
+            seq: 0,
+            windows: BTreeMap::new(),
+        }
+    }
+
+    /// Default `"breakout"` preset (`lookback = 20`).
+    #[must_use]
+    pub fn default_with_qty(order_qty: Qty) -> Self {
+        Self::new("breakout", 20, order_qty)
+    }
+}
+
+impl Strategy for BreakoutStrategy {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn on_event(
+        &mut self,
+        env: &EventEnvelope<MarketEvent>,
+        ctx: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        if self.lookback == 0 || self.order_qty.as_decimal() <= Decimal::ZERO {
+            return Vec::new();
+        }
+        let (high, low, close) = match &env.payload {
+            MarketEvent::Bar(bar) => {
+                let (Some(h), Some(l), Some(c)) = (
+                    bar.high.as_decimal().to_f64(),
+                    bar.low.as_decimal().to_f64(),
+                    bar.close.as_decimal().to_f64(),
+                ) else {
+                    return Vec::new();
+                };
+                (h, l, c)
+            }
+            other => {
+                let Some(p) = event_price_f64(other) else {
+                    return Vec::new();
+                };
+                (p, p, p)
+            }
+        };
+        if !high.is_finite() || !low.is_finite() || !close.is_finite() {
+            return Vec::new();
+        }
+        let inst = env.payload.instrument().clone();
+        let win = self
+            .windows
+            .entry(inst.clone())
+            .or_insert_with(|| BreakoutWindow {
+                highs: VecDeque::with_capacity(self.lookback),
+                lows: VecDeque::with_capacity(self.lookback),
+            });
+
+        // Evaluate strictly against prior lookback bars before inserting the current bar.
+        let intents = if win.highs.len() == self.lookback {
+            let prior_high = win.highs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let prior_low = win.lows.iter().copied().fold(f64::INFINITY, f64::min);
+            let cur_qty = ctx
+                .ledger
+                .position(&inst)
+                .map_or(Decimal::ZERO, |p| p.net_qty());
+
+            if close > prior_high && cur_qty <= Decimal::ZERO {
+                vec![market_submit(
+                    next_order_id(&self.name, &mut self.seq),
+                    inst,
+                    Side::Buy,
+                    self.order_qty,
+                )]
+            } else if close < prior_low && cur_qty > Decimal::ZERO {
+                vec![market_submit(
+                    next_order_id(&self.name, &mut self.seq),
+                    inst,
+                    Side::Sell,
+                    Qty::new(cur_qty),
+                )]
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        if win.highs.len() == self.lookback {
+            win.highs.pop_front();
+            win.lows.pop_front();
+        }
+        win.highs.push_back(high);
+        win.lows.push_back(low);
+        intents
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::PortfolioLedger;
+    use rust_decimal_macros::dec;
+    use stockwise_bus::{EventPriority, MonotonicSeq, SimulatedClock};
+    use stockwise_types::{Bar, Price};
+
+    fn bar_event(inst: &InstrumentId, ts: i64, close: i64) -> EventEnvelope<MarketEvent> {
+        let px = Price::try_new(Decimal::from(close)).unwrap();
+        let bar = Bar {
+            instrument: inst.clone(),
+            open_ts_ns: ts,
+            close_ts_ns: ts,
+            open: px,
+            high: px,
+            low: px,
+            close: px,
+            volume: dec!(100),
+        };
+        EventEnvelope::new(
+            MonotonicSeq(ts as u64),
+            ts,
+            EventPriority::Market,
+            MarketEvent::Bar(bar),
+        )
+    }
+
+    #[test]
+    fn sma_cross_emits_buy_on_bullish_cross() {
+        let inst: InstrumentId = "ALPACA:AAPL".parse().unwrap();
+        let mut strat = SmaCrossStrategy::new("sma-test", 2, 4, Qty::new(dec!(5)));
+        let clock = SimulatedClock::new(0);
+        let ledger = PortfolioLedger::new();
+        let prices = BTreeMap::new();
+        let ctx = StrategyContext::new(&clock, &ledger, &prices);
+
+        // Downtrend keeps fast below slow, then sharp rally triggers crossover.
+        let series = [100, 99, 98, 97, 96, 110, 120];
+        let mut intents = Vec::new();
+        for (i, c) in series.iter().enumerate() {
+            intents.extend(strat.on_event(&bar_event(&inst, i as i64 + 1, *c), &ctx));
+        }
+        assert_eq!(intents.len(), 1);
+        match &intents[0] {
+            OrderIntent::Submit { side, qty, .. } => {
+                assert_eq!(*side, Side::Buy);
+                assert_eq!(qty.as_decimal(), dec!(5));
+            }
+            other => panic!("unexpected intent: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rsi_reversion_buys_when_oversold() {
+        let inst: InstrumentId = "BINANCE:BTCUSDT".parse().unwrap();
+        let mut strat = RsiReversionStrategy::new("rsi-test", 3, 30.0, 70.0, Qty::new(dec!(1)));
+        let clock = SimulatedClock::new(0);
+        let ledger = PortfolioLedger::new();
+        let prices = BTreeMap::new();
+        let ctx = StrategyContext::new(&clock, &ledger, &prices);
+
+        let mut buys = 0usize;
+        for (i, c) in [100, 95, 90, 85, 80].iter().enumerate() {
+            for intent in strat.on_event(&bar_event(&inst, i as i64 + 1, *c), &ctx) {
+                if matches!(
+                    intent,
+                    OrderIntent::Submit {
+                        side: Side::Buy,
+                        ..
+                    }
+                ) {
+                    buys += 1;
+                }
+            }
+        }
+        assert!(buys >= 1);
+    }
+
+    #[test]
+    fn breakout_triggers_above_prior_window_high() {
+        let inst: InstrumentId = "NSE:INFY".parse().unwrap();
+        let mut strat = BreakoutStrategy::new("bo-test", 3, Qty::new(dec!(10)));
+        let clock = SimulatedClock::new(0);
+        let ledger = PortfolioLedger::new();
+        let prices = BTreeMap::new();
+        let ctx = StrategyContext::new(&clock, &ledger, &prices);
+
+        let mut intents = Vec::new();
+        for (i, c) in [100, 102, 101, 102, 105].iter().enumerate() {
+            intents.extend(strat.on_event(&bar_event(&inst, i as i64 + 1, *c), &ctx));
+        }
+        assert_eq!(intents.len(), 1);
+        assert!(matches!(
+            intents[0],
+            OrderIntent::Submit {
+                side: Side::Buy,
+                ..
+            }
+        ));
+    }
+}

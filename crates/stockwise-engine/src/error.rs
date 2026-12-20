@@ -1,0 +1,183 @@
+//! Typed error boundary for `stockwise-engine`.
+
+use rust_decimal::Decimal;
+use stockwise_bus::BusError;
+use stockwise_types::{Currency, InstrumentId, Side, TypesError};
+use thiserror::Error;
+
+/// Typed rejection reasons emitted by [`crate::risk_gate::RiskGate`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Error)]
+pub enum RiskRejectReason {
+    /// Emergency kill switch is armed; new orders are blocked.
+    #[error("kill switch is armed")]
+    KillSwitchArmed,
+
+    /// Order failed structural validation.
+    #[error("invalid order: {0}")]
+    InvalidOrder(String),
+
+    /// Target instrument is absent from the configured allowlist.
+    #[error("symbol {0} is not in allowlist")]
+    SymbolNotAllowed(InstrumentId),
+
+    /// Market order lacked a mandatory reference price for risk sizing.
+    #[error("missing reference price for {0}")]
+    MissingReferencePrice(InstrumentId),
+
+    /// Single-order gross notional exceeded `max_order_notional`.
+    #[error("order notional {notional} exceeds limit {limit}")]
+    OrderNotionalExceeded {
+        /// Evaluated order gross notional.
+        notional: Decimal,
+        /// Configured limit.
+        limit: Decimal,
+    },
+
+    /// Projected position weight exceeded `max_position_weight_pct`.
+    #[error("projected position weight {projected_weight_pct}% exceeds limit {limit_pct}%")]
+    PositionWeightExceeded {
+        /// Projected gross position weight percentage.
+        projected_weight_pct: Decimal,
+        /// Configured weight limit percentage.
+        limit_pct: Decimal,
+    },
+
+    /// Cumulative daily realized loss breached `max_daily_loss`.
+    #[error("daily realized P&L {daily_pnl} breached max daily loss {limit}")]
+    DailyLossExceeded {
+        /// Current daily realized P&L.
+        daily_pnl: Decimal,
+        /// Configured positive max daily loss limit.
+        limit: Decimal,
+    },
+
+    /// Duplicate/rapid order submission within `min_order_interval_ns`.
+    #[error("order throttled for {instrument}: elapsed {elapsed_ns}ns < min {min_interval_ns}ns")]
+    Throttled {
+        /// Instrument identifier.
+        instrument: InstrumentId,
+        /// Minimum required interval between submissions in nanoseconds.
+        min_interval_ns: i64,
+        /// Elapsed nanoseconds since previous submission.
+        elapsed_ns: i64,
+    },
+}
+
+/// Errors returned by `stockwise-engine` components.
+#[derive(Debug, Error)]
+pub enum EngineError {
+    /// Domain primitive invariant violation.
+    #[error(transparent)]
+    Types(#[from] TypesError),
+
+    /// Event bus or clock invariant violation.
+    #[error(transparent)]
+    Bus(#[from] BusError),
+
+    /// Pre-trade risk gate rejection.
+    #[error("risk gate rejected order {client_order_id}: {reason}")]
+    RiskRejected {
+        /// Client order identifier.
+        client_order_id: String,
+        /// Typed rejection reason.
+        reason: RiskRejectReason,
+    },
+
+    /// Invalid configuration or indicator/strategy parameter.
+    #[error("invalid parameter {name}: {detail}")]
+    InvalidParameter {
+        /// Parameter name.
+        name: &'static str,
+        /// Human-readable error detail.
+        detail: String,
+    },
+
+    /// Strategy specification failed validation or lookup.
+    #[error("invalid strategy spec: {0}")]
+    InvalidStrategySpec(String),
+
+    /// Inline TOML strategy parsing failure.
+    #[error("failed to parse TOML strategy: {0}")]
+    TomlInlineParse(#[from] toml::de::Error),
+
+    /// File-backed TOML strategy parsing failure.
+    #[error("failed to parse TOML strategy file {path}: {source}")]
+    TomlParse {
+        /// Source file path.
+        path: String,
+        /// Underlying TOML decode error.
+        source: toml::de::Error,
+    },
+
+    /// Filesystem I/O failure.
+    #[error("I/O error on {path}: {source}")]
+    Io {
+        /// Target path.
+        path: String,
+        /// Underlying OS error.
+        source: std::io::Error,
+    },
+
+    /// SQLite persistence failure.
+    #[error("SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+
+    /// JSON serialization/deserialization failure.
+    #[error("JSON serialization error: {0}")]
+    Serialization(#[from] serde_json::Error),
+
+    /// Currency mismatch between position/fill/cash operations.
+    #[error("currency mismatch: expected {expected}, got {actual}")]
+    CurrencyMismatch {
+        /// Expected currency.
+        expected: Currency,
+        /// Actual currency.
+        actual: Currency,
+    },
+
+    /// Insufficient cash balance for a fill or withdrawal.
+    #[error("insufficient {currency} cash: available {available}, required {required}")]
+    InsufficientCash {
+        /// Settlement currency.
+        currency: Currency,
+        /// Available cash balance.
+        available: Decimal,
+        /// Required cash amount.
+        required: Decimal,
+    },
+
+    /// Short-selling attempted while `allow_short` is disabled.
+    #[error("short selling is not allowed for {0}")]
+    ShortNotAllowed(InstrumentId),
+
+    /// Required mark or reference price is absent.
+    #[error("missing reference price for {0}")]
+    MissingReferencePrice(InstrumentId),
+
+    /// Adverse slippage produced a non-positive or overflowing execution price.
+    #[error("invalid fill price after {slippage_bps} bps slippage on {side:?} at {price}")]
+    InvalidSlippage {
+        /// Order side.
+        side: Side,
+        /// Base price.
+        price: Decimal,
+        /// Configured slippage in basis points.
+        slippage_bps: Decimal,
+    },
+
+    /// Attempted to cancel or amend an unknown order.
+    #[error("order not found: {0}")]
+    OrderNotFound(String),
+
+    /// Live execution attempted without explicit dual confirmation flags.
+    #[error("live execution blocked: requires both live=true and yes_live=true confirmation")]
+    LiveNotConfirmed,
+
+    /// Upstream live venue router error.
+    #[error("venue error: {0}")]
+    VenueError(String),
+
+    /// Checked decimal arithmetic overflow.
+    #[error("decimal overflow during {0}")]
+    Overflow(&'static str),
+}
