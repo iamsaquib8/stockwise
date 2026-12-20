@@ -1,0 +1,272 @@
+//! Yahoo Finance v8 chart market-data feed (US & Indian equities, keyless).
+
+use crate::http::{
+    DEFAULT_TIMEOUT_SECS, build_http_client, map_reqwest_error, now_ts_ns, parse_decimal_value,
+    parse_optional_price, parse_price_value, read_checked_body,
+};
+use crate::traits::{MarketFeed, VenueError};
+use async_trait::async_trait;
+use reqwest::Client;
+use rust_decimal::Decimal;
+use serde_json::Value;
+use stockwise_types::{Bar, InstrumentId, Qty, SessionState, Tick};
+
+/// Default Yahoo Finance public chart API base URL.
+pub const DEFAULT_BASE_URL: &str = "https://query1.finance.yahoo.com";
+
+/// Normalize an [`InstrumentId`] into a Yahoo Finance ticker symbol
+/// (e.g. `NSE:RELIANCE` -> `RELIANCE.NS`, `BSE:TCS` -> `TCS.BO`, `NASDAQ:AAPL` -> `AAPL`).
+#[must_use]
+pub fn normalize_symbol(instrument: &InstrumentId) -> String {
+    let symbol = instrument.symbol().to_ascii_uppercase();
+    if symbol.contains('.') {
+        return symbol;
+    }
+    match instrument.venue() {
+        "NSE" => format!("{symbol}.NS"),
+        "BSE" => format!("{symbol}.BO"),
+        _ => symbol,
+    }
+}
+
+/// Map canonical StockWise bar resolution and requested bar count to Yahoo `(interval, range)`.
+pub fn map_interval_and_range(
+    resolution: &str,
+    limit: usize,
+) -> Result<(&'static str, &'static str), VenueError> {
+    match resolution.trim().to_ascii_lowercase().as_str() {
+        "1m" => Ok(("1m", if limit <= 390 { "1d" } else { "5d" })),
+        "5m" => Ok(("5m", if limit <= 78 { "1d" } else { "5d" })),
+        "15m" => Ok(("15m", if limit <= 130 { "5d" } else { "1mo" })),
+        "1h" => Ok(("60m", if limit <= 200 { "1mo" } else { "3mo" })),
+        "1d" => Ok((
+            "1d",
+            if limit <= 22 {
+                "1mo"
+            } else if limit <= 66 {
+                "3mo"
+            } else if limit <= 252 {
+                "1y"
+            } else {
+                "5y"
+            },
+        )),
+        other => Err(VenueError::Unsupported(format!(
+            "yahoo interval '{other}' not supported"
+        ))),
+    }
+}
+
+fn chart_result(body: &str) -> Result<Value, VenueError> {
+    let root: Value =
+        serde_json::from_str(body).map_err(|e| VenueError::Parse(format!("yahoo chart: {e}")))?;
+    if let Some(err) = root.pointer("/chart/error").filter(|v| !v.is_null()) {
+        return Err(VenueError::Parse(format!("yahoo chart error: {err}")));
+    }
+    root.pointer("/chart/result/0")
+        .cloned()
+        .ok_or_else(|| VenueError::Parse("yahoo chart missing result[0]".to_string()))
+}
+
+/// Parse a Yahoo `/v8/finance/chart/{sym}` JSON payload into a top-of-book [`Tick`],
+/// converting JSON numbers through `serde_json::Number::to_string()` -> `Decimal` (no `f64`).
+pub fn parse_chart_quote_json(body: &str, instrument: &InstrumentId) -> Result<Tick, VenueError> {
+    let result = chart_result(body)?;
+    let meta = result
+        .get("meta")
+        .ok_or_else(|| VenueError::Parse("yahoo chart missing meta".to_string()))?;
+    let last_val = meta
+        .get("regularMarketPrice")
+        .ok_or_else(|| VenueError::Parse("yahoo meta missing regularMarketPrice".to_string()))?;
+    let last = parse_price_value(last_val, "regularMarketPrice")?;
+    let size = meta
+        .get("regularMarketVolume")
+        .filter(|v| !v.is_null())
+        .map(|v| parse_decimal_value(v, "regularMarketVolume"))
+        .transpose()?
+        .map_or_else(|| Qty::new(Decimal::ZERO), Qty::new);
+    let ts_ns = meta
+        .get("regularMarketTime")
+        .and_then(Value::as_i64)
+        .map_or_else(now_ts_ns, |s| s.saturating_mul(1_000_000_000));
+    let bid = parse_optional_price(meta.get("bid"), "bid")?;
+    let ask = parse_optional_price(meta.get("ask"), "ask")?;
+    let tick = Tick {
+        instrument: instrument.clone(),
+        ts_ns,
+        last,
+        size,
+        bid,
+        ask,
+        session: SessionState::Regular,
+    };
+    tick.validate_l1()
+        .map_err(|e| VenueError::Parse(format!("yahoo quote invariant: {e}")))?;
+    Ok(tick)
+}
+
+/// Parse a Yahoo `/v8/finance/chart/{sym}` JSON payload into ascending OHLCV [`Bar`]s,
+/// preserving exact numeric precision via `Number::to_string()` -> `Decimal`.
+pub fn parse_chart_bars_json(
+    body: &str,
+    instrument: &InstrumentId,
+    interval_secs: i64,
+) -> Result<Vec<Bar>, VenueError> {
+    let result = chart_result(body)?;
+    let timestamps = result
+        .get("timestamp")
+        .and_then(Value::as_array)
+        .ok_or_else(|| VenueError::Parse("yahoo chart missing timestamp array".to_string()))?;
+    let quote = result
+        .pointer("/indicators/quote/0")
+        .ok_or_else(|| VenueError::Parse("yahoo chart missing indicators.quote[0]".to_string()))?;
+    let opens = quote
+        .get("open")
+        .and_then(Value::as_array)
+        .ok_or_else(|| VenueError::Parse("yahoo quote missing open".to_string()))?;
+    let highs = quote
+        .get("high")
+        .and_then(Value::as_array)
+        .ok_or_else(|| VenueError::Parse("yahoo quote missing high".to_string()))?;
+    let lows = quote
+        .get("low")
+        .and_then(Value::as_array)
+        .ok_or_else(|| VenueError::Parse("yahoo quote missing low".to_string()))?;
+    let closes = quote
+        .get("close")
+        .and_then(Value::as_array)
+        .ok_or_else(|| VenueError::Parse("yahoo quote missing close".to_string()))?;
+    let volumes = quote.get("volume").and_then(Value::as_array);
+
+    let span_ns = interval_secs.max(1).saturating_mul(1_000_000_000);
+    let mut bars = Vec::with_capacity(timestamps.len());
+    for (idx, ts_val) in timestamps.iter().enumerate() {
+        let Some(open_v) = opens.get(idx).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let Some(high_v) = highs.get(idx).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let Some(low_v) = lows.get(idx).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let Some(close_v) = closes.get(idx).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let ts_secs = ts_val
+            .as_i64()
+            .ok_or_else(|| VenueError::Parse(format!("yahoo timestamp[{idx}]")))?;
+        let open_ts_ns = ts_secs.saturating_mul(1_000_000_000);
+        let close_ts_ns = open_ts_ns.saturating_add(span_ns.saturating_sub(1));
+        let volume = volumes
+            .and_then(|arr| arr.get(idx))
+            .filter(|v| !v.is_null())
+            .map(|v| parse_decimal_value(v, "volume"))
+            .transpose()?
+            .unwrap_or(Decimal::ZERO);
+
+        let bar = Bar {
+            instrument: instrument.clone(),
+            open_ts_ns,
+            close_ts_ns,
+            open: parse_price_value(open_v, "open")?,
+            high: parse_price_value(high_v, "high")?,
+            low: parse_price_value(low_v, "low")?,
+            close: parse_price_value(close_v, "close")?,
+            volume,
+        };
+        bar.validate()
+            .map_err(|e| VenueError::Parse(format!("yahoo bar[{idx}] invariant: {e}")))?;
+        bars.push(bar);
+    }
+    Ok(bars)
+}
+
+fn interval_secs(interval: &str) -> i64 {
+    match interval {
+        "1m" => 60,
+        "5m" => 300,
+        "15m" => 900,
+        "60m" | "1h" => 3600,
+        _ => 86_400,
+    }
+}
+
+/// Keyless Yahoo Finance v8 chart feed with injectable base URL for testing.
+#[derive(Debug, Clone)]
+pub struct YahooFeed {
+    base_url: String,
+    client: Client,
+}
+
+impl YahooFeed {
+    /// Construct a Yahoo feed targeting [`DEFAULT_BASE_URL`].
+    pub fn new() -> Result<Self, VenueError> {
+        Self::with_base_url(DEFAULT_BASE_URL)
+    }
+
+    /// Construct a Yahoo feed targeting a custom base URL.
+    pub fn with_base_url(base_url: impl Into<String>) -> Result<Self, VenueError> {
+        let client = build_http_client(DEFAULT_TIMEOUT_SECS)?;
+        Ok(Self::with_client(base_url, client))
+    }
+
+    /// Construct a Yahoo feed with an explicit HTTP client and base URL.
+    #[must_use]
+    pub fn with_client(base_url: impl Into<String>, client: Client) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            client,
+        }
+    }
+
+    /// Configured REST base URL.
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+}
+
+#[async_trait]
+impl MarketFeed for YahooFeed {
+    fn id(&self) -> &str {
+        "yahoo"
+    }
+
+    async fn fetch_quote(&self, instrument: &InstrumentId) -> Result<Tick, VenueError> {
+        let sym = normalize_symbol(instrument);
+        let resp = self
+            .client
+            .get(format!("{}/v8/finance/chart/{sym}", self.base_url))
+            .query(&[("interval", "1d"), ("range", "1d")])
+            .send()
+            .await
+            .map_err(|e| map_reqwest_error(self.id(), e))?;
+        let body = read_checked_body(self.id(), resp).await?;
+        parse_chart_quote_json(&body, instrument)
+    }
+
+    async fn fetch_bars(
+        &self,
+        instrument: &InstrumentId,
+        resolution: &str,
+        limit: usize,
+    ) -> Result<Vec<Bar>, VenueError> {
+        let sym = normalize_symbol(instrument);
+        let (interval, range) = map_interval_and_range(resolution, limit)?;
+        let resp = self
+            .client
+            .get(format!("{}/v8/finance/chart/{sym}", self.base_url))
+            .query(&[("interval", interval), ("range", range)])
+            .send()
+            .await
+            .map_err(|e| map_reqwest_error(self.id(), e))?;
+        let body = read_checked_body(self.id(), resp).await?;
+        let mut bars = parse_chart_bars_json(&body, instrument, interval_secs(interval))?;
+        if limit > 0 && bars.len() > limit {
+            let drop_count = bars.len() - limit;
+            bars.drain(..drop_count);
+        }
+        Ok(bars)
+    }
+}
