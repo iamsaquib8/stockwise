@@ -16,10 +16,10 @@ pub struct Brokerage {
 }
 
 impl Brokerage {
-    /// Compute exact unrounded brokerage for `turnover`.
+    /// Compute exact unrounded brokerage for non-negative `turnover` (returns `0` if `turnover <= 0`).
     #[must_use]
     pub fn on(&self, turnover: Decimal) -> Decimal {
-        if turnover.is_zero() {
+        if turnover <= Decimal::ZERO {
             return Decimal::ZERO;
         }
         let pct_fee = self.pct.map(|p| turnover * p / dec!(100));
@@ -165,10 +165,11 @@ impl CostModel {
         }
     }
 
-    /// Compute exact unrounded itemized charges for an order `turnover`.
+    /// Compute exact unrounded itemized charges for an aggregated order `turnover`.
+    /// Returns zero charges when `turnover <= 0`.
     #[must_use]
     pub fn charges(&self, side: Side, turnover: Decimal) -> Charges {
-        if turnover.is_zero() {
+        if turnover <= Decimal::ZERO {
             return Charges::default();
         }
         let pct = |rate: Decimal| turnover * rate / dec!(100);
@@ -197,6 +198,10 @@ impl CostModel {
 
     /// Compute exact total fees in `currency`, rounded half-away-from-zero
     /// (`RoundingStrategy::MidpointAwayFromZero`) to `currency.minor_scale()`.
+    ///
+    /// Assumes an aggregated order fill (flat brokerage and DP charges apply once per call).
+    /// Returns zero scaled to `currency.minor_scale()` when `qty == 0`, `price <= 0`, or
+    /// `multiplier <= 0`.
     #[must_use]
     pub fn compute_fees(
         &self,
@@ -206,16 +211,34 @@ impl CostModel {
         multiplier: Decimal,
         currency: Currency,
     ) -> Money {
+        let scale = currency.minor_scale();
+        if qty.as_decimal().is_zero()
+            || price.as_decimal() <= Decimal::ZERO
+            || multiplier <= Decimal::ZERO
+        {
+            return Money::from_minor_i64(0, currency);
+        }
         let turnover = price.as_decimal() * qty.as_decimal().abs() * multiplier;
-        if turnover.is_zero() {
-            return Money::new(Decimal::ZERO, currency);
+        if turnover <= Decimal::ZERO {
+            return Money::from_minor_i64(0, currency);
         }
         let total = self.charges(side, turnover).total();
-        let scale = currency.minor_scale();
         let mut rounded =
             total.round_dp_with_strategy(scale, RoundingStrategy::MidpointAwayFromZero);
         rounded.rescale(scale);
         Money::new(rounded, currency)
+    }
+
+    /// Apply adverse slippage to `price` based on `side`, rejecting `slippage_bps >= 10_000`
+    /// on sell orders (which would produce a non-positive fill price).
+    pub fn try_fill_price(&self, side: Side, price: Price) -> Option<Price> {
+        let slip = self.slippage_bps.checked_div(dec!(10_000))?;
+        let factor = match side {
+            Side::Buy => Decimal::ONE.checked_add(slip)?,
+            Side::Sell => Decimal::ONE.checked_sub(slip)?,
+        };
+        let adjusted = price.as_decimal().checked_mul(factor)?;
+        Price::try_new(adjusted).ok()
     }
 
     /// Apply adverse slippage to `price` based on `side`.
@@ -390,5 +413,27 @@ mod tests {
             flat_model.compute_fees(Side::Buy, px, zero_qty, dec!(1), Currency::USD),
             Money::new(Decimal::ZERO, Currency::USD)
         );
+        // Zero fee preserves currency minor scale for display formatting.
+        assert_eq!(
+            flat_model
+                .compute_fees(Side::Buy, px, zero_qty, dec!(1), Currency::USD)
+                .amount
+                .scale(),
+            Currency::USD.minor_scale()
+        );
+        // Negative turnover / multiplier yield zero charges instead of negative fees.
+        assert_eq!(flat_only.on(dec!(-500)), Decimal::ZERO);
+        assert_eq!(del.charges(Side::Sell, dec!(-500)).total(), Decimal::ZERO);
+        assert_eq!(
+            del.compute_fees(Side::Sell, px, Qty::new(dec!(10)), dec!(-1), Currency::INR),
+            Money::from_minor_i64(0, Currency::INR)
+        );
+        // Extreme slippage on sell must be rejected by try_fill_price.
+        let extreme = CostModel {
+            slippage_bps: dec!(10_000),
+            ..CostModel::none()
+        };
+        assert!(extreme.try_fill_price(Side::Sell, px).is_none());
+        assert!(extreme.try_fill_price(Side::Buy, px).is_some());
     }
 }

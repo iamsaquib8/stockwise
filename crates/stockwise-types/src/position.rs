@@ -89,6 +89,7 @@ impl Position {
         }
 
         if opposing_abs.is_zero() {
+            self.lots.retain(|l| !l.qty.as_decimal().is_zero());
             let signed_qty = fill_abs
                 .checked_mul(fill_sign)
                 .ok_or(TypesError::ArithmeticOverflow)?;
@@ -210,11 +211,48 @@ impl Position {
         Ok(realized_delta)
     }
 
+    /// Fallible net signed open quantity across all open FIFO lots (`0` when flat).
+    pub fn checked_net_qty(&self) -> Result<Decimal, TypesError> {
+        self.lots.iter().try_fold(Decimal::ZERO, |acc, lot| {
+            acc.checked_add(lot.qty.as_decimal())
+                .ok_or(TypesError::ArithmeticOverflow)
+        })
+    }
+
     /// Net signed open quantity across all open FIFO lots (`0` when flat).
     pub fn net_qty(&self) -> Decimal {
         self.lots
             .iter()
             .fold(Decimal::ZERO, |acc, lot| acc + lot.qty.as_decimal())
+    }
+
+    /// Fallible quantity-weighted average entry `unit_cost` across open lots, or `Ok(None)` when flat.
+    pub fn checked_avg_unit_cost(&self) -> Result<Option<Decimal>, TypesError> {
+        if self.lots.is_empty() || self.checked_net_qty()?.is_zero() {
+            return Ok(None);
+        }
+        let mut total_abs_qty = Decimal::ZERO;
+        let mut weighted_cost = Decimal::ZERO;
+        for lot in &self.lots {
+            let abs_q = lot.qty.as_decimal().abs();
+            total_abs_qty = total_abs_qty
+                .checked_add(abs_q)
+                .ok_or(TypesError::ArithmeticOverflow)?;
+            let term = abs_q
+                .checked_mul(lot.unit_cost.as_decimal())
+                .ok_or(TypesError::ArithmeticOverflow)?;
+            weighted_cost = weighted_cost
+                .checked_add(term)
+                .ok_or(TypesError::ArithmeticOverflow)?;
+        }
+        if total_abs_qty.is_zero() {
+            Ok(None)
+        } else {
+            weighted_cost
+                .checked_div(total_abs_qty)
+                .map(Some)
+                .ok_or(TypesError::ArithmeticOverflow)
+        }
     }
 
     /// Quantity-weighted average entry `unit_cost` across open lots, or `None` when flat.
@@ -236,9 +274,37 @@ impl Position {
         }
     }
 
+    /// Fallible signed mark-to-market notional value (`net_qty * mark * multiplier`).
+    pub fn checked_market_value(&self, mark: Price) -> Result<Decimal, TypesError> {
+        self.checked_net_qty()?
+            .checked_mul(mark.as_decimal())
+            .and_then(|v| v.checked_mul(self.multiplier))
+            .ok_or(TypesError::ArithmeticOverflow)
+    }
+
     /// Signed mark-to-market notional value (`net_qty * mark * multiplier`).
     pub fn market_value(&self, mark: Price) -> Decimal {
         self.net_qty() * mark.as_decimal() * self.multiplier
+    }
+
+    /// Fallible net unrealized P&L at `mark` across all open lots, deducting unamortized `lot.fee`.
+    pub fn checked_unrealized_pnl(&self, mark: Price) -> Result<Decimal, TypesError> {
+        let mark_px = mark.as_decimal();
+        self.lots.iter().try_fold(Decimal::ZERO, |acc, lot| {
+            let diff = mark_px
+                .checked_sub(lot.unit_cost.as_decimal())
+                .ok_or(TypesError::ArithmeticOverflow)?;
+            let gross = lot
+                .qty
+                .as_decimal()
+                .checked_mul(diff)
+                .and_then(|v| v.checked_mul(self.multiplier))
+                .ok_or(TypesError::ArithmeticOverflow)?;
+            let net = gross
+                .checked_sub(lot.fee)
+                .ok_or(TypesError::ArithmeticOverflow)?;
+            acc.checked_add(net).ok_or(TypesError::ArithmeticOverflow)
+        })
     }
 
     /// Net unrealized P&L at `mark` across all open lots, deducting unamortized open `lot.fee`.
@@ -282,7 +348,7 @@ fn split_fee_minor(
         {
             break r;
         }
-        if scale <= currency_scale {
+        if scale == 0 {
             return Err(TypesError::ArithmeticOverflow);
         }
         scale -= 1;
@@ -659,5 +725,14 @@ mod tests {
         assert_eq!(ra + rb, dec!(-0.016));
         assert_eq!(ra, dec!(-0.016));
         assert_eq!(rb, dec!(0));
+    }
+
+    #[test]
+    fn split_fee_minor_supports_high_scale_currencies_without_false_overflow() {
+        let high_scale = Currency::try_new("TOK", 20).unwrap();
+        let (a, b) = split_fee_minor(dec!(0.10), high_scale, dec!(1), dec!(1)).unwrap();
+        assert_eq!(a + b, dec!(0.10));
+        assert_eq!(a, dec!(0.05));
+        assert_eq!(b, dec!(0.05));
     }
 }

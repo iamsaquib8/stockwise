@@ -200,6 +200,7 @@ impl Default for DisplayConfig {
 
 /// Fully validated declarative workspace configuration (`stockwise.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawWorkspaceConfig")]
 pub struct WorkspaceConfig {
     /// UI and quote polling interval in milliseconds (`> 0`).
     pub refresh_ms: u64,
@@ -239,10 +240,22 @@ impl Default for WorkspaceConfig {
     }
 }
 
+impl TryFrom<RawWorkspaceConfig> for WorkspaceConfig {
+    type Error = ConfigError;
+
+    fn try_from(raw: RawWorkspaceConfig) -> Result<Self, Self::Error> {
+        Self::from_raw(raw)
+    }
+}
+
 impl WorkspaceConfig {
     /// Parse and validate a declarative TOML configuration string.
     pub fn load_from_str(s: &str) -> Result<Self, ConfigError> {
         let raw: RawWorkspaceConfig = toml::from_str(s)?;
+        Self::from_raw(raw)
+    }
+
+    fn from_raw(raw: RawWorkspaceConfig) -> Result<Self, ConfigError> {
         let defaults = Self::default();
 
         let refresh_ms = raw.refresh_ms.unwrap_or(defaults.refresh_ms);
@@ -406,10 +419,13 @@ impl WorkspaceConfig {
 
     /// Load the first existing default config (`./stockwise.toml` or `~/.config/stockwise/config.toml`),
     /// returning safe paper defaults when neither exists.
+    /// Broken symlinks fail loudly with [`ConfigError::Io`] instead of falling back to defaults.
     pub fn load_default() -> Result<Self, ConfigError> {
         for path in Self::default_config_paths() {
-            if path.exists() {
-                return Self::load_from_path(&path);
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => return Self::load_from_path(&path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(ConfigError::Io(e)),
             }
         }
         Ok(Self::default())
@@ -793,5 +809,13 @@ max_daily_loss = "500.00"
         assert_eq!(cfg.risk.max_order_notional, dec!(5000.00));
         assert_eq!(cfg.risk.max_position_weight_pct, dec!(20.0));
         assert_eq!(cfg.risk.max_daily_loss, dec!(500.00));
+    }
+
+    #[test]
+    fn workspace_config_deserialize_enforces_invariants() {
+        let err = serde_json::from_str::<WorkspaceConfig>(r#"{"default_mode":"live"}"#);
+        assert!(err.is_err());
+        let err_unknown = serde_json::from_str::<WorkspaceConfig>(r#"{"unknown_key":123}"#);
+        assert!(err_unknown.is_err());
     }
 }

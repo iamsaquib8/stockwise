@@ -110,9 +110,19 @@ pub fn norm_ppf(p: f64) -> f64 {
         (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
             / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
     };
+    if !x.is_finite() || x.abs() > 37.0 {
+        return x;
+    }
     let e = norm_cdf(x) - p;
     let u = e * (2.0 * std::f64::consts::PI).sqrt() * (x * x / 2.0).exp();
-    x - u / (1.0 + x * u / 2.0)
+    if !u.is_finite() {
+        return x;
+    }
+    let denom = 1.0 + x * u / 2.0;
+    if !denom.is_finite() || denom == 0.0 {
+        return x;
+    }
+    x - u / denom
 }
 
 /// Expected maximum Sharpe ratio across `n_trials` unskilled trials with cross-trial standard
@@ -123,13 +133,15 @@ pub fn expected_max_sharpe(n_trials: usize, sr_std_across_trials: f64) -> f64 {
         return 0.0;
     }
     let n = n_trials as f64;
+    // Use normal symmetry `-norm_ppf(1/x)` to avoid precision loss in `1.0 - 1.0 / x` for large n.
     sr_std_across_trials
-        * ((1.0 - EULER_GAMMA) * norm_ppf(1.0 - 1.0 / n)
-            + EULER_GAMMA * norm_ppf(1.0 - 1.0 / (n * std::f64::consts::E)))
+        * ((1.0 - EULER_GAMMA) * -norm_ppf(1.0 / n)
+            + EULER_GAMMA * -norm_ppf(1.0 / (n * std::f64::consts::E)))
 }
 
 /// Probabilistic Sharpe Ratio: `P(true SR > benchmark_sr)`, clamped to `[0.0, 1.0]`.
 ///
+/// `kurt` is **raw Pearson kurtosis** (normal distribution = `3.0`, not excess kurtosis `0.0`).
 /// Returns `None` when `n_obs < 3`, inputs are non-finite, or the variance denominator is `<= 0`.
 #[must_use]
 pub fn probabilistic_sharpe(
@@ -161,6 +173,7 @@ pub fn probabilistic_sharpe(
 /// Deflated Sharpe Ratio: PSR against the expected maximum Sharpe across `n_trials` parameter
 /// sets with standard deviation `sr_std_across_trials`, clamped to `[0.0, 1.0]`.
 ///
+/// `kurt` is **raw Pearson kurtosis** (normal distribution = `3.0`, not excess kurtosis `0.0`).
 /// Returns `None` when `n_obs < 3`, `n_trials == 0`, `sr_std_across_trials < 0`, or inputs are
 /// non-finite / degenerate.
 #[must_use]
@@ -216,5 +229,14 @@ mod tests {
 
         // Degenerate kurtosis producing negative variance denominator returns None.
         assert_eq!(probabilistic_sharpe(1.0, 0.0, 100, 5.0, 0.0), None);
+    }
+
+    #[test]
+    fn norm_ppf_extreme_tail_and_large_n_trials_stay_finite() {
+        let extreme = norm_ppf(1e-310);
+        assert!(extreme.is_finite() && extreme < -30.0);
+
+        let sr0 = expected_max_sharpe(usize::MAX, 0.25);
+        assert!(sr0.is_finite() && sr0 > 0.0);
     }
 }

@@ -1,7 +1,7 @@
 {
-  description = "StockWise: stock market toolkit for your terminal (Indian NSE/BSE and US stocks)";
+  description = "StockWise: pure-Rust algorithmic trading engine, local market-data vault, live terminal & MCP server";
 
-  # nix run github:iamsaquib8/stockwise -- quote RELIANCE TCS
+  # nix run github:iamsaquib8/stockwise -- watch binance:BTCUSDT
   # nix profile install github:iamsaquib8/stockwise
   # nix develop          # shell with cargo, clippy, rustfmt and rust-analyzer
 
@@ -34,12 +34,6 @@
               ./Cargo.lock
               ./crates
               ./src
-              # Built-in backtest strategies, embedded with include_str!.
-              ./examples/strategies
-              # The `serve` web dashboard, embedded with include_str!.
-              ./web
-              # The scoring methodology the MCP server serves, embedded with include_str!.
-              ./docs/methodology.md
             ];
           };
           cargoLock.lockFile = ./Cargo.lock;

@@ -79,11 +79,19 @@ impl fmt::Debug for Secret {
     }
 }
 
-/// Returns `true` for a non-blank value that does not start with [`PLACEHOLDER_PREFIX`].
+/// Returns `true` for a non-blank value that does not start with [`PLACEHOLDER_PREFIX`]
+/// (ASCII case-insensitive).
 #[must_use]
 pub fn is_real(value: &str) -> bool {
     let trimmed = value.trim();
-    !trimmed.is_empty() && !trimmed.starts_with(PLACEHOLDER_PREFIX)
+    if trimmed.is_empty() {
+        return false;
+    }
+    let prefix = PLACEHOLDER_PREFIX.as_bytes();
+    !trimmed
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 /// Pluggable venue credential store (OS keyring in production, [`MemoryKeyring`] in tests).
@@ -167,10 +175,20 @@ impl SecretBackend for OsKeyring {
 }
 
 /// Self-contained in-memory secret store for tests and ephemeral sessions.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct MemoryKeyring {
     entries: Mutex<HashMap<String, String>>,
     fail_writes: bool,
+}
+
+impl fmt::Debug for MemoryKeyring {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = self.entries.lock().map(|m| m.len()).unwrap_or(0);
+        f.debug_struct("MemoryKeyring")
+            .field("entry_count", &count)
+            .field("fail_writes", &self.fail_writes)
+            .finish()
+    }
 }
 
 impl MemoryKeyring {
@@ -276,8 +294,18 @@ mod tests {
     }
 
     #[test]
+    fn memory_keyring_debug_is_redacted() {
+        let kr = MemoryKeyring::new();
+        kr.set("binance-main", "top-secret-token-xyz").unwrap();
+        let dbg = format!("{kr:?}");
+        assert!(!dbg.contains("top-secret-token-xyz"));
+        assert!(dbg.contains("entry_count: 1"));
+    }
+
+    #[test]
     fn is_real_trims_before_placeholder_check() {
         assert!(!is_real(" YOUR_KEY"));
+        assert!(!is_real("your_api_key"));
         assert!(!is_real("  "));
         assert!(is_real("  live_tok "));
         assert!(!is_real("YOUR_TOKEN"));

@@ -210,8 +210,23 @@ impl Money {
         })
     }
 
+    /// Fallible conversion to signed integer minor units (`i64`) at `self.currency.minor_scale()`,
+    /// rounding sub-minor fractions via banker's rounding (`MidpointNearestEven`).
+    /// Returns [`TypesError::ArithmeticOverflow`] when rescaling overflows or the result exceeds
+    /// `i64::MIN..=i64::MAX`.
+    pub fn try_to_minor_i64(&self) -> Result<i64, TypesError> {
+        let target_scale = self.currency.minor_scale();
+        let mut rounded = self.amount.round_dp(target_scale);
+        rounded.rescale(target_scale);
+        if rounded.scale() != target_scale {
+            return Err(TypesError::ArithmeticOverflow);
+        }
+        i64::try_from(rounded.mantissa()).map_err(|_| TypesError::ArithmeticOverflow)
+    }
+
     /// Convert to signed integer minor units (`i64`) at `self.currency.minor_scale()`,
     /// rounding sub-minor fractions via banker's rounding (`MidpointNearestEven`).
+    /// Saturates to `i64::MIN` / `i64::MAX` on overflow; prefer [`Self::try_to_minor_i64`].
     pub fn to_minor_i64(&self) -> i64 {
         let target_scale = self.currency.minor_scale();
         let mut rounded = self.amount.round_dp(target_scale);
@@ -679,5 +694,14 @@ mod tests {
 
         assert_eq!(Side::Buy.sign(), dec!(1));
         assert_eq!(Side::Sell.sign(), dec!(-1));
+    }
+
+    #[test]
+    fn try_to_minor_i64_rejects_high_scale_overflow() {
+        let wei = Currency::try_new("WEI", 18).unwrap();
+        let big = Money::new(dec!(10), wei);
+        assert_eq!(big.try_to_minor_i64(), Err(TypesError::ArithmeticOverflow));
+        let ok = Money::new(dec!(1), wei);
+        assert_eq!(ok.try_to_minor_i64().unwrap(), 1_000_000_000_000_000_000);
     }
 }

@@ -44,6 +44,12 @@ reviews:
     - path: "crates/stockwise-venues/**/*.rs"
       instructions: |
         - Verify bounded channels, explicit HTTP/WebSocket connect & read timeouts, exponential backoff reconnects, rate-limit handling, and zero secret leakage in URLs, error chains, or `Debug` logs.
+    - path: "crates/stockwise-mcp/**/*.rs"
+      instructions: |
+        - Verify atomic config writes, safe symlink handling, valid JSON/TOML escaping (no injection or silent table deletion), env override validation (`is_absolute()`), and non-advisory `SKILL.md` hygiene.
+    - path: "{.github/workflows/**,packaging/**,Dockerfile,.dockerignore,flake.nix}"
+      instructions: |
+        - Verify workflows, Dockerfiles, and packaging scripts reference only existing workspace crates, CLI subcommands, and files, and never silently pass zero-test filters.
     - path: "{tests/**,crates/**/tests/**}"
       instructions: |
         - Tests must be deterministic, offline (zero live network calls or real OS keyring mutation—use `MemoryKeyring` and scratch temp directories), and assert exact Decimal/minor-unit expectations.

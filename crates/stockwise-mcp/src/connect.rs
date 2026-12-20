@@ -81,19 +81,32 @@ pub struct ConnectReport {
     pub detail: String,
 }
 
+fn abs_env_dir(name: &str) -> Option<PathBuf> {
+    let raw = std::env::var_os(name)?;
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    path.is_absolute().then_some(path)
+}
+
 /// Enumerate all 14 supported MCP hosts rooted under `home`, honoring standard
-/// `CODEX_HOME`, `XDG_CONFIG_HOME`, and `APPDATA` overrides when set.
+/// `CODEX_HOME`, `XDG_CONFIG_HOME`, and `APPDATA` overrides when set to non-empty absolute paths.
 #[must_use]
 pub fn clients(home: &Path) -> Vec<Client> {
-    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
-    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
-    let codex_home = std::env::var_os("CODEX_HOME").map(PathBuf::from);
+    let appdata = abs_env_dir("APPDATA");
+    let xdg = abs_env_dir("XDG_CONFIG_HOME");
+    let codex_home = abs_env_dir("CODEX_HOME");
     clients_with_overrides(
         home,
         codex_home.as_deref(),
         xdg.as_deref(),
         appdata.as_deref(),
     )
+}
+
+fn non_empty_abs(path: Option<&Path>) -> Option<&Path> {
+    path.filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
 }
 
 fn clients_with_overrides(
@@ -105,10 +118,10 @@ fn clients_with_overrides(
     let mac = cfg!(target_os = "macos");
     let win = cfg!(windows);
     let app_support = home.join("Library").join("Application Support");
-    let appdata = appdata_override
+    let appdata = non_empty_abs(appdata_override)
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join("AppData").join("Roaming"));
-    let xdg = xdg_override
+    let xdg = non_empty_abs(xdg_override)
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".config"));
     let app = |name: &str| {
@@ -121,7 +134,7 @@ fn clients_with_overrides(
         }
     };
     let code_user = app("Code").join("User");
-    let codex_dir = codex_home
+    let codex_dir = non_empty_abs(codex_home)
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".codex"));
     vec![
@@ -316,6 +329,7 @@ pub fn merge_json(
     args: &[&str],
     remove: bool,
 ) -> Result<String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut root: Value = if text.trim().is_empty() {
         json!({})
     } else {
@@ -326,53 +340,218 @@ pub fn merge_json(
         .as_object_mut()
         .context("the config file is not a JSON object")?;
     let key = servers_key(format);
+    if remove {
+        if let Some(servers) = obj.get_mut(key) {
+            let servers = servers
+                .as_object_mut()
+                .with_context(|| format!("`{key}` is not a JSON object"))?;
+            servers.remove("stockwise");
+        }
+        return Ok(serde_json::to_string_pretty(&root)? + "\n");
+    }
     let servers = obj
         .entry(key.to_string())
         .or_insert_with(|| Value::Object(Map::new()));
     let servers = servers
         .as_object_mut()
         .with_context(|| format!("`{key}` is not a JSON object"))?;
-    if remove {
-        servers.remove("stockwise");
-    } else {
-        servers.insert("stockwise".into(), entry_json(format, command, args));
-    }
+    servers.insert("stockwise".into(), entry_json(format, command, args));
     Ok(serde_json::to_string_pretty(&root)? + "\n")
 }
 
+/// Returns `true` when `line` (outside any multiline string) is a `[mcp_servers.stockwise]`
+/// table header, accounting for surrounding whitespace, quoted key segments, and inline comments.
+fn is_stockwise_table_header(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix('[') else {
+        return false;
+    };
+    let Some((inner, tail)) = rest.split_once(']') else {
+        return false;
+    };
+    let tail = tail.trim();
+    if !tail.is_empty() && !tail.starts_with('#') {
+        return false;
+    }
+    // Reject array-of-tables `[[...]]`.
+    if inner.starts_with('[') {
+        return false;
+    }
+    let parts: Vec<&str> = inner
+        .split('.')
+        .map(|seg| seg.trim().trim_matches('"').trim_matches('\''))
+        .collect();
+    parts == ["mcp_servers", "stockwise"]
+}
+
+/// Track TOML triple-quoted multiline string delimiters (`"""` or `'''`) across a line.
+fn update_multiline_state(line: &str, in_delim: &mut Option<&'static str>) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match *in_delim {
+            Some(delim) => {
+                if delim == "\"\"\""
+                    && bytes[i] == b'\\'
+                    && matches!(bytes.get(i + 1), Some(b'\\' | b'"'))
+                {
+                    i += 2;
+                    continue;
+                }
+                if line[i..].starts_with(delim) {
+                    *in_delim = None;
+                    i += 3;
+                    continue;
+                }
+                i += line[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            None => {
+                if bytes[i] == b'#' {
+                    break;
+                }
+                if line[i..].starts_with("\"\"\"") {
+                    *in_delim = Some("\"\"\"");
+                    i += 3;
+                    continue;
+                }
+                if line[i..].starts_with("'''") {
+                    *in_delim = Some("'''");
+                    i += 3;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' && matches!(bytes.get(i + 1), Some(b'\\' | b'"')) {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        }
+                        i += line[i..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\'' {
+                            i += 1;
+                            break;
+                        }
+                        i += line[i..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    continue;
+                }
+                i += line[i..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+    }
+}
+
+/// Format a string as a valid TOML basic string, escaping all TOML special and control
+/// characters to prevent breakage and TOML injection.
+fn toml_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\u{08}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 || c == '\u{7F}' => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Merge (or remove) the `[mcp_servers.stockwise]` table in Codex's `config.toml`,
-/// preserving unrelated tables and comments verbatim.
-#[must_use]
-pub fn merge_toml(text: &str, command: &str, args: &[&str], remove: bool) -> String {
+/// preserving unrelated tables, `[mcp_servers.stockwise.*]` subtables, and comments verbatim.
+pub fn merge_toml(text: &str, command: &str, args: &[&str], remove: bool) -> Result<String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if !text.trim().is_empty() {
+        toml::from_str::<toml::Table>(text)
+            .context("existing Codex config.toml is not valid TOML")?;
+    }
     let header = "[mcp_servers.stockwise]";
     let mut out = String::new();
     let mut skipping = false;
+    let mut in_multiline: Option<&'static str> = None;
     for line in text.lines() {
+        let was_multiline = in_multiline.is_some();
         let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            skipping = trimmed == header || trimmed.starts_with("[mcp_servers.stockwise.");
+        if !was_multiline && trimmed.starts_with('[') {
+            skipping = is_stockwise_table_header(trimmed);
         }
+        update_multiline_state(line, &mut in_multiline);
         if !skipping {
             out.push_str(line);
             out.push('\n');
         }
     }
     if !remove {
-        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
         if !out.is_empty() && !out.ends_with("\n\n") {
             out.push('\n');
         }
         let escaped_args = args
             .iter()
-            .map(|a| format!("\"{}\"", esc(a)))
+            .map(|a| toml_string(a))
             .collect::<Vec<_>>()
             .join(", ");
         out.push_str(&format!(
-            "{header}\ncommand = \"{}\"\nargs = [{escaped_args}]\n",
-            esc(command),
+            "{header}\ncommand = {}\nargs = [{escaped_args}]\n",
+            toml_string(command),
         ));
     }
-    out
+    toml::from_str::<toml::Table>(&out)
+        .context("merged Codex config.toml failed TOML validation (check for conflicting dotted or inline keys)")?;
+    Ok(out)
+}
+
+fn write_file_atomic(target: &Path, content: &str) -> Result<()> {
+    use std::io::Write;
+    let parent = target
+        .parent()
+        .with_context(|| format!("target path {} has no parent directory", target.display()))?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("cannot create directory {}", parent.display()))?;
+    let existing_mode = std::fs::metadata(target).ok().map(|m| m.permissions());
+    let unique = format!(
+        ".{}.stockwise-{}.tmp",
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config"),
+        std::process::id()
+    );
+    let tmp = parent.join(unique);
+    let mut file = std::fs::File::create(&tmp)
+        .with_context(|| format!("cannot create temp file {}", tmp.display()))?;
+    if let Err(e) = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("cannot write temp file {}", tmp.display()));
+    }
+    drop(file);
+    if let Some(perms) = existing_mode {
+        let _ = std::fs::set_permissions(&tmp, perms);
+    }
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("cannot replace config {}", target.display()));
+    }
+    Ok(())
 }
 
 fn select_config_path(client: &Client) -> Result<&Path> {
@@ -394,18 +573,16 @@ fn backup_path_for(path: &Path) -> PathBuf {
 
 fn write_skill(skills_root: &Path) -> Result<PathBuf> {
     let path = skills_root.join("stockwise").join("SKILL.md");
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("cannot create skill directory {}", parent.display()))?;
-    }
-    std::fs::write(&path, SKILL)
-        .with_context(|| format!("cannot write skill file {}", path.display()))?;
+    write_file_atomic(&path, SKILL)?;
     Ok(path)
 }
 
 /// Register the `stockwise` MCP server (and optional `SKILL.md`) for `client`.
 pub fn register_client(client: &Client, bin_path: &Path) -> Result<ConnectReport> {
-    let command = bin_path.to_string_lossy().into_owned();
+    let command = bin_path
+        .to_str()
+        .with_context(|| format!("binary path is not valid UTF-8: {}", bin_path.display()))?
+        .to_string();
     let args = ["mcp"];
 
     if client.format == Format::Manual {
@@ -420,34 +597,51 @@ pub fn register_client(client: &Client, bin_path: &Path) -> Result<ConnectReport
     }
 
     if client.format == Format::ClaudeCli {
-        let skill_path = client.skills.as_deref().map(write_skill).transpose()?;
         let status = std::process::Command::new("claude")
             .args(["mcp", "add", "--scope", "user", "stockwise", "--"])
             .arg(&command)
             .args(args)
             .status();
-        return match status {
-            Ok(s) if s.success() => Ok(ConnectReport {
-                client: client.id.to_string(),
-                status: "connected".into(),
-                config_path: None,
-                backup_path: None,
-                skill_path,
-                detail: format!("registered via `claude mcp add`: {command} mcp"),
-            }),
+        match status {
+            Ok(s) if s.success() => {}
             Ok(s) => bail!("`claude mcp add` exited with status {s}"),
             Err(e) => bail!("cannot execute `claude` CLI: {e}"),
-        };
+        }
+        let skill_path = client.skills.as_deref().map(write_skill).transpose()?;
+        return Ok(ConnectReport {
+            client: client.id.to_string(),
+            status: "connected".into(),
+            config_path: None,
+            backup_path: None,
+            skill_path,
+            detail: format!("registered via `claude mcp add`: {command} mcp"),
+        });
     }
 
     let cfg_path = select_config_path(client)?.to_path_buf();
     let write_target = if cfg_path.is_symlink() {
-        std::fs::canonicalize(&cfg_path).unwrap_or_else(|_| cfg_path.clone())
+        std::fs::canonicalize(&cfg_path)
+            .with_context(|| format!("broken symlink config path {}", cfg_path.display()))?
     } else {
         cfg_path.clone()
     };
 
-    let existed = write_target.exists();
+    let existed = match std::fs::symlink_metadata(&write_target) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                bail!(
+                    "config target {} is not a regular file",
+                    write_target.display()
+                );
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("cannot stat config {}", write_target.display()));
+        }
+    };
     let existing = if existed {
         std::fs::read_to_string(&write_target)
             .with_context(|| format!("cannot read config {}", write_target.display()))?
@@ -456,7 +650,7 @@ pub fn register_client(client: &Client, bin_path: &Path) -> Result<ConnectReport
     };
 
     let updated = match client.format {
-        Format::CodexToml => merge_toml(&existing, &command, &args, false),
+        Format::CodexToml => merge_toml(&existing, &command, &args, false)?,
         fmt => merge_json(&existing, fmt, &command, &args, false)?,
     };
 
@@ -464,16 +658,14 @@ pub fn register_client(client: &Client, bin_path: &Path) -> Result<ConnectReport
     if updated != existing {
         if existed {
             let bak = backup_path_for(&write_target);
+            if std::fs::symlink_metadata(&bak).is_ok_and(|m| m.file_type().is_symlink()) {
+                bail!("refusing to overwrite symlink backup {}", bak.display());
+            }
             std::fs::copy(&write_target, &bak)
                 .with_context(|| format!("cannot write backup {}", bak.display()))?;
             backup_path = Some(bak);
         }
-        if let Some(parent) = write_target.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("cannot create directory {}", parent.display()))?;
-        }
-        std::fs::write(&write_target, &updated)
-            .with_context(|| format!("cannot write config {}", write_target.display()))?;
+        write_file_atomic(&write_target, &updated)?;
     }
 
     let skill_path = client.skills.as_deref().map(write_skill).transpose()?;
@@ -662,11 +854,46 @@ mod tests {
         assert_eq!(codex.marker.as_deref(), Some(custom.as_path()));
         assert_eq!(codex.paths, vec![custom.join("config.toml")]);
 
+        // Empty or relative overrides must fall back to home defaults.
+        for bad in [Path::new(""), Path::new("relative/dir")] {
+            let fallback = clients_with_overrides(&tmp.0, Some(bad), Some(bad), Some(bad));
+            let c = fallback.iter().find(|c| c.id == "codex").unwrap();
+            assert_eq!(c.marker.as_deref(), Some(tmp.0.join(".codex").as_path()));
+        }
+
         let default_list = clients_with_overrides(&tmp.0, None, None, None);
         let default_codex = default_list.iter().find(|c| c.id == "codex").unwrap();
         assert_eq!(
             default_codex.marker.as_deref(),
             Some(tmp.0.join(".codex").as_path())
         );
+    }
+
+    #[test]
+    fn merge_toml_handles_comments_multiline_subtables_and_escaping() {
+        let input = "desc = \"\"\"\n[mcp_servers.stockwise]\nkeep = true\n\"\"\"\n\n[mcp_servers.stockwise] # old comment\ncommand = \"old\"\nargs = []\n\n[mcp_servers.stockwise.env]\nFOO = \"bar\"\n";
+        let merged = merge_toml(input, "/tmp/bad\n\"path", &["mcp"], false).unwrap();
+        let doc: toml::Table = toml::from_str(&merged).unwrap();
+        assert!(
+            doc["desc"]
+                .as_str()
+                .unwrap()
+                .contains("[mcp_servers.stockwise]")
+        );
+        assert_eq!(
+            doc["mcp_servers"]["stockwise"]["command"].as_str(),
+            Some("/tmp/bad\n\"path")
+        );
+        assert_eq!(
+            doc["mcp_servers"]["stockwise"]["env"]["FOO"].as_str(),
+            Some("bar")
+        );
+    }
+
+    #[test]
+    fn merge_json_remove_does_not_insert_empty_object() {
+        let out = merge_json("{}", Format::Zed, "/bin/sw", &["mcp"], true).unwrap();
+        let doc: Value = serde_json::from_str(&out).unwrap();
+        assert!(doc.get("context_servers").is_none());
     }
 }

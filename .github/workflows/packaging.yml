@@ -1,8 +1,10 @@
 name: Packaging
 
-# Checks the package manifests, the .deb/.rpm, the PyPI wheel, the Android
-# (Termux) build, the Docker image and the Nix expressions when they, or the
-# crate files they build from, change. Releases use the same files.
+# Checks the package manifests, the .deb/.rpm, the Android (Termux) build,
+# the Docker image and the Nix expressions when they, or the crate files they
+# build from, change. Releases use the same files.
+# Note: packaging/nixpkgs/package.nix and packaging/termux/build.sh build the
+# currently released tag (v0.8.2) until v0.9.0 is tagged.
 on:
   pull_request:
     paths:
@@ -14,6 +16,8 @@ on:
       - "install.sh"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "crates/**"
+      - "src/**"
       - ".github/workflows/packaging.yml"
       - ".github/workflows/release.yml"
   workflow_dispatch:

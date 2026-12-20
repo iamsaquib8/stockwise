@@ -235,9 +235,12 @@ pub enum Command {
         /// Run against the simulated paper backplane (default).
         #[arg(long, conflicts_with = "live")]
         paper: bool,
-        /// Explicitly opt in to live execution (requires valid risk limits).
+        /// Explicitly opt in to live execution (requires `--yes-live` and valid risk limits).
         #[arg(long, conflicts_with = "paper")]
         live: bool,
+        /// Confirm live execution intent when `--live` is specified.
+        #[arg(long)]
+        yes_live: bool,
         /// Run without attaching the interactive terminal desk.
         #[arg(long)]
         headless: bool,
@@ -468,6 +471,10 @@ pub fn validate_order_preview(
     qty_raw: &str,
     limit_raw: Option<&str>,
 ) -> Result<OrderPreview> {
+    let side_norm = side.trim().to_ascii_lowercase();
+    if !matches!(side_norm.as_str(), "buy" | "sell") {
+        bail!("invalid order side `{side}`: expected `buy` or `sell`");
+    }
     let instrument: InstrumentId = symbol_raw
         .parse()
         .with_context(|| format!("invalid symbol `{symbol_raw}`"))?;
@@ -505,11 +512,16 @@ pub fn validate_order_preview(
         }
         Some(notional.to_string())
     } else {
-        None
+        // Without a live quote feed (Phase 2), market orders cannot prove compliance with
+        // max_order_notional. Require an explicit `--limit` price until live marks are wired.
+        bail!(
+            "market order preview requires `--limit` price to enforce max_order_notional ({}) before live feeds arrive in Phase 2",
+            cfg.risk.max_order_notional
+        );
     };
 
     Ok(OrderPreview {
-        side: side.to_ascii_lowercase(),
+        side: side_norm,
         symbol: instrument.to_string(),
         qty: qty.to_string(),
         limit: limit_price.map(|p| p.to_string()),
@@ -673,11 +685,17 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
                     format: export_fmt,
                     ..
                 } => {
+                    let fmt_norm = export_fmt.trim().to_ascii_lowercase();
+                    if !matches!(fmt_norm.as_str(), "csv" | "json") {
+                        bail!(
+                            "unsupported vault export format `{export_fmt}`: expected `csv` or `json`"
+                        );
+                    }
                     let id = symbol
                         .parse::<InstrumentId>()
                         .with_context(|| format!("invalid symbol `{symbol}`"))?;
                     (
-                        format!("vault export validated for {id} as {export_fmt}; Phase 2 pending"),
+                        format!("vault export validated for {id} as {fmt_norm}; Phase 2 pending"),
                         vec![id.to_string()],
                     )
                 }
@@ -723,14 +741,20 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
         Some(Command::Run {
             strategy,
             live,
+            yes_live,
             headless,
             ..
         }) => {
             cfg.risk
                 .validate()
                 .context("risk configuration is invalid")?;
-            if *live && cfg.risk.kill_switch_armed {
-                bail!("live run blocked: kill switch is armed in risk configuration");
+            if *live {
+                if !*yes_live {
+                    bail!("live run blocked: pass `--yes-live` to confirm live execution intent");
+                }
+                if cfg.risk.kill_switch_armed {
+                    bail!("live run blocked: kill switch is armed in risk configuration");
+                }
             }
             let mode = if *live { "live" } else { "paper" };
             let detail = format!(
@@ -844,14 +868,23 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
             }
         },
         Some(Command::Mcp { transport, port }) => {
-            if !matches!(transport.as_str(), "stdio" | "http") {
+            let transport_norm = transport.trim().to_ascii_lowercase();
+            if !matches!(transport_norm.as_str(), "stdio" | "http") {
                 bail!("unsupported MCP transport `{transport}`: expected `stdio` or `http`");
+            }
+            if transport_norm == "stdio" && port.is_some() {
+                bail!("`--port` is only valid with `--transport http`");
+            }
+            if *port == Some(0) {
+                bail!("`--port` must be in 1..=65535");
             }
             let detail = match port {
                 Some(p) => {
-                    format!("MCP server wired (transport={transport}, port={p}); Phase 5 pending")
+                    format!(
+                        "MCP server wired (transport={transport_norm}, port={p}); Phase 5 pending"
+                    )
                 }
-                None => format!("MCP server wired (transport={transport}); Phase 5 pending"),
+                None => format!("MCP server wired (transport={transport_norm}); Phase 5 pending"),
             };
             emit_status(
                 format,
@@ -911,10 +944,23 @@ fn ensure_known_venue(id: &str) -> Result<()> {
 }
 
 fn csv_escape(field: &str) -> String {
-    if field.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", field.replace('"', "\"\""))
+    // Mitigate spreadsheet formula injection for untrusted strings beginning with formula
+    // leaders while leaving plain numeric values (e.g. `-10.50`) untouched.
+    let needs_prefix = matches!(
+        field.as_bytes().first(),
+        Some(b'=' | b'+' | b'@' | b'\t' | b'\r')
+    ) || (field.starts_with('-') && Decimal::from_str(field).is_err());
+    let neutralized;
+    let cell = if needs_prefix {
+        neutralized = format!("'{field}");
+        neutralized.as_str()
     } else {
-        field.to_string()
+        field
+    };
+    if cell.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", cell.replace('"', "\"\""))
+    } else {
+        cell.to_string()
     }
 }
 
@@ -1225,6 +1271,16 @@ mod tests {
         cfg.risk.kill_switch_armed = true;
         let killed = validate_order_preview(&cfg, "buy", "AAPL", "1", Some("150.00"));
         assert!(killed.is_err());
+
+        // Invalid side and unbounded market order rejected
+        cfg.risk.kill_switch_armed = false;
+        assert!(validate_order_preview(&cfg, "short", "AAPL", "1", Some("150.00")).is_err());
+        assert!(validate_order_preview(&cfg, "buy", "AAPL", "1", None).is_err());
+
+        // Spreadsheet formula neutralization preserves negative decimals
+        assert_eq!(csv_escape("=SUM(A1:A2)"), "'=SUM(A1:A2)");
+        assert_eq!(csv_escape("-10.50"), "-10.50");
+        assert_eq!(csv_escape("-cmd"), "'-cmd");
     }
 
     #[test]

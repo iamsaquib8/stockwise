@@ -163,14 +163,22 @@ pub struct OrderBookL2 {
 }
 
 impl OrderBookL2 {
-    /// Highest bid price across `bids`, if non-empty.
+    /// Highest bid price across active (`qty > 0`) `bids`, if any.
     pub fn best_bid(&self) -> Option<Price> {
-        self.bids.iter().map(|level| level.price).max()
+        self.bids
+            .iter()
+            .filter(|level| level.qty.as_decimal() > Decimal::ZERO)
+            .map(|level| level.price)
+            .max()
     }
 
-    /// Lowest ask price across `asks`, if non-empty.
+    /// Lowest ask price across active (`qty > 0`) `asks`, if any.
     pub fn best_ask(&self) -> Option<Price> {
-        self.asks.iter().map(|level| level.price).min()
+        self.asks
+            .iter()
+            .filter(|level| level.qty.as_decimal() > Decimal::ZERO)
+            .map(|level| level.price)
+            .min()
     }
 
     /// Verify that all level prices are positive, all level quantities are non-negative,
@@ -423,5 +431,36 @@ mod tests {
         let json = serde_json::to_string(&evt).unwrap();
         let decoded: MarketEvent = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, evt);
+    }
+
+    #[test]
+    fn orderbook_ignores_zero_qty_tombstone_levels() {
+        let book = OrderBookL2 {
+            instrument: "BINANCE:BTCUSDT".parse().unwrap(),
+            ts_ns: 1,
+            bids: vec![
+                BookLevel {
+                    price: Price::try_new(dec!(105)).unwrap(),
+                    qty: Qty::new(dec!(0)),
+                },
+                BookLevel {
+                    price: Price::try_new(dec!(100)).unwrap(),
+                    qty: Qty::new(dec!(2)),
+                },
+            ],
+            asks: vec![
+                BookLevel {
+                    price: Price::try_new(dec!(99)).unwrap(),
+                    qty: Qty::new(dec!(0)),
+                },
+                BookLevel {
+                    price: Price::try_new(dec!(101)).unwrap(),
+                    qty: Qty::new(dec!(3)),
+                },
+            ],
+        };
+        assert_eq!(book.best_bid().map(|p| p.as_decimal()), Some(dec!(100)));
+        assert_eq!(book.best_ask().map(|p| p.as_decimal()), Some(dec!(101)));
+        assert!(book.validate_not_crossed().is_ok());
     }
 }

@@ -45,6 +45,10 @@ pub enum VaultError {
         /// Rejected scale value.
         scale: u8,
     },
+
+    /// Header buffer was shorter than [`SWV_HEADER_LEN`].
+    #[error("truncated SWV header: expected {SWV_HEADER_LEN} bytes, got {0}")]
+    Truncated(usize),
 }
 
 /// Fixed 32-byte little-endian header at the start of every `.swv` segment file.
@@ -96,6 +100,54 @@ impl SwvHeader {
             record_count,
             crc32,
         }
+    }
+
+    /// Validate header invariants (`magic == SWV_MAGIC`, scales `<= 28`).
+    pub fn validate(&self) -> Result<(), VaultError> {
+        if self.magic != SWV_MAGIC {
+            return Err(VaultError::InvalidMagic(self.magic));
+        }
+        if self.price_scale > 28 {
+            return Err(VaultError::InvalidScale {
+                field: "price_scale",
+                scale: self.price_scale,
+            });
+        }
+        if self.qty_scale > 28 {
+            return Err(VaultError::InvalidScale {
+                field: "qty_scale",
+                scale: self.qty_scale,
+            });
+        }
+        Ok(())
+    }
+
+    /// Construct and validate a new header stamped with [`SWV_MAGIC`].
+    pub fn try_new(
+        kind: SegmentKind,
+        price_scale: u8,
+        qty_scale: u8,
+        record_count: u64,
+        crc32: u32,
+    ) -> Result<Self, VaultError> {
+        let header = Self::new(kind, price_scale, qty_scale, record_count, crc32);
+        header.validate()?;
+        Ok(header)
+    }
+
+    /// Validate and encode this header into a 32-byte little-endian buffer.
+    pub fn try_encode(&self) -> Result<[u8; SWV_HEADER_LEN], VaultError> {
+        self.validate()?;
+        Ok(self.encode())
+    }
+
+    /// Decode and validate a header from an arbitrary byte slice.
+    pub fn decode_slice(bytes: &[u8]) -> Result<Self, VaultError> {
+        let arr: &[u8; SWV_HEADER_LEN] = bytes
+            .get(..SWV_HEADER_LEN)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(VaultError::Truncated(bytes.len()))?;
+        Self::decode(arr)
     }
 
     /// Encode this header into a 32-byte little-endian buffer.
@@ -233,5 +285,20 @@ mod tests {
         let decoded = SwvHeader::decode(&bytes).unwrap();
         assert_eq!(decoded.record_count, 10);
         assert_eq!(decoded.crc32, 123);
+    }
+
+    #[test]
+    fn swv_header_validates_try_new_and_decode_slice() {
+        assert!(matches!(
+            SwvHeader::try_new(SegmentKind::Ticks, 29, 0, 1, 0),
+            Err(VaultError::InvalidScale {
+                field: "price_scale",
+                scale: 29
+            })
+        ));
+        assert_eq!(
+            SwvHeader::decode_slice(&[0_u8; 10]),
+            Err(VaultError::Truncated(10))
+        );
     }
 }

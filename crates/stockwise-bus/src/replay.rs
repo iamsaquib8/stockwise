@@ -50,8 +50,33 @@ impl ReplayQueue {
     }
 
     /// Push a [`BusEvent`] scheduled at `ts_ns` using its natural [`BusEvent::priority`].
+    /// Prefer [`Self::try_push`] to handle sequence exhaustion explicitly.
     pub fn push(&mut self, ts_ns: i64, payload: BusEvent) -> MonotonicSeq {
         self.push_with_priority(ts_ns, payload.priority(), payload)
+    }
+
+    /// Fallible push using the event's natural [`BusEvent::priority`], returning
+    /// [`BusError::SequenceOverflow`] if the monotonic counter is exhausted.
+    pub fn try_push(&mut self, ts_ns: i64, payload: BusEvent) -> Result<MonotonicSeq, BusError> {
+        self.try_push_with_priority(ts_ns, payload.priority(), payload)
+    }
+
+    /// Fallible push with an explicit [`EventPriority`] override.
+    pub fn try_push_with_priority(
+        &mut self,
+        ts_ns: i64,
+        priority: EventPriority,
+        payload: BusEvent,
+    ) -> Result<MonotonicSeq, BusError> {
+        let next = self
+            .next_seq
+            .checked_add(1)
+            .ok_or(BusError::SequenceOverflow)?;
+        let seq = MonotonicSeq(self.next_seq);
+        self.next_seq = next;
+        self.heap
+            .push(HeapItem(EventEnvelope::new(seq, ts_ns, priority, payload)));
+        Ok(seq)
     }
 
     /// Push a [`BusEvent`] scheduled at `ts_ns` with an explicit [`EventPriority`] override.

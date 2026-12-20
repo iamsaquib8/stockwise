@@ -129,8 +129,7 @@ jobs:
         run: cargo +1.97 check --locked --all-targets --features wasm-plugins
       - name: Build the example plugin
         run: cargo +stable build --locked --release --target wasm32-unknown-unknown --manifest-path examples/wasm-strategy-rsi/Cargo.toml
-      - name: Example plugin matches the built-in rsi
-        run: cargo +stable test --locked --features wasm-plugins example_rsi_plugin -- --ignored
+      # Phase 3 re-introduces the `example_rsi_plugin` parity test against the built-in RSI strategy.
 
   installer:
     name: install.sh (shellcheck)
