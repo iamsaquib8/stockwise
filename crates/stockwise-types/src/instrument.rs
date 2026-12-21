@@ -38,6 +38,38 @@ impl InstrumentId {
         &self.symbol
     }
 
+    /// Return `true` when this instrument refers to an Indian (NSE/BSE) equity or benchmark index.
+    #[must_use]
+    pub fn is_indian_market(&self) -> bool {
+        let venue = self.venue();
+        let sym = self.symbol();
+        venue == "NSE"
+            || venue == "BSE"
+            || sym.ends_with(".NS")
+            || sym.ends_with(".BO")
+            || matches!(
+                sym,
+                "^NSEI" | "^NSEBANK" | "^BSESN" | "^CNXIT" | "^INDIAVIX"
+            )
+    }
+
+    /// Infer the natural quote/settlement currency from venue and symbol suffixes, falling back
+    /// to `fallback` for ambiguous bare tickers (e.g. `AUTO:AAPL`).
+    #[must_use]
+    pub fn infer_currency(&self, fallback: Currency) -> Currency {
+        let venue = self.venue();
+        let sym = self.symbol();
+        if venue == "BINANCE" || sym.ends_with("USDT") {
+            Currency::USDT
+        } else if venue == "COINBASE" || sym.ends_with("-USD") {
+            Currency::USD
+        } else if self.is_indian_market() {
+            Currency::INR
+        } else {
+            fallback
+        }
+    }
+
     fn validate_segment(segment: &str, raw: &str) -> Result<(), TypesError> {
         if segment.is_empty() || !segment.bytes().all(|b| b.is_ascii_graphic() && b != b':') {
             return Err(TypesError::InvalidInstrumentId(raw.to_string()));
@@ -259,5 +291,39 @@ mod tests {
             bad_lot.validate(),
             Err(TypesError::InvalidLotSize(dec!(-1)))
         );
+    }
+
+    #[test]
+    fn indian_market_and_currency_inference() {
+        for raw in [
+            "NSE:RELIANCE",
+            "BSE:TCS",
+            "RELIANCE.NS",
+            "500325.BO",
+            "^NSEI",
+            "^NSEBANK",
+            "^BSESN",
+        ] {
+            let id: InstrumentId = raw.parse().unwrap();
+            assert!(id.is_indian_market(), "{raw} should be Indian market");
+            assert_eq!(id.infer_currency(Currency::USD), Currency::INR, "{raw}");
+        }
+        assert_eq!(
+            "BINANCE:BTCUSDT"
+                .parse::<InstrumentId>()
+                .unwrap()
+                .infer_currency(Currency::INR),
+            Currency::USDT
+        );
+        assert_eq!(
+            "COINBASE:ETH-USD"
+                .parse::<InstrumentId>()
+                .unwrap()
+                .infer_currency(Currency::INR),
+            Currency::USD
+        );
+        let bare: InstrumentId = "AAPL".parse().unwrap();
+        assert!(!bare.is_indian_market());
+        assert_eq!(bare.infer_currency(Currency::USD), Currency::USD);
     }
 }

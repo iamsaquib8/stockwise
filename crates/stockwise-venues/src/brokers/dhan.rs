@@ -101,6 +101,7 @@ pub fn build_submit_body(client_id: &str, intent: &OrderIntent) -> Result<Value,
         ),
     };
 
+    let qty_int = super::checked_integer_qty("dhan", qty)?;
     Ok(json!({
         "dhanClientId": client_id,
         "correlationId": client_order_id,
@@ -110,7 +111,7 @@ pub fn build_submit_body(client_id: &str, intent: &OrderIntent) -> Result<Value,
         "orderType": ord_type,
         "validity": validity,
         "securityId": instrument.symbol(),
-        "quantity": qty.as_decimal().to_string(),
+        "quantity": qty_int.to_string(),
         "price": price,
         "triggerPrice": trigger,
     }))

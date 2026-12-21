@@ -100,11 +100,12 @@ pub fn build_submit_form(intent: &OrderIntent) -> Result<Vec<(String, String)>, 
             )));
         }
     };
+    let qty_int = super::checked_integer_qty("zerodha", qty)?;
     let mut fields = vec![
         ("exchange".to_string(), exchange.to_string()),
         ("tradingsymbol".to_string(), instrument.symbol().to_string()),
         ("transaction_type".to_string(), tx_type.to_string()),
-        ("quantity".to_string(), qty.as_decimal().to_string()),
+        ("quantity".to_string(), qty_int.to_string()),
         ("product".to_string(), "CNC".to_string()),
         ("validity".to_string(), validity.to_string()),
         ("tag".to_string(), truncate_tag(client_order_id)),

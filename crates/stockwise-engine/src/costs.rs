@@ -3,7 +3,7 @@
 use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
-use stockwise_types::{Currency, Money, Price, Qty, Side};
+use stockwise_types::{Currency, InstrumentId, Money, Price, Qty, Side};
 
 /// Brokerage per order: flat amount, percent of turnover, or the lower of both.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +147,27 @@ impl CostModel {
             name: "us-zero".into(),
             slippage_bps: dec!(5),
             ..Self::none()
+        }
+    }
+
+    /// Select the default statutory cost model for `instrument`:
+    /// - Crypto (`BINANCE:*`, `COINBASE:*`, `*USDT`, `*-USD`) -> `crypto_bps(10)`
+    /// - Indian equities/indices (`NSE:*`, `BSE:*`, `*.NS`, `*.BO`, `^NSEI`, `^BSESN`, ...) -> `in_delivery()`
+    /// - Everything else (US equities/ETFs) -> `us_zero()`
+    #[must_use]
+    pub fn for_instrument(instrument: &InstrumentId) -> Self {
+        let venue = instrument.venue();
+        let sym = instrument.symbol();
+        if venue == "BINANCE"
+            || venue == "COINBASE"
+            || sym.ends_with("USDT")
+            || sym.ends_with("-USD")
+        {
+            Self::crypto_bps(dec!(10))
+        } else if instrument.is_indian_market() {
+            Self::in_delivery()
+        } else {
+            Self::us_zero()
         }
     }
 
@@ -435,5 +456,29 @@ mod tests {
         };
         assert!(extreme.try_fill_price(Side::Sell, px).is_none());
         assert!(extreme.try_fill_price(Side::Buy, px).is_some());
+    }
+
+    #[test]
+    fn cost_model_for_instrument_selects_market_preset() {
+        assert_eq!(
+            CostModel::for_instrument(&"NSE:RELIANCE".parse().unwrap()).name,
+            "in-delivery"
+        );
+        assert_eq!(
+            CostModel::for_instrument(&"TCS.NS".parse().unwrap()).name,
+            "in-delivery"
+        );
+        assert_eq!(
+            CostModel::for_instrument(&"500325.BO".parse().unwrap()).name,
+            "in-delivery"
+        );
+        assert_eq!(
+            CostModel::for_instrument(&"BINANCE:BTCUSDT".parse().unwrap()).name,
+            "crypto-bps"
+        );
+        assert_eq!(
+            CostModel::for_instrument(&"AAPL".parse().unwrap()).name,
+            "us-zero"
+        );
     }
 }

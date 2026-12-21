@@ -729,6 +729,14 @@ mod tests {
                 "SKILL.md must not reference `{forbidden}`"
             );
         }
+        // Keep repo-root Agent Skill copy in sync with the embedded MCP skill.
+        let repo_skill_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../skills/stockwise/SKILL.md");
+        let repo_skill = std::fs::read_to_string(&repo_skill_path).unwrap();
+        assert_eq!(
+            repo_skill, SKILL,
+            "skills/stockwise/SKILL.md drifted from embedded SKILL.md"
+        );
     }
 
     #[test]

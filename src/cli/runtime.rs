@@ -114,6 +114,7 @@ fn default_symbols_or_fallback(symbols: &[String]) -> Vec<String> {
             "ETH-USD".into(),
             "AAPL".into(),
             "NVDA".into(),
+            "RELIANCE.NS".into(),
         ]
     } else {
         symbols.to_vec()
@@ -191,17 +192,7 @@ fn parse_date_ns(raw: &str, end_of_day: bool) -> Result<i64> {
 }
 
 fn cost_model_for(instrument: &InstrumentId) -> CostModel {
-    match route_venue(instrument) {
-        "binance" | "coinbase" => CostModel::crypto_bps(dec!(10)),
-        _ if instrument.symbol().ends_with(".NS")
-            || instrument.symbol().ends_with(".BO")
-            || instrument.venue() == "NSE"
-            || instrument.venue() == "BSE" =>
-        {
-            CostModel::in_delivery()
-        }
-        _ => CostModel::us_zero(),
-    }
+    CostModel::for_instrument(instrument)
 }
 
 fn paper_db_path() -> PathBuf {
@@ -631,16 +622,20 @@ pub async fn run_backtest(
         .into_iter()
         .filter(|id| seen.insert(id.clone()))
         .collect();
+    let base_currency = ids[0].infer_currency(cfg.currency);
     let base_cost_model = cost_model_for(&ids[0]);
     for id in &ids[1..] {
         let model = cost_model_for(id);
-        if model.name != base_cost_model.name {
+        let ccy = id.infer_currency(cfg.currency);
+        if model.name != base_cost_model.name || ccy != base_currency {
             bail!(
-                "cannot mix instruments with different cost models in one replay (`{}` uses `{}`, `{}` uses `{}`); run separate backtests per market",
+                "cannot mix instruments with different currencies or cost models in one replay (`{}` uses `{}`/{}, `{}` uses `{}`/{}); run separate backtests per market",
                 ids[0],
                 base_cost_model.name,
+                base_currency.code(),
                 id,
-                model.name
+                model.name,
+                ccy.code(),
             );
         }
     }
@@ -669,7 +664,7 @@ pub async fn run_backtest(
     // Merge all requested symbol streams deterministically by (open_ts_ns, instrument).
     events.sort_by_key(|e| (e.ts_ns(), e.instrument().to_string()));
     let replay_cfg = ReplayConfig {
-        initial_cash: Money::new(DEFAULT_PAPER_CASH, cfg.currency),
+        initial_cash: Money::new(DEFAULT_PAPER_CASH, base_currency),
         cost_model: base_cost_model,
         risk_limits: cfg.risk,
         allow_short: false,
@@ -786,12 +781,13 @@ pub async fn run_backtest(
         }
         OutputFormat::Human => {
             let r = &report.result;
+            let ccy = r.initial_cash.currency.code();
             println!(
                 "Backtest: {} on {} ({} bars)",
                 r.strategy, report.symbol, report.bars
             );
-            println!("  Initial Cash : {}", r.initial_cash.amount);
-            println!("  Final Equity : {}", r.final_equity);
+            println!("  Initial Cash : {} {ccy}", r.initial_cash.amount);
+            println!("  Final Equity : {} {ccy}", r.final_equity);
             println!("  Return       : {:.2}%", r.total_return_pct);
             println!("  Max Drawdown : {:.2}%", r.max_drawdown_pct);
             if let Some(s) = r.sharpe {
@@ -804,7 +800,7 @@ pub async fn run_backtest(
                 println!("  PSR          : {:.3}", p);
             }
             println!(
-                "  Trades       : {} (wins: {}, fees: {})",
+                "  Trades       : {} (wins: {}, fees: {} {ccy})",
                 r.trades, r.winning_trades, r.total_fees
             );
             if let Some(w) = &report.walk_forward {
@@ -895,14 +891,16 @@ pub async fn run_paper_order(
         tif: TimeInForce::Day,
     };
 
+    let currency = id.infer_currency(cfg.currency);
     let mut paper = open_paper_backplane(cfg.currency)?;
+    paper.ensure_currency_cash(Money::new(DEFAULT_PAPER_CASH, currency))?;
     let mut initial_marks = BTreeMap::new();
     initial_marks.insert(id.clone(), ref_price);
-    let marks = fetch_open_position_marks(&router, &paper, cfg.currency, &initial_marks).await?;
+    let marks = fetch_open_position_marks(&router, &paper, currency, &initial_marks).await?;
     let event = paper.execute_order_with_marks(
         &intent,
         ref_price,
-        cfg.currency,
+        currency,
         &cost_model_for(&id),
         &cfg.risk,
         &marks,
@@ -966,13 +964,14 @@ pub fn run_paper_status(
             }
             for f in &fills {
                 println!(
-                    "{} {:?} {} {} @ {} (fee {})",
+                    "{} {:?} {} {} @ {} (fee {} {})",
                     f.client_order_id,
                     f.side,
                     f.fill_qty.as_decimal(),
                     f.instrument,
                     f.fill_price,
-                    f.fee.amount
+                    f.fee.amount,
+                    f.fee.currency.code()
                 );
             }
         }
@@ -1147,24 +1146,27 @@ pub async fn run_live_or_paper(
                         other => other,
                     };
                     let ref_px = last_prices[id];
-                    let marks = match fetch_open_position_marks(
-                        &router,
-                        &paper,
-                        cfg.currency,
-                        &last_prices,
-                    )
-                    .await
+                    let order_ccy = id.infer_currency(cfg.currency);
+                    if let Err(e) =
+                        paper.ensure_currency_cash(Money::new(DEFAULT_PAPER_CASH, order_ccy))
                     {
-                        Ok(m) => m,
-                        Err(e) => {
-                            eprintln!("paper mark fetch error: {e}");
-                            continue;
-                        }
-                    };
+                        eprintln!("paper cash init error: {e}");
+                        continue;
+                    }
+                    let marks =
+                        match fetch_open_position_marks(&router, &paper, order_ccy, &last_prices)
+                            .await
+                        {
+                            Ok(m) => m,
+                            Err(e) => {
+                                eprintln!("paper mark fetch error: {e}");
+                                continue;
+                            }
+                        };
                     match paper.execute_order_with_marks(
                         &namespaced,
                         ref_px,
-                        cfg.currency,
+                        order_ccy,
                         &cost_model_for(id),
                         &cfg.risk,
                         &marks,

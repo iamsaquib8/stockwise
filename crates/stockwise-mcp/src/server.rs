@@ -18,7 +18,6 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use rmcp::{ErrorData, ServerHandler};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
-use rust_decimal_macros::dec;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -540,14 +539,6 @@ fn parse_export_kind(raw: &str) -> Result<SegmentKind, String> {
     }
 }
 
-fn default_cost_model(currency: Currency) -> CostModel {
-    match currency.code() {
-        "INR" => CostModel::in_delivery(),
-        "USDT" | "USDC" | "BTC" => CostModel::crypto_bps(dec!(10)),
-        _ => CostModel::us_zero(),
-    }
-}
-
 async fn resolve_reference_price(
     ctx: &McpContext,
     instrument: &InstrumentId,
@@ -985,9 +976,11 @@ fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Result<Valu
     let events: Vec<MarketEvent> = bars.into_iter().map(MarketEvent::Bar).collect();
     let mut strategy = resolve_strategy(strategy_spec, order_qty)
         .map_err(|e| format!("failed to resolve strategy `{strategy_spec}`: {e}"))?;
+    let currency = instrument.infer_currency(ctx.default_currency);
+    let cost_model = CostModel::for_instrument(&instrument);
     let cfg = ReplayConfig {
-        initial_cash: Money::new(initial_cash, ctx.default_currency),
-        cost_model: default_cost_model(ctx.default_currency),
+        initial_cash: Money::new(initial_cash, currency),
+        cost_model,
         risk_limits: ctx.risk_limits,
         allow_short: ctx.allow_short,
     };
@@ -1038,6 +1031,7 @@ fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Result<Valu
         "symbol": instrument.to_string(),
         "resolution": kind.as_str(),
         "bar_count": events.len(),
+        "currency": currency.code(),
         "initial_cash": result.initial_cash,
         "final_equity": result.final_equity.to_string(),
         "total_return_pct": result.total_return_pct,
@@ -1144,13 +1138,14 @@ async fn tool_preview_order(ctx: &McpContext, args: &Map<String, Value>) -> Resu
     let effective_px = limit.unwrap_or(ref_price);
     let notional = effective_px.as_decimal() * qty.as_decimal();
 
+    let currency = instrument.infer_currency(ctx.default_currency);
     let mut gate = RiskGate::new(ctx.risk_limits);
     let now_ns = WallClock::new().now_ns();
     let (allowed, reject_reason) = match gate.check_order(
         &intent,
         Some(ref_price),
         Decimal::ONE,
-        ctx.default_currency,
+        currency,
         &ledger,
         &marks,
         now_ns,
@@ -1170,7 +1165,7 @@ async fn tool_preview_order(ctx: &McpContext, args: &Map<String, Value>) -> Resu
         "order_type": order_type,
         "reference_price": ref_price.as_decimal().to_string(),
         "estimated_notional": notional.to_string(),
-        "currency": ctx.default_currency.code(),
+        "currency": currency.code(),
         "disclaimer": DISCLAIMER,
     }))
 }
@@ -1206,24 +1201,19 @@ async fn tool_place_paper_order(
         tif: TimeInForce::Gtc,
     };
 
+    let currency = instrument.infer_currency(ctx.default_currency);
     let mut paper = PaperBackplane::open(&ctx.paper_db_path)
         .map_err(|e| format!("failed to open paper ledger: {e}"))?;
-    let cost_model = default_cost_model(ctx.default_currency);
+    let cost_model = CostModel::for_instrument(&instrument);
     let event = paper
-        .execute_order(
-            &intent,
-            ref_price,
-            ctx.default_currency,
-            &cost_model,
-            &ctx.risk_limits,
-        )
+        .execute_order(&intent, ref_price, currency, &cost_model, &ctx.risk_limits)
         .map_err(|e| format!("paper order rejected: {e}"))?;
 
     Ok(json!({
         "paper_only": true,
         "client_order_id": client_order_id,
         "reference_price": ref_price.as_decimal().to_string(),
-        "currency": ctx.default_currency.code(),
+        "currency": currency.code(),
         "event": event,
         "disclaimer": DISCLAIMER,
     }))
@@ -1251,6 +1241,7 @@ fn tool_cancel_paper_order(ctx: &McpContext, args: &Map<String, Value>) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rust_decimal_macros::dec;
     use stockwise_types::Bar;
     use stockwise_venues::MemoryKeyring;
 
