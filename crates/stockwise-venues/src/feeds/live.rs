@@ -1,0 +1,653 @@
+//! One live feed: streamed ticks where a venue has a socket, polled quotes everywhere else.
+//!
+//! [`LiveFeed`] has two ways out, fed by the same ticks:
+//!
+//! - the event channel, in order, for a consumer that must see every tick;
+//! - [`LiveFeed::state`] / [`LiveFeed::latest`], for a screen that only draws the newest one.
+//!
+//! The channel is bounded. When it is full the newest tick is left out of it and counted in
+//! [`SymbolState::dropped`]; the state still shows that tick. A receiver that was dropped
+//! costs nothing.
+//!
+//! ```no_run
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! use std::sync::Arc;
+//! use stockwise_venues::{KeylessRouter, LiveConfig, LiveFeed};
+//!
+//! let ids = ["COINBASE:BTC-USD".parse()?, "AAPL".parse()?];
+//! let router = Arc::new(KeylessRouter::new()?);
+//! let (feed, mut events) = LiveFeed::start(&ids, router, LiveConfig::default());
+//! while let Some(event) = events.recv().await {
+//!     let id = event.instrument();
+//!     println!("{id}: {:?} {:?}", feed.state(id).map(|s| s.status), event);
+//! }
+//! # Ok(())
+//! # }
+//! ```
+
+use crate::feeds::route_venue;
+use crate::feeds::stream::{
+    BINANCE_WS_URL, COINBASE_WS_URL, QuoteStream, RECONNECT, Sink, StreamEvent,
+};
+use crate::traits::{MarketFeed, ReconnectPolicy, VenueError};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+use stockwise_types::{InstrumentId, MarketEvent, Price, Qty, Tick};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+
+/// Shortest polling interval; anything lower is raised to it.
+pub const MIN_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Shortest wait before a symbol with no answer is called stale.
+const MIN_STALE_AFTER: Duration = Duration::from_secs(10);
+
+/// Longest [`LiveFeed::settled`] waits for a first answer.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Settings for [`LiveFeed::start`].
+#[derive(Debug, Clone)]
+pub struct LiveConfig {
+    /// How often a symbol is polled while it is not streaming.
+    pub poll_interval: Duration,
+    /// Per-symbol intervals that replace [`Self::poll_interval`].
+    pub poll_overrides: BTreeMap<InstrumentId, Duration>,
+    /// Event channel size.
+    pub capacity: usize,
+    /// Binance stream endpoint.
+    pub binance_url: String,
+    /// Coinbase stream endpoint.
+    pub coinbase_url: String,
+    /// Socket backoff.
+    pub reconnect: ReconnectPolicy,
+}
+
+impl Default for LiveConfig {
+    fn default() -> Self {
+        Self {
+            poll_interval: Duration::from_secs(1),
+            poll_overrides: BTreeMap::new(),
+            capacity: 4096,
+            binance_url: BINANCE_WS_URL.to_string(),
+            coinbase_url: COINBASE_WS_URL.to_string(),
+            reconnect: RECONNECT,
+        }
+    }
+}
+
+/// Where a tick came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// A WebSocket message.
+    Stream,
+    /// A polled quote.
+    Poll,
+}
+
+/// How a symbol is being fed right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymbolStatus {
+    /// No answer yet.
+    Connecting,
+    /// A current quote is arriving on a socket.
+    Streaming,
+    /// Quotes are polled.
+    Polling,
+}
+
+/// Snapshot of one symbol.
+#[derive(Debug, Clone)]
+pub struct SymbolState {
+    /// The symbol.
+    pub instrument: InstrumentId,
+    /// Stream or poll.
+    pub status: SymbolStatus,
+    /// No answer for longer than three polling intervals (at least ten seconds).
+    pub stale: bool,
+    /// Why the last poll failed; cleared by the next tick.
+    pub error: Option<Arc<VenueError>>,
+    /// Newest tick, including unchanged repeats that were not put on the channel.
+    pub latest: Option<Tick>,
+    /// Streamed ticks put on the channel (or that would have been, with no receiver).
+    pub streamed: u64,
+    /// Polled ticks, counted the same way.
+    pub polled: u64,
+    /// Ticks left out because the channel was full.
+    pub dropped: u64,
+    /// Times the symbol went from answering to failing.
+    pub outages: u64,
+    /// Total time spent failing.
+    pub outage: Duration,
+    /// Why the socket is down, while it is; polls carry on meanwhile.
+    pub stream_error: Option<String>,
+    /// Times the socket went down or could not be opened. Failed retries are not counted again.
+    pub stream_drops: u64,
+    /// Total time the socket was down, so streamed ticks may be missing.
+    pub stream_down: Duration,
+}
+
+/// Values that make a tick new. The time is kept only where it is the venue's own.
+type Key = (Price, Qty, Option<Price>, Option<Price>, Option<i64>);
+
+#[derive(Debug, Default)]
+struct Entry {
+    latest: Option<Tick>,
+    sent: Option<(Key, Option<String>)>,
+    answered_at: Option<Instant>,
+    streamed_at: Option<Instant>,
+    failing_since: Option<Instant>,
+    error: Option<Arc<VenueError>>,
+    streamed: u64,
+    polled: u64,
+    dropped: u64,
+    outages: u64,
+    outage: Duration,
+    down_since: Option<Instant>,
+    stream_error: Option<String>,
+    stream_drops: u64,
+    stream_down: Duration,
+}
+
+impl Entry {
+    fn recovered(&mut self) {
+        if let Some(since) = self.failing_since.take() {
+            self.outage += since.elapsed();
+        }
+        self.error = None;
+    }
+}
+
+struct Hub {
+    events: mpsc::Sender<MarketEvent>,
+    stopped: AtomicBool,
+    entries: Mutex<BTreeMap<InstrumentId, Entry>>,
+}
+
+impl Hub {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<InstrumentId, Entry>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn on_stream(&self, event: StreamEvent) {
+        match event {
+            StreamEvent::Tick(tick, venue_time) => self.deliver(tick, venue_time, None),
+            StreamEvent::Up(id) => self.socket(&id, None),
+            StreamEvent::Down(id, error) => self.socket(&id, Some(error)),
+        }
+    }
+
+    fn socket(&self, instrument: &InstrumentId, error: Option<String>) {
+        let mut entries = self.lock();
+        let Some(entry) = entries.get_mut(instrument) else {
+            return;
+        };
+        if self.stopped.load(Ordering::Relaxed) {
+            return;
+        }
+        if error.is_some() {
+            if entry.down_since.is_none() {
+                entry.down_since = Some(Instant::now());
+                entry.stream_drops += 1;
+            }
+        } else if let Some(since) = entry.down_since.take() {
+            entry.stream_down += since.elapsed();
+        }
+        entry.stream_error = error;
+    }
+
+    /// Record a tick and put it on the channel unless nothing changed. `polled_at` is when
+    /// the poll that returned it began; `None` means it was streamed.
+    fn deliver(&self, tick: Tick, venue_time: Option<String>, polled_at: Option<Instant>) {
+        let mut entries = self.lock();
+        let Some(entry) = entries.get_mut(&tick.instrument) else {
+            return;
+        };
+        if self.stopped.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = Instant::now();
+        match polled_at {
+            None => entry.streamed_at = Some(now),
+            // A newer streamed quote arrived while this poll was in flight.
+            Some(began) if entry.streamed_at.is_some_and(|at| at >= began) => return,
+            Some(_) => {}
+        }
+        entry.answered_at = Some(now);
+        entry.recovered();
+        entry.latest = Some(tick.clone());
+
+        // Yahoo sends its market time; the crypto feeds stamp ticks on arrival.
+        let market_ts = (route_venue(&tick.instrument) == "yahoo").then_some(tick.ts_ns);
+        let key = (tick.last, tick.size, tick.bid, tick.ask, market_ts);
+        if let Some((sent, sent_time)) = &mut entry.sent
+            && *sent == key
+            && (venue_time.is_none() || sent_time.is_none() || *sent_time == venue_time)
+        {
+            if venue_time.is_some() {
+                *sent_time = venue_time;
+            }
+            return;
+        }
+        match self.events.try_send(MarketEvent::Tick(tick)) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {
+                entry.sent = Some((key, venue_time));
+                if polled_at.is_some() {
+                    entry.polled += 1;
+                } else {
+                    entry.streamed += 1;
+                }
+            }
+            // Not marked as sent, so a later identical quote still gets through.
+            Err(mpsc::error::TrySendError::Full(_)) => entry.dropped += 1,
+        }
+    }
+
+    fn fail(&self, instrument: &InstrumentId, error: VenueError, began: Instant) {
+        let mut entries = self.lock();
+        let Some(entry) = entries.get_mut(instrument) else {
+            return;
+        };
+        if self.stopped.load(Ordering::Relaxed) || entry.streamed_at.is_some_and(|at| at >= began) {
+            return;
+        }
+        if entry.failing_since.is_none() {
+            entry.failing_since = Some(Instant::now());
+            entry.outages += 1;
+        }
+        entry.error = Some(Arc::new(error));
+    }
+}
+
+async fn poll(
+    hub: Arc<Hub>,
+    stream: Arc<QuoteStream>,
+    feed: Arc<dyn MarketFeed>,
+    instrument: InstrumentId,
+    interval: Duration,
+) {
+    loop {
+        let mut wait = interval;
+        // The one place that decides between stream and poll: the stream answers only while
+        // its socket is open and the quote is current.
+        if stream.latest(&instrument).is_none() {
+            let began = Instant::now();
+            match feed.fetch_quote(&instrument).await {
+                Ok(tick) => hub.deliver(tick, None, Some(began)),
+                Err(err) => {
+                    if let VenueError::RateLimited { retry_after_ms, .. } = &err {
+                        let asked = retry_after_ms.map_or(MIN_STALE_AFTER, Duration::from_millis);
+                        wait = wait.max(asked);
+                    }
+                    hub.fail(&instrument, err, began);
+                }
+            }
+        }
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// A running feed. Dropping it stops the polls, closes the sockets and ends the channel.
+pub struct LiveFeed {
+    hub: Arc<Hub>,
+    stream: Arc<QuoteStream>,
+    instruments: Vec<(InstrumentId, Duration)>,
+    _polls: JoinSet<()>,
+}
+
+impl LiveFeed {
+    /// Start feeding `instruments`, polling `feed` for those that are not streaming.
+    /// Returns at once. Must be called inside a Tokio runtime.
+    #[must_use]
+    pub fn start(
+        instruments: &[InstrumentId],
+        feed: Arc<dyn MarketFeed>,
+        config: LiveConfig,
+    ) -> (Self, mpsc::Receiver<MarketEvent>) {
+        let (events, receiver) = mpsc::channel(config.capacity.max(1));
+        let mut unique: Vec<(InstrumentId, Duration)> = Vec::new();
+        for id in instruments {
+            if unique.iter().all(|(known, _)| known != id) {
+                let interval = config.poll_overrides.get(id).copied();
+                let interval = interval.unwrap_or(config.poll_interval);
+                unique.push((id.clone(), interval.max(MIN_POLL_INTERVAL)));
+            }
+        }
+        let hub = Arc::new(Hub {
+            events,
+            stopped: AtomicBool::new(false),
+            entries: Mutex::new(
+                unique
+                    .iter()
+                    .map(|(id, _)| (id.clone(), Entry::default()))
+                    .collect(),
+            ),
+        });
+        let sink: Sink = {
+            let hub = Arc::clone(&hub);
+            Arc::new(move |event| hub.on_stream(event))
+        };
+        let ids: Vec<InstrumentId> = unique.iter().map(|(id, _)| id.clone()).collect();
+        let stream = Arc::new(QuoteStream::start_sinking(
+            &ids,
+            &config.binance_url,
+            &config.coinbase_url,
+            config.reconnect,
+            Some(sink),
+        ));
+        let mut polls = JoinSet::new();
+        for (id, interval) in &unique {
+            polls.spawn(poll(
+                Arc::clone(&hub),
+                Arc::clone(&stream),
+                Arc::clone(&feed),
+                id.clone(),
+                *interval,
+            ));
+        }
+        (
+            Self {
+                hub,
+                stream,
+                instruments: unique,
+                _polls: polls,
+            },
+            receiver,
+        )
+    }
+
+    /// Current state of one symbol, or `None` if the feed was not started with it.
+    #[must_use]
+    pub fn state(&self, instrument: &InstrumentId) -> Option<SymbolState> {
+        let interval = self.instruments.iter().find(|(id, _)| id == instrument)?.1;
+        let streaming = self.stream.latest(instrument).is_some();
+        let entries = self.hub.lock();
+        let entry = entries.get(instrument)?;
+        let stale_after = (interval * 3).max(MIN_STALE_AFTER);
+        Some(SymbolState {
+            instrument: instrument.clone(),
+            status: match entry.latest {
+                _ if streaming => SymbolStatus::Streaming,
+                None if entry.error.is_none() => SymbolStatus::Connecting,
+                _ => SymbolStatus::Polling,
+            },
+            stale: entry
+                .answered_at
+                .is_some_and(|at| at.elapsed() > stale_after),
+            error: entry.error.clone(),
+            latest: entry.latest.clone(),
+            streamed: entry.streamed,
+            polled: entry.polled,
+            dropped: entry.dropped,
+            stream_error: entry.stream_error.clone(),
+            stream_drops: entry.stream_drops,
+            stream_down: entry.stream_down
+                + entry.down_since.map_or(Duration::ZERO, |at| at.elapsed()),
+            outages: entry.outages,
+            outage: entry.outage
+                + entry
+                    .failing_since
+                    .map_or(Duration::ZERO, |at| at.elapsed()),
+        })
+    }
+
+    /// Every symbol's state, in the order given to [`LiveFeed::start`].
+    #[must_use]
+    pub fn states(&self) -> Vec<SymbolState> {
+        self.instruments
+            .iter()
+            .filter_map(|(id, _)| self.state(id))
+            .collect()
+    }
+
+    /// Newest tick of one symbol.
+    #[must_use]
+    pub fn latest(&self, instrument: &InstrumentId) -> Option<Tick> {
+        self.hub.lock().get(instrument)?.latest.clone()
+    }
+
+    /// Wait until every symbol has a tick or an error.
+    pub async fn settled(&self) {
+        let began = Instant::now();
+        while began.elapsed() < SETTLE_TIMEOUT
+            && self
+                .hub
+                .lock()
+                .values()
+                .any(|e| e.latest.is_none() && e.error.is_none())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Put nothing more on the channel and freeze the counts, so that what is still queued
+    /// matches them.
+    pub fn stop(&self) {
+        // Under the lock, so no delivery is half done when this returns.
+        let _entries = self.hub.lock();
+        self.hub.stopped.store(true, Ordering::Relaxed);
+    }
+
+    /// Stream warnings raised since the last call.
+    #[must_use]
+    pub fn take_warnings(&self) -> Vec<String> {
+        self.stream.take_warnings()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use futures_util::{SinkExt, StreamExt};
+    use rust_decimal::Decimal;
+    use rust_decimal_macros::dec;
+    use std::sync::atomic::AtomicU32;
+    use stockwise_types::{Bar, SessionState};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::{WebSocketStream, accept_async};
+
+    const PRODUCT: &str = "BTC-USD";
+
+    /// Polled feed whose price is whatever the test last set; `0` makes it fail.
+    #[derive(Default)]
+    struct Fake {
+        price: AtomicU32,
+        calls: AtomicU32,
+    }
+
+    #[async_trait]
+    impl MarketFeed for Fake {
+        fn id(&self) -> &str {
+            "fake"
+        }
+
+        async fn fetch_quote(&self, instrument: &InstrumentId) -> Result<Tick, VenueError> {
+            let calls = self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.price.load(Ordering::SeqCst) {
+                0 => Err(VenueError::Http("down".to_string())),
+                price => Ok(tick(instrument, price, i64::from(calls) + 1)),
+            }
+        }
+
+        async fn fetch_bars(
+            &self,
+            _: &InstrumentId,
+            _: &str,
+            _: usize,
+        ) -> Result<Vec<Bar>, VenueError> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn tick(instrument: &InstrumentId, price: u32, ts_ns: i64) -> Tick {
+        let price = Price::from_mantissa(i64::from(price), 0).unwrap();
+        Tick {
+            instrument: instrument.clone(),
+            ts_ns,
+            last: price,
+            size: Qty::new(Decimal::ONE),
+            bid: Some(price),
+            ask: Some(price),
+            session: SessionState::Regular,
+        }
+    }
+
+    fn fake(price: u32) -> Arc<Fake> {
+        let fake = Fake::default();
+        fake.price.store(price, Ordering::SeqCst);
+        Arc::new(fake)
+    }
+
+    fn message(price: u32, second: u32) -> Message {
+        Message::text(format!(
+            r#"{{"type":"ticker","product_id":"{PRODUCT}","price":"{price}","best_bid":"{price}","best_ask":"{price}","last_size":"1","time":"2026-12-22T12:00:{second:02}Z"}}"#
+        ))
+    }
+
+    async fn server() -> (TcpListener, LiveConfig) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = LiveConfig {
+            poll_interval: Duration::ZERO,
+            coinbase_url: format!("ws://{}", listener.local_addr().unwrap()),
+            reconnect: ReconnectPolicy::new(10, 40, None),
+            ..LiveConfig::default()
+        };
+        (listener, config)
+    }
+
+    /// Accept one client, read its subscription and send the snapshot the worker skips.
+    async fn accept(listener: &TcpListener) -> WebSocketStream<TcpStream> {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(tcp).await.unwrap();
+        ws.next().await.unwrap().unwrap();
+        ws.send(message(1, 0)).await.unwrap();
+        ws
+    }
+
+    async fn next(events: &mut mpsc::Receiver<MarketEvent>) -> Tick {
+        match tokio::time::timeout(Duration::from_secs(5), events.recv()).await {
+            Ok(Some(MarketEvent::Tick(tick))) => tick,
+            other => panic!("expected a tick, got {other:?}"),
+        }
+    }
+
+    async fn until(mut check: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !check() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("condition not met in time");
+    }
+
+    fn btc() -> InstrumentId {
+        "COINBASE:BTC-USD".parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn streams_in_order_then_polls_through_a_drop_and_returns() {
+        let (listener, config) = server().await;
+        let polled = fake(50);
+        let (feed, mut events) = LiveFeed::start(&[btc()], polled.clone(), config);
+        assert_eq!(next(&mut events).await.last.as_decimal(), dec!(50));
+
+        let mut ws = accept(&listener).await;
+        for (price, second) in [(101, 1), (102, 2), (102, 2), (102, 3), (103, 4)] {
+            ws.send(message(price, second)).await.unwrap();
+        }
+        // The repeat at second 2 is left out; the same price at a new time is kept.
+        for price in [101, 102, 102, 103] {
+            assert_eq!(
+                next(&mut events).await.last.as_decimal(),
+                Decimal::from(price)
+            );
+        }
+        let state = feed.state(&btc()).unwrap();
+        assert_eq!(state.status, SymbolStatus::Streaming);
+        assert_eq!((state.streamed, state.polled), (4, 1));
+
+        polled.price.store(60, Ordering::SeqCst);
+        drop(ws);
+        assert_eq!(next(&mut events).await.last.as_decimal(), dec!(60));
+        let state = feed.state(&btc()).unwrap();
+        assert_eq!(state.status, SymbolStatus::Polling);
+        assert_eq!(state.stream_drops, 1);
+        assert!(state.stream_error.is_some() && state.error.is_none());
+
+        let mut ws = accept(&listener).await;
+        ws.send(message(104, 5)).await.unwrap();
+        assert_eq!(next(&mut events).await.last.as_decimal(), dec!(104));
+        let state = feed.state(&btc()).unwrap();
+        assert_eq!(state.status, SymbolStatus::Streaming);
+        assert_eq!((state.stream_drops, state.stream_error), (1, None));
+        assert!(state.stream_down > Duration::ZERO);
+
+        feed.stop();
+        ws.send(message(105, 6)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(events.try_recv().is_err(), "tick sent after stop");
+
+        drop(feed);
+        until(|| events.try_recv() == Err(mpsc::error::TryRecvError::Disconnected)).await;
+    }
+
+    #[tokio::test]
+    async fn unchanged_polls_are_sent_once_and_failures_are_counted() {
+        let polled = fake(7);
+        let id: InstrumentId = "BINANCE:BNBUSDT".parse().unwrap();
+        let config = LiveConfig {
+            poll_interval: Duration::ZERO,
+            binance_url: "ws://127.0.0.1:1".to_string(),
+            ..LiveConfig::default()
+        };
+        let (feed, mut events) = LiveFeed::start(std::slice::from_ref(&id), polled.clone(), config);
+        until(|| polled.calls.load(Ordering::SeqCst) >= 3).await;
+        next(&mut events).await;
+        assert!(events.try_recv().is_err(), "repeat quote sent twice");
+        // Repeats still move the shown timestamp.
+        assert!(feed.latest(&id).unwrap().ts_ns > 1);
+
+        polled.price.store(0, Ordering::SeqCst);
+        until(|| feed.state(&id).unwrap().error.is_some()).await;
+        polled.price.store(8, Ordering::SeqCst);
+        next(&mut events).await;
+        let state = feed.state(&id).unwrap();
+        assert!(state.error.is_none());
+        assert_eq!(state.outages, 1);
+        assert!(state.outage > Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn full_channel_drops_the_newest_and_redelivers_it_later() {
+        let polled = fake(1);
+        let id: InstrumentId = "AAPL".parse().unwrap();
+        let config = LiveConfig {
+            capacity: 1,
+            poll_interval: Duration::ZERO,
+            ..LiveConfig::default()
+        };
+        let (feed, mut events) = LiveFeed::start(std::slice::from_ref(&id), polled.clone(), config);
+        // Yahoo-routed ticks carry market time, so every poll here is new.
+        until(|| feed.state(&id).unwrap().dropped >= 2).await;
+        assert_eq!(events.len(), 1);
+        assert!(feed.latest(&id).unwrap().ts_ns >= 3);
+        assert_eq!(next(&mut events).await.ts_ns, 1);
+        assert!(next(&mut events).await.ts_ns > 1);
+    }
+
+    #[tokio::test]
+    async fn state_keeps_updating_without_a_receiver() {
+        let polled = fake(1);
+        let id: InstrumentId = "AAPL".parse().unwrap();
+        let (feed, events) =
+            LiveFeed::start(std::slice::from_ref(&id), polled, LiveConfig::default());
+        drop(events);
+        feed.settled().await;
+        until(|| feed.latest(&id).unwrap().ts_ns > 1).await;
+        assert_eq!(feed.state(&id).unwrap().dropped, 0);
+    }
+}

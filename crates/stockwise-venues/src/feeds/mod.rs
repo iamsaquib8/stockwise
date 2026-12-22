@@ -2,12 +2,14 @@
 
 pub mod binance;
 pub mod coinbase;
+pub mod live;
 pub mod router;
 pub mod stream;
 pub mod yahoo;
 
 pub use binance::BinanceFeed;
 pub use coinbase::CoinbaseFeed;
+pub use live::{LiveConfig, LiveFeed, MIN_POLL_INTERVAL, Source, SymbolState, SymbolStatus};
 pub use router::{
     KeylessRouter, ensure_bookable, ensure_supported, quote_currency_known, route_venue,
 };

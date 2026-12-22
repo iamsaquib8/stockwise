@@ -40,7 +40,7 @@ const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 
 /// Slower first retry than [`ReconnectPolicy::default`], to stay inside the venues'
 /// per-address connection limits.
-const RECONNECT: ReconnectPolicy = ReconnectPolicy::new(1_000, 30_000, None);
+pub(crate) const RECONNECT: ReconnectPolicy = ReconnectPolicy::new(1_000, 30_000, None);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamVenue {
@@ -125,6 +125,18 @@ impl StreamVenue {
     }
 }
 
+/// What [`QuoteStream::start_sinking`] reports, in arrival order.
+pub(crate) enum StreamEvent {
+    /// A quote, with the venue's own timestamp when the message carries one.
+    Tick(Tick, Option<String>),
+    /// The socket is connected and subscribed for this symbol.
+    Up(InstrumentId),
+    /// The socket for this symbol failed, or could not be opened.
+    Down(InstrumentId, String),
+}
+
+pub(crate) type Sink = Arc<dyn Fn(StreamEvent) + Send + Sync>;
+
 #[derive(Debug, Default)]
 struct Shared {
     quotes: BTreeMap<InstrumentId, (Instant, Tick)>,
@@ -158,6 +170,17 @@ impl QuoteStream {
         coinbase_url: &str,
         policy: ReconnectPolicy,
     ) -> Self {
+        Self::start_sinking(instruments, binance_url, coinbase_url, policy, None)
+    }
+
+    /// [`QuoteStream::start_with`] that also reports ticks and outages to `sink`.
+    pub(crate) fn start_sinking(
+        instruments: &[InstrumentId],
+        binance_url: &str,
+        coinbase_url: &str,
+        policy: ReconnectPolicy,
+        sink: Option<Sink>,
+    ) -> Self {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let mut tasks = JoinSet::new();
         for (venue, url) in [
@@ -177,6 +200,7 @@ impl QuoteStream {
                     targets,
                     shared: Arc::clone(&shared),
                     warned_message: false,
+                    sink: sink.clone(),
                 };
                 tasks.spawn(worker.run(policy));
             }
@@ -211,6 +235,7 @@ struct Worker {
     targets: Vec<(String, InstrumentId)>,
     shared: Arc<Mutex<Shared>>,
     warned_message: bool,
+    sink: Option<Sink>,
 }
 
 impl Worker {
@@ -225,6 +250,11 @@ impl Worker {
                 let mut shared = lock(&self.shared);
                 for (_, id) in &self.targets {
                     shared.quotes.remove(id);
+                }
+            }
+            if let Some(sink) = &self.sink {
+                for (_, id) in &self.targets {
+                    sink(StreamEvent::Down(id.clone(), err.to_string()));
                 }
             }
             // Connecting alone does not reset the backoff: a server that accepts and then
@@ -266,6 +296,11 @@ impl Worker {
                 Err(_) => return VenueError::Timeout(format!("{venue}: subscribe timed out")),
             }
         }
+        if let Some(sink) = &self.sink {
+            for (_, id) in &self.targets {
+                sink(StreamEvent::Up(id.clone()));
+            }
+        }
         let mut seen = BTreeSet::new();
         loop {
             let text = match timeout(IDLE_TIMEOUT, socket.next()).await {
@@ -297,12 +332,20 @@ impl Worker {
         if self.venue == StreamVenue::Coinbase && seen.insert(symbol.clone()) {
             return Ok(false);
         }
+        // Coinbase stamps each match; Binance book tickers carry no time.
+        let venue_time = self.sink.as_ref().and_then(|_| {
+            let msg: Value = serde_json::from_str(text).ok()?;
+            msg.get("time")?.as_str().map(str::to_string)
+        });
         let mut stored = false;
         for (_, id) in self.targets.iter().filter(|(s, _)| *s == symbol) {
             let tick = self.venue.parse_quote(text, id)?;
             lock(&self.shared)
                 .quotes
-                .insert(id.clone(), (Instant::now(), tick));
+                .insert(id.clone(), (Instant::now(), tick.clone()));
+            if let Some(sink) = &self.sink {
+                sink(StreamEvent::Tick(tick, venue_time.clone()));
+            }
             stored = true;
         }
         Ok(stored)
