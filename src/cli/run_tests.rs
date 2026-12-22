@@ -626,6 +626,8 @@ async fn a_strategy_cancels_and_amends_by_its_own_ids_also_after_a_restart() {
                     },
                 ),
                 (9, order("c", Side::Buy, 1, None)),
+                // More than is held: no short, as in a backtest.
+                (10, order("d", Side::Sell, 5, None)),
             ],
         })
     };
@@ -647,10 +649,18 @@ async fn a_strategy_cancels_and_amends_by_its_own_ids_also_after_a_restart() {
         .lock()
         .unwrap()
         .iter()
-        .filter(|h| h[..1] > *"8" || h.starts_with("10"))
+        .filter(|h| h.split(':').next().unwrap().parse::<usize>().unwrap() > 8)
         .cloned()
         .collect();
-    assert_eq!(live, ["9:b cancelled", "10:c accepted", "10:c filled"]);
+    assert_eq!(
+        live,
+        [
+            "9:b cancelled",
+            "10:c accepted",
+            "10:c filled",
+            "11:d rejected"
+        ]
+    );
     let open = db.open().open_orders().unwrap();
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].qty, Qty::new(dec!(2)));
@@ -683,8 +693,6 @@ async fn a_holding_without_a_price_blocks_entries_but_no_exit() {
         orders: vec![
             (6, order("in", Side::Buy, 1, None)),
             (6, order("out", Side::Sell, 1, None)),
-            // More than is held: no short, as in a backtest.
-            (8, order("short", Side::Sell, 5, None)),
         ],
     };
     let said = Session1::daily(&bars)
