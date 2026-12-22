@@ -197,8 +197,8 @@ async fn a_month_with_a_format_switch_a_holiday_and_a_bonus() {
     // 23 weekdays, less the holiday, plus the Saturday session.
     assert_eq!((synced.sessions, synced.bars), (23, 23));
     assert_eq!(
-        synced.bad_rows, 18,
-        "one broken row in each new-layout file"
+        synced.bad_rows, 0,
+        "a bad row of another share is not our concern"
     );
     let asked = |weekend: &str| {
         let name = weekend.replace('-', "");
@@ -333,6 +333,11 @@ async fn files_that_moved_are_an_error_not_a_long_holiday() {
 async fn a_whole_market_load_covers_every_share() {
     let vault = TempVault::new("market");
     let (client, exchange) = serve(Exchange::default()).await;
+    let (first, last) = (day("2024-07-08"), day("2024-07-12"));
+    let synced = sync(&client, &vault.1, Source::Nse, None, first, last)
+        .await
+        .unwrap();
+    assert_eq!((synced.bars, synced.bad_rows), (10, 5));
     let (from, to) = (Some("2024-07-08"), Some("2024-07-12"));
     pull_with(
         &client,

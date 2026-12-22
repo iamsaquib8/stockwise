@@ -383,7 +383,14 @@ impl Pass<'_> {
             }
         }
         self.report.sessions += 1;
-        self.report.bad_rows += parsed.bad_rows;
+        self.report.bad_rows += parsed
+            .bad_rows
+            .iter()
+            .filter(|name| {
+                self.wanted
+                    .is_none_or(|w| w.keys.iter().any(|k| k.eq_ignore_ascii_case(name)))
+            })
+            .count();
         self.prev = Some(
             parsed
                 .rows

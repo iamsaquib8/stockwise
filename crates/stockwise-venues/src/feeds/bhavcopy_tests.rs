@@ -82,8 +82,8 @@ fn reads_both_nse_layouts_and_keeps_only_shares() {
         (dec!(100), dec!(99.95), dec!(98.7))
     );
     assert_eq!(row.volume, dec!(2000));
-    assert_eq!(
-        parsed.bad_rows, 0,
+    assert!(
+        parsed.bad_rows.is_empty(),
         "some old files write the year with two digits"
     );
 
@@ -109,7 +109,10 @@ fn bad_rows_are_counted_and_a_changed_layout_is_an_error() {
          2026-12-21,2026-12-21,CM,BSE,STK,500003,I,O K,XT,X,1,1,1,1,1,1,5\n"
     );
     let parsed = parse_day(DayFile::BseShares, day(2026, 12, 21), text.as_bytes()).unwrap();
-    assert_eq!((parsed.rows.len(), parsed.bad_rows), (2, 1));
+    assert_eq!(
+        (parsed.rows.len(), parsed.bad_rows),
+        (2, vec!["HIGHLOW".to_string()])
+    );
     assert_eq!(parsed.rows[0].code, "500001");
     assert_eq!(parsed.rows[1].symbol, "OK");
     for body in [

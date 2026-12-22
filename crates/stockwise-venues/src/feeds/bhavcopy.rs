@@ -128,8 +128,8 @@ pub struct DayRow {
 pub struct ParsedDay {
     /// Shares (or indices), one row per symbol.
     pub rows: Vec<DayRow>,
-    /// Rows left out because a value was missing or impossible.
-    pub bad_rows: usize,
+    /// Names on the rows left out because a value was missing or impossible.
+    pub bad_rows: Vec<String>,
 }
 
 /// What a corporate action does to the price.
@@ -528,7 +528,7 @@ pub fn parse_day(file: DayFile, day: NaiveDate, body: &[u8]) -> Result<ParsedDay
             })
         };
         let Some(row) = read() else {
-            parsed.bad_rows += 1;
+            parsed.bad_rows.push(get(symbol).to_string());
             continue;
         };
         let seen = best.get(&row.symbol).map(|(rank, _)| *rank);
@@ -539,7 +539,7 @@ pub fn parse_day(file: DayFile, day: NaiveDate, body: &[u8]) -> Result<ParsedDay
     parsed.rows = best.into_values().map(|(_, row)| row).collect();
     parsed.rows.sort_by(|a, b| a.symbol.cmp(&b.symbol));
     // A changed layout would show up as rows that are all bad.
-    if parsed.rows.is_empty() || parsed.bad_rows > parsed.rows.len() {
+    if parsed.rows.is_empty() || parsed.bad_rows.len() > parsed.rows.len() {
         return Err(bad(file, day, "most rows cannot be read"));
     }
     Ok(parsed)
