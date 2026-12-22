@@ -271,11 +271,43 @@ async fn an_empty_action_list_is_replaced_by_the_one_before() {
     let (found, unlisted) = actions().unwrap();
     assert_eq!((found.len(), unlisted.len()), (1, 0));
     assert_eq!(found[0].ex_date, day(EX_DATE));
-    // With both gone, the user is told which day is not covered.
-    std::fs::remove_file(store.path(DayFile::NseActions, day("2024-07-12"))).unwrap();
+    // With no list near the day, the user is told that it is not covered.
+    for d in store.days(DayFile::NseActions).unwrap() {
+        std::fs::remove_file(store.path(DayFile::NseActions, d)).unwrap();
+    }
     let (found, unlisted) = actions().unwrap();
     assert!(found.is_empty());
-    assert_eq!(unlisted, [day(EX_DATE)]);
+    assert!(unlisted.contains(&day(EX_DATE)));
+}
+
+#[test]
+fn both_lists_around_an_ex_date_count_and_each_action_once() {
+    let vault = TempVault::new("lists");
+    let store = Store::new(&vault.1);
+    let days = ["2023-03-01", "2023-03-02", "2023-03-03"];
+    let found = |before: &[(&str, &str)], own: &[(&str, &str)]| {
+        for (d, rows) in days.iter().zip([&[], before, own]) {
+            let mut text = "SERIES,SYMBOL,EX_DT,PURPOSE\n".to_string();
+            for (ex, purpose) in rows {
+                text.push_str(&format!("EQ,ACME,{ex}/03/2023,{purpose}\n"));
+            }
+            let path = store.path(DayFile::NseActions, day(d));
+            store.write(&path, text.as_bytes()).unwrap();
+            store
+                .write(&store.path(DayFile::NseShares, day(d)), b"")
+                .unwrap();
+        }
+        let (found, unlisted) =
+            stored_actions(&store, "ACME", day("2023-03-01"), day("2023-03-03")).unwrap();
+        assert!(unlisted.is_empty());
+        found.len()
+    };
+    let (bonus, split) = (("03", "BONUS 1:1"), ("03", "FVSPLT FRM RS 2 TO RE 1"));
+    assert_eq!(found(&[bonus], &[bonus]), 1);
+    assert_eq!(found(&[bonus], &[]), 1, "left out on the ex-date");
+    assert_eq!(found(&[], &[bonus]), 1, "announced late");
+    assert_eq!(found(&[bonus, split], &[]), 2, "same ratio, two actions");
+    assert_eq!(found(&[bonus], &[("10", "BONUS 1:1")]), 0, "postponed");
 }
 
 #[tokio::test]
@@ -430,6 +462,7 @@ fn ratios_compound_and_unreadable_actions_change_nothing() {
     let action = |d: &str, effect| CorporateAction {
         symbol: "ACME".into(),
         ex_date: day(d),
+        kind: "split",
         effect,
     };
     let ratio = |num, den| ActionEffect::Factor { num, den };

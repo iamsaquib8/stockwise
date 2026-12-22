@@ -156,6 +156,10 @@ fn damaged_archives_are_refused() {
 
 #[test]
 fn purposes_become_exact_ratios() {
+    let effects = |text| -> Vec<ActionEffect> {
+        let found = super::effects(text).into_iter();
+        found.map(|(_, effect)| effect).collect()
+    };
     let factor = |num, den| vec![ActionEffect::Factor { num, den }];
     for (text, want) in [
         ("BONUS 1:1", factor(dec!(1), dec!(2))),

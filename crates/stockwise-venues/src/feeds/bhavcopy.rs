@@ -153,6 +153,9 @@ pub struct CorporateAction {
     pub symbol: String,
     /// First day the share trades without the entitlement.
     pub ex_date: NaiveDate,
+    /// `bonus`, `split` or `other`: a bonus of 1:1 and a split of 2 to 1 on one day are two
+    /// actions, although their ratios are the same.
+    pub kind: &'static str,
     /// What it does to the price.
     pub effect: ActionEffect,
 }
@@ -569,10 +572,11 @@ pub fn parse_actions(body: &[u8]) -> Result<Vec<CorporateAction>, VenueError> {
         let Ok(ex_date) = NaiveDate::parse_from_str(get(ex_date), "%d/%m/%Y") else {
             continue;
         };
-        for effect in effects(get(purpose)) {
+        for (kind, effect) in effects(get(purpose)) {
             let action = CorporateAction {
                 symbol: get(symbol).to_string(),
                 ex_date,
+                kind,
                 effect,
             };
             if !actions.contains(&action) {
@@ -598,7 +602,7 @@ fn leading_number(text: &str) -> Option<(Decimal, &str)> {
 }
 
 /// What a purpose such as `BONUS 1:1` or `FVSPLT FRM RS 10 TO RE 1` does to the price.
-fn effects(purpose: &str) -> Vec<ActionEffect> {
+fn effects(purpose: &str) -> Vec<(&'static str, ActionEffect)> {
     let text = purpose.to_ascii_uppercase();
     // The text may have been cut inside its last number.
     let cut = |rest: &str| rest.is_empty() && text.len() >= PURPOSE_LEN;
@@ -617,7 +621,7 @@ fn effects(purpose: &str) -> Vec<ActionEffect> {
                 den: new + held,
             })
         };
-        found.push(ratio().unwrap_or_else(unknown));
+        found.push(("bonus", ratio().unwrap_or_else(unknown)));
     }
     if let Some(at) = ["SPLT", "SPLIT", "SUB-DIV", "CNSLDATN", "CONSOL"]
         .iter()
@@ -637,7 +641,7 @@ fn effects(purpose: &str) -> Vec<ActionEffect> {
                 !cut(rest) || (new < old && new * Decimal::TEN >= old && (old % new).is_zero());
             (sure && new != old).then_some(ActionEffect::Factor { num: new, den: old })
         };
-        found.push(ratio().unwrap_or_else(unknown));
+        found.push(("split", ratio().unwrap_or_else(unknown)));
     }
     if found.is_empty()
         && [
@@ -653,7 +657,7 @@ fn effects(purpose: &str) -> Vec<ActionEffect> {
         .iter()
         .any(|word| text.contains(word))
     {
-        found.push(unknown());
+        found.push(("other", unknown()));
     }
     found
 }

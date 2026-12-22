@@ -348,7 +348,7 @@ impl Pass<'_> {
             return Ok(true);
         }
         // NSE has published bundles with an empty list. Ask twice, in case the download was
-        // damaged, then go on without; the list of the session before stands in for it.
+        // damaged, then go on without; the lists before announce the day as well.
         let mut answer = self.client.fetch(file, day).await;
         if matches!(answer, Err(VenueError::Parse(_))) {
             answer = self.client.fetch(file, day).await;
@@ -589,31 +589,50 @@ fn stored_actions(
     let start = sessions.partition_point(|d| *d <= first);
     let mut before = first;
     let (mut actions, mut unlisted) = (Vec::new(), Vec::new());
-    for (at, &day) in sessions.iter().enumerate().skip(start) {
+    for &day in &sessions[start..] {
         if day > last {
             break;
         }
-        // The list of the ex-date itself counts, because earlier ones may have been revised.
-        // Without one, the list of the session before already announces the day.
-        let list = [Some(day), at.checked_sub(1).map(|i| sessions[i])]
-            .into_iter()
-            .flatten()
-            .find(|d| lists.contains(d));
-        let Some(list) = list else {
+        // For long stretches the list of the ex-date itself has left out that day's actions,
+        // while the one before announced them, so both count.
+        let earlier = lists
+            .range(..day)
+            .next_back()
+            .filter(|d| **d + Days::new(7) >= day);
+        let own = lists.get(&day);
+        if own.is_none() && earlier.is_none() {
             unlisted.push(day);
-            before = day;
-            continue;
-        };
-        if let Stored::File(body) = store.read(DayFile::NseActions, list)?
-            && String::from_utf8_lossy(&body).contains(&needle)
-        {
-            // An ex-date on which the market turned out to be closed goes to the next session.
-            actions.extend(
-                parse_actions(&body)?
-                    .into_iter()
-                    .filter(|a| a.symbol == symbol && a.ex_date > before && a.ex_date <= day),
-            );
         }
+        let read = |list: Option<&NaiveDate>| -> Result<Vec<CorporateAction>> {
+            let Some(list) = list else {
+                return Ok(Vec::new());
+            };
+            let Stored::File(body) = store.read(DayFile::NseActions, *list)? else {
+                return Ok(Vec::new());
+            };
+            if !String::from_utf8_lossy(&body).contains(&needle) {
+                return Ok(Vec::new());
+            }
+            let mut found = parse_actions(&body)?;
+            found.retain(|a| a.symbol == symbol);
+            Ok(found)
+        };
+        let own = read(own)?;
+        let same =
+            |a: &CorporateAction, b: &CorporateAction| (a.kind, &a.effect) == (b.kind, &b.effect);
+        // An ex-date on which the market turned out to be closed goes to the next session.
+        let due = |a: &CorporateAction| a.ex_date > before && a.ex_date <= day;
+        let mut today: Vec<CorporateAction> = own.iter().filter(|a| due(a)).cloned().collect();
+        for action in read(earlier)?.into_iter().filter(due) {
+            // Listed again, for the same day or because it was postponed.
+            if !own
+                .iter()
+                .any(|a| same(a, &action) && a.ex_date >= action.ex_date)
+            {
+                today.push(action);
+            }
+        }
+        actions.extend(today);
         before = day;
     }
     Ok((actions, unlisted))
