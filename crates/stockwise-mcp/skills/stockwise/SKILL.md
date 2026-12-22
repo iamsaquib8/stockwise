@@ -58,7 +58,7 @@ backtests per market (e.g., `--symbols RELIANCE.NS,TCS.NS` together works cleanl
 
 1. `stockwise` (`stockwise tui` / `stockwise -w BINANCE:BTCUSDT,AAPL,RELIANCE.NS`) — live tabbed `ratatui` desk (Watchlist, OHLC + indicators, L2 depth, Execution monitor, paper order modal, `!` kill switch).
 2. `stockwise watch [SYMBOLS...]` — one-shot or streaming quotes (`--stream`, `--json`, `--csv`). Default basket includes crypto, US, and India (`RELIANCE.NS`).
-3. `stockwise statusbar [SYMBOLS...]` — cached 5s low-latency quote snippet for status bars.
+3. `stockwise statusbar -w AAPL,BTC-USD [--format tmux|waybar|sketchybar|starship] [--pct-only]` — cached quote snippet with the change since the previous close.
 4. `stockwise vault <pull|record|ls|verify|export>` — manage local `.swv` historical and recorded datasets.
 5. `stockwise backtest <STRATEGY> [--symbols ...] [--walkforward] [--cpcv] [--monte-carlo N] [--json|--csv]` — deterministic replay from `stockwise-vault` (auto-fetches 500 daily bars if empty). Built-in strategies: `sma-cross`, `rsi-reversion`, `breakout`, or a TOML strategy file.
 6. `stockwise run <STRATEGY> [--symbols ...] [--paper | --live] [--headless]` — run strategies against live feeds (`--paper` is always default; `--live` requires `--yes-live`).

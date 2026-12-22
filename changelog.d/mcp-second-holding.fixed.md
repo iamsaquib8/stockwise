@@ -1,0 +1,1 @@
+- MCP `place_paper_order` no longer fails when you hold another position in the same currency.

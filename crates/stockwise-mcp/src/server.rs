@@ -31,8 +31,8 @@ use stockwise_engine::{
     monte_carlo_bootstrap, resolve_strategy, run_replay, run_walk_forward,
 };
 use stockwise_types::{
-    Currency, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price, Qty, RiskLimits,
-    Side, TimeInForce,
+    Currency, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Position, Price, Qty,
+    RiskLimits, Side, TimeInForce,
 };
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::{
@@ -606,6 +606,14 @@ fn order_cost_model(
     CostModel::for_order(instrument, intraday).ok_or_else(|| {
         format!("`intraday` applies only to Indian (NSE/BSE) symbols, got {instrument}")
     })
+}
+
+/// Value holdings at their latest cost: these tools quote only the instrument being ordered.
+fn cost_marks(positions: &[Position]) -> BTreeMap<InstrumentId, Price> {
+    positions
+        .iter()
+        .filter_map(|p| Some((p.instrument.clone(), p.lots.last()?.unit_cost)))
+        .collect()
 }
 
 fn next_order_id() -> String {
@@ -1184,10 +1192,8 @@ async fn tool_preview_order(ctx: &McpContext, args: &Map<String, Value>) -> Resu
             }
         }
         if let Ok(positions) = paper.positions() {
+            marks = cost_marks(&positions);
             for pos in positions {
-                if let Some(last_lot) = pos.lots.last() {
-                    marks.insert(pos.instrument.clone(), last_lot.unit_cost);
-                }
                 ledger.positions.insert(pos.instrument.clone(), pos);
             }
         }
@@ -1275,8 +1281,20 @@ async fn tool_place_paper_order(
     let currency = instrument.infer_currency(ctx.default_currency);
     let mut paper = PaperBackplane::open(&ctx.paper_db_path)
         .map_err(|e| format!("failed to open paper ledger: {e}"))?;
+    let mut marks = paper
+        .positions()
+        .map(|held| cost_marks(&held))
+        .map_err(|e| format!("failed to read paper ledger: {e}"))?;
+    marks.insert(instrument.clone(), ref_price);
     let event = paper
-        .execute_order(&intent, ref_price, currency, &cost_model, &ctx.risk_limits)
+        .execute_order_with_marks(
+            &intent,
+            ref_price,
+            currency,
+            &cost_model,
+            &ctx.risk_limits,
+            &marks,
+        )
         .map_err(|e| format!("paper order rejected: {e}"))?;
 
     Ok(json!({
@@ -1723,6 +1741,29 @@ mod tests {
             for tool in ["preview_order", "place_paper_order"] {
                 assert!(call(tool, bad.clone()).await.is_err(), "{tool} {bad}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_holding_in_the_same_currency_does_not_block_orders() {
+        let dir = TempDir::new("second-holding");
+        let ctx = test_ctx(&dir);
+        seed_bars(&ctx, "AAPL", 5);
+        seed_bars(&ctx, "MSFT", 5);
+        PaperBackplane::open(&ctx.paper_db_path)
+            .unwrap()
+            .deposit(Money::new(dec!(100000), Currency::USD))
+            .unwrap();
+        let server = StockWiseMcpServer::new(ctx);
+        for symbol in ["AAPL", "MSFT", "AAPL"] {
+            let order = args(json!({ "side": "buy", "symbol": symbol, "qty": "1" }));
+            let placed = server.dispatch_tool("place_paper_order", &order).await;
+            assert!(
+                placed
+                    .as_ref()
+                    .is_ok_and(|v| v["event"]["Filled"].is_object()),
+                "{symbol}: {placed:?}"
+            );
         }
     }
 

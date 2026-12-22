@@ -31,6 +31,8 @@ jobs:
           persist-credentials: false
       - run: python3 scripts/changelog.py check
       - run: python3 scripts/test_changelog.py
+      - run: python3 scripts/test_download_stats.py
+      - run: python3 scripts/test_packaging.py
 
   test:
     name: test (${{ matrix.os }})

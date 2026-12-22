@@ -534,7 +534,8 @@ fn write_file_atomic(target: &Path, content: &str) -> Result<()> {
         std::process::id()
     );
     let tmp = parent.join(unique);
-    let mut file = std::fs::File::create(&tmp)
+    // Host configs can hold API keys, so the copy must never be readable by others.
+    let mut file = stockwise_types::private_fs::create_new(&tmp)
         .with_context(|| format!("cannot create temp file {}", tmp.display()))?;
     if let Err(e) = file
         .write_all(content.as_bytes())
