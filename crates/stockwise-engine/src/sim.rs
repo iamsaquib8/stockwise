@@ -361,7 +361,12 @@ impl SimBroker {
                 return false;
             }
         }
-        match self.settle(order, price, fill_qty, now_ns, out) {
+        // A bar's close time can fall on the day after it traded, as with Yahoo's daily bars.
+        let filled_ns = match seen {
+            MarketEvent::Bar(bar) => bar.open_ts_ns,
+            _ => now_ns,
+        };
+        match self.settle(order, price, fill_qty, filled_ns, out) {
             Ok(keep) => {
                 *seen = left;
                 keep
@@ -379,7 +384,7 @@ impl SimBroker {
         order: &mut WaitingOrder,
         price: Price,
         qty: Qty,
-        now_ns: i64,
+        filled_ns: i64,
         out: &mut Vec<ExecutionEvent>,
     ) -> Result<bool, EngineError> {
         let one_shot = order.is_one_shot();
@@ -395,7 +400,7 @@ impl SimBroker {
             fill_price: price,
             fill_qty: qty,
             fee,
-            ts_ns: now_ns,
+            ts_ns: filled_ns,
         };
         self.ledger
             .apply_fill(&fill, order.currency, Decimal::ONE)?;

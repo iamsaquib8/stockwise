@@ -361,7 +361,7 @@ fn an_order_decided_on_a_bar_waits_for_the_next_open() {
     };
     // 110 plus the 5 basis points of slippage the order was sent with.
     assert_eq!(fill.fill_price.as_decimal(), dec!(110.055));
-    assert_eq!(fill.ts_ns, next.ts_ns());
+    assert_eq!(fill.ts_ns, 101 * DAY_NS);
 }
 
 #[test]

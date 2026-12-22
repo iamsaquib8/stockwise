@@ -57,13 +57,17 @@ CREATE TABLE IF NOT EXISTS fills (
 /// Stored in the file as `PRAGMA user_version`. Files from before it was used have 0.
 const SCHEMA_VERSION: i64 = 1;
 
-/// What a waiting order needs to fill later. The columns are empty for orders that have ended and
+/// `booked_ns` is the time a fill counts at for the daily loss limit. A fill from a bar is dated at
+/// the bar's open, but it becomes known, and is booked, at the close, which can be the next day.
+///
+/// The other columns are what a waiting order needs to fill later. They are empty for orders that have ended and
 /// for those stored by an older version, which may still be running on the same file.
 const MIGRATE_TO_V1_SQL: &str = r#"
 ALTER TABLE orders ADD COLUMN currency TEXT;
 ALTER TABLE orders ADD COLUMN cost_model TEXT;
 ALTER TABLE orders ADD COLUMN eligible_ns INTEGER;
 ALTER TABLE orders ADD COLUMN first_day INTEGER;
+ALTER TABLE fills ADD COLUMN booked_ns INTEGER;
 UPDATE orders SET status = 'cancelled'
 WHERE status IN ('open', 'accepted') AND tif IN ('"Ioc"', '"Fok"');
 PRAGMA user_version = 1;
@@ -213,20 +217,22 @@ fn load_ledger_from_conn(
     let fill_seq = max_id.max(order_count).max(0) as u64;
 
     let mut stmt = conn.prepare(
-        "SELECT client_order_id, venue_order_id, instrument, side, fill_price, fill_qty, fee_amount, fee_currency, ts_ns
+        "SELECT client_order_id, venue_order_id, instrument, side, fill_price, fill_qty, fee_amount, fee_currency, ts_ns,
+                COALESCE(booked_ns, ts_ns)
          FROM fills
          ORDER BY id ASC",
     )?;
-    let rows = stmt.query_map([], |row| Ok(row_to_fill(row)))?;
+    let rows = stmt.query_map([], |row| Ok((row_to_fill(row), row.get::<_, i64>(9)?)))?;
     for item in rows {
-        let fill = item??;
+        let (fill, booked_ns) = item?;
+        let fill = fill?;
         let currency = fill.fee.currency;
         let pos = ledger
             .positions
             .entry(fill.instrument.clone())
             .or_insert_with(|| Position::new(fill.instrument.clone(), currency, Decimal::ONE));
         let realized_delta = pos.apply_fill(&fill)?;
-        if utc_day_index(fill.ts_ns) == today_day && !realized_delta.is_zero() {
+        if utc_day_index(booked_ns) == today_day && !realized_delta.is_zero() {
             let entry = ledger
                 .daily_realized_pnl
                 .entry(currency)
@@ -346,10 +352,10 @@ fn update_waiting(conn: &Connection, waiting: &WaitingOrder) -> Result<(), Engin
     Ok(())
 }
 
-fn insert_fill(conn: &Connection, fill: &Fill) -> Result<(), EngineError> {
+fn insert_fill(conn: &Connection, fill: &Fill, booked_ns: i64) -> Result<(), EngineError> {
     conn.execute(
-        "INSERT INTO fills (client_order_id, venue_order_id, instrument, side, fill_price, fill_qty, fee_amount, fee_currency, ts_ns)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO fills (client_order_id, venue_order_id, instrument, side, fill_price, fill_qty, fee_amount, fee_currency, ts_ns, booked_ns)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             fill.client_order_id,
             fill.venue_order_id,
@@ -360,6 +366,7 @@ fn insert_fill(conn: &Connection, fill: &Fill) -> Result<(), EngineError> {
             fill.fee.amount.to_string(),
             encode_currency(fill.fee.currency),
             fill.ts_ns,
+            booked_ns,
         ],
     )?;
     Ok(())
@@ -665,8 +672,8 @@ impl PaperBackplane {
     /// those whose day is over. Returns what happened, to orders from any process.
     ///
     /// `marks` are prices of the other holdings. While one is missing, orders that would add risk
-    /// in its currency keep waiting; exits still fill. `now_ns` is the event's time, so that fills
-    /// carry it; for a live quote it is the clock's time.
+    /// in its currency keep waiting; exits still fill. `now_ns` is a bar's close time, or the
+    /// clock's time for a live quote. A fill from a bar carries the bar's open time.
     pub fn on_market(
         &mut self,
         event: &MarketEvent,
@@ -789,7 +796,7 @@ impl PaperBackplane {
             insert_order(&tx, &order, &format!("paper-{}", sim.venue_seq), status)?;
         }
         for fill in &sim.ledger.fills[fills_before..] {
-            insert_fill(&tx, fill)?;
+            insert_fill(&tx, fill, now_ns)?;
         }
         for (currency, cash) in &sim.ledger.cash {
             if cash_before.get(currency) != Some(cash) {
@@ -1713,7 +1720,10 @@ mod tests {
         // Move old fills back by 2 UTC days and verify reload resets daily_pnl to 0.
         let two_days_ago = TEST_NOW_NS - 2 * NS_PER_UTC_DAY;
         h2.conn
-            .execute("UPDATE fills SET ts_ns = ?1", params![two_days_ago])
+            .execute(
+                "UPDATE fills SET ts_ns = ?1, booked_ns = ?1",
+                params![two_days_ago],
+            )
             .unwrap();
         h2.reload_ledger_at(TEST_NOW_NS).unwrap();
         assert_eq!(h2.ledger().daily_pnl(Currency::USD), dec!(0));

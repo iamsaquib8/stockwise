@@ -279,7 +279,7 @@ fn a_script_of_every_order_type_trades_the_same_in_backtest_and_paper() {
             (
                 f.client_order_id.as_str(),
                 f.fill_price.as_decimal().normalize(),
-                (f.ts_ns + 1) / (DAY_NS / 2) - 1,
+                f.ts_ns / (DAY_NS / 2),
             )
         })
         .collect();
@@ -364,4 +364,44 @@ fn a_trailing_stop_closes_a_position_that_outgrew_the_order_limit() {
     let exit = &replayed.fills[1];
     assert_eq!(exit.client_order_id, "script-stop-1");
     assert!(exit.notional(Decimal::ONE).unwrap() > limits().max_order_notional);
+}
+
+#[test]
+fn daily_bars_that_close_the_next_day_trade_the_same_in_backtest_and_paper() {
+    // Yahoo's daily bars: from 14:30 UTC for a day less one nanosecond. Friday, Monday to Thursday.
+    let events: Vec<_> = [(1, 1000), (4, 1000), (5, 900), (6, 900), (7, 900)]
+        .into_iter()
+        .map(|(day, price)| {
+            let open_ts_ns = day * DAY_NS + DAY_NS * 29 / 48;
+            let price = px(Decimal::from(price));
+            MarketEvent::Bar(Bar {
+                instrument: inst(BTC),
+                open_ts_ns,
+                close_ts_ns: open_ts_ns + DAY_NS - 1,
+                open: price,
+                high: price,
+                low: price,
+                close: price,
+                volume: dec!(1000),
+            })
+        })
+        .collect();
+    let script = || Script {
+        seen: 0,
+        orders: vec![
+            (0, order(BTC, "buy", Buy, 10, Market, Ioc)),
+            (1, order(BTC, "sell", Sell, 10, Market, Ioc)),
+            // Tuesday's open lost over 500. The loss counts when the bar is acted on.
+            (2, order(BTC, "blocked", Buy, 1, Market, Ioc)),
+            (3, order(BTC, "allowed", Buy, 1, Market, Ioc)),
+        ],
+    };
+    let replayed = backtest(script(), &events);
+    assert_eq!(paper(script(), &events), replayed);
+    let got: Vec<_> = replayed
+        .fills
+        .iter()
+        .map(|f| (f.client_order_id.as_str(), f.ts_ns / DAY_NS))
+        .collect();
+    assert_eq!(got, [("buy", 4), ("sell", 5), ("allowed", 7)]);
 }
