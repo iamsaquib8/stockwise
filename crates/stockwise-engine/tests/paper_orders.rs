@@ -767,3 +767,32 @@ fn a_migrated_order_waits_from_when_it_was_first_loaded() {
     std::thread::sleep(std::time::Duration::from_millis(5));
     assert_eq!(price(&mut paper, &late).len(), 1);
 }
+
+#[test]
+fn a_waiting_exit_from_format_1_is_checked_when_it_fills() {
+    let db = TempDb::new("format_1");
+    let mut paper = db.open();
+    funded(&mut paper);
+    let aapl = "ALPACA:AAPL";
+    let mut small = risk();
+    small.max_order_notional = dec!(10000);
+    let sell = order(aapl, "old", Sell, dec!(90), limit(dec!(110)), Gtc);
+    send(&mut paper, &sell, dec!(100));
+    drop(paper);
+    Connection::open(db.path())
+        .unwrap()
+        .execute_batch("ALTER TABLE orders DROP COLUMN limits_checked; PRAGMA user_version = 1;")
+        .unwrap();
+
+    let mut paper = db.open();
+    assert_eq!(user_version(&db.path()), 2);
+    let event = tick(aapl, soon(), dec!(120));
+    let events = paper
+        .on_market(&event, &small, &BTreeMap::new(), event.ts_ns())
+        .unwrap();
+    assert!(
+        matches!(&events[..], [ExecutionEvent::Rejected { reason, .. }]
+            if reason.contains("order notional 10800")),
+        "{events:?}"
+    );
+}
