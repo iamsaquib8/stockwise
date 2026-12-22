@@ -4,7 +4,9 @@ pub mod config;
 pub mod error;
 pub mod history;
 mod output;
+mod paper;
 mod record;
+mod run;
 pub mod runtime;
 pub mod statusbar;
 pub mod symbols;
@@ -288,6 +290,12 @@ pub enum Command {
         /// Explicitly opt in to live execution (requires `--yes-live` and valid risk limits).
         #[arg(long, conflicts_with = "paper")]
         live: bool,
+        /// Override symbols from configuration.
+        #[arg(long, value_delimiter = ',')]
+        symbols: Option<Vec<String>>,
+        /// Bar size the strategy decides on: `1d` or `1m`, as for `backtest`.
+        #[arg(long, default_value = "1d")]
+        resolution: String,
         /// Confirm live execution intent when `--live` is specified.
         #[arg(long)]
         yes_live: bool,
@@ -521,12 +529,16 @@ pub fn run_connect_with_home(
 }
 
 /// Validate an order preview against canonical types and configured `RiskLimits`.
+///
+/// `reduces` says that the order only shrinks a position. Like the real order it then passes the
+/// kill switch and the order size limit.
 pub fn validate_order_preview(
     cfg: &WorkspaceConfig,
     side: &str,
     symbol_raw: &str,
     qty_raw: &str,
     limit_raw: Option<&str>,
+    reduces: bool,
 ) -> Result<OrderPreview> {
     let side_norm = side.trim().to_ascii_lowercase();
     if !matches!(side_norm.as_str(), "buy" | "sell") {
@@ -554,7 +566,7 @@ pub fn validate_order_preview(
     cfg.risk
         .validate()
         .context("risk configuration is invalid")?;
-    if cfg.risk.kill_switch_armed {
+    if cfg.risk.kill_switch_armed && !reduces {
         bail_rejected!("order blocked: kill switch is armed in risk configuration");
     }
 
@@ -562,7 +574,7 @@ pub fn validate_order_preview(
         let notional = qty
             .checked_mul(px.as_decimal())
             .context("order notional calculation overflowed")?;
-        if notional > cfg.risk.max_order_notional {
+        if notional > cfg.risk.max_order_notional && !reduces {
             bail_rejected!(
                 "order blocked: notional {notional} exceeds max_order_notional {}",
                 cfg.risk.max_order_notional
@@ -692,6 +704,8 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
         }
         Some(Command::Run {
             strategy,
+            symbols,
+            resolution,
             live,
             yes_live,
             ..
@@ -709,9 +723,14 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                     bail_rejected!("live run blocked: kill switch is armed in risk configuration");
                 }
             }
-            let effective_symbols = resolve_symbols(&cfg, cli.watch.as_deref())?;
-            runtime::run_live_or_paper(&cfg, strategy, &effective_symbols, *live, *yes_live, format)
-                .await
+            if *live {
+                return run::live(&cfg, strategy, *yes_live);
+            }
+            let list = match symbols {
+                Some(list) => parse_symbol_list(list)?,
+                None => resolve_symbols(&cfg, cli.watch.as_deref())?,
+            };
+            run::paper(&cfg, strategy, &list, resolution, format).await
         }
         Some(Command::Order { action }) => match action {
             OrderCommand::Buy {
@@ -721,7 +740,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 dry_run,
                 intraday,
             } => {
-                runtime::run_paper_order(
+                paper::order(
                     &cfg,
                     stockwise_types::Side::Buy,
                     symbol,
@@ -740,7 +759,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 dry_run,
                 intraday,
             } => {
-                runtime::run_paper_order(
+                paper::order(
                     &cfg,
                     stockwise_types::Side::Sell,
                     symbol,
@@ -752,11 +771,11 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 )
                 .await
             }
-            OrderCommand::Cancel { order_id } => runtime::run_paper_cancel(&cfg, order_id, format),
+            OrderCommand::Cancel { order_id } => paper::cancel(&cfg, order_id, format).await,
             OrderCommand::Status { order_id } => {
-                runtime::run_paper_status(&cfg, order_id.as_deref(), format)
+                paper::status(&cfg, order_id.as_deref(), format).await
             }
-            OrderCommand::Positions => runtime::run_paper_positions(&cfg, format),
+            OrderCommand::Positions => paper::positions(&cfg, format).await,
         },
         Some(Command::Venue { action }) => match action {
             VenueCommand::Ls | VenueCommand::Status { .. } => {
@@ -1224,30 +1243,30 @@ mod tests {
     #[test]
     fn order_validation_enforces_kill_switch_and_notional_limit() {
         let mut cfg = config::WorkspaceConfig::default();
-        let res = validate_order_preview(&cfg, "buy", "AAPL", "10", Some("150.00")).unwrap();
+        let res = validate_order_preview(&cfg, "buy", "AAPL", "10", Some("150.00"), false).unwrap();
         assert_eq!(res.estimated_notional.as_deref(), Some("1500.00"));
         assert!(res.dry_run);
 
         // Zero/negative quantity and non-positive limit rejected
-        assert!(validate_order_preview(&cfg, "buy", "AAPL", "0", Some("150.00")).is_err());
-        assert!(validate_order_preview(&cfg, "buy", "AAPL", "-5", Some("150.00")).is_err());
-        assert!(validate_order_preview(&cfg, "buy", "AAPL", "1", Some("-10.00")).is_err());
+        assert!(validate_order_preview(&cfg, "buy", "AAPL", "0", Some("150.00"), false).is_err());
+        assert!(validate_order_preview(&cfg, "buy", "AAPL", "-5", Some("150.00"), false).is_err());
+        assert!(validate_order_preview(&cfg, "buy", "AAPL", "1", Some("-10.00"), false).is_err());
 
         // Exceeds max_order_notional
         cfg.risk.max_order_notional = rust_decimal_macros::dec!(1000);
-        let too_big = validate_order_preview(&cfg, "buy", "AAPL", "10", Some("150.00"));
+        let too_big = validate_order_preview(&cfg, "buy", "AAPL", "10", Some("150.00"), false);
         assert!(too_big.is_err());
 
         // Kill switch armed
         cfg.risk.max_order_notional = rust_decimal_macros::dec!(100000);
         cfg.risk.kill_switch_armed = true;
-        let killed = validate_order_preview(&cfg, "buy", "AAPL", "1", Some("150.00"));
+        let killed = validate_order_preview(&cfg, "buy", "AAPL", "1", Some("150.00"), false);
         assert!(killed.is_err());
 
         // Invalid side and unbounded market order rejected
         cfg.risk.kill_switch_armed = false;
-        assert!(validate_order_preview(&cfg, "short", "AAPL", "1", Some("150.00")).is_err());
-        assert!(validate_order_preview(&cfg, "buy", "AAPL", "1", None).is_err());
+        assert!(validate_order_preview(&cfg, "short", "AAPL", "1", Some("150.00"), false).is_err());
+        assert!(validate_order_preview(&cfg, "buy", "AAPL", "1", None, false).is_err());
 
         // Spreadsheet formula neutralization preserves negative decimals
         assert_eq!(csv_escape("=SUM(A1:A2)"), "'=SUM(A1:A2)");
