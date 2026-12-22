@@ -1,5 +1,5 @@
 pkgbase = stockwise-bin
-	pkgdesc = Stock market toolkit for your terminal: Indian (NSE/BSE) and US stocks
+	pkgdesc = Trading engine with live quotes, backtests, paper trading and MCP server
 	pkgver = @VERSION@
 	pkgrel = 1
 	url = https://github.com/iamsaquib8/stockwise

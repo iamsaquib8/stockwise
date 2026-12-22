@@ -2,7 +2,7 @@
 #: fills the @PLACEHOLDERS@ from a release's .sha256 files and drops these #: lines;
 #: the `homebrew` job in .github/workflows/release.yml pushes the result on each tag.
 class Stockwise < Formula
-  desc "Stock market toolkit for your terminal: Indian (NSE/BSE) and US stocks"
+  desc "Trading engine with live quotes, backtests, paper trading and MCP server"
   homepage "https://github.com/iamsaquib8/stockwise"
   version "@VERSION@"
   license "MIT"
@@ -31,13 +31,9 @@ class Stockwise < Formula
 
   def install
     bin.install "stockwise"
-    man1.install Dir["man/*.1"]
-    generate_completions_from_executable(bin/"stockwise", "completions")
   end
 
   test do
     assert_match version.to_s, shell_output("#{bin}/stockwise --version")
-    assert_path_exists man1/"stockwise-quote.1"
-    assert_match "SUBCOMMANDS", shell_output("#{bin}/stockwise man")
   end
 end

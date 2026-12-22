@@ -4,9 +4,7 @@
 #   cargo build --release --locked --target x86_64-unknown-linux-gnu
 #   packaging/linux/build-packages.sh x86_64-unknown-linux-gnu dist
 #
-# Needs cargo-deb and cargo-generate-rpm on PATH, and a binary that runs on
-# this machine: the man pages and shell completions come from the binary
-# itself, so they always match the CLI. Package metadata lives in Cargo.toml
+# Needs cargo-deb and cargo-generate-rpm on PATH. Package metadata lives in Cargo.toml
 # ([package.metadata.deb] and [package.metadata.generate-rpm]).
 #
 # Writes version-less names, so the latest release has stable download URLs:
