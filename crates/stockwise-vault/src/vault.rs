@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
-use stockwise_types::{Bar, InstrumentId, Tick, TypesError};
+use stockwise_types::{Bar, InstrumentId, Tick, TypesError, private_fs};
 
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 
@@ -43,7 +43,7 @@ impl Vault {
     /// Open (or initialize) a vault at `root`, creating `segments/` and `catalog.db`.
     pub fn open(root: &Path) -> Result<Self, VaultError> {
         let segments_dir = root.join("segments");
-        fs::create_dir_all(&segments_dir).map_err(|err| VaultError::Io {
+        private_fs::create_dir_all(&segments_dir).map_err(|err| VaultError::Io {
             context: format!("create vault segments dir {}", segments_dir.display()),
             message: err.to_string(),
         })?;

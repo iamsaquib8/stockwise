@@ -391,9 +391,9 @@ pub async fn run_statusbar(symbols: &[String], format: OutputFormat) -> Result<(
         format!("{}\n", parts.join(" | "))
     };
     if let Some(parent) = cache.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = stockwise_types::private_fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(&cache, &line);
+    let _ = stockwise_types::private_fs::write(&cache, line.as_bytes());
 
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&rows)?),

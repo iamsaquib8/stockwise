@@ -1,5 +1,9 @@
 //! StockWise binary entrypoint linking all 7 workspace crates.
 
+// First, so its output macros replace the standard ones in every module below.
+#[macro_use]
+mod terminal;
+
 mod cli;
 
 use clap::Parser;
