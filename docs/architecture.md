@@ -29,11 +29,12 @@ packaging/            installers and package recipes
 
 ## Flow
 
-1. A feed in `stockwise-venues` returns quotes or bars.
+1. A feed in `stockwise-venues` returns quotes or bars, streamed or polled.
 2. The vault stores bars and recorded quotes.
 3. The engine passes events to a strategy, which returns order intents.
 4. The risk gate accepts or refuses each intent.
-5. A replay, paper or live backplane fills it. Only replay and paper trade today.
+5. A replay, paper or live backplane fills it. Replay and paper share one fill model. Only they
+   trade today.
 
 ## Rules that hold everywhere
 

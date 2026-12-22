@@ -1,7 +1,7 @@
 # Strategies and backtesting
 
-A strategy sees one price event at a time and returns orders. `backtest` feeds it saved daily
-bars. `run` feeds it new quotes. All signals are educational, not advice.
+A strategy sees one finished bar at a time and returns orders. `backtest` feeds it saved bars.
+[`run`](paper.md#run) feeds it the same kind of bars as they finish. All signals are educational, not advice.
 
 ```bash
 stockwise backtest sma-cross --symbols AAPL
@@ -9,7 +9,7 @@ stockwise backtest sma-cross --symbols AAPL
 
 ## Built-in strategies
 
-All three are long only. A buy takes the order size. A sell closes the whole position.
+All three are long only. A buy takes the strategy's size. A sell closes the whole position.
 
 | Name | Buys when | Sells when | Defaults |
 |---|---|---|---|
@@ -17,7 +17,7 @@ All three are long only. A buy takes the order size. A sell closes the whole pos
 | `rsi-reversion` | RSI is at or below `oversold` | RSI is at or above `overbought` | `period` 14, 30, 70 |
 | `breakout` | the close is above the prior `lookback` highs | the close is below the prior lows | `lookback` 20 |
 
-The order size is 1 unless a strategy file sets `order_qty`.
+The size is 1 share unless you set one.
 
 ## Strategy files
 
@@ -36,58 +36,141 @@ stockwise backtest ./my-sma.toml --symbols AAPL
 
 | Key | For | Meaning |
 |---|---|---|
-| `name`, `kind`, `order_qty` | all | Required |
+| `name`, `kind` | all | Required. `kind` is `sma_cross`, `rsi_reversion`, `breakout`, `rules` or `rebalance` |
 | `fast`, `slow` | `sma_cross` | Window lengths, `fast < slow` |
 | `period`, `oversold`, `overbought` | `rsi_reversion` | RSI window and thresholds |
 | `lookback` | `breakout` | Channel length |
-| `trailing_stop_pct` | all | Sell when a close is this far below the highest close since entry |
-| `atr_stop_mult`, `atr_period` | all | The same, measured in ATRs (`atr_period` 14) |
+| `trailing_stop_pct` | all but baskets | Sell when a close is this far below the highest close since entry |
+| `atr_stop_mult`, `atr_period` | all but baskets | The same, measured in ATRs (`atr_period` 14) |
 
-With both stops, the tighter one wins. Unknown keys are an error.
+With both stops, the tighter one wins. Unknown keys are an error. Ready files are in
+`examples/strategies/`.
+
+### Size
+
+Set one of these in a strategy file.
+
+| Key | Meaning |
+|---|---|
+| `size = "25%"` | Each buy is this share of the account. Above 0%, at most 100% |
+| `order_qty = "10"` | Each buy is this quantity |
+| `risk_per_trade = "1%"` | A fall to the first stop loses about this share of the account. Needs a stop |
+
+`--size 25%` or `--size 10` replaces the file's size for one run. `size` and `risk_per_trade` round
+down to whole shares (8 decimals for crypto) and keep 5% of free cash back, because the order fills
+at the next open. A gap up of more than about 5% can still overdraw the account.
+
+### Rules
+
+```toml
+name = "my_rules"
+kind = "rules"
+size = "25%"
+entry  = ["sma(20) crosses above sma(50)"]          # all must hold to buy
+filter = ["close > sma(200)"]                       # optional, also needed to buy
+exit   = [{ any_of = ["rsi(14) > 70", "close < lowest(10)"] }]  # sells everything
+trailing_stop_pct = "15"                            # optional
+```
+
+A condition is `value compare value`. Compare with `<`, `<=`, `>`, `>=`, `crosses above` or
+`crosses below`. Values can use `+ - * /` and brackets. There is no `and`, `or` or `not`: list
+conditions, or group them with `any_of`.
+
+| Names | Meaning |
+|---|---|
+| `open`, `high`, `low`, `close`, `volume` | The current bar |
+| `sma(n)`, `ema(n)`, `rsi(n)`, `atr(n)`, `avg_volume(n)` | Include the current bar |
+| `highest(n)`, `lowest(n)` | Highest high and lowest low of the `n` bars before this one |
+| `macd`, `macd_signal`, `macd_hist`, each `(fast, slow, signal)` | All three numbers are required |
+| `bb_upper(n[, k])`, `bb_lower(n[, k])` | Bollinger bands, `k` is 2 by default |
+| `return(n)` | Change of the close over `n` bars (0.10 is 10%) |
+
+Conditions are judged on finished bars. While an indicator warms up, its condition is false. Exits
+win over entries on the same bar. After a stop, a level such as `close > sma(200)` can buy again on
+the next bar; use a cross to avoid that.
+
+### Baskets
+
+Many shares, one account, held at target weights.
+
+```bash
+stockwise backtest examples/strategies/quarterly_basket.toml --symbols AAPL,MSFT,JNJ,JPM,XOM
+```
+
+```toml
+name = "momentum_basket"
+kind = "rebalance"
+every = "month"                   # week, month, quarter or year
+drift = "5%"                      # optional; may also replace `every`
+top = 4                           # optional: hold the 4 best by rank_by
+rank_by = "return(126)"
+hold_if = ["close > sma(200)"]    # optional
+min_trade = "0.5%"                # default
+```
+
+| Key | Meaning |
+|---|---|
+| `every` | Rebalance once in each new period |
+| `drift` | Also rebalance when a holding is this many points of the account away from its target |
+| `weights` | `"equal"` (default), or a `[weights]` table at the end of the file, such as `AAPL = "40%"`. At most 100% in total |
+| `hold_if` | A symbol that fails gets weight zero until the next rebalance. Needs `every` |
+| `top`, `rank_by` | Hold only the best `top` symbols. Needs `every` |
+| `min_trade` | Leave out orders below this share of the account |
+
+Sells fill at the next open. Buys are sized at the close of that day and fill at the open after it.
+All symbols share one currency. Only whole shares are bought, never short. Stops and `--size` cannot
+be used. A target above `max_position_weight_pct` (25% by default) is refused, so an equal-weight
+basket needs at least four symbols.
 
 ## How a backtest runs
 
-- Bars come from the [vault](data.md). If there are none, daily bars are downloaded first.
+- Saved bars come from the [vault](data.md) and are refreshed first. Offline, the saved ones are used.
+- A first download takes the last 5 years of daily bars (7 days of minute bars). `--from` and
+  `--to` choose the range, and `--resolution 1m` uses minute bars.
+- An order decided on a bar fills at the next bar's open. `--fill close` fills at the signal bar's
+  close, which gives the numbers of earlier versions.
+- Backtest and paper trading share one fill model.
 - Starting cash is 100,000 in the instrument's currency.
 - The [cost model](methodology.md#costs) follows the instrument.
-- The [risk limits](paper.md#risk-limits) from your config apply.
-- One run cannot mix currencies or cost models. Run US, Indian and crypto symbols separately.
+- The [risk limits](paper.md#risk-limits) apply. Refused orders are counted, with the setting to change.
+- Symbols in one run share one currency and cost model.
 
-The report shows final equity, return, largest drawdown, Sharpe, Sortino, PSR, trades, wins and
-fees. See [Methodology](methodology.md#statistics).
+## The report
+
+It shows return, largest drawdown, Sharpe, Sortino, PSR, trades, fees and time invested, next to
+buy and hold and the S&P 500 (the Nifty 50 for Indian shares).
+
+```bash
+stockwise backtest sma-cross --symbols AAPL --report aapl.html
+```
+
+`--report` also saves one HTML page. `--force` replaces a file StockWise did not write.
+
+For Indian shares you can test on the exchanges' own files with `--source nse`. See
+[official Indian prices](data.md#official-indian-prices).
 
 ## Checking for luck
 
 | Option | What it does |
 |---|---|
-| `--walkforward` | Runs the same settings over rolling train and test windows. Needs 40 bars |
-| `--monte-carlo <N>` | Resamples the period returns `N` times and prints the 5th, 50th and 95th percentile returns |
-| `--cpcv` | Tries nearby settings and reports how often the best in-sample set ranks at or below the median out of sample (PBO), and the deflated Sharpe ratio |
+| `--walkforward` | Runs the same settings over rolling train and test windows |
+| `--monte-carlo <N>` | Resamples the returns `N` times and prints the 5th, 50th and 95th percentiles |
+| `--cpcv` | Tries nearby settings and reports how often the best in-sample set ranks at or below the median out of sample |
 
 None of these proves a strategy will make money.
 
 ## Current limits
 
-This is the one list of what is not built yet. The [roadmap](roadmap.md) says what is planned.
+This is the one list of known gaps. The [roadmap](roadmap.md) says what is planned.
 
-- **Fills are early.** A market order fills at the close of the bar that triggered it, so results
-  are slightly optimistic.
-- **Refused orders are not explained.** If the risk limits refuse every order, the report can show
-  0 trades with no reason.
-- **History is short.** `vault pull` and `backtest` fetch at most 500 bars, whatever `--from` says.
-  Saved bars are not refreshed by `backtest`.
-- **`run` counts quotes as bars.** A 10-bar average in `run` is 10 polls, not 10 days.
-- **Only `watch --stream` streams**, for Binance and Coinbase. `run`, `vault record` and the desk
-  poll on a timer.
-- **Waiting paper orders never fill.** A limit order that does not fill at once is stored and not
-  checked again.
-- **The order size limit also blocks exits.** A position larger than `max_order_notional` cannot
-  be closed in one order, by you or by a stop.
-- **Orders cover US, Indian, Binance and Coinbase instruments only.** Other exchanges can be
-  watched and backtested, but their currency is not known.
-- **No short selling and no risk-based position sizing** in backtests.
-- **`run --live` does not trade.** See [Brokers](brokers.md).
-
-## WASM plugins
-
-WASM strategies do not load. Only the built-in names and TOML files work.
+- **Dividends are not counted yet.**
+- **The daily loss limit counts the whole unrealised loss since purchase**, not only today's. A
+  position that is down can block new buys until it recovers. Baskets can hit this.
+- **Paper cash can go below zero** after a big gap.
+- **A split while you hold a paper position is not handled.**
+- **Strategies do not sell short** and are long only. `order sell` can.
+- **No paper orders for London, Paris, Amsterdam, Stockholm, Swiss or Singapore listings.** They can
+  be quoted.
+- **The AI server backtests one symbol at a time.**
+- **`run --live` does not trade**, and the [broker connectors](brokers.md) are unverified.
+- **WASM strategies do not load.**

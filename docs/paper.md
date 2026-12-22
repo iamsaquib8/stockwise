@@ -21,27 +21,51 @@ trade in it. There is no reset command; remove the file to start again.
 
 - Without `--limit`, the order is a market order. It fills from a live quote, with slippage and
   charges from the [cost model](methodology.md#costs).
-- With `--limit`, it fills at once only if the live price allows it. See the
-  [current limits](backtesting.md#current-limits) for what happens otherwise.
+- With `--limit`, it fills at once only if the live price allows it. Otherwise it waits.
+- A waiting order fills while `run` or the desk is open, or the next time you use an `order`
+  command; it is then checked against the prices since. `order status` lists it.
 - `--intraday` uses intraday charges for NSE and BSE orders that fill at once.
 - `--dry-run` shows the expected fill, slippage, charges and breakeven price. It writes nothing.
+- Selling more than you hold goes short.
+
+## Currencies
+
+Each currency has its own cash. Orders work for US, NSE and BSE, crypto, Xetra, Milan, Madrid,
+Toronto, Sydney, Hong Kong, Tokyo and more, each in its own currency. London, Paris, Amsterdam,
+Stockholm, Swiss and Singapore listings can be quoted but not ordered.
+
+## Run
+
+```bash
+stockwise run sma-cross --symbols AAPL,RELIANCE.NS
+```
+
+`run` paper-trades a strategy on the same finished bars that `backtest` uses (`--resolution 1d` or
+`1m`) and fills on live quotes.
+
+- It first shows the strategy its past bars, without placing orders. A strategy that would already
+  hold a position starts flat and waits for its next signal.
+- Positions and open orders carry on after a restart. Missed bars are never traded late.
+- It decides when a bar ends, so a daily run must be on at the market's close.
 
 ## Risk limits
-
-Every order passes a risk check.
 
 ```toml
 [risk]
 max_order_notional = "100000"     # largest value of one order
 max_position_weight_pct = "25"    # largest share of the account in one instrument
-max_daily_loss = "5000"           # stop adding risk after this loss in one UTC day
+max_daily_loss = "5000"           # stop adding risk after this loss
 kill_switch_armed = false         # true stops new risk
 ```
 
 The values above are the defaults. A refused order says why, and `order` exits with code 1.
 
-The kill switch and the daily loss limit still let an order through if it only reduces a position.
-A `--dry-run` is refused while the kill switch is armed in the config file. In the desk, `!` arms
-the switch.
+- Limits are checked when an order is placed. The kill switch and the daily loss are checked again
+  when it fills.
+- An order that only reduces a position passes the kill switch, the daily loss limit and
+  `max_order_notional`.
+- A waiting exit that would now open a position closes what you hold and cancels the rest.
+- The daily loss count includes the whole unrealised loss since you bought, not only today's.
+- A `--dry-run` is refused while the kill switch is armed in the config file. In the desk, `!` arms it.
 
 Risk limits reduce mistakes. They do not prevent losses.
