@@ -143,6 +143,17 @@ pub enum EngineError {
     #[error("SQLite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 
+    /// The paper ledger was written by a newer version, which may store what this one would miss.
+    #[error(
+        "the paper ledger has format {found}, but this version reads up to {supported}; update stockwise"
+    )]
+    NewerPaperLedger {
+        /// Format found in the file.
+        found: i64,
+        /// Newest format this version knows.
+        supported: i64,
+    },
+
     /// JSON serialization/deserialization failure.
     #[error("JSON serialization error: {0}")]
     Serialization(#[from] serde_json::Error),

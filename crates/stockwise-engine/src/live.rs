@@ -1,7 +1,7 @@
 //! Safety-gated `LiveBackplane` bridging any [`LiveOrderRouter`] with mandatory
 //! dual confirmation, pre-trade [`RiskGate`], ledger reconciliation, and emergency cancel-all.
 
-use crate::error::EngineError;
+use crate::error::{EngineError, RiskRejectReason};
 use crate::ledger::PortfolioLedger;
 use crate::risk_gate::RiskGate;
 use async_trait::async_trait;
@@ -133,10 +133,10 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
         if !self.confirmation.is_confirmed() {
             return Err(EngineError::LiveNotConfirmed);
         }
-        let working_signed_qty = if let OrderIntent::Submit { instrument, .. } = intent {
+        let working = |instrument: &InstrumentId, only: Option<Side>| {
             let mut sum = Decimal::ZERO;
             for (inst, ord_side, rem) in self.open_orders.values() {
-                if inst == instrument {
+                if inst == instrument && only.is_none_or(|side| side == *ord_side) {
                     let signed = ord_side
                         .sign()
                         .checked_mul(*rem)
@@ -146,12 +146,19 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
                         .ok_or(EngineError::Overflow("working signed exposure"))?;
                 }
             }
-            sum
-        } else {
-            Decimal::ZERO
+            Ok::<_, EngineError>(sum)
+        };
+        let (working_signed_qty, same_side_signed_qty) = match intent {
+            OrderIntent::Submit {
+                instrument, side, ..
+            } => (
+                working(instrument, None)?,
+                working(instrument, Some(*side))?,
+            ),
+            _ => (Decimal::ZERO, Decimal::ZERO),
         };
 
-        if let Err(reason) = self.risk_gate.check_order_with_working(
+        let mut checked = self.risk_gate.check_order_with_working(
             intent,
             reference_price,
             multiplier,
@@ -159,8 +166,30 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
             &self.ledger,
             marks,
             working_signed_qty,
+            same_side_signed_qty,
             now_ns,
-        ) {
+        );
+        // An amend does not say which way its order trades, so the gate holds every one to the
+        // limit, as its last check. The order itself is known here.
+        if let (
+            OrderIntent::Amend {
+                client_order_id,
+                new_qty: Some(qty),
+                ..
+            },
+            Err(RiskRejectReason::OrderNotionalExceeded { notional, .. }),
+        ) = (intent, &checked)
+            && let Some((instrument, side, rem)) = self.open_orders.get(client_order_id)
+        {
+            checked = self.risk_gate.check_notional(
+                &self.ledger,
+                instrument,
+                side.sign() * qty.as_decimal(),
+                working(instrument, Some(*side))? - side.sign() * *rem,
+                *notional,
+            );
+        }
+        if let Err(reason) = checked {
             return Err(EngineError::RiskRejected {
                 client_order_id: intent.client_order_id().to_string(),
                 reason,
@@ -320,7 +349,6 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::RiskRejectReason;
     use rust_decimal_macros::dec;
     use std::sync::{Arc, Mutex};
     use stockwise_types::{Fill, OrderType, Qty, TimeInForce};
@@ -881,5 +909,83 @@ mod tests {
             }
         ));
         assert_eq!(router_w.submitted.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn live_exits_may_exceed_the_order_limit_but_only_once() {
+        let conf = LiveConfirmation {
+            live: true,
+            yes_live: true,
+        };
+        let inst: InstrumentId = "ALPACA:AAPL".parse().unwrap();
+        let px = Price::try_new(dec!(100)).unwrap();
+        let marks = BTreeMap::from([(inst.clone(), px)]);
+        let limits = RiskLimits {
+            max_order_notional: dec!(500),
+            max_position_weight_pct: dec!(100),
+            ..base_limits()
+        };
+        let router = MockRouter {
+            accept_only: true,
+            ..MockRouter::default()
+        };
+        let mut live = LiveBackplane::new(router, conf, limits).unwrap();
+        block_on_simple(live.reconcile_balances()).unwrap();
+        let seed = Fill {
+            client_order_id: "seed".into(),
+            venue_order_id: "seed".into(),
+            instrument: inst.clone(),
+            side: Side::Buy,
+            fill_price: px,
+            fill_qty: Qty::new(dec!(10)),
+            fee: Money::zero(Currency::USD),
+            ts_ns: 1,
+        };
+        live.ledger
+            .apply_fill(&seed, Currency::USD, dec!(1))
+            .unwrap();
+        let order = |id: &str, side, qty| OrderIntent::Submit {
+            client_order_id: id.into(),
+            instrument: inst.clone(),
+            side,
+            qty: Qty::new(qty),
+            order_type: OrderType::Limit { price: px },
+            tif: TimeInForce::Gtc,
+        };
+        let amend = |id: &str, qty| OrderIntent::Amend {
+            client_order_id: id.into(),
+            instrument: inst.clone(),
+            new_qty: Some(Qty::new(qty)),
+            new_limit: None,
+        };
+        let mut blocked = |intent: &OrderIntent| {
+            let sent = block_on_simple(live.submit_order(
+                intent,
+                Some(px),
+                Currency::USD,
+                dec!(1),
+                &marks,
+                2,
+            ));
+            match sent {
+                Ok(_) => false,
+                Err(EngineError::RiskRejected {
+                    reason: RiskRejectReason::OrderNotionalExceeded { .. },
+                    ..
+                }) => true,
+                Err(other) => panic!("unexpected error: {other}"),
+            }
+        };
+        assert!(blocked(&order("entry", Side::Buy, dec!(6))));
+        assert!(blocked(&order("flip", Side::Sell, dec!(11))));
+        // A waiting buy must not make room for a second exit.
+        assert!(!blocked(&order("small", Side::Buy, dec!(5))));
+        assert!(!blocked(&order("exit", Side::Sell, dec!(8))));
+        assert!(blocked(&order("again", Side::Sell, dec!(8))));
+        // The amended order's own old quantity does not count against it.
+        assert!(!blocked(&amend("exit", dec!(10))));
+        assert!(blocked(&amend("exit", dec!(11))));
+        assert!(blocked(&amend("small", dec!(6))));
+        assert!(blocked(&amend("unknown", dec!(6))));
     }
 }

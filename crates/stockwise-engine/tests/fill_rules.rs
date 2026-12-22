@@ -8,8 +8,8 @@ use stockwise_engine::{
     Strategy, StrategyContext, run_replay,
 };
 use stockwise_types::{
-    Bar, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
-    Price, Qty, RiskLimits, SessionState, Side, Tick, TimeInForce,
+    Bar, BookLevel, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderBookL2,
+    OrderIntent, OrderType, Price, Qty, RiskLimits, SessionState, Side, Tick, TimeInForce,
 };
 
 use FillTiming::{NextOpen, SameClose};
@@ -220,6 +220,11 @@ fn short(events: &[ExecutionEvent]) -> Vec<String> {
         .collect()
 }
 
+/// When a waiting order fills on this bar.
+fn open_ts(event: &MarketEvent) -> i64 {
+    stockwise_engine::fill::first_price_ts_ns(event)
+}
+
 #[test]
 fn market_order_decided_on_a_bar_fills_at_the_next_open_plus_slippage() {
     let events = [
@@ -241,8 +246,8 @@ fn market_order_decided_on_a_bar_fills_at_the_next_open_plus_slippage() {
     assert_eq!(
         fills(&r),
         [
-            ("buy", dec!(111.10), events[1].ts_ns()),
-            ("sell", dec!(89.10), events[2].ts_ns())
+            ("buy", dec!(111.10), open_ts(&events[1])),
+            ("sell", dec!(89.10), open_ts(&events[2]))
         ]
     );
 
@@ -292,13 +297,13 @@ fn a_bar_that_opened_before_the_order_does_not_fill_it() {
         let (r, _) = replay(&cfg(timing), &events, vec![(1, resting.clone())]);
         assert_eq!(
             fills(&r),
-            [("rest", dec!(45), events[4].ts_ns())],
+            [("rest", dec!(45), open_ts(&events[4]))],
             "{timing:?}"
         );
     }
     let market = order_on("B", "market", Buy, 1, Market, Ioc);
     let (r, _) = replay(&cfg(NextOpen), &events, vec![(1, market)]);
-    assert_eq!(fills(&r), [("market", dec!(58), events[4].ts_ns())]);
+    assert_eq!(fills(&r), [("market", dec!(58), open_ts(&events[4]))]);
 }
 
 #[test]
@@ -321,7 +326,7 @@ fn an_amended_order_is_not_filled_by_a_bar_that_opened_before_the_amend() {
         (2, amend),
     ];
     let (r, _) = replay(&cfg(NextOpen), &events, orders);
-    assert_eq!(fills(&r), [("rest", dec!(45), events[4].ts_ns())]);
+    assert_eq!(fills(&r), [("rest", dec!(45), open_ts(&events[4]))]);
 }
 
 #[test]
@@ -339,7 +344,7 @@ fn waiting_orders_are_judged_at_the_open_and_the_strategy_sees_the_close() {
     ];
     // At the open the loss is 10. At the close it is 500, which would have cancelled the order.
     let (r, script) = replay(&risk, &events, orders);
-    assert_eq!(fills(&r)[1], ("second", dec!(99), events[2].ts_ns()));
+    assert_eq!(fills(&r)[1], ("second", dec!(99), open_ts(&events[2])));
     assert_eq!(script.last_prices, [dec!(100), dec!(100), dec!(50)]);
 }
 
@@ -555,4 +560,105 @@ fn the_result_lists_orders_still_waiting_and_counts_refusals_by_rule() {
     }
     let old: ReplayResult = serde_json::from_value(json).unwrap();
     assert!(old.open_orders.is_empty() && old.rejected_orders == 0);
+}
+
+#[test]
+fn oversized_exits_pass_as_a_stop_an_amend_and_a_book_sweep() {
+    let mut small = limits();
+    small.max_order_notional = dec!(500);
+    let now = DAY_NS;
+
+    // A stop already past its trigger is checked again at the price it fills at.
+    let mut b = broker(10, small, true);
+    b.on_market(&tick("A", now, 90, 90, 90), now);
+    let out = b.submit(&order("stop", Sell, 10, stop(dec!(95)), Gtc), now);
+    assert_eq!(short(&out.unwrap()), ["filled stop@90"]);
+    let out = b.submit(&order("entry", Sell, 10, stop(dec!(95)), Gtc), now);
+    assert!(short(&out.unwrap())[0].starts_with("rejected entry: order notional"));
+
+    let amend = |id: &str, qty| OrderIntent::Amend {
+        client_order_id: id.into(),
+        instrument: inst("A"),
+        new_qty: Some(Qty::new(qty)),
+        new_limit: None,
+    };
+    let mut b = broker(10, small, true);
+    b.on_market(&tick("A", now, 100, 100, 100), now);
+    b.submit(&order("exit", Sell, 5, stop(dec!(95)), Gtc), now)
+        .unwrap();
+    let out = b.submit(&amend("exit", dec!(10)), now).unwrap();
+    assert_eq!(short(&out), ["accepted exit"]);
+    let out = b.submit(&amend("exit", dec!(11)), now).unwrap();
+    assert!(short(&out)[0].starts_with("rejected exit: order notional"));
+
+    let level = |p, q| BookLevel {
+        price: px(p),
+        qty: Qty::new(q),
+    };
+    let book = MarketEvent::BookSnapshot(OrderBookL2 {
+        instrument: inst("A"),
+        ts_ns: now,
+        bids: vec![level(dec!(100), dec!(20))],
+        asks: vec![level(dec!(101), dec!(1)), level(dec!(300), dec!(20))],
+    });
+    let mut b = broker(10, small, true);
+    b.on_market(&book, now);
+    let out = b.submit(&order("exit", Sell, 10, Market, Ioc), now);
+    assert_eq!(short(&out.unwrap()), ["filled exit@100"]);
+    // 4 units look like 402 at the mid but cost 1001 from the book.
+    let out = b.submit(&order("entry", Buy, 4, Market, Ioc), now);
+    assert!(short(&out.unwrap())[0].starts_with("rejected entry: order notional 1001"));
+}
+
+#[test]
+fn fills_are_dated_on_the_day_the_bar_traded() {
+    // Friday, Monday, Tuesday. Each bar closes a day after it opened, less one nanosecond.
+    let events = [
+        daily("A", 1, [100, 100, 100, 100]),
+        daily("A", 4, [100, 100, 100, 100]),
+        daily("A", 5, [100, 105, 95, 100]),
+    ];
+    let orders = vec![
+        (0, order("monday", Buy, 1, Market, Ioc)),
+        (1, order("tuesday", Buy, 1, limit(dec!(96)), Gtc)),
+        (2, order("late", Buy, 1, Market, Ioc)),
+    ];
+    let days = |timing| -> Vec<(String, i64)> {
+        let (r, _) = replay(&cfg(timing), &events, orders.clone());
+        let fills = r.fills.into_iter();
+        fills
+            .map(|f| (f.client_order_id, f.ts_ns / DAY_NS))
+            .collect()
+    };
+    assert_eq!(
+        days(NextOpen),
+        [("monday".into(), 4), ("tuesday".into(), 5)]
+    );
+    // At the close, an order still carries the time of the bar that gave the signal.
+    assert_eq!(
+        days(SameClose),
+        [
+            ("monday".into(), 2),
+            ("tuesday".into(), 5),
+            ("late".into(), 6)
+        ]
+    );
+}
+
+#[test]
+fn a_day_order_decided_on_a_quote_ends_with_the_day_of_that_quote() {
+    let buy = |id| order(id, Buy, 1, limit(dec!(90)), Day);
+    let events = [
+        tick("A", HOUR, 100, 100, 100),
+        tick("A", DAY_NS, 85, 85, 85),
+    ];
+    let (_, script) = replay(&cfg(NextOpen), &events, vec![(0, buy("day"))]);
+    assert_eq!(short(&script.execs), ["accepted day", "cancelled day"]);
+
+    // A quote left over from Friday, seen on Saturday, does not use up Monday.
+    let mut b = broker(0, limits(), false);
+    b.on_market(&tick("A", DAY_NS, 100, 100, 100), 2 * DAY_NS);
+    b.submit(&buy("weekend"), 2 * DAY_NS).unwrap();
+    let out = b.on_market(&tick("A", 4 * DAY_NS, 85, 85, 85), 4 * DAY_NS);
+    assert_eq!(short(&out), ["filled weekend@85"]);
 }

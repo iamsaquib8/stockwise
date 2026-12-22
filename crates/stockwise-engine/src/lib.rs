@@ -30,7 +30,7 @@ pub use indicators::{
 };
 pub use ledger::PortfolioLedger;
 pub use live::{LiveBackplane, LiveConfirmation, LiveOrderRouter};
-pub use paper::{PaperBackplane, check_order_pricing};
+pub use paper::{PaperBackplane, PaperBroker, check_order_pricing};
 pub use replay::{ReplayConfig, ReplayResult, run_replay};
 pub use risk_gate::RiskGate;
 pub use session::{Broker, step};

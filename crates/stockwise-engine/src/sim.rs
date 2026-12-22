@@ -33,10 +33,11 @@ pub(crate) const fn utc_day_index(ts_ns: i64) -> i64 {
 #[serde(rename_all = "kebab-case")]
 pub enum FillTiming {
     /// Market, `Ioc` and `Fok` orders fill at the close that produced the signal, a price that
-    /// could no longer be traded. Limits and stops wait for the next event.
-    #[default]
+    /// could no longer be traded. Limits and stops wait for the next event. Kept so that results
+    /// from before the next open became the default can be reproduced.
     SameClose,
     /// Every order waits for the next price: the next bar's open, or the next quote.
+    #[default]
     NextOpen,
 }
 
@@ -360,7 +361,12 @@ impl SimBroker {
                 return false;
             }
         }
-        match self.settle(order, price, fill_qty, now_ns, out) {
+        // A bar's close time can fall on the day after it traded, as with Yahoo's daily bars.
+        let filled_ns = match seen {
+            MarketEvent::Bar(bar) => bar.open_ts_ns,
+            _ => now_ns,
+        };
+        match self.settle(order, price, fill_qty, filled_ns, out) {
             Ok(keep) => {
                 *seen = left;
                 keep
@@ -378,7 +384,7 @@ impl SimBroker {
         order: &mut WaitingOrder,
         price: Price,
         qty: Qty,
-        now_ns: i64,
+        filled_ns: i64,
         out: &mut Vec<ExecutionEvent>,
     ) -> Result<bool, EngineError> {
         let one_shot = order.is_one_shot();
@@ -394,7 +400,7 @@ impl SimBroker {
             fill_price: price,
             fill_qty: qty,
             fee,
-            ts_ns: now_ns,
+            ts_ns: filled_ns,
         };
         self.ledger
             .apply_fill(&fill, order.currency, Decimal::ONE)?;
@@ -437,6 +443,7 @@ impl SimBroker {
                 &self.ledger,
                 &self.last_prices,
                 order.side.sign() * working,
+                order.side.sign() * working,
                 now_ns,
             )
             .and_then(|()| self.check_working_weight(&order, working, currency))
@@ -473,10 +480,15 @@ impl SimBroker {
             }),
             FillTiming::SameClose => None,
         };
+        let mut first_day = None;
         let keep = match seen {
             // Closing prices fill one-shot orders at once or not at all.
             None => self.timing == FillTiming::NextOpen || !one_shot,
             Some(mut seen) => {
+                // This quote is a price the order could have had, so its day counts, unless the
+                // quote is left over from an earlier day.
+                let quoted = utc_day_index(first_price_ts_ns(&seen));
+                first_day = (quoted == utc_day_index(now_ns)).then_some(quoted);
                 let (order_type, side) = (order.order_type, order.side);
                 let matched = match_now(
                     order_type,
@@ -519,7 +531,10 @@ impl SimBroker {
                 client_order_id: id,
                 venue_order_id: waiting.venue_order_id.clone(),
             });
-            self.waiting.push(waiting);
+            self.waiting.push(WaitingOrder {
+                first_day,
+                ..waiting
+            });
         } else {
             out.push(ExecutionEvent::Cancelled {
                 client_order_id: id,
@@ -555,6 +570,7 @@ impl SimBroker {
                 &self.ledger,
                 &self.last_prices,
                 order.side.sign() * working,
+                order.side.sign() * working,
                 now_ns,
             ),
             OrderType::Market if matches!(seen, MarketEvent::BookSnapshot(_)) => {
@@ -562,11 +578,13 @@ impl SimBroker {
                     .as_decimal()
                     .checked_mul(price.as_decimal())
                     .ok_or_else(|| RiskRejectReason::InvalidOrder("notional overflow".into()))?;
-                let limit = self.gate.limits().max_order_notional;
-                if notional > limit {
-                    return Err(RiskRejectReason::OrderNotionalExceeded { notional, limit });
-                }
-                Ok(())
+                self.gate.check_notional(
+                    &self.ledger,
+                    &order.instrument,
+                    order.side.sign() * order.qty.as_decimal(),
+                    order.side.sign() * working,
+                    notional,
+                )
             }
             _ => Ok(()),
         }

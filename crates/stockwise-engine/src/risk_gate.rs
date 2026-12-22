@@ -143,12 +143,44 @@ impl RiskGate {
             ledger,
             marks,
             Decimal::ZERO,
+            Decimal::ZERO,
             now_ns,
         )
     }
 
+    /// Refuse a notional above `max_order_notional`, unless the order only reduces a position.
+    ///
+    /// The position must shrink without passing zero, both as held and after the open orders on
+    /// the same side (`same_side_signed_qty`) have filled. A waiting exit therefore uses up the
+    /// position it covers, and a second one is held to the limit.
+    pub(crate) fn check_notional(
+        &self,
+        ledger: &PortfolioLedger,
+        instrument: &InstrumentId,
+        signed_order: Decimal,
+        same_side_signed_qty: Decimal,
+        notional: Decimal,
+    ) -> Result<(), RiskRejectReason> {
+        let limit = self.limits.max_order_notional;
+        if notional <= limit {
+            return Ok(());
+        }
+        let held = ledger
+            .position(instrument)
+            .map_or(Decimal::ZERO, |p| p.net_qty());
+        let reduces = |from: Decimal| {
+            from.checked_add(signed_order)
+                .is_some_and(|to| is_strictly_reducing(from, to))
+        };
+        if reduces(held) && held.checked_add(same_side_signed_qty).is_some_and(reduces) {
+            return Ok(());
+        }
+        Err(RiskRejectReason::OrderNotionalExceeded { notional, limit })
+    }
+
     /// Evaluate `intent` against all configured risk controls while accounting for
     /// `working_signed_qty` (remaining open buys minus sells) on the same instrument.
+    /// `same_side_signed_qty` is the part of it on the order's own side.
     #[allow(clippy::too_many_arguments)]
     pub fn check_order_with_working(
         &mut self,
@@ -159,6 +191,7 @@ impl RiskGate {
         ledger: &PortfolioLedger,
         marks: &BTreeMap<InstrumentId, Price>,
         working_signed_qty: Decimal,
+        same_side_signed_qty: Decimal,
         now_ns: i64,
     ) -> Result<(), RiskRejectReason> {
         intent
@@ -295,12 +328,13 @@ impl RiskGate {
                     .checked_mul(eval_px.as_decimal())
                     .and_then(|v| v.checked_mul(multiplier))
                     .ok_or_else(|| RiskRejectReason::InvalidOrder("notional overflow".into()))?;
-                if notional > self.limits.max_order_notional {
-                    return Err(RiskRejectReason::OrderNotionalExceeded {
-                        notional,
-                        limit: self.limits.max_order_notional,
-                    });
-                }
+                self.check_notional(
+                    ledger,
+                    instrument,
+                    signed_order,
+                    same_side_signed_qty,
+                    notional,
+                )?;
 
                 let current_notional = cur_qty
                     .abs()
@@ -416,7 +450,7 @@ impl RiskGate {
 
     /// Evaluate an [`OrderIntent::Amend`] against the full effective resulting order by
     /// combining any unchanged fields from the existing resting order. `working_signed_qty` is the
-    /// open quantity of the other orders on the instrument.
+    /// open quantity of the other orders on the same side of the instrument.
     #[allow(clippy::too_many_arguments)]
     pub fn check_amend(
         &mut self,
@@ -463,6 +497,7 @@ impl RiskGate {
             currency,
             ledger,
             marks,
+            working_signed_qty,
             working_signed_qty,
             now_ns,
         )
@@ -1084,9 +1119,91 @@ mod tests {
                 &ledger,
                 &marks,
                 dec!(100),
+                Decimal::ZERO,
                 2,
             )
             .is_ok()
         );
+    }
+
+    /// Check a 100-priced market order against a 10,000 limit, with `held` units and `waiting`
+    /// signed units already on the order's side.
+    fn oversized(held: Decimal, side: Side, qty: Decimal, waiting: Decimal) -> bool {
+        let inst: InstrumentId = "ALPACA:AAPL".parse().unwrap();
+        let px = Price::try_new(dec!(100)).unwrap();
+        let mut ledger = funded_ledger();
+        ledger
+            .deposit(Money::new(dec!(1000000), Currency::USD))
+            .unwrap();
+        if !held.is_zero() {
+            let fill = Fill {
+                client_order_id: "seed".into(),
+                venue_order_id: "seed".into(),
+                instrument: inst.clone(),
+                side: if held > Decimal::ZERO {
+                    Side::Buy
+                } else {
+                    Side::Sell
+                },
+                fill_price: px,
+                fill_qty: Qty::new(held.abs()),
+                fee: Money::zero(Currency::USD),
+                ts_ns: 1,
+            };
+            ledger.apply_fill(&fill, Currency::USD, dec!(1)).unwrap();
+        }
+        let order = OrderIntent::Submit {
+            client_order_id: "o".into(),
+            instrument: inst.clone(),
+            side,
+            qty: Qty::new(qty),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Ioc,
+        };
+        let checked = RiskGate::new(base_limits()).check_order_with_working(
+            &order,
+            Some(px),
+            dec!(1),
+            Currency::USD,
+            &ledger,
+            &BTreeMap::from([(inst, px)]),
+            waiting,
+            waiting,
+            2,
+        );
+        match checked {
+            Ok(()) => false,
+            Err(RiskRejectReason::OrderNotionalExceeded { .. }) => true,
+            Err(other) => panic!("unexpected refusal: {other}"),
+        }
+    }
+
+    #[test]
+    fn only_orders_that_reduce_a_position_may_exceed_the_order_limit() {
+        use Side::{Buy, Sell};
+        let none = Decimal::ZERO;
+        for (held, side, qty, waiting, refused) in [
+            (dec!(200), Sell, dec!(200), none, false),
+            (dec!(-200), Buy, dec!(200), none, false),
+            (dec!(200), Sell, dec!(150), none, false),
+            // Entries, and adding to a position.
+            (none, Buy, dec!(101), none, true),
+            (none, Sell, dec!(101), none, true),
+            (dec!(200), Buy, dec!(101), none, true),
+            // More than is held, which would reverse the position.
+            (dec!(200), Sell, dec!(201), none, true),
+            (dec!(-200), Buy, dec!(201), none, true),
+            // A waiting exit already covers all or part of the position.
+            (dec!(200), Sell, dec!(200), dec!(-200), true),
+            (dec!(-200), Buy, dec!(200), dec!(200), true),
+            (dec!(300), Sell, dec!(150), dec!(-150), false),
+            (dec!(300), Sell, dec!(150), dec!(-151), true),
+        ] {
+            assert_eq!(
+                oversized(held, side, qty, waiting),
+                refused,
+                "held {held}, {side:?} {qty}, waiting {waiting}"
+            );
+        }
     }
 }

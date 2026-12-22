@@ -64,6 +64,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
         walkforward: false,
         cpcv: true,
         monte_carlo: None,
+        fill_timing: FillTiming::SameClose,
         query: BarQuery {
             symbols: Vec::new(),
             from: None,
