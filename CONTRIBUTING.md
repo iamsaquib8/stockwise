@@ -24,21 +24,21 @@ issue before starting one.
 git clone https://github.com/iamsaquib8/stockwise
 cd stockwise
 cargo build
-cargo test
+cargo test --workspace
 ```
 
 Requires Rust **1.97+** (edition 2024). We support the latest stable release and the two before it. Optional at runtime: a local
 [Ollama](https://ollama.com) server for AI features and Redis for caching — both
 degrade gracefully when absent.
 
-Try your build without touching your real portfolio by pointing StockWise at a
-scratch data directory:
+Try your build without touching your real vault and paper account by giving it a
+scratch home directory:
 
 ```bash
-export STOCKWISE_HOME=$(mktemp -d)
-cargo run -- doctor
-cargo run -- quote RELIANCE TCS
-cargo run -- portfolio add TCS 10 3500 && cargo run -- portfolio
+export SCRATCH=$(mktemp -d)
+HOME=$SCRATCH target/debug/stockwise watch AAPL RELIANCE.NS
+HOME=$SCRATCH target/debug/stockwise order buy AAPL 1
+HOME=$SCRATCH target/debug/stockwise order positions
 ```
 
 ## Finding your way around
@@ -56,15 +56,16 @@ Other folders: `docs/` (the documentation pages), `site/` and `site/build.py`
 
 ## Before you open a PR
 
-Run the same checks CI does — all of them must pass:
+Run the same checks CI does — all of them must pass. Without
+`--workspace`, cargo skips every crate under `crates/`.
 
 ```bash
 cargo fmt --all            # format
-cargo clippy --all-targets -- -D warnings   # lint (must be clean)
-cargo clippy --all-targets --no-default-features -- -D warnings   # minimal build (no tui/serve/mcp)
-cargo clippy --all-targets --features wasm-plugins -- -D warnings  # WASM strategy plugins
-cargo test                 # all tests green
-cargo test --features wasm-plugins
+cargo clippy --workspace --all-targets -- -D warnings   # lint (must be clean)
+cargo clippy --workspace --all-targets --no-default-features -- -D warnings   # minimal build
+cargo clippy --workspace --all-targets --features wasm-plugins -- -D warnings
+cargo test --workspace     # all tests green
+cargo test --workspace --features wasm-plugins
 python3 scripts/changelog.py check   # changelog fragments are valid
 cargo deny check           # advisories, licenses, sources (cargo install cargo-deny)
 ```

@@ -50,16 +50,16 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build
-        run: cargo build --locked --all-targets --verbose
+        run: cargo build --workspace --locked --all-targets --verbose
       - name: Test
-        run: cargo test --locked --verbose
+        run: cargo test --workspace --locked --verbose
       # Colours switch on when output is a terminal (Nix builds run tests
       # under a pty); make sure no test depends on plain output.
       - name: Test with colours forced
         if: runner.os == 'Linux'
         env:
           CLICOLOR_FORCE: "1"
-        run: cargo test --locked
+        run: cargo test --workspace --locked
 
   fmt:
     name: rustfmt
@@ -88,9 +88,9 @@ jobs:
           toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - name: clippy (minimal build, no tui/server)
-        run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
+        run: cargo clippy --workspace --locked --all-targets --no-default-features -- -D warnings
 
   msrv:
     name: msrv (1.97)
@@ -104,7 +104,7 @@ jobs:
         with:
           toolchain: "1.97"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo check --locked --all-targets
+      - run: cargo check --workspace --locked --all-targets
 
   wasm-plugins:
     name: wasm plugins (feature + example)
@@ -123,10 +123,10 @@ jobs:
           components: clippy
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo +stable clippy --locked --all-targets --features wasm-plugins -- -D warnings
-      - run: cargo +stable test --locked --features wasm-plugins
+      - run: cargo +stable clippy --workspace --locked --all-targets --features wasm-plugins -- -D warnings
+      - run: cargo +stable test --workspace --locked --features wasm-plugins
       - name: msrv (1.97) with the feature
-        run: cargo +1.97 check --locked --all-targets --features wasm-plugins
+        run: cargo +1.97 check --workspace --locked --all-targets --features wasm-plugins
       - name: Build the example plugin
         run: cargo +stable build --locked --release --target wasm32-unknown-unknown --manifest-path examples/wasm-strategy-rsi/Cargo.toml
       # Phase 3 re-introduces the `example_rsi_plugin` parity test against the built-in RSI strategy.
@@ -140,3 +140,20 @@ jobs:
         with:
           persist-credentials: false
       - run: shellcheck install.sh packaging/render.sh
+
+  # The one check to require before merging: it fails unless every job above passed.
+  ci-ok:
+    name: ci-ok
+    if: always()
+    needs: [changelog, test, fmt, clippy, msrv, wasm-plugins, installer]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for result in $RESULTS; do
+            [ "$result" = success ] || exit 1
+          done
