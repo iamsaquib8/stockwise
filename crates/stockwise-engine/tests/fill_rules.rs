@@ -801,3 +801,56 @@ fn a_fill_that_may_not_open_a_position_still_closes_the_one_held() {
     );
     assert_eq!(held(&b), dec!(0));
 }
+
+#[test]
+fn orders_are_measured_at_the_price_they_will_get_not_at_their_own() {
+    let mut risk = limits();
+    risk.max_order_notional = dec!(10000);
+    let stop_limit = |trigger, limit| OrderType::StopLimit {
+        trigger: px(trigger),
+        limit: px(limit),
+    };
+    let bar = daily("A", 1, [100, 100, 100, 100]);
+    for (side, qty, order_type, notional) in [
+        // Below the market, so it sells at the market.
+        (Sell, 900, limit(dec!(1)), Some("90000")),
+        (Sell, 90, limit(dec!(1)), None),
+        (Sell, 90, limit(dec!(120)), Some("10800")),
+        // Already past its trigger.
+        (Buy, 900, stop(dec!(1)), Some("90000")),
+        (Buy, 90, stop(dec!(110)), None),
+        (Sell, 900, stop_limit(dec!(95), dec!(1)), Some("85500")),
+        (Sell, 105, stop_limit(dec!(95), dec!(1)), None),
+        (Sell, 105, stop_limit(dec!(200), dec!(1)), Some("10500")),
+        (Buy, 90, stop_limit(dec!(1), dec!(120)), Some("10800")),
+    ] {
+        // Waiting for the next bar, and against a quote.
+        for event in [&bar, &tick("A", 1, 100, 100, 100)] {
+            let mut b = broker(0, risk, true);
+            b.on_market(event, event.ts_ns());
+            let out = send(
+                &mut b,
+                event.ts_ns(),
+                order("o", side, qty, order_type, Gtc),
+            );
+            let refusal =
+                notional.map(|n| format!("rejected o: order notional {n} exceeds limit 10000"));
+            match refusal {
+                Some(refusal) => assert_eq!(out, [refusal]),
+                None => assert!(!out[0].starts_with("rejected"), "{out:?}"),
+            }
+        }
+    }
+
+    // The last price allows 90 units, the ask of 130 does not.
+    let mut b = broker(0, risk, true);
+    b.on_market(&tick("A", 1, 100, 99, 130), 1);
+    for (id, order_type) in [("market", Market), ("stop", stop(dec!(90)))] {
+        assert_eq!(
+            send(&mut b, 1, order(id, Buy, 90, order_type, Ioc)),
+            [format!(
+                "rejected {id}: order notional 11700 exceeds limit 10000"
+            )]
+        );
+    }
+}

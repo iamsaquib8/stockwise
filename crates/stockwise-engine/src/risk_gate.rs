@@ -83,6 +83,30 @@ pub(crate) fn effective_amend_order_type(
     }
 }
 
+/// The price an order is expected to trade at, or the worse one its own terms allow, for the size
+/// and position limits. `None` for a market order without a reference price.
+///
+/// A sell limit far below the market sells at the market, and a buy stop below it has already
+/// triggered, so neither may be measured at its own price.
+pub(crate) fn expected_price(
+    order_type: OrderType,
+    side: Side,
+    reference_price: Option<Price>,
+) -> Option<Price> {
+    let at_least = |own: Price| reference_price.map_or(own, |now| own.max(now));
+    match (order_type, side) {
+        (OrderType::Market, _) => reference_price,
+        (OrderType::Limit { price }, Side::Buy) => Some(price),
+        (OrderType::Limit { price }, Side::Sell) => Some(at_least(price)),
+        (OrderType::Stop { trigger }, Side::Buy) => Some(at_least(trigger)),
+        (OrderType::Stop { trigger }, Side::Sell) => Some(trigger),
+        (OrderType::StopLimit { limit, .. }, Side::Buy) => Some(limit),
+        (OrderType::StopLimit { trigger, limit }, Side::Sell) => {
+            Some(limit.max(reference_price.map_or(trigger, |now| trigger.min(now))))
+        }
+    }
+}
+
 /// Stateful pre-trade risk gate shared by replay, paper, and live backplanes.
 #[derive(Debug, Clone)]
 pub struct RiskGate {
@@ -301,14 +325,8 @@ impl RiskGate {
                     return Err(RiskRejectReason::SymbolNotAllowed(instrument.clone()));
                 }
 
-                let eval_px = match order_type {
-                    OrderType::Market => reference_price.ok_or_else(|| {
-                        RiskRejectReason::MissingReferencePrice(instrument.clone())
-                    })?,
-                    OrderType::Limit { price } => *price,
-                    OrderType::Stop { trigger } => *trigger,
-                    OrderType::StopLimit { limit, .. } => *limit,
-                };
+                let eval_px = expected_price(*order_type, *side, reference_price)
+                    .ok_or_else(|| RiskRejectReason::MissingReferencePrice(instrument.clone()))?;
 
                 if let Some(min_ns) = self.min_order_interval_ns
                     && let Some(&prev_ns) = self.last_submit_ns.get(instrument)

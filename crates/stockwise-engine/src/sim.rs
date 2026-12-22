@@ -7,7 +7,9 @@ use crate::costs::CostModel;
 use crate::error::{EngineError, RiskRejectReason};
 use crate::fill::{Match, first_price_ts_ns, is_one_shot, match_now, match_waiting, price_quote};
 use crate::ledger::PortfolioLedger;
-use crate::risk_gate::{RiskGate, effective_amend_order_type, is_strictly_reducing, only_reduces};
+use crate::risk_gate::{
+    RiskGate, effective_amend_order_type, expected_price, is_strictly_reducing, only_reduces,
+};
 use crate::session::Broker;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -587,7 +589,7 @@ impl SimBroker {
                 match matched {
                     Match::Fill { price, qty } => {
                         if let Err(reason) =
-                            self.check_executable(&waiting, &seen, price, qty, working, now_ns)
+                            self.check_executable(&waiting, price, qty, working, now_ns)
                         {
                             self.refuse(&id, &reason, out);
                             return Ok(());
@@ -630,11 +632,11 @@ impl SimBroker {
         Ok(())
     }
 
-    /// Check again at the real price, where the first check could only use a trigger or a mid.
+    /// Check again at the real price, slippage and spread included. The first check could only use
+    /// the last price or the order's own.
     fn check_executable(
         &mut self,
         waiting: &WaitingOrder,
-        seen: &MarketEvent,
         price: Price,
         qty: Qty,
         working: Decimal,
@@ -653,7 +655,7 @@ impl SimBroker {
                 order.side.sign() * working,
                 now_ns,
             ),
-            OrderType::Market if matches!(seen, MarketEvent::BookSnapshot(_)) => {
+            _ => {
                 let notional = qty
                     .as_decimal()
                     .checked_mul(price.as_decimal())
@@ -666,7 +668,6 @@ impl SimBroker {
                     notional,
                 )
             }
-            _ => Ok(()),
         }
     }
 
@@ -796,19 +797,15 @@ impl SimBroker {
     }
 
     /// Position limit with the other `working` orders on the same side filled, valued at the
-    /// order's own price.
+    /// price the order is expected to get.
     fn check_working_weight(
         &self,
         order: &OpenOrder,
         working: Decimal,
         currency: Currency,
     ) -> Result<(), RiskRejectReason> {
-        let price = match order.order_type {
-            OrderType::Market => self.last_prices.get(&order.instrument).copied(),
-            OrderType::Limit { price } => Some(price),
-            OrderType::Stop { trigger } => Some(trigger),
-            OrderType::StopLimit { limit, .. } => Some(limit),
-        };
+        let last = self.last_prices.get(&order.instrument).copied();
+        let price = expected_price(order.order_type, order.side, last);
         let Some(price) = price.filter(|_| !working.is_zero()) else {
             return Ok(());
         };
