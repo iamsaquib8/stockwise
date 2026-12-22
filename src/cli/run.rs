@@ -355,7 +355,7 @@ impl RunBroker {
     }
 
     /// Earliest price that may fill an order decided on the bar that closed at `decided_ns`.
-    fn from_ns(&self, instrument: &InstrumentId, decided_ns: i64) -> i64 {
+    fn tradable_from(&self, instrument: &InstrumentId, decided_ns: i64) -> i64 {
         let session = self.sessions.get(instrument).unwrap_or(&Session::ALWAYS);
         let ended = self.after_session || !session.contains(decided_ns + 1);
         let next = if ended && !instrument.is_crypto_pair() {
@@ -410,7 +410,7 @@ impl RunBroker {
             &CostModel::for_instrument(instrument),
             &self.limits,
             &marks,
-            self.from_ns(instrument, decided_ns),
+            self.tradable_from(instrument, decided_ns),
         );
         self.paper.set_allow_short(true);
         Ok(answer?)
