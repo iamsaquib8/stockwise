@@ -223,6 +223,8 @@ fn a_split_is_never_missed_over_the_way_its_date_is_written() {
     };
     let short = parse_actions(list("28/10/24").as_bytes()).unwrap();
     assert_eq!(short[0].ex_date, day(2024, 10, 28));
+    let iso = parse_actions(list("2024-10-28").as_bytes()).unwrap();
+    assert_eq!(iso[0].ex_date, day(2024, 10, 28));
     let err = parse_actions(list("soon").as_bytes()).unwrap_err();
     assert!(err.to_string().contains("ACME"), "{err}");
 }

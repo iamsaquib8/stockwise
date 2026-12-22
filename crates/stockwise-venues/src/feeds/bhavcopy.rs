@@ -572,7 +572,12 @@ pub fn parse_actions(body: &[u8]) -> Result<Vec<CorporateAction>, VenueError> {
         let raw_date = get(ex_date);
         // `%Y` would read a two-digit year as the first century.
         let year = raw_date.rsplit('/').next().map_or(0, str::len);
-        let format = if year == 2 { "%d/%m/%y" } else { "%d/%m/%Y" };
+        let format = match year {
+            // Newer lists have dates such as 2026-12-23.
+            _ if raw_date.contains('-') => "%Y-%m-%d",
+            2 => "%d/%m/%y",
+            _ => "%d/%m/%Y",
+        };
         let Ok(ex_date) = NaiveDate::parse_from_str(raw_date, format) else {
             // Without its date a split or bonus would be missed in silence.
             if effects(get(purpose))
