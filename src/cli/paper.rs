@@ -441,15 +441,8 @@ pub async fn status(
             if fills.is_empty() && waiting.is_empty() {
                 println!("no paper fills yet ({})", db_path().display());
             }
-            for o in &waiting {
-                println!(
-                    "{} {:?} {} {} {} (waiting)",
-                    o.client_order_id,
-                    o.side,
-                    o.qty.as_decimal(),
-                    o.instrument,
-                    price_terms(o.order_type),
-                );
+            for line in open_order_lines(&waiting) {
+                println!("{line}");
             }
             for f in &fills {
                 println!(
@@ -466,6 +459,21 @@ pub async fn status(
         }
     }
     Ok(())
+}
+
+/// Waiting orders for people, one line each.
+fn open_order_lines(orders: &[OpenOrder]) -> Vec<String> {
+    let line = |o: &OpenOrder| {
+        format!(
+            "{} {:?} {} {} {} (waiting)",
+            o.client_order_id,
+            o.side,
+            o.qty.as_decimal(),
+            o.instrument,
+            price_terms(o.order_type),
+        )
+    };
+    orders.iter().map(line).collect()
 }
 
 /// Kind, limit price and trigger price of an order.

@@ -714,6 +714,13 @@ impl Runner<'_> {
     }
 
     async fn start(&mut self, history: Vec<Bar>) -> Result<()> {
+        // A strategy may size its first order by the cash in its symbol's currency.
+        for id in &self.settings.symbols {
+            let currency = id.infer_currency(self.settings.fallback);
+            self.broker
+                .paper
+                .ensure_currency_cash(Money::new(paper::DEFAULT_PAPER_CASH, currency))?;
+        }
         self.catch_up().await?;
         self.refresh_sessions().await;
         let now_ns = self.clock.now_ns();
@@ -761,6 +768,11 @@ impl Runner<'_> {
         history.retain(|b| b.close_ts_ns <= now_ns);
         history.sort_by_key(|b| (b.close_ts_ns, b.instrument.to_string()));
         let mut broker = WarmUp::default();
+        for id in &self.settings.symbols {
+            let currency = id.infer_currency(self.settings.fallback);
+            let cash = Money::new(paper::DEFAULT_PAPER_CASH, currency);
+            broker.ledger.set_cash(cash);
+        }
         let mut fills = self.broker.paper.recent_fills(usize::MAX >> 1)?;
         fills.reverse();
         for fill in fills {
