@@ -1,0 +1,573 @@
+//! What the holdings are worth and what they did today: `watch --portfolio`, and the figures
+//! behind `statusbar --portfolio`.
+//!
+//! Two currencies are only ever added through a current rate. A holding that cannot be
+//! priced or converted is named and left out, never counted as zero.
+//!
+//! Today's change is `quantity * (last - previous close)`, so shares bought today are counted
+//! from yesterday's close. In the converted total both days use the current rate: moves in the
+//! exchange rate are not part of today's change.
+
+use super::config::WorkspaceConfig;
+use super::statusbar::{self, Row};
+use crate::cli::error::bail_invalid;
+use crate::cli::{OutputFormat, csv_escape};
+use anyhow::{Context, Result};
+use rust_decimal::{Decimal, RoundingStrategy};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use stockwise_types::{Currency, FxRates, InstrumentId, Lot, Money, Position, Price, fmt_age};
+use stockwise_venues::{KeylessRouter, route_venue};
+
+const NS_PER_SEC: i64 = 1_000_000_000;
+/// A price the feed stopped answering for longer than this is not added to a total.
+const MAX_SILENCE_SECS: i64 = 5 * 60;
+
+/// In `left_out` for a holding whose value is in the total but whose change is not.
+pub(super) const NO_PREV: &str = "no previous close, not in today's change";
+
+/// `Left out: X (why)`, or the line for a holding missing from today's change only.
+pub(super) fn left_out_line(symbol: &str, why: &str) -> String {
+    let symbol: String = symbol.chars().filter(|c| !c.is_control()).collect();
+    if why == NO_PREV {
+        format!("Not in today's change: {symbol} (no previous close)")
+    } else {
+        format!("Left out: {symbol} ({why})")
+    }
+}
+
+const NO_LOTS: &str = "no holdings to add up. Add one to stockwise.toml:
+[[lots]]
+symbol = \"AAPL\"
+qty = \"10\"
+unit_cost = \"180.00\"";
+
+/// The `[[lots]]` of the configuration, one position for each symbol.
+pub(super) fn declared_positions(cfg: &WorkspaceConfig) -> Vec<Position> {
+    let mut declared: Vec<Position> = Vec::new();
+    for lot in &cfg.lots {
+        let position = match declared.iter_mut().find(|p| p.instrument == lot.symbol) {
+            Some(position) => position,
+            None => {
+                declared.push(Position::new(
+                    lot.symbol.clone(),
+                    lot.symbol.infer_currency(cfg.currency),
+                    Decimal::ONE,
+                ));
+                declared.last_mut().expect("just pushed")
+            }
+        };
+        position.lots.push(Lot {
+            qty: lot.qty,
+            unit_cost: lot.unit_cost,
+            fee: lot.fee,
+            opened_ts_ns: 0,
+        });
+    }
+    declared
+}
+
+/// One holding, in its own currency.
+#[derive(Debug, Default)]
+pub(super) struct Holding {
+    pub id: String,
+    pub symbol: String,
+    pub venue: String,
+    pub currency: Option<Currency>,
+    pub qty: Decimal,
+    pub last: Option<Decimal>,
+    pub prev: Option<Decimal>,
+    pub value: Option<Decimal>,
+    pub day: Option<Decimal>,
+    pub gain: Option<Decimal>,
+    pub stale: bool,
+    pub as_of: Option<i64>,
+}
+
+/// What some holdings add up to.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Sum {
+    pub currency: Currency,
+    pub value: Decimal,
+    pub gain: Decimal,
+    /// `None` when no holding in the sum has a previous close.
+    pub day: Option<Decimal>,
+    /// Value at the previous close of the holdings in `day`.
+    day_base: Decimal,
+}
+
+impl Sum {
+    fn new(currency: Currency) -> Self {
+        Self {
+            currency,
+            value: Decimal::ZERO,
+            gain: Decimal::ZERO,
+            day: None,
+            day_base: Decimal::ZERO,
+        }
+    }
+
+    fn add(&mut self, value: Decimal, gain: Decimal, day: Option<Decimal>, day_base: Decimal) {
+        self.value += value;
+        self.gain += gain;
+        if let Some(day) = day {
+            self.day = Some(self.day.unwrap_or_default() + day);
+            self.day_base += day_base;
+        }
+    }
+
+    /// Unrounded; `None` for a net short book, where a percentage would read backwards.
+    pub fn day_pct(&self) -> Option<Decimal> {
+        if self.day_base <= Decimal::ZERO {
+            return None;
+        }
+        self.day?
+            .checked_div(self.day_base)?
+            .checked_mul(Decimal::ONE_HUNDRED)
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct RateUsed {
+    pub symbol: String,
+    pub rate: Decimal,
+    pub source: String,
+    pub age_ns: i64,
+}
+
+#[derive(Debug)]
+pub(super) struct Report {
+    pub holdings: Vec<Holding>,
+    /// One total for each currency held.
+    pub by_currency: Vec<Sum>,
+    /// Everything that could be converted, in the configured currency.
+    pub total: Option<Sum>,
+    pub rates: Vec<RateUsed>,
+    /// Symbol and why it is missing from a total.
+    pub left_out: Vec<(String, &'static str)>,
+    /// Oldest fetch behind a cached price in use that could not be refreshed.
+    pub stale_since: Option<i64>,
+}
+
+fn quote_ids(positions: &[Position], base: Currency) -> Vec<InstrumentId> {
+    let mut ids: Vec<InstrumentId> = positions.iter().map(|p| p.instrument.clone()).collect();
+    let currencies = ids.iter().filter_map(|id| id.quote_currency().ok());
+    let rates = FxRates::needed(currencies, base);
+    ids.extend(rates);
+    ids
+}
+
+/// Add up `positions` from the quotes in `rows`.
+pub(super) fn report(positions: &[Position], rows: &[Row], base: Currency, now: i64) -> Report {
+    let now_ns = now.saturating_mul(NS_PER_SEC);
+    let mut fx = FxRates::default();
+    let quotes: BTreeMap<&str, &Row> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
+    for row in rows {
+        // A share's own quote in here is harmless: only rate symbols are ever looked up.
+        if let (Ok(id), Some(last), Some(ts)) = (row.id.parse(), row.last, row.ts_ns) {
+            fx.insert(id, last, ts, row.fetched_at.saturating_mul(NS_PER_SEC));
+        }
+    }
+
+    let mut holdings = Vec::with_capacity(positions.len());
+    let mut sums: BTreeMap<Currency, (Sum, Vec<String>)> = BTreeMap::new();
+    let mut left_out = Vec::new();
+    let mut stale_since: Option<i64> = None;
+    for position in positions.iter().filter(|p| !p.lots.is_empty()) {
+        let id = &position.instrument;
+        let row = quotes.get(id.to_string().as_str()).copied();
+        let mut h = Holding {
+            id: id.to_string(),
+            symbol: id.symbol().to_string(),
+            venue: route_venue(id).to_string(),
+            // The listing's own currency: guessing the configured one would add up wrong.
+            currency: id.quote_currency().ok(),
+            qty: position.net_qty(),
+            last: row.and_then(|r| r.last),
+            prev: row.and_then(|r| r.prev),
+            stale: row.is_some_and(|r| r.stale),
+            as_of: row.filter(|r| r.last.is_some()).map(|r| r.fetched_at),
+            ..Holding::default()
+        };
+        let mark = h.last.and_then(|p| Price::try_new(p).ok());
+        h.value = mark.and_then(|m| position.checked_market_value(m).ok());
+        h.gain = mark.and_then(|m| position.checked_unrealized_pnl(m).ok());
+        let at_prev = h
+            .prev
+            .and_then(|p| Price::try_new(p).ok())
+            .and_then(|m| position.checked_market_value(m).ok());
+        h.day = h.value.zip(at_prev).and_then(|(v, p)| v.checked_sub(p));
+
+        let silent = h.stale && h.as_of.is_some_and(|t| now - t > MAX_SILENCE_SECS);
+        match (h.currency, h.value, h.gain) {
+            (None, ..) => left_out.push((h.symbol.clone(), "currency unknown")),
+            _ if silent => left_out.push((h.symbol.clone(), "price is stale")),
+            (Some(currency), Some(value), Some(gain)) => {
+                let (sum, members) = sums
+                    .entry(currency)
+                    .or_insert_with(|| (Sum::new(currency), Vec::new()));
+                sum.add(value, gain, h.day, at_prev.unwrap_or_default());
+                members.push(h.symbol.clone());
+                if h.day.is_none() {
+                    left_out.push((h.symbol.clone(), NO_PREV));
+                }
+                if h.stale {
+                    stale_since = stale_since.into_iter().chain(h.as_of).min();
+                }
+            }
+            _ => left_out.push((h.symbol.clone(), "no price")),
+        }
+        holdings.push(h);
+    }
+
+    let mut used = BTreeSet::new();
+    let mut total: Option<Sum> = None;
+    for (currency, (sum, members)) in &sums {
+        let mut used_here = BTreeSet::new();
+        let mut convert = |amount| fx.convert(amount, *currency, base, now_ns, &mut used_here);
+        let converted = (|| {
+            let day = match sum.day {
+                Some(day) => Some(convert(day)?),
+                None => None,
+            };
+            Some((
+                convert(sum.value)?,
+                convert(sum.gain)?,
+                day,
+                convert(sum.day_base)?,
+            ))
+        })();
+        match converted {
+            Some((value, gain, day, day_base)) => {
+                total
+                    .get_or_insert_with(|| Sum::new(base))
+                    .add(value, gain, day, day_base);
+                used.append(&mut used_here);
+            }
+            None => left_out.extend(
+                members
+                    .iter()
+                    .map(|m| (m.clone(), "no current exchange rate")),
+            ),
+        }
+    }
+    // A rate that could not be refreshed makes the converted total as old as it is.
+    for id in &used {
+        if let Some(row) = quotes.get(id.to_string().as_str()).filter(|r| r.stale) {
+            stale_since = stale_since.into_iter().chain(Some(row.fetched_at)).min();
+        }
+    }
+    let rates = used
+        .iter()
+        .filter_map(|id| {
+            let (rate, ts) = fx.quote(id)?;
+            Some(RateUsed {
+                symbol: id.symbol().to_string(),
+                rate,
+                source: route_venue(id).to_string(),
+                age_ns: now_ns.saturating_sub(ts).max(0),
+            })
+        })
+        .collect();
+    Report {
+        holdings,
+        by_currency: sums.into_values().map(|(sum, _)| sum).collect(),
+        total,
+        rates,
+        left_out,
+        stale_since,
+    }
+}
+
+/// The paper account's open positions and cash.
+fn paper_account(cfg: &WorkspaceConfig) -> Result<(Vec<Position>, Vec<Money>)> {
+    let paper = super::runtime::open_paper_backplane(cfg.currency)?;
+    let mut positions = paper.positions()?;
+    positions.retain(|p| !p.lots.is_empty());
+    Ok((positions, paper.cash_balances()?))
+}
+
+/// Holdings (declared, or the paper account's; never both) and their report.
+pub(super) async fn load_report(
+    cfg: &WorkspaceConfig,
+    paper: bool,
+) -> Result<(Report, Vec<Money>, i64)> {
+    let (positions, cash) = if paper {
+        paper_account(cfg)?
+    } else {
+        (declared_positions(cfg), Vec::new())
+    };
+    if positions.is_empty() && !paper {
+        bail_invalid!("{NO_LOTS}");
+    }
+    let now = chrono::Utc::now().timestamp();
+    let ids = quote_ids(&positions, cfg.currency);
+    let rows = if positions.is_empty() {
+        Vec::new()
+    } else {
+        let router = || KeylessRouter::new().context("failed to initialize keyless feed router");
+        statusbar::load(router, &ids, &statusbar::cache_path(&ids), now).await?
+    };
+    let report = report(&positions, &rows, cfg.currency, now);
+    Ok((report, cash, now))
+}
+
+fn round(v: Decimal, places: u32) -> Decimal {
+    v.round_dp_with_strategy(places, RoundingStrategy::MidpointAwayFromZero)
+}
+
+fn money(v: Option<Decimal>) -> String {
+    v.map_or_else(|| "n/a".into(), |v| format!("{:.2}", round(v, 2)))
+}
+
+/// Signed, to `places` decimals; what rounds to zero is `+`.
+pub(super) fn signed(v: Decimal, places: usize) -> String {
+    let v = round(v, places as u32);
+    let sign = if v.is_sign_negative() && !v.is_zero() {
+        "-"
+    } else {
+        "+"
+    };
+    format!("{sign}{:.places$}", v.abs())
+}
+
+fn change(day: Option<Decimal>, pct: Option<Decimal>) -> String {
+    let Some(day) = day else { return "n/a".into() };
+    let pct = pct.map_or_else(String::new, |p| format!(" ({}%)", signed(p, 2)));
+    format!("{}{pct}", signed(day, 2))
+}
+
+fn table(report: &Report, base: Currency, cash: &[Money]) -> String {
+    let mut out = format!(
+        "{:<14} {:>12} {:>12} {:>15} {:>13} {:>14}  CCY",
+        "SYMBOL", "QTY", "LAST", "VALUE", "TODAY", "TOTAL GAIN"
+    );
+    for h in &report.holdings {
+        let symbol: String = h.symbol.chars().filter(|c| !c.is_control()).collect();
+        let signed_or_na = |v: Option<Decimal>| v.map_or_else(|| "n/a".into(), |v| signed(v, 2));
+        out += &format!(
+            "\n{symbol:<14} {:>12} {:>12} {:>15} {:>13} {:>14}  {}{}",
+            h.qty.normalize().to_string(),
+            h.last
+                .map_or_else(|| "n/a".into(), |p| p.normalize().to_string()),
+            money(h.value),
+            signed_or_na(h.day),
+            signed_or_na(h.gain),
+            h.currency.as_ref().map_or("?", |c| c.code()),
+            if h.stale { "  (stale)" } else { "" },
+        );
+    }
+    let line = |label: String, s: &Sum| {
+        format!(
+            "\n{label}: value {}  today {}  total gain {}",
+            money(Some(s.value)),
+            change(s.day, s.day_pct()),
+            signed(s.gain, 2),
+        )
+    };
+    out.push('\n');
+    for sum in &report.by_currency {
+        out += &line(format!("Total {}", sum.currency.code()), sum);
+    }
+    // With one currency that is also the configured one, this would repeat the line above.
+    let repeats = matches!(report.by_currency.as_slice(), [one] if one.currency == base);
+    if let Some(total) = report.total.as_ref().filter(|_| !repeats) {
+        out += &line(format!("All in {}", base.code()), total);
+    }
+    for r in &report.rates {
+        out += &format!(
+            "\nRate: {} {}, {} old ({})",
+            r.symbol,
+            r.rate.normalize(),
+            fmt_age(r.age_ns),
+            r.source
+        );
+    }
+    for (symbol, reason) in &report.left_out {
+        out += &format!("\n{}", left_out_line(symbol, reason));
+    }
+    for c in cash {
+        out += &format!("\n{}", cash_line(c));
+    }
+    out
+}
+
+fn cash_line(c: &Money) -> String {
+    format!(
+        "Paper cash, not in the totals: {} {}",
+        money(Some(c.amount)),
+        c.currency.code()
+    )
+}
+
+/// A converted sum has as many digits as the division left; round to the currency's own.
+fn minor(v: Decimal, currency: Currency) -> Decimal {
+    round(v, currency.minor_scale())
+}
+
+pub(super) fn sum_json(s: &Sum) -> Value {
+    json!({
+        "currency": s.currency.code(),
+        "value": minor(s.value, s.currency),
+        "day_change": s.day.map(|d| minor(d, s.currency)),
+        "day_change_pct": s.day_pct().map(|p| round(p, 2)),
+        "total_gain": minor(s.gain, s.currency),
+    })
+}
+
+pub(super) fn left_out_json(report: &Report) -> Value {
+    report
+        .left_out
+        .iter()
+        .map(|(symbol, reason)| json!({"symbol": symbol, "reason": reason}))
+        .collect()
+}
+
+fn report_json(report: &Report, base: Currency, paper: bool, cash: &[Money]) -> Value {
+    let holdings: Vec<Value> = report
+        .holdings
+        .iter()
+        .map(|h| {
+            json!({
+                "symbol": h.id,
+                "venue": h.venue,
+                "currency": h.currency.as_ref().map(|c| c.code()),
+                "quantity": h.qty,
+                "last": h.last,
+                "prev_close": h.prev,
+                "value": h.value,
+                "day_change": h.day,
+                "total_gain": h.gain,
+                "stale": h.stale,
+                "fetched_at": h.as_of,
+            })
+        })
+        .collect();
+    let rates: Vec<Value> = report
+        .rates
+        .iter()
+        .map(|r| {
+            json!({
+                "symbol": r.symbol,
+                "rate": r.rate,
+                "source": r.source,
+                "age_seconds": r.age_ns / NS_PER_SEC,
+            })
+        })
+        .collect();
+    let mut out = json!({
+        "currency": base.code(),
+        "account": if paper { "paper" } else { "lots" },
+        "holdings": holdings,
+        "totals": report.by_currency.iter().map(sum_json).collect::<Vec<_>>(),
+        "converted": report.total.as_ref().map(sum_json),
+        "rates": rates,
+        "left_out": left_out_json(report),
+    });
+    if paper {
+        out["cash"] = cash
+            .iter()
+            .map(|c| json!({"currency": c.currency.code(), "amount": c.amount}))
+            .collect();
+    }
+    out
+}
+
+/// One line per holding, then a `total` line per currency and the `converted` one.
+fn report_csv(report: &Report) -> String {
+    let mut out = String::from(
+        "row,symbol,currency,quantity,last,value,day_change,day_change_pct,total_gain,note",
+    );
+    let text = |v: Option<Decimal>| v.map_or_else(String::new, |v| v.to_string());
+    let mut push = |cells: [String; 10]| {
+        out.push('\n');
+        out += &cells.map(|c| csv_escape(&c)).join(",");
+    };
+    for h in &report.holdings {
+        let mut notes: Vec<&str> = report
+            .left_out
+            .iter()
+            .filter(|(symbol, _)| *symbol == h.symbol)
+            .map(|(_, reason)| *reason)
+            .collect();
+        if h.stale {
+            notes.push("stale");
+        }
+        push([
+            "holding".into(),
+            h.id.clone(),
+            h.currency.as_ref().map_or("", |c| c.code()).into(),
+            h.qty.to_string(),
+            text(h.last),
+            text(h.value),
+            text(h.day),
+            String::new(),
+            text(h.gain),
+            notes.join("; "),
+        ]);
+    }
+    let rate_note: Vec<String> = report
+        .rates
+        .iter()
+        .map(|r| {
+            format!(
+                "{} {} from {}, {} old",
+                r.symbol,
+                r.rate.normalize(),
+                r.source,
+                fmt_age(r.age_ns)
+            )
+        })
+        .collect();
+    let totals = report
+        .by_currency
+        .iter()
+        .map(|s| ("total", s, String::new()));
+    let converted = report
+        .total
+        .iter()
+        .map(|s| ("converted", s, rate_note.join("; ")));
+    for (row, sum, note) in totals.chain(converted) {
+        push([
+            row.into(),
+            String::new(),
+            sum.currency.code().into(),
+            String::new(),
+            String::new(),
+            minor(sum.value, sum.currency).to_string(),
+            text(sum.day.map(|d| minor(d, sum.currency))),
+            text(sum.day_pct().map(|p| round(p, 2))),
+            minor(sum.gain, sum.currency).to_string(),
+            note,
+        ]);
+    }
+    out
+}
+
+/// Execute `stockwise watch --portfolio`.
+pub(super) async fn run_watch(
+    cfg: &WorkspaceConfig,
+    paper: bool,
+    output: OutputFormat,
+) -> Result<()> {
+    let (report, cash, _) = load_report(cfg, paper).await?;
+    match output {
+        OutputFormat::Human if report.holdings.is_empty() => {
+            println!("The paper account holds no positions.");
+            for c in &cash {
+                println!("{}", cash_line(c));
+            }
+        }
+        OutputFormat::Human => println!("{}", table(&report, cfg.currency, &cash)),
+        OutputFormat::Json => {
+            let out = report_json(&report, cfg.currency, paper, &cash);
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        OutputFormat::Csv => println!("{}", report_csv(&report)),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "portfolio_tests.rs"]
+pub(super) mod tests;

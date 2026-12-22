@@ -1,116 +1,12 @@
-//! Totals that never add two currencies, and the exchange rates to show one figure as well.
+//! Totals that never add two currencies.
 
 use crate::app::WatchRow;
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, BTreeSet};
-use stockwise_types::{Currency, InstrumentId, Tick};
+use stockwise_types::{Currency, InstrumentId};
 
-const NS_PER_SEC: i64 = 1_000_000_000;
-/// Longest time since the feed last answered.
-const MAX_SILENCE_NS: i64 = 5 * 60 * NS_PER_SEC;
-/// Oldest market price: currency trading pauses from Friday to Sunday night.
-const MAX_AGE_NS: i64 = 3 * 86_400 * NS_PER_SEC;
-
-/// The quote that links `currency` to the US dollar, or `None` for the dollar itself.
-/// Shares' currencies are read as units per dollar: `INRUSD=X` has three digits only.
-fn rate_instrument(currency: Currency) -> Option<InstrumentId> {
-    let id = match currency.code() {
-        "USD" => return None,
-        code @ ("USDT" | "BTC" | "ETH" | "SOL") => format!("COINBASE:{code}-USD"),
-        code => format!("USD{code}=X"),
-    };
-    id.parse().ok()
-}
-
-#[derive(Debug, Clone)]
-struct Rate {
-    price: Decimal,
-    market_ts_ns: i64,
-    received_ns: i64,
-}
-
-/// Latest exchange rates, by the instrument that quotes them.
-#[derive(Debug, Clone, Default)]
-pub struct FxRates {
-    rates: BTreeMap<InstrumentId, Rate>,
-}
-
-impl FxRates {
-    /// Rate quotes needed to express `held` in `base`; none when nothing needs converting.
-    #[must_use]
-    pub fn needed(held: impl IntoIterator<Item = Currency>, base: Currency) -> Vec<InstrumentId> {
-        let mut all: BTreeSet<Currency> = held.into_iter().collect();
-        all.insert(base);
-        if all.len() == 1 {
-            return Vec::new();
-        }
-        all.into_iter().filter_map(rate_instrument).collect()
-    }
-
-    /// Record a rate quote received at `now_ns`.
-    pub fn record(&mut self, tick: &Tick, now_ns: i64) {
-        let rate = Rate {
-            price: tick.last.as_decimal(),
-            market_ts_ns: tick.ts_ns,
-            received_ns: now_ns,
-        };
-        self.rates.insert(tick.instrument.clone(), rate);
-    }
-
-    /// `amount` in `to`, or `None` when a rate is missing, old or no longer answered.
-    /// The quotes used are added to `used`.
-    fn convert(
-        &self,
-        amount: Decimal,
-        from: Currency,
-        to: Currency,
-        now_ns: i64,
-        used: &mut BTreeSet<InstrumentId>,
-    ) -> Option<Decimal> {
-        if from == to {
-            return Some(amount);
-        }
-        // Dollars per unit of the currency, as a fraction so that nothing is rounded early.
-        let mut dollars = |currency: Currency| -> Option<(Decimal, Decimal)> {
-            let Some(id) = rate_instrument(currency) else {
-                return Some((Decimal::ONE, Decimal::ONE));
-            };
-            let rate = self.rates.get(&id).filter(|r| {
-                r.price > Decimal::ZERO
-                    && now_ns.saturating_sub(r.received_ns) <= MAX_SILENCE_NS
-                    && now_ns.saturating_sub(r.market_ts_ns) <= MAX_AGE_NS
-            })?;
-            let fraction = if id.venue() == "COINBASE" {
-                (rate.price, Decimal::ONE)
-            } else {
-                (Decimal::ONE, rate.price)
-            };
-            used.insert(id);
-            Some(fraction)
-        };
-        let (from_num, from_den) = dollars(from)?;
-        let (to_num, to_den) = dollars(to)?;
-        amount
-            .checked_mul(from_num.checked_mul(to_den)?)?
-            .checked_div(from_den.checked_mul(to_num)?)
-    }
-
-    fn describe(&self, used: &BTreeSet<InstrumentId>, now_ns: i64) -> String {
-        let parts: Vec<String> = used
-            .iter()
-            .filter_map(|id| {
-                let rate = self.rates.get(id)?;
-                let age = fmt_age(now_ns.saturating_sub(rate.market_ts_ns));
-                Some(format!(
-                    "{} {}, {age} old",
-                    id.symbol(),
-                    rate.price.normalize()
-                ))
-            })
-            .collect();
-        parts.join("; ")
-    }
-}
+pub use stockwise_types::FxRates;
+pub(crate) use stockwise_types::fmt_age;
 
 /// Value and unrealized P&L in one currency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,17 +107,6 @@ pub(crate) fn comparable_values(
             .map(|(id, currency, value)| (id, (Some(currency), value.abs())))
             .collect()
     })
-}
-
-/// Short age such as `40s`, `3m`, `17h` or `2d`.
-pub(crate) fn fmt_age(ns: i64) -> String {
-    let secs = (ns / NS_PER_SEC).max(0);
-    match secs {
-        0..60 => format!("{secs}s"),
-        60..3_600 => format!("{}m", secs / 60),
-        3_600..172_800 => format!("{}h", secs / 3_600),
-        _ => format!("{}d", secs / 86_400),
-    }
 }
 
 #[cfg(test)]

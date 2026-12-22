@@ -5,6 +5,8 @@
 //! goes to the network at most once per [`FRESH_SECS`]. A failed fetch never
 //! replaces a good cached quote; the old quote is shown marked stale.
 
+use super::config::WorkspaceConfig;
+use super::portfolio::{self, Report, signed};
 use crate::cli::error::bail_invalid;
 use crate::cli::{OutputFormat, csv_escape};
 use anyhow::{Context, Result};
@@ -14,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use stockwise_types::{InstrumentId, private_fs};
+use stockwise_types::{Currency, InstrumentId, private_fs};
 use stockwise_venues::{KeylessRouter, MarketFeed, VenueError, route_venue};
 
 const FRESH_SECS: i64 = 5;
@@ -78,7 +80,7 @@ struct Cache {
     rows: Vec<Row>,
 }
 
-fn cache_path(ids: &[InstrumentId]) -> PathBuf {
+pub(super) fn cache_path(ids: &[InstrumentId]) -> PathBuf {
     // Order matters: it is the order on the line.
     let key: Vec<String> = ids.iter().map(ToString::to_string).collect();
     // FNV-1a 64-bit hash keeps cache paths short, safe, and keyed by the exact symbol list.
@@ -196,7 +198,7 @@ where
 }
 
 /// The cached rows while they are fresh, without building a feed; else a [`refresh`].
-async fn load<F>(
+pub(super) async fn load<F>(
     feed: impl FnOnce() -> Result<F>,
     ids: &[InstrumentId],
     path: &Path,
@@ -481,6 +483,239 @@ pub async fn run_statusbar(
     Ok(())
 }
 
+/// `$48.2k`, `₹12.4L`: one decimal, with lakh and crore for rupees.
+fn short_money(amount: Decimal, currency: Currency) -> String {
+    // Largest first. A unit starts where the one below would round up into it.
+    let units: [(i64, &str); 3] = if currency == Currency::INR {
+        [(10_000_000, "Cr"), (100_000, "L"), (1_000, "k")]
+    } else {
+        [(1_000_000_000, "B"), (1_000_000, "M"), (1_000, "k")]
+    };
+    let abs = amount.abs();
+    let round = |v: Decimal, places| {
+        v.round_dp_with_strategy(places, RoundingStrategy::MidpointAwayFromZero)
+    };
+    let unit = units.iter().enumerate().find(|(i, (size, _))| {
+        let below = units.get(i + 1).map_or(10, |u| u.0);
+        abs >= Decimal::from(*size) - Decimal::from(below) / Decimal::from(20)
+    });
+    let body = match unit {
+        Some((_, (size, suffix))) => {
+            format!("{:.1}{suffix}", round(abs / Decimal::from(*size), 1))
+        }
+        None => round(abs, 0).to_string(),
+    };
+    let sign = if amount.is_sign_negative() && body != "0" {
+        "-"
+    } else {
+        ""
+    };
+    let symbol = match currency.code() {
+        "USD" => "$".into(),
+        "INR" => "₹".into(),
+        "EUR" => "€".into(),
+        "GBP" => "£".into(),
+        code => format!("{code} "),
+    };
+    format!("{sign}{symbol}{body}")
+}
+
+/// The portfolio on one line, in the dialect of `format`.
+fn render_portfolio<Tz: TimeZone>(
+    report: &Report,
+    format: Option<StatusbarFormat>,
+    pct_only: bool,
+    tz: &Tz,
+) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let total = report.total.as_ref();
+    let pct = total.and_then(portfolio::Sum::day_pct);
+    let pct_text = pct.map(|p| format!("{}%", signed(p, 1)));
+    let amount = total
+        .filter(|_| !pct_only)
+        .map(|t| short_money(t.value, t.currency));
+    let dir = Direction::of(
+        pct.map(|p| p.round_dp_with_strategy(1, RoundingStrategy::MidpointAwayFromZero)),
+    );
+    let stale_note = report
+        .stale_since
+        .and_then(|t| DateTime::from_timestamp(t, 0))
+        .map(|t| {
+            format!(
+                "(stale, as of {})",
+                t.with_timezone(tz).format("%d %b %H:%M")
+            )
+        });
+    let count = |no_prev: bool| {
+        let mut names: Vec<&str> = report
+            .left_out
+            .iter()
+            .filter(|(_, why)| (*why == portfolio::NO_PREV) == no_prev)
+            .map(|(s, _)| s.as_str())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names.len()
+    };
+    let (missing, no_prev) = (count(false), count(true));
+    let notes: Vec<String> = [(missing, "left out"), (no_prev, "not in today's change")]
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("({n} {what})"))
+        .collect();
+    let line = |paint: &dyn Fn(String) -> String| {
+        let mut parts: Vec<String> = amount.iter().cloned().collect();
+        parts.extend(pct_text.clone().map(paint));
+        if parts.is_empty() {
+            parts.push(if report.holdings.is_empty() {
+                "no positions".into()
+            } else {
+                "portfolio n/a".into()
+            });
+        }
+        parts.extend(notes.clone());
+        parts.join(" ")
+    };
+    let mut plain = line(&|t| t);
+    if let Some(note) = &stale_note {
+        plain = format!("{plain} {note}");
+    }
+    let stale = stale_note.is_some() || missing > 0;
+    match format {
+        None | Some(StatusbarFormat::Starship) => plain,
+        Some(StatusbarFormat::Tmux) => {
+            let mut out = line(&|t| match dir {
+                Direction::Up => format!("#[fg=green]{t}#[default]"),
+                Direction::Down => format!("#[fg=red]{t}#[default]"),
+                _ => t,
+            });
+            if let Some(note) = &stale_note {
+                out = format!("{out} #[fg=yellow]{note}#[default]");
+            }
+            out
+        }
+        Some(StatusbarFormat::Waybar) => {
+            let class = match dir {
+                _ if stale => "stale",
+                Direction::Up => "up",
+                Direction::Down => "down",
+                Direction::Flat => "flat",
+                Direction::Unknown => "unknown",
+            };
+            let mut lines = vec![match total.and_then(|t| Some((t, t.day?))) {
+                Some((t, day)) if !pct_only => format!(
+                    "{} {} {} since previous close",
+                    t.currency.code(),
+                    signed(day, 2),
+                    pct_text.clone().unwrap_or_default()
+                ),
+                _ => format!(
+                    "{} since previous close",
+                    pct_text.as_deref().unwrap_or("change unknown")
+                ),
+            }];
+            lines.extend(
+                report
+                    .left_out
+                    .iter()
+                    .map(|(s, why)| portfolio::left_out_line(s, why)),
+            );
+            lines.extend(stale_note.clone());
+            serde_json::json!({
+                "text": pango_escape(&plain),
+                "tooltip": pango_escape(&lines.join("\n")),
+                "class": class,
+            })
+            .to_string()
+        }
+        Some(StatusbarFormat::Sketchybar) => {
+            let color = match dir {
+                _ if stale => "0xffd29922",
+                Direction::Up => "0xff3fb950",
+                Direction::Down => "0xfff85149",
+                Direction::Flat | Direction::Unknown => "0xffc9d1d9",
+            };
+            format!("label={} label.color={color}", sh_quote(&plain))
+        }
+    }
+}
+
+/// The `--json` object of `--portfolio`. `--pct-only` leaves every amount out.
+fn portfolio_json(report: &Report, base: Currency, pct_only: bool) -> serde_json::Value {
+    let sum = report.total.as_ref().map(portfolio::sum_json);
+    let field = |key: &str| {
+        sum.as_ref()
+            .map_or(serde_json::Value::Null, |s| s[key].clone())
+    };
+    let mut out = serde_json::json!({
+        "currency": base.code(),
+        "day_change_pct": field("day_change_pct"),
+        "stale": report.stale_since.is_some(),
+        "left_out": portfolio::left_out_json(report),
+    });
+    if !pct_only {
+        for key in ["value", "day_change", "total_gain"] {
+            out[key] = field(key);
+        }
+    }
+    out
+}
+
+fn portfolio_csv(report: &Report, base: Currency, pct_only: bool) -> String {
+    let v = portfolio_json(report, base, pct_only);
+    let keys = [
+        "currency",
+        "value",
+        "day_change",
+        "day_change_pct",
+        "total_gain",
+        "stale",
+        "left_out",
+    ];
+    let cells: Vec<String> = keys
+        .iter()
+        .map(|key| match &v[*key] {
+            serde_json::Value::Null => String::new(),
+            serde_json::Value::String(s) => csv_escape(s),
+            serde_json::Value::Array(a) => csv_escape(
+                &a.iter()
+                    .filter_map(|item| item["symbol"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ),
+            other => csv_escape(&other.to_string()),
+        })
+        .collect();
+    format!("{}\n{}", keys.join(","), cells.join(","))
+}
+
+/// Execute `stockwise statusbar --portfolio`.
+pub async fn run_portfolio(
+    cfg: &WorkspaceConfig,
+    paper: bool,
+    format: Option<StatusbarFormat>,
+    pct_only: bool,
+    output: OutputFormat,
+) -> Result<()> {
+    if format.is_some() && output != OutputFormat::Human {
+        bail_invalid!("`--format` cannot be combined with `--json` or `--csv`");
+    }
+    let (report, ..) = portfolio::load_report(cfg, paper).await?;
+    match output {
+        OutputFormat::Human => {
+            println!("{}", render_portfolio(&report, format, pct_only, &Local));
+        }
+        OutputFormat::Json => println!(
+            "{}",
+            serde_json::to_string_pretty(&portfolio_json(&report, cfg.currency, pct_only))?
+        ),
+        OutputFormat::Csv => println!("{}", portfolio_csv(&report, cfg.currency, pct_only)),
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -681,6 +916,63 @@ mod tests {
         let again = load(no_feed, &list, &path, NOW + 4).await.unwrap();
         assert_eq!(again, first);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn short_amounts_round_before_they_choose_a_unit() {
+        use Currency as C;
+        for (amount, currency, text) in [
+            (dec!(48_249), C::USD, "$48.2k"),
+            (dec!(999.4), C::USD, "$999"),
+            (dec!(999_950), C::USD, "$1.0M"),
+            (dec!(-1_200), C::USD, "-$1.2k"),
+            (dec!(-0.4), C::USD, "$0"),
+            (dec!(1_240_000), C::INR, "₹12.4L"),
+            (dec!(99_999), C::INR, "₹1.0L"),
+            (dec!(9_999_000), C::INR, "₹1.0Cr"),
+        ] {
+            assert_eq!(short_money(amount, currency), text, "{amount}");
+        }
+        assert_eq!(signed(dec!(-0.04), 1), "+0.0");
+    }
+
+    #[test]
+    fn the_portfolio_line_in_every_format() {
+        use crate::cli::portfolio::tests::{NOW as THEN, holdings};
+        let (positions, rows) = holdings();
+        let report = portfolio::report(&positions, &rows, Currency::USD, THEN);
+        let show = |format, pct_only| render_portfolio(&report, format, pct_only, &Utc);
+        assert_eq!(show(None, false), "$3.5k +0.4%");
+        assert_eq!(show(Some(StatusbarFormat::Starship), true), "+0.4%");
+        assert_eq!(
+            show(Some(StatusbarFormat::Tmux), false),
+            "$3.5k #[fg=green]+0.4%#[default]"
+        );
+        assert_eq!(
+            show(Some(StatusbarFormat::Sketchybar), false),
+            "label='$3.5k +0.4%' label.color=0xff3fb950"
+        );
+        for out in [
+            show(Some(StatusbarFormat::Waybar), true),
+            portfolio_json(&report, Currency::USD, true).to_string(),
+            portfolio_csv(&report, Currency::USD, true),
+        ] {
+            for amount in ["3.5k", "3543", "13.75", "238", "2000", "1235"] {
+                assert!(!out.contains(amount), "{amount} in {out}");
+            }
+        }
+        let partial = portfolio::report(&positions, &rows[..2], Currency::USD, THEN);
+        assert_eq!(
+            render_portfolio(&partial, None, false, &Utc),
+            "$2.0k +1.0% (1 left out)"
+        );
+        let mut rows = rows.clone();
+        rows[0].prev = None;
+        let no_prev = portfolio::report(&positions, &rows, Currency::USD, THEN);
+        assert_eq!(
+            render_portfolio(&no_prev, None, false, &Utc),
+            "$3.5k -0.4% (1 not in today's change)"
+        );
     }
 
     #[test]
