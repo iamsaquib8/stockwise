@@ -1,0 +1,398 @@
+//! Machine-readable (`--json` / `--csv`) shapes.
+//!
+//! JSON keys are snake_case, with one exception: the variant key of an [`ExecutionEvent`]
+//! (`Accepted`, `Filled`, `Cancelled`, `Rejected`). MCP hosts receive the same type, so
+//! renaming it would change that contract too.
+
+use crate::cli::error::bail_invalid;
+use crate::cli::{OutputFormat, csv_escape};
+use anyhow::Result;
+use stockwise_types::{ExecutionEvent, Money, Position};
+
+/// Header shared by every execution event row, whatever the event.
+pub(super) const EVENT_CSV_HEADER: &str = "event,client_order_id,venue_order_id,instrument,side,fill_price,fill_qty,fee,fee_currency,ts_ns,reason";
+
+/// One execution event as a CSV row under [`EVENT_CSV_HEADER`]; unused cells stay empty.
+pub(super) fn execution_event_csv_row(event: &ExecutionEvent) -> String {
+    let mut cells: [String; 11] = Default::default();
+    cells[1] = event.client_order_id().to_string();
+    match event {
+        ExecutionEvent::Accepted { venue_order_id, .. } => {
+            cells[0] = "accepted".into();
+            cells[2].clone_from(venue_order_id);
+        }
+        ExecutionEvent::Filled(f) => {
+            cells[0] = "filled".into();
+            cells[2].clone_from(&f.venue_order_id);
+            cells[3] = f.instrument.to_string();
+            cells[4] = format!("{:?}", f.side);
+            cells[5] = f.fill_price.to_string();
+            cells[6] = f.fill_qty.as_decimal().to_string();
+            cells[7] = f.fee.amount.to_string();
+            cells[8] = f.fee.currency.code().to_string();
+            cells[9] = f.ts_ns.to_string();
+        }
+        ExecutionEvent::Cancelled { .. } => cells[0] = "cancelled".into(),
+        ExecutionEvent::Rejected { reason, .. } => {
+            cells[0] = "rejected".into();
+            cells[10].clone_from(reason);
+        }
+    }
+    cells.map(|c| csv_escape(&c)).join(",")
+}
+
+/// `order positions --json`.
+pub(super) fn positions_json(
+    cash: &[Money],
+    positions: &[Position],
+    watch_lots: usize,
+) -> serde_json::Value {
+    serde_json::json!({
+        "cash": cash,
+        "paper_positions": positions,
+        "watch_lots_count": watch_lots,
+    })
+}
+
+/// `order positions --csv`: position rows, then one row per cash balance. Cash rows leave the
+/// four position columns empty so that sums over them are unaffected.
+pub(super) fn positions_csv(positions: &[Position], cash: &[Money]) -> String {
+    let mut out = String::from("instrument,net_qty,avg_unit_cost,realized_pnl,currency,cash\n");
+    for p in positions {
+        out.push_str(&format!(
+            "{},{},{},{},{},\n",
+            csv_escape(&p.instrument.to_string()),
+            p.net_qty(),
+            p.avg_unit_cost().map(|d| d.to_string()).unwrap_or_default(),
+            p.realized_pnl,
+            p.currency.code(),
+        ));
+    }
+    for c in cash {
+        out.push_str(&format!(",,,,{},{}\n", c.currency.code(), c.amount));
+    }
+    out
+}
+
+/// Pick the `vault export` file format from the global flags and the command's own `--format`.
+pub(super) fn export_format(global: OutputFormat, flag: Option<&str>) -> Result<&'static str> {
+    let own = match flag.map(|f| (f, f.trim().to_ascii_lowercase())) {
+        None => None,
+        Some((_, norm)) if norm == "csv" => Some("csv"),
+        Some((_, norm)) if norm == "json" => Some("json"),
+        Some((raw, _)) => {
+            bail_invalid!("unsupported vault export format `{raw}`: expected `csv` or `json`")
+        }
+    };
+    let global = match global {
+        OutputFormat::Human => None,
+        OutputFormat::Json => Some("json"),
+        OutputFormat::Csv => Some("csv"),
+    };
+    match (global, own) {
+        (Some(g), Some(o)) if g != o => {
+            bail_invalid!("`--{g}` contradicts `--format {o}`; pass only one of them")
+        }
+        _ => Ok(global.or(own).unwrap_or("csv")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::runtime::{BacktestOutput, QuoteRow};
+    use crate::cli::{Cli, CommandStatus, OrderPreview, VenueStatus};
+    use clap::CommandFactory;
+    use rust_decimal_macros::dec;
+    use serde::Serialize;
+    use serde_json::Value;
+    use std::collections::BTreeSet;
+    use stockwise_engine::{
+        CostModel, ReplayConfig, monte_carlo_bootstrap, resolve_strategy, resolve_strategy_spec,
+        run_cpcv, run_replay, run_walk_forward,
+    };
+    use stockwise_mcp::ConnectReport;
+    use stockwise_types::{Bar, Currency, Fill, InstrumentId, Lot, MarketEvent, Price, Qty, Side};
+    use stockwise_vault::{SegmentKind, Vault};
+
+    fn fill() -> Fill {
+        Fill {
+            client_order_id: "c1".into(),
+            venue_order_id: "v1".into(),
+            instrument: "BINANCE:BTCUSDT".parse().unwrap(),
+            side: Side::Buy,
+            fill_price: Price::try_new(dec!(100.5)).unwrap(),
+            fill_qty: Qty::new(dec!(2)),
+            fee: Money::new(dec!(0.20), Currency::USD),
+            ts_ns: 7,
+        }
+    }
+
+    fn events() -> [ExecutionEvent; 4] {
+        [
+            ExecutionEvent::Accepted {
+                client_order_id: "c1".into(),
+                venue_order_id: "v1".into(),
+            },
+            ExecutionEvent::Filled(fill()),
+            ExecutionEvent::Cancelled {
+                client_order_id: "c1".into(),
+            },
+            ExecutionEvent::Rejected {
+                client_order_id: "c1".into(),
+                reason: "=too big, sorry".into(),
+            },
+        ]
+    }
+
+    fn position() -> Position {
+        Position {
+            instrument: "BINANCE:BTCUSDT".parse().unwrap(),
+            currency: Currency::USD,
+            multiplier: dec!(1),
+            lots: vec![Lot {
+                qty: Qty::new(dec!(2)),
+                unit_cost: Price::try_new(dec!(100)).unwrap(),
+                fee: dec!(0),
+                opened_ts_ns: 1,
+            }],
+            realized_pnl: dec!(-3.5),
+        }
+    }
+
+    #[test]
+    fn every_execution_event_fits_the_one_csv_header() {
+        let rows: Vec<String> = events().iter().map(execution_event_csv_row).collect();
+        assert_eq!(
+            rows,
+            [
+                "accepted,c1,v1,,,,,,,,",
+                "filled,c1,v1,BINANCE:BTCUSDT,Buy,100.5,2,0.20,USD,7,",
+                "cancelled,c1,,,,,,,,,",
+                "rejected,c1,,,,,,,,,\"'=too big, sorry\"",
+            ]
+        );
+        assert_eq!(EVENT_CSV_HEADER.split(',').count(), 11);
+    }
+
+    #[test]
+    fn positions_csv_lists_cash_after_positions() {
+        let cash = [Money::new(dec!(99000.25), Currency::USD)];
+        assert_eq!(
+            positions_csv(&[position()], &cash),
+            "instrument,net_qty,avg_unit_cost,realized_pnl,currency,cash\n\
+             BINANCE:BTCUSDT,2,100,-3.5,USD,\n\
+             ,,,,USD,99000.25\n"
+        );
+    }
+
+    #[test]
+    fn vault_export_format_follows_global_flags() {
+        use OutputFormat::{Csv, Human, Json};
+        assert_eq!(export_format(Human, None).unwrap(), "csv");
+        assert_eq!(export_format(Human, Some(" JSON ")).unwrap(), "json");
+        assert_eq!(export_format(Json, None).unwrap(), "json");
+        assert_eq!(export_format(Csv, None).unwrap(), "csv");
+        assert_eq!(export_format(Json, Some("json")).unwrap(), "json");
+        assert!(export_format(Json, Some("csv")).is_err());
+        assert!(export_format(Csv, Some("json")).is_err());
+        assert!(export_format(Human, Some("xml")).is_err());
+    }
+
+    /// What each command does with `--json` / `--csv`. A new subcommand must be added here.
+    const MACHINE_OUTPUT: &[(&str, &str)] = &[
+        ("", "desk has no machine format: prints one-shot quotes"),
+        ("tui", "desk has no machine format: prints one-shot quotes"),
+        ("watch", "json, csv"),
+        ("statusbar", "json, csv"),
+        ("vault pull", "json, csv"),
+        ("vault record", "json, csv"),
+        ("vault ls", "json, csv"),
+        ("vault verify", "json, csv"),
+        ("vault export", "json, csv (selects the file format)"),
+        ("backtest", "json, csv"),
+        ("run", "json, csv (one record per execution event)"),
+        ("order buy", "json, csv"),
+        ("order sell", "json, csv"),
+        ("order cancel", "json, csv"),
+        ("order status", "json, csv"),
+        ("order positions", "json, csv"),
+        ("venue ls", "json, csv"),
+        (
+            "venue login",
+            "none: reads credentials from stdin, prints text",
+        ),
+        ("venue status", "json, csv"),
+        ("venue test", "json, csv"),
+        ("mcp", "none: stdout carries the MCP protocol"),
+        ("connect", "json, csv"),
+    ];
+
+    fn leaves(cmd: &clap::Command, path: &str, out: &mut BTreeSet<String>) {
+        let mut subs = cmd.get_subcommands().peekable();
+        if subs.peek().is_none() {
+            out.insert(path.to_string());
+        }
+        for sub in subs {
+            let child = format!("{path} {}", sub.get_name());
+            leaves(sub, child.trim_start(), out);
+        }
+    }
+
+    #[test]
+    fn every_command_declares_its_machine_output() {
+        let mut actual = BTreeSet::from([String::new()]);
+        leaves(&Cli::command(), "", &mut actual);
+        let listed: BTreeSet<String> = MACHINE_OUTPUT.iter().map(|(c, _)| c.to_string()).collect();
+        assert_eq!(listed, actual, "update MACHINE_OUTPUT");
+        assert_eq!(listed.len(), MACHINE_OUTPUT.len(), "duplicate row");
+    }
+
+    fn odd_keys(value: &Value, out: &mut BTreeSet<String>) {
+        match value {
+            Value::Object(map) => {
+                for (key, inner) in map {
+                    let snake = key
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+                    if !snake {
+                        out.insert(key.clone());
+                    }
+                    odd_keys(inner, out);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|v| odd_keys(v, out)),
+            _ => {}
+        }
+    }
+
+    fn json<T: Serialize>(value: &T) -> Value {
+        serde_json::to_value(value).unwrap()
+    }
+
+    fn bars() -> Vec<Bar> {
+        let id: InstrumentId = "NASDAQ:AAPL".parse().unwrap();
+        let px = |v: i64| Price::try_new(v.into()).unwrap();
+        (0..300_i64)
+            .map(|i| {
+                let close = 100 + (i % 40 - 20).abs() + i / 30;
+                Bar {
+                    instrument: id.clone(),
+                    open_ts_ns: i * 86_400_000_000_000,
+                    close_ts_ns: (i + 1) * 86_400_000_000_000 - 1,
+                    open: px(close),
+                    high: px(close + 1),
+                    low: px(close - 1),
+                    close: px(close),
+                    volume: dec!(1000),
+                }
+            })
+            .collect()
+    }
+
+    fn backtest() -> BacktestOutput {
+        let events: Vec<MarketEvent> = bars().into_iter().map(MarketEvent::Bar).collect();
+        let cfg = ReplayConfig {
+            initial_cash: Money::new(dec!(100_000), Currency::USD),
+            cost_model: CostModel::us_zero(),
+            risk_limits: crate::cli::config::WorkspaceConfig::default().risk,
+            allow_short: false,
+        };
+        let qty = Qty::new(dec!(1));
+        let strategy = || resolve_strategy("sma-cross", qty).unwrap();
+        let result = run_replay(strategy().as_mut(), &events, &cfg).unwrap();
+        let spec = resolve_strategy_spec("sma-cross", qty).unwrap();
+        BacktestOutput {
+            symbol: "NASDAQ:AAPL".into(),
+            bars: events.len(),
+            monte_carlo: monte_carlo_bootstrap(&[0.01, -0.01, 0.02], 10, 42),
+            walk_forward: Some(
+                run_walk_forward(&events, 150, 60, 60, &cfg, |_| strategy()).unwrap(),
+            ),
+            cpcv: Some(run_cpcv(&spec, &events, &cfg).unwrap()),
+            result,
+        }
+    }
+
+    #[test]
+    fn emitted_json_keys_are_snake_case() {
+        let dir = std::env::temp_dir().join(format!("stockwise-keys-{}", std::process::id()));
+        let vault = Vault::open(&dir).unwrap();
+        let bars = bars();
+        let segments = vault
+            .write_bars(&bars[0].instrument, SegmentKind::Bars1d, &bars)
+            .unwrap();
+        let verified = vault.verify_all(None).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let price = Price::try_new(dec!(100)).unwrap();
+        let preview = OrderPreview {
+            side: "buy".into(),
+            symbol: "NSE:INFY".into(),
+            qty: "1".into(),
+            limit: Some("100".into()),
+            estimated_notional: Some("100".into()),
+            status: "ok".into(),
+            dry_run: true,
+            costs: CostModel::us_zero().estimate_order(
+                Side::Buy,
+                price,
+                Qty::new(dec!(1)),
+                Currency::USD,
+                true,
+            ),
+        };
+        assert!(preview.costs.is_some());
+        let backtest = backtest();
+        assert!(backtest.monte_carlo.is_some());
+
+        let emitted = [
+            json(&vec![QuoteRow {
+                symbol: "NASDAQ:AAPL".into(),
+                venue: "yahoo".into(),
+                last: "1".into(),
+                bid: Some("1".into()),
+                ask: Some("1".into()),
+                spread: Some("0".into()),
+                size: "1".into(),
+                ts_ns: 1,
+            }]),
+            json(&backtest),
+            json(&segments),
+            json(&verified),
+            json(&bars),
+            json(&preview),
+            json(&vec![fill()]),
+            positions_json(&[Money::new(dec!(1), Currency::USD)], &[position()], 1),
+            json(&VenueStatus {
+                id: "alpaca",
+                market: "us",
+                auth_required: true,
+                status: "unconfigured".into(),
+                backend: "memory",
+            }),
+            json(&ConnectReport {
+                client: "cursor".into(),
+                status: "connected".into(),
+                config_path: Some("a".into()),
+                backup_path: Some("b".into()),
+                skill_path: Some("c".into()),
+                detail: "d".into(),
+            }),
+            json(&CommandStatus {
+                command: "venue",
+                phase: "phase-4",
+                status: "ok",
+                mode: "paper".into(),
+                detail: "d".into(),
+                symbols: vec!["AAPL".into()],
+            }),
+            serde_json::from_str(&crate::cli::error::json_error(&anyhow::anyhow!("x"))).unwrap(),
+            json(&events()),
+        ];
+        let mut odd = BTreeSet::new();
+        emitted.iter().for_each(|v| odd_keys(v, &mut odd));
+        let documented = ["Accepted", "Cancelled", "Filled", "Rejected"];
+        assert_eq!(odd, documented.map(String::from).into());
+    }
+}
