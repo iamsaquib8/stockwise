@@ -119,14 +119,20 @@ max_daily_loss = "500.00"
 | Command | Purpose |
 | :--- | :--- |
 | `stockwise` / `stockwise tui` | Launch the interactive tabbed live trading desk (`--size COLSxROWS`) |
-| `stockwise watch [SYMBOLS...]` | One-shot or `--stream` live quotes (`--json`, `--csv`) |
-| `stockwise statusbar` | Fast cached quote snippet for `tmux`, `waybar`, `sketchybar`, or `starship` |
+| `stockwise watch [SYMBOLS...]` | One-shot quotes, or `--stream` for live Binance and Coinbase prices over WebSocket with other symbols polled (`--json`, `--csv`) |
+| `stockwise statusbar` | Cached quotes and change since the previous close, with `--format tmux\|waybar\|sketchybar\|starship`; `--pct-only` hides prices |
 | `stockwise vault <pull\|record\|ls\|verify\|export>` | Manage local `.swv` market-data segments and CRC32 checks |
 | `stockwise backtest <STRATEGY>` | Deterministic replay with `--walkforward`, `--monte-carlo N`, `--cpcv` (overfitting check), `--json`, `--csv` |
 | `stockwise run <STRATEGY>` | Live streaming paper runner (or dual-confirmed `--live --yes-live`) |
-| `stockwise order <buy\|sell\|cancel\|status\|positions>` | Risk-gated paper execution against persistent `paper.db`; `--dry-run` shows charges and the breakeven price |
+| `stockwise order <buy\|sell\|cancel\|status\|positions>` | Risk-gated paper execution against persistent `paper.db`; `--dry-run` shows charges and the breakeven price, `--intraday` uses intraday charges for NSE/BSE orders that fill at once |
 | `stockwise venue <ls\|login\|status\|test>` | OS keyring credential storage and connectivity probes |
-| `stockwise mcp` / `stockwise connect [CLIENT]` | Run the 15-tool MCP server and register it across 14 AI hosts |
+| `stockwise mcp` / `stockwise connect [CLIENT]` | Run the MCP server (15 tools, plus read-only risk and paper-position resources) and register it across 14 AI hosts |
+
+**Symbols.** A bare ticker is a US listing; use `RELIANCE.NS` or `NSE:RELIANCE` for India. Exchange prefixes such as `LON:VWRL` and `HKEX:700` work for `watch`, `vault` and `backtest`, and unknown prefixes are refused. Orders are booked only for US, NSE/BSE, Binance and Coinbase instruments.
+
+**Exits.** Any strategy file can add `trailing_stop_pct = "5"` (sell when a close is 5% below the highest close since entry) or `atr_stop_mult = 3.0` with `atr_period`. With both, the tighter stop wins. Long positions only. The highest close is kept in memory, so restarting `run` starts it again from the current price.
+
+**CSV.** `order` and `run` events share one header: `event,client_order_id,venue_order_id,instrument,side,fill_price,fill_qty,fee,fee_currency,ts_ns,reason`.
 
 With `--json`, a failed command prints one line such as `{"error":{"code":"not_found","message":"..."}}` on stderr and exits non-zero (`2` for bad arguments, else `1`). Codes: `usage`, `invalid_input`, `not_found`, `rejected`, `auth`, `network`, `rate_limited`, `venue`, `io`, and `error` for anything else.
 
@@ -137,6 +143,7 @@ With `--json`, a failed command prints one line such as `{"error":{"code":"not_f
 - **Exact Financial Math**: Prices, quantities, fills, cash balances, FIFO lot cost bases, and statutory fees use `rust_decimal::Decimal` or integer minor units with remainder conservation. `f64` is used strictly for indicators, chart coordinates, and statistical ratios (`Sharpe`, `Sortino`, `PSR`, `DSR`).
 - **Paper-First & Guarded Live Routing**: Paper mode is always default. Live execution requires `--live`, `--yes-live`, valid `RiskLimits`, and passes through `RiskGate`.
 - **No Secret Leakage**: Credentials live strictly in your OS keyring (`venue:<id>`) wrapped in redacted `Secret` types — never printed in logs, errors, URLs, or MCP responses.
+- **Private by Default**: On Linux and macOS, new data folders are created 0700 and data files 0600; files left readable by an earlier build are tightened when next opened.
 - **Deterministic Offline Tests**: All workspace tests run offline without touching live exchanges or mutating your OS keyring.
 
 ## Verification
@@ -150,3 +157,7 @@ cargo +stable test --workspace --all-features
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+MCP registry ID, checked when publishing:
+
+mcp-name: io.github.iamsaquib8/stockwise

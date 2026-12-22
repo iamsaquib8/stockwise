@@ -1,9 +1,9 @@
 {
     "version": "@VERSION@",
-    "description": "Stock market toolkit for your terminal: Indian (NSE/BSE) and US stocks",
+    "description": "Trading engine with live quotes, backtests, paper trading and MCP server",
     "homepage": "https://github.com/iamsaquib8/stockwise",
     "license": "MIT",
-    "notes": "Not financial advice. Run 'stockwise doctor' to check your setup.",
+    "notes": "Not financial advice. Run 'stockwise --help' to see the commands.",
     "suggest": {
         "vcredist": "extras/vcredist2022"
     },

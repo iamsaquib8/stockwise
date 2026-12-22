@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::Path;
 use std::sync::Mutex;
-use stockwise_types::InstrumentId;
+use stockwise_types::{InstrumentId, private_fs};
 
 const SCHEMA_SQL: &str = "
 PRAGMA journal_mode = WAL;
@@ -90,11 +90,12 @@ impl Catalog {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent).map_err(|err| VaultError::Io {
+            private_fs::create_dir_all(parent).map_err(|err| VaultError::Io {
                 context: format!("create catalog dir {}", parent.display()),
                 message: err.to_string(),
             })?;
         }
+        private_fs::prepare_sqlite(path);
         let conn = Connection::open(path)
             .map_err(|err| sqlite_err(format!("open catalog {}", path.display()), err))?;
         Self::init(conn, vault_root)
@@ -598,6 +599,7 @@ fn read_segment_header_scales(
     expected_kind: &str,
 ) -> Option<(u8, u8)> {
     let abs_path = crate::vault::resolve_segment_path(root, rel_path).ok()?;
+    private_fs::tighten(&abs_path);
     let mut file = std::fs::File::open(abs_path).ok()?;
     let mut buf = [0_u8; crate::SWV_HEADER_LEN];
     file.read_exact(&mut buf).ok()?;

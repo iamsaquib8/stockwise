@@ -6,6 +6,7 @@ pub mod market;
 pub mod money;
 pub mod order;
 pub mod position;
+pub mod private_fs;
 pub mod risk;
 
 pub use error::*;

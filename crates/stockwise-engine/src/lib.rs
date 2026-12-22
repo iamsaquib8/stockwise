@@ -4,6 +4,7 @@
 
 pub mod costs;
 pub mod error;
+pub mod exits;
 pub mod indicators;
 pub mod ledger;
 pub mod live;
@@ -18,13 +19,14 @@ pub mod validation;
 
 pub use costs::{Brokerage, Charges, CostEstimate, CostModel};
 pub use error::{EngineError, RiskRejectReason};
+pub use exits::TrailingStopStrategy;
 pub use indicators::{
     AtrState, BollingerBands, BollingerState, EmaState, MacdState, MacdValue, RsiState, SmaState,
     VwapState,
 };
 pub use ledger::PortfolioLedger;
 pub use live::{LiveBackplane, LiveConfirmation, LiveOrderRouter};
-pub use paper::PaperBackplane;
+pub use paper::{PaperBackplane, check_order_pricing};
 pub use replay::{ReplayConfig, ReplayResult, run_replay};
 pub use risk_gate::RiskGate;
 pub use stats::{deflated_sharpe, expected_max_sharpe, norm_cdf, norm_ppf, probabilistic_sharpe};

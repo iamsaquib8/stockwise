@@ -2,7 +2,10 @@
 
 pub mod config;
 pub mod error;
+mod output;
 pub mod runtime;
+pub mod statusbar;
+pub mod symbols;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -211,7 +214,14 @@ pub enum Command {
         stream: bool,
     },
     /// Emit a compact quote/P&L snippet for terminal status bars.
-    Statusbar,
+    Statusbar {
+        /// Status bar dialect (plain text when omitted).
+        #[arg(long, value_enum)]
+        format: Option<statusbar::StatusbarFormat>,
+        /// Show percent changes only, never a price.
+        #[arg(long)]
+        pct_only: bool,
+    },
     /// Manage local binary `.swv` historical and recorded datasets.
     Vault {
         /// Vault operation.
@@ -320,9 +330,9 @@ pub enum VaultCommand {
     Export {
         /// Symbol to export.
         symbol: String,
-        /// Output format (`csv` or `json`).
-        #[arg(long, default_value = "csv")]
-        format: String,
+        /// File format, `csv` (default) or `json`; `--csv` / `--json` also select it.
+        #[arg(long)]
+        format: Option<String>,
         /// Optional destination path.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -344,6 +354,9 @@ pub enum OrderCommand {
         /// Validate and preview without sending.
         #[arg(long)]
         dry_run: bool,
+        /// Use intraday instead of delivery charges (Indian symbols, orders that fill at once).
+        #[arg(long)]
+        intraday: bool,
     },
     /// Preview or submit a sell order.
     Sell {
@@ -357,6 +370,9 @@ pub enum OrderCommand {
         /// Validate and preview without sending.
         #[arg(long)]
         dry_run: bool,
+        /// Use intraday instead of delivery charges (Indian symbols, orders that fill at once).
+        #[arg(long)]
+        intraday: bool,
     },
     /// Cancel an open order by client or venue order ID.
     Cancel {
@@ -482,6 +498,7 @@ pub fn validate_order_preview(
     if !matches!(side_norm.as_str(), "buy" | "sell") {
         bail_invalid!("invalid order side `{side}`: expected `buy` or `sell`");
     }
+    symbols::refuse_for_order(symbol_raw)?;
     let instrument: InstrumentId = symbol_raw
         .parse()
         .with_context(|| format!("invalid symbol `{symbol_raw}`"))?;
@@ -599,9 +616,12 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             };
             runtime::run_watch(&cfg, &watch_list, *stream, format).await
         }
-        Some(Command::Statusbar) => {
+        Some(Command::Statusbar {
+            format: bar,
+            pct_only,
+        }) => {
             let effective_symbols = resolve_symbols(&cfg, cli.watch.as_deref())?;
-            runtime::run_statusbar(&effective_symbols, format).await
+            statusbar::run_statusbar(&effective_symbols, *bar, *pct_only, format).await
         }
         Some(Command::Vault { action }) => runtime::run_vault(action, format).await,
         Some(Command::Backtest {
@@ -655,6 +675,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 qty,
                 limit,
                 dry_run,
+                intraday,
             } => {
                 runtime::run_paper_order(
                     &cfg,
@@ -663,6 +684,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                     qty,
                     limit.as_deref(),
                     *dry_run,
+                    *intraday,
                     format,
                 )
                 .await
@@ -672,6 +694,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 qty,
                 limit,
                 dry_run,
+                intraday,
             } => {
                 runtime::run_paper_order(
                     &cfg,
@@ -680,6 +703,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                     qty,
                     limit.as_deref(),
                     *dry_run,
+                    *intraday,
                     format,
                 )
                 .await
@@ -754,7 +778,7 @@ fn load_config(explicit_path: Option<&Path>) -> Result<WorkspaceConfig> {
 fn parse_symbol_list(raw: &[String]) -> Result<Vec<String>> {
     let mut out = Vec::with_capacity(raw.len());
     for item in raw {
-        let id = item
+        let id = symbols::resolve(item)
             .parse::<InstrumentId>()
             .with_context(|| format!("invalid symbol `{item}`"))?;
         out.push(id.to_string());
@@ -1185,6 +1209,35 @@ mod tests {
         assert_eq!(csv_escape("=SUM(A1:A2)"), "'=SUM(A1:A2)");
         assert_eq!(csv_escape("-10.50"), "-10.50");
         assert_eq!(csv_escape("-cmd"), "'-cmd");
+    }
+
+    #[tokio::test]
+    async fn intraday_is_refused_for_symbols_outside_india() {
+        for side in ["buy", "sell"] {
+            for dry_run in [true, false] {
+                let mut argv = vec!["stockwise", "order", side, "AAPL", "1", "--intraday"];
+                if dry_run {
+                    argv.push("--dry-run");
+                }
+                let cli = Cli::try_parse_from(argv).unwrap();
+                let Some(Command::Order { action }) = &cli.command else {
+                    panic!("expected an order command");
+                };
+                assert!(matches!(
+                    action,
+                    OrderCommand::Buy { intraday: true, .. }
+                        | OrderCommand::Sell { intraday: true, .. }
+                ));
+                let err = dispatch(&cli).await.unwrap_err();
+                assert!(
+                    matches!(
+                        err.downcast_ref::<error::CliError>(),
+                        Some(error::CliError::InvalidInput(m)) if m.contains("--intraday")
+                    ),
+                    "{err:#}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

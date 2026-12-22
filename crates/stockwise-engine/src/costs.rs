@@ -86,7 +86,7 @@ impl Charges {
 /// Pre-trade cost estimate for one order, from [`CostModel::estimate_order`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CostEstimate {
-    /// Cost model used (Indian equities are always priced as delivery).
+    /// Cost model used (Indian equities are priced as delivery unless intraday was chosen).
     pub model: String,
     /// Currency of every amount below.
     pub currency: Currency,
@@ -216,6 +216,23 @@ impl CostModel {
         } else {
             Self::us_zero()
         }
+    }
+
+    /// Cost model for one order: [`Self::for_instrument`], or the intraday preset when `intraday`
+    /// is set. Returns `None` for `intraday` on an instrument that is not an Indian one.
+    #[must_use]
+    pub fn for_order(instrument: &InstrumentId, intraday: bool) -> Option<Self> {
+        let default = Self::for_instrument(instrument);
+        if !intraday {
+            return Some(default);
+        }
+        (default == Self::in_delivery()).then(Self::in_intraday)
+    }
+
+    /// Whether this is the Indian intraday preset.
+    #[must_use]
+    pub fn is_intraday(&self) -> bool {
+        self.name == "in-intraday"
     }
 
     /// Flat basis-point taker/maker fee model for crypto venues (`10 bps` = `0.1%`).
@@ -731,5 +748,20 @@ mod tests {
             CostModel::for_instrument(&"AAPL".parse().unwrap()).name,
             "us-zero"
         );
+    }
+
+    #[test]
+    fn for_order_offers_intraday_only_for_indian_instruments() {
+        let name = |sym: &str, intraday| {
+            CostModel::for_order(&sym.parse().unwrap(), intraday).map(|m| m.name)
+        };
+        for sym in ["NSE:RELIANCE", "TCS.NS", "500325.BO"] {
+            assert_eq!(name(sym, true).as_deref(), Some("in-intraday"));
+            assert_eq!(name(sym, false).as_deref(), Some("in-delivery"));
+        }
+        for sym in ["AAPL", "BINANCE:BTCUSDT", "BTC-USD"] {
+            assert_eq!(name(sym, true), None);
+            assert!(name(sym, false).is_some());
+        }
     }
 }

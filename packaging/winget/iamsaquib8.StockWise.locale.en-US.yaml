@@ -11,11 +11,11 @@ PackageName: StockWise
 PackageUrl: https://github.com/iamsaquib8/stockwise
 License: MIT
 LicenseUrl: https://github.com/iamsaquib8/stockwise/blob/main/LICENSE
-ShortDescription: Stock market toolkit for your terminal for Indian (NSE/BSE) and US stocks.
+ShortDescription: Trading engine with live quotes, backtests, paper trading and an MCP server.
 Description: |-
-  StockWise is a command-line tool for quotes, charts, screeners, backtests, SIP math,
-  paper trading and portfolio tracking for Indian (NSE/BSE) and US stocks. No API keys
-  or account needed. Not financial advice.
+  StockWise is a command-line trading engine for crypto, US and Indian (NSE/BSE) markets:
+  live quotes, a local market-data vault, strategy backtests, paper trading, a terminal
+  desk and an MCP server. Market data needs no API key. Not financial advice.
 Moniker: stockwise
 Tags:
   - cli
@@ -24,8 +24,10 @@ Tags:
   - trading
   - nse
   - bse
-  - portfolio
+  - crypto
   - backtesting
+  - paper-trading
+  - mcp
 ReleaseNotesUrl: https://github.com/iamsaquib8/stockwise/releases/tag/v@VERSION@
 ManifestType: defaultLocale
 ManifestVersion: 1.9.0

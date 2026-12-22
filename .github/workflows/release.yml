@@ -479,3 +479,108 @@ jobs:
           repository: ${{ env.DOCKERHUB_REPOSITORY }}
           short-description: ${{ env.DESCRIPTION }}
           readme-filepath: source/packaging/docker/README.md
+
+  # Claude Desktop extensions: one .mcpb per desktop target, built around the
+  # release binaries. Manual runs use the dry-run build artifacts.
+  mcpb:
+    name: MCP bundles
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: ${{ !failure() && !cancelled() && needs.build.result == 'success' }}
+    permissions:
+      contents: write # gh release upload
+      id-token: write # sign the build provenance attestation
+      attestations: write # store the attestation
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download release archives
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: gh release download "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --pattern '*.tar.gz' --pattern '*.zip' --dir archives
+
+      - name: Download dry-run archives
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ env.BIN_NAME }}-*
+          merge-multiple: true
+          path: archives
+
+      - name: Build the bundles
+        run: |
+          mkdir bin
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin; do
+            tar xzf "archives/${BIN_NAME}-${target}.tar.gz" -C bin
+            packaging/mcpb/build.sh "bin/${BIN_NAME}-${target}/${BIN_NAME}" "$target" dist
+          done
+          target=x86_64-pc-windows-msvc
+          unzip -q "archives/${BIN_NAME}-${target}.zip" -d bin
+          packaging/mcpb/build.sh "bin/${BIN_NAME}-${target}/${BIN_NAME}.exe" "$target" dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        with:
+          name: mcp-bundles
+          path: dist/*.mcpb
+          if-no-files-found: error
+
+      - name: Attest build provenance
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.mcpb
+
+      - name: Attach the bundles to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" dist/*.mcpb --clobber
+
+  # Publishes server.json to the official MCP registry. Off unless the
+  # repository variable MCP_REGISTRY_PUBLISH is "true". The registry checks
+  # ownership against the published crate's README and the image's label.
+  mcp-registry:
+    name: publish to the MCP registry
+    needs: [publish-crate, docker-manifest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: startsWith(github.ref, 'refs/tags/v') && vars.MCP_REGISTRY_PUBLISH == 'true'
+    permissions:
+      contents: read
+      id-token: write # GitHub OIDC login to the registry
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.41
+      # sha256 of mcp-publisher_linux_amd64.tar.gz; update with the version.
+      MCP_PUBLISHER_SHA256: 19c312e8ca959461cdcd66dd64439a0cbfba0ba0ad546faf9ab2b69d66955821
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download and verify mcp-publisher
+        run: |
+          curl --fail --location --silent --show-error --output mcp-publisher.tar.gz \
+            "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz"
+          echo "${MCP_PUBLISHER_SHA256}  mcp-publisher.tar.gz" | sha256sum -c -
+          tar xzf mcp-publisher.tar.gz mcp-publisher
+
+      # crates.io renders READMEs after the upload returns.
+      - name: Wait for the published README
+        run: |
+          url="https://crates.io/api/v1/crates/stockwise/${GITHUB_REF_NAME#v}/readme"
+          for _ in $(seq 20); do
+            if curl -fsSL -A stockwise-release "$url" | grep -F 'mcp-name: io.github.iamsaquib8/stockwise' >/dev/null; then
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::The published crate README does not show 'mcp-name: io.github.iamsaquib8/stockwise'"
+          exit 1
+
+      - name: Publish server.json
+        run: |
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish

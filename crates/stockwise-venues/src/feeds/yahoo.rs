@@ -9,23 +9,85 @@ use async_trait::async_trait;
 use reqwest::Client;
 use rust_decimal::Decimal;
 use serde_json::Value;
-use stockwise_types::{Bar, InstrumentId, Qty, SessionState, Tick};
+use stockwise_types::{Bar, InstrumentId, Price, Qty, SessionState, Tick};
 
 /// Default Yahoo Finance public chart API base URL.
 pub const DEFAULT_BASE_URL: &str = "https://query1.finance.yahoo.com";
 
+/// Exchange prefix -> Yahoo ticker suffix, only where the exchange is unambiguous.
+pub(crate) const EXCHANGE_SUFFIXES: &[(&str, &str)] = &[
+    ("NSE", "NS"),
+    ("NSE_EQ", "NS"),
+    ("BSE", "BO"),
+    ("BSE_EQ", "BO"),
+    ("LON", "L"),
+    ("LSE", "L"),
+    ("XETRA", "DE"),
+    ("XETR", "DE"),
+    ("ETR", "DE"),
+    ("FRA", "F"),
+    ("EPA", "PA"),
+    ("AMS", "AS"),
+    ("EBR", "BR"),
+    ("BIT", "MI"),
+    ("BME", "MC"),
+    ("SWX", "SW"),
+    ("STO", "ST"),
+    ("CPH", "CO"),
+    ("HEL", "HE"),
+    ("OSL", "OL"),
+    ("TSX", "TO"),
+    ("TSXV", "V"),
+    ("CVE", "V"),
+    ("ASX", "AX"),
+    ("NZE", "NZ"),
+    ("HKEX", "HK"),
+    ("HKG", "HK"),
+    ("SEHK", "HK"),
+    ("TYO", "T"),
+    ("SGX", "SI"),
+    ("SHA", "SS"),
+    ("SHE", "SZ"),
+    ("BVMF", "SA"),
+    ("BMV", "MX"),
+];
+
+pub(crate) fn exchange_suffix(venue: &str) -> Option<&'static str> {
+    EXCHANGE_SUFFIXES
+        .iter()
+        .find(|(prefix, _)| *prefix == venue)
+        .map(|&(_, suffix)| suffix)
+}
+
 /// Normalize an [`InstrumentId`] into a Yahoo Finance ticker symbol
-/// (e.g. `NSE:RELIANCE` -> `RELIANCE.NS`, `BSE:TCS` -> `TCS.BO`, `NASDAQ:AAPL` -> `AAPL`).
+/// (e.g. `NSE:RELIANCE` -> `RELIANCE.NS`, `LON:VWRL` -> `VWRL.L`, `HKEX:5` -> `0005.HK`,
+/// `NASDAQ:AAPL` -> `AAPL`).
 #[must_use]
 pub fn normalize_symbol(instrument: &InstrumentId) -> String {
     let symbol = instrument.symbol().to_ascii_uppercase();
-    if symbol.contains('.') || symbol.starts_with('^') {
+    if symbol.starts_with('^') {
         return symbol;
     }
-    match instrument.venue() {
-        "NSE" => format!("{symbol}.NS"),
-        "BSE" => format!("{symbol}.BO"),
-        _ => symbol,
+    let Some(suffix) = exchange_suffix(instrument.venue()) else {
+        return symbol;
+    };
+    // Indian tickers are passed through when already dotted.
+    if matches!(suffix, "NS" | "BO") {
+        return if symbol.contains('.') {
+            symbol
+        } else {
+            format!("{symbol}.{suffix}")
+        };
+    }
+    // Elsewhere a dot is a share class that Yahoo writes as a dash (`RCI.B` -> `RCI-B.TO`).
+    let base = symbol
+        .strip_suffix(&format!(".{suffix}"))
+        .unwrap_or(&symbol)
+        .trim_end_matches('.')
+        .replace('.', "-");
+    match base.parse::<u32>() {
+        Ok(code) if suffix == "HK" => format!("{code:04}.HK"),
+        _ => format!("{base}.{suffix}"),
     }
 }
 
@@ -118,6 +180,19 @@ pub fn parse_chart_quote_json(body: &str, instrument: &InstrumentId) -> Result<T
     tick.validate_l1()
         .map_err(|e| VenueError::Parse(format!("yahoo quote invariant: {e}")))?;
     Ok(tick)
+}
+
+/// Previous session's close from a `range=1d` chart payload. Over a longer range
+/// `chartPreviousClose` is the close before the range, so only pass one-day bodies.
+#[must_use]
+pub fn parse_chart_prev_close_json(body: &str) -> Option<Price> {
+    let result = chart_result(body).ok()?;
+    let meta = result.get("meta")?;
+    ["previousClose", "chartPreviousClose"]
+        .iter()
+        .filter_map(|key| meta.get(key).filter(|v| !v.is_null()))
+        .find_map(|v| parse_price_value(v, "previousClose").ok())
+        .filter(|p| p.as_decimal() > Decimal::ZERO)
 }
 
 /// Parse a Yahoo `/v8/finance/chart/{sym}` JSON payload into ascending OHLCV [`Bar`]s,
@@ -249,6 +324,13 @@ impl MarketFeed for YahooFeed {
     }
 
     async fn fetch_quote(&self, instrument: &InstrumentId) -> Result<Tick, VenueError> {
+        Ok(self.fetch_quote_with_prev_close(instrument).await?.0)
+    }
+
+    async fn fetch_quote_with_prev_close(
+        &self,
+        instrument: &InstrumentId,
+    ) -> Result<(Tick, Option<Price>), VenueError> {
         let sym = encode_yahoo_path_symbol(&normalize_symbol(instrument));
         let resp = self
             .client
@@ -258,7 +340,8 @@ impl MarketFeed for YahooFeed {
             .await
             .map_err(|e| map_reqwest_error(self.id(), e))?;
         let body = read_checked_body(self.id(), resp).await?;
-        parse_chart_quote_json(&body, instrument)
+        let tick = parse_chart_quote_json(&body, instrument)?;
+        Ok((tick, parse_chart_prev_close_json(&body)))
     }
 
     async fn fetch_bars(

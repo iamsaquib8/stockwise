@@ -13,7 +13,7 @@ use std::time::Duration;
 use stockwise_bus::{Clock, WallClock};
 use stockwise_types::{
     Currency, ExecutionEvent, Fill, InstrumentId, Money, OrderIntent, OrderType, Position, Price,
-    Qty, RiskLimits, Side,
+    Qty, RiskLimits, Side, private_fs,
 };
 
 const NS_PER_UTC_DAY: i64 = 86_400 * 1_000_000_000;
@@ -127,7 +127,40 @@ enum MatchOutcome {
     Rest { stored_order_type: OrderType },
 }
 
+/// Check that an order can be priced with `cost_model` at `reference_price`.
+///
+/// Resting orders are stored without their cost model, so an intraday-priced order that would
+/// not fill at once is refused instead of being charged as delivery later.
+pub fn check_order_pricing(
+    order_type: OrderType,
+    side: Side,
+    reference_price: Price,
+    cost_model: &CostModel,
+) -> Result<(), EngineError> {
+    match_paper_order(order_type, side, reference_price, cost_model).map(|_| ())
+}
+
 fn match_paper_order(
+    order_type: OrderType,
+    side: Side,
+    reference_price: Price,
+    cost_model: &CostModel,
+) -> Result<MatchOutcome, EngineError> {
+    let outcome = match_order_type(order_type, side, reference_price, cost_model)?;
+    if cost_model.is_intraday() && matches!(outcome, MatchOutcome::Rest { .. }) {
+        return Err(EngineError::InvalidParameter {
+            name: "intraday",
+            detail: format!(
+                "this order would not fill at the current price {reference_price}, and waiting \
+                 orders cannot keep intraday charges; use a market order or a limit that fills \
+                 now, or leave intraday out"
+            ),
+        });
+    }
+    Ok(outcome)
+}
+
+fn match_order_type(
     order_type: OrderType,
     side: Side,
     reference_price: Price,
@@ -297,11 +330,12 @@ impl PaperBackplane {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent).map_err(|source| EngineError::Io {
+            private_fs::create_dir_all(parent).map_err(|source| EngineError::Io {
                 path: parent.display().to_string(),
                 source,
             })?;
         }
+        private_fs::prepare_sqlite(path);
         let conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA_SQL)?;
@@ -1015,6 +1049,97 @@ mod tests {
         assert_eq!(fills[0].client_order_id, "p-buy-1");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn submit(id: &str, side: Side, order_type: OrderType) -> OrderIntent {
+        OrderIntent::Submit {
+            client_order_id: id.into(),
+            instrument: "NSE:RELIANCE".parse().unwrap(),
+            side,
+            qty: Qty::new(dec!(10)),
+            order_type,
+            tif: TimeInForce::Day,
+        }
+    }
+
+    #[test]
+    fn preview_fee_equals_fill_fee_for_delivery_and_intraday() {
+        let inst: InstrumentId = "NSE:RELIANCE".parse().unwrap();
+        let px = Price::try_new(dec!(1000)).unwrap();
+        // 10 shares with 5 bps slippage: buy turnover 10005, sell turnover 9995.
+        // Delivery buy : 10.005 brokerage + 10.005 STT + 0.2971485 exchange + 0.010005 SEBI
+        //                + 1.85618763 GST + 1.50075 stamp = 23.67409113
+        // Delivery sell: 9.995 + 9.995 + 0.2968515 + 0.009995 + 1.85433237 + 15.93 DP
+        //                = 38.08117887
+        // Intraday buy : 3.0015 + 0.2971485 + 0.010005 + 0.59555763 + 0.30015 stamp = 4.20436113
+        // Intraday sell: 2.9985 + 2.49875 STT + 0.2968515 + 0.009995 + 0.59496237 = 6.39905887
+        for (intraday, side, want) in [
+            (false, Side::Buy, dec!(23.67)),
+            (false, Side::Sell, dec!(38.08)),
+            (true, Side::Buy, dec!(4.20)),
+            (true, Side::Sell, dec!(6.40)),
+        ] {
+            let mut paper = PaperBackplane::open_in_memory().unwrap();
+            paper
+                .deposit(Money::new(dec!(100000), Currency::INR))
+                .unwrap();
+            if side == Side::Sell {
+                let seed = submit("seed", Side::Buy, OrderType::Market);
+                paper
+                    .execute_order(&seed, px, Currency::INR, &CostModel::none(), &test_risk())
+                    .unwrap();
+            }
+            let model = CostModel::for_order(&inst, intraday).unwrap();
+            let preview = model
+                .estimate_order(side, px, Qty::new(dec!(10)), Currency::INR, true)
+                .unwrap();
+            let order = submit("o", side, OrderType::Market);
+            let event = paper
+                .execute_order(&order, px, Currency::INR, &model, &test_risk())
+                .unwrap();
+            let ExecutionEvent::Filled(fill) = event else {
+                panic!("expected a fill, got {event:?}");
+            };
+            assert_eq!(preview.fees, want, "{side:?} intraday={intraday}");
+            assert_eq!(fill.fee.amount, want, "{side:?} intraday={intraday}");
+            assert_eq!(fill.fill_price.as_decimal(), preview.fill_price);
+        }
+    }
+
+    #[test]
+    fn intraday_order_that_would_rest_is_refused_and_not_stored() {
+        let mut paper = PaperBackplane::open_in_memory().unwrap();
+        paper
+            .deposit(Money::new(dec!(100000), Currency::INR))
+            .unwrap();
+        let px = Price::try_new(dec!(1000)).unwrap();
+        let limit = |p| OrderType::Limit {
+            price: Price::try_new(p).unwrap(),
+        };
+        let intraday = CostModel::in_intraday();
+        let mut run = |id: &str, order_type, model: &CostModel| {
+            paper.execute_order(
+                &submit(id, Side::Buy, order_type),
+                px,
+                Currency::INR,
+                model,
+                &test_risk(),
+            )
+        };
+
+        let err = run("wait", limit(dec!(990)), &intraday).unwrap_err();
+        assert!(err.to_string().contains("would not fill"), "{err}");
+        assert!(check_order_pricing(limit(dec!(990)), Side::Buy, px, &intraday).is_err());
+
+        // The refused ID was not stored, so it can be used again without intraday.
+        let rested = run("wait", limit(dec!(990)), &CostModel::in_delivery()).unwrap();
+        assert!(matches!(rested, ExecutionEvent::Accepted { .. }));
+
+        // A limit that fills now is fine: 3 + 0.297 + 0.01 + 0.59526 GST + 0.30 stamp = 4.20226.
+        let ExecutionEvent::Filled(fill) = run("now", limit(dec!(1000)), &intraday).unwrap() else {
+            panic!("expected a fill");
+        };
+        assert_eq!(fill.fee.amount, dec!(4.20));
     }
 
     #[test]

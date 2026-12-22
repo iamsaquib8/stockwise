@@ -1,6 +1,9 @@
 //! Model Context Protocol (MCP) server and AI host installer for StockWise.
 
 pub mod connect;
+mod cpcv;
+pub mod evals;
+mod resources;
 pub mod server;
 
 pub use connect::{CLIENT_IDS, Client, ConnectReport, Format, SKILL, clients, register_client};

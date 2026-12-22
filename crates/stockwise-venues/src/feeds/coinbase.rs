@@ -7,12 +7,17 @@ use crate::http::{
 use crate::traits::{MarketFeed, VenueError};
 use async_trait::async_trait;
 use reqwest::Client;
+use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
-use stockwise_types::{Bar, BookLevel, InstrumentId, OrderBookL2, SessionState, Tick};
+use std::time::Duration;
+use stockwise_types::{Bar, BookLevel, InstrumentId, OrderBookL2, Price, SessionState, Tick};
 
 /// Default Coinbase Exchange public REST API base URL.
 pub const DEFAULT_BASE_URL: &str = "https://api.exchange.coinbase.com";
+
+/// The stats endpoint is often far slower than the ticker.
+const STATS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Normalize an [`InstrumentId`] into a Coinbase product ID (e.g. `BTC-USD`, `ETHUSDT` -> `ETH-USDT`).
 #[must_use]
@@ -45,11 +50,15 @@ pub fn map_granularity(resolution: &str) -> Result<u32, VenueError> {
     }
 }
 
+/// REST field names, with the WebSocket `ticker` names as aliases.
 #[derive(Deserialize)]
 struct TickerResponse {
+    #[serde(alias = "best_bid")]
     bid: String,
+    #[serde(alias = "best_ask")]
     ask: String,
     price: String,
+    #[serde(alias = "last_size")]
     size: String,
 }
 
@@ -79,6 +88,15 @@ pub fn parse_quote_json(
     tick.validate_l1()
         .map_err(|e| VenueError::Parse(format!("coinbase ticker invariant: {e}")))?;
     Ok(tick)
+}
+
+/// Price 24 hours ago (`open`) from a `/products/{id}/stats` response.
+#[must_use]
+pub fn parse_24h_open_json(body: &str) -> Option<Price> {
+    let root: Value = serde_json::from_str(body).ok()?;
+    parse_price_str(root.get("open")?.as_str()?, "open")
+        .ok()
+        .filter(|p| p.as_decimal() > Decimal::ZERO)
 }
 
 /// Parse a Coinbase `/products/{id}/candles` JSON array (`[time, low, high, open, close, volume]`),
@@ -225,6 +243,28 @@ impl MarketFeed for CoinbaseFeed {
             .map_err(|e| map_reqwest_error(self.id(), e))?;
         let body = read_checked_body(self.id(), resp).await?;
         parse_quote_json(&body, instrument, now_ts_ns())
+    }
+
+    async fn fetch_quote_with_prev_close(
+        &self,
+        instrument: &InstrumentId,
+    ) -> Result<(Tick, Option<Price>), VenueError> {
+        let product = normalize_product_id(instrument);
+        let stats = async {
+            let resp = self
+                .client
+                .get(format!("{}/products/{product}/stats", self.base_url))
+                .send()
+                .await
+                .ok()?;
+            parse_24h_open_json(&read_checked_body(self.id(), resp).await.ok()?)
+        };
+        // A failed or slow stats call costs the change, not the quote.
+        let (tick, open) = tokio::join!(
+            self.fetch_quote(instrument),
+            tokio::time::timeout(STATS_TIMEOUT, stats)
+        );
+        Ok((tick?, open.ok().flatten()))
     }
 
     async fn fetch_bars(

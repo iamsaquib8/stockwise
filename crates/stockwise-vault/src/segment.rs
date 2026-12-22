@@ -7,7 +7,7 @@ use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use stockwise_types::{Bar, InstrumentId, MarketEvent, Price, Qty, SessionState, Tick};
+use stockwise_types::{Bar, InstrumentId, MarketEvent, Price, Qty, SessionState, Tick, private_fs};
 
 /// Maximum supported decimal scale (matches `rust_decimal::Decimal`).
 pub const MAX_SCALE: u8 = 28;
@@ -494,6 +494,7 @@ pub fn read_book_l2_segment(path: &Path) -> Result<(SwvHeader, Vec<BookL2Record>
 /// Stream-verify an `.swv` segment file's header, exact byte length, and payload CRC32
 /// without allocating decoded records.
 pub fn verify_segment_file(path: &Path) -> Result<(SwvHeader, u64), VaultError> {
+    private_fs::tighten(path);
     let file = File::open(path).map_err(|err| io_err("open segment", path, err))?;
     let actual_len = file
         .metadata()
@@ -620,6 +621,7 @@ fn check_file_length(expected: u64, actual: u64) -> Result<(), VaultError> {
 }
 
 fn read_and_verify_payload(path: &Path) -> Result<(SwvHeader, Vec<u8>), VaultError> {
+    private_fs::tighten(path);
     let bytes = fs::read(path).map_err(|err| io_err("read segment", path, err))?;
     let actual_len = bytes.len() as u64;
     if bytes.len() < SWV_HEADER_LEN {
@@ -652,12 +654,14 @@ fn write_atomic(path: &Path, header: &SwvHeader, payload: &[u8]) -> Result<u64, 
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|err| io_err("create segment dir", parent, err))?;
+    private_fs::create_dir_all(parent).map_err(|err| io_err("create segment dir", parent, err))?;
 
     let tmp_path = unique_temp_path(path);
     let write_res = (|| -> Result<u64, VaultError> {
-        let mut file =
-            File::create(&tmp_path).map_err(|err| io_err("create temp segment", &tmp_path, err))?;
+        // A crashed run with the same process id may have left this name behind.
+        let _ = fs::remove_file(&tmp_path);
+        let mut file = private_fs::create_new(&tmp_path)
+            .map_err(|err| io_err("create temp segment", &tmp_path, err))?;
         let hdr_bytes = header.try_encode()?;
         file.write_all(&hdr_bytes)
             .map_err(|err| io_err("write header", &tmp_path, err))?;

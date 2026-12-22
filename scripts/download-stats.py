@@ -9,11 +9,17 @@ results to the `stats` branch; `summary` prints them.
     scripts/download-stats.py collect --out DIR   # add today's numbers to DIR
     scripts/download-stats.py summary              # read the stats branch on GitHub
     scripts/download-stats.py summary --dir DIR    # or a local copy
+    scripts/download-stats.py launch add --dir DIR --channel "Show HN" --url URL [--date YYYY-MM-DD] [--note TEXT]
+
+`launch add` records a launch post; `summary` then compares the week before
+with the week after. DIR is a checkout of the `stats` branch: commit and push
+`launches.csv` there yourself.
 
 Files in DIR (the `stats` branch):
 
     totals.csv              date,metric,value: running totals, one set per day
     daily.csv               date,metric,value: per-day counts as the source reports them
+    launches.csv            date,channel,url,note: written by `launch add`
     snapshots/DATE.json     everything collected that day, incl. referrers and paths
 
 Environment: GITHUB_TOKEN (release counts, higher rate limit) and
@@ -33,6 +39,8 @@ import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+import launch_log
 
 REPO = os.environ.get("STATS_REPO", "iamsaquib8/stockwise")
 OWNER, NAME = REPO.split("/")
@@ -251,7 +259,7 @@ def read_csv(location, name):
         path = Path(location) / name
         if not path.exists():
             return []
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
     else:
         try:
             text = get(f"{RAW}/{name}", accept="text/csv")
@@ -313,6 +321,8 @@ def summary(location):
         print("\nTop referrers (last 14 days):\n")
         for ref in referrers:
             print(f"{ref['referrer']:<44}{ref['count']:>8} views{ref['uniques']:>6} unique")
+    if report := launch_log.report(read_csv(location, launch_log.FILE), totals, daily):
+        print(report)
     return 0
 
 
@@ -323,7 +333,21 @@ def main():
     p.add_argument("--out", type=Path, required=True, metavar="DIR")
     p = sub.add_parser("summary", help="print the latest numbers and how they changed")
     p.add_argument("--dir", metavar="DIR", help="a local copy of the stats branch (default: read it from GitHub)")
+    p = sub.add_parser("launch", help="record launch posts").add_subparsers(dest="action", required=True)
+    p = p.add_parser("add", help="add a launch post to DIR/launches.csv")
+    p.add_argument("--dir", type=Path, required=True, metavar="DIR", help="a checkout of the stats branch")
+    p.add_argument("--date", default=dt.datetime.now(dt.timezone.utc).date().isoformat(), help="UTC (default: today)")
+    p.add_argument("--channel", required=True)
+    p.add_argument("--url", required=True)
+    p.add_argument("--note", default="")
     args = parser.parse_args()
+    if args.command == "launch":
+        try:
+            path = launch_log.add(args.dir, args.date, args.channel, args.url, args.note)
+        except ValueError as e:
+            parser.error(str(e))
+        print(f"Added to {path}; commit and push it on the stats branch.")
+        return 0
     return collect(args.out) if args.command == "collect" else summary(args.dir)
 
 

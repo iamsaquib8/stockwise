@@ -23,10 +23,12 @@ Legend: ✅ works today · 📋 planned · 💡 exploring
 - ✅ **Backtests** with exact decimal accounting and Indian, US and crypto cost models, plus
   `--walkforward`, `--monte-carlo` and `--cpcv` (how often, across historical splits, the settings
   that did best in-sample ranked at or below the median out of sample)
-- ✅ **Strategies**: `sma-cross`, `rsi-reversion` and `breakout`, tunable in a TOML file
+- ✅ **Strategies**: `sma-cross`, `rsi-reversion` and `breakout`, tunable in a TOML file, with
+  trailing and ATR stops for long positions
 - ✅ **Paper trading** behind the risk gate, with charges and the breakeven price shown by
   `order buy|sell --dry-run`
-- ✅ **MCP server** with 15 tools, paper orders only, and `connect` for 14 AI hosts
+- ✅ **MCP server** with 15 tools (including the overfitting check), read-only risk and position
+  resources, paper orders only, and `connect` for 14 AI hosts
 - ✅ **Scripting**: `--json` and `--csv`, and `{"error": {"code", "message"}}` when a `--json`
   command fails
 
@@ -34,34 +36,47 @@ Legend: ✅ works today · 📋 planned · 💡 exploring
 
 These parts of the design are not built yet, so they come first:
 
-- **Prices are polled, not streamed.** `watch --stream`, `run`, `vault record` and the desk ask for
-  a new quote on a timer. There is no WebSocket feed.
+- **Only `watch --stream` streams.** It uses WebSocket for Binance and Coinbase. Other symbols,
+  `run`, `vault record` and the desk still ask for a new quote on a timer.
 - **`run --live` does not trade.** It checks the confirmation flags, the credentials and the risk
   limits, then stops.
 - **WASM strategies do not load.** Only the built-in names and TOML files work.
 - **History is short.** `vault pull` fetches at most 500 bars, whatever `--from` says.
+- **Backtests fill too early.** A market order fills at the close of the bar that triggered it,
+  so results are slightly optimistic.
+- **Waiting paper orders never fill.** A limit order that does not fill at once is stored and not
+  checked again.
+- **The order size limit also blocks exits.** A position that has grown past
+  `max_order_notional` cannot be closed by its stop in one order.
+- **Orders cover US, Indian, Binance and Coinbase instruments only.** Other exchanges can be
+  watched and backtested, but the engine does not know their currency.
+
 
 ## 0.9: finish what the commands promise
 
 [Milestone](https://github.com/iamsaquib8/stockwise/milestone/2), target 31 December 2026.
 
 **Data**
-- 📋 WebSocket feeds for Binance and Coinbase, used by `watch --stream`, `run`, `vault record` and
-  the desk ([#383](https://github.com/iamsaquib8/stockwise/issues/383) covers the desk)
+- ✅ WebSocket prices for Binance and Coinbase in `watch --stream`
+- 📋 The same feeds in `run`, `vault record` and the desk
+  ([#383](https://github.com/iamsaquib8/stockwise/issues/383))
 - 📋 Paged history in `vault pull`, so `--from` is honoured
-- 📋 Shorthand names and `VENUE:SYMBOL` everywhere, with "did you mean" suggestions
+- ✅ Exchange prefixes, a few company names and "did you mean" hints
+- 📋 The real quote currency of every exchange, and wider symbol search
   ([#388](https://github.com/iamsaquib8/stockwise/issues/388),
   [#54](https://github.com/iamsaquib8/stockwise/issues/54))
 
 **Backtests** ([#394](https://github.com/iamsaquib8/stockwise/issues/394))
 - ✅ `--cpcv` tries nearby settings and reports that share (PBO) and the deflated Sharpe ratio
-- 📋 Trailing and ATR stops, risk-based position sizing and short selling
+- ✅ Trailing and ATR stops for long positions
+- 📋 Fills at the next bar's open, risk-based position sizing and short selling
 - 📋 Intraday replay (`--resolution 1m`), and annualised ratios that follow the bar size and the
   market's calendar
 
 **Orders** ([#382](https://github.com/iamsaquib8/stockwise/issues/382))
 - ✅ Charges, slippage and breakeven price in the order preview
-- 📋 Intraday charges for Indian orders; today every one is priced as delivery
+- ✅ Intraday charges for Indian orders with `--intraday`
+- 📋 The same in the desk and `run`, and paper limit orders that fill later
 - 📋 Session expiry and token renewal for the Indian brokers
 
 **Output**
@@ -69,7 +84,9 @@ These parts of the design are not built yet, so they come first:
   [#223](https://github.com/iamsaquib8/stockwise/issues/223))
 - 📋 Source, time and warnings on every data command, as a footer and as `meta` in JSON
   ([#338](https://github.com/iamsaquib8/stockwise/issues/338))
-- 📋 `statusbar --format tmux|waybar|sketchybar|starship` with the day's change
+- ✅ Real CSV columns for order events, cash in `order positions --csv`, and `vault export`
+  following `--json` and `--csv`
+- ✅ `statusbar --format tmux|waybar|sketchybar|starship` with the day's change
   ([#408](https://github.com/iamsaquib8/stockwise/issues/408))
 
 **Install** ([#257](https://github.com/iamsaquib8/stockwise/issues/257))
@@ -100,10 +117,11 @@ features beyond this list.
   ([#269](https://github.com/iamsaquib8/stockwise/issues/269)); unchecked ones stay marked
   experimental
 - 📋 WASM strategies with a fuel limit, or the option removed from the help text
-- 📋 A repeatable test set for AI tool calls
+- 📋 Regular runs of the AI tool-call test set against real models
   ([#255](https://github.com/iamsaquib8/stockwise/issues/255))
-- 📋 Stability policy for commands, JSON shapes, `.swv` files and TOML strategies
-  ([#195](https://github.com/iamsaquib8/stockwise/issues/195)), and CI required before merge
+- 📋 Approve the proposed [stability policy](docs/stability.md) and close the gaps it lists, such as
+  a schema version for `paper.db`
+  ([#195](https://github.com/iamsaquib8/stockwise/issues/195)), and require CI before merge
   ([#171](https://github.com/iamsaquib8/stockwise/issues/171))
 
 Done when: one venue completes a supervised live order from submit to reconciled fill, the kill
