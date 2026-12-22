@@ -197,24 +197,31 @@ impl CostModel {
         }
     }
 
-    /// Select the default statutory cost model for `instrument`:
-    /// - Crypto (`BINANCE:*`, `COINBASE:*`, `*USDT`, `*-USD`) -> `crypto_bps(10)`
+    /// Assumed cost for exchanges with no preset of their own: 25 bps commission each way and
+    /// `10 bps` slippage. It is not a broker's tariff and does not itemise local taxes.
+    #[must_use]
+    pub fn generic_bps() -> Self {
+        Self {
+            name: "generic-bps".into(),
+            ..Self::crypto_bps(dec!(25))
+        }
+    }
+
+    /// Select the default cost model for `instrument`:
+    /// - Crypto pairs (`BINANCE:*`, `COINBASE:*`, `*USDT`, `*-USD`, `BTC-EUR`) -> `crypto_bps(10)`
     /// - Indian equities/indices (`NSE:*`, `BSE:*`, `*.NS`, `*.BO`, `^NSEI`, `^BSESN`, ...) -> `in_delivery()`
-    /// - Everything else (US equities/ETFs) -> `us_zero()`
+    /// - US equities, ETFs and indices -> `us_zero()`
+    /// - Everything else -> `generic_bps()`
     #[must_use]
     pub fn for_instrument(instrument: &InstrumentId) -> Self {
-        let venue = instrument.venue();
-        let sym = instrument.symbol();
-        if venue == "BINANCE"
-            || venue == "COINBASE"
-            || sym.ends_with("USDT")
-            || sym.ends_with("-USD")
-        {
+        if instrument.is_crypto_pair() {
             Self::crypto_bps(dec!(10))
         } else if instrument.is_indian_market() {
             Self::in_delivery()
-        } else {
+        } else if instrument.is_us_listing() {
             Self::us_zero()
+        } else {
+            Self::generic_bps()
         }
     }
 
@@ -763,5 +770,29 @@ mod tests {
             assert_eq!(name(sym, true), None);
             assert!(name(sym, false).is_some());
         }
+    }
+    #[test]
+    fn other_exchanges_are_not_priced_as_free() {
+        let model = |sym: &str| CostModel::for_instrument(&sym.parse().unwrap());
+        for sym in [
+            "SAP.DE",
+            "HKEX:700",
+            "TSX:RCI.B",
+            "TSX:DLR.U",
+            "VWRL.L",
+            "GC=F",
+        ] {
+            assert_eq!(model(sym).name, "generic-bps", "{sym}");
+        }
+        assert_eq!(
+            model("SAP.DE").charges(Side::Buy, dec!(1000)).total(),
+            dec!(2.5)
+        );
+        assert_eq!(model("BTC-EUR").name, "crypto-bps");
+        assert_eq!(model("NSE_EQ:TCS").name, "in-delivery");
+        for sym in ["BRK.B", "^GSPC"] {
+            assert_eq!(model(sym).name, "us-zero", "{sym}");
+        }
+        assert!(CostModel::for_order(&"SAP.DE".parse().unwrap(), true).is_none());
     }
 }
