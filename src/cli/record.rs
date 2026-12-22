@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use stockwise_types::{InstrumentId, MarketEvent, Price, Tick};
 use stockwise_vault::{SegmentMeta, Vault};
-use stockwise_venues::{KeylessRouter, LiveConfig, LiveFeed, MarketFeed, SymbolState};
+use stockwise_venues::{KeylessRouter, LiveConfig, LiveFeed, MarketFeed, SymbolState, VenueError};
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -233,6 +233,11 @@ pub(super) async fn record(
     Ok(())
 }
 
+/// Whether asking again cannot help.
+fn is_permanent(err: &VenueError) -> bool {
+    matches!(err, VenueError::NotFound(_) | VenueError::Unsupported(_))
+}
+
 /// Execute `stockwise watch --stream`: redraw every `interval` until Ctrl+C.
 pub(super) async fn watch_stream(
     router: KeylessRouter,
@@ -254,6 +259,13 @@ pub(super) async fn watch_stream(
         () = &mut stop => return Ok(()),
         _ = async { tokio::join!(feed.settled(), closes.changed()) } => {}
     }
+    // With no such symbol anywhere there is nothing to wait for.
+    let hopeless = ids.iter().all(|id| {
+        feed.state(id)
+            .and_then(|s| s.error)
+            .is_some_and(|e| is_permanent(&e))
+    });
+    let mut quoted = false;
     let mut first = true;
     loop {
         let mut rows = Vec::with_capacity(ids.len());
@@ -268,12 +280,21 @@ pub(super) async fn watch_stream(
             } else if let Some(tick) = state.latest {
                 let prev = closes.borrow().get(id).copied();
                 rows.push(quote_row(id, &tick, prev));
+                quoted = true;
             }
         }
         emit_quotes(format, &rows, &warnings, first)?;
         first = false;
+        if hopeless {
+            bail!("no symbol could be quoted");
+        }
         tokio::select! {
-            () = &mut stop => return Ok(()),
+            () = &mut stop => {
+                if quoted {
+                    return Ok(());
+                }
+                bail!("no symbol was ever quoted");
+            }
             () = tokio::time::sleep(interval) => {}
         }
     }
@@ -302,6 +323,12 @@ mod tests {
     fn stored(root: &std::path::Path, id: &InstrumentId) -> usize {
         let vault = Vault::open(root).unwrap();
         vault.read_ticks(id, i64::MIN, i64::MAX).unwrap().len()
+    }
+
+    #[test]
+    fn only_a_missing_symbol_ends_a_stream() {
+        assert!(is_permanent(&VenueError::NotFound("404".into())));
+        assert!(!is_permanent(&VenueError::Timeout("yahoo".into())));
     }
 
     #[test]
