@@ -21,6 +21,7 @@ pub mod sizing;
 pub mod stats;
 pub mod strategies;
 pub mod strategy;
+pub mod today;
 pub mod toml_strategy;
 pub mod validation;
 

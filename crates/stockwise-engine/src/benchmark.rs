@@ -743,6 +743,7 @@ mod tests {
                 RiskRejectReason::DailyLossExceeded {
                     daily_pnl: limit,
                     limit,
+                    unsure: Vec::new(),
                 },
                 "max_daily_loss",
             ),

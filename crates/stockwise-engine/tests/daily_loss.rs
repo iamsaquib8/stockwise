@@ -1,0 +1,644 @@
+//! The daily loss limit counts today's result only: the account's value now less its value when the
+//! UTC day began, without deposits.
+//!
+//! Orders here are limits at the quoted price, which fill there without slippage or fees unless a
+//! test says so. The limit is 500. Day 4 was a Monday, day 8 a Friday.
+
+use rusqlite::Connection;
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use stockwise_bus::{Clock, WallClock};
+use stockwise_engine::{
+    Broker, FillTiming, OrderTerms, PaperBackplane, PaperBroker, PortfolioLedger, RiskGate,
+    RiskRejectReason, SimBroker,
+};
+use stockwise_types::{
+    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price,
+    Qty, RiskLimits, SessionState, Side, Tick, TimeInForce,
+};
+
+use Side::{Buy, Sell};
+
+const HOUR: i64 = 3_600 * 1_000_000_000;
+const AAPL: &str = "ALPACA:AAPL";
+const MSFT: &str = "ALPACA:MSFT";
+const INFY: &str = "NSE:INFY";
+
+fn px(v: Decimal) -> Price {
+    Price::try_new(v).unwrap()
+}
+
+fn inst(raw: &str) -> InstrumentId {
+    raw.parse().unwrap()
+}
+
+fn at(day: i64, hour: i64) -> i64 {
+    (day * 24 + hour) * HOUR
+}
+
+fn limits() -> RiskLimits {
+    RiskLimits {
+        max_order_notional: dec!(50000),
+        max_position_weight_pct: dec!(100),
+        max_daily_loss: dec!(500),
+        kill_switch_armed: false,
+    }
+}
+
+fn cash() -> [Money; 2] {
+    [Currency::USD, Currency::INR].map(|c| Money::new(dec!(100000), c))
+}
+
+fn quote(b: &mut dyn Broker, symbol: &str, ts_ns: i64, price: i64) {
+    let event = MarketEvent::Tick(Tick {
+        instrument: inst(symbol),
+        ts_ns,
+        last: px(price.into()),
+        size: Qty::new(dec!(1)),
+        bid: None,
+        ask: None,
+        session: SessionState::Regular,
+    });
+    b.on_market(&event, ts_ns).unwrap();
+}
+
+fn bar(b: &mut dyn Broker, symbol: &str, from: i64, to: i64, open: i64, close: i64) {
+    let event = MarketEvent::Bar(Bar {
+        instrument: inst(symbol),
+        open_ts_ns: from,
+        close_ts_ns: to,
+        open: px(open.into()),
+        high: px(open.max(close).into()),
+        low: px(open.min(close).into()),
+        close: px(close.into()),
+        volume: dec!(1000),
+    });
+    b.on_market(&event, to).unwrap();
+}
+
+fn limit_order(id: &str, symbol: &str, side: Side, qty: i64, price: i64) -> OrderIntent {
+    OrderIntent::Submit {
+        client_order_id: id.into(),
+        instrument: inst(symbol),
+        side,
+        qty: Qty::new(qty.into()),
+        order_type: OrderType::Limit {
+            price: px(price.into()),
+        },
+        tif: TimeInForce::Gtc,
+    }
+}
+
+/// Quote `price` and trade there.
+fn trade(b: &mut dyn Broker, symbol: &str, side: Side, qty: i64, ts_ns: i64, price: i64) {
+    quote(b, symbol, ts_ns, price);
+    let id = format!("{symbol}-{side:?}-{ts_ns}");
+    let out = b.submit(&limit_order(&id, symbol, side, qty, price), ts_ns);
+    let out = out.unwrap();
+    assert!(matches!(out[..], [ExecutionEvent::Filled(_)]), "{out:?}");
+}
+
+/// Why a small buy that cannot fill is refused now, if it is. Leaves nothing behind.
+fn refused_in(b: &mut dyn Broker, symbol: &str, ts_ns: i64) -> Option<String> {
+    let id = format!("probe-{}-{symbol}-{ts_ns}", WallClock::new().now_ns());
+    let out = b.submit(&limit_order(&id, symbol, Buy, 1, 1), ts_ns);
+    match &out.unwrap()[..] {
+        [ExecutionEvent::Accepted { .. }] => {
+            let cancel = OrderIntent::Cancel {
+                client_order_id: id,
+                instrument: inst(symbol),
+            };
+            b.submit(&cancel, ts_ns).unwrap();
+            None
+        }
+        [ExecutionEvent::Rejected { reason, .. }] => Some(reason.clone()),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn refused(b: &mut dyn Broker, ts_ns: i64) -> Option<String> {
+    refused_in(b, AAPL, ts_ns)
+}
+
+fn loss(amount: i64) -> Option<String> {
+    Some(format!(
+        "today's loss of {amount} has reached the daily loss limit of 500"
+    ))
+}
+
+fn backtest_broker() -> SimBroker {
+    let mut ledger = PortfolioLedger::new();
+    for money in cash() {
+        ledger.deposit(money).unwrap();
+    }
+    let terms = OrderTerms::PerInstrument {
+        fallback: Currency::USD,
+    };
+    SimBroker::new(ledger, limits(), terms, FillTiming::NextOpen, true).unwrap()
+}
+
+/// Run `scenario` as a backtest and on a paper account.
+fn everywhere(scenario: impl Fn(&mut dyn Broker)) {
+    scenario(&mut backtest_broker());
+    let mut account = PaperBackplane::open_in_memory().unwrap();
+    for money in cash() {
+        account.deposit(money).unwrap();
+    }
+    scenario(&mut PaperBroker::new(&mut account, limits(), Currency::USD));
+}
+
+struct TempDb(PathBuf);
+
+impl TempDb {
+    fn new(tag: &str) -> Self {
+        let now = WallClock::new().now_ns();
+        let name = format!("stockwise_loss_{tag}_{}_{now}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Self(dir);
+        for money in cash() {
+            db.open().deposit(money).unwrap();
+        }
+        db
+    }
+
+    fn open(&self) -> PaperBackplane {
+        PaperBackplane::open(&self.0.join("paper.db")).unwrap()
+    }
+
+    /// Do `work` in a new process, as far as the ledger can tell.
+    fn process<T>(&self, work: impl FnOnce(&mut dyn Broker) -> T) -> T {
+        let mut paper = self.open();
+        work(&mut PaperBroker::new(&mut paper, limits(), Currency::USD))
+    }
+
+    fn sql(&self, sql: &str) {
+        let raw = Connection::open(self.0.join("paper.db")).unwrap();
+        raw.execute_batch(sql).unwrap();
+    }
+}
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn an_old_loss_does_not_block_a_flat_day() {
+    everywhere(|b| {
+        trade(b, AAPL, Buy, 10, at(4, 15), 1000);
+        quote(b, AAPL, at(5, 15), 850);
+        assert_eq!(refused(b, at(5, 15)), loss(1500));
+        quote(b, AAPL, at(6, 15), 700);
+        assert_eq!(refused(b, at(6, 15)), loss(1500));
+        // 30% down since it was bought, but nothing was lost today.
+        quote(b, AAPL, at(7, 15), 700);
+        assert_eq!(refused(b, at(7, 15)), None);
+        quote(b, AAPL, at(7, 16), 651);
+        assert_eq!(refused(b, at(7, 16)), None);
+        quote(b, AAPL, at(7, 17), 650);
+        assert_eq!(refused(b, at(7, 17)), loss(500));
+    });
+}
+
+#[test]
+fn an_old_gain_does_not_hide_todays_loss() {
+    everywhere(|b| {
+        trade(b, AAPL, Buy, 10, at(4, 15), 500);
+        quote(b, AAPL, at(5, 15), 1000);
+        // Down 6% today, up 4,400 since it was bought.
+        quote(b, AAPL, at(6, 15), 940);
+        assert_eq!(refused(b, at(6, 15)), loss(600));
+        // An exit still passes, and selling does not change the figure.
+        trade(b, AAPL, Sell, 10, at(6, 16), 940);
+        assert_eq!(refused(b, at(6, 16)), loss(600));
+    });
+}
+
+#[test]
+fn a_short_is_measured_from_the_start_of_the_day_too() {
+    everywhere(|b| {
+        trade(b, AAPL, Sell, 10, at(4, 15), 1000);
+        quote(b, AAPL, at(5, 15), 700);
+        // Still 2,400 in profit, but it cost 600 today. Buying AAPL would only reduce the short.
+        quote(b, AAPL, at(6, 15), 760);
+        assert_eq!(refused_in(b, MSFT, at(6, 15)), loss(600));
+        assert_eq!(refused(b, at(6, 15)), None);
+    });
+}
+
+#[test]
+fn selling_at_an_earlier_loss_does_not_count_today() {
+    everywhere(|b| {
+        trade(b, AAPL, Buy, 10, at(4, 15), 1000);
+        quote(b, AAPL, at(5, 15), 700);
+        // Sold 10 below yesterday's price: 100 lost today, 3,100 in all.
+        trade(b, AAPL, Sell, 10, at(6, 15), 690);
+        assert_eq!(refused(b, at(6, 15)), None);
+        // Bought back and down another 40: 500 lost today.
+        trade(b, AAPL, Buy, 10, at(6, 16), 690);
+        quote(b, AAPL, at(6, 17), 650);
+        assert_eq!(refused(b, at(6, 17)), loss(500));
+    });
+}
+
+#[test]
+fn round_trips_within_the_day_add_up() {
+    everywhere(|b| {
+        trade(b, AAPL, Buy, 10, at(4, 14), 1000);
+        trade(b, AAPL, Sell, 10, at(4, 15), 970);
+        assert_eq!(refused(b, at(4, 15)), None);
+        trade(b, AAPL, Buy, 10, at(4, 16), 1000);
+        trade(b, AAPL, Sell, 10, at(4, 17), 980);
+        assert_eq!(refused(b, at(4, 17)), loss(500));
+    });
+}
+
+#[test]
+fn fees_paid_today_count() {
+    everywhere(|b| {
+        // Delivery charges on 10,000: 10 brokerage, 10 STT, 0.297 exchange, 0.01 SEBI, 1.86 GST and
+        // 1.5 stamp duty make 23.66. A fall of 477 more is the first to reach 500.
+        trade(b, INFY, Buy, 1, at(4, 5), 10000);
+        quote(b, INFY, at(4, 6), 9524);
+        assert_eq!(refused_in(b, INFY, at(4, 6)), None);
+        quote(b, INFY, at(4, 7), 9523);
+        let reason = refused_in(b, INFY, at(4, 7)).unwrap();
+        assert!(reason.starts_with("today's loss of 500."), "{reason}");
+        // The next day begins at the price, not at the cost.
+        quote(b, INFY, at(5, 5), 9024);
+        assert_eq!(refused_in(b, INFY, at(5, 5)), None);
+    });
+}
+
+#[test]
+fn a_gap_overnight_counts_for_the_new_day_as_each_price_arrives() {
+    everywhere(|b| {
+        trade(b, AAPL, Buy, 10, at(4, 15), 1000);
+        trade(b, MSFT, Buy, 10, at(4, 15), 1000);
+        quote(b, AAPL, at(5, 14), 970);
+        assert_eq!(refused(b, at(5, 14)), None);
+        // The second one is measured from yesterday too, although the day began before its price.
+        quote(b, MSFT, at(5, 15), 980);
+        assert_eq!(refused(b, at(5, 15)), loss(500));
+    });
+}
+
+#[test]
+fn the_figure_starts_again_at_midnight_utc() {
+    everywhere(|b| {
+        trade(b, AAPL, Buy, 10, at(4, 22), 1000);
+        quote(b, AAPL, at(4, 23), 940);
+        assert_eq!(refused(b, at(5, 0) - 1), loss(600));
+        assert_eq!(refused(b, at(5, 0)), None);
+        // An hour's bar that ends at midnight still counts for the old day, as does an order
+        // decided on it. One that crosses midnight counts for the new day.
+        bar(b, AAPL, at(5, 22), at(5, 23), 940, 940);
+        bar(b, AAPL, at(5, 23), at(6, 0), 940, 880);
+        assert_eq!(refused(b, at(6, 0)), loss(600));
+        bar(b, AAPL, at(6, 1), at(6, 2), 880, 880);
+        assert_eq!(refused(b, at(6, 2)), None);
+        bar(b, AAPL, at(6, 23), at(7, 1), 880, 820);
+        assert_eq!(refused(b, at(7, 1)), loss(600));
+    });
+}
+
+#[test]
+fn a_daily_bar_counts_for_the_day_it_opened_however_it_ends() {
+    // Ends at the session's close, at midnight, and 24 hours after it opened as Yahoo's do.
+    for (open, close) in [(14, 21), (0, 24), (14, 38)] {
+        everywhere(|b| {
+            let day = |b: &mut dyn Broker, day, from, to| {
+                bar(b, AAPL, at(day, open), at(day, close), from, to);
+                at(day, close)
+            };
+            let now = day(b, 4, 1000, 1000);
+            b.submit(&limit_order("in", AAPL, Buy, 10, 1000), now)
+                .unwrap();
+            // Bought at the open. 300 lost by the close, 300 more overnight and 100 that day.
+            let now = day(b, 5, 1000, 970);
+            assert_eq!(refused(b, now), None);
+            let now = day(b, 6, 940, 930);
+            assert_eq!(refused(b, now), None);
+            // 100 overnight and 500 during the day.
+            let now = day(b, 7, 920, 870);
+            assert_eq!(refused(b, now), loss(600));
+            let now = day(b, 8, 870, 870);
+            assert_eq!(refused(b, now), None);
+        });
+    }
+}
+
+#[test]
+fn a_waiting_order_is_cancelled_by_todays_loss_only() {
+    everywhere(|b| {
+        trade(b, AAPL, Buy, 10, at(4, 15), 1000);
+        let now = at(4, 15);
+        b.submit(&limit_order("a", AAPL, Buy, 1, 945), now).unwrap();
+        b.submit(&limit_order("b", AAPL, Buy, 1, 900), now).unwrap();
+        let mut fill = |open: i64, day| {
+            let event = MarketEvent::Bar(Bar {
+                instrument: inst(AAPL),
+                open_ts_ns: at(day, 14),
+                close_ts_ns: at(day, 21),
+                open: px(open.into()),
+                high: px(open.into()),
+                low: px(open.into()),
+                close: px(open.into()),
+                volume: dec!(1),
+            });
+            b.on_market(&event, at(day, 21)).unwrap()
+        };
+        // Opens 600 down on the day.
+        assert!(matches!(
+            fill(940, 5)[..],
+            [ExecutionEvent::Cancelled { .. }]
+        ));
+        // 400 down on the day and 1,000 since it was bought.
+        assert!(matches!(fill(900, 6)[..], [ExecutionEvent::Filled(_)]));
+    });
+}
+
+#[test]
+fn currencies_are_judged_apart() {
+    everywhere(|b| {
+        trade(b, INFY, Buy, 10, at(4, 5), 1000);
+        trade(b, AAPL, Buy, 10, at(4, 15), 1000);
+        quote(b, INFY, at(5, 5), 900);
+        quote(b, AAPL, at(5, 15), 1100);
+        assert_eq!(refused_in(b, INFY, at(5, 15)), loss(1000));
+        assert_eq!(refused(b, at(5, 15)), None);
+    });
+}
+
+#[test]
+fn a_restart_or_a_second_process_sees_the_same_loss() {
+    let db = TempDb::new("restart");
+    db.process(|b| trade(b, AAPL, Buy, 10, at(4, 15), 1000));
+    db.process(|b| quote(b, AAPL, at(4, 20), 1200));
+    db.process(|b| {
+        quote(b, AAPL, at(5, 14), 1160);
+        assert_eq!(refused(b, at(5, 14)), None);
+    });
+    // Two that are open at the same time.
+    let (mut one, mut two) = (db.open(), db.open());
+    let mut one = PaperBroker::new(&mut one, limits(), Currency::USD);
+    let mut two = PaperBroker::new(&mut two, limits(), Currency::USD);
+    quote(&mut one, AAPL, at(5, 15), 1150);
+    assert_eq!(refused(&mut one, at(5, 15)), loss(500));
+    trade(&mut two, AAPL, Sell, 10, at(5, 16), 1150);
+    assert_eq!(refused(&mut two, at(5, 16)), loss(500));
+    assert_eq!(refused(&mut one, at(5, 16)), loss(500));
+    // Nothing is held any more, and the loss is still there after another restart.
+    db.process(|b| {
+        quote(b, AAPL, at(5, 20), 1300);
+        assert_eq!(refused(b, at(5, 20)), loss(500));
+        // An event from yesterday does not bring yesterday back.
+        quote(b, AAPL, at(4, 21), 1200);
+        assert_eq!(refused(b, at(4, 21)), loss(500));
+        quote(b, AAPL, at(6, 14), 1300);
+        assert_eq!(refused(b, at(6, 14)), None);
+    });
+}
+
+#[test]
+fn money_paid_in_is_not_a_profit() {
+    let db = TempDb::new("deposit");
+    db.process(|b| trade(b, AAPL, Buy, 10, at(4, 15), 1000));
+    db.process(|b| quote(b, AAPL, at(5, 15), 940));
+    db.open()
+        .deposit(Money::new(dec!(5000), Currency::USD))
+        .unwrap();
+    let mut paper = db.open();
+    paper
+        .ensure_currency_cash(Money::new(dec!(9000), Currency::USDT))
+        .unwrap();
+    db.process(|b| {
+        quote(b, AAPL, at(5, 16), 940);
+        assert_eq!(refused(b, at(5, 16)), loss(600));
+    });
+    // Nor is money taken out a loss.
+    db.open()
+        .deposit(Money::new(dec!(-5000), Currency::USD))
+        .unwrap();
+    db.process(|b| {
+        quote(b, AAPL, at(5, 17), 960);
+        assert_eq!(refused(b, at(5, 17)), None);
+    });
+}
+
+#[test]
+fn fridays_price_is_good_on_monday_but_an_older_one_only_counts_against_you() {
+    let monday = |last_seen: i64| {
+        let db = TempDb::new("monday");
+        db.process(|b| trade(b, AAPL, Buy, 10, at(4, 15), 500));
+        db.process(|b| quote(b, AAPL, at(last_seen, 20), 1000));
+        db.process(|b| {
+            quote(b, AAPL, at(11, 14), 1100);
+            quote(b, AAPL, at(11, 15), 1040);
+            let after_a_rise = refused(b, at(11, 15));
+            quote(b, AAPL, at(11, 16), 940);
+            (after_a_rise, refused(b, at(11, 16)))
+        })
+    };
+    // Up 400 on the day, then down 600.
+    assert_eq!(monday(8), (None, loss(600)));
+    // Thursday's price may have missed a rise on Friday, so the loss counts from the higher of it
+    // and today's first price.
+    let (after_a_rise, down) = monday(7);
+    let after_a_rise = after_a_rise.unwrap();
+    assert!(
+        after_a_rise.starts_with("today's loss of 600 "),
+        "{after_a_rise}"
+    );
+    assert!(
+        after_a_rise.contains("no recent price from before today for ALPACA:AAPL"),
+        "{after_a_rise}"
+    );
+    assert!(down.unwrap().starts_with("today's loss of 1600 "));
+}
+
+#[test]
+fn an_unknown_start_never_offsets_a_loss_elsewhere() {
+    let db = TempDb::new("offset");
+    db.process(|b| {
+        trade(b, AAPL, Buy, 10, at(4, 15), 1000);
+        trade(b, MSFT, Buy, 10, at(4, 15), 1000);
+        quote(b, MSFT, at(8, 20), 1000);
+    });
+    db.process(|b| {
+        // AAPL's price is a week old. It is up, which proves nothing about today.
+        quote(b, AAPL, at(11, 15), 2000);
+        quote(b, MSFT, at(11, 15), 940);
+        let reason = refused(b, at(11, 15)).unwrap();
+        assert!(reason.starts_with("today's loss of 600 "), "{reason}");
+    });
+}
+
+#[test]
+fn a_ledger_from_before_starts_counts_from_the_cost_for_one_day() {
+    let db = TempDb::new("upgrade");
+    db.process(|b| {
+        trade(b, AAPL, Buy, 10, at(4, 15), 1000);
+        trade(b, MSFT, Buy, 10, at(11, 14), 1000);
+        trade(b, MSFT, Sell, 10, at(11, 15), 980);
+    });
+    db.sql(
+        "DROP TABLE trading_day; DROP TABLE day_start; DROP TABLE last_prices;
+         PRAGMA user_version = 2;",
+    );
+    db.process(|b| {
+        // 200 lost on MSFT earlier today and 300 on AAPL at some time.
+        quote(b, AAPL, at(11, 16), 970);
+        let reason = refused(b, at(11, 16)).unwrap();
+        assert!(reason.starts_with("today's loss of 500 "), "{reason}");
+        assert!(reason.contains("ALPACA:AAPL"), "{reason}");
+        quote(b, AAPL, at(12, 15), 970);
+        assert_eq!(refused(b, at(12, 15)), None);
+    });
+}
+
+#[test]
+fn a_loss_on_a_bar_from_yesterday_is_not_booked_away() {
+    // A daily bar of day 5 arrives at its end, on day 6, and the order after it is still judged by
+    // day 5's loss when another process sends it.
+    let db = TempDb::new("bar");
+    db.process(|b| {
+        trade(b, AAPL, Buy, 10, at(4, 15), 1000);
+        bar(b, AAPL, at(5, 14), at(6, 14), 1000, 940);
+    });
+    let mut paper = db.open();
+    let free = stockwise_engine::CostModel::none();
+    let sent = paper.submit_for_next_price(
+        &limit_order("next", AAPL, Buy, 1, 1),
+        px(dec!(940)),
+        Currency::USD,
+        &free,
+        &limits(),
+        &BTreeMap::new(),
+        at(6, 14),
+    );
+    let Ok(ExecutionEvent::Rejected { reason, .. }) = sent else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(Some(reason), loss(600));
+}
+
+#[test]
+fn a_price_that_is_not_current_is_not_kept_for_tomorrow() {
+    let last_price = |not_current: bool| {
+        let db = TempDb::new("at_cost");
+        db.process(|b| trade(b, MSFT, Buy, 10, at(4, 15), 1000));
+        let mut paper = db.open();
+        if not_current {
+            paper.set_not_current([inst(MSFT)].into());
+        }
+        let marks = BTreeMap::from([(inst(MSFT), px(dec!(777)))]);
+        let free = stockwise_engine::CostModel::none();
+        paper
+            .execute_order_with_marks(
+                &limit_order("o", AAPL, Buy, 1, 1),
+                px(dec!(100)),
+                Currency::USD,
+                &free,
+                &limits(),
+                &marks,
+            )
+            .unwrap();
+        let raw = Connection::open(db.0.join("paper.db")).unwrap();
+        raw.query_row(
+            "SELECT price FROM last_prices WHERE instrument = 'ALPACA:MSFT'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(last_price(false), "777");
+    assert_eq!(last_price(true), "1000");
+}
+
+/// The figure the gate used before: today's sales against their cost, and every open position
+/// against its cost.
+fn since_purchase(ledger: &PortfolioLedger, marks: &BTreeMap<InstrumentId, Price>) -> Decimal {
+    let open = ledger.positions.values().map(|p| {
+        let mark = marks.get(&p.instrument).copied();
+        mark.map_or(dec!(0), |m| p.checked_unrealized_pnl(m).unwrap())
+    });
+    ledger.daily_pnl(Currency::USD) + open.sum::<Decimal>()
+}
+
+#[test]
+fn only_the_daily_loss_rule_differs_from_the_gate_before() {
+    let mut seed = 5_u64;
+    let mut below = move |n: i64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) as i64 % n
+    };
+    let (mut both, mut only_new, mut only_old, mut other) = (0, 0, 0, 0);
+    for _ in 0..400 {
+        let mut b = backtest_broker();
+        let mut prices = [1000_i64, 1000];
+        let (mut day, mut began) = (4, dec!(100000));
+        for step in 0..40 {
+            let (i, ts_ns) = (below(2) as usize, at(4, 0) + step * 5 * HOUR);
+            if ts_ns >= at(day + 1, 0) {
+                day += 1;
+                began = b.ledger().equity(Currency::USD, b.last_prices()).unwrap();
+            }
+            prices[i] = (prices[i] * (96 + below(9)) / 100).max(5);
+            let symbol = [AAPL, MSFT][i];
+            quote(&mut b, symbol, ts_ns, prices[i]);
+            let (ledger, marks) = (b.ledger().clone(), b.last_prices().clone());
+
+            // An account that is only watched: its value now less its value at midnight.
+            let today = ledger.equity(Currency::USD, &marks).unwrap() - began;
+            let price_of = |i: &InstrumentId| marks.get(i).copied();
+            let figure = ledger.today_pnl(Currency::USD, price_of).unwrap();
+            assert_eq!(figure, (today, Vec::new()));
+            let before = since_purchase(&ledger, &marks);
+
+            let side = if below(2) == 0 { Buy } else { Sell };
+            let qty = 1 + below(60);
+            let order = limit_order(&format!("o{step}"), symbol, side, qty, prices[i]);
+            let check = |max_daily_loss| {
+                let mut gate = RiskGate::new(RiskLimits {
+                    max_daily_loss,
+                    kill_switch_armed: step == 39,
+                    ..limits()
+                });
+                let last = Some(px(prices[i].into()));
+                let one = Decimal::ONE;
+                gate.check_order(&order, last, one, Currency::USD, &ledger, &marks, ts_ns)
+            };
+            let (now, unlimited) = (check(dec!(500)), check(dec!(1000000000)));
+            let held = ledger
+                .position(&inst(symbol))
+                .map_or(dec!(0), |p| p.net_qty());
+            let after = held + side.sign() * Decimal::from(qty);
+            let reduces = held * after >= dec!(0) && after.abs() < held.abs();
+            let armed = matches!(unlimited, Err(RiskRejectReason::KillSwitchArmed));
+            if !armed && !reduces && today <= dec!(-500) {
+                assert!(
+                    matches!(&now, Err(RiskRejectReason::DailyLossExceeded { daily_pnl, .. })
+                        if *daily_pnl == today)
+                );
+            } else {
+                assert_eq!(now, unlimited);
+            }
+            if unlimited.is_ok() && !reduces {
+                match (before <= dec!(-500), today <= dec!(-500)) {
+                    (true, true) => both += 1,
+                    (true, false) => only_old += 1,
+                    (false, true) => only_new += 1,
+                    (false, false) => other += 1,
+                }
+            }
+            b.submit(&order, ts_ns).unwrap();
+        }
+    }
+    println!("refused by both {both}, now {only_new}, before {only_old}, neither {other}");
+    assert!(both > 100 && only_new > 100 && only_old > 100 && other > 100);
+}

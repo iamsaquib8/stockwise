@@ -39,35 +39,30 @@ pub(crate) fn only_reduces(
     reduces(held) && held.checked_add(same_side_signed_qty).is_some_and(reduces)
 }
 
-fn total_daily_pnl(
+/// Refuse when today's loss in `currency` has reached `limit`.
+fn check_daily_loss(
+    limit: Decimal,
     ledger: &PortfolioLedger,
     currency: Currency,
     target_instrument: &InstrumentId,
     reference_price: Option<Price>,
     marks: &BTreeMap<InstrumentId, Price>,
-) -> Result<Decimal, RiskRejectReason> {
-    let mut total = ledger.daily_pnl(currency);
-    for pos in ledger.positions.values() {
-        if pos.currency != currency || pos.net_qty().is_zero() {
-            continue;
-        }
-        let mark = marks.get(&pos.instrument).copied().or_else(|| {
-            if pos.instrument == *target_instrument {
-                reference_price
-            } else {
-                None
-            }
+) -> Result<(), RiskRejectReason> {
+    let price_of = |instrument: &InstrumentId| {
+        let own = || reference_price.filter(|_| instrument == target_instrument);
+        marks.get(instrument).copied().or_else(own)
+    };
+    let (daily_pnl, unsure) = ledger
+        .today_pnl(currency, price_of)
+        .map_err(|e| RiskRejectReason::InvalidOrder(e.to_string()))?;
+    if daily_pnl <= -limit {
+        return Err(RiskRejectReason::DailyLossExceeded {
+            daily_pnl,
+            limit,
+            unsure,
         });
-        if let Some(m) = mark {
-            let unreal = pos
-                .checked_unrealized_pnl(m)
-                .map_err(|e| RiskRejectReason::InvalidOrder(e.to_string()))?;
-            total = total
-                .checked_add(unreal)
-                .ok_or_else(|| RiskRejectReason::InvalidOrder("daily pnl overflow".into()))?;
-        }
     }
-    Ok(total)
+    Ok(())
 }
 
 pub(crate) fn effective_amend_order_type(
@@ -164,7 +159,7 @@ impl RiskGate {
     /// - Strictly position-reducing `Submit` intents (moving `net_qty` closer to 0 without
     ///   flipping past 0) are permitted even when the kill switch is armed or daily loss is breached.
     /// - `Market` submit intents require `reference_price: Some(_)` and never bypass checks.
-    /// - Daily loss checks include unrealized P&L when marks are available.
+    /// - The daily loss is today's: from the start of the UTC day, realized and unrealized together.
     /// - Approved `Submit` intents update the per-instrument throttle clock to `now_ns`.
     #[allow(clippy::too_many_arguments)]
     pub fn check_order(
@@ -254,14 +249,14 @@ impl RiskGate {
                 {
                     return Err(RiskRejectReason::SymbolNotAllowed(instrument.clone()));
                 }
-                let daily_pnl =
-                    total_daily_pnl(ledger, currency, instrument, reference_price, marks)?;
-                if daily_pnl <= -self.limits.max_daily_loss {
-                    return Err(RiskRejectReason::DailyLossExceeded {
-                        daily_pnl,
-                        limit: self.limits.max_daily_loss,
-                    });
-                }
+                check_daily_loss(
+                    self.limits.max_daily_loss,
+                    ledger,
+                    currency,
+                    instrument,
+                    reference_price,
+                    marks,
+                )?;
                 if let Some(qty) = new_qty {
                     let px = new_limit.or(reference_price).ok_or_else(|| {
                         RiskRejectReason::MissingReferencePrice(instrument.clone())
@@ -342,14 +337,14 @@ impl RiskGate {
                 }
 
                 if !reducing {
-                    let daily_pnl =
-                        total_daily_pnl(ledger, currency, instrument, reference_price, marks)?;
-                    if daily_pnl <= -self.limits.max_daily_loss {
-                        return Err(RiskRejectReason::DailyLossExceeded {
-                            daily_pnl,
-                            limit: self.limits.max_daily_loss,
-                        });
-                    }
+                    check_daily_loss(
+                        self.limits.max_daily_loss,
+                        ledger,
+                        currency,
+                        instrument,
+                        reference_price,
+                        marks,
+                    )?;
                 }
 
                 let notional = qty
@@ -467,13 +462,14 @@ impl RiskGate {
         if self.limits.kill_switch_armed {
             return Err(RiskRejectReason::KillSwitchArmed);
         }
-        let daily_pnl = total_daily_pnl(ledger, currency, instrument, None, marks)?;
-        if daily_pnl <= -self.limits.max_daily_loss {
-            return Err(RiskRejectReason::DailyLossExceeded {
-                daily_pnl,
-                limit: self.limits.max_daily_loss,
-            });
-        }
+        check_daily_loss(
+            self.limits.max_daily_loss,
+            ledger,
+            currency,
+            instrument,
+            None,
+            marks,
+        )?;
         Ok(())
     }
 

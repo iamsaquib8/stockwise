@@ -4,6 +4,7 @@
 use crate::error::{EngineError, RiskRejectReason};
 use crate::ledger::PortfolioLedger;
 use crate::risk_gate::RiskGate;
+use crate::today::{TradingDay, utc_day_index};
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 use std::collections::BTreeMap;
@@ -58,6 +59,7 @@ pub struct LiveBackplane<R: LiveOrderRouter> {
     risk_gate: RiskGate,
     ledger: PortfolioLedger,
     open_orders: BTreeMap<String, (InstrumentId, Side, Decimal)>,
+    today: TradingDay,
 }
 
 impl<R: LiveOrderRouter> LiveBackplane<R> {
@@ -87,6 +89,7 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
             risk_gate,
             ledger: PortfolioLedger::new(),
             open_orders: BTreeMap::new(),
+            today: TradingDay::default(),
         })
     }
 
@@ -121,6 +124,10 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
 
     /// Validate `intent` through [`RiskGate`] (with mandatory `reference_price` for market orders),
     /// route to the live venue, and reconcile the resulting [`ExecutionEvent`] into [`PortfolioLedger`].
+    ///
+    /// The daily loss limit counts from the start of the UTC day at `now_ns`. The venue does not say
+    /// what a holding was worth then. Unless this backplane saw a price of it in the previous
+    /// session, the holding counts from its cost, and only if that is a loss.
     pub async fn submit_order(
         &mut self,
         intent: &OrderIntent,
@@ -132,6 +139,13 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
     ) -> Result<ExecutionEvent, EngineError> {
         if !self.confirmation.is_confirmed() {
             return Err(EngineError::LiveNotConfirmed);
+        }
+        let day = utc_day_index(now_ns);
+        self.today.start(&mut self.ledger, day);
+        let own = reference_price.map(|price| (intent.instrument(), price));
+        for (instrument, price) in marks.iter().map(|(i, p)| (i, *p)).chain(own) {
+            self.today
+                .see(&mut self.ledger, instrument, price, day, now_ns);
         }
         let working = |instrument: &InstrumentId, only: Option<Side>| {
             let mut sum = Decimal::ZERO;
@@ -298,12 +312,9 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
     /// Refresh authoritative open positions from the venue into [`PortfolioLedger`].
     pub async fn reconcile_positions(&mut self) -> Result<Vec<Position>, EngineError> {
         let positions = self.router.positions().await?;
-        self.ledger.positions.clear();
-        for pos in &positions {
-            self.ledger
-                .positions
-                .insert(pos.instrument.clone(), pos.clone());
-        }
+        let seen = &self.today.seen;
+        self.ledger
+            .set_positions(&positions, |i| seen.get(i).map(|s| s.price))?;
         Ok(positions)
     }
 
@@ -988,5 +999,83 @@ mod tests {
         assert!(blocked(&amend("exit", dec!(11))));
         assert!(blocked(&amend("small", dec!(6))));
         assert!(blocked(&amend("unknown", dec!(6))));
+    }
+
+    #[test]
+    fn live_counts_from_the_cost_until_it_has_seen_yesterdays_price() {
+        const DAY: i64 = 86_400 * 1_000_000_000;
+        let conf = LiveConfirmation {
+            live: true,
+            yes_live: true,
+        };
+        let limits = RiskLimits {
+            max_order_notional: dec!(50000),
+            max_position_weight_pct: dec!(100),
+            max_daily_loss: dec!(500),
+            kill_switch_armed: false,
+        };
+        let router = MockRouter {
+            accept_only: true,
+            ..MockRouter::default()
+        };
+        let mut live = LiveBackplane::new(router, conf, limits).unwrap();
+        block_on_simple(live.reconcile_balances()).unwrap();
+        let aapl: InstrumentId = "ALPACA:AAPL".parse().unwrap();
+        let px = |v: i64| Price::try_new(Decimal::from(v)).unwrap();
+        // Bought at 1000 at some time before.
+        let mut held = Position::new(aapl.clone(), Currency::USD, dec!(1));
+        held.apply_fill(&Fill {
+            client_order_id: "old".into(),
+            venue_order_id: "old".into(),
+            instrument: aapl.clone(),
+            side: Side::Buy,
+            fill_price: px(1000),
+            fill_qty: Qty::new(dec!(10)),
+            fee: Money::zero(Currency::USD),
+            ts_ns: 0,
+        })
+        .unwrap();
+        live.ledger.set_positions(&[held], |_| None).unwrap();
+
+        let buy = |live: &mut LiveBackplane<MockRouter>, id: &str, day: i64, aapl_now| {
+            let order = OrderIntent::Submit {
+                client_order_id: id.into(),
+                instrument: "ALPACA:MSFT".parse().unwrap(),
+                side: Side::Buy,
+                qty: Qty::new(dec!(1)),
+                order_type: OrderType::Limit { price: px(1) },
+                tif: TimeInForce::Gtc,
+            };
+            let marks = BTreeMap::from([(aapl.clone(), px(aapl_now))]);
+            let sent = live.submit_order(
+                &order,
+                Some(px(1)),
+                Currency::USD,
+                dec!(1),
+                &marks,
+                day * DAY,
+            );
+            match block_on_simple(sent) {
+                Ok(_) => None,
+                Err(EngineError::RiskRejected {
+                    reason:
+                        RiskRejectReason::DailyLossExceeded {
+                            daily_pnl, unsure, ..
+                        },
+                    ..
+                }) => Some((daily_pnl, unsure.len())),
+                Err(other) => panic!("{other}"),
+            }
+        };
+        assert_eq!(buy(&mut live, "a", 4, 940), Some((dec!(-600), 1)));
+        assert_eq!(buy(&mut live, "b", 4, 970), None);
+        // Now measured from Monday's 970, not from the cost.
+        assert_eq!(buy(&mut live, "c", 5, 930), None);
+        assert_eq!(buy(&mut live, "d", 5, 920), Some((dec!(-500), 0)));
+        // Sold elsewhere: the loss made until then stays, as far as it was seen.
+        block_on_simple(live.reconcile_positions()).unwrap();
+        assert!(live.ledger().positions.is_empty());
+        assert_eq!(buy(&mut live, "e", 5, 1000), Some((dec!(-500), 0)));
+        assert_eq!(buy(&mut live, "f", 6, 1000), None);
     }
 }

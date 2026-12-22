@@ -11,6 +11,7 @@ use crate::risk_gate::{
     RiskGate, effective_amend_order_type, expected_price, is_strictly_reducing, only_reduces,
 };
 use crate::session::Broker;
+use crate::today::{BAR_END_SLACK_NS, TradingDay, event_day, order_day, utc_day_index};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
@@ -22,16 +23,6 @@ use stockwise_types::{
 
 /// No stock market stays closed for longer, holidays included.
 const LONGEST_CLOSURE_DAYS: i64 = 10;
-
-const NS_PER_UTC_DAY: i64 = 86_400 * 1_000_000_000;
-
-/// Some feeds end a bar one millisecond before the next one starts, others one nanosecond.
-const BAR_END_SLACK_NS: i64 = 1_000_000;
-
-/// Compute the UTC calendar day bucket for a nanosecond epoch timestamp.
-pub(crate) const fn utc_day_index(ts_ns: i64) -> i64 {
-    ts_ns.div_euclid(NS_PER_UTC_DAY)
-}
 
 /// When an order decided on a finished bar fills. Orders decided on a quote fill on that quote.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,7 +136,7 @@ pub struct SimBroker {
     terms: OrderTerms,
     timing: FillTiming,
     allow_short: bool,
-    day: Option<i64>,
+    pub(crate) today: TradingDay,
     rejections: BTreeMap<String, usize>,
 }
 
@@ -170,7 +161,10 @@ impl SimBroker {
             terms,
             timing,
             allow_short,
-            day: None,
+            today: TradingDay {
+                complete: true,
+                ..TradingDay::default()
+            },
             rejections: BTreeMap::new(),
         })
     }
@@ -198,7 +192,8 @@ impl SimBroker {
     /// While orders are matched a bar counts as its open, so nothing depends on the close before
     /// the bar has reached it. Afterwards the last price is the close.
     pub fn on_market(&mut self, event: &MarketEvent, now_ns: i64) -> Vec<ExecutionEvent> {
-        self.start_day(now_ns);
+        let day = event_day(event, now_ns);
+        self.today.start(&mut self.ledger, day);
         let mut out = Vec::new();
         let first_ts_ns = first_price_ts_ns(event);
         let first_day = utc_day_index(first_ts_ns);
@@ -215,6 +210,8 @@ impl SimBroker {
         };
         if let Some(price) = first {
             self.last_prices.insert(instrument.clone(), price);
+            self.today
+                .see(&mut self.ledger, instrument, price, day, now_ns);
         }
         let mut seen = event.clone();
         for mut order in std::mem::take(&mut self.waiting) {
@@ -229,6 +226,8 @@ impl SimBroker {
         }
         if let Some(price) = last {
             self.last_prices.insert(instrument.clone(), price);
+            self.today
+                .see(&mut self.ledger, instrument, price, day, now_ns);
         }
         if let MarketEvent::Bar(bar) = event {
             let next_day = utc_day_index(bar.close_ts_ns.saturating_add(BAR_END_SLACK_NS));
@@ -246,7 +245,17 @@ impl SimBroker {
         intent: &OrderIntent,
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
-        self.start_day(now_ns);
+        let day = order_day(self.current.as_ref(), now_ns);
+        self.today.start(&mut self.ledger, day);
+        self.submit_today(intent, now_ns)
+    }
+
+    /// [`Self::submit`] without a look at the date: the caller has begun the right day.
+    pub(crate) fn submit_today(
+        &mut self,
+        intent: &OrderIntent,
+        now_ns: i64,
+    ) -> Result<Vec<ExecutionEvent>, EngineError> {
         let mut out = Vec::new();
         let id = intent.client_order_id();
         let found = self
@@ -291,15 +300,6 @@ impl SimBroker {
             }
         }
         Ok(out)
-    }
-
-    /// Daily P&L starts again on each UTC day.
-    fn start_day(&mut self, now_ns: i64) {
-        let today = utc_day_index(now_ns);
-        if self.day.is_some_and(|day| today > day) {
-            self.ledger.reset_daily_pnl();
-        }
-        self.day = self.day.max(Some(today));
     }
 
     /// Cancel the `Day` orders whose day is before `today`, for one instrument or for all.

@@ -235,6 +235,17 @@ fn blank(mut events: Vec<ExecutionEvent>) -> Vec<ExecutionEvent> {
     events
 }
 
+/// Today's result is the same, and paper trading had a recent price for every holding.
+fn same_result_today(sim: &SimBroker, paper: &PaperBroker<'_>) {
+    let prices = sim.last_prices();
+    let [exact, stored] = [sim.ledger(), paper.ledger()].map(|ledger| {
+        let price_of = |i: &InstrumentId| prices.get(i).copied();
+        ledger.today_pnl(Currency::USD, price_of).unwrap()
+    });
+    assert_eq!(stored, exact);
+    assert_eq!(stored.1, []);
+}
+
 fn run(seed: u64) -> Seen {
     let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let allow_short = random.below(3) > 0;
@@ -259,7 +270,8 @@ fn run(seed: u64) -> Seen {
     let symbols: [InstrumentId; 2] = ["ALPACA:AAPL", "ALPACA:MSFT"].map(|s| s.parse().unwrap());
     let mut prices = [100_i64, 100];
     let mut judge = Judge::default();
-    let (mut ts_ns, mut now_ns, mut sent) = (0, 0, 0);
+    // From Friday to Monday, so that every price from before a day is from its previous session.
+    let (mut ts_ns, mut now_ns, mut sent) = (24 * HOUR, 0, 0);
     for _ in 0..14 {
         let i = random.below(2) as usize;
         // Sometimes the other symbol's bar of the same hour, which nothing may fill any more.
@@ -272,6 +284,7 @@ fn run(seed: u64) -> Seen {
         let events = blank(Broker::on_market(&mut sim, &event, now_ns).unwrap());
         assert_eq!(blank(paper.on_market(&event, now_ns).unwrap()), events);
         judge.fills(&events, false, allow_short);
+        same_result_today(&sim, &paper);
 
         for _ in 0..random.below(4) {
             let i = random.below(2) as usize;
@@ -341,6 +354,7 @@ fn run(seed: u64) -> Seen {
                 judge.accepted(&order, others, last);
             }
             judge.fills(&events, true, allow_short);
+            same_result_today(&sim, &paper);
         }
     }
     assert_eq!(paper.ledger().cash, sim.ledger().cash);

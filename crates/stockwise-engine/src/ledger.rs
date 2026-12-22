@@ -1,6 +1,7 @@
 //! Deterministic multi-currency `PortfolioLedger` using exact `Decimal` arithmetic.
 
 use crate::error::EngineError;
+use crate::today::{DayStart, result_today};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -18,6 +19,9 @@ pub struct PortfolioLedger {
     pub daily_realized_pnl: BTreeMap<Currency, Decimal>,
     /// Ordered history of applied fills.
     pub fills: Vec<Fill>,
+    /// How the day began, for every instrument that was held then or traded since.
+    #[serde(default)]
+    pub today: BTreeMap<InstrumentId, DayStart>,
 }
 
 impl PortfolioLedger {
@@ -76,6 +80,23 @@ impl PortfolioLedger {
         currency: Currency,
         multiplier: Decimal,
     ) -> Result<Decimal, EngineError> {
+        let cash_delta = Self::cash_delta(fill, currency, multiplier)?;
+        let next_cash_amount = self
+            .cash_balance(currency)
+            .amount
+            .checked_add(cash_delta)
+            .ok_or(EngineError::Overflow("cash balance update"))?;
+        let realized_delta = self.book_fill(fill, currency, multiplier)?;
+        self.cash
+            .insert(currency, Money::new(next_cash_amount, currency));
+        Ok(realized_delta)
+    }
+
+    fn cash_delta(
+        fill: &Fill,
+        currency: Currency,
+        multiplier: Decimal,
+    ) -> Result<Decimal, EngineError> {
         if fill.fee.currency != currency {
             return Err(EngineError::CurrencyMismatch {
                 expected: currency,
@@ -84,21 +105,25 @@ impl PortfolioLedger {
         }
         let notional = fill.notional(multiplier)?;
         // Buy reduces cash by notional + fee; Sell increases cash by notional - fee.
-        let cash_delta = match fill.side {
+        match fill.side {
             Side::Buy => notional
                 .checked_add(fill.fee.amount)
                 .map(|v| -v)
-                .ok_or(EngineError::Overflow("buy cash delta"))?,
+                .ok_or(EngineError::Overflow("buy cash delta")),
             Side::Sell => notional
                 .checked_sub(fill.fee.amount)
-                .ok_or(EngineError::Overflow("sell cash delta"))?,
-        };
-        let prev_cash = self.cash_balance(currency);
-        let next_cash_amount = prev_cash
-            .amount
-            .checked_add(cash_delta)
-            .ok_or(EngineError::Overflow("cash balance update"))?;
+                .ok_or(EngineError::Overflow("sell cash delta")),
+        }
+    }
 
+    /// [`Self::apply_fill`] for a fill of today whose cash is already in the balance.
+    pub(crate) fn book_fill(
+        &mut self,
+        fill: &Fill,
+        currency: Currency,
+        multiplier: Decimal,
+    ) -> Result<Decimal, EngineError> {
+        let cash_delta = Self::cash_delta(fill, currency, multiplier)?;
         // Validate existing position metadata before mutating any state.
         if let Some(existing) = self.positions.get(&fill.instrument) {
             if existing.currency != currency {
@@ -124,16 +149,23 @@ impl PortfolioLedger {
             .get(&fill.instrument)
             .cloned()
             .unwrap_or_else(|| Position::new(fill.instrument.clone(), currency, multiplier));
+        let mut today = match self.today.get(&fill.instrument) {
+            Some(today) => today.clone(),
+            None => DayStart::new(next_position.clone(), None),
+        };
+        today.flow = today
+            .flow
+            .checked_add(cash_delta)
+            .ok_or(EngineError::Overflow("today's cash flow"))?;
         let realized_delta = next_position.apply_fill(fill)?;
         let next_daily = prev_daily
             .checked_add(realized_delta)
             .ok_or(EngineError::Overflow("daily realized pnl"))?;
 
         // Commit validated state updates together.
-        self.cash
-            .insert(currency, Money::new(next_cash_amount, currency));
         self.positions
             .insert(fill.instrument.clone(), next_position);
+        self.today.insert(fill.instrument.clone(), today);
         self.daily_realized_pnl.insert(currency, next_daily);
         self.fills.push(fill.clone());
         Ok(realized_delta)
@@ -165,9 +197,105 @@ impl PortfolioLedger {
         Ok(total)
     }
 
-    /// Reset cumulative daily realized P&L across all currencies (call on session rollover).
-    pub fn reset_daily_pnl(&mut self) {
+    /// Begin a new day: today's result starts from zero.
+    ///
+    /// `price_of` gives the last price before the day began, and whether it is recent enough to
+    /// stand for the start of the day.
+    pub(crate) fn start_day(&mut self, price_of: impl Fn(&InstrumentId) -> Option<(Price, bool)>) {
         self.daily_realized_pnl.clear();
+        let held = self.positions.values().filter(|p| !p.net_qty().is_zero());
+        self.today = held
+            .map(|p| {
+                let start = DayStart::new(p.clone(), price_of(&p.instrument));
+                (p.instrument.clone(), start)
+            })
+            .collect();
+    }
+
+    /// Keep the first price of the day for a holding whose value at its start is not known.
+    pub(crate) fn see_first_price(&mut self, instrument: &InstrumentId, price: Price) {
+        if !self.today.contains_key(instrument)
+            && let Some(held) = self.positions.get(instrument)
+            && !held.net_qty().is_zero()
+        {
+            let start = DayStart::new(held.clone(), None);
+            self.today.insert(instrument.clone(), start);
+        }
+        if let Some(start) = self.today.get_mut(instrument)
+            && start.unsure()
+        {
+            start.first.get_or_insert(price);
+        }
+    }
+
+    /// Replace the positions by those the venue reports.
+    ///
+    /// Where a quantity differs, something traded that this ledger did not see. That holding
+    /// counts from its cost, as one with an unknown start, plus any loss already made today at the
+    /// last price seen, which `price_of` gives.
+    pub(crate) fn set_positions(
+        &mut self,
+        positions: &[Position],
+        price_of: impl Fn(&InstrumentId) -> Option<Price>,
+    ) -> Result<(), EngineError> {
+        let new: BTreeMap<_, _> = positions
+            .iter()
+            .map(|p| (p.instrument.clone(), p.clone()))
+            .collect();
+        let qty = |p: Option<&Position>| p.map_or(Decimal::ZERO, Position::net_qty);
+        let mut today = self.today.clone();
+        for (instrument, start) in &mut today {
+            let (old, now) = (self.positions.get(instrument), new.get(instrument));
+            if qty(old) == qty(now) {
+                continue;
+            }
+            let lost = result_today(old, Some(start), price_of(instrument))?.min(Decimal::ZERO);
+            let flat = |p: &Position| Position::new(instrument.clone(), p.currency, p.multiplier);
+            let held = now.cloned().unwrap_or_else(|| flat(&start.held));
+            *start = DayStart::new(held, None);
+            start.flow = lost;
+        }
+        self.positions = new;
+        self.today = today;
+        Ok(())
+    }
+
+    /// Today's profit or loss in `currency`: the account's value now less its value when the UTC
+    /// day began, fees included, deposits and withdrawals not.
+    ///
+    /// The instruments returned with it had no known value at the start of the day. They count
+    /// from their last known price or their cost, and only if that is a loss.
+    pub fn today_pnl(
+        &self,
+        currency: Currency,
+        price_of: impl Fn(&InstrumentId) -> Option<Price>,
+    ) -> Result<(Decimal, Vec<InstrumentId>), EngineError> {
+        let mut total = Decimal::ZERO;
+        let mut unsure = Vec::new();
+        let mut add = |instrument: &InstrumentId, held: Option<&Position>| {
+            let start = self.today.get(instrument);
+            let result = result_today(held, start, price_of(instrument))?;
+            total = total
+                .checked_add(result)
+                .ok_or(EngineError::Overflow("today's result"))?;
+            let holds = held.is_some_and(|p| !p.net_qty().is_zero());
+            if start.map_or(holds, DayStart::unsure) {
+                unsure.push(instrument.clone());
+            }
+            Ok::<_, EngineError>(())
+        };
+        for (instrument, held) in &self.positions {
+            if held.currency == currency {
+                add(instrument, Some(held))?;
+            }
+        }
+        // Sold today, and no longer reported by the venue.
+        for (instrument, start) in &self.today {
+            if start.held.currency == currency && !self.positions.contains_key(instrument) {
+                add(instrument, None)?;
+            }
+        }
+        Ok((total, unsure))
     }
 }
 
@@ -279,7 +407,7 @@ mod tests {
             dec!(10170.00)
         );
 
-        ledger.reset_daily_pnl();
+        ledger.start_day(|_| None);
         assert_eq!(ledger.daily_pnl(Currency::USD), dec!(0));
     }
 
