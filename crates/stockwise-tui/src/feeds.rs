@@ -195,7 +195,7 @@ mod tests {
         };
         let groups = groups.iter().map(|symbols| {
             let ids = symbols.iter().map(|s| s.parse().unwrap()).collect();
-            WatchGroupState::new("group", ids, Currency::USD)
+            WatchGroupState::new("group", ids)
         });
         let mut state = DeskState::new(groups.collect(), Currency::USD, 1_000);
         state.now_ns = crate::runner::now_ns();

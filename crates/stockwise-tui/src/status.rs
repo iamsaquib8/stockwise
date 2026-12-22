@@ -124,7 +124,7 @@ mod tests {
     const NOW: i64 = 1_797_949_080_000_000_000;
 
     fn row(symbol: &str, age_ns: i64) -> WatchRow {
-        let mut row = WatchRow::new(symbol.parse().unwrap(), Currency::USD);
+        let mut row = WatchRow::new(symbol.parse().unwrap());
         row.last = Some(Price::try_new(dec!(100)).unwrap());
         row.price_ts_ns = NOW - age_ns;
         row.status = SymbolStatus::Polling;

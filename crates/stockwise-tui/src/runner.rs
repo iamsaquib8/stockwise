@@ -131,7 +131,6 @@ pub async fn run_desk(
     mut state: DeskState,
     router: KeylessRouter,
     mut risk_limits: RiskLimits,
-    cost_model: CostModel,
     paper_db_path: PathBuf,
 ) -> Result<()> {
     let mut paper = PaperBackplane::open(&paper_db_path)?;
@@ -193,7 +192,6 @@ pub async fn run_desk(
                     handle_submit_order(
                         &mut state,
                         &mut paper,
-                        &cost_model,
                         &risk_limits,
                         symbol,
                         side,
@@ -236,7 +234,6 @@ fn sync_paper_state(state: &mut DeskState, paper: &PaperBackplane) -> Result<()>
 fn handle_submit_order(
     state: &mut DeskState,
     paper: &mut PaperBackplane,
-    cost_model: &CostModel,
     risk_limits: &RiskLimits,
     symbol: String,
     side: Side,
@@ -262,17 +259,20 @@ fn handle_submit_order(
         None => None,
     };
 
-    if let Err(e) = paper
-        .positions()
-        .map_err(|e| e.to_string())
-        .and_then(|held| {
-            ensure_bookable(&inst, side, Qty::new(qty), &held).map_err(|e| e.to_string())
-        })
-    {
-        state.status_line = e.clone();
-        set_ticket_error(state, e);
-        return;
-    }
+    let quantity = Qty::new(qty);
+    let held = paper.positions().map_err(|e| e.to_string());
+    let currency = held.and_then(|held| {
+        ensure_bookable(&inst, side, quantity, &held).map_err(|e| e.to_string())?;
+        Ok(inst.booking_currency(side, quantity, &held, state.currency))
+    });
+    let currency = match currency {
+        Ok(currency) => currency,
+        Err(e) => {
+            state.status_line = e.clone();
+            set_ticket_error(state, e);
+            return;
+        }
+    };
 
     let marks = state.marks_map();
     let reference_price = match state.order_quote(&inst) {
@@ -284,17 +284,6 @@ fn handle_submit_order(
         }
     };
 
-    let currency = inst.infer_currency(state.currency);
-    let effective_cost = if inst.is_indian_market()
-        || inst.venue() == "BINANCE"
-        || inst.venue() == "COINBASE"
-        || inst.symbol().ends_with("USDT")
-        || inst.symbol().ends_with("-USD")
-    {
-        CostModel::for_instrument(&inst)
-    } else {
-        cost_model.clone()
-    };
     let ts_ns = WallClock::new().now_ns();
     let client_order_id = format!("tui-{ts_ns}-{order_seq}");
     let (order_type, tif) = match limit_px {
@@ -305,7 +294,7 @@ fn handle_submit_order(
         client_order_id,
         instrument: inst.clone(),
         side,
-        qty: Qty::new(qty),
+        qty: quantity,
         order_type,
         tif,
     };
@@ -314,7 +303,7 @@ fn handle_submit_order(
         &intent,
         reference_price,
         currency,
-        &effective_cost,
+        &CostModel::for_instrument(&inst),
         risk_limits,
         &marks,
     ) {
@@ -395,7 +384,6 @@ mod tests {
         handle_submit_order(
             &mut state,
             &mut paper,
-            &CostModel::none(),
             &RiskLimits {
                 max_order_notional: rust_decimal::Decimal::ONE_HUNDRED,
                 max_position_weight_pct: rust_decimal::Decimal::ONE_HUNDRED,
@@ -419,7 +407,7 @@ mod tests {
     fn a_limit_order_needs_a_live_price_and_not_just_its_own_limit() {
         let id: InstrumentId = "NVDA".parse().unwrap();
         let currency = stockwise_types::Currency::USD;
-        let group = crate::WatchGroupState::new("us", vec![id.clone()], currency);
+        let group = crate::WatchGroupState::new("us", vec![id.clone()]);
         let mut state = DeskState::new(vec![group], currency, 1_000);
         let mut paper = PaperBackplane::open_in_memory().unwrap();
         paper
@@ -436,7 +424,6 @@ mod tests {
             handle_submit_order(
                 state,
                 &mut paper,
-                &CostModel::none(),
                 &limits,
                 symbol.into(),
                 Side::Buy,
@@ -469,5 +456,67 @@ mod tests {
         assert_eq!(submit(&mut state, "NVDA"), 1);
         assert!(state.status_line.starts_with("NOT FILLED"));
         assert_eq!(state.paper_positions[0].avg_unit_cost(), Some(dec!(141)));
+    }
+
+    /// Desk with a live price of 100 for `symbol`, and a ledger holding `cash`.
+    fn quoted(symbol: &str, cash: &[&str]) -> (DeskState, PaperBackplane) {
+        let usd = stockwise_types::Currency::USD;
+        let group = crate::WatchGroupState::new("one", vec![symbol.parse().unwrap()]);
+        let mut state = DeskState::new(vec![group], usd, 1_000);
+        state.groups[0].rows[0].last = Some(Price::try_new(dec!(100)).unwrap());
+        state.groups[0].rows[0].status = stockwise_venues::SymbolStatus::Polling;
+        let mut paper = PaperBackplane::open_in_memory().unwrap();
+        for code in cash {
+            let money = stockwise_types::Money::new(dec!(10000), code.parse().unwrap());
+            paper.deposit(money).unwrap();
+        }
+        (state, paper)
+    }
+
+    const LIMITS: RiskLimits = RiskLimits {
+        max_order_notional: dec!(100000),
+        max_position_weight_pct: dec!(100),
+        max_daily_loss: dec!(100000),
+        kill_switch_armed: false,
+    };
+
+    fn market(state: &mut DeskState, paper: &mut PaperBackplane, symbol: &str, side: Side) {
+        let symbol = symbol.to_string();
+        handle_submit_order(state, paper, &LIMITS, symbol, side, dec!(10), None, 1);
+    }
+
+    #[test]
+    fn a_german_share_is_booked_in_euros_and_pays_fees() {
+        let (mut state, mut paper) = quoted("SAP.DE", &["USD", "EUR"]);
+        market(&mut state, &mut paper, "SAP.DE", Side::Buy);
+        let fills = paper.recent_fills(1).unwrap();
+        let fee = &fills.first().expect(&state.status_line).fee;
+        assert_eq!(fee.currency.code(), "EUR");
+        assert!(fee.amount > dec!(0), "not a free US trade");
+        assert_eq!(state.paper_positions[0].currency.code(), "EUR");
+    }
+
+    #[test]
+    fn an_old_holding_closes_in_the_currency_it_was_booked_in() {
+        let (mut state, mut paper) = quoted("AAPL", &["USD", "INR"]);
+        let buy = OrderIntent::Submit {
+            client_order_id: "old".into(),
+            instrument: "AAPL".parse().unwrap(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(10)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Ioc,
+        };
+        let price = Price::try_new(dec!(100)).unwrap();
+        let inr = stockwise_types::Currency::INR;
+        paper
+            .execute_order(&buy, price, inr, &CostModel::none(), &LIMITS)
+            .unwrap();
+        market(&mut state, &mut paper, "AAPL", Side::Sell);
+        let cash = paper.cash_balances().unwrap();
+        let usd = cash.iter().find(|m| m.currency != inr).unwrap();
+        assert_eq!(usd.amount, dec!(10000), "{}", state.status_line);
+        assert_eq!(paper.recent_fills(9).unwrap().len(), 2);
+        assert!(state.paper_positions.iter().all(|p| p.lots.is_empty()));
     }
 }

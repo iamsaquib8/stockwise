@@ -262,7 +262,7 @@ mod tests {
     /// 100 RELIANCE bought at 1200, now 1235: worth 123,500, up 3,500 rupees.
     fn two_currencies() -> DeskState {
         let ids = ["NVDA", "RELIANCE.NS"].map(|s| s.parse().unwrap()).to_vec();
-        let group = WatchGroupState::new("mixed", ids, Currency::USD);
+        let group = WatchGroupState::new("mixed", ids);
         let mut state = DeskState::new(vec![group], Currency::USD, 1_000);
         state.now_ns = 1_000 * HOUR_NS;
         hold(&mut state, "NVDA", Currency::USD, dec!(10), dec!(100));
@@ -324,6 +324,26 @@ mod tests {
     }
 
     #[test]
+    fn a_listing_keeps_its_own_currency_whatever_the_configured_one_is() {
+        let ids = ["AAPL", "SAP.DE", "TCS.NS", "VWRL.L"].map(|s| s.parse().unwrap());
+        let group = WatchGroupState::new("mixed", ids.to_vec());
+        let mut state = DeskState::new(vec![group], Currency::INR, 1_000);
+        let codes: Vec<_> = state.groups[0].rows.iter().map(|r| r.currency).collect();
+        let eur = "EUR".parse().unwrap();
+        assert_eq!(
+            codes[..3],
+            [Some(Currency::USD), Some(eur), Some(Currency::INR)]
+        );
+        assert_eq!(codes[3], ids[3].quote_currency().ok());
+
+        // Bought before the listing's currency was known, and booked as rupees.
+        hold(&mut state, "AAPL", Currency::INR, dec!(2), dec!(300));
+        quote(&mut state, "AAPL", dec!(343));
+        assert_eq!(by_currency(&state), [("USD", dec!(686), dec!(86))]);
+        assert_eq!(state.totals().converted, None);
+    }
+
+    #[test]
     fn a_price_from_last_week_is_not_an_exchange_rate() {
         let mut state = two_currencies();
         state.now_ns -= 100 * HOUR_NS;
@@ -347,13 +367,10 @@ mod tests {
     fn holdings_without_a_price_are_counted_as_left_out() {
         let mut state = two_currencies();
         hold(&mut state, "NVDA", Currency::INR, dec!(1), dec!(1));
-        assert_eq!(
-            by_currency(&state).len(),
-            2,
-            "lots in another currency stay out"
-        );
+        // 11 shares at 141.44 dollars, whatever currency the odd lot was booked under.
+        assert_eq!(by_currency(&state)[1].1, dec!(1555.84));
         let lse = "VWRL.L".parse().unwrap();
-        state.groups[0].rows.push(WatchRow::new(lse, Currency::USD));
+        state.groups[0].rows.push(WatchRow::new(lse));
         hold(&mut state, "VWRL.L", Currency::USD, dec!(1), dec!(1));
         quote(&mut state, "VWRL.L", dec!(100));
         assert_eq!(state.totals().left_out, 1, "listing of unknown currency");

@@ -11,7 +11,7 @@ use stockwise_types::{
     Bar, Currency, Fill, InstrumentId, Money, OrderBookL2, Position, Price, SessionState, Side,
     Tick,
 };
-use stockwise_venues::{SymbolState, SymbolStatus, quote_currency_known, route_venue};
+use stockwise_venues::{SymbolState, SymbolStatus, route_venue};
 
 /// Active tab on the StockWise terminal desk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -143,14 +143,12 @@ pub struct WatchRow {
 }
 
 impl WatchRow {
-    /// Construct a flat row that waits for its first quote. `fallback` is the currency of
-    /// tickers that do not name one, such as `AAPL`.
+    /// Construct a flat row that waits for its first quote.
     #[must_use]
-    pub fn new(instrument: InstrumentId, fallback: Currency) -> Self {
+    pub fn new(instrument: InstrumentId) -> Self {
         Self {
             venue: route_venue(&instrument).to_ascii_uppercase(),
-            currency: quote_currency_known(&instrument)
-                .then(|| instrument.infer_currency(fallback)),
+            currency: instrument.quote_currency().ok(),
             instrument,
             last: None,
             bid: None,
@@ -231,10 +229,6 @@ impl WatchRow {
         let marked = held.zip(self.last);
         self.market_value = marked.and_then(|(pos, mark)| pos.checked_market_value(mark).ok());
         self.unrealized_pnl = marked.and_then(|(pos, mark)| pos.checked_unrealized_pnl(mark).ok());
-        // A position in a listing of unknown currency was booked in the fallback one.
-        if let Some(pos) = held.filter(|_| quote_currency_known(&self.instrument)) {
-            self.currency = Some(pos.currency);
-        }
     }
 }
 
@@ -253,13 +247,10 @@ pub struct WatchGroupState {
 impl WatchGroupState {
     /// Create a group whose rows wait for their first quote.
     #[must_use]
-    pub fn new(name: impl Into<String>, symbols: Vec<InstrumentId>, currency: Currency) -> Self {
+    pub fn new(name: impl Into<String>, symbols: Vec<InstrumentId>) -> Self {
         Self {
             name: name.into(),
-            rows: symbols
-                .iter()
-                .map(|id| WatchRow::new(id.clone(), currency))
-                .collect(),
+            rows: symbols.iter().cloned().map(WatchRow::new).collect(),
             symbols,
         }
     }
@@ -693,10 +684,9 @@ impl DeskState {
             .filter(|p| p.instrument == *instrument && !p.lots.is_empty());
         let mut held = all.next()?.clone();
         for more in all {
-            // Lots in another currency cannot share a row with these.
-            if more.currency == held.currency {
-                held.lots.extend(more.lots.iter().cloned());
-            }
+            // Costs are prices of the same listing, so they add up even where an old order was
+            // booked under another currency's name.
+            held.lots.extend(more.lots.iter().cloned());
         }
         Some(held)
     }
@@ -710,7 +700,7 @@ impl DeskState {
             let known = self.groups.iter().any(|g| g.symbols.contains(id))
                 || unlisted.iter().any(|row| row.instrument == *id);
             if !known && self.is_open(id) {
-                unlisted.push(WatchRow::new(id.clone(), self.currency));
+                unlisted.push(WatchRow::new(id.clone()));
             }
         }
         self.unlisted = unlisted;

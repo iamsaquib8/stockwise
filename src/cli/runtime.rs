@@ -1271,13 +1271,13 @@ pub async fn run_tui(cfg: &WorkspaceConfig, symbols: &[String]) -> Result<()> {
     let paper_path = paper_db_path();
     // Ensure default paper cash is seeded before opening the desk.
     let _ = open_paper_backplane(cfg.currency)?;
-    stockwise_tui::run_desk(state, router, cfg.risk, CostModel::us_zero(), paper_path).await
+    stockwise_tui::run_desk(state, router, cfg.risk, paper_path).await
 }
 
 /// The desk as it opens, before any quote. `symbols` holds the configured symbols unless
 /// others were asked for on the command line.
 fn desk_state(cfg: &WorkspaceConfig, symbols: &[String]) -> Result<stockwise_tui::DeskState> {
-    let group = |name: &str, ids| stockwise_tui::WatchGroupState::new(name, ids, cfg.currency);
+    let group = |name: &str, ids| stockwise_tui::WatchGroupState::new(name, ids);
     let ids = parse_ids(&default_symbols_or_fallback(symbols))?;
     let configured = cfg.all_watch_symbols();
     let mut groups = if configured.is_empty() || ids != configured {

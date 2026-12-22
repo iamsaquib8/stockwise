@@ -71,7 +71,7 @@ mod tests {
         let eth: InstrumentId = "BINANCE:ETHUSDT".parse().unwrap();
         let aapl: InstrumentId = "YAHOO:AAPL".parse().unwrap();
 
-        let mut btc_row = WatchRow::new(btc.clone(), Currency::USD);
+        let mut btc_row = WatchRow::new(btc.clone());
         btc_row.last = Some(Price::try_new(dec!(65000.00)).unwrap());
         btc_row.bid = Some(Price::try_new(dec!(64999.50)).unwrap());
         btc_row.ask = Some(Price::try_new(dec!(65000.50)).unwrap());
@@ -80,7 +80,7 @@ mod tests {
         btc_row.avg_cost = Some(Price::try_new(dec!(60000.00)).unwrap());
         btc_row.recompute_metrics();
 
-        let mut eth_row = WatchRow::new(eth.clone(), Currency::USD);
+        let mut eth_row = WatchRow::new(eth.clone());
         eth_row.last = Some(Price::try_new(dec!(3200.00)).unwrap());
         eth_row.bid = Some(Price::try_new(dec!(3199.00)).unwrap());
         eth_row.ask = Some(Price::try_new(dec!(3201.00)).unwrap());
@@ -89,7 +89,7 @@ mod tests {
         eth_row.avg_cost = Some(Price::try_new(dec!(3400.00)).unwrap());
         eth_row.recompute_metrics();
 
-        let mut aapl_row = WatchRow::new(aapl.clone(), Currency::USD);
+        let mut aapl_row = WatchRow::new(aapl.clone());
         aapl_row.last = Some(Price::try_new(dec!(195.25)).unwrap());
         aapl_row.prev_close = Some(Price::try_new(dec!(192.00)).unwrap());
         aapl_row.recompute_metrics();
@@ -273,7 +273,7 @@ mod tests {
     #[test]
     fn nothing_a_new_user_needs_is_cut_off_at_80_columns() {
         let ids = ["RELIANCE.NS", "AAPL"].map(|s| s.parse().unwrap()).to_vec();
-        let group = WatchGroupState::new("watch", ids, Currency::USD);
+        let group = WatchGroupState::new("watch", ids);
         let mut state = DeskState::new(vec![group], Currency::USD, 1_000);
         state.last_updated = Some("12:00:00Z".into());
         let screen = render_text(&state, 80, 24);
@@ -374,7 +374,7 @@ mod tests {
         let eth: InstrumentId = "BINANCE:ETHUSDT".parse().unwrap();
 
         // Long: +0.5 BTC bought @ 60,000.00, mark moves to 65,123.45 -> +2,561.725
-        let mut long_row = WatchRow::new(btc.clone(), Currency::USD);
+        let mut long_row = WatchRow::new(btc.clone());
         long_row.qty = dec!(0.5);
         long_row.avg_cost = Some(Price::try_new(dec!(60000)).unwrap());
         long_row.apply_tick(&Tick {
@@ -391,7 +391,7 @@ mod tests {
         assert_eq!(long_row.unrealized_pnl, Some(dec!(2561.725)));
 
         // Short profitable: -2 ETH sold @ 3,400.00, mark drops to 3,200.00 -> +400.00
-        let mut short_row = WatchRow::new(eth.clone(), Currency::USD);
+        let mut short_row = WatchRow::new(eth.clone());
         short_row.qty = dec!(-2);
         short_row.avg_cost = Some(Price::try_new(dec!(3400)).unwrap());
         short_row.apply_tick(&Tick {
