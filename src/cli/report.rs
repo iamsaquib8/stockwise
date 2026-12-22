@@ -157,12 +157,14 @@ impl Run {
             .unwrap_or_else(|| spec_toml(&self.spec))
     }
 
-    /// `spec` with the `--size` of this run, which is part of the command and not of the file.
+    /// `spec` with the `--size` and symbols of this run, which are part of the command and not of
+    /// the file.
     fn sized(&self, spec: TomlStrategySpec) -> Option<TomlStrategySpec> {
         match &self.args.size {
             Some(size) => spec.with_size(size).ok(),
             None => Some(spec),
         }
+        .map(|spec| spec.with_symbols(&self.ids))
     }
 
     /// The command that repeats this run.
@@ -211,8 +213,8 @@ fn spec_toml(spec: &TomlStrategySpec) -> String {
         StrategyKind::SmaCross => "sma_cross",
         StrategyKind::RsiReversion => "rsi_reversion",
         StrategyKind::Breakout => "breakout",
-        StrategyKind::Rules => {
-            return "# The rules file was changed or removed after this run.\n".into();
+        StrategyKind::Rules | StrategyKind::Rebalance => {
+            return "# The strategy file was changed or removed after this run.\n".into();
         }
     };
     // JSON and TOML escape a quoted string the same way.

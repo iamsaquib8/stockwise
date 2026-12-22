@@ -1,13 +1,26 @@
 //! Every strategy file shipped in `examples/strategies/` must still load.
 
+use stockwise_engine::{DEFAULT_ORDER_QTY, resolve_strategy_spec};
+use stockwise_types::{InstrumentId, Qty};
+
 #[test]
 fn every_example_strategy_loads() {
+    let symbols: Vec<InstrumentId> = [
+        "AAPL", "MSFT", "JNJ", "JPM", "XOM", "KO", "PG", "WMT", "HD", "CVX",
+    ]
+    .iter()
+    .map(|s| s.parse().unwrap())
+    .collect();
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/strategies");
     let mut loaded = 0;
     for entry in std::fs::read_dir(&dir).expect("examples/strategies") {
         let path = entry.expect("directory entry").path();
         if path.extension().is_some_and(|ext| ext == "toml") {
-            if let Err(err) = stockwise_engine::load_toml_strategy(&path) {
+            let built =
+                resolve_strategy_spec(&path.display().to_string(), Qty::new(DEFAULT_ORDER_QTY))
+                    // Baskets take their symbols from the command line.
+                    .and_then(|spec| spec.with_symbols(&symbols).build());
+            if let Err(err) = built {
                 panic!("{}: {err}", path.display());
             }
             loaded += 1;

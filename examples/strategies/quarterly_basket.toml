@@ -1,0 +1,11 @@
+# Equal-weight basket: every symbol gets the same share of the account, restored every quarter.
+# US:    stockwise backtest examples/strategies/quarterly_basket.toml --symbols AAPL,MSFT,JNJ,JPM,XOM
+# India: stockwise backtest examples/strategies/quarterly_basket.toml \
+#          --symbols RELIANCE.NS,TCS.NS,HDFCBANK.NS,INFY.NS,ITC.NS
+name = "quarterly_basket"
+kind = "rebalance"
+every = "quarter"
+# With five symbols each gets 20%. The default risk limits allow at most 25% in one symbol.
+weights = "equal"
+# Leave out orders below 0.5% of the account.
+min_trade = "0.5%"

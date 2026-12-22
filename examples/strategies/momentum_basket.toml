@@ -1,0 +1,12 @@
+# Momentum basket: every month, hold the 4 symbols that rose most in the last 126 bars (about six
+# months), as long as they are above their 200-day average. What is not used stays in cash.
+# US:    stockwise backtest examples/strategies/momentum_basket.toml \
+#          --symbols AAPL,MSFT,NVDA,JPM,XOM,JNJ,PG,KO
+# India: stockwise backtest examples/strategies/momentum_basket.toml \
+#          --symbols RELIANCE.NS,TCS.NS,HDFCBANK.NS,INFY.NS,ITC.NS,LT.NS,SBIN.NS,BHARTIARTL.NS
+name = "momentum_basket"
+kind = "rebalance"
+every = "month"
+top = 4
+rank_by = "return(126)"
+hold_if = ["close > sma(200)"]

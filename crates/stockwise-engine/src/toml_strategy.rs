@@ -2,6 +2,7 @@
 
 use crate::error::EngineError;
 use crate::exits::{AtrStop, TrailingStopStrategy};
+use crate::rebalance::{self, Every, RebalanceStrategy, Weights};
 use crate::rules::{self, RuleCondition, RuleText, RulesStrategy};
 use crate::sizing::{DEFAULT_ORDER_QTY, SizeRule, SizedStrategy, parse_pct};
 use crate::strategies::{BreakoutStrategy, RsiReversionStrategy, SmaCrossStrategy};
@@ -10,7 +11,7 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use std::path::Path;
 use std::str::FromStr;
-use stockwise_types::{Qty, RiskLimits};
+use stockwise_types::{InstrumentId, Qty, RiskLimits};
 
 /// Supported built-in declarative strategy kinds for TOML v2 files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -24,6 +25,8 @@ pub enum StrategyKind {
     Breakout,
     /// Conditions written in the file.
     Rules,
+    /// A basket held at target weights.
+    Rebalance,
 }
 
 /// Strictly validated TOML v2 declarative strategy specification (`deny_unknown_fields`).
@@ -69,6 +72,24 @@ pub struct TomlStrategySpec {
     pub atr_stop_mult: Option<f64>,
     /// ATR period for `atr_stop_mult` (default 14).
     pub atr_period: Option<usize>,
+    /// Rebalance in every new period (for `rebalance`).
+    pub every: Option<Every>,
+    /// Rebalance when a holding is more than this many points off its target, such as `"5%"`
+    /// (for `rebalance`).
+    pub drift: Option<String>,
+    /// Target weights (for `rebalance`): `"equal"`, the default, or one percentage per symbol.
+    pub weights: Option<Weights>,
+    /// Conditions a symbol must meet at a rebalance to be held (for `rebalance`).
+    pub hold_if: Option<Vec<RuleCondition>>,
+    /// Hold only this many symbols, the ones with the highest `rank_by` (for `rebalance`).
+    pub top: Option<usize>,
+    /// Value to rank symbols by, such as `"return(126)"` (for `rebalance`).
+    pub rank_by: Option<String>,
+    /// Leave out orders below this share of the account (for `rebalance`, default `"0.5%"`).
+    pub min_trade: Option<String>,
+    /// The symbols of the run, set by [`Self::with_symbols`].
+    #[serde(skip)]
+    pub symbols: Vec<InstrumentId>,
 }
 
 impl TomlStrategySpec {
@@ -93,6 +114,14 @@ impl TomlStrategySpec {
             trailing_stop_pct: None,
             atr_stop_mult: None,
             atr_period: None,
+            every: None,
+            drift: None,
+            weights: None,
+            hold_if: None,
+            top: None,
+            rank_by: None,
+            min_trade: None,
+            symbols: Vec::new(),
         }
     }
 
@@ -124,8 +153,23 @@ impl TomlStrategySpec {
         self.atr_period.unwrap_or(14)
     }
 
+    /// Name the symbols of the run. `rebalance` needs them before [`Self::check_limits`] and
+    /// [`Self::build`], to share the account between them; other kinds ignore them.
+    #[must_use]
+    pub fn with_symbols(mut self, symbols: &[InstrumentId]) -> Self {
+        self.symbols = symbols.to_vec();
+        self
+    }
+
     /// Replace the size with `raw`: `"25%"` of account equity, or a fixed quantity such as `"10"`.
     pub fn with_size(mut self, raw: &str) -> Result<Self, EngineError> {
+        if self.kind == StrategyKind::Rebalance {
+            return Err(EngineError::InvalidStrategySpec(
+                "kind = \"rebalance\" takes its order sizes from the weights, so it can't be given \
+                 a size"
+                    .into(),
+            ));
+        }
         let raw = raw.trim().to_string();
         self.risk_per_trade = None;
         (self.size, self.order_qty) = if raw.ends_with('%') {
@@ -140,6 +184,10 @@ impl TomlStrategySpec {
     /// Fail when `limits` would refuse every order of this size.
     pub fn check_limits(&self, limits: &RiskLimits) -> Result<(), EngineError> {
         let max = limits.max_position_weight_pct;
+        if self.kind == StrategyKind::Rebalance {
+            self.check_fields()?;
+            return self.rebalance_plan()?.check_weight(max);
+        }
         match self.sizing()?.1.and_then(|rule| rule.known_weight_pct()) {
             Some(weight) if weight > max => Err(EngineError::InvalidStrategySpec(format!(
                 "each buy would be {}% of the account, above max_position_weight_pct = {max} in \
@@ -210,6 +258,12 @@ impl TomlStrategySpec {
                 "side = {side:?} is not supported: strategy files are long only for now"
             ));
         }
+        if self.kind == StrategyKind::Rebalance {
+            return self.check_rebalance_fields();
+        }
+        if let Some(name) = self.rebalance_field() {
+            return invalid(format!("`{name}` needs kind = \"rebalance\""));
+        }
         let rules = [&self.entry, &self.exit, &self.filter];
         if self.kind != StrategyKind::Rules {
             if rules.iter().any(|list| list.is_some()) {
@@ -233,12 +287,14 @@ impl TomlStrategySpec {
         }
     }
 
-    fn rule_text(&self) -> RuleText {
+    pub(crate) fn rule_text(&self) -> RuleText {
         let list = |l: &Option<Vec<RuleCondition>>| l.clone().unwrap_or_default();
         RuleText {
             entry: list(&self.entry),
             exit: list(&self.exit),
             filter: list(&self.filter),
+            hold_if: list(&self.hold_if),
+            rank_by: self.rank_by.clone(),
         }
     }
 
@@ -297,6 +353,7 @@ impl TomlStrategySpec {
             StrategyKind::Rules => {
                 rules::label(&self.rule_text()).unwrap_or_else(|e| e.to_string())
             }
+            StrategyKind::Rebalance => self.rebalance_label(),
         };
         if let Some(pct) = &self.trailing_stop_pct {
             label.push_str(&format!(" trailing_stop_pct={}", pct.trim()));
@@ -318,7 +375,9 @@ impl TomlStrategySpec {
             StrategyKind::RsiReversion => self.period(),
             StrategyKind::Breakout => self.lookback(),
             // Rules that do not parse never run.
-            StrategyKind::Rules => rules::warmup_bars(&self.rule_text()).unwrap_or(0),
+            StrategyKind::Rules | StrategyKind::Rebalance => {
+                rules::warmup_bars(&self.rule_text()).unwrap_or(0)
+            }
         };
         // Without another stop, a size from the risk waits for the ATR.
         let needs_atr = self.risk_per_trade.is_some()
@@ -329,7 +388,8 @@ impl TomlStrategySpec {
 
     /// This spec (first) plus the valid parameter sets around it: each window at 0.5x, 1x and
     /// 1.5x (`breakout` also 0.75x, 1.25x and 2x), and RSI thresholds 5 points either side. For
-    /// `rules`, each indicator's window alone, then all of them together. Stops, sizes and the other
+    /// `rules`, each indicator's window alone, then all of them together. For `rebalance`, the other
+    /// periods, the drift at 0.5x and 1.5x, and the windows as for `rules`. Stops, sizes and the other
     /// numbers in conditions stay as they are.
     #[must_use]
     pub fn parameter_neighbourhood(&self) -> Vec<Self> {
@@ -383,6 +443,7 @@ impl TomlStrategySpec {
                     });
                 }
             }
+            StrategyKind::Rebalance => rebalance::neighbours(self).into_iter().for_each(push),
         }
         out
     }
@@ -396,6 +457,11 @@ impl TomlStrategySpec {
             ));
         }
         self.check_fields()?;
+        if self.kind == StrategyKind::Rebalance {
+            let plan = self.rebalance_plan()?;
+            let text = self.rule_text();
+            return Ok(Box::new(RebalanceStrategy::new(trimmed_name, plan, &text)?));
+        }
         let (qty, size_rule) = self.sizing()?;
         let (trailing_pct, atr) = self.stops()?;
 
@@ -449,6 +515,7 @@ impl TomlStrategySpec {
             StrategyKind::Rules => {
                 Box::new(RulesStrategy::new(trimmed_name, &self.rule_text(), qty)?)
             }
+            StrategyKind::Rebalance => unreachable!("returned above"),
         };
         let stopped: Box<dyn Strategy> = if trailing_pct.is_none() && atr.is_none() {
             strategy

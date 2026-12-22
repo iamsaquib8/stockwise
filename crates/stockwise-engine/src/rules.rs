@@ -19,7 +19,7 @@ use crate::strategy::{Strategy, StrategyContext};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::ops::Range;
 use stockwise_bus::EventEnvelope;
@@ -50,6 +50,7 @@ const NAMES: &[(&str, &str)] = &[
     ("highest", "(n)"),
     ("lowest", "(n)"),
     ("avg_volume", "(n)"),
+    ("return", "(n)"),
     ("macd", "(fast, slow, signal)"),
     ("macd_signal", "(fast, slow, signal)"),
     ("macd_hist", "(fast, slow, signal)"),
@@ -106,6 +107,10 @@ pub(crate) struct RuleText {
     pub(crate) entry: Vec<RuleCondition>,
     pub(crate) exit: Vec<RuleCondition>,
     pub(crate) filter: Vec<RuleCondition>,
+    /// What a symbol needs to be held (`kind = "rebalance"`).
+    pub(crate) hold_if: Vec<RuleCondition>,
+    /// The value symbols are ranked by (`kind = "rebalance"`).
+    pub(crate) rank_by: Option<String>,
 }
 
 /// A price field or an indicator with its arguments, such as `sma(200)`.
@@ -170,7 +175,7 @@ impl Indicator {
     /// Bars until the first value.
     fn warmup(&self) -> usize {
         match (self.name, &self.windows[..]) {
-            ("rsi" | "highest" | "lowest", [n]) => n + 1,
+            ("rsi" | "highest" | "lowest" | "return", [n]) => n + 1,
             (_, [n]) => *n,
             (_, [_, slow, signal]) => slow + signal - 1,
             _ => 1,
@@ -226,6 +231,8 @@ enum Running {
     Rsi(RsiState),
     Atr(AtrState),
     Extreme(PriorExtremeState),
+    /// The last closes, and over how many bars the return is taken.
+    Return(VecDeque<f64>, usize),
     Macd(MacdState),
     Bands(BollingerState),
 }
@@ -239,6 +246,7 @@ impl Running {
             ("atr", [n]) => Self::Atr(AtrState::new(*n)),
             ("highest", [n]) => Self::Extreme(PriorExtremeState::highest(*n)),
             ("lowest", [n]) => Self::Extreme(PriorExtremeState::lowest(*n)),
+            ("return", [n]) => Self::Return(VecDeque::new(), *n),
             (_, [n]) => Self::Bands(BollingerState::new(*n, indicator.width.unwrap_or(2.0))),
             (_, [fast, slow, signal]) => Self::Macd(MacdState::new(*fast, *slow, *signal)),
             _ => Self::Field,
@@ -260,6 +268,13 @@ impl Running {
             Self::Rsi(s) => s.update(input),
             Self::Atr(s) => s.update(bar.high, bar.low, bar.close),
             Self::Extreme(s) => s.update(input),
+            Self::Return(closes, n) => {
+                closes.push_back(input);
+                if closes.len() <= *n {
+                    return None;
+                }
+                closes.pop_front().map(|then| input / then - 1.0)
+            }
             Self::Macd(s) => s.update(input).map(|m| match name {
                 "macd" => m.macd,
                 "macd_signal" => m.signal,
@@ -472,6 +487,21 @@ impl Parser {
         })
     }
 
+    /// A value to rank by, which must depend on the symbol.
+    fn rank(&mut self) -> Parsed<Value> {
+        let value = self.value(0)?;
+        if *self.peek() != Token::End {
+            return self.expected("the end of the value");
+        }
+        if self.indicators.is_empty() {
+            return Err(ParseError {
+                at: 0,
+                message: format!("is the same for every symbol; use {}", allowed_names()),
+            });
+        }
+        Ok(value)
+    }
+
     fn compare(&mut self) -> Parsed<Compare> {
         const WHAT: &str = "a comparison (<, <=, >, >=, crosses above, crosses below)";
         if let Some(symbol) = self.accept(&["<", "<=", ">", ">="]) {
@@ -573,8 +603,8 @@ impl Parser {
     }
 }
 
-/// Parse one condition, with its indicators and where each is written.
-fn parse_condition(text: &str) -> Parsed<(Condition, Found)> {
+/// Parse `text` as whatever `read` reads, with its indicators and where each is written.
+fn parse_text<T>(text: &str, read: fn(&mut Parser) -> Parsed<T>) -> Parsed<(T, Found)> {
     if text.chars().count() > MAX_CONDITION_CHARS {
         return Err(ParseError {
             at: 0,
@@ -586,35 +616,48 @@ fn parse_condition(text: &str) -> Parsed<(Condition, Found)> {
         next: 0,
         indicators: Vec::new(),
     };
-    let condition = parser.condition()?;
-    Ok((condition, parser.indicators))
+    let parsed = read(&mut parser)?;
+    Ok((parsed, parser.indicators))
+}
+
+fn parse_condition(text: &str) -> Parsed<(Condition, Found)> {
+    parse_text(text, Parser::condition)
+}
+
+fn parse_rank(text: &str) -> Parsed<(Value, Found)> {
+    parse_text(text, Parser::rank)
+}
+
+fn invalid_text(place: &str, text: &str, e: &ParseError) -> EngineError {
+    let column = text[..e.at].chars().count() + 1;
+    EngineError::InvalidStrategySpec(format!(
+        "{place} \"{text}\", character {column}: {}",
+        e.message
+    ))
 }
 
 // ── Compiled rules ──
 
 /// Parsed rules, ready to run. Each group holds when any of its conditions does; a list holds when
 /// all of its groups do.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct Rules {
     indicators: Vec<Indicator>,
     conditions: Vec<Condition>,
     entry: Vec<Range<usize>>,
     exit: Vec<Range<usize>>,
     filter: Vec<Range<usize>>,
+    hold_if: Vec<Range<usize>>,
+    rank: Option<Value>,
 }
 
 impl Rules {
     fn parse(text: &RuleText) -> Result<Self, EngineError> {
         let invalid = |message: String| Err(EngineError::InvalidStrategySpec(message));
-        let mut rules = Self {
-            indicators: Vec::new(),
-            conditions: Vec::new(),
-            entry: Vec::new(),
-            exit: Vec::new(),
-            filter: Vec::new(),
-        };
+        let mut rules = Self::default();
+        let basket = !text.hold_if.is_empty() || text.rank_by.is_some();
         for (list, items) in [("entry", &text.entry), ("exit", &text.exit)] {
-            if items.is_empty() {
+            if items.is_empty() && !basket {
                 return invalid(format!(
                     "kind = \"rules\" needs at least one {list} condition, such as {list} = \
                      [\"close {} sma(200)\"]",
@@ -626,6 +669,7 @@ impl Rules {
             ("entry", &text.entry),
             ("exit", &text.exit),
             ("filter", &text.filter),
+            ("hold_if", &text.hold_if),
         ] {
             let mut groups = Vec::with_capacity(items.len());
             for (n, item) in (1..).zip(items) {
@@ -636,16 +680,8 @@ impl Rules {
                     ));
                 }
                 for text in item.texts() {
-                    let (condition, found) = match parse_condition(text) {
-                        Ok(parsed) => parsed,
-                        Err(e) => {
-                            let column = text[..e.at].chars().count() + 1;
-                            return invalid(format!(
-                                "{list} item {n} \"{text}\", character {column}: {}",
-                                e.message
-                            ));
-                        }
-                    };
+                    let (condition, found) = parse_condition(text)
+                        .map_err(|e| invalid_text(&format!("{list} item {n}"), text, &e))?;
                     rules.add(condition, found.into_iter().map(|(_, i)| i));
                 }
                 groups.push(start..rules.conditions.len());
@@ -653,8 +689,15 @@ impl Rules {
             match list {
                 "entry" => rules.entry = groups,
                 "exit" => rules.exit = groups,
-                _ => rules.filter = groups,
+                "filter" => rules.filter = groups,
+                _ => rules.hold_if = groups,
             }
+        }
+        if let Some(text) = &text.rank_by {
+            let (mut value, found) =
+                parse_rank(text).map_err(|e| invalid_text("rank_by", text, &e))?;
+            value.renumber(&rules.share(found.into_iter().map(|(_, i)| i)));
+            rules.rank = Some(value);
         }
         for (what, have, max) in [
             ("conditions", rules.conditions.len(), MAX_CONDITIONS),
@@ -673,9 +716,9 @@ impl Rules {
         Ok(rules)
     }
 
-    /// Add a condition whose indicators are `found`, sharing the ones already known.
-    fn add(&mut self, mut condition: Condition, found: impl Iterator<Item = Indicator>) {
-        let shared: Vec<usize> = found
+    /// Where each of `found` is in `self.indicators`, adding the ones not known yet.
+    fn share(&mut self, found: impl Iterator<Item = Indicator>) -> Vec<usize> {
+        found
             .map(|indicator| {
                 let known = self.indicators.iter().position(|i| *i == indicator);
                 known.unwrap_or_else(|| {
@@ -683,7 +726,12 @@ impl Rules {
                     self.indicators.len() - 1
                 })
             })
-            .collect();
+            .collect()
+    }
+
+    /// Add a condition whose indicators are `found`.
+    fn add(&mut self, mut condition: Condition, found: impl Iterator<Item = Indicator>) {
+        let shared = self.share(found);
         condition.left.renumber(&shared);
         condition.right.renumber(&shared);
         self.conditions.push(condition);
@@ -754,7 +802,10 @@ pub(crate) fn neighbours(text: &RuleText) -> Result<Vec<RuleText>, EngineError> 
         }
         let rewrite = |condition: &str| {
             let mut text = condition.to_string();
-            let found = parse_condition(condition).map_or_else(|_| Vec::new(), |(_, found)| found);
+            let found = parse_condition(condition)
+                .map(|(_, found)| found)
+                .or_else(|_| parse_rank(condition).map(|(_, found)| found))
+                .unwrap_or_default();
             for (place, indicator) in found.into_iter().rev() {
                 if let Some(i) = base.iter().position(|b| **b == indicator) {
                     text.replace_range(place, &changed[i].to_string());
@@ -767,6 +818,8 @@ pub(crate) fn neighbours(text: &RuleText) -> Result<Vec<RuleText>, EngineError> 
             entry: list(&text.entry),
             exit: list(&text.exit),
             filter: list(&text.filter),
+            hold_if: list(&text.hold_if),
+            rank_by: text.rank_by.as_deref().map(rewrite),
         });
     }
     Ok(out)
@@ -777,6 +830,8 @@ struct RuleState {
     running: Vec<Running>,
     /// `left - right` of each condition at the previous bar.
     gaps: Vec<Option<f64>>,
+    /// The value to rank by at the last bar.
+    rank: Option<f64>,
 }
 
 impl RuleState {
@@ -784,6 +839,7 @@ impl RuleState {
         Self {
             running: rules.indicators.iter().map(Running::new).collect(),
             gaps: vec![None; rules.conditions.len()],
+            rank: None,
         }
     }
 
@@ -796,6 +852,7 @@ impl RuleState {
             .zip(&rules.indicators)
             .map(|(running, indicator)| running.update(indicator.name, bar))
             .collect();
+        self.rank = rules.rank.as_ref().and_then(|v| v.eval(&values));
         rules
             .conditions
             .iter()
@@ -818,6 +875,58 @@ impl RuleState {
                 }
             })
             .collect()
+    }
+}
+
+/// `hold_if` and `rank_by` of a basket, judged for each symbol on its own bars.
+pub(crate) struct Screen {
+    rules: Rules,
+    states: BTreeMap<InstrumentId, (RuleState, bool)>,
+}
+
+impl Screen {
+    pub(crate) fn new(text: &RuleText) -> Result<Self, EngineError> {
+        Ok(Self {
+            rules: if *text == RuleText::default() {
+                Rules::default()
+            } else {
+                Rules::parse(text)?
+            },
+            states: BTreeMap::new(),
+        })
+    }
+
+    /// Take in a finished bar. Returns false for an event without a price.
+    pub(crate) fn update(&mut self, event: &MarketEvent) -> bool {
+        let Some(bar) = Sample::of(event) else {
+            return false;
+        };
+        let rules = &self.rules;
+        let (state, passes) = self
+            .states
+            .entry(event.instrument().clone())
+            .or_insert_with(|| (RuleState::new(rules), false));
+        let holds = state.update(rules, &bar);
+        *passes = rules
+            .hold_if
+            .iter()
+            .all(|any| holds[any.clone()].contains(&true));
+        true
+    }
+
+    /// Whether there is a `hold_if` to pass.
+    pub(crate) fn has_conditions(&self) -> bool {
+        !self.rules.hold_if.is_empty()
+    }
+
+    /// Whether `hold_if` held at the last bar. Without conditions, every symbol passes.
+    pub(crate) fn passes(&self, instrument: &InstrumentId) -> bool {
+        !self.has_conditions() || self.states.get(instrument).is_some_and(|(_, p)| *p)
+    }
+
+    /// `rank_by` at the last bar, unless it is still warming up.
+    pub(crate) fn rank(&self, instrument: &InstrumentId) -> Option<f64> {
+        self.states.get(instrument)?.0.rank
     }
 }
 

@@ -75,7 +75,7 @@ fn is_crypto(instrument: &InstrumentId) -> bool {
 }
 
 /// Round down to what can be traded: whole shares, or 8 decimals of a coin.
-fn round_down(instrument: &InstrumentId, qty: Decimal) -> Decimal {
+pub(crate) fn round_down(instrument: &InstrumentId, qty: Decimal) -> Decimal {
     qty.trunc_with_scale(if is_crypto(instrument) { 8 } else { 0 })
 }
 
