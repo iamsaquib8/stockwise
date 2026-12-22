@@ -663,6 +663,7 @@ mod tests {
                 kill_switch_armed: false,
             },
             allow_short: false,
+            fill_timing: crate::sim::FillTiming::default(),
         };
         let report = run_walk_forward(&events, 10, 5, 5, &cfg, |_| {
             Box::new(SmaCrossStrategy::new("wf-sma", 2, 4, Qty::new(dec!(5))))
@@ -721,6 +722,7 @@ mod tests {
                 kill_switch_armed: false,
             },
             allow_short: false,
+            fill_timing: crate::sim::FillTiming::default(),
         }
     }
 

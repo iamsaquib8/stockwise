@@ -3,12 +3,12 @@
 
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{bail_invalid, bail_rejected};
+use crate::cli::history;
 use crate::cli::record;
 use crate::cli::symbols;
 use crate::cli::{OutputFormat, VaultCommand, csv_escape, output};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use chrono::{NaiveDate, TimeZone, Utc};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::Serialize;
@@ -187,28 +187,6 @@ pub(super) fn parse_ids(symbols: &[String]) -> Result<Vec<InstrumentId>> {
         .collect()
 }
 
-fn resolution_to_segment_kind(resolution: &str) -> Result<SegmentKind> {
-    match resolution.trim().to_ascii_lowercase().as_str() {
-        "1m" => Ok(SegmentKind::Bars1m),
-        "1d" | "d" => Ok(SegmentKind::Bars1d),
-        other => bail_invalid!("unsupported vault bar resolution `{other}`: expected `1m` or `1d`"),
-    }
-}
-
-fn parse_date_ns(raw: &str, end_of_day: bool) -> Result<i64> {
-    let date = NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d")
-        .with_context(|| format!("invalid date `{raw}` (expected YYYY-MM-DD)"))?;
-    let dt = if end_of_day {
-        date.and_hms_opt(23, 59, 59)
-    } else {
-        date.and_hms_opt(0, 0, 0)
-    }
-    .context("invalid date time")?;
-    let utc = Utc.from_utc_datetime(&dt);
-    utc.timestamp_nanos_opt()
-        .context("date timestamp out of i64 nanosecond range")
-}
-
 fn cost_model_for(instrument: &InstrumentId) -> CostModel {
     CostModel::for_instrument(instrument)
 }
@@ -347,38 +325,15 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             from,
             to,
         } => {
-            let id: InstrumentId = symbols::resolve(symbol)
-                .parse()
-                .with_context(|| format!("invalid symbol `{symbol}`"))?;
-            let kind = resolution_to_segment_kind(resolution)?;
-            let from_ns = from
-                .as_deref()
-                .map(|s| parse_date_ns(s, false))
-                .transpose()?
-                .unwrap_or(i64::MIN);
-            let to_ns = to
-                .as_deref()
-                .map(|s| parse_date_ns(s, true))
-                .transpose()?
-                .unwrap_or(i64::MAX);
-            let router = KeylessRouter::new()?;
-            let bars: Vec<_> = router
-                .fetch_bars(&id, resolution, 500)
-                .await
-                .map_err(|e| {
-                    let hint = symbols::not_found_hint(&id, &e);
-                    anyhow::Error::new(e)
-                        .context(format!("failed to pull {resolution} bars for {id}{hint}"))
-                })?
-                .into_iter()
-                .filter(|b| b.open_ts_ns >= from_ns && b.open_ts_ns <= to_ns)
-                .collect();
-            let written = vault.write_bars(&id, kind, &bars)?;
-            emit_segments(
+            history::pull(
+                &vault,
+                symbol,
+                resolution,
+                from.as_deref(),
+                to.as_deref(),
                 format,
-                &written,
-                &format!("pulled {} bars for {id}", bars.len()),
             )
+            .await
         }
         VaultCommand::Record {
             symbols,
@@ -439,7 +394,7 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
     }
 }
 
-pub(super) fn emit_segments(
+pub(crate) fn emit_segments(
     format: OutputFormat,
     segments: &[SegmentMeta],
     summary: &str,
@@ -541,13 +496,13 @@ fn cpcv_trial_csv_row(report: &BacktestOutput, trial: &CpcvTrial) -> String {
 pub async fn run_backtest(
     cfg: &WorkspaceConfig,
     strategy_spec: &str,
-    symbols: &[String],
     walkforward: bool,
     cpcv: bool,
     monte_carlo: Option<u32>,
+    query: &history::BarQuery,
     format: OutputFormat,
 ) -> Result<()> {
-    let list = default_backtest_symbols_or_fallback(symbols);
+    let list = default_backtest_symbols_or_fallback(&query.symbols);
     let raw_ids = parse_ids(&list)?;
     // Deduplicate instruments while preserving first-seen order.
     let mut seen = std::collections::BTreeSet::new();
@@ -574,22 +529,16 @@ pub async fn run_backtest(
     }
 
     let vault = Vault::open(&Vault::default_dir())?;
+    let kind = history::bar_kind(&query.resolution)?;
+    let (from_ns, to_ns) = history::date_range(query.from.as_deref(), query.to.as_deref())?;
+    if kind != SegmentKind::Bars1d {
+        eprintln!("warning: annualised ratios (Sharpe, Sortino) assume daily bars, not 1m");
+    }
+    let router = KeylessRouter::new()?;
     let mut events = Vec::new();
     let mut total_bars = 0usize;
     for id in &ids {
-        let mut bars = vault.read_bars(id, SegmentKind::Bars1d, i64::MIN, i64::MAX)?;
-        if bars.is_empty() {
-            let router = KeylessRouter::new()?;
-            bars = router.fetch_bars(id, "1d", 500).await.map_err(|e| {
-                let hint = symbols::not_found_hint(id, &e);
-                anyhow::Error::new(e).context(format!(
-                    "no local vault bars and failed to fetch {id}{hint}"
-                ))
-            })?;
-            if let Err(err) = vault.write_bars(id, SegmentKind::Bars1d, &bars) {
-                eprintln!("warning: failed to persist fetched bars for {id} into vault: {err}");
-            }
-        }
+        let bars = history::load_bars(&router, &vault, id, kind, from_ns, to_ns).await?;
         if bars.len() < 5 {
             bail!("insufficient bars for backtest on {id}: got {}", bars.len());
         }
@@ -603,6 +552,7 @@ pub async fn run_backtest(
         cost_model: base_cost_model,
         risk_limits: cfg.risk,
         allow_short: false,
+        fill_timing: stockwise_engine::FillTiming::default(),
     };
     let default_qty = Qty::new(dec!(1));
     // Read a strategy file once, so every part of the report describes the same settings.

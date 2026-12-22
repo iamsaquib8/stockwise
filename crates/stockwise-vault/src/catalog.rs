@@ -40,6 +40,15 @@ CREATE TABLE IF NOT EXISTS segments (
 
 CREATE INDEX IF NOT EXISTS idx_segments_lookup
     ON segments (venue, symbol, kind, min_ts_ns, max_ts_ns);
+
+CREATE TABLE IF NOT EXISTS coverage (
+    venue TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    from_ns INTEGER NOT NULL,
+    to_ns INTEGER NOT NULL,
+    PRIMARY KEY (venue, symbol, kind, from_ns)
+);
 ";
 
 /// Catalog metadata describing a single `.swv` segment file.
@@ -248,6 +257,77 @@ impl Catalog {
         let conn = self.lock_conn()?;
         conn.query_row("PRAGMA journal_mode;", [], |row| row.get(0))
             .map_err(|err| sqlite_err("query journal_mode".to_string(), err))
+    }
+
+    /// Time ranges already downloaded for a series, ascending and disjoint.
+    pub fn coverage(
+        &self,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+    ) -> Result<Vec<(i64, i64)>, VaultError> {
+        let conn = self.lock_conn()?;
+        query_coverage(&conn, instrument, kind)
+            .map_err(|err| sqlite_err("read coverage".to_string(), err))
+    }
+
+    /// Record `[from_ns, to_ns]` as downloaded, merging ranges that overlap or touch.
+    pub fn add_coverage(
+        &self,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<(), VaultError> {
+        if from_ns > to_ns {
+            return Ok(());
+        }
+        let mut conn = self.lock_conn()?;
+        let fail = |err| sqlite_err("write coverage".to_string(), err);
+        let tx = conn.transaction().map_err(fail)?;
+        let mut ranges = query_coverage(&tx, instrument, kind).map_err(fail)?;
+        ranges.push((from_ns, to_ns));
+        ranges.sort_unstable();
+        let mut merged: Vec<(i64, i64)> = Vec::with_capacity(ranges.len());
+        for (from, to) in ranges {
+            match merged.last_mut() {
+                Some(last) if from <= last.1.saturating_add(1) => last.1 = last.1.max(to),
+                _ => merged.push((from, to)),
+            }
+        }
+        let series = params![instrument.venue(), instrument.symbol(), kind.as_str()];
+        tx.execute(
+            "DELETE FROM coverage WHERE venue = ?1 AND symbol = ?2 AND kind = ?3",
+            series,
+        )
+        .map_err(fail)?;
+        for (from, to) in merged {
+            tx.execute(
+                "INSERT INTO coverage (venue, symbol, kind, from_ns, to_ns) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![instrument.venue(), instrument.symbol(), kind.as_str(), from, to],
+            )
+            .map_err(fail)?;
+        }
+        tx.commit().map_err(fail)
+    }
+
+    /// Forget a series: its coverage ranges and segment rows.
+    pub fn delete_series(
+        &self,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+    ) -> Result<(), VaultError> {
+        let conn = self.lock_conn()?;
+        for sql in [
+            "DELETE FROM coverage WHERE venue = ?1 AND symbol = ?2 AND kind = ?3",
+            "DELETE FROM segments WHERE venue = ?1 AND symbol = ?2 AND kind = ?3",
+        ] {
+            conn.execute(
+                sql,
+                params![instrument.venue(), instrument.symbol(), kind.as_str()],
+            )
+            .map_err(|err| sqlite_err("delete series".to_string(), err))?;
+        }
+        Ok(())
     }
 
     /// Look up the stored `(price_scale, qty_scale)` for an instrument, if registered.
@@ -532,6 +612,21 @@ struct RawSegmentRow {
     crc32: i64,
     byte_len: i64,
     updated_at_ns: i64,
+}
+
+fn query_coverage(
+    conn: &Connection,
+    instrument: &InstrumentId,
+    kind: SegmentKind,
+) -> rusqlite::Result<Vec<(i64, i64)>> {
+    let mut stmt = conn.prepare(
+        "SELECT from_ns, to_ns FROM coverage WHERE venue = ?1 AND symbol = ?2 AND kind = ?3 ORDER BY from_ns",
+    )?;
+    stmt.query_map(
+        params![instrument.venue(), instrument.symbol(), kind.as_str()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?
+    .collect()
 }
 
 fn read_raw_segment_row(row: &Row<'_>) -> rusqlite::Result<RawSegmentRow> {

@@ -1,5 +1,6 @@
 //! Venue error types, reconnection policy, and core `MarketFeed` / `ExecutionVenue` traits.
 
+use crate::http::{map_reqwest_error, now_ts_ns, read_checked_body};
 use crate::secrets::SecretError;
 use async_trait::async_trait;
 use std::time::Duration;
@@ -114,6 +115,64 @@ impl ReconnectPolicy {
     }
 }
 
+const HISTORY_RETRY: ReconnectPolicy = ReconnectPolicy::new(500, 8_000, Some(4));
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(30);
+
+/// Send one history request, backing off on 429, 5xx and slow answers, then wait `pace` so that
+/// paging stays under the venue's rate limit.
+pub(crate) async fn get_paced(
+    venue: &str,
+    request: reqwest::RequestBuilder,
+    pace: Duration,
+) -> Result<String, VenueError> {
+    let mut attempt = 0;
+    loop {
+        let sent = request
+            .try_clone()
+            .ok_or_else(|| VenueError::Http(format!("{venue}: request cannot be retried")))?
+            .send()
+            .await;
+        let response = match sent {
+            // A slow answer is worth another try; a refused or unknown host is not.
+            Err(e) if e.is_timeout() && HISTORY_RETRY.should_retry(attempt) => {
+                tokio::time::sleep(HISTORY_RETRY.delay_for_attempt(attempt)).await;
+                attempt += 1;
+                continue;
+            }
+            other => other.map_err(|e| map_reqwest_error(venue, e))?,
+        };
+        let status = response.status();
+        if (status.as_u16() == 429 || status.is_server_error())
+            && HISTORY_RETRY.should_retry(attempt)
+        {
+            let wait = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse().ok())
+                .map_or_else(
+                    || HISTORY_RETRY.delay_for_attempt(attempt),
+                    Duration::from_secs,
+                );
+            tokio::time::sleep(wait.min(MAX_RETRY_WAIT)).await;
+            attempt += 1;
+            continue;
+        }
+        let body = read_checked_body(venue, response).await?;
+        tokio::time::sleep(pace).await;
+        return Ok(body);
+    }
+}
+
+/// Sort, keep the range, drop duplicates and the bar still forming.
+pub(crate) fn finished_in_range(mut bars: Vec<Bar>, from_ns: i64, to_ns: i64) -> Vec<Bar> {
+    let now = now_ts_ns();
+    bars.retain(|b| b.open_ts_ns >= from_ns && b.open_ts_ns <= to_ns && b.close_ts_ns <= now);
+    bars.sort_by_key(|b| b.open_ts_ns);
+    bars.dedup_by_key(|b| b.open_ts_ns);
+    bars
+}
+
 /// Normalized market-data feed producing exact-`Decimal` ticks, bars, and L2 books.
 #[async_trait]
 pub trait MarketFeed: Send + Sync {
@@ -140,6 +199,23 @@ pub trait MarketFeed: Send + Sync {
         resolution: &str,
         limit: usize,
     ) -> Result<Vec<Bar>, VenueError>;
+
+    /// Every finished bar whose opening time is in `[from_ns, to_ns]`, ascending and
+    /// without duplicates, paging as far as the venue needs. An empty result means the
+    /// venue has nothing there. The bar still forming is never returned.
+    async fn fetch_bars_between(
+        &self,
+        instrument: &InstrumentId,
+        resolution: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<Vec<Bar>, VenueError> {
+        let _ = (instrument, resolution, from_ns, to_ns);
+        Err(VenueError::Unsupported(format!(
+            "historical ranges not supported by {}",
+            self.id()
+        )))
+    }
 
     /// Fetch a Level-2 order book snapshot up to `depth` levels per side.
     async fn fetch_book(

@@ -1034,6 +1034,7 @@ fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Result<Valu
         cost_model,
         risk_limits: ctx.risk_limits,
         allow_short: ctx.allow_short,
+        fill_timing: stockwise_engine::FillTiming::default(),
     };
 
     let result =
