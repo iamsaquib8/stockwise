@@ -116,13 +116,18 @@ impl LiveOrderRouter for VenueRouterAdapter {
 
 pub(super) fn default_symbols_or_fallback(symbols: &[String]) -> Vec<String> {
     if symbols.is_empty() {
-        vec![
-            "BTC-USD".into(),
-            "ETH-USD".into(),
-            "AAPL".into(),
-            "NVDA".into(),
-            "RELIANCE.NS".into(),
+        [
+            "AAPL",
+            "NVDA",
+            "MSFT",
+            "RELIANCE.NS",
+            "TCS.NS",
+            "^GSPC",
+            "^NSEI",
+            "BTC-USD",
         ]
+        .map(String::from)
+        .to_vec()
     } else {
         symbols.to_vec()
     }
