@@ -950,3 +950,107 @@ fn filling_at_the_close_checks_the_order_limit_at_the_price_with_slippage() {
         assert_eq!(r.fills.len(), 1);
     }
 }
+
+/// A quote or a book with 100 as the last price or the middle, and an ask of 130 for 4 units.
+fn wide(book: bool) -> MarketEvent {
+    if !book {
+        return tick("A", 1, 100, 99, 130);
+    }
+    let level = |p, q| BookLevel {
+        price: px(p),
+        qty: Qty::new(q),
+    };
+    MarketEvent::BookSnapshot(OrderBookL2 {
+        instrument: inst("A"),
+        ts_ns: 1,
+        bids: vec![level(dec!(99), dec!(20))],
+        asks: vec![level(dec!(101), dec!(1)), level(dec!(140), dec!(20))],
+    })
+}
+
+#[test]
+fn a_waiting_exit_uses_up_the_position_in_every_check_of_the_order_limit() {
+    let mut small = limits();
+    small.max_order_notional = dec!(500);
+
+    // When it is placed.
+    let mut b = broker(10, small, true);
+    quote(&mut b, 1, 100);
+    send(&mut b, 1, order("first", Sell, 10, stop(dec!(95)), Gtc));
+    let out = send(&mut b, 1, order("second", Sell, 10, stop(dec!(95)), Gtc));
+    assert!(out[0].starts_with("rejected second: order notional 950"));
+
+    // When it is amended: 5 units are within the limit, 6 are not.
+    let second = order("second", Sell, 5, stop(dec!(95)), Gtc);
+    assert_eq!(send(&mut b, 1, second), ["accepted second"]);
+    let amend = OrderIntent::Amend {
+        client_order_id: "second".into(),
+        instrument: inst("A"),
+        new_qty: Some(Qty::new(dec!(6))),
+        new_limit: None,
+    };
+    let out = send(&mut b, 1, amend);
+    assert!(out[0].starts_with("rejected second: order notional 570"));
+
+    // When it is checked again at the price it fills at: 4 units cost about 400 at first.
+    for (book, order_type, want) in [
+        (false, stop(dec!(90)), "rejected second: order notional 520"),
+        (true, stop(dec!(90)), "rejected second: order notional 521"),
+        (true, Market, "rejected second: order notional 521"),
+    ] {
+        let mut b = broker(-10, small, true);
+        b.on_market(&wide(book), 1);
+        let alone = send(&mut b.clone(), 1, order("alone", Buy, 4, order_type, Ioc));
+        assert!(alone[0].starts_with("filled alone@13"), "{alone:?}");
+        send(&mut b, 1, order("first", Buy, 10, limit(dec!(50)), Gtc));
+        let out = send(&mut b, 1, order("second", Buy, 4, order_type, Ioc));
+        assert!(out[0].starts_with(want), "{out:?}");
+    }
+}
+
+#[test]
+fn waiting_orders_are_weighed_at_the_price_of_the_new_order() {
+    let mut b = broker(0, limits(), false);
+    let decided = daily("A", 1, [100, 100, 100, 100]);
+    b.on_market(&decided, decided.ts_ns());
+    let first = order("first", Buy, 250, limit(dec!(99)), Gtc);
+    assert_eq!(send(&mut b, decided.ts_ns(), first), ["accepted first"]);
+    // 490 units are 49% of the account at 100, but 53.9% at the 110 this order may pay.
+    let second = order("second", Buy, 240, limit(dec!(110)), Gtc);
+    let out = send(&mut b, decided.ts_ns(), second);
+    assert!(
+        out[0].starts_with("rejected second: projected position weight 53.9"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_bar_that_opens_when_the_order_is_placed_may_fill_it() {
+    let next = bar("A", HOUR, HOUR, [100, 100, 100, 100]);
+    for (placed, want) in [(HOUR, vec!["filled buy@100"]), (HOUR + 1, vec![])] {
+        let mut b = broker(0, limits(), false);
+        b.on_market(&bar("A", 0, HOUR, [100, 100, 100, 100]), placed);
+        send(&mut b, placed, order("buy", Buy, 1, Market, Ioc));
+        assert_eq!(short(&b.on_market(&next, 2 * HOUR)), want);
+    }
+}
+
+#[test]
+fn a_waiting_order_leaves_only_the_rest_of_the_book_to_the_next() {
+    let mut b = broker(0, limits(), false);
+    b.on_market(&bar("A", -HOUR, HOUR, [100, 100, 100, 100]), 0);
+    for id in ["one", "two"] {
+        send(&mut b, 0, order(id, Buy, 1, Market, Ioc));
+    }
+    let out = b.on_market(&wide(true), 1);
+    assert_eq!(short(&out), ["filled one@101", "filled two@140"]);
+    // What an order placed on this book gets follows from what the waiting ones took.
+    assert_eq!(
+        send(&mut b, 1, order("three", Buy, 19, Market, Fok)),
+        ["filled three@140"]
+    );
+    assert_eq!(
+        send(&mut b, 1, order("four", Buy, 1, Market, Ioc)),
+        ["cancelled four"]
+    );
+}

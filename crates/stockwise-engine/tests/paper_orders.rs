@@ -749,3 +749,21 @@ fn cash_and_positions_fit_together_after_another_process_traded() {
     assert_eq!(usd, dec!(99001));
     assert_eq!(second.positions().unwrap()[0].net_qty(), dec!(10));
 }
+
+#[test]
+fn a_migrated_order_waits_from_when_it_was_first_loaded() {
+    let db = TempDb::new("eligible");
+    let old = Connection::open(db.path()).unwrap();
+    old.execute_batch(V0_SCHEMA).unwrap();
+    old.execute_batch("INSERT INTO cash VALUES ('INR:2', '100000')")
+        .unwrap();
+    old.execute(INSERT_V0_ORDER, ["old", "paper-1", "\"Gtc\"", "open"])
+        .unwrap();
+    let mut paper = db.open();
+    let past = tick("NSE:RELIANCE", WallClock::new().now_ns() - 1, dec!(900));
+    assert_eq!(price(&mut paper, &past), []);
+    // Delivered late, but from after the order became known.
+    let late = tick("NSE:RELIANCE", WallClock::new().now_ns(), dec!(900));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    assert_eq!(price(&mut paper, &late).len(), 1);
+}
