@@ -86,7 +86,10 @@ fn esc(raw: &str) -> String {
 }
 
 fn signed(pct: f64) -> String {
-    group_thousands(&format!("{pct:.2}")) + "%"
+    let text = format!("{pct:.2}");
+    // A tiny loss would read `-0.00`.
+    let text = if text == "-0.00" { "0.00" } else { &text };
+    group_thousands(text) + "%"
 }
 
 /// Prices under 1 keep four significant digits.
@@ -362,7 +365,7 @@ fn refused_section(output: &BacktestOutput) -> String {
     if r.rejected_orders > 0 {
         let _ = write!(
             out,
-            "<p>{} orders were refused, so the result leaves them out:</p><ul>",
+            "<p>Orders refused, and so not in the result: {}</p><ul>",
             r.rejected_orders
         );
         for refused in &a.refused {
@@ -490,7 +493,7 @@ fn costs_text(run: &Run) -> String {
 fn fill_text(timing: FillTiming) -> &'static str {
     match timing {
         FillTiming::SameClose => {
-            "Market orders fill at the close of the bar that gave the signal. That price could no longer be traded, so results are slightly better than possible. Limits and stops wait for the next bar."
+            "Market orders fill at the close of the bar that gave the signal. That price could no longer be traded, so real results would differ. Limits and stops wait for the next bar."
         }
         FillTiming::NextOpen => {
             "Orders decided on a finished bar fill from the next bar on; market orders at its open."
@@ -767,6 +770,8 @@ mod tests {
 
     #[test]
     fn small_prices_keep_their_digits() {
+        assert_eq!(signed(-0.0), "0.00%");
+        assert_eq!(signed(-1234.5), "-1,234.50%");
         use rust_decimal_macros::dec;
         assert_eq!(price(dec!(0.000012345), Currency::USDT), "0.00001234");
         assert_eq!(price(dec!(1234.567), Currency::USD), "1,234.57");

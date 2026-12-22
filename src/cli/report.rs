@@ -551,7 +551,7 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
         ),
     ));
     if r.rejected_orders > 0 {
-        out.push_str(&row("Refused", &format!("{} orders", r.rejected_orders)));
+        out.push_str(&row("Refused", &format!("{} order(s)", r.rejected_orders)));
         for refused in a.refused.iter().take(3) {
             let hint = refused.setting.map(setting_hint).unwrap_or_default();
             out.push_str(&row(

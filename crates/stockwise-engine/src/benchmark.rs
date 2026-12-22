@@ -367,8 +367,14 @@ fn no_trades_reason(
     let most = bars.values().max().copied().unwrap_or(0);
     Some(if let Some(top) = refused.first() {
         format!(
-            "no order was filled and {} were refused mostly because {}",
-            result.rejected_orders, top.reason
+            "no order was filled and {} refused{} because {}",
+            if result.rejected_orders == 1 {
+                "1 was".to_string()
+            } else {
+                format!("{} were", result.rejected_orders)
+            },
+            if refused.len() > 1 { ", mostly" } else { "" },
+            top.reason
         )
     } else if !result.open_orders.is_empty() {
         format!(
@@ -710,7 +716,7 @@ mod tests {
         };
         assert_eq!(
             why(&up, 1, tight),
-            "no order was filled and 3 were refused mostly because the order was worth more than \
+            "no order was filled and 3 were refused because the order was worth more than \
              the 50 limit for one order"
         );
         assert!(why(&up, 20, limits()).starts_with("too few bars: the strategy needs 20"));
