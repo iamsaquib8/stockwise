@@ -25,7 +25,7 @@ Keys in `--json` output use `snake_case`. The exception is the event name of an
 order event: `Accepted`, `Filled`, `Cancelled` or `Rejected`.
 
 Backtest results and order cost estimates are not frozen. Charges change when
-brokers and tax rules change, and bug fixes change numbers. The changelog will
+brokers and their charges change, and bug fixes change numbers. The changelog will
 say when.
 
 ## Experimental: may change or be removed in any release

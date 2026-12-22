@@ -8,7 +8,7 @@
 [book]
 title = "StockWise"
 authors = ["iamsaquib8"]
-description = "Stock market toolkit for your terminal: NSE/BSE and US stocks, mutual funds, options, commodities, backtests, paper trading, portfolio and tax."
+description = "Local trading engine for crypto, US and Indian markets: quotes, vault, backtests, paper trading and an MCP server."
 language = "en"
 src = "../target/site-src"
 
