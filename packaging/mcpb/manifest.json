@@ -3,8 +3,8 @@
   "name": "stockwise",
   "display_name": "StockWise",
   "version": "0.0.0",
-  "description": "Indian and US stocks, funds, F&O, your portfolio, tax, goals and watchlist for AI assistants.",
-  "long_description": "StockWise is a stock market toolkit for the terminal. This extension runs its MCP server locally: quotes, price history, technical indicators, risk, Indian mutual funds (AMFI NAVs, SIP returns), F&O option chains and strategy payoffs, screens, backtests, and your own StockWise portfolio, lots, capital-gains estimate, calendar, watchlist and alerts. Every tool only reads data; nothing places orders. Market data comes from Yahoo Finance, NSE/BSE and AMFI; your portfolio stays in local files. Educational information, not financial advice.",
+  "description": "Crypto, US and Indian market data, local backtests and paper-only orders for AI assistants.",
+  "long_description": "StockWise is a local algorithmic trading engine. This extension runs its MCP server on your computer: live quotes and order books, historical bars, a local market-data vault, built-in and TOML strategies, deterministic backtests, and a paper-trading ledger with risk-checked order previews. Orders are paper only: they are simulated and recorded in a local database, and the server cannot place a live broker order. Some tools write local files (vault segments and the paper ledger). Market data comes from public exchange and market-data feeds. Educational information, not financial advice.",
   "author": {
     "name": "iamsaquib8",
     "url": "https://github.com/iamsaquib8"
@@ -14,7 +14,7 @@
     "url": "https://github.com/iamsaquib8/stockwise"
   },
   "homepage": "https://iamsaquib8.github.io/stockwise/",
-  "documentation": "https://iamsaquib8.github.io/stockwise/ai.html",
+  "documentation": "https://github.com/iamsaquib8/stockwise#readme",
   "support": "https://github.com/iamsaquib8/stockwise/issues",
   "server": {
     "type": "binary",
@@ -23,326 +23,83 @@
       "command": "${__dirname}/server/stockwise",
       "args": [
         "mcp"
-      ],
-      "env": {
-        "STOCKWISE_MARKET": "${user_config.market}"
-      }
+      ]
     }
   },
   "tools": [
     {
-      "name": "quote",
-      "description": "Stock quotes. Live (often delayed) quotes for up to 25 tickers: price, change, day range, volume, 52-week range, market cap, P/E."
+      "name": "get_quote",
+      "description": "Fetch a live L1 quote and bid/ask spread from the keyless router. Deterministic market data only, not financial advice."
     },
     {
-      "name": "history",
-      "description": "Price history. OHLCV bars for one ticker over a period (5-minute bars for 1d, daily up to 6mo, weekly to 2y, monthly beyond)."
+      "name": "get_bars",
+      "description": "Fetch historical OHLCV bars from the local .swv vault, falling back to the live keyless feed when configured. Informational data only."
     },
     {
-      "name": "technical",
-      "description": "Technical indicators. Indicators for one ticker: SMA 10/20/50/100/200, EMA 12/26, RSI(14), MACD, Bollinger Bands, ATR, VWAP, and a bullish/bearish tally of the signals."
+      "name": "get_orderbook",
+      "description": "Fetch a live L2 order book snapshot (bids, asks, spread, mid) from the keyless router. Informational market data only."
     },
     {
-      "name": "risk",
-      "description": "Risk metrics. Risk of one ticker from daily closes over a period: return, annualized volatility and risk level, Sharpe, Sortino and Calmar ratios, max drawdown (peak, trough, length) and 95%/99% one-day value at risk."
+      "name": "list_venues",
+      "description": "List all 10 supported StockWise venues and whether credentials are configured in the OS keyring. Never exposes secret values."
     },
     {
-      "name": "verdict",
-      "description": "6-pillar scorecard. Quantitative 6-pillar scores for one ticker (valuation, growth, balance sheet, ownership, analysts, technical trend) with a 0-100 composite, data coverage and the facts behind each score. Not a recommendation."
+      "name": "vault_list",
+      "description": "List cataloged .swv segments stored in the local StockWise market-data vault."
     },
     {
-      "name": "stock_action",
-      "description": "Rule-based action for a stock. StockWise's deterministic call for one stock: BUY, WATCH or AVOID when not held, ADD, HOLD, TRIM or EXIT when held, NO CALL below 60% data coverage; with confidence, reasons, invalidation price, review date, size hint, tax note and disclaimer."
+      "name": "vault_pull",
+      "description": "Fetch historical bars from the keyless router and persist them into local CRC32-checked .swv vault segments."
     },
     {
-      "name": "portfolio_review",
-      "description": "Rule-based review of holdings. The action for every holding, sorted EXIT, TRIM, ADD, HOLD, with reasons, invalidation price, review date, shares to trim and tax notes."
+      "name": "vault_verify",
+      "description": "Run path safety, length, decimal scale, and CRC32 integrity verification across local .swv vault segments."
     },
     {
-      "name": "scorecard",
-      "description": "Piotroski F-Score & Altman Z-Score. Audit-grade accounting scorecards for one ticker with every criterion's formula and pass/fail."
+      "name": "vault_export",
+      "description": "Export local .swv vault records for a symbol as JSON or CSV (exact Decimal strings)."
     },
     {
-      "name": "insights",
-      "description": "Fundamental & ownership insights. Categorized positive, negative and neutral impact cards plus shareholding breakdown (Promoter, FII, DII, Public) for one ticker."
+      "name": "list_strategies",
+      "description": "List built-in StockWise strategies (sma-cross, rsi-reversion, breakout) and the TOML v2 declarative strategy schema."
     },
     {
-      "name": "events",
-      "description": "Corporate events & disclosures. Recent and upcoming corporate events for one ticker with 1-day and 5-day price reaction."
+      "name": "run_backtest",
+      "description": "Run a deterministic historical ReplayBackplane simulation over local .swv vault bars. Outputs describe historical samples only — not forecasts or financial advice."
     },
     {
-      "name": "quarterly_results",
-      "description": "Quarterly and annual financial results. Last 8 or more quarters (or fiscal years) of results for one ticker with growth, margins, trailing twelve months and EPS against consensus."
+      "name": "get_paper_positions",
+      "description": "Read cash balances and open FIFO positions from the local SQLite paper.db ledger (paper-trading only)."
     },
     {
-      "name": "search",
-      "description": "Find a ticker. Search tickers by company name (\"tata motors\", \"apple\")."
+      "name": "get_paper_fills",
+      "description": "Read recent persisted fills from the local SQLite paper.db ledger, SQL-filtered by optional order_id before LIMIT."
     },
     {
-      "name": "markets",
-      "description": "Market indices. Index levels and day change: the chosen market first (NIFTY 50, SENSEX, BANK NIFTY, India 10Y yield; or S&P 500, Nasdaq, Dow), then the other; optional crypto, FX and one benchmark per global exchange."
+      "name": "preview_order",
+      "description": "Dry-run pre-trade RiskGate validation against current paper limits and ledger state. Never submits or executes any order."
     },
     {
-      "name": "mf_search",
-      "description": "Find a mutual fund. Search Indian mutual fund schemes (AMFI) by name words, e.g."
+      "name": "place_paper_order",
+      "description": "Execute a guarded paper-only order inside local SQLite paper.db after RiskGate validation. NEVER executes live broker orders."
     },
     {
-      "name": "mf_nav",
-      "description": "Mutual fund NAV and returns. Latest NAV of an Indian mutual fund scheme by AMFI code or ISIN, with its category, fund house and expense ratio (TER) from AMFI."
-    },
-    {
-      "name": "mf_sip",
-      "description": "Mutual fund SIP returns. What a monthly SIP in an Indian mutual fund would have returned over a period: invested, current value, gain and XIRR."
-    },
-    {
-      "name": "options_chain",
-      "description": "Option chain. Option chain for an index or stock (NSE/BSE for India, Yahoo for US): strikes around the money with calls and puts, OI, volume, IV and greeks."
-    },
-    {
-      "name": "options_pcr",
-      "description": "Put/call ratio. Put/call ratio by open interest and volume for an underlying's expiry, with total call and put OI."
-    },
-    {
-      "name": "options_oi",
-      "description": "Open-interest analytics & build-up. Put/Call Ratio, Max Pain strike, top Call resistance and Put support OI walls, and institutional build-up classification."
-    },
-    {
-      "name": "options_maxpain",
-      "description": "Max pain. Max-pain strike for an underlying's expiry (where option writers lose least) and its distance from the spot."
-    },
-    {
-      "name": "options_payoff",
-      "description": "Option strategy payoff. Payoff of a preset option strategy at expiry from live premiums: max profit and loss, breakevens, probability of profit and a payoff table."
-    },
-    {
-      "name": "screen",
-      "description": "Stock screen. Run a preset screen over the market's popular stocks: undervalued (P/E under 15), growth (forward EPS above trailing), dividend (yield over 2%), momentum (top daily gainers) or bluechip (largest market caps)."
-    },
-    {
-      "name": "backtest",
-      "description": "Backtest a strategy. Backtest a built-in strategy on one ticker's daily history with Indian or US trading costs: total return vs buy-and-hold, CAGR, max drawdown, Sharpe, win rate, trades."
-    },
-    {
-      "name": "portfolio_summary",
-      "description": "Portfolio summary. The user's StockWise portfolio valued at current prices: each holding's quantity, average cost, price, value, P&L and weight, totals and XIRR."
-    },
-    {
-      "name": "profile",
-      "description": "Investor profile & personal guardrails. The user's active investor profile mode (passive, active, ultra), risk level, tax parameters (regime, slab rate), horizon, and portfolio guardrails (max stock weight, max small-cap weight, risk per trade)."
-    },
-    {
-      "name": "profile_questions",
-      "description": "Profile onboarding questions. The few plain questions that set up the user's investor profile (how closely they follow investments, how they react to a fall, horizon, experience, tax slab and regime), with the answer choices."
-    },
-    {
-      "name": "holdings_lots",
-      "description": "Holding lots. The user's purchase lots (quantity, price, date, days held, short or long term) for one holding or all, oldest first — what FIFO sales and tax use — and their most recent sales."
-    },
-    {
-      "name": "tax_estimate",
-      "description": "Capital gains estimate. Estimated capital-gains tax for the user's portfolio: realized gains this tax year and unrealized gains by short/long term, with India's set-off rules and the ₹1.25 lakh LTCG exemption (or US/UK rules)."
-    },
-    {
-      "name": "tax_advance",
-      "description": "Indian advance tax schedule. Quarterly Indian advance tax schedule (15 Jun, 15 Sep, 15 Dec, 15 Mar) under Section 208/211 with Section 234C(1) capital-gains proviso protections."
-    },
-    {
-      "name": "harvest",
-      "description": "Tax-loss & LTCG exemption harvesting. Lot-level tax-loss harvesting candidates plus unused Section 112A ₹1.25L annual LTCG tax-gain harvesting capacity."
-    },
-    {
-      "name": "rebalance",
-      "description": "Portfolio rebalance plan. Rebalance plan for the user's portfolio against target weights or equal weight, with drift tolerance and inflow-only support."
-    },
-    {
-      "name": "portfolio_pme",
-      "description": "Public Market Equivalent (Index Twin). Mirrors the user's exact cash flows into a passive benchmark (SPY, VOO, VWCE, NIFTY 50) to compute Kaplan-Schoar PME, Direct Alpha and benchmark twin value."
-    },
-    {
-      "name": "portfolio_sell_preview",
-      "description": "Preview a sale without recording it: departing FIFO lots, short- vs long-term tax with the Sec. 112A exemption and cess, a long-term countdown and a mutual-fund exit-load check."
-    },
-    {
-      "name": "mf_bleed",
-      "description": "Held Regular-plan funds vs their Direct twin: TER gap, yearly and 10-year cost, and units that can switch tax-free."
-    },
-    {
-      "name": "income_calendar",
-      "description": "Dividend, coupon and passive-income calendar. 12-month trailing and projected dividend, coupon and passive-income calendar, Yield-on-Cost (YoC), and dividend payout safety checks."
-    },
-    {
-      "name": "calendar",
-      "description": "Results and dividends calendar. Upcoming results dates, ex-dividend dates and splits for given tickers, or for the user's holdings and watchlist when none are given."
-    },
-    {
-      "name": "ipo_board",
-      "description": "Indian IPO board. Indian IPOs from NSE: issues open now, upcoming and recently listed, with price band, lot size, minimum application, live QIB/NII/retail subscription and an IPO-market regime."
-    },
-    {
-      "name": "ipo_analyze",
-      "description": "Indian IPO analysis. Deep analysis of one Indian IPO: issue structure, subscription by category, demand by price, SEBI allotment odds, unofficial GMP and a 6-pillar score with demand and long-term profile labels. Not a recommendation."
-    },
-    {
-      "name": "goal_sip",
-      "description": "SIP for a goal. Monthly SIP needed to reach a target amount by a horizon (years, months or a date), with a horizon-matched return, tax and exit load at redemption, P10/P50/P90 outcome bands and a return sensitivity."
-    },
-    {
-      "name": "goal_retire",
-      "description": "Retirement corpus. Corpus needed to retire on today's monthly expenses (grown by inflation) for a number of years, and the monthly SIP that builds it."
-    },
-    {
-      "name": "goal_education",
-      "description": "Education goal. Future cost of an education from today's cost and education inflation, and the monthly SIP that pays for it."
-    },
-    {
-      "name": "goal_swp",
-      "description": "SWP runway. How long a corpus lasts under monthly withdrawals that rise with inflation: equity SWP (tax on the gain share) against an FD (interest at the slab rate)."
-    },
-    {
-      "name": "goal_prepay",
-      "description": "Loan prepayment vs SIP. Exact interest and tenure saved against P10/P50/P90 after-tax SIP outcomes and the before-tax return a SIP needs to break even."
-    },
-    {
-      "name": "goal_list",
-      "description": "Saved goals. The user's saved goals with months left, value of linked holdings (live prices, or cost basis when offline: see valued_at), funded share and the monthly SIP still needed."
-    },
-    {
-      "name": "networth_summary",
-      "description": "Net worth. Every portfolio at current prices plus the user's own ledger of cash, deposits, PPF/EPF, retirement accounts, gold, property and loans with interest accrued: net worth, liquid net worth and allocation by asset class."
-    },
-    {
-      "name": "alerts_list",
-      "description": "Price alerts. The user's alerts (price, RSI, moving-average crosses, breakouts, results dates) checked against live data: triggered, waiting, no_price or no_data."
-    },
-    {
-      "name": "watchlist",
-      "description": "Watchlist. The user's watchlist with live prices and day change."
-    },
-    {
-      "name": "portfolio_analyze",
-      "description": "Portfolio analysis. The portfolio dashboard: every holding's weight, P&L, today's move, gain by tax term and next lot to turn long-term, place against its 200-day average and 52-week range, volatility, beta and long-term score; the portfolio by market (with each market's own-currency total), currency, cap tier and sector; concentration and risk; and neutral observations with their figures."
-    },
-    {
-      "name": "portfolio_checkup",
-      "description": "Portfolio checkup. Findings in six lenses (concentration and fund overlap, forensic flags, valuation stretch, downside, fees and tax, goals and targets), ranked by position value times severity, each with what was observed, the amount at stake and the command to inspect it. Observations only, never advice."
-    },
-    {
-      "name": "market_conditions",
-      "description": "Market conditions. Where a stock market stands, as readings: the main index against its 200- and 50-day averages and highs, India VIX or VIX against 5 years, breadth (share of stocks above their averages), and valuation (aggregate P/E, earnings yield against the 10-year bond yield), with how today ranks against earlier saved sessions."
-    },
-    {
-      "name": "picks",
-      "description": "Highest-scoring stocks. Stocks of the market that clear size and liquidity floors, ranked against each other on five pillars (value, quality, growth, trend, risk), each a percentile among the stocks scanned, with the share of the score that had data."
-    },
-    {
-      "name": "picks_review",
-      "description": "Track record of picks. How past picks lists did since each stock was first listed, against NIFTY 50 or the S&P 500 total return: hit rate, share that beat the index, mean and median return and excess."
-    },
-    {
-      "name": "verdicts",
-      "description": "6-pillar scores for several stocks. The verdict tool's composite, data coverage and pillar scores for up to 25 tickers in one call."
-    },
-    {
-      "name": "movers",
-      "description": "Top gainers and losers. Today's biggest gainers and losers among the market's large stocks (NIFTY 500, the S&P 1500, or the exchange's main index), with price, change and volume."
-    },
-    {
-      "name": "dividends",
-      "description": "Dividend yield and income. A stock's trailing dividend yield, the yearly income it would pay on a few invested amounts, and the 10-year growth with dividends reinvested at the current yield."
-    },
-    {
-      "name": "goal_emergency",
-      "description": "Emergency fund. The emergency reserve to keep (monthly expenses × months of cover), how much of it the user's liquid money already covers, and the monthly saving that builds the rest over a horizon."
-    },
-    {
-      "name": "fit_check",
-      "description": "Does a stock fit my rules?. Yes or no: whether a stock meets the user's own rules: the investor profile's largest weight for one stock and for small and micro caps (with an amount, after buying it), the risk level the profile allows, and the P/E, ROE and weight limits the user saved in a note on the stock."
-    },
-    {
-      "name": "changes_list",
-      "description": "Changes made by assistants. The workspace changes made through StockWise's assistant tools (watchlist, alerts, goals, targets, profile, notes, portfolio), newest first, with each change's id for `stockwise undo`."
-    },
-    {
-      "name": "bonds_yields",
-      "description": "Indian government bond yields. T-bill and G-sec yields by tenor from CCIL, with the benchmark security."
-    },
-    {
-      "name": "bonds_list",
-      "description": "Find an Indian government security. RBI's list of outstanding G-secs: ISIN, coupon, maturity, NSE symbol, amount outstanding."
-    },
-    {
-      "name": "bonds_calc",
-      "description": "G-sec price and yield calculator. Clean and dirty price, accrued interest, yield, duration and convexity of a G-sec or T-bill."
-    },
-    {
-      "name": "commodity",
-      "description": "Gold, silver and Sovereign Gold Bonds. Gold and silver in rupees, futures, NSE gold and silver ETFs, and every SGB series with its premium to gold."
-    },
-    {
-      "name": "fx_history",
-      "description": "Currency against the rupee. History of USD/INR or another pair: change, high, low and daily rates."
-    },
-    {
-      "name": "returns",
-      "description": "Trailing returns. 1 week to 5 years, annualized beyond a year, and what ₹1 lakh became."
-    },
-    {
-      "name": "correlate",
-      "description": "Correlation of stocks. Correlation matrix of daily returns of 2 to 10 tickers over the last year."
-    },
-    {
-      "name": "compare",
-      "description": "Compare stocks side by side. Valuation, quality, growth, dividend and risk figures of up to 6 stocks."
-    },
-    {
-      "name": "portfolio_wrap",
-      "description": "Portfolio year in review. Return over a calendar or Indian financial year, flows, dividends, realized gains, best and worst holdings."
-    },
-    {
-      "name": "whats_hot",
-      "description": "What's hot. Your holdings and watchlist ranked by heat (excess move, volume, fresh news, dates soon, weighted by portfolio weight), then market lists: unusual volume, gaps, 52-week breaks, news mentions, sectors, themes, FII/DII, deals, F&O ban, OI build-up."
-    },
-    {
-      "name": "today",
-      "description": "Today in my portfolio. Each holding's day move and why (headline, filing, with the market, or unexplained), day P&L, market backdrop and a news feed ranked by weight and importance."
-    },
-    {
-      "name": "news_feed",
-      "description": "News feed. Merged, de-duplicated headlines and exchange/SEC filings for symbols, or for holdings and the watchlist ranked by weight and importance."
-    },
-    {
-      "name": "monitor_status",
-      "description": "Holding monitor status. Thresholds, whether the worker runs it, and the signals it sent recently."
-    },
-    {
-      "name": "digest",
-      "description": "Daily digest. Day P&L, top contributors and detractors with reasons, monitor signals, triggered alerts and dates coming up."
+      "name": "cancel_paper_order",
+      "description": "Cancel an open or accepted paper order in local SQLite paper.db (paper-trading only)."
     }
   ],
   "tools_generated": false,
   "keywords": [
+    "trading",
+    "backtesting",
+    "paper-trading",
+    "market-data",
+    "crypto",
     "stocks",
     "nse",
-    "bse",
-    "india",
-    "mutual-funds",
-    "options",
-    "portfolio",
-    "finance"
+    "india"
   ],
   "license": "MIT",
-  "privacy_policies": [
-    "https://iamsaquib8.github.io/stockwise/ai.html#privacy"
-  ],
-  "user_config": {
-    "market": {
-      "type": "string",
-      "title": "Default market",
-      "description": "Market for bare tickers: in (NSE), us, crypto, fx, commodity, uk, de, jp, hk, sg, ca or au.",
-      "default": "in",
-      "required": false
-    }
-  },
   "compatibility": {
     "platforms": [
       "darwin",

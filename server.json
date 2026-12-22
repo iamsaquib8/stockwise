@@ -2,18 +2,18 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.iamsaquib8/stockwise",
   "title": "StockWise",
-  "description": "Indian and US stocks, funds, F&O, your portfolio, tax, goals and watchlist for AI assistants",
+  "description": "Crypto, US and Indian market data, local backtests and paper-only orders for AI assistants",
   "repository": {
     "url": "https://github.com/iamsaquib8/stockwise",
     "source": "github"
   },
-  "websiteUrl": "https://iamsaquib8.github.io/stockwise/ai.html",
-  "version": "0.8.2",
+  "websiteUrl": "https://github.com/iamsaquib8/stockwise#readme",
+  "version": "0.9.0",
   "packages": [
     {
       "registryType": "cargo",
       "identifier": "stockwise",
-      "version": "0.8.2",
+      "version": "0.9.0",
       "transport": {
         "type": "stdio"
       },
@@ -22,19 +22,12 @@
           "type": "positional",
           "value": "mcp"
         }
-      ],
-      "environmentVariables": [
-        {
-          "name": "STOCKWISE_MARKET",
-          "description": "Market for bare tickers: in (NSE, the default), us, crypto, fx, commodity, uk, de, jp, hk, sg, ca or au",
-          "isRequired": false,
-          "default": "in"
-        }
       ]
     },
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/iamsaquib8/stockwise:0.8.2",
+      "identifier": "ghcr.io/iamsaquib8/stockwise:0.9.0",
+      "runtimeHint": "docker",
       "transport": {
         "type": "stdio"
       },
@@ -42,22 +35,14 @@
         {
           "type": "named",
           "name": "-v",
-          "value": "stockwise:/data",
-          "description": "Keep the portfolio, watchlist and alerts in a named volume"
+          "value": "stockwise-data:/data",
+          "description": "Keep the config, market-data vault and paper-trading ledger in a named volume"
         }
       ],
       "packageArguments": [
         {
           "type": "positional",
           "value": "mcp"
-        }
-      ],
-      "environmentVariables": [
-        {
-          "name": "STOCKWISE_MARKET",
-          "description": "Market for bare tickers: in (NSE, the default), us, crypto, fx, commodity, uk, de, jp, hk, sg, ca or au",
-          "isRequired": false,
-          "default": "in"
         }
       ]
     }
