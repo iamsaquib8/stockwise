@@ -122,11 +122,13 @@ max_daily_loss = "500.00"
 | `stockwise watch [SYMBOLS...]` | One-shot or `--stream` live quotes (`--json`, `--csv`) |
 | `stockwise statusbar` | Fast cached quote snippet for `tmux`, `waybar`, `sketchybar`, or `starship` |
 | `stockwise vault <pull\|record\|ls\|verify\|export>` | Manage local `.swv` market-data segments and CRC32 checks |
-| `stockwise backtest <STRATEGY>` | Deterministic replay with `--walkforward`, `--monte-carlo N`, `--json`, `--csv` |
+| `stockwise backtest <STRATEGY>` | Deterministic replay with `--walkforward`, `--monte-carlo N`, `--cpcv` (overfitting check), `--json`, `--csv` |
 | `stockwise run <STRATEGY>` | Live streaming paper runner (or dual-confirmed `--live --yes-live`) |
-| `stockwise order <buy\|sell\|cancel\|status\|positions>` | Risk-gated paper execution against persistent `paper.db` |
+| `stockwise order <buy\|sell\|cancel\|status\|positions>` | Risk-gated paper execution against persistent `paper.db`; `--dry-run` shows charges and the breakeven price |
 | `stockwise venue <ls\|login\|status\|test>` | OS keyring credential storage and connectivity probes |
 | `stockwise mcp` / `stockwise connect [CLIENT]` | Run the 15-tool MCP server and register it across 14 AI hosts |
+
+With `--json`, a failed command prints one line such as `{"error":{"code":"not_found","message":"..."}}` on stderr and exits non-zero (`2` for bad arguments, else `1`). Codes: `usage`, `invalid_input`, `not_found`, `rejected`, `auth`, `network`, `rate_limited`, `venue`, `io`, and `error` for anything else.
 
 ---
 

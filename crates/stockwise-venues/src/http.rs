@@ -98,11 +98,12 @@ pub async fn read_checked_body(venue: &str, resp: Response) -> Result<String, Ve
             reason: format!("HTTP {} (auth rejected)", status.as_u16()),
         });
     }
-    Err(VenueError::Http(format!(
-        "{venue}: HTTP {} {}",
-        status.as_u16(),
-        snippet
-    )))
+    let detail = format!("{venue}: HTTP {} {snippet}", status.as_u16());
+    Err(if status == StatusCode::NOT_FOUND {
+        VenueError::NotFound(detail)
+    } else {
+        VenueError::Http(detail)
+    })
 }
 
 fn truncate_snippet(s: &str, max_chars: usize) -> String {

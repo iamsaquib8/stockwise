@@ -17,7 +17,6 @@ use rmcp::transport::streamable_http_server::session::local::LocalSessionManager
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, ServerHandler};
 use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -1011,15 +1010,8 @@ fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Result<Valu
     };
 
     let monte_carlo_json = if let Some(iters) = monte_carlo_iters {
-        let mut returns = Vec::with_capacity(result.equity_curve.len().saturating_sub(1));
-        for pair in result.equity_curve.windows(2) {
-            let prev = pair[0].1.to_f64().unwrap_or(0.0);
-            let curr = pair[1].1.to_f64().unwrap_or(0.0);
-            if prev > 0.0 {
-                returns.push((curr - prev) / prev);
-            }
-        }
-        monte_carlo_bootstrap(&returns, iters, 42)
+        let returns = result.period_returns();
+        monte_carlo_bootstrap(returns.get(1..).unwrap_or_default(), iters, 42)
             .and_then(|s| serde_json::to_value(s).ok())
             .or_else(|| Some(json!({ "note": "insufficient equity observations for bootstrap" })))
     } else {
@@ -1154,6 +1146,18 @@ async fn tool_preview_order(ctx: &McpContext, args: &Map<String, Value>) -> Resu
         Err(reason) => (false, Some(reason.to_string())),
     };
 
+    let costs = CostModel::for_instrument(&instrument).estimate_order(
+        side,
+        effective_px,
+        qty,
+        currency,
+        limit.is_none(),
+    );
+    // A refusal is still reported when its cost cannot be worked out.
+    if allowed && costs.is_none() {
+        return Err("cannot estimate the order's cost: quantity out of range".into());
+    }
+
     Ok(json!({
         "paper_only": true,
         "dry_run": true,
@@ -1165,6 +1169,7 @@ async fn tool_preview_order(ctx: &McpContext, args: &Map<String, Value>) -> Resu
         "order_type": order_type,
         "reference_price": ref_price.as_decimal().to_string(),
         "estimated_notional": notional.to_string(),
+        "costs": costs,
         "currency": currency.code(),
         "disclaimer": DISCLAIMER,
     }))
@@ -1479,6 +1484,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn preview_keeps_a_refusal_when_the_cost_cannot_be_estimated() {
+        let dir = TempDir::new("dust");
+        let mut ctx = test_ctx(&dir);
+        PaperBackplane::open(&ctx.paper_db_path)
+            .unwrap()
+            .deposit(Money::new(dec!(100000), Currency::INR))
+            .unwrap();
+        let dust = args(json!({
+            "side": "buy", "symbol": "NSE:INFY", "limit": "1000",
+            "qty": "0.0000000000000000000000000001",
+        }));
+        let open = StockWiseMcpServer::new(ctx.clone());
+        assert!(open.dispatch_tool("preview_order", &dust).await.is_err());
+
+        ctx.risk_limits.kill_switch_armed = true;
+        let halted = StockWiseMcpServer::new(ctx);
+        let refused = halted.dispatch_tool("preview_order", &dust).await.unwrap();
+        assert_eq!(refused["allowed"], false);
+        assert!(refused["reject_reason"].is_string());
+        assert!(refused["costs"].is_null());
+    }
+
+    #[tokio::test]
     async fn preview_order_and_paper_order_roundtrip() {
         let dir = TempDir::new("paper");
         let mut ctx = test_ctx(&dir);
@@ -1503,6 +1531,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok_preview["dry_run"], true);
+        assert_eq!(ok_preview["costs"]["model"], "us-zero");
         assert_eq!(ok_preview["allowed"], true);
         assert_eq!(ok_preview["paper_only"], true);
 

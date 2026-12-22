@@ -1,15 +1,18 @@
 //! 9-command `clap` CLI definitions, output formatters, and Phase 1 handlers.
 
 pub mod config;
+pub mod error;
 pub mod runtime;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use config::WorkspaceConfig;
+use error::{bail_invalid, bail_rejected};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use stockwise_engine::CostEstimate;
 use stockwise_mcp::{ConnectReport, clients, register_client};
 use stockwise_tui::parse_size;
 use stockwise_types::{InstrumentId, Price};
@@ -124,6 +127,9 @@ pub struct OrderPreview {
     pub status: String,
     /// Whether this command is a dry-run/phase preview.
     pub dry_run: bool,
+    /// Estimated slippage, charges and breakeven price.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub costs: Option<CostEstimate>,
 }
 
 /// Structured status response for Phase 2–5 subcommands.
@@ -219,7 +225,7 @@ pub enum Command {
         /// Run walk-forward validation.
         #[arg(long)]
         walkforward: bool,
-        /// Run combinatorial purged cross-validation (CPCV).
+        /// Cross-validate nearby parameter sets (CPCV): how often the best in-sample set ranks at or below the median out of sample (PBO).
         #[arg(long)]
         cpcv: bool,
         /// Number of Monte Carlo bootstrap iterations.
@@ -474,7 +480,7 @@ pub fn validate_order_preview(
 ) -> Result<OrderPreview> {
     let side_norm = side.trim().to_ascii_lowercase();
     if !matches!(side_norm.as_str(), "buy" | "sell") {
-        bail!("invalid order side `{side}`: expected `buy` or `sell`");
+        bail_invalid!("invalid order side `{side}`: expected `buy` or `sell`");
     }
     let instrument: InstrumentId = symbol_raw
         .parse()
@@ -482,7 +488,7 @@ pub fn validate_order_preview(
     let qty = Decimal::from_str(qty_raw.trim())
         .with_context(|| format!("invalid decimal quantity `{qty_raw}`"))?;
     if qty <= Decimal::ZERO {
-        bail!("order quantity must be strictly positive, got {qty}");
+        bail_invalid!("order quantity must be strictly positive, got {qty}");
     }
 
     let limit_price = match limit_raw {
@@ -498,7 +504,7 @@ pub fn validate_order_preview(
         .validate()
         .context("risk configuration is invalid")?;
     if cfg.risk.kill_switch_armed {
-        bail!("order blocked: kill switch is armed in risk configuration");
+        bail_rejected!("order blocked: kill switch is armed in risk configuration");
     }
 
     let estimated_notional = if let Some(px) = limit_price {
@@ -506,7 +512,7 @@ pub fn validate_order_preview(
             .checked_mul(px.as_decimal())
             .context("order notional calculation overflowed")?;
         if notional > cfg.risk.max_order_notional {
-            bail!(
+            bail_rejected!(
                 "order blocked: notional {notional} exceeds max_order_notional {}",
                 cfg.risk.max_order_notional
             );
@@ -515,7 +521,7 @@ pub fn validate_order_preview(
     } else {
         // Without a live quote feed (Phase 2), market orders cannot prove compliance with
         // max_order_notional. Require an explicit `--limit` price until live marks are wired.
-        bail!(
+        bail_invalid!(
             "market order preview requires `--limit` price to enforce max_order_notional ({}) before live feeds arrive in Phase 2",
             cfg.risk.max_order_notional
         );
@@ -529,6 +535,7 @@ pub fn validate_order_preview(
         estimated_notional,
         status: "validated-phase-3-pending".to_string(),
         dry_run: true,
+        costs: None,
     })
 }
 
@@ -630,10 +637,12 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 .context("risk configuration is invalid")?;
             if *live {
                 if !*yes_live {
-                    bail!("live run blocked: pass `--yes-live` to confirm live execution intent");
+                    bail_rejected!(
+                        "live run blocked: pass `--yes-live` to confirm live execution intent"
+                    );
                 }
                 if cfg.risk.kill_switch_armed {
-                    bail!("live run blocked: kill switch is armed in risk configuration");
+                    bail_rejected!("live run blocked: kill switch is armed in risk configuration");
                 }
             }
             let effective_symbols = resolve_symbols(&cfg, cli.watch.as_deref())?;
@@ -687,7 +696,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             }
             VenueCommand::Login { venue } => {
                 ensure_known_venue(venue)?;
-                runtime::run_venue_login(venue)
+                runtime::run_venue_login(venue, format)
             }
             VenueCommand::Test { venue } => {
                 ensure_known_venue(venue)?;
@@ -697,13 +706,15 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
         Some(Command::Mcp { transport, port }) => {
             let transport_norm = transport.trim().to_ascii_lowercase();
             if !matches!(transport_norm.as_str(), "stdio" | "http") {
-                bail!("unsupported MCP transport `{transport}`: expected `stdio` or `http`");
+                bail_invalid!(
+                    "unsupported MCP transport `{transport}`: expected `stdio` or `http`"
+                );
             }
             if transport_norm == "stdio" && port.is_some() {
-                bail!("`--port` is only valid with `--transport http`");
+                bail_invalid!("`--port` is only valid with `--transport http`");
             }
             if *port == Some(0) {
-                bail!("`--port` must be in 1..=65535");
+                bail_invalid!("`--port` must be in 1..=65535");
             }
             runtime::run_mcp(&cfg, &transport_norm, *port).await
         }
@@ -767,7 +778,7 @@ fn ensure_known_venue(id: &str) -> Result<()> {
         return Ok(());
     }
     let allowed: Vec<&str> = PLANNED_VENUES.iter().map(|v| v.id).collect();
-    bail!(
+    bail_invalid!(
         "unknown venue `{id}`; planned venues: {}",
         allowed.join(", ")
     );
@@ -888,9 +899,26 @@ fn emit_order_preview(format: OutputFormat, preview: &OrderPreview) -> Result<()
             println!("{}", serde_json::to_string_pretty(preview)?);
         }
         OutputFormat::Csv => {
-            println!("side,symbol,qty,limit,estimated_notional,status,dry_run");
             println!(
-                "{},{},{},{},{},{},{}",
+                "side,symbol,qty,limit,estimated_notional,status,dry_run,cost_model,currency,fill_price,slippage,fees,exit_fees,breakeven_price"
+            );
+            let costs = preview.costs.as_ref().map_or_else(
+                || ",,,,,,".to_string(),
+                |c| {
+                    format!(
+                        "{},{},{},{},{},{},{}",
+                        csv_escape(&c.model),
+                        c.currency.code(),
+                        c.fill_price,
+                        c.slippage,
+                        c.fees,
+                        c.exit_fees,
+                        c.breakeven_price.map(|p| p.to_string()).unwrap_or_default()
+                    )
+                },
+            );
+            println!(
+                "{},{},{},{},{},{},{},{costs}",
                 csv_escape(&preview.side),
                 csv_escape(&preview.symbol),
                 csv_escape(&preview.qty),
@@ -913,9 +941,55 @@ fn emit_order_preview(format: OutputFormat, preview: &OrderPreview) -> Result<()
                     .map(|l| format!(" @ {l}"))
                     .unwrap_or_default()
             );
+            if let Some(c) = &preview.costs {
+                print!("{}", format_costs(&preview.side, c));
+            }
         }
     }
     Ok(())
+}
+
+/// Human-readable cost block for an order preview; zero charge lines are left out.
+fn format_costs(side: &str, c: &CostEstimate) -> String {
+    let ccy = c.currency.code();
+    // Only market orders carry slippage; a limit order may fill at a better price.
+    let fill = if c.slippage.is_zero() {
+        "Fill at limit"
+    } else {
+        "Expected fill"
+    };
+    let mut out = format!("  {fill} : {} {ccy}\n", c.fill_price);
+    if !c.slippage.is_zero() {
+        out.push_str(&format!("  Slippage      : {} {ccy}\n", c.slippage));
+    }
+    out.push_str(&format!(
+        "  Charges       : {} {ccy} ({})\n",
+        c.fees, c.model
+    ));
+    for (label, amount) in [
+        ("Brokerage", c.charges.brokerage),
+        ("STT", c.charges.stt),
+        ("Exchange", c.charges.exchange),
+        ("SEBI", c.charges.sebi),
+        ("GST", c.charges.gst),
+        ("Stamp duty", c.charges.stamp),
+        ("DP charge", c.charges.dp),
+    ] {
+        if !amount.is_zero() {
+            out.push_str(&format!("    {label:<12}: {}\n", amount.normalize()));
+        }
+    }
+    out.push_str(&format!("  Cost to close : {} {ccy}\n", c.exit_fees));
+    let label = if side == "buy" {
+        "Breakeven     "
+    } else {
+        "Breakeven (if this opens a short)"
+    };
+    out.push_str(&match c.breakeven_price {
+        Some(price) => format!("  {label}: {price} {ccy}\n"),
+        None => format!("  {label}: none, no price recovers the charges\n"),
+    });
+    out
 }
 
 fn emit_status(format: OutputFormat, status: &CommandStatus) -> Result<()> {
@@ -1012,7 +1086,7 @@ mod tests {
         assert!(Cli::try_parse_from(["stockwise", "vault", "record", "AAPL"]).is_ok());
         assert!(Cli::try_parse_from(["stockwise", "vault", "verify"]).is_ok());
         assert!(Cli::try_parse_from(["stockwise", "vault", "export", "AAPL"]).is_ok());
-        assert!(Cli::try_parse_from(["stockwise", "backtest", "rsi.wasm", "--cpcv"]).is_ok());
+        assert!(Cli::try_parse_from(["stockwise", "backtest", "breakout", "--cpcv"]).is_ok());
         assert!(Cli::try_parse_from(["stockwise", "order", "buy", "AAPL", "10"]).is_ok());
         assert!(Cli::try_parse_from(["stockwise", "order", "positions"]).is_ok());
         assert!(Cli::try_parse_from(["stockwise", "venue", "ls", "--json"]).is_ok());
