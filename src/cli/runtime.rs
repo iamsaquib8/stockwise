@@ -1182,7 +1182,6 @@ pub async fn run_venue_test(venue_id: &str, format: OutputFormat) -> Result<()> 
     };
     let status = crate::cli::CommandStatus {
         command: "venue",
-        phase: "phase-4",
         status: if ok { "ok" } else { "error" },
         mode: "paper".to_string(),
         detail,

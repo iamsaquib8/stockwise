@@ -389,7 +389,6 @@ mod tests {
             }),
             json(&CommandStatus {
                 command: "venue",
-                phase: "phase-4",
                 status: "ok",
                 mode: "paper".into(),
                 detail: "d".into(),

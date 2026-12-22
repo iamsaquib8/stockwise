@@ -131,18 +131,17 @@ pub struct OrderPreview {
     pub estimated_notional: Option<String>,
     /// Execution status label.
     pub status: String,
-    /// Whether this command is a dry-run/phase preview.
+    /// Whether this is a preview that sent nothing.
     pub dry_run: bool,
     /// Estimated slippage, charges and breakeven price.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub costs: Option<CostEstimate>,
 }
 
-/// Structured status response for Phase 2–5 subcommands.
+/// Structured status response of `venue test`.
 #[derive(Debug, Clone, Serialize)]
 struct CommandStatus {
     command: &'static str,
-    phase: &'static str,
     status: &'static str,
     mode: String,
     detail: String,
@@ -553,7 +552,7 @@ pub fn validate_order_preview(
         // Without a live quote feed (Phase 2), market orders cannot prove compliance with
         // max_order_notional. Require an explicit `--limit` price until live marks are wired.
         bail_invalid!(
-            "market order preview requires `--limit` price to enforce max_order_notional ({}) before live feeds arrive in Phase 2",
+            "a market order preview needs `--limit` so the order can be checked against max_order_notional ({})",
             cfg.risk.max_order_notional
         );
     };
@@ -564,7 +563,7 @@ pub fn validate_order_preview(
         qty: qty.to_string(),
         limit: limit_price.map(|p| p.to_string()),
         estimated_notional,
-        status: "validated-phase-3-pending".to_string(),
+        status: "validated".to_string(),
         dry_run: true,
         costs: None,
     })
@@ -1044,11 +1043,10 @@ fn emit_status(format: OutputFormat, status: &CommandStatus) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(status)?);
         }
         OutputFormat::Csv => {
-            println!("command,phase,status,mode,symbols,detail");
+            println!("command,status,mode,symbols,detail");
             println!(
-                "{},{},{},{},{},{}",
+                "{},{},{},{},{}",
                 csv_escape(status.command),
-                csv_escape(status.phase),
                 csv_escape(status.status),
                 csv_escape(&status.mode),
                 csv_escape(&status.symbols.join(" ")),
@@ -1058,7 +1056,7 @@ fn emit_status(format: OutputFormat, status: &CommandStatus) -> Result<()> {
         OutputFormat::Human => {
             println!(
                 "[{} | {} | mode={}] {}",
-                status.command, status.phase, status.mode, status.detail
+                status.command, status.status, status.mode, status.detail
             );
             if !status.symbols.is_empty() {
                 println!("symbols: {}", status.symbols.join(", "));

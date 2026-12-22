@@ -44,3 +44,22 @@ fn closed_output_ends_quietly() {
     }
     std::fs::remove_dir_all(&home).unwrap();
 }
+
+#[test]
+fn previews_carry_no_internal_labels() {
+    let home = home("labels");
+    let out = command(
+        &home,
+        &["order", "buy", "AAPL", "1", "--limit", "100", "--dry-run"],
+    )
+    .output()
+    .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        text.starts_with("[validated] BUY 1 AUTO:AAPL @ 100"),
+        "{text}"
+    );
+    assert!(!text.to_lowercase().contains("phase"), "{text}");
+    std::fs::remove_dir_all(&home).unwrap();
+}
