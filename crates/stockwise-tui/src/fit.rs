@@ -52,6 +52,15 @@ pub(crate) fn number(full: &str, value: Decimal, width: usize) -> String {
             }
         }
     }
+    // Too small for a unit: keep the whole part and mark the decimals that are cut.
+    let whole_fits = full.find('.').is_some_and(|dot| dot + 2 <= width);
+    if percent.is_empty() && value.abs() < Decimal::from(1_000) && whole_fits {
+        let mut text: String = full.chars().take(width - 1).collect();
+        if text.contains(|c: char| ('1'..='9').contains(&c)) {
+            text.push('…');
+            return text;
+        }
+    }
     truncate("…", width)
 }
 

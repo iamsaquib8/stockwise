@@ -1552,7 +1552,11 @@ mod tests {
                     let cut = word.strip_suffix('…');
                     let marked = cut.is_some_and(|w| !w.ends_with(|c: char| c.is_ascii_digit()));
                     assert!(
-                        marked || allowed.contains(&word),
+                        marked
+                            || allowed.contains(&word)
+                            || allowed.iter().any(|a| {
+                                cut.is_some_and(|c| c.contains('.') && a.starts_with(c))
+                            }),
                         "{word:?} on {tab:?} at {width} columns:\n{screen}"
                     );
                 }
@@ -1582,6 +1586,7 @@ mod tests {
         assert_eq!(fit::number("-100.00%", dec!(-100), 7), "…");
         assert_eq!(fit::number("-999.99", dec!(-999.99), 5), "…");
         assert_eq!(fit::number("0.00001234", dec!(0.00001234), 6), "…");
+        assert_eq!(fit::number("12.3456", dec!(12.3456), 6), "12.34…");
         assert_eq!(truncate("price 123456 old", 10), "price …");
     }
 }

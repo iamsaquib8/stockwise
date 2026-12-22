@@ -793,9 +793,9 @@ impl DeskState {
     pub fn toggle_kill_switch(&mut self) -> bool {
         self.kill_switch_armed = !self.kill_switch_armed;
         self.status_line = if self.kill_switch_armed {
-            "HALTED: Kill switch ARMED — new risk-increasing orders blocked".into()
+            "Trading: halted by you (!). Orders that add risk are blocked".into()
         } else {
-            "Kill switch disarmed — PAPER mode ready".into()
+            "Trading: allowed (paper)".into()
         };
         self.kill_switch_armed
     }
