@@ -207,7 +207,8 @@ pub async fn run_watch(
     let router = KeylessRouter::new().context("failed to initialize keyless feed router")?;
     if stream {
         let interval = Duration::from_millis(cfg.refresh_ms.max(250));
-        return record::watch_stream(router, &ids, interval, format).await;
+        let alerts = crate::cli::alerts::Alerts::new(&cfg.alerts, cfg.alert_webhook().as_deref())?;
+        return record::watch_stream(router, &ids, interval, format, alerts).await;
     }
 
     let mut rows = Vec::with_capacity(ids.len());

@@ -93,6 +93,15 @@ pub enum ConfigError {
     #[error("invalid TOML configuration: {0}")]
     Toml(#[from] toml::de::Error),
 
+    /// The same, for a file with a URL in it, whose lines are not shown.
+    #[error("invalid TOML configuration at line {line}: {why}")]
+    TomlHidden {
+        /// Line number, `0` if unknown.
+        line: usize,
+        /// The parser's message.
+        why: String,
+    },
+
     /// Invalid instrument symbol in a watch group or lot.
     #[error("invalid symbol {raw:?}: {source}")]
     InvalidSymbol {
@@ -137,6 +146,24 @@ pub enum ConfigError {
     /// Risk limit validation failure from `stockwise-types`.
     #[error("invalid risk configuration: {0}")]
     InvalidRiskLimit(#[from] TypesError),
+}
+
+/// A parse error that does not quote a file holding a URL, which may be a webhook secret.
+fn hide_urls(source: &str, err: toml::de::Error) -> ConfigError {
+    if !source.contains("://") {
+        return ConfigError::Toml(err);
+    }
+    let line = err
+        .span()
+        .map_or(0, |span| source[..span.start].matches('\n').count() + 1);
+    let mut why = err.message();
+    if why.contains("://") {
+        why = "a value has the wrong type";
+    }
+    ConfigError::TomlHidden {
+        line,
+        why: why.to_string(),
+    }
 }
 
 /// Named watchlist group declared via `[[groups]]`.
@@ -219,6 +246,34 @@ pub struct WorkspaceConfig {
     pub lots: Vec<ConfigLot>,
     /// Pre-trade and intraday risk limits.
     pub risk: RiskLimits,
+    /// Price alerts for `watch --stream`, declared via `[[alerts]]`.
+    pub alerts: Vec<AlertSpec>,
+    /// Where `notify = ["webhook"]` posts to, unless the environment says otherwise.
+    #[serde(skip_serializing)]
+    pub webhook: Option<WebhookUrl>,
+}
+
+/// One `[[alerts]]` entry; the condition is read when watching starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertSpec {
+    /// The condition, such as `AAPL > 350`.
+    pub when: String,
+    /// Added to the alert's text.
+    pub note: Option<String>,
+    /// `desktop` and/or `webhook`; the screen line is always printed.
+    #[serde(default)]
+    pub notify: Vec<String>,
+}
+
+/// A webhook URL. It carries a token, so it never shows in debug output.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+pub struct WebhookUrl(String);
+
+impl fmt::Debug for WebhookUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("WebhookUrl(hidden)")
+    }
 }
 
 impl Default for WorkspaceConfig {
@@ -231,6 +286,8 @@ impl Default for WorkspaceConfig {
             display: DisplayConfig::default(),
             groups: Vec::new(),
             lots: Vec::new(),
+            alerts: Vec::new(),
+            webhook: None,
             risk: RiskLimits {
                 max_order_notional: DEFAULT_MAX_ORDER_NOTIONAL,
                 max_position_weight_pct: DEFAULT_MAX_POSITION_WEIGHT_PCT,
@@ -252,7 +309,7 @@ impl TryFrom<RawWorkspaceConfig> for WorkspaceConfig {
 impl WorkspaceConfig {
     /// Parse and validate a declarative TOML configuration string.
     pub fn load_from_str(s: &str) -> Result<Self, ConfigError> {
-        let raw: RawWorkspaceConfig = toml::from_str(s)?;
+        let raw: RawWorkspaceConfig = toml::from_str(s).map_err(|err| hide_urls(s, err))?;
         Self::from_raw(raw)
     }
 
@@ -399,7 +456,17 @@ impl WorkspaceConfig {
             groups,
             lots,
             risk,
+            alerts: raw.alerts,
+            webhook: raw.alert_webhook,
         })
+    }
+
+    /// `STOCKWISE_ALERT_WEBHOOK`, else `alert_webhook`.
+    pub(super) fn alert_webhook(&self) -> Option<String> {
+        std::env::var("STOCKWISE_ALERT_WEBHOOK")
+            .ok()
+            .filter(|url| !url.trim().is_empty())
+            .or_else(|| self.webhook.as_ref().map(|url| url.0.clone()))
     }
 
     /// Read and validate configuration from an explicit file path.
@@ -476,6 +543,9 @@ struct RawWorkspaceConfig {
     #[serde(default)]
     lots: Vec<RawConfigLot>,
     risk: Option<RawRiskLimits>,
+    #[serde(default)]
+    alerts: Vec<AlertSpec>,
+    alert_webhook: Option<WebhookUrl>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -1,5 +1,6 @@
 //! 9-command `clap` CLI definitions, output formatters, and Phase 1 handlers.
 
+mod alerts;
 pub mod config;
 pub mod error;
 pub mod history;
@@ -221,6 +222,14 @@ pub enum Command {
         /// Keep updating until Ctrl+C.
         #[arg(long)]
         stream: bool,
+        /// Tell me when a condition comes true, e.g. "AAPL > 350", "INFY.NS < 1200",
+        /// "NVDA -5%" or "^NSEI crosses 26000". Repeatable.
+        #[arg(long = "alert", value_name = "CONDITION", requires = "stream")]
+        alerts: Vec<String>,
+        /// Also send `--alert` conditions to the desktop or the webhook.
+        #[arg(long, value_name = "desktop|webhook", requires = "alerts",
+              value_parser = ["desktop", "webhook"], value_delimiter = ',')]
+        notify: Vec<String>,
     },
     /// Print one short line of prices for a terminal status bar.
     #[command(after_help = "Example: stockwise statusbar --format tmux")]
@@ -658,7 +667,19 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 runtime::run_watch(&cfg, &effective_symbols, false, format).await
             }
         }
-        Some(Command::Watch { symbols, stream }) => {
+        Some(Command::Watch {
+            symbols,
+            stream,
+            alerts,
+            notify,
+        }) => {
+            let mut cfg = cfg.clone();
+            cfg.alerts
+                .extend(alerts.iter().map(|when| config::AlertSpec {
+                    when: when.clone(),
+                    note: None,
+                    notify: notify.clone(),
+                }));
             let watch_list = if symbols.is_empty() {
                 resolve_symbols(&cfg, cli.watch.as_deref())?
             } else {
