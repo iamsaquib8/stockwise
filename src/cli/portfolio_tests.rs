@@ -1,0 +1,180 @@
+use super::*;
+use rust_decimal_macros::dec;
+
+pub(crate) const NOW: i64 = 1_700_000_000;
+
+fn config(lots: &str) -> WorkspaceConfig {
+    WorkspaceConfig::load_from_str(lots).unwrap()
+}
+
+fn lot(symbol: &str, qty: &str, cost: &str, fee: &str) -> String {
+    format!(
+        "[[lots]]\nsymbol = \"{symbol}\"\nqty = \"{qty}\"\nunit_cost = \"{cost}\"\nfee = \"{fee}\"\n"
+    )
+}
+
+fn row(symbol: &str, last: Decimal, prev: Option<Decimal>) -> Row {
+    let id: InstrumentId = symbol.parse().unwrap();
+    Row {
+        id: id.to_string(),
+        symbol: symbol.into(),
+        last: Some(last),
+        prev,
+        ts_ns: Some(NOW * NS_PER_SEC),
+        fetched_at: NOW,
+        ..Row::default()
+    }
+}
+
+/// 10 AAPL at 180 (fee 5), now 200 from 198; 100 RELIANCE.NS at 1200, now 1235 from 1240.
+pub(crate) fn holdings() -> (Vec<Position>, Vec<Row>) {
+    let cfg = config(&format!(
+        "{}{}",
+        lot("AAPL", "10", "180", "5"),
+        lot("RELIANCE.NS", "100", "1200", "0")
+    ));
+    let rows = vec![
+        row("AAPL", dec!(200), Some(dec!(198))),
+        row("RELIANCE.NS", dec!(1235), Some(dec!(1240))),
+        row("USDINR=X", dec!(80), None),
+    ];
+    (declared_positions(&cfg), rows)
+}
+
+fn missing(report: &Report) -> Vec<(&str, &str)> {
+    report
+        .left_out
+        .iter()
+        .map(|(s, why)| (s.as_str(), *why))
+        .collect()
+}
+
+#[test]
+fn dollars_and_rupees_add_up_through_the_rate() {
+    let (positions, rows) = holdings();
+    assert_eq!(
+        quote_ids(&positions, Currency::USD),
+        ["AAPL", "RELIANCE.NS", "USDINR=X"].map(|s| s.parse::<InstrumentId>().unwrap())
+    );
+    let report = report(&positions, &rows, Currency::USD, NOW);
+    let [inr, usd] = report.by_currency.as_slice() else {
+        panic!("{report:?}")
+    };
+    // 10 * 200, 10 * (200 - 198), 10 * (200 - 180) - 5.
+    assert_eq!(
+        (usd.value, usd.day, usd.gain),
+        (dec!(2000), Some(dec!(20)), dec!(195))
+    );
+    // 100 * 1235, 100 * -5, 100 * 35.
+    assert_eq!(
+        (inr.value, inr.day, inr.gain),
+        (dec!(123500), Some(dec!(-500)), dec!(3500))
+    );
+    // At 80: 2000 + 1543.75; 20 - 6.25; 195 + 43.75; previous value 1980 + 1550.
+    let total = report.total.unwrap();
+    assert_eq!(total.value, dec!(3543.75));
+    assert_eq!(total.day, Some(dec!(13.75)));
+    assert_eq!(total.gain, dec!(238.75));
+    assert_eq!(signed(total.day_pct().unwrap(), 2), "+0.39");
+    assert_eq!(report.rates[0].rate, dec!(80));
+    assert!(report.left_out.is_empty());
+
+    // The other way round: 123500 + 2000 * 80.
+    let report = super::report(&positions, &rows, Currency::INR, NOW);
+    assert_eq!(report.total.unwrap().value, dec!(283500));
+}
+
+#[test]
+fn whatever_cannot_be_added_is_named() {
+    let (positions, mut rows) = holdings();
+    let rate = rows.pop().unwrap();
+    let no_rate = report(&positions, &rows, Currency::USD, NOW);
+    assert_eq!(no_rate.total.unwrap().value, dec!(2000));
+    assert_eq!(
+        missing(&no_rate),
+        [("RELIANCE.NS", "no current exchange rate")]
+    );
+
+    rows.push(rate);
+    rows[0].last = None;
+    rows[1].prev = None;
+    let report = report(&positions, &rows, Currency::USD, NOW);
+    assert_eq!(
+        missing(&report),
+        [
+            ("AAPL", "no price"),
+            ("RELIANCE.NS", "no previous close, not in today's change")
+        ]
+    );
+    let total = report.total.unwrap();
+    assert_eq!((total.value, total.day), (dec!(1543.75), None));
+}
+
+#[test]
+fn an_old_cached_price_is_shown_but_not_added_for_long() {
+    let (positions, mut rows) = holdings();
+    rows[0].stale = true;
+    let soon = report(&positions, &rows, Currency::USD, NOW + 60);
+    assert_eq!(soon.stale_since, Some(NOW));
+    assert!(soon.left_out.is_empty());
+    let late = report(&positions, &rows, Currency::USD, NOW + 301);
+    assert!(missing(&late).contains(&("AAPL", "price is stale")));
+    // The rate has been silent as long, so nothing is left to convert with.
+    assert!(late.total.is_none());
+}
+
+#[test]
+fn unknown_currencies_shorts_and_long_lists() {
+    let cfg = config(&lot("VWRL.L", "1", "1", "0"));
+    let rows = [row("VWRL.L", dec!(100), Some(dec!(99)))];
+    let report = report(&declared_positions(&cfg), &rows, Currency::USD, NOW);
+    assert_eq!(missing(&report), [("VWRL.L", "currency unknown")]);
+    assert!(report.total.is_none());
+
+    let cfg = config(&lot("AAPL", "-2", "100", "0"));
+    let rows = [row("AAPL", dec!(110), Some(dec!(100)))];
+    let short = super::report(&declared_positions(&cfg), &rows, Currency::USD, NOW);
+    let total = short.total.unwrap();
+    assert_eq!(
+        (total.value, total.day, total.gain, total.day_pct()),
+        (dec!(-220), Some(dec!(-20)), dec!(-20), None)
+    );
+
+    let many: String = ["A", "B", "C", "D", "E", "F", "G", "H"]
+        .iter()
+        .map(|s| lot(s, "1", "1", "0"))
+        .collect();
+    assert_eq!(
+        quote_ids(&declared_positions(&config(&many)), Currency::USD).len(),
+        8
+    );
+}
+
+#[test]
+fn every_output_names_the_rate_and_what_was_left_out() {
+    let (positions, rows) = holdings();
+    let report = report(&positions, &rows, Currency::USD, NOW);
+    let text = table(&report, Currency::USD, &[]);
+    assert!(
+        text.contains(
+            "All in USD: value 3543.75  today +13.75 (+0.39%)  total gain +238.75\n\
+             Rate: USDINR=X 80, 0s old (yahoo)"
+        ),
+        "{text}"
+    );
+    let json = report_json(&report, Currency::USD, false, &[]);
+    assert_eq!(json["converted"]["value"], "3543.75");
+    assert_eq!(json["rates"][0]["source"], "yahoo");
+    assert_eq!(json["holdings"][1]["currency"], "INR");
+    let csv = report_csv(&report);
+    assert!(
+        csv.contains("converted,,USD,,,3543.75,13.75,0.39,238.75,"),
+        "{csv}"
+    );
+}
+
+#[test]
+fn the_example_for_a_missing_lot_is_valid() {
+    let example = &NO_LOTS[NO_LOTS.find("[[lots]]").unwrap()..];
+    assert_eq!(config(example).lots.len(), 1);
+}

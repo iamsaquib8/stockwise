@@ -26,8 +26,8 @@ use stockwise_engine::{
     resolve_strategy, resolve_strategy_spec, run_cpcv, run_replay, run_walk_forward,
 };
 use stockwise_types::{
-    Currency, ExecutionEvent, InstrumentId, Lot, MarketEvent, Money, OrderIntent, OrderType,
-    Position, Price, Qty, Side, TimeInForce,
+    Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Position,
+    Price, Qty, Side, TimeInForce,
 };
 use stockwise_vault::{SegmentKind, SegmentMeta, Vault, VerifyResult};
 use stockwise_venues::{
@@ -177,7 +177,7 @@ fn paper_db_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".stockwise").join("paper.db"))
 }
 
-fn open_paper_backplane(default_currency: Currency) -> Result<PaperBackplane> {
+pub(super) fn open_paper_backplane(default_currency: Currency) -> Result<PaperBackplane> {
     let path = paper_db_path();
     let mut paper = PaperBackplane::open(&path)
         .with_context(|| format!("failed to open paper ledger at {}", path.display()))?;
@@ -1081,26 +1081,7 @@ fn desk_state(cfg: &WorkspaceConfig, symbols: &[String]) -> Result<stockwise_tui
             .collect()
     };
 
-    let mut declared: Vec<Position> = Vec::new();
-    for lot in &cfg.lots {
-        let position = match declared.iter_mut().find(|p| p.instrument == lot.symbol) {
-            Some(position) => position,
-            None => {
-                declared.push(Position::new(
-                    lot.symbol.clone(),
-                    lot.symbol.infer_currency(cfg.currency),
-                    Decimal::ONE,
-                ));
-                declared.last_mut().expect("just pushed")
-            }
-        };
-        position.lots.push(Lot {
-            qty: lot.qty,
-            unit_cost: lot.unit_cost,
-            fee: lot.fee,
-            opened_ts_ns: 0,
-        });
-    }
+    let declared = super::portfolio::declared_positions(cfg);
     let unlisted: Vec<InstrumentId> = declared
         .iter()
         .map(|p| p.instrument.clone())

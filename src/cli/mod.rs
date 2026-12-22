@@ -5,6 +5,7 @@ pub mod error;
 pub mod history;
 mod orders;
 mod output;
+mod portfolio;
 mod quotes;
 mod record;
 mod report;
@@ -221,6 +222,12 @@ pub enum Command {
         /// Keep updating until Ctrl+C.
         #[arg(long)]
         stream: bool,
+        /// Show what your `[[lots]]` are worth and what they did today.
+        #[arg(long, conflicts_with_all = ["symbols", "stream"])]
+        portfolio: bool,
+        /// With `--portfolio`: the paper account instead of your `[[lots]]`.
+        #[arg(long, requires = "portfolio")]
+        paper: bool,
     },
     /// Print one short line of prices for a terminal status bar.
     #[command(after_help = "Example: stockwise statusbar --format tmux")]
@@ -228,9 +235,15 @@ pub enum Command {
         /// Status bar to format for (plain text when omitted).
         #[arg(long, value_enum)]
         format: Option<statusbar::StatusbarFormat>,
-        /// Show percent changes only, never a price.
+        /// Show percent changes only, never a price or an amount.
         #[arg(long)]
         pct_only: bool,
+        /// Show your `[[lots]]` as one total value and today's change.
+        #[arg(long)]
+        portfolio: bool,
+        /// With `--portfolio`: the paper account instead of your `[[lots]]`.
+        #[arg(long, requires = "portfolio")]
+        paper: bool,
     },
     /// Download, save and export price history kept on this computer.
     #[command(after_help = "Example: stockwise vault pull AAPL --from 2024-01-01")]
@@ -606,6 +619,14 @@ pub fn validate_order_preview(
     })
 }
 
+/// `--portfolio` is about the holdings, so a watch list would be silently ignored.
+fn reject_watch_list(cli: &Cli) -> Result<()> {
+    if cli.watch.is_some() {
+        bail_invalid!("`--portfolio` shows your holdings and cannot be combined with `-w`");
+    }
+    Ok(())
+}
+
 /// Dispatch the parsed CLI command.
 pub async fn dispatch(cli: &Cli) -> Result<()> {
     let format = cli.output_format();
@@ -658,7 +679,26 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 runtime::run_watch(&cfg, &effective_symbols, false, format).await
             }
         }
-        Some(Command::Watch { symbols, stream }) => {
+        Some(Command::Watch {
+            portfolio: true,
+            paper,
+            ..
+        }) => {
+            reject_watch_list(cli)?;
+            portfolio::run_watch(&cfg, *paper, format).await
+        }
+        Some(Command::Statusbar {
+            format: bar,
+            pct_only,
+            portfolio: true,
+            paper,
+        }) => {
+            reject_watch_list(cli)?;
+            statusbar::run_portfolio(&cfg, *paper, *bar, *pct_only, format).await
+        }
+        Some(Command::Watch {
+            symbols, stream, ..
+        }) => {
             let watch_list = if symbols.is_empty() {
                 resolve_symbols(&cfg, cli.watch.as_deref())?
             } else {
@@ -669,6 +709,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
         Some(Command::Statusbar {
             format: bar,
             pct_only,
+            ..
         }) => {
             let effective_symbols = resolve_symbols(&cfg, cli.watch.as_deref())?;
             statusbar::run_statusbar(&effective_symbols, *bar, *pct_only, format).await
