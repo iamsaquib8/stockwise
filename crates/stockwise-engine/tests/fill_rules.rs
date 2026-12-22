@@ -1054,3 +1054,21 @@ fn a_waiting_order_leaves_only_the_rest_of_the_book_to_the_next() {
         ["cancelled four"]
     );
 }
+
+#[test]
+fn an_order_placed_before_the_first_price_is_checked_when_it_fills() {
+    let mut risk = limits();
+    risk.max_order_notional = dec!(10000);
+    for (qty, want) in [
+        (90, "filled blind@100"),
+        (
+            900,
+            "rejected blind: order notional 90000 exceeds limit 10000",
+        ),
+    ] {
+        let mut b = broker(0, risk, true);
+        let blind = order("blind", Sell, qty, limit(dec!(1)), Gtc);
+        assert_eq!(send(&mut b, 1, blind), ["accepted blind"]);
+        assert_eq!(quote(&mut b, 2, 100), [want]);
+    }
+}

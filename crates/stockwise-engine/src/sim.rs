@@ -77,7 +77,8 @@ pub(crate) struct WaitingOrder {
     /// UTC day of the first price that could have filled it. A `Day` order ends with that day.
     pub(crate) first_day: Option<i64>,
     /// Whether the order size and position limits were applied when it was accepted. They are not
-    /// for an order that only reduces a position, so if it no longer does, its fill is checked.
+    /// for an order that only reduces a position, so if it no longer does, its fill is checked. The
+    /// same goes for an order placed before its instrument had a price to measure it at.
     pub(crate) limits_checked: bool,
 }
 
@@ -567,12 +568,13 @@ impl SimBroker {
             cost_model,
             eligible_ns: now_ns,
             first_day: None,
-            limits_checked: !only_reduces(
-                &self.ledger,
-                &order.instrument,
-                order.side.sign() * order.qty.as_decimal(),
-                order.side.sign() * working,
-            ),
+            limits_checked: reference.is_some()
+                && !only_reduces(
+                    &self.ledger,
+                    &order.instrument,
+                    order.side.sign() * order.qty.as_decimal(),
+                    order.side.sign() * working,
+                ),
             order,
         };
         let WaitingOrder { order, .. } = &waiting;
@@ -747,12 +749,14 @@ impl SimBroker {
             self.refuse_new(&amended, working, Some(index), &reason, out);
             return Ok(());
         }
-        let limits_checked = !only_reduces(
-            &self.ledger,
-            instrument,
-            amended.side.sign() * amended.qty.as_decimal(),
-            amended.side.sign() * working,
-        );
+        let priced = self.last_prices.contains_key(instrument);
+        let limits_checked = priced
+            && !only_reduces(
+                &self.ledger,
+                instrument,
+                amended.side.sign() * amended.qty.as_decimal(),
+                amended.side.sign() * working,
+            );
         let waiting = &mut self.waiting[index];
         waiting.order = amended;
         waiting.limits_checked = limits_checked;
