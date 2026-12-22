@@ -133,10 +133,10 @@ fn draw_status(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
 }
 
 fn draw_footer(frame: &mut Frame<'_>, area: Rect) {
-    let text = if area.width >= 118 {
-        " 1-4 Tabs  Tab Group  j/k Move  s Sort  o Order  ! Kill-Switch  r Refresh  q Quit  (Educational — see DISCLAIMER.md)"
+    let text = if area.width >= 128 {
+        " 1-4 Tabs  Tab Group  a Account  j/k Move  s Sort  o Order  ! Kill-Switch  r Refresh  q Quit  (Educational — see DISCLAIMER.md)"
     } else {
-        " 1-4 Tabs  Tab Group  j/k Move  s Sort  o Order  ! Halt  r Refresh  q Quit"
+        " 1-4 Tabs Tab Group a Account j/k Move s Sort o Order ! Halt r Refresh q Quit"
     };
     let footer = Paragraph::new(text).style(Style::default().fg(TEXT_MUTED).bg(BG_BAR));
     frame.render_widget(footer, area);
@@ -149,7 +149,11 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     let rows = state.sorted_rows();
 
     let mut first = vec![
-        Span::styled(" Group: ", Style::default().fg(TEXT_MUTED)),
+        Span::styled(
+            format!(" {}", state.account().label()),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" │ Group: ", Style::default().fg(TEXT_MUTED)),
         Span::styled(
             group_name,
             Style::default()
