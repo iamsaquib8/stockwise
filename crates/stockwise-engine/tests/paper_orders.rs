@@ -187,7 +187,7 @@ fn an_old_ledger_migrates_and_its_orders_fill_only_on_later_prices() {
     drop(old);
 
     let mut paper = db.open();
-    assert_eq!(user_version(&db.path()), 1);
+    assert_eq!(user_version(&db.path()), 2);
     // In the order they were placed. An unfilled Ioc order should never have been left open.
     assert_eq!(open_ids(&paper), ["z-first", "a-second"]);
     let orders = paper.open_orders().unwrap();
@@ -239,7 +239,7 @@ fn a_ledger_from_a_newer_version_is_refused_and_left_alone() {
     let db = TempDb::new("newer");
     drop(db.open());
     let raw = Connection::open(db.path()).unwrap();
-    raw.execute_batch("PRAGMA user_version = 2; DROP TABLE cash;")
+    raw.execute_batch("PRAGMA user_version = 3; DROP TABLE cash;")
         .unwrap();
     let Err(err) = PaperBackplane::open(&db.path()) else {
         panic!("a newer ledger was opened");
@@ -247,8 +247,8 @@ fn a_ledger_from_a_newer_version_is_refused_and_left_alone() {
     assert!(matches!(
         err,
         EngineError::NewerPaperLedger {
-            found: 2,
-            supported: 1
+            found: 3,
+            supported: 2
         }
     ));
     assert!(err.to_string().contains("update stockwise"), "{err}");
@@ -273,7 +273,7 @@ fn processes_opening_an_old_ledger_together_migrate_it_once() {
             s.spawn(|| db.open());
         }
     });
-    assert_eq!(user_version(&db.path()), 1);
+    assert_eq!(user_version(&db.path()), 2);
 }
 
 #[test]
@@ -498,4 +498,67 @@ fn shorts_are_allowed_until_they_are_turned_off() {
         send(&mut paper, &sell("s2"), dec!(100)),
         ExecutionEvent::Rejected { reason, .. } if reason == "short selling disabled"
     ));
+}
+
+#[test]
+fn whether_the_limits_were_applied_survives_a_restart() {
+    let db = TempDb::new("limits");
+    let aapl = "ALPACA:AAPL";
+    let mut small = risk();
+    small.max_order_notional = dec!(10000);
+    let free = CostModel::none();
+    let send = |paper: &mut PaperBackplane, o: &OrderIntent, price| {
+        paper
+            .execute_order(o, px(price), Currency::USD, &free, &small)
+            .unwrap()
+    };
+    let meet = |event: &MarketEvent| {
+        db.open()
+            .on_market(event, &small, &BTreeMap::new(), event.ts_ns())
+            .unwrap()
+    };
+    let mut paper = db.open();
+    funded(&mut paper);
+    for id in ["buy-1", "buy-2"] {
+        let buy = order(aapl, id, Buy, dec!(100), OrderType::Market, Ioc);
+        send(&mut paper, &buy, dec!(100));
+    }
+    let stop = |v| OrderType::Stop { trigger: px(v) };
+    let exit = order(aapl, "exit", Sell, dec!(200), stop(dec!(90)), Gtc);
+    assert!(matches!(
+        send(&mut paper, &exit, dec!(100)),
+        ExecutionEvent::Accepted { .. }
+    ));
+    let half = order(aapl, "half", Sell, dec!(100), OrderType::Market, Ioc);
+    send(&mut paper, &half, dec!(100));
+    drop(paper);
+
+    // Placed for 200 units, the exit finds only 100. All 200 would sell 17,800.
+    let events = meet(&tick(aapl, soon(), dec!(89)));
+    assert!(
+        matches!(&events[..], [ExecutionEvent::Filled(f), ExecutionEvent::Rejected { reason, .. }]
+            if f.fill_qty.as_decimal() == dec!(100) && reason.contains("order notional 17800")),
+        "{events:?}"
+    );
+    let mut paper = db.open();
+    assert!(paper.positions().unwrap().is_empty() && open_ids(&paper).is_empty());
+    let status: String = Connection::open(db.path())
+        .unwrap()
+        .query_row(
+            "SELECT status FROM orders WHERE client_order_id = 'exit'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "cancelled");
+
+    // An entry that passed the limits is not refused for a gap.
+    let entry = order(aapl, "entry", Buy, dec!(100), stop(dec!(100)), Gtc);
+    send(&mut paper, &entry, dec!(99));
+    drop(paper);
+    let events = meet(&tick(aapl, soon(), dec!(101)));
+    assert!(
+        matches!(&events[..], [ExecutionEvent::Filled(_)]),
+        "{events:?}"
+    );
 }

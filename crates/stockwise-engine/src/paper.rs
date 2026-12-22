@@ -55,7 +55,7 @@ CREATE TABLE IF NOT EXISTS fills (
 "#;
 
 /// Stored in the file as `PRAGMA user_version`. Files from before it was used have 0.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// `booked_ns` is the time a fill counts at for the daily loss limit. A fill from a bar is dated at
 /// the bar's open, but it becomes known, and is booked, at the close, which can be the next day.
@@ -71,6 +71,12 @@ ALTER TABLE fills ADD COLUMN booked_ns INTEGER;
 UPDATE orders SET status = 'cancelled'
 WHERE status IN ('open', 'accepted') AND tif IN ('"Ioc"', '"Fok"');
 PRAGMA user_version = 1;
+"#;
+
+/// Empty for orders from version 1, whose fills are then checked as if they had been exits.
+const MIGRATE_TO_V2_SQL: &str = r#"
+ALTER TABLE orders ADD COLUMN limits_checked INTEGER;
+PRAGMA user_version = 2;
 "#;
 
 fn schema_version(conn: &Connection) -> Result<i64, EngineError> {
@@ -90,8 +96,11 @@ fn prepare_schema(conn: &mut Connection) -> Result<(), EngineError> {
     if found < SCHEMA_VERSION {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Another process may have migrated the file while this one waited for the lock.
-        if schema_version(&tx)? < SCHEMA_VERSION {
-            tx.execute_batch(MIGRATE_TO_V1_SQL)?;
+        let found = schema_version(&tx)?;
+        for (version, sql) in [(1, MIGRATE_TO_V1_SQL), (2, MIGRATE_TO_V2_SQL)] {
+            if found < version {
+                tx.execute_batch(sql)?;
+            }
         }
         tx.commit()?;
     }
@@ -255,7 +264,7 @@ fn load_waiting_from_conn(
 ) -> Result<Vec<(WaitingOrder, bool)>, EngineError> {
     let mut stmt = conn.prepare(
         "SELECT client_order_id, venue_order_id, instrument, side, qty, order_type, tif, ts_ns,
-                currency, cost_model, eligible_ns, first_day
+                currency, cost_model, eligible_ns, first_day, limits_checked
          FROM orders
          WHERE status IN ('open', 'accepted')
          ORDER BY rowid ASC",
@@ -305,6 +314,7 @@ fn row_to_waiting(
         // The real time, not that of the event being handled: a past price must not fill it.
         eligible_ns: eligible_ns.unwrap_or_else(|| WallClock::new().now_ns()),
         first_day: row.get(11)?,
+        limits_checked: row.get::<_, Option<bool>>(12)?.unwrap_or(false),
     };
     Ok((waiting, incomplete))
 }
@@ -337,7 +347,7 @@ fn insert_order(
 fn update_waiting(conn: &Connection, waiting: &WaitingOrder) -> Result<(), EngineError> {
     conn.execute(
         "UPDATE orders SET qty = ?2, order_type = ?3, currency = ?4, cost_model = ?5,
-                eligible_ns = ?6, first_day = ?7
+                eligible_ns = ?6, first_day = ?7, limits_checked = ?8
          WHERE client_order_id = ?1",
         params![
             waiting.order.client_order_id,
@@ -347,6 +357,7 @@ fn update_waiting(conn: &Connection, waiting: &WaitingOrder) -> Result<(), Engin
             serde_json::to_string(&waiting.cost_model)?,
             waiting.eligible_ns,
             waiting.first_day,
+            waiting.limits_checked,
         ],
     )?;
     Ok(())
@@ -383,14 +394,20 @@ fn status_of(conn: &Connection, client_order_id: &str) -> Result<Option<String>,
     Ok(status)
 }
 
-/// Stored status of an order that has ended, from the last thing that happened to it.
+/// Stored status of an order that has ended, from the last thing that happened to it. One that
+/// traded in part before it was refused is stored as cancelled.
 fn final_status(events: &[ExecutionEvent], client_order_id: &str) -> &'static str {
-    let last = events
+    let mut own = events
         .iter()
-        .rfind(|e| e.client_order_id() == client_order_id);
-    match last {
+        .filter(|e| e.client_order_id() == client_order_id);
+    let first = own.next();
+    match own.next_back().or(first) {
         Some(ExecutionEvent::Filled(_)) => "filled",
-        Some(ExecutionEvent::Rejected { .. }) => "rejected",
+        Some(ExecutionEvent::Rejected { .. })
+            if !matches!(first, Some(ExecutionEvent::Filled(_))) =>
+        {
+            "rejected"
+        }
         _ => "cancelled",
     }
 }

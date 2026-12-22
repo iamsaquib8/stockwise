@@ -21,6 +21,24 @@ pub(crate) fn is_strictly_reducing(cur_qty: Decimal, projected_qty: Decimal) -> 
     }
 }
 
+/// Whether an order shrinks a position without passing zero, both as held and after the open orders
+/// on the same side (`same_side_signed_qty`) have filled.
+pub(crate) fn only_reduces(
+    ledger: &PortfolioLedger,
+    instrument: &InstrumentId,
+    signed_order: Decimal,
+    same_side_signed_qty: Decimal,
+) -> bool {
+    let held = ledger
+        .position(instrument)
+        .map_or(Decimal::ZERO, |p| p.net_qty());
+    let reduces = |from: Decimal| {
+        from.checked_add(signed_order)
+            .is_some_and(|to| is_strictly_reducing(from, to))
+    };
+    reduces(held) && held.checked_add(same_side_signed_qty).is_some_and(reduces)
+}
+
 fn total_daily_pnl(
     ledger: &PortfolioLedger,
     currency: Currency,
@@ -165,14 +183,7 @@ impl RiskGate {
         if notional <= limit {
             return Ok(());
         }
-        let held = ledger
-            .position(instrument)
-            .map_or(Decimal::ZERO, |p| p.net_qty());
-        let reduces = |from: Decimal| {
-            from.checked_add(signed_order)
-                .is_some_and(|to| is_strictly_reducing(from, to))
-        };
-        if reduces(held) && held.checked_add(same_side_signed_qty).is_some_and(reduces) {
+        if only_reduces(ledger, instrument, signed_order, same_side_signed_qty) {
             return Ok(());
         }
         Err(RiskRejectReason::OrderNotionalExceeded { notional, limit })
