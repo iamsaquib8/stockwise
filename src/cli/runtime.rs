@@ -1116,6 +1116,7 @@ fn desk_state(cfg: &WorkspaceConfig, symbols: &[String]) -> Result<stockwise_tui
 
     let mut state = stockwise_tui::DeskState::new(groups, cfg.currency, cfg.refresh_ms);
     state.kill_switch_armed = cfg.risk.kill_switch_armed;
+    state.risk_limits = Some(cfg.risk);
     state.declared_positions = declared;
     state.holdings_group = holdings_group;
     Ok(state)

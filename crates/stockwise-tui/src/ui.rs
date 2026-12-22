@@ -8,7 +8,7 @@ use rust_decimal::prelude::ToPrimitive;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use stockwise_engine::{EmaState, RsiState, SmaState};
-use stockwise_types::{Bar, BookLevel, OrderBookL2, Price, Side};
+use stockwise_types::{Bar, BookLevel, OrderBookL2, Price, RiskLimits, Side};
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
@@ -972,6 +972,7 @@ fn draw_execution_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(6),
+            Constraint::Length(u16::from(state.risk_limits.is_some())),
             Constraint::Percentage(35),
             Constraint::Min(0),
         ])
@@ -1012,12 +1013,16 @@ fn draw_execution_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
         );
     frame.render_widget(cash_table, top[0]);
 
+    if let Some(limits) = &state.risk_limits {
+        frame.render_widget(limits_line(limits, vertical[1].width), vertical[1]);
+    }
+
     let risk_lines = if state.kill_switch_armed {
         vec![
             Line::from(vec![
-                Span::styled("Kill-Switch: ", Style::default().fg(TEXT_MUTED)),
+                Span::styled("Trading: ", Style::default().fg(TEXT_MUTED)),
                 Span::styled(
-                    "ARMED — HALTED",
+                    "halted by you (!)",
                     Style::default().fg(DOWN).add_modifier(Modifier::BOLD),
                 ),
             ]),
@@ -1027,15 +1032,15 @@ fn draw_execution_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
             )),
             Line::from(vec![
                 Span::styled("Mode: ", Style::default().fg(TEXT_MUTED)),
-                Span::styled("PAPER ONLY  (! to disarm)", Style::default().fg(WARN)),
+                Span::styled("PAPER ONLY  (! to allow)", Style::default().fg(WARN)),
             ]),
         ]
     } else {
         vec![
             Line::from(vec![
-                Span::styled("Kill-Switch: ", Style::default().fg(TEXT_MUTED)),
+                Span::styled("Trading: ", Style::default().fg(TEXT_MUTED)),
                 Span::styled(
-                    "DISARMED (ACTIVE)",
+                    "allowed",
                     Style::default().fg(UP).add_modifier(Modifier::BOLD),
                 ),
             ]),
@@ -1105,7 +1110,7 @@ fn draw_execution_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
         col("REALIZED", 10, 1, false),
         col("U.PNL", 10, 4, false),
     ];
-    let avail = vertical[1].width.saturating_sub(2);
+    let avail = vertical[2].width.saturating_sub(2);
     let (header, rows, widths) = fit_table(&pos_columns, pos_cells, avail);
     let pos_table = Table::new(rows, widths)
         .header(header.style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)))
@@ -1115,11 +1120,11 @@ fn draw_execution_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
                 .border_style(Style::default().fg(BORDER_MUTED))
                 .title(" Open Paper Positions "),
         );
-    frame.render_widget(pos_table, vertical[1]);
+    frame.render_widget(pos_table, vertical[2]);
     if state.paper_positions.is_empty() {
         draw_empty_note(
             frame,
-            vertical[1],
+            vertical[2],
             "No open paper positions. Press o to place a paper order.",
         );
     }
@@ -1164,7 +1169,7 @@ fn draw_execution_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
         col("QTY", 7, 5, false),
         col("FEE", 11, 2, false),
     ];
-    let avail = vertical[2].width.saturating_sub(2);
+    let avail = vertical[3].width.saturating_sub(2);
     let (header, rows, widths) = fit_table(&fill_columns, fill_cells, avail);
     let fills_table = Table::new(rows, widths)
         .header(header.style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)))
@@ -1174,10 +1179,51 @@ fn draw_execution_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
                 .border_style(Style::default().fg(BORDER_MUTED))
                 .title(" Recent Paper Fills "),
         );
-    frame.render_widget(fills_table, vertical[2]);
+    frame.render_widget(fills_table, vertical[3]);
     if state.recent_fills.is_empty() {
-        draw_empty_note(frame, vertical[2], "No paper fills yet.");
+        draw_empty_note(frame, vertical[3], "No paper fills yet.");
     }
+}
+
+/// The three limits of the risk gate on one line.
+fn limits_line(limits: &RiskLimits, width: u16) -> Paragraph<'static> {
+    let draw = |short: bool| {
+        let amount = |value: Decimal| {
+            let full = fmt_qty(value);
+            if short {
+                fit::number(&full, value, 7)
+            } else {
+                full
+            }
+        };
+        let text = |text: String| vec![Span::raw(text)];
+        vec![
+            (
+                3,
+                text(format!(
+                    " Limits: order {}",
+                    amount(limits.max_order_notional)
+                )),
+            ),
+            (
+                2,
+                text(format!(
+                    " · position {}%",
+                    amount(limits.max_position_weight_pct)
+                )),
+            ),
+            (
+                1,
+                text(format!(" · day loss {}", amount(limits.max_daily_loss))),
+            ),
+        ]
+    };
+    let full: usize = draw(false)
+        .iter()
+        .flat_map(|(_, spans)| spans)
+        .map(|s| s.content.chars().count())
+        .sum();
+    Paragraph::new(fit::line(draw(full > usize::from(width)), width))
 }
 
 /// Say why a table is empty, under its header and as wide as the table.
@@ -1463,6 +1509,12 @@ mod tests {
             })
             .collect();
         state.status_line = "Filled 987654 RELIANCE.NS at 130000.55".into();
+        state.risk_limits = Some(RiskLimits {
+            max_order_notional: dec!(123456789),
+            max_position_weight_pct: dec!(25),
+            max_daily_loss: dec!(98765432),
+            kill_switch_armed: false,
+        });
         state
     }
 
@@ -1506,6 +1558,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_exec_tab_says_whether_trading_is_allowed_and_within_what() {
+        let mut state = large_losses();
+        state.set_tab(DeskTab::Execution);
+        let screen = render_text(&state, 80, 24);
+        assert!(screen.contains("Trading: allowed"), "{screen}");
+        let limits = "order 123456789 · position 25% · day loss 98765432";
+        assert!(screen.contains(limits), "{screen}");
+        state.kill_switch_armed = true;
+        let screen = render_text(&state, 80, 24);
+        assert!(screen.contains("Trading: halted by you (!)"), "{screen}");
     }
 
     #[test]

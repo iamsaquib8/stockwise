@@ -8,8 +8,8 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::BTreeMap;
 use std::str::FromStr;
 use stockwise_types::{
-    Bar, Currency, Fill, InstrumentId, Money, OrderBookL2, Position, Price, SessionState, Side,
-    Tick,
+    Bar, Currency, Fill, InstrumentId, Money, OrderBookL2, Position, Price, RiskLimits,
+    SessionState, Side, Tick,
 };
 use stockwise_venues::{SymbolState, SymbolStatus, route_venue};
 
@@ -408,6 +408,8 @@ pub struct DeskState {
     pub refresh_ms: u64,
     /// Emergency kill-switch status (`true` renders prominent red `HALTED` banner).
     pub kill_switch_armed: bool,
+    /// The limits the risk gate holds orders to, to be shown.
+    pub risk_limits: Option<RiskLimits>,
     /// Short status/feedback message displayed in the header and execution panel.
     pub status_line: String,
     /// Last successful refresh timestamp label (e.g. `"14:23:05Z"`).
@@ -457,6 +459,7 @@ impl DeskState {
             currency,
             refresh_ms,
             kill_switch_armed: false,
+            risk_limits: None,
             status_line: String::new(),
             last_updated: None,
             unlisted: Vec::new(),
