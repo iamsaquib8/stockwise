@@ -65,7 +65,7 @@
     },
     {
       "name": "run_backtest",
-      "description": "Run a deterministic historical ReplayBackplane simulation over local .swv vault bars. Outputs describe historical samples only — not forecasts or financial advice."
+      "description": "Run a deterministic historical ReplayBackplane simulation over local .swv vault bars. Compares the result with buy and hold, and with the market index (^GSPC or ^NSEI) if its bars were pulled too, and says why orders were refused or never placed. Outputs describe historical samples only — not forecasts or financial advice."
     },
     {
       "name": "get_paper_positions",
