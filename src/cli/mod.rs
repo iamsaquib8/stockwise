@@ -696,7 +696,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             }
             VenueCommand::Login { venue } => {
                 ensure_known_venue(venue)?;
-                runtime::run_venue_login(venue)
+                runtime::run_venue_login(venue, format)
             }
             VenueCommand::Test { venue } => {
                 ensure_known_venue(venue)?;

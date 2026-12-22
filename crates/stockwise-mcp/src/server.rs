@@ -1146,6 +1146,10 @@ async fn tool_preview_order(ctx: &McpContext, args: &Map<String, Value>) -> Resu
         Err(reason) => (false, Some(reason.to_string())),
     };
 
+    let costs = CostModel::for_instrument(&instrument)
+        .estimate_order(side, effective_px, qty, currency, limit.is_none())
+        .ok_or_else(|| "cannot estimate the order's cost: quantity out of range".to_string())?;
+
     Ok(json!({
         "paper_only": true,
         "dry_run": true,
@@ -1157,13 +1161,7 @@ async fn tool_preview_order(ctx: &McpContext, args: &Map<String, Value>) -> Resu
         "order_type": order_type,
         "reference_price": ref_price.as_decimal().to_string(),
         "estimated_notional": notional.to_string(),
-        "costs": CostModel::for_instrument(&instrument).estimate_order(
-            side,
-            effective_px,
-            qty,
-            currency,
-            limit.is_none(),
-        ),
+        "costs": costs,
         "currency": currency.code(),
         "disclaimer": DISCLAIMER,
     }))
