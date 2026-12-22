@@ -1,81 +1,57 @@
-# AGENTS.md — Master AI Instructions for StockWise
+# Guide for coding agents
 
-> Applicable to: **OpenAI Codex**, **ChatGPT**, **GitHub Copilot**, **DeepSeek**, **Moonshot / Kimi**, and any agentic coding harness.
+StockWise is a local trading engine in Rust 1.97 (edition 2024): a market-data vault, a strategy
+engine, paper trading, a terminal desk and an MCP server in one binary. It replaced an older
+finance and tax app in December 2026. If an issue or an old file mentions tax, funds, IPOs or
+"actions", that code is gone.
 
----
+Trust the source, then `README.md`, `ROADMAP.md` and the
+[design spec](docs/superpowers/specs/2026-12-17-stockwise-algo-engine-design.md).
 
-## 1. Identity & Operating Context
+## Layout
 
-You are working on **StockWise** — an institutional-grade, local-first financial terminal, quantitative backtest engine, multi-currency portfolio tracker, and AI terminal platform built in **100% pure Rust 1.97**.
+- `src/`: the CLI. `cli/mod.rs` defines the commands, `cli/runtime.rs` runs them.
+- `crates/stockwise-types`: money, instruments, orders, positions, risk limits.
+- `crates/stockwise-bus`: clock and event replay.
+- `crates/stockwise-vault`: `.swv` segments and the SQLite catalog.
+- `crates/stockwise-venues`: quote feeds, broker connectors, OS keyring.
+- `crates/stockwise-engine`: indicators, strategies, costs, risk gate, replay, paper, live.
+- `crates/stockwise-tui`: the terminal desk.
+- `crates/stockwise-mcp`: MCP server and `connect`.
 
-The codebase includes:
-- Command-line interface (`src/main.rs`, `src/commands/`)
-- Interactive Terminal UI (`src/tui/`)
-- Model Context Protocol server (`src/mcp.rs`, `src/tools/`)
-- Background live data worker & OS service (`src/worker.rs`)
-- Multi-currency portfolio accounting & tax engines (`src/portfolio.rs`, `src/tax.rs`)
-- Rule-based actions (`src/action.rs`)
+Commands: `tui`, `watch`, `statusbar`, `vault`, `backtest`, `run`, `order`, `venue`, `mcp`
+(`connect` registers it). Details are in [docs/commands.md](docs/commands.md).
 
----
+## Build and test
 
-## 2. Core Engineering Standards
-
-### 2.1 Pure Rust 1.97 Strictness
-- **Zero Python Runtime Dependencies**: Never add Python scripts or runtimes to user-facing or inference paths.
-- **Error Handling**: Use `anyhow::Result` with detailed `.with_context(|| ...)` in application CLIs; use explicit typed error enums (`thiserror`) in reusable library modules.
-- **Concurrency**: Use `tokio` for async I/O and network operations; use `rayon` for CPU-bound universe backtests, factor calculations, and Monte Carlo simulations.
-- **Serialization**: Every analytical command must support `--json` and `--csv` serialization with stable schemas.
-
-### 2.2 Financial Arithmetic & Precision
-- **Never use standard floating-point arithmetic for currency or cash balances**:
-  - Use `rust_decimal::Decimal` or integer minor units (`i64` cents/pence/paise) for cash balances, tax calculations, and broker transactions.
-  - When calculating ratios (XIRR, TTWROR, Sharpe, volatility), use `f64` with explicit clamping (`clamp()`) and `Option<f64>` for missing or warmup periods.
-- **Penny Conservation**: In splits, RSU workday apportionments, and tax allocations, use integer remainder distribution so that $\sum \text{parts} \equiv \text{total}$ down to the exact minor unit.
-
----
-
-## 3. Recommendations Policy
-
-StockWise ships rule-based actions by default: BUY / WATCH / AVOID for a stock not held, ADD / HOLD / TRIM / EXIT for a holding, and NO CALL when the data is too thin.
-
-- **One source**: Actions are rule-based and deterministic, computed only by `src/action.rs`. No other module, prompt or tool decides an action.
-- **Always complete**: Every action carries its reasons (at most 3), a confidence level, an invalidation price (BUY, ADD, HOLD, TRIM), a review date and the disclaimer.
-- **No guessing**: NO CALL when data coverage is below 60%.
-- **Published rules**: The rules live in `docs/methodology.md` ("Actions"). Any rule or threshold change bumps `METHODOLOGY` in `src/action.rs`.
-- **AI explains, never decides**: The `ask`/`ai` layer, MCP hosts and coding agents explain the computed action. They never invent, upgrade or change one, and never invent price levels (entry, stop, target, invalidation).
-- **Disclaimer**: Rule-based educational signals. StockWise is not a SEBI-registered investment adviser or research analyst. Losses are possible. See `DISCLAIMER.md`.
-- **Tests**: Output that can show an action is checked with `crate::action::testing::assert_action_well_formed`.
-- If a user asks *"Should I buy NVDA?"*, run the engine and present its action with its reasons, invalidation price, review date and disclaimer:
-  ```bash
-  stockwise verdict NVDA -m us
-  stockwise portfolio review
-  ```
-
----
-
-## 4. Architecture & Module Structure
-
-| Component | Responsibility & Path |
-| :--- | :--- |
-| CLI entry point & clap definitions | `src/main.rs` |
-| Command handlers | `src/commands/*.rs` |
-| Rule-based actions | `src/action.rs` |
-| 6-pillar score, picks | `src/verdict.rs`, `src/picks.rs` |
-| Data sources & coverage | `src/provenance.rs`, `src/providers/` |
-| Broker connections | `src/brokers/` |
-| Portfolio, lots & accounting | `src/portfolio.rs` |
-| Tax calculations | `src/tax.rs` |
-| MCP server & tools | `src/mcp.rs`, `src/mcp/`, `src/tools/` |
-| Terminal UI | `src/tui/` |
-| Local SQLite cache & background worker | `src/db.rs`, `src/worker.rs` |
-
----
-
-## 5. Verification Commands
-
-Before concluding any work, always verify formatting, lints, and tests:
 ```bash
 cargo +stable fmt --all -- --check
-cargo +stable clippy --all-targets --all-features -- -D warnings
-cargo +stable test
+cargo +stable clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo +stable test --workspace --all-features --locked
+python3 scripts/changelog.py check
 ```
+
+Without `--workspace`, cargo skips the crates. To try the binary without touching your own data,
+run it with `HOME` set to a scratch directory.
+
+## Rules
+
+- **Money.** Prices, quantities, cash and fees use `rust_decimal::Decimal`. `f64` is only for
+  indicators, charts and ratios.
+- **Tests run offline.** No live venue, no real keyring. Use local mock servers.
+- **Errors.** `anyhow` with context in the binary, typed errors in crates. In the CLI use
+  `bail_invalid!` and `bail_rejected!` so `--json` codes stay right.
+- **Changelog.** Each user-visible change adds a fragment in `changelog.d/`
+  ([format](changelog.d/README.md)). Do not edit `CHANGELOG.md`.
+- **Docs.** Check every command and flag against `--help`. `tests/docs_commands.rs` fails on a
+  `stockwise` subcommand that does not exist.
+- **Secrets and data.** Keys live in the OS keyring and never in code, logs or fixtures. Do not
+  commit raw market data outside test fixtures.
+
+## Safety
+
+- Paper is the default. Live needs `--live --yes-live`, and `run --live` does not trade yet.
+- AI never places live orders. MCP has no live order tool; do not add one.
+- Never weaken the risk gate or a confirmation without the owner's decision.
+- Signals are educational output of rules the user chose. No tips, price targets or promised
+  returns. See [DISCLAIMER.md](DISCLAIMER.md).
