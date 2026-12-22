@@ -11,7 +11,7 @@ use tokio::task::JoinSet;
 
 /// How often exchange rates and previous closes are read again.
 const SLOW_POLL: Duration = Duration::from_secs(60);
-const CLOSE_RETRY: Duration = Duration::from_secs(10);
+const CLOSE_RETRY: Duration = Duration::from_secs(5);
 
 /// The feeds of the active group. Replacing or dropping it ends every task and socket.
 struct Running {

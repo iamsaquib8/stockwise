@@ -643,18 +643,18 @@ impl DeskState {
     pub fn order_quote(&self, instrument: &InstrumentId) -> Result<Price, String> {
         if !self.quoted_instruments().contains(instrument) {
             return Err(format!(
-                "No order placed: {instrument} is not in this list, so it has no live price. Add it to a group or open it with --watch."
+                "No order placed: {} is not in this list, so it has no price. Add it to a group or open it with --watch.",
+                instrument.symbol()
             ));
         }
         let row = self.rows().find(|row| row.instrument == *instrument);
         let current = |row: &&WatchRow| {
             row.error.is_none() && !row.stale && row.status != SymbolStatus::Connecting
         };
-        row.filter(current)
-            .and_then(|row| row.last)
-            .ok_or_else(|| {
-                format!("No order placed: there is no current price for {instrument}. Try again when one arrives.")
-            })
+        row.filter(current).and_then(|row| row.last).ok_or_else(|| {
+            let name = instrument.symbol();
+            format!("No order placed: no current price for {name}. Try again shortly.")
+        })
     }
 
     fn rows(&self) -> impl Iterator<Item = &WatchRow> {
@@ -785,6 +785,8 @@ impl DeskState {
         if self.order_ticket.is_some() {
             return self.handle_ticket_key(key);
         }
+        // What was said about the last key does not belong to this one.
+        self.status_line.clear();
 
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('Q') => {

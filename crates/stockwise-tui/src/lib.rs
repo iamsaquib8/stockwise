@@ -271,6 +271,31 @@ mod tests {
     }
 
     #[test]
+    fn nothing_a_new_user_needs_is_cut_off_at_80_columns() {
+        let ids = ["RELIANCE.NS", "AAPL"].map(|s| s.parse().unwrap()).to_vec();
+        let group = WatchGroupState::new("watch", ids, Currency::USD);
+        let mut state = DeskState::new(vec![group], Currency::USD, 1_000);
+        state.last_updated = Some("12:00:00Z".into());
+        let screen = render_text(&state, 80, 24);
+        for text in [
+            "12:00:00Z",
+            "RELIANCE.NS",
+            "loading",
+            "q Quit",
+            "waiting for the first",
+        ] {
+            assert!(screen.contains(text), "{text} is missing:\n{screen}");
+        }
+        state.set_tab(DeskTab::Execution);
+        let screen = render_text(&state, 80, 24);
+        assert!(
+            screen.contains("Press o to place a paper order."),
+            "{screen}"
+        );
+        assert!(screen.contains("No paper fills yet."), "{screen}");
+    }
+
+    #[test]
     fn keybindings_drive_tabs_groups_selection_sort_ticket_kill_switch_and_quit() {
         let mut state = sample_state();
 

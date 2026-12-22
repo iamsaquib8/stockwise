@@ -446,10 +446,7 @@ mod tests {
 
         assert_eq!(submit(&mut state, "NVDA"), 0);
         let screen = crate::render_text(&state, 80, 24);
-        assert!(
-            screen.contains("no current price for AUTO:NVDA"),
-            "{screen}"
-        );
+        assert!(screen.contains("no current price for NVDA"), "{screen}");
         assert_eq!(submit(&mut state, "MSFT"), 0);
         assert!(state.status_line.contains("not in this list"));
 

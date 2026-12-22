@@ -10,7 +10,7 @@ use stockwise_engine::{EmaState, RsiState, SmaState};
 use stockwise_types::{Bar, BookLevel, OrderBookL2, Price, Side};
 
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
@@ -86,7 +86,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
         spans.push(Span::raw(" "));
     }
 
-    spans.push(Span::styled("│ ", Style::default().fg(BORDER_MUTED)));
+    spans.push(Span::styled("│", Style::default().fg(BORDER_MUTED)));
 
     if state.kill_switch_armed {
         spans.push(Span::styled(
@@ -1013,14 +1013,7 @@ fn draw_execution_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
 
     let marks: BTreeMap<_, _> = state.marks_map();
     let pos_rows: Vec<Row<'_>> = if state.paper_positions.is_empty() {
-        vec![Row::new([
-            Cell::from("No open paper positions").style(Style::default().fg(TEXT_MUTED)),
-            Cell::from(""),
-            Cell::from(""),
-            Cell::from(""),
-            Cell::from(""),
-            Cell::from(""),
-        ])]
+        Vec::new()
     } else {
         state
             .paper_positions
@@ -1089,17 +1082,16 @@ fn draw_execution_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
             .title(" Open Paper Positions "),
     );
     frame.render_widget(pos_table, vertical[1]);
+    if state.paper_positions.is_empty() {
+        draw_empty_note(
+            frame,
+            vertical[1],
+            "No open paper positions. Press o to place a paper order.",
+        );
+    }
 
     let fill_rows: Vec<Row<'_>> = if state.recent_fills.is_empty() {
-        vec![Row::new([
-            Cell::from("No recent paper fills").style(Style::default().fg(TEXT_MUTED)),
-            Cell::from(""),
-            Cell::from(""),
-            Cell::from(""),
-            Cell::from(""),
-            Cell::from(""),
-            Cell::from(""),
-        ])]
+        Vec::new()
     } else {
         state
             .recent_fills
@@ -1158,6 +1150,19 @@ fn draw_execution_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
             .title(" Recent Paper Fills "),
     );
     frame.render_widget(fills_table, vertical[2]);
+    if state.recent_fills.is_empty() {
+        draw_empty_note(frame, vertical[2], "No paper fills yet.");
+    }
+}
+
+/// Say why a table is empty, under its header and as wide as the table.
+fn draw_empty_note(frame: &mut Frame<'_>, table: Rect, note: &str) {
+    let inner = table.inner(Margin::new(1, 1));
+    if inner.height > 1 {
+        let line = Rect::new(inner.x, inner.y + 1, inner.width, 1);
+        let note = Paragraph::new(note).style(Style::default().fg(TEXT_MUTED));
+        frame.render_widget(note, line);
+    }
 }
 
 fn draw_order_ticket_modal(
