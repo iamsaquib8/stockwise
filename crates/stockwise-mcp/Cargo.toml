@@ -16,6 +16,7 @@ stockwise-venues = { workspace = true }
 stockwise-engine = { workspace = true }
 anyhow = { workspace = true }
 axum = { workspace = true }
+reqwest = { workspace = true }
 rmcp = { workspace = true }
 rust_decimal = { workspace = true }
 rust_decimal_macros = { workspace = true }

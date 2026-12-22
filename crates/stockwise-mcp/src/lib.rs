@@ -2,6 +2,7 @@
 
 pub mod connect;
 mod cpcv;
+pub mod evals;
 mod resources;
 pub mod server;
 
