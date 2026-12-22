@@ -176,9 +176,16 @@ fn purposes_become_exact_ratios() {
     ] {
         assert_eq!(effects(text), want, "{text}");
     }
+    // Both at once: 1000 becomes 1000 / 3 / 2.
+    for text in ["BON 2:1/FVSPLIT RS2TORE1", "BONUS2:1/FVSPLIT2TO1"] {
+        let both = [factor(dec!(1), dec!(3)), factor(dec!(1), dec!(2))].concat();
+        assert_eq!(effects(text), both, "{text}");
+    }
     // Not a share bonus, no ratio, or cut inside the last number: never a guess.
     for text in [
         "BONUS NCRPS 4:1",
+        "SCH AGMT-BONUS DEBT1:1",
+        "RIGHT1:50PRTLYPD AND WRNT",
         "FACE VALUE SPLIT",
         "DIV-RS 12.50 / BONUS 1:10",
         "FV SPLT FRM RS 100 TO RS 1",

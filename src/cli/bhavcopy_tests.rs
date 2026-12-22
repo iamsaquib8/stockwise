@@ -16,6 +16,8 @@ struct Exchange {
     requests: Vec<String>,
     /// Answer this status to every request after so many.
     fail_after: Option<(usize, &'static str)>,
+    /// The bundle whose corporate-action list is empty.
+    empty_list: Option<&'static str>,
 }
 
 fn is_open(d: NaiveDate) -> bool {
@@ -126,6 +128,9 @@ async fn serve(exchange: Exchange) -> (BhavcopyClient, Arc<Mutex<Exchange>>) {
                 exchange.requests.push(path.clone());
                 match exchange.fail_after {
                     Some((n, status)) if exchange.requests.len() > n => (status, Vec::new()),
+                    _ if exchange.empty_list.is_some_and(|name| path.contains(name)) => {
+                        ("200 OK", zip("Bc.csv", ""))
+                    }
                     _ => match answer(&path) {
                         Some(body) => ("200 OK", body),
                         None => ("404 Not Found", b"<html>".to_vec()),
@@ -248,6 +253,29 @@ async fn a_month_with_a_format_switch_a_holiday_and_a_bonus() {
         .unwrap();
     assert_eq!(synced.bars, 18);
     assert_eq!(exchange.lock().unwrap().requests.len(), before);
+}
+
+#[tokio::test]
+async fn an_empty_action_list_is_replaced_by_the_one_before() {
+    let vault = TempVault::new("empty-list");
+    let (client, _) = serve(Exchange {
+        empty_list: Some("PR150724"),
+        ..Exchange::default()
+    })
+    .await;
+    sync_acme(&client, &vault.1, "2024-07-08", "2024-07-19")
+        .await
+        .unwrap();
+    let store = Store::new(&vault.1);
+    let actions = || stored_actions(&store, "ACME", day("2024-07-08"), day("2024-07-19"));
+    let (found, unlisted) = actions().unwrap();
+    assert_eq!((found.len(), unlisted.len()), (1, 0));
+    assert_eq!(found[0].ex_date, day(EX_DATE));
+    // With both gone, the user is told which day is not covered.
+    std::fs::remove_file(store.path(DayFile::NseActions, day("2024-07-12"))).unwrap();
+    let (found, unlisted) = actions().unwrap();
+    assert!(found.is_empty());
+    assert_eq!(unlisted, [day(EX_DATE)]);
 }
 
 #[tokio::test]

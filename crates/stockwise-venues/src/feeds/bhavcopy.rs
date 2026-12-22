@@ -604,9 +604,13 @@ fn effects(purpose: &str) -> Vec<ActionEffect> {
     let cut = |rest: &str| rest.is_empty() && text.len() >= PURPOSE_LEN;
     let unknown = || ActionEffect::Unknown(purpose.to_string());
     let mut found = Vec::new();
-    if let Some(at) = text.find("BONUS") {
+    let bonus = text.find("BON").map(|at| {
+        let after = &text[at + 3..];
+        after.strip_prefix("US").unwrap_or(after)
+    });
+    if let Some(after) = bonus.filter(|after| !after.starts_with('D')) {
         let ratio = || {
-            let (new, rest) = leading_number(&text[at + 5..])?;
+            let (new, rest) = leading_number(after)?;
             let (held, rest) = leading_number(rest.trim_start().strip_prefix(':')?)?;
             (!cut(rest)).then_some(ActionEffect::Factor {
                 num: held,
@@ -637,13 +641,13 @@ fn effects(purpose: &str) -> Vec<ActionEffect> {
     }
     if found.is_empty()
         && [
-            "RIGHTS",
+            "RIGHT",
             "RGHTS",
             "MERGER",
             "SCHEME",
             "ARRANGEMENT",
             "SPIN",
-            "CAPITAL RED",
+            "CAP RED",
             "REDUCTION",
         ]
         .iter()

@@ -20,6 +20,7 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 use stockwise_types::{Bar, InstrumentId, Price, private_fs};
 use stockwise_vault::{SegmentKind, Vault};
+use stockwise_venues::VenueError;
 use stockwise_venues::feeds::bhavcopy::{
     ActionEffect, BhavcopyClient, CorporateAction, DayFile, DayRow, ParsedDay, parse_actions,
     parse_day,
@@ -346,7 +347,17 @@ impl Pass<'_> {
         {
             return Ok(true);
         }
-        if let Some(body) = self.client.fetch(file, day).await? {
+        // NSE has published bundles with an empty list. Ask twice, in case the download was
+        // damaged, then go on without; the list of the session before stands in for it.
+        let mut answer = self.client.fetch(file, day).await;
+        if matches!(answer, Err(VenueError::Parse(_))) {
+            answer = self.client.fetch(file, day).await;
+        }
+        let list = match answer {
+            Err(VenueError::Parse(_)) => None,
+            answer => answer?,
+        };
+        if let Some(body) = list {
             self.store.write(&self.store.path(file, day), &body)?;
         } else if day + Days::new(7) > today_in_india() {
             return Ok(false);
@@ -564,24 +575,39 @@ async fn sync(
     Ok(report)
 }
 
-/// NSE's corporate actions for `symbol` that go ex after `first` and up to `last`, and how
-/// many sessions in between have no list.
+/// NSE's corporate actions for `symbol` that go ex after `first` and up to `last`, and the
+/// days on which one could have been missed for want of a list.
 fn stored_actions(
     store: &Store,
     symbol: &str,
     first: NaiveDate,
     last: NaiveDate,
-) -> Result<(Vec<CorporateAction>, usize)> {
+) -> Result<(Vec<CorporateAction>, Vec<NaiveDate>)> {
     let needle = format!(",{symbol},");
-    let mut actions = Vec::new();
+    let lists: BTreeSet<NaiveDate> = store.days(DayFile::NseActions)?.into_iter().collect();
+    let sessions = store.days(DayFile::NseShares)?;
+    let start = sessions.partition_point(|d| *d <= first);
     let mut before = first;
-    let listed = store.days(DayFile::NseActions)?;
-    for &day in listed.iter().filter(|d| **d > first && **d <= last) {
-        if let Stored::File(body) = store.read(DayFile::NseActions, day)?
+    let (mut actions, mut unlisted) = (Vec::new(), Vec::new());
+    for (at, &day) in sessions.iter().enumerate().skip(start) {
+        if day > last {
+            break;
+        }
+        // The list of the ex-date itself counts, because earlier ones may have been revised.
+        // Without one, the list of the session before already announces the day.
+        let list = [Some(day), at.checked_sub(1).map(|i| sessions[i])]
+            .into_iter()
+            .flatten()
+            .find(|d| lists.contains(d));
+        let Some(list) = list else {
+            unlisted.push(day);
+            before = day;
+            continue;
+        };
+        if let Stored::File(body) = store.read(DayFile::NseActions, list)?
             && String::from_utf8_lossy(&body).contains(&needle)
         {
-            // Only the list of the ex-date itself counts: earlier ones may have been
-            // revised. A day on which the market turned out to be closed goes to the next.
+            // An ex-date on which the market turned out to be closed goes to the next session.
             actions.extend(
                 parse_actions(&body)?
                     .into_iter()
@@ -590,12 +616,6 @@ fn stored_actions(
         }
         before = day;
     }
-    let listed: BTreeSet<NaiveDate> = listed.into_iter().collect();
-    let unlisted = store
-        .days(DayFile::NseShares)?
-        .into_iter()
-        .filter(|d| *d > first && *d <= last && !listed.contains(d))
-        .count();
     Ok((actions, unlisted))
 }
 
@@ -658,9 +678,10 @@ fn read_adjusted(
             let store = Store::new(vault);
             let unlisted;
             (actions, unlisted) = stored_actions(&store, &wanted.keys[0], first, last)?;
-            if unlisted > 0 {
+            if let Some(day) = unlisted.first() {
                 eprintln!(
-                    "warning: NSE has no corporate-action list for {unlisted} of the days; a split of {id} on one of them would not be applied"
+                    "warning: NSE has no corporate-action list for {} days, the first {day}; a split of {id} on one of them would not be applied",
+                    unlisted.len()
                 );
             }
             for action in &actions {
