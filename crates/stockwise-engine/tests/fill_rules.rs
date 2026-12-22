@@ -377,7 +377,14 @@ fn a_second_exit_is_not_reducing_while_the_first_one_waits() {
     let first = b.submit(&sell("first"), 2 * DAY_NS).unwrap();
     assert_eq!(short(&first), ["accepted first"]);
     let second = b.submit(&sell("second"), 2 * DAY_NS).unwrap();
-    assert_eq!(short(&second), ["rejected second: kill switch is armed"]);
+    assert_eq!(
+        short(&second),
+        [
+            "rejected second: kill switch is armed; waiting order first already covers this \
+          position, so cancel it first"
+        ]
+    );
+    assert_eq!(b.rejections()["kill switch is armed"], 1);
 }
 
 #[test]

@@ -624,3 +624,56 @@ fn a_missing_price_ends_one_shot_orders_and_keeps_a_stop_limit_triggered() {
     );
     assert_eq!(paper.open_orders().unwrap()[0].qty.as_decimal(), dec!(2));
 }
+
+#[test]
+fn a_day_order_that_is_over_does_not_block_a_real_exit() {
+    let db = TempDb::new("stale_day");
+    let mut paper = db.open();
+    funded(&mut paper);
+    let aapl = "ALPACA:AAPL";
+    let hold = order(aapl, "hold", Buy, dec!(10), OrderType::Market, Ioc);
+    send(&mut paper, &hold, dec!(100));
+    let mut armed = risk();
+    armed.kill_switch_armed = true;
+    let free = CostModel::none();
+    let mut exits = 0;
+    let mut exit_works = |paper: &mut PaperBackplane| {
+        exits += 1;
+        let id = format!("exit-{exits}");
+        let exit = order(aapl, &id, Sell, dec!(1), OrderType::Market, Ioc);
+        paper
+            .execute_order(&exit, px(dec!(100)), Currency::USD, &free, &armed)
+            .unwrap()
+    };
+    let raw = Connection::open(db.path()).unwrap();
+    let today = WallClock::new().now_ns() / DAY_NS;
+    for (id, days_ago, first_day, over) in [
+        ("seen-yesterday", 1, Some(today - 1), true),
+        ("seen-today", 1, Some(today), false),
+        // Never got a price: perhaps the market was closed, but not for two weeks.
+        ("long-weekend", 4, None, false),
+        ("forgotten", 14, None, true),
+    ] {
+        let waiting = order(aapl, id, Sell, dec!(10), limit(dec!(200)), Day);
+        send(&mut paper, &waiting, dec!(100));
+        raw.execute(
+            "UPDATE orders SET ts_ns = ?2, first_day = ?3 WHERE client_order_id = ?1",
+            rusqlite::params![id, (today - days_ago) * DAY_NS, first_day],
+        )
+        .unwrap();
+        match exit_works(&mut paper) {
+            ExecutionEvent::Filled(_) => assert!(over, "{id}"),
+            ExecutionEvent::Rejected { reason, .. } => assert!(
+                !over && reason.contains(&format!("waiting order {id} already covers")),
+                "{id}: {reason}"
+            ),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(open_ids(&paper).is_empty(), over, "{id}");
+        if !over {
+            paper.cancel_order(id).unwrap();
+        }
+    }
+    // Two of the four exits sold. The next waiting order has to fit what is left.
+    assert_eq!(paper.positions().unwrap()[0].net_qty(), dec!(8));
+}

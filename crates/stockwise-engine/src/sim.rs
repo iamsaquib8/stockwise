@@ -20,6 +20,9 @@ use stockwise_types::{
     RiskLimits, Side, TimeInForce,
 };
 
+/// No stock market stays closed for longer, holidays included.
+const LONGEST_CLOSURE_DAYS: i64 = 10;
+
 const NS_PER_UTC_DAY: i64 = 86_400 * 1_000_000_000;
 
 /// Some feeds end a bar one millisecond before the next one starts, others one nanosecond.
@@ -318,6 +321,20 @@ impl SimBroker {
         });
     }
 
+    /// End the `Day` orders that the date alone shows to be over, for an order sent without a
+    /// market event before it. `today` is the earliest day a coming price can be from.
+    ///
+    /// An order that never saw a price may still be waiting for the market to open, so it ends
+    /// only once no closure can explain that.
+    pub(crate) fn end_stale_day_orders(&mut self, today: i64) {
+        self.waiting.retain(|w| {
+            let last_day = w.first_day.unwrap_or_else(|| {
+                utc_day_index(w.order.placed_ns).saturating_add(LONGEST_CLOSURE_DAYS)
+            });
+            w.order.tif != TimeInForce::Day || last_day >= today
+        });
+    }
+
     /// Match a waiting order against `seen`. Returns whether it goes on waiting.
     ///
     /// The order size and position limits are applied when an order is placed, to the price it was
@@ -530,7 +547,7 @@ impl SimBroker {
             )
             .and_then(|()| self.check_working_weight(&order, working, currency))
         {
-            self.refuse(&id, &reason, out);
+            self.refuse_new(&order, working, None, &reason, out);
             return Ok(());
         }
         if !self.allow_short && self.opens_short(&order) {
@@ -591,7 +608,7 @@ impl SimBroker {
                         if let Err(reason) =
                             self.check_executable(&waiting, price, qty, working, now_ns)
                         {
-                            self.refuse(&id, &reason, out);
+                            self.refuse_new(&waiting.order, working, None, &reason, out);
                             return Ok(());
                         }
                         waiting.order.order_type = once_triggered(order_type);
@@ -722,7 +739,7 @@ impl SimBroker {
         if let Err(reason) =
             checked.and_then(|()| self.check_working_weight(&amended, working, currency))
         {
-            self.refuse(&id, &reason, out);
+            self.refuse_new(&amended, working, Some(index), &reason, out);
             return Ok(());
         }
         let limits_checked = !only_reduces(
@@ -839,6 +856,36 @@ impl SimBroker {
             });
         }
         Ok(())
+    }
+
+    /// Refuse a new or amended order. When it would have been an exit but for the orders already
+    /// waiting on its side, name the first of them, because it may be a forgotten one.
+    fn refuse_new(
+        &mut self,
+        order: &OpenOrder,
+        working: Decimal,
+        exclude: Option<usize>,
+        reason: &RiskRejectReason,
+        out: &mut Vec<ExecutionEvent>,
+    ) {
+        let sign = order.side.sign();
+        let reduces = |working: Decimal| {
+            let qty = sign * order.qty.as_decimal();
+            only_reduces(&self.ledger, &order.instrument, qty, sign * working)
+        };
+        let covering = self.waiting.iter().enumerate().find(|(i, w)| {
+            Some(*i) != exclude
+                && w.order.side == order.side
+                && w.order.instrument == order.instrument
+        });
+        let text = match covering {
+            Some((_, w)) if reduces(Decimal::ZERO) && !reduces(working) => format!(
+                "{reason}; waiting order {} already covers this position, so cancel it first",
+                w.order.client_order_id
+            ),
+            _ => reason.to_string(),
+        };
+        self.count_rejection(&order.client_order_id, text, reason.rule(), out);
     }
 
     fn refuse(&mut self, id: &str, reason: &RiskRejectReason, out: &mut Vec<ExecutionEvent>) {

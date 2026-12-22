@@ -659,6 +659,8 @@ impl PaperBackplane {
         }
         let mut last_prices = marks.clone();
         last_prices.insert(intent.instrument().clone(), reference_price);
+        // A finished bar can have opened the day before it closed, and so can the next to arrive.
+        let today = utc_day_index(now_ns) - i64::from(quote.is_none());
         let must_fill = quote.is_some() && cost_model.is_intraday();
         let operation = Operation {
             limits: risk,
@@ -671,6 +673,7 @@ impl PaperBackplane {
             now_ns,
         };
         let (mut events, _) = self.operate(operation, Some(intent), |sim| {
+            sim.end_stale_day_orders(today);
             let events = sim.submit(intent, now_ns)?;
             let waits = matches!(events[..], [ExecutionEvent::Accepted { .. }]);
             if must_fill && waits && matches!(intent, OrderIntent::Submit { .. }) {
