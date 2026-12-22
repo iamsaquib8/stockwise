@@ -16,7 +16,7 @@ pub mod strategy;
 pub mod toml_strategy;
 pub mod validation;
 
-pub use costs::{Brokerage, Charges, CostModel};
+pub use costs::{Brokerage, Charges, CostEstimate, CostModel};
 pub use error::{EngineError, RiskRejectReason};
 pub use indicators::{
     AtrState, BollingerBands, BollingerState, EmaState, MacdState, MacdValue, RsiState, SmaState,
@@ -32,10 +32,12 @@ pub use strategies::{BreakoutStrategy, RsiReversionStrategy, SmaCrossStrategy, e
 pub use strategy::{Strategy, StrategyContext};
 pub use toml_strategy::{
     StrategyKind, TomlStrategySpec, load_toml_strategy, parse_toml_strategy, resolve_strategy,
+    resolve_strategy_spec,
 };
 pub use validation::{
-    MAX_CPCV_SPLITS, MonteCarloSummary, PboResult, SplitRange, WalkForwardFold, WalkForwardReport,
-    cpcv_pbo, cpcv_pbo_purged, monte_carlo_bootstrap, run_walk_forward, walk_forward_splits,
+    CpcvReport, CpcvTrial, MAX_CPCV_SPLITS, MonteCarloSummary, PboResult, SplitRange,
+    WalkForwardFold, WalkForwardReport, cpcv_pbo, cpcv_pbo_purged, monte_carlo_bootstrap, run_cpcv,
+    run_walk_forward, walk_forward_splits,
 };
 
 /// Crate identifier used during workspace initialization checks.

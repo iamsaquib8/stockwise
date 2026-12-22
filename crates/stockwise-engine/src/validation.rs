@@ -2,14 +2,24 @@
 //! and deterministic bootstrap Monte Carlo stress testing.
 
 use crate::error::EngineError;
-use crate::replay::{ReplayConfig, ReplayResult, run_replay};
+use crate::replay::{
+    ReplayConfig, ReplayResult, TRADING_DAYS_PER_YEAR, return_moments, run_replay,
+};
+use crate::stats::deflated_sharpe;
 use crate::strategy::Strategy;
+use crate::toml_strategy::TomlStrategySpec;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use stockwise_types::MarketEvent;
 
 /// Maximum number of CPCV splits evaluated in a single call to bound combinatorial runtime.
 pub const MAX_CPCV_SPLITS: usize = 1_000;
+
+/// Contiguous time groups used by [`run_cpcv`] (`C(8, 4) = 70` splits).
+const CPCV_GROUPS: usize = 8;
+
+/// Fewest periods per group for [`run_cpcv`]; shorter groups give meaningless Sharpe ratios.
+const MIN_CPCV_GROUP_PERIODS: usize = 10;
 
 /// Single rolling train/test index split for walk-forward evaluation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -367,6 +377,130 @@ pub fn cpcv_pbo_purged(
     })
 }
 
+/// Result of one parameter set evaluated by [`run_cpcv`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CpcvTrial {
+    /// Effective parameters, e.g. `"fast=10 slow=30"`.
+    pub params: String,
+    /// Total return over the whole replay, warm-up included (percent).
+    pub total_return_pct: f64,
+    /// Annualised Sharpe ratio after the shared warm-up (`0.0` when the set never traded).
+    pub sharpe: f64,
+    /// Number of fills.
+    pub fills: usize,
+}
+
+/// CPCV report over a strategy's parameter neighbourhood.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CpcvReport {
+    /// Parameter sets tried; the requested strategy comes first.
+    pub trials: Vec<CpcvTrial>,
+    /// Parameters of the trial with the highest Sharpe ratio.
+    pub best_params: String,
+    /// Deflated Sharpe Ratio of the best trial, corrected for `trials.len()` attempts.
+    pub best_dsr: Option<f64>,
+    /// Periods evaluated after dropping the longest warm-up.
+    pub periods: usize,
+    /// Periods dropped from training before each test group.
+    pub purge: usize,
+    /// Periods dropped from training after each test group.
+    pub embargo: usize,
+    /// Probability of backtest overfitting across all splits.
+    pub pbo: PboResult,
+}
+
+/// Replay every parameter set around `spec` and cross-validate picking the best one.
+///
+/// Fails when there is too little history, or when fewer than two parameter sets traded: all
+/// trials would tie, and tied ranks read as certain overfitting.
+pub fn run_cpcv(
+    spec: &TomlStrategySpec,
+    events: &[MarketEvent],
+    cfg: &ReplayConfig,
+) -> Result<CpcvReport, EngineError> {
+    let specs = spec.parameter_neighbourhood();
+    let warmup = specs
+        .iter()
+        .map(TomlStrategySpec::warmup_bars)
+        .max()
+        .unwrap_or(0);
+
+    let mut trials = Vec::with_capacity(specs.len());
+    let mut moments = Vec::with_capacity(specs.len());
+    let mut returns = Vec::with_capacity(specs.len());
+    for variant in specs {
+        let params = variant.params_label();
+        let result = run_replay(variant.build()?.as_mut(), events, cfg)?;
+        let all = result.period_returns();
+        let needed = warmup + CPCV_GROUPS * MIN_CPCV_GROUP_PERIODS;
+        if all.len() < needed {
+            return Err(EngineError::InvalidParameter {
+                name: "cpcv",
+                detail: format!(
+                    "needs at least {needed} periods ({warmup} warm-up + {CPCV_GROUPS} groups of \
+                     {MIN_CPCV_GROUP_PERIODS}), got {}",
+                    all.len()
+                ),
+            });
+        }
+        let series = all[warmup..].to_vec();
+        let m = return_moments(&series);
+        trials.push(CpcvTrial {
+            params,
+            total_return_pct: result.total_return_pct,
+            sharpe: m.as_ref().map_or(0.0, |m| m.sharpe) * TRADING_DAYS_PER_YEAR.sqrt(),
+            fills: result.fills.len(),
+        });
+        moments.push(m);
+        returns.push(series);
+    }
+
+    let traded = trials.iter().filter(|t| t.fills > 0).count();
+    if traded < 2 {
+        return Err(EngineError::InvalidParameter {
+            name: "cpcv",
+            detail: format!(
+                "only {traded} of {} parameter sets traded, so there is nothing to compare; use \
+                 more history, or check that the risk limits allow the order size",
+                trials.len()
+            ),
+        });
+    }
+
+    let periods = returns[0].len();
+    // 1% of the sample either side of each test group.
+    let gap = periods.div_ceil(100);
+    let pbo = cpcv_pbo_purged(&returns, CPCV_GROUPS, gap, gap).ok_or_else(|| {
+        EngineError::InvalidParameter {
+            name: "cpcv",
+            detail: "return series could not be cross-validated".into(),
+        }
+    })?;
+
+    // Deflated Sharpe works on per-period ratios. A set that never traded still counts as a try.
+    let ratios: Vec<f64> = moments
+        .iter()
+        .map(|m| m.as_ref().map_or(0.0, |m| m.sharpe))
+        .collect();
+    let best = (1..ratios.len()).fold(0, |b, i| if ratios[i] > ratios[b] { i } else { b });
+    let mean = ratios.iter().sum::<f64>() / ratios.len() as f64;
+    let spread =
+        (ratios.iter().map(|s| (s - mean).powi(2)).sum::<f64>() / (ratios.len() - 1) as f64).sqrt();
+    let best_dsr = moments[best]
+        .as_ref()
+        .and_then(|m| deflated_sharpe(m.sharpe, spread, ratios.len(), periods, m.skew, m.kurt));
+
+    Ok(CpcvReport {
+        best_params: trials[best].params.clone(),
+        best_dsr,
+        periods,
+        purge: gap,
+        embargo: gap,
+        pbo,
+        trials,
+    })
+}
+
 /// Deterministic bootstrap Monte Carlo summary percentiles.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MonteCarloSummary {
@@ -475,6 +609,7 @@ mod tests {
     use super::*;
     use crate::costs::CostModel;
     use crate::strategies::SmaCrossStrategy;
+    use crate::toml_strategy::resolve_strategy_spec;
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
     use stockwise_types::{Bar, Currency, InstrumentId, Money, Price, Qty, RiskLimits};
@@ -560,6 +695,110 @@ mod tests {
         let flip_b: Vec<f64> = flip_a.iter().map(|x| -x).collect();
         let overfit = cpcv_pbo(&[flip_a, flip_b], 2).unwrap();
         assert_eq!(overfit.pbo, 1.0);
+    }
+
+    fn cpcv_cfg() -> ReplayConfig {
+        ReplayConfig {
+            initial_cash: Money::new(dec!(10000), Currency::USD),
+            cost_model: CostModel::us_zero(),
+            risk_limits: RiskLimits {
+                max_order_notional: dec!(25000),
+                max_position_weight_pct: dec!(100),
+                max_daily_loss: dec!(5000),
+                kill_switch_armed: false,
+            },
+            allow_short: false,
+        }
+    }
+
+    /// `n` daily bars per symbol, oscillating so moving averages keep crossing.
+    fn wavy_events(symbols: &[&str], n: i64) -> Vec<MarketEvent> {
+        const DAY_NS: i64 = 86_400_000_000_000;
+        (0..n)
+            .flat_map(|i| {
+                symbols.iter().enumerate().map(move |(k, sym)| {
+                    let wave = (i as f64 / 9.0 + k as f64).sin() * 12.0 + i as f64 * 0.05;
+                    let p = Decimal::from(100) + Decimal::from((wave * 100.0) as i64) / dec!(100);
+                    MarketEvent::Bar(Bar {
+                        instrument: sym.parse().unwrap(),
+                        open_ts_ns: i * DAY_NS,
+                        close_ts_ns: i * DAY_NS,
+                        open: Price::try_new(p).unwrap(),
+                        high: Price::try_new(p + dec!(1)).unwrap(),
+                        low: Price::try_new(p - dec!(1)).unwrap(),
+                        close: Price::try_new(p).unwrap(),
+                        volume: dec!(100),
+                    })
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn run_cpcv_reports_every_trial_and_counts_periods_not_events() {
+        let spec = resolve_strategy_spec("sma-cross", Qty::new(dec!(5))).unwrap();
+        let one = run_cpcv(&spec, &wavy_events(&["AAPL"], 300), &cpcv_cfg()).unwrap();
+        assert_eq!(one.trials.len(), spec.parameter_neighbourhood().len());
+        assert_eq!(one.trials[0].params, "fast=10 slow=30");
+        assert_eq!(one.pbo.n_splits, 70);
+        assert!((0.0..=1.0).contains(&one.pbo.pbo));
+        assert!((0.0..=1.0).contains(&one.best_dsr.unwrap()));
+        // 300 bars minus the longest warm-up (slow = 45).
+        assert_eq!(one.periods, 255);
+        assert_eq!((one.purge, one.embargo), (3, 3));
+        let top = one.trials.iter().map(|t| t.sharpe).fold(f64::MIN, f64::max);
+        let best = one.trials.iter().find(|t| t.params == one.best_params);
+        assert_eq!(best.unwrap().sharpe, top);
+
+        // Two symbols share timestamps, so the number of periods must not double.
+        let two = run_cpcv(&spec, &wavy_events(&["AAPL", "MSFT"], 300), &cpcv_cfg()).unwrap();
+        assert_eq!(two.periods, 255);
+    }
+
+    #[test]
+    fn headline_sharpe_of_two_symbols_uses_one_return_per_timestamp() {
+        let spec = resolve_strategy_spec("sma-cross", Qty::new(dec!(5))).unwrap();
+        let events = wavy_events(&["AAPL", "MSFT"], 300);
+        let r = run_replay(spec.build().unwrap().as_mut(), &events, &cpcv_cfg()).unwrap();
+        assert_eq!(r.equity_curve.len(), 600);
+        let returns = r.period_returns();
+        assert_eq!(returns.len(), 300);
+        let want = return_moments(&returns).unwrap().sharpe * TRADING_DAYS_PER_YEAR.sqrt();
+        assert_eq!(r.sharpe, Some(want));
+    }
+
+    #[test]
+    fn run_cpcv_deflates_the_best_sharpe_for_the_number_of_trials() {
+        let spec = resolve_strategy_spec("sma-cross", Qty::new(dec!(5))).unwrap();
+        let events = wavy_events(&["AAPL"], 300);
+        let report = run_cpcv(&spec, &events, &cpcv_cfg()).unwrap();
+        let best = spec
+            .parameter_neighbourhood()
+            .into_iter()
+            .find(|s| s.params_label() == report.best_params)
+            .unwrap();
+        let replay = run_replay(best.build().unwrap().as_mut(), &events, &cpcv_cfg()).unwrap();
+        let r = &replay.period_returns()[45..];
+        let m = return_moments(r).unwrap();
+        let undeflated =
+            crate::stats::probabilistic_sharpe(m.sharpe, 0.0, r.len(), m.skew, m.kurt).unwrap();
+        assert!(report.best_dsr.unwrap() < undeflated);
+    }
+
+    #[test]
+    fn run_cpcv_refuses_short_history_and_trials_that_never_trade() {
+        let spec = resolve_strategy_spec("sma-cross", Qty::new(dec!(5))).unwrap();
+        let short = run_cpcv(&spec, &wavy_events(&["AAPL"], 124), &cpcv_cfg());
+        assert!(matches!(
+            short,
+            Err(EngineError::InvalidParameter { name: "cpcv", .. })
+        ));
+
+        // Every order breaks the notional cap: all trials tie, which would read as PBO = 1.0.
+        let mut blocked = cpcv_cfg();
+        blocked.risk_limits.max_order_notional = dec!(1);
+        let err = run_cpcv(&spec, &wavy_events(&["AAPL"], 300), &blocked).unwrap_err();
+        assert!(err.to_string().contains("only 0 of"), "{err}");
     }
 
     #[test]

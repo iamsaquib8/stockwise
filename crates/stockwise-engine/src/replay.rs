@@ -20,7 +20,7 @@ use stockwise_types::{
     Price, Qty, RiskLimits, Side, TimeInForce,
 };
 
-const TRADING_DAYS_PER_YEAR: f64 = 252.0;
+pub(crate) const TRADING_DAYS_PER_YEAR: f64 = 252.0;
 
 /// Configuration for a deterministic historical replay simulation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1088,9 +1088,9 @@ pub fn run_replay(
         0.0
     };
 
-    let (max_drawdown_pct, period_returns) =
-        compute_drawdown_and_returns(cfg.initial_cash.amount, &equity_curve);
-    let (sharpe, sortino, psr, dsr) = compute_return_ratios(&period_returns);
+    let max_drawdown_pct = compute_max_drawdown(cfg.initial_cash.amount, &equity_curve);
+    let (sharpe, sortino, psr, dsr) =
+        compute_return_ratios(&period_returns(cfg.initial_cash.amount, &equity_curve));
 
     let win_rate = (trades > 0).then(|| (winning_trades as f64 / trades as f64).clamp(0.0, 1.0));
     let profit_factor = if gross_loss > Decimal::ZERO {
@@ -1121,62 +1121,106 @@ pub fn run_replay(
     })
 }
 
-fn compute_drawdown_and_returns(
-    initial_cash: Decimal,
-    equity_curve: &[(i64, Decimal)],
-) -> (f64, Vec<f64>) {
+/// One return per timestamp, starting from `initial_cash`. The equity curve has a point per event,
+/// so a multi-symbol replay repeats timestamps; only the last equity at each one counts.
+fn period_returns(initial_cash: Decimal, equity_curve: &[(i64, Decimal)]) -> Vec<f64> {
+    let mut prev = initial_cash;
+    equity_curve
+        .chunk_by(|a, b| a.0 == b.0)
+        .filter_map(<[_]>::last)
+        .map(|&(_, equity)| {
+            let r = (prev > Decimal::ZERO)
+                .then(|| equity.checked_sub(prev)?.checked_div(prev)?.to_f64())
+                .flatten()
+                .unwrap_or(0.0);
+            prev = equity;
+            r
+        })
+        .collect()
+}
+
+impl ReplayResult {
+    /// Portfolio return at each timestamp (not each event), starting from the initial cash.
+    #[must_use]
+    pub fn period_returns(&self) -> Vec<f64> {
+        period_returns(self.initial_cash.amount, &self.equity_curve)
+    }
+}
+
+fn compute_max_drawdown(initial_cash: Decimal, equity_curve: &[(i64, Decimal)]) -> f64 {
     let mut peak = initial_cash
         .to_f64()
         .filter(|v| v.is_finite())
         .unwrap_or(0.0)
         .max(0.0);
     let mut max_dd = 0.0_f64;
-    let mut returns = Vec::with_capacity(equity_curve.len());
-    let mut prev_dec: Option<Decimal> = Some(initial_cash);
-
     for &(_, eq_dec) in equity_curve {
         let eq = eq_dec.to_f64().unwrap_or(0.0);
         if !eq.is_finite() {
             continue;
         }
-        if eq > peak {
-            peak = eq;
-        }
+        peak = peak.max(eq);
         if peak > 0.0 {
-            let dd = ((peak - eq) / peak * 100.0).clamp(0.0, 100.0);
-            if dd > max_dd {
-                max_dd = dd;
-            }
+            max_dd = max_dd.max(((peak - eq) / peak * 100.0).clamp(0.0, 100.0));
         }
-        if let Some(p_dec) = prev_dec
-            && p_dec > Decimal::ZERO
-            && let Some(r) = eq_dec
-                .checked_sub(p_dec)
-                .and_then(|d| d.checked_div(p_dec))
-                .and_then(|v| v.to_f64())
-            && r.is_finite()
-        {
-            returns.push(r);
-        }
-        prev_dec = Some(eq_dec);
     }
-
-    (max_dd, returns)
+    max_dd
 }
 
-fn compute_return_ratios(returns: &[f64]) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
+/// Per-period (not annualised) moments of a return series.
+pub(crate) struct ReturnMoments {
+    pub(crate) mean: f64,
+    pub(crate) sharpe: f64,
+    pub(crate) skew: f64,
+    /// Raw Pearson kurtosis (normal = 3.0).
+    pub(crate) kurt: f64,
+}
+
+/// Moments of `returns`, or `None` when there are under two values or no variation.
+pub(crate) fn return_moments(returns: &[f64]) -> Option<ReturnMoments> {
     let n = returns.len();
     if n < 2 {
-        return (None, None, None, None);
+        return None;
     }
     let nf = n as f64;
     let mean = returns.iter().sum::<f64>() / nf;
     let var = returns.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (nf - 1.0);
     if !var.is_finite() || var <= 0.0 {
-        return (None, None, None, None);
+        return None;
     }
-    let std_dev = var.sqrt();
-    let per_period_sr = mean / std_dev;
+    let pop_std = (returns.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / nf).sqrt();
+    let (skew, kurt) = if pop_std > 0.0 && pop_std.is_finite() {
+        let standardised = |p: i32| {
+            returns
+                .iter()
+                .map(|r| ((r - mean) / pop_std).powi(p))
+                .sum::<f64>()
+                / nf
+        };
+        (standardised(3), standardised(4))
+    } else {
+        (0.0, 3.0)
+    };
+    Some(ReturnMoments {
+        mean,
+        sharpe: mean / var.sqrt(),
+        skew,
+        kurt,
+    })
+}
+
+fn compute_return_ratios(returns: &[f64]) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
+    let Some(ReturnMoments {
+        mean,
+        sharpe: per_period_sr,
+        skew,
+        kurt,
+    }) = return_moments(returns)
+    else {
+        return (None, None, None, None);
+    };
+    let n = returns.len();
+    let nf = n as f64;
     let sharpe = Some(per_period_sr * TRADING_DAYS_PER_YEAR.sqrt());
 
     let downside_var = returns
@@ -1189,24 +1233,6 @@ fn compute_return_ratios(returns: &[f64]) -> (Option<f64>, Option<f64>, Option<f
         / nf;
     let sortino = (downside_var.is_finite() && downside_var > 0.0)
         .then(|| (mean / downside_var.sqrt()) * TRADING_DAYS_PER_YEAR.sqrt());
-
-    // Skewness and raw Pearson kurtosis (normal = 3.0) for PSR / DSR.
-    let pop_std = (returns.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / nf).sqrt();
-    let (skew, kurt) = if pop_std > 0.0 && pop_std.is_finite() {
-        let m3 = returns
-            .iter()
-            .map(|r| ((r - mean) / pop_std).powi(3))
-            .sum::<f64>()
-            / nf;
-        let m4 = returns
-            .iter()
-            .map(|r| ((r - mean) / pop_std).powi(4))
-            .sum::<f64>()
-            / nf;
-        (m3, m4)
-    } else {
-        (0.0, 3.0)
-    };
 
     let psr = probabilistic_sharpe(per_period_sr, 0.0, n, skew, kurt);
     let dsr = deflated_sharpe(per_period_sr, 0.0, 1, n, skew, kurt);
@@ -1646,10 +1672,9 @@ mod tests {
 
         // Initial cash baseline included in drawdown and returns:
         // Start 100,000, drop immediately to 90,000 on bar 0 -> max_drawdown_pct = 10.0%, 2 returns.
-        let (dd, rets) = compute_drawdown_and_returns(
-            dec!(100000),
-            &[(1_000, dec!(90000)), (2_000, dec!(90000))],
-        );
+        let curve = [(1_000, dec!(90000)), (2_000, dec!(90000))];
+        let dd = compute_max_drawdown(dec!(100000), &curve);
+        let rets = period_returns(dec!(100000), &curve);
         assert!((dd - 10.0).abs() < 1e-9);
         assert_eq!(rets.len(), 2);
         assert!((rets[0] - (-0.1)).abs() < 1e-9);

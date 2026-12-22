@@ -2,6 +2,7 @@
 //! `stockwise-engine` into the 9-command StockWise CLI.
 
 use crate::cli::config::WorkspaceConfig;
+use crate::cli::error::{bail_invalid, bail_rejected};
 use crate::cli::{OutputFormat, VaultCommand, csv_escape};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -16,9 +17,10 @@ use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use stockwise_bus::{Clock, EventEnvelope, EventPriority, MonotonicSeq, WallClock};
 use stockwise_engine::{
-    CostModel, EngineError, LiveBackplane, LiveConfirmation, LiveOrderRouter, MonteCarloSummary,
-    PaperBackplane, ReplayConfig, ReplayResult, StrategyContext, WalkForwardReport,
-    monte_carlo_bootstrap, resolve_strategy, run_replay, run_walk_forward,
+    CostModel, CpcvReport, EngineError, LiveBackplane, LiveConfirmation, LiveOrderRouter,
+    MonteCarloSummary, PaperBackplane, ReplayConfig, ReplayResult, StrategyContext,
+    WalkForwardReport, monte_carlo_bootstrap, resolve_strategy, resolve_strategy_spec, run_cpcv,
+    run_replay, run_walk_forward,
 };
 use stockwise_types::{
     Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Position,
@@ -55,6 +57,8 @@ pub struct BacktestOutput {
     pub walk_forward: Option<WalkForwardReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub monte_carlo: Option<MonteCarloSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpcv: Option<CpcvReport>,
 }
 
 /// Bridge any `stockwise_venues::ExecutionVenue` into `stockwise_engine::LiveOrderRouter`.
@@ -173,7 +177,7 @@ fn resolution_to_segment_kind(resolution: &str) -> Result<SegmentKind> {
     match resolution.trim().to_ascii_lowercase().as_str() {
         "1m" => Ok(SegmentKind::Bars1m),
         "1d" | "d" => Ok(SegmentKind::Bars1d),
-        other => bail!("unsupported vault bar resolution `{other}`: expected `1m` or `1d`"),
+        other => bail_invalid!("unsupported vault bar resolution `{other}`: expected `1m` or `1d`"),
     }
 }
 
@@ -251,6 +255,7 @@ pub async fn run_watch(
     loop {
         let mut rows = Vec::with_capacity(ids.len());
         let mut errors = Vec::new();
+        let mut first_error = None;
         for id in &ids {
             match router.fetch_quote(id).await {
                 Ok(tick) => {
@@ -266,16 +271,27 @@ pub async fn run_watch(
                         ts_ns: tick.ts_ns,
                     });
                 }
-                Err(err) => errors.push(format!("{id}: {err}")),
+                Err(err) => {
+                    errors.push(format!("{id}: {err}"));
+                    first_error.get_or_insert(err);
+                }
             }
         }
-        emit_quotes(format, &rows, &errors, first_csv_batch)?;
+        // When everything failed, the returned error carries the reasons.
+        let all_failed = !stream && rows.is_empty();
+        let warnings: &[String] = if all_failed { &[] } else { &errors };
+        emit_quotes(format, &rows, warnings, first_csv_batch)?;
         first_csv_batch = false;
         if !stream {
-            if rows.is_empty() && !errors.is_empty() {
-                bail!("all quotes failed: {}", errors.join("; "));
-            }
-            return Ok(());
+            return match first_error {
+                Some(err) if all_failed && errors.len() == 1 => {
+                    Err(err).with_context(|| format!("quote failed for {}", ids[0]))
+                }
+                Some(err) if all_failed => {
+                    Err(err).with_context(|| format!("all quotes failed: {}", errors.join("; ")))
+                }
+                _ => Ok(()),
+            };
         }
         tokio::select! {
             _ = tokio::signal::ctrl_c() => return Ok(()),
@@ -328,10 +344,10 @@ fn emit_quotes(
                     r.spread.as_deref().unwrap_or("-")
                 );
             }
-            for e in errors {
-                eprintln!("warning: {e}");
-            }
         }
+    }
+    for e in errors {
+        eprintln!("warning: {e}");
     }
     Ok(())
 }
@@ -506,7 +522,9 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
         } => {
             let fmt_norm = export_fmt.trim().to_ascii_lowercase();
             if !matches!(fmt_norm.as_str(), "csv" | "json") {
-                bail!("unsupported vault export format `{export_fmt}`: expected `csv` or `json`");
+                bail_invalid!(
+                    "unsupported vault export format `{export_fmt}`: expected `csv` or `json`"
+                );
             }
             let id: InstrumentId = symbol
                 .parse()
@@ -609,11 +627,6 @@ pub async fn run_backtest(
     monte_carlo: Option<u32>,
     format: OutputFormat,
 ) -> Result<()> {
-    if cpcv {
-        bail!(
-            "`--cpcv` requires a multi-trial parameter sweep (Phase 5 optimizer); run without `--cpcv` or use `--walkforward` / `--monte-carlo`"
-        );
-    }
     let list = default_backtest_symbols_or_fallback(symbols);
     let raw_ids = parse_ids(&list)?;
     // Deduplicate instruments while preserving first-seen order.
@@ -628,7 +641,7 @@ pub async fn run_backtest(
         let model = cost_model_for(id);
         let ccy = id.infer_currency(cfg.currency);
         if model.name != base_cost_model.name || ccy != base_currency {
-            bail!(
+            bail_invalid!(
                 "cannot mix instruments with different currencies or cost models in one replay (`{}` uses `{}`/{}, `{}` uses `{}`/{}); run separate backtests per market",
                 ids[0],
                 base_cost_model.name,
@@ -701,21 +714,19 @@ pub async fn run_backtest(
     };
 
     let mc = monte_carlo.and_then(|iters| {
-        let rets: Vec<f64> = result
-            .equity_curve
-            .windows(2)
-            .filter_map(|w| {
-                let prev = w[0].1;
-                if prev <= Decimal::ZERO {
-                    return None;
-                }
-                let diff = w[1].1.checked_sub(prev)?;
-                let ratio = diff.checked_div(prev)?;
-                ratio.to_string().parse::<f64>().ok()
-            })
-            .collect();
-        monte_carlo_bootstrap(&rets, iters as usize, 42)
+        let rets = result.period_returns();
+        monte_carlo_bootstrap(rets.get(1..)?, iters as usize, 42)
     });
+
+    let cv = if cpcv {
+        let spec = resolve_strategy_spec(strategy_spec, default_qty)?;
+        Some(
+            run_cpcv(&spec, &events, &replay_cfg)
+                .with_context(|| format!("cross-validation failed for `{strategy_spec}`"))?,
+        )
+    } else {
+        None
+    };
 
     let dedup_symbols: Vec<String> = ids.iter().map(ToString::to_string).collect();
     let report = BacktestOutput {
@@ -724,16 +735,17 @@ pub async fn run_backtest(
         result,
         walk_forward: wf,
         monte_carlo: mc,
+        cpcv: cv,
     };
 
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
         OutputFormat::Csv => {
             println!(
-                "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct"
+                "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr"
             );
             println!(
-                "{},{},{},{},{:.4},{:.4},{},{},{},{},{},{},{},{},{}",
+                "{},{},{},{},{:.4},{:.4},{},{},{},{},{},{},{},{},{},{}",
                 csv_escape(&report.symbol),
                 csv_escape(&report.result.strategy),
                 report.bars,
@@ -777,6 +789,17 @@ pub async fn run_backtest(
                     .as_ref()
                     .map(|m| format!("{:.4}", m.return_p95_pct))
                     .unwrap_or_default(),
+                report.cpcv.as_ref().map_or_else(
+                    || ",,,,".to_string(),
+                    |c| format!(
+                        "{},{:.4},{:.4},{},{}",
+                        c.trials.len(),
+                        c.pbo.pbo,
+                        c.pbo.median_oos_sharpe,
+                        csv_escape(&c.best_params),
+                        c.best_dsr.map(|v| format!("{v:.4}")).unwrap_or_default()
+                    )
+                ),
             );
         }
         OutputFormat::Human => {
@@ -817,6 +840,44 @@ pub async fn run_backtest(
                     m.iterations, m.return_p5_pct, m.return_p50_pct, m.return_p95_pct
                 );
             }
+            if let Some(c) = &report.cpcv {
+                println!(
+                    "  CPCV         : {} parameter sets | {} splits over {} periods (purge {}, embargo {})",
+                    c.trials.len(),
+                    c.pbo.n_splits,
+                    c.periods,
+                    c.purge,
+                    c.embargo
+                );
+                println!(
+                    "    Overfit probability : {:.0}% (above 50%, the best in-sample settings usually trail the median out of sample)",
+                    c.pbo.pbo * 100.0
+                );
+                println!(
+                    "    Out-of-sample Sharpe: {:.2} (median across splits)",
+                    c.pbo.median_oos_sharpe
+                );
+                println!(
+                    "    Best settings       : {}{}",
+                    c.best_params,
+                    c.best_dsr
+                        .map(|v| format!(" (deflated Sharpe probability {v:.2})"))
+                        .unwrap_or_default()
+                );
+                println!(
+                    "    {:<38} {:>9} {:>8} {:>6}",
+                    "SETTINGS", "RETURN", "SHARPE*", "FILLS"
+                );
+                for t in &c.trials {
+                    println!(
+                        "    {:<38} {:>8.2}% {:>8.2} {:>6}",
+                        t.params, t.total_return_pct, t.sharpe, t.fills
+                    );
+                }
+                println!(
+                    "    * Leaves out the indicators' warm-up, so it can differ from the Sharpe above"
+                );
+            }
             println!("  Note         : Rule-based educational simulation. See DISCLAIMER.md.");
         }
     }
@@ -839,7 +900,7 @@ pub async fn run_paper_order(
     let qty_dec = Decimal::from_str(qty_raw.trim())
         .with_context(|| format!("invalid decimal quantity `{qty_raw}`"))?;
     if qty_dec <= Decimal::ZERO {
-        bail!("order quantity must be strictly positive, got {qty_dec}");
+        bail_invalid!("order quantity must be strictly positive, got {qty_dec}");
     }
     let order_type = match limit_raw {
         Some(raw) => {
@@ -863,13 +924,20 @@ pub async fn run_paper_order(
                     .last
             }
         };
-        let preview = crate::cli::validate_order_preview(
+        let mut preview = crate::cli::validate_order_preview(
             cfg,
             if side == Side::Buy { "buy" } else { "sell" },
             symbol_raw,
             qty_raw,
             Some(&preview_price.to_string()),
         )?;
+        preview.costs = cost_model_for(&id).estimate_order(
+            side,
+            preview_price,
+            Qty::new(qty_dec),
+            id.infer_currency(cfg.currency),
+            matches!(order_type, OrderType::Market),
+        );
         return crate::cli::emit_order_preview(format, &preview);
     }
 
@@ -911,7 +979,7 @@ pub async fn run_paper_order(
         reason,
     } = event
     {
-        bail!("order {client_order_id} rejected: {reason}");
+        bail_rejected!("order {client_order_id} rejected: {reason}");
     }
     Ok(())
 }
@@ -925,7 +993,7 @@ pub fn run_paper_cancel(cfg: &WorkspaceConfig, order_id: &str, format: OutputFor
         reason,
     } = event
     {
-        bail!("cancel {client_order_id} rejected: {reason}");
+        bail_rejected!("cancel {client_order_id} rejected: {reason}");
     }
     Ok(())
 }
@@ -1088,7 +1156,7 @@ pub async fn run_live_or_paper(
 
     if live {
         if !yes_live {
-            bail!("live run blocked: pass `--yes-live` to confirm live execution intent");
+            bail_rejected!("live run blocked: pass `--yes-live` to confirm live execution intent");
         }
         let kr = OsKeyring;
         let venue = open_execution_venue("alpaca", &kr, false)
@@ -1215,7 +1283,7 @@ pub fn run_venue_login(venue_id: &str) -> Result<()> {
         .context("failed reading credentials from stdin")?;
     let trimmed = buf.trim();
     if trimmed.is_empty() {
-        bail!("no credentials provided on stdin");
+        bail_invalid!("no credentials provided on stdin");
     }
     serde_json::from_str::<serde_json::Value>(trimmed).context("credentials must be valid JSON")?;
     // Validate venue-specific credential schema offline before overwriting OS keyring.
@@ -1345,6 +1413,6 @@ pub async fn run_mcp(cfg: &WorkspaceConfig, transport: &str, port: Option<u16>) 
     match transport {
         "stdio" => stockwise_mcp::serve_stdio(ctx).await,
         "http" => stockwise_mcp::serve_http(ctx, port.unwrap_or(8787)).await,
-        other => bail!("unsupported MCP transport `{other}`: expected `stdio` or `http`"),
+        other => bail_invalid!("unsupported MCP transport `{other}`: expected `stdio` or `http`"),
     }
 }

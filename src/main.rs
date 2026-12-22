@@ -2,8 +2,8 @@
 
 mod cli;
 
-use anyhow::Result;
 use clap::Parser;
+use std::process::ExitCode;
 
 /// Linked workspace crates compiled into the `stockwise` binary.
 pub const LINKED_CRATES: [&str; 7] = [
@@ -17,10 +17,28 @@ pub const LINKED_CRATES: [&str; 7] = [
 ];
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> ExitCode {
     let _ = LINKED_CRATES;
-    let args = cli::Cli::parse();
-    cli::dispatch(&args).await
+    let args = match cli::Cli::try_parse() {
+        Ok(args) => args,
+        // `--help` and `--version` also arrive here; only real errors use stderr.
+        Err(err) if err.use_stderr() && std::env::args_os().any(|a| a == "--json") => {
+            eprintln!("{}", cli::error::json_usage_error(&err));
+            return ExitCode::from(2);
+        }
+        Err(err) => err.exit(),
+    };
+    match cli::dispatch(&args).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            if args.json {
+                eprintln!("{}", cli::error::json_error(&err));
+            } else {
+                eprintln!("Error: {err:?}");
+            }
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]

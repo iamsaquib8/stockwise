@@ -19,6 +19,10 @@ pub enum VenueError {
     #[error("http error: {0}")]
     Http(String),
 
+    /// Venue answered HTTP 404: the symbol, order or endpoint does not exist.
+    #[error("not found: {0}")]
+    NotFound(String),
+
     /// Response payload failed structural or numeric parsing.
     #[error("parse error: {0}")]
     Parse(String),
