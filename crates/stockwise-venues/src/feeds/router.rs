@@ -75,12 +75,10 @@ pub fn ensure_bookable(
         (Err(reason), _) => Err(VenueError::Unsupported(format!(
             "quote currency of `{instrument}` is not known, so it cannot be booked: {reason} (an existing position can still be closed)"
         ))),
-        (Ok(Some(quoted)), Some(p)) if p.currency != quoted => {
-            Err(VenueError::Unsupported(format!(
-                "`{instrument}` is held in {} but its quote currency is {quoted}; close that position before adding to it",
-                p.currency
-            )))
-        }
+        (Ok(quoted), Some(p)) if p.currency != quoted => Err(VenueError::Unsupported(format!(
+            "`{instrument}` is held in {} but its quote currency is {quoted}; close that position before adding to it",
+            p.currency
+        ))),
         _ => Ok(()),
     }
 }

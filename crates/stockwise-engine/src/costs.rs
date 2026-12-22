@@ -218,7 +218,7 @@ impl CostModel {
             Self::crypto_bps(dec!(10))
         } else if instrument.is_indian_market() {
             Self::in_delivery()
-        } else if instrument.quote_currency() == Ok(None) {
+        } else if instrument.is_us_listing() {
             Self::us_zero()
         } else {
             Self::generic_bps()
@@ -774,7 +774,14 @@ mod tests {
     #[test]
     fn other_exchanges_are_not_priced_as_free() {
         let model = |sym: &str| CostModel::for_instrument(&sym.parse().unwrap());
-        for sym in ["SAP.DE", "HKEX:700", "TSX:RCI.B", "VWRL.L", "GC=F"] {
+        for sym in [
+            "SAP.DE",
+            "HKEX:700",
+            "TSX:RCI.B",
+            "TSX:DLR.U",
+            "VWRL.L",
+            "GC=F",
+        ] {
             assert_eq!(model(sym).name, "generic-bps", "{sym}");
         }
         assert_eq!(

@@ -55,11 +55,11 @@ impl InstrumentId {
             .any(|prefix| self.symbol().starts_with(prefix))
     }
 
-    /// Quote currency named by the symbol, or `fallback` for US tickers and for symbols whose
-    /// currency is not known; [`Self::quote_currency`] tells those two apart.
+    /// Quote currency named by the symbol, or `fallback` when it does not settle one (see
+    /// [`Self::quote_currency`]).
     #[must_use]
     pub fn infer_currency(&self, fallback: Currency) -> Currency {
-        self.quote_currency().ok().flatten().unwrap_or(fallback)
+        self.quote_currency().unwrap_or(fallback)
     }
 
     fn validate_segment(segment: &str, raw: &str) -> Result<(), TypesError> {
@@ -316,6 +316,6 @@ mod tests {
         );
         let bare: InstrumentId = "AAPL".parse().unwrap();
         assert!(!bare.is_indian_market());
-        assert_eq!(bare.infer_currency(Currency::USD), Currency::USD);
+        assert_eq!(bare.infer_currency(Currency::INR), Currency::USD);
     }
 }

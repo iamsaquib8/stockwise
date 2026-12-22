@@ -16,6 +16,8 @@ const HUNDREDTHS: &str = "this exchange quotes prices in hundredths of its curre
 const CLASS: &str = "this kind of listing can be in more than one currency on its exchange";
 const UNKNOWN: &str = "the symbol does not say which market it is quoted on";
 
+const US_INDICES: &[&str] = &["^GSPC", "^DJI", "^IXIC", "^NDX", "^RUT", "^VIX"];
+
 /// An exchange: the prefixes accepted for it, its Yahoo suffix, and its currency or the
 /// reason the symbol cannot tell.
 type Exchange = (
@@ -163,38 +165,34 @@ fn is_us_ticker(symbol: &str) -> bool {
 }
 
 impl InstrumentId {
-    /// Quote currency of this instrument, following the ticker the keyless feeds request:
-    /// - `Ok(Some(currency))`: the symbol settles it.
-    /// - `Ok(None)`: a US ticker or index, booked in the caller's default currency.
-    /// - `Err(reason)`: the symbol cannot settle it, so it must not be booked.
-    pub fn quote_currency(&self) -> Result<Option<Currency>, &'static str> {
-        self.quote_code()?
-            .map(|code| code.parse().map_err(|_| UNKNOWN))
-            .transpose()
+    /// Quote currency of this instrument, following the ticker the keyless feeds request, or
+    /// the reason the symbol cannot settle it, in which case it must not be booked.
+    pub fn quote_currency(&self) -> Result<Currency, &'static str> {
+        self.quote_code()?.parse().map_err(|_| UNKNOWN)
     }
 
-    fn quote_code(&self) -> Result<Option<&'static str>, &'static str> {
+    fn quote_code(&self) -> Result<&'static str, &'static str> {
         let symbol = self.symbol();
         if symbol.contains('=') {
             return Err("futures and exchange rates are priced per contract, some in cents");
         }
         if symbol.starts_with('^') {
             return match symbol {
-                _ if self.is_indian_index() => Ok(Some("INR")),
-                "^GSPC" | "^DJI" | "^IXIC" | "^NDX" | "^RUT" | "^VIX" => Ok(None),
+                _ if self.is_indian_index() => Ok("INR"),
+                _ if US_INDICES.contains(&symbol) => Ok("USD"),
                 _ => Err("this index is not one whose currency is known"),
             };
         }
         match self.venue() {
-            "BINANCE" => return binance_quote(symbol).map(Some).ok_or(UNKNOWN),
-            "COINBASE" => return coinbase_quote(symbol).map(Some).ok_or(UNKNOWN),
+            "BINANCE" => return binance_quote(symbol).ok_or(UNKNOWN),
+            "COINBASE" => return coinbase_quote(symbol).ok_or(UNKNOWN),
             _ => {}
         }
         if let Some(suffix) = exchange_suffix(self.venue()) {
             if matches!(suffix, "NS" | "BO") {
                 // The feed takes a dotted ticker here as it is, whatever its exchange.
                 return match symbol.rsplit_once('.') {
-                    None | Some((_, "NS" | "BO")) => Ok(Some("INR")),
+                    None | Some((_, "NS" | "BO")) => Ok("INR"),
                     Some(_) => Err("the prefix and the ticker name different exchanges"),
                 };
             }
@@ -204,28 +202,37 @@ impl InstrumentId {
                 .unwrap_or(symbol)
                 .trim_end_matches('.')
                 .replace('.', "-");
-            return listing_currency(suffix, &local)
-                .unwrap_or(Err(UNKNOWN))
-                .map(Some);
+            return listing_currency(suffix, &local).unwrap_or(Err(UNKNOWN));
         }
         if symbol.ends_with("USDT") {
-            return Ok(Some("USDT"));
+            return Ok("USDT");
         }
         if symbol.ends_with("-USD") {
-            return Ok(Some("USD"));
+            return Ok("USD");
         }
         if let Some((local, suffix)) = symbol.rsplit_once('.')
             && let Some(currency) = listing_currency(suffix, local)
         {
-            return currency.map(Some);
+            return currency;
         }
         if let Some(quote) = yahoo_pair_quote(symbol) {
-            return Ok(Some(quote));
+            return Ok(quote);
         }
         if is_us_ticker(symbol) {
-            return Ok(None);
+            return Ok("USD");
         }
         Err(UNKNOWN)
+    }
+
+    /// Whether this is a US share, fund or index (`AAPL`, `NYSE:BRK.B`, `^GSPC`), as opposed
+    /// to something else quoted in US dollars.
+    #[must_use]
+    pub fn is_us_listing(&self) -> bool {
+        US_INDICES.contains(&self.symbol())
+            || (is_us_ticker(self.symbol())
+                && exchange_suffix(self.venue()).is_none()
+                && !self.is_crypto_pair()
+                && self.quote_code() == Ok("USD"))
     }
 
     /// Whether this is a crypto pair (`BINANCE:BTCUSDT`, `BTC-USD`, `BTC-EUR`).
@@ -324,12 +331,12 @@ mod tests {
                 .chain([format!("{local}.{suffix}")]);
             for raw in raws {
                 let got = id(&raw).quote_currency();
-                let want = want.map(|c| Some(c.parse::<Currency>().unwrap()));
+                let want = want.map(|c| c.parse::<Currency>().unwrap());
                 assert_eq!(got.ok(), want, "{raw}");
             }
         }
         // Scales come from the currency table, so amounts round correctly.
-        let yen = id("TYO:7203").quote_currency().unwrap().unwrap();
+        let yen = id("TYO:7203").quote_currency().unwrap();
         assert_eq!(yen.minor_scale(), 0);
     }
 
@@ -358,13 +365,13 @@ mod tests {
             ("NSE:VWRL.L", None),
             ("NSE:FOO.B", None),
         ] {
-            let got = id(raw).quote_currency().ok().flatten();
+            let got = id(raw).quote_currency().ok();
             assert_eq!(got.as_ref().map(Currency::code), want, "{raw}");
         }
     }
 
     #[test]
-    fn us_tickers_keep_the_default_and_other_shapes_are_unknown() {
+    fn us_listings_are_in_dollars_and_other_shapes_are_unknown() {
         for raw in [
             "AAPL",
             "F",
@@ -379,8 +386,20 @@ mod tests {
             "^GSPC",
             "^VIX",
         ] {
-            assert_eq!(id(raw).quote_currency(), Ok(None), "{raw}");
-            assert_eq!(id(raw).infer_currency(Currency::EUR), Currency::EUR);
+            assert_eq!(id(raw).quote_currency(), Ok(Currency::USD), "{raw}");
+            assert_eq!(id(raw).infer_currency(Currency::INR), Currency::USD);
+            assert!(id(raw).is_us_listing(), "{raw}");
+        }
+        // Quoted in dollars, or shaped like a US ticker, but not US listings.
+        for raw in [
+            "BTC-USD",
+            "TSX:DLR.U",
+            "900901.SS",
+            "SAP.DE",
+            "NSE:INFY",
+            "LON:VOD",
+        ] {
+            assert!(!id(raw).is_us_listing(), "{raw}");
         }
         for raw in [
             "GC=F",
@@ -397,6 +416,7 @@ mod tests {
             "AAPL260116C00200000",
         ] {
             assert!(id(raw).quote_currency().is_err(), "{raw}");
+            assert_eq!(id(raw).infer_currency(Currency::INR), Currency::INR);
         }
     }
 
@@ -427,7 +447,7 @@ mod tests {
             ("ETH-BTC", Some("BTC")),
             ("BTC-XYZ", None),
         ] {
-            let got = id(raw).quote_currency().ok().flatten();
+            let got = id(raw).quote_currency().ok();
             assert_eq!(got.as_ref().map(Currency::code), want, "{raw}");
         }
         for raw in ["BTC-EUR", "BINANCE:ETHBTC", "BTC-USD"] {
