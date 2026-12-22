@@ -4,7 +4,7 @@
   "name": "StockWise",
   "image": "mcr.microsoft.com/devcontainers/rust:1-bookworm",
   "postCreateCommand": "cargo install --path . --locked",
-  "postAttachCommand": "echo 'Try: stockwise watch AAPL BINANCE:BTCUSDT · stockwise backtest sma-cross --symbols AAPL · stockwise order buy AAPL 1 --dry-run'",
+  "postAttachCommand": "echo 'Try: stockwise watch AAPL RELIANCE.NS · stockwise backtest sma-cross --symbols AAPL · stockwise order buy AAPL 1 --dry-run'",
   "customizations": {
     "vscode": {
       "extensions": ["rust-lang.rust-analyzer", "tamasfe.even-better-toml"]
