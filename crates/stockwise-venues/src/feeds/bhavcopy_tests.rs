@@ -228,3 +228,11 @@ fn a_split_is_never_missed_over_the_way_its_date_is_written() {
     let err = parse_actions(list("soon").as_bytes()).unwrap_err();
     assert!(err.to_string().contains("ACME"), "{err}");
 }
+#[test]
+fn tmp_real() {
+    let z =
+        std::fs::read("/private/tmp/claude-502/s/509208882763/scratchpad/pr/161226.zip").unwrap();
+    let b = unzip(&z, |n| n.to_ascii_lowercase().starts_with("bc"));
+    println!("UNZIP {:?}", b.as_ref().map(Vec::len));
+    println!("PARSE {:?}", parse_actions(&b.unwrap()));
+}

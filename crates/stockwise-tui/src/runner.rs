@@ -651,7 +651,7 @@ mod tests {
         // Also while another group is on screen.
         state.groups.clear();
         let nvda: InstrumentId = "NVDA".parse().unwrap();
-        assert_eq!(state.quoted_instruments(), [nvda.clone()]);
+        assert_eq!(state.quoted_instruments(), std::slice::from_ref(&nvda));
 
         let tick = |price| Tick {
             instrument: nvda.clone(),
