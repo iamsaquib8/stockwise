@@ -26,7 +26,9 @@
 //! ```
 
 use crate::feeds::route_venue;
-use crate::feeds::stream::{BINANCE_WS_URL, COINBASE_WS_URL, QuoteStream, RECONNECT, TickSink};
+use crate::feeds::stream::{
+    BINANCE_WS_URL, COINBASE_WS_URL, QuoteStream, RECONNECT, Sink, StreamEvent,
+};
 use crate::traits::{MarketFeed, ReconnectPolicy, VenueError};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -118,6 +120,12 @@ pub struct SymbolState {
     pub outages: u64,
     /// Total time spent failing.
     pub outage: Duration,
+    /// Why the socket is down, while it is; polls carry on meanwhile.
+    pub stream_error: Option<String>,
+    /// Times the socket went down or could not be opened. Failed retries are not counted again.
+    pub stream_drops: u64,
+    /// Total time the socket was down, so streamed ticks may be missing.
+    pub stream_down: Duration,
 }
 
 /// Values that make a tick new. The time is kept only where it is the venue's own.
@@ -136,6 +144,10 @@ struct Entry {
     dropped: u64,
     outages: u64,
     outage: Duration,
+    down_since: Option<Instant>,
+    stream_error: Option<String>,
+    stream_drops: u64,
+    stream_down: Duration,
 }
 
 impl Entry {
@@ -156,6 +168,33 @@ struct Hub {
 impl Hub {
     fn lock(&self) -> MutexGuard<'_, BTreeMap<InstrumentId, Entry>> {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn on_stream(&self, event: StreamEvent) {
+        match event {
+            StreamEvent::Tick(tick, venue_time) => self.deliver(tick, venue_time, None),
+            StreamEvent::Up(id) => self.socket(&id, None),
+            StreamEvent::Down(id, error) => self.socket(&id, Some(error)),
+        }
+    }
+
+    fn socket(&self, instrument: &InstrumentId, error: Option<String>) {
+        let mut entries = self.lock();
+        let Some(entry) = entries.get_mut(instrument) else {
+            return;
+        };
+        if self.stopped.load(Ordering::Relaxed) {
+            return;
+        }
+        if error.is_some() {
+            if entry.down_since.is_none() {
+                entry.down_since = Some(Instant::now());
+                entry.stream_drops += 1;
+            }
+        } else if let Some(since) = entry.down_since.take() {
+            entry.stream_down += since.elapsed();
+        }
+        entry.stream_error = error;
     }
 
     /// Record a tick and put it on the channel unless nothing changed. `polled_at` is when
@@ -210,7 +249,7 @@ impl Hub {
         let Some(entry) = entries.get_mut(instrument) else {
             return;
         };
-        if entry.streamed_at.is_some_and(|at| at >= began) {
+        if self.stopped.load(Ordering::Relaxed) || entry.streamed_at.is_some_and(|at| at >= began) {
             return;
         }
         if entry.failing_since.is_none() {
@@ -285,9 +324,9 @@ impl LiveFeed {
                     .collect(),
             ),
         });
-        let sink: TickSink = {
+        let sink: Sink = {
             let hub = Arc::clone(&hub);
-            Arc::new(move |tick, venue_time| hub.deliver(tick, venue_time, None))
+            Arc::new(move |event| hub.on_stream(event))
         };
         let ids: Vec<InstrumentId> = unique.iter().map(|(id, _)| id.clone()).collect();
         let stream = Arc::new(QuoteStream::start_sinking(
@@ -341,6 +380,10 @@ impl LiveFeed {
             streamed: entry.streamed,
             polled: entry.polled,
             dropped: entry.dropped,
+            stream_error: entry.stream_error.clone(),
+            stream_drops: entry.stream_drops,
+            stream_down: entry.stream_down
+                + entry.down_since.map_or(Duration::ZERO, |at| at.elapsed()),
             outages: entry.outages,
             outage: entry.outage
                 + entry
@@ -530,12 +573,18 @@ mod tests {
         polled.price.store(60, Ordering::SeqCst);
         drop(ws);
         assert_eq!(next(&mut events).await.last.as_decimal(), dec!(60));
-        assert_eq!(feed.state(&btc()).unwrap().status, SymbolStatus::Polling);
+        let state = feed.state(&btc()).unwrap();
+        assert_eq!(state.status, SymbolStatus::Polling);
+        assert_eq!(state.stream_drops, 1);
+        assert!(state.stream_error.is_some() && state.error.is_none());
 
         let mut ws = accept(&listener).await;
         ws.send(message(104, 5)).await.unwrap();
         assert_eq!(next(&mut events).await.last.as_decimal(), dec!(104));
-        assert_eq!(feed.state(&btc()).unwrap().status, SymbolStatus::Streaming);
+        let state = feed.state(&btc()).unwrap();
+        assert_eq!(state.status, SymbolStatus::Streaming);
+        assert_eq!((state.stream_drops, state.stream_error), (1, None));
+        assert!(state.stream_down > Duration::ZERO);
 
         feed.stop();
         ws.send(message(105, 6)).await.unwrap();

@@ -83,7 +83,9 @@ async fn record_events(
             },
             () = tokio::time::sleep_until(next_flush) => {}
         }
-        if Instant::now() >= next_flush || recorded.waiting() >= MAX_BATCH {
+        // A full batch is written early, unless writes are failing.
+        let full = recorded.failure.is_none() && recorded.waiting() >= MAX_BATCH;
+        if full || Instant::now() >= next_flush {
             let began = Instant::now();
             recorded.flush(vault);
             on_flush();
@@ -108,6 +110,13 @@ fn summary_line(state: &SymbolState, ticks: u64) -> String {
     if state.dropped > 0 {
         line.push_str(&format!(", gap: {} ticks dropped", state.dropped));
     }
+    if state.stream_drops > 0 {
+        line.push_str(&format!(
+            ", gap: stream down {} time(s), {:.0}s polled instead",
+            state.stream_drops,
+            state.stream_down.as_secs_f64()
+        ));
+    }
     if state.outages > 0 {
         line.push_str(&format!(
             ", gap: {} outage(s), {:.0}s without quotes",
@@ -115,7 +124,7 @@ fn summary_line(state: &SymbolState, ticks: u64) -> String {
             state.outage.as_secs_f64()
         ));
     }
-    if state.dropped == 0 && state.outages == 0 {
+    if state.dropped == 0 && state.outages == 0 && state.stream_drops == 0 {
         line.push_str(", no gaps");
     }
     if let Some(err) = &state.error {
@@ -262,6 +271,7 @@ mod tests {
     use super::*;
     use rust_decimal::Decimal;
     use stockwise_types::{Price, Qty, SessionState};
+    use stockwise_venues::SymbolStatus;
     use tokio::sync::{mpsc, oneshot};
 
     fn event(id: &InstrumentId, second: i64) -> MarketEvent {
@@ -279,6 +289,32 @@ mod tests {
     fn stored(root: &std::path::Path, id: &InstrumentId) -> usize {
         let vault = Vault::open(root).unwrap();
         vault.read_ticks(id, i64::MIN, i64::MAX).unwrap().len()
+    }
+
+    #[test]
+    fn a_dropped_stream_is_a_gap_even_when_polls_worked() {
+        let mut state = SymbolState {
+            instrument: "COINBASE:BTC-USD".parse().unwrap(),
+            status: SymbolStatus::Polling,
+            stale: false,
+            error: None,
+            latest: None,
+            streamed: 3,
+            polled: 2,
+            dropped: 0,
+            outages: 0,
+            outage: Duration::ZERO,
+            stream_error: None,
+            stream_drops: 1,
+            stream_down: Duration::from_secs(12),
+        };
+        let line = summary_line(&state, 5);
+        assert!(
+            line.ends_with("stream down 1 time(s), 12s polled instead"),
+            "{line}"
+        );
+        state.stream_drops = 0;
+        assert!(summary_line(&state, 5).ends_with("no gaps"));
     }
 
     #[tokio::test]

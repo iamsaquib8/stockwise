@@ -125,9 +125,17 @@ impl StreamVenue {
     }
 }
 
-/// Receives every streamed tick in arrival order, with the venue's own timestamp when the
-/// message carries one.
-pub(crate) type TickSink = Arc<dyn Fn(Tick, Option<String>) + Send + Sync>;
+/// What [`QuoteStream::start_sinking`] reports, in arrival order.
+pub(crate) enum StreamEvent {
+    /// A quote, with the venue's own timestamp when the message carries one.
+    Tick(Tick, Option<String>),
+    /// The socket is connected and subscribed for this symbol.
+    Up(InstrumentId),
+    /// The socket for this symbol failed, or could not be opened.
+    Down(InstrumentId, String),
+}
+
+pub(crate) type Sink = Arc<dyn Fn(StreamEvent) + Send + Sync>;
 
 #[derive(Debug, Default)]
 struct Shared {
@@ -165,13 +173,13 @@ impl QuoteStream {
         Self::start_sinking(instruments, binance_url, coinbase_url, policy, None)
     }
 
-    /// [`QuoteStream::start_with`] that also hands every tick to `sink`.
+    /// [`QuoteStream::start_with`] that also reports ticks and outages to `sink`.
     pub(crate) fn start_sinking(
         instruments: &[InstrumentId],
         binance_url: &str,
         coinbase_url: &str,
         policy: ReconnectPolicy,
-        sink: Option<TickSink>,
+        sink: Option<Sink>,
     ) -> Self {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let mut tasks = JoinSet::new();
@@ -227,7 +235,7 @@ struct Worker {
     targets: Vec<(String, InstrumentId)>,
     shared: Arc<Mutex<Shared>>,
     warned_message: bool,
-    sink: Option<TickSink>,
+    sink: Option<Sink>,
 }
 
 impl Worker {
@@ -242,6 +250,11 @@ impl Worker {
                 let mut shared = lock(&self.shared);
                 for (_, id) in &self.targets {
                     shared.quotes.remove(id);
+                }
+            }
+            if let Some(sink) = &self.sink {
+                for (_, id) in &self.targets {
+                    sink(StreamEvent::Down(id.clone(), err.to_string()));
                 }
             }
             // Connecting alone does not reset the backoff: a server that accepts and then
@@ -281,6 +294,11 @@ impl Worker {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => return closed(&e),
                 Err(_) => return VenueError::Timeout(format!("{venue}: subscribe timed out")),
+            }
+        }
+        if let Some(sink) = &self.sink {
+            for (_, id) in &self.targets {
+                sink(StreamEvent::Up(id.clone()));
             }
         }
         let mut seen = BTreeSet::new();
@@ -326,7 +344,7 @@ impl Worker {
                 .quotes
                 .insert(id.clone(), (Instant::now(), tick.clone()));
             if let Some(sink) = &self.sink {
-                sink(tick, venue_time.clone());
+                sink(StreamEvent::Tick(tick, venue_time.clone()));
             }
             stored = true;
         }
