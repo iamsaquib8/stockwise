@@ -438,6 +438,7 @@ impl SimBroker {
                 &self.ledger,
                 &self.last_prices,
                 order.side.sign() * working,
+                order.side.sign() * working,
                 now_ns,
             )
             .and_then(|()| self.check_working_weight(&order, working, currency))
@@ -556,6 +557,7 @@ impl SimBroker {
                 &self.ledger,
                 &self.last_prices,
                 order.side.sign() * working,
+                order.side.sign() * working,
                 now_ns,
             ),
             OrderType::Market if matches!(seen, MarketEvent::BookSnapshot(_)) => {
@@ -563,11 +565,13 @@ impl SimBroker {
                     .as_decimal()
                     .checked_mul(price.as_decimal())
                     .ok_or_else(|| RiskRejectReason::InvalidOrder("notional overflow".into()))?;
-                let limit = self.gate.limits().max_order_notional;
-                if notional > limit {
-                    return Err(RiskRejectReason::OrderNotionalExceeded { notional, limit });
-                }
-                Ok(())
+                self.gate.check_notional(
+                    &self.ledger,
+                    &order.instrument,
+                    order.side.sign() * order.qty.as_decimal(),
+                    order.side.sign() * working,
+                    notional,
+                )
             }
             _ => Ok(()),
         }

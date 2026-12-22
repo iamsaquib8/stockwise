@@ -8,8 +8,8 @@ use stockwise_engine::{
     Strategy, StrategyContext, run_replay,
 };
 use stockwise_types::{
-    Bar, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
-    Price, Qty, RiskLimits, SessionState, Side, Tick, TimeInForce,
+    Bar, BookLevel, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderBookL2,
+    OrderIntent, OrderType, Price, Qty, RiskLimits, SessionState, Side, Tick, TimeInForce,
 };
 
 use FillTiming::{NextOpen, SameClose};
@@ -555,4 +555,52 @@ fn the_result_lists_orders_still_waiting_and_counts_refusals_by_rule() {
     }
     let old: ReplayResult = serde_json::from_value(json).unwrap();
     assert!(old.open_orders.is_empty() && old.rejected_orders == 0);
+}
+
+#[test]
+fn oversized_exits_pass_as_a_stop_an_amend_and_a_book_sweep() {
+    let mut small = limits();
+    small.max_order_notional = dec!(500);
+    let now = DAY_NS;
+
+    // A stop already past its trigger is checked again at the price it fills at.
+    let mut b = broker(10, small, true);
+    b.on_market(&tick("A", now, 90, 90, 90), now);
+    let out = b.submit(&order("stop", Sell, 10, stop(dec!(95)), Gtc), now);
+    assert_eq!(short(&out.unwrap()), ["filled stop@90"]);
+    let out = b.submit(&order("entry", Sell, 10, stop(dec!(95)), Gtc), now);
+    assert!(short(&out.unwrap())[0].starts_with("rejected entry: order notional"));
+
+    let amend = |id: &str, qty| OrderIntent::Amend {
+        client_order_id: id.into(),
+        instrument: inst("A"),
+        new_qty: Some(Qty::new(qty)),
+        new_limit: None,
+    };
+    let mut b = broker(10, small, true);
+    b.on_market(&tick("A", now, 100, 100, 100), now);
+    b.submit(&order("exit", Sell, 5, stop(dec!(95)), Gtc), now)
+        .unwrap();
+    let out = b.submit(&amend("exit", dec!(10)), now).unwrap();
+    assert_eq!(short(&out), ["accepted exit"]);
+    let out = b.submit(&amend("exit", dec!(11)), now).unwrap();
+    assert!(short(&out)[0].starts_with("rejected exit: order notional"));
+
+    let level = |p, q| BookLevel {
+        price: px(p),
+        qty: Qty::new(q),
+    };
+    let book = MarketEvent::BookSnapshot(OrderBookL2 {
+        instrument: inst("A"),
+        ts_ns: now,
+        bids: vec![level(dec!(100), dec!(20))],
+        asks: vec![level(dec!(101), dec!(1)), level(dec!(300), dec!(20))],
+    });
+    let mut b = broker(10, small, true);
+    b.on_market(&book, now);
+    let out = b.submit(&order("exit", Sell, 10, Market, Ioc), now);
+    assert_eq!(short(&out.unwrap()), ["filled exit@100"]);
+    // 4 units look like 402 at the mid but cost 1001 from the book.
+    let out = b.submit(&order("entry", Buy, 4, Market, Ioc), now);
+    assert!(short(&out.unwrap())[0].starts_with("rejected entry: order notional 1001"));
 }

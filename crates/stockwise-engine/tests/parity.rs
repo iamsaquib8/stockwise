@@ -5,7 +5,7 @@ use rust_decimal_macros::dec;
 use stockwise_bus::{EventEnvelope, SimulatedClock};
 use stockwise_engine::{
     CostModel, FillTiming, OpenOrder, PaperBackplane, PaperBroker, ReplayConfig, SmaCrossStrategy,
-    Strategy, StrategyContext, run_replay, step,
+    Strategy, StrategyContext, TrailingStopStrategy, run_replay, step,
 };
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
@@ -342,4 +342,26 @@ fn a_built_in_strategy_trades_the_same_in_backtest_and_paper() {
     let replayed = backtest(sma(), &events);
     assert!(replayed.fills.len() > 20);
     assert_eq!(paper(sma(), &events), replayed);
+}
+
+#[test]
+fn a_trailing_stop_closes_a_position_that_outgrew_the_order_limit() {
+    // 15 units cost 15,000 and grow to 24,000, above the 20,000 limit.
+    let closes = [1000, 1000, 1600, 1400, 1400];
+    let events: Vec<_> = (0..)
+        .zip(closes)
+        .map(|(n, c)| bar(BTC, n, [c, c, c, c]))
+        .collect();
+    let stopped = || {
+        let entry = Script {
+            seen: 0,
+            orders: vec![(0, order(BTC, "entry", Buy, 15, Market, Ioc))],
+        };
+        TrailingStopStrategy::new(Box::new(entry), Some(dec!(10)), None)
+    };
+    let replayed = backtest(stopped(), &events);
+    assert_eq!(paper(stopped(), &events), replayed);
+    let exit = &replayed.fills[1];
+    assert_eq!(exit.client_order_id, "script-stop-1");
+    assert!(exit.notional(Decimal::ONE).unwrap() > limits().max_order_notional);
 }
