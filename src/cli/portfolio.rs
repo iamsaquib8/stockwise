@@ -23,6 +23,19 @@ const NS_PER_SEC: i64 = 1_000_000_000;
 /// A price the feed stopped answering for longer than this is not added to a total.
 const MAX_SILENCE_SECS: i64 = 5 * 60;
 
+/// In `left_out` for a holding whose value is in the total but whose change is not.
+pub(super) const NO_PREV: &str = "no previous close, not in today's change";
+
+/// `Left out: X (why)`, or the line for a holding missing from today's change only.
+pub(super) fn left_out_line(symbol: &str, why: &str) -> String {
+    let symbol: String = symbol.chars().filter(|c| !c.is_control()).collect();
+    if why == NO_PREV {
+        format!("Not in today's change: {symbol} (no previous close)")
+    } else {
+        format!("Left out: {symbol} ({why})")
+    }
+}
+
 const NO_LOTS: &str = "no holdings to add up. Add one to stockwise.toml:
 [[lots]]
 symbol = \"AAPL\"
@@ -196,7 +209,7 @@ pub(super) fn report(positions: &[Position], rows: &[Row], base: Currency, now: 
                 sum.add(value, gain, h.day, at_prev.unwrap_or_default());
                 members.push(h.symbol.clone());
                 if h.day.is_none() {
-                    left_out.push((h.symbol.clone(), "no previous close, not in today's change"));
+                    left_out.push((h.symbol.clone(), NO_PREV));
                 }
                 if h.stale {
                     stale_since = stale_since.into_iter().chain(h.as_of).min();
@@ -236,6 +249,12 @@ pub(super) fn report(positions: &[Position], rows: &[Row], base: Currency, now: 
                     .iter()
                     .map(|m| (m.clone(), "no current exchange rate")),
             ),
+        }
+    }
+    // A rate that could not be refreshed makes the converted total as old as it is.
+    for id in &used {
+        if let Some(row) = quotes.get(id.to_string().as_str()).filter(|r| r.stale) {
+            stale_since = stale_since.into_iter().chain(Some(row.fetched_at)).min();
         }
     }
     let rates = used
@@ -365,16 +384,20 @@ fn table(report: &Report, base: Currency, cash: &[Money]) -> String {
         );
     }
     for (symbol, reason) in &report.left_out {
-        out += &format!("\nLeft out: {symbol} ({reason})");
+        out += &format!("\n{}", left_out_line(symbol, reason));
     }
     for c in cash {
-        out += &format!(
-            "\nPaper cash, not in the totals: {} {}",
-            money(Some(c.amount)),
-            c.currency.code()
-        );
+        out += &format!("\n{}", cash_line(c));
     }
     out
+}
+
+fn cash_line(c: &Money) -> String {
+    format!(
+        "Paper cash, not in the totals: {} {}",
+        money(Some(c.amount)),
+        c.currency.code()
+    )
 }
 
 /// A converted sum has as many digits as the division left; round to the currency's own.
@@ -531,6 +554,9 @@ pub(super) async fn run_watch(
     match output {
         OutputFormat::Human if report.holdings.is_empty() => {
             println!("The paper account holds no positions.");
+            for c in &cash {
+                println!("{}", cash_line(c));
+            }
         }
         OutputFormat::Human => println!("{}", table(&report, cfg.currency, &cash)),
         OutputFormat::Json => {

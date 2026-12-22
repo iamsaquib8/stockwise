@@ -548,11 +548,23 @@ where
                 t.with_timezone(tz).format("%d %b %H:%M")
             )
         });
-    let mut missing: Vec<&str> = report.left_out.iter().map(|(s, _)| s.as_str()).collect();
-    missing.sort_unstable();
-    missing.dedup();
-    let left_out = (!missing.is_empty()).then(|| format!("({} left out)", missing.len()));
-
+    let count = |no_prev: bool| {
+        let mut names: Vec<&str> = report
+            .left_out
+            .iter()
+            .filter(|(_, why)| (*why == portfolio::NO_PREV) == no_prev)
+            .map(|(s, _)| s.as_str())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names.len()
+    };
+    let (missing, no_prev) = (count(false), count(true));
+    let notes: Vec<String> = [(missing, "left out"), (no_prev, "not in today's change")]
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("({n} {what})"))
+        .collect();
     let line = |paint: &dyn Fn(String) -> String| {
         let mut parts: Vec<String> = amount.iter().cloned().collect();
         parts.extend(pct_text.clone().map(paint));
@@ -563,14 +575,14 @@ where
                 "portfolio n/a".into()
             });
         }
-        parts.extend(left_out.clone());
+        parts.extend(notes.clone());
         parts.join(" ")
     };
     let mut plain = line(&|t| t);
     if let Some(note) = &stale_note {
         plain = format!("{plain} {note}");
     }
-    let stale = stale_note.is_some() || !missing.is_empty();
+    let stale = stale_note.is_some() || missing > 0;
     match format {
         None | Some(StatusbarFormat::Starship) => plain,
         Some(StatusbarFormat::Tmux) => {
@@ -608,7 +620,7 @@ where
                 report
                     .left_out
                     .iter()
-                    .map(|(s, why)| format!("left out: {} ({why})", clean(s))),
+                    .map(|(s, why)| portfolio::left_out_line(s, why)),
             );
             lines.extend(stale_note.clone());
             serde_json::json!({
@@ -953,6 +965,13 @@ mod tests {
         assert_eq!(
             render_portfolio(&partial, None, false, &Utc),
             "$2.0k +1.0% (1 left out)"
+        );
+        let mut rows = rows.clone();
+        rows[0].prev = None;
+        let no_prev = portfolio::report(&positions, &rows, Currency::USD, THEN);
+        assert_eq!(
+            render_portfolio(&no_prev, None, false, &Utc),
+            "$3.5k -0.4% (1 not in today's change)"
         );
     }
 

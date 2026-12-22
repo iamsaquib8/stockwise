@@ -124,6 +124,15 @@ fn an_old_cached_price_is_shown_but_not_added_for_long() {
 }
 
 #[test]
+fn a_rate_that_could_not_be_refreshed_is_flagged() {
+    let (positions, mut rows) = holdings();
+    rows[2].stale = true;
+    let report = report(&positions, &rows, Currency::USD, NOW + 60);
+    assert_eq!(report.stale_since, Some(NOW));
+    assert!(report.total.is_some());
+}
+
+#[test]
 fn unknown_currencies_shorts_and_long_lists() {
     let cfg = config(&lot("VWRL.L", "1", "1", "0"));
     let rows = [row("VWRL.L", dec!(100), Some(dec!(99)))];
