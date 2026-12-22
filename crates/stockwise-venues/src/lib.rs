@@ -2,6 +2,7 @@
 
 pub mod brokers;
 pub mod feeds;
+pub mod history;
 pub mod http;
 pub mod secrets;
 pub mod traits;
