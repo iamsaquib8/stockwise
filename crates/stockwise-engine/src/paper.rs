@@ -2,9 +2,10 @@
 
 use crate::costs::CostModel;
 use crate::error::EngineError;
+use crate::fill::{Match, match_price, price_quote};
 use crate::ledger::PortfolioLedger;
-use crate::risk_gate::RiskGate;
-use crate::sim::utc_day_index;
+use crate::session::Broker;
+use crate::sim::{FillTiming, OpenOrder, OrderTerms, SimBroker, WaitingOrder, utc_day_index};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rust_decimal::Decimal;
 use std::collections::BTreeMap;
@@ -13,8 +14,8 @@ use std::str::FromStr;
 use std::time::Duration;
 use stockwise_bus::{Clock, WallClock};
 use stockwise_types::{
-    Currency, ExecutionEvent, Fill, InstrumentId, Money, OrderIntent, OrderType, Position, Price,
-    Qty, RiskLimits, Side, private_fs,
+    Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
+    Position, Price, Qty, RiskLimits, Side, private_fs,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -52,6 +53,50 @@ CREATE TABLE IF NOT EXISTS fills (
     ts_ns           INTEGER NOT NULL
 );
 "#;
+
+/// Stored in the file as `PRAGMA user_version`. Files from before it was used have 0.
+const SCHEMA_VERSION: i64 = 1;
+
+/// `booked_ns` is the time a fill counts at for the daily loss limit. A fill from a bar is dated at
+/// the bar's open, but it becomes known, and is booked, at the close, which can be the next day.
+///
+/// The other columns are what a waiting order needs to fill later. They are empty for orders that have ended and
+/// for those stored by an older version, which may still be running on the same file.
+const MIGRATE_TO_V1_SQL: &str = r#"
+ALTER TABLE orders ADD COLUMN currency TEXT;
+ALTER TABLE orders ADD COLUMN cost_model TEXT;
+ALTER TABLE orders ADD COLUMN eligible_ns INTEGER;
+ALTER TABLE orders ADD COLUMN first_day INTEGER;
+ALTER TABLE fills ADD COLUMN booked_ns INTEGER;
+UPDATE orders SET status = 'cancelled'
+WHERE status IN ('open', 'accepted') AND tif IN ('"Ioc"', '"Fok"');
+PRAGMA user_version = 1;
+"#;
+
+fn schema_version(conn: &Connection) -> Result<i64, EngineError> {
+    let found = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if found > SCHEMA_VERSION {
+        return Err(EngineError::NewerPaperLedger {
+            found,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    Ok(found)
+}
+
+fn prepare_schema(conn: &mut Connection) -> Result<(), EngineError> {
+    let found = schema_version(conn)?;
+    conn.execute_batch(SCHEMA_SQL)?;
+    if found < SCHEMA_VERSION {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Another process may have migrated the file while this one waited for the lock.
+        if schema_version(&tx)? < SCHEMA_VERSION {
+            tx.execute_batch(MIGRATE_TO_V1_SQL)?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
+}
 
 fn encode_currency(ccy: Currency) -> String {
     format!("{}:{}", ccy.code(), ccy.minor_scale())
@@ -116,144 +161,33 @@ fn row_to_fill(row: &rusqlite::Row<'_>) -> Result<Fill, EngineError> {
     })
 }
 
-enum MatchOutcome {
-    Fill { fill_price: Price },
-    Rest { stored_order_type: OrderType },
-}
-
 /// Check that an order can be priced with `cost_model` at `reference_price`.
 ///
-/// Resting orders are stored without their cost model, so an intraday-priced order that would
-/// not fill at once is refused instead of being charged as delivery later.
+/// Intraday charges apply only to a position closed the same day, so an intraday order that would
+/// not fill at once is refused instead of waiting for a price on some later day.
 pub fn check_order_pricing(
     order_type: OrderType,
     side: Side,
     reference_price: Price,
     cost_model: &CostModel,
 ) -> Result<(), EngineError> {
-    match_paper_order(order_type, side, reference_price, cost_model).map(|_| ())
-}
-
-fn match_paper_order(
-    order_type: OrderType,
-    side: Side,
-    reference_price: Price,
-    cost_model: &CostModel,
-) -> Result<MatchOutcome, EngineError> {
-    let outcome = match_order_type(order_type, side, reference_price, cost_model)?;
-    if cost_model.is_intraday() && matches!(outcome, MatchOutcome::Rest { .. }) {
-        return Err(EngineError::InvalidParameter {
-            name: "intraday",
-            detail: format!(
-                "this order would not fill at the current price {reference_price}, and waiting \
-                 orders cannot keep intraday charges; use a market order or a limit that fills \
-                 now, or leave intraday out"
-            ),
-        });
-    }
-    Ok(outcome)
-}
-
-fn match_order_type(
-    order_type: OrderType,
-    side: Side,
-    reference_price: Price,
-    cost_model: &CostModel,
-) -> Result<MatchOutcome, EngineError> {
-    match order_type {
-        OrderType::Market => {
-            let fill_price = cost_model.try_fill_price(side, reference_price).ok_or(
-                EngineError::InvalidSlippage {
-                    side,
-                    price: reference_price.as_decimal(),
-                    slippage_bps: cost_model.slippage_bps,
-                },
-            )?;
-            Ok(MatchOutcome::Fill { fill_price })
-        }
-        OrderType::Limit { price: limit } => match side {
-            Side::Buy if reference_price <= limit => Ok(MatchOutcome::Fill {
-                fill_price: reference_price,
-            }),
-            Side::Sell if reference_price >= limit => Ok(MatchOutcome::Fill {
-                fill_price: reference_price,
-            }),
-            _ => Ok(MatchOutcome::Rest {
-                stored_order_type: order_type,
-            }),
-        },
-        OrderType::Stop { trigger } => {
-            let triggered = match side {
-                Side::Buy => reference_price >= trigger,
-                Side::Sell => reference_price <= trigger,
-            };
-            if triggered {
-                let fill_price = cost_model.try_fill_price(side, reference_price).ok_or(
-                    EngineError::InvalidSlippage {
-                        side,
-                        price: reference_price.as_decimal(),
-                        slippage_bps: cost_model.slippage_bps,
-                    },
-                )?;
-                Ok(MatchOutcome::Fill { fill_price })
-            } else {
-                Ok(MatchOutcome::Rest {
-                    stored_order_type: order_type,
-                })
-            }
-        }
-        OrderType::StopLimit { trigger, limit } => {
-            let triggered = match side {
-                Side::Buy => reference_price >= trigger,
-                Side::Sell => reference_price <= trigger,
-            };
-            if !triggered {
-                return Ok(MatchOutcome::Rest {
-                    stored_order_type: order_type,
-                });
-            }
-            let marketable = match side {
-                Side::Buy => reference_price <= limit,
-                Side::Sell => reference_price >= limit,
-            };
-            if marketable {
-                Ok(MatchOutcome::Fill {
-                    fill_price: reference_price,
-                })
-            } else {
-                Ok(MatchOutcome::Rest {
-                    stored_order_type: OrderType::Limit { price: limit },
-                })
-            }
-        }
+    let one = Qty::new(Decimal::ONE);
+    let price = reference_price;
+    match match_price(order_type, side, one, price, price, cost_model)? {
+        Match::Rest(_) if cost_model.is_intraday() => Err(intraday_would_wait(price)),
+        _ => Ok(()),
     }
 }
 
-fn build_marks(
-    ledger: &PortfolioLedger,
-    currency: Currency,
-    target_instrument: &InstrumentId,
-    reference_price: Price,
-    extra_marks: Option<&BTreeMap<InstrumentId, Price>>,
-) -> Result<BTreeMap<InstrumentId, Price>, EngineError> {
-    let mut marks = BTreeMap::new();
-    for pos in ledger.positions.values() {
-        if pos.currency != currency || pos.net_qty().is_zero() {
-            continue;
-        }
-        if let Some(m) = extra_marks
-            .and_then(|map| map.get(&pos.instrument))
-            .copied()
-        {
-            marks.insert(pos.instrument.clone(), m);
-        } else if pos.instrument == *target_instrument {
-            marks.insert(pos.instrument.clone(), reference_price);
-        } else {
-            return Err(EngineError::MissingReferencePrice(pos.instrument.clone()));
-        }
+fn intraday_would_wait(reference_price: Price) -> EngineError {
+    EngineError::InvalidParameter {
+        name: "intraday",
+        detail: format!(
+            "this order would not fill at the current price {reference_price}, and waiting \
+             orders cannot keep intraday charges; use a market order or a limit that fills \
+             now, or leave intraday out"
+        ),
     }
-    marks.insert(target_instrument.clone(), reference_price);
-    Ok(marks)
 }
 
 fn load_ledger_from_conn(
@@ -283,20 +217,22 @@ fn load_ledger_from_conn(
     let fill_seq = max_id.max(order_count).max(0) as u64;
 
     let mut stmt = conn.prepare(
-        "SELECT client_order_id, venue_order_id, instrument, side, fill_price, fill_qty, fee_amount, fee_currency, ts_ns
+        "SELECT client_order_id, venue_order_id, instrument, side, fill_price, fill_qty, fee_amount, fee_currency, ts_ns,
+                COALESCE(booked_ns, ts_ns)
          FROM fills
          ORDER BY id ASC",
     )?;
-    let rows = stmt.query_map([], |row| Ok(row_to_fill(row)))?;
+    let rows = stmt.query_map([], |row| Ok((row_to_fill(row), row.get::<_, i64>(9)?)))?;
     for item in rows {
-        let fill = item??;
+        let (fill, booked_ns) = item?;
+        let fill = fill?;
         let currency = fill.fee.currency;
         let pos = ledger
             .positions
             .entry(fill.instrument.clone())
             .or_insert_with(|| Position::new(fill.instrument.clone(), currency, Decimal::ONE));
         let realized_delta = pos.apply_fill(&fill)?;
-        if utc_day_index(fill.ts_ns) == today_day && !realized_delta.is_zero() {
+        if utc_day_index(booked_ns) == today_day && !realized_delta.is_zero() {
             let entry = ledger
                 .daily_realized_pnl
                 .entry(currency)
@@ -311,11 +247,169 @@ fn load_ledger_from_conn(
     Ok((ledger, fill_seq))
 }
 
+/// Load the open orders in the order they were placed. The flag marks an order stored without the
+/// means to fill it; what it lacks is filled in here and has to be saved.
+fn load_waiting_from_conn(
+    conn: &Connection,
+    ledger: &PortfolioLedger,
+) -> Result<Vec<(WaitingOrder, bool)>, EngineError> {
+    let mut stmt = conn.prepare(
+        "SELECT client_order_id, venue_order_id, instrument, side, qty, order_type, tif, ts_ns,
+                currency, cost_model, eligible_ns, first_day
+         FROM orders
+         WHERE status IN ('open', 'accepted')
+         ORDER BY rowid ASC",
+    )?;
+    let rows = stmt.query_map([], |row| Ok(row_to_waiting(row, ledger)))?;
+    rows.map(|row| row?).collect()
+}
+
+fn row_to_waiting(
+    row: &rusqlite::Row<'_>,
+    ledger: &PortfolioLedger,
+) -> Result<(WaitingOrder, bool), EngineError> {
+    let text = |i: usize| row.get::<_, String>(i);
+    let instrument: InstrumentId = text(2)?.parse()?;
+    let currency: Option<String> = row.get(8)?;
+    let cost_model: Option<String> = row.get(9)?;
+    let eligible_ns: Option<i64> = row.get(10)?;
+    let incomplete = currency.is_none() || cost_model.is_none() || eligible_ns.is_none();
+    let currency = match currency {
+        Some(raw) => decode_currency(&raw)?,
+        // The position knows; otherwise go by the symbol, then by the account's only currency.
+        None => match ledger.position(&instrument) {
+            Some(position) => position.currency,
+            None => instrument.infer_currency(match ledger.cash.keys().collect::<Vec<_>>()[..] {
+                [only] => *only,
+                _ => Currency::USD,
+            }),
+        },
+    };
+    let cost_model = match cost_model {
+        Some(raw) => serde_json::from_str(&raw)?,
+        None => CostModel::for_instrument(&instrument),
+    };
+    let waiting = WaitingOrder {
+        order: OpenOrder {
+            client_order_id: text(0)?,
+            side: decode_side(&text(3)?)?,
+            qty: Qty::new(decode_decimal(&text(4)?, "orders.qty")?),
+            order_type: serde_json::from_str(&text(5)?)?,
+            tif: serde_json::from_str(&text(6)?)?,
+            placed_ns: row.get(7)?,
+            instrument,
+        },
+        venue_order_id: text(1)?,
+        currency,
+        cost_model,
+        // The real time, not that of the event being handled: a past price must not fill it.
+        eligible_ns: eligible_ns.unwrap_or_else(|| WallClock::new().now_ns()),
+        first_day: row.get(11)?,
+    };
+    Ok((waiting, incomplete))
+}
+
+fn insert_order(
+    conn: &Connection,
+    order: &OpenOrder,
+    venue_order_id: &str,
+    status: &str,
+) -> Result<(), EngineError> {
+    conn.execute(
+        "INSERT INTO orders (client_order_id, venue_order_id, instrument, side, qty, order_type, tif, status, ts_ns)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            order.client_order_id,
+            venue_order_id,
+            order.instrument.to_string(),
+            encode_side(order.side),
+            order.qty.as_decimal().to_string(),
+            serde_json::to_string(&order.order_type)?,
+            serde_json::to_string(&order.tif)?,
+            status,
+            order.placed_ns,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Save the parts of a waiting order that can change, or that [`insert_order`] leaves out.
+fn update_waiting(conn: &Connection, waiting: &WaitingOrder) -> Result<(), EngineError> {
+    conn.execute(
+        "UPDATE orders SET qty = ?2, order_type = ?3, currency = ?4, cost_model = ?5,
+                eligible_ns = ?6, first_day = ?7
+         WHERE client_order_id = ?1",
+        params![
+            waiting.order.client_order_id,
+            waiting.order.qty.as_decimal().to_string(),
+            serde_json::to_string(&waiting.order.order_type)?,
+            encode_currency(waiting.currency),
+            serde_json::to_string(&waiting.cost_model)?,
+            waiting.eligible_ns,
+            waiting.first_day,
+        ],
+    )?;
+    Ok(())
+}
+
+fn insert_fill(conn: &Connection, fill: &Fill, booked_ns: i64) -> Result<(), EngineError> {
+    conn.execute(
+        "INSERT INTO fills (client_order_id, venue_order_id, instrument, side, fill_price, fill_qty, fee_amount, fee_currency, ts_ns, booked_ns)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            fill.client_order_id,
+            fill.venue_order_id,
+            fill.instrument.to_string(),
+            encode_side(fill.side),
+            fill.fill_price.as_decimal().to_string(),
+            fill.fill_qty.as_decimal().to_string(),
+            fill.fee.amount.to_string(),
+            encode_currency(fill.fee.currency),
+            fill.ts_ns,
+            booked_ns,
+        ],
+    )?;
+    Ok(())
+}
+
+fn status_of(conn: &Connection, client_order_id: &str) -> Result<Option<String>, EngineError> {
+    let status = conn
+        .query_row(
+            "SELECT status FROM orders WHERE client_order_id = ?1",
+            params![client_order_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(status)
+}
+
+/// Stored status of an order that has ended, from the last thing that happened to it.
+fn final_status(events: &[ExecutionEvent], client_order_id: &str) -> &'static str {
+    let last = events
+        .iter()
+        .rfind(|e| e.client_order_id() == client_order_id);
+    match last {
+        Some(ExecutionEvent::Filled(_)) => "filled",
+        Some(ExecutionEvent::Rejected { .. }) => "rejected",
+        _ => "cancelled",
+    }
+}
+
 /// Persistent SQLite WAL paper-trading execution backplane.
 pub struct PaperBackplane {
     conn: Connection,
     ledger: PortfolioLedger,
     fill_seq: u64,
+    allow_short: bool,
+}
+
+/// What a [`SimBroker`] is given besides the stored state, for one operation.
+struct Operation<'a> {
+    limits: &'a RiskLimits,
+    terms: OrderTerms,
+    last_prices: BTreeMap<InstrumentId, Price>,
+    current: Option<MarketEvent>,
+    now_ns: i64,
 }
 
 impl PaperBackplane {
@@ -330,13 +424,14 @@ impl PaperBackplane {
             })?;
         }
         private_fs::prepare_sqlite(path);
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
-        conn.execute_batch(SCHEMA_SQL)?;
+        prepare_schema(&mut conn)?;
         let mut backplane = Self {
             conn,
             ledger: PortfolioLedger::new(),
             fill_seq: 0,
+            allow_short: true,
         };
         backplane.reload_ledger()?;
         Ok(backplane)
@@ -344,12 +439,13 @@ impl PaperBackplane {
 
     /// Open an isolated in-memory SQLite paper ledger (ideal for tests and ephemeral sessions).
     pub fn open_in_memory() -> Result<Self, EngineError> {
-        let conn = Connection::open_in_memory()?;
-        conn.execute_batch(SCHEMA_SQL)?;
+        let mut conn = Connection::open_in_memory()?;
+        prepare_schema(&mut conn)?;
         Ok(Self {
             conn,
             ledger: PortfolioLedger::new(),
             fill_seq: 0,
+            allow_short: true,
         })
     }
 
@@ -357,6 +453,11 @@ impl PaperBackplane {
     #[must_use]
     pub const fn ledger(&self) -> &PortfolioLedger {
         &self.ledger
+    }
+
+    /// Allow or refuse orders that open a short position. Allowed unless changed.
+    pub const fn set_allow_short(&mut self, allow_short: bool) {
+        self.allow_short = allow_short;
     }
 
     /// Deposit exact `money` into the persistent paper cash ledger.
@@ -413,8 +514,10 @@ impl PaperBackplane {
         Ok(true)
     }
 
-    /// Validate `intent` against `risk`, simulate execution with `cost_model`, persist atomically
-    /// to SQLite, and return the resulting [`ExecutionEvent`].
+    /// Place, cancel or amend an order for a caller that has just fetched `reference_price`.
+    ///
+    /// The order fills at once against that price or waits for a later one, which reaches it
+    /// through [`Self::on_market`]. `Ioc` and `Fok` orders that do not fill are cancelled.
     pub fn execute_order(
         &mut self,
         intent: &OrderIntent,
@@ -423,14 +526,13 @@ impl PaperBackplane {
         cost_model: &CostModel,
         risk: &RiskLimits,
     ) -> Result<ExecutionEvent, EngineError> {
-        self.execute_order_inner(
+        self.execute_order_with_marks(
             intent,
             reference_price,
             currency,
             cost_model,
             risk,
-            None,
-            WallClock::new().now_ns(),
+            &BTreeMap::new(),
         )
     }
 
@@ -444,18 +546,17 @@ impl PaperBackplane {
         risk: &RiskLimits,
         marks: &BTreeMap<InstrumentId, Price>,
     ) -> Result<ExecutionEvent, EngineError> {
-        self.execute_order_inner(
+        self.execute_order_at(
             intent,
             reference_price,
             currency,
             cost_model,
             risk,
-            Some(marks),
+            marks,
             WallClock::new().now_ns(),
         )
     }
 
-    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn execute_order_at(
         &mut self,
@@ -464,330 +565,264 @@ impl PaperBackplane {
         currency: Currency,
         cost_model: &CostModel,
         risk: &RiskLimits,
-        extra_marks: Option<&BTreeMap<InstrumentId, Price>>,
+        marks: &BTreeMap<InstrumentId, Price>,
         now_ns: i64,
     ) -> Result<ExecutionEvent, EngineError> {
-        self.execute_order_inner(
+        let quote = price_quote(intent.instrument().clone(), reference_price, now_ns);
+        self.send_order(
             intent,
             reference_price,
             currency,
             cost_model,
             risk,
-            extra_marks,
+            marks,
+            Some(quote),
             now_ns,
         )
     }
 
+    /// Place, cancel or amend an order that was decided on a finished bar.
+    ///
+    /// The bar's close, `reference_price`, serves only for the risk checks: it can no longer be
+    /// traded. The order waits for the first price from `now_ns` on, given to [`Self::on_market`].
+    /// Pass the bar's close time as `now_ns`, so that the next bar's open may fill it.
     #[allow(clippy::too_many_arguments)]
-    fn execute_order_inner(
+    pub fn submit_for_next_price(
         &mut self,
         intent: &OrderIntent,
         reference_price: Price,
         currency: Currency,
         cost_model: &CostModel,
         risk: &RiskLimits,
-        extra_marks: Option<&BTreeMap<InstrumentId, Price>>,
+        marks: &BTreeMap<InstrumentId, Price>,
+        now_ns: i64,
+    ) -> Result<ExecutionEvent, EngineError> {
+        self.send_order(
+            intent,
+            reference_price,
+            currency,
+            cost_model,
+            risk,
+            marks,
+            None,
+            now_ns,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_order(
+        &mut self,
+        intent: &OrderIntent,
+        reference_price: Price,
+        currency: Currency,
+        cost_model: &CostModel,
+        risk: &RiskLimits,
+        marks: &BTreeMap<InstrumentId, Price>,
+        quote: Option<MarketEvent>,
         now_ns: i64,
     ) -> Result<ExecutionEvent, EngineError> {
         risk.validate()?;
-        let today_day = utc_day_index(now_ns);
-
+        let client_order_id = intent.client_order_id();
         match intent {
-            OrderIntent::Cancel {
-                client_order_id, ..
-            } => self.cancel_order(client_order_id),
-            OrderIntent::Amend {
-                client_order_id,
-                instrument,
-                new_qty,
-                new_limit,
-            } => {
+            OrderIntent::Cancel { .. } => return self.cancel_order(client_order_id),
+            OrderIntent::Amend { .. } => {
                 intent.validate()?;
-                let tx = self
-                    .conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let (ledger, fill_seq) = load_ledger_from_conn(&tx, today_day)?;
-
-                let existing_row: Option<(String, String, String, String, String, String)> = tx
-                    .query_row(
-                        "SELECT venue_order_id, instrument, side, qty, order_type, status
-                         FROM orders
-                         WHERE client_order_id = ?1",
-                        params![client_order_id],
-                        |r| {
-                            Ok((
-                                r.get(0)?,
-                                r.get(1)?,
-                                r.get(2)?,
-                                r.get(3)?,
-                                r.get(4)?,
-                                r.get(5)?,
-                            ))
-                        },
-                    )
-                    .optional()?;
-                let Some((venue_order_id, inst_raw, side_raw, qty_raw, ot_raw, status)) =
-                    existing_row
-                else {
-                    return Err(EngineError::OrderNotFound(client_order_id.clone()));
-                };
-                if !matches!(status.as_str(), "open" | "accepted") {
-                    return Ok(ExecutionEvent::Rejected {
-                        client_order_id: client_order_id.clone(),
-                        reason: format!("cannot amend order in status {status}"),
-                    });
+                match self.order_status(client_order_id)?.as_deref() {
+                    None => return Err(EngineError::OrderNotFound(client_order_id.to_string())),
+                    Some("open" | "accepted") => {}
+                    Some(status) => {
+                        return Ok(ExecutionEvent::Rejected {
+                            client_order_id: client_order_id.to_string(),
+                            reason: format!("cannot amend order in status {status}"),
+                        });
+                    }
                 }
-
-                let existing_inst: InstrumentId = inst_raw.parse()?;
-                if existing_inst != *instrument {
-                    return Ok(ExecutionEvent::Rejected {
-                        client_order_id: client_order_id.clone(),
-                        reason: format!(
-                            "amend instrument mismatch: existing {existing_inst}, requested {instrument}"
-                        ),
-                    });
-                }
-                let existing_side = decode_side(&side_raw)?;
-                let existing_qty = Qty::new(decode_decimal(&qty_raw, "orders.qty")?);
-                let existing_order_type: OrderType = serde_json::from_str(&ot_raw)?;
-
-                let marks =
-                    build_marks(&ledger, currency, instrument, reference_price, extra_marks)?;
-                let mut gate = RiskGate::new(*risk);
-                if let Err(reason) = gate.check_amend(
-                    intent,
-                    existing_side,
-                    existing_qty,
-                    existing_order_type,
-                    Some(reference_price),
-                    Decimal::ONE,
-                    currency,
-                    &ledger,
-                    &marks,
-                    Decimal::ZERO,
-                    now_ns,
-                ) {
-                    return Ok(ExecutionEvent::Rejected {
-                        client_order_id: client_order_id.clone(),
-                        reason: reason.to_string(),
-                    });
-                }
-
-                if let Some(q) = new_qty {
-                    tx.execute(
-                        "UPDATE orders SET qty = ?1 WHERE client_order_id = ?2",
-                        params![q.as_decimal().to_string(), client_order_id],
-                    )?;
-                }
-                if let Some(lim) = new_limit {
-                    let updated_ot = crate::risk_gate::effective_amend_order_type(
-                        existing_order_type,
-                        Some(*lim),
-                    );
-                    let ot_json = serde_json::to_string(&updated_ot)?;
-                    tx.execute(
-                        "UPDATE orders SET order_type = ?1 WHERE client_order_id = ?2",
-                        params![ot_json, client_order_id],
-                    )?;
-                }
-                tx.commit()?;
-                self.ledger = ledger;
-                self.fill_seq = fill_seq;
-                Ok(ExecutionEvent::Accepted {
-                    client_order_id: client_order_id.clone(),
-                    venue_order_id,
-                })
             }
-            OrderIntent::Submit {
-                client_order_id,
-                instrument,
-                side,
-                qty,
-                order_type,
-                tif,
-            } => {
-                // Serialize authorization + commit inside a single BEGIN IMMEDIATE transaction
-                // so concurrent handles cannot overwrite cash or bypass daily-loss limits.
-                let tx = self
-                    .conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let (mut ledger, mut fill_seq) = load_ledger_from_conn(&tx, today_day)?;
-                let next_venue_id = |seq: &mut u64| {
-                    *seq = seq.saturating_add(1);
-                    format!("paper-{seq}")
-                };
-
-                let marks =
-                    build_marks(&ledger, currency, instrument, reference_price, extra_marks)?;
-                let mut gate = RiskGate::new(*risk);
-                let mut reject_reason = gate
-                    .check_order(
-                        intent,
-                        Some(reference_price),
-                        Decimal::ONE,
-                        currency,
-                        &ledger,
-                        &marks,
-                        now_ns,
-                    )
-                    .err();
-
-                let match_outcome = if reject_reason.is_none() {
-                    let outcome =
-                        match_paper_order(*order_type, *side, reference_price, cost_model)?;
-                    if let (MatchOutcome::Fill { fill_price }, OrderType::Stop { .. }) =
-                        (&outcome, order_type)
-                    {
-                        let exec_intent = OrderIntent::Submit {
-                            client_order_id: client_order_id.clone(),
-                            instrument: instrument.clone(),
-                            side: *side,
-                            qty: *qty,
-                            order_type: OrderType::Market,
-                            tif: *tif,
-                        };
-                        let mut exec_gate = RiskGate::new(*risk);
-                        reject_reason = exec_gate
-                            .check_order(
-                                &exec_intent,
-                                Some(*fill_price),
-                                Decimal::ONE,
-                                currency,
-                                &ledger,
-                                &marks,
-                                now_ns,
-                            )
-                            .err();
+            OrderIntent::Submit { .. } => {}
+        }
+        let mut last_prices = marks.clone();
+        last_prices.insert(intent.instrument().clone(), reference_price);
+        let must_fill = quote.is_some() && cost_model.is_intraday();
+        let operation = Operation {
+            limits: risk,
+            terms: OrderTerms::Fixed {
+                currency,
+                cost_model: cost_model.clone(),
+            },
+            last_prices,
+            current: quote,
+            now_ns,
+        };
+        let (mut events, _) = self.operate(operation, Some(intent), |sim| {
+            let events = sim.submit(intent, now_ns)?;
+            let waits = matches!(events[..], [ExecutionEvent::Accepted { .. }]);
+            if must_fill && waits && matches!(intent, OrderIntent::Submit { .. }) {
+                return Err(intraday_would_wait(reference_price));
+            }
+            // The caller's price has no date: at a weekend it is Friday's. Do not count its day.
+            if matches!(intent, OrderIntent::Submit { .. }) {
+                for w in &mut sim.waiting {
+                    if w.order.client_order_id == client_order_id {
+                        w.first_day = None;
                     }
-                    Some(outcome)
-                } else {
-                    None
-                };
-
-                if let Some(reason) = reject_reason {
-                    let venue_order_id = next_venue_id(&mut fill_seq);
-                    let ot_json = serde_json::to_string(order_type)?;
-                    let tif_json = serde_json::to_string(tif)?;
-                    tx.execute(
-                        "INSERT INTO orders (client_order_id, venue_order_id, instrument, side, qty, order_type, tif, status, ts_ns)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'rejected', ?8)",
-                        params![
-                            client_order_id,
-                            venue_order_id,
-                            instrument.to_string(),
-                            encode_side(*side),
-                            qty.as_decimal().to_string(),
-                            ot_json,
-                            tif_json,
-                            now_ns,
-                        ],
-                    )?;
-                    tx.commit()?;
-                    self.ledger = ledger;
-                    self.fill_seq = fill_seq;
-                    return Ok(ExecutionEvent::Rejected {
-                        client_order_id: client_order_id.clone(),
-                        reason: reason.to_string(),
-                    });
                 }
+            }
+            Ok(events)
+        })?;
+        // One price without depth gives one answer: filled, waiting, cancelled or refused.
+        debug_assert_eq!(events.len(), 1);
+        events
+            .pop()
+            .ok_or_else(|| EngineError::OrderNotFound(client_order_id.to_string()))
+    }
 
-                let venue_order_id = next_venue_id(&mut fill_seq);
-                let tif_json = serde_json::to_string(tif)?;
-                match match_outcome.expect("match_outcome computed when reject_reason is None") {
-                    MatchOutcome::Rest { stored_order_type } => {
-                        let ot_json = serde_json::to_string(&stored_order_type)?;
-                        tx.execute(
-                            "INSERT INTO orders (client_order_id, venue_order_id, instrument, side, qty, order_type, tif, status, ts_ns)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', ?8)",
-                            params![
-                                client_order_id,
-                                venue_order_id,
-                                instrument.to_string(),
-                                encode_side(*side),
-                                qty.as_decimal().to_string(),
-                                ot_json,
-                                tif_json,
-                                now_ns,
-                            ],
-                        )?;
-                        tx.commit()?;
-                        self.ledger = ledger;
-                        self.fill_seq = fill_seq;
-                        Ok(ExecutionEvent::Accepted {
-                            client_order_id: client_order_id.clone(),
-                            venue_order_id,
-                        })
-                    }
-                    MatchOutcome::Fill { fill_price } => {
-                        let fee = cost_model.compute_fees(
-                            *side,
-                            fill_price,
-                            *qty,
-                            Decimal::ONE,
-                            currency,
-                        );
-                        let fill = Fill {
-                            client_order_id: client_order_id.clone(),
-                            venue_order_id: venue_order_id.clone(),
-                            instrument: instrument.clone(),
-                            side: *side,
-                            fill_price,
-                            fill_qty: *qty,
-                            fee,
-                            ts_ns: now_ns,
-                        };
+    /// Give a new price to the open orders of its instrument: fill the ones it reaches and end
+    /// those whose day is over. Returns what happened, to orders from any process.
+    ///
+    /// `marks` are prices of the other holdings. While one is missing, orders that would add risk
+    /// in its currency keep waiting; exits still fill. `now_ns` is a bar's close time, or the
+    /// clock's time for a live quote. A fill from a bar carries the bar's open time.
+    pub fn on_market(
+        &mut self,
+        event: &MarketEvent,
+        limits: &RiskLimits,
+        marks: &BTreeMap<InstrumentId, Price>,
+        now_ns: i64,
+    ) -> Result<Vec<ExecutionEvent>, EngineError> {
+        let operation = Operation {
+            limits,
+            // Waiting orders carry their own terms.
+            terms: OrderTerms::PerInstrument {
+                fallback: Currency::USD,
+            },
+            last_prices: marks.clone(),
+            current: None,
+            now_ns,
+        };
+        let (events, _) = self.operate(operation, None, |sim| Ok(sim.on_market(event, now_ns)))?;
+        Ok(events)
+    }
 
-                        // Apply to reloaded ledger inside transaction; any error rolls back tx.
-                        ledger.apply_fill(&fill, currency, Decimal::ONE)?;
-                        let new_cash = ledger.cash_balance(currency);
-                        let ot_json = serde_json::to_string(order_type)?;
+    /// Orders waiting for a price, in the order they were placed.
+    pub fn open_orders(&self) -> Result<Vec<OpenOrder>, EngineError> {
+        let waiting = load_waiting_from_conn(&self.conn, &self.ledger)?;
+        Ok(waiting.into_iter().map(|(w, _)| w.order).collect())
+    }
 
-                        tx.execute(
-                            "INSERT INTO orders (client_order_id, venue_order_id, instrument, side, qty, order_type, tif, status, ts_ns)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'filled', ?8)",
-                            params![
-                                client_order_id,
-                                venue_order_id,
-                                instrument.to_string(),
-                                encode_side(*side),
-                                qty.as_decimal().to_string(),
-                                ot_json,
-                                tif_json,
-                                now_ns,
-                            ],
-                        )?;
-                        tx.execute(
-                            "INSERT INTO fills (client_order_id, venue_order_id, instrument, side, fill_price, fill_qty, fee_amount, fee_currency, ts_ns)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                            params![
-                                fill.client_order_id,
-                                fill.venue_order_id,
-                                fill.instrument.to_string(),
-                                encode_side(fill.side),
-                                fill.fill_price.as_decimal().to_string(),
-                                fill.fill_qty.as_decimal().to_string(),
-                                fill.fee.amount.to_string(),
-                                encode_currency(fill.fee.currency),
-                                fill.ts_ns,
-                            ],
-                        )?;
-                        tx.execute(
-                            "INSERT INTO cash (currency, amount) VALUES (?1, ?2)
-                             ON CONFLICT(currency) DO UPDATE SET amount = excluded.amount",
-                            params![
-                                encode_currency(new_cash.currency),
-                                new_cash.amount.to_string()
-                            ],
-                        )?;
-                        tx.commit()?;
+    /// Load the stored state into a [`SimBroker`], run `action` on it and save what changed.
+    ///
+    /// Everything happens in one `BEGIN IMMEDIATE` transaction: a second process waits for it and
+    /// then sees the orders this one filled as closed, so no order fills twice. When `action`
+    /// fails nothing is saved. `submitted` is the intent `action` sends, if any.
+    // ponytail: rebuilds positions from every stored fill each time. Store positions once ledgers
+    // hold enough fills for that to show.
+    fn operate(
+        &mut self,
+        operation: Operation<'_>,
+        submitted: Option<&OrderIntent>,
+        action: impl FnOnce(&mut SimBroker) -> Result<Vec<ExecutionEvent>, EngineError>,
+    ) -> Result<(Vec<ExecutionEvent>, SimBroker), EngineError> {
+        let now_ns = operation.now_ns;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (ledger, fill_seq) = load_ledger_from_conn(&tx, utc_day_index(now_ns))?;
+        let before = load_waiting_from_conn(&tx, &ledger)?;
+        let (fills_before, cash_before) = (ledger.fills.len(), ledger.cash.clone());
 
-                        self.ledger = ledger;
-                        self.fill_seq = fill_seq;
-                        Ok(ExecutionEvent::Filled(fill))
-                    }
+        let mut sim = SimBroker::new(
+            ledger,
+            *operation.limits,
+            operation.terms,
+            FillTiming::NextOpen,
+            self.allow_short,
+        )?;
+        sim.venue_prefix = "paper";
+        sim.venue_seq = fill_seq;
+        sim.last_prices = operation.last_prices;
+        sim.current = operation.current;
+        sim.waiting = before.iter().map(|(w, _)| w.clone()).collect();
+
+        if let Some(OrderIntent::Submit {
+            client_order_id, ..
+        }) = submitted
+            && status_of(&tx, client_order_id)?.is_some()
+        {
+            let refused = ExecutionEvent::Rejected {
+                client_order_id: client_order_id.clone(),
+                reason: "an order with this id already exists".into(),
+            };
+            return Ok((vec![refused], sim));
+        }
+        let events = action(&mut sim)?;
+
+        for waiting in &sim.waiting {
+            let id = &waiting.order.client_order_id;
+            match before.iter().find(|(b, _)| b.order.client_order_id == *id) {
+                Some((b, false)) if b == waiting => {}
+                Some(_) => update_waiting(&tx, waiting)?,
+                None => {
+                    insert_order(&tx, &waiting.order, &waiting.venue_order_id, "open")?;
+                    update_waiting(&tx, waiting)?;
                 }
             }
         }
+        let waits = |id: &str| sim.waiting.iter().any(|w| w.order.client_order_id == id);
+        for (order, _) in &before {
+            let id = &order.order.client_order_id;
+            if !waits(id) {
+                tx.execute(
+                    "UPDATE orders SET status = ?2 WHERE client_order_id = ?1",
+                    params![id, final_status(&events, id)],
+                )?;
+            }
+        }
+        if let Some(OrderIntent::Submit {
+            client_order_id,
+            instrument,
+            side,
+            qty,
+            order_type,
+            tif,
+        }) = submitted
+            && !waits(client_order_id)
+        {
+            let status = final_status(&events, client_order_id);
+            // A refused order has no number yet, but every stored order needs its own.
+            if sim.venue_seq == fill_seq {
+                sim.venue_seq = sim.venue_seq.saturating_add(1);
+            }
+            let order = OpenOrder {
+                client_order_id: client_order_id.clone(),
+                instrument: instrument.clone(),
+                side: *side,
+                qty: *qty,
+                order_type: *order_type,
+                tif: *tif,
+                placed_ns: now_ns,
+            };
+            insert_order(&tx, &order, &format!("paper-{}", sim.venue_seq), status)?;
+        }
+        for fill in &sim.ledger.fills[fills_before..] {
+            insert_fill(&tx, fill, now_ns)?;
+        }
+        for (currency, cash) in &sim.ledger.cash {
+            if cash_before.get(currency) != Some(cash) {
+                tx.execute(
+                    "INSERT INTO cash (currency, amount) VALUES (?1, ?2)
+                     ON CONFLICT(currency) DO UPDATE SET amount = excluded.amount",
+                    params![encode_currency(*currency), cash.amount.to_string()],
+                )?;
+            }
+        }
+        tx.commit()?;
+        self.fill_seq = sim.venue_seq;
+        self.ledger = std::mem::take(&mut sim.ledger);
+        Ok((events, sim))
+    }
+
+    fn order_status(&self, client_order_id: &str) -> Result<Option<String>, EngineError> {
+        status_of(&self.conn, client_order_id)
     }
 
     /// Return all non-flat positions in deterministic instrument order.
@@ -886,14 +921,7 @@ impl PaperBackplane {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let status: Option<String> = tx
-            .query_row(
-                "SELECT status FROM orders WHERE client_order_id = ?1",
-                params![client_order_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match status.as_deref() {
+        match status_of(&tx, client_order_id)?.as_deref() {
             Some("open") | Some("accepted") => {
                 tx.execute(
                     "UPDATE orders SET status = 'cancelled' WHERE client_order_id = ?1",
@@ -966,6 +994,98 @@ impl PaperBackplane {
         self.ledger = ledger;
         self.fill_seq = fill_seq;
         Ok(())
+    }
+}
+
+/// Paper account as a [`Broker`], so that [`crate::step`] can run a strategy on it.
+///
+/// Each order is booked in its own instrument's currency with that instrument's default costs, and
+/// the account must already hold cash in it, see [`PaperBackplane::ensure_currency_cash`].
+/// Order ids are stored for good, so a new run needs ids no earlier run has used.
+pub struct PaperBroker<'a> {
+    /// Checked on every price and order. Change it to arm the kill switch during a run.
+    pub limits: RiskLimits,
+    paper: &'a mut PaperBackplane,
+    fallback: Currency,
+    last_prices: BTreeMap<InstrumentId, Price>,
+    current: Option<MarketEvent>,
+}
+
+impl<'a> PaperBroker<'a> {
+    /// Broker over `paper`. `fallback` is the currency of instruments whose own is not known.
+    #[must_use]
+    pub const fn new(
+        paper: &'a mut PaperBackplane,
+        limits: RiskLimits,
+        fallback: Currency,
+    ) -> Self {
+        Self {
+            limits,
+            paper,
+            fallback,
+            last_prices: BTreeMap::new(),
+            current: None,
+        }
+    }
+
+    /// Set the price of a holding the run gets no events for. Orders that add risk need one for
+    /// every holding in their currency.
+    pub fn mark(&mut self, instrument: InstrumentId, price: Price) {
+        self.last_prices.insert(instrument, price);
+    }
+
+    fn operate(
+        &mut self,
+        submitted: Option<&OrderIntent>,
+        now_ns: i64,
+        action: impl FnOnce(&mut SimBroker) -> Result<Vec<ExecutionEvent>, EngineError>,
+    ) -> Result<Vec<ExecutionEvent>, EngineError> {
+        let operation = Operation {
+            limits: &self.limits,
+            terms: OrderTerms::PerInstrument {
+                fallback: self.fallback,
+            },
+            last_prices: self.last_prices.clone(),
+            current: self.current.clone(),
+            now_ns,
+        };
+        let (events, sim) = self.paper.operate(operation, submitted, action)?;
+        self.last_prices = sim.last_prices;
+        self.current = sim.current;
+        Ok(events)
+    }
+}
+
+impl Broker for PaperBroker<'_> {
+    fn on_market(
+        &mut self,
+        event: &MarketEvent,
+        now_ns: i64,
+    ) -> Result<Vec<ExecutionEvent>, EngineError> {
+        self.operate(None, now_ns, |sim| Ok(sim.on_market(event, now_ns)))
+    }
+
+    /// A failure is reported as a refusal, because nothing was stored: the run goes on.
+    fn submit(
+        &mut self,
+        intent: &OrderIntent,
+        now_ns: i64,
+    ) -> Result<Vec<ExecutionEvent>, EngineError> {
+        let sent = self.operate(Some(intent), now_ns, |sim| sim.submit(intent, now_ns));
+        Ok(sent.unwrap_or_else(|e| {
+            vec![ExecutionEvent::Rejected {
+                client_order_id: intent.client_order_id().to_string(),
+                reason: e.to_string(),
+            }]
+        }))
+    }
+
+    fn ledger(&self) -> &PortfolioLedger {
+        self.paper.ledger()
+    }
+
+    fn last_prices(&self) -> &BTreeMap<InstrumentId, Price> {
+        &self.last_prices
     }
 }
 
@@ -1498,7 +1618,7 @@ mod tests {
             Currency::USD,
             &CostModel::none(),
             &risk,
-            None,
+            &BTreeMap::new(),
             TEST_NOW_NS,
         )
         .unwrap();
@@ -1508,7 +1628,7 @@ mod tests {
             Currency::USD,
             &CostModel::none(),
             &risk,
-            None,
+            &BTreeMap::new(),
             TEST_NOW_NS,
         )
         .unwrap();
@@ -1529,7 +1649,7 @@ mod tests {
                 Currency::USD,
                 &CostModel::none(),
                 &risk,
-                None,
+                &BTreeMap::new(),
                 TEST_NOW_NS,
             )
             .unwrap();
@@ -1555,7 +1675,7 @@ mod tests {
                 Currency::USD,
                 &CostModel::none(),
                 &wide_risk,
-                None,
+                &BTreeMap::new(),
                 TEST_NOW_NS,
             )
             .unwrap();
@@ -1583,7 +1703,7 @@ mod tests {
                 Currency::USD,
                 &CostModel::none(),
                 &wide_risk,
-                None,
+                &BTreeMap::new(),
                 TEST_NOW_NS,
             )
             .unwrap_err();
@@ -1599,7 +1719,7 @@ mod tests {
                 Currency::USD,
                 &CostModel::none(),
                 &wide_risk,
-                Some(&marks),
+                &marks,
                 TEST_NOW_NS,
             )
             .unwrap();
@@ -1608,7 +1728,10 @@ mod tests {
         // Move old fills back by 2 UTC days and verify reload resets daily_pnl to 0.
         let two_days_ago = TEST_NOW_NS - 2 * NS_PER_UTC_DAY;
         h2.conn
-            .execute("UPDATE fills SET ts_ns = ?1", params![two_days_ago])
+            .execute(
+                "UPDATE fills SET ts_ns = ?1, booked_ns = ?1",
+                params![two_days_ago],
+            )
             .unwrap();
         h2.reload_ledger_at(TEST_NOW_NS).unwrap();
         assert_eq!(h2.ledger().daily_pnl(Currency::USD), dec!(0));

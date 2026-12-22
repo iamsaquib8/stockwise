@@ -11,6 +11,7 @@ description = "MarketFeed and ExecutionVenue traits, OS keyring secret storage, 
 [dependencies]
 stockwise-types = { workspace = true }
 stockwise-bus = { workspace = true }
+stockwise-vault = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }

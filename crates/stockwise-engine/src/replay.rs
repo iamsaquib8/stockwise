@@ -445,6 +445,7 @@ mod tests {
         let events = vec![
             make_bar(&inst, 1_000, 100, 101, 99, 100),
             make_bar(&inst, 2_000, 110, 111, 109, 110),
+            make_bar(&inst, 3_000, 120, 121, 119, 120),
         ];
         let sell_intent = OrderIntent::Submit {
             client_order_id: "s1".into(),
@@ -477,7 +478,7 @@ mod tests {
         assert!(r_blocked.fills.is_empty());
         assert_eq!(s_blocked.exec_count, 1);
 
-        // allow_short = true fills short @ 100 * (1 - 0.001) = 99.90 and covers @ 110 * 1.001 = 110.11
+        // allow_short = true fills short @ 110 * (1 - 0.001) = 109.89 and covers @ 120 * 1.001 = 120.12
         let mut short_cfg = no_short_cfg;
         short_cfg.allow_short = true;
         let mut s_short = ScriptedStrategy {
@@ -488,8 +489,8 @@ mod tests {
         };
         let r_short = run_replay(&mut s_short, &events, &short_cfg).unwrap();
         assert_eq!(r_short.fills.len(), 2);
-        assert_eq!(r_short.fills[0].fill_price.as_decimal(), dec!(99.90));
-        assert_eq!(r_short.fills[1].fill_price.as_decimal(), dec!(110.11));
+        assert_eq!(r_short.fills[0].fill_price.as_decimal(), dec!(109.89));
+        assert_eq!(r_short.fills[1].fill_price.as_decimal(), dec!(120.12));
         assert!(r_short.total_fees > Decimal::ZERO);
         assert_eq!(r_short.trades, 1);
         assert_eq!(r_short.winning_trades, 0);
@@ -596,9 +597,11 @@ mod tests {
         let day1 = 11 * 86_400 * 1_000_000_000_i64;
         let events = vec![
             make_bar(&inst, day0 + 1_000, 100, 101, 99, 100),
-            make_bar(&inst, day0 + 2_000, 80, 81, 79, 80), // sell loss = -200 breaches max_daily_loss=100
-            make_bar(&inst, day0 + 3_000, 80, 81, 79, 80), // same UTC day -> blocked
+            make_bar(&inst, day0 + 2_000, 100, 101, 99, 100), // bought at the open
+            // Sold at the open: loss = -200 breaches max_daily_loss=100. Same UTC day -> blocked.
+            make_bar(&inst, day0 + 3_000, 80, 81, 79, 80),
             make_bar(&inst, day1 + 1_000, 80, 81, 79, 80), // next UTC day -> allowed
+            make_bar(&inst, day1 + 2_000, 80, 81, 79, 80),
         ];
         let mut cfg = base_cfg(false);
         cfg.cost_model = CostModel::none();
@@ -788,6 +791,7 @@ mod tests {
         let huge_events = vec![
             make_bar(&inst, 1_000, 100, 101, 99, 100),
             make_bar(&inst, 2_000, 200, 201, 199, 200),
+            make_bar(&inst, 3_000, 300, 301, 299, 300),
         ];
         let mut huge_strat = ScriptedStrategy {
             name: "huge-dec".into(),
@@ -930,6 +934,7 @@ mod tests {
         let mut cfg = base_cfg(false);
         cfg.cost_model = CostModel::none();
         cfg.risk_limits.max_order_notional = dec!(50000);
+        cfg.fill_timing = FillTiming::SameClose;
 
         // During AAPL's bar @ 100 (idx 1):
         // - IOC Buy MSFT @ 150 must NOT fill against AAPL's 100 bar (MSFT's last price is 500).

@@ -1,0 +1,1 @@
+- Each AI server tool now says first whether it only reads, changes local data or places a paper order, and carries matching safety hints.

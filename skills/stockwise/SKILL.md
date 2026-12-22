@@ -63,7 +63,7 @@ backtests per market (e.g., `--symbols RELIANCE.NS,TCS.NS` together works cleanl
 2. `stockwise watch [SYMBOLS...]` — one-shot or streaming quotes (`--stream`, `--json`, `--csv`). Default basket includes crypto, US, and India (`RELIANCE.NS`).
 3. `stockwise statusbar -w AAPL,BTC-USD [--format tmux|waybar|sketchybar|starship] [--pct-only]` — cached quote snippet with the change since the previous close.
 4. `stockwise vault <pull|record|ls|verify|export>` — manage local `.swv` historical and recorded datasets.
-5. `stockwise backtest <STRATEGY> [--symbols ...] [--walkforward] [--cpcv] [--monte-carlo N] [--json|--csv]` — deterministic replay from `stockwise-vault` (auto-fetches 500 daily bars if empty). Built-in strategies: `sma-cross`, `rsi-reversion`, `breakout`, or a TOML strategy file.
+5. `stockwise backtest <STRATEGY> [--symbols ...] [--walkforward] [--cpcv] [--monte-carlo N] [--json|--csv]` — deterministic replay from `stockwise-vault` (downloads what the vault lacks first; `--from`/`--to YYYY-MM-DD` pick the range, `--report FILE` writes an HTML report). Built-in strategies: `sma-cross`, `rsi-reversion`, `breakout`, or a TOML strategy file.
 6. `stockwise run <STRATEGY> [--symbols ...] [--paper | --live] [--headless]` — run strategies against live feeds (`--paper` is always default; `--live` requires `--yes-live`).
 7. `stockwise order <buy|sell|cancel|status|positions>` — guarded order preview (`--dry-run`) and paper execution gated by `RiskGate` and live quote marks.
 8. `stockwise venue <ls|login|status|test>` — manage OS keyring credentials and test connectivity for all 10 venues.
@@ -77,6 +77,15 @@ backtests per market (e.g., `--symbols RELIANCE.NS,TCS.NS` together works cleanl
 | Vault | `vault_list`, `vault_pull`, `vault_verify`, `vault_export` |
 | Research & Backtest | `list_strategies`, `run_backtest` |
 | Paper Execution | `get_paper_positions`, `get_paper_fills`, `preview_order`, `place_paper_order`, `cancel_paper_order` |
+
+`vault_pull` and `run_backtest` take `from` and `to` (`YYYY-MM-DD`), download only
+what is missing and keep finished bars only. A paper order needs a current quote:
+a limit price or a saved close is not one. A limit the market has not reached
+waits; `get_paper_positions` checks it against the 1-minute bars since it was
+placed (up to 7 days) and the current quote, fills it if reached, and lists what
+is still waiting. Nothing fills while no tool or command is checking.
+`preview_order` runs the same checks on a copy of the ledger. An order that only
+reduces a position is accepted even when another holding has no price.
 
 Every MCP order is a paper order in `paper.db`. Live broker order execution is
 intentionally never exposed over MCP or the TUI.
@@ -106,14 +115,13 @@ parameter sets and reports under `cpcv`:
 Both numbers correct only for the sets in that run, not for other strategies or
 symbols you tried yourself, so say how many you tried. If cross-validation is
 refused (too little history, or fewer than two sets traded), report that rather
-than the plain backtest alone. Over MCP, pull a longer history first with
-`vault_pull` and a larger `limit`.
+than the plain backtest alone. Over MCP, use an earlier `from`.
 
 ## Avoid Lookahead
 
-- A replay shows a strategy one bar at a time, but fills its market order at the
-  close of the bar that produced the signal, plus slippage. A real order comes
-  after that close, so treat results as optimistic.
+- A replay shows a strategy one bar at a time and fills its orders at the next
+  bar's open, plus slippage. `stockwise backtest --fill close` gives the older,
+  more optimistic fills. Dividends are not included.
 - Do not choose settings, symbols, or strategies by their result and then present
   that same history as an independent test.
 - `--walkforward` compares the same settings on earlier and later windows; it

@@ -11,7 +11,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use stockwise_engine::benchmark::{Assessment, Benchmark, display_money, index_name, market_index};
 use stockwise_engine::{
-    CpcvReport, CpcvTrial, MonteCarloSummary, ReplayConfig, ReplayResult, StrategyKind,
+    CpcvReport, CpcvTrial, FillTiming, MonteCarloSummary, ReplayConfig, ReplayResult, StrategyKind,
     TomlStrategySpec, WalkForwardReport,
 };
 use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent};
@@ -35,6 +35,8 @@ pub struct BacktestArgs {
     pub cpcv: bool,
     /// Bootstrap runs.
     pub monte_carlo: Option<u32>,
+    /// The price at which orders fill.
+    pub fill_timing: FillTiming,
     /// Symbols, dates and bar size.
     pub query: BarQuery,
     /// Where to save the HTML page.

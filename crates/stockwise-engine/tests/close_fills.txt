@@ -1,10 +1,10 @@
 a1 sim-1 Buy 10@979.4895 fee 23.18 day 1
 b1 sim-2 Buy 20@402 fee 19.02 day 1
 a3 sim-5 Sell 4@989.5050 fee 24.70 day 2
-a2 sim-4 Buy 5@992 fee 11.74 day 3
-b3 sim-7 Sell 10@392 fee 24.62 day 9
-a5 sim-8 Buy 8@1014.5070 fee 19.20 day 10
-b5 sim-9 Buy 7@383 fee 6.34 day 10
+a2 sim-4 Buy 5@992 fee 11.74 day 2
+b3 sim-7 Sell 10@392 fee 24.62 day 8
+a5 sim-8 Buy 8@1014.5070 fee 19.20 day 9
+b5 sim-9 Buy 7@383 fee 6.34 day 9
 a6 sim-10 Sell 2@1053.4730 fee 20.60 day 17
 equity 99720.6150 fees 149.40 trades 3 wins 2 sharpe -0.910552526 dd 0.941363162
 sma-1 sim-1 Buy 10@388.1940 fee 9.19 day 9

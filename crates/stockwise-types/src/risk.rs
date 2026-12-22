@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 /// Deterministic pre-trade and intraday portfolio risk limits enforced by the engine risk gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RiskLimits {
-    /// Maximum gross notional allowed for any single submitted order (`> 0`).
+    /// Maximum gross notional allowed for any single submitted order (`> 0`), except one that only
+    /// reduces a position.
     pub max_order_notional: Decimal,
     /// Maximum gross position notional as a percentage of account equity (`> 0`, e.g. `25` for 25%).
     pub max_position_weight_pct: Decimal,
