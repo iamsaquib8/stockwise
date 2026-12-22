@@ -5,7 +5,6 @@ use stockwise_venues::{BinanceFeed, CoinbaseFeed, YahooFeed};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const DAY: i64 = 86_400;
-const OPEN: i64 = 52_200;
 
 /// A venue with one bar a day since 2015, today's included.
 #[derive(Default)]
@@ -17,6 +16,8 @@ struct Venue {
     throttle: usize,
     /// Every price is divided by this, as after a split.
     split: i64,
+    /// Today's session is over; otherwise it is still running.
+    session_over: bool,
 }
 
 fn today() -> i64 {
@@ -66,19 +67,25 @@ fn answer(venue: &mut Venue, path: &str) -> (&'static str, String) {
     }
     let (p1, p2) = (param("period1"), param("period2"));
     let days: Vec<i64> = ((p1 / DAY)..=today())
-        .filter(|d| (p1..p2).contains(&(d * DAY + OPEN)))
+        .filter(|d| (p1..p2).contains(&(d * DAY)))
         .collect();
     let list = |f: &dyn Fn(i64) -> i64| {
         let v: Vec<String> = days.iter().map(|&d| f(d).to_string()).collect();
         v.join(",")
     };
     let prices = list(&price);
-    // Today's session is still running whatever the time of day.
-    let start = today() * DAY + OPEN;
+    let start = today() * DAY;
+    let now = now_ns() / 1_000_000_000;
+    let end = if venue.session_over {
+        now - 1
+    } else {
+        now + DAY
+    };
+    // Today's row carries the last trade time, not the session open.
+    let stamp = |d: i64| if d == today() { p2 - 1 } else { d * DAY };
     let body = format!(
-        r#"{{"chart":{{"result":[{{"meta":{{"currentTradingPeriod":{{"regular":{{"start":{start},"end":{}}}}}}},"timestamp":[{}],"indicators":{{"quote":[{{"open":[{prices}],"high":[{prices}],"low":[{prices}],"close":[{prices}],"volume":[{}]}}]}}}}]}}}}"#,
-        now_ns() / 1_000_000_000 + DAY,
-        list(&|d| d * DAY + OPEN),
+        r#"{{"chart":{{"result":[{{"meta":{{"currentTradingPeriod":{{"regular":{{"start":{start},"end":{end}}}}}}},"timestamp":[{}],"indicators":{{"quote":[{{"open":[{prices}],"high":[{prices}],"low":[{prices}],"close":[{prices}],"volume":[{}]}}]}}}}]}}}}"#,
+        list(&stamp),
         list(&|_| 1),
     );
     ("200 OK", body)
@@ -239,6 +246,24 @@ async fn a_running_session_is_not_saved_and_a_split_replaces_the_series() {
             "every bar is rescaled, not only the tail"
         );
     }
+}
+
+#[tokio::test]
+async fn todays_session_is_saved_once_it_ends_under_its_open_time() {
+    let (venue, router) = stub().await;
+    let v = TempVault::new("session");
+    let aapl: InstrumentId = "AAPL".parse().unwrap();
+    run(&router, &v.1, &aapl, 10).await.unwrap();
+    assert_days(&v.1, &aapl, 10);
+
+    venue.lock().unwrap().session_over = true;
+    assert_eq!(run(&router, &v.1, &aapl, 10).await.unwrap().new_bars, 1);
+    run(&router, &v.1, &aapl, 10).await.unwrap();
+    let bars =
+        v.1.read_bars(&aapl, SegmentKind::Bars1d, i64::MIN, i64::MAX)
+            .unwrap();
+    assert_eq!(bars.len(), 11);
+    assert_eq!(bars[10].open_ts_ns, today() * DAY_NS);
 }
 
 #[tokio::test]
