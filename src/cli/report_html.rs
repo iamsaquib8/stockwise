@@ -8,7 +8,7 @@ use rust_decimal::prelude::ToPrimitive;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use stockwise_engine::benchmark::{display_money, drawdowns, group_thousands};
-use stockwise_engine::{FillTiming, PortfolioLedger};
+use stockwise_engine::{FillTiming, closed_results};
 use stockwise_types::{Currency, Side};
 use stockwise_venues::route_venue;
 
@@ -309,25 +309,21 @@ fn trades_table(output: &BacktestOutput, run: &Run) -> Result<String> {
         return Ok(format!("<p>No trades: {}.</p>", esc(why)));
     }
     let mut out = format!(
-        "<p>{}. Fees: {}. Sold results include the fees of both sides.</p>",
+        "<p>{}. Fees: {}. {}</p>",
         esc(&report::trades_text(output)),
-        esc(&display_money(r.total_fees, currency))
+        esc(&display_money(r.total_fees, currency)),
+        if r.dividend_payments.is_empty() {
+            "Sold results include the fees of both sides."
+        } else {
+            "Sold results include the fees of both sides and the dividends of the shares sold."
+        }
     );
     out.push_str("<div class=\"scroll\"><table><tr><th class=\"l\">Date (UTC)</th><th class=\"l\">Symbol</th><th class=\"l\">Side</th><th>Quantity</th><th>Price</th><th>Fee</th><th>Result</th></tr>");
-    let mut book = PortfolioLedger::new();
-    for (i, fill) in r.fills.iter().enumerate() {
-        if i == MAX_ROWS {
-            break;
-        }
-        let held = book
-            .position(&fill.instrument)
-            .map_or(Decimal::ZERO, |p| p.net_qty());
-        let realized = book.apply_fill(fill, currency, Decimal::ONE)?;
-        let result = if held * fill.side.sign() < Decimal::ZERO {
-            display_money(realized, currency)
-        } else {
-            String::new()
-        };
+    let results = closed_results(&r.fills, &r.dividend_payments, currency)?;
+    for (fill, realized) in r.fills.iter().zip(results).take(MAX_ROWS) {
+        let result = realized
+            .map(|r| display_money(r, currency))
+            .unwrap_or_default();
         let _ = write!(
             out,
             "<tr><td class=\"l\">{}</td><td class=\"l\">{}</td><td class=\"l\">{}</td><td>{}</td><td>{}</td><td>{}</td><td>{result}</td></tr>",
@@ -532,6 +528,15 @@ fn settings_section(output: &BacktestOutput, run: &Run) -> String {
         ("Costs", costs_text(run)),
         ("Fills", fill_text(run.config.fill_timing).into()),
         (
+            "Dividends",
+            if run.config.dividends.counted {
+                "counted"
+            } else {
+                "not counted"
+            }
+            .into(),
+        ),
+        (
             "Limits",
             format!(
                 "one order {}, one position {}% of the account, loss in a day {}{kill_switch}",
@@ -570,10 +575,12 @@ fn limits_section(output: &BacktestOutput, run: &Run) -> String {
         "Prices are free data from {}. They can be wrong, late or incomplete.",
         source(run)
     )];
-    if source(run) == "Yahoo Finance" {
-        items.push(
-            "Prices are adjusted for splits but not for dividends. Dividends are left out of the strategy, of buy and hold and of the index alike, so holding is understated the most.".into(),
-        );
+    if let Some(dividends) = &output.assessment.dividends {
+        items.push(if dividends.counted {
+            "Prices are adjusted for splits, and dividends are added as cash on the ex-date, to the strategy and to buy and hold alike. They are not reinvested and no tax is taken off. In reality the cash comes days or weeks later. The index name says whether it counts dividends.".into()
+        } else {
+            "Prices are adjusted for splits but not for dividends. Dividends are left out of the strategy, of buy and hold and of the index alike, so holding is understated the most.".to_string()
+        });
     }
     items.push(
         "Buy and hold buys at the first open with the same cash and costs, in equal parts, and keeps what does not buy a whole share as cash. Coins are bought in fractions.".into(),
@@ -658,6 +665,9 @@ pub(super) fn render(output: &BacktestOutput, run: &Run) -> Result<String> {
         );
     }
     out.push_str("</table></div>");
+    if let Some(dividends) = &a.dividends {
+        let _ = write!(out, "<p>Dividends: {}</p>", esc(&dividends.note));
+    }
     if let Some(note) = report::not_bought_note(output) {
         let _ = write!(out, "<p class=\"soft\">{}</p>", esc(&note));
     }
