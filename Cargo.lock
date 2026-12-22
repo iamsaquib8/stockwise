@@ -3005,6 +3005,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "stockwise-bus",
+ "stockwise-engine",
  "stockwise-types",
  "stockwise-vault",
  "thiserror",

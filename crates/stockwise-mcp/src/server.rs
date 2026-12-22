@@ -1475,7 +1475,7 @@ mod tests {
             )
             .unwrap();
         drop(paper);
-        venue.lock().unwrap().minutes = vec![(now / 1_000_000_000 - 1800, 80)];
+        venue.lock().unwrap().minutes = vec![((now / 60_000_000_000 - 30) * 60, 80)];
         let server = StockWiseMcpServer::new(ctx);
         let cancel = server
             .dispatch_tool("cancel_paper_order", &args(json!({ "order_id": "w" })))

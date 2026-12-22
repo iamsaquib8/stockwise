@@ -11,24 +11,15 @@ use rust_decimal_macros::dec;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::time::Duration;
 use stockwise_bus::{Clock, WallClock};
-use stockwise_engine::{CostModel, EngineError, OpenOrder, PaperBackplane, check_order_pricing};
+use stockwise_engine::{CostModel, OpenOrder, PaperBackplane, check_order_pricing};
 use stockwise_types::{
-    Bar, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
-    Position, Price, Qty, RiskLimits, Side, Tick, TimeInForce,
+    Currency, ExecutionEvent, Fill, InstrumentId, Money, OrderIntent, OrderType, Position, Price,
+    Qty, RiskLimits, Side, TimeInForce,
 };
-use stockwise_venues::{
-    KeylessRouter, MarketFeed, VenueError, ensure_bookable, ensure_supported, route_venue,
-};
+use stockwise_venues::{KeylessRouter, MarketFeed, ensure_bookable, ensure_supported, waiting};
 
 pub(super) const DEFAULT_PAPER_CASH: Decimal = dec!(100_000);
-
-const MINUTE_NS: i64 = 60 * 1_000_000_000;
-const DAY_NS: i64 = 86_400 * 1_000_000_000;
-
-/// Longest a command waits for the prices its waiting orders missed.
-const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub(super) fn db_path() -> PathBuf {
     dirs::data_local_dir()
@@ -90,195 +81,23 @@ pub(super) fn mark_at_cost(
     }
 }
 
-/// Current prices of the holdings in `currency`, which an order that adds risk is judged by.
-async fn fetch_marks(
-    feed: &dyn MarketFeed,
-    positions: &[Position],
-    currency: Currency,
-    marks: &mut BTreeMap<InstrumentId, Price>,
-) -> Result<()> {
-    for pos in positions.iter().filter(|p| p.currency == currency) {
-        let id = &pos.instrument;
-        if marks.contains_key(id) {
-            continue;
-        }
-        // A holding the feeds cannot price is carried at cost so it does not block other orders.
-        if ensure_supported(id).is_err()
-            && let Some(lot) = pos.lots.last()
-        {
-            eprintln!("warning: no quote for {id}, valuing it at cost");
-            marks.insert(id.clone(), lot.unit_cost);
-            continue;
-        }
-        let quote = feed
-            .fetch_quote(id)
-            .await
-            .with_context(|| format!("failed to fetch live mark price for open position {id}"))?;
-        marks.insert(id.clone(), quote.last);
-    }
-    Ok(())
-}
-
-/// How far back a venue's 1-minute bars are used: Yahoo keeps 29 days, and the crypto venues send
-/// so few per request that more would hold up the command.
-fn minute_history_ns(instrument: &InstrumentId) -> i64 {
-    if route_venue(instrument) == "yahoo" {
-        29 * DAY_NS
-    } else {
-        3 * DAY_NS
+fn warn(notes: &[String]) {
+    for note in notes {
+        eprintln!("warning: {note}");
     }
 }
 
-/// Finished bars since `since_ns`: daily ones as far as minutes no longer reach, then minutes.
-async fn bars_since(
-    feed: &dyn MarketFeed,
-    id: &InstrumentId,
-    since_ns: i64,
-    now_ns: i64,
-) -> Result<Vec<Bar>, VenueError> {
-    let oldest_minute = now_ns - minute_history_ns(id);
-    let mut bars = Vec::new();
-    let mut minutes_from = since_ns;
-    if since_ns < oldest_minute {
-        eprintln!(
-            "note: an order for {id} has waited for longer than 1-minute prices reach back; daily bars stand in for the first part"
-        );
-        bars = feed
-            .fetch_bars_between(id, "1d", since_ns, oldest_minute)
-            .await?;
-        minutes_from = bars
-            .last()
-            .map_or(oldest_minute, |b| b.close_ts_ns.max(oldest_minute) + 1);
-    }
-    let minutes = feed
-        .fetch_bars_between(id, "1m", minutes_from, now_ns)
-        .await?;
-    // Yahoo stamps the minute still forming with its last trade.
-    bars.extend(
-        minutes
-            .into_iter()
-            .filter(|b| b.open_ts_ns % MINUTE_NS == 0),
-    );
-    bars.retain(|b| b.close_ts_ns <= now_ns);
-    Ok(bars)
-}
-
-/// The prices the open orders have missed, oldest first, and the current price of each holding.
-async fn missed_prices(
-    feed: &dyn MarketFeed,
-    orders: &[OpenOrder],
-    positions: &[Position],
-    now_ns: i64,
-) -> (Vec<MarketEvent>, BTreeMap<InstrumentId, Price>) {
-    let mut since: BTreeMap<&InstrumentId, i64> = BTreeMap::new();
-    for o in orders {
-        let first = since.entry(&o.instrument).or_insert(o.placed_ns);
-        *first = o.placed_ns.min(*first);
-    }
-    let mut events = Vec::new();
-    let mut quotes: Vec<Tick> = Vec::new();
-    for (id, since_ns) in since {
-        if since_ns < now_ns {
-            match bars_since(feed, id, since_ns, now_ns).await {
-                Ok(bars) => events.extend(bars.into_iter().map(MarketEvent::Bar)),
-                Err(e) => {
-                    // A later quote on its own could fill an order at a worse price than it missed.
-                    eprintln!("warning: could not check the waiting orders for {id}: {e}");
-                    continue;
-                }
-            }
-        }
-        match feed.fetch_quote(id).await {
-            Ok(tick) => quotes.push(tick),
-            Err(e) => eprintln!("warning: no quote for {id}: {e}"),
-        }
-    }
-    let mut marks: BTreeMap<_, _> = quotes
-        .iter()
-        .map(|t| (t.instrument.clone(), t.last))
-        .collect();
-    for pos in positions {
-        // Without its price, orders that add risk in that currency go on waiting.
-        if let Err(e) = fetch_marks(feed, std::slice::from_ref(pos), pos.currency, &mut marks).await
-        {
-            eprintln!("warning: {e:#}");
-        }
-    }
-    events.sort_by_key(|e| (e.ts_ns(), e.instrument().to_string()));
-    quotes.sort_by_key(|t| t.ts_ns);
-    events.extend(quotes.into_iter().map(MarketEvent::Tick));
-    (events, marks)
-}
-
-/// [`PaperBackplane::on_market`], where an order of `run` never opens a short, as in a backtest,
-/// and one typed by hand may.
-pub(super) fn on_price(
-    paper: &mut PaperBackplane,
-    event: &MarketEvent,
-    limits: &RiskLimits,
-    marks: &BTreeMap<InstrumentId, Price>,
-    now_ns: i64,
-) -> Result<Vec<ExecutionEvent>, EngineError> {
-    let by_hand = paper.open_orders()?.iter().any(|o| {
-        o.side == Side::Sell
-            && o.instrument == *event.instrument()
-            && strategy_order_id(&o.client_order_id).is_none()
-    });
-    paper.set_allow_short(by_hand);
-    let events = paper.on_market(event, limits, marks, now_ns);
-    paper.set_allow_short(true);
-    events
-}
-
-/// The id a strategy gave an order that `run` stored as `run-<time>-<id>`; `None` for others.
-pub(super) fn strategy_order_id(stored: &str) -> Option<&str> {
-    let (time, id) = stored.strip_prefix("run-")?.split_once('-')?;
-    time.bytes().all(|b| b.is_ascii_digit()).then_some(id)
-}
-
-/// Fill the waiting orders that a price since they were placed has reached, and end those whose
-/// day is over. Without a connection this only warns.
-///
-/// Every price since an order was placed is shown again each time. That is harmless: a price that
-/// did not reach a market, limit or stop order does not reach it the second time.
-// ponytail: a triggered stop-limit is stored as a limit, so a bar from before the trigger could
-// fill it here. No command can place one; store the time last checked before one can.
-pub(super) async fn catch_up(
-    feed: &dyn MarketFeed,
-    paper: &mut PaperBackplane,
-    limits: &RiskLimits,
-    now_ns: i64,
-) -> Result<Vec<ExecutionEvent>> {
-    let orders = paper.open_orders()?;
-    if orders.is_empty() {
-        return Ok(Vec::new());
-    }
-    let positions = paper.positions()?;
-    let fetching = missed_prices(feed, &orders, &positions, now_ns);
-    let Ok((events, mut marks)) = tokio::time::timeout(CATCH_UP_TIMEOUT, fetching).await else {
-        eprintln!("warning: the price source is slow; waiting orders were not checked");
-        return Ok(Vec::new());
-    };
-    let mut out = Vec::new();
-    for event in &events {
-        let (acted_ns, last) = match event {
-            MarketEvent::Bar(bar) => (bar.close_ts_ns, bar.close),
-            MarketEvent::Tick(tick) => (now_ns.max(tick.ts_ns), tick.last),
-            MarketEvent::BookSnapshot(_) => continue,
-        };
-        out.extend(on_price(paper, event, limits, &marks, acted_ns)?);
-        marks.insert(event.instrument().clone(), last);
-    }
-    Ok(out)
-}
-
-/// [`catch_up`] for a command, telling the user on stderr what happened to earlier orders.
+/// [`waiting::catch_up`] for a command, telling the user on stderr what happened to earlier orders.
 async fn refresh(
     feed: &dyn MarketFeed,
     paper: &mut PaperBackplane,
     limits: &RiskLimits,
 ) -> Result<()> {
-    for event in catch_up(feed, paper, limits, WallClock::new().now_ns()).await? {
+    let mut notes = Vec::new();
+    let now_ns = WallClock::new().now_ns();
+    let events = waiting::catch_up(feed, paper, limits, now_ns, &mut notes).await?;
+    warn(&notes);
+    for event in events {
         eprintln!("note: waiting order {}", event_line(&event));
     }
     Ok(())
@@ -395,7 +214,10 @@ pub async fn order(
         // The risk checks do not value the other holdings for an exit, so they must not block it.
         mark_at_cost(&held, currency, &mut marks);
     } else {
-        fetch_marks(&feed, &held, currency, &mut marks).await?;
+        let mut notes = Vec::new();
+        let fetched = waiting::fetch_marks(&feed, &held, currency, &mut marks, &mut notes).await;
+        warn(&notes);
+        fetched?;
     }
     let event = paper.execute_order_with_marks(
         &intent,

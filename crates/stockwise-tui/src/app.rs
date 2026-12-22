@@ -7,6 +7,7 @@ use rust_decimal_macros::dec;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BTreeMap;
 use std::str::FromStr;
+use stockwise_engine::OpenOrder;
 use stockwise_types::{
     Bar, Currency, Fill, InstrumentId, Money, OrderBookL2, Position, Price, SessionState, Side,
     Tick,
@@ -406,6 +407,8 @@ pub struct DeskState {
     pub paper_cash: Vec<Money>,
     /// Persisted open paper positions.
     pub paper_positions: Vec<Position>,
+    /// Paper orders waiting for a price, whose symbols need live quotes too.
+    pub waiting_orders: Vec<OpenOrder>,
     /// Holdings the user declared with `[[lots]]`, shown next to the paper positions.
     pub declared_positions: Vec<Position>,
     /// Most recent persisted paper fills (newest first).
@@ -442,6 +445,7 @@ impl DeskState {
             book: None,
             paper_cash: Vec::new(),
             paper_positions: Vec::new(),
+            waiting_orders: Vec::new(),
             declared_positions: Vec::new(),
             recent_fills: Vec::new(),
             order_ticket: None,
@@ -621,13 +625,20 @@ impl DeskState {
         }
     }
 
-    /// Symbols that need live quotes: the active group and every open paper position.
+    /// Symbols that need live quotes: the active group, every open paper position and every
+    /// waiting order.
     #[must_use]
     pub fn quoted_instruments(&self) -> Vec<InstrumentId> {
         let group = self.active_group_state().map_or(&[][..], |g| &g.symbols);
         let open = self.paper_positions.iter().map(|p| &p.instrument);
         let open = open.filter(|id| self.is_open(id));
-        group.iter().chain(open).cloned().collect()
+        let waiting = self.waiting_orders.iter().map(|o| &o.instrument);
+        group.iter().chain(open).chain(waiting).cloned().collect()
+    }
+
+    pub(crate) fn is_waiting(&self, instrument: &InstrumentId) -> bool {
+        let mut orders = self.waiting_orders.iter();
+        orders.any(|o| o.instrument == *instrument)
     }
 
     /// The price an order in `instrument` fills against, or why there is none.

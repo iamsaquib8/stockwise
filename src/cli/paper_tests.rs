@@ -1,5 +1,11 @@
 use super::*;
 use async_trait::async_trait;
+use stockwise_types::{Bar, MarketEvent, Tick};
+use stockwise_venues::VenueError;
+use stockwise_venues::waiting::{fetch_marks, strategy_order_id};
+
+const MINUTE_NS: i64 = 60 * 1_000_000_000;
+const DAY_NS: i64 = 86_400 * 1_000_000_000;
 
 const DAY0: i64 = 20_500 * DAY_NS;
 
@@ -144,7 +150,9 @@ async fn a_waiting_order_fills_on_a_minute_nobody_watched() {
         quotes: vec![quote(&aapl(), dec!(105), now)],
         ..Feed::default()
     };
-    let events = catch_up(&feed, &mut paper, &limits(), now).await.unwrap();
+    let events = waiting::catch_up(&feed, &mut paper, &limits(), now, &mut Vec::new())
+        .await
+        .unwrap();
     let [ExecutionEvent::Filled(fill)] = &events[..] else {
         panic!("{events:?}");
     };
@@ -152,7 +160,9 @@ async fn a_waiting_order_fills_on_a_minute_nobody_watched() {
     assert_eq!(fill.fill_price, px(dec!(98)));
     assert_eq!(fill.ts_ns, DAY0 + 3 * MINUTE_NS);
     // Looking again changes nothing.
-    let again = catch_up(&feed, &mut paper, &limits(), now).await.unwrap();
+    let again = waiting::catch_up(&feed, &mut paper, &limits(), now, &mut Vec::new())
+        .await
+        .unwrap();
     assert!(again.is_empty(), "{again:?}");
     assert_eq!(paper.open_orders().unwrap().len(), 1);
 }
@@ -173,7 +183,9 @@ async fn an_order_older_than_the_minute_bars_is_checked_on_daily_ones_first() {
         quotes: vec![quote(&aapl(), dec!(105), now)],
         ..Feed::default()
     };
-    let events = catch_up(&feed, &mut paper, &limits(), now).await.unwrap();
+    let events = waiting::catch_up(&feed, &mut paper, &limits(), now, &mut Vec::new())
+        .await
+        .unwrap();
     let [ExecutionEvent::Filled(fill)] = &events[..] else {
         panic!("{events:?}");
     };
@@ -189,7 +201,9 @@ async fn offline_the_waiting_orders_stay_as_they_are() {
         ..Feed::default()
     };
     let now = DAY0 + DAY_NS;
-    let events = catch_up(&feed, &mut paper, &limits(), now).await.unwrap();
+    let events = waiting::catch_up(&feed, &mut paper, &limits(), now, &mut Vec::new())
+        .await
+        .unwrap();
     assert!(events.is_empty());
     assert_eq!(paper.open_orders().unwrap().len(), 1);
 }
@@ -217,9 +231,15 @@ async fn a_holding_the_feeds_cannot_price_is_marked_at_cost() {
         .unwrap();
     let held = paper.positions().unwrap();
     let mut marks = BTreeMap::new();
-    fetch_marks(&Feed::default(), &held, Currency::USD, &mut marks)
-        .await
-        .unwrap();
+    fetch_marks(
+        &Feed::default(),
+        &held,
+        Currency::USD,
+        &mut marks,
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap();
     assert_eq!(marks[&id], held[0].lots[0].unit_cost);
 }
 

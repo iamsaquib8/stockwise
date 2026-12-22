@@ -26,7 +26,7 @@ use stockwise_types::{
 use stockwise_vault::{SegmentKind, Vault, series_key};
 use stockwise_venues::{
     KeylessRouter, LiveConfig, LiveFeed, MarketFeed, OsKeyring, VenueError, ensure_bookable,
-    ensure_supported, open_execution_venue,
+    ensure_supported, open_execution_venue, waiting,
 };
 use tokio::sync::mpsc::Receiver;
 
@@ -332,7 +332,7 @@ impl RunBroker {
     /// Note what happened, and keep the strategy's own part of it for the strategy.
     fn record(&mut self, instrument: &InstrumentId, events: Vec<ExecutionEvent>) {
         for event in events {
-            if let Some(id) = paper::strategy_order_id(event.client_order_id()) {
+            if let Some(id) = waiting::strategy_order_id(event.client_order_id()) {
                 let about = match &event {
                     ExecutionEvent::Filled(fill) => &fill.instrument,
                     _ => instrument,
@@ -346,7 +346,7 @@ impl RunBroker {
 
     /// Show a price to the waiting orders.
     fn price(&mut self, event: &MarketEvent, now_ns: i64) -> Result<(), EngineError> {
-        let events = paper::on_price(&mut self.paper, event, &self.limits, &self.prices, now_ns)?;
+        let events = waiting::on_price(&mut self.paper, event, &self.limits, &self.prices, now_ns)?;
         let instrument = event.instrument().clone();
         let last = match event {
             MarketEvent::Bar(bar) => Some(bar.close),
@@ -369,7 +369,7 @@ impl RunBroker {
         }
         let earlier = open
             .into_iter()
-            .rfind(|o| paper::strategy_order_id(&o.client_order_id) == Some(id));
+            .rfind(|o| waiting::strategy_order_id(&o.client_order_id) == Some(id));
         Ok(earlier.map_or(own, |o| o.client_order_id))
     }
 
@@ -505,7 +505,7 @@ struct WarmUp {
 }
 
 fn told_fill(fill: &Fill) -> Option<ExecutionEvent> {
-    let id = paper::strategy_order_id(&fill.client_order_id)?.to_string();
+    let id = waiting::strategy_order_id(&fill.client_order_id)?.to_string();
     Some(with_id(&ExecutionEvent::Filled(fill.clone()), &id))
 }
 
@@ -800,7 +800,12 @@ impl Runner<'_> {
     async fn catch_up(&mut self) -> Result<()> {
         let now_ns = self.clock.now_ns();
         let limits = self.settings.limits;
-        let events = paper::catch_up(&*self.feed, &mut self.broker.paper, &limits, now_ns).await?;
+        let mut notes = Vec::new();
+        let paper = &mut self.broker.paper;
+        let events = waiting::catch_up(&*self.feed, paper, &limits, now_ns, &mut notes).await?;
+        for note in notes {
+            self.note(format!("warning: {note}"));
+        }
         for event in events {
             let about = match &event {
                 ExecutionEvent::Filled(fill) => fill.instrument.clone(),
