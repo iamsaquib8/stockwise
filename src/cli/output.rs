@@ -297,6 +297,7 @@ mod tests {
             cost_model: CostModel::us_zero(),
             risk_limits: crate::cli::config::WorkspaceConfig::default().risk,
             allow_short: false,
+            fill_timing: stockwise_engine::FillTiming::default(),
         };
         let qty = Qty::new(dec!(1));
         let strategy = || resolve_strategy("sma-cross", qty).unwrap();
