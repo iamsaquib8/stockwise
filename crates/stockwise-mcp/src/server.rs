@@ -610,12 +610,45 @@ fn order_cost_model(
     })
 }
 
-/// Value holdings at their latest cost: these tools quote only the instrument being ordered.
-fn cost_marks(positions: &[Position]) -> BTreeMap<InstrumentId, Price> {
-    positions
-        .iter()
-        .filter_map(|p| Some((p.instrument.clone(), p.lots.last()?.unit_cost)))
-        .collect()
+/// Current prices of the other holdings in `currency`, for the daily-loss and weight limits.
+/// Refuses the order when a holding cannot be priced, as `stockwise order` does.
+async fn holding_marks(
+    ctx: &McpContext,
+    positions: &[Position],
+    currency: Currency,
+    ordered: &InstrumentId,
+) -> Result<BTreeMap<InstrumentId, Price>, String> {
+    let mut marks = BTreeMap::new();
+    for pos in positions {
+        let id = &pos.instrument;
+        if pos.currency != currency || pos.net_qty().is_zero() || id == ordered {
+            continue;
+        }
+        let price = match (&ctx.router, pos.lots.last()) {
+            // No feed can ever price it, so carry it at cost rather than block every order.
+            (_, Some(lot)) if ensure_supported(id).is_err() => lot.unit_cost,
+            (Some(router), _) => {
+                router
+                    .fetch_quote(id)
+                    .await
+                    .map_err(|e| format!("cannot price open position {id}: {e}"))?
+                    .last
+            }
+            (None, _) => resolve_reference_price(ctx, id, None).await?,
+        };
+        marks.insert(id.clone(), price);
+    }
+    Ok(marks)
+}
+
+/// Snapshot of the paper ledger; a missing one is empty and is not created.
+fn paper_ledger(ctx: &McpContext) -> Result<PortfolioLedger, String> {
+    if !ctx.paper_db_path.exists() {
+        return Ok(PortfolioLedger::new());
+    }
+    PaperBackplane::open(&ctx.paper_db_path)
+        .map(|paper| paper.ledger().clone())
+        .map_err(|e| format!("failed to read paper ledger: {e}"))
 }
 
 fn next_order_id() -> String {
@@ -1169,22 +1202,6 @@ fn tool_get_paper_fills(ctx: &McpContext, args: &Map<String, Value>) -> Result<V
     }))
 }
 
-fn check_bookable(
-    ctx: &McpContext,
-    instrument: &InstrumentId,
-    side: Side,
-    qty: Qty,
-) -> Result<(), String> {
-    let positions = if ctx.paper_db_path.exists() {
-        PaperBackplane::open(&ctx.paper_db_path)
-            .and_then(|paper| paper.positions())
-            .map_err(|e| format!("failed to read paper ledger: {e}"))?
-    } else {
-        Vec::new()
-    };
-    ensure_bookable(instrument, side, qty, &positions).map_err(|e| e.to_string())
-}
-
 async fn tool_preview_order(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, String> {
     let side = parse_side(required_str(args, "side")?)?;
     let instrument = parse_instrument(required_str(args, "symbol")?)?;
@@ -1197,7 +1214,9 @@ async fn tool_preview_order(ctx: &McpContext, args: &Map<String, Value>) -> Resu
         .transpose()?;
     let cost_model = order_cost_model(args, &instrument)?;
 
-    check_bookable(ctx, &instrument, side, qty)?;
+    let ledger = paper_ledger(ctx)?;
+    let held: Vec<Position> = ledger.positions.values().cloned().collect();
+    ensure_bookable(&instrument, side, qty, &held).map_err(|e| e.to_string())?;
     let ref_price = resolve_reference_price(ctx, &instrument, limit).await?;
     let order_type = match limit {
         Some(price) => OrderType::Limit { price },
@@ -1212,30 +1231,13 @@ async fn tool_preview_order(ctx: &McpContext, args: &Map<String, Value>) -> Resu
         tif: TimeInForce::Gtc,
     };
 
-    // Build an isolated read-only ledger snapshot; never creates paper.db during preview.
-    let mut ledger = PortfolioLedger::new();
-    let mut marks = BTreeMap::new();
-    if ctx.paper_db_path.exists()
-        && let Ok(paper) = PaperBackplane::open(&ctx.paper_db_path)
-    {
-        if let Ok(balances) = paper.cash_balances() {
-            for m in balances {
-                ledger.set_cash(m);
-            }
-        }
-        if let Ok(positions) = paper.positions() {
-            marks = cost_marks(&positions);
-            for pos in positions {
-                ledger.positions.insert(pos.instrument.clone(), pos);
-            }
-        }
-    }
+    let currency = instrument.infer_currency(ctx.default_currency);
+    let mut marks = holding_marks(ctx, &held, currency, &instrument).await?;
     marks.insert(instrument.clone(), ref_price);
 
     let effective_px = limit.unwrap_or(ref_price);
     let notional = effective_px.as_decimal() * qty.as_decimal();
 
-    let currency = instrument.infer_currency(ctx.default_currency);
     let mut gate = RiskGate::new(ctx.risk_limits);
     let now_ns = WallClock::new().now_ns();
     let (allowed, reject_reason) = match gate.check_order(
@@ -1295,7 +1297,8 @@ async fn tool_place_paper_order(
         .unwrap_or_else(next_order_id);
     let cost_model = order_cost_model(args, &instrument)?;
 
-    check_bookable(ctx, &instrument, side, qty)?;
+    let held: Vec<Position> = paper_ledger(ctx)?.positions.into_values().collect();
+    ensure_bookable(&instrument, side, qty, &held).map_err(|e| e.to_string())?;
     let ref_price = resolve_reference_price(ctx, &instrument, limit).await?;
     let order_type = match limit {
         Some(price) => OrderType::Limit { price },
@@ -1311,13 +1314,10 @@ async fn tool_place_paper_order(
     };
 
     let currency = instrument.infer_currency(ctx.default_currency);
+    let mut marks = holding_marks(ctx, &held, currency, &instrument).await?;
+    marks.insert(instrument.clone(), ref_price);
     let mut paper = PaperBackplane::open(&ctx.paper_db_path)
         .map_err(|e| format!("failed to open paper ledger: {e}"))?;
-    let mut marks = paper
-        .positions()
-        .map(|held| cost_marks(&held))
-        .map_err(|e| format!("failed to read paper ledger: {e}"))?;
-    marks.insert(instrument.clone(), ref_price);
     let event = paper
         .execute_order_with_marks(
             &intent,
@@ -1846,6 +1846,60 @@ mod tests {
                     .as_ref()
                     .is_ok_and(|v| v["event"]["Filled"].is_object()),
                 "{symbol}: {placed:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_loss_on_another_holding_counts_towards_the_daily_limit() {
+        // Bought at 240 and now at 102: still held, then already sold.
+        for sold in [false, true] {
+            let dir = TempDir::new("holding-loss");
+            let ctx = test_ctx(&dir);
+            seed_bars(&ctx, "AAPL", 5);
+            seed_bars(&ctx, "MSFT", 5);
+            let mut paper = PaperBackplane::open(&ctx.paper_db_path).unwrap();
+            paper
+                .deposit(Money::new(dec!(100000), Currency::USD))
+                .unwrap();
+            let mut trades = vec![(Side::Buy, dec!(240))];
+            if sold {
+                trades.push((Side::Sell, dec!(102)));
+            }
+            for (side, price) in trades {
+                let trade = OrderIntent::Submit {
+                    client_order_id: format!("{side:?}"),
+                    instrument: parse_instrument("MSFT").unwrap(),
+                    side,
+                    qty: Qty::new(dec!(100)),
+                    order_type: OrderType::Market,
+                    tif: TimeInForce::Day,
+                };
+                let price = Price::try_new(price).unwrap();
+                let event = paper
+                    .execute_order(
+                        &trade,
+                        price,
+                        Currency::USD,
+                        &CostModel::none(),
+                        &ctx.risk_limits,
+                    )
+                    .unwrap();
+                assert!(matches!(event, stockwise_types::ExecutionEvent::Filled(_)));
+            }
+            drop(paper);
+
+            let server = StockWiseMcpServer::new(ctx);
+            let order = args(json!({ "side": "buy", "symbol": "AAPL", "qty": "1" }));
+            let preview = server.dispatch_tool("preview_order", &order).await.unwrap();
+            assert_eq!(preview["allowed"], false, "sold={sold}: {preview}");
+            let placed = server
+                .dispatch_tool("place_paper_order", &order)
+                .await
+                .unwrap();
+            assert!(
+                placed["event"]["Rejected"].is_object(),
+                "sold={sold}: {placed}"
             );
         }
     }
