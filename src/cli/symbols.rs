@@ -151,7 +151,7 @@ mod tests {
             let err = crate::cli::runtime::run_paper_order(
                 &cfg,
                 stockwise_types::Side::Buy,
-                "0700.HK",
+                "VWRL.L",
                 "1",
                 Some("100"),
                 dry_run,

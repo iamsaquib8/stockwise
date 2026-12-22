@@ -2,6 +2,7 @@
 
 pub mod error;
 pub mod instrument;
+pub mod listing;
 pub mod market;
 pub mod money;
 pub mod order;
@@ -11,6 +12,7 @@ pub mod risk;
 
 pub use error::*;
 pub use instrument::*;
+pub use listing::*;
 pub use market::*;
 pub use money::*;
 pub use order::*;

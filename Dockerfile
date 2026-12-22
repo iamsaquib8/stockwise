@@ -14,10 +14,16 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY src ./src
+# notices.py collects the licence texts of the crates linked into the binary.
+RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
+COPY LICENSE ./
+COPY packaging/notices.py ./packaging/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked \
-    && cp target/release/stockwise /usr/local/bin/stockwise
+    && cp target/release/stockwise /usr/local/bin/stockwise \
+    && python3 packaging/notices.py /notices/THIRD-PARTY-LICENSES.txt \
+    && cp LICENSE /notices/
 # Empty data directory, copied into the runtime image with the right owner
 # (distroless has no shell to create it there).
 RUN mkdir /data
@@ -30,6 +36,7 @@ LABEL org.opencontainers.image.title="StockWise" \
       org.opencontainers.image.licenses="MIT" \
       io.modelcontextprotocol.server.name="io.github.iamsaquib8/stockwise"
 COPY --from=build /usr/local/bin/stockwise /usr/local/bin/stockwise
+COPY --from=build /notices /usr/share/doc/stockwise
 COPY --from=build --chown=65532:65532 /data /data
 # Config, vault segments and state live here; mount a volume to keep them.
 ENV STOCKWISE_HOME=/data \

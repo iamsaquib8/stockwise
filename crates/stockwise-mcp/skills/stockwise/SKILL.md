@@ -46,10 +46,13 @@ backtests per market (e.g., `--symbols RELIANCE.NS,TCS.NS` together works cleanl
   `--config /dev/null` for clean defaults without touching user config.
   Legacy `v0.8.2` keys (such as `market = "in"`) are rejected by strict TOML
   validation.
-- Local market-data vault (`stockwise-vault`): `~/.stockwise/vault/`
+- Local market-data vault (`stockwise-vault`): `stockwise/vault/` under the OS
+  local-data directory: `~/.local/share` (Linux, or `$XDG_DATA_HOME`),
+  `~/Library/Application Support` (macOS) or `%LOCALAPPDATA%` (Windows).
+  `stockwise vault ls` prints the path.
   - `catalog.db` (SQLite WAL) tracks registered instruments, scales, resolutions, and checksums.
   - `segments/<venue>/<symbol>/<kind>/<YYYY-MM>.swv` little-endian binary segments with 32-byte `SWV1` headers and CRC32 integrity.
-- Paper ledger: `paper.db` under the OS local-data directory (`stockwise/paper.db`),
+- Paper ledger: `stockwise/paper.db` under the same local-data directory,
   initialized per currency (`INR`, `USD`, `USDT`) on first use.
 - Venue credentials live in the OS keyring (`service = "stockwise"`), never in
   plaintext config files.

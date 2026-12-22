@@ -10,7 +10,8 @@ use stockwise_types::{
     Currency, InstrumentId, OrderIntent, OrderType, Price, Qty, RiskLimits, Side, TimeInForce,
 };
 
-fn is_strictly_reducing(cur_qty: Decimal, projected_qty: Decimal) -> bool {
+/// Whether a trade moves a position closer to zero without passing it.
+pub(crate) fn is_strictly_reducing(cur_qty: Decimal, projected_qty: Decimal) -> bool {
     if cur_qty > Decimal::ZERO {
         projected_qty >= Decimal::ZERO && projected_qty < cur_qty
     } else if cur_qty < Decimal::ZERO {
@@ -389,8 +390,33 @@ impl RiskGate {
         }
     }
 
+    /// Refuse to add risk while the kill switch is armed or the daily loss limit is hit.
+    ///
+    /// For an accepted order that is about to fill later. Orders that reduce a position are not
+    /// checked here: the caller lets them through. Marks must cover every open position.
+    pub fn check_halted(
+        &self,
+        instrument: &InstrumentId,
+        currency: Currency,
+        ledger: &PortfolioLedger,
+        marks: &BTreeMap<InstrumentId, Price>,
+    ) -> Result<(), RiskRejectReason> {
+        if self.limits.kill_switch_armed {
+            return Err(RiskRejectReason::KillSwitchArmed);
+        }
+        let daily_pnl = total_daily_pnl(ledger, currency, instrument, None, marks)?;
+        if daily_pnl <= -self.limits.max_daily_loss {
+            return Err(RiskRejectReason::DailyLossExceeded {
+                daily_pnl,
+                limit: self.limits.max_daily_loss,
+            });
+        }
+        Ok(())
+    }
+
     /// Evaluate an [`OrderIntent::Amend`] against the full effective resulting order by
-    /// combining any unchanged fields from the existing resting order.
+    /// combining any unchanged fields from the existing resting order. `working_signed_qty` is the
+    /// open quantity of the other orders on the instrument.
     #[allow(clippy::too_many_arguments)]
     pub fn check_amend(
         &mut self,
@@ -403,6 +429,7 @@ impl RiskGate {
         currency: Currency,
         ledger: &PortfolioLedger,
         marks: &BTreeMap<InstrumentId, Price>,
+        working_signed_qty: Decimal,
         now_ns: i64,
     ) -> Result<(), RiskRejectReason> {
         intent
@@ -429,13 +456,14 @@ impl RiskGate {
             order_type: effective_order_type,
             tif: TimeInForce::Gtc,
         };
-        self.check_order(
+        self.check_order_with_working(
             &effective,
             reference_price,
             multiplier,
             currency,
             ledger,
             marks,
+            working_signed_qty,
             now_ns,
         )
     }
@@ -863,6 +891,7 @@ mod tests {
                 Currency::USD,
                 &ledger,
                 &marks,
+                Decimal::ZERO,
                 1,
             )
             .unwrap_err();
@@ -894,6 +923,7 @@ mod tests {
                 Currency::USD,
                 &ledger,
                 &marks,
+                Decimal::ZERO,
                 2,
             )
             .unwrap_err();
@@ -925,7 +955,8 @@ mod tests {
                 Currency::USD,
                 &ledger,
                 &marks,
-                3,
+                Decimal::ZERO,
+                3
             )
             .is_ok()
         );
@@ -970,6 +1001,7 @@ mod tests {
                 Currency::USD,
                 &ledger,
                 &marks,
+                Decimal::ZERO,
                 1,
             )
             .unwrap_err();
@@ -998,7 +1030,8 @@ mod tests {
                 Currency::USD,
                 &ledger,
                 &marks,
-                2,
+                Decimal::ZERO,
+                2
             )
             .is_ok()
         );

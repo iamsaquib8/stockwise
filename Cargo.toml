@@ -93,6 +93,7 @@ assets = [
     ["README.md", "usr/share/doc/stockwise/", "644"],
     ["CHANGELOG.md", "usr/share/doc/stockwise/", "644"],
     ["DISCLAIMER.md", "usr/share/doc/stockwise/", "644"],
+    ["target/THIRD-PARTY-LICENSES.txt", "usr/share/doc/stockwise/", "644"],
 ]
 
 [package.metadata.generate-rpm]
@@ -103,6 +104,7 @@ assets = [
     { source = "README.md", dest = "/usr/share/doc/stockwise/README.md", mode = "644", doc = true },
     { source = "CHANGELOG.md", dest = "/usr/share/doc/stockwise/CHANGELOG.md", mode = "644", doc = true },
     { source = "DISCLAIMER.md", dest = "/usr/share/doc/stockwise/DISCLAIMER.md", mode = "644", doc = true },
+    { source = "target/THIRD-PARTY-LICENSES.txt", dest = "/usr/share/doc/stockwise/THIRD-PARTY-LICENSES.txt", mode = "644", doc = true },
 ]
 
 [dependencies]

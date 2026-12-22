@@ -31,6 +31,7 @@ class Stockwise < Formula
 
   def install
     bin.install "stockwise"
+    prefix.install "THIRD-PARTY-LICENSES.txt"
   end
 
   test do

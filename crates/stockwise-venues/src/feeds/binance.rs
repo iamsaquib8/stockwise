@@ -4,13 +4,17 @@ use crate::http::{
     DEFAULT_TIMEOUT_SECS, build_http_client, map_reqwest_error, now_ts_ns, parse_decimal_str,
     parse_price_str, parse_qty_str, read_checked_body,
 };
-use crate::traits::{MarketFeed, VenueError};
+use crate::traits::{MarketFeed, VenueError, finished_in_range, get_paced};
 use async_trait::async_trait;
 use reqwest::Client;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
+use std::time::Duration;
 use stockwise_types::{Bar, BookLevel, InstrumentId, OrderBookL2, Price, SessionState, Tick};
+
+const PAGE: usize = 1_000;
+const PACE: Duration = Duration::from_millis(100);
 
 /// Default Binance public spot REST API base URL.
 pub const DEFAULT_BASE_URL: &str = "https://api.binance.com";
@@ -323,6 +327,38 @@ impl MarketFeed for BinanceFeed {
             .map_err(|e| map_reqwest_error(self.id(), e))?;
         let body = read_checked_body(self.id(), resp).await?;
         parse_bars_json(&body, instrument)
+    }
+
+    async fn fetch_bars_between(
+        &self,
+        instrument: &InstrumentId,
+        resolution: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<Vec<Bar>, VenueError> {
+        let sym = normalize_symbol(instrument);
+        let interval = map_interval(resolution)?;
+        let end_ms = to_ns.div_euclid(1_000_000);
+        let mut start_ms = from_ns.div_euclid(1_000_000).max(0);
+        let mut bars = Vec::new();
+        while start_ms <= end_ms {
+            let request = self
+                .client
+                .get(format!("{}/api/v3/klines", self.base_url))
+                .query(&[("symbol", sym.as_str()), ("interval", interval)])
+                .query(&[("startTime", start_ms), ("endTime", end_ms)])
+                .query(&[("limit", PAGE)]);
+            let body = get_paced(self.id(), request, PACE).await?;
+            let page = parse_bars_json(&body, instrument)?;
+            let full = page.len() >= PAGE;
+            let next = page.last().map(|b| b.open_ts_ns / 1_000_000 + 1);
+            bars.extend(page);
+            match next {
+                Some(next) if full && next > start_ms => start_ms = next,
+                _ => break,
+            }
+        }
+        Ok(finished_in_range(bars, from_ns, to_ns))
     }
 
     async fn fetch_book(
