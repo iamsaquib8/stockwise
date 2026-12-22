@@ -5,6 +5,10 @@ use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use stockwise_types::{Currency, InstrumentId, Money, Price, Qty, Side};
 
+fn percent_of(amount: Decimal, rate: Decimal) -> Option<Decimal> {
+    amount.checked_mul(rate)?.checked_div(Decimal::ONE_HUNDRED)
+}
+
 /// Brokerage per order: flat amount, percent of turnover, or the lower of both.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Brokerage {
@@ -19,16 +23,23 @@ impl Brokerage {
     /// Compute exact unrounded brokerage for non-negative `turnover` (returns `0` if `turnover <= 0`).
     #[must_use]
     pub fn on(&self, turnover: Decimal) -> Decimal {
+        self.checked_on(turnover).expect("brokerage overflow")
+    }
+
+    fn checked_on(&self, turnover: Decimal) -> Option<Decimal> {
         if turnover <= Decimal::ZERO {
-            return Decimal::ZERO;
+            return Some(Decimal::ZERO);
         }
-        let pct_fee = self.pct.map(|p| turnover * p / dec!(100));
-        match (self.flat, pct_fee) {
+        let pct_fee = match self.pct {
+            Some(p) => Some(percent_of(turnover, p)?),
+            None => None,
+        };
+        Some(match (self.flat, pct_fee) {
             (Some(f), Some(p)) => f.min(p),
             (Some(f), None) => f,
             (None, Some(p)) => p,
             (None, None) => Decimal::ZERO,
-        }
+        })
     }
 }
 
@@ -55,7 +66,20 @@ impl Charges {
     /// Sum of all charge components.
     #[must_use]
     pub fn total(&self) -> Decimal {
-        self.brokerage + self.stt + self.exchange + self.sebi + self.gst + self.stamp + self.dp
+        self.checked_total().expect("charges overflow")
+    }
+
+    fn checked_total(&self) -> Option<Decimal> {
+        [
+            self.stt,
+            self.exchange,
+            self.sebi,
+            self.gst,
+            self.stamp,
+            self.dp,
+        ]
+        .into_iter()
+        .try_fold(self.brokerage, Decimal::checked_add)
     }
 }
 
@@ -229,23 +253,31 @@ impl CostModel {
     /// Returns zero charges when `turnover <= 0`.
     #[must_use]
     pub fn charges(&self, side: Side, turnover: Decimal) -> Charges {
+        self.checked_charges(side, turnover)
+            .expect("charges overflow")
+    }
+
+    fn checked_charges(&self, side: Side, turnover: Decimal) -> Option<Charges> {
         if turnover <= Decimal::ZERO {
-            return Charges::default();
+            return Some(Charges::default());
         }
-        let pct = |rate: Decimal| turnover * rate / dec!(100);
-        let brokerage = self.brokerage.on(turnover);
-        let exchange = pct(self.exchange_pct);
-        let sebi = pct(self.sebi_pct);
+        let pct = |rate: Decimal| percent_of(turnover, rate);
+        let brokerage = self.brokerage.checked_on(turnover)?;
+        let exchange = pct(self.exchange_pct)?;
+        let sebi = pct(self.sebi_pct)?;
         let (stt, stamp, dp) = match side {
             Side::Buy => (
-                pct(self.stt_buy_pct),
-                pct(self.stamp_buy_pct),
+                pct(self.stt_buy_pct)?,
+                pct(self.stamp_buy_pct)?,
                 Decimal::ZERO,
             ),
-            Side::Sell => (pct(self.stt_sell_pct), Decimal::ZERO, self.dp_per_sell),
+            Side::Sell => (pct(self.stt_sell_pct)?, Decimal::ZERO, self.dp_per_sell),
         };
-        let gst = (brokerage + exchange + sebi) * self.gst_pct / dec!(100);
-        Charges {
+        let gst = percent_of(
+            brokerage.checked_add(exchange)?.checked_add(sebi)?,
+            self.gst_pct,
+        )?;
+        Some(Charges {
             brokerage,
             stt,
             exchange,
@@ -253,7 +285,7 @@ impl CostModel {
             gst,
             stamp,
             dp,
-        }
+        })
     }
 
     /// Compute exact total fees in `currency`, rounded half-away-from-zero
@@ -271,22 +303,37 @@ impl CostModel {
         multiplier: Decimal,
         currency: Currency,
     ) -> Money {
+        self.checked_fees(side, price, qty, multiplier, currency)
+            .expect("fee overflow")
+    }
+
+    fn checked_fees(
+        &self,
+        side: Side,
+        price: Price,
+        qty: Qty,
+        multiplier: Decimal,
+        currency: Currency,
+    ) -> Option<Money> {
         let scale = currency.minor_scale();
         if qty.as_decimal().is_zero()
             || price.as_decimal() <= Decimal::ZERO
             || multiplier <= Decimal::ZERO
         {
-            return Money::from_minor_i64(0, currency);
+            return Some(Money::from_minor_i64(0, currency));
         }
-        let turnover = price.as_decimal() * qty.as_decimal().abs() * multiplier;
+        let turnover = price
+            .as_decimal()
+            .checked_mul(qty.as_decimal().abs())?
+            .checked_mul(multiplier)?;
         if turnover <= Decimal::ZERO {
-            return Money::from_minor_i64(0, currency);
+            return Some(Money::from_minor_i64(0, currency));
         }
-        let total = self.charges(side, turnover).total();
+        let total = self.checked_charges(side, turnover)?.checked_total()?;
         let mut rounded =
             total.round_dp_with_strategy(scale, RoundingStrategy::MidpointAwayFromZero);
         rounded.rescale(scale);
-        Money::new(rounded, currency)
+        Some(Money::new(rounded, currency))
     }
 
     /// Estimate the full cost of an order before it is sent. Slippage applies to market orders
@@ -320,32 +367,52 @@ impl CostModel {
             Side::Sell => Side::Buy,
         };
         let fees = self
-            .compute_fees(side, fill, qty, Decimal::ONE, currency)
+            .checked_fees(side, fill, qty, Decimal::ONE, currency)?
             .amount;
-        let exit_fees = self
-            .compute_fees(exit_side, fill, qty, Decimal::ONE, currency)
-            .amount;
-        let per_unit = fees.checked_add(exit_fees)?.checked_div(q)?;
+        let exit_fees_at = |price: Price| {
+            Some(
+                self.checked_fees(exit_side, price, qty, Decimal::ONE, currency)?
+                    .amount,
+            )
+        };
+        let exit_fees = exit_fees_at(fill)?;
         // Two digits finer than the price itself, so sub-cent coins keep a usable value.
         let scale = currency
             .minor_scale()
             .max(price.as_decimal().normalize().scale())
             .saturating_add(2)
             .min(Decimal::MAX_SCALE);
-        let breakeven_price = match side {
-            Side::Buy => fill_price
-                .checked_add(per_unit)?
-                .round_dp_with_strategy(scale, RoundingStrategy::ToPositiveInfinity),
-            Side::Sell => fill_price
-                .checked_sub(per_unit)?
-                .round_dp_with_strategy(scale, RoundingStrategy::ToNegativeInfinity),
+        let price_covering = |exit_fees: Decimal| {
+            let per_unit = fees.checked_add(exit_fees)?.checked_div(q)?;
+            Some(match side {
+                Side::Buy => fill_price
+                    .checked_add(per_unit)?
+                    .round_dp_with_strategy(scale, RoundingStrategy::ToPositiveInfinity),
+                Side::Sell => fill_price
+                    .checked_sub(per_unit)?
+                    .round_dp_with_strategy(scale, RoundingStrategy::ToNegativeInfinity),
+            })
         };
+        // The exit fee depends on the closing price itself, so repeat until it settles.
+        let mut breakeven_price = price_covering(exit_fees)?;
+        for _ in 0..64 {
+            // Fees above a short's whole proceeds leave no positive price to buy back at.
+            let Ok(close) = Price::try_new(breakeven_price) else {
+                break;
+            };
+            let next = price_covering(exit_fees_at(close)?)?;
+            // A short's fee falls with its price, so stop at the lower price, which still covers it.
+            if next == breakeven_price || (side == Side::Sell && next > breakeven_price) {
+                break;
+            }
+            breakeven_price = next;
+        }
         Some(CostEstimate {
             model: self.name.clone(),
             currency,
             fill_price: fill_price.normalize(),
             slippage: slippage.normalize(),
-            charges: self.charges(side, turnover),
+            charges: self.checked_charges(side, turnover)?,
             fees,
             exit_fees,
             breakeven_price: breakeven_price.normalize(),
@@ -466,8 +533,15 @@ mod tests {
         assert_eq!(limit.charges.stt, dec!(100));
         // Sell 100,000: 20 + 100 + 2.97 + 0.10 + 4.1526 GST + 15.93 DP = 143.1526.
         assert_eq!(limit.exit_fees, dec!(143.15));
-        // 1000 + (142.22 + 143.15) / 100.
-        assert_eq!(limit.breakeven_price, dec!(1002.8537));
+        // Selling at the breakeven costs 143.45, not 143.15: 1000 + (142.22 + 143.45) / 100.
+        assert_eq!(limit.breakeven_price, dec!(1002.8567));
+        let net = |est: &CostEstimate, exit: Side| {
+            let close = Price::try_new(est.breakeven_price).unwrap();
+            let fee = m.compute_fees(exit, close, qty, dec!(1), Currency::INR);
+            let gross = (est.breakeven_price - est.fill_price).abs() * qty.as_decimal();
+            gross - est.fees - fee.amount
+        };
+        assert_eq!(net(&limit, Side::Sell), dec!(0));
 
         // Market buy: 5 bps adverse, and fees equal those of the resulting fill.
         let market = m
@@ -487,6 +561,8 @@ mod tests {
             .estimate_order(Side::Sell, px, qty, Currency::INR, false)
             .unwrap();
         assert_eq!(short.breakeven_price, dec!(997.1463));
+        let left = net(&short, Side::Buy);
+        assert!(left >= dec!(0) && left < dec!(1), "{left}");
 
         // Sub-cent coin: the breakeven must not round up to a whole cent.
         let coin = CostModel::crypto_bps(dec!(10))
@@ -503,6 +579,18 @@ mod tests {
 
         assert!(
             m.estimate_order(Side::Buy, px, Qty::new(dec!(0)), Currency::INR, false)
+                .is_none()
+        );
+        // Overflow is reported, not a panic: in the fee, and in the per-unit cost.
+        let max = Price::try_new(Decimal::MAX).unwrap();
+        assert!(
+            CostModel::crypto_bps(dec!(1000))
+                .estimate_order(Side::Buy, max, Qty::new(dec!(1)), Currency::USD, false)
+                .is_none()
+        );
+        let dust = Qty::new(Decimal::new(1, 28));
+        assert!(
+            m.estimate_order(Side::Buy, px, dust, Currency::INR, false)
                 .is_none()
         );
     }

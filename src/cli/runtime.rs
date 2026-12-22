@@ -939,13 +939,17 @@ pub async fn run_paper_order(
                 .last;
             check_order_pricing(order_type, side, last, &cost_model)?;
         }
-        preview.costs = cost_model.estimate_order(
+        let costs = cost_model.estimate_order(
             side,
             preview_price,
             Qty::new(qty_dec),
             id.infer_currency(cfg.currency),
             matches!(order_type, OrderType::Market),
         );
+        if costs.is_none() {
+            bail_invalid!("cannot estimate the cost of {qty_dec} {id}: quantity out of range");
+        }
+        preview.costs = costs;
         return crate::cli::emit_order_preview(format, &preview);
     }
 
@@ -1261,7 +1265,7 @@ pub async fn run_live_or_paper(
 }
 
 /// Execute `stockwise venue login <VENUE>` reading credential JSON from stdin (never argv).
-pub fn run_venue_login(venue_id: &str) -> Result<()> {
+pub fn run_venue_login(venue_id: &str, format: OutputFormat) -> Result<()> {
     let id = venue_id.trim().to_ascii_lowercase();
     let catalog = build_venue_catalog();
     let meta = catalog
@@ -1272,7 +1276,10 @@ pub fn run_venue_login(venue_id: &str) -> Result<()> {
         println!("venue `{id}` is keyless and requires no login credentials.");
         return Ok(());
     }
-    eprintln!("Paste JSON credentials for `{id}` then press Ctrl+D (stored in OS keyring):");
+    // With `--json`, stderr carries only the error object.
+    if format != OutputFormat::Json {
+        eprintln!("Paste JSON credentials for `{id}` then press Ctrl+D (stored in OS keyring):");
+    }
     let mut buf = String::new();
     std::io::stdin()
         .read_to_string(&mut buf)

@@ -411,8 +411,8 @@ pub struct CpcvReport {
 
 /// Replay every parameter set around `spec` and cross-validate picking the best one.
 ///
-/// Fails when there is too little history, or when fewer than two parameter sets traded: all
-/// trials would tie, and tied ranks read as certain overfitting.
+/// Fails when there is too little history, or when fewer than two parameter sets have returns
+/// after the warm-up: all trials would tie, and tied ranks read as certain overfitting.
 pub fn run_cpcv(
     spec: &TomlStrategySpec,
     events: &[MarketEvent],
@@ -455,13 +455,15 @@ pub fn run_cpcv(
         returns.push(series);
     }
 
-    let traded = trials.iter().filter(|t| t.fills > 0).count();
-    if traded < 2 {
+    // Fills alone are not enough: a set can finish trading inside the warm-up.
+    let usable = moments.iter().flatten().count();
+    if usable < 2 {
         return Err(EngineError::InvalidParameter {
             name: "cpcv",
             detail: format!(
-                "only {traded} of {} parameter sets traded, so there is nothing to compare; use \
-                 more history, or check that the risk limits allow the order size",
+                "only {usable} of {} parameter sets had returns after the warm-up, so there is \
+                 nothing to compare; use more history, or check that the risk limits allow the \
+                 order size",
                 trials.len()
             ),
         });
@@ -798,6 +800,29 @@ mod tests {
         let mut blocked = cpcv_cfg();
         blocked.risk_limits.max_order_notional = dec!(1);
         let err = run_cpcv(&spec, &wavy_events(&["AAPL"], 300), &blocked).unwrap_err();
+        assert!(err.to_string().contains("only 0 of"), "{err}");
+
+        // One price step inside the warm-up: some sets buy, but nothing moves afterwards.
+        let step: Vec<MarketEvent> = (0..300_i64)
+            .map(|i| {
+                let p = Price::try_new(if i < 20 { dec!(100) } else { dec!(110) }).unwrap();
+                MarketEvent::Bar(Bar {
+                    instrument: "AAPL".parse().unwrap(),
+                    open_ts_ns: i * 86_400_000_000_000,
+                    close_ts_ns: i * 86_400_000_000_000,
+                    open: p,
+                    high: p,
+                    low: p,
+                    close: p,
+                    volume: dec!(100),
+                })
+            })
+            .collect();
+        let breakout = resolve_strategy_spec("breakout", Qty::new(dec!(5))).unwrap();
+        let bought = run_replay(breakout.build().unwrap().as_mut(), &step, &cpcv_cfg()).unwrap();
+        assert_eq!(bought.fills.len(), 1);
+        let spec = resolve_strategy_spec("breakout", Qty::new(dec!(5))).unwrap();
+        let err = run_cpcv(&spec, &step, &cpcv_cfg()).unwrap_err();
         assert!(err.to_string().contains("only 0 of"), "{err}");
     }
 
