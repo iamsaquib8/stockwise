@@ -41,33 +41,25 @@ impl InstrumentId {
     /// Return `true` when this instrument refers to an Indian (NSE/BSE) equity or benchmark index.
     #[must_use]
     pub fn is_indian_market(&self) -> bool {
-        let venue = self.venue();
         let sym = self.symbol();
-        venue == "NSE"
-            || venue == "BSE"
+        matches!(self.venue(), "NSE" | "NSE_EQ" | "BSE" | "BSE_EQ")
             || sym.ends_with(".NS")
             || sym.ends_with(".BO")
-            || matches!(
-                sym,
-                "^NSEI" | "^NSEBANK" | "^BSESN" | "^CNXIT" | "^INDIAVIX"
-            )
+            || self.is_indian_index()
     }
 
-    /// Infer the natural quote/settlement currency from venue and symbol suffixes, falling back
-    /// to `fallback` for ambiguous bare tickers (e.g. `AUTO:AAPL`).
+    /// Whether the symbol is an NSE or BSE index (`^NSEI`, `^BSESN`, `^CNXIT`).
+    pub(crate) fn is_indian_index(&self) -> bool {
+        ["^NSE", "^BSE", "^CNX", "^INDIAVIX"]
+            .iter()
+            .any(|prefix| self.symbol().starts_with(prefix))
+    }
+
+    /// Quote currency named by the symbol, or `fallback` for US tickers and for symbols whose
+    /// currency is not known; [`Self::quote_currency`] tells those two apart.
     #[must_use]
     pub fn infer_currency(&self, fallback: Currency) -> Currency {
-        let venue = self.venue();
-        let sym = self.symbol();
-        if venue == "BINANCE" || sym.ends_with("USDT") {
-            Currency::USDT
-        } else if venue == "COINBASE" || sym.ends_with("-USD") {
-            Currency::USD
-        } else if self.is_indian_market() {
-            Currency::INR
-        } else {
-            fallback
-        }
+        self.quote_currency().ok().flatten().unwrap_or(fallback)
     }
 
     fn validate_segment(segment: &str, raw: &str) -> Result<(), TypesError> {

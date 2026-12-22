@@ -1,0 +1,467 @@
+//! Which currency a listing is quoted in, decided from the exact symbol alone.
+//!
+//! An exchange is named only when its symbols settle the question. Several list funds in
+//! more than one currency under look-alike tickers, and some quote shares in hundredths of
+//! the currency, so for those the answer is a reason instead of a guess.
+
+use crate::instrument::InstrumentId;
+use crate::money::{Currency, Qty, Side};
+use crate::position::Position;
+use rust_decimal::Decimal;
+
+const PENCE: &str =
+    "London lists shares in pence and funds in pounds, dollars or euros under similar tickers";
+const MIXED: &str = "this exchange lists funds in several currencies under similar tickers";
+const HUNDREDTHS: &str = "this exchange quotes prices in hundredths of its currency";
+const CLASS: &str = "this kind of listing can be in more than one currency on its exchange";
+const UNKNOWN: &str = "the symbol does not say which market it is quoted on";
+
+/// An exchange: the prefixes accepted for it, its Yahoo suffix, and its currency or the
+/// reason the symbol cannot tell.
+type Exchange = (
+    &'static [&'static str],
+    &'static str,
+    Result<&'static str, &'static str>,
+);
+
+const EXCHANGES: &[Exchange] = &[
+    (&["NSE", "NSE_EQ"], "NS", Ok("INR")),
+    (&["BSE", "BSE_EQ"], "BO", Ok("INR")),
+    (&["LON", "LSE"], "L", Err(PENCE)),
+    (&["XETRA", "XETR", "ETR"], "DE", Ok("EUR")),
+    (&["FRA"], "F", Ok("EUR")),
+    (&["EPA"], "PA", Err(MIXED)),
+    (&["AMS"], "AS", Err(MIXED)),
+    (&["EBR"], "BR", Err(MIXED)),
+    (&["BIT"], "MI", Ok("EUR")),
+    (&["BME"], "MC", Ok("EUR")),
+    (&["SWX"], "SW", Err(MIXED)),
+    (&["STO"], "ST", Err(MIXED)),
+    (&["CPH"], "CO", Ok("DKK")),
+    (&["HEL"], "HE", Ok("EUR")),
+    (&["OSL"], "OL", Ok("NOK")),
+    (&["TSX"], "TO", Ok("CAD")),
+    (&["TSXV", "CVE"], "V", Ok("CAD")),
+    (&["ASX"], "AX", Ok("AUD")),
+    (&["NZE"], "NZ", Ok("NZD")),
+    (&["HKEX", "HKG", "SEHK"], "HK", Ok("HKD")),
+    (&["TYO"], "T", Ok("JPY")),
+    (&["SGX"], "SI", Err(MIXED)),
+    (&["SHA"], "SS", Ok("CNY")),
+    (&["SHE"], "SZ", Ok("CNY")),
+    (&["BVMF"], "SA", Ok("BRL")),
+    (&["BMV"], "MX", Ok("MXN")),
+    // No prefix is accepted for these, only the Yahoo ticker.
+    (&[], "VI", Ok("EUR")),
+    (&[], "KS", Ok("KRW")),
+    (&[], "KQ", Ok("KRW")),
+    (&[], "TW", Ok("TWD")),
+    (&[], "TWO", Ok("TWD")),
+    (&[], "JO", Err(HUNDREDTHS)),
+    (&[], "TA", Err(HUNDREDTHS)),
+];
+
+/// Yahoo ticker suffix for an exchange prefix (`LON` -> `L`), when the prefix is known.
+#[must_use]
+pub fn exchange_suffix(venue: &str) -> Option<&'static str> {
+    EXCHANGES
+        .iter()
+        .find(|(prefixes, ..)| prefixes.contains(&venue))
+        .map(|&(_, suffix, _)| suffix)
+}
+
+/// Currency of `local` (the ticker without its exchange) on the exchange with `suffix`.
+/// Exchanges whose codes carry the currency are read by their numbering rules.
+fn listing_currency(suffix: &str, local: &str) -> Option<Result<&'static str, &'static str>> {
+    let (.., default) = *EXCHANGES.iter().find(|(_, s, _)| *s == suffix)?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    Some(match suffix {
+        // `.U` units trade in US dollars. Some preferred shares do too, with nothing in the
+        // ticker to say so (`ENB.PR.V`), so only the plain classes are read as Canadian.
+        "TO" | "V" => match local.split_once('-') {
+            None | Some((_, "A" | "B" | "UN")) => default,
+            Some((_, "U")) => Ok("USD"),
+            Some(_) => Err(CLASS),
+        },
+        // Funds have extra counters in US dollars (9000s, 9800s) and yuan (80000s), and
+        // 4000 to 6029 holds debt in several currencies.
+        "HK" => match local.parse::<u32>() {
+            Ok(1..=3999 | 6030..=8999 | 9600..=9799 | 9850..=9999) if digits(local) => default,
+            _ => Err(CLASS),
+        },
+        // B shares: US dollars in Shanghai, Hong Kong dollars in Shenzhen.
+        "SS" | "SZ" if local.len() != 6 || !digits(local) => Err(CLASS),
+        "SS" if local.starts_with("900") => Ok("USD"),
+        "SZ" if local.starts_with("20") => Ok("HKD"),
+        // A letter marks other fund classes, such as `00636K` in US dollars.
+        "TW" | "TWO" if !digits(local) => Err(CLASS),
+        _ => default,
+    })
+}
+
+/// Quote currency of a Binance symbol, as the feed requests it (`BTC-USD` means `BTCUSDT`).
+fn binance_quote(symbol: &str) -> Option<&'static str> {
+    const QUOTES: &[&str] = &[
+        "USDT", "USDC", "FDUSD", "BTC", "ETH", "BNB", "EUR", "GBP", "TRY", "BRL", "JPY",
+    ];
+    if let Some((base, quote)) = symbol.rsplit_once(['-', '/', '_']) {
+        if base.is_empty() {
+            return None;
+        }
+        if quote == "USD" {
+            return Some("USDT");
+        }
+        return QUOTES.iter().find(|q| **q == quote).copied();
+    }
+    if let Some(&quote) = QUOTES.iter().find(|q| symbol.ends_with(**q)) {
+        // `WBTC` and `STETH` are coins, not pairs.
+        let base = symbol.len() - quote.len();
+        return (quote == "USDT" || base >= 3).then_some(quote);
+    }
+    (symbol.ends_with("USD") && symbol.len() > 3 && !symbol.ends_with("BUSD")).then_some("USDT")
+}
+
+/// Quote currency of a Coinbase product, as the feed requests it (`BTCUSD` means `BTC-USD`).
+fn coinbase_quote(symbol: &str) -> Option<&'static str> {
+    const JOINED: &[&str] = &["USDT", "USDC", "USD", "EUR", "GBP", "BTC"];
+    if let Some((base, quote)) = symbol.rsplit_once(['-', '/']) {
+        return JOINED
+            .iter()
+            .chain(&["ETH", "INR"])
+            .find(|q| **q == quote && !base.is_empty())
+            .copied();
+    }
+    JOINED
+        .iter()
+        .find(|q| symbol.len() > q.len() && symbol.ends_with(**q))
+        .copied()
+}
+
+/// Quote currency of a dashed crypto pair on Yahoo (`BTC-EUR`). `-USD` goes to Coinbase.
+fn yahoo_pair_quote(symbol: &str) -> Option<&'static str> {
+    let (_, quote) = symbol
+        .split_once('-')
+        .filter(|(base, _)| !base.is_empty())?;
+    ["EUR", "GBP", "JPY", "INR", "BTC"]
+        .into_iter()
+        .find(|q| *q == quote)
+}
+
+/// Whether `symbol` is shaped like a US ticker: up to five letters, then an optional share
+/// class (`BRK.B`, `BRK-B`) or a preferred, unit or warrant mark (`JPM-PC`, `XYZ-WT`).
+fn is_us_ticker(symbol: &str) -> bool {
+    let letters = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_uppercase());
+    let (base, class_ok) = match symbol.split_once(['.', '-']) {
+        None => (symbol, true),
+        Some((base, class)) => {
+            let longest = if symbol.contains('.') { 1 } else { 2 };
+            let short = class.len() <= longest || (longest == 2 && class.starts_with("WT"));
+            (base, letters(class) && short)
+        }
+    };
+    class_ok && letters(base) && base.len() <= 5
+}
+
+impl InstrumentId {
+    /// Quote currency of this instrument, following the ticker the keyless feeds request:
+    /// - `Ok(Some(currency))`: the symbol settles it.
+    /// - `Ok(None)`: a US ticker or index, booked in the caller's default currency.
+    /// - `Err(reason)`: the symbol cannot settle it, so it must not be booked.
+    pub fn quote_currency(&self) -> Result<Option<Currency>, &'static str> {
+        self.quote_code()?
+            .map(|code| code.parse().map_err(|_| UNKNOWN))
+            .transpose()
+    }
+
+    fn quote_code(&self) -> Result<Option<&'static str>, &'static str> {
+        let symbol = self.symbol();
+        if symbol.contains('=') {
+            return Err("futures and exchange rates are priced per contract, some in cents");
+        }
+        if symbol.starts_with('^') {
+            return match symbol {
+                _ if self.is_indian_index() => Ok(Some("INR")),
+                "^GSPC" | "^DJI" | "^IXIC" | "^NDX" | "^RUT" | "^VIX" => Ok(None),
+                _ => Err("this index is not one whose currency is known"),
+            };
+        }
+        match self.venue() {
+            "BINANCE" => return binance_quote(symbol).map(Some).ok_or(UNKNOWN),
+            "COINBASE" => return coinbase_quote(symbol).map(Some).ok_or(UNKNOWN),
+            _ => {}
+        }
+        if let Some(suffix) = exchange_suffix(self.venue()) {
+            if matches!(suffix, "NS" | "BO") {
+                // The feed takes a dotted ticker here as it is, whatever its exchange.
+                return match symbol.rsplit_once('.') {
+                    None | Some((_, "NS" | "BO")) => Ok(Some("INR")),
+                    Some(_) => Err("the prefix and the ticker name different exchanges"),
+                };
+            }
+            let local = symbol
+                .strip_suffix(suffix)
+                .and_then(|s| s.strip_suffix('.'))
+                .unwrap_or(symbol)
+                .trim_end_matches('.')
+                .replace('.', "-");
+            return listing_currency(suffix, &local)
+                .unwrap_or(Err(UNKNOWN))
+                .map(Some);
+        }
+        if symbol.ends_with("USDT") {
+            return Ok(Some("USDT"));
+        }
+        if symbol.ends_with("-USD") {
+            return Ok(Some("USD"));
+        }
+        if let Some((local, suffix)) = symbol.rsplit_once('.')
+            && let Some(currency) = listing_currency(suffix, local)
+        {
+            return currency.map(Some);
+        }
+        if let Some(quote) = yahoo_pair_quote(symbol) {
+            return Ok(Some(quote));
+        }
+        if is_us_ticker(symbol) {
+            return Ok(None);
+        }
+        Err(UNKNOWN)
+    }
+
+    /// Whether this is a crypto pair (`BINANCE:BTCUSDT`, `BTC-USD`, `BTC-EUR`).
+    #[must_use]
+    pub fn is_crypto_pair(&self) -> bool {
+        let symbol = self.symbol();
+        matches!(self.venue(), "BINANCE" | "COINBASE")
+            || (exchange_suffix(self.venue()).is_none()
+                && (symbol.ends_with("USDT")
+                    || symbol.ends_with("-USD")
+                    || yahoo_pair_quote(symbol).is_some()))
+    }
+
+    /// Currency to book an order in. A holding opened in another currency, before this
+    /// listing's own was known, is closed in the currency it was opened in; every other
+    /// order uses [`Self::infer_currency`].
+    #[must_use]
+    pub fn booking_currency(
+        &self,
+        side: Side,
+        qty: Qty,
+        positions: &[Position],
+        fallback: Currency,
+    ) -> Currency {
+        positions
+            .iter()
+            .find(|p| p.instrument == *self && qty.as_decimal() <= p.closable_qty(side))
+            .map_or_else(|| self.infer_currency(fallback), |p| p.currency)
+    }
+}
+
+impl Position {
+    /// Largest quantity an order on `side` can take off this position; negative or zero
+    /// when that side would add to it.
+    #[must_use]
+    pub fn closable_qty(&self, side: Side) -> Decimal {
+        -side.sign() * self.net_qty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::money::Price;
+    use crate::position::Lot;
+    use rust_decimal_macros::dec;
+
+    fn id(raw: &str) -> InstrumentId {
+        raw.parse().unwrap()
+    }
+
+    #[test]
+    fn every_exchange_has_a_currency_or_a_reason() {
+        // One ticker per exchange, in suffix form; `None` stays unbookable.
+        let cases: &[(&str, &str, Option<&str>)] = &[
+            ("INFY", "NS", Some("INR")),
+            ("TCS", "BO", Some("INR")),
+            ("VOD", "L", None),
+            ("SAP", "DE", Some("EUR")),
+            ("SAP", "F", Some("EUR")),
+            ("MC", "PA", None),
+            ("ASML", "AS", None),
+            ("KBC", "BR", None),
+            ("ENI", "MI", Some("EUR")),
+            ("SAN", "MC", Some("EUR")),
+            ("NESN", "SW", None),
+            ("VOLV-B", "ST", None),
+            ("NOVO-B", "CO", Some("DKK")),
+            ("NOKIA", "HE", Some("EUR")),
+            ("EQNR", "OL", Some("NOK")),
+            ("SHOP", "TO", Some("CAD")),
+            ("ABC", "V", Some("CAD")),
+            ("BHP", "AX", Some("AUD")),
+            ("AIR", "NZ", Some("NZD")),
+            ("0700", "HK", Some("HKD")),
+            ("7203", "T", Some("JPY")),
+            ("D05", "SI", None),
+            ("600519", "SS", Some("CNY")),
+            ("000001", "SZ", Some("CNY")),
+            ("PETR4", "SA", Some("BRL")),
+            ("WALMEX", "MX", Some("MXN")),
+            ("OMV", "VI", Some("EUR")),
+            ("005930", "KS", Some("KRW")),
+            ("035720", "KQ", Some("KRW")),
+            ("2330", "TW", Some("TWD")),
+            ("6488", "TWO", Some("TWD")),
+            ("NPN", "JO", None),
+            ("TEVA", "TA", None),
+        ];
+        assert_eq!(cases.len(), EXCHANGES.len());
+        for (local, suffix, want) in cases {
+            let (prefixes, ..) = EXCHANGES.iter().find(|(_, s, _)| s == suffix).unwrap();
+            let raws = prefixes
+                .iter()
+                .map(|p| format!("{p}:{local}"))
+                .chain([format!("{local}.{suffix}")]);
+            for raw in raws {
+                let got = id(&raw).quote_currency();
+                let want = want.map(|c| Some(c.parse::<Currency>().unwrap()));
+                assert_eq!(got.ok(), want, "{raw}");
+            }
+        }
+        // Scales come from the currency table, so amounts round correctly.
+        let yen = id("TYO:7203").quote_currency().unwrap().unwrap();
+        assert_eq!(yen.minor_scale(), 0);
+    }
+
+    #[test]
+    fn classes_and_codes_that_change_the_currency() {
+        for (raw, want) in [
+            ("TSX:RCI.B", Some("CAD")),
+            ("RCI-B.TO", Some("CAD")),
+            ("TSX:SRU.UN", Some("CAD")),
+            ("TSX:DLR.U", Some("USD")),
+            ("DLR-U.TO", Some("USD")),
+            ("TSX:ENB.PR.V", None),
+            ("ENB-PV.TO", None),
+            ("HKEX:5", Some("HKD")),
+            ("9988.HK", Some("HKD")),
+            ("9834.HK", None),
+            ("9010.HK", None),
+            ("80700.HK", None),
+            ("5000.HK", None),
+            ("HKEX:ABC", None),
+            ("900901.SS", Some("USD")),
+            ("SHE:200012", Some("HKD")),
+            ("SHA:ABC", None),
+            ("00636K.TW", None),
+            ("NASDAQ:SAP.DE", Some("EUR")),
+            ("NSE:VWRL.L", None),
+            ("NSE:FOO.B", None),
+        ] {
+            let got = id(raw).quote_currency().ok().flatten();
+            assert_eq!(got.as_ref().map(Currency::code), want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn us_tickers_keep_the_default_and_other_shapes_are_unknown() {
+        for raw in [
+            "AAPL",
+            "F",
+            "GOOGL",
+            "BRK.B",
+            "BRK-B",
+            "NYSE:BF.B",
+            "RCI.B",
+            "JPM-PC",
+            "OXY-WT",
+            "ALPACA:AAPL",
+            "^GSPC",
+            "^VIX",
+        ] {
+            assert_eq!(id(raw).quote_currency(), Ok(None), "{raw}");
+            assert_eq!(id(raw).infer_currency(Currency::EUR), Currency::EUR);
+        }
+        for raw in [
+            "GC=F",
+            "ZC=F",
+            "EURUSD=X",
+            "JPY=X",
+            "^FTSE",
+            "^N225",
+            "LON:^FTSE",
+            "FOO.XX",
+            "FOO-BAR",
+            "ETHBTC",
+            "500325",
+            "AAPL260116C00200000",
+        ] {
+            assert!(id(raw).quote_currency().is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn crypto_pairs_name_their_quote_only_when_certain() {
+        for (raw, want) in [
+            ("BINANCE:BTCUSDT", Some("USDT")),
+            ("BTCUSDT", Some("USDT")),
+            ("BINANCE:BTC-USD", Some("USDT")),
+            ("BINANCE:BTCUSD", Some("USDT")),
+            ("BINANCE:ETHBTC", Some("BTC")),
+            ("BINANCE:ETH/BTC", Some("BTC")),
+            ("BINANCE:BTCEUR", Some("EUR")),
+            ("BINANCE:BTCFDUSD", Some("FDUSD")),
+            ("BINANCE:BTCUSDC", Some("USDC")),
+            ("BINANCE:BNBBUSD", None),
+            ("BINANCE:WBTC", None),
+            ("BINANCE:SOLXYZ", None),
+            ("BTC-USD", Some("USD")),
+            ("COINBASE:ETH-USD", Some("USD")),
+            ("COINBASE:BTCUSD", Some("USD")),
+            ("COINBASE:BTC-EUR", Some("EUR")),
+            ("COINBASE:BTC-USDC", Some("USDC")),
+            ("COINBASE:ETH-BTC", Some("BTC")),
+            ("COINBASE:BTC-XYZ", None),
+            ("BTC-EUR", Some("EUR")),
+            ("BTC-GBP", Some("GBP")),
+            ("ETH-BTC", Some("BTC")),
+            ("BTC-XYZ", None),
+        ] {
+            let got = id(raw).quote_currency().ok().flatten();
+            assert_eq!(got.as_ref().map(Currency::code), want, "{raw}");
+        }
+        for raw in ["BTC-EUR", "BINANCE:ETHBTC", "BTC-USD"] {
+            assert!(id(raw).is_crypto_pair(), "{raw}");
+        }
+        for raw in ["BRK-B", "SAP.DE", "AAPL"] {
+            assert!(!id(raw).is_crypto_pair(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_holding_is_closed_in_the_currency_it_was_opened_in() {
+        let inst = id("SAP.DE");
+        let held = |n| {
+            [Position {
+                instrument: inst.clone(),
+                currency: Currency::USD,
+                multiplier: dec!(1),
+                lots: vec![Lot {
+                    qty: Qty::new(n),
+                    unit_cost: Price::try_new(dec!(100)).unwrap(),
+                    fee: dec!(0),
+                    opened_ts_ns: 0,
+                }],
+                realized_pnl: dec!(0),
+            }]
+        };
+        let book = |side, n, positions: &[Position]| {
+            inst.booking_currency(side, Qty::new(n), positions, Currency::INR)
+        };
+        assert_eq!(book(Side::Sell, dec!(2), &held(dec!(2))), Currency::USD);
+        assert_eq!(book(Side::Buy, dec!(2), &held(dec!(-2))), Currency::USD);
+        assert_eq!(book(Side::Sell, dec!(3), &held(dec!(2))), Currency::EUR);
+        assert_eq!(book(Side::Buy, dec!(1), &held(dec!(2))), Currency::EUR);
+        assert_eq!(book(Side::Sell, dec!(1), &[]), Currency::EUR);
+    }
+}
