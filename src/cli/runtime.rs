@@ -20,8 +20,9 @@ use stockwise_bus::{Clock, EventEnvelope, EventPriority, MonotonicSeq, WallClock
 use stockwise_engine::{
     CostModel, CpcvReport, CpcvTrial, DEFAULT_ORDER_QTY, EngineError, FillTiming, LiveBackplane,
     LiveConfirmation, LiveOrderRouter, MonteCarloSummary, PaperBackplane, ReplayConfig,
-    ReplayResult, StrategyContext, WalkForwardReport, check_order_pricing, monte_carlo_bootstrap,
-    resolve_strategy, resolve_strategy_spec, run_cpcv, run_replay, run_walk_forward,
+    ReplayResult, StrategyContext, StrategyKind, WalkForwardReport, check_order_pricing,
+    monte_carlo_bootstrap, resolve_strategy, resolve_strategy_spec, run_cpcv, run_replay,
+    run_walk_forward,
 };
 use stockwise_types::{
     Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Position,
@@ -688,8 +689,9 @@ pub async fn run_backtest(
     if let Some(size) = size {
         spec = spec
             .with_size(size)
-            .with_context(|| format!("`--size {size}` is not a size such as 25% or 10"))?;
+            .with_context(|| format!("cannot use `--size {size}`"))?;
     }
+    spec = spec.with_symbols(&ids);
     spec.check_limits(&cfg.risk)
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
     let mut strat = spec
@@ -714,6 +716,15 @@ pub async fn run_backtest(
         }
         let train = (events.len() / 2).max(20);
         let test = (events.len() / 5).max(10);
+        // Every fold starts without history, so a basket that is still warming up never trades.
+        let warmup = spec.warmup_bars();
+        if spec.kind == StrategyKind::Rebalance && warmup * ids.len() >= test {
+            bail_invalid!(
+                "`--walkforward` would test this basket on {} bars per symbol, but its indicators \
+                 need {warmup} bars first; use more history or shorter windows",
+                test / ids.len()
+            );
+        }
         Some(run_walk_forward(
             &events,
             train,
