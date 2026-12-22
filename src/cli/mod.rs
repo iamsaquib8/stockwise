@@ -344,6 +344,9 @@ pub enum OrderCommand {
         /// Validate and preview without sending.
         #[arg(long)]
         dry_run: bool,
+        /// Use intraday instead of delivery charges (Indian symbols, orders that fill at once).
+        #[arg(long)]
+        intraday: bool,
     },
     /// Preview or submit a sell order.
     Sell {
@@ -357,6 +360,9 @@ pub enum OrderCommand {
         /// Validate and preview without sending.
         #[arg(long)]
         dry_run: bool,
+        /// Use intraday instead of delivery charges (Indian symbols, orders that fill at once).
+        #[arg(long)]
+        intraday: bool,
     },
     /// Cancel an open order by client or venue order ID.
     Cancel {
@@ -655,6 +661,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 qty,
                 limit,
                 dry_run,
+                intraday,
             } => {
                 runtime::run_paper_order(
                     &cfg,
@@ -663,6 +670,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                     qty,
                     limit.as_deref(),
                     *dry_run,
+                    *intraday,
                     format,
                 )
                 .await
@@ -672,6 +680,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 qty,
                 limit,
                 dry_run,
+                intraday,
             } => {
                 runtime::run_paper_order(
                     &cfg,
@@ -680,6 +689,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                     qty,
                     limit.as_deref(),
                     *dry_run,
+                    *intraday,
                     format,
                 )
                 .await
@@ -1182,6 +1192,35 @@ mod tests {
         assert_eq!(csv_escape("=SUM(A1:A2)"), "'=SUM(A1:A2)");
         assert_eq!(csv_escape("-10.50"), "-10.50");
         assert_eq!(csv_escape("-cmd"), "'-cmd");
+    }
+
+    #[tokio::test]
+    async fn intraday_is_refused_for_symbols_outside_india() {
+        for side in ["buy", "sell"] {
+            for dry_run in [true, false] {
+                let mut argv = vec!["stockwise", "order", side, "AAPL", "1", "--intraday"];
+                if dry_run {
+                    argv.push("--dry-run");
+                }
+                let cli = Cli::try_parse_from(argv).unwrap();
+                let Some(Command::Order { action }) = &cli.command else {
+                    panic!("expected an order command");
+                };
+                assert!(matches!(
+                    action,
+                    OrderCommand::Buy { intraday: true, .. }
+                        | OrderCommand::Sell { intraday: true, .. }
+                ));
+                let err = dispatch(&cli).await.unwrap_err();
+                assert!(
+                    matches!(
+                        err.downcast_ref::<error::CliError>(),
+                        Some(error::CliError::InvalidInput(m)) if m.contains("--intraday")
+                    ),
+                    "{err:#}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

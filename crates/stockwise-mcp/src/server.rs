@@ -26,8 +26,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{
-    CostModel, PaperBackplane, PortfolioLedger, ReplayConfig, RiskGate, monte_carlo_bootstrap,
-    resolve_strategy, run_replay, run_walk_forward,
+    CostModel, PaperBackplane, PortfolioLedger, ReplayConfig, RiskGate, check_order_pricing,
+    monte_carlo_bootstrap, resolve_strategy, run_replay, run_walk_forward,
 };
 use stockwise_types::{
     Currency, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price, Qty, RiskLimits,
@@ -418,7 +418,8 @@ pub fn all_tools() -> Vec<Tool> {
                     "side": { "type": "string", "enum": ["buy", "sell"], "description": "Order side." },
                     "symbol": { "type": "string", "description": "Instrument identifier." },
                     "qty": { "type": "string", "description": "Exact positive decimal order quantity." },
-                    "limit": { "type": "string", "description": "Optional exact positive decimal limit price." }
+                    "limit": { "type": "string", "description": "Optional exact positive decimal limit price." },
+                    "intraday": { "type": "boolean", "description": "Use intraday instead of delivery charges. Indian symbols only, and only for orders that fill at once. Default: false." }
                 }),
                 &["side", "symbol", "qty"],
             ),
@@ -433,7 +434,8 @@ pub fn all_tools() -> Vec<Tool> {
                     "symbol": { "type": "string", "description": "Instrument identifier." },
                     "qty": { "type": "string", "description": "Exact positive decimal order quantity." },
                     "limit": { "type": "string", "description": "Optional exact positive decimal limit price (resting order if not marketable)." },
-                    "client_order_id": { "type": "string", "description": "Optional unique client order identifier." }
+                    "client_order_id": { "type": "string", "description": "Optional unique client order identifier." },
+                    "intraday": { "type": "boolean", "description": "Use intraday instead of delivery charges. Indian symbols only, and only for orders that fill at once. Default: false." }
                 }),
                 &["side", "symbol", "qty"],
             ),
@@ -563,6 +565,22 @@ async fn resolve_reference_price(
     Err(format!(
         "cannot determine reference price for {instrument}: no live router quote, no local vault bars, and no `limit` price supplied"
     ))
+}
+
+/// Cost model for an order tool call, honouring its optional `intraday` argument.
+fn order_cost_model(
+    args: &Map<String, Value>,
+    instrument: &InstrumentId,
+) -> Result<CostModel, String> {
+    let intraday = match args.get("intraday") {
+        None | Some(Value::Null) => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| "parameter `intraday` must be true or false".to_string())?,
+    };
+    CostModel::for_order(instrument, intraday).ok_or_else(|| {
+        format!("`intraday` applies only to Indian (NSE/BSE) symbols, got {instrument}")
+    })
 }
 
 fn next_order_id() -> String {
@@ -1090,6 +1108,7 @@ async fn tool_preview_order(ctx: &McpContext, args: &Map<String, Value>) -> Resu
             Price::try_new(d).map_err(|e| format!("invalid limit price: {e}"))
         })
         .transpose()?;
+    let cost_model = order_cost_model(args, &instrument)?;
 
     let ref_price = resolve_reference_price(ctx, &instrument, limit).await?;
     let order_type = match limit {
@@ -1142,7 +1161,10 @@ async fn tool_preview_order(ctx: &McpContext, args: &Map<String, Value>) -> Resu
         &marks,
         now_ns,
     ) {
-        Ok(()) => (true, None),
+        Ok(()) => match check_order_pricing(order_type, side, ref_price, &cost_model) {
+            Ok(()) => (true, None),
+            Err(e) => (false, Some(e.to_string())),
+        },
         Err(reason) => (false, Some(reason.to_string())),
     };
 
@@ -1157,7 +1179,7 @@ async fn tool_preview_order(ctx: &McpContext, args: &Map<String, Value>) -> Resu
         "order_type": order_type,
         "reference_price": ref_price.as_decimal().to_string(),
         "estimated_notional": notional.to_string(),
-        "costs": CostModel::for_instrument(&instrument).estimate_order(
+        "costs": cost_model.estimate_order(
             side,
             effective_px,
             qty,
@@ -1185,6 +1207,7 @@ async fn tool_place_paper_order(
     let client_order_id = optional_str(args, "client_order_id")
         .map(ToString::to_string)
         .unwrap_or_else(next_order_id);
+    let cost_model = order_cost_model(args, &instrument)?;
 
     let ref_price = resolve_reference_price(ctx, &instrument, limit).await?;
     let order_type = match limit {
@@ -1203,7 +1226,6 @@ async fn tool_place_paper_order(
     let currency = instrument.infer_currency(ctx.default_currency);
     let mut paper = PaperBackplane::open(&ctx.paper_db_path)
         .map_err(|e| format!("failed to open paper ledger: {e}"))?;
-    let cost_model = CostModel::for_instrument(&instrument);
     let event = paper
         .execute_order(&intent, ref_price, currency, &cost_model, &ctx.risk_limits)
         .map_err(|e| format!("paper order rejected: {e}"))?;
@@ -1607,6 +1629,52 @@ mod tests {
         // 8. Unknown tool returns DispatchError::UnknownTool
         let unknown = server.dispatch_tool("place_live_order", &Map::new()).await;
         assert_eq!(unknown, Err(DispatchError::UnknownTool));
+    }
+
+    #[tokio::test]
+    async fn intraday_argument_prices_preview_and_fill_alike() {
+        let dir = TempDir::new("intraday");
+        let ctx = test_ctx(&dir);
+        seed_bars(&ctx, "NSE:RELIANCE", 5);
+        PaperBackplane::open(&ctx.paper_db_path)
+            .unwrap()
+            .deposit(Money::new(dec!(100000), Currency::INR))
+            .unwrap();
+        let server = StockWiseMcpServer::new(ctx);
+        let call = async |tool: &str, extra: Value| {
+            let mut a = args(json!({ "side": "buy", "symbol": "NSE:RELIANCE", "qty": "10" }));
+            a.extend(args(extra));
+            server.dispatch_tool(tool, &a).await
+        };
+
+        for (extra, model) in [
+            (json!({}), "in-delivery"),
+            (json!({ "intraday": true }), "in-intraday"),
+        ] {
+            let preview = call("preview_order", extra.clone()).await.unwrap();
+            let placed = call("place_paper_order", extra).await.unwrap();
+            assert_eq!(preview["allowed"], true);
+            assert_eq!(preview["costs"]["model"], model);
+            assert_eq!(
+                placed["event"]["Filled"]["fee"]["amount"],
+                preview["costs"]["fees"]
+            );
+        }
+
+        // A limit that would wait is refused by both tools.
+        let waiting = json!({ "intraday": true, "limit": "1.00" });
+        let preview = call("preview_order", waiting.clone()).await.unwrap();
+        assert_eq!(preview["allowed"], false);
+        assert!(call("place_paper_order", waiting).await.is_err());
+
+        for bad in [
+            json!({ "intraday": true, "symbol": "AAPL" }),
+            json!({ "intraday": "true" }),
+        ] {
+            for tool in ["preview_order", "place_paper_order"] {
+                assert!(call(tool, bad.clone()).await.is_err(), "{tool} {bad}");
+            }
+        }
     }
 
     #[tokio::test]
