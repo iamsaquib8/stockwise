@@ -323,6 +323,8 @@ mod tests {
             .write_bars(&bars[0].instrument, SegmentKind::Bars1d, &bars)
             .unwrap();
         let verified = vault.verify_all(None).unwrap();
+        // Windows cannot delete the catalog while it is open.
+        drop(vault);
         std::fs::remove_dir_all(&dir).unwrap();
 
         let price = Price::try_new(dec!(100)).unwrap();

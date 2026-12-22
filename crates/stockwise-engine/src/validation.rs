@@ -411,8 +411,8 @@ pub struct CpcvReport {
 
 /// Replay every parameter set around `spec` and cross-validate picking the best one.
 ///
-/// Fails when there is too little history, or when fewer than two parameter sets have returns
-/// after the warm-up: all trials would tie, and tied ranks read as certain overfitting.
+/// Fails when there is too little history, or when fewer than two parameter sets have distinct
+/// returns after the warm-up: all trials would tie, and tied ranks read as certain overfitting.
 pub fn run_cpcv(
     spec: &TomlStrategySpec,
     events: &[MarketEvent],
@@ -456,14 +456,21 @@ pub fn run_cpcv(
     }
 
     // Fills alone are not enough: a set can finish trading inside the warm-up.
-    let usable = moments.iter().flatten().count();
-    if usable < 2 {
+    // Identical series tie in every split, however much they moved.
+    let mut distinct: Vec<&Vec<f64>> = Vec::new();
+    for (series, m) in returns.iter().zip(&moments) {
+        if m.is_some() && !distinct.contains(&series) {
+            distinct.push(series);
+        }
+    }
+    if distinct.len() < 2 {
         return Err(EngineError::InvalidParameter {
             name: "cpcv",
             detail: format!(
-                "only {usable} of {} parameter sets had returns after the warm-up, so there is \
+                "only {} of {} parameter sets had distinct returns after the warm-up, so there is \
                  nothing to compare; use more history, or check that the risk limits allow the \
                  order size",
+                distinct.len(),
                 trials.len()
             ),
         });
@@ -484,7 +491,11 @@ pub fn run_cpcv(
         .iter()
         .map(|m| m.as_ref().map_or(0.0, |m| m.sharpe))
         .collect();
-    let best = (1..ratios.len()).fold(0, |b, i| if ratios[i] > ratios[b] { i } else { b });
+    // It cannot be the best one though, even when every set that traded lost money.
+    let best = (0..ratios.len())
+        .filter(|&i| moments[i].is_some())
+        .reduce(|b, i| if ratios[i] > ratios[b] { i } else { b })
+        .unwrap_or(0);
     let mean = ratios.iter().sum::<f64>() / ratios.len() as f64;
     let spread =
         (ratios.iter().map(|s| (s - mean).powi(2)).sum::<f64>() / (ratios.len() - 1) as f64).sqrt();
@@ -719,8 +730,10 @@ mod tests {
         (0..n)
             .flat_map(|i| {
                 symbols.iter().enumerate().map(move |(k, sym)| {
-                    let wave = (i as f64 / 9.0 + k as f64).sin() * 12.0 + i as f64 * 0.05;
-                    let p = Decimal::from(100) + Decimal::from((wave * 100.0) as i64) / dec!(100);
+                    // A 56-bar triangle wave in whole cents, on a slow rise.
+                    let phase = (i + 9 * k as i64) % 56;
+                    let cents = 10_000 + ((phase - 28).abs() - 14) * 85 + i * 5;
+                    let p = Decimal::new(cents, 2);
                     MarketEvent::Bar(Bar {
                         instrument: sym.parse().unwrap(),
                         open_ts_ns: i * DAY_NS,
@@ -769,6 +782,55 @@ mod tests {
         assert_eq!(r.sharpe, Some(want));
     }
 
+    /// 300 daily AAPL bars whose open, high, low and close are all `cents(i)`.
+    fn flat_bars(cents: impl Fn(i64) -> i64) -> Vec<MarketEvent> {
+        (0..300_i64)
+            .map(|i| {
+                let p = Price::try_new(Decimal::new(cents(i), 2)).unwrap();
+                MarketEvent::Bar(Bar {
+                    instrument: "AAPL".parse().unwrap(),
+                    open_ts_ns: i * 86_400_000_000_000,
+                    close_ts_ns: i * 86_400_000_000_000,
+                    open: p,
+                    high: p,
+                    low: p,
+                    close: p,
+                    volume: dec!(100),
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn run_cpcv_refuses_identical_series_and_never_picks_an_idle_set() {
+        let spec = resolve_strategy_spec("breakout", Qty::new(dec!(5))).unwrap();
+        // Every lookback buys on the same bar after the warm-up and holds.
+        let same = flat_bars(|i| {
+            if i < 60 {
+                10_000
+            } else {
+                11_000 + (i % 2) * 100 + (i - 60) * 10
+            }
+        });
+        let err = run_cpcv(&spec, &same, &cpcv_cfg()).unwrap_err();
+        assert!(err.to_string().contains("only 1 of"), "{err}");
+
+        // Lower peaks every 20 bars: short lookbacks buy each rally and lose, long ones never buy.
+        let falling = flat_bars(|i| {
+            let phase = i % 20;
+            20_000 - i * 5 + if phase < 10 { phase } else { 20 - phase } * 90
+        });
+        let report = run_cpcv(&spec, &falling, &cpcv_cfg()).unwrap();
+        assert!(report.trials.iter().any(|t| t.fills == 0));
+        assert!(report.trials.iter().all(|t| t.fills == 0 || t.sharpe < 0.0));
+        let best = report
+            .trials
+            .iter()
+            .find(|t| t.params == report.best_params);
+        assert!(best.unwrap().fills > 0);
+        assert!(report.best_dsr.is_some());
+    }
+
     #[test]
     fn run_cpcv_deflates_the_best_sharpe_for_the_number_of_trials() {
         let spec = resolve_strategy_spec("sma-cross", Qty::new(dec!(5))).unwrap();
@@ -803,21 +865,7 @@ mod tests {
         assert!(err.to_string().contains("only 0 of"), "{err}");
 
         // One price step inside the warm-up: some sets buy, but nothing moves afterwards.
-        let step: Vec<MarketEvent> = (0..300_i64)
-            .map(|i| {
-                let p = Price::try_new(if i < 20 { dec!(100) } else { dec!(110) }).unwrap();
-                MarketEvent::Bar(Bar {
-                    instrument: "AAPL".parse().unwrap(),
-                    open_ts_ns: i * 86_400_000_000_000,
-                    close_ts_ns: i * 86_400_000_000_000,
-                    open: p,
-                    high: p,
-                    low: p,
-                    close: p,
-                    volume: dec!(100),
-                })
-            })
-            .collect();
+        let step = flat_bars(|i| if i < 20 { 10_000 } else { 11_000 });
         let breakout = resolve_strategy_spec("breakout", Qty::new(dec!(5))).unwrap();
         let bought = run_replay(breakout.build().unwrap().as_mut(), &step, &cpcv_cfg()).unwrap();
         assert_eq!(bought.fills.len(), 1);

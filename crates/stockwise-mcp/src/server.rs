@@ -1222,9 +1222,11 @@ async fn tool_preview_order(ctx: &McpContext, args: &Map<String, Value>) -> Resu
         Err(reason) => (false, Some(reason.to_string())),
     };
 
-    let costs = cost_model
-        .estimate_order(side, effective_px, qty, currency, limit.is_none())
-        .ok_or_else(|| "cannot estimate the order's cost: quantity out of range".to_string())?;
+    let costs = cost_model.estimate_order(side, effective_px, qty, currency, limit.is_none());
+    // A refusal is still reported when its cost cannot be worked out.
+    if allowed && costs.is_none() {
+        return Err("cannot estimate the order's cost: quantity out of range".into());
+    }
 
     Ok(json!({
         "paper_only": true,
@@ -1562,6 +1564,29 @@ mod tests {
         assert!(run1["monte_carlo"].is_object());
         assert!(run1["disclaimer"].as_str().unwrap().contains("educational"));
         assert!(run1["note"].as_str().unwrap().contains("not guarantees"));
+    }
+
+    #[tokio::test]
+    async fn preview_keeps_a_refusal_when_the_cost_cannot_be_estimated() {
+        let dir = TempDir::new("dust");
+        let mut ctx = test_ctx(&dir);
+        PaperBackplane::open(&ctx.paper_db_path)
+            .unwrap()
+            .deposit(Money::new(dec!(100000), Currency::INR))
+            .unwrap();
+        let dust = args(json!({
+            "side": "buy", "symbol": "NSE:INFY", "limit": "1000",
+            "qty": "0.0000000000000000000000000001",
+        }));
+        let open = StockWiseMcpServer::new(ctx.clone());
+        assert!(open.dispatch_tool("preview_order", &dust).await.is_err());
+
+        ctx.risk_limits.kill_switch_armed = true;
+        let halted = StockWiseMcpServer::new(ctx);
+        let refused = halted.dispatch_tool("preview_order", &dust).await.unwrap();
+        assert_eq!(refused["allowed"], false);
+        assert!(refused["reject_reason"].is_string());
+        assert!(refused["costs"].is_null());
     }
 
     #[tokio::test]

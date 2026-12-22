@@ -235,7 +235,7 @@ pub enum Command {
         /// Run walk-forward validation.
         #[arg(long)]
         walkforward: bool,
-        /// Cross-validate nearby parameter sets (CPCV) and report the probability of overfitting.
+        /// Cross-validate nearby parameter sets (CPCV): how often the best in-sample set ranks at or below the median out of sample (PBO).
         #[arg(long)]
         cpcv: bool,
         /// Number of Monte Carlo bootstrap iterations.
@@ -937,7 +937,7 @@ fn emit_order_preview(format: OutputFormat, preview: &OrderPreview) -> Result<()
                         c.slippage,
                         c.fees,
                         c.exit_fees,
-                        c.breakeven_price
+                        c.breakeven_price.map(|p| p.to_string()).unwrap_or_default()
                     )
                 },
             );
@@ -1009,7 +1009,10 @@ fn format_costs(side: &str, c: &CostEstimate) -> String {
     } else {
         "Breakeven (if this opens a short)"
     };
-    out.push_str(&format!("  {label}: {} {ccy}\n", c.breakeven_price));
+    out.push_str(&match c.breakeven_price {
+        Some(price) => format!("  {label}: {price} {ccy}\n"),
+        None => format!("  {label}: none, no price recovers the charges\n"),
+    });
     out
 }
 

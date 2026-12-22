@@ -101,8 +101,9 @@ pub struct CostEstimate {
     /// Estimated charges to close the position again at `fill_price`.
     pub exit_fees: Decimal,
     /// Price at which closing recovers `fees + exit_fees`: above the fill for a buy, below it
-    /// for a sell that opens a short.
-    pub breakeven_price: Decimal,
+    /// for a sell that opens a short. `None` when no price does, such as a small short whose
+    /// charges exceed its proceeds.
+    pub breakeven_price: Option<Decimal>,
 }
 
 /// Exact `Decimal` fee and slippage model. All percentage fields are expressed as percent of
@@ -394,18 +395,22 @@ impl CostModel {
             })
         };
         // The exit fee depends on the closing price itself, so repeat until it settles.
-        let mut breakeven_price = price_covering(exit_fees)?;
+        let mut candidate = price_covering(exit_fees)?;
+        let mut breakeven_price = None;
         for _ in 0..64 {
             // Fees above a short's whole proceeds leave no positive price to buy back at.
-            let Ok(close) = Price::try_new(breakeven_price) else {
+            let Ok(close) = Price::try_new(candidate) else {
                 break;
             };
-            let next = price_covering(exit_fees_at(close)?)?;
+            let Some(next) = exit_fees_at(close).and_then(&price_covering) else {
+                break;
+            };
             // A short's fee falls with its price, so stop at the lower price, which still covers it.
-            if next == breakeven_price || (side == Side::Sell && next > breakeven_price) {
+            if next == candidate || (side == Side::Sell && next > candidate) {
+                breakeven_price = Some(candidate.normalize());
                 break;
             }
-            breakeven_price = next;
+            candidate = next;
         }
         Some(CostEstimate {
             model: self.name.clone(),
@@ -415,7 +420,7 @@ impl CostModel {
             charges: self.checked_charges(side, turnover)?,
             fees,
             exit_fees,
-            breakeven_price: breakeven_price.normalize(),
+            breakeven_price,
         })
     }
 
@@ -534,11 +539,12 @@ mod tests {
         // Sell 100,000: 20 + 100 + 2.97 + 0.10 + 4.1526 GST + 15.93 DP = 143.1526.
         assert_eq!(limit.exit_fees, dec!(143.15));
         // Selling at the breakeven costs 143.45, not 143.15: 1000 + (142.22 + 143.45) / 100.
-        assert_eq!(limit.breakeven_price, dec!(1002.8567));
+        assert_eq!(limit.breakeven_price, Some(dec!(1002.8567)));
         let net = |est: &CostEstimate, exit: Side| {
-            let close = Price::try_new(est.breakeven_price).unwrap();
+            let at = est.breakeven_price.unwrap();
+            let close = Price::try_new(at).unwrap();
             let fee = m.compute_fees(exit, close, qty, dec!(1), Currency::INR);
-            let gross = (est.breakeven_price - est.fill_price).abs() * qty.as_decimal();
+            let gross = (at - est.fill_price).abs() * qty.as_decimal();
             gross - est.fees - fee.amount
         };
         assert_eq!(net(&limit, Side::Sell), dec!(0));
@@ -560,7 +566,7 @@ mod tests {
         let short = m
             .estimate_order(Side::Sell, px, qty, Currency::INR, false)
             .unwrap();
-        assert_eq!(short.breakeven_price, dec!(997.1463));
+        assert_eq!(short.breakeven_price, Some(dec!(997.1463)));
         let left = net(&short, Side::Buy);
         assert!(left >= dec!(0) && left < dec!(1), "{left}");
 
@@ -574,13 +580,28 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert!(coin.breakeven_price > dec!(0.00001234));
-        assert!(coin.breakeven_price < dec!(0.0000124));
+        let coin_breakeven = coin.breakeven_price.unwrap();
+        assert!(coin_breakeven > dec!(0.00001234) && coin_breakeven < dec!(0.0000124));
 
         assert!(
             m.estimate_order(Side::Buy, px, Qty::new(dec!(0)), Currency::INR, false)
                 .is_none()
         );
+        // No price breaks even: a 10-rupee short pays more than that in charges, and a 100%
+        // closing fee takes everything. The rest of the estimate still stands.
+        let cheap = Price::try_new(dec!(1)).unwrap();
+        let small = m
+            .estimate_order(Side::Sell, cheap, Qty::new(dec!(10)), Currency::INR, false)
+            .unwrap();
+        assert!(small.fees > dec!(10));
+        assert_eq!(small.breakeven_price, None);
+        let hundred = Price::try_new(dec!(100)).unwrap();
+        for bps in [dec!(10_000), dec!(1_000_000)] {
+            let all = CostModel::crypto_bps(bps)
+                .estimate_order(Side::Buy, hundred, Qty::new(dec!(1)), Currency::USD, false)
+                .unwrap();
+            assert_eq!(all.breakeven_price, None);
+        }
         // Overflow is reported, not a panic: in the fee, and in the per-unit cost.
         let max = Price::try_new(Decimal::MAX).unwrap();
         assert!(
