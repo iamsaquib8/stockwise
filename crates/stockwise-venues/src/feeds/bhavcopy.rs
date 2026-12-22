@@ -615,20 +615,22 @@ fn effects(purpose: &str) -> Vec<ActionEffect> {
         };
         found.push(ratio().unwrap_or_else(unknown));
     }
-    if let Some(at) = ["SPLT", "SPLIT", "SUB-DIV", "CONSOL"]
+    if let Some(at) = ["SPLT", "SPLIT", "SUB-DIV", "CNSLDATN", "CONSOL"]
         .iter()
-        .find_map(|word| text.find(word))
+        .find_map(|word| Some(text.find(word)? + word.len()))
     {
         let ratio = || {
             let from = text[at..]
                 .find("FRM")
                 .map(|i| at + i + 3)
-                .or_else(|| text[at..].find("FROM").map(|i| at + i + 4))?;
+                .or_else(|| text[at..].find("FROM").map(|i| at + i + 4))
+                .unwrap_or(at);
             let (old, rest) = leading_number(&text[from..])?;
             let to = rest.find("TO")? + 2;
             let (new, rest) = leading_number(&rest[to..])?;
             // Cut or not, `5` of a split from 10 cannot have been `50`.
-            let sure = !cut(rest) || (new < old && new * Decimal::TEN >= old);
+            let sure =
+                !cut(rest) || (new < old && new * Decimal::TEN >= old && (old % new).is_zero());
             (sure && new != old).then_some(ActionEffect::Factor { num: new, den: old })
         };
         found.push(ratio().unwrap_or_else(unknown));
@@ -636,7 +638,8 @@ fn effects(purpose: &str) -> Vec<ActionEffect> {
     if found.is_empty()
         && [
             "RIGHTS",
-            "DEMERGER",
+            "RGHTS",
+            "MERGER",
             "SCHEME",
             "ARRANGEMENT",
             "SPIN",

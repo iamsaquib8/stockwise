@@ -161,6 +161,12 @@ fn purposes_become_exact_ratios() {
         ("FVSPLT FRM RS 10 TO RE 1", factor(dec!(1), dec!(10))),
         ("FV SPLT FRM RS 5 TO RE 1", factor(dec!(1), dec!(5))),
         ("FV SPLT FRM RS10 TO RS5", factor(dec!(5), dec!(10))),
+        ("FV SPLT FRM RS10TO RS2", factor(dec!(2), dec!(10))),
+        (
+            "FV SPLT2503.61TO250.361",
+            factor(dec!(250.361), dec!(2503.61)),
+        ),
+        ("CNSLDATNRE1 TO RS10", factor(dec!(10), dec!(1))),
         ("AGM/DIV-RS25/SPLDIV-RS20", vec![]),
         ("INTDIV - RS 2.50 PER SH", vec![]),
         ("ANNUAL GENERAL MEETING", vec![]),
@@ -174,7 +180,8 @@ fn purposes_become_exact_ratios() {
         "DIV-RS 12.50 / BONUS 1:10",
         "FV SPLT FRM RS 100 TO RS 1",
         "RIGHTS 1:15 @ PRE RS 1247",
-        "DEMERGER",
+        "MERGER/DEMERGER",
+        "FVSPLT FROM RS 10 TO RS 2.5",
     ] {
         assert_eq!(effects(text), vec![ActionEffect::Unknown(text.into())]);
     }
