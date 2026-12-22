@@ -153,6 +153,7 @@ pub(super) async fn record(
             // Every symbol gets one answer, however short the duration.
             _ = async { tokio::join!(tokio::time::sleep(duration), feed.settled()) } => {}
         }
+        feed.stop();
     };
     let recorded = record_events(events, vault, FLUSH_EVERY, stop, || {
         warn(feed.take_warnings());

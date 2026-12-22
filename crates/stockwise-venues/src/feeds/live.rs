@@ -29,6 +29,7 @@ use crate::feeds::route_venue;
 use crate::feeds::stream::{BINANCE_WS_URL, COINBASE_WS_URL, QuoteStream, RECONNECT, TickSink};
 use crate::traits::{MarketFeed, ReconnectPolicy, VenueError};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use stockwise_types::{InstrumentId, MarketEvent, Price, Qty, Tick};
@@ -148,6 +149,7 @@ impl Entry {
 
 struct Hub {
     events: mpsc::Sender<MarketEvent>,
+    stopped: AtomicBool,
     entries: Mutex<BTreeMap<InstrumentId, Entry>>,
 }
 
@@ -163,6 +165,9 @@ impl Hub {
         let Some(entry) = entries.get_mut(&tick.instrument) else {
             return;
         };
+        if self.stopped.load(Ordering::Relaxed) {
+            return;
+        }
         let now = Instant::now();
         match polled_at {
             None => entry.streamed_at = Some(now),
@@ -272,6 +277,7 @@ impl LiveFeed {
         }
         let hub = Arc::new(Hub {
             events,
+            stopped: AtomicBool::new(false),
             entries: Mutex::new(
                 unique
                     .iter()
@@ -372,6 +378,14 @@ impl LiveFeed {
         }
     }
 
+    /// Put nothing more on the channel and freeze the counts, so that what is still queued
+    /// matches them.
+    pub fn stop(&self) {
+        // Under the lock, so no delivery is half done when this returns.
+        let _entries = self.hub.lock();
+        self.hub.stopped.store(true, Ordering::Relaxed);
+    }
+
     /// Stream warnings raised since the last call.
     #[must_use]
     pub fn take_warnings(&self) -> Vec<String> {
@@ -386,7 +400,7 @@ mod tests {
     use futures_util::{SinkExt, StreamExt};
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::AtomicU32;
     use stockwise_types::{Bar, SessionState};
     use tokio::net::{TcpListener, TcpStream};
     use tokio_tungstenite::tungstenite::Message;
@@ -522,6 +536,11 @@ mod tests {
         ws.send(message(104, 5)).await.unwrap();
         assert_eq!(next(&mut events).await.last.as_decimal(), dec!(104));
         assert_eq!(feed.state(&btc()).unwrap().status, SymbolStatus::Streaming);
+
+        feed.stop();
+        ws.send(message(105, 6)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(events.try_recv().is_err(), "tick sent after stop");
 
         drop(feed);
         until(|| events.try_recv() == Err(mpsc::error::TryRecvError::Disconnected)).await;
