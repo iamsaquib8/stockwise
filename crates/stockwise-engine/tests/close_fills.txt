@@ -1,0 +1,43 @@
+a1 sim-1 Buy 10@979.4895 fee 23.18 day 1
+b1 sim-2 Buy 20@402 fee 19.02 day 1
+a3 sim-5 Sell 4@989.5050 fee 24.70 day 2
+a2 sim-4 Buy 5@992 fee 11.74 day 3
+b3 sim-7 Sell 10@392 fee 24.62 day 9
+a5 sim-8 Buy 8@1014.5070 fee 19.20 day 10
+b5 sim-9 Buy 7@383 fee 6.34 day 10
+a6 sim-10 Sell 2@1053.4730 fee 20.60 day 17
+equity 99720.6150 fees 149.40 trades 3 wins 2 sharpe -0.910552526 dd 0.941363162
+sma-1 sim-1 Buy 10@388.1940 fee 9.19 day 9
+sma-2 sim-2 Buy 10@1034.5170 fee 24.48 day 11
+sma-3 sim-3 Sell 10@366.8165 fee 24.06 day 11
+sma-4 sim-4 Buy 10@361.1805 fee 8.55 day 16
+sma-5 sim-5 Sell 10@343.8280 fee 23.55 day 17
+sma-6 sim-6 Sell 10@1043.4780 fee 39.06 day 22
+sma-7 sim-7 Buy 10@348.1740 fee 8.24 day 22
+sma-8 sim-8 Sell 10@326.8365 fee 23.17 day 25
+sma-9 sim-9 Buy 10@1035.5175 fee 24.50 day 26
+sma-10 sim-10 Sell 10@1037.4810 fee 38.92 day 29
+sma-11 sim-11 Buy 10@326.1630 fee 7.72 day 30
+sma-12 sim-12 Sell 10@341.8290 fee 23.51 day 31
+sma-13 sim-13 Buy 10@353.1765 fee 8.36 day 32
+sma-14 sim-14 Buy 10@1035.5175 fee 24.50 day 33
+sma-15 sim-15 Sell 10@1045.4770 fee 39.10 day 39
+sma-16 sim-16 Sell 10@378.8105 fee 24.33 day 40
+sma-17 sim-17 Buy 10@1058.5290 fee 25.05 day 46
+sma-18 sim-18 Buy 10@372.1860 fee 8.81 day 47
+sma-19 sim-19 Sell 10@365.8170 fee 24.04 day 50
+sma-20 sim-20 Sell 10@1053.4730 fee 39.28 day 51
+sma-21 sim-21 Buy 10@1075.5375 fee 25.45 day 53
+sma-22 sim-22 Buy 10@385.1925 fee 9.11 day 53
+sma-23 sim-23 Sell 10@348.8255 fee 23.66 day 57
+sma-24 sim-24 Sell 10@1052.4735 fee 39.26 day 59
+equity 98766.7050 fees 545.90 trades 12 wins 4 sharpe -3.497947414 dd 1.292992998
+rsi-1 sim-1 Buy 10@362.1810 fee 8.57 day 4
+rsi-2 sim-2 Buy 10@1036.5180 fee 24.53 day 23
+rsi-3 sim-3 Sell 10@376.8115 fee 24.28 day 33
+rsi-4 sim-4 Sell 10@1050.4745 fee 39.21 day 36
+rsi-5 sim-5 Buy 10@1030.5150 fee 24.38 day 44
+rsi-6 sim-6 Sell 10@1057.4710 fee 39.37 day 46
+rsi-7 sim-7 Buy 10@366.1830 fee 8.66 day 50
+rsi-8 sim-8 Buy 10@1053.5265 fee 24.93 day 59
+equity 100114.4050 fees 193.93 trades 3 wins 3 sharpe 0.299866098 dd 0.937370137

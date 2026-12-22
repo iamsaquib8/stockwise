@@ -677,6 +677,7 @@ pub async fn run_backtest(
         cost_model: base_cost_model,
         risk_limits: cfg.risk,
         allow_short: false,
+        fill_timing: stockwise_engine::FillTiming::default(),
     };
     let default_qty = Qty::new(dec!(1));
     // Read a strategy file once, so every part of the report describes the same settings.

@@ -63,6 +63,27 @@ pub enum RiskRejectReason {
     },
 }
 
+impl RiskRejectReason {
+    /// The rule that refused the order, without the numbers of the one order, so that equal causes
+    /// can be counted together.
+    #[must_use]
+    pub fn rule(&self) -> String {
+        match self {
+            Self::OrderNotionalExceeded { limit, .. } => {
+                format!("order notional exceeds limit {limit}")
+            }
+            Self::PositionWeightExceeded { limit_pct, .. } => {
+                format!("projected position weight exceeds limit {limit_pct}%")
+            }
+            Self::DailyLossExceeded { limit, .. } => {
+                format!("daily P&L breached max daily loss {limit}")
+            }
+            Self::Throttled { instrument, .. } => format!("order throttled for {instrument}"),
+            other => other.to_string(),
+        }
+    }
+}
+
 /// Errors returned by `stockwise-engine` components.
 #[derive(Debug, Error)]
 pub enum EngineError {
