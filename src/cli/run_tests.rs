@@ -13,12 +13,15 @@ const RELIANCE: &str = "RELIANCE.NS";
 struct TestClock {
     start_ns: i64,
     since: tokio::time::Instant,
+    /// The computer sleeps for the second time after being awake for the first.
+    sleep: Option<(i64, i64)>,
 }
 
 impl TestClock {
-    fn at(start_ns: i64) -> Self {
+    fn at(start_ns: i64, sleep: Option<(i64, i64)>) -> Self {
         Self {
             start_ns,
+            sleep,
             since: tokio::time::Instant::now(),
         }
     }
@@ -26,7 +29,9 @@ impl TestClock {
 
 impl Clock for TestClock {
     fn now_ns(&self) -> i64 {
-        self.start_ns + i64::try_from(self.since.elapsed().as_nanos()).unwrap()
+        let awake = i64::try_from(self.since.elapsed().as_nanos()).unwrap();
+        let slept = self.sleep.filter(|(after, _)| awake >= *after);
+        self.start_ns + awake + slept.map_or(0, |(_, length)| length)
     }
 }
 
@@ -267,6 +272,7 @@ struct Session1 {
     daily: Vec<Bar>,
     late: Option<(i64, i64)>,
     down: Option<(i64, i64)>,
+    sleep: Option<(i64, i64)>,
 }
 
 impl Session1 {
@@ -277,6 +283,7 @@ impl Session1 {
             daily: bars.to_vec(),
             late: None,
             down: None,
+            sleep: None,
         }
     }
 
@@ -287,7 +294,7 @@ impl Session1 {
         from_ns: i64,
         to_ns: i64,
     ) -> Vec<String> {
-        let clock = Arc::new(TestClock::at(from_ns));
+        let clock = Arc::new(TestClock::at(from_ns, self.sleep));
         let venue = Venue {
             clock: Arc::clone(&clock),
             bars: self.bars.clone(),
@@ -703,6 +710,54 @@ async fn a_holding_without_a_price_blocks_entries_but_no_exit() {
     assert!(fills[2].client_order_id.ends_with("-out"));
     let line = said.iter().find(|s| s.contains("SELL 1")).unwrap();
     assert!(line.contains("BUY 1 at market, refused"), "{line}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_sleep_a_waiting_order_meets_the_missed_prices_first() {
+    let day = at("2026-06-02T13:30:00Z");
+    let mut bars = walk(AAPL, 3, (0..60).map(|m| day + m * MINUTE_NS), MINUTE_NS);
+    for (minute, bar) in bars.iter_mut().enumerate() {
+        // Only minute 30 touches 950 on its way down to 940.
+        let price = px(if minute < 35 { dec!(1000) } else { dec!(940) });
+        (bar.open, bar.high, bar.low, bar.close) = (price, price, price, price);
+        if minute == 30 {
+            bar.low = px(dec!(945));
+        }
+    }
+    let mut session = Session1::daily(&bars);
+    session.daily = walk(AAPL, 1, (-3..1).map(|d| day + d * DAY_NS), HOUR_NS);
+    // Awake for five minutes from minute 10, then asleep until minute 45.
+    session.sleep = Some((5 * MINUTE_NS, 30 * MINUTE_NS));
+    let db = Db::new("sleep");
+    let mut account = db.open();
+    account
+        .deposit(Money::new(dec!(100000), Currency::USD))
+        .unwrap();
+    account
+        .submit_for_next_price(
+            &order("cli-1", Side::Buy, 1, Some(950)),
+            px(dec!(1000)),
+            Currency::USD,
+            &CostModel::none(),
+            &limits(),
+            &BTreeMap::new(),
+            day + 5 * MINUTE_NS,
+        )
+        .unwrap();
+    drop(account);
+    let script = Script {
+        seen: 0,
+        heard: Arc::default(),
+        orders: Vec::new(),
+    };
+    let from = day + 10 * MINUTE_NS;
+    let said = session
+        .run(&db, Box::new(script), from, from + 8 * MINUTE_NS)
+        .await;
+    let fills = db.fills();
+    assert_eq!(fills.len(), 1, "{said:#?}");
+    assert_eq!(fills[0].fill_price, px(dec!(950)));
+    assert_eq!(fills[0].ts_ns, day + 30 * MINUTE_NS);
 }
 
 #[test]

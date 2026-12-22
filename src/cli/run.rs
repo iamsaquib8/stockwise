@@ -18,7 +18,7 @@ use std::time::Duration;
 use stockwise_bus::{Clock, SimulatedClock, TzRule, WallClock};
 use stockwise_engine::{
     Broker, CostModel, EngineError, LiveBackplane, LiveConfirmation, PaperBackplane,
-    PortfolioLedger, Strategy, resolve_strategy, step,
+    PortfolioLedger, Strategy, resolve_strategy_spec, step,
 };
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, Price, Qty,
@@ -80,7 +80,11 @@ pub(super) async fn paper(
     ids.retain(|id| seen.insert(id.clone()));
     let kind = history::bar_kind(resolution)?;
     let one = Qty::new(dec!(1));
-    let strategy = resolve_strategy(strategy_spec, one)
+    let spec = resolve_strategy_spec(strategy_spec, one)
+        .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
+    // Checks of the settings against `cfg.risk`, and warnings about them, belong here.
+    let strategy = spec
+        .build()
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
     for id in &ids {
         ensure_bookable(id, Side::Buy, one, &[])?;
@@ -562,6 +566,8 @@ struct Runner<'a> {
     tracks: Vec<Track>,
     feed: Arc<dyn MarketFeed>,
     clock: &'a dyn Clock,
+    /// When the loop last ran.
+    awake_ns: i64,
     seq: u64,
     /// When each instrument's trading hours are looked up again.
     session_due_ns: BTreeMap<InstrumentId, i64>,
@@ -618,6 +624,7 @@ async fn run(
         tracks,
         feed,
         clock,
+        awake_ns: clock.now_ns(),
         seq: 0,
         session_due_ns: BTreeMap::new(),
         quotes: None,
@@ -630,25 +637,26 @@ async fn run(
         () = &mut stop => return Ok(()),
         started = runner.start(history) => started?,
     }
-    let mut last_turn_ns = runner.clock.now_ns();
+    runner.awake_ns = runner.clock.now_ns();
     loop {
         // Bars are only read here, so stopping in the middle loses nothing.
         let fetched = tokio::select! {
             () = &mut stop => return Ok(()),
             fetched = runner.fetch_due() => fetched,
         };
+        runner.after_sleep().await?;
         runner.drain_quotes();
         runner.on_bars(fetched);
-        if runner.clock.now_ns() - last_turn_ns > SLEPT_NS {
-            runner.catch_up().await?;
-        }
-        last_turn_ns = runner.clock.now_ns();
         runner.follow_quotes()?;
         let wait = Duration::from_nanos(runner.wait_ns().unsigned_abs());
-        tokio::select! {
+        let quote = tokio::select! {
             () = &mut stop => return Ok(()),
-            event = next_quote(&mut runner.quotes) => runner.on_quote(event),
-            () = tokio::time::sleep(wait) => {}
+            event = next_quote(&mut runner.quotes) => Some(event),
+            () = tokio::time::sleep(wait) => None,
+        };
+        runner.after_sleep().await?;
+        if let Some(event) = quote {
+            runner.on_quote(event);
         }
     }
 }
@@ -744,6 +752,16 @@ impl Runner<'_> {
             }
         }
         self.warm_up(history, now_ns)
+    }
+
+    /// When the computer slept, waiting orders meet the prices of that time before any newer one.
+    async fn after_sleep(&mut self) -> Result<()> {
+        let now_ns = self.clock.now_ns();
+        let paused_ns = now_ns - std::mem::replace(&mut self.awake_ns, now_ns);
+        if paused_ns > SLEPT_NS {
+            self.catch_up().await?;
+        }
+        Ok(())
     }
 
     /// Fill what waiting orders missed while nobody was watching.
