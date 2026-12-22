@@ -3,7 +3,7 @@
 use crate::RestoreGuard;
 use crate::app::{DeskCommand, DeskState};
 use crate::ui;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ratatui::crossterm::event::{self, Event};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -46,8 +46,10 @@ pub async fn run_desk(
     initial.kill_switch_armed = armed;
     risk_limits.kill_switch_armed = armed;
 
-    let mut terminal = ratatui::init();
+    // `ratatui::init` would panic without a terminal.
     let _guard = RestoreGuard;
+    let mut terminal = ratatui::try_init()
+        .context("the desk needs an interactive terminal; `stockwise watch` prints quotes")?;
 
     let (tx, mut rx) = mpsc::unbounded_channel::<DeskUpdate>();
     let mut order_seq: u64 = 0;
@@ -74,7 +76,6 @@ pub async fn run_desk(
                             }
                         }
                     }
-                    initial.sync_positions(&initial.paper_positions.clone());
                     if errs > 0 {
                         initial.status_line = format!("Updated with {errs} quote error(s)");
                     }
@@ -169,7 +170,7 @@ fn sync_paper_state(state: &mut DeskState, paper: &PaperBackplane) -> Result<()>
     state.paper_cash = cash;
     state.paper_positions = positions;
     state.recent_fills = fills;
-    state.sync_positions(&state.paper_positions.clone());
+    state.sync_positions();
     Ok(())
 }
 
@@ -389,25 +390,7 @@ mod tests {
 
     #[test]
     fn order_ticket_refuses_an_unknown_quote_currency() {
-        let mut state = DeskState {
-            tab: crate::app::DeskTab::Watchlist,
-            active_group: 0,
-            groups: Vec::new(),
-            selected_row: 0,
-            sort: crate::app::SortOrder::ChangePct,
-            currency: stockwise_types::Currency::USD,
-            refresh_ms: 5_000,
-            kill_switch_armed: false,
-            status_line: String::new(),
-            last_updated: None,
-            bars: Vec::new(),
-            book: None,
-            paper_cash: Vec::new(),
-            paper_positions: Vec::new(),
-            recent_fills: Vec::new(),
-            order_ticket: None,
-            should_quit: false,
-        };
+        let mut state = DeskState::new(Vec::new(), stockwise_types::Currency::USD, 5_000);
         let mut paper = PaperBackplane::open_in_memory().unwrap();
         handle_submit_order(
             &mut state,

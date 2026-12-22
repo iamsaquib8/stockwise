@@ -9,6 +9,7 @@ use std::str::FromStr;
 use stockwise_types::{
     Bar, Currency, Fill, InstrumentId, Money, OrderBookL2, Position, Price, Side, Tick,
 };
+use stockwise_venues::{quote_currency_known, route_venue};
 
 /// Active tab on the StockWise terminal desk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -101,8 +102,10 @@ pub struct WatchRow {
     pub instrument: InstrumentId,
     /// Display venue identifier (e.g. `"BINANCE"`, `"COINBASE"`, `"YAHOO"`).
     pub venue: String,
-    /// Last traded / mark price (`> 0`).
-    pub last: Price,
+    /// Currency of every amount in this row; `None` when the listing's is not known.
+    pub currency: Option<Currency>,
+    /// Last traded / mark price (`> 0`), or `None` until the first quote arrives.
+    pub last: Option<Price>,
     /// Best bid price, if quoted.
     pub bid: Option<Price>,
     /// Best ask price, if quoted.
@@ -126,13 +129,16 @@ pub struct WatchRow {
 }
 
 impl WatchRow {
-    /// Construct a flat watchlist row with the given last price.
+    /// Construct a flat row that waits for its first quote. `fallback` is the currency of
+    /// tickers that do not name one, such as `AAPL`.
     #[must_use]
-    pub fn new(instrument: InstrumentId, venue: impl Into<String>, last: Price) -> Self {
+    pub fn new(instrument: InstrumentId, fallback: Currency) -> Self {
         Self {
+            venue: route_venue(&instrument).to_ascii_uppercase(),
+            currency: quote_currency_known(&instrument)
+                .then(|| instrument.infer_currency(fallback)),
             instrument,
-            venue: venue.into(),
-            last,
+            last: None,
             bid: None,
             ask: None,
             spread: None,
@@ -160,7 +166,7 @@ impl WatchRow {
             if base <= Decimal::ZERO {
                 return None;
             }
-            self.last
+            self.last?
                 .as_decimal()
                 .checked_sub(base)?
                 .checked_mul(dec!(100))?
@@ -170,9 +176,9 @@ impl WatchRow {
             self.market_value = None;
             self.unrealized_pnl = None;
         } else {
-            self.market_value = self.qty.checked_mul(self.last.as_decimal());
+            self.market_value = self.last.and_then(|p| self.qty.checked_mul(p.as_decimal()));
             self.unrealized_pnl = self.avg_cost.and_then(|avg| {
-                self.last
+                self.last?
                     .as_decimal()
                     .checked_sub(avg.as_decimal())?
                     .checked_mul(self.qty)
@@ -182,25 +188,25 @@ impl WatchRow {
 
     /// Apply a live L1 quote [`Tick`] and refresh derived exact `Decimal` metrics.
     pub fn apply_tick(&mut self, tick: &Tick) {
-        self.last = tick.last;
+        self.last = Some(tick.last);
         self.bid = tick.bid;
         self.ask = tick.ask;
         self.error = None;
         self.recompute_metrics();
     }
 
-    /// Synchronize lot-derived fields from an open or flat [`Position`].
-    pub fn apply_position(&mut self, pos: &Position) {
-        let net_qty = pos.net_qty();
-        self.qty = net_qty;
-        if net_qty.is_zero() {
-            self.avg_cost = None;
-            self.market_value = None;
-            self.unrealized_pnl = None;
-        } else {
-            self.avg_cost = pos.avg_unit_cost().and_then(|avg| Price::try_new(avg).ok());
-            self.market_value = pos.checked_market_value(self.last).ok();
-            self.unrealized_pnl = pos.checked_unrealized_pnl(self.last).ok();
+    /// Take quantity, cost, value and P&L from what is held of this instrument.
+    pub fn apply_position(&mut self, held: Option<&Position>) {
+        let held = held.filter(|pos| !pos.lots.is_empty());
+        self.qty = held.map_or(Decimal::ZERO, Position::net_qty);
+        self.avg_cost = held
+            .and_then(Position::avg_unit_cost)
+            .and_then(|avg| Price::try_new(avg).ok());
+        let marked = held.zip(self.last);
+        self.market_value = marked.and_then(|(pos, mark)| pos.checked_market_value(mark).ok());
+        self.unrealized_pnl = marked.and_then(|(pos, mark)| pos.checked_unrealized_pnl(mark).ok());
+        if let Some(pos) = held {
+            self.currency = Some(pos.currency);
         }
     }
 }
@@ -212,8 +218,24 @@ pub struct WatchGroupState {
     pub name: String,
     /// Configured instrument order (`SortOrder::Custom`).
     pub symbols: Vec<InstrumentId>,
-    /// Live rows for this group.
-    pub rows: Vec<WatchRow>,
+    /// One row per symbol, there from the start. Private to the crate, so that a group can
+    /// only be made by [`Self::new`].
+    pub(crate) rows: Vec<WatchRow>,
+}
+
+impl WatchGroupState {
+    /// Create a group whose rows wait for their first quote.
+    #[must_use]
+    pub fn new(name: impl Into<String>, symbols: Vec<InstrumentId>, currency: Currency) -> Self {
+        Self {
+            name: name.into(),
+            rows: symbols
+                .iter()
+                .map(|id| WatchRow::new(id.clone(), currency))
+                .collect(),
+            symbols,
+        }
+    }
 }
 
 /// Guarded paper order ticket modal state.
@@ -360,6 +382,8 @@ pub struct DeskState {
     pub paper_cash: Vec<Money>,
     /// Persisted open paper positions.
     pub paper_positions: Vec<Position>,
+    /// Holdings the user declared with `[[lots]]`, shown next to the paper positions.
+    pub declared_positions: Vec<Position>,
     /// Most recent persisted paper fills (newest first).
     pub recent_fills: Vec<Fill>,
     /// Active modal order ticket, if opened.
@@ -369,6 +393,31 @@ pub struct DeskState {
 }
 
 impl DeskState {
+    /// Desk on the watchlist tab with nothing loaded yet.
+    #[must_use]
+    pub fn new(groups: Vec<WatchGroupState>, currency: Currency, refresh_ms: u64) -> Self {
+        Self {
+            tab: DeskTab::Watchlist,
+            active_group: 0,
+            groups,
+            selected_row: 0,
+            sort: SortOrder::ChangePct,
+            currency,
+            refresh_ms,
+            kill_switch_armed: false,
+            status_line: String::new(),
+            last_updated: None,
+            bars: Vec::new(),
+            book: None,
+            paper_cash: Vec::new(),
+            paper_positions: Vec::new(),
+            declared_positions: Vec::new(),
+            recent_fills: Vec::new(),
+            order_ticket: None,
+            should_quit: false,
+        }
+    }
+
     /// Return the currently active watchlist group, if any.
     #[must_use]
     pub fn active_group_state(&self) -> Option<&WatchGroupState> {
@@ -514,11 +563,11 @@ impl DeskState {
 
     /// Apply a live L1 quote [`Tick`] to matching rows across all groups.
     pub fn apply_quote(&mut self, tick: &Tick) {
-        for group in &mut self.groups {
-            for row in &mut group.rows {
-                if row.instrument == tick.instrument {
-                    row.apply_tick(tick);
-                }
+        let held = self.holding(&tick.instrument);
+        for row in self.groups.iter_mut().flat_map(|g| &mut g.rows) {
+            if row.instrument == tick.instrument {
+                row.apply_tick(tick);
+                row.apply_position(held.as_ref());
             }
         }
     }
@@ -534,23 +583,30 @@ impl DeskState {
         }
     }
 
-    /// Synchronize exact position quantities, average costs, market values, and fee-adjusted
-    /// unrealized P&L across all groups from `positions`.
-    pub fn sync_positions(&mut self, positions: &[Position]) {
-        let by_inst: BTreeMap<&InstrumentId, &Position> =
-            positions.iter().map(|p| (&p.instrument, p)).collect();
-        for group in &mut self.groups {
-            for row in &mut group.rows {
-                if let Some(pos) = by_inst.get(&row.instrument) {
-                    row.apply_position(pos);
-                } else {
-                    row.qty = Decimal::ZERO;
-                    row.avg_cost = None;
-                    row.market_value = None;
-                    row.unrealized_pnl = None;
-                }
+    /// Everything held of `instrument`: the paper position plus the declared lots.
+    fn holding(&self, instrument: &InstrumentId) -> Option<Position> {
+        let mut all = self
+            .paper_positions
+            .iter()
+            .chain(&self.declared_positions)
+            .filter(|p| p.instrument == *instrument && !p.lots.is_empty());
+        let mut held = all.next()?.clone();
+        for more in all {
+            // Lots in another currency cannot share a row with these.
+            if more.currency == held.currency {
+                held.lots.extend(more.lots.iter().cloned());
             }
         }
+        Some(held)
+    }
+
+    /// Update every row's quantity, cost, value and fee-adjusted P&L from the holdings.
+    pub fn sync_positions(&mut self) {
+        let mut groups = std::mem::take(&mut self.groups);
+        for row in groups.iter_mut().flat_map(|g| &mut g.rows) {
+            row.apply_position(self.holding(&row.instrument).as_ref());
+        }
+        self.groups = groups;
     }
 
     /// Build a live mark-price map from all known watchlist rows for risk-gate valuation.
@@ -559,7 +615,9 @@ impl DeskState {
         let mut marks = BTreeMap::new();
         for group in &self.groups {
             for row in &group.rows {
-                marks.insert(row.instrument.clone(), row.last);
+                if let Some(last) = row.last {
+                    marks.insert(row.instrument.clone(), last);
+                }
             }
         }
         marks
@@ -579,7 +637,7 @@ impl DeskState {
     /// Open the guarded order ticket modal pre-filled from the selected instrument.
     pub fn open_order_ticket(&mut self) {
         let ticket = match self.selected_watch_row() {
-            Some(row) => OrderTicket::for_instrument(&row.instrument, Some(row.last)),
+            Some(row) => OrderTicket::for_instrument(&row.instrument, row.last),
             None => match self.selected_instrument() {
                 Some(inst) => OrderTicket::for_instrument(&inst, None),
                 None => OrderTicket {

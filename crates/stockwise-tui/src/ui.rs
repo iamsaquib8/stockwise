@@ -230,7 +230,7 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     ];
 
     let title = if rows.is_empty() {
-        " Watchlist (empty — add symbols or press r) ".to_string()
+        " Watchlist (no symbols: add some with --watch or in stockwise.toml) ".to_string()
     } else if let Some(err) = state.selected_watch_row().and_then(|r| r.error.as_deref()) {
         format!(" Watchlist [err: {}] ", truncate(err, 36))
     } else {
@@ -299,7 +299,11 @@ fn watch_row_to_table_row<'a>(row: &'a WatchRow, currency: Currency) -> Row<'a> 
             Color::White
         })),
         Cell::from(row.venue.as_str()).style(Style::default().fg(TEXT_MUTED)),
-        Cell::from(fmt_price(row.last.as_decimal())),
+        Cell::from(match row.last {
+            Some(p) => fmt_price(p.as_decimal()),
+            None if row.error.is_some() => "no quote".into(),
+            None => "loading".into(),
+        }),
         Cell::from(
             row.bid
                 .map_or_else(|| "—".into(), |p| fmt_price(p.as_decimal())),
@@ -349,7 +353,8 @@ fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
         .or_else(|| {
             state
                 .selected_watch_row()
-                .map(|r| fmt_price(r.last.as_decimal()))
+                .and_then(|r| r.last)
+                .map(|p| fmt_price(p.as_decimal()))
         })
         .unwrap_or_else(|| "—".into());
 
