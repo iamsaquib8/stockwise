@@ -14,37 +14,49 @@ use stockwise_types::{Bar, InstrumentId, Qty, SessionState, Tick};
 /// Default Yahoo Finance public chart API base URL.
 pub const DEFAULT_BASE_URL: &str = "https://query1.finance.yahoo.com";
 
-/// Yahoo ticker suffix for an exchange prefix, only where the exchange is unambiguous.
+/// Exchange prefix -> Yahoo ticker suffix, only where the exchange is unambiguous.
+pub(crate) const EXCHANGE_SUFFIXES: &[(&str, &str)] = &[
+    ("NSE", "NS"),
+    ("NSE_EQ", "NS"),
+    ("BSE", "BO"),
+    ("BSE_EQ", "BO"),
+    ("LON", "L"),
+    ("LSE", "L"),
+    ("XETRA", "DE"),
+    ("XETR", "DE"),
+    ("ETR", "DE"),
+    ("FRA", "F"),
+    ("EPA", "PA"),
+    ("AMS", "AS"),
+    ("EBR", "BR"),
+    ("BIT", "MI"),
+    ("BME", "MC"),
+    ("SWX", "SW"),
+    ("STO", "ST"),
+    ("CPH", "CO"),
+    ("HEL", "HE"),
+    ("OSL", "OL"),
+    ("TSX", "TO"),
+    ("TSXV", "V"),
+    ("CVE", "V"),
+    ("ASX", "AX"),
+    ("NZE", "NZ"),
+    ("HKEX", "HK"),
+    ("HKG", "HK"),
+    ("SEHK", "HK"),
+    ("TYO", "T"),
+    ("SGX", "SI"),
+    ("SHA", "SS"),
+    ("SHE", "SZ"),
+    ("BVMF", "SA"),
+    ("BMV", "MX"),
+];
+
 pub(crate) fn exchange_suffix(venue: &str) -> Option<&'static str> {
-    Some(match venue {
-        "NSE" | "NSE_EQ" => "NS",
-        "BSE" | "BSE_EQ" => "BO",
-        "LON" | "LSE" => "L",
-        "XETRA" | "XETR" | "ETR" => "DE",
-        "FRA" => "F",
-        "EPA" => "PA",
-        "AMS" => "AS",
-        "EBR" => "BR",
-        "BIT" => "MI",
-        "BME" => "MC",
-        "SWX" => "SW",
-        "STO" => "ST",
-        "CPH" => "CO",
-        "HEL" => "HE",
-        "OSL" => "OL",
-        "TSX" => "TO",
-        "TSXV" | "CVE" => "V",
-        "ASX" => "AX",
-        "NZE" => "NZ",
-        "HKEX" | "HKG" | "SEHK" => "HK",
-        "TYO" => "T",
-        "SGX" => "SI",
-        "SHA" => "SS",
-        "SHE" => "SZ",
-        "BVMF" => "SA",
-        "BMV" => "MX",
-        _ => return None,
-    })
+    EXCHANGE_SUFFIXES
+        .iter()
+        .find(|(prefix, _)| *prefix == venue)
+        .map(|&(_, suffix)| suffix)
 }
 
 /// Normalize an [`InstrumentId`] into a Yahoo Finance ticker symbol

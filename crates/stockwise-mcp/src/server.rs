@@ -35,8 +35,8 @@ use stockwise_types::{
 };
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::{
-    KeylessRouter, MarketFeed, OsKeyring, SecretBackend, build_venue_catalog, is_real,
-    venue_account_key,
+    KeylessRouter, MarketFeed, OsKeyring, SecretBackend, build_venue_catalog, ensure_bookable,
+    ensure_supported, is_real, venue_account_key,
 };
 
 /// Non-advisory educational disclaimer attached to analytical and execution outputs.
@@ -543,6 +543,8 @@ async fn resolve_reference_price(
     instrument: &InstrumentId,
     limit: Option<Price>,
 ) -> Result<Price, String> {
+    // Without this an unknown prefix would fall through to vault bars or the limit price.
+    ensure_supported(instrument).map_err(|e| e.to_string())?;
     if let Some(router) = &ctx.router
         && let Ok(tick) = router.fetch_quote(instrument).await
     {
@@ -1080,6 +1082,22 @@ fn tool_get_paper_fills(ctx: &McpContext, args: &Map<String, Value>) -> Result<V
     }))
 }
 
+fn check_bookable(
+    ctx: &McpContext,
+    instrument: &InstrumentId,
+    side: Side,
+    qty: Qty,
+) -> Result<(), String> {
+    let positions = if ctx.paper_db_path.exists() {
+        PaperBackplane::open(&ctx.paper_db_path)
+            .and_then(|paper| paper.positions())
+            .map_err(|e| format!("failed to read paper ledger: {e}"))?
+    } else {
+        Vec::new()
+    };
+    ensure_bookable(instrument, side, qty, &positions).map_err(|e| e.to_string())
+}
+
 async fn tool_preview_order(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, String> {
     let side = parse_side(required_str(args, "side")?)?;
     let instrument = parse_instrument(required_str(args, "symbol")?)?;
@@ -1091,6 +1109,7 @@ async fn tool_preview_order(ctx: &McpContext, args: &Map<String, Value>) -> Resu
         })
         .transpose()?;
 
+    check_bookable(ctx, &instrument, side, qty)?;
     let ref_price = resolve_reference_price(ctx, &instrument, limit).await?;
     let order_type = match limit {
         Some(price) => OrderType::Limit { price },
@@ -1186,6 +1205,7 @@ async fn tool_place_paper_order(
         .map(ToString::to_string)
         .unwrap_or_else(next_order_id);
 
+    check_bookable(ctx, &instrument, side, qty)?;
     let ref_price = resolve_reference_price(ctx, &instrument, limit).await?;
     let order_type = match limit {
         Some(price) => OrderType::Limit { price },
@@ -1607,6 +1627,32 @@ mod tests {
         // 8. Unknown tool returns DispatchError::UnknownTool
         let unknown = server.dispatch_tool("place_live_order", &Map::new()).await;
         assert_eq!(unknown, Err(DispatchError::UnknownTool));
+    }
+
+    #[tokio::test]
+    async fn order_tools_refuse_unknown_prefixes_and_quote_currencies() {
+        let dir = TempDir::new("bookable");
+        let server = StockWiseMcpServer::new(test_ctx(&dir));
+        for (symbol, want) in [
+            ("KRAKEN:BTC-USD", "unknown exchange prefix"),
+            ("VWRL.L", "quote currency"),
+        ] {
+            for tool in ["preview_order", "place_paper_order"] {
+                let err = server
+                    .dispatch_tool(
+                        tool,
+                        &args(
+                            json!({ "side": "buy", "symbol": symbol, "qty": "1", "limit": "10" }),
+                        ),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(
+                    format!("{err:?}").contains(want),
+                    "{tool} {symbol}: {err:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

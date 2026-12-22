@@ -13,7 +13,8 @@ pub use brokers::{
     load_credentials, open_execution_venue,
 };
 pub use feeds::{
-    BinanceFeed, CoinbaseFeed, KeylessRouter, YahooFeed, ensure_supported, route_venue,
+    BinanceFeed, CoinbaseFeed, KeylessRouter, YahooFeed, ensure_bookable, ensure_supported,
+    quote_currency_known, route_venue,
 };
 pub use http::{USER_AGENT, build_http_client, sha256_hex};
 pub use secrets::{

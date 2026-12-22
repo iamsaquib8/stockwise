@@ -1,10 +1,11 @@
 //! Automatic keyless feed router across Binance, Coinbase, and Yahoo Finance.
 
-use crate::feeds::yahoo::exchange_suffix;
+use crate::feeds::yahoo::{EXCHANGE_SUFFIXES, exchange_suffix};
 use crate::feeds::{BinanceFeed, CoinbaseFeed, YahooFeed};
 use crate::traits::{MarketFeed, VenueError};
 use async_trait::async_trait;
-use stockwise_types::{Bar, InstrumentId, OrderBookL2, Tick};
+use rust_decimal::Decimal;
+use stockwise_types::{Bar, InstrumentId, OrderBookL2, Position, Qty, Side, Tick};
 
 /// Determine the keyless venue responsible for `instrument`:
 /// - `BINANCE:*` -> `"binance"`
@@ -46,6 +47,50 @@ pub fn ensure_supported(instrument: &InstrumentId) -> Result<(), VenueError> {
     }
     Err(VenueError::Unsupported(format!(
         "unknown exchange prefix `{venue}:`; use a supported one (NSE, BSE, NASDAQ, NYSE, LON, XETRA, TSX, ASX, HKEX, BINANCE, COINBASE) or drop it and type the Yahoo ticker, such as VOD.L"
+    )))
+}
+
+/// Whether the engine can name the currency `instrument` is quoted in: US and Indian
+/// listings and crypto pairs. Other exchanges would be booked in the configured currency.
+#[must_use]
+pub fn quote_currency_known(instrument: &InstrumentId) -> bool {
+    let indian = |suffix: &str| matches!(suffix, "NS" | "BO");
+    let venue_known = match exchange_suffix(instrument.venue()) {
+        None => true,
+        // `NSE_EQ:` and `BSE_EQ:` are not read as Indian by `infer_currency`.
+        Some(suffix) => indian(suffix) && instrument.is_indian_market(),
+    };
+    let foreign_ticker = instrument
+        .symbol()
+        .rsplit_once('.')
+        .is_some_and(|(_, tail)| {
+            !indian(tail) && EXCHANGE_SUFFIXES.iter().any(|(_, suffix)| *suffix == tail)
+        });
+    venue_known && !foreign_ticker
+}
+
+/// Refuse to book an order whose quote currency is unknown, unless it only reduces a
+/// position already held, so that it can still be closed.
+pub fn ensure_bookable(
+    instrument: &InstrumentId,
+    side: Side,
+    qty: Qty,
+    positions: &[Position],
+) -> Result<(), VenueError> {
+    ensure_supported(instrument)?;
+    let held = positions
+        .iter()
+        .find(|p| p.instrument == *instrument)
+        .map_or(Decimal::ZERO, Position::net_qty);
+    let closable = match side {
+        Side::Buy => -held,
+        Side::Sell => held,
+    };
+    if quote_currency_known(instrument) || qty.as_decimal() <= closable {
+        return Ok(());
+    }
+    Err(VenueError::Unsupported(format!(
+        "quote currency of `{instrument}` is not known, so it cannot be booked; orders work for US, NSE, BSE, Binance and Coinbase listings (an existing position can still be closed)"
     )))
 }
 

@@ -143,6 +143,36 @@ mod tests {
         assert!(err.to_string().contains("unknown exchange prefix"), "{err}");
     }
 
+    #[tokio::test]
+    async fn orders_and_run_refuse_an_unknown_quote_currency() {
+        let cfg = crate::cli::config::WorkspaceConfig::default();
+        for dry_run in [true, false] {
+            let err = crate::cli::runtime::run_paper_order(
+                &cfg,
+                stockwise_types::Side::Buy,
+                "0700.HK",
+                "1",
+                Some("100"),
+                dry_run,
+                crate::cli::OutputFormat::Json,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("quote currency"), "{err}");
+        }
+        let err = crate::cli::runtime::run_live_or_paper(
+            &cfg,
+            "sma_cross",
+            &["LON:VWRL".to_string()],
+            false,
+            false,
+            crate::cli::OutputFormat::Json,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("quote currency"), "{err}");
+    }
+
     #[test]
     fn hint_is_only_for_missing_symbols() {
         let id = |s: &str| s.parse::<InstrumentId>().unwrap();

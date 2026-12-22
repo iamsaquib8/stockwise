@@ -3,7 +3,8 @@
 use rust_decimal_macros::dec;
 use std::time::Duration;
 use stockwise_types::{
-    Currency, ExecutionEvent, InstrumentId, OrderIntent, OrderType, Price, Qty, Side, TimeInForce,
+    Currency, ExecutionEvent, InstrumentId, Lot, OrderIntent, OrderType, Position, Price, Qty,
+    Side, TimeInForce,
 };
 use stockwise_venues::brokers::{alpaca, angel, dhan, fyers, ibkr, upstox, zerodha};
 use stockwise_venues::feeds::{binance, coinbase, yahoo};
@@ -11,8 +12,9 @@ use stockwise_venues::{
     AlpacaCredentials, AlpacaVenue, AngelCredentials, AngelVenue, DhanCredentials, DhanVenue,
     ExecutionVenue, FyersCredentials, FyersVenue, IbkrConfig, IbkrVenue, KeylessRouter, MarketFeed,
     MemoryKeyring, ReconnectPolicy, Secret, SecretBackend, UpstoxCredentials, UpstoxVenue,
-    VenueError, ZerodhaCredentials, ZerodhaVenue, build_venue_catalog, ensure_supported,
-    kite_checksum, open_execution_venue, route_venue, venue_account_key,
+    VenueError, ZerodhaCredentials, ZerodhaVenue, build_venue_catalog, ensure_bookable,
+    ensure_supported, kite_checksum, open_execution_venue, quote_currency_known, route_venue,
+    venue_account_key,
 };
 
 fn sample_limit_intent(venue: &str, symbol: &str, client_id: &str) -> OrderIntent {
@@ -1081,5 +1083,62 @@ fn exchange_prefixes_become_yahoo_suffixes() {
     ] {
         let id: InstrumentId = raw.parse().unwrap();
         assert_eq!(yahoo::normalize_symbol(&id), want, "{raw}");
+    }
+}
+
+#[test]
+fn only_us_indian_and_crypto_listings_have_a_known_quote_currency() {
+    let id = |raw: &str| raw.parse::<InstrumentId>().unwrap();
+    for raw in [
+        "AAPL",
+        "BRK.B",
+        "NASDAQ:BF.B",
+        "NSE:INFY",
+        "INFY.NS",
+        "BSE:TCS",
+        "^NSEI",
+        "BINANCE:BTCUSDT",
+        "BTC-USD",
+        "ALPACA:AAPL",
+    ] {
+        assert!(quote_currency_known(&id(raw)), "{raw}");
+    }
+    for raw in [
+        "LON:VWRL",
+        "VWRL.L",
+        "HKEX:700",
+        "0700.HK",
+        "XETRA:SAP",
+        "SAP.DE",
+        "NSE:VWRL.L",
+        "NSE_EQ:TCS",
+    ] {
+        assert!(!quote_currency_known(&id(raw)), "{raw}");
+    }
+}
+
+#[test]
+fn unknown_currency_can_only_be_closed() {
+    let id: InstrumentId = "VWRL.L".parse().unwrap();
+    let qty = |n| Qty::new(n);
+    let held = [Position {
+        instrument: id.clone(),
+        currency: Currency::USD,
+        multiplier: dec!(1),
+        lots: vec![Lot {
+            qty: qty(dec!(2)),
+            unit_cost: Price::try_new(dec!(100)).unwrap(),
+            fee: dec!(0),
+            opened_ts_ns: 0,
+        }],
+        realized_pnl: dec!(0),
+    }];
+    assert!(ensure_bookable(&id, Side::Sell, qty(dec!(2)), &held).is_ok());
+    for (side, n, positions) in [
+        (Side::Sell, dec!(3), &held[..]),
+        (Side::Buy, dec!(1), &held[..]),
+        (Side::Sell, dec!(1), &[][..]),
+    ] {
+        assert!(ensure_bookable(&id, side, qty(n), positions).is_err());
     }
 }
