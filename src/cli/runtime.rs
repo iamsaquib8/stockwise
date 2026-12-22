@@ -3,6 +3,7 @@
 
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{bail_invalid, bail_rejected};
+use crate::cli::record;
 use crate::cli::symbols;
 use crate::cli::{OutputFormat, VaultCommand, csv_escape, output};
 use anyhow::{Context, Result, bail};
@@ -28,10 +29,9 @@ use stockwise_types::{
     Price, Qty, Side, TimeInForce,
 };
 use stockwise_vault::{SegmentKind, SegmentMeta, Vault, VerifyResult};
-use stockwise_venues::feeds::QuoteStream;
 use stockwise_venues::{
     ExecutionVenue, KeylessRouter, MarketFeed, OsKeyring, SecretBackend, build_venue_catalog,
-    ensure_bookable, ensure_supported, open_execution_venue, quote_currency_known, route_venue,
+    ensure_bookable, ensure_supported, open_execution_venue, quote_currency_known,
     venue_account_key,
 };
 
@@ -248,79 +248,41 @@ pub async fn run_watch(
     let list = default_symbols_or_fallback(symbols);
     let ids = parse_ids(&list)?;
     let router = KeylessRouter::new().context("failed to initialize keyless feed router")?;
-    let interval = Duration::from_millis(cfg.refresh_ms.max(250));
+    if stream {
+        let interval = Duration::from_millis(cfg.refresh_ms.max(250));
+        return record::watch_stream(router, &ids, interval, format).await;
+    }
 
-    let sockets = stream.then(|| QuoteStream::start(&ids));
-    let streamed = |id: &InstrumentId| sockets.as_ref().and_then(|s| s.latest(id));
-
-    let mut first_csv_batch = true;
-    loop {
-        let mut polled = Vec::with_capacity(ids.len());
-        for id in &ids {
-            polled.push(match streamed(id) {
-                Some(_) => None,
-                None => Some(router.fetch_quote(id).await),
-            });
-        }
-        let mut rows = Vec::with_capacity(ids.len());
-        let mut errors = sockets
-            .as_ref()
-            .map(QuoteStream::take_warnings)
-            .unwrap_or_default();
-        let mut first_error = None;
-        for (id, polled) in ids.iter().zip(polled) {
-            // Read streamed quotes again here: polling the other symbols can take seconds.
-            let quote = match (streamed(id), polled) {
-                (Some(tick), _) => Ok(tick),
-                (None, Some(result)) => result,
-                (None, None) => router.fetch_quote(id).await,
-            };
-            match quote {
-                Ok(tick) => {
-                    let spread = tick.spread().map(|d| d.to_string());
-                    rows.push(QuoteRow {
-                        symbol: tick.instrument.to_string(),
-                        venue: route_venue(id).to_string(),
-                        last: tick.last.to_string(),
-                        bid: tick.bid.map(|p| p.to_string()),
-                        ask: tick.ask.map(|p| p.to_string()),
-                        spread,
-                        size: tick.size.as_decimal().to_string(),
-                        ts_ns: tick.ts_ns,
-                    });
-                }
-                Err(err) => {
-                    let hint = symbols::not_found_hint(id, &err);
-                    errors.push(format!("{id}: {err}{hint}"));
-                    first_error.get_or_insert(err);
-                }
+    let mut rows = Vec::with_capacity(ids.len());
+    let mut errors = Vec::new();
+    let mut first_error = None;
+    for id in &ids {
+        match router.fetch_quote(id).await {
+            Ok(tick) => rows.push(record::quote_row(id, &tick)),
+            Err(err) => {
+                let hint = symbols::not_found_hint(id, &err);
+                errors.push(format!("{id}: {err}{hint}"));
+                first_error.get_or_insert(err);
             }
         }
-        // When everything failed, the returned error carries the reasons.
-        let all_failed = !stream && rows.is_empty();
-        let warnings: &[String] = if all_failed { &[] } else { &errors };
-        emit_quotes(format, &rows, warnings, first_csv_batch)?;
-        first_csv_batch = false;
-        if !stream {
-            return match first_error {
-                Some(err) if all_failed && errors.len() == 1 => {
-                    let hint = symbols::not_found_hint(&ids[0], &err);
-                    Err(err).with_context(|| format!("quote failed for {}{hint}", ids[0]))
-                }
-                Some(err) if all_failed => {
-                    Err(err).with_context(|| format!("all quotes failed: {}", errors.join("; ")))
-                }
-                _ => Ok(()),
-            };
+    }
+    // When everything failed, the returned error carries the reasons.
+    let all_failed = rows.is_empty();
+    let warnings: &[String] = if all_failed { &[] } else { &errors };
+    emit_quotes(format, &rows, warnings, true)?;
+    match first_error {
+        Some(err) if all_failed && errors.len() == 1 => {
+            let hint = symbols::not_found_hint(&ids[0], &err);
+            Err(err).with_context(|| format!("quote failed for {}{hint}", ids[0]))
         }
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => return Ok(()),
-            _ = tokio::time::sleep(interval) => {}
+        Some(err) if all_failed => {
+            Err(err).with_context(|| format!("all quotes failed: {}", errors.join("; ")))
         }
+        _ => Ok(()),
     }
 }
 
-fn emit_quotes(
+pub(super) fn emit_quotes(
     format: OutputFormat,
     rows: &[QuoteRow],
     errors: &[String],
@@ -426,48 +388,8 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             let list = default_symbols_or_fallback(&typed);
             let ids = parse_ids(&list)?;
             ids.iter().try_for_each(ensure_supported)?;
-            let router = KeylessRouter::new()?;
-            let secs = duration_secs.unwrap_or(10);
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
-            let mut collected: BTreeMap<InstrumentId, Vec<_>> = BTreeMap::new();
-            let mut errors = Vec::new();
-            loop {
-                for id in &ids {
-                    match router.fetch_quote(id).await {
-                        Ok(tick) => collected.entry(id.clone()).or_default().push(tick),
-                        Err(e) => {
-                            if errors.len() < 10 {
-                                let hint = symbols::not_found_hint(id, &e);
-                                errors.push(format!("{id}: {e}{hint}"));
-                            }
-                        }
-                    }
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    break;
-                }
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                }
-            }
-            if collected.is_empty() && !errors.is_empty() {
-                bail!("vault record failed on all feeds: {}", errors.join("; "));
-            }
-            let mut all_written = Vec::new();
-            let mut total_ticks = 0usize;
-            for (id, ticks) in collected {
-                total_ticks += ticks.len();
-                all_written.extend(vault.write_ticks(&id, &ticks)?);
-            }
-            emit_segments(
-                format,
-                &all_written,
-                &format!(
-                    "recorded {total_ticks} ticks into {}",
-                    vault.root().display()
-                ),
-            )
+            let duration = Duration::from_secs(duration_secs.unwrap_or(10));
+            record::record(&vault, &ids, duration, format).await
         }
         VaultCommand::Ls => {
             let segments = vault.list_segments(None)?;
@@ -517,7 +439,11 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
     }
 }
 
-fn emit_segments(format: OutputFormat, segments: &[SegmentMeta], summary: &str) -> Result<()> {
+pub(super) fn emit_segments(
+    format: OutputFormat,
+    segments: &[SegmentMeta],
+    summary: &str,
+) -> Result<()> {
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(segments)?),
         OutputFormat::Csv => {

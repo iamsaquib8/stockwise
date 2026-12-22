@@ -3,6 +3,7 @@
 pub mod config;
 pub mod error;
 mod output;
+mod record;
 pub mod runtime;
 pub mod statusbar;
 pub mod symbols;
