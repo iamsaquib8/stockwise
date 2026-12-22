@@ -212,3 +212,17 @@ fn an_action_listed_for_two_series_counts_once() {
     assert_eq!(actions.len(), 1, "{actions:?}");
     assert_eq!(actions[0].ex_date, day(2024, 10, 28));
 }
+
+#[test]
+fn a_split_is_never_missed_over_the_way_its_date_is_written() {
+    let list = |date: &str| {
+        format!(
+            "SERIES,SYMBOL,SECURITY,RECORD_DT,BC_STRT_DT,BC_END_DT,EX_DT,ND_STRT_DT,ND_END_DT,PURPOSE\n\
+             EQ,ACME,Acme,28/10/2024, , ,{date}, , ,BONUS 1:1\n"
+        )
+    };
+    let short = parse_actions(list("28/10/24").as_bytes()).unwrap();
+    assert_eq!(short[0].ex_date, day(2024, 10, 28));
+    let err = parse_actions(list("soon").as_bytes()).unwrap_err();
+    assert!(err.to_string().contains("ACME"), "{err}");
+}

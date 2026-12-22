@@ -569,7 +569,21 @@ pub fn parse_actions(body: &[u8]) -> Result<Vec<CorporateAction>, VenueError> {
         if !NSE_SERIES.contains(&get(series)) {
             continue;
         }
-        let Ok(ex_date) = NaiveDate::parse_from_str(get(ex_date), "%d/%m/%Y") else {
+        let raw_date = get(ex_date);
+        // `%Y` would read a two-digit year as the first century.
+        let year = raw_date.rsplit('/').next().map_or(0, str::len);
+        let format = if year == 2 { "%d/%m/%y" } else { "%d/%m/%Y" };
+        let Ok(ex_date) = NaiveDate::parse_from_str(raw_date, format) else {
+            // Without its date a split or bonus would be missed in silence.
+            if effects(get(purpose))
+                .iter()
+                .any(|(_, effect)| matches!(effect, ActionEffect::Factor { .. }))
+            {
+                return Err(VenueError::Parse(format!(
+                    "nse corporate actions: {} has a split or bonus with the unreadable date `{raw_date}`",
+                    get(symbol)
+                )));
+            }
             continue;
         };
         for (kind, effect) in effects(get(purpose)) {
