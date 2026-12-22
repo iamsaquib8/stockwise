@@ -499,13 +499,15 @@ impl RebalanceStrategy {
             .collect()
     }
 
+    /// Whether a holding is too far from the whole shares that fit its target. Against the target
+    /// itself, a share that costs more than its weight would trigger every day.
     fn drifted(&self, ctx: &StrategyContext<'_>, equity: Decimal) -> bool {
         let Some(limit) = self.plan.drift else {
             return false;
         };
-        self.tradable(ctx).iter().any(|(_, close, held, target)| {
-            let weight = held * close / equity * Decimal::ONE_HUNDRED;
-            (weight - target).abs() > limit
+        self.tradable(ctx).iter().any(|(i, close, held, target)| {
+            let off = (held - goal(i, *close, *target, equity)).abs();
+            off * close / equity * Decimal::ONE_HUNDRED > limit
         })
     }
 

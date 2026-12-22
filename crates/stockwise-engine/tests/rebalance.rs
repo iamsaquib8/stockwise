@@ -193,6 +193,35 @@ fn drift_restores_the_weights_only_beyond_the_limit() {
     );
 }
 
+#[test]
+fn a_share_too_dear_for_its_weight_does_not_trigger_the_drift_rule() {
+    let dear = 9_000;
+    let events = table(
+        &["AAA", "BBB"],
+        &[
+            (JAN_30, &[100, dear]),
+            (JAN_31, &[100, dear]),
+            (FEB_3, &[104, dear]),
+            (FEB_4, &[104, dear]),
+            (FEB_5, &[104, dear]),
+        ],
+    );
+    let spec = spec(
+        &["AAA", "BBB"],
+        "drift = '10%'\nweights = { AAA = '50%', BBB = '40%' }",
+    );
+    let mut strategy = spec.clone().build().unwrap();
+    let cfg = cfg(dec!(10000), CostModel::none());
+    let result = run_replay(strategy.as_mut(), &events, &cfg).unwrap();
+    assert_eq!(fills(&result), [("AAA", JAN_31, Buy, dec!(50))]);
+    let warnings = strategy.warnings();
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].contains("not enough for one share"),
+        "{warnings:?}"
+    );
+}
+
 /// The same events with the symbols of each day in the opposite order.
 fn reversed_within_days(events: &[MarketEvent]) -> Vec<MarketEvent> {
     let days = events.chunk_by(|a, b| a.ts_ns() == b.ts_ns());
