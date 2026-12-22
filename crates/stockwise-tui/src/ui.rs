@@ -15,7 +15,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::canvas::{Canvas, Line as CanvasLine, Rectangle};
-use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Sparkline, Table, TableState};
+use ratatui::widgets::{
+    Block, Borders, Cell, Clear, Paragraph, Row, Sparkline, Table, TableState, Wrap,
+};
 
 const BG_BAR: Color = Color::Rgb(18, 22, 28);
 const BORDER_MUTED: Color = Color::DarkGray;
@@ -38,6 +40,7 @@ pub fn draw(frame: &mut Frame<'_>, state: &DeskState) {
         .constraints([
             Constraint::Length(1),
             Constraint::Min(0),
+            Constraint::Length(u16::from(!state.status_line.is_empty())),
             Constraint::Length(1),
         ])
         .split(area);
@@ -51,7 +54,8 @@ pub fn draw(frame: &mut Frame<'_>, state: &DeskState) {
         DeskTab::Execution => draw_execution_tab(frame, chunks[1], state),
     }
 
-    draw_footer(frame, chunks[2]);
+    draw_status(frame, chunks[2], state);
+    draw_footer(frame, chunks[3]);
 
     if let Some(ticket) = &state.order_ticket {
         draw_order_ticket_modal(frame, area, ticket, state.kill_switch_armed);
@@ -116,25 +120,24 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
         ));
     }
 
-    if !state.status_line.is_empty() && area.width >= 96 {
-        spans.push(Span::styled("│ ", Style::default().fg(BORDER_MUTED)));
-        let max_len = area.width.saturating_sub(68) as usize;
-        spans.push(Span::styled(
-            truncate(&state.status_line, max_len),
-            Style::default().fg(if state.kill_switch_armed {
-                DOWN
-            } else {
-                TEXT_MUTED
-            }),
-        ));
-    }
-
     let header = Paragraph::new(Line::from(spans)).style(Style::default().bg(BG_BAR));
     frame.render_widget(header, area);
 }
 
+/// The last thing that happened, on a line of its own so that it is never cut off by tabs.
+fn draw_status(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
+    let color = if state.kill_switch_armed { DOWN } else { WARN };
+    let status =
+        Paragraph::new(format!(" {}", state.status_line)).style(Style::default().fg(color));
+    frame.render_widget(status, area);
+}
+
 fn draw_footer(frame: &mut Frame<'_>, area: Rect) {
-    let text = " 1-4 Tabs  Tab Group  j/k Move  s Sort  o Order  ! Kill-Switch  r Refresh  q Quit  (Educational — see DISCLAIMER.md)";
+    let text = if area.width >= 118 {
+        " 1-4 Tabs  Tab Group  j/k Move  s Sort  o Order  ! Kill-Switch  r Refresh  q Quit  (Educational — see DISCLAIMER.md)"
+    } else {
+        " 1-4 Tabs  Tab Group  j/k Move  s Sort  o Order  ! Halt  r Refresh  q Quit"
+    };
     let footer = Paragraph::new(text).style(Style::default().fg(TEXT_MUTED).bg(BG_BAR));
     frame.render_widget(footer, area);
 }
@@ -194,6 +197,7 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     let wide = area.width >= 116;
     let mut columns = vec![
         ("SYMBOL", 11, false),
+        ("STATE", 11, false),
         ("LAST", 10, true),
         ("CCY", 4, false),
         ("CHG%", 7, true),
@@ -223,7 +227,7 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
 
     let table_rows = rows.iter().map(|row| {
         Row::new(columns.iter().map(|(name, width, right)| {
-            let (text, style) = watch_cell(row, name, *width);
+            let (text, style) = watch_cell(row, name, *width, state.now_ns);
             Cell::from(Line::from(text).alignment(align(*right))).style(style)
         }))
     });
@@ -235,11 +239,13 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
 
     let title = if rows.is_empty() {
         " Watchlist (no symbols: add some with --watch or in stockwise.toml) ".to_string()
-    } else if let Some(err) = state.selected_watch_row().and_then(|r| r.error.as_deref()) {
-        format!(" Watchlist [err: {}] ", truncate(err, 36))
     } else {
         format!(" Watchlist — {group_name} ")
     };
+    let detail = state.selected_watch_row().map_or_else(String::new, |row| {
+        let max = usize::from(area.width).saturating_sub(6);
+        format!(" {} ", truncate(&row.state_detail(state.now_ns), max))
+    });
 
     let table = Table::new(table_rows, widths)
         .header(header)
@@ -247,7 +253,8 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(BORDER_MUTED))
-                .title(title),
+                .title(title)
+                .title_bottom(detail),
         )
         .row_highlight_style(
             Style::default()
@@ -318,7 +325,7 @@ fn total_lines(state: &DeskState) -> Vec<Line<'static>> {
 }
 
 /// Text and style of `row` in the column called `name`, `width` cells wide.
-fn watch_cell(row: &WatchRow, name: &str, width: u16) -> (String, Style) {
+fn watch_cell(row: &WatchRow, name: &str, width: u16, now_ns: i64) -> (String, Style) {
     let muted = Style::default().fg(TEXT_MUTED);
     let dash = || ("—".to_string(), muted);
     let price = |price: Option<Price>, style| {
@@ -336,19 +343,21 @@ fn watch_cell(row: &WatchRow, name: &str, width: u16) -> (String, Style) {
         })
     };
     match name {
-        "SYMBOL" if row.error.is_some() => (
-            format!("!{}", row.instrument.symbol()),
-            Style::default().fg(WARN),
-        ),
         "SYMBOL" => (
             row.instrument.symbol().to_string(),
             Style::default().fg(Color::White),
         ),
-        "LAST" => match row.last {
-            None if row.error.is_some() => ("no quote".into(), muted),
-            None => ("loading".into(), muted),
-            last => price(last, Style::default()),
-        },
+        "LAST" => price(row.last, Style::default()),
+        "STATE" => {
+            let label = row.state_label(now_ns);
+            let color = match label.chars().next() {
+                Some('✕') => DOWN,
+                Some('!' | '↯') => WARN,
+                Some('●') => UP,
+                _ => TEXT_MUTED,
+            };
+            (label.to_string(), Style::default().fg(color))
+        }
         "CCY" => (row.currency.map_or("?".into(), |c| c.to_string()), muted),
         "CHG%" => row
             .change_pct
@@ -473,17 +482,16 @@ fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     frame.render_widget(info, chunks[0]);
 
     if state.bars.is_empty() {
-        let placeholder = Paragraph::new(format!(
-            "\nNo OHLCV bars loaded for {symbol_label}.\nPress r to refresh live bars."
-        ))
-        .alignment(Alignment::Center)
-        .style(Style::default().fg(TEXT_MUTED))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(BORDER_MUTED))
-                .title(" OHLC Candles "),
-        );
+        let placeholder = Paragraph::new(format!("\n{}", state.bars_note))
+            .wrap(Wrap { trim: true })
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(TEXT_MUTED))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(BORDER_MUTED))
+                    .title(" OHLC Candles "),
+            );
         frame.render_widget(placeholder, chunks[1]);
 
         let empty_vol = Paragraph::new("No volume data")
@@ -750,17 +758,16 @@ fn draw_orderbook_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     frame.render_widget(header, chunks[0]);
 
     let Some(book) = &state.book else {
-        let placeholder = Paragraph::new(format!(
-            "\nNo L2 order book snapshot available for {symbol_label}.\nCrypto venues (Binance/Coinbase) provide depth; press r to refresh."
-        ))
-        .alignment(Alignment::Center)
-        .style(Style::default().fg(TEXT_MUTED))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(BORDER_MUTED))
-                .title(" Depth of Market "),
-        );
+        let placeholder = Paragraph::new(format!("\n{}", state.book_note))
+            .wrap(Wrap { trim: true })
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(TEXT_MUTED))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(BORDER_MUTED))
+                    .title(" Depth of Market "),
+            );
         frame.render_widget(placeholder, chunks[1]);
         return;
     };
@@ -1234,7 +1241,7 @@ fn draw_order_ticket_modal(
 
     if let Some(err) = &ticket.error {
         lines.push(Line::from(Span::styled(
-            format!("  ERR: {}", truncate(err, w.saturating_sub(9) as usize)),
+            format!("  ERR: {err}"),
             Style::default().fg(DOWN).add_modifier(Modifier::BOLD),
         )));
     } else if let Some(status) = &ticket.status {
@@ -1252,7 +1259,7 @@ fn draw_order_ticket_modal(
         Style::default().fg(TEXT_MUTED),
     )));
 
-    let popup = Paragraph::new(lines).block(
+    let popup = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(border_color))
@@ -1334,7 +1341,7 @@ fn fmt_opt_f64(val: Option<f64>, dp: usize) -> String {
     }
 }
 
-fn fmt_utc_hms(ts_ns: i64) -> String {
+pub(crate) fn fmt_utc_hms(ts_ns: i64) -> String {
     let secs = ts_ns.div_euclid(1_000_000_000).rem_euclid(86_400);
     let h = secs / 3600;
     let m = (secs % 3600) / 60;

@@ -1,7 +1,9 @@
 //! Zero-friction `ratatui` live trading desk and terminal utilities for StockWise.
 
 pub mod app;
+mod feeds;
 pub mod runner;
+mod status;
 pub mod totals;
 pub mod ui;
 

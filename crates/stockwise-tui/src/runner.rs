@@ -1,30 +1,125 @@
 //! Live async terminal desk runner wired to `KeylessRouter` and `PaperBackplane`.
 
 use crate::RestoreGuard;
-use crate::app::{DeskCommand, DeskState};
+use crate::app::{DeskCommand, DeskState, DeskTab};
+use crate::feeds::DeskFeeds;
 use crate::ui;
 use anyhow::{Context, Result};
 use ratatui::crossterm::event::{self, Event};
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{CostModel, PaperBackplane};
 use stockwise_types::{
     Bar, ExecutionEvent, InstrumentId, OrderBookL2, OrderIntent, OrderType, Price, Qty, RiskLimits,
-    Side, Tick, TimeInForce,
+    Side, TimeInForce,
 };
-use stockwise_venues::{KeylessRouter, MarketFeed, VenueError, ensure_bookable};
+use stockwise_venues::{KeylessRouter, LiveConfig, MarketFeed, VenueError, ensure_bookable};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest wait for a key, and so the shortest time between two frames without one.
 const EVENT_POLL: Duration = Duration::from_millis(50);
+/// Redraw at least this often, so that ages and feed states move without a new price.
+const IDLE_REDRAW: Duration = Duration::from_millis(500);
+/// How often the daily bars on screen are read again.
+const BARS_REFRESH: Duration = Duration::from_secs(15);
 
-enum DeskUpdate {
-    Quotes(Vec<(InstrumentId, Result<Tick, String>)>),
+enum DetailUpdate {
     Bars(InstrumentId, Result<Vec<Bar>, String>),
-    Book(InstrumentId, Result<Option<OrderBookL2>, String>),
-    RefreshDone { ts_label: String },
+    Book(InstrumentId, Result<OrderBookL2, String>),
+}
+
+/// Bars and order book of the instrument on the Chart and Book tabs.
+struct Detail {
+    market: Arc<dyn MarketFeed>,
+    refresh: Duration,
+    shown: Option<(InstrumentId, DeskTab)>,
+    asked_at: Instant,
+    tx: mpsc::UnboundedSender<DetailUpdate>,
+    rx: mpsc::UnboundedReceiver<DetailUpdate>,
+    task: JoinSet<()>,
+}
+
+impl Detail {
+    fn new(market: Arc<dyn MarketFeed>, refresh: Duration) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Self {
+            market,
+            refresh,
+            shown: None,
+            asked_at: Instant::now(),
+            tx,
+            rx,
+            task: JoinSet::new(),
+        }
+    }
+
+    /// Load what the open tab needs and take in what arrived. Returns whether `state` changed.
+    fn pump(&mut self, state: &mut DeskState) -> bool {
+        let tab = state.tab;
+        let wanted = matches!(tab, DeskTab::Chart | DeskTab::OrderBook)
+            .then(|| state.selected_instrument())
+            .flatten()
+            .map(|id| (id, tab));
+        let mut changed = false;
+        if let Some((id, _)) = &wanted
+            && wanted != self.shown
+        {
+            // Never show one instrument's bars or book under another's name.
+            if state.bars.first().is_some_and(|b| b.instrument != *id) {
+                state.bars.clear();
+            }
+            if state.book.as_ref().is_some_and(|b| b.instrument != *id) {
+                state.book = None;
+            }
+            state.bars_note = format!("Loading daily bars for {}...", id.symbol());
+            state.book_note = format!("Loading the order book for {}...", id.symbol());
+            changed = true;
+        }
+        let every = if tab == DeskTab::Chart {
+            BARS_REFRESH.max(self.refresh)
+        } else {
+            self.refresh
+        };
+        let due =
+            wanted != self.shown || (self.task.is_empty() && self.asked_at.elapsed() >= every);
+        self.shown = wanted.clone();
+        while self.task.try_join_next().is_some() {}
+        if let Some((id, tab)) = wanted.filter(|_| due) {
+            self.asked_at = Instant::now();
+            // Only the newest request matters when the cursor moves fast.
+            self.task.abort_all();
+            let (market, tx) = (Arc::clone(&self.market), self.tx.clone());
+            self.task.spawn(async move {
+                let update = fetch_detail(market.as_ref(), id, tab).await;
+                let _ = tx.send(update);
+            });
+        }
+        while let Ok(update) = self.rx.try_recv() {
+            changed = true;
+            let selected = state.selected_instrument();
+            match update {
+                DetailUpdate::Bars(id, _) | DetailUpdate::Book(id, _)
+                    if selected.as_ref() != Some(&id) => {}
+                DetailUpdate::Bars(id, Ok(bars)) => {
+                    state.bars_note = format!("No daily bars for {}.", id.symbol());
+                    state.bars = bars;
+                }
+                DetailUpdate::Bars(id, Err(e)) => {
+                    state.bars_note = format!("No daily bars for {}: {e}", id.symbol());
+                }
+                DetailUpdate::Book(_, Ok(book)) => state.book = Some(book),
+                DetailUpdate::Book(id, Err(e)) => {
+                    state.book = None;
+                    state.book_note = format!("No order book for {}: {e}", id.symbol());
+                }
+            }
+        }
+        changed
+    }
 }
 
 /// Launch the interactive tabbed `ratatui` live trading desk against `KeylessRouter` and
@@ -33,17 +128,17 @@ enum DeskUpdate {
 /// Terminal state is guaranteed to be restored on normal exit, error return, or panic via
 /// [`RestoreGuard`]. Live broker order execution is intentionally never submitted from this TUI.
 pub async fn run_desk(
-    mut initial: DeskState,
+    mut state: DeskState,
     router: KeylessRouter,
     mut risk_limits: RiskLimits,
     cost_model: CostModel,
     paper_db_path: PathBuf,
 ) -> Result<()> {
     let mut paper = PaperBackplane::open(&paper_db_path)?;
-    sync_paper_state(&mut initial, &paper)?;
+    sync_paper_state(&mut state, &paper)?;
 
-    let armed = initial.kill_switch_armed || risk_limits.kill_switch_armed;
-    initial.kill_switch_armed = armed;
+    let armed = state.kill_switch_armed || risk_limits.kill_switch_armed;
+    state.kill_switch_armed = armed;
     risk_limits.kill_switch_armed = armed;
 
     // `ratatui::init` would panic without a terminal.
@@ -51,78 +146,52 @@ pub async fn run_desk(
     let mut terminal = ratatui::try_init()
         .context("the desk needs an interactive terminal; `stockwise watch` prints quotes")?;
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<DeskUpdate>();
+    let market: Arc<dyn MarketFeed> = Arc::new(router);
+    let refresh = Duration::from_millis(state.refresh_ms.max(500));
+    let config = LiveConfig {
+        poll_interval: refresh,
+        ..LiveConfig::default()
+    };
+    let mut feeds = DeskFeeds::new(Arc::clone(&market), config);
+    let mut detail = Detail::new(market, refresh);
     let mut order_seq: u64 = 0;
-    let refresh_interval = Duration::from_millis(initial.refresh_ms.max(500));
+    let mut last_draw: Option<Instant> = None;
+    let mut dirty = true;
 
-    // Kick off initial market data load immediately without blocking first render.
-    spawn_full_refresh(&router, &initial, tx.clone());
-    let mut refresh_in_flight = true;
-    let mut last_refresh = Instant::now();
-
-    loop {
-        terminal.draw(|frame| ui::draw(frame, &initial))?;
-
-        while let Ok(update) = rx.try_recv() {
-            match update {
-                DeskUpdate::Quotes(results) => {
-                    let mut errs = 0_usize;
-                    for (inst, res) in results {
-                        match res {
-                            Ok(tick) => initial.apply_quote(&tick),
-                            Err(msg) => {
-                                errs += 1;
-                                initial.apply_quote_error(&inst, msg);
-                            }
-                        }
-                    }
-                    if errs > 0 {
-                        initial.status_line = format!("Updated with {errs} quote error(s)");
-                    }
-                }
-                DeskUpdate::Bars(inst, res) => {
-                    if initial.selected_instrument().as_ref() == Some(&inst) {
-                        match res {
-                            Ok(bars) => initial.bars = bars,
-                            Err(msg) => {
-                                initial.status_line =
-                                    format!("Bars warning ({}): {msg}", inst.symbol());
-                            }
-                        }
-                    }
-                }
-                DeskUpdate::Book(inst, res) => {
-                    if initial.selected_instrument().as_ref() == Some(&inst) {
-                        match res {
-                            Ok(book) => initial.book = book,
-                            Err(msg) => {
-                                initial.status_line =
-                                    format!("Book warning ({}): {msg}", inst.symbol());
-                            }
-                        }
-                    }
-                }
-                DeskUpdate::RefreshDone { ts_label } => {
-                    initial.last_updated = Some(ts_label);
-                    refresh_in_flight = false;
-                }
+    while !state.should_quit {
+        state.now_ns = now_ns();
+        // The first frame is drawn before anything is asked of the network.
+        if last_draw.is_some() {
+            if feeds.pump(&mut state) {
+                state.last_updated = Some(ui::fmt_utc_hms(state.now_ns));
+                dirty = true;
             }
+            dirty |= detail.pump(&mut state);
+        }
+        if dirty || last_draw.is_none_or(|at| at.elapsed() >= IDLE_REDRAW) {
+            terminal.draw(|frame| ui::draw(frame, &state))?;
+            last_draw = Some(Instant::now());
+            dirty = false;
         }
 
-        if event::poll(EVENT_POLL)?
-            && let Event::Key(key) = event::read()?
-            && let Some(cmd) = initial.handle_key(key)
-        {
-            match cmd {
-                DeskCommand::SubmitOrder {
+        // Take every key that is waiting before the next frame, so that held keys do not lag.
+        let mut wait = EVENT_POLL;
+        while event::poll(wait)? {
+            wait = Duration::ZERO;
+            dirty = true;
+            let Event::Key(key) = event::read()? else {
+                continue;
+            };
+            match state.handle_key(key) {
+                Some(DeskCommand::SubmitOrder {
                     symbol,
                     side,
                     qty,
                     limit,
-                } => {
+                }) => {
                     order_seq = order_seq.saturating_add(1);
                     handle_submit_order(
-                        &mut initial,
+                        &mut state,
                         &mut paper,
                         &cost_model,
                         &risk_limits,
@@ -133,30 +202,19 @@ pub async fn run_desk(
                         order_seq,
                     );
                 }
-                DeskCommand::KillSwitchToggled(armed) => {
+                Some(DeskCommand::KillSwitchToggled(armed)) => {
                     risk_limits.kill_switch_armed = armed;
                 }
-                DeskCommand::SelectInstrument(inst) => {
-                    spawn_instrument_detail(&router, inst, tx.clone());
+                Some(DeskCommand::RefreshNow) => {
+                    feeds.restart();
+                    detail.shown = None;
                 }
-                DeskCommand::RefreshNow => {
-                    if !refresh_in_flight {
-                        spawn_full_refresh(&router, &initial, tx.clone());
-                        refresh_in_flight = true;
-                        last_refresh = Instant::now();
-                    }
-                }
+                // `Detail::pump` follows the selection by itself.
+                Some(DeskCommand::SelectInstrument(_)) | None => {}
             }
-        }
-
-        if !refresh_in_flight && last_refresh.elapsed() >= refresh_interval {
-            spawn_full_refresh(&router, &initial, tx.clone());
-            refresh_in_flight = true;
-            last_refresh = Instant::now();
-        }
-
-        if initial.should_quit {
-            break;
+            if state.should_quit {
+                break;
+            }
         }
     }
 
@@ -217,12 +275,13 @@ fn handle_submit_order(
     }
 
     let marks = state.marks_map();
-    let Some(reference_price) = marks.get(&inst).copied().or(limit_px) else {
-        set_ticket_error(
-            state,
-            format!("No live quote or limit price available for {inst}"),
-        );
-        return;
+    let reference_price = match state.order_quote(&inst) {
+        Ok(price) => price,
+        Err(e) => {
+            state.status_line = e.clone();
+            set_ticket_error(state, e);
+            return;
+        }
     };
 
     let currency = inst.infer_currency(state.currency);
@@ -296,97 +355,35 @@ fn set_ticket_error(state: &mut DeskState, msg: String) {
     }
 }
 
-fn spawn_full_refresh(
-    router: &KeylessRouter,
-    state: &DeskState,
-    tx: mpsc::UnboundedSender<DeskUpdate>,
-) {
-    let symbols: Vec<InstrumentId> = state
-        .active_group_state()
-        .map(|g| g.symbols.clone())
-        .unwrap_or_default();
-    let selected = state.selected_instrument();
-    let router = router.clone();
-
-    tokio::spawn(async move {
-        let mut join_set = JoinSet::new();
-        for inst in symbols {
-            let r = router.clone();
-            join_set.spawn(async move {
-                let res = match tokio::time::timeout(FETCH_TIMEOUT, r.fetch_quote(&inst)).await {
-                    Ok(Ok(tick)) => Ok(tick),
-                    Ok(Err(e)) => Err(e.to_string()),
-                    Err(_) => Err("timeout".into()),
-                };
-                (inst, res)
-            });
-        }
-
-        let mut quote_results = Vec::new();
-        while let Some(joined) = join_set.join_next().await {
-            if let Ok(pair) = joined {
-                quote_results.push(pair);
+async fn fetch_detail(market: &dyn MarketFeed, id: InstrumentId, tab: DeskTab) -> DetailUpdate {
+    let timeout = |_| "no answer in time".to_string();
+    if tab == DeskTab::Chart {
+        let bars = tokio::time::timeout(FETCH_TIMEOUT, market.fetch_bars(&id, "1d", 60)).await;
+        let bars = bars
+            .map_err(timeout)
+            .and_then(|r| r.map_err(|e| e.to_string()));
+        return DetailUpdate::Bars(id, bars);
+    }
+    let book = tokio::time::timeout(FETCH_TIMEOUT, market.fetch_book(&id, 10)).await;
+    let book = book.map_err(timeout).and_then(|r| {
+        r.map_err(|e| match e {
+            VenueError::Unsupported(_) => {
+                "free share feeds have no depth, Binance and Coinbase pairs do".to_string()
             }
-        }
-        let _ = tx.send(DeskUpdate::Quotes(quote_results));
-
-        if let Some(inst) = selected {
-            fetch_detail_into(&router, inst, &tx).await;
-        }
-
-        let _ = tx.send(DeskUpdate::RefreshDone {
-            ts_label: now_utc_hms(),
-        });
+            e => e.to_string(),
+        })
     });
+    DetailUpdate::Book(id, book)
 }
 
-fn spawn_instrument_detail(
-    router: &KeylessRouter,
-    inst: InstrumentId,
-    tx: mpsc::UnboundedSender<DeskUpdate>,
-) {
-    let router = router.clone();
-    tokio::spawn(async move {
-        fetch_detail_into(&router, inst, &tx).await;
-    });
-}
-
-async fn fetch_detail_into(
-    router: &KeylessRouter,
-    inst: InstrumentId,
-    tx: &mpsc::UnboundedSender<DeskUpdate>,
-) {
-    let bars_res =
-        match tokio::time::timeout(FETCH_TIMEOUT, router.fetch_bars(&inst, "1d", 60)).await {
-            Ok(Ok(bars)) => Ok(bars),
-            Ok(Err(e)) => Err(e.to_string()),
-            Err(_) => Err("timeout".into()),
-        };
-    let _ = tx.send(DeskUpdate::Bars(inst.clone(), bars_res));
-
-    let book_res = match tokio::time::timeout(FETCH_TIMEOUT, router.fetch_book(&inst, 10)).await {
-        Ok(Ok(book)) => Ok(Some(book)),
-        Ok(Err(VenueError::Unsupported(_))) => Ok(None),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err("timeout".into()),
-    };
-    let _ = tx.send(DeskUpdate::Book(inst, book_res));
-}
-
-fn now_utc_hms() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-        % 86_400;
-    let h = secs / 3600;
-    let m = (secs % 3600) / 60;
-    let s = secs % 60;
-    format!("{h:02}:{m:02}:{s:02}Z")
+pub(crate) fn now_ns() -> i64 {
+    WallClock::new().now_ns()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rust_decimal_macros::dec;
 
     #[test]
     fn order_ticket_refuses_an_unknown_quote_currency() {
@@ -413,5 +410,61 @@ mod tests {
             "{}",
             state.status_line
         );
+    }
+
+    #[test]
+    fn a_limit_order_needs_a_live_price_and_not_just_its_own_limit() {
+        let id: InstrumentId = "NVDA".parse().unwrap();
+        let currency = stockwise_types::Currency::USD;
+        let group = crate::WatchGroupState::new("us", vec![id.clone()], currency);
+        let mut state = DeskState::new(vec![group], currency, 1_000);
+        let mut paper = PaperBackplane::open_in_memory().unwrap();
+        paper
+            .deposit(stockwise_types::Money::new(dec!(1000), currency))
+            .unwrap();
+        let limits = RiskLimits {
+            max_order_notional: dec!(100000),
+            max_position_weight_pct: dec!(100),
+            max_daily_loss: dec!(100000),
+            kill_switch_armed: false,
+        };
+        let mut submit = |state: &mut DeskState, symbol: &str| {
+            state.open_order_ticket();
+            handle_submit_order(
+                state,
+                &mut paper,
+                &CostModel::none(),
+                &limits,
+                symbol.into(),
+                Side::Buy,
+                dec!(1),
+                Some(dec!(150)),
+                1,
+            );
+            paper.recent_fills(10).unwrap().len()
+        };
+
+        assert_eq!(submit(&mut state, "NVDA"), 0);
+        let screen = crate::render_text(&state, 80, 24);
+        assert!(
+            screen.contains("no current price for AUTO:NVDA"),
+            "{screen}"
+        );
+        assert_eq!(submit(&mut state, "MSFT"), 0);
+        assert!(state.status_line.contains("not in this list"));
+
+        state.apply_quote(&stockwise_types::Tick {
+            instrument: id,
+            ts_ns: 1,
+            last: Price::try_new(dec!(141)).unwrap(),
+            size: Qty::ZERO,
+            bid: None,
+            ask: None,
+            session: stockwise_types::SessionState::Regular,
+        });
+        assert_eq!(submit(&mut state, "NVDA"), 0, "nobody updates that price");
+        state.groups[0].rows[0].status = stockwise_venues::SymbolStatus::Polling;
+        assert_eq!(submit(&mut state, "NVDA"), 1);
+        assert_eq!(state.paper_positions[0].avg_unit_cost(), Some(dec!(141)));
     }
 }
