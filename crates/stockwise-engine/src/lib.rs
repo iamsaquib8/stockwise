@@ -2,6 +2,7 @@
 //! portfolio ledger, pre-trade risk gate, replay/paper/live backplanes, and
 //! quantitative validation statistics for StockWise.
 
+pub mod benchmark;
 pub mod costs;
 pub mod error;
 pub mod exits;

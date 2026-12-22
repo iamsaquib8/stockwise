@@ -1,0 +1,778 @@
+//! The page `backtest --report` saves: one file, no scripts, nothing loaded from the network.
+
+use crate::cli::report::{self, BacktestOutput, GENERATOR, Line, Run};
+use anyhow::Result;
+use chrono::{DateTime, Datelike, NaiveDate};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use stockwise_engine::benchmark::{display_money, drawdowns, group_thousands};
+use stockwise_engine::{FillTiming, PortfolioLedger};
+use stockwise_types::{Currency, Side};
+use stockwise_venues::route_venue;
+
+const HOMEPAGE: &str = env!("CARGO_PKG_HOMEPAGE");
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Rows shown in the trades table, to keep a minute-bar report openable.
+const MAX_ROWS: usize = 1_000;
+/// Longest curve drawn as is; a longer one keeps the extremes of each stretch.
+const MAX_POINTS: usize = 1_600;
+
+const NOT_ADVICE: &str = "StockWise is educational trading software. Nothing it shows is personalised financial, investment, trading, legal, or tax advice.";
+const NOT_REGISTERED: &str = "It is not a SEBI-registered investment adviser or research analyst, \
+     and it is not a registered investment adviser, broker-dealer or financial adviser in any \
+     other country.";
+const NO_GUARANTEE: &str = "Past performance does not guarantee future results.";
+const LIMITATIONS: &str = "Simulated results have inherent limitations and do not represent \
+     actual trading.";
+
+const STYLE: &str = "
+:root{color-scheme:light;--page:#f7f7f7;--card:#ffffff;--ink:#191919;--soft:#666666;--line:#e2e2e2;--s0:#257de0;--s1:#f47230;--s2:#00b894}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--page:#101010;--card:#191919;--ink:#efefef;--soft:#9c9c9c;--line:#333333;--s0:#338ced;--s1:#e76624;--s2:#00a888}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--page);color:var(--ink);font:15px/1.5 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}
+main{max-width:960px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:24px;line-height:1.25;margin:0 0 4px;overflow-wrap:anywhere}
+h2{font-size:17px;margin:0 0 12px}
+p{margin:0 0 10px}
+section{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:16px;margin-top:16px}
+.soft{color:var(--soft)}
+.verdict{font-size:18px;font-weight:600;margin:12px 0 0}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin-top:16px}
+.tile{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px}
+.tile b{display:block;font-size:20px;font-weight:600;overflow-wrap:anywhere}
+.tile span{color:var(--soft);font-size:13px}
+.scroll{overflow-x:auto}
+.scroll+p{margin-top:12px}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+th,td{padding:6px 10px;text-align:right;border-bottom:1px solid var(--line);white-space:nowrap}
+th{color:var(--soft);font-weight:500;font-size:13px}
+.l{text-align:left}
+.wrap td{white-space:normal;overflow-wrap:anywhere;vertical-align:top}
+.wrap td:first-child{white-space:nowrap;color:var(--soft)}
+.legend{display:flex;flex-wrap:wrap;gap:4px 18px;margin:0 0 8px;padding:0;list-style:none}
+.key{display:inline-block;width:16px;height:3px;border-radius:2px;margin-right:6px;vertical-align:middle}
+.k0{background:var(--s0)}.k1{background:var(--s1)}.k2{background:var(--s2)}
+svg{display:block;width:100%;min-width:560px;height:auto}
+svg text{fill:var(--soft);font-size:12px}
+.grid{stroke:var(--line);stroke-width:1}
+.zero{stroke:var(--soft);stroke-width:1}
+.c{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.c0{stroke:var(--s0)}.c1{stroke:var(--s1)}.c2{stroke:var(--s2)}
+pre{margin:0 0 10px;padding:12px;background:var(--page);border:1px solid var(--line);border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
+ul{margin:0 0 10px;padding-left:20px}
+a{color:inherit}
+@media print{:root{color-scheme:light;--page:#ffffff;--card:#ffffff;--ink:#191919;--soft:#555555;--line:#dddddd;--s0:#257de0;--s1:#f47230;--s2:#00b894}
+body{font-size:12px}main{max-width:none;padding:0}.scroll{overflow:visible}svg{min-width:0}section{border:0;padding:8px 0}tr,svg,.tile{break-inside:avoid}h2,.legend{break-after:avoid}.key,.k0,.k1,.k2{print-color-adjust:exact;-webkit-print-color-adjust:exact}}
+";
+
+/// Make `raw` safe in HTML text and in quoted attributes.
+fn esc(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn signed(pct: f64) -> String {
+    let text = format!("{pct:.2}");
+    // A tiny loss would read `-0.00`.
+    let text = if text == "-0.00" { "0.00" } else { &text };
+    group_thousands(text) + "%"
+}
+
+/// Prices under 1 keep four significant digits.
+fn price(value: Decimal, currency: Currency) -> String {
+    if value.abs() < Decimal::ONE {
+        value
+            .round_sf(4)
+            .map_or_else(|| value.to_string(), |v| v.normalize().to_string())
+    } else {
+        display_money(value, currency)
+    }
+}
+
+/// `(time, value)` points, one per time, thinned to what a chart can show.
+fn points(curve: impl Iterator<Item = (i64, f64)>) -> Vec<(f64, f64)> {
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for (ts, value) in curve {
+        let ts = ts as f64;
+        match out.last_mut() {
+            Some(last) if last.0 == ts => last.1 = value,
+            _ => out.push((ts, value)),
+        }
+    }
+    if out.len() <= MAX_POINTS {
+        return out;
+    }
+    let last = out[out.len() - 1];
+    let mut thin: Vec<(f64, f64)> = out
+        .chunks(out.len().div_ceil(MAX_POINTS / 2))
+        .flat_map(|chunk| {
+            let low = chunk.iter().copied().min_by(|a, b| a.1.total_cmp(&b.1));
+            let high = chunk.iter().copied().max_by(|a, b| a.1.total_cmp(&b.1));
+            let mut pair: Vec<(f64, f64)> = low.into_iter().chain(high).collect();
+            pair.sort_by(|a, b| a.0.total_cmp(&b.0));
+            pair.dedup();
+            pair
+        })
+        .collect();
+    if thin.last() != Some(&last) {
+        thin.push(last);
+    }
+    thin
+}
+
+/// A round step that splits `span` into about five parts.
+fn nice_step(span: f64) -> f64 {
+    let rough = span / 5.0;
+    let power = 10_f64.powf(rough.log10().floor());
+    let factor = [1.0, 2.0, 5.0]
+        .into_iter()
+        .find(|f| f * power >= rough)
+        .unwrap_or(10.0);
+    factor * power
+}
+
+fn day_ns(day: NaiveDate) -> Option<f64> {
+    let ts = day.and_hms_opt(0, 0, 0)?.and_utc().timestamp_nanos_opt()?;
+    Some(ts as f64)
+}
+
+/// Labelled times along the bottom: the start of years on a long chart, else even steps.
+fn time_ticks(from: f64, to: f64) -> Vec<(f64, String)> {
+    let date = |ts: f64| DateTime::from_timestamp_nanos(ts as i64);
+    let (first, last) = (date(from).year(), date(to).year());
+    if last - first >= 2 {
+        let step = ((last - first) / 9 + 1).max(1);
+        return ((first + 1)..=last)
+            .filter(|y| (y - first - 1) % step == 0)
+            .filter_map(|y| Some((day_ns(NaiveDate::from_ymd_opt(y, 1, 1)?)?, y.to_string())))
+            .collect();
+    }
+    const DAY: f64 = 86_400e9;
+    let format = if to - from < 3.0 * DAY {
+        "%m-%d %H:%M"
+    } else {
+        "%Y-%m-%d"
+    };
+    (0..5)
+        .map(|i| {
+            let ts = from + (to - from) * f64::from(i) / 4.0;
+            (ts, date(ts).format(format).to_string())
+        })
+        .collect()
+}
+
+/// A line chart of percentages. Series keep their colour by position.
+fn chart(label: &str, series: &[Vec<(f64, f64)>]) -> String {
+    const W: f64 = 900.0;
+    const H: f64 = 300.0;
+    const LEFT: f64 = 58.0;
+    const RIGHT: f64 = 16.0;
+    const TOP: f64 = 10.0;
+    const BOTTOM: f64 = 26.0;
+    let all = || series.iter().flatten();
+    let bounds = |of: fn(&(f64, f64)) -> f64| {
+        all()
+            .map(of)
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |b, v| {
+                (b.0.min(v), b.1.max(v))
+            })
+    };
+    let (from, to) = bounds(|p| p.0);
+    let (low, high) = bounds(|p| p.1);
+    if to <= from {
+        return "<p class=\"soft\">Not enough data to draw.</p>".into();
+    }
+    let (low, high) = (low.min(0.0), high.max(0.0));
+    let step = nice_step(if high > low { high - low } else { 1.0 });
+    let (floor, ceil) = ((low / step).floor(), (high / step).ceil());
+    let ceil = if ceil > floor { ceil } else { floor + 1.0 };
+    let x = |ts: f64| LEFT + (ts - from) / (to - from) * (W - LEFT - RIGHT);
+    let y = |v: f64| TOP + (ceil - v / step) / (ceil - floor) * (H - TOP - BOTTOM);
+
+    let mut out = format!(
+        "<div class=\"scroll\"><svg viewBox=\"0 0 {W} {H}\" role=\"img\" aria-label=\"{}\">",
+        esc(label)
+    );
+    let decimals = if step >= 1.0 {
+        0
+    } else {
+        (-step.log10().floor()) as usize
+    };
+    for n in 0..=((ceil - floor).round() as usize) {
+        let k = floor + n as f64;
+        let py = y(k * step);
+        let class = if k == 0.0 { "zero" } else { "grid" };
+        let text = group_thousands(&format!("{:.decimals$}", k * step));
+        let _ = write!(
+            out,
+            "<line class=\"{class}\" x1=\"{LEFT}\" x2=\"{:.0}\" y1=\"{py:.1}\" y2=\"{py:.1}\"/><text x=\"{:.0}\" y=\"{:.1}\" text-anchor=\"end\">{text}%</text>",
+            W - RIGHT,
+            LEFT - 8.0,
+            py + 4.0
+        );
+    }
+    let ticks = time_ticks(from, to);
+    let spread = ticks.first().is_some_and(|t| t.0 == from);
+    for (i, (ts, text)) in ticks.iter().enumerate() {
+        // Labels at the very edges would be cut off if centred.
+        let anchor = match i {
+            0 if spread => "start",
+            _ if spread && i + 1 == ticks.len() => "end",
+            _ => "middle",
+        };
+        let _ = write!(
+            out,
+            "<text x=\"{:.1}\" y=\"{:.0}\" text-anchor=\"{anchor}\">{text}</text>",
+            x(*ts).clamp(LEFT, W - RIGHT),
+            H - 6.0
+        );
+    }
+    // The strategy is drawn last, on top.
+    for (i, line) in series.iter().enumerate().rev() {
+        let _ = write!(out, "<polyline class=\"c c{i}\" points=\"");
+        for (ts, v) in line {
+            let _ = write!(out, "{:.1},{:.1} ", x(*ts), y(*v));
+        }
+        out.push_str("\"/>");
+    }
+    out.push_str("</svg></div>");
+    out
+}
+
+fn legend(items: &[(String, String)]) -> String {
+    let mut out = String::from("<ul class=\"legend\">");
+    for (i, (name, value)) in items.iter().enumerate() {
+        let _ = write!(
+            out,
+            "<li><span class=\"key k{i}\"></span>{} <span class=\"soft\">{value}</span></li>",
+            esc(name)
+        );
+    }
+    out + "</ul>"
+}
+
+/// Percent change of `value` from `start`.
+fn growth(start: Decimal, value: Decimal) -> f64 {
+    ((value - start) / start * Decimal::ONE_HUNDRED)
+        .to_f64()
+        .unwrap_or(0.0)
+}
+
+/// Return of each line in each calendar year; the first and last year can be partial.
+fn years_table(lines: &[Line<'_>], start: Decimal, run: &Run) -> String {
+    let mut years: BTreeMap<i32, Vec<Option<f64>>> = BTreeMap::new();
+    for (i, line) in lines.iter().enumerate() {
+        let mut ends: BTreeMap<i32, Decimal> = BTreeMap::new();
+        for (ts, value) in line.curve {
+            let year = DateTime::from_timestamp_nanos(run.opened(*ts)).year();
+            ends.insert(year, *value);
+        }
+        let mut before = start;
+        for (year, end) in ends {
+            let row = years.entry(year).or_insert_with(|| vec![None; lines.len()]);
+            row[i] = (before > Decimal::ZERO).then(|| growth(before, end));
+            before = end;
+        }
+    }
+    let mut out = String::from("<div class=\"scroll\"><table><tr><th class=\"l\">Year</th>");
+    for line in lines {
+        let _ = write!(out, "<th>{}</th>", esc(&line.name));
+    }
+    out.push_str("</tr>");
+    for (year, row) in years {
+        let _ = write!(out, "<tr><td class=\"l\">{year}</td>");
+        for cell in row {
+            let _ = write!(out, "<td>{}</td>", cell.map(signed).unwrap_or_default());
+        }
+        out.push_str("</tr>");
+    }
+    out + "</table></div>"
+}
+
+fn trades_table(output: &BacktestOutput, run: &Run) -> Result<String> {
+    let r = &output.result;
+    let currency = r.initial_cash.currency;
+    if let Some(why) = &output.assessment.no_trades_reason {
+        return Ok(format!("<p>No trades: {}.</p>", esc(why)));
+    }
+    let mut out = format!(
+        "<p>{}. Fees: {}. Sold results include the fees of both sides.</p>",
+        esc(&report::trades_text(output)),
+        esc(&display_money(r.total_fees, currency))
+    );
+    out.push_str("<div class=\"scroll\"><table><tr><th class=\"l\">Date (UTC)</th><th class=\"l\">Symbol</th><th class=\"l\">Side</th><th>Quantity</th><th>Price</th><th>Fee</th><th>Result</th></tr>");
+    let mut book = PortfolioLedger::new();
+    for (i, fill) in r.fills.iter().enumerate() {
+        if i == MAX_ROWS {
+            break;
+        }
+        let held = book
+            .position(&fill.instrument)
+            .map_or(Decimal::ZERO, |p| p.net_qty());
+        let realized = book.apply_fill(fill, currency, Decimal::ONE)?;
+        let result = if held * fill.side.sign() < Decimal::ZERO {
+            display_money(realized, currency)
+        } else {
+            String::new()
+        };
+        let _ = write!(
+            out,
+            "<tr><td class=\"l\">{}</td><td class=\"l\">{}</td><td class=\"l\">{}</td><td>{}</td><td>{}</td><td>{}</td><td>{result}</td></tr>",
+            run.when(fill.ts_ns),
+            esc(&report::short(&fill.instrument.to_string())),
+            if fill.side == Side::Buy {
+                "Buy"
+            } else {
+                "Sell"
+            },
+            group_thousands(&fill.fill_qty.as_decimal().normalize().to_string()),
+            price(fill.fill_price.as_decimal(), currency),
+            display_money(fill.fee.amount, currency),
+        );
+    }
+    out.push_str("</table></div>");
+    if r.fills.len() > MAX_ROWS {
+        let _ = write!(
+            out,
+            "<p class=\"soft\">The first {MAX_ROWS} of {} orders. `--json` lists them all.</p>",
+            r.fills.len()
+        );
+    }
+    Ok(out)
+}
+
+fn refused_section(output: &BacktestOutput) -> String {
+    let r = &output.result;
+    let a = &output.assessment;
+    if r.rejected_orders == 0 && r.open_orders.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("<section><h2>Refused and waiting orders</h2>");
+    if r.rejected_orders > 0 {
+        let _ = write!(
+            out,
+            "<p>Orders refused, and so not in the result: {}</p><ul>",
+            r.rejected_orders
+        );
+        for refused in &a.refused {
+            let hint = refused
+                .setting
+                .map(report::setting_hint)
+                .unwrap_or_default();
+            let _ = write!(
+                out,
+                "<li>{} because {}. {}</li>",
+                refused.count,
+                esc(&refused.reason),
+                esc(&hint.replace('`', ""))
+            );
+        }
+        out.push_str("</ul>");
+    }
+    if !r.open_orders.is_empty() {
+        let _ = write!(
+            out,
+            "<p>{} still waited for a price when the data ended.</p>",
+            r.open_orders.len()
+        );
+    }
+    out + "</section>"
+}
+
+fn checks_section(output: &BacktestOutput) -> String {
+    let mut out = String::new();
+    if let Some(c) = &output.cpcv {
+        let _ = write!(
+            out,
+            "<p><b>Overfitting (PBO): {:.0}%.</b> {} nearby settings were tried on {} splits of the data. In {:.0}% of the splits, the settings that looked best on one part ranked at or below the median on the rest. Lower is better; near 50% means picking the best settings was no better than chance.</p>\
+             <p>Median out-of-sample Sharpe: {:.2}. Best settings: {}{}.</p>\
+             <div class=\"scroll\"><table><tr><th class=\"l\">Settings</th><th>Return</th><th>Sharpe after warm-up</th><th>Fills</th></tr>",
+            c.pbo.pbo * 100.0,
+            c.trials.len(),
+            c.pbo.n_splits,
+            c.pbo.pbo * 100.0,
+            c.pbo.median_oos_sharpe,
+            esc(&c.best_params),
+            c.best_dsr
+                .map(|v| format!(", deflated Sharpe probability {v:.2}"))
+                .unwrap_or_default()
+        );
+        for t in &c.trials {
+            let _ = write!(
+                out,
+                "<tr><td class=\"l\">{}</td><td>{}</td><td>{:.2}</td><td>{}</td></tr>",
+                esc(&t.params),
+                signed(t.total_return_pct),
+                t.sharpe,
+                t.fills
+            );
+        }
+        out.push_str("</table></div>");
+    }
+    if let Some(w) = &output.walk_forward {
+        let _ = write!(
+            out,
+            "<p><b>Walk-forward:</b> {} folds with the same settings. Average return {} on the earlier part of each fold and {} on the later part.</p>",
+            w.folds.len(),
+            signed(w.avg_is_return_pct),
+            signed(w.avg_oos_return_pct)
+        );
+    }
+    if let Some(m) = &output.monte_carlo {
+        let _ = write!(
+            out,
+            "<p><b>Resampling:</b> the period returns drawn again {} times gave {} at the 5th percentile, {} in the middle and {} at the 95th.</p>",
+            m.iterations,
+            signed(m.return_p5_pct),
+            signed(m.return_p50_pct),
+            signed(m.return_p95_pct)
+        );
+    }
+    if out.is_empty() {
+        out.push_str(
+            "<p>No overfitting check was run. <code>--cpcv</code> and <code>--walkforward</code> show how much of a result may be luck.</p>",
+        );
+    }
+    format!("<section><h2>Checking for luck</h2>{out}</section>")
+}
+
+fn source(run: &Run) -> &'static str {
+    match run.ids.first().map(route_venue) {
+        Some("binance") => "Binance",
+        Some("coinbase") => "Coinbase",
+        _ => "Yahoo Finance",
+    }
+}
+
+fn costs_text(run: &Run) -> String {
+    let c = &run.config.cost_model;
+    let mut parts = vec![format!(
+        "slippage {}%",
+        c.slippage_bps / Decimal::ONE_HUNDRED
+    )];
+    match (c.brokerage.flat, c.brokerage.pct) {
+        (Some(flat), Some(pct)) => {
+            parts.push(format!("brokerage {pct}%, at most {flat} an order"));
+        }
+        (Some(flat), None) => parts.push(format!("brokerage {flat} an order")),
+        (None, Some(pct)) => parts.push(format!("fee {pct}%")),
+        (None, None) => parts.push("no commission".into()),
+    }
+    for (name, pct) in [
+        ("STT on buys", c.stt_buy_pct),
+        ("STT on sells", c.stt_sell_pct),
+        ("exchange charge", c.exchange_pct),
+        ("SEBI fee", c.sebi_pct),
+        ("stamp duty on buys", c.stamp_buy_pct),
+        ("GST on brokerage and charges", c.gst_pct),
+    ] {
+        if !pct.is_zero() {
+            parts.push(format!("{name} {pct}%"));
+        }
+    }
+    if !c.dp_per_sell.is_zero() {
+        parts.push(format!("depository charge {} a sale", c.dp_per_sell));
+    }
+    format!("{}: {}", c.name, parts.join(", "))
+}
+
+fn fill_text(timing: FillTiming) -> &'static str {
+    match timing {
+        FillTiming::SameClose => {
+            "Market orders fill at the close of the bar that gave the signal. That price could no longer be traded, so real results would differ. Limits and stops wait for the next bar."
+        }
+        FillTiming::NextOpen => {
+            "Orders decided on a finished bar fill from the next bar on; market orders at its open."
+        }
+    }
+}
+
+fn settings_section(output: &BacktestOutput, run: &Run) -> String {
+    let (from, to) = run.period();
+    let risk = &run.config.risk_limits;
+    let currency = output.result.initial_cash.currency;
+    let kill_switch = if risk.kill_switch_armed {
+        "; kill switch on"
+    } else {
+        ""
+    };
+    let rows = [
+        ("Symbols", run.symbols().join(", ")),
+        ("Dates", format!("{from} to {to}")),
+        (
+            "Bars",
+            format!(
+                "{} {} bars from {}, saved in the local vault",
+                group_thousands(&output.bars.to_string()),
+                if run.is_daily() { "daily" } else { "1-minute" },
+                source(run)
+            ),
+        ),
+        (
+            "Starting cash",
+            format!(
+                "{} {} (simulated)",
+                display_money(output.result.initial_cash.amount, currency),
+                run.currency()
+            ),
+        ),
+        ("Costs", costs_text(run)),
+        ("Fills", fill_text(run.config.fill_timing).into()),
+        (
+            "Limits",
+            format!(
+                "one order {}, one position {}% of the account, loss in a day {}{kill_switch}",
+                display_money(risk.max_order_notional, currency),
+                risk.max_position_weight_pct.normalize(),
+                display_money(risk.max_daily_loss, currency)
+            ),
+        ),
+        (
+            "Short selling",
+            if run.config.allow_short { "on" } else { "off" }.into(),
+        ),
+        ("Version", format!("StockWise {VERSION}")),
+    ];
+    let mut out = String::from(
+        "<section><h2>Settings to repeat this</h2><div class=\"scroll\"><table class=\"wrap\">",
+    );
+    for (name, value) in rows {
+        let _ = write!(
+            out,
+            "<tr><td class=\"l\">{name}</td><td class=\"l\">{}</td></tr>",
+            esc(&value)
+        );
+    }
+    let _ = write!(
+        out,
+        "</table></div><p>Strategy file:</p><pre>{}</pre><p>Command:</p><pre>{}</pre></section>",
+        esc(run.strategy_text().trim_end()),
+        esc(&run.command())
+    );
+    out
+}
+
+fn limits_section(output: &BacktestOutput, run: &Run) -> String {
+    let mut items = vec![format!(
+        "Prices are free data from {}. They can be wrong, late or incomplete.",
+        source(run)
+    )];
+    if source(run) == "Yahoo Finance" {
+        items.push(
+            "Prices are adjusted for splits but not for dividends. Dividends are left out of the strategy, of buy and hold and of the index alike, so holding is understated the most.".into(),
+        );
+    }
+    items.push(
+        "Buy and hold buys at the first open with the same cash and costs, in equal parts, and keeps what does not buy a whole share as cash. Coins are bought in fractions.".into(),
+    );
+    if output.assessment.index.is_some() {
+        items.push("The index has no costs. Nobody can buy it directly.".into());
+    }
+    items.push("Taxes on gains and interest on idle cash are not included. Positions still open are valued at the last price, without the cost of selling.".into());
+    items.push("The symbols were chosen knowing the past. Companies that failed are easy to leave out, and that flatters any backtest.".into());
+    let mut out = String::from("<section><h2>Limits of this test</h2><ul>");
+    for item in items {
+        let _ = write!(out, "<li>{}</li>", esc(&item));
+    }
+    out + "</ul></section>"
+}
+
+/// The whole page.
+pub(super) fn render(output: &BacktestOutput, run: &Run) -> Result<String> {
+    let r = &output.result;
+    let a = &output.assessment;
+    let currency = r.initial_cash.currency;
+    let start = r.initial_cash.amount;
+    let (from, to) = run.period();
+    let lines = report::lines(output);
+    let title = format!("{} on {}", r.strategy, run.symbols().join(", "));
+
+    let mut out = format!(
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n{GENERATOR} {VERSION}\">\n\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\">\n\
+         <title>Backtest: {0}</title>\n<style>{STYLE}</style>\n</head>\n<body>\n<main>\n\
+         <h1>Backtest: {0}</h1>\n<p class=\"soft\">{from} to {to}, simulated with past prices</p>\n\
+         <p class=\"verdict\">{1}</p>\n",
+        esc(&title),
+        esc(&a.verdict)
+    );
+    let _ = writeln!(
+        out,
+        "<p>The strategy held something {:.0}% of the time and had {:.1}% of the account invested on average. Buy and hold is invested all the time.</p>",
+        a.exposure.time_in_market_pct, a.exposure.avg_cash_used_pct
+    );
+    if let Some(why) = &a.no_trades_reason {
+        let _ = writeln!(out, "<p>There were no trades: {}.</p>", esc(why));
+    }
+
+    let ratio = |v: Option<f64>| v.map_or_else(|| "n/a".into(), |v| format!("{v:.2}"));
+    let value_label = format!("Final value, {}", run.currency());
+    let tiles = [
+        ("Return", signed(r.total_return_pct)),
+        ("Largest drawdown", signed(r.max_drawdown_pct)),
+        (
+            value_label.as_str(),
+            display_money(r.final_equity, currency),
+        ),
+        ("Closed trades", r.trades.to_string()),
+        (
+            "Closed at a profit",
+            r.win_rate
+                .map_or_else(|| "n/a".into(), |w| format!("{:.0}%", w * 100.0)),
+        ),
+        ("Sharpe ratio", ratio(r.sharpe)),
+    ];
+    out.push_str("<div class=\"tiles\">");
+    for (name, value) in tiles {
+        let _ = write!(
+            out,
+            "<div class=\"tile\"><span>{name}</span><b>{}</b></div>",
+            esc(&value)
+        );
+    }
+    out.push_str("</div>\n");
+
+    out.push_str("<section><h2>Compared with holding</h2><div class=\"scroll\"><table><tr><th class=\"l\"></th><th>Return</th><th>Largest drawdown</th><th>Final value</th></tr>");
+    for line in &lines {
+        let _ = write!(
+            out,
+            "<tr><td class=\"l\">{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            esc(&line.name),
+            signed(line.return_pct),
+            signed(line.drawdown_pct),
+            display_money(line.value, currency)
+        );
+    }
+    out.push_str("</table></div>");
+    if let Some(note) = report::not_bought_note(output) {
+        let _ = write!(out, "<p class=\"soft\">{}</p>", esc(&note));
+    }
+    if let Some(note) = &a.index_note {
+        // The page is for sharing: leave the error details, which can name local files, out.
+        let note = note.split(": ").next().unwrap_or_default();
+        let _ = write!(out, "<p class=\"soft\">No index: {}.</p>", esc(note));
+    }
+    out.push_str("</section>\n");
+
+    let names = |value: fn(&Line<'_>) -> f64| -> Vec<(String, String)> {
+        lines
+            .iter()
+            .map(|l| (l.name.clone(), signed(value(l))))
+            .collect()
+    };
+    let returns: Vec<_> = lines
+        .iter()
+        .map(|l| {
+            let grown = l
+                .curve
+                .iter()
+                .map(|&(ts, v)| (run.opened(ts), growth(start, v)));
+            points(grown)
+        })
+        .collect();
+    let falls: Vec<_> = lines
+        .iter()
+        .map(|l| {
+            let falls = drawdowns(start, l.curve);
+            points(falls.into_iter().map(|(ts, v)| (run.opened(ts), v)))
+        })
+        .collect();
+    let _ = write!(
+        out,
+        "<section><h2>Return since the start</h2>{}{}</section>\n\
+         <section><h2>Drawdown: how far below the previous high</h2>{}{}</section>\n",
+        legend(&names(|l| l.return_pct)),
+        chart("Return in percent since the start", &returns),
+        legend(&names(|l| -l.drawdown_pct)),
+        chart("Percent below the previous high", &falls)
+    );
+    if run.is_daily() {
+        let _ = writeln!(
+            out,
+            "<section><h2>Return by year</h2>{}<p class=\"soft\">The first and last year can be partial.</p></section>",
+            years_table(&lines, start, run)
+        );
+    }
+    let _ = write!(
+        out,
+        "<section><h2>Trades</h2>{}</section>\n{}\n{}\n{}\n{}\n",
+        trades_table(output, run)?,
+        refused_section(output),
+        checks_section(output),
+        limits_section(output, run),
+        settings_section(output, run)
+    );
+    let _ = write!(
+        out,
+        "<section><h2>Disclaimer</h2><p><b>{NOT_ADVICE}</b></p><p>{NOT_REGISTERED} {NO_GUARANTEE} {LIMITATIONS}</p>\
+         <p class=\"soft\">Made with <a href=\"{HOMEPAGE}\">StockWise</a> {VERSION}. Full text: DISCLAIMER.md in the same place.</p></section>\n\
+         </main>\n</body>\n</html>\n"
+    );
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disclaimer_matches_the_project_file() {
+        let clean = |s: &str| {
+            let words: Vec<&str> = s.split_whitespace().collect();
+            words.join(" ")
+        };
+        let file = clean(&include_str!("../../DISCLAIMER.md").replace("**", ""));
+        for part in [NOT_ADVICE, NOT_REGISTERED, NO_GUARANTEE, LIMITATIONS] {
+            assert!(file.contains(&clean(part)), "{part}");
+        }
+    }
+
+    #[test]
+    fn long_curves_keep_their_extremes_and_end() {
+        let curve = (0..10_000_i64).map(|i| (i, if i == 5_003 { -50.0 } else { (i % 3) as f64 }));
+        let thin = points(curve);
+        assert!(thin.len() <= MAX_POINTS + 1);
+        assert!(thin.contains(&(5_003.0, -50.0)));
+        assert_eq!(thin.last().unwrap().0, 9_999.0);
+        assert!(thin.windows(2).all(|w| w[0].0 < w[1].0));
+        // Several symbols at one time are one point, the last.
+        let same = points([(1, 1.0), (1, 2.0), (2, 3.0)].into_iter());
+        assert_eq!(same, [(1.0, 2.0), (2.0, 3.0)]);
+    }
+
+    #[test]
+    fn axis_steps_are_round() {
+        for (span, step) in [(4.9, 1.0), (7.0, 2.0), (130.0, 50.0), (0.04, 0.01)] {
+            assert!((nice_step(span) - step).abs() < 1e-9, "{span}");
+        }
+        let year = |y| day_ns(NaiveDate::from_ymd_opt(y, 6, 1).unwrap()).unwrap();
+        let labels: Vec<String> = time_ticks(year(2021), year(2024))
+            .into_iter()
+            .map(|t| t.1)
+            .collect();
+        assert_eq!(labels, ["2022", "2023", "2024"]);
+    }
+
+    #[test]
+    fn small_prices_keep_their_digits() {
+        assert_eq!(signed(-0.0), "0.00%");
+        assert_eq!(signed(-1234.5), "-1,234.50%");
+        use rust_decimal_macros::dec;
+        assert_eq!(price(dec!(0.000012345), Currency::USDT), "0.00001234");
+        assert_eq!(price(dec!(1234.567), Currency::USD), "1,234.57");
+    }
+}

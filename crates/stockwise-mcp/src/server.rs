@@ -27,8 +27,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{
-    CostModel, PaperBackplane, PortfolioLedger, ReplayConfig, RiskGate, check_order_pricing,
-    monte_carlo_bootstrap, resolve_strategy, run_replay, run_walk_forward,
+    CostModel, PaperBackplane, PortfolioLedger, ReplayConfig, RiskGate,
+    benchmark::{assess, market_index},
+    check_order_pricing, monte_carlo_bootstrap, resolve_strategy, resolve_strategy_spec,
+    run_replay, run_walk_forward,
 };
 use stockwise_types::{
     Currency, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Position, Price, Qty,
@@ -37,7 +39,7 @@ use stockwise_types::{
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::{
     KeylessRouter, MarketFeed, OsKeyring, SecretBackend, build_venue_catalog, ensure_bookable,
-    ensure_supported, is_real, venue_account_key,
+    ensure_supported, is_real, quote_currency_known, venue_account_key,
 };
 
 /// Non-advisory educational disclaimer attached to analytical and execution outputs.
@@ -399,7 +401,7 @@ pub fn all_tools() -> Vec<Tool> {
         .with_annotations(read_only_local()),
         Tool::new(
             "run_backtest",
-            "Run a deterministic historical ReplayBackplane simulation over local .swv vault bars. Outputs describe historical samples only — not forecasts or financial advice.",
+            "Run a deterministic historical ReplayBackplane simulation over local .swv vault bars. Compares the result with buy and hold, and with the market index (^GSPC or ^NSEI) if its bars were pulled too, and says why orders were refused or never placed. Outputs describe historical samples only — not forecasts or financial advice.",
             schema_obj(
                 json!({
                     "strategy": { "type": "string", "description": "Built-in strategy (sma-cross, rsi-reversion, breakout) or TOML v2 file path." },
@@ -1071,11 +1073,33 @@ fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Result<Valu
         None
     };
 
+    let known = quote_currency_known(&instrument);
+    let index = match market_index(std::slice::from_ref(&instrument)).filter(|_| known) {
+        None => Err("there is no index to compare this symbol with".to_string()),
+        Some(symbol) => vault
+            .read_bars(&parse_instrument(symbol)?, kind, i64::MIN, i64::MAX)
+            .map_err(|e| format!("could not read the saved bars of {symbol}: {e}"))
+            .and_then(|bars| {
+                if bars.is_empty() {
+                    Err(format!(
+                        "run `vault_pull` for {symbol} to compare with the index"
+                    ))
+                } else {
+                    Ok(bars)
+                }
+            }),
+    };
+    let warmup = resolve_strategy_spec(strategy_spec, order_qty)
+        .map_err(|e| format!("failed to resolve strategy `{strategy_spec}`: {e}"))?
+        .warmup_bars();
+    let assessment = assess(&result, &events, &cfg.cost_model, index, warmup)
+        .map_err(|e| format!("comparison failed: {e}"))?;
+
     let cpcv_report = cpcv
         .then(|| crate::cpcv::report(strategy_spec, order_qty, &events, &cfg))
         .transpose()?;
 
-    Ok(json!({
+    let mut report = json!({
         "strategy": result.strategy,
         "symbol": instrument.to_string(),
         "resolution": kind.as_str(),
@@ -1096,12 +1120,19 @@ fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Result<Valu
         "total_fees": result.total_fees.to_string(),
         "fill_count": result.fills.len(),
         "fills": result.fills,
+        "rejected_orders": result.rejected_orders,
+        "open_orders": result.open_orders,
         "walkforward": walkforward_json,
         "monte_carlo": monte_carlo_json,
         "cpcv": cpcv_report,
         "note": "Historical simulation results describe past sample data only and are not guarantees or forecasts of future performance.",
         "disclaimer": DISCLAIMER,
-    }))
+    });
+    let context = serde_json::to_value(assessment).map_err(|e| e.to_string())?;
+    if let (Some(report), Value::Object(context)) = (report.as_object_mut(), context) {
+        report.extend(context);
+    }
+    Ok(report)
 }
 
 pub(crate) fn tool_get_paper_positions(ctx: &McpContext) -> Result<Value, String> {
@@ -1565,6 +1596,34 @@ mod tests {
         assert!(run1["monte_carlo"].is_object());
         assert!(run1["disclaimer"].as_str().unwrap().contains("educational"));
         assert!(run1["note"].as_str().unwrap().contains("not guarantees"));
+    }
+
+    #[tokio::test]
+    async fn run_backtest_compares_with_holding_and_explains_refusals() {
+        let dir = TempDir::new("backtest-context");
+        let mut ctx = test_ctx(&dir);
+        seed_bars(&ctx, "AAPL", 60);
+        let params = args(json!({ "strategy": "breakout", "symbol": "AAPL" }));
+        let run = StockWiseMcpServer::new(ctx.clone())
+            .dispatch_tool("run_backtest", &params)
+            .await
+            .unwrap();
+        // First open 97, 5 bps of slippage: 1030 shares at 97.0485, and a last close of 128.
+        assert_eq!(run["buy_and_hold"]["final_equity"], "131880.0450");
+        assert!(run["index_note"].as_str().unwrap().contains("^GSPC"));
+        assert!(run["no_trades_reason"].is_null());
+
+        seed_bars(&ctx, "^GSPC", 60);
+        ctx.risk_limits.max_order_notional = dec!(5);
+        let run = StockWiseMcpServer::new(ctx)
+            .dispatch_tool("run_backtest", &params)
+            .await
+            .unwrap();
+        assert_eq!(run["index"]["symbol"], "AUTO:^GSPC");
+        assert!(run["verdict"].as_str().unwrap().contains("the S&P 500"));
+        assert_eq!(run["refused"][0]["setting"], "max_order_notional");
+        assert_eq!(run["refused"][0]["count"], run["rejected_orders"]);
+        assert!(run["no_trades_reason"].is_string());
     }
 
     #[tokio::test]

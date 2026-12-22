@@ -7,6 +7,8 @@ mod orders;
 mod output;
 mod quotes;
 mod record;
+mod report;
+mod report_html;
 pub mod runtime;
 pub mod statusbar;
 pub mod symbols;
@@ -266,6 +268,12 @@ pub enum Command {
         /// Bar size: `1d` or `1m`.
         #[arg(long, default_value = "1d")]
         resolution: String,
+        /// Also save the result as one self-contained HTML page.
+        #[arg(long, value_name = "FILE")]
+        report: Option<PathBuf>,
+        /// Let `--report` replace a file that StockWise did not write.
+        #[arg(long, requires = "report")]
+        force: bool,
     },
     /// Run a strategy on live prices with paper money.
     #[command(after_help = "Example: stockwise run sma-cross -w AAPL")]
@@ -675,6 +683,8 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             from,
             to,
             resolution,
+            report,
+            force,
         }) => {
             let watch_list = match symbols {
                 Some(list) => parse_symbol_list(list)?,
@@ -682,15 +692,19 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             };
             runtime::run_backtest(
                 &cfg,
-                strategy,
-                *walkforward,
-                *cpcv,
-                *monte_carlo,
-                &history::BarQuery {
-                    symbols: watch_list,
-                    from: from.clone(),
-                    to: to.clone(),
-                    resolution: resolution.clone(),
+                &report::BacktestArgs {
+                    strategy: strategy.clone(),
+                    walkforward: *walkforward,
+                    cpcv: *cpcv,
+                    monte_carlo: *monte_carlo,
+                    query: history::BarQuery {
+                        symbols: watch_list,
+                        from: from.clone(),
+                        to: to.clone(),
+                        resolution: resolution.clone(),
+                    },
+                    report: report.clone(),
+                    force: *force,
                 },
                 format,
             )

@@ -1,0 +1,660 @@
+//! What `stockwise backtest` prints and saves.
+
+use crate::cli::error::bail_invalid;
+use crate::cli::history::{self, BarQuery};
+use crate::cli::{OutputFormat, csv_escape, report_html};
+use anyhow::{Context, Result};
+use chrono::DateTime;
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use stockwise_engine::benchmark::{Assessment, Benchmark, display_money, index_name, market_index};
+use stockwise_engine::{
+    CpcvReport, CpcvTrial, MonteCarloSummary, ReplayConfig, ReplayResult, StrategyKind,
+    TomlStrategySpec, WalkForwardReport,
+};
+use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent};
+use stockwise_vault::{SegmentKind, Vault};
+use stockwise_venues::{MarketFeed, quote_currency_known};
+
+/// Widest line of the text output, for a default terminal window.
+const WIDTH: usize = 80;
+
+/// Every report StockWise writes starts with this, so that it may replace it later.
+pub(super) const GENERATOR: &str = "<meta name=\"generator\" content=\"StockWise";
+
+/// `stockwise backtest` as typed.
+#[derive(Debug, Clone)]
+pub struct BacktestArgs {
+    /// Built-in name or strategy file.
+    pub strategy: String,
+    /// Run walk-forward validation.
+    pub walkforward: bool,
+    /// Cross-validate nearby settings.
+    pub cpcv: bool,
+    /// Bootstrap runs.
+    pub monte_carlo: Option<u32>,
+    /// Symbols, dates and bar size.
+    pub query: BarQuery,
+    /// Where to save the HTML page.
+    pub report: Option<PathBuf>,
+    /// Replace a file that StockWise did not write.
+    pub force: bool,
+}
+
+/// Combined backtest report returned by `stockwise backtest`.
+#[derive(Debug, Clone, Serialize)]
+pub struct BacktestOutput {
+    pub symbol: String,
+    pub bars: usize,
+    pub result: ReplayResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub walk_forward: Option<WalkForwardReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monte_carlo: Option<MonteCarloSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpcv: Option<CpcvReport>,
+    #[serde(flatten)]
+    pub assessment: Assessment,
+}
+
+/// The settings behind a [`BacktestOutput`], for the reader and for repeating it.
+#[derive(Debug, Clone)]
+pub struct Run {
+    pub(super) args: BacktestArgs,
+    pub(super) ids: Vec<InstrumentId>,
+    pub(super) spec: TomlStrategySpec,
+    pub(super) config: ReplayConfig,
+    pub(super) kind: SegmentKind,
+    /// Open time of each bar by its close time: fills and equity carry the close, which for a
+    /// saved daily bar can already be the next day.
+    opens: BTreeMap<i64, i64>,
+}
+
+impl Run {
+    /// Describe a finished replay of `events`.
+    pub fn new(
+        args: &BacktestArgs,
+        ids: Vec<InstrumentId>,
+        spec: TomlStrategySpec,
+        config: ReplayConfig,
+        kind: SegmentKind,
+        events: &[MarketEvent],
+    ) -> Self {
+        let opens = events
+            .iter()
+            .filter_map(|e| match e {
+                MarketEvent::Bar(bar) => Some((bar.close_ts_ns, bar.open_ts_ns)),
+                _ => None,
+            })
+            .collect();
+        Self {
+            args: args.clone(),
+            ids,
+            spec,
+            config,
+            kind,
+            opens,
+        }
+    }
+
+    pub(super) fn is_daily(&self) -> bool {
+        self.kind == SegmentKind::Bars1d
+    }
+
+    /// Open time of the bar that ended at `ts_ns`.
+    pub(super) fn opened(&self, ts_ns: i64) -> i64 {
+        self.opens.get(&ts_ns).copied().unwrap_or(ts_ns)
+    }
+
+    /// Day of a fill or equity point, with the time for minute bars.
+    pub(super) fn when(&self, ts_ns: i64) -> String {
+        let format = if self.is_daily() {
+            "%Y-%m-%d"
+        } else {
+            "%Y-%m-%d %H:%M"
+        };
+        DateTime::from_timestamp_nanos(self.opened(ts_ns))
+            .format(format)
+            .to_string()
+    }
+
+    /// First and last day tested.
+    pub(super) fn period(&self) -> (String, String) {
+        let day = |ts: Option<&i64>| {
+            DateTime::from_timestamp_nanos(ts.copied().unwrap_or(0))
+                .date_naive()
+                .to_string()
+        };
+        (
+            day(self.opens.values().min()),
+            day(self.opens.values().max()),
+        )
+    }
+
+    pub(super) fn symbols(&self) -> Vec<String> {
+        self.ids.iter().map(|id| short(&id.to_string())).collect()
+    }
+
+    pub(super) fn currency(&self) -> String {
+        currency_label(&self.ids, self.config.initial_cash.currency)
+    }
+
+    /// The strategy as a file another person can save. The user's own text, comments included,
+    /// when there is one; its path stays private.
+    pub(super) fn strategy_text(&self) -> String {
+        std::fs::read_to_string(self.args.strategy.trim())
+            .ok()
+            // A file edited since the run would describe a different strategy.
+            .filter(|text| toml::from_str(text).is_ok_and(|s: TomlStrategySpec| s == self.spec))
+            .unwrap_or_else(|| spec_toml(&self.spec))
+    }
+
+    /// The command that repeats this run.
+    pub(super) fn command(&self) -> String {
+        let name = Path::new(self.args.strategy.trim())
+            .file_name()
+            .map_or_else(|| self.spec.name.clone(), |n| n.to_string_lossy().into());
+        let (from, to) = self.period();
+        let resolution = if self.is_daily() { "1d" } else { "1m" };
+        let mut words = vec!["stockwise".to_string(), "backtest".into(), name];
+        words.extend(["--symbols".into(), self.symbols().join(",")]);
+        words.extend(["--from".into(), from, "--to".into(), to]);
+        words.extend(["--resolution".into(), resolution.into()]);
+        if self.args.walkforward {
+            words.push("--walkforward".into());
+        }
+        if self.args.cpcv {
+            words.push("--cpcv".into());
+        }
+        if let Some(runs) = self.args.monte_carlo {
+            words.extend(["--monte-carlo".into(), runs.to_string()]);
+        }
+        let quoted: Vec<String> = words.iter().map(|w| shell_quote(w)).collect();
+        quoted.join(" ")
+    }
+}
+
+fn shell_quote(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./,:".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+/// A strategy file with the settings of `spec`.
+fn spec_toml(spec: &TomlStrategySpec) -> String {
+    let kind = match spec.kind {
+        StrategyKind::SmaCross => "sma_cross",
+        StrategyKind::RsiReversion => "rsi_reversion",
+        StrategyKind::Breakout => "breakout",
+    };
+    // JSON and TOML escape a quoted string the same way.
+    let text = |s: &str| serde_json::Value::from(s).to_string();
+    let mut out = format!(
+        "name = {}\nkind = \"{kind}\"\norder_qty = {}\n",
+        text(&spec.name),
+        text(&spec.order_qty)
+    );
+    for setting in spec.params_label().split(' ') {
+        if let Some((key, value)) = setting.split_once('=') {
+            let value = if key == "trailing_stop_pct" {
+                text(value)
+            } else {
+                value.to_string()
+            };
+            out.push_str(&format!("{key} = {value}\n"));
+        }
+    }
+    out
+}
+
+/// A symbol as people write it: `AUTO:` only means that none was given.
+pub(super) fn short(symbol: &str) -> String {
+    symbol
+        .split(',')
+        .map(|s| s.strip_prefix("AUTO:").unwrap_or(s))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// A replay keeps prices as quoted, so do not name a currency that is only the fallback.
+fn currency_label(ids: &[InstrumentId], currency: Currency) -> String {
+    if ids.iter().all(quote_currency_known) {
+        currency.code().to_string()
+    } else {
+        "(quote currency)".to_string()
+    }
+}
+
+/// Bars of the market index for the dates of `events`, or why there are none.
+pub async fn index_bars(
+    feed: &dyn MarketFeed,
+    vault: &Vault,
+    ids: &[InstrumentId],
+    kind: SegmentKind,
+    events: &[MarketEvent],
+) -> Result<Vec<Bar>, String> {
+    let known = ids.iter().all(quote_currency_known);
+    let Some(symbol) = market_index(ids).filter(|_| known) else {
+        return Err("there is no index to compare these symbols with".into());
+    };
+    let opens = || {
+        events.iter().filter_map(|e| match e {
+            MarketEvent::Bar(bar) => Some(bar.open_ts_ns),
+            _ => None,
+        })
+    };
+    let last = events.iter().map(MarketEvent::ts_ns).max();
+    let id = symbol.parse().map_err(|_| "bad index symbol".to_string())?;
+    history::load_bars(feed, vault, &id, kind, opens().min(), last)
+        .await
+        .map_err(|e| format!("the {} could not be loaded: {e:#}", index_name(symbol)))
+}
+
+/// Refuse a report path that cannot be written or holds something else, before any work is done.
+pub fn check_target(path: &Path, force: bool) -> Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = parent
+        && !dir.is_dir()
+    {
+        bail_invalid!(
+            "cannot save the report: `{}` is not a folder",
+            dir.display()
+        );
+    }
+    if path.is_dir() {
+        bail_invalid!("cannot save the report: `{}` is a folder", path.display());
+    }
+    if force || !path.exists() {
+        return Ok(());
+    }
+    let mut start = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(1024).read_to_end(&mut start))
+        .with_context(|| format!("cannot read `{}`", path.display()))?;
+    if !String::from_utf8_lossy(&start).contains(GENERATOR) {
+        bail_invalid!(
+            "`{}` exists and is not a StockWise report; choose another name or add `--force`",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Print `output`, and save it when `--report` was given.
+pub fn emit(output: &BacktestOutput, run: &Run, format: OutputFormat) -> Result<()> {
+    // Saved first, so that closing a pager early does not lose the page.
+    if let Some(path) = &run.args.report {
+        check_target(path, run.args.force)?;
+        std::fs::write(path, report_html::render(output, run)?)
+            .with_context(|| format!("cannot write `{}`", path.display()))?;
+    }
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(output)?),
+        OutputFormat::Csv => print!("{}", csv(output)),
+        OutputFormat::Human => print!("{}", human(output, run)),
+    }
+    if let Some(path) = &run.args.report {
+        let saved = format!("Report saved to {}", path.display());
+        if format == OutputFormat::Human {
+            println!("{saved}");
+        } else {
+            eprintln!("{saved}");
+        }
+    }
+    Ok(())
+}
+
+const CSV_HEADER: &str = "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr,trial_params,trial_return_pct,trial_sharpe,trial_fills,rejected_orders,top_reject_reason,open_orders,no_trades_reason,buy_hold_final_equity,buy_hold_return_pct,index_symbol,index_return_pct,time_in_market_pct,avg_cash_used_pct";
+
+/// One summary row, then one row per cross-validated parameter set. New columns go at the end.
+fn csv(report: &BacktestOutput) -> String {
+    let ratio = |v: Option<f64>| v.map(|v| format!("{v:.4}")).unwrap_or_default();
+    let r = &report.result;
+    let a = &report.assessment;
+    let wf = report.walk_forward.as_ref();
+    let mc = report.monte_carlo.as_ref();
+    let cv = report.cpcv.as_ref();
+    let bought = a.buy_and_hold.symbol.split(',').count() > a.buy_and_hold.not_bought.len();
+    let held = bought.then_some(&a.buy_and_hold);
+    let cells = [
+        csv_escape(&report.symbol),
+        csv_escape(&r.strategy),
+        report.bars.to_string(),
+        r.final_equity.to_string(),
+        format!("{:.4}", r.total_return_pct),
+        format!("{:.4}", r.max_drawdown_pct),
+        ratio(r.sharpe),
+        r.trades.to_string(),
+        ratio(r.win_rate),
+        r.total_fees.to_string(),
+        wf.map(|w| w.folds.len().to_string()).unwrap_or_default(),
+        ratio(wf.map(|w| w.avg_oos_return_pct)),
+        ratio(mc.map(|m| m.return_p5_pct)),
+        ratio(mc.map(|m| m.return_p50_pct)),
+        ratio(mc.map(|m| m.return_p95_pct)),
+        cv.map(|c| c.trials.len().to_string()).unwrap_or_default(),
+        ratio(cv.map(|c| c.pbo.pbo)),
+        ratio(cv.map(|c| c.pbo.median_oos_sharpe)),
+        cv.map(|c| csv_escape(&c.best_params)).unwrap_or_default(),
+        ratio(cv.and_then(|c| c.best_dsr)),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        r.rejected_orders.to_string(),
+        a.refused
+            .first()
+            .map(|top| csv_escape(&top.reason))
+            .unwrap_or_default(),
+        r.open_orders.len().to_string(),
+        csv_escape(a.no_trades_reason.as_deref().unwrap_or_default()),
+        held.map(|b| b.final_equity.to_string()).unwrap_or_default(),
+        ratio(held.map(|b| b.total_return_pct)),
+        a.index
+            .as_ref()
+            .map(|b| csv_escape(&b.symbol))
+            .unwrap_or_default(),
+        ratio(a.index.as_ref().map(|b| b.total_return_pct)),
+        ratio(Some(a.exposure.time_in_market_pct)),
+        ratio(Some(a.exposure.avg_cash_used_pct)),
+    ];
+    let mut out = format!("{CSV_HEADER}\n{}\n", cells.join(","));
+    for trial in cv.iter().flat_map(|c| &c.trials) {
+        out.push_str(&trial_csv_row(report, trial));
+        out.push('\n');
+    }
+    out
+}
+
+fn trial_csv_row(report: &BacktestOutput, trial: &CpcvTrial) -> String {
+    format!(
+        "{},{}{}{},{:.4},{:.4},{}{}",
+        csv_escape(&report.symbol),
+        csv_escape(&report.result.strategy),
+        // From `bars` to `cpcv_best_dsr`.
+        ",".repeat(19),
+        csv_escape(&trial.params),
+        trial.total_return_pct,
+        trial.sharpe,
+        trial.fills,
+        // From `rejected_orders` on.
+        ",".repeat(10),
+    )
+}
+
+/// `text` after `label`, wrapped to the terminal width and indented under its first word.
+fn row(label: &str, text: &str) -> String {
+    let mut out = if label.is_empty() {
+        " ".repeat(16)
+    } else {
+        format!("  {label:<13}:")
+    };
+    let mut used = out.len();
+    for word in text.split_whitespace() {
+        if used + 1 + word.chars().count() > WIDTH && used > 16 {
+            out.push_str("\n                ");
+            used = 16;
+        }
+        out.push(' ');
+        out.push_str(word);
+        used += 1 + word.chars().count();
+    }
+    out.push('\n');
+    out
+}
+
+/// What the report compares, in order: name, percent return, largest drawdown, value, curve.
+pub(super) struct Line<'a> {
+    pub(super) name: String,
+    pub(super) return_pct: f64,
+    pub(super) drawdown_pct: f64,
+    pub(super) value: rust_decimal::Decimal,
+    pub(super) curve: &'a [(i64, rust_decimal::Decimal)],
+}
+
+pub(super) fn lines(output: &BacktestOutput) -> Vec<Line<'_>> {
+    let r = &output.result;
+    let of = |name: String, b| {
+        let b: &Benchmark = b;
+        Line {
+            name,
+            return_pct: b.total_return_pct,
+            drawdown_pct: b.max_drawdown_pct,
+            value: b.final_equity,
+            curve: &b.equity_curve,
+        }
+    };
+    let mut out = vec![Line {
+        name: "This strategy".into(),
+        return_pct: r.total_return_pct,
+        drawdown_pct: r.max_drawdown_pct,
+        value: r.final_equity,
+        curve: &r.equity_curve,
+    }];
+    let held = &output.assessment.buy_and_hold;
+    if held.symbol.split(',').count() > held.not_bought.len() {
+        out.push(of("Buy and hold".into(), held));
+    }
+    if let Some(index) = &output.assessment.index {
+        out.push(of(index_name(&index.symbol).into(), index));
+    }
+    out
+}
+
+/// Which symbols buy and hold could not afford.
+pub(super) fn not_bought_note(output: &BacktestOutput) -> Option<String> {
+    let missing = &output.assessment.buy_and_hold.not_bought;
+    (!missing.is_empty()).then(|| {
+        let names: Vec<String> = missing.iter().map(|id| short(&id.to_string())).collect();
+        format!(
+            "Buy and hold could not buy {}: one share costs more than its part of the cash.",
+            names.join(", ")
+        )
+    })
+}
+
+/// How a setting from [`stockwise_engine::benchmark::RefusedOrders`] is changed.
+pub(super) fn setting_hint(setting: &str) -> String {
+    let place = format!("`{setting}` under `[risk]` in stockwise.toml");
+    match setting {
+        "max_order_notional" | "max_position_weight_pct" => {
+            format!("Lower `order_qty` in the strategy, or raise {place}.")
+        }
+        "kill_switch_armed" => format!("To trade again, set {place} to false."),
+        _ => format!("The limit is {place}."),
+    }
+}
+
+/// Closed trades and what is still held.
+pub(super) fn trades_text(output: &BacktestOutput) -> String {
+    let r = &output.result;
+    let open = output.assessment.exposure.open_positions;
+    let mut text = format!("{} closed, {} at a profit", r.trades, r.winning_trades);
+    if open > 0 {
+        text.push_str(&format!("; {open} still open, valued at the last price"));
+    }
+    text
+}
+
+/// Each curve as one row of bars on a shared scale.
+fn sparklines(lines: &[Line<'_>]) -> String {
+    use rust_decimal::prelude::ToPrimitive;
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    const COLUMNS: usize = 60;
+    let rows: Vec<(&str, Vec<f64>)> = lines
+        .iter()
+        .filter(|l| l.curve.len() >= 2)
+        .map(|l| {
+            let last = l.curve.len() - 1;
+            let at = |c: usize| l.curve[c * last / (COLUMNS - 1)].1.to_f64().unwrap_or(0.0);
+            (l.name.as_str(), (0..COLUMNS).map(at).collect())
+        })
+        .collect();
+    let all = || rows.iter().flat_map(|(_, v)| v.iter().copied());
+    let (low, high) = (
+        all().fold(f64::INFINITY, f64::min),
+        all().fold(f64::NEG_INFINITY, f64::max),
+    );
+    if rows.is_empty() || high <= low {
+        return String::new();
+    }
+    let mut out = String::from("  Value over the period, all on one scale:\n");
+    for (name, values) in &rows {
+        let bars: String = values
+            .iter()
+            .map(|v| BARS[((v - low) / (high - low) * 7.0).round() as usize])
+            .collect();
+        out.push_str(&format!("    {name:<14}{bars}\n"));
+    }
+    out
+}
+
+fn human(report: &BacktestOutput, run: &Run) -> String {
+    let r = &report.result;
+    let a = &report.assessment;
+    let currency = r.initial_cash.currency;
+    let money = |d| format!("{} {}", display_money(d, currency), run.currency());
+    let (from, to) = run.period();
+    let mut out = format!(
+        "Backtest: {} on {} ({} bars)\n",
+        r.strategy,
+        short(&report.symbol),
+        report.bars
+    );
+    out.push_str(&row("Period", &format!("{from} to {to}")));
+    out.push_str(&row("Initial Cash", &money(r.initial_cash.amount)));
+    out.push_str(&row("Final Equity", &money(r.final_equity)));
+    out.push_str(&row("Return", &format!("{:.2}%", r.total_return_pct)));
+    out.push_str(&row("Max Drawdown", &format!("{:.2}%", r.max_drawdown_pct)));
+    for (label, ratio) in [("Sharpe", r.sharpe), ("Sortino", r.sortino), ("PSR", r.psr)] {
+        if let Some(v) = ratio {
+            out.push_str(&row(label, &format!("{v:.3}")));
+        }
+    }
+    match &a.no_trades_reason {
+        Some(why) => out.push_str(&row("Trades", &format!("none: {why}"))),
+        None => out.push_str(&row(
+            "Trades",
+            &format!("{}; fees {}", trades_text(report), money(r.total_fees)),
+        )),
+    }
+    out.push_str(&row(
+        "Invested",
+        &format!(
+            "{:.0}% of the time, {:.1}% of the account on average",
+            a.exposure.time_in_market_pct, a.exposure.avg_cash_used_pct
+        ),
+    ));
+    if r.rejected_orders > 0 {
+        out.push_str(&row("Refused", &format!("{} order(s)", r.rejected_orders)));
+        for refused in a.refused.iter().take(3) {
+            let hint = refused.setting.map(setting_hint).unwrap_or_default();
+            out.push_str(&row(
+                "",
+                &format!("{} because {}. {hint}", refused.count, refused.reason),
+            ));
+        }
+    }
+    if !r.open_orders.is_empty() {
+        out.push_str(&row(
+            "Waiting",
+            &format!("{} not filled when the data ended", r.open_orders.len()),
+        ));
+    }
+
+    let lines = lines(report);
+    out.push_str(&format!(
+        "\n  {:<16}{:>11}{:>15}{:>20}\n",
+        "", "RETURN", "MAX DRAWDOWN", "FINAL VALUE"
+    ));
+    for l in &lines {
+        out.push_str(&format!(
+            "  {:<16}{:>10.2}%{:>14.2}%{:>20}\n",
+            l.name,
+            l.return_pct,
+            l.drawdown_pct,
+            display_money(l.value, currency)
+        ));
+    }
+    out.push_str(&format!("  {}\n", a.verdict));
+    if let Some(note) = not_bought_note(report) {
+        out.push_str(&format!("  {note}\n"));
+    }
+    if let Some(note) = &a.index_note {
+        out.push_str(&row("No index", note));
+    }
+    out.push_str(&sparklines(&lines));
+    out.push_str(&validation(report));
+    out.push_str(&row(
+        "Note",
+        "Rule-based educational simulation. Past results do not predict future ones. See DISCLAIMER.md.",
+    ));
+    out
+}
+
+/// The overfitting checks that were asked for.
+fn validation(report: &BacktestOutput) -> String {
+    let mut out = String::new();
+    if let Some(w) = &report.walk_forward {
+        out.push_str(&format!(
+            "  Walk-Forward : {} folds | IS avg {:.2}% | OOS avg {:.2}%\n",
+            w.folds.len(),
+            w.avg_is_return_pct,
+            w.avg_oos_return_pct
+        ));
+    }
+    if let Some(m) = &report.monte_carlo {
+        out.push_str(&format!(
+            "  Monte Carlo  : {} runs | p5 {:.2}% | p50 {:.2}% | p95 {:.2}%\n",
+            m.iterations, m.return_p5_pct, m.return_p50_pct, m.return_p95_pct
+        ));
+    }
+    if let Some(c) = &report.cpcv {
+        out.push_str(&format!(
+            "  CPCV         : {} parameter sets | {} splits over {} periods (purge {}, embargo {})\n",
+            c.trials.len(),
+            c.pbo.n_splits,
+            c.periods,
+            c.purge,
+            c.embargo
+        ));
+        out.push_str(&format!(
+            "    Overfitting (PBO)   : in {:.0}% of splits the best in-sample settings ranked at or below the median out of sample\n",
+            c.pbo.pbo * 100.0
+        ));
+        out.push_str(&format!(
+            "    Out-of-sample Sharpe: {:.2} (median across splits)\n",
+            c.pbo.median_oos_sharpe
+        ));
+        out.push_str(&format!(
+            "    Best settings       : {}{}\n",
+            c.best_params,
+            c.best_dsr
+                .map(|v| format!(" (deflated Sharpe probability {v:.2})"))
+                .unwrap_or_default()
+        ));
+        out.push_str(&format!(
+            "    {:<38} {:>9} {:>8} {:>6}\n",
+            "SETTINGS", "RETURN", "SHARPE*", "FILLS"
+        ));
+        for t in &c.trials {
+            out.push_str(&format!(
+                "    {:<38} {:>8.2}% {:>8.2} {:>6}\n",
+                t.params, t.total_return_pct, t.sharpe, t.fills
+            ));
+        }
+        out.push_str(
+            "    * Leaves out the indicators' warm-up, so it can differ from the Sharpe above\n",
+        );
+    }
+    out
+}
+
+#[cfg(test)]
+#[path = "report_tests.rs"]
+mod tests;
