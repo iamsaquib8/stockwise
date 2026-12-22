@@ -66,9 +66,14 @@ cargo clippy --workspace --all-targets --no-default-features -- -D warnings   # 
 cargo clippy --workspace --all-targets --features wasm-plugins -- -D warnings
 cargo test --workspace     # all tests green
 cargo test --workspace --features wasm-plugins
+python3 scripts/test_changelog.py && python3 scripts/test_download_stats.py && python3 scripts/test_packaging.py
 python3 scripts/changelog.py check   # changelog fragments are valid
 cargo deny check           # advisories, licenses, sources (cargo install cargo-deny)
 ```
+
+If you change an MCP tool, you can check how a local model uses it with a running
+[Ollama](https://ollama.com). Tool results are canned, so nothing is executed:
+`cargo run -p stockwise-mcp --example mcp_eval -- --model <name>`.
 
 If you change `install.sh`, also run `shellcheck install.sh`.
 
