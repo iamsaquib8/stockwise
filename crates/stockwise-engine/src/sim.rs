@@ -7,7 +7,9 @@ use crate::costs::CostModel;
 use crate::error::{EngineError, RiskRejectReason};
 use crate::fill::{Match, first_price_ts_ns, is_one_shot, match_now, match_waiting, price_quote};
 use crate::ledger::PortfolioLedger;
-use crate::risk_gate::{RiskGate, effective_amend_order_type, is_strictly_reducing};
+use crate::risk_gate::{
+    RiskGate, effective_amend_order_type, expected_price, is_strictly_reducing, only_reduces,
+};
 use crate::session::Broker;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -17,6 +19,9 @@ use stockwise_types::{
     Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, OrderIntent, OrderType, Price, Qty,
     RiskLimits, Side, TimeInForce,
 };
+
+/// No stock market stays closed for longer, holidays included.
+const LONGEST_CLOSURE_DAYS: i64 = 10;
 
 const NS_PER_UTC_DAY: i64 = 86_400 * 1_000_000_000;
 
@@ -71,12 +76,26 @@ pub(crate) struct WaitingOrder {
     pub(crate) eligible_ns: i64,
     /// UTC day of the first price that could have filled it. A `Day` order ends with that day.
     pub(crate) first_day: Option<i64>,
+    /// Whether the order size and position limits were applied when it was accepted. They are not
+    /// for an order that only reduces a position, so if it no longer does, its fill is checked. The
+    /// same goes for an order placed before its instrument had a price to measure it at.
+    pub(crate) limits_checked: bool,
 }
 
 impl WaitingOrder {
     fn is_one_shot(&self) -> bool {
         is_one_shot(self.order.order_type, self.order.tif)
     }
+}
+
+/// Why a fill may not add to a position.
+enum Blocked {
+    NoShorts,
+    /// A holding has no price, so the daily loss is unknown.
+    NoPrice,
+    /// Kill switch or daily loss limit.
+    Halted,
+    Limit(RiskRejectReason),
 }
 
 /// Currency and costs of an order, looked up by the order's own instrument.
@@ -303,7 +322,27 @@ impl SimBroker {
         });
     }
 
+    /// End the `Day` orders that the date alone shows to be over, for an order sent without a
+    /// market event before it. `today` is the earliest day a coming price can be from.
+    ///
+    /// An order that never saw a price may still be waiting for the market to open, so it ends
+    /// only once no closure can explain that.
+    pub(crate) fn end_stale_day_orders(&mut self, today: i64) {
+        self.waiting.retain(|w| {
+            let last_day = w.first_day.unwrap_or_else(|| {
+                utc_day_index(w.order.placed_ns).saturating_add(LONGEST_CLOSURE_DAYS)
+            });
+            w.order.tif != TimeInForce::Day || last_day >= today
+        });
+    }
+
     /// Match a waiting order against `seen`. Returns whether it goes on waiting.
+    ///
+    /// The order size and position limits are applied when an order is placed, to the price it was
+    /// expected to get. An entry that passed them fills whatever the gap to its real price: the
+    /// limits bound its quantity, and refusing it for a small move would make them a lottery. An
+    /// order accepted as an exit skipped them, so a fill that does more than reduce is checked at
+    /// its real price.
     fn meet(
         &mut self,
         order: &mut WaitingOrder,
@@ -312,22 +351,20 @@ impl SimBroker {
         out: &mut Vec<ExecutionEvent>,
     ) -> bool {
         let OpenOrder {
-            ref client_order_id,
-            ref instrument,
+            client_order_id,
+            instrument,
             side,
             qty,
             order_type,
             tif,
             ..
-        } = order.order;
+        } = order.order.clone();
         let mut left = seen.clone();
         let matched = match_waiting(order_type, side, qty, tif, &mut left, &order.cost_model);
-        let (price, fill_qty) = match matched {
+        let (mut price, mut fill_qty) = match matched {
             Ok(Match::Fill { price, qty }) => (price, qty),
             Ok(Match::Rest(_)) if order.is_one_shot() => {
-                out.push(ExecutionEvent::Cancelled {
-                    client_order_id: client_order_id.clone(),
-                });
+                out.push(ExecutionEvent::Cancelled { client_order_id });
                 return false;
             }
             Ok(Match::Rest(order_type)) => {
@@ -335,30 +372,37 @@ impl SimBroker {
                 return true;
             }
             Err(e) => {
-                self.reject(client_order_id, &e.to_string(), out);
+                self.reject(&client_order_id, &e.to_string(), out);
                 return false;
             }
         };
 
-        let held = self.held(instrument);
-        let after = held + side.sign() * fill_qty.as_decimal();
-        if !self.allow_short && side == Side::Sell && after < Decimal::ZERO {
-            self.reject(client_order_id, "short selling disabled", out);
+        order.order.order_type = once_triggered(order_type);
+        let held = self.held(&instrument);
+        let Some(after) = held.checked_add(side.sign() * fill_qty.as_decimal()) else {
+            let overflow = EngineError::Overflow("position quantity");
+            self.reject(&client_order_id, &overflow.to_string(), out);
             return false;
-        }
-        if !is_strictly_reducing(held, after) {
-            // Without a price for every holding the daily loss is unknown, so do not add risk yet.
-            if self.unpriced_holding(order.currency).is_some() {
-                return true;
+        };
+        let mut blocked = None;
+        if !is_strictly_reducing(held, after)
+            && let Err(why) = self.may_add_risk(order, price, fill_qty, after)
+        {
+            // Trade only what closes the position: refusing it all would take away an exit the
+            // holder was promised, and filling it all would open more than the limits allow.
+            let closes = Qty::new(held.abs());
+            let opposite = held.is_sign_negative() == (side == Side::Buy);
+            left = seen.clone();
+            match match_waiting(order_type, side, closes, tif, &mut left, &order.cost_model) {
+                Ok(Match::Fill { price: p, qty }) if opposite && !held.is_zero() => {
+                    (price, fill_qty) = (p, qty);
+                }
+                _ => return self.stop_adding(order, &why, out),
             }
-            let halted =
-                self.gate
-                    .check_halted(instrument, order.currency, &self.ledger, &self.last_prices);
-            if halted.is_err() {
-                out.push(ExecutionEvent::Cancelled {
-                    client_order_id: client_order_id.clone(),
-                });
-                return false;
+            // Without a price the rest is not refused, so it goes on waiting if it can.
+            if !matches!(why, Blocked::NoPrice) {
+                order.order.qty = closes;
+                blocked = Some(why);
             }
         }
         // A bar's close time can fall on the day after it traded, as with Yahoo's daily bars.
@@ -369,13 +413,73 @@ impl SimBroker {
         match self.settle(order, price, fill_qty, filled_ns, out) {
             Ok(keep) => {
                 *seen = left;
-                keep
+                match blocked {
+                    Some(why) => self.stop_adding(order, &why, out),
+                    None => keep,
+                }
             }
             Err(e) => {
                 self.reject(&order.order.client_order_id, &e.to_string(), out);
                 false
             }
         }
+    }
+
+    /// Whether a fill at `price` that takes the position to `after` may add to it.
+    fn may_add_risk(
+        &mut self,
+        waiting: &WaitingOrder,
+        price: Price,
+        qty: Qty,
+        after: Decimal,
+    ) -> Result<(), Blocked> {
+        let order = &waiting.order;
+        if !self.allow_short && order.side == Side::Sell && after < Decimal::ZERO {
+            return Err(Blocked::NoShorts);
+        }
+        if self.unpriced_holding(waiting.currency).is_some() {
+            return Err(Blocked::NoPrice);
+        }
+        let (ledger, marks) = (&self.ledger, &self.last_prices);
+        self.gate
+            .check_halted(&order.instrument, waiting.currency, ledger, marks)
+            .map_err(|_| Blocked::Halted)?;
+        if waiting.limits_checked {
+            return Ok(());
+        }
+        // The other waiting orders do not count here: each was checked with this one when placed.
+        self.gate
+            .check_order_with_working(
+                &as_market(order, qty),
+                Some(price),
+                Decimal::ONE,
+                waiting.currency,
+                ledger,
+                marks,
+                Decimal::ZERO,
+                Decimal::ZERO,
+                0,
+            )
+            .map_err(Blocked::Limit)
+    }
+
+    /// Report an order that may not add to a position. Returns whether it goes on waiting.
+    fn stop_adding(
+        &mut self,
+        order: &WaitingOrder,
+        why: &Blocked,
+        out: &mut Vec<ExecutionEvent>,
+    ) -> bool {
+        let id = &order.order.client_order_id;
+        match why {
+            Blocked::NoPrice if !order.is_one_shot() => return true,
+            Blocked::NoPrice | Blocked::Halted => out.push(ExecutionEvent::Cancelled {
+                client_order_id: id.clone(),
+            }),
+            Blocked::NoShorts => self.reject(id, "short selling disabled", out),
+            Blocked::Limit(reason) => self.refuse(id, reason, out),
+        }
+        false
     }
 
     /// Book a fill. Returns whether part of the order is left and goes on waiting.
@@ -391,7 +495,8 @@ impl SimBroker {
         let o = &mut order.order;
         let fee = order
             .cost_model
-            .compute_fees(o.side, price, qty, Decimal::ONE, order.currency);
+            .checked_fees(o.side, price, qty, Decimal::ONE, order.currency)
+            .ok_or(EngineError::Overflow("order fee"))?;
         let fill = Fill {
             client_order_id: o.client_order_id.clone(),
             venue_order_id: order.venue_order_id.clone(),
@@ -432,7 +537,7 @@ impl SimBroker {
             return Err(EngineError::MissingReferencePrice(unpriced));
         }
         let reference = self.last_prices.get(&order.instrument).copied();
-        let working = self.working_qty(&order.instrument, order.side, None);
+        let working = self.working_qty(&order.instrument, order.side, None)?;
         if let Err(reason) = self
             .gate
             .check_order_with_working(
@@ -448,10 +553,10 @@ impl SimBroker {
             )
             .and_then(|()| self.check_working_weight(&order, working, currency))
         {
-            self.refuse(&id, &reason, out);
+            self.refuse_new(&order, working, None, &reason, out);
             return Ok(());
         }
-        if !self.allow_short && self.opens_short(&order) {
+        if !self.allow_short && self.opens_short(&order)? {
             self.reject(&id, "short selling disabled", out);
             return Ok(());
         }
@@ -463,6 +568,13 @@ impl SimBroker {
             cost_model,
             eligible_ns: now_ns,
             first_day: None,
+            limits_checked: reference.is_some()
+                && !only_reduces(
+                    &self.ledger,
+                    &order.instrument,
+                    order.side.sign() * order.qty.as_decimal(),
+                    order.side.sign() * working,
+                ),
             order,
         };
         let WaitingOrder { order, .. } = &waiting;
@@ -500,12 +612,21 @@ impl SimBroker {
                 )?;
                 match matched {
                     Match::Fill { price, qty } => {
-                        if let Err(reason) =
-                            self.check_executable(&waiting, &seen, price, qty, working, now_ns)
+                        // A waiting buy covers a sell that waits behind it, not one that fills now.
+                        if !self.allow_short
+                            && side == Side::Sell
+                            && self.held(&order.instrument) < qty.as_decimal()
                         {
-                            self.refuse(&id, &reason, out);
+                            self.reject(&id, "short selling disabled", out);
                             return Ok(());
                         }
+                        if let Err(reason) =
+                            self.check_executable(&waiting, price, qty, working, now_ns)
+                        {
+                            self.refuse_new(&waiting.order, working, None, &reason, out);
+                            return Ok(());
+                        }
+                        waiting.order.order_type = once_triggered(order_type);
                         let keep = self.settle(&mut waiting, price, qty, now_ns, out)?;
                         if self
                             .current
@@ -543,11 +664,11 @@ impl SimBroker {
         Ok(())
     }
 
-    /// Check again at the real price, where the first check could only use a trigger or a mid.
+    /// Check again at the real price, slippage and spread included. The first check could only use
+    /// the last price or the order's own.
     fn check_executable(
         &mut self,
         waiting: &WaitingOrder,
-        seen: &MarketEvent,
         price: Price,
         qty: Qty,
         working: Decimal,
@@ -556,14 +677,7 @@ impl SimBroker {
         let order = &waiting.order;
         match order.order_type {
             OrderType::Stop { .. } => self.gate.check_order_with_working(
-                &OrderIntent::Submit {
-                    client_order_id: order.client_order_id.clone(),
-                    instrument: order.instrument.clone(),
-                    side: order.side,
-                    qty,
-                    order_type: OrderType::Market,
-                    tif: order.tif,
-                },
+                &as_market(order, qty),
                 Some(price),
                 Decimal::ONE,
                 waiting.currency,
@@ -573,7 +687,7 @@ impl SimBroker {
                 order.side.sign() * working,
                 now_ns,
             ),
-            OrderType::Market if matches!(seen, MarketEvent::BookSnapshot(_)) => {
+            _ => {
                 let notional = qty
                     .as_decimal()
                     .checked_mul(price.as_decimal())
@@ -586,7 +700,6 @@ impl SimBroker {
                     notional,
                 )
             }
-            _ => Ok(()),
         }
     }
 
@@ -622,7 +735,7 @@ impl SimBroker {
         if let Some(unpriced) = self.unpriced_holding(currency) {
             return Err(EngineError::MissingReferencePrice(unpriced));
         }
-        let working = self.working_qty(instrument, amended.side, Some(index));
+        let working = self.working_qty(instrument, amended.side, Some(index))?;
         let checked = self.gate.check_amend(
             intent,
             amended.side,
@@ -641,11 +754,20 @@ impl SimBroker {
         if let Err(reason) =
             checked.and_then(|()| self.check_working_weight(&amended, working, currency))
         {
-            self.refuse(&id, &reason, out);
+            self.refuse_new(&amended, working, Some(index), &reason, out);
             return Ok(());
         }
+        let priced = self.last_prices.contains_key(instrument);
+        let limits_checked = priced
+            && !only_reduces(
+                &self.ledger,
+                instrument,
+                amended.side.sign() * amended.qty.as_decimal(),
+                amended.side.sign() * working,
+            );
         let waiting = &mut self.waiting[index];
         waiting.order = amended;
+        waiting.limits_checked = limits_checked;
         // The new terms did not exist before now, so an earlier price cannot fill them.
         waiting.eligible_ns = waiting.eligible_ns.max(now_ns);
         out.push(ExecutionEvent::Accepted {
@@ -668,31 +790,29 @@ impl SimBroker {
         instrument: &InstrumentId,
         side: Side,
         exclude: Option<usize>,
-    ) -> Decimal {
-        self.waiting
-            .iter()
-            .enumerate()
-            .filter(|(i, w)| {
-                Some(*i) != exclude && w.order.side == side && w.order.instrument == *instrument
-            })
-            .map(|(_, w)| w.order.qty.as_decimal())
-            .sum()
+    ) -> Result<Decimal, EngineError> {
+        let others = self.waiting.iter().enumerate().filter(|(i, w)| {
+            Some(*i) != exclude && w.order.side == side && w.order.instrument == *instrument
+        });
+        total_qty(others.map(|(_, w)| w))
     }
 
     /// Whether a sell is larger than what is held plus what waiting market orders are about to buy.
     /// The check is repeated when a waiting sell fills.
-    fn opens_short(&self, order: &OpenOrder) -> bool {
-        let arriving: Decimal = self
-            .waiting
-            .iter()
-            .filter(|w| {
-                w.order.side == Side::Buy
-                    && w.order.instrument == order.instrument
-                    && matches!(w.order.order_type, OrderType::Market)
-            })
-            .map(|w| w.order.qty.as_decimal())
-            .sum();
-        order.side == Side::Sell && self.held(&order.instrument) + arriving < order.qty.as_decimal()
+    fn opens_short(&self, order: &OpenOrder) -> Result<bool, EngineError> {
+        if order.side == Side::Buy {
+            return Ok(false);
+        }
+        let arriving = total_qty(self.waiting.iter().filter(|w| {
+            w.order.side == Side::Buy
+                && w.order.instrument == order.instrument
+                && matches!(w.order.order_type, OrderType::Market)
+        }))?;
+        let available = self
+            .held(&order.instrument)
+            .checked_add(arriving)
+            .ok_or(EngineError::Overflow("position quantity"))?;
+        Ok(available < order.qty.as_decimal())
     }
 
     /// A position in `currency` that has no price, so that equity is unknown.
@@ -709,25 +829,24 @@ impl SimBroker {
     }
 
     /// Position limit with the other `working` orders on the same side filled, valued at the
-    /// order's own price.
+    /// price the order is expected to get.
     fn check_working_weight(
         &self,
         order: &OpenOrder,
         working: Decimal,
         currency: Currency,
     ) -> Result<(), RiskRejectReason> {
-        let price = match order.order_type {
-            OrderType::Market => self.last_prices.get(&order.instrument).copied(),
-            OrderType::Limit { price } => Some(price),
-            OrderType::Stop { trigger } => Some(trigger),
-            OrderType::StopLimit { limit, .. } => Some(limit),
-        };
+        let last = self.last_prices.get(&order.instrument).copied();
+        let price = expected_price(order.order_type, order.side, last);
         let Some(price) = price.filter(|_| !working.is_zero()) else {
             return Ok(());
         };
         let invalid = |what: &str| RiskRejectReason::InvalidOrder(what.to_string());
         let held = self.held(&order.instrument);
-        let projected = held + order.side.sign() * (working + order.qty.as_decimal());
+        let projected = working
+            .checked_add(order.qty.as_decimal())
+            .and_then(|adding| held.checked_add(order.side.sign() * adding))
+            .ok_or_else(|| invalid("position quantity overflow"))?;
         if projected.abs() <= held.abs() {
             return Ok(());
         }
@@ -757,6 +876,36 @@ impl SimBroker {
         Ok(())
     }
 
+    /// Refuse a new or amended order. When it would have been an exit but for the orders already
+    /// waiting on its side, name the first of them, because it may be a forgotten one.
+    fn refuse_new(
+        &mut self,
+        order: &OpenOrder,
+        working: Decimal,
+        exclude: Option<usize>,
+        reason: &RiskRejectReason,
+        out: &mut Vec<ExecutionEvent>,
+    ) {
+        let sign = order.side.sign();
+        let reduces = |working: Decimal| {
+            let qty = sign * order.qty.as_decimal();
+            only_reduces(&self.ledger, &order.instrument, qty, sign * working)
+        };
+        let covering = self.waiting.iter().enumerate().find(|(i, w)| {
+            Some(*i) != exclude
+                && w.order.side == order.side
+                && w.order.instrument == order.instrument
+        });
+        let text = match covering {
+            Some((_, w)) if reduces(Decimal::ZERO) && !reduces(working) => format!(
+                "{reason}; waiting order {} already covers this position, so cancel it first",
+                w.order.client_order_id
+            ),
+            _ => reason.to_string(),
+        };
+        self.count_rejection(&order.client_order_id, text, reason.rule(), out);
+    }
+
     fn refuse(&mut self, id: &str, reason: &RiskRejectReason, out: &mut Vec<ExecutionEvent>) {
         self.count_rejection(id, reason.to_string(), reason.rule(), out);
     }
@@ -777,6 +926,36 @@ impl SimBroker {
             client_order_id: id.to_string(),
             reason,
         });
+    }
+}
+
+fn total_qty<'a>(
+    mut orders: impl Iterator<Item = &'a WaitingOrder>,
+) -> Result<Decimal, EngineError> {
+    orders
+        .try_fold(Decimal::ZERO, |sum, w| {
+            sum.checked_add(w.order.qty.as_decimal())
+        })
+        .ok_or(EngineError::Overflow("waiting order quantity"))
+}
+
+/// What an order whose price was reached is from then on: a stop-limit does not trigger twice.
+const fn once_triggered(order_type: OrderType) -> OrderType {
+    match order_type {
+        OrderType::StopLimit { limit, .. } => OrderType::Limit { price: limit },
+        other => other,
+    }
+}
+
+/// The order as a market order for `qty`, to check a fill at its real price.
+fn as_market(order: &OpenOrder, qty: Qty) -> OrderIntent {
+    OrderIntent::Submit {
+        client_order_id: order.client_order_id.clone(),
+        instrument: order.instrument.clone(),
+        side: order.side,
+        qty,
+        order_type: OrderType::Market,
+        tif: order.tif,
     }
 }
 

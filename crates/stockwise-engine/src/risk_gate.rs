@@ -21,6 +21,24 @@ pub(crate) fn is_strictly_reducing(cur_qty: Decimal, projected_qty: Decimal) -> 
     }
 }
 
+/// Whether an order shrinks a position without passing zero, both as held and after the open orders
+/// on the same side (`same_side_signed_qty`) have filled.
+pub(crate) fn only_reduces(
+    ledger: &PortfolioLedger,
+    instrument: &InstrumentId,
+    signed_order: Decimal,
+    same_side_signed_qty: Decimal,
+) -> bool {
+    let held = ledger
+        .position(instrument)
+        .map_or(Decimal::ZERO, |p| p.net_qty());
+    let reduces = |from: Decimal| {
+        from.checked_add(signed_order)
+            .is_some_and(|to| is_strictly_reducing(from, to))
+    };
+    reduces(held) && held.checked_add(same_side_signed_qty).is_some_and(reduces)
+}
+
 fn total_daily_pnl(
     ledger: &PortfolioLedger,
     currency: Currency,
@@ -62,6 +80,30 @@ pub(crate) fn effective_amend_order_type(
         }
         (_, Some(price)) => OrderType::Limit { price },
         (other, None) => other,
+    }
+}
+
+/// The price an order is expected to trade at, or the worse one its own terms allow, for the size
+/// and position limits. `None` for a market order without a reference price.
+///
+/// A sell limit far below the market sells at the market, and a buy stop below it has already
+/// triggered, so neither may be measured at its own price.
+pub(crate) fn expected_price(
+    order_type: OrderType,
+    side: Side,
+    reference_price: Option<Price>,
+) -> Option<Price> {
+    let at_least = |own: Price| reference_price.map_or(own, |now| own.max(now));
+    match (order_type, side) {
+        (OrderType::Market, _) => reference_price,
+        (OrderType::Limit { price }, Side::Buy) => Some(price),
+        (OrderType::Limit { price }, Side::Sell) => Some(at_least(price)),
+        (OrderType::Stop { trigger }, Side::Buy) => Some(at_least(trigger)),
+        (OrderType::Stop { trigger }, Side::Sell) => Some(trigger),
+        (OrderType::StopLimit { limit, .. }, Side::Buy) => Some(limit),
+        (OrderType::StopLimit { trigger, limit }, Side::Sell) => {
+            Some(limit.max(reference_price.map_or(trigger, |now| trigger.min(now))))
+        }
     }
 }
 
@@ -165,14 +207,7 @@ impl RiskGate {
         if notional <= limit {
             return Ok(());
         }
-        let held = ledger
-            .position(instrument)
-            .map_or(Decimal::ZERO, |p| p.net_qty());
-        let reduces = |from: Decimal| {
-            from.checked_add(signed_order)
-                .is_some_and(|to| is_strictly_reducing(from, to))
-        };
-        if reduces(held) && held.checked_add(same_side_signed_qty).is_some_and(reduces) {
+        if only_reduces(ledger, instrument, signed_order, same_side_signed_qty) {
             return Ok(());
         }
         Err(RiskRejectReason::OrderNotionalExceeded { notional, limit })
@@ -290,14 +325,8 @@ impl RiskGate {
                     return Err(RiskRejectReason::SymbolNotAllowed(instrument.clone()));
                 }
 
-                let eval_px = match order_type {
-                    OrderType::Market => reference_price.ok_or_else(|| {
-                        RiskRejectReason::MissingReferencePrice(instrument.clone())
-                    })?,
-                    OrderType::Limit { price } => *price,
-                    OrderType::Stop { trigger } => *trigger,
-                    OrderType::StopLimit { limit, .. } => *limit,
-                };
+                let eval_px = expected_price(*order_type, *side, reference_price)
+                    .ok_or_else(|| RiskRejectReason::MissingReferencePrice(instrument.clone()))?;
 
                 if let Some(min_ns) = self.min_order_interval_ns
                     && let Some(&prev_ns) = self.last_submit_ns.get(instrument)

@@ -4,8 +4,8 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use stockwise_bus::EventEnvelope;
 use stockwise_engine::{
-    CostModel, FillTiming, OrderTerms, PortfolioLedger, ReplayConfig, ReplayResult, SimBroker,
-    Strategy, StrategyContext, run_replay,
+    CostModel, EngineError, FillTiming, OrderTerms, PortfolioLedger, ReplayConfig, ReplayResult,
+    SimBroker, Strategy, StrategyContext, run_replay,
 };
 use stockwise_types::{
     Bar, BookLevel, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderBookL2,
@@ -110,20 +110,20 @@ fn cfg(fill_timing: FillTiming) -> ReplayConfig {
     }
 }
 
-/// Broker with 100,000 USD that already holds `held` units of A, bought at 100 on day 0.
+/// Broker with 100,000 USD that already holds `held` units of A, traded at 100 on day 0.
 fn broker(held: i64, risk: RiskLimits, allow_short: bool) -> SimBroker {
     let mut ledger = PortfolioLedger::new();
     ledger
         .deposit(Money::new(dec!(100000), Currency::USD))
         .unwrap();
-    if held > 0 {
+    if held != 0 {
         let fill = Fill {
             client_order_id: "seed".into(),
             venue_order_id: "seed".into(),
             instrument: inst("A"),
-            side: Buy,
+            side: if held > 0 { Buy } else { Sell },
             fill_price: px(dec!(100)),
-            fill_qty: Qty::new(Decimal::from(held)),
+            fill_qty: Qty::new(Decimal::from(held.abs())),
             fee: Money::zero(Currency::USD),
             ts_ns: 0,
         };
@@ -377,7 +377,14 @@ fn a_second_exit_is_not_reducing_while_the_first_one_waits() {
     let first = b.submit(&sell("first"), 2 * DAY_NS).unwrap();
     assert_eq!(short(&first), ["accepted first"]);
     let second = b.submit(&sell("second"), 2 * DAY_NS).unwrap();
-    assert_eq!(short(&second), ["rejected second: kill switch is armed"]);
+    assert_eq!(
+        short(&second),
+        [
+            "rejected second: kill switch is armed; waiting order first already covers this \
+          position, so cancel it first"
+        ]
+    );
+    assert_eq!(b.rejections()["kill switch is armed"], 1);
 }
 
 #[test]
@@ -661,4 +668,423 @@ fn a_day_order_decided_on_a_quote_ends_with_the_day_of_that_quote() {
     b.submit(&buy("weekend"), 2 * DAY_NS).unwrap();
     let out = b.on_market(&tick("A", 4 * DAY_NS, 85, 85, 85), 4 * DAY_NS);
     assert_eq!(short(&out), ["filled weekend@85"]);
+}
+
+/// Units of A held.
+fn held(b: &SimBroker) -> Decimal {
+    b.ledger().position(&inst("A")).unwrap().net_qty()
+}
+
+/// Send a quote of `price` and return what it caused.
+fn quote(b: &mut SimBroker, ts_ns: i64, price: i64) -> Vec<String> {
+    short(&b.on_market(&tick("A", ts_ns, price, price, price), ts_ns))
+}
+
+fn send(b: &mut SimBroker, ts_ns: i64, o: OrderIntent) -> Vec<String> {
+    short(&b.submit(&o, ts_ns).unwrap())
+}
+
+#[test]
+fn an_oversized_exit_never_opens_a_position_when_it_fills() {
+    let mut risk = limits();
+    risk.max_order_notional = dec!(10000);
+    for (sold_before, filled, exit) in [
+        (0, vec!["filled exit@89"], -200),
+        // Only 100 are left to close. The other 100 would open a short with an order of 17,800.
+        (
+            1,
+            vec![
+                "filled exit@89",
+                "rejected exit: order notional 17800 exceeds limit 10000",
+            ],
+            -100,
+        ),
+        (
+            2,
+            vec!["rejected exit: order notional 17800 exceeds limit 10000"],
+            0,
+        ),
+    ] {
+        let mut b = broker(200, risk, true);
+        quote(&mut b, 1, 100);
+        let stop_loss = order("exit", Sell, 200, stop(dec!(90)), Gtc);
+        assert_eq!(send(&mut b, 1, stop_loss), ["accepted exit"]);
+        for i in 0..sold_before {
+            let half = order(&format!("half{i}"), Sell, 100, Market, Ioc);
+            assert_eq!(send(&mut b, 1, half), [format!("filled half{i}@100")]);
+        }
+        let before = held(&b);
+        assert_eq!(quote(&mut b, 2, 89), filled);
+        assert_eq!(held(&b) - before, Decimal::from(exit));
+        assert_eq!(held(&b), dec!(0));
+        assert!(b.open_orders().is_empty());
+    }
+}
+
+#[test]
+fn an_exit_that_turned_into_an_entry_is_held_to_the_position_limit() {
+    let mut risk = limits();
+    risk.max_position_weight_pct = dec!(6);
+    let mut b = broker(-100, risk, true);
+    quote(&mut b, 1, 100);
+    send(&mut b, 1, order("cover", Buy, 100, stop(dec!(110)), Gtc));
+    // With the waiting cover this makes 60 long, 6% of the account.
+    send(&mut b, 1, order("part", Buy, 60, Market, Ioc));
+    // At 150 those 60 units would be over 9%.
+    let out = quote(&mut b, 2, 150);
+    assert_eq!(out[0], "filled cover@150");
+    assert!(out[1].starts_with("rejected cover: projected position weight"));
+    assert_eq!(held(&b), dec!(0));
+}
+
+#[test]
+fn an_accepted_entry_fills_after_a_gap_over_the_order_limit() {
+    let mut risk = limits();
+    risk.max_order_notional = dec!(10000);
+    let mut b = broker(0, risk, false);
+    let decided = daily("A", 1, [100, 100, 100, 100]);
+    b.on_market(&decided, decided.ts_ns());
+    let entry = order("entry", Buy, 100, Market, Ioc);
+    assert_eq!(send(&mut b, decided.ts_ns(), entry), ["accepted entry"]);
+    let next = daily("A", 4, [101, 101, 101, 101]);
+    assert_eq!(
+        short(&b.on_market(&next, next.ts_ns())),
+        ["filled entry@101"]
+    );
+}
+
+#[test]
+fn amending_an_order_decides_again_whether_its_fill_is_checked() {
+    let mut risk = limits();
+    risk.max_order_notional = dec!(10000);
+    let mut b = broker(200, risk, true);
+    quote(&mut b, 1, 100);
+    let amend = |qty| OrderIntent::Amend {
+        client_order_id: "exit".into(),
+        instrument: inst("A"),
+        new_qty: Some(Qty::new(qty)),
+        new_limit: None,
+    };
+    send(&mut b, 1, order("other", Sell, 150, stop(dec!(50)), Gtc));
+    // Reverses the position with the other order, so it is held to the limit and passes.
+    send(&mut b, 1, order("exit", Sell, 100, stop(dec!(90)), Gtc));
+    let cancel = OrderIntent::Cancel {
+        client_order_id: "other".into(),
+        instrument: inst("A"),
+    };
+    send(&mut b, 1, cancel);
+    // Alone it only reduces, so 200 units are accepted without the limit.
+    assert_eq!(send(&mut b, 1, amend(dec!(200))), ["accepted exit"]);
+    send(&mut b, 1, order("half", Sell, 100, Market, Ioc));
+    assert_eq!(quote(&mut b, 2, 89).len(), 2);
+    assert_eq!(held(&b), dec!(0));
+}
+
+#[test]
+fn a_fill_that_may_not_open_a_position_still_closes_the_one_held() {
+    let exits = |b: &mut SimBroker| {
+        quote(b, 1, 100);
+        send(b, 1, order("x1", Sell, 6, stop(dec!(90)), Gtc));
+        send(b, 1, order("x2", Sell, 10, stop(dec!(90)), Gtc));
+        quote(b, 2, 89)
+    };
+    let mut b = broker(10, limits(), false);
+    assert_eq!(
+        exits(&mut b),
+        [
+            "filled x1@89",
+            "filled x2@89",
+            "rejected x2: short selling disabled"
+        ]
+    );
+    assert_eq!(held(&b), dec!(0));
+
+    let mut risk = limits();
+    risk.max_daily_loss = dec!(100);
+    let mut b = broker(10, risk, true);
+    assert_eq!(
+        exits(&mut b),
+        ["filled x1@89", "filled x2@89", "cancelled x2"]
+    );
+    assert_eq!(held(&b), dec!(0));
+}
+
+#[test]
+fn orders_are_measured_at_the_price_they_will_get_not_at_their_own() {
+    let mut risk = limits();
+    risk.max_order_notional = dec!(10000);
+    let stop_limit = |trigger, limit| OrderType::StopLimit {
+        trigger: px(trigger),
+        limit: px(limit),
+    };
+    let bar = daily("A", 1, [100, 100, 100, 100]);
+    for (side, qty, order_type, notional) in [
+        // Below the market, so it sells at the market.
+        (Sell, 900, limit(dec!(1)), Some("90000")),
+        (Sell, 90, limit(dec!(1)), None),
+        (Sell, 90, limit(dec!(120)), Some("10800")),
+        // Already past its trigger.
+        (Buy, 900, stop(dec!(1)), Some("90000")),
+        (Buy, 90, stop(dec!(110)), None),
+        (Sell, 900, stop_limit(dec!(95), dec!(1)), Some("85500")),
+        (Sell, 105, stop_limit(dec!(95), dec!(1)), None),
+        (Sell, 105, stop_limit(dec!(200), dec!(1)), Some("10500")),
+        (Buy, 90, stop_limit(dec!(1), dec!(120)), Some("10800")),
+    ] {
+        // Waiting for the next bar, and against a quote.
+        for event in [&bar, &tick("A", 1, 100, 100, 100)] {
+            let mut b = broker(0, risk, true);
+            b.on_market(event, event.ts_ns());
+            let out = send(
+                &mut b,
+                event.ts_ns(),
+                order("o", side, qty, order_type, Gtc),
+            );
+            let refusal =
+                notional.map(|n| format!("rejected o: order notional {n} exceeds limit 10000"));
+            match refusal {
+                Some(refusal) => assert_eq!(out, [refusal]),
+                None => assert!(!out[0].starts_with("rejected"), "{out:?}"),
+            }
+        }
+    }
+
+    // The last price allows 90 units, the ask of 130 does not.
+    let mut b = broker(0, risk, true);
+    b.on_market(&tick("A", 1, 100, 99, 130), 1);
+    for (id, order_type) in [("market", Market), ("stop", stop(dec!(90)))] {
+        assert_eq!(
+            send(&mut b, 1, order(id, Buy, 90, order_type, Ioc)),
+            [format!(
+                "rejected {id}: order notional 11700 exceeds limit 10000"
+            )]
+        );
+    }
+}
+
+#[test]
+fn numbers_too_large_for_the_ledger_are_refused_without_a_panic() {
+    let huge = |scale| Decimal::from_i128_with_scale(50_000_000_000_000_000_000_000_000_000, scale);
+    let at = |ts_ns, price| {
+        let MarketEvent::Tick(t) = tick("A", ts_ns, 1, 1, 1) else {
+            unreachable!()
+        };
+        MarketEvent::Tick(Tick {
+            last: px(price),
+            bid: None,
+            ask: None,
+            ..t
+        })
+    };
+    // Selling 10 for 5e28 fits, 40% of it as a fee is computed as 40 times that and does not.
+    let mut ledger = broker(10, limits(), false).ledger().clone();
+    let terms = OrderTerms::Fixed {
+        currency: Currency::USD,
+        cost_model: CostModel::crypto_bps(dec!(4000)),
+    };
+    let mut b = SimBroker::new(ledger.clone(), limits(), terms, NextOpen, false).unwrap();
+    quote(&mut b, 1, 100);
+    send(&mut b, 1, order("exit", Sell, 10, limit(dec!(200)), Gtc));
+    let events = b.on_market(&at(2, huge(1)), 2);
+    assert_eq!(
+        short(&events),
+        ["rejected exit: decimal overflow during order fee"]
+    );
+    let sold = b.submit(&order("exit", Sell, 10, Market, Ioc), 2);
+    assert!(
+        matches!(sold, Err(EngineError::Overflow("order fee"))),
+        "{sold:?}"
+    );
+
+    // Two orders whose quantities no longer add up.
+    ledger = broker(0, limits(), false).ledger().clone();
+    let terms = OrderTerms::Fixed {
+        currency: Currency::USD,
+        cost_model: CostModel::none(),
+    };
+    let mut b = SimBroker::new(ledger, limits(), terms, NextOpen, false).unwrap();
+    let tiny = Decimal::new(1, 26);
+    b.on_market(&at(1, tiny), 1);
+    let mut buy = |id: &str| {
+        let intent = OrderIntent::Submit {
+            client_order_id: id.into(),
+            instrument: inst("A"),
+            side: Buy,
+            qty: Qty::new(huge(0)),
+            order_type: limit(Decimal::new(1, 27)),
+            tif: Gtc,
+        };
+        b.submit(&intent, 1)
+    };
+    assert_eq!(short(&buy("one").unwrap()), ["accepted one"]);
+    let out = short(&buy("two").unwrap());
+    assert!(
+        out[0].starts_with("rejected two") && out[0].contains("overflow"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn filling_at_the_close_checks_the_order_limit_at_the_price_with_slippage() {
+    let events = [daily("A", 1, [100, 100, 100, 100])];
+    let mut c = cfg(SameClose);
+    c.risk_limits.max_order_notional = dec!(10000);
+    c.cost_model = CostModel {
+        slippage_bps: dec!(100),
+        ..CostModel::none()
+    };
+    // At the close both are worth 10,000 or less; with slippage 100 units cost 10,100.
+    for order_type in [stop(dec!(90)), Market] {
+        let orders = vec![
+            (0, order("over", Buy, 100, order_type, Ioc)),
+            (0, order("under", Buy, 99, order_type, Ioc)),
+        ];
+        let (r, script) = replay(&c, &events, orders);
+        assert_eq!(
+            short(&script.execs),
+            [
+                "rejected over: order notional 10100.00 exceeds limit 10000",
+                "filled under@101"
+            ]
+        );
+        assert_eq!(r.fills.len(), 1);
+    }
+}
+
+/// A quote or a book with 100 as the last price or the middle, and an ask of 130 for 4 units.
+fn wide(book: bool) -> MarketEvent {
+    if !book {
+        return tick("A", 1, 100, 99, 130);
+    }
+    let level = |p, q| BookLevel {
+        price: px(p),
+        qty: Qty::new(q),
+    };
+    MarketEvent::BookSnapshot(OrderBookL2 {
+        instrument: inst("A"),
+        ts_ns: 1,
+        bids: vec![level(dec!(99), dec!(20))],
+        asks: vec![level(dec!(101), dec!(1)), level(dec!(140), dec!(20))],
+    })
+}
+
+#[test]
+fn a_waiting_exit_uses_up_the_position_in_every_check_of_the_order_limit() {
+    let mut small = limits();
+    small.max_order_notional = dec!(500);
+
+    // When it is placed.
+    let mut b = broker(10, small, true);
+    quote(&mut b, 1, 100);
+    send(&mut b, 1, order("first", Sell, 10, stop(dec!(95)), Gtc));
+    let out = send(&mut b, 1, order("second", Sell, 10, stop(dec!(95)), Gtc));
+    assert!(out[0].starts_with("rejected second: order notional 950"));
+
+    // When it is amended: 5 units are within the limit, 6 are not.
+    let second = order("second", Sell, 5, stop(dec!(95)), Gtc);
+    assert_eq!(send(&mut b, 1, second), ["accepted second"]);
+    let amend = OrderIntent::Amend {
+        client_order_id: "second".into(),
+        instrument: inst("A"),
+        new_qty: Some(Qty::new(dec!(6))),
+        new_limit: None,
+    };
+    let out = send(&mut b, 1, amend);
+    assert!(out[0].starts_with("rejected second: order notional 570"));
+
+    // When it is checked again at the price it fills at: 4 units cost about 400 at first.
+    for (book, order_type, want) in [
+        (false, stop(dec!(90)), "rejected second: order notional 520"),
+        (true, stop(dec!(90)), "rejected second: order notional 521"),
+        (true, Market, "rejected second: order notional 521"),
+    ] {
+        let mut b = broker(-10, small, true);
+        b.on_market(&wide(book), 1);
+        let alone = send(&mut b.clone(), 1, order("alone", Buy, 4, order_type, Ioc));
+        assert!(alone[0].starts_with("filled alone@13"), "{alone:?}");
+        send(&mut b, 1, order("first", Buy, 10, limit(dec!(50)), Gtc));
+        let out = send(&mut b, 1, order("second", Buy, 4, order_type, Ioc));
+        assert!(out[0].starts_with(want), "{out:?}");
+    }
+}
+
+#[test]
+fn waiting_orders_are_weighed_at_the_price_of_the_new_order() {
+    let mut b = broker(0, limits(), false);
+    let decided = daily("A", 1, [100, 100, 100, 100]);
+    b.on_market(&decided, decided.ts_ns());
+    let first = order("first", Buy, 250, limit(dec!(99)), Gtc);
+    assert_eq!(send(&mut b, decided.ts_ns(), first), ["accepted first"]);
+    // 490 units are 49% of the account at 100, but 53.9% at the 110 this order may pay.
+    let second = order("second", Buy, 240, limit(dec!(110)), Gtc);
+    let out = send(&mut b, decided.ts_ns(), second);
+    assert!(
+        out[0].starts_with("rejected second: projected position weight 53.9"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_bar_that_opens_when_the_order_is_placed_may_fill_it() {
+    let next = bar("A", HOUR, HOUR, [100, 100, 100, 100]);
+    for (placed, want) in [(HOUR, vec!["filled buy@100"]), (HOUR + 1, vec![])] {
+        let mut b = broker(0, limits(), false);
+        b.on_market(&bar("A", 0, HOUR, [100, 100, 100, 100]), placed);
+        send(&mut b, placed, order("buy", Buy, 1, Market, Ioc));
+        assert_eq!(short(&b.on_market(&next, 2 * HOUR)), want);
+    }
+}
+
+#[test]
+fn a_waiting_order_leaves_only_the_rest_of_the_book_to_the_next() {
+    let mut b = broker(0, limits(), false);
+    b.on_market(&bar("A", -HOUR, HOUR, [100, 100, 100, 100]), 0);
+    for id in ["one", "two"] {
+        send(&mut b, 0, order(id, Buy, 1, Market, Ioc));
+    }
+    let out = b.on_market(&wide(true), 1);
+    assert_eq!(short(&out), ["filled one@101", "filled two@140"]);
+    // What an order placed on this book gets follows from what the waiting ones took.
+    assert_eq!(
+        send(&mut b, 1, order("three", Buy, 19, Market, Fok)),
+        ["filled three@140"]
+    );
+    assert_eq!(
+        send(&mut b, 1, order("four", Buy, 1, Market, Ioc)),
+        ["cancelled four"]
+    );
+}
+
+#[test]
+fn an_order_placed_before_the_first_price_is_checked_when_it_fills() {
+    let mut risk = limits();
+    risk.max_order_notional = dec!(10000);
+    for (qty, want) in [
+        (90, "filled blind@100"),
+        (
+            900,
+            "rejected blind: order notional 90000 exceeds limit 10000",
+        ),
+    ] {
+        let mut b = broker(0, risk, true);
+        let blind = order("blind", Sell, qty, limit(dec!(1)), Gtc);
+        assert_eq!(send(&mut b, 1, blind), ["accepted blind"]);
+        assert_eq!(quote(&mut b, 2, 100), [want]);
+    }
+}
+
+#[test]
+fn a_sell_that_fills_at_once_is_not_covered_by_a_buy_that_still_waits() {
+    let mut b = broker(0, limits(), false);
+    quote(&mut b, 1, 100);
+    let decided = bar("B", 0, HOUR, [50, 50, 50, 50]);
+    b.on_market(&decided, HOUR);
+    send(&mut b, HOUR, order("buy", Buy, 5, Market, Ioc));
+    // A late quote, from before the buy was placed, so it does not fill it.
+    let late = tick("A", HOUR - 1, 100, 100, 100);
+    assert!(b.on_market(&late, HOUR).is_empty());
+    assert_eq!(
+        send(&mut b, HOUR, order("sell", Sell, 5, Market, Ioc)),
+        ["rejected sell: short selling disabled"]
+    );
 }

@@ -980,6 +980,7 @@ mod tests {
         assert!(blocked(&order("flip", Side::Sell, dec!(11))));
         // A waiting buy must not make room for a second exit.
         assert!(!blocked(&order("small", Side::Buy, dec!(5))));
+        assert!(!blocked(&order("more", Side::Buy, dec!(5))));
         assert!(!blocked(&order("exit", Side::Sell, dec!(8))));
         assert!(blocked(&order("again", Side::Sell, dec!(8))));
         // The amended order's own old quantity does not count against it.
