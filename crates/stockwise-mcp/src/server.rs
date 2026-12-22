@@ -1792,38 +1792,56 @@ mod tests {
 
     #[tokio::test]
     async fn a_loss_on_another_holding_counts_towards_the_daily_limit() {
-        let dir = TempDir::new("holding-loss");
-        let ctx = test_ctx(&dir);
-        seed_bars(&ctx, "AAPL", 5);
-        seed_bars(&ctx, "MSFT", 5); // last close 102
-        let mut paper = PaperBackplane::open(&ctx.paper_db_path).unwrap();
-        paper
-            .deposit(Money::new(dec!(100000), Currency::USD))
-            .unwrap();
-        let buy = OrderIntent::Submit {
-            client_order_id: "before-the-fall".into(),
-            instrument: parse_instrument("MSFT").unwrap(),
-            side: Side::Buy,
-            qty: Qty::new(dec!(100)),
-            order_type: OrderType::Market,
-            tif: TimeInForce::Day,
-        };
-        let cost = Price::try_new(dec!(240)).unwrap();
-        let limits = ctx.risk_limits;
-        paper
-            .execute_order(&buy, cost, Currency::USD, &CostModel::none(), &limits)
-            .unwrap();
-        drop(paper);
+        // Bought at 240 and now at 102: still held, then already sold.
+        for sold in [false, true] {
+            let dir = TempDir::new("holding-loss");
+            let ctx = test_ctx(&dir);
+            seed_bars(&ctx, "AAPL", 5);
+            seed_bars(&ctx, "MSFT", 5);
+            let mut paper = PaperBackplane::open(&ctx.paper_db_path).unwrap();
+            paper
+                .deposit(Money::new(dec!(100000), Currency::USD))
+                .unwrap();
+            let mut trades = vec![(Side::Buy, dec!(240))];
+            if sold {
+                trades.push((Side::Sell, dec!(102)));
+            }
+            for (side, price) in trades {
+                let trade = OrderIntent::Submit {
+                    client_order_id: format!("{side:?}"),
+                    instrument: parse_instrument("MSFT").unwrap(),
+                    side,
+                    qty: Qty::new(dec!(100)),
+                    order_type: OrderType::Market,
+                    tif: TimeInForce::Day,
+                };
+                let price = Price::try_new(price).unwrap();
+                let event = paper
+                    .execute_order(
+                        &trade,
+                        price,
+                        Currency::USD,
+                        &CostModel::none(),
+                        &ctx.risk_limits,
+                    )
+                    .unwrap();
+                assert!(matches!(event, stockwise_types::ExecutionEvent::Filled(_)));
+            }
+            drop(paper);
 
-        let server = StockWiseMcpServer::new(ctx);
-        let order = args(json!({ "side": "buy", "symbol": "AAPL", "qty": "1" }));
-        let preview = server.dispatch_tool("preview_order", &order).await.unwrap();
-        assert_eq!(preview["allowed"], false, "{preview}");
-        let placed = server
-            .dispatch_tool("place_paper_order", &order)
-            .await
-            .unwrap();
-        assert!(placed["event"]["Rejected"].is_object(), "{placed}");
+            let server = StockWiseMcpServer::new(ctx);
+            let order = args(json!({ "side": "buy", "symbol": "AAPL", "qty": "1" }));
+            let preview = server.dispatch_tool("preview_order", &order).await.unwrap();
+            assert_eq!(preview["allowed"], false, "sold={sold}: {preview}");
+            let placed = server
+                .dispatch_tool("place_paper_order", &order)
+                .await
+                .unwrap();
+            assert!(
+                placed["event"]["Rejected"].is_object(),
+                "sold={sold}: {placed}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -130,7 +130,7 @@ max_daily_loss = "500.00"
 
 **Symbols.** A bare ticker is a US listing; use `RELIANCE.NS` or `NSE:RELIANCE` for India. Exchange prefixes such as `LON:VWRL` and `HKEX:700` work for `watch`, `vault` and `backtest`, and unknown prefixes are refused. Orders are booked only for US, NSE/BSE, Binance and Coinbase instruments.
 
-**Exits.** Any strategy file can add `trailing_stop_pct = "5"` (sell when a close is 5% below the highest close since entry) or `atr_stop_mult = 3.0` with `atr_period`. With both, the tighter stop wins. Long positions only.
+**Exits.** Any strategy file can add `trailing_stop_pct = "5"` (sell when a close is 5% below the highest close since entry) or `atr_stop_mult = 3.0` with `atr_period`. With both, the tighter stop wins. Long positions only. The highest close is kept in memory, so restarting `run` starts it again from the current price.
 
 **CSV.** `order` and `run` events share one header: `event,client_order_id,venue_order_id,instrument,side,fill_price,fill_qty,fee,fee_currency,ts_ns,reason`.
 
