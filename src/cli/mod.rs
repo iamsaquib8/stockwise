@@ -3,7 +3,9 @@
 pub mod config;
 pub mod error;
 pub mod history;
+mod orders;
 mod output;
+mod quotes;
 mod record;
 pub mod runtime;
 pub mod statusbar;
@@ -130,18 +132,17 @@ pub struct OrderPreview {
     pub estimated_notional: Option<String>,
     /// Execution status label.
     pub status: String,
-    /// Whether this command is a dry-run/phase preview.
+    /// Whether this is a preview that sent nothing.
     pub dry_run: bool,
     /// Estimated slippage, charges and breakeven price.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub costs: Option<CostEstimate>,
 }
 
-/// Structured status response for Phase 2–5 subcommands.
+/// Structured status response of `venue test`.
 #[derive(Debug, Clone, Serialize)]
 struct CommandStatus {
     command: &'static str,
-    phase: &'static str,
     status: &'static str,
     mode: String,
     detail: String,
@@ -154,23 +155,24 @@ struct CommandStatus {
 #[command(
     name = "stockwise",
     version,
-    about = "Pure-Rust algorithmic trading engine, local market-data vault, live terminal desk, and MCP server",
+    about = "Quotes, backtests and paper trading for US and Indian shares and crypto, in your terminal",
+    after_help = "Example: stockwise watch AAPL TCS.NS NIFTY",
     long_about = None
 )]
 pub struct Cli {
-    /// Zero-setup comma-separated watchlist symbols (e.g. `-w AAPL,BTC-USD`).
+    /// Your watchlist, comma separated (e.g. `-w AAPL,INFY.NS`).
     #[arg(short = 'w', long = "watch", global = true, value_delimiter = ',')]
     pub watch: Option<Vec<String>>,
 
-    /// Path to a declarative `stockwise.toml` configuration file.
+    /// Settings file to use instead of `stockwise.toml`.
     #[arg(long = "config", global = true)]
     pub config: Option<PathBuf>,
 
-    /// Emit machine-readable JSON output.
+    /// Print JSON instead of text.
     #[arg(long = "json", global = true, conflicts_with = "csv")]
     pub json: bool,
 
-    /// Emit CSV output.
+    /// Print CSV instead of text.
     #[arg(long = "csv", global = true, conflicts_with = "json")]
     pub csv: bool,
 
@@ -201,38 +203,46 @@ fn parse_tui_size(raw: &str) -> std::result::Result<(u16, u16), String> {
 /// 9-command CLI tree (`Tui`, `Watch`, `Statusbar`, `Vault`, `Backtest`, `Run`, `Order`, `Venue`, `Mcp`, plus `Connect`).
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
-    /// Launch the live interactive terminal desk.
+    /// Open the live full-screen desk (the default command).
+    #[command(after_help = "Example: stockwise tui --size 120x40")]
     Tui {
-        /// Optional viewport size override (`COLSxROWS`, e.g. `120x40`).
+        /// Screen size to draw, as `COLSxROWS` (e.g. `120x40`).
         #[arg(long, value_parser = parse_tui_size)]
         size: Option<(u16, u16)>,
     },
-    /// Show one-shot or streaming quotes table.
+    /// Show prices and the day's change.
+    #[command(after_help = "Example: stockwise watch AAPL TCS NIFTY --stream")]
     Watch {
-        /// Symbols to watch (falls back to `-w` or `stockwise.toml` groups).
+        /// US tickers (AAPL), Indian ones (INFY.NS), indices (NIFTY) or crypto (BTC-USD).
+        /// Default: `-w`, or the groups in `stockwise.toml`.
         symbols: Vec<String>,
-        /// Stream live quote updates continuously.
+        /// Keep updating until Ctrl+C.
         #[arg(long)]
         stream: bool,
     },
-    /// Emit a compact quote/P&L snippet for terminal status bars.
+    /// Print one short line of prices for a terminal status bar.
+    #[command(after_help = "Example: stockwise statusbar --format tmux")]
     Statusbar {
-        /// Status bar dialect (plain text when omitted).
+        /// Status bar to format for (plain text when omitted).
         #[arg(long, value_enum)]
         format: Option<statusbar::StatusbarFormat>,
         /// Show percent changes only, never a price.
         #[arg(long)]
         pct_only: bool,
     },
-    /// Manage local binary `.swv` historical and recorded datasets.
+    /// Download, save and export price history kept on this computer.
+    #[command(after_help = "Example: stockwise vault pull AAPL --from 2024-01-01")]
     Vault {
         /// Vault operation.
         #[command(subcommand)]
         action: VaultCommand,
     },
-    /// Replay strategies deterministically from `stockwise-vault`.
+    /// Test a strategy on past prices.
+    #[command(
+        after_help = "Example: stockwise backtest sma-cross --symbols AAPL --from 2022-01-01"
+    )]
     Backtest {
-        /// Strategy descriptor or WASM module path.
+        /// A built-in name such as `sma-cross`, or a `.toml` rule file.
         strategy: String,
         /// Run walk-forward validation.
         #[arg(long)]
@@ -243,7 +253,7 @@ pub enum Command {
         /// Number of Monte Carlo bootstrap iterations.
         #[arg(long)]
         monte_carlo: Option<u32>,
-        /// Override symbols from configuration.
+        /// Symbols to test, comma separated.
         #[arg(long, value_delimiter = ',')]
         symbols: Option<Vec<String>>,
         /// First day to test (`YYYY-MM-DD`). Default: every saved bar, or on a first
@@ -257,49 +267,54 @@ pub enum Command {
         #[arg(long, default_value = "1d")]
         resolution: String,
     },
-    /// Execute strategies against live streaming feeds (`--paper` is default).
+    /// Run a strategy on live prices with paper money.
+    #[command(after_help = "Example: stockwise run sma-cross -w AAPL")]
     Run {
-        /// Strategy descriptor or WASM module path.
+        /// A built-in name such as `sma-cross`, or a `.toml` rule file.
         strategy: String,
-        /// Run against the simulated paper backplane (default).
+        /// Trade with paper money (the default).
         #[arg(long, conflicts_with = "live")]
         paper: bool,
-        /// Explicitly opt in to live execution (requires `--yes-live` and valid risk limits).
+        /// Check the setup for real trading (needs `--yes-live`); no real orders are sent yet.
         #[arg(long, conflicts_with = "paper")]
         live: bool,
-        /// Confirm live execution intent when `--live` is specified.
+        /// Confirm that you mean `--live`.
         #[arg(long)]
         yes_live: bool,
-        /// Run without attaching the interactive terminal desk.
+        /// Has no effect yet: `run` never opens the desk.
         #[arg(long)]
         headless: bool,
     },
-    /// Preview or submit guarded orders gated by `RiskLimits`.
+    /// Place and review paper orders, checked against your risk limits.
+    #[command(after_help = "Example: stockwise order buy AAPL 1 --dry-run")]
     Order {
         /// Order action.
         #[command(subcommand)]
         action: OrderCommand,
     },
-    /// Manage venue keyring credentials and connectivity.
+    /// Manage broker and exchange connections.
+    #[command(after_help = "Example: stockwise venue ls")]
     Venue {
         /// Venue operation.
         #[command(subcommand)]
         action: VenueCommand,
     },
-    /// Run the Model Context Protocol (MCP) server.
+    /// Serve StockWise to AI assistants (Model Context Protocol).
+    #[command(after_help = "Example: stockwise mcp")]
     Mcp {
-        /// Transport mode (`stdio` or `http`).
+        /// How assistants connect: `stdio` or `http`.
         #[arg(long, default_value = "stdio")]
         transport: String,
-        /// Optional TCP port for HTTP transport.
+        /// Port for `--transport http`.
         #[arg(long)]
         port: Option<u16>,
     },
-    /// Register the `stockwise` MCP server with supported AI hosts.
+    /// Add StockWise to an AI assistant on this computer.
+    #[command(after_help = "Example: stockwise connect claude-desktop")]
     Connect {
-        /// Target host identifier (e.g. `cursor`, `claude-desktop`, `antigravity`).
+        /// Assistant to set up (e.g. `cursor`, `claude-desktop`).
         client: Option<String>,
-        /// List all supported AI hosts and detection status without modifying files.
+        /// List the supported assistants without changing any file.
         #[arg(long)]
         list: bool,
     },
@@ -308,7 +323,8 @@ pub enum Command {
 /// Vault management subcommands.
 #[derive(Debug, Clone, Subcommand)]
 pub enum VaultCommand {
-    /// Download a range of finished bars; a second run fetches only what is missing.
+    /// Download daily or minute price history; a second run fetches only what is missing.
+    #[command(after_help = "Example: stockwise vault pull INFY.NS --from 2024-01-01")]
     Pull {
         /// Symbol to download.
         symbol: String,
@@ -323,7 +339,8 @@ pub enum VaultCommand {
         #[arg(long)]
         to: Option<String>,
     },
-    /// Record live streaming events to `.swv` segments.
+    /// Save live prices as they arrive.
+    #[command(after_help = "Example: stockwise vault record AAPL --duration-secs 60")]
     Record {
         /// Symbols to record.
         symbols: Vec<String>,
@@ -331,15 +348,18 @@ pub enum VaultCommand {
         #[arg(long)]
         duration_secs: Option<u64>,
     },
-    /// List datasets registered in `catalog.db`.
+    /// List the saved price history.
+    #[command(after_help = "Example: stockwise vault ls")]
     Ls,
-    /// Verify CRC32 checksums of `.swv` segments.
+    /// Check that saved history files are not damaged.
+    #[command(after_help = "Example: stockwise vault verify --symbol AAPL")]
     Verify {
         /// Optional symbol filter.
         #[arg(long)]
         symbol: Option<String>,
     },
-    /// Export a vault dataset to CSV or JSON.
+    /// Write saved history to a CSV or JSON file.
+    #[command(after_help = "Example: stockwise vault export AAPL --out aapl.csv")]
     Export {
         /// Symbol to export.
         symbol: String,
@@ -355,69 +375,78 @@ pub enum VaultCommand {
 /// Order subcommands.
 #[derive(Debug, Clone, Subcommand)]
 pub enum OrderCommand {
-    /// Preview or submit a buy order.
+    /// Buy with paper money, or preview the cost.
+    #[command(after_help = "Example: stockwise order buy INFY.NS 10 --limit 1100 --dry-run")]
     Buy {
         /// Symbol to buy.
         symbol: String,
-        /// Quantity (strictly positive decimal).
+        /// How many units, such as `10` or `0.5`.
         qty: String,
-        /// Optional limit price (strictly positive decimal).
+        /// Worst price you accept. Without it the order is at market.
         #[arg(long)]
         limit: Option<String>,
-        /// Validate and preview without sending.
+        /// Show the cost without placing the order.
         #[arg(long)]
         dry_run: bool,
         /// Use intraday instead of delivery charges (Indian symbols, orders that fill at once).
         #[arg(long)]
         intraday: bool,
     },
-    /// Preview or submit a sell order.
+    /// Sell with paper money. Selling more than you hold goes short.
+    #[command(after_help = "Example: stockwise order sell AAPL 1 --dry-run")]
     Sell {
         /// Symbol to sell.
         symbol: String,
-        /// Quantity (strictly positive decimal).
+        /// How many units, such as `10` or `0.5`.
         qty: String,
-        /// Optional limit price (strictly positive decimal).
+        /// Worst price you accept. Without it the order is at market.
         #[arg(long)]
         limit: Option<String>,
-        /// Validate and preview without sending.
+        /// Show the cost without placing the order.
         #[arg(long)]
         dry_run: bool,
         /// Use intraday instead of delivery charges (Indian symbols, orders that fill at once).
         #[arg(long)]
         intraday: bool,
     },
-    /// Cancel an open order by client or venue order ID.
+    /// Cancel a waiting order by its ID.
+    #[command(after_help = "Example: stockwise order cancel cli-1700000000000000000")]
     Cancel {
-        /// Order identifier.
+        /// ID printed when the order was placed.
         order_id: String,
     },
-    /// Inspect order status.
+    /// Show your recent paper fills.
+    #[command(after_help = "Example: stockwise order status")]
     Status {
         /// Optional order identifier filter.
         #[arg(long)]
         order_id: Option<String>,
     },
-    /// Display current open positions.
+    /// Show your paper cash and holdings.
+    #[command(after_help = "Example: stockwise order positions")]
     Positions,
 }
 
 /// Venue subcommands.
 #[derive(Debug, Clone, Subcommand)]
 pub enum VenueCommand {
-    /// List all planned open retail venues and their OS keyring status.
+    /// List supported brokers and exchanges and whether keys are saved.
+    #[command(after_help = "Example: stockwise venue ls")]
     Ls,
-    /// Store credentials for a venue in the OS keyring.
+    /// Save API keys in your system keychain (read from standard input).
+    #[command(after_help = "Example: stockwise venue login alpaca")]
     Login {
         /// Venue identifier.
         venue: String,
     },
-    /// Check session status for one or all venues.
+    /// Show whether keys are saved.
+    #[command(after_help = "Example: stockwise venue status alpaca")]
     Status {
         /// Optional venue identifier filter.
         venue: Option<String>,
     },
-    /// Test connectivity for a configured venue.
+    /// Check that a connection works.
+    #[command(after_help = "Example: stockwise venue test coinbase")]
     Test {
         /// Venue identifier.
         venue: String,
@@ -552,7 +581,7 @@ pub fn validate_order_preview(
         // Without a live quote feed (Phase 2), market orders cannot prove compliance with
         // max_order_notional. Require an explicit `--limit` price until live marks are wired.
         bail_invalid!(
-            "market order preview requires `--limit` price to enforce max_order_notional ({}) before live feeds arrive in Phase 2",
+            "a market order preview needs `--limit` so the order can be checked against max_order_notional ({})",
             cfg.risk.max_order_notional
         );
     };
@@ -563,7 +592,7 @@ pub fn validate_order_preview(
         qty: qty.to_string(),
         limit: limit_price.map(|p| p.to_string()),
         estimated_notional,
-        status: "validated-phase-3-pending".to_string(),
+        status: "validated".to_string(),
         dry_run: true,
         costs: None,
     })
@@ -1043,11 +1072,10 @@ fn emit_status(format: OutputFormat, status: &CommandStatus) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(status)?);
         }
         OutputFormat::Csv => {
-            println!("command,phase,status,mode,symbols,detail");
+            println!("command,status,mode,symbols,detail");
             println!(
-                "{},{},{},{},{},{}",
+                "{},{},{},{},{}",
                 csv_escape(status.command),
-                csv_escape(status.phase),
                 csv_escape(status.status),
                 csv_escape(&status.mode),
                 csv_escape(&status.symbols.join(" ")),
@@ -1057,7 +1085,7 @@ fn emit_status(format: OutputFormat, status: &CommandStatus) -> Result<()> {
         OutputFormat::Human => {
             println!(
                 "[{} | {} | mode={}] {}",
-                status.command, status.phase, status.mode, status.detail
+                status.command, status.status, status.mode, status.detail
             );
             if !status.symbols.is_empty() {
                 println!("symbols: {}", status.symbols.join(", "));

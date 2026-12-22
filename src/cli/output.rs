@@ -100,9 +100,10 @@ pub(super) fn export_format(global: OutputFormat, flag: Option<&str>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::runtime::{BacktestOutput, QuoteRow};
+    use crate::cli::quotes::QuoteRow;
+    use crate::cli::runtime::BacktestOutput;
     use crate::cli::{Cli, CommandStatus, OrderPreview, VenueStatus};
-    use clap::CommandFactory;
+    use clap::{CommandFactory, Parser};
     use rust_decimal_macros::dec;
     use serde::Serialize;
     use serde_json::Value;
@@ -248,6 +249,33 @@ mod tests {
         assert_eq!(listed.len(), MACHINE_OUTPUT.len(), "duplicate row");
     }
 
+    #[test]
+    fn every_command_has_a_working_example_in_plain_words() {
+        fn check(cmd: &mut clap::Command, path: &str) {
+            let help = cmd.render_long_help().to_string();
+            for term in ["WASM", "backplane", "Phase"] {
+                assert!(!help.contains(term), "`{path}` help says {term}");
+            }
+            let example = cmd.get_after_help().map(ToString::to_string);
+            let example = example.unwrap_or_default();
+            let line = example.strip_prefix("Example: ").unwrap_or_default();
+            assert!(line.starts_with("stockwise"), "`{path}` has no example");
+            assert!(
+                line.contains(path),
+                "`{path}` example is for another command"
+            );
+            let parsed = Cli::try_parse_from(line.split_whitespace());
+            assert!(parsed.is_ok(), "{line}: {parsed:?}");
+            for sub in cmd.get_subcommands_mut() {
+                if sub.get_name() != "help" {
+                    let child = format!("{path} {}", sub.get_name());
+                    check(sub, child.trim_start());
+                }
+            }
+        }
+        check(&mut Cli::command(), "");
+    }
+
     fn odd_keys(value: &Value, out: &mut BTreeSet<String>) {
         match value {
             Value::Object(map) => {
@@ -353,12 +381,16 @@ mod tests {
             json(&vec![QuoteRow {
                 symbol: "NASDAQ:AAPL".into(),
                 venue: "yahoo".into(),
-                last: "1".into(),
+                last: Some("1".into()),
                 bid: Some("1".into()),
                 ask: Some("1".into()),
                 spread: Some("0".into()),
-                size: "1".into(),
-                ts_ns: 1,
+                size: Some("1".into()),
+                ts_ns: Some(1),
+                currency: Some("USD".into()),
+                prev_close: Some("1".into()),
+                change_pct: Some("0.00".into()),
+                error: Some("x".into()),
             }]),
             json(&backtest),
             json(&segments),
@@ -384,7 +416,6 @@ mod tests {
             }),
             json(&CommandStatus {
                 command: "venue",
-                phase: "phase-4",
                 status: "ok",
                 mode: "paper".into(),
                 detail: "d".into(),

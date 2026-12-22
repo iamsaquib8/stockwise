@@ -1,22 +1,46 @@
 //! `vault record` and `watch --stream`, both fed by one [`LiveFeed`].
 
-use crate::cli::runtime::{QuoteRow, emit_quotes, emit_segments};
+use crate::cli::quotes::{emit_quotes, failed_row, quote_row};
+use crate::cli::runtime::emit_segments;
 use crate::cli::{OutputFormat, symbols};
 use anyhow::{Result, bail};
 use std::collections::BTreeMap;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
-use stockwise_types::{InstrumentId, MarketEvent, Tick};
+use stockwise_types::{InstrumentId, MarketEvent, Price, Tick};
 use stockwise_vault::{SegmentMeta, Vault};
-use stockwise_venues::{KeylessRouter, LiveConfig, LiveFeed, SymbolState, route_venue};
+use stockwise_venues::{KeylessRouter, LiveConfig, LiveFeed, MarketFeed, SymbolState, VenueError};
 use tokio::sync::mpsc::Receiver;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 /// Longest a tick waits in memory, so a crash loses at most this much.
 const FLUSH_EVERY: Duration = Duration::from_secs(5);
 /// Flush early past this many waiting ticks.
 const MAX_BATCH: usize = 10_000;
+/// How often `watch --stream` asks for the previous closes again.
+const PREV_CLOSE_EVERY: Duration = Duration::from_secs(300);
+
+/// Keep the previous close of each symbol current, off the drawing loop.
+async fn prev_closes(
+    router: Arc<KeylessRouter>,
+    ids: Vec<InstrumentId>,
+    send: watch::Sender<BTreeMap<InstrumentId, Price>>,
+) {
+    let mut known = BTreeMap::new();
+    loop {
+        for id in &ids {
+            if let Ok((_, Some(prev))) = router.fetch_quote_with_prev_close(id).await {
+                known.insert(id.clone(), prev);
+            }
+        }
+        if send.send(known.clone()).is_err() {
+            return;
+        }
+        tokio::time::sleep(PREV_CLOSE_EVERY).await;
+    }
+}
 
 /// What reached the vault.
 #[derive(Default)]
@@ -128,8 +152,8 @@ fn summary_line(state: &SymbolState, ticks: u64) -> String {
         line.push_str(", no gaps");
     }
     if let Some(err) = &state.error {
-        let hint = symbols::not_found_hint(&state.instrument, err);
-        line.push_str(&format!("; last error: {err}{hint}"));
+        let why = symbols::plain_error(&state.instrument, err);
+        line.push_str(&format!("; last error: {why}"));
     }
     line
 }
@@ -177,8 +201,7 @@ pub(super) async fn record(
             .iter()
             .filter_map(|s| {
                 let err = s.error.as_ref()?;
-                let hint = symbols::not_found_hint(&s.instrument, err);
-                Some(format!("{}: {err}{hint}", s.instrument))
+                Some(symbols::plain_error(&s.instrument, err))
             })
             .collect();
         if !errors.is_empty() {
@@ -210,18 +233,9 @@ pub(super) async fn record(
     Ok(())
 }
 
-/// One row of the `watch` table.
-pub(super) fn quote_row(id: &InstrumentId, tick: &Tick) -> QuoteRow {
-    QuoteRow {
-        symbol: tick.instrument.to_string(),
-        venue: route_venue(id).to_string(),
-        last: tick.last.to_string(),
-        bid: tick.bid.map(|p| p.to_string()),
-        ask: tick.ask.map(|p| p.to_string()),
-        spread: tick.spread().map(|d| d.to_string()),
-        size: tick.size.as_decimal().to_string(),
-        ts_ns: tick.ts_ns,
-    }
+/// Whether asking again cannot help.
+fn is_permanent(err: &VenueError) -> bool {
+    matches!(err, VenueError::NotFound(_) | VenueError::Unsupported(_))
 }
 
 /// Execute `stockwise watch --stream`: redraw every `interval` until Ctrl+C.
@@ -236,12 +250,22 @@ pub(super) async fn watch_stream(
         ..LiveConfig::default()
     };
     // Only the state is drawn, so the event channel is not needed.
-    let (feed, _) = LiveFeed::start(ids, Arc::new(router), config);
+    let router = Arc::new(router);
+    let (feed, _) = LiveFeed::start(ids, router.clone(), config);
+    let (send, mut closes) = watch::channel(BTreeMap::new());
+    tokio::spawn(prev_closes(router, ids.to_vec(), send));
     let mut stop = pin!(interrupted());
     tokio::select! {
         () = &mut stop => return Ok(()),
-        () = feed.settled() => {}
+        _ = async { tokio::join!(feed.settled(), closes.changed()) } => {}
     }
+    // With no such symbol anywhere there is nothing to wait for.
+    let hopeless = ids.iter().all(|id| {
+        feed.state(id)
+            .and_then(|s| s.error)
+            .is_some_and(|e| is_permanent(&e))
+    });
+    let mut quoted = false;
     let mut first = true;
     loop {
         let mut rows = Vec::with_capacity(ids.len());
@@ -251,16 +275,26 @@ pub(super) async fn watch_stream(
                 continue;
             };
             if let Some(err) = state.error {
-                let hint = symbols::not_found_hint(id, &err);
-                warnings.push(format!("{id}: {err}{hint}"));
+                warnings.push(symbols::plain_error(id, &err));
+                rows.push(failed_row(id, &err));
             } else if let Some(tick) = state.latest {
-                rows.push(quote_row(id, &tick));
+                let prev = closes.borrow().get(id).copied();
+                rows.push(quote_row(id, &tick, prev));
+                quoted = true;
             }
         }
         emit_quotes(format, &rows, &warnings, first)?;
         first = false;
+        if hopeless {
+            bail!("no symbol could be quoted");
+        }
         tokio::select! {
-            () = &mut stop => return Ok(()),
+            () = &mut stop => {
+                if quoted {
+                    return Ok(());
+                }
+                bail!("no symbol was ever quoted");
+            }
             () = tokio::time::sleep(interval) => {}
         }
     }
@@ -289,6 +323,12 @@ mod tests {
     fn stored(root: &std::path::Path, id: &InstrumentId) -> usize {
         let vault = Vault::open(root).unwrap();
         vault.read_ticks(id, i64::MIN, i64::MAX).unwrap().len()
+    }
+
+    #[test]
+    fn only_a_missing_symbol_ends_a_stream() {
+        assert!(is_permanent(&VenueError::NotFound("404".into())));
+        assert!(!is_permanent(&VenueError::Timeout("yahoo".into())));
     }
 
     #[test]

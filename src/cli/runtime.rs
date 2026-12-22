@@ -4,6 +4,8 @@
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{bail_invalid, bail_rejected};
 use crate::cli::history;
+use crate::cli::orders::{When, short_note};
+use crate::cli::quotes::{self, emit_quotes};
 use crate::cli::record;
 use crate::cli::symbols;
 use crate::cli::{OutputFormat, VaultCommand, csv_escape, output};
@@ -36,19 +38,6 @@ use stockwise_venues::{
 };
 
 const DEFAULT_PAPER_CASH: Decimal = dec!(100_000);
-
-/// Live quote row returned by `stockwise watch`.
-#[derive(Debug, Clone, Serialize)]
-pub struct QuoteRow {
-    pub symbol: String,
-    pub venue: String,
-    pub last: String,
-    pub bid: Option<String>,
-    pub ask: Option<String>,
-    pub spread: Option<String>,
-    pub size: String,
-    pub ts_ns: i64,
-}
 
 /// Combined backtest report returned by `stockwise backtest`.
 #[derive(Debug, Clone, Serialize)]
@@ -240,81 +229,33 @@ pub async fn run_watch(
     let mut errors = Vec::new();
     let mut first_error = None;
     for id in &ids {
-        match router.fetch_quote(id).await {
-            Ok(tick) => rows.push(record::quote_row(id, &tick)),
+        match router.fetch_quote_with_prev_close(id).await {
+            Ok((tick, prev)) => rows.push(quotes::quote_row(id, &tick, prev)),
             Err(err) => {
-                let hint = symbols::not_found_hint(id, &err);
-                errors.push(format!("{id}: {err}{hint}"));
+                errors.push(symbols::plain_error(id, &err));
+                rows.push(quotes::failed_row(id, &err));
                 first_error.get_or_insert(err);
             }
         }
     }
     // When everything failed, the returned error carries the reasons.
-    let all_failed = rows.is_empty();
+    let all_failed = errors.len() == ids.len();
+    if all_failed {
+        rows.clear();
+    }
     let warnings: &[String] = if all_failed { &[] } else { &errors };
     emit_quotes(format, &rows, warnings, true)?;
     match first_error {
-        Some(err) if all_failed && errors.len() == 1 => {
-            let hint = symbols::not_found_hint(&ids[0], &err);
-            Err(err).with_context(|| format!("quote failed for {}{hint}", ids[0]))
-        }
         Some(err) if all_failed => {
-            Err(err).with_context(|| format!("all quotes failed: {}", errors.join("; ")))
+            let reasons = errors.join("; ");
+            if format == OutputFormat::Json {
+                Err(err).with_context(|| reasons)
+            } else {
+                bail!("{reasons}")
+            }
         }
         _ => Ok(()),
     }
-}
-
-pub(super) fn emit_quotes(
-    format: OutputFormat,
-    rows: &[QuoteRow],
-    errors: &[String],
-    include_csv_header: bool,
-) -> Result<()> {
-    match format {
-        OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(rows)?);
-        }
-        OutputFormat::Csv => {
-            if include_csv_header {
-                println!("symbol,venue,last,bid,ask,spread,size,ts_ns");
-            }
-            for r in rows {
-                println!(
-                    "{},{},{},{},{},{},{},{}",
-                    csv_escape(&r.symbol),
-                    csv_escape(&r.venue),
-                    csv_escape(&r.last),
-                    csv_escape(r.bid.as_deref().unwrap_or("")),
-                    csv_escape(r.ask.as_deref().unwrap_or("")),
-                    csv_escape(r.spread.as_deref().unwrap_or("")),
-                    csv_escape(&r.size),
-                    r.ts_ns
-                );
-            }
-        }
-        OutputFormat::Human => {
-            println!(
-                "{:<20} {:<10} {:>14} {:>14} {:>14} {:>12}",
-                "SYMBOL", "VENUE", "LAST", "BID", "ASK", "SPREAD"
-            );
-            for r in rows {
-                println!(
-                    "{:<20} {:<10} {:>14} {:>14} {:>14} {:>12}",
-                    r.symbol,
-                    r.venue,
-                    r.last,
-                    r.bid.as_deref().unwrap_or("-"),
-                    r.ask.as_deref().unwrap_or("-"),
-                    r.spread.as_deref().unwrap_or("-")
-                );
-            }
-        }
-    }
-    for e in errors {
-        eprintln!("warning: {e}");
-    }
-    Ok(())
 }
 
 /// Execute `stockwise vault <pull|record|ls|verify|export>`.
@@ -769,6 +710,19 @@ pub async fn run_backtest(
     Ok(())
 }
 
+/// Signed units of `id` in the paper ledger, without creating one.
+fn held_qty(id: &InstrumentId) -> Result<Decimal> {
+    let path = paper_db_path();
+    if !path.exists() {
+        return Ok(Decimal::ZERO);
+    }
+    let positions = PaperBackplane::open(&path)?.positions()?;
+    Ok(positions
+        .iter()
+        .find(|p| p.instrument == *id)
+        .map_or(Decimal::ZERO, Position::net_qty))
+}
+
 /// Execute `stockwise order buy|sell` against persistent SQLite `PaperBackplane`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_paper_order(
@@ -782,6 +736,7 @@ pub async fn run_paper_order(
     format: OutputFormat,
 ) -> Result<()> {
     symbols::refuse_for_order(symbol_raw)?;
+    symbols::note_listed(symbol_raw);
     let id: InstrumentId = symbol_raw
         .parse()
         .with_context(|| format!("invalid symbol `{symbol_raw}`"))?;
@@ -853,7 +808,11 @@ pub async fn run_paper_order(
             bail_invalid!("cannot estimate the cost of {qty_dec} {id}: quantity out of range");
         }
         preview.costs = costs;
-        return crate::cli::emit_order_preview(format, &preview);
+        crate::cli::emit_order_preview(format, &preview)?;
+        if let Some(note) = short_note(When::DryRun, side, qty_dec, held_qty(&id)?, &id) {
+            eprintln!("{note}");
+        }
+        return Ok(());
     }
 
     // Always use a live market quote as reference_price for paper execution so an unmarketable
@@ -880,6 +839,7 @@ pub async fn run_paper_order(
     let mut initial_marks = BTreeMap::new();
     initial_marks.insert(id.clone(), ref_price);
     let marks = fetch_open_position_marks(&router, &paper, currency, &initial_marks).await?;
+    let held = held_qty(&id)?;
     let event = paper.execute_order_with_marks(
         &intent,
         ref_price,
@@ -889,6 +849,14 @@ pub async fn run_paper_order(
         &marks,
     )?;
     emit_execution_event(format, &event, true)?;
+    let when = match event {
+        ExecutionEvent::Filled(_) => Some(When::Filled),
+        ExecutionEvent::Accepted { .. } => Some(When::Waiting),
+        _ => None,
+    };
+    if let Some(note) = when.and_then(|w| short_note(w, side, qty_dec, held, &id)) {
+        eprintln!("{note}");
+    }
     if let ExecutionEvent::Rejected {
         client_order_id,
         reason,
@@ -1246,7 +1214,6 @@ pub async fn run_venue_test(venue_id: &str, format: OutputFormat) -> Result<()> 
     };
     let status = crate::cli::CommandStatus {
         command: "venue",
-        phase: "phase-4",
         status: if ok { "ok" } else { "error" },
         mode: "paper".to_string(),
         detail,
