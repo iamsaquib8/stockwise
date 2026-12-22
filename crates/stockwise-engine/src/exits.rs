@@ -335,6 +335,7 @@ mod tests {
                 kill_switch_armed: false,
             },
             allow_short: false,
+            fill_timing: crate::sim::FillTiming::default(),
         }
     }
 

@@ -4,6 +4,7 @@ use crate::costs::CostModel;
 use crate::error::EngineError;
 use crate::ledger::PortfolioLedger;
 use crate::risk_gate::RiskGate;
+use crate::sim::utc_day_index;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rust_decimal::Decimal;
 use std::collections::BTreeMap;
@@ -15,13 +16,6 @@ use stockwise_types::{
     Currency, ExecutionEvent, Fill, InstrumentId, Money, OrderIntent, OrderType, Position, Price,
     Qty, RiskLimits, Side, private_fs,
 };
-
-const NS_PER_UTC_DAY: i64 = 86_400 * 1_000_000_000;
-
-/// Compute the UTC calendar day bucket for a nanosecond epoch timestamp.
-pub(crate) const fn utc_day_index(ts_ns: i64) -> i64 {
-    ts_ns.div_euclid(NS_PER_UTC_DAY)
-}
 
 const SCHEMA_SQL: &str = r#"
 PRAGMA journal_mode = WAL;
@@ -570,6 +564,7 @@ impl PaperBackplane {
                     currency,
                     &ledger,
                     &marks,
+                    Decimal::ZERO,
                     now_ns,
                 ) {
                     return Ok(ExecutionEvent::Rejected {
@@ -1457,6 +1452,7 @@ mod tests {
     #[test]
     fn paper_backplane_serializes_concurrent_handles_and_restores_daily_pnl() {
         // Pin a fixed midday UTC timestamp so the test never flakes across midnight.
+        const NS_PER_UTC_DAY: i64 = 86_400 * 1_000_000_000;
         const TEST_NOW_NS: i64 = 20_000 * NS_PER_UTC_DAY + 12 * 3_600 * 1_000_000_000;
         let dir = std::env::temp_dir().join(format!(
             "stockwise_paper_conc_{}_{}",
