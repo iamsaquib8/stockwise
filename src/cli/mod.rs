@@ -262,6 +262,9 @@ pub enum Command {
         /// Price at which orders fill: the next bar's open (default), or the close of the bar that gave the signal.
         #[arg(long, value_enum)]
         fill: Option<FillPrice>,
+        /// Size of each buy, instead of the strategy's own: a share of the account (`25%`) or a quantity (`10`).
+        #[arg(long)]
+        size: Option<String>,
         /// Override symbols from configuration.
         #[arg(long, value_delimiter = ',')]
         symbols: Option<Vec<String>>,
@@ -651,6 +654,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             cpcv,
             monte_carlo,
             fill,
+            size,
             symbols,
         }) => {
             let watch_list = match symbols {
@@ -665,6 +669,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 *cpcv,
                 *monte_carlo,
                 fill.map_or_else(FillTiming::default, FillTiming::from),
+                size.as_deref(),
                 format,
             )
             .await
@@ -1119,6 +1124,12 @@ mod tests {
 
         // --paper and --live are mutually exclusive.
         assert!(Cli::try_parse_from(["stockwise", "run", "m.toml", "--paper", "--live"]).is_err());
+
+        let sized = Cli::try_parse_from(["stockwise", "backtest", "breakout", "--size", "25%"]);
+        assert!(matches!(
+            sized.unwrap().command,
+            Some(Command::Backtest { size: Some(size), .. }) if size == "25%"
+        ));
 
         // --json and --csv are mutually exclusive.
         assert!(Cli::try_parse_from(["stockwise", "--json", "--csv", "venue", "ls"]).is_err());

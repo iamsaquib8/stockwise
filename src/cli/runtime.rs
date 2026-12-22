@@ -18,9 +18,9 @@ use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use stockwise_bus::{Clock, EventEnvelope, EventPriority, MonotonicSeq, WallClock};
 use stockwise_engine::{
-    CostModel, CpcvReport, CpcvTrial, EngineError, FillTiming, LiveBackplane, LiveConfirmation,
-    LiveOrderRouter, MonteCarloSummary, PaperBackplane, ReplayConfig, ReplayResult,
-    StrategyContext, WalkForwardReport, check_order_pricing, monte_carlo_bootstrap,
+    CostModel, CpcvReport, CpcvTrial, DEFAULT_ORDER_QTY, EngineError, FillTiming, LiveBackplane,
+    LiveConfirmation, LiveOrderRouter, MonteCarloSummary, PaperBackplane, ReplayConfig,
+    ReplayResult, StrategyContext, WalkForwardReport, check_order_pricing, monte_carlo_bootstrap,
     resolve_strategy, resolve_strategy_spec, run_cpcv, run_replay, run_walk_forward,
 };
 use stockwise_types::{
@@ -621,6 +621,7 @@ pub async fn run_backtest(
     cpcv: bool,
     monte_carlo: Option<u32>,
     fill_timing: FillTiming,
+    size: Option<&str>,
     format: OutputFormat,
 ) -> Result<()> {
     let list = default_backtest_symbols_or_fallback(symbols);
@@ -681,9 +682,15 @@ pub async fn run_backtest(
         allow_short: false,
         fill_timing,
     };
-    let default_qty = Qty::new(dec!(1));
     // Read a strategy file once, so every part of the report describes the same settings.
-    let spec = resolve_strategy_spec(strategy_spec, default_qty)
+    let mut spec = resolve_strategy_spec(strategy_spec, Qty::new(DEFAULT_ORDER_QTY))
+        .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
+    if let Some(size) = size {
+        spec = spec
+            .with_size(size)
+            .with_context(|| format!("`--size {size}` is not a size such as 25% or 10"))?;
+    }
+    spec.check_limits(&cfg.risk)
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
     let mut strat = spec
         .clone()
@@ -691,6 +698,9 @@ pub async fn run_backtest(
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
     let result = run_replay(strat.as_mut(), &events, &replay_cfg)
         .with_context(|| format!("backtest replay failed for `{strategy_spec}`"))?;
+    for warning in strat.warnings() {
+        eprintln!("warning: {warning}");
+    }
 
     let wf = if walkforward {
         if events.len() < 40 {
@@ -1170,7 +1180,7 @@ pub async fn run_live_or_paper(
 ) -> Result<()> {
     let list = default_symbols_or_fallback(symbols);
     let ids = parse_ids(&list)?;
-    let mut strat = resolve_strategy(strategy_spec, Qty::new(dec!(1)))
+    let mut strat = resolve_strategy(strategy_spec, Qty::new(DEFAULT_ORDER_QTY))
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
     for id in &ids {
         ensure_bookable(id, Side::Buy, Qty::new(dec!(1)), &[])?;
