@@ -6,7 +6,7 @@ pkgname=stockwise-bin
 _name=stockwise
 pkgver=@VERSION@
 pkgrel=1
-pkgdesc="Stock market toolkit for your terminal: Indian (NSE/BSE) and US stocks"
+pkgdesc="Trading engine with live quotes, backtests, paper trading and MCP server"
 arch=('x86_64' 'aarch64')
 url="https://github.com/iamsaquib8/stockwise"
 license=('MIT')
@@ -22,11 +22,6 @@ sha256sums_aarch64=('@SHA256_AARCH64_UNKNOWN_LINUX_GNU@')
 package() {
   cd "$_name-$CARCH-unknown-linux-gnu"
   install -Dm755 "$_name" "$pkgdir/usr/bin/$_name"
-  install -Dm644 man/*.1 -t "$pkgdir/usr/share/man/man1"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 README.md DISCLAIMER.md CHANGELOG.md -t "$pkgdir/usr/share/doc/$pkgname"
-
-  ./"$_name" completions bash | install -Dm644 /dev/stdin "$pkgdir/usr/share/bash-completion/completions/$_name"
-  ./"$_name" completions zsh | install -Dm644 /dev/stdin "$pkgdir/usr/share/zsh/site-functions/_$_name"
-  ./"$_name" completions fish | install -Dm644 /dev/stdin "$pkgdir/usr/share/fish/vendor_completions.d/$_name.fish"
 }

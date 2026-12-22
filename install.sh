@@ -116,7 +116,7 @@ main() {
     *":$INSTALL_DIR:"*) ;;
     *) say "Add $INSTALL_DIR to your PATH, e.g.:  export PATH=\"$INSTALL_DIR:\$PATH\"" ;;
   esac
-  say "Get started:  $BIN quote RELIANCE TCS   |   $BIN quote AAPL -m us"
+  say "Get started:  $BIN --help"
 }
 
 main "$@"
