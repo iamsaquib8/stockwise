@@ -170,6 +170,18 @@ impl MarketFeed for KeylessRouter {
             .await
     }
 
+    async fn fetch_bars_between(
+        &self,
+        instrument: &InstrumentId,
+        resolution: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<Vec<Bar>, VenueError> {
+        self.select(instrument)?
+            .fetch_bars_between(instrument, resolution, from_ns, to_ns)
+            .await
+    }
+
     async fn fetch_book(
         &self,
         instrument: &InstrumentId,
