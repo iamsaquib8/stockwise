@@ -167,7 +167,7 @@ fn tick_price(tick: &Tick, side: Side) -> Price {
 }
 
 /// Match against a single price: `last` triggers stops, `quote` is what the order trades at.
-fn match_price(
+pub(crate) fn match_price(
     order_type: OrderType,
     side: Side,
     qty: Qty,
