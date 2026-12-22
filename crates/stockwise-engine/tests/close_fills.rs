@@ -1,4 +1,7 @@
 //! Filling at the close must keep giving the numbers it gave before the fill model was shared.
+//!
+//! `close_fills.txt` was written by that engine. Since then only the day of the four orders that
+//! waited (a2, b3, a5, b5) was changed by hand: such a fill is now dated at the bar's open.
 
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
