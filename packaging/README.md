@@ -9,6 +9,7 @@ checksums are never edited by hand: `render.sh` fills them in from a release's
 | Release archives | `.github/workflows/release.yml` | Automatic on every `v*` tag: binary, README, LICENSE, CHANGELOG, DISCLAIMER and `THIRD-PARTY-LICENSES.txt`, plus a CycloneDX SBOM per target (both from `notices.py`); also `aarch64-linux-android` for Termux |
 | `.deb` / `.rpm` | `linux/build-packages.sh`, `[package.metadata.deb]` and `[package.metadata.generate-rpm]` in `../Cargo.toml` | Automatic on every `v*` tag: `stockwise_{amd64,arm64}.deb` and `stockwise-{x86_64,aarch64}.rpm` |
 | Homebrew | `homebrew/stockwise.rb` | `homebrew` job pushes `Formula/stockwise.rb` to `iamsaquib8/homebrew-tap`, only when the `HOMEBREW_TAP_TOKEN` secret exists |
+| npm | `npm/` (`build.py`, `publish.sh`, `bin/stockwise.js`) | `publish-npm` job publishes `stockwise` and one `@stockwise/<os>-<cpu>` package per desktop and Termux archive, only when the variable `NPM_PUBLISH` is `true` |
 | Scoop | `scoop/stockwise.json` | `packaging` job attaches the rendered manifest to the release (`scoop install <release URL>`); `checkver`/`autoupdate` also suit a bucket |
 | winget | `winget/*.yaml` | Manual pull request to `microsoft/winget-pkgs` |
 | AUR | `aur/stockwise-bin/` | Manual push to `aur.archlinux.org/stockwise-bin.git` |
@@ -77,6 +78,26 @@ workflow artifact, so the manual steps below can start from it.
    traffic for 14 days only, so the nightly archive is the history. GitHub
    disables scheduled workflows after 60 days without repository activity;
    re-enable it from the Actions tab if that happens.
+9. **npm.** Do these in one sitting, shortly before a release tag (npm expires a
+   new trusted publisher that has not published within 2 days).
+   - Create an npm account with 2FA and the `stockwise` organization (it owns
+     the `@stockwise` scope). If either name is taken, stop: the package names
+     in `npm/build.py` and the launcher have to change first.
+   - A trusted publisher is added in a package's settings, so each of the seven
+     packages has to exist first. From a release's archives, publish a
+     placeholder by hand:
+     ```bash
+     gh release download v0.9.0 -R iamsaquib8/stockwise --dir archives
+     packaging/npm/build.py 0.0.0 archives dist/npm
+     npm login
+     for p in ./dist/npm/platform/* ./dist/npm/stockwise; do npm publish "$p" --access public; done
+     ```
+   - In the settings of each package, add a trusted publisher: GitHub Actions,
+     repository `iamsaquib8/stockwise`, workflow `release.yml`, no environment,
+     and allow `npm publish`.
+   - Set the Actions variable `NPM_PUBLISH` to `true`. The next tag publishes
+     with provenance; a version with a `-` suffix goes to the `next` tag.
+     Re-running the job skips what is already published.
 
 ## Download stats
 
@@ -102,8 +123,8 @@ it renders the templates, compares the AUR `.SRCINFO` with `makepkg
 --printsrcinfo`, builds and smoke-tests the Docker image, runs
 `nix flake check` and builds `nixpkgs/package.nix`, builds and installs the
 `.deb` (Ubuntu) and `.rpm` (Fedora), builds for `aarch64-linux-android`, builds
-the Termux recipe with the termux-packages builder, and runs
-`scripts/test_packaging.py`. Locally:
+the Termux recipe with the termux-packages builder, packs, installs and runs the
+npm packages for linux-x64, and runs `scripts/test_packaging.py`. Locally:
 
 ```bash
 docker build -t stockwise . && docker run --rm stockwise --version
