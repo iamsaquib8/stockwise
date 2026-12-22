@@ -3,7 +3,7 @@
 
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{bail_invalid, bail_rejected};
-use crate::cli::{OutputFormat, VaultCommand, csv_escape};
+use crate::cli::{OutputFormat, VaultCommand, csv_escape, output};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use chrono::{NaiveDate, TimeZone, Utc};
@@ -520,12 +520,7 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             format: export_fmt,
             out,
         } => {
-            let fmt_norm = export_fmt.trim().to_ascii_lowercase();
-            if !matches!(fmt_norm.as_str(), "csv" | "json") {
-                bail_invalid!(
-                    "unsupported vault export format `{export_fmt}`: expected `csv` or `json`"
-                );
-            }
+            let fmt_norm = output::export_format(format, export_fmt.as_deref())?;
             let id: InstrumentId = symbol
                 .parse()
                 .with_context(|| format!("invalid symbol `{symbol}`"))?;
@@ -1053,25 +1048,10 @@ pub fn run_paper_positions(cfg: &WorkspaceConfig, format: OutputFormat) -> Resul
     let cash = paper.cash_balances()?;
     match format {
         OutputFormat::Json => {
-            let val = serde_json::json!({
-                "cash": cash,
-                "paper_positions": positions,
-                "watch_lots_count": cfg.lots.len(),
-            });
+            let val = output::positions_json(&cash, &positions, cfg.lots.len());
             println!("{}", serde_json::to_string_pretty(&val)?);
         }
-        OutputFormat::Csv => {
-            println!("instrument,net_qty,avg_unit_cost,realized_pnl");
-            for p in &positions {
-                println!(
-                    "{},{},{},{}",
-                    csv_escape(&p.instrument.to_string()),
-                    p.net_qty(),
-                    p.avg_unit_cost().map(|d| d.to_string()).unwrap_or_default(),
-                    p.realized_pnl
-                );
-            }
-        }
+        OutputFormat::Csv => print!("{}", output::positions_csv(&positions, &cash)),
         OutputFormat::Human => {
             println!("Paper Cash:");
             for c in &cash {
@@ -1106,9 +1086,9 @@ fn emit_execution_event(
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(event)?),
         OutputFormat::Csv => {
             if include_csv_header {
-                println!("event");
+                println!("{}", output::EVENT_CSV_HEADER);
             }
-            println!("{}", csv_escape(&format!("{event:?}")));
+            println!("{}", output::execution_event_csv_row(event));
         }
         OutputFormat::Human => match event {
             ExecutionEvent::Filled(f) => println!(

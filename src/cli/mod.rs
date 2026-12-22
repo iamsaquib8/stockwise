@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod error;
+mod output;
 pub mod runtime;
 
 use anyhow::{Context, Result};
@@ -320,9 +321,9 @@ pub enum VaultCommand {
     Export {
         /// Symbol to export.
         symbol: String,
-        /// Output format (`csv` or `json`).
-        #[arg(long, default_value = "csv")]
-        format: String,
+        /// File format, `csv` (default) or `json`; `--csv` / `--json` also select it.
+        #[arg(long)]
+        format: Option<String>,
         /// Optional destination path.
         #[arg(long)]
         out: Option<PathBuf>,
