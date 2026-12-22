@@ -27,9 +27,10 @@
 
 use crate::feeds::route_venue;
 use crate::feeds::stream::{
-    BINANCE_WS_URL, COINBASE_WS_URL, QuoteStream, RECONNECT, Sink, StreamEvent,
+    BINANCE_WS_URL, COINBASE_WS_URL, QuoteStream, RECONNECT, Sink, StreamEvent, YAHOO_WS_URL,
 };
 use crate::traits::{MarketFeed, ReconnectPolicy, VenueError};
+use rust_decimal::Decimal;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -47,6 +48,9 @@ const MIN_STALE_AFTER: Duration = Duration::from_secs(10);
 /// Longest [`LiveFeed::settled`] waits for a first answer.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Polling interval while [`QuoteStream`] says a symbol may rest.
+const QUIET_POLL: Duration = Duration::from_secs(15);
+
 /// Settings for [`LiveFeed::start`].
 #[derive(Debug, Clone)]
 pub struct LiveConfig {
@@ -56,6 +60,8 @@ pub struct LiveConfig {
     pub poll_overrides: BTreeMap<InstrumentId, Duration>,
     /// Event channel size.
     pub capacity: usize,
+    /// Yahoo stream endpoint.
+    pub yahoo_url: String,
     /// Binance stream endpoint.
     pub binance_url: String,
     /// Coinbase stream endpoint.
@@ -70,6 +76,7 @@ impl Default for LiveConfig {
             poll_interval: Duration::from_secs(1),
             poll_overrides: BTreeMap::new(),
             capacity: 4096,
+            yahoo_url: YAHOO_WS_URL.to_string(),
             binance_url: BINANCE_WS_URL.to_string(),
             coinbase_url: COINBASE_WS_URL.to_string(),
             reconnect: RECONNECT,
@@ -199,7 +206,7 @@ impl Hub {
 
     /// Record a tick and put it on the channel unless nothing changed. `polled_at` is when
     /// the poll that returned it began; `None` means it was streamed.
-    fn deliver(&self, tick: Tick, venue_time: Option<String>, polled_at: Option<Instant>) {
+    fn deliver(&self, mut tick: Tick, venue_time: Option<String>, polled_at: Option<Instant>) {
         let mut entries = self.lock();
         let Some(entry) = entries.get_mut(&tick.instrument) else {
             return;
@@ -208,7 +215,17 @@ impl Hub {
             return;
         }
         let now = Instant::now();
+        // Yahoo stamps quotes with market time, and its two sources disagree: outside regular
+        // hours a poll returns the last close, and some streamed indices run minutes late.
+        let market_time = route_venue(&tick.instrument) == "yahoo";
+        let outdated = market_time && entry.latest.as_ref().is_some_and(|l| l.ts_ns > tick.ts_ns);
+        // A polled Yahoo size is the day's volume, not a trade.
+        if market_time && polled_at.is_some() {
+            tick.size = Qty::new(Decimal::ZERO);
+        }
         match polled_at {
+            // A rejected message must not discard a poll already in flight.
+            None if outdated => {}
             None => entry.streamed_at = Some(now),
             // A newer streamed quote arrived while this poll was in flight.
             Some(began) if entry.streamed_at.is_some_and(|at| at >= began) => return,
@@ -216,13 +233,20 @@ impl Hub {
         }
         entry.answered_at = Some(now);
         entry.recovered();
+        if outdated {
+            return;
+        }
         entry.latest = Some(tick.clone());
 
-        // Yahoo sends its market time; the crypto feeds stamp ticks on arrival.
-        let market_ts = (route_venue(&tick.instrument) == "yahoo").then_some(tick.ts_ns);
+        // The crypto feeds stamp ticks on arrival, so their time does not make a tick new.
+        let market_ts = market_time.then_some(tick.ts_ns);
         let key = (tick.last, tick.size, tick.bid, tick.ask, market_ts);
         if let Some((sent, sent_time)) = &mut entry.sent
-            && *sent == key
+            // Yahoo repeats a trade without its size when only the day's volume moved.
+            && (*sent == key
+                || market_time
+                    && tick.size.as_decimal().is_zero()
+                    && (sent.0, sent.4) == (key.0, key.4))
             && (venue_time.is_none() || sent_time.is_none() || *sent_time == venue_time)
         {
             if venue_time.is_some() {
@@ -242,6 +266,24 @@ impl Hub {
             // Not marked as sent, so a later identical quote still gets through.
             Err(mpsc::error::TrySendError::Full(_)) => entry.dropped += 1,
         }
+    }
+
+    /// Whether the socket answers for `instrument`: it has a current quote, and for Yahoo one
+    /// no older in market time than what is already known. Locks entries, then the stream.
+    fn streaming(&self, stream: &QuoteStream, instrument: &InstrumentId) -> bool {
+        let entries = self.lock();
+        let newest = entries.get(instrument).and_then(|e| e.latest.as_ref());
+        stream.latest(instrument).is_some_and(|quote| {
+            route_venue(instrument) != "yahoo" || newest.is_none_or(|n| quote.ts_ns >= n.ts_ns)
+        })
+    }
+
+    /// Whether polls of `instrument` can wait [`QUIET_POLL`]. A failing symbol never rests.
+    fn resting(&self, stream: &QuoteStream, instrument: &InstrumentId) -> bool {
+        self.lock().get(instrument).is_some_and(|entry| {
+            let newest = entry.latest.as_ref();
+            entry.error.is_none() && newest.is_some_and(|t| stream.may_rest(instrument, t.ts_ns))
+        })
     }
 
     fn fail(&self, instrument: &InstrumentId, error: VenueError, began: Instant) {
@@ -267,12 +309,18 @@ async fn poll(
     instrument: InstrumentId,
     interval: Duration,
 ) {
+    let mut last_poll: Option<Instant> = None;
     loop {
         let mut wait = interval;
         // The one place that decides between stream and poll: the stream answers only while
-        // its socket is open and the quote is current.
-        if stream.latest(&instrument).is_none() {
+        // its socket is open and its quote is current. A resting symbol still wakes every
+        // interval, so a dropped socket is polled at once.
+        if !hub.streaming(&stream, &instrument)
+            && (last_poll.is_none_or(|at| at.elapsed() >= QUIET_POLL)
+                || !hub.resting(&stream, &instrument))
+        {
             let began = Instant::now();
+            last_poll = Some(began);
             match feed.fetch_quote(&instrument).await {
                 Ok(tick) => hub.deliver(tick, None, Some(began)),
                 Err(err) => {
@@ -331,8 +379,7 @@ impl LiveFeed {
         let ids: Vec<InstrumentId> = unique.iter().map(|(id, _)| id.clone()).collect();
         let stream = Arc::new(QuoteStream::start_sinking(
             &ids,
-            &config.binance_url,
-            &config.coinbase_url,
+            [&config.yahoo_url, &config.binance_url, &config.coinbase_url],
             config.reconnect,
             Some(sink),
         ));
@@ -361,9 +408,18 @@ impl LiveFeed {
     #[must_use]
     pub fn state(&self, instrument: &InstrumentId) -> Option<SymbolState> {
         let interval = self.instruments.iter().find(|(id, _)| id == instrument)?.1;
-        let streaming = self.stream.latest(instrument).is_some();
+        let streaming = self.hub.streaming(&self.stream, instrument);
         let entries = self.hub.lock();
         let entry = entries.get(instrument)?;
+        let resting = entry
+            .latest
+            .as_ref()
+            .is_some_and(|t| self.stream.may_rest(instrument, t.ts_ns));
+        let interval = if resting {
+            interval.max(QUIET_POLL)
+        } else {
+            interval
+        };
         let stale_after = (interval * 3).max(MIN_STALE_AFTER);
         Some(SymbolState {
             instrument: instrument.clone(),
@@ -439,9 +495,9 @@ impl LiveFeed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::now_ts_ns;
     use async_trait::async_trait;
     use futures_util::{SinkExt, StreamExt};
-    use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
     use std::sync::atomic::AtomicU32;
     use stockwise_types::{Bar, SessionState};
@@ -450,12 +506,16 @@ mod tests {
     use tokio_tungstenite::{WebSocketStream, accept_async};
 
     const PRODUCT: &str = "BTC-USD";
+    /// Refuses connections, so no test reaches the real Yahoo.
+    const NO_YAHOO: &str = "ws://127.0.0.1:1";
 
     /// Polled feed whose price is whatever the test last set; `0` makes it fail.
     #[derive(Default)]
     struct Fake {
         price: AtomicU32,
         calls: AtomicU32,
+        /// Added to the call number to make the market time.
+        base_ns: i64,
     }
 
     #[async_trait]
@@ -468,7 +528,7 @@ mod tests {
             let calls = self.calls.fetch_add(1, Ordering::SeqCst);
             match self.price.load(Ordering::SeqCst) {
                 0 => Err(VenueError::Http("down".to_string())),
-                price => Ok(tick(instrument, price, i64::from(calls) + 1)),
+                price => Ok(tick(instrument, price, self.base_ns + i64::from(calls) + 1)),
             }
         }
 
@@ -511,6 +571,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = LiveConfig {
             poll_interval: Duration::ZERO,
+            yahoo_url: NO_YAHOO.to_string(),
             coinbase_url: format!("ws://{}", listener.local_addr().unwrap()),
             reconnect: ReconnectPolicy::new(10, 40, None),
             ..LiveConfig::default()
@@ -626,6 +687,7 @@ mod tests {
         let polled = fake(1);
         let id: InstrumentId = "AAPL".parse().unwrap();
         let config = LiveConfig {
+            yahoo_url: NO_YAHOO.to_string(),
             capacity: 1,
             poll_interval: Duration::ZERO,
             ..LiveConfig::default()
@@ -643,11 +705,108 @@ mod tests {
     async fn state_keeps_updating_without_a_receiver() {
         let polled = fake(1);
         let id: InstrumentId = "AAPL".parse().unwrap();
-        let (feed, events) =
-            LiveFeed::start(std::slice::from_ref(&id), polled, LiveConfig::default());
+        let config = LiveConfig {
+            yahoo_url: NO_YAHOO.to_string(),
+            ..LiveConfig::default()
+        };
+        let (feed, events) = LiveFeed::start(std::slice::from_ref(&id), polled, config);
         drop(events);
         feed.settled().await;
         until(|| feed.latest(&id).unwrap().ts_ns > 1).await;
         assert_eq!(feed.state(&id).unwrap().dropped, 0);
+    }
+
+    // Recorded from the live feed: AAPL 343.46, dated 1_797_949_089 s.
+    const YAHOO_AAPL: &str = r#"{"type":"pricing","message":"CgRBQVBMFeG6q0MY0JPv4dNoKgNOTVMwCDgARSIR2T5lAJm5P9gBBPUCAJm5P/0CIhHZPg=="}"#;
+
+    #[tokio::test]
+    async fn a_streamed_share_is_not_polled_again_or_overwritten_by_an_older_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = LiveConfig {
+            poll_interval: Duration::ZERO,
+            yahoo_url: format!("ws://{}", listener.local_addr().unwrap()),
+            reconnect: ReconnectPolicy::new(10_000, 10_000, None),
+            ..LiveConfig::default()
+        };
+        // Polls carry ancient market times, like a last close before the open.
+        let polled = fake(342);
+        let id: InstrumentId = "AAPL".parse().unwrap();
+        let (feed, mut events) = LiveFeed::start(std::slice::from_ref(&id), polled.clone(), config);
+        assert_eq!(next(&mut events).await.last.as_decimal(), dec!(342));
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(tcp).await.unwrap();
+        ws.next().await.unwrap().unwrap();
+
+        ws.send(Message::text(YAHOO_AAPL)).await.unwrap();
+        assert_eq!(next(&mut events).await.last.as_decimal(), dec!(343.46));
+        let calls = polled.calls.load(Ordering::SeqCst);
+        tokio::time::sleep(MIN_POLL_INTERVAL * 3).await;
+        assert_eq!(
+            polled.calls.load(Ordering::SeqCst),
+            calls,
+            "quiet share polled"
+        );
+        assert_eq!(feed.state(&id).unwrap().status, SymbolStatus::Streaming);
+
+        // The socket drops: polling is back within an interval, and the old close it returns
+        // does not replace the newer streamed price.
+        drop(ws);
+        until(|| polled.calls.load(Ordering::SeqCst) >= calls + 2).await;
+        assert_eq!(feed.latest(&id).unwrap().last.as_decimal(), dec!(343.46));
+        assert!(events.try_recv().is_err());
+        assert_eq!(feed.state(&id).unwrap().status, SymbolStatus::Polling);
+    }
+
+    // The recorded AAPL message (343.46), renamed to the index.
+    const YAHOO_GSPC_OLD: &str = r#"{"type":"pricing","message":"CgVeR1NQQxXhuqtDGNCT7+HTaCoDTk1TMAg4AEUiEdk+ZQCZuT/YAQT1AgCZuT/9AiIR2T4="}"#;
+
+    #[tokio::test]
+    async fn a_stream_quote_older_than_the_poll_does_not_stop_polling() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = LiveConfig {
+            poll_interval: Duration::ZERO,
+            yahoo_url: format!("ws://{}", listener.local_addr().unwrap()),
+            ..LiveConfig::default()
+        };
+        // Polls are newer than the streamed message, as when an index stream lags.
+        let polled = Arc::new(Fake {
+            price: AtomicU32::new(342),
+            base_ns: now_ts_ns(),
+            ..Fake::default()
+        });
+        let ahead: InstrumentId = "^GSPC".parse().unwrap();
+        let (feed, mut events) =
+            LiveFeed::start(std::slice::from_ref(&ahead), polled.clone(), config);
+        let first = next(&mut events).await;
+        assert_eq!(first.size.as_decimal(), Decimal::ZERO, "day volume as size");
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(tcp).await.unwrap();
+        ws.next().await.unwrap().unwrap();
+        ws.send(Message::text(YAHOO_GSPC_OLD)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let calls = polled.calls.load(Ordering::SeqCst);
+        until(|| polled.calls.load(Ordering::SeqCst) >= calls + 2).await;
+        let state = feed.state(&ahead).unwrap();
+        assert_eq!((state.status, state.streamed), (SymbolStatus::Polling, 0));
+        assert_eq!(state.latest.unwrap().last.as_decimal(), dec!(342));
+    }
+
+    #[tokio::test]
+    async fn a_symbol_the_stream_never_sends_is_still_answered_by_polling() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = LiveConfig {
+            poll_interval: Duration::ZERO,
+            yahoo_url: format!("ws://{}", listener.local_addr().unwrap()),
+            ..LiveConfig::default()
+        };
+        let polled = fake(0);
+        let id: InstrumentId = "NOSUCH".parse().unwrap();
+        let (feed, _events) = LiveFeed::start(std::slice::from_ref(&id), polled.clone(), config);
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(tcp).await.unwrap();
+        ws.next().await.unwrap().unwrap();
+        until(|| feed.state(&id).unwrap().error.is_some()).await;
+        let calls = polled.calls.load(Ordering::SeqCst);
+        until(|| polled.calls.load(Ordering::SeqCst) >= calls + 2).await;
     }
 }

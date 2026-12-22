@@ -6,6 +6,7 @@ pub mod live;
 pub mod router;
 pub mod stream;
 pub mod yahoo;
+mod yahoo_stream;
 
 pub use binance::BinanceFeed;
 pub use coinbase::CoinbaseFeed;
