@@ -480,10 +480,15 @@ impl SimBroker {
             }),
             FillTiming::SameClose => None,
         };
+        let mut first_day = None;
         let keep = match seen {
             // Closing prices fill one-shot orders at once or not at all.
             None => self.timing == FillTiming::NextOpen || !one_shot,
             Some(mut seen) => {
+                // This quote is a price the order could have had, so its day counts, unless the
+                // quote is left over from an earlier day.
+                let quoted = utc_day_index(first_price_ts_ns(&seen));
+                first_day = (quoted == utc_day_index(now_ns)).then_some(quoted);
                 let (order_type, side) = (order.order_type, order.side);
                 let matched = match_now(
                     order_type,
@@ -526,7 +531,10 @@ impl SimBroker {
                 client_order_id: id,
                 venue_order_id: waiting.venue_order_id.clone(),
             });
-            self.waiting.push(waiting);
+            self.waiting.push(WaitingOrder {
+                first_day,
+                ..waiting
+            });
         } else {
             out.push(ExecutionEvent::Cancelled {
                 client_order_id: id,

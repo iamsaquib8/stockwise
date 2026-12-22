@@ -644,3 +644,21 @@ fn fills_are_dated_on_the_day_the_bar_traded() {
         ]
     );
 }
+
+#[test]
+fn a_day_order_decided_on_a_quote_ends_with_the_day_of_that_quote() {
+    let buy = |id| order(id, Buy, 1, limit(dec!(90)), Day);
+    let events = [
+        tick("A", HOUR, 100, 100, 100),
+        tick("A", DAY_NS, 85, 85, 85),
+    ];
+    let (_, script) = replay(&cfg(NextOpen), &events, vec![(0, buy("day"))]);
+    assert_eq!(short(&script.execs), ["accepted day", "cancelled day"]);
+
+    // A quote left over from Friday, seen on Saturday, does not use up Monday.
+    let mut b = broker(0, limits(), false);
+    b.on_market(&tick("A", DAY_NS, 100, 100, 100), 2 * DAY_NS);
+    b.submit(&buy("weekend"), 2 * DAY_NS).unwrap();
+    let out = b.on_market(&tick("A", 4 * DAY_NS, 85, 85, 85), 4 * DAY_NS);
+    assert_eq!(short(&out), ["filled weekend@85"]);
+}

@@ -659,6 +659,14 @@ impl PaperBackplane {
             if must_fill && waits && matches!(intent, OrderIntent::Submit { .. }) {
                 return Err(intraday_would_wait(reference_price));
             }
+            // The caller's price has no date: at a weekend it is Friday's. Do not count its day.
+            if matches!(intent, OrderIntent::Submit { .. }) {
+                for w in &mut sim.waiting {
+                    if w.order.client_order_id == client_order_id {
+                        w.first_day = None;
+                    }
+                }
+            }
             Ok(events)
         })?;
         // One price without depth gives one answer: filled, waiting, cancelled or refused.
