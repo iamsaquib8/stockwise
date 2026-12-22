@@ -181,7 +181,7 @@ fn purposes_become_exact_ratios() {
         "FV SPLT FRM RS 100 TO RS 1",
         "RIGHTS 1:15 @ PRE RS 1247",
         "MERGER/DEMERGER",
-        "FVSPLT FROM RS 10 TO RS 2.5",
+        "FVSPLT FROM RS 10 TO RS 2.4",
     ] {
         assert_eq!(effects(text), vec![ActionEffect::Unknown(text.into())]);
     }
