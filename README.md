@@ -30,7 +30,7 @@ The desk (`stockwise --config lots.toml -w AAPL,MSFT,...`, where `lots.toml` lis
  1-4 Tabs  Tab Group  j/k Move  s Sort  o Order  ! Halt  r Refresh  q Quit
 ```
 
-A backtest, next to simply holding the share and the index (`stockwise backtest sma-cross --symbols AAPL --size 25%`). This strategy lost to both:
+A backtest, next to simply holding the share and the index (`stockwise backtest sma-cross --symbols AAPL --size 25%`). This strategy lost to both (chart and note left out):
 
 ```text
 Backtest: sma-cross on AAPL (1253 bars)
@@ -56,7 +56,7 @@ These are real runs from 22 December 2026. Your numbers will differ.
 
 ## Install
 
-StockWise 0.9 is not released yet. Build it from source with Rust 1.97 or newer:
+Build from source with Rust 1.97 or newer:
 
 ```bash
 git clone https://github.com/iamsaquib8/stockwise
@@ -70,7 +70,7 @@ The install script installs the latest release:
 curl -fsSL https://raw.githubusercontent.com/iamsaquib8/stockwise/main/install.sh | sh
 ```
 
-Until 0.9 ships, the latest release is 0.8.2, the older finance app, not the one described here.
+StockWise 0.9 is not released yet: the latest release, 0.8.2, is the older finance app, not the one described here.
 
 ## Try it
 
