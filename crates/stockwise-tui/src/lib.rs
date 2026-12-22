@@ -2,6 +2,7 @@
 
 pub mod app;
 mod feeds;
+mod fit;
 pub mod runner;
 mod status;
 pub mod totals;
