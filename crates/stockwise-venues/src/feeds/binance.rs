@@ -54,12 +54,17 @@ pub fn map_interval(resolution: &str) -> Result<&'static str, VenueError> {
     }
 }
 
+/// REST field names, with the one-letter WebSocket `bookTicker` names as aliases.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BookTickerResponse {
+    #[serde(alias = "b")]
     bid_price: String,
+    #[serde(alias = "B")]
     bid_qty: String,
+    #[serde(alias = "a")]
     ask_price: String,
+    #[serde(alias = "A")]
     ask_qty: String,
 }
 

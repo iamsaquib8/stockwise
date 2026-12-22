@@ -27,6 +27,7 @@ use stockwise_types::{
     Price, Qty, Side, TimeInForce,
 };
 use stockwise_vault::{SegmentKind, SegmentMeta, Vault, VerifyResult};
+use stockwise_venues::feeds::QuoteStream;
 use stockwise_venues::{
     ExecutionVenue, KeylessRouter, MarketFeed, OsKeyring, SecretBackend, build_venue_catalog,
     open_execution_venue, route_venue, venue_account_key,
@@ -236,13 +237,32 @@ pub async fn run_watch(
     let router = KeylessRouter::new().context("failed to initialize keyless feed router")?;
     let interval = Duration::from_millis(cfg.refresh_ms.max(250));
 
+    let sockets = stream.then(|| QuoteStream::start(&ids));
+    let streamed = |id: &InstrumentId| sockets.as_ref().and_then(|s| s.latest(id));
+
     let mut first_csv_batch = true;
     loop {
-        let mut rows = Vec::with_capacity(ids.len());
-        let mut errors = Vec::new();
-        let mut first_error = None;
+        let mut polled = Vec::with_capacity(ids.len());
         for id in &ids {
-            match router.fetch_quote(id).await {
+            polled.push(match streamed(id) {
+                Some(_) => None,
+                None => Some(router.fetch_quote(id).await),
+            });
+        }
+        let mut rows = Vec::with_capacity(ids.len());
+        let mut errors = sockets
+            .as_ref()
+            .map(QuoteStream::take_warnings)
+            .unwrap_or_default();
+        let mut first_error = None;
+        for (id, polled) in ids.iter().zip(polled) {
+            // Read streamed quotes again here: polling the other symbols can take seconds.
+            let quote = match (streamed(id), polled) {
+                (Some(tick), _) => Ok(tick),
+                (None, Some(result)) => result,
+                (None, None) => router.fetch_quote(id).await,
+            };
+            match quote {
                 Ok(tick) => {
                     let spread = tick.spread().map(|d| d.to_string());
                     rows.push(QuoteRow {

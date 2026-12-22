@@ -50,11 +50,15 @@ pub fn map_granularity(resolution: &str) -> Result<u32, VenueError> {
     }
 }
 
+/// REST field names, with the WebSocket `ticker` names as aliases.
 #[derive(Deserialize)]
 struct TickerResponse {
+    #[serde(alias = "best_bid")]
     bid: String,
+    #[serde(alias = "best_ask")]
     ask: String,
     price: String,
+    #[serde(alias = "last_size")]
     size: String,
 }
 
