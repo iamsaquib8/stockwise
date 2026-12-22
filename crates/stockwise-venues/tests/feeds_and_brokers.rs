@@ -1003,6 +1003,40 @@ fn all_indian_brokers_reject_fractional_quantities_and_yahoo_normalizes_indices(
     );
 }
 
+#[test]
+fn crypto_pairs_are_never_booked_in_another_pairs_currency() {
+    for (raw, wrong) in [
+        ("COINBASE:BTC-GBP", Currency::USD),
+        ("COINBASE:BTCEUR", Currency::USD),
+        ("BTC-EUR", Currency::USD),
+        ("ETH-BTC", Currency::USD),
+        ("BINANCE:ETHBTC", Currency::USDT),
+        ("BINANCE:BTC-EUR", Currency::USDT),
+    ] {
+        let id: InstrumentId = raw.parse().unwrap();
+        assert!(
+            !quote_currency_known(&id) || id.infer_currency(Currency::USD) != wrong,
+            "{raw} would be booked in {}",
+            wrong.code()
+        );
+    }
+    for (raw, want) in [
+        ("BINANCE:BNB-USD", Currency::USDT),
+        ("BINANCE:BTCUSDT", Currency::USDT),
+        ("COINBASE:BTCUSD", Currency::USD),
+        ("COINBASE:ETH-USDT", Currency::USDT),
+        ("ETH-USD", Currency::USD),
+        ("BRK-B", Currency::USD),
+        ("BAC-PL", Currency::USD),
+        ("NSE:BAJAJ-AUTO", Currency::INR),
+        ("BAJAJ-AUTO.NS", Currency::INR),
+    ] {
+        let id: InstrumentId = raw.parse().unwrap();
+        assert!(quote_currency_known(&id), "{raw}");
+        assert_eq!(id.infer_currency(Currency::USD), want, "{raw}");
+    }
+}
+
 #[tokio::test]
 async fn router_refuses_unknown_exchange_prefixes_before_any_request() {
     let dead = "http://127.0.0.1:1";

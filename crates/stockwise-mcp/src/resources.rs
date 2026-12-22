@@ -28,7 +28,7 @@ pub(crate) fn read(ctx: &McpContext, uri: &str) -> Result<ReadResourceResult, Er
     let value = match uri {
         RISK_URI => json!({
             "limits": ctx.risk_limits,
-            "allow_short": ctx.allow_short,
+            "backtest_allow_short": ctx.allow_short,
             "disclaimer": DISCLAIMER,
         }),
         POSITIONS_URI => positions(ctx).map_err(|e| ErrorData::internal_error(e, None))?,

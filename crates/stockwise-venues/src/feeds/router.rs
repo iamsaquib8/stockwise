@@ -1,7 +1,7 @@
 //! Automatic keyless feed router across Binance, Coinbase, and Yahoo Finance.
 
 use crate::feeds::yahoo::{EXCHANGE_SUFFIXES, exchange_suffix};
-use crate::feeds::{BinanceFeed, CoinbaseFeed, YahooFeed};
+use crate::feeds::{BinanceFeed, CoinbaseFeed, YahooFeed, binance, coinbase};
 use crate::traits::{MarketFeed, VenueError};
 use async_trait::async_trait;
 use rust_decimal::Decimal;
@@ -70,7 +70,26 @@ pub fn quote_currency_known(instrument: &InstrumentId) -> bool {
         })
         // Yahoo currencies and futures: `EURUSD=X`, `GC=F`.
         || instrument.symbol().contains('=');
-    venue_known && !foreign_ticker
+    venue_known
+        && !foreign_ticker
+        && (instrument.is_indian_market() || pair_quote_known(instrument))
+}
+
+/// `infer_currency` books every Binance pair in USDT and other crypto pairs in USD or USDT,
+/// so a pair quoted in anything else (`COINBASE:BTC-GBP`, `ETH-BTC`) is not known.
+fn pair_quote_known(instrument: &InstrumentId) -> bool {
+    match instrument.venue() {
+        "BINANCE" => binance::normalize_symbol(instrument).ends_with("USDT"),
+        "COINBASE" => {
+            let product = coinbase::normalize_product_id(instrument);
+            product.ends_with("-USD") || product.ends_with("-USDT")
+        }
+        // Shorter tails are US share classes: `BRK-B`, `BAC-PL`.
+        _ => instrument
+            .symbol()
+            .rsplit_once(['-', '/'])
+            .is_none_or(|(_, quote)| quote.len() < 3 || matches!(quote, "USD" | "USDT")),
+    }
 }
 
 /// Refuse to book an order whose quote currency is unknown, unless it only reduces a
@@ -94,7 +113,7 @@ pub fn ensure_bookable(
         return Ok(());
     }
     Err(VenueError::Unsupported(format!(
-        "quote currency of `{instrument}` is not known, so it cannot be booked; orders work for US, NSE, BSE, Binance and Coinbase listings (an existing position can still be closed)"
+        "quote currency of `{instrument}` is not known, so it cannot be booked; orders work for US, NSE and BSE listings and for crypto pairs in USD or USDT (an existing position can still be closed)"
     )))
 }
 
