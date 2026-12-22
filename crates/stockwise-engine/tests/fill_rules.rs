@@ -917,11 +917,36 @@ fn numbers_too_large_for_the_ledger_are_refused_without_a_panic() {
         b.submit(&intent, 1)
     };
     assert_eq!(short(&buy("one").unwrap()), ["accepted one"]);
-    for id in ["two", "three"] {
-        let sent = buy(id).map(|events| short(&events));
-        match sent {
-            Ok(out) => assert!(out[0].contains("overflow") || id == "two", "{out:?}"),
-            Err(e) => assert!(matches!(e, EngineError::Overflow(_)), "{e}"),
-        }
+    let out = short(&buy("two").unwrap());
+    assert!(
+        out[0].starts_with("rejected two") && out[0].contains("overflow"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn filling_at_the_close_checks_the_order_limit_at_the_price_with_slippage() {
+    let events = [daily("A", 1, [100, 100, 100, 100])];
+    let mut c = cfg(SameClose);
+    c.risk_limits.max_order_notional = dec!(10000);
+    c.cost_model = CostModel {
+        slippage_bps: dec!(100),
+        ..CostModel::none()
+    };
+    // At the close both are worth 10,000 or less; with slippage 100 units cost 10,100.
+    for order_type in [stop(dec!(90)), Market] {
+        let orders = vec![
+            (0, order("over", Buy, 100, order_type, Ioc)),
+            (0, order("under", Buy, 99, order_type, Ioc)),
+        ];
+        let (r, script) = replay(&c, &events, orders);
+        assert_eq!(
+            short(&script.execs),
+            [
+                "rejected over: order notional 10100.00 exceeds limit 10000",
+                "filled under@101"
+            ]
+        );
+        assert_eq!(r.fills.len(), 1);
     }
 }
