@@ -1,12 +1,13 @@
 //! Pure `ratatui` rendering for the StockWise live terminal trading desk.
 
 use crate::app::{DeskState, DeskTab, OrderTicket, WatchRow};
+use crate::totals::Total;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use stockwise_engine::{EmaState, RsiState, SmaState};
-use stockwise_types::{Bar, BookLevel, Currency, OrderBookL2, Side};
+use stockwise_types::{Bar, BookLevel, OrderBookL2, Price, Side};
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
@@ -139,52 +140,45 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect) {
 }
 
 fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(0)])
-        .split(area);
-
     let group_name = state
         .active_group_state()
         .map_or("None", |g| g.name.as_str());
     let rows = state.sorted_rows();
-    let total_val = state.total_positions_value();
-    let total_upnl = state.total_unrealized_pnl();
 
-    let mut summary_spans = vec![
+    let mut first = vec![
         Span::styled(" Group: ", Style::default().fg(TEXT_MUTED)),
         Span::styled(
-            format!("{group_name} "),
+            group_name,
             Style::default()
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled("│ Sort: ", Style::default().fg(TEXT_MUTED)),
+        Span::styled(" │ Sort: ", Style::default().fg(TEXT_MUTED)),
         Span::styled(state.sort.label(), Style::default().fg(ACCENT)),
         Span::styled(
-            format!(" │ Syms: {} │ Val: ", rows.len()),
+            format!(" │ {} symbols", rows.len()),
             Style::default().fg(TEXT_MUTED),
         ),
-        Span::styled(
-            fmt_decimal_compact(total_val, state.currency.minor_scale()),
-            Style::default().fg(Color::White),
-        ),
-        Span::styled(" │ U.PnL: ", Style::default().fg(TEXT_MUTED)),
-        Span::styled(
-            fmt_signed_decimal(total_upnl, state.currency.minor_scale()),
-            pnl_style(total_upnl),
-        ),
     ];
-
     if state.kill_switch_armed {
-        summary_spans.push(Span::styled(" │ ", Style::default().fg(BORDER_MUTED)));
-        summary_spans.push(Span::styled(
+        first.push(Span::styled(" │ ", Style::default().fg(BORDER_MUTED)));
+        first.push(Span::styled(
             "KILL-SWITCH ARMED (HALTED)",
             Style::default().fg(DOWN).add_modifier(Modifier::BOLD),
         ));
     }
+    let mut lines = vec![Line::from(first)];
+    lines.extend(total_lines(state));
 
-    let summary = Paragraph::new(Line::from(summary_spans)).block(
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(lines.len() as u16 + 2),
+            Constraint::Min(5),
+        ])
+        .split(area);
+
+    let summary = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(if state.kill_switch_armed {
@@ -196,38 +190,48 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     );
     frame.render_widget(summary, chunks[0]);
 
-    let header = Row::new([
-        Cell::from("SYMBOL"),
-        Cell::from("VENUE"),
-        Cell::from("LAST"),
-        Cell::from("BID"),
-        Cell::from("ASK"),
-        Cell::from("SPREAD"),
-        Cell::from("CHG%"),
-        Cell::from("QTY"),
-        Cell::from("AVG"),
-        Cell::from("U.PNL"),
-    ])
-    .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
-    .bottom_margin(0);
-
-    let table_rows: Vec<Row<'_>> = rows
-        .iter()
-        .map(|row| watch_row_to_table_row(row, state.currency))
-        .collect();
-
-    let widths = [
-        Constraint::Min(9),
-        Constraint::Length(8),
-        Constraint::Min(8),
-        Constraint::Min(7),
-        Constraint::Min(7),
-        Constraint::Min(6),
-        Constraint::Length(7),
-        Constraint::Min(6),
-        Constraint::Min(7),
-        Constraint::Min(8),
+    // Bid, ask, spread and average cost need a wide screen; clipped numbers would mislead.
+    let wide = area.width >= 116;
+    let mut columns = vec![
+        ("SYMBOL", 11, false),
+        ("LAST", 10, true),
+        ("CCY", 4, false),
+        ("CHG%", 7, true),
     ];
+    if wide {
+        columns.extend([("BID", 9, true), ("ASK", 9, true), ("SPREAD", 7, true)]);
+    }
+    columns.push(("QTY", 7, true));
+    if wide {
+        columns.push(("AVG", 9, true));
+    }
+    columns.extend([("VALUE", 11, true), ("U.PNL", 10, true)]);
+
+    let align = |right| {
+        if right {
+            Alignment::Right
+        } else {
+            Alignment::Left
+        }
+    };
+    let header = Row::new(
+        columns
+            .iter()
+            .map(|(name, _, right)| Cell::from(Line::from(*name).alignment(align(*right)))),
+    )
+    .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+
+    let table_rows = rows.iter().map(|row| {
+        Row::new(columns.iter().map(|(name, width, right)| {
+            let (text, style) = watch_cell(row, name, *width);
+            Cell::from(Line::from(text).alignment(align(*right))).style(style)
+        }))
+    });
+    let table_rows: Vec<Row<'_>> = table_rows.collect();
+    let widths = columns.iter().map(|(name, width, _)| match *name {
+        "SYMBOL" => Constraint::Min(*width),
+        _ => Constraint::Length(*width),
+    });
 
     let title = if rows.is_empty() {
         " Watchlist (no symbols: add some with --watch or in stockwise.toml) ".to_string()
@@ -259,72 +263,142 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     frame.render_stateful_widget(table, chunks[1], &mut table_state);
 }
 
-fn watch_row_to_table_row<'a>(row: &'a WatchRow, currency: Currency) -> Row<'a> {
-    let chg_text = row.change_pct.map_or_else(|| "—".into(), fmt_pct);
-    let chg_style = row
-        .change_pct
-        .map_or_else(|| Style::default().fg(TEXT_MUTED), pnl_style);
-
-    let qty_text = if row.qty.is_zero() {
-        "—".into()
-    } else {
-        fmt_qty(row.qty)
+/// One line per currency held, then everything in the configured currency if that is possible.
+fn total_lines(state: &DeskState) -> Vec<Line<'static>> {
+    let totals = state.totals();
+    let amounts = |total: &Total, mark: &str| {
+        let scale = total.currency.minor_scale().min(2);
+        vec![
+            Span::styled(
+                format!(
+                    " {mark}{} {}",
+                    total.currency,
+                    fmt_decimal_compact(total.value, scale)
+                ),
+                Style::default().fg(Color::White),
+            ),
+            Span::styled("  P&L ", Style::default().fg(TEXT_MUTED)),
+            Span::styled(fmt_signed_decimal(total.pnl, scale), pnl_style(total.pnl)),
+        ]
     };
-    let qty_style = if row.qty > Decimal::ZERO {
-        Style::default().fg(UP)
-    } else if row.qty < Decimal::ZERO {
-        Style::default().fg(DOWN)
-    } else {
-        Style::default().fg(TEXT_MUTED)
+    let mut lines: Vec<Line<'static>> = totals
+        .by_currency
+        .iter()
+        .map(|total| Line::from(amounts(total, "")))
+        .collect();
+    let foreign = |t: &Total| t.currency != state.currency;
+    match &totals.converted {
+        Some((total, source)) => {
+            let mut spans = amounts(total, "All ≈ ");
+            spans.push(Span::styled(
+                format!("  ({source})"),
+                Style::default().fg(TEXT_MUTED),
+            ));
+            lines.push(Line::from(spans));
+        }
+        None if totals.by_currency.iter().any(foreign) => lines.push(Line::styled(
+            format!(
+                " No total in {}: waiting for a current exchange rate",
+                state.currency
+            ),
+            Style::default().fg(TEXT_MUTED),
+        )),
+        None => {}
+    }
+    if totals.left_out > 0 {
+        lines.push(Line::styled(
+            format!(
+                " Without {} holding(s) with no price or no known currency",
+                totals.left_out
+            ),
+            Style::default().fg(WARN),
+        ));
+    }
+    lines
+}
+
+/// Text and style of `row` in the column called `name`, `width` cells wide.
+fn watch_cell(row: &WatchRow, name: &str, width: u16) -> (String, Style) {
+    let muted = Style::default().fg(TEXT_MUTED);
+    let dash = || ("—".to_string(), muted);
+    let price = |price: Option<Price>, style| {
+        price.map_or_else(dash, |p| (fmt_price(p.as_decimal()), style))
     };
-
-    let upnl_text = row.unrealized_pnl.map_or_else(
-        || "—".into(),
-        |v| fmt_signed_decimal(v, currency.minor_scale()),
-    );
-    let upnl_style = row
-        .unrealized_pnl
-        .map_or_else(|| Style::default().fg(TEXT_MUTED), pnl_style);
-
-    let sym_text = if row.error.is_some() {
-        format!("!{}", row.instrument.symbol())
-    } else {
-        row.instrument.symbol().to_string()
+    let width = usize::from(width);
+    let amount = |value: Option<Decimal>, signed: bool| {
+        value.map_or_else(dash, |v| {
+            let style = if signed {
+                pnl_style(v)
+            } else {
+                Style::default().fg(Color::White)
+            };
+            (fmt_amount(v, signed, width), style)
+        })
     };
+    match name {
+        "SYMBOL" if row.error.is_some() => (
+            format!("!{}", row.instrument.symbol()),
+            Style::default().fg(WARN),
+        ),
+        "SYMBOL" => (
+            row.instrument.symbol().to_string(),
+            Style::default().fg(Color::White),
+        ),
+        "LAST" => match row.last {
+            None if row.error.is_some() => ("no quote".into(), muted),
+            None => ("loading".into(), muted),
+            last => price(last, Style::default()),
+        },
+        "CCY" => (row.currency.map_or("?".into(), |c| c.to_string()), muted),
+        "CHG%" => row
+            .change_pct
+            .map_or_else(dash, |v| (fmt_pct(v), pnl_style(v))),
+        "BID" => price(row.bid, Style::default().fg(UP)),
+        "ASK" => price(row.ask, Style::default().fg(DOWN)),
+        "SPREAD" => row.spread.map_or_else(dash, |v| (fmt_price(v), muted)),
+        "QTY" if row.held => {
+            let text = fmt_qty(row.qty);
+            let fits = text.chars().count() <= width;
+            (
+                if fits {
+                    text
+                } else {
+                    fmt_amount(row.qty, false, width)
+                },
+                pnl_style(row.qty),
+            )
+        }
+        "AVG" => price(row.avg_cost, muted),
+        "VALUE" => amount(row.market_value, false),
+        "U.PNL" => amount(row.unrealized_pnl, true),
+        _ => dash(),
+    }
+}
 
-    Row::new([
-        Cell::from(sym_text).style(Style::default().fg(if row.error.is_some() {
-            WARN
-        } else {
-            Color::White
-        })),
-        Cell::from(row.venue.as_str()).style(Style::default().fg(TEXT_MUTED)),
-        Cell::from(match row.last {
-            Some(p) => fmt_price(p.as_decimal()),
-            None if row.error.is_some() => "no quote".into(),
-            None => "loading".into(),
-        }),
-        Cell::from(
-            row.bid
-                .map_or_else(|| "—".into(), |p| fmt_price(p.as_decimal())),
-        )
-        .style(Style::default().fg(UP)),
-        Cell::from(
-            row.ask
-                .map_or_else(|| "—".into(), |p| fmt_price(p.as_decimal())),
-        )
-        .style(Style::default().fg(DOWN)),
-        Cell::from(row.spread.map_or_else(|| "—".into(), fmt_price))
-            .style(Style::default().fg(TEXT_MUTED)),
-        Cell::from(chg_text).style(chg_style),
-        Cell::from(qty_text).style(qty_style),
-        Cell::from(
-            row.avg_cost
-                .map_or_else(|| "—".into(), |p| fmt_price(p.as_decimal())),
-        )
-        .style(Style::default().fg(TEXT_MUTED)),
-        Cell::from(upnl_text).style(upnl_style),
-    ])
+/// An amount that always fits `width`: fewer decimals first, then thousands, millions, ...
+fn fmt_amount(val: Decimal, signed: bool, width: usize) -> String {
+    let plus = if signed && val > Decimal::ZERO {
+        "+"
+    } else {
+        ""
+    };
+    let whole = [(2, 0_u32, ""), (0, 0, "")];
+    let scaled = [
+        (2, 3, "K"),
+        (2, 6, "M"),
+        (2, 9, "B"),
+        (2, 12, "T"),
+        (0, 12, "T"),
+    ];
+    let mut text = String::new();
+    for (dp, power, unit) in whole.into_iter().chain(scaled) {
+        let shown = val / Decimal::from(10_i64.pow(power));
+        text = format!("{plus}{:.*}{unit}", dp, shown.round_dp(dp as u32));
+        if text.chars().count() <= width {
+            break;
+        }
+    }
+    text
 }
 
 fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {

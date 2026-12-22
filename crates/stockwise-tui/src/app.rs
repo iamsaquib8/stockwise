@@ -1,9 +1,10 @@
 //! Pure application state, sorting, exact `Decimal` P&L helpers, and key handling for the TUI desk.
 
+use crate::totals::{FxRates, Totals, comparable_values};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BTreeMap;
 use std::str::FromStr;
 use stockwise_types::{
@@ -116,6 +117,8 @@ pub struct WatchRow {
     pub prev_close: Option<Price>,
     /// Percentage change versus `prev_close` (`((last - prev_close) / prev_close) * 100`).
     pub change_pct: Option<Decimal>,
+    /// Whether anything is held, even when long and short lots cancel out.
+    pub held: bool,
     /// Signed net open position quantity (`> 0` long, `< 0` short, `0` flat).
     pub qty: Decimal,
     /// Quantity-weighted average entry cost per unit, if a position is open.
@@ -144,6 +147,7 @@ impl WatchRow {
             spread: None,
             prev_close: None,
             change_pct: None,
+            held: false,
             qty: Decimal::ZERO,
             avg_cost: None,
             market_value: None,
@@ -198,6 +202,7 @@ impl WatchRow {
     /// Take quantity, cost, value and P&L from what is held of this instrument.
     pub fn apply_position(&mut self, held: Option<&Position>) {
         let held = held.filter(|pos| !pos.lots.is_empty());
+        self.held = held.is_some();
         self.qty = held.map_or(Decimal::ZERO, Position::net_qty);
         self.avg_cost = held
             .and_then(Position::avg_unit_cost)
@@ -205,7 +210,8 @@ impl WatchRow {
         let marked = held.zip(self.last);
         self.market_value = marked.and_then(|(pos, mark)| pos.checked_market_value(mark).ok());
         self.unrealized_pnl = marked.and_then(|(pos, mark)| pos.checked_unrealized_pnl(mark).ok());
-        if let Some(pos) = held {
+        // A position in a listing of unknown currency was booked in the fallback one.
+        if let Some(pos) = held.filter(|_| quote_currency_known(&self.instrument)) {
             self.currency = Some(pos.currency);
         }
     }
@@ -388,6 +394,10 @@ pub struct DeskState {
     pub recent_fills: Vec<Fill>,
     /// Active modal order ticket, if opened.
     pub order_ticket: Option<OrderTicket>,
+    /// Exchange rates for the converted total.
+    pub fx: FxRates,
+    /// Wall-clock time of this frame, from which ages are measured.
+    pub now_ns: i64,
     /// Signal for the runner event loop to exit cleanly.
     pub should_quit: bool,
 }
@@ -414,6 +424,8 @@ impl DeskState {
             declared_positions: Vec::new(),
             recent_fills: Vec::new(),
             order_ticket: None,
+            fx: FxRates::default(),
+            now_ns: 0,
             should_quit: false,
         }
     }
@@ -436,13 +448,17 @@ impl DeskState {
                 cmp_opt_desc(a.change_pct, b.change_pct)
                     .then_with(|| a.instrument.cmp(&b.instrument))
             }),
-            SortOrder::Value => rows.sort_by(|a, b| {
-                cmp_opt_desc(
-                    a.market_value.map(|v| v.abs()),
-                    b.market_value.map(|v| v.abs()),
-                )
-                .then_with(|| a.instrument.cmp(&b.instrument))
-            }),
+            SortOrder::Value => {
+                let sizes = comparable_values(&rows, &self.fx, self.currency, self.now_ns);
+                rows.sort_by_cached_key(|row| {
+                    let size = sizes.get(&row.instrument);
+                    (
+                        size.is_none(),
+                        size.map(|(currency, value)| (*currency, Reverse(*value))),
+                        row.instrument.clone(),
+                    )
+                });
+            }
             SortOrder::Alpha => rows.sort_by(|a, b| {
                 a.instrument
                     .symbol()
@@ -472,30 +488,18 @@ impl DeskState {
             })
     }
 
-    /// Sum of signed mark-to-market values across rows in the active group.
+    /// Value and unrealized P&L of the active group, by currency.
     #[must_use]
-    pub fn total_positions_value(&self) -> Decimal {
-        let Some(group) = self.active_group_state() else {
-            return Decimal::ZERO;
-        };
-        group
-            .rows
-            .iter()
-            .filter_map(|r| r.market_value)
-            .fold(Decimal::ZERO, |acc, v| acc + v)
+    pub fn totals(&self) -> Totals {
+        let rows = self.active_group_state().map_or(&[][..], |g| &g.rows);
+        Totals::of(rows, &self.fx, self.currency, self.now_ns)
     }
 
-    /// Sum of unrealized P&L across rows in the active group.
+    /// Exchange-rate quotes that the active group's totals need.
     #[must_use]
-    pub fn total_unrealized_pnl(&self) -> Decimal {
-        let Some(group) = self.active_group_state() else {
-            return Decimal::ZERO;
-        };
-        group
-            .rows
-            .iter()
-            .filter_map(|r| r.unrealized_pnl)
-            .fold(Decimal::ZERO, |acc, v| acc + v)
+    pub fn needed_rates(&self) -> Vec<InstrumentId> {
+        let rows = self.active_group_state().map_or(&[][..], |g| &g.rows);
+        FxRates::needed(rows.iter().filter_map(|r| r.currency), self.currency)
     }
 
     /// Advance to the next tab (wrapping from `Execution` to `Watchlist`).
@@ -561,8 +565,10 @@ impl DeskState {
         self.move_selection(0);
     }
 
-    /// Apply a live L1 quote [`Tick`] to matching rows across all groups.
+    /// Apply a live L1 quote [`Tick`] to matching rows across all groups. Exchange
+    /// rates arrive the same way.
     pub fn apply_quote(&mut self, tick: &Tick) {
+        self.fx.record(tick, self.now_ns);
         let held = self.holding(&tick.instrument);
         for row in self.groups.iter_mut().flat_map(|g| &mut g.rows) {
             if row.instrument == tick.instrument {

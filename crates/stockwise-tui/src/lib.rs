@@ -2,10 +2,12 @@
 
 pub mod app;
 pub mod runner;
+pub mod totals;
 pub mod ui;
 
 pub use app::{DeskCommand, DeskState, DeskTab, OrderTicket, SortOrder, WatchGroupState, WatchRow};
 pub use runner::run_desk;
+pub use totals::{FxRates, Total, Totals};
 pub use ui::draw;
 
 use anyhow::{Context, Result, bail};

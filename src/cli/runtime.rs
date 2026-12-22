@@ -1466,7 +1466,7 @@ mod tests {
         let names: Vec<_> = state.groups.iter().map(|g| g.name.as_str()).collect();
         assert_eq!(names, ["india", "us", "holdings"]);
         let line = |state: &_| {
-            let screen = stockwise_tui::render_text(state, 120, 24);
+            let screen = stockwise_tui::render_text(state, 80, 24);
             let line = screen.lines().find(|l| l.contains("RELIANCE.NS"));
             line.unwrap_or_else(|| panic!("no row in\n{screen}"))
                 .to_string()
