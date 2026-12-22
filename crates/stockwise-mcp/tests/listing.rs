@@ -1,7 +1,9 @@
 //! The MCP listing files at the repository root must describe this server.
 
+use std::collections::BTreeSet;
+
 use serde_json::Value;
-use stockwise_mcp::all_tools;
+use stockwise_mcp::{SKILLS, all_tools};
 
 fn read(path: &str) -> Value {
     let path = format!("{}/../../{path}", env!("CARGO_MANIFEST_DIR"));
@@ -46,4 +48,42 @@ fn server_json_matches_the_crate_version() {
             other => panic!("no version check for package type {other:?}"),
         }
     }
+}
+
+#[test]
+fn skills_name_every_tool_under_what_it_does() {
+    let (mut reads, mut changes) = (BTreeSet::new(), BTreeSet::new());
+    for tool in all_tools() {
+        let hints = tool.annotations.expect("annotations");
+        if hints.read_only_hint == Some(true) {
+            reads.insert(tool.name.into_owned());
+        } else {
+            changes.insert(tool.name.into_owned());
+        }
+    }
+    let (mut listed_reads, mut listed_changes) = (BTreeSet::new(), BTreeSet::new());
+    for (skill, text) in SKILLS {
+        let spans = |line: &'static str| {
+            text.lines()
+                .filter_map(move |l| l.strip_prefix(line))
+                .flat_map(|l| l.split('`').skip(1).step_by(2))
+                .map(String::from)
+        };
+        listed_reads.extend(spans("- Only read: "));
+        listed_changes.extend(spans("- Change local data: "));
+        // Names elsewhere in the text must be real too.
+        for span in text.split('`').skip(1).step_by(2) {
+            let verbs = [
+                "get_", "list_", "vault_", "run_", "preview_", "place_", "cancel_",
+            ];
+            if verbs.iter().any(|v| span.starts_with(v)) {
+                assert!(
+                    reads.contains(span) || changes.contains(span),
+                    "{skill} names a tool the server lacks: {span}"
+                );
+            }
+        }
+    }
+    assert_eq!(listed_reads, reads, "`Only read` lines");
+    assert_eq!(listed_changes, changes, "`Change local data` lines");
 }
