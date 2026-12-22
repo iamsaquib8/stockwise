@@ -9,7 +9,8 @@
 use anyhow::{Context, Result};
 use rmcp::model::{
     CallToolRequestMethod, CallToolRequestParams, CallToolResponse, CallToolResult, Implementation,
-    JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    JsonObject, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+    ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig, Tool,
     ToolAnnotations,
 };
 use rmcp::service::{RequestContext, RoleServer};
@@ -156,14 +157,19 @@ pub enum DispatchError {
 
 impl ServerHandler for StockWiseMcpServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("stockwise", env!("CARGO_PKG_VERSION")))
-            .with_instructions(
-                "StockWise local algorithmic trading MCP server. All outputs are deterministic \
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .build(),
+        )
+        .with_server_info(Implementation::new("stockwise", env!("CARGO_PKG_VERSION")))
+        .with_instructions(
+            "StockWise local algorithmic trading MCP server. All outputs are deterministic \
                  market data, historical backtest simulations, or paper-account operations for \
                  educational and research use only — never buy/sell recommendations or price \
                  targets. Live broker order execution is intentionally not exposed over MCP.",
-            )
+        )
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
@@ -176,6 +182,22 @@ impl ServerHandler for StockWiseMcpServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         Ok(ListToolsResult::with_all_items(all_tools()))
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        Ok(ListResourcesResult::with_all_items(crate::resources::list()))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        crate::resources::read(&self.ctx, &request.uri).map(Into::into)
     }
 
     async fn call_tool(
@@ -386,6 +408,7 @@ pub fn all_tools() -> Vec<Tool> {
                     "qty": { "type": "string", "description": "Exact decimal per-trade quantity. Default: 1." },
                     "resolution": { "type": "string", "enum": ["bars_1d", "bars_1m", "1d", "1m"], "description": "Vault bar resolution. Default: bars_1d." },
                     "walkforward": { "type": "boolean", "description": "Include walk-forward split validation report. Default: false." },
+                    "cpcv": { "type": "boolean", "description": "Cross-validate nearby parameter sets (CPCV) and report the probability of overfitting and deflated Sharpe. Needs a long history; pull more bars with a larger vault_pull `limit`. Default: false." },
                     "monte_carlo": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Optional deterministic bootstrap Monte Carlo iteration count." }
                 }),
                 &["strategy", "symbol"],
@@ -957,6 +980,7 @@ fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Result<Valu
             Ok(n as usize)
         })
         .transpose()?;
+    let cpcv = crate::cpcv::requested(args)?;
 
     let initial_cash = parse_positive_decimal(initial_cash_raw, "initial_cash")?;
     let order_qty = Qty::new(parse_positive_decimal(qty_raw, "qty")?);
@@ -1018,6 +1042,10 @@ fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Result<Valu
         None
     };
 
+    let cpcv_report = cpcv
+        .then(|| crate::cpcv::report(strategy_spec, order_qty, &events, &cfg))
+        .transpose()?;
+
     Ok(json!({
         "strategy": result.strategy,
         "symbol": instrument.to_string(),
@@ -1041,12 +1069,13 @@ fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Result<Valu
         "fills": result.fills,
         "walkforward": walkforward_json,
         "monte_carlo": monte_carlo_json,
+        "cpcv": cpcv_report,
         "note": "Historical simulation results describe past sample data only and are not guarantees or forecasts of future performance.",
         "disclaimer": DISCLAIMER,
     }))
 }
 
-fn tool_get_paper_positions(ctx: &McpContext) -> Result<Value, String> {
+pub(crate) fn tool_get_paper_positions(ctx: &McpContext) -> Result<Value, String> {
     let paper = PaperBackplane::open(&ctx.paper_db_path)
         .map_err(|e| format!("failed to open paper ledger: {e}"))?;
     let cash_balances = paper
