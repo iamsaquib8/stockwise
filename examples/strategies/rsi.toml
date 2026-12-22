@@ -1,16 +1,8 @@
-# RSI reversal — the built-in `rsi` strategy.
-# Buy when RSI says the stock is oversold, sell when it is overbought.
+# RSI reversal: the built-in `rsi-reversion` family.
+# Buy when RSI falls below `oversold`, sell when it rises above `overbought`.
 name = "rsi"
-description = "RSI(14) mean reversion: buy below 30, sell above 70"
-entry = "rsi($period) < $oversold"
-exit = "rsi($period) > $overbought"
-
-[params]
+kind = "rsi_reversion"
+order_qty = "1"
 period = 14
 oversold = 30
 overbought = 70
-
-# `backtest walkforward` tries every combination of these.
-[grid]
-oversold = [25, 30, 35]
-overbought = [65, 70, 75]
