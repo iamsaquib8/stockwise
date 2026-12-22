@@ -225,7 +225,7 @@ pub enum Command {
         /// Run walk-forward validation.
         #[arg(long)]
         walkforward: bool,
-        /// Cross-validate nearby parameter sets (CPCV) and report the probability of overfitting.
+        /// Cross-validate nearby parameter sets (CPCV): how often the best in-sample set ranks at or below the median out of sample (PBO).
         #[arg(long)]
         cpcv: bool,
         /// Number of Monte Carlo bootstrap iterations.

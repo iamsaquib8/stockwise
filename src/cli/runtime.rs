@@ -17,10 +17,10 @@ use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use stockwise_bus::{Clock, EventEnvelope, EventPriority, MonotonicSeq, WallClock};
 use stockwise_engine::{
-    CostModel, CpcvReport, EngineError, LiveBackplane, LiveConfirmation, LiveOrderRouter,
-    MonteCarloSummary, PaperBackplane, ReplayConfig, ReplayResult, StrategyContext,
-    WalkForwardReport, monte_carlo_bootstrap, resolve_strategy, resolve_strategy_spec, run_cpcv,
-    run_replay, run_walk_forward,
+    CostModel, CpcvReport, CpcvTrial, EngineError, LiveBackplane, LiveConfirmation,
+    LiveOrderRouter, MonteCarloSummary, PaperBackplane, ReplayConfig, ReplayResult,
+    StrategyContext, WalkForwardReport, monte_carlo_bootstrap, resolve_strategy,
+    resolve_strategy_spec, run_cpcv, run_replay, run_walk_forward,
 };
 use stockwise_types::{
     Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Position,
@@ -617,6 +617,20 @@ fn emit_verify(format: OutputFormat, results: &[VerifyResult]) -> Result<()> {
     Ok(())
 }
 
+fn cpcv_trial_csv_row(report: &BacktestOutput, trial: &CpcvTrial) -> String {
+    format!(
+        "{},{}{}{},{:.4},{:.4},{}",
+        csv_escape(&report.symbol),
+        csv_escape(&report.result.strategy),
+        // From `bars` to `cpcv_best_dsr`.
+        ",".repeat(19),
+        csv_escape(&trial.params),
+        trial.total_return_pct,
+        trial.sharpe,
+        trial.fills
+    )
+}
+
 /// Execute `stockwise backtest <STRATEGY> [--symbols ...] [--walkforward] [--cpcv] [--monte-carlo N]`.
 pub async fn run_backtest(
     cfg: &WorkspaceConfig,
@@ -683,7 +697,12 @@ pub async fn run_backtest(
         allow_short: false,
     };
     let default_qty = Qty::new(dec!(1));
-    let mut strat = resolve_strategy(strategy_spec, default_qty)
+    // Read a strategy file once, so every part of the report describes the same settings.
+    let spec = resolve_strategy_spec(strategy_spec, default_qty)
+        .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
+    let mut strat = spec
+        .clone()
+        .build()
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
     let result = run_replay(strat.as_mut(), &events, &replay_cfg)
         .with_context(|| format!("backtest replay failed for `{strategy_spec}`"))?;
@@ -697,7 +716,6 @@ pub async fn run_backtest(
         }
         let train = (events.len() / 2).max(20);
         let test = (events.len() / 5).max(10);
-        let spec_owned = strategy_spec.to_string();
         Some(run_walk_forward(
             &events,
             train,
@@ -705,7 +723,8 @@ pub async fn run_backtest(
             test,
             &replay_cfg,
             |_| {
-                resolve_strategy(&spec_owned, default_qty)
+                spec.clone()
+                    .build()
                     .expect("strategy validated before walk-forward")
             },
         )?)
@@ -719,7 +738,6 @@ pub async fn run_backtest(
     });
 
     let cv = if cpcv {
-        let spec = resolve_strategy_spec(strategy_spec, default_qty)?;
         Some(
             run_cpcv(&spec, &events, &replay_cfg)
                 .with_context(|| format!("cross-validation failed for `{strategy_spec}`"))?,
@@ -742,10 +760,10 @@ pub async fn run_backtest(
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
         OutputFormat::Csv => {
             println!(
-                "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr"
+                "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr,trial_params,trial_return_pct,trial_sharpe,trial_fills"
             );
             println!(
-                "{},{},{},{},{:.4},{:.4},{},{},{},{},{},{},{},{},{},{}",
+                "{},{},{},{},{:.4},{:.4},{},{},{},{},{},{},{},{},{},{},,,,",
                 csv_escape(&report.symbol),
                 csv_escape(&report.result.strategy),
                 report.bars,
@@ -801,6 +819,10 @@ pub async fn run_backtest(
                     )
                 ),
             );
+            // One row per parameter set, with the summary columns left empty.
+            for t in report.cpcv.iter().flat_map(|c| &c.trials) {
+                println!("{}", cpcv_trial_csv_row(&report, t));
+            }
         }
         OutputFormat::Human => {
             let r = &report.result;
@@ -850,7 +872,7 @@ pub async fn run_backtest(
                     c.embargo
                 );
                 println!(
-                    "    Overfit probability : {:.0}% (above 50%, the best in-sample settings usually trail the median out of sample)",
+                    "    Overfitting (PBO)   : in {:.0}% of splits the best in-sample settings ranked at or below the median out of sample",
                     c.pbo.pbo * 100.0
                 );
                 println!(

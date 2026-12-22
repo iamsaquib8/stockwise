@@ -21,7 +21,8 @@ Legend: ✅ works today · 📋 planned · 💡 exploring
   symbols: `watch`, `statusbar` and the terminal desk
 - ✅ **Local vault**: daily and one-minute bars and recorded ticks in checksummed `.swv` files
 - ✅ **Backtests** with exact decimal accounting and Indian, US and crypto cost models, plus
-  `--walkforward`, `--monte-carlo` and `--cpcv` (how likely the best settings are overfit)
+  `--walkforward`, `--monte-carlo` and `--cpcv` (how often, across historical splits, the settings
+  that did best in-sample ranked at or below the median out of sample)
 - ✅ **Strategies**: `sma-cross`, `rsi-reversion` and `breakout`, tunable in a TOML file
 - ✅ **Paper trading** behind the risk gate, with charges and the breakeven price shown by
   `order buy|sell --dry-run`
@@ -53,8 +54,7 @@ These parts of the design are not built yet, so they come first:
   [#54](https://github.com/iamsaquib8/stockwise/issues/54))
 
 **Backtests** ([#394](https://github.com/iamsaquib8/stockwise/issues/394))
-- ✅ `--cpcv` tries nearby settings and reports the probability of overfitting and the deflated
-  Sharpe ratio
+- ✅ `--cpcv` tries nearby settings and reports that share (PBO) and the deflated Sharpe ratio
 - 📋 Trailing and ATR stops, risk-based position sizing and short selling
 - 📋 Intraday replay (`--resolution 1m`), and annualised ratios that follow the bar size and the
   market's calendar

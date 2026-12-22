@@ -719,8 +719,10 @@ mod tests {
         (0..n)
             .flat_map(|i| {
                 symbols.iter().enumerate().map(move |(k, sym)| {
-                    let wave = (i as f64 / 9.0 + k as f64).sin() * 12.0 + i as f64 * 0.05;
-                    let p = Decimal::from(100) + Decimal::from((wave * 100.0) as i64) / dec!(100);
+                    // A 56-bar triangle wave in whole cents, on a slow rise.
+                    let phase = (i + 9 * k as i64) % 56;
+                    let cents = 10_000 + ((phase - 28).abs() - 14) * 85 + i * 5;
+                    let p = Decimal::new(cents, 2);
                     MarketEvent::Bar(Bar {
                         instrument: sym.parse().unwrap(),
                         open_ts_ns: i * DAY_NS,
