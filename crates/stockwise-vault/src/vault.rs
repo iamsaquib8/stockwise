@@ -19,6 +19,17 @@ use stockwise_types::{Bar, InstrumentId, Tick, TypesError, private_fs};
 
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 
+/// What makes two bars of a series the same bar: the UTC day for daily bars,
+/// otherwise the opening timestamp.
+#[must_use]
+pub fn series_key(kind: SegmentKind, open_ts_ns: i64) -> i64 {
+    if kind == SegmentKind::Bars1d {
+        open_ts_ns.div_euclid(86_400 * NANOS_PER_SEC)
+    } else {
+        open_ts_ns
+    }
+}
+
 /// Per-segment integrity check report returned by [`Vault::verify_all`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifyResult {
@@ -113,20 +124,22 @@ impl Vault {
             let existed = abs_path.exists();
             let legacy = self.find_legacy_segment_path(instrument, kind, &period, &rel_path)?;
 
-            // Merge idempotently with any legacy and/or current monthly segment keyed by open_ts_ns.
+            // Merge idempotently with any legacy and/or current monthly segment. A daily series
+            // has one bar per UTC day, so a bar stamped mid-session replaces nothing twice.
+            let key = |bar: &Bar| series_key(kind, bar.open_ts_ns);
             let mut merged_map: BTreeMap<i64, Bar> = BTreeMap::new();
             if let Some((_, ref legacy_abs)) = legacy {
                 for existing in read_bars_segment(legacy_abs, instrument)? {
-                    merged_map.insert(existing.open_ts_ns, existing);
+                    merged_map.insert(key(&existing), existing);
                 }
             }
             if existed {
                 for existing in read_bars_segment(&abs_path, instrument)? {
-                    merged_map.insert(existing.open_ts_ns, existing);
+                    merged_map.insert(key(&existing), existing);
                 }
             }
             for bar in incoming {
-                merged_map.insert(bar.open_ts_ns, bar);
+                merged_map.insert(key(&bar), bar);
             }
             let merged: Vec<Bar> = merged_map.into_values().collect();
             let (price_scale, qty_scale) = infer_bars_scales(&merged)?;
@@ -304,6 +317,61 @@ impl Vault {
             )
         });
         Ok(ticks)
+    }
+
+    /// Time ranges already downloaded from the venue for a series.
+    pub fn coverage(
+        &self,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+    ) -> Result<Vec<(i64, i64)>, VaultError> {
+        self.catalog.coverage(instrument, kind)
+    }
+
+    /// Record a downloaded range; see [`Catalog::add_coverage`].
+    pub fn add_coverage(
+        &self,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<(), VaultError> {
+        self.catalog.add_coverage(instrument, kind, from_ns, to_ns)
+    }
+
+    /// Delete every stored bar of one series, with its coverage.
+    pub fn remove_series(
+        &self,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+    ) -> Result<(), VaultError> {
+        ensure_bar_kind(kind)?;
+        let _writer = self.lock_writer()?;
+        let segments: Vec<SegmentMeta> = self
+            .catalog
+            .list_segments(Some(instrument))?
+            .into_iter()
+            .filter(|s| s.kind == kind)
+            .collect();
+        self.catalog.delete_series(instrument, kind)?;
+        for meta in segments {
+            if self
+                .catalog
+                .is_rel_path_shared(&meta.rel_path, instrument, kind, &meta.period)?
+            {
+                continue;
+            }
+            let path = self.resolve_segment_path(&meta.rel_path)?;
+            if let Err(err) = fs::remove_file(&path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(VaultError::Io {
+                    context: format!("remove segment {}", path.display()),
+                    message: err.to_string(),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// List cataloged segments, optionally filtered by `InstrumentId`.
