@@ -17,7 +17,7 @@ All three are long only. A buy takes the strategy's size. A sell closes the whol
 | `rsi-reversion` | RSI is at or below `oversold` | RSI is at or above `overbought` | `period` 14, 30, 70 |
 | `breakout` | the close is above the prior `lookback` highs | the close is below the prior lows | `lookback` 20 |
 
-The size is 1 share unless you set one.
+A built-in run by name buys 1 share unless you pass `--size`. A strategy file must set a size.
 
 ## Strategy files
 
@@ -36,7 +36,7 @@ stockwise backtest ./my-sma.toml --symbols AAPL
 
 | Key | For | Meaning |
 |---|---|---|
-| `name`, `kind` | all | Required. `kind` is `sma_cross`, `rsi_reversion`, `breakout`, `rules` or `rebalance` |
+| `name`, `kind` | all | Required, with one [size](#size) key (baskets use weights). `kind` is `sma_cross`, `rsi_reversion`, `breakout`, `rules` or `rebalance` |
 | `fast`, `slow` | `sma_cross` | Window lengths, `fast < slow` |
 | `period`, `oversold`, `overbought` | `rsi_reversion` | RSI window and thresholds |
 | `lookback` | `breakout` | Channel length |
