@@ -154,7 +154,8 @@ impl Alert {
         if tick.ts_ns < self.last_ts {
             return None;
         }
-        let old = now_ns.saturating_sub(tick.ts_ns) > MAX_AGE_NS;
+        let old =
+            tick.session == SessionState::Closed || now_ns.saturating_sub(tick.ts_ns) > MAX_AGE_NS;
         // An old price only says how things stood when watching began.
         if old && self.track.seen {
             return None;
@@ -174,14 +175,18 @@ impl Alert {
                 fired
             }
             Rule::Change(percent) => {
-                let (prev, prev_ts) = prev?;
-                if old
-                    || tick.session != SessionState::Regular
-                    || (tick.ts_ns - prev_ts).abs() > SAME_SESSION_NS
-                {
+                let usable = !old && tick.session == SessionState::Regular;
+                let Some((prev, _)) =
+                    prev.filter(|p| usable && (tick.ts_ns - p.1).abs() <= SAME_SESSION_NS)
+                else {
+                    // Watching has begun: what comes true later is news, not "already true".
+                    if !self.track.seen {
+                        self.track.seen = true;
+                        self.track.armed = true;
+                    }
                     return None;
-                }
-                if self.track.seen && tick.ts_ns - self.last_ts > NEW_SESSION_NS {
+                };
+                if self.track.seen && tick.ts_ns.saturating_sub(self.last_ts) > NEW_SESSION_NS {
                     self.track.armed = true;
                 }
                 let prev = prev.as_decimal();
@@ -335,7 +340,13 @@ impl Alerts {
         for alert in &self.list {
             let mut how = vec!["screen"];
             if alert.desktop {
-                how.push("desktop");
+                how.push(
+                    if deliver::desktop_command(std::env::consts::OS, "").is_some() {
+                        "desktop"
+                    } else {
+                        "desktop (not supported on this system)"
+                    },
+                );
             }
             if alert.webhook {
                 how.push("webhook");
@@ -388,7 +399,8 @@ impl Alerts {
             let Some(tick) = state.latest else { continue };
             fired.extend(self.evaluate(&tick, closes, now));
             for alert in self.list.iter_mut().filter(|a| a.id == id) {
-                if !alert.waiting_said && now - tick.ts_ns > MAX_AGE_NS {
+                let waiting = !alert.track.seen || alert.track.armed;
+                if waiting && !alert.waiting_said && now - tick.ts_ns > MAX_AGE_NS {
                     alert.waiting_said = true;
                     eprintln!(
                         "note: alert `{}` waits for a current price; the last one is from {} UTC",

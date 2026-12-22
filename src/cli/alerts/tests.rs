@@ -193,6 +193,20 @@ fn an_old_price_never_fires_or_rearms() {
     let mut closed = tick("AAPL", "120", NOW);
     closed.session = SessionState::Closed;
     assert!(a.evaluate(&closed, &closes, NOW).is_empty());
+    // Nor does a closed market's tick cross a price level.
+    let mut a = alert("AAPL > 350");
+    a.evaluate(&tick("AAPL", "340", NOW), &none, NOW);
+    let mut closed = tick("AAPL", "360", NOW);
+    closed.session = SessionState::Closed;
+    assert!(a.evaluate(&closed, &none, NOW).is_empty());
+    // A change that comes true after a wait is not "already true".
+    let mut a = alert("AAPL +5%");
+    let closes = BTreeMap::from([(a.list[0].id.clone(), (px("100"), NOW))]);
+    let mut early = tick("AAPL", "101", NOW - MINUTE);
+    early.session = SessionState::PreMarket;
+    assert!(a.evaluate(&early, &closes, NOW).is_empty());
+    let events = a.evaluate(&tick("AAPL", "106", NOW), &closes, NOW);
+    assert!(!events[0].message.contains("already"));
 }
 
 #[test]
@@ -238,6 +252,7 @@ fn config_holds_alerts_and_hides_the_webhook() {
     for broken in [
         format!("alert_webhok = \"{secret}\""),
         format!("alert_webhook = \"{secret}"),
+        format!("alert_webhook = {secret}"),
         format!("refresh_ms = \"{secret}\""),
         format!("[[alerts]]\nwhen = \"a\"\nalert_webhook = \"{secret}\""),
     ] {

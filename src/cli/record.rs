@@ -299,7 +299,11 @@ pub(super) async fn watch_stream(
         }
         tokio::select! {
             () = &mut stop => {
-                alerts.finish().await;
+                // A second Ctrl+C leaves without waiting for deliveries.
+                tokio::select! {
+                    () = alerts.finish() => {}
+                    () = interrupted() => {}
+                }
                 if quoted {
                     return Ok(());
                 }
