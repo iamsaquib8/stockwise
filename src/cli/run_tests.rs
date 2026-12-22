@@ -1,0 +1,883 @@
+use super::*;
+use async_trait::async_trait;
+use rust_decimal_macros::dec;
+use std::path::PathBuf;
+use stockwise_engine::{
+    FillTiming, ReplayConfig, SmaCrossStrategy, StrategyContext, TrailingStopStrategy, run_replay,
+};
+use stockwise_types::{OrderType, SessionState, TimeInForce};
+
+const AAPL: &str = "AAPL";
+const RELIANCE: &str = "RELIANCE.NS";
+
+/// Simulated time: it moves with Tokio's paused clock, so the loop's own timers drive it.
+struct TestClock {
+    start_ns: i64,
+    since: tokio::time::Instant,
+    /// The computer sleeps for the second time after being awake for the first.
+    sleep: Option<(i64, i64)>,
+}
+
+impl TestClock {
+    fn at(start_ns: i64, sleep: Option<(i64, i64)>) -> Self {
+        Self {
+            start_ns,
+            sleep,
+            since: tokio::time::Instant::now(),
+        }
+    }
+}
+
+impl Clock for TestClock {
+    fn now_ns(&self) -> i64 {
+        let awake = i64::try_from(self.since.elapsed().as_nanos()).unwrap();
+        let slept = self.sleep.filter(|(after, _)| awake >= *after);
+        self.start_ns + awake + slept.map_or(0, |(_, length)| length)
+    }
+}
+
+/// Recorded bars served as a venue would: a bar once it has finished, and quotes that show the
+/// open for the first half of a bar and then a price in between. After a session it goes on
+/// showing the close, as Yahoo does, with a time after the session.
+struct Venue {
+    clock: Arc<TestClock>,
+    bars: Vec<Bar>,
+    daily: Vec<Bar>,
+    /// Extra time before the bar that opened at the first value appears.
+    late: Option<(i64, i64)>,
+    /// Nothing answers between these times.
+    down: Option<(i64, i64)>,
+}
+
+impl Venue {
+    fn check(&self) -> Result<i64, VenueError> {
+        let now = self.clock.now_ns();
+        match self.down {
+            Some((from, to)) if (from..to).contains(&now) => {
+                Err(VenueError::Disconnected("test".into()))
+            }
+            _ => Ok(now),
+        }
+    }
+}
+
+fn price_between(bar: &Bar) -> Price {
+    px((bar.open.as_decimal() + bar.close.as_decimal()) / dec!(2))
+}
+
+#[async_trait]
+impl MarketFeed for Venue {
+    fn id(&self) -> &str {
+        "test"
+    }
+
+    async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
+        let now = self.check()?;
+        let bar = self
+            .bars
+            .iter()
+            .rfind(|b| b.instrument == *id && b.open_ts_ns <= now)
+            .ok_or_else(|| VenueError::NotFound(id.to_string()))?;
+        let half = (bar.close_ts_ns - bar.open_ts_ns + 1) / 2;
+        let (last, ts_ns) = if now > bar.close_ts_ns {
+            (bar.close, (bar.close_ts_ns + 1 + MINUTE_NS).min(now))
+        } else if now >= bar.open_ts_ns + half {
+            (price_between(bar), bar.open_ts_ns + half)
+        } else {
+            (bar.open, bar.open_ts_ns)
+        };
+        Ok(Tick {
+            instrument: id.clone(),
+            ts_ns,
+            last,
+            size: Qty::new(dec!(1)),
+            bid: None,
+            ask: None,
+            session: SessionState::Regular,
+        })
+    }
+
+    async fn fetch_bars(
+        &self,
+        _: &InstrumentId,
+        _: &str,
+        _: usize,
+    ) -> Result<Vec<Bar>, VenueError> {
+        unreachable!()
+    }
+
+    async fn fetch_bars_between(
+        &self,
+        id: &InstrumentId,
+        resolution: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<Vec<Bar>, VenueError> {
+        let now = self.check()?;
+        let bars = if resolution == "1d" {
+            &self.daily
+        } else {
+            &self.bars
+        };
+        let late = |b: &Bar| match self.late {
+            Some((open_ns, by)) if open_ns == b.open_ts_ns => by,
+            _ => 0,
+        };
+        Ok(bars
+            .iter()
+            .filter(|b| b.instrument == *id && (from_ns..=to_ns).contains(&b.open_ts_ns))
+            .filter(|b| b.close_ts_ns + late(b) <= now)
+            .cloned()
+            .collect())
+    }
+}
+
+fn px(v: Decimal) -> Price {
+    Price::try_new(v).unwrap()
+}
+
+fn inst(raw: &str) -> InstrumentId {
+    raw.parse().unwrap()
+}
+
+fn at(rfc3339: &str) -> i64 {
+    DateTime::parse_from_rfc3339(rfc3339)
+        .unwrap()
+        .timestamp_nanos_opt()
+        .unwrap()
+}
+
+/// A random walk of `count` bars of `len_ns`, opening at each of `opens`.
+fn walk(symbol: &str, seed: u64, opens: impl Iterator<Item = i64>, len_ns: i64) -> Vec<Bar> {
+    let (mut seed, mut last) = (seed, 1000_i64);
+    let mut next = |span: i64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) as i64 % (2 * span + 1) - span
+    };
+    opens
+        .map(|open_ts_ns| {
+            let open = last + next(8);
+            let close = open + next(20);
+            last = close;
+            Bar {
+                instrument: inst(symbol),
+                open_ts_ns,
+                close_ts_ns: open_ts_ns + len_ns - 1,
+                open: px(open.into()),
+                high: px((open.max(close) + next(3).abs()).into()),
+                low: px((open.min(close) - next(3).abs()).into()),
+                close: px(close.into()),
+                volume: dec!(1000),
+            }
+        })
+        .collect()
+}
+
+/// Weekday sessions from Monday 2 March 2026, across the change to summer time on the 8th.
+fn us_days(count: i64) -> Vec<Bar> {
+    let opens = (0..)
+        .map(|d| at("2026-03-02T00:00:00Z") + d * DAY_NS)
+        .filter(|day| (*day / DAY_NS + 3) % 7 < 5)
+        .map(|day| {
+            let hour = if day < at("2026-03-08T00:00:00Z") {
+                14
+            } else {
+                13
+            };
+            day + hour * HOUR_NS + 30 * MINUTE_NS
+        })
+        .take(usize::try_from(count).unwrap());
+    walk(AAPL, 7, opens, 13 * HOUR_NS / 2)
+}
+
+fn limits() -> RiskLimits {
+    RiskLimits {
+        max_order_notional: dec!(20000),
+        max_position_weight_pct: dec!(50),
+        max_daily_loss: dec!(5000),
+        kill_switch_armed: false,
+    }
+}
+
+fn sma() -> Box<dyn Strategy> {
+    Box::new(SmaCrossStrategy::new("sma", 2, 5, Qty::new(dec!(3))))
+}
+
+fn trailing() -> Box<dyn Strategy> {
+    Box::new(TrailingStopStrategy::new(sma(), Some(dec!(1)), None))
+}
+
+/// What has to be the same: bar the order filled in, side, size, price and fee.
+type Trade = (i64, Side, Qty, Price, Money);
+
+fn trades(fills: &[Fill], bars: &[Bar]) -> Vec<Trade> {
+    let bar_of = |f: &Fill| {
+        let bar = bars
+            .iter()
+            .find(|b| {
+                b.instrument == f.instrument && (b.open_ts_ns..=b.close_ts_ns).contains(&f.ts_ns)
+            })
+            .unwrap_or_else(|| panic!("filled outside trading hours: {f:?}"));
+        bar.open_ts_ns
+    };
+    fills
+        .iter()
+        .map(|f| (bar_of(f), f.side, f.fill_qty, f.fill_price, f.fee))
+        .collect()
+}
+
+fn backtest(mut strategy: Box<dyn Strategy>, bars: &[Bar]) -> Vec<Trade> {
+    let id = &bars[0].instrument;
+    let cfg = ReplayConfig {
+        initial_cash: Money::new(dec!(100000), id.infer_currency(Currency::USD)),
+        cost_model: CostModel::for_instrument(id),
+        risk_limits: limits(),
+        allow_short: false,
+        fill_timing: FillTiming::NextOpen,
+    };
+    let events: Vec<_> = bars.iter().cloned().map(MarketEvent::Bar).collect();
+    let result = run_replay(strategy.as_mut(), &events, &cfg).unwrap();
+    trades(&result.fills, bars)
+}
+
+struct Db(PathBuf);
+
+impl Db {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("stockwise-run-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Self(dir)
+    }
+
+    fn open(&self) -> PaperBackplane {
+        PaperBackplane::open(&self.0.join("paper.db")).unwrap()
+    }
+
+    fn fills(&self) -> Vec<Fill> {
+        let mut fills = self.open().recent_fills(usize::MAX >> 1).unwrap();
+        fills.reverse();
+        fills
+    }
+}
+
+impl Drop for Db {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// One start of the real loop, from `from_ns` to `to_ns`.
+struct Session1 {
+    kind: SegmentKind,
+    bars: Vec<Bar>,
+    daily: Vec<Bar>,
+    late: Option<(i64, i64)>,
+    down: Option<(i64, i64)>,
+    sleep: Option<(i64, i64)>,
+    basket: bool,
+}
+
+impl Session1 {
+    fn daily(bars: &[Bar]) -> Self {
+        Self {
+            kind: SegmentKind::Bars1d,
+            bars: bars.to_vec(),
+            daily: bars.to_vec(),
+            late: None,
+            down: None,
+            sleep: None,
+            basket: false,
+        }
+    }
+
+    async fn run(
+        &self,
+        db: &Db,
+        strategy: Box<dyn Strategy>,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Vec<String> {
+        let clock = Arc::new(TestClock::at(from_ns, self.sleep));
+        let venue = Venue {
+            clock: Arc::clone(&clock),
+            bars: self.bars.clone(),
+            daily: self.daily.clone(),
+            late: self.late,
+            down: self.down,
+        };
+        let mut symbols: Vec<_> = self.bars.iter().map(|b| b.instrument.clone()).collect();
+        symbols.sort();
+        symbols.dedup();
+        let settings = Settings {
+            symbols,
+            kind: self.kind,
+            limits: limits(),
+            fallback: Currency::USD,
+            // Not in step with the loop, so that a quote can be what wakes it.
+            poll_interval: Duration::from_secs(if self.kind == SegmentKind::Bars1d {
+                29
+            } else {
+                1
+            }),
+            started_ns: from_ns,
+            basket: self.basket,
+        };
+        let history = self
+            .bars
+            .iter()
+            .filter(|b| b.close_ts_ns < from_ns)
+            .cloned()
+            .collect();
+        let mut account = db.open();
+        account
+            .ensure_currency_cash(Money::new(dec!(100000), Currency::USD))
+            .unwrap();
+        let mut said = Vec::new();
+        let mut report = |r: Report<'_>| {
+            said.push(match r {
+                Report::Note(s) => format!("note {s}"),
+                Report::Decision(s) => s,
+                Report::Execution(e) => format!("event {e:?}"),
+            });
+        };
+        let nanos = u64::try_from(to_ns - from_ns).unwrap();
+        run(
+            settings,
+            strategy,
+            account,
+            history,
+            Arc::new(venue),
+            clock.as_ref(),
+            tokio::time::sleep(Duration::from_nanos(nanos)),
+            &mut report,
+        )
+        .await
+        .unwrap();
+        said
+    }
+}
+
+/// Just after bar `n` has closed.
+fn after(bars: &[Bar], n: usize) -> i64 {
+    bars[n].close_ts_ns + 10 * MINUTE_NS
+}
+
+#[tokio::test(start_paused = true)]
+async fn daily_bars_trade_as_in_the_backtest() {
+    let bars = us_days(30);
+    for (tag, strategy) in [("sma", sma as fn() -> _), ("trail", trailing)] {
+        let want = backtest(strategy(), &bars);
+        assert!(want.len() > 3, "{want:?}");
+        let db = Db::new(tag);
+        let said = Session1::daily(&bars)
+            .run(&db, strategy(), after(&bars, 4), after(&bars, 29))
+            .await;
+        assert_eq!(trades(&db.fills(), &bars), want, "{tag}");
+        // One line per bar.
+        let decided = said.iter().filter(|s| s.contains(" close ")).count();
+        assert_eq!(decided, 25, "{said:#?}");
+        assert!(said.iter().any(|s| s.ends_with(": no signal")));
+        assert!(
+            said.iter()
+                .any(|s| s.contains("BUY 3 at market, waits for the next price"))
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn minute_bars_trade_as_in_the_backtest() {
+    // Two sessions of an hour, on a Tuesday and a Wednesday.
+    let days = [at("2026-06-02T13:30:00Z"), at("2026-06-03T13:30:00Z")];
+    let opens = days
+        .into_iter()
+        .flat_map(|day| (0..60).map(move |m| day + m * MINUTE_NS));
+    let bars = walk(AAPL, 3, opens, MINUTE_NS);
+    let mut session = Session1::daily(&bars);
+    session.kind = SegmentKind::Bars1m;
+    session.daily = walk(AAPL, 1, (-3..2).map(|d| days[0] + d * DAY_NS), HOUR_NS);
+    let want = backtest(sma(), &bars);
+    assert!(want.len() > 15);
+    let db = Db::new("minute");
+    let from = bars[4].close_ts_ns + 2 * SECOND_NS;
+    session
+        .run(&db, sma(), from, bars[119].close_ts_ns + MINUTE_NS)
+        .await;
+    assert_eq!(trades(&db.fills(), &bars), want);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_goes_on_where_the_run_stopped() {
+    let bars = us_days(25);
+    let want = backtest(trailing(), &bars);
+    let db = Db::new("restart");
+    let session = Session1::daily(&bars);
+    // Stop in the middle of a session, before it opens and right after each decision.
+    let mut from = after(&bars, 4);
+    let mut said = Vec::new();
+    for n in 5..24 {
+        let stop = match n % 3 {
+            0 => bars[n].open_ts_ns + HOUR_NS,
+            1 => bars[n].open_ts_ns - 3 * HOUR_NS,
+            _ => after(&bars, n),
+        };
+        if stop > from {
+            said.extend(session.run(&db, trailing(), from, stop).await);
+            from = stop + MINUTE_NS;
+        }
+    }
+    said.extend(session.run(&db, trailing(), from, after(&bars, 24)).await);
+    assert_eq!(trades(&db.fills(), &bars), want, "{said:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bar_that_ended_while_stopped_is_not_traded_later() {
+    let bars = us_days(25);
+    let want = backtest(sma(), &bars);
+    // The bar whose signal buys, and the one whose signal sells what it bought.
+    let index = |t: &Trade| bars.iter().position(|b| b.open_ts_ns == t.0).unwrap();
+    let (buy, sell) = (index(&want[0]) - 1, index(&want[1]) - 1);
+    assert!(sell > buy + 1);
+
+    let db = Db::new("missed-buy");
+    let session = Session1::daily(&bars);
+    let said = session
+        .run(&db, sma(), after(&bars, buy), after(&bars, sell))
+        .await;
+    assert!(db.fills().is_empty(), "{said:#?}");
+    assert!(db.open().open_orders().unwrap().is_empty());
+
+    let db = Db::new("missed-sell");
+    session
+        .run(&db, sma(), after(&bars, 4), bars[sell].open_ts_ns + HOUR_NS)
+        .await;
+    assert_eq!(db.fills().len(), 1);
+    let said = session
+        .run(&db, sma(), after(&bars, sell), after(&bars, sell + 1))
+        .await;
+    assert_eq!(db.fills().len(), 1, "{said:#?}");
+    assert!(
+        said.iter()
+            .any(|s| s.contains("would have closed AUTO:AAPL")),
+        "{said:#?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_bar_fills_at_a_later_price_never_at_one_already_gone() {
+    let bars = us_days(25);
+    let want = backtest(sma(), &bars);
+    let fill_bar = bars.iter().position(|b| b.open_ts_ns == want[0].0).unwrap();
+    let signal = &bars[fill_bar - 1];
+    let mut session = Session1::daily(&bars);
+    // It appears four hours into the next session.
+    let appears = bars[fill_bar].open_ts_ns + 4 * HOUR_NS;
+    session.late = Some((signal.open_ts_ns, appears - signal.close_ts_ns));
+    let db = Db::new("late");
+    session
+        .run(&db, sma(), after(&bars, 4), bars[fill_bar].close_ts_ns)
+        .await;
+    let fills = db.fills();
+    assert!(fills[0].ts_ns >= appears, "{fills:?}");
+    let costs = CostModel::for_instrument(&signal.instrument);
+    let base = price_between(&bars[fill_bar]);
+    assert_eq!(
+        Some(fills[0].fill_price),
+        costs.try_fill_price(Side::Buy, base)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_outage_delays_bars_but_changes_no_trade() {
+    let bars = us_days(25);
+    let want = backtest(sma(), &bars);
+    let fill_bar = bars.iter().position(|b| b.open_ts_ns == want[1].0).unwrap();
+    let mut session = Session1::daily(&bars);
+    // From an hour before the close that decides until two hours after it.
+    let close = bars[fill_bar - 1].close_ts_ns;
+    session.down = Some((close - HOUR_NS, close + 2 * HOUR_NS));
+    let db = Db::new("outage");
+    let said = session
+        .run(&db, sma(), after(&bars, 4), after(&bars, 24))
+        .await;
+    assert_eq!(trades(&db.fills(), &bars), want);
+    let count = |text: &str| said.iter().filter(|s| s.contains(text)).count();
+    assert_eq!(count("no new bars for"), 1, "{said:#?}");
+    assert_eq!(count("no quotes for"), 1, "{said:#?}");
+    assert_eq!(count("are back"), 1, "{said:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_long_outage_only_the_newest_bar_trades() {
+    let bars = us_days(25);
+    let want = backtest(sma(), &bars);
+    let fill_bar = bars.iter().position(|b| b.open_ts_ns == want[0].0).unwrap();
+    let mut session = Session1::daily(&bars);
+    session.down = Some((
+        bars[fill_bar - 1].close_ts_ns - HOUR_NS,
+        bars[fill_bar].close_ts_ns + HOUR_NS,
+    ));
+    let db = Db::new("long-outage");
+    let said = session
+        .run(&db, sma(), after(&bars, 4), bars[fill_bar + 1].close_ts_ns)
+        .await;
+    assert!(db.fills().is_empty(), "{said:#?}");
+    assert!(
+        said.iter().any(|s| s.contains("BUY 3 at market, not sent")),
+        "{said:#?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_symbols_trade_in_their_own_currencies() {
+    let us = us_days(25);
+    let india_opens = us.iter().map(|b| b.open_ts_ns.div_euclid(DAY_NS) * DAY_NS);
+    let india = walk(
+        RELIANCE,
+        21,
+        india_opens.map(|day| day + 3 * HOUR_NS + 45 * MINUTE_NS),
+        25 * HOUR_NS / 4,
+    );
+    let mut both = us.clone();
+    both.extend(india.iter().cloned());
+    let db = Db::new("currencies");
+    Session1::daily(&both)
+        .run(&db, sma(), after(&us, 4), after(&us, 24))
+        .await;
+    for bars in [&us, &india] {
+        let mut fills = db.fills();
+        fills.retain(|f| f.instrument == bars[0].instrument);
+        let want = backtest(sma(), bars);
+        assert!(want.len() > 1);
+        assert_eq!(trades(&fills, bars), want);
+    }
+    let cash = db.open().cash_balances().unwrap();
+    assert_eq!(cash.len(), 2, "{cash:?}");
+}
+
+/// Sends its orders after the numbered bar and writes down every answer.
+struct Script {
+    orders: Vec<(usize, OrderIntent)>,
+    seen: usize,
+    heard: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Strategy for Script {
+    fn name(&self) -> &str {
+        "script"
+    }
+
+    fn on_event(
+        &mut self,
+        env: &stockwise_bus::EventEnvelope<MarketEvent>,
+        _: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        assert!(matches!(env.payload, MarketEvent::Bar(_)));
+        let now = self.seen;
+        self.seen += 1;
+        let due = self.orders.iter().filter(|(n, _)| *n == now);
+        due.map(|(_, o)| o.clone()).collect()
+    }
+
+    fn on_execution(
+        &mut self,
+        env: &stockwise_bus::EventEnvelope<ExecutionEvent>,
+        _: &StrategyContext<'_>,
+    ) {
+        let kind = match &env.payload {
+            ExecutionEvent::Accepted { .. } => "accepted",
+            ExecutionEvent::Filled(_) => "filled",
+            ExecutionEvent::Cancelled { .. } => "cancelled",
+            ExecutionEvent::Rejected { .. } => "rejected",
+        };
+        let id = env.payload.client_order_id();
+        self.heard
+            .lock()
+            .unwrap()
+            .push(format!("{}:{id} {kind}", self.seen));
+    }
+}
+
+fn order(id: &str, side: Side, qty: i64, limit: Option<i64>) -> OrderIntent {
+    OrderIntent::Submit {
+        client_order_id: id.into(),
+        instrument: inst(AAPL),
+        side,
+        qty: Qty::new(qty.into()),
+        order_type: limit.map_or(OrderType::Market, |p| OrderType::Limit {
+            price: px(p.into()),
+        }),
+        tif: TimeInForce::Gtc,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_strategy_cancels_and_amends_by_its_own_ids_also_after_a_restart() {
+    let bars = us_days(12);
+    let heard = Arc::default();
+    let script = || -> Box<dyn Strategy> {
+        Box::new(Script {
+            seen: 0,
+            heard: Arc::clone(&heard),
+            orders: vec![
+                (5, order("a", Side::Buy, 1, Some(10))),
+                (5, order("b", Side::Buy, 1, Some(11))),
+                (
+                    6,
+                    OrderIntent::Amend {
+                        client_order_id: "a".into(),
+                        instrument: inst(AAPL),
+                        new_qty: Some(Qty::new(dec!(2))),
+                        new_limit: Some(px(dec!(12))),
+                    },
+                ),
+                (
+                    8,
+                    OrderIntent::Cancel {
+                        client_order_id: "b".into(),
+                        instrument: inst(AAPL),
+                    },
+                ),
+                (9, order("c", Side::Buy, 1, None)),
+                // More than is held: no short, as in a backtest.
+                (10, order("d", Side::Sell, 5, None)),
+            ],
+        })
+    };
+    let db = Db::new("ids");
+    let session = Session1::daily(&bars);
+    session
+        .run(&db, script(), after(&bars, 4), after(&bars, 6))
+        .await;
+    assert_eq!(
+        *heard.lock().unwrap(),
+        ["6:a accepted", "6:b accepted", "7:a accepted"]
+    );
+    heard.lock().unwrap().clear();
+    session
+        .run(&db, script(), after(&bars, 7), after(&bars, 11))
+        .await;
+    // The warm-up repeats the first orders and gets them all cancelled.
+    let live: Vec<_> = heard
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|h| h.split(':').next().unwrap().parse::<usize>().unwrap() > 8)
+        .cloned()
+        .collect();
+    assert_eq!(
+        live,
+        [
+            "9:b cancelled",
+            "10:c accepted",
+            "10:c filled",
+            "11:d rejected"
+        ]
+    );
+    let open = db.open().open_orders().unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].qty, Qty::new(dec!(2)));
+    assert!(open[0].client_order_id.ends_with("-a"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_holding_without_a_price_blocks_entries_but_no_exit() {
+    let bars = us_days(12);
+    let db = Db::new("unpriced");
+    let mut account = db.open();
+    account
+        .deposit(Money::new(dec!(100000), Currency::USD))
+        .unwrap();
+    for (n, symbol) in [AAPL, "MSFT"].into_iter().enumerate() {
+        let mut buy = order(&format!("cli-{n}"), Side::Buy, 2, None);
+        if let OrderIntent::Submit { instrument, .. } = &mut buy {
+            *instrument = inst(symbol);
+        }
+        let (px, costs) = (px(dec!(100)), CostModel::none());
+        let marks = BTreeMap::from([(inst(AAPL), px)]);
+        account
+            .execute_order_with_marks(&buy, px, Currency::USD, &costs, &limits(), &marks)
+            .unwrap();
+    }
+    drop(account);
+    let script = Script {
+        seen: 0,
+        heard: Arc::default(),
+        orders: vec![
+            (6, order("in", Side::Buy, 1, None)),
+            (6, order("out", Side::Sell, 1, None)),
+        ],
+    };
+    let said = Session1::daily(&bars)
+        .run(&db, Box::new(script), after(&bars, 4), after(&bars, 10))
+        .await;
+    let fills = db.fills();
+    assert_eq!(fills.len(), 3, "{said:#?}");
+    assert!(fills[2].client_order_id.ends_with("-out"));
+    let line = said.iter().find(|s| s.contains("SELL 1")).unwrap();
+    assert!(line.contains("BUY 1 at market, refused"), "{line}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_sleep_a_waiting_order_meets_the_missed_prices_first() {
+    let day = at("2026-06-02T13:30:00Z");
+    let mut bars = walk(AAPL, 3, (0..60).map(|m| day + m * MINUTE_NS), MINUTE_NS);
+    for (minute, bar) in bars.iter_mut().enumerate() {
+        // Only minute 30 touches 950 on its way down to 940.
+        let price = px(if minute < 35 { dec!(1000) } else { dec!(940) });
+        (bar.open, bar.high, bar.low, bar.close) = (price, price, price, price);
+        if minute == 30 {
+            bar.low = px(dec!(945));
+        }
+    }
+    let mut session = Session1::daily(&bars);
+    session.daily = walk(AAPL, 1, (-3..1).map(|d| day + d * DAY_NS), HOUR_NS);
+    // Awake for five minutes from minute 10, then asleep until minute 45.
+    session.sleep = Some((5 * MINUTE_NS + SECOND_NS, 30 * MINUTE_NS));
+    let db = Db::new("sleep");
+    let mut account = db.open();
+    account
+        .deposit(Money::new(dec!(100000), Currency::USD))
+        .unwrap();
+    account
+        .submit_for_next_price(
+            &order("cli-1", Side::Buy, 1, Some(950)),
+            px(dec!(1000)),
+            Currency::USD,
+            &CostModel::none(),
+            &limits(),
+            &BTreeMap::new(),
+            day + 5 * MINUTE_NS,
+        )
+        .unwrap();
+    drop(account);
+    let script = Script {
+        seen: 0,
+        heard: Arc::default(),
+        orders: Vec::new(),
+    };
+    let from = day + 10 * MINUTE_NS;
+    let said = session
+        .run(&db, Box::new(script), from, from + 8 * MINUTE_NS)
+        .await;
+    let fills = db.fills();
+    assert_eq!(fills.len(), 1, "{said:#?}");
+    assert_eq!(fills[0].fill_price, px(dec!(950)));
+    assert_eq!(fills[0].ts_ns, day + 30 * MINUTE_NS);
+}
+
+#[test]
+fn sessions_follow_the_clocks_of_their_exchange() {
+    let daily = |id: &str, open: &str, minutes: i64| {
+        let mut bar = us_days(1).remove(0);
+        bar.open_ts_ns = at(open);
+        bar.close_ts_ns = bar.open_ts_ns + minutes * MINUTE_NS - 1;
+        Session::from_daily(&inst(id), &bar)
+    };
+    let us = daily("AAPL", "2026-03-06T14:30:00Z", 390);
+    assert!(us.contains(at("2026-03-06T20:59:59Z")));
+    assert!(!us.contains(at("2026-03-06T21:00:00Z")));
+    assert!(!us.contains(at("2026-03-07T15:00:00Z")));
+    // Summer time began on the 8th.
+    assert!(us.contains(at("2026-03-09T13:30:00Z")));
+    assert!(!us.contains(at("2026-03-09T20:00:00Z")));
+    let friday = Some((at("2026-03-06T14:30:00Z"), at("2026-03-06T21:00:00Z")));
+    let sunday = at("2026-03-08T12:00:00Z");
+    assert_eq!(us.newest_bar(SegmentKind::Bars1d, sunday), friday);
+    let last_minute = Some((at("2026-03-06T20:59:00Z"), at("2026-03-06T21:00:00Z")));
+    assert_eq!(us.newest_bar(SegmentKind::Bars1m, sunday), last_minute);
+
+    let london = daily("VOD.L", "2026-03-27T08:00:00Z", 510);
+    assert!(london.contains(at("2026-03-30T07:00:00Z")));
+    // Sydney opens on Monday while it is Sunday in UTC.
+    let sydney = daily("BHP.AX", "2026-03-05T23:00:00Z", 360);
+    assert!(sydney.contains(at("2026-03-08T23:30:00Z")));
+    assert!(!sydney.contains(at("2026-03-06T23:30:00Z")));
+    assert!(Session::ALWAYS.contains(at("2026-03-07T03:00:00Z")));
+}
+
+/// Two US shares that trade on the same days.
+fn two_shares() -> Vec<Bar> {
+    let mut bars = us_days(25);
+    let opens: Vec<_> = bars.iter().map(|b| b.open_ts_ns).collect();
+    bars.extend(walk("MSFT", 21, opens.into_iter(), 13 * HOUR_NS / 2));
+    bars
+}
+
+fn basket() -> Box<dyn Strategy> {
+    let text = "name = \"basket\"\nkind = \"rebalance\"\nevery = \"quarter\"\n\
+                [weights]\nAAPL = \"15%\"\nMSFT = \"15%\"\n";
+    let spec: stockwise_engine::TomlStrategySpec = toml::from_str(text).unwrap();
+    spec.with_symbols(&[inst(AAPL), inst("MSFT")])
+        .build()
+        .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_basket_is_bought_at_the_start_and_kept_over_a_restart() {
+    let (days, bars) = (us_days(25), two_shares());
+    let db = Db::new("basket");
+    let mut session = Session1::daily(&bars);
+    session.basket = true;
+    // In the middle of a quarter.
+    let said = session
+        .run(&db, basket(), after(&days, 9), after(&days, 12))
+        .await;
+    let fills = db.fills();
+    assert_eq!(fills.len(), 2, "{said:#?}");
+    assert!(fills.iter().all(|f| f.side == Side::Buy));
+    assert!(fills.iter().all(|f| f.ts_ns >= days[11].open_ts_ns));
+    assert!(
+        said[0].contains("brought to its target weights") && said[0].contains("every restart"),
+        "{said:#?}"
+    );
+    assert!(!said.iter().any(|s| s.contains("nothing was decided")));
+
+    // It rebalances again, and what it holds is still close to the targets.
+    let said = session
+        .run(&db, basket(), after(&days, 12), after(&days, 15))
+        .await;
+    let traded: Decimal = db.fills()[2..]
+        .iter()
+        .map(|f| f.fill_qty.as_decimal())
+        .sum();
+    assert!(traded <= dec!(3), "{said:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_basket_that_missed_its_day_is_bought_on_the_newest_one() {
+    let (days, bars) = (us_days(25), two_shares());
+    let db = Db::new("basket-outage");
+    let mut session = Session1::daily(&bars);
+    session.basket = true;
+    // The first two closes arrive together. Only the second may be traded on.
+    session.down = Some((
+        days[10].close_ts_ns - HOUR_NS,
+        days[11].close_ts_ns + HOUR_NS,
+    ));
+    let said = session
+        .run(&db, basket(), after(&days, 9), after(&days, 12))
+        .await;
+    let fills = db.fills();
+    assert_eq!(fills.len(), 2, "{said:#?}");
+    assert!(fills.iter().all(|f| f.ts_ns >= days[12].open_ts_ns));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_strategy_warning_is_shown_once() {
+    let bars = us_days(25);
+    let db = Db::new("warning");
+    let spec = resolve_strategy_spec("sma-cross", Qty::new(DEFAULT_ORDER_QTY)).unwrap();
+    let mut spec = spec.with_size("0.5%").unwrap();
+    (spec.fast, spec.slow) = (Some(2), Some(5));
+    let said = Session1::daily(&bars)
+        .run(
+            &db,
+            spec.build().unwrap(),
+            after(&bars, 4),
+            after(&bars, 24),
+        )
+        .await;
+    let warned = said.iter().filter(|s| s.contains("gave no order"));
+    assert_eq!(warned.count(), 1, "{said:#?}");
+    assert!(db.fills().is_empty());
+}

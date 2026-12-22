@@ -166,8 +166,9 @@ mod tests {
         let mut cfg = crate::cli::config::WorkspaceConfig::default();
         let mut code = |qty: &str, armed: bool| {
             cfg.risk.kill_switch_armed = armed;
-            let err = crate::cli::validate_order_preview(&cfg, "buy", "AAPL", qty, Some("150"))
-                .unwrap_err();
+            let err =
+                crate::cli::validate_order_preview(&cfg, "buy", "AAPL", qty, Some("150"), false)
+                    .unwrap_err();
             parse(&json_error(&err)).0
         };
         assert_eq!(code("1000000", false), "rejected");

@@ -58,6 +58,19 @@ impl PortfolioLedger {
         self.positions.get(instrument)
     }
 
+    /// The position a fill in `currency` applies to. `None` starts a new one: an instrument that is
+    /// flat after trading in another currency must not pass that currency, or a profit counted in
+    /// it, on to its next position. The profit stays in that currency's cash and daily P&L.
+    pub(crate) fn position_to_update(
+        &self,
+        instrument: &InstrumentId,
+        currency: Currency,
+    ) -> Option<&Position> {
+        self.positions
+            .get(instrument)
+            .filter(|p| p.currency == currency || !p.net_qty().is_zero())
+    }
+
     /// Return the cumulative daily realized P&L in `currency` (zero if none).
     #[must_use]
     pub fn daily_pnl(&self, currency: Currency) -> Decimal {
@@ -100,7 +113,7 @@ impl PortfolioLedger {
             .ok_or(EngineError::Overflow("cash balance update"))?;
 
         // Validate existing position metadata before mutating any state.
-        if let Some(existing) = self.positions.get(&fill.instrument) {
+        if let Some(existing) = self.position_to_update(&fill.instrument, currency) {
             if existing.currency != currency {
                 return Err(EngineError::CurrencyMismatch {
                     expected: existing.currency,
@@ -120,8 +133,7 @@ impl PortfolioLedger {
 
         let prev_daily = self.daily_pnl(currency);
         let mut next_position = self
-            .positions
-            .get(&fill.instrument)
+            .position_to_update(&fill.instrument, currency)
             .cloned()
             .unwrap_or_else(|| Position::new(fill.instrument.clone(), currency, multiplier));
         let realized_delta = next_position.apply_fill(fill)?;

@@ -236,11 +236,12 @@ fn load_ledger_from_conn(
         let (fill, booked_ns) = item?;
         let fill = fill?;
         let currency = fill.fee.currency;
-        let pos = ledger
-            .positions
-            .entry(fill.instrument.clone())
-            .or_insert_with(|| Position::new(fill.instrument.clone(), currency, Decimal::ONE));
-        let realized_delta = pos.apply_fill(&fill)?;
+        let mut position = ledger
+            .position_to_update(&fill.instrument, currency)
+            .cloned()
+            .unwrap_or_else(|| Position::new(fill.instrument.clone(), currency, Decimal::ONE));
+        let realized_delta = position.apply_fill(&fill)?;
+        ledger.positions.insert(fill.instrument.clone(), position);
         if utc_day_index(booked_ns) == today_day && !realized_delta.is_zero() {
             let entry = ledger
                 .daily_realized_pnl
@@ -287,8 +288,8 @@ fn row_to_waiting(
         Some(raw) => decode_currency(&raw)?,
         // The position knows; otherwise go by the symbol, then by the account's only currency.
         None => match ledger.position(&instrument) {
-            Some(position) => position.currency,
-            None => instrument.infer_currency(match ledger.cash.keys().collect::<Vec<_>>()[..] {
+            Some(position) if !position.net_qty().is_zero() => position.currency,
+            _ => instrument.infer_currency(match ledger.cash.keys().collect::<Vec<_>>()[..] {
                 [only] => *only,
                 _ => Currency::USD,
             }),

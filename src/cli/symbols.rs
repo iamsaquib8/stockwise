@@ -235,14 +235,15 @@ mod tests {
         }
         let cfg = crate::cli::config::WorkspaceConfig::default();
         assert!(
-            crate::cli::validate_order_preview(&cfg, "buy", "APPLE", "1", Some("150")).is_err()
+            crate::cli::validate_order_preview(&cfg, "buy", "APPLE", "1", Some("150"), false)
+                .is_err()
         );
     }
 
     #[tokio::test]
     async fn priced_dry_run_order_refuses_an_unknown_prefix() {
         let cfg = crate::cli::config::WorkspaceConfig::default();
-        let err = crate::cli::runtime::run_paper_order(
+        let err = crate::cli::paper::order(
             &cfg,
             stockwise_types::Side::Buy,
             "KRAKEN:BTC-USD",
@@ -261,7 +262,7 @@ mod tests {
     async fn orders_and_run_refuse_an_unknown_quote_currency() {
         let cfg = crate::cli::config::WorkspaceConfig::default();
         for dry_run in [true, false] {
-            let err = crate::cli::runtime::run_paper_order(
+            let err = crate::cli::paper::order(
                 &cfg,
                 stockwise_types::Side::Buy,
                 "VWRL.L",
@@ -275,12 +276,12 @@ mod tests {
             .unwrap_err();
             assert!(err.to_string().contains("quote currency"), "{err}");
         }
-        let err = crate::cli::runtime::run_live_or_paper(
+        let err = crate::cli::run::paper(
             &cfg,
             "sma_cross",
             &["LON:VWRL".to_string()],
-            false,
-            false,
+            None,
+            "1d",
             crate::cli::OutputFormat::Json,
         )
         .await
