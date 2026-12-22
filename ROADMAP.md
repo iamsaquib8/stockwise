@@ -20,15 +20,38 @@ Effort: S under a day, M a few days, L a week or more.
 ## What works today
 
 - ✅ Quotes without a key for US and Indian shares, ETFs, indices and crypto: `watch`, `statusbar`
-- ✅ A local store of daily and one-minute bars and recorded ticks, with checksums
-- ✅ Backtests with exact decimal accounting and US, Indian and crypto costs, plus checks for luck:
-  walk-forward, Monte Carlo and CPCV
-- ✅ Paper trading behind risk limits, with charges and the breakeven price before you order
+- ✅ A desk that lists every symbol, streams US share and crypto prices, says when a market is closed
+  and never adds rupees to dollars ([#383](https://github.com/iamsaquib8/stockwise/issues/383))
+- ✅ Your holdings' value and day's gain on the desk, in `watch --portfolio` and `statusbar`, in one
+  currency ([#408](https://github.com/iamsaquib8/stockwise/issues/408))
+- ✅ Price and percent alerts while a command runs, by desktop notification or webhook
+  ([#482](https://github.com/iamsaquib8/stockwise/issues/482))
+- ✅ A local store of daily and one-minute bars and recorded ticks, with checksums. A range downloads
+  once and only new bars are fetched
+- ✅ Official NSE daily prices, adjusted for splits and bonuses, and BSE daily prices as traded
+- ✅ Backtests with next-open fills, exact decimals, costs, refused orders explained, and walk-forward,
+  Monte Carlo and CPCV ([#394](https://github.com/iamsaquib8/stockwise/issues/394))
+- ✅ A comparison with buy and hold and the S&P 500 or Nifty 50, and a one-page report
+- ✅ Your own rules in one file, position sizes, and baskets with rebalancing
+  ([#480](https://github.com/iamsaquib8/stockwise/issues/480))
+- ✅ `run`: forward-test on the same finished bars as the backtest; it survives a restart
+- ✅ Paper trading behind risk limits, with waiting limit orders and the cost before you order
 - ✅ An MCP server with 15 tools for AI apps: paper orders only
 - ✅ `--json` and `--csv` on the commands, with coded errors
 
 What does not work yet is on one page:
 [current limits](docs/backtesting.md#current-limits).
+
+## Known gaps that need work
+
+| | Gap | Effort |
+|---|---|---|
+| 📋 | **Check buying power.** Paper cash can go below zero after a big gap. | M |
+| 📋 | **Handle a split while you hold a paper position.** | M |
+| 📋 | **Count the daily loss from the day's start**, not from the purchase price. | S |
+| 📋 | **Backtest baskets from the AI server.** It takes one symbol at a time. | S |
+| 📋 | **Adjust BSE prices and follow renamed shares.** | M |
+| 📋 | **Order on London and mixed exchanges**, booked in the currency the price feed reports. | M |
 
 ## 0.9: install it, trust it, show it
 
@@ -37,26 +60,20 @@ What does not work yet is on one page:
 | | You could now ... | Why we think so | Effort |
 |---|---|---|---|
 | 🔑 | **Install it in one line.** Binaries, `install.sh`, Homebrew and crates.io give you this product. Today every channel still gives 0.8.2, the removed finance app. | The first complaint in our audit; every tool with thousands of stars has it ([#169](https://github.com/iamsaquib8/stockwise/issues/169), [#233](https://github.com/iamsaquib8/stockwise/issues/233)) | M |
-| 📋 | **See it before installing.** A short recording of the desk and one backtest report at the top of the README. | `ticker` and `tickrs` open with one ([#23](https://github.com/iamsaquib8/stockwise/issues/23)) | S |
-| 🚧 | **Watch your shares move.** The desk lists every symbol, streams share prices, says when a market is closed, and never adds rupees to dollars. | Streaming exists for crypto only today ([#383](https://github.com/iamsaquib8/stockwise/issues/383)) | M |
-| 🚧 | **Trust a ten-year backtest.** Orders fill at the next open, the same in backtest and paper; the whole price history downloads once and stays fresh; refused orders are explained. | Look-ahead and short history are the top trust questions ([#394](https://github.com/iamsaquib8/stockwise/issues/394)) | L |
-| 🚧 | **Know if you beat doing nothing.** Every backtest compares with buy and hold and with the S&P 500 or Nifty 50. | Asked for in [NautilusTrader](https://github.com/nautechsystems/nautilus_trader/issues/4229) and [TradingAgents](https://github.com/TauricResearch/TradingAgents/issues/628) | S |
-| 🚧 | **Share the result.** `backtest --report result.html`: one file with the curve, costs, trades, settings and the overfitting verdict. | Reporting is the top request in [bt](https://github.com/pmorissette/bt/issues/235) | M |
-| 🚧 | **Read docs that match.** Short pages about this product only. | 100,000 words described the removed app | M |
+| 📋 | **See it before installing.** A short recording of the desk and one backtest report. The README has text screenshots only. | `ticker` and `tickrs` open with one ([#23](https://github.com/iamsaquib8/stockwise/issues/23)) | S |
 
 Done when: a clean machine goes from install to a shared report in five minutes using only the
-README, and every item above is ✅.
+README, and every item above and the matching lines under "What works today" are true.
 
 ## 0.10: the tool a stock trader keeps open
 
 [Milestone](https://github.com/iamsaquib8/stockwise/milestone/4), target 31 January 2027.
 
-**Your portfolio and your screen**
+**Your screen**
 
 | | You could now ... | Why we think so | Effort |
 |---|---|---|---|
-| 📋 | **See your holdings' value and day's gain** on the desk, in `statusbar` and as JSON, in one currency. | [ticker #180](https://github.com/achannarasappa/ticker/issues/180), [#9](https://github.com/achannarasappa/ticker/issues/9) ([#408](https://github.com/iamsaquib8/stockwise/issues/408)) | S |
-| 📋 | **Get told when a price or indicator crosses a level**, by desktop notification or webhook. | [cointop #75](https://github.com/cointop-sh/cointop/issues/75), [openalgo #272](https://github.com/marketcalls/openalgo/issues/272) ([#482](https://github.com/iamsaquib8/stockwise/issues/482)) | M |
+| 📋 | **Get told when an indicator crosses a level.** Price and percent alerts work today. | [cointop #75](https://github.com/cointop-sh/cointop/issues/75), [openalgo #272](https://github.com/marketcalls/openalgo/issues/272) ([#482](https://github.com/iamsaquib8/stockwise/issues/482)) | S |
 | 📋 | **Keep working when Yahoo breaks.** A second source, the last good price with its age, and the source named on every number. | The loudest complaint every year: [yfinance #1407](https://github.com/ranaroussi/yfinance/issues/1407), [ticker #247](https://github.com/achannarasappa/ticker/issues/247) ([#338](https://github.com/iamsaquib8/stockwise/issues/338)) | M |
 | 📋 | **Type a name, get the right share.** `TCS`, `NIFTY` and `BTC` resolve or ask, never a wrong company. | Our audit: `watch BTC` shows a US fund ([#388](https://github.com/iamsaquib8/stockwise/issues/388), [#54](https://github.com/iamsaquib8/stockwise/issues/54)) | S |
 
@@ -64,17 +81,14 @@ README, and every item above is ✅.
 
 | | You could now ... | Why we think so | Effort |
 |---|---|---|---|
-| 📋 | **Backtest official NSE and BSE daily prices** from the exchanges' own end-of-day files, no login. | Libraries for this break often ([jugaad-data #81](https://github.com/jugaad-py/jugaad-data/issues/81)) | M |
 | 📋 | **See what a trade really costs** with your broker's charges, in backtest, paper and the ticket. | Charges eat small gains, say [bot builders](https://forum.kite.trade/discussion/16330/notes-from-building-a-kite-connect-intraday-bot-daily-login-static-ip-charge-math-paper-mode) ([#382](https://github.com/iamsaquib8/stockwise/issues/382)) | S |
 
 **Strategies**
 
 | | You could now ... | Why we think so | Effort |
 |---|---|---|---|
-| 📋 | **Test a basket, not one share.** Many symbols, one account, position sizes as a share of equity, monthly or quarterly rebalancing. | Top request of [backtesting.py](https://github.com/kernc/backtesting.py/issues/20) since 2019; 0.8.2 could do it ([#394](https://github.com/iamsaquib8/stockwise/issues/394)) | L |
+| 📋 | **See how far `run` has drifted from the backtest.** | Asked for in [freqtrade](https://github.com/freqtrade/freqtrade/issues/7190) | S |
 | 📋 | **Count dividends.** Total return next to price return, with splits handled. | [vectorbt #243](https://github.com/polakowo/vectorbt/issues/243), [Lean #10284](https://github.com/QuantConnect/Lean/issues/10284); 0.8.2 could do it | M |
-| 📋 | **Write your own rules in one file**: entry, filter, stop and size, without code. | Three fixed strategies are too few ([#480](https://github.com/iamsaquib8/stockwise/issues/480)) | L |
-| 📋 | **Forward-test for months.** `run` trades the same finished bars as the backtest, survives a restart and reports how far it drifted from the backtest. | Asked for in [freqtrade](https://github.com/freqtrade/freqtrade/issues/7190) | M |
 | 📋 | **Bring your own prices** from a CSV file. | The way out when a source breaks | S |
 
 **AI**
