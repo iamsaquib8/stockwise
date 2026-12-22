@@ -8,14 +8,14 @@ pub mod statusbar;
 pub mod symbols;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use config::WorkspaceConfig;
 use error::{bail_invalid, bail_rejected};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use stockwise_engine::CostEstimate;
+use stockwise_engine::{CostEstimate, FillTiming};
 use stockwise_mcp::{ConnectReport, clients, register_client};
 use stockwise_tui::parse_size;
 use stockwise_types::{InstrumentId, Price};
@@ -196,6 +196,24 @@ fn parse_tui_size(raw: &str) -> std::result::Result<(u16, u16), String> {
     parse_size(raw).map_err(|e| e.to_string())
 }
 
+/// `backtest --fill` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FillPrice {
+    /// The close of the bar that gave the signal.
+    Close,
+    /// The open of the next bar.
+    NextOpen,
+}
+
+impl From<FillPrice> for FillTiming {
+    fn from(price: FillPrice) -> Self {
+        match price {
+            FillPrice::Close => Self::SameClose,
+            FillPrice::NextOpen => Self::NextOpen,
+        }
+    }
+}
+
 /// 9-command CLI tree (`Tui`, `Watch`, `Statusbar`, `Vault`, `Backtest`, `Run`, `Order`, `Venue`, `Mcp`, plus `Connect`).
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
@@ -241,6 +259,9 @@ pub enum Command {
         /// Number of Monte Carlo bootstrap iterations.
         #[arg(long)]
         monte_carlo: Option<u32>,
+        /// Price at which orders fill: the close of the bar that gave the signal (default), or the next bar's open.
+        #[arg(long, value_enum)]
+        fill: Option<FillPrice>,
         /// Override symbols from configuration.
         #[arg(long, value_delimiter = ',')]
         symbols: Option<Vec<String>>,
@@ -629,6 +650,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             walkforward,
             cpcv,
             monte_carlo,
+            fill,
             symbols,
         }) => {
             let watch_list = match symbols {
@@ -642,6 +664,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 *walkforward,
                 *cpcv,
                 *monte_carlo,
+                fill.map_or_else(FillTiming::default, FillTiming::from),
                 format,
             )
             .await

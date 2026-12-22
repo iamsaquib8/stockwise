@@ -18,7 +18,7 @@ use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use stockwise_bus::{Clock, EventEnvelope, EventPriority, MonotonicSeq, WallClock};
 use stockwise_engine::{
-    CostModel, CpcvReport, CpcvTrial, EngineError, LiveBackplane, LiveConfirmation,
+    CostModel, CpcvReport, CpcvTrial, EngineError, FillTiming, LiveBackplane, LiveConfirmation,
     LiveOrderRouter, MonteCarloSummary, PaperBackplane, ReplayConfig, ReplayResult,
     StrategyContext, WalkForwardReport, check_order_pricing, monte_carlo_bootstrap,
     resolve_strategy, resolve_strategy_spec, run_cpcv, run_replay, run_walk_forward,
@@ -611,7 +611,8 @@ fn cpcv_trial_csv_row(report: &BacktestOutput, trial: &CpcvTrial) -> String {
     )
 }
 
-/// Execute `stockwise backtest <STRATEGY> [--symbols ...] [--walkforward] [--cpcv] [--monte-carlo N]`.
+/// Execute `stockwise backtest <STRATEGY> [--symbols ...] [--walkforward] [--cpcv] [--monte-carlo N] [--fill close|next-open]`.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_backtest(
     cfg: &WorkspaceConfig,
     strategy_spec: &str,
@@ -619,6 +620,7 @@ pub async fn run_backtest(
     walkforward: bool,
     cpcv: bool,
     monte_carlo: Option<u32>,
+    fill_timing: FillTiming,
     format: OutputFormat,
 ) -> Result<()> {
     let list = default_backtest_symbols_or_fallback(symbols);
@@ -677,7 +679,7 @@ pub async fn run_backtest(
         cost_model: base_cost_model,
         risk_limits: cfg.risk,
         allow_short: false,
-        fill_timing: stockwise_engine::FillTiming::default(),
+        fill_timing,
     };
     let default_qty = Qty::new(dec!(1));
     // Read a strategy file once, so every part of the report describes the same settings.
