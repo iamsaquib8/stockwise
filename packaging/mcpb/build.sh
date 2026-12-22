@@ -36,6 +36,10 @@ src, dst, version, platform = sys.argv[1:]
 m = json.load(open(src))
 m["version"] = version
 m["compatibility"]["platforms"] = [platform]
+if platform == "win32":
+    server = m["server"]
+    server["entry_point"] += ".exe"
+    server["mcp_config"]["command"] += ".exe"
 json.dump(m, open(dst, "w"), indent=2, ensure_ascii=False)
 PY
 cp "$root/LICENSE" "$stage/LICENSE"

@@ -25,9 +25,12 @@ Placeholders: `@VERSION@` and `@SHA256_<TARGET>@` (the Rust target in upper case
 with `_` for `-`, e.g. `@SHA256_AARCH64_APPLE_DARWIN@`). Lines starting with
 `#:` are template notes and are dropped from the output.
 
+The templates install `THIRD-PARTY-LICENSES.txt`, so they need archives from
+0.9.0 or newer.
+
 ```bash
-gh release download v0.8.2 -R iamsaquib8/stockwise --pattern '*.sha256' --dir sums
-packaging/render.sh 0.8.2 sums dist
+gh release download v0.9.0 -R iamsaquib8/stockwise --pattern '*.sha256' --dir sums
+packaging/render.sh 0.9.0 sums dist
 ```
 
 Every tagged release also uploads the rendered set as the `packaging-manifests`

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FILES = [ROOT / "install.sh", ROOT / "docs/install.md", ROOT / "packaging/linux/build-packages.sh"]
@@ -61,6 +62,23 @@ class PackagingTest(unittest.TestCase):
         self.assertNotRegex(ci, r'toolchain: "?\d|cargo \+\d')
         for name in ["CONTRIBUTING.md", "docs/install.md"]:
             self.assertRegex((ROOT / name).read_text(), rf"Rust \**{re.escape(msrv)}", name)
+
+    @unittest.skipIf(sys.platform == "win32", "build.sh needs a Unix shell")
+    def test_mcpb_manifest_points_at_the_bundled_binary(self):
+        for target, name in [("x86_64-pc-windows-msvc", "stockwise.exe"),
+                             ("aarch64-apple-darwin", "stockwise")]:
+            with tempfile.TemporaryDirectory() as tmp:
+                binary = pathlib.Path(tmp, name)
+                binary.write_text("stub")
+                pathlib.Path(tmp, "THIRD-PARTY-LICENSES.txt").write_text("stub")
+                subprocess.run(["sh", str(ROOT / "packaging/mcpb/build.sh"), str(binary), target, tmp],
+                               check=True, stdout=subprocess.DEVNULL)
+                with zipfile.ZipFile(pathlib.Path(tmp, f"stockwise-{target}.mcpb")) as bundle:
+                    server = json.loads(bundle.read("manifest.json"))["server"]
+                    files = bundle.namelist()
+            command = server["mcp_config"]["command"].replace("${__dirname}/", "")
+            self.assertIn(server["entry_point"], files, target)
+            self.assertIn(command, files, target)
 
 
 if __name__ == "__main__":
