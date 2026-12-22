@@ -562,3 +562,65 @@ fn whether_the_limits_were_applied_survives_a_restart() {
         "{events:?}"
     );
 }
+
+#[test]
+fn a_missing_price_ends_one_shot_orders_and_keeps_a_stop_limit_triggered() {
+    let mut paper = PaperBackplane::open_in_memory().unwrap();
+    funded(&mut paper);
+    let (aapl, msft) = ("ALPACA:AAPL", "ALPACA:MSFT");
+    let marks = BTreeMap::from([(inst(msft), px(dec!(400)))]);
+    let free = CostModel::none();
+    let hold = order(msft, "msft", Buy, dec!(1), OrderType::Market, Ioc);
+    send(&mut paper, &hold, dec!(400));
+    let hold = order(aapl, "aapl", Buy, dec!(5), OrderType::Market, Ioc);
+    paper
+        .execute_order_with_marks(&hold, px(dec!(90)), Currency::USD, &free, &risk(), &marks)
+        .unwrap();
+    let stop_limit = OrderType::StopLimit {
+        trigger: px(dec!(95)),
+        limit: px(dec!(97)),
+    };
+    let stop = OrderType::Stop {
+        trigger: px(dec!(80)),
+    };
+    let now = WallClock::new().now_ns();
+    for o in [
+        order(aapl, "market", Buy, dec!(1), OrderType::Market, Gtc),
+        order(aapl, "ioc", Buy, dec!(1), limit(dec!(99)), Ioc),
+        order(aapl, "fok", Buy, dec!(1), limit(dec!(99)), Fok),
+        order(aapl, "sl", Buy, dec!(1), stop_limit, Gtc),
+        order(aapl, "flip", Sell, dec!(8), stop, Gtc),
+    ] {
+        paper
+            .submit_for_next_price(&o, px(dec!(90)), Currency::USD, &free, &risk(), &marks, now)
+            .unwrap();
+    }
+    let events = price(&mut paper, &tick(aapl, soon(), dec!(96)));
+    let cancelled: Vec<_> = events
+        .iter()
+        .map(|e| match e {
+            ExecutionEvent::Cancelled { client_order_id } => client_order_id.as_str(),
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    assert_eq!(cancelled, ["market", "ioc", "fok"]);
+    assert_eq!(open_ids(&paper), ["sl", "flip"]);
+
+    // The stop-limit triggered at 96, so 94 fills it although 94 is below the trigger.
+    let event = tick(aapl, soon(), dec!(94));
+    let events = paper
+        .on_market(&event, &risk(), &marks, event.ts_ns())
+        .unwrap();
+    assert!(
+        matches!(&events[..], [ExecutionEvent::Filled(f)] if f.client_order_id == "sl"),
+        "{events:?}"
+    );
+
+    // The part that closes the 6 units held does not need the price; the rest waits for it.
+    let events = price(&mut paper, &tick(aapl, soon(), dec!(79)));
+    assert!(
+        matches!(&events[..], [ExecutionEvent::Filled(f)] if f.fill_qty.as_decimal() == dec!(6)),
+        "{events:?}"
+    );
+    assert_eq!(paper.open_orders().unwrap()[0].qty.as_decimal(), dec!(2));
+}

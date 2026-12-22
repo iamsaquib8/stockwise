@@ -357,6 +357,7 @@ impl SimBroker {
             }
         };
 
+        order.order.order_type = once_triggered(order_type);
         let held = self.held(&instrument);
         let after = held + side.sign() * fill_qty.as_decimal();
         let mut blocked = None;
@@ -374,7 +375,7 @@ impl SimBroker {
                 }
                 _ => return self.stop_adding(order, &why, out),
             }
-            // Without a price the rest is not refused, so it goes on waiting.
+            // Without a price the rest is not refused, so it goes on waiting if it can.
             if !matches!(why, Blocked::NoPrice) {
                 order.order.qty = closes;
                 blocked = Some(why);
@@ -447,8 +448,8 @@ impl SimBroker {
     ) -> bool {
         let id = &order.order.client_order_id;
         match why {
-            Blocked::NoPrice => return true,
-            Blocked::Halted => out.push(ExecutionEvent::Cancelled {
+            Blocked::NoPrice if !order.is_one_shot() => return true,
+            Blocked::NoPrice | Blocked::Halted => out.push(ExecutionEvent::Cancelled {
                 client_order_id: id.clone(),
             }),
             Blocked::NoShorts => self.reject(id, "short selling disabled", out),
@@ -591,6 +592,7 @@ impl SimBroker {
                             self.refuse(&id, &reason, out);
                             return Ok(());
                         }
+                        waiting.order.order_type = once_triggered(order_type);
                         let keep = self.settle(&mut waiting, price, qty, now_ns, out)?;
                         if self
                             .current
@@ -862,6 +864,14 @@ impl SimBroker {
             client_order_id: id.to_string(),
             reason,
         });
+    }
+}
+
+/// What an order whose price was reached is from then on: a stop-limit does not trigger twice.
+const fn once_triggered(order_type: OrderType) -> OrderType {
+    match order_type {
+        OrderType::StopLimit { limit, .. } => OrderType::Limit { price: limit },
+        other => other,
     }
 }
 
