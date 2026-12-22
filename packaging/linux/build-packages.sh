@@ -31,6 +31,9 @@ bin="target/$target/release/stockwise"
 
 mkdir -p "$out"
 
+# Listed as an asset of both packages in Cargo.toml.
+python3 packaging/notices.py target/THIRD-PARTY-LICENSES.txt --target "$target"
+
 deb="$out/stockwise_$deb_arch.deb"
 rpm="$out/stockwise-$rpm_arch.rpm"
 cargo deb --no-build --target "$target" --output "$deb"

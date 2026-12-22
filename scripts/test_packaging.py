@@ -2,7 +2,11 @@
 """Packaging recipes must only use what the CLI and the release archives have."""
 
 import pathlib
+import json
 import re
+import subprocess
+import sys
+import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -33,6 +37,23 @@ class PackagingTest(unittest.TestCase):
         pkgbuild = re.search(r'^pkgdesc="(.*)"$', (aur / "PKGBUILD").read_text(), re.M)
         srcinfo = re.search(r"^\tpkgdesc = (.*)$", (aur / ".SRCINFO").read_text(), re.M)
         self.assertEqual(pkgbuild[1], srcinfo[1])
+
+    def test_notices_and_sbom_cover_the_linked_crates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notices, sbom = pathlib.Path(tmp, "notices.txt"), pathlib.Path(tmp, "sbom.json")
+            subprocess.run([sys.executable, str(ROOT / "packaging/notices.py"), str(notices),
+                            "--sbom", str(sbom)], check=True, stdout=subprocess.DEVNULL)
+            names = {c["name"] for c in json.loads(sbom.read_text())["components"]}
+            text = notices.read_text(encoding="utf-8")
+        self.assertIn("tokio", names)
+        self.assertNotIn("serde_derive", names)  # proc macro: not in the binary
+        self.assertIn("\ntokio 1.", text)
+
+    def test_binary_packages_ship_the_notices(self):
+        for name in [".github/workflows/release.yml", "Cargo.toml", "Dockerfile",
+                     "packaging/mcpb/build.sh", "packaging/homebrew/stockwise.rb",
+                     "packaging/aur/stockwise-bin/PKGBUILD"]:
+            self.assertIn("THIRD-PARTY-LICENSES.txt", (ROOT / name).read_text(), name)
 
 
 if __name__ == "__main__":

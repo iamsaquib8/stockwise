@@ -39,6 +39,13 @@ m["compatibility"]["platforms"] = [platform]
 json.dump(m, open(dst, "w"), indent=2, ensure_ascii=False)
 PY
 cp "$root/LICENSE" "$stage/LICENSE"
+# Release archives carry the notices next to the binary; a local build does not.
+notices="$(dirname "$bin")/THIRD-PARTY-LICENSES.txt"
+if [ -f "$notices" ]; then
+  cp "$notices" "$stage/"
+else
+  python3 "$root/packaging/notices.py" "$stage/THIRD-PARTY-LICENSES.txt" --target "$target" >&2
+fi
 
 bundle="$out/stockwise-$target.mcpb"
 rm -f "$bundle"

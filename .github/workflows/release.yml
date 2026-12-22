@@ -96,6 +96,16 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
+      # The licence texts that must travel with the binary, and an SBOM of the
+      # crates linked into it. Not gated on tags, so dry runs exercise it.
+      - name: Third-party notices and SBOM
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          python3 packaging/notices.py notices/THIRD-PARTY-LICENSES.txt --target "$TARGET" \
+            --sbom "dist/${BIN_NAME}-${TARGET}.cdx.json"
+
       - name: Package (Unix)
         if: runner.os != 'Windows'
         shell: bash
@@ -103,9 +113,9 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           staging="${BIN_NAME}-${TARGET}"
-          mkdir "$staging" dist
+          mkdir "$staging"
           cp "target/${TARGET}/release/${BIN_NAME}" "$staging/"
-          cp README.md LICENSE CHANGELOG.md DISCLAIMER.md "$staging/"
+          cp README.md LICENSE CHANGELOG.md DISCLAIMER.md notices/THIRD-PARTY-LICENSES.txt "$staging/"
           tar czf "dist/${staging}.tar.gz" "$staging"
           cd dist
           if command -v sha256sum >/dev/null; then
@@ -131,9 +141,9 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           staging="${BIN_NAME}-${TARGET}"
-          mkdir "$staging" dist
+          mkdir "$staging"
           cp "target/${TARGET}/release/${BIN_NAME}.exe" "$staging/"
-          cp README.md LICENSE CHANGELOG.md DISCLAIMER.md "$staging/"
+          cp README.md LICENSE CHANGELOG.md DISCLAIMER.md notices/THIRD-PARTY-LICENSES.txt "$staging/"
           7z a "dist/${staging}.zip" "$staging"
           cd dist
           sha256sum "${staging}.zip" > "${staging}.zip.sha256"
@@ -391,6 +401,8 @@ jobs:
     permissions:
       contents: read
       packages: write # push the image to ghcr.io
+      id-token: write # sign the build provenance attestation
+      attestations: write # store the attestation
     env:
       IMAGE: ghcr.io/iamsaquib8/stockwise
       DOCKERHUB_REPOSITORY: ${{ vars.DOCKERHUB_REPOSITORY || 'iamsaquib8/stockwise' }}
@@ -429,6 +441,23 @@ jobs:
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: docker buildx imagetools inspect "$IMAGE:$VERSION"
+
+      # The digest of the multi-arch index, which is what a tag pull resolves to.
+      - name: Image digest
+        id: image
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest for $IMAGE:$VERSION"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Attest image provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
 
       # Docker Hub mirror of the same image (same digests, same tags). Needs
       # the DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets; without them the
