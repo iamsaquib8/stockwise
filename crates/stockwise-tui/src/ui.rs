@@ -209,7 +209,13 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
         .collect();
     // Two borders and the two cells of the selection mark.
     let avail = chunks[1].width.saturating_sub(4);
-    let (header, table_rows, widths) = fit_table(&WATCH_COLUMNS, cells, avail);
+    let mut columns = WATCH_COLUMNS;
+    if rows.windows(2).any(|w| w[0].currency != w[1].currency)
+        && let Some(ccy) = columns.iter_mut().find(|c| c.name == "CCY")
+    {
+        ccy.rank = MIXED_CCY_RANK;
+    }
+    let (header, table_rows, widths) = fit_table(&columns, cells, avail);
 
     let title = if rows.is_empty() {
         " Watchlist (no symbols: add some with --watch or in stockwise.toml) ".to_string()
@@ -403,10 +409,14 @@ const fn col(name: &'static str, width: u16, rank: u8, right: bool) -> Col {
     }
 }
 
+/// Rank of `CCY` when the rows use several currencies: only the symbol and its price stay longer, so
+/// that no amount is read in the wrong currency.
+const MIXED_CCY_RANK: u8 = 11;
+
 const WATCH_COLUMNS: [Col; 12] = [
-    col("SYMBOL", 11, 12, false),
+    col("SYMBOL", 11, 13, false),
     col("STATE", 11, 8, false),
-    col("LAST", 9, 11, true),
+    col("LAST", 9, 12, true),
     col("CCY", 4, 5, false),
     col("CHG%", 7, 7, true),
     col("BID", 9, 2, true),
@@ -1531,6 +1541,28 @@ mod tests {
             .map(|w| w.trim_matches(|c| "()[],;:".contains(c)).to_string())
             .filter(|w| w.chars().any(|c| c.is_ascii_digit()))
             .collect()
+    }
+
+    #[test]
+    fn amounts_in_mixed_currencies_always_show_their_currency() {
+        let header = |symbols: &[&str], width| {
+            let ids = symbols.iter().map(|s| s.parse().unwrap()).collect();
+            let group = crate::app::WatchGroupState::new("w", ids);
+            let screen = render_text(
+                &DeskState::new(vec![group], Currency::USD, 1_000),
+                width,
+                24,
+            );
+            let line = screen.lines().find(|l| l.contains("SYMBOL"));
+            line.unwrap_or_else(|| panic!("no header in\n{screen}"))
+                .to_string()
+        };
+        for width in 40..=120 {
+            let line = header(&["AAPL", "RELIANCE.NS"], width);
+            let amounts = line.contains("VALUE") || line.contains("U.PNL");
+            assert!(!amounts || line.contains("CCY"), "{width}: {line}");
+        }
+        assert!(!header(&["AAPL", "NVDA"], 60).contains("CCY"));
     }
 
     #[test]
