@@ -157,3 +157,7 @@ cargo +stable test --workspace --all-features
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+MCP registry ID, checked when publishing:
+
+mcp-name: io.github.iamsaquib8/stockwise
