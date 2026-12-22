@@ -100,7 +100,8 @@ pub(super) fn export_format(global: OutputFormat, flag: Option<&str>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::runtime::{BacktestOutput, QuoteRow};
+    use crate::cli::quotes::QuoteRow;
+    use crate::cli::runtime::BacktestOutput;
     use crate::cli::{Cli, CommandStatus, OrderPreview, VenueStatus};
     use clap::CommandFactory;
     use rust_decimal_macros::dec;
@@ -353,12 +354,16 @@ mod tests {
             json(&vec![QuoteRow {
                 symbol: "NASDAQ:AAPL".into(),
                 venue: "yahoo".into(),
-                last: "1".into(),
+                last: Some("1".into()),
                 bid: Some("1".into()),
                 ask: Some("1".into()),
                 spread: Some("0".into()),
-                size: "1".into(),
-                ts_ns: 1,
+                size: Some("1".into()),
+                ts_ns: Some(1),
+                currency: Some("USD".into()),
+                prev_close: Some("1".into()),
+                change_pct: Some("0.00".into()),
+                error: Some("x".into()),
             }]),
             json(&backtest),
             json(&segments),

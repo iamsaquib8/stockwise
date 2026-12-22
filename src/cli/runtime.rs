@@ -4,6 +4,7 @@
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{bail_invalid, bail_rejected};
 use crate::cli::history;
+use crate::cli::quotes::{self, emit_quotes};
 use crate::cli::record;
 use crate::cli::symbols;
 use crate::cli::{OutputFormat, VaultCommand, csv_escape, output};
@@ -36,19 +37,6 @@ use stockwise_venues::{
 };
 
 const DEFAULT_PAPER_CASH: Decimal = dec!(100_000);
-
-/// Live quote row returned by `stockwise watch`.
-#[derive(Debug, Clone, Serialize)]
-pub struct QuoteRow {
-    pub symbol: String,
-    pub venue: String,
-    pub last: String,
-    pub bid: Option<String>,
-    pub ask: Option<String>,
-    pub spread: Option<String>,
-    pub size: String,
-    pub ts_ns: i64,
-}
 
 /// Combined backtest report returned by `stockwise backtest`.
 #[derive(Debug, Clone, Serialize)]
@@ -235,16 +223,20 @@ pub async fn run_watch(
     let mut errors = Vec::new();
     let mut first_error = None;
     for id in &ids {
-        match router.fetch_quote(id).await {
-            Ok(tick) => rows.push(record::quote_row(id, &tick)),
+        match router.fetch_quote_with_prev_close(id).await {
+            Ok((tick, prev)) => rows.push(quotes::quote_row(id, &tick, prev)),
             Err(err) => {
                 errors.push(symbols::plain_error(id, &err));
+                rows.push(quotes::failed_row(id, &err));
                 first_error.get_or_insert(err);
             }
         }
     }
     // When everything failed, the returned error carries the reasons.
-    let all_failed = rows.is_empty();
+    let all_failed = errors.len() == ids.len();
+    if all_failed {
+        rows.clear();
+    }
     let warnings: &[String] = if all_failed { &[] } else { &errors };
     emit_quotes(format, &rows, warnings, true)?;
     match first_error {
@@ -258,58 +250,6 @@ pub async fn run_watch(
         }
         _ => Ok(()),
     }
-}
-
-pub(super) fn emit_quotes(
-    format: OutputFormat,
-    rows: &[QuoteRow],
-    errors: &[String],
-    include_csv_header: bool,
-) -> Result<()> {
-    match format {
-        OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(rows)?);
-        }
-        OutputFormat::Csv => {
-            if include_csv_header {
-                println!("symbol,venue,last,bid,ask,spread,size,ts_ns");
-            }
-            for r in rows {
-                println!(
-                    "{},{},{},{},{},{},{},{}",
-                    csv_escape(&r.symbol),
-                    csv_escape(&r.venue),
-                    csv_escape(&r.last),
-                    csv_escape(r.bid.as_deref().unwrap_or("")),
-                    csv_escape(r.ask.as_deref().unwrap_or("")),
-                    csv_escape(r.spread.as_deref().unwrap_or("")),
-                    csv_escape(&r.size),
-                    r.ts_ns
-                );
-            }
-        }
-        OutputFormat::Human => {
-            println!(
-                "{:<20} {:<10} {:>14} {:>14} {:>14} {:>12}",
-                "SYMBOL", "VENUE", "LAST", "BID", "ASK", "SPREAD"
-            );
-            for r in rows {
-                println!(
-                    "{:<20} {:<10} {:>14} {:>14} {:>14} {:>12}",
-                    r.symbol,
-                    r.venue,
-                    r.last,
-                    r.bid.as_deref().unwrap_or("-"),
-                    r.ask.as_deref().unwrap_or("-"),
-                    r.spread.as_deref().unwrap_or("-")
-                );
-            }
-        }
-    }
-    for e in errors {
-        eprintln!("warning: {e}");
-    }
-    Ok(())
 }
 
 /// Execute `stockwise vault <pull|record|ls|verify|export>`.

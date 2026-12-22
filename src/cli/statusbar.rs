@@ -61,12 +61,15 @@ impl Row {
 
     /// Percent change to two decimals; `None` when either price is unknown.
     fn change_pct(&self) -> Option<Decimal> {
-        let (last, prev) = (self.last?, self.prev?);
-        let pct = (last - prev)
-            .checked_div(prev)?
-            .checked_mul(Decimal::ONE_HUNDRED)?;
-        Some(pct.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero))
+        change_pct(self.last?, self.prev?)
     }
+}
+
+pub(super) fn change_pct(last: Decimal, prev: Decimal) -> Option<Decimal> {
+    let pct = (last - prev)
+        .checked_div(prev)?
+        .checked_mul(Decimal::ONE_HUNDRED)?;
+    Some(pct.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero))
 }
 
 #[derive(Serialize, Deserialize, Default, Debug)]

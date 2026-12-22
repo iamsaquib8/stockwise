@@ -4,6 +4,7 @@ pub mod config;
 pub mod error;
 pub mod history;
 mod output;
+mod quotes;
 mod record;
 pub mod runtime;
 pub mod statusbar;
