@@ -1,5 +1,6 @@
 //! `vault record` and `watch --stream`, both fed by one [`LiveFeed`].
 
+use crate::cli::alerts::Alerts;
 use crate::cli::quotes::{emit_quotes, failed_row, quote_row};
 use crate::cli::runtime::emit_segments;
 use crate::cli::{OutputFormat, symbols};
@@ -26,13 +27,14 @@ const PREV_CLOSE_EVERY: Duration = Duration::from_secs(300);
 async fn prev_closes(
     router: Arc<KeylessRouter>,
     ids: Vec<InstrumentId>,
-    send: watch::Sender<BTreeMap<InstrumentId, Price>>,
+    send: watch::Sender<BTreeMap<InstrumentId, (Price, i64)>>,
 ) {
     let mut known = BTreeMap::new();
     loop {
         for id in &ids {
-            if let Ok((_, Some(prev))) = router.fetch_quote_with_prev_close(id).await {
-                known.insert(id.clone(), prev);
+            if let Ok((tick, Some(prev))) = router.fetch_quote_with_prev_close(id).await {
+                // With the quote's time, which says the session this close belongs to.
+                known.insert(id.clone(), (prev, tick.ts_ns));
             }
         }
         if send.send(known.clone()).is_err() {
@@ -244,14 +246,20 @@ pub(super) async fn watch_stream(
     ids: &[InstrumentId],
     interval: Duration,
     format: OutputFormat,
+    mut alerts: Alerts,
 ) -> Result<()> {
+    let ids = &alerts.with_symbols(ids);
     let config = LiveConfig {
         poll_interval: interval,
         ..LiveConfig::default()
     };
-    // Only the state is drawn, so the event channel is not needed.
     let router = Arc::new(router);
-    let (feed, _) = LiveFeed::start(ids, router.clone(), config);
+    let (feed, mut events) = LiveFeed::start(ids, router.clone(), config);
+    // Only alerts look at every tick; the table is drawn from the state.
+    if alerts.is_empty() {
+        events.close();
+    }
+    alerts.announce();
     let (send, mut closes) = watch::channel(BTreeMap::new());
     tokio::spawn(prev_closes(router, ids.to_vec(), send));
     let mut stop = pin!(interrupted());
@@ -278,18 +286,24 @@ pub(super) async fn watch_stream(
                 warnings.push(symbols::plain_error(id, &err));
                 rows.push(failed_row(id, &err));
             } else if let Some(tick) = state.latest {
-                let prev = closes.borrow().get(id).copied();
+                let prev = closes.borrow().get(id).map(|c| c.0);
                 rows.push(quote_row(id, &tick, prev));
                 quoted = true;
             }
         }
         emit_quotes(format, &rows, &warnings, first)?;
         first = false;
+        alerts.run(&feed, &mut events, &closes.borrow(), format);
         if hopeless {
             bail!("no symbol could be quoted");
         }
         tokio::select! {
             () = &mut stop => {
+                // A second Ctrl+C leaves without waiting for deliveries.
+                tokio::select! {
+                    () = alerts.finish() => {}
+                    () = interrupted() => {}
+                }
                 if quoted {
                     return Ok(());
                 }
