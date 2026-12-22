@@ -29,63 +29,63 @@
   "tools": [
     {
       "name": "get_quote",
-      "description": "Fetch a live L1 quote and bid/ask spread from the keyless router. Deterministic market data only, not financial advice."
+      "description": "Only reads: fetches a live L1 quote and bid/ask spread. Deterministic market data only, not financial advice."
     },
     {
       "name": "get_bars",
-      "description": "Fetch historical OHLCV bars from the local .swv vault, falling back to the live keyless feed when configured. Informational data only."
+      "description": "Only reads: returns OHLCV bars from the local .swv vault, or from the live feed when none are saved. Informational data only."
     },
     {
       "name": "get_orderbook",
-      "description": "Fetch a live L2 order book snapshot (bids, asks, spread, mid) from the keyless router. Informational market data only."
+      "description": "Only reads: fetches a live L2 order book snapshot (bids, asks, spread, mid). Informational market data only."
     },
     {
       "name": "list_venues",
-      "description": "List all 10 supported StockWise venues and whether credentials are configured in the OS keyring. Never exposes secret values."
+      "description": "Only reads: lists all 10 supported venues and whether credentials are in the OS keyring. Never exposes secret values."
     },
     {
       "name": "vault_list",
-      "description": "List cataloged .swv segments stored in the local StockWise market-data vault."
+      "description": "Only reads: lists the .swv segments stored in the local market-data vault."
     },
     {
       "name": "vault_pull",
-      "description": "Fetch historical bars from the keyless router and persist them into local CRC32-checked .swv vault segments."
+      "description": "Changes local data: downloads finished bars for a date range into the local vault, filling only what is missing. A series whose prices changed at the venue (a split) is replaced."
     },
     {
       "name": "vault_verify",
-      "description": "Run path safety, length, decimal scale, and CRC32 integrity verification across local .swv vault segments."
+      "description": "Only reads: checks path safety, length, decimal scale and CRC32 of local .swv segments."
     },
     {
       "name": "vault_export",
-      "description": "Export local .swv vault records for a symbol as JSON or CSV (exact Decimal strings)."
+      "description": "Only reads: returns local .swv records for a symbol as JSON or CSV (exact Decimal strings)."
     },
     {
       "name": "list_strategies",
-      "description": "List built-in StockWise strategies (sma-cross, rsi-reversion, breakout) and the TOML v2 declarative strategy schema."
+      "description": "Only reads: lists the built-in strategies (sma-cross, rsi-reversion, breakout) and the TOML v2 strategy schema."
     },
     {
       "name": "run_backtest",
-      "description": "Run a deterministic historical ReplayBackplane simulation over local .swv vault bars. Compares the result with buy and hold, and with the market index (^GSPC or ^NSEI) if its bars were pulled too, and says why orders were refused or never placed. Outputs describe historical samples only — not forecasts or financial advice."
+      "description": "Changes local data: first downloads missing or stale bars into the local vault, then replays a strategy over them. Orders fill at the next bar's open and dividends are not included. Compares with buy and hold and the market index (^GSPC or ^NSEI) and says why orders were refused or never placed. Historical samples only, not forecasts or advice."
     },
     {
       "name": "get_paper_positions",
-      "description": "Read cash balances and open FIFO positions from the local SQLite paper.db ledger (paper-trading only)."
+      "description": "Changes local data: first fills or ends waiting PAPER orders against current prices, then returns cash, positions and the orders still waiting."
     },
     {
       "name": "get_paper_fills",
-      "description": "Read recent persisted fills from the local SQLite paper.db ledger, SQL-filtered by optional order_id before LIMIT."
+      "description": "Only reads: returns saved fills from the paper ledger, optionally for one order_id. Waiting orders are checked by get_paper_positions, not here."
     },
     {
       "name": "preview_order",
-      "description": "Dry-run pre-trade RiskGate validation against current paper limits and ledger state. Never submits or executes any order."
+      "description": "Only reads: runs the order on a throw-away copy of the paper ledger and reports the verdict place_paper_order would give. Nothing is saved."
     },
     {
       "name": "place_paper_order",
-      "description": "Execute a guarded paper-only order inside local SQLite paper.db after RiskGate validation. NEVER executes live broker orders."
+      "description": "Places a PAPER order in the local ledger after the risk checks. It needs a current quote; a limit order the market has not reached waits. NEVER places a live broker order."
     },
     {
       "name": "cancel_paper_order",
-      "description": "Cancel an open or accepted paper order in local SQLite paper.db (paper-trading only)."
+      "description": "Changes local data: cancels a waiting PAPER order, after first checking whether it already filled."
     }
   ],
   "tools_generated": false,

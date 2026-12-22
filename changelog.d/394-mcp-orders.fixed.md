@@ -1,0 +1,1 @@
+- The AI server's paper orders use the same engine as the commands: waiting limit orders fill and are listed, a second currency works, previews give the same answer as placing, and a missing price no longer blocks an exit. A paper order needs a current quote.
