@@ -310,10 +310,11 @@ impl Session1 {
             kind: self.kind,
             limits: limits(),
             fallback: Currency::USD,
-            poll_interval: Duration::from_secs(1).max(if self.kind == SegmentKind::Bars1d {
-                Duration::from_secs(30)
+            // Not in step with the loop, so that a quote can be what wakes it.
+            poll_interval: Duration::from_secs(if self.kind == SegmentKind::Bars1d {
+                29
             } else {
-                Duration::ZERO
+                1
             }),
             started_ns: from_ns,
         };
@@ -727,7 +728,7 @@ async fn after_sleep_a_waiting_order_meets_the_missed_prices_first() {
     let mut session = Session1::daily(&bars);
     session.daily = walk(AAPL, 1, (-3..1).map(|d| day + d * DAY_NS), HOUR_NS);
     // Awake for five minutes from minute 10, then asleep until minute 45.
-    session.sleep = Some((5 * MINUTE_NS, 30 * MINUTE_NS));
+    session.sleep = Some((5 * MINUTE_NS + SECOND_NS, 30 * MINUTE_NS));
     let db = Db::new("sleep");
     let mut account = db.open();
     account
