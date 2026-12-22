@@ -1,6 +1,7 @@
 //! 9-command `clap` CLI definitions, output formatters, and Phase 1 handlers.
 
 mod alerts;
+pub mod bhavcopy;
 pub mod config;
 pub mod error;
 pub mod history;
@@ -320,6 +321,10 @@ pub enum Command {
         /// Let `--report` replace a file that StockWise did not write.
         #[arg(long, requires = "report")]
         force: bool,
+        /// Use an exchange's official daily files (Indian shares), adjusted for splits
+        /// and bonuses on NSE. Default: the keyless feed for the symbol.
+        #[arg(long, value_enum)]
+        source: Option<bhavcopy::Source>,
     },
     /// Run a strategy on live prices with paper money.
     #[command(after_help = "Example: stockwise run sma-cross -w AAPL")]
@@ -381,7 +386,15 @@ pub enum VaultCommand {
     #[command(after_help = "Example: stockwise vault pull INFY.NS --from 2024-01-01")]
     Pull {
         /// Symbol to download.
-        symbol: String,
+        #[arg(required_unless_present = "market")]
+        symbol: Option<String>,
+        /// Take the symbol from an exchange's official daily files instead of the
+        /// default feed. The files are kept in the vault and never downloaded twice.
+        #[arg(long, value_enum)]
+        source: Option<bhavcopy::Source>,
+        /// Load every share of an exchange from its official daily files.
+        #[arg(long, value_enum, conflicts_with_all = ["symbol", "source"])]
+        market: Option<bhavcopy::Source>,
         /// Bar size: `1d` or `1m`.
         #[arg(long, default_value = "1d")]
         resolution: String,
@@ -772,6 +785,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             resolution,
             report,
             force,
+            source,
         }) => {
             let watch_list = match symbols {
                 Some(list) => parse_symbol_list(list)?,
@@ -791,6 +805,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                         from: from.clone(),
                         to: to.clone(),
                         resolution: resolution.clone(),
+                        source: *source,
                     },
                     report: report.clone(),
                     force: *force,

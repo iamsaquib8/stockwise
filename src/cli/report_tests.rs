@@ -52,6 +52,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
     let assessment = assess(&result, &events, &config.cost_model, Ok(index), 20).unwrap();
     let output = BacktestOutput {
         symbol: symbol.into(),
+        source: None,
         bars: events.len(),
         cpcv: run_cpcv(&spec, &events, &config).ok(),
         result,
@@ -71,6 +72,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
             from: None,
             to: None,
             resolution: "1d".into(),
+            source: None,
         },
         report: None,
         force: false,
@@ -261,4 +263,22 @@ async fn no_index_is_loaded_for_crypto_or_foreign_shares() {
     }
     drop(vault);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn exchange_files_are_named_and_repeated() {
+    let (mut output, mut run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
+    let json = serde_json::to_value(&output).unwrap();
+    assert!(json.get("source").is_none());
+    assert!(!run.command().contains("--source"));
+
+    let source = crate::cli::bhavcopy::Source::Nse;
+    output.source = Some(source.name());
+    run.args.query.source = Some(source);
+    assert_eq!(serde_json::to_value(&output).unwrap()["source"], "nse");
+    assert!(human(&output, &run).contains("Prices       : NSE daily files"));
+    assert!(run.command().contains("--source nse"));
+    let page = report_html::render(&output, &run).unwrap();
+    assert!(page.contains("bars from NSE daily files"));
+    assert!(!page.contains("free data from Yahoo Finance"));
 }

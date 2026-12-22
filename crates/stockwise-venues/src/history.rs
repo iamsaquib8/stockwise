@@ -40,7 +40,7 @@ pub trait Reporter: Sync {
     }
 }
 
-const DAY_NS: i64 = 86_400 * 1_000_000_000;
+pub const DAY_NS: i64 = 86_400 * 1_000_000_000;
 const HOUR_NS: i64 = 3_600 * 1_000_000_000;
 
 /// What [`sync`] did.
@@ -126,7 +126,7 @@ pub fn start_of(
 }
 
 /// Parts of `[from, to]` that `covered` (ascending, disjoint) does not include.
-fn missing(covered: &[(i64, i64)], from: i64, to: i64) -> Vec<(i64, i64)> {
+pub fn missing(covered: &[(i64, i64)], from: i64, to: i64) -> Vec<(i64, i64)> {
     let mut gaps = Vec::new();
     let mut next = from;
     for &(a, b) in covered {

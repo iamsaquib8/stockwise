@@ -450,6 +450,9 @@ fn checks_section(output: &BacktestOutput) -> String {
 }
 
 fn source(run: &Run) -> &'static str {
+    if let Some(source) = run.args.query.source {
+        return source.label();
+    }
     match run.ids.first().map(route_venue) {
         Some("binance") => "Binance",
         Some("coinbase") => "Coinbase",

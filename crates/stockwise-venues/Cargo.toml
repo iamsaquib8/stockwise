@@ -15,6 +15,7 @@ stockwise-vault = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
+flate2 = { workspace = true }
 futures-util = { workspace = true, features = ["sink"] }
 keyring = { workspace = true }
 reqwest = { workspace = true }

@@ -58,6 +58,36 @@ pub fn series_key(kind: SegmentKind, open_ts_ns: i64) -> i64 {
     }
 }
 
+/// A segment file on disk that the catalog does not list yet.
+struct WrittenPeriod {
+    meta: SegmentMeta,
+    path: PathBuf,
+    existed: bool,
+    legacy: Option<(String, PathBuf)>,
+}
+
+/// Check `bars` and split them by UTC month.
+fn partition_bars(
+    instrument: &InstrumentId,
+    kind: SegmentKind,
+    bars: &[Bar],
+) -> Result<BTreeMap<String, Vec<Bar>>, VaultError> {
+    ensure_bar_kind(kind)?;
+    let mut partitions: BTreeMap<String, Vec<Bar>> = BTreeMap::new();
+    for bar in bars {
+        if &bar.instrument != instrument {
+            return Err(VaultError::Types(TypesError::InstrumentMismatch {
+                expected: instrument.clone(),
+                actual: bar.instrument.clone(),
+            }));
+        }
+        bar.validate()?;
+        let period = utc_period(bar.open_ts_ns)?;
+        partitions.entry(period).or_default().push(bar.clone());
+    }
+    Ok(partitions)
+}
+
 /// Per-segment integrity check report returned by [`Vault::verify_all`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifyResult {
@@ -126,63 +156,130 @@ impl Vault {
         kind: SegmentKind,
         bars: &[Bar],
     ) -> Result<Vec<SegmentMeta>, VaultError> {
-        ensure_bar_kind(kind)?;
-        if bars.is_empty() {
+        let partitions = partition_bars(instrument, kind, bars)?;
+        if partitions.is_empty() {
             return Ok(Vec::new());
         }
-
-        let mut partitions: BTreeMap<String, Vec<Bar>> = BTreeMap::new();
-        for bar in bars {
-            if &bar.instrument != instrument {
-                return Err(VaultError::Types(TypesError::InstrumentMismatch {
-                    expected: instrument.clone(),
-                    actual: bar.instrument.clone(),
-                }));
-            }
-            bar.validate()?;
-            let period = utc_period(bar.open_ts_ns)?;
-            partitions.entry(period).or_default().push(bar.clone());
-        }
-
         let _writer = self.lock_writer()?;
         let mut written = Vec::with_capacity(partitions.len());
-        let updated_at_ns = now_unix_ns();
         for (period, incoming) in partitions {
-            let rel_path = self.relative_segment_path(instrument, kind, &period)?;
-            let abs_path = self.resolve_segment_path(&rel_path)?;
-            let existed = abs_path.exists();
-            let legacy = self.find_legacy_segment_path(instrument, kind, &period, &rel_path)?;
+            let file = self.write_period(instrument, kind, period, incoming)?;
+            self.upsert_segment_with_recovery(&file.meta, &file.path, file.existed)?;
+            self.cleanup_superseded_legacy(file.legacy.as_ref(), &file.meta)?;
+            written.push(file.meta);
+        }
+        Ok(written)
+    }
 
-            // Merge idempotently with any legacy and/or current monthly segment. A daily series
-            // has one bar per UTC day, so a bar stamped mid-session replaces nothing twice.
-            let key = |bar: &Bar| series_key(kind, bar.open_ts_ns);
-            let mut merged_map: BTreeMap<i64, Bar> = BTreeMap::new();
-            if let Some((_, ref legacy_abs)) = legacy {
-                for existing in read_bars_segment(legacy_abs, instrument)? {
-                    merged_map.insert(key(&existing), existing);
-                }
+    /// [`Self::write_bars`] for many instruments at once: the files are written in parallel
+    /// and the catalog is updated in one transaction.
+    ///
+    /// If this fails, some segment files may be newer than the catalog; writing the same
+    /// bars again puts that right.
+    pub fn write_bars_batch(
+        &self,
+        kind: SegmentKind,
+        series: &BTreeMap<InstrumentId, Vec<Bar>>,
+    ) -> Result<(), VaultError> {
+        let mut work = Vec::new();
+        for (instrument, bars) in series {
+            for (period, incoming) in partition_bars(instrument, kind, bars)? {
+                work.push((instrument, period, incoming));
             }
-            if existed {
-                for existing in read_bars_segment(&abs_path, instrument)? {
-                    merged_map.insert(key(&existing), existing);
-                }
-            }
-            for bar in incoming {
-                merged_map.insert(key(&bar), bar);
-            }
-            let merged: Vec<Bar> = merged_map.into_values().collect();
-            let (price_scale, qty_scale) = infer_bars_scales(&merged)?;
-            let (header, byte_len) =
-                write_bars_segment(&abs_path, kind, price_scale, qty_scale, &merged)?;
+        }
+        if work.is_empty() {
+            return Ok(());
+        }
+        let _writer = self.lock_writer()?;
+        let queue = Mutex::new(work);
+        // Nearly all the time goes into waiting for the disk to confirm each file.
+        let results: Vec<Result<Vec<WrittenPeriod>, VaultError>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..16)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut files = Vec::new();
+                        loop {
+                            let next = queue
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .pop();
+                            let Some((instrument, period, incoming)) = next else {
+                                return Ok(files);
+                            };
+                            files.push(self.write_period(instrument, kind, period, incoming)?);
+                        }
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| {
+                    worker.join().unwrap_or_else(|_| {
+                        Err(VaultError::Io {
+                            context: "write segments".to_string(),
+                            message: "a writer thread panicked".to_string(),
+                        })
+                    })
+                })
+                .collect()
+        });
+        let mut files = Vec::new();
+        for result in results {
+            files.extend(result?);
+        }
+        self.catalog
+            .upsert_segments(files.iter().map(|file| &file.meta))?;
+        for file in &files {
+            self.cleanup_superseded_legacy(file.legacy.as_ref(), &file.meta)?;
+        }
+        Ok(())
+    }
 
-            let min_ts_ns = merged.first().map(|b| b.open_ts_ns).unwrap_or(0);
-            let max_ts_ns = merged
-                .iter()
-                .map(|b| b.close_ts_ns)
-                .max()
-                .unwrap_or(min_ts_ns);
+    /// Merge `incoming` into one month's segment file. The caller holds the writer lock and
+    /// updates the catalog.
+    fn write_period(
+        &self,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+        period: String,
+        incoming: Vec<Bar>,
+    ) -> Result<WrittenPeriod, VaultError> {
+        let rel_path = self.relative_segment_path(instrument, kind, &period)?;
+        let abs_path = self.resolve_segment_path(&rel_path)?;
+        let existed = abs_path.exists();
+        let legacy = self.find_legacy_segment_path(instrument, kind, &period, &rel_path)?;
 
-            let meta = SegmentMeta {
+        // Merge idempotently with any legacy and/or current monthly segment. A daily series
+        // has one bar per UTC day, so a bar stamped mid-session replaces nothing twice.
+        let key = |bar: &Bar| series_key(kind, bar.open_ts_ns);
+        let mut merged_map: BTreeMap<i64, Bar> = BTreeMap::new();
+        if let Some((_, ref legacy_abs)) = legacy {
+            for existing in read_bars_segment(legacy_abs, instrument)? {
+                merged_map.insert(key(&existing), existing);
+            }
+        }
+        if existed {
+            for existing in read_bars_segment(&abs_path, instrument)? {
+                merged_map.insert(key(&existing), existing);
+            }
+        }
+        for bar in incoming {
+            merged_map.insert(key(&bar), bar);
+        }
+        let merged: Vec<Bar> = merged_map.into_values().collect();
+        let (price_scale, qty_scale) = infer_bars_scales(&merged)?;
+        let (header, byte_len) =
+            write_bars_segment(&abs_path, kind, price_scale, qty_scale, &merged)?;
+
+        let min_ts_ns = merged.first().map(|b| b.open_ts_ns).unwrap_or(0);
+        let max_ts_ns = merged
+            .iter()
+            .map(|b| b.close_ts_ns)
+            .max()
+            .unwrap_or(min_ts_ns);
+
+        Ok(WrittenPeriod {
+            meta: SegmentMeta {
                 instrument: instrument.clone(),
                 kind,
                 period,
@@ -194,13 +291,12 @@ impl Vault {
                 max_ts_ns,
                 crc32: header.crc32,
                 byte_len,
-                updated_at_ns,
-            };
-            self.upsert_segment_with_recovery(&meta, &abs_path, existed)?;
-            self.cleanup_superseded_legacy(legacy.as_ref(), &meta)?;
-            written.push(meta);
-        }
-        Ok(written)
+                updated_at_ns: now_unix_ns(),
+            },
+            path: abs_path,
+            existed,
+            legacy,
+        })
     }
 
     /// Read sorted, deduplicated bars for `instrument` and `kind` with
