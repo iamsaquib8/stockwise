@@ -428,7 +428,7 @@ impl Worker {
             if shared.imprecise.insert(id.clone()) {
                 drop(shared);
                 self.warn(format!(
-                    "{id}: the streamed price is too large to be exact, polling instead"
+                    "{id}: the streamed price is not precise enough, polling instead"
                 ));
             }
         }
