@@ -913,7 +913,7 @@ fn emit_order_preview(format: OutputFormat, preview: &OrderPreview) -> Result<()
                         c.slippage,
                         c.fees,
                         c.exit_fees,
-                        c.breakeven_price
+                        c.breakeven_price.map(|p| p.to_string()).unwrap_or_default()
                     )
                 },
             );
@@ -985,7 +985,10 @@ fn format_costs(side: &str, c: &CostEstimate) -> String {
     } else {
         "Breakeven (if this opens a short)"
     };
-    out.push_str(&format!("  {label}: {} {ccy}\n", c.breakeven_price));
+    out.push_str(&match c.breakeven_price {
+        Some(price) => format!("  {label}: {price} {ccy}\n"),
+        None => format!("  {label}: none, no price recovers the charges\n"),
+    });
     out
 }
 
