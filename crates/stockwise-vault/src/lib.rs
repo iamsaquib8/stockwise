@@ -13,7 +13,9 @@ pub use segment::{
     read_bars_segment, read_book_l2_segment, read_ticks_as_events, read_ticks_segment, record_len,
     verify_segment_file, write_bars_segment, write_book_l2_segment, write_ticks_segment,
 };
-pub use vault::{Vault, VerifyResult, detect_bar_gaps, merge_bar_streams, sanitize_path_component};
+pub use vault::{
+    Vault, VerifyResult, detect_bar_gaps, merge_bar_streams, sanitize_path_component, series_key,
+};
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
