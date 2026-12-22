@@ -55,6 +55,13 @@ class PackagingTest(unittest.TestCase):
                      "packaging/aur/stockwise-bin/PKGBUILD"]:
             self.assertIn("THIRD-PARTY-LICENSES.txt", (ROOT / name).read_text(), name)
 
+    def test_rust_version_is_stated_once(self):
+        msrv = re.search(r'^rust-version = "(.*)"$', (ROOT / "Cargo.toml").read_text(), re.M)[1]
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertNotRegex(ci, r'toolchain: "?\d|cargo \+\d')
+        for name in ["CONTRIBUTING.md", "docs/install.md"]:
+            self.assertRegex((ROOT / name).read_text(), rf"Rust \**{re.escape(msrv)}", name)
+
 
 if __name__ == "__main__":
     unittest.main()
