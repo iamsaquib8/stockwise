@@ -13,7 +13,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -25,8 +25,8 @@ use stockwise_engine::{
     resolve_strategy, resolve_strategy_spec, run_cpcv, run_replay, run_walk_forward,
 };
 use stockwise_types::{
-    Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Position,
-    Price, Qty, Side, TimeInForce,
+    Currency, ExecutionEvent, InstrumentId, Lot, MarketEvent, Money, OrderIntent, OrderType,
+    Position, Price, Qty, Side, TimeInForce,
 };
 use stockwise_vault::{SegmentKind, SegmentMeta, Vault, VerifyResult};
 use stockwise_venues::{
@@ -116,13 +116,18 @@ impl LiveOrderRouter for VenueRouterAdapter {
 
 pub(super) fn default_symbols_or_fallback(symbols: &[String]) -> Vec<String> {
     if symbols.is_empty() {
-        vec![
-            "BTC-USD".into(),
-            "ETH-USD".into(),
-            "AAPL".into(),
-            "NVDA".into(),
-            "RELIANCE.NS".into(),
+        [
+            "AAPL",
+            "NVDA",
+            "MSFT",
+            "RELIANCE.NS",
+            "TCS.NS",
+            "^GSPC",
+            "^NSEI",
+            "BTC-USD",
         ]
+        .map(String::from)
+        .to_vec()
     } else {
         symbols.to_vec()
     }
@@ -1254,50 +1259,69 @@ pub async fn run_venue_test(venue_id: &str, format: OutputFormat) -> Result<()> 
     Ok(())
 }
 
-/// Launch the interactive tabbed `ratatui` live trading desk (`stockwise` / `stockwise tui`).
+/// Launch the live terminal desk.
 pub async fn run_tui(cfg: &WorkspaceConfig, symbols: &[String]) -> Result<()> {
-    let list = default_symbols_or_fallback(symbols);
-    let ids = parse_ids(&list)?;
-    let groups = if cfg.groups.is_empty() || !symbols.is_empty() {
-        vec![stockwise_tui::WatchGroupState {
-            name: "watch".to_string(),
-            symbols: ids,
-            rows: Vec::new(),
-        }]
-    } else {
-        cfg.groups
-            .iter()
-            .map(|g| stockwise_tui::WatchGroupState {
-                name: g.name.clone(),
-                symbols: g.watch.clone(),
-                rows: Vec::new(),
-            })
-            .collect()
-    };
-    let state = stockwise_tui::DeskState {
-        tab: stockwise_tui::DeskTab::Watchlist,
-        active_group: 0,
-        groups,
-        selected_row: 0,
-        sort: stockwise_tui::SortOrder::ChangePct,
-        currency: cfg.currency,
-        refresh_ms: cfg.refresh_ms,
-        kill_switch_armed: cfg.risk.kill_switch_armed,
-        status_line: "Connecting to keyless feeds...".to_string(),
-        last_updated: None,
-        bars: Vec::new(),
-        book: None,
-        paper_cash: Vec::new(),
-        paper_positions: Vec::new(),
-        recent_fills: Vec::new(),
-        order_ticket: None,
-        should_quit: false,
-    };
+    if !std::io::stdout().is_terminal() {
+        bail_invalid!(
+            "the desk needs an interactive terminal; use `stockwise watch` to print quotes"
+        );
+    }
+    let state = desk_state(cfg, symbols)?;
     let router = KeylessRouter::new().context("failed to initialize keyless feed router")?;
     let paper_path = paper_db_path();
     // Ensure default paper cash is seeded before opening the desk.
     let _ = open_paper_backplane(cfg.currency)?;
-    stockwise_tui::run_desk(state, router, cfg.risk, CostModel::us_zero(), paper_path).await
+    stockwise_tui::run_desk(state, router, cfg.risk, paper_path).await
+}
+
+/// The desk as it opens, before any quote. `symbols` holds the configured symbols unless
+/// others were asked for on the command line.
+fn desk_state(cfg: &WorkspaceConfig, symbols: &[String]) -> Result<stockwise_tui::DeskState> {
+    let group = |name: &str, ids| stockwise_tui::WatchGroupState::new(name, ids);
+    let ids = parse_ids(&default_symbols_or_fallback(symbols))?;
+    let configured = cfg.all_watch_symbols();
+    let mut groups = if configured.is_empty() || ids != configured {
+        vec![group("watch", ids)]
+    } else {
+        cfg.groups
+            .iter()
+            .map(|g| group(&g.name, g.watch.clone()))
+            .collect()
+    };
+
+    let mut declared: Vec<Position> = Vec::new();
+    for lot in &cfg.lots {
+        let position = match declared.iter_mut().find(|p| p.instrument == lot.symbol) {
+            Some(position) => position,
+            None => {
+                declared.push(Position::new(
+                    lot.symbol.clone(),
+                    lot.symbol.infer_currency(cfg.currency),
+                    Decimal::ONE,
+                ));
+                declared.last_mut().expect("just pushed")
+            }
+        };
+        position.lots.push(Lot {
+            qty: lot.qty,
+            unit_cost: lot.unit_cost,
+            fee: lot.fee,
+            opened_ts_ns: 0,
+        });
+    }
+    let unlisted: Vec<InstrumentId> = declared
+        .iter()
+        .map(|p| p.instrument.clone())
+        .filter(|id| groups.iter().all(|g| !g.symbols.contains(id)))
+        .collect();
+    if !unlisted.is_empty() {
+        groups.push(group("holdings", unlisted));
+    }
+
+    let mut state = stockwise_tui::DeskState::new(groups, cfg.currency, cfg.refresh_ms);
+    state.kill_switch_armed = cfg.risk.kill_switch_armed;
+    state.declared_positions = declared;
+    Ok(state)
 }
 
 /// Launch the 15-tool `rmcp` MCP server (`stdio` or loopback-only streamable HTTP).
@@ -1364,5 +1388,60 @@ mod tests {
             currency_label(&ids("VWRL.L"), Currency::USD),
             "(quote currency)"
         );
+    }
+
+    #[test]
+    fn the_desk_shows_every_symbol_before_and_after_its_first_quote() {
+        let cfg = WorkspaceConfig::load_from_str(
+            r#"
+            [[groups]]
+            name = "india"
+            watch = ["RELIANCE.NS"]
+            [[groups]]
+            name = "us"
+            watch = ["AAPL", "NVDA"]
+            [[lots]]
+            symbol = "RELIANCE.NS"
+            qty = "10"
+            unit_cost = "1200"
+            fee = "5"
+            [[lots]]
+            symbol = "MSFT"
+            qty = "1"
+            unit_cost = "400"
+            "#,
+        )
+        .unwrap();
+        let symbols: Vec<String> = cfg
+            .all_watch_symbols()
+            .iter()
+            .map(|i| i.to_string())
+            .collect();
+        let mut state = desk_state(&cfg, &symbols).unwrap();
+        let names: Vec<_> = state.groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["india", "us", "holdings"]);
+        let line = |state: &_| {
+            let screen = stockwise_tui::render_text(state, 80, 24);
+            let line = screen.lines().find(|l| l.contains("RELIANCE.NS"));
+            line.unwrap_or_else(|| panic!("no row in\n{screen}"))
+                .to_string()
+        };
+        assert!(line(&state).contains("loading"));
+
+        state.apply_quote(&stockwise_types::Tick {
+            instrument: "RELIANCE.NS".parse().unwrap(),
+            ts_ns: 1,
+            last: Price::try_new(dec!(1235)).unwrap(),
+            size: Qty::ZERO,
+            bid: None,
+            ask: None,
+            session: stockwise_types::SessionState::Regular,
+        });
+        // 10 shares bought at 1200 with a fee of 5: 10 * 35 - 5.
+        let row = line(&state);
+        assert!(row.contains("1235.00") && row.contains("+345"), "{row}");
+
+        let typed = desk_state(&cfg, &["TCS.NS".to_string()]).unwrap();
+        assert_eq!(typed.groups[0].symbols[0].symbol(), "TCS.NS");
     }
 }

@@ -1,14 +1,17 @@
 //! Pure application state, sorting, exact `Decimal` P&L helpers, and key handling for the TUI desk.
 
+use crate::totals::{FxRates, Totals, comparable_values};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BTreeMap;
 use std::str::FromStr;
 use stockwise_types::{
-    Bar, Currency, Fill, InstrumentId, Money, OrderBookL2, Position, Price, Side, Tick,
+    Bar, Currency, Fill, InstrumentId, Money, OrderBookL2, Position, Price, SessionState, Side,
+    Tick,
 };
+use stockwise_venues::{SymbolState, SymbolStatus, route_venue};
 
 /// Active tab on the StockWise terminal desk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -101,8 +104,10 @@ pub struct WatchRow {
     pub instrument: InstrumentId,
     /// Display venue identifier (e.g. `"BINANCE"`, `"COINBASE"`, `"YAHOO"`).
     pub venue: String,
-    /// Last traded / mark price (`> 0`).
-    pub last: Price,
+    /// Currency of every amount in this row; `None` when the listing's is not known.
+    pub currency: Option<Currency>,
+    /// Last traded / mark price (`> 0`), or `None` until the first quote arrives.
+    pub last: Option<Price>,
     /// Best bid price, if quoted.
     pub bid: Option<Price>,
     /// Best ask price, if quoted.
@@ -113,6 +118,8 @@ pub struct WatchRow {
     pub prev_close: Option<Price>,
     /// Percentage change versus `prev_close` (`((last - prev_close) / prev_close) * 100`).
     pub change_pct: Option<Decimal>,
+    /// Whether anything is held, even when long and short lots cancel out.
+    pub held: bool,
     /// Signed net open position quantity (`> 0` long, `< 0` short, `0` flat).
     pub qty: Decimal,
     /// Quantity-weighted average entry cost per unit, if a position is open.
@@ -121,28 +128,45 @@ pub struct WatchRow {
     pub market_value: Option<Decimal>,
     /// Exact unrealized P&L (`(last - avg_cost) * qty` or fee-adjusted `Position::unrealized_pnl`).
     pub unrealized_pnl: Option<Decimal>,
-    /// Last transient fetch error for this symbol, if any.
+    /// How the price arrives: streamed, polled, or nothing yet.
+    pub status: SymbolStatus,
+    /// No answer from the feed for a while.
+    pub stale: bool,
+    /// Why the last request for a price failed, until one succeeds.
     pub error: Option<String>,
+    /// Why the live socket is down, while prices are polled instead.
+    pub stream_error: Option<String>,
+    /// Market session the last price came with.
+    pub session: SessionState,
+    /// When the last price was made, by the venue's clock where it gives one.
+    pub price_ts_ns: i64,
 }
 
 impl WatchRow {
-    /// Construct a flat watchlist row with the given last price.
+    /// Construct a flat row that waits for its first quote.
     #[must_use]
-    pub fn new(instrument: InstrumentId, venue: impl Into<String>, last: Price) -> Self {
+    pub fn new(instrument: InstrumentId) -> Self {
         Self {
+            venue: route_venue(&instrument).to_ascii_uppercase(),
+            currency: instrument.quote_currency().ok(),
             instrument,
-            venue: venue.into(),
-            last,
+            last: None,
             bid: None,
             ask: None,
             spread: None,
             prev_close: None,
             change_pct: None,
+            held: false,
             qty: Decimal::ZERO,
             avg_cost: None,
             market_value: None,
             unrealized_pnl: None,
+            status: SymbolStatus::Connecting,
+            stale: false,
             error: None,
+            stream_error: None,
+            session: SessionState::Regular,
+            price_ts_ns: 0,
         }
     }
 
@@ -155,24 +179,14 @@ impl WatchRow {
             (Some(bid), Some(ask)) => ask.as_decimal().checked_sub(bid.as_decimal()),
             _ => None,
         };
-        self.change_pct = self.prev_close.and_then(|pc| {
-            let base = pc.as_decimal();
-            if base <= Decimal::ZERO {
-                return None;
-            }
-            self.last
-                .as_decimal()
-                .checked_sub(base)?
-                .checked_mul(dec!(100))?
-                .checked_div(base)
-        });
+        self.recompute_change();
         if self.qty.is_zero() {
             self.market_value = None;
             self.unrealized_pnl = None;
         } else {
-            self.market_value = self.qty.checked_mul(self.last.as_decimal());
+            self.market_value = self.last.and_then(|p| self.qty.checked_mul(p.as_decimal()));
             self.unrealized_pnl = self.avg_cost.and_then(|avg| {
-                self.last
+                self.last?
                     .as_decimal()
                     .checked_sub(avg.as_decimal())?
                     .checked_mul(self.qty)
@@ -180,28 +194,41 @@ impl WatchRow {
         }
     }
 
+    fn recompute_change(&mut self) {
+        self.change_pct = self.prev_close.and_then(|pc| {
+            let base = pc.as_decimal();
+            if base <= Decimal::ZERO {
+                return None;
+            }
+            self.last?
+                .as_decimal()
+                .checked_sub(base)?
+                .checked_mul(dec!(100))?
+                .checked_div(base)
+        });
+    }
+
     /// Apply a live L1 quote [`Tick`] and refresh derived exact `Decimal` metrics.
     pub fn apply_tick(&mut self, tick: &Tick) {
-        self.last = tick.last;
+        self.last = Some(tick.last);
         self.bid = tick.bid;
         self.ask = tick.ask;
-        self.error = None;
+        self.session = tick.session;
+        self.price_ts_ns = tick.ts_ns;
         self.recompute_metrics();
     }
 
-    /// Synchronize lot-derived fields from an open or flat [`Position`].
-    pub fn apply_position(&mut self, pos: &Position) {
-        let net_qty = pos.net_qty();
-        self.qty = net_qty;
-        if net_qty.is_zero() {
-            self.avg_cost = None;
-            self.market_value = None;
-            self.unrealized_pnl = None;
-        } else {
-            self.avg_cost = pos.avg_unit_cost().and_then(|avg| Price::try_new(avg).ok());
-            self.market_value = pos.checked_market_value(self.last).ok();
-            self.unrealized_pnl = pos.checked_unrealized_pnl(self.last).ok();
-        }
+    /// Take quantity, cost, value and P&L from what is held of this instrument.
+    pub fn apply_position(&mut self, held: Option<&Position>) {
+        let held = held.filter(|pos| !pos.lots.is_empty());
+        self.held = held.is_some();
+        self.qty = held.map_or(Decimal::ZERO, Position::net_qty);
+        self.avg_cost = held
+            .and_then(Position::avg_unit_cost)
+            .and_then(|avg| Price::try_new(avg).ok());
+        let marked = held.zip(self.last);
+        self.market_value = marked.and_then(|(pos, mark)| pos.checked_market_value(mark).ok());
+        self.unrealized_pnl = marked.and_then(|(pos, mark)| pos.checked_unrealized_pnl(mark).ok());
     }
 }
 
@@ -212,8 +239,21 @@ pub struct WatchGroupState {
     pub name: String,
     /// Configured instrument order (`SortOrder::Custom`).
     pub symbols: Vec<InstrumentId>,
-    /// Live rows for this group.
-    pub rows: Vec<WatchRow>,
+    /// One row per symbol, there from the start. Private to the crate, so that a group can
+    /// only be made by [`Self::new`].
+    pub(crate) rows: Vec<WatchRow>,
+}
+
+impl WatchGroupState {
+    /// Create a group whose rows wait for their first quote.
+    #[must_use]
+    pub fn new(name: impl Into<String>, symbols: Vec<InstrumentId>) -> Self {
+        Self {
+            name: name.into(),
+            rows: symbols.iter().cloned().map(WatchRow::new).collect(),
+            symbols,
+        }
+    }
 }
 
 /// Guarded paper order ticket modal state.
@@ -352,6 +392,12 @@ pub struct DeskState {
     pub status_line: String,
     /// Last successful refresh timestamp label (e.g. `"14:23:05Z"`).
     pub last_updated: Option<String>,
+    /// Rows for paper positions in symbols that no group lists, so that they are priced too.
+    pub(crate) unlisted: Vec<WatchRow>,
+    /// Why there are no bars to draw.
+    pub bars_note: String,
+    /// Why there is no order book to draw.
+    pub book_note: String,
     /// Historical OHLCV bars loaded for the selected instrument.
     pub bars: Vec<Bar>,
     /// Latest Level-2 order book snapshot for the selected instrument, if supported.
@@ -360,15 +406,51 @@ pub struct DeskState {
     pub paper_cash: Vec<Money>,
     /// Persisted open paper positions.
     pub paper_positions: Vec<Position>,
+    /// Holdings the user declared with `[[lots]]`, shown next to the paper positions.
+    pub declared_positions: Vec<Position>,
     /// Most recent persisted paper fills (newest first).
     pub recent_fills: Vec<Fill>,
     /// Active modal order ticket, if opened.
     pub order_ticket: Option<OrderTicket>,
+    /// Exchange rates for the converted total.
+    pub fx: FxRates,
+    /// Wall-clock time of this frame, from which ages are measured.
+    pub now_ns: i64,
     /// Signal for the runner event loop to exit cleanly.
     pub should_quit: bool,
 }
 
 impl DeskState {
+    /// Desk on the watchlist tab with nothing loaded yet.
+    #[must_use]
+    pub fn new(groups: Vec<WatchGroupState>, currency: Currency, refresh_ms: u64) -> Self {
+        Self {
+            tab: DeskTab::Watchlist,
+            active_group: 0,
+            groups,
+            selected_row: 0,
+            sort: SortOrder::ChangePct,
+            currency,
+            refresh_ms,
+            kill_switch_armed: false,
+            status_line: String::new(),
+            last_updated: None,
+            unlisted: Vec::new(),
+            bars_note: String::new(),
+            book_note: String::new(),
+            bars: Vec::new(),
+            book: None,
+            paper_cash: Vec::new(),
+            paper_positions: Vec::new(),
+            declared_positions: Vec::new(),
+            recent_fills: Vec::new(),
+            order_ticket: None,
+            fx: FxRates::default(),
+            now_ns: 0,
+            should_quit: false,
+        }
+    }
+
     /// Return the currently active watchlist group, if any.
     #[must_use]
     pub fn active_group_state(&self) -> Option<&WatchGroupState> {
@@ -387,13 +469,17 @@ impl DeskState {
                 cmp_opt_desc(a.change_pct, b.change_pct)
                     .then_with(|| a.instrument.cmp(&b.instrument))
             }),
-            SortOrder::Value => rows.sort_by(|a, b| {
-                cmp_opt_desc(
-                    a.market_value.map(|v| v.abs()),
-                    b.market_value.map(|v| v.abs()),
-                )
-                .then_with(|| a.instrument.cmp(&b.instrument))
-            }),
+            SortOrder::Value => {
+                let sizes = comparable_values(&rows, &self.fx, self.currency, self.now_ns);
+                rows.sort_by_cached_key(|row| {
+                    let size = sizes.get(&row.instrument);
+                    (
+                        size.is_none(),
+                        size.map(|(currency, value)| (*currency, Reverse(*value))),
+                        row.instrument.clone(),
+                    )
+                });
+            }
             SortOrder::Alpha => rows.sort_by(|a, b| {
                 a.instrument
                     .symbol()
@@ -423,30 +509,18 @@ impl DeskState {
             })
     }
 
-    /// Sum of signed mark-to-market values across rows in the active group.
+    /// Value and unrealized P&L of the active group, by currency.
     #[must_use]
-    pub fn total_positions_value(&self) -> Decimal {
-        let Some(group) = self.active_group_state() else {
-            return Decimal::ZERO;
-        };
-        group
-            .rows
-            .iter()
-            .filter_map(|r| r.market_value)
-            .fold(Decimal::ZERO, |acc, v| acc + v)
+    pub fn totals(&self) -> Totals {
+        let rows = self.active_group_state().map_or(&[][..], |g| &g.rows);
+        Totals::of(rows, &self.fx, self.currency, self.now_ns)
     }
 
-    /// Sum of unrealized P&L across rows in the active group.
+    /// Exchange-rate quotes that the active group's totals need.
     #[must_use]
-    pub fn total_unrealized_pnl(&self) -> Decimal {
-        let Some(group) = self.active_group_state() else {
-            return Decimal::ZERO;
-        };
-        group
-            .rows
-            .iter()
-            .filter_map(|r| r.unrealized_pnl)
-            .fold(Decimal::ZERO, |acc, v| acc + v)
+    pub fn needed_rates(&self) -> Vec<InstrumentId> {
+        let rows = self.active_group_state().map_or(&[][..], |g| &g.rows);
+        FxRates::needed(rows.iter().filter_map(|r| r.currency), self.currency)
     }
 
     /// Advance to the next tab (wrapping from `Execution` to `Watchlist`).
@@ -508,48 +582,135 @@ impl DeskState {
 
     /// Cycle sort order and clamp selection within bounds.
     pub fn cycle_sort(&mut self) {
+        let selected = self.selected_instrument();
         self.sort = self.sort.next();
-        self.move_selection(0);
+        self.select(selected.as_ref());
     }
 
-    /// Apply a live L1 quote [`Tick`] to matching rows across all groups.
+    /// Apply a live L1 quote [`Tick`] to matching rows across all groups. Exchange
+    /// rates arrive the same way.
     pub fn apply_quote(&mut self, tick: &Tick) {
-        for group in &mut self.groups {
-            for row in &mut group.rows {
-                if row.instrument == tick.instrument {
-                    row.apply_tick(tick);
-                }
+        self.fx.record(tick, self.now_ns);
+        let held = self.holding(&tick.instrument);
+        for row in self.rows_mut() {
+            if row.instrument == tick.instrument {
+                row.apply_tick(tick);
+                row.apply_position(held.as_ref());
             }
         }
     }
 
-    /// Record a transient quote fetch error for `instrument` without discarding its last good price.
-    pub fn apply_quote_error(&mut self, instrument: &InstrumentId, message: String) {
-        for group in &mut self.groups {
-            for row in &mut group.rows {
-                if row.instrument == *instrument {
-                    row.error = Some(message.clone());
-                }
-            }
+    /// Set the price that `instrument`'s change is measured from.
+    pub fn apply_prev_close(&mut self, instrument: &InstrumentId, close: Price) {
+        for row in self.rows_mut().filter(|r| r.instrument == *instrument) {
+            row.prev_close = Some(close);
+            row.recompute_change();
         }
     }
 
-    /// Synchronize exact position quantities, average costs, market values, and fee-adjusted
-    /// unrealized P&L across all groups from `positions`.
-    pub fn sync_positions(&mut self, positions: &[Position]) {
-        let by_inst: BTreeMap<&InstrumentId, &Position> =
-            positions.iter().map(|p| (&p.instrument, p)).collect();
-        for group in &mut self.groups {
-            for row in &mut group.rows {
-                if let Some(pos) = by_inst.get(&row.instrument) {
-                    row.apply_position(pos);
-                } else {
-                    row.qty = Decimal::ZERO;
-                    row.avg_cost = None;
-                    row.market_value = None;
-                    row.unrealized_pnl = None;
-                }
+    /// Copy how each symbol is being fed into its rows. Rows that `feed` does not know keep
+    /// their last price but are no longer quoted.
+    pub(crate) fn sync_feed(&mut self, feed: impl Fn(&InstrumentId) -> Option<SymbolState>) {
+        for row in self.rows_mut() {
+            let state = feed(&row.instrument);
+            let state = state.as_ref();
+            row.status = state.map_or(SymbolStatus::Connecting, |s| s.status);
+            row.stale = state.is_some_and(|s| s.stale);
+            row.error = state.and_then(|s| s.error.as_ref()).map(|e| e.to_string());
+            row.stream_error = state.and_then(|s| s.stream_error.clone());
+        }
+    }
+
+    /// Symbols that need live quotes: the active group and every open paper position.
+    #[must_use]
+    pub fn quoted_instruments(&self) -> Vec<InstrumentId> {
+        let group = self.active_group_state().map_or(&[][..], |g| &g.symbols);
+        let open = self.paper_positions.iter().map(|p| &p.instrument);
+        let open = open.filter(|id| self.is_open(id));
+        group.iter().chain(open).cloned().collect()
+    }
+
+    /// The price an order in `instrument` fills against, or why there is none.
+    pub fn order_quote(&self, instrument: &InstrumentId) -> Result<Price, String> {
+        if !self.quoted_instruments().contains(instrument) {
+            return Err(format!(
+                "No order placed: {} is not in this list, so it has no price. Add it to a group or open it with --watch.",
+                instrument.symbol()
+            ));
+        }
+        let row = self.rows().find(|row| row.instrument == *instrument);
+        let current = |row: &&WatchRow| {
+            row.error.is_none() && !row.stale && row.status != SymbolStatus::Connecting
+        };
+        row.filter(current).and_then(|row| row.last).ok_or_else(|| {
+            let name = instrument.symbol();
+            format!("No order placed: no current price for {name}. Try again shortly.")
+        })
+    }
+
+    fn rows(&self) -> impl Iterator<Item = &WatchRow> {
+        self.groups
+            .iter()
+            .flat_map(|g| &g.rows)
+            .chain(&self.unlisted)
+    }
+
+    fn rows_mut(&mut self) -> impl Iterator<Item = &mut WatchRow> {
+        let listed = self.groups.iter_mut().flat_map(|g| &mut g.rows);
+        listed.chain(&mut self.unlisted)
+    }
+
+    fn is_open(&self, instrument: &InstrumentId) -> bool {
+        let mut positions = self.paper_positions.iter();
+        positions.any(|p| p.instrument == *instrument && !p.lots.is_empty())
+    }
+
+    /// Put the cursor on `instrument` wherever sorting moved it.
+    pub(crate) fn select(&mut self, instrument: Option<&InstrumentId>) {
+        let rows = self.sorted_rows();
+        let found = instrument.and_then(|id| rows.iter().position(|r| r.instrument == *id));
+        match found {
+            Some(index) => self.selected_row = index,
+            None => self.move_selection(0),
+        }
+    }
+
+    /// Everything held of `instrument`: the paper position plus the declared lots.
+    fn holding(&self, instrument: &InstrumentId) -> Option<Position> {
+        let mut all = self
+            .paper_positions
+            .iter()
+            .chain(&self.declared_positions)
+            .filter(|p| p.instrument == *instrument && !p.lots.is_empty());
+        let mut held = all.next()?.clone();
+        for more in all {
+            // Costs are prices of the same listing, so they add up even where an old order was
+            // booked under another currency's name.
+            held.lots.extend(more.lots.iter().cloned());
+        }
+        Some(held)
+    }
+
+    /// Update every row's quantity, cost, value and fee-adjusted P&L from the holdings.
+    pub fn sync_positions(&mut self) {
+        let mut unlisted = std::mem::take(&mut self.unlisted);
+        unlisted.retain(|row| self.is_open(&row.instrument));
+        for position in &self.paper_positions {
+            let id = &position.instrument;
+            let known = self.groups.iter().any(|g| g.symbols.contains(id))
+                || unlisted.iter().any(|row| row.instrument == *id);
+            if !known && self.is_open(id) {
+                unlisted.push(WatchRow::new(id.clone()));
             }
+        }
+        self.unlisted = unlisted;
+
+        let held: BTreeMap<InstrumentId, Position> = self
+            .rows()
+            .filter_map(|row| Some((row.instrument.clone(), self.holding(&row.instrument)?)))
+            .collect();
+        for row in self.rows_mut() {
+            row.apply_position(held.get(&row.instrument));
         }
     }
 
@@ -557,9 +718,9 @@ impl DeskState {
     #[must_use]
     pub fn marks_map(&self) -> BTreeMap<InstrumentId, Price> {
         let mut marks = BTreeMap::new();
-        for group in &self.groups {
-            for row in &group.rows {
-                marks.insert(row.instrument.clone(), row.last);
+        for row in self.rows() {
+            if let Some(last) = row.last {
+                marks.insert(row.instrument.clone(), last);
             }
         }
         marks
@@ -579,7 +740,7 @@ impl DeskState {
     /// Open the guarded order ticket modal pre-filled from the selected instrument.
     pub fn open_order_ticket(&mut self) {
         let ticket = match self.selected_watch_row() {
-            Some(row) => OrderTicket::for_instrument(&row.instrument, Some(row.last)),
+            Some(row) => OrderTicket::for_instrument(&row.instrument, row.last),
             None => match self.selected_instrument() {
                 Some(inst) => OrderTicket::for_instrument(&inst, None),
                 None => OrderTicket {
@@ -614,6 +775,8 @@ impl DeskState {
         if self.order_ticket.is_some() {
             return self.handle_ticket_key(key);
         }
+        // What was said about the last key does not belong to this one.
+        self.status_line.clear();
 
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('Q') => {
@@ -690,7 +853,7 @@ impl DeskState {
                 Some(DeskCommand::KillSwitchToggled(armed))
             }
             KeyCode::Char('r') | KeyCode::Char('R') => {
-                self.status_line = "Refreshing quotes, bars, and depth...".into();
+                self.status_line = "Asked for fresh prices".into();
                 Some(DeskCommand::RefreshNow)
             }
             KeyCode::Enter if self.tab == DeskTab::Watchlist => {
