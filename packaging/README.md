@@ -85,7 +85,9 @@ workflow artifact, so the manual steps below can start from it.
      in `npm/build.py` and the launcher have to change first.
    - A trusted publisher is added in a package's settings, so each of the seven
      packages has to exist first. From a release's archives, publish a
-     placeholder by hand:
+     placeholder by hand. That release must be 0.9.0 or newer (older archives
+     have no `THIRD-PARTY-LICENSES.txt`), so CI publishing starts with the tag
+     after it:
      ```bash
      gh release download v0.9.0 -R iamsaquib8/stockwise --dir archives
      packaging/npm/build.py 0.0.0 archives dist/npm
