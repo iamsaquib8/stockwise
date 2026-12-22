@@ -13,7 +13,7 @@ use stockwise_types::{
     Bar, ExecutionEvent, InstrumentId, OrderBookL2, OrderIntent, OrderType, Price, Qty, RiskLimits,
     Side, Tick, TimeInForce,
 };
-use stockwise_venues::{KeylessRouter, MarketFeed, VenueError};
+use stockwise_venues::{KeylessRouter, MarketFeed, VenueError, ensure_bookable};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
@@ -203,6 +203,18 @@ fn handle_submit_order(
         None => None,
     };
 
+    if let Err(e) = paper
+        .positions()
+        .map_err(|e| e.to_string())
+        .and_then(|held| {
+            ensure_bookable(&inst, side, Qty::new(qty), &held).map_err(|e| e.to_string())
+        })
+    {
+        state.status_line = e.clone();
+        set_ticket_error(state, e);
+        return;
+    }
+
     let marks = state.marks_map();
     let Some(reference_price) = marks.get(&inst).copied().or(limit_px) else {
         set_ticket_error(
@@ -369,4 +381,54 @@ fn now_utc_hms() -> String {
     let m = (secs % 3600) / 60;
     let s = secs % 60;
     format!("{h:02}:{m:02}:{s:02}Z")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn order_ticket_refuses_an_unknown_quote_currency() {
+        let mut state = DeskState {
+            tab: crate::app::DeskTab::Watchlist,
+            active_group: 0,
+            groups: Vec::new(),
+            selected_row: 0,
+            sort: crate::app::SortOrder::ChangePct,
+            currency: stockwise_types::Currency::USD,
+            refresh_ms: 5_000,
+            kill_switch_armed: false,
+            status_line: String::new(),
+            last_updated: None,
+            bars: Vec::new(),
+            book: None,
+            paper_cash: Vec::new(),
+            paper_positions: Vec::new(),
+            recent_fills: Vec::new(),
+            order_ticket: None,
+            should_quit: false,
+        };
+        let mut paper = PaperBackplane::open_in_memory().unwrap();
+        handle_submit_order(
+            &mut state,
+            &mut paper,
+            &CostModel::none(),
+            &RiskLimits {
+                max_order_notional: rust_decimal::Decimal::ONE_HUNDRED,
+                max_position_weight_pct: rust_decimal::Decimal::ONE_HUNDRED,
+                max_daily_loss: rust_decimal::Decimal::ONE_HUNDRED,
+                kill_switch_armed: false,
+            },
+            "VWRL.L".into(),
+            Side::Buy,
+            rust_decimal::Decimal::ONE,
+            Some(rust_decimal::Decimal::ONE),
+            0,
+        );
+        assert!(
+            state.status_line.contains("quote currency"),
+            "{}",
+            state.status_line
+        );
+    }
 }

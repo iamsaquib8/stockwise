@@ -12,7 +12,10 @@ pub use brokers::{
     VenueMetadata, ZerodhaCredentials, ZerodhaVenue, build_venue_catalog, kite_checksum,
     load_credentials, open_execution_venue,
 };
-pub use feeds::{BinanceFeed, CoinbaseFeed, KeylessRouter, YahooFeed, route_venue};
+pub use feeds::{
+    BinanceFeed, CoinbaseFeed, KeylessRouter, YahooFeed, ensure_bookable, ensure_supported,
+    quote_currency_known, route_venue,
+};
 pub use http::{USER_AGENT, build_http_client, sha256_hex};
 pub use secrets::{
     MemoryKeyring, OsKeyring, PLACEHOLDER_PREFIX, SERVICE, Secret, SecretBackend, SecretError,

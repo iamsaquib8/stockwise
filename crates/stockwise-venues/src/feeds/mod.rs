@@ -8,6 +8,8 @@ pub mod yahoo;
 
 pub use binance::BinanceFeed;
 pub use coinbase::CoinbaseFeed;
-pub use router::{KeylessRouter, route_venue};
+pub use router::{
+    KeylessRouter, ensure_bookable, ensure_supported, quote_currency_known, route_venue,
+};
 pub use stream::QuoteStream;
 pub use yahoo::YahooFeed;

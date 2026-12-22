@@ -3,6 +3,7 @@
 
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{bail_invalid, bail_rejected};
+use crate::cli::symbols;
 use crate::cli::{OutputFormat, VaultCommand, csv_escape, output};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -30,7 +31,8 @@ use stockwise_vault::{SegmentKind, SegmentMeta, Vault, VerifyResult};
 use stockwise_venues::feeds::QuoteStream;
 use stockwise_venues::{
     ExecutionVenue, KeylessRouter, MarketFeed, OsKeyring, SecretBackend, build_venue_catalog,
-    open_execution_venue, route_venue, venue_account_key,
+    ensure_bookable, ensure_supported, open_execution_venue, quote_currency_known, route_venue,
+    venue_account_key,
 };
 
 const DEFAULT_PAPER_CASH: Decimal = dec!(100_000);
@@ -147,6 +149,17 @@ async fn fetch_open_position_marks(
             || pos.net_qty().is_zero()
             || marks.contains_key(&pos.instrument)
         {
+            continue;
+        }
+        // A holding the feeds cannot price is carried at cost so it does not block other orders.
+        if ensure_supported(&pos.instrument).is_err()
+            && let Some(lot) = pos.lots.last()
+        {
+            eprintln!(
+                "warning: no quote for {}, valuing it at cost",
+                pos.instrument
+            );
+            marks.insert(pos.instrument, lot.unit_cost);
             continue;
         }
         let px = router
@@ -277,7 +290,8 @@ pub async fn run_watch(
                     });
                 }
                 Err(err) => {
-                    errors.push(format!("{id}: {err}"));
+                    let hint = symbols::not_found_hint(id, &err);
+                    errors.push(format!("{id}: {err}{hint}"));
                     first_error.get_or_insert(err);
                 }
             }
@@ -290,7 +304,8 @@ pub async fn run_watch(
         if !stream {
             return match first_error {
                 Some(err) if all_failed && errors.len() == 1 => {
-                    Err(err).with_context(|| format!("quote failed for {}", ids[0]))
+                    let hint = symbols::not_found_hint(&ids[0], &err);
+                    Err(err).with_context(|| format!("quote failed for {}{hint}", ids[0]))
                 }
                 Some(err) if all_failed => {
                     Err(err).with_context(|| format!("all quotes failed: {}", errors.join("; ")))
@@ -370,7 +385,7 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             from,
             to,
         } => {
-            let id: InstrumentId = symbol
+            let id: InstrumentId = symbols::resolve(symbol)
                 .parse()
                 .with_context(|| format!("invalid symbol `{symbol}`"))?;
             let kind = resolution_to_segment_kind(resolution)?;
@@ -388,7 +403,11 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             let bars: Vec<_> = router
                 .fetch_bars(&id, resolution, 500)
                 .await
-                .with_context(|| format!("failed to pull {resolution} bars for {id}"))?
+                .map_err(|e| {
+                    let hint = symbols::not_found_hint(&id, &e);
+                    anyhow::Error::new(e)
+                        .context(format!("failed to pull {resolution} bars for {id}{hint}"))
+                })?
                 .into_iter()
                 .filter(|b| b.open_ts_ns >= from_ns && b.open_ts_ns <= to_ns)
                 .collect();
@@ -403,8 +422,10 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             symbols,
             duration_secs,
         } => {
-            let list = default_symbols_or_fallback(symbols);
+            let typed: Vec<String> = symbols.iter().map(|s| symbols::resolve(s)).collect();
+            let list = default_symbols_or_fallback(&typed);
             let ids = parse_ids(&list)?;
+            ids.iter().try_for_each(ensure_supported)?;
             let router = KeylessRouter::new()?;
             let secs = duration_secs.unwrap_or(10);
             let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
@@ -416,7 +437,8 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
                         Ok(tick) => collected.entry(id.clone()).or_default().push(tick),
                         Err(e) => {
                             if errors.len() < 10 {
-                                errors.push(format!("{id}: {e}"));
+                                let hint = symbols::not_found_hint(id, &e);
+                                errors.push(format!("{id}: {e}{hint}"));
                             }
                         }
                     }
@@ -458,7 +480,7 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
         VaultCommand::Verify { symbol } => {
             let filter = symbol
                 .as_deref()
-                .map(|s| s.parse::<InstrumentId>())
+                .map(|s| symbols::resolve(s).parse::<InstrumentId>())
                 .transpose()
                 .context("invalid symbol filter")?;
             let results = vault.verify_all(filter.as_ref())?;
@@ -475,7 +497,7 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             out,
         } => {
             let fmt_norm = output::export_format(format, export_fmt.as_deref())?;
-            let id: InstrumentId = symbol
+            let id: InstrumentId = symbols::resolve(symbol)
                 .parse()
                 .with_context(|| format!("invalid symbol `{symbol}`"))?;
             let content = if fmt_norm == "json" {
@@ -566,6 +588,15 @@ fn emit_verify(format: OutputFormat, results: &[VerifyResult]) -> Result<()> {
     Ok(())
 }
 
+/// A replay keeps prices as quoted, so do not name a currency that is only the fallback.
+fn currency_label(ids: &[InstrumentId], currency: Currency) -> String {
+    if ids.iter().all(quote_currency_known) {
+        currency.code().to_string()
+    } else {
+        "(quote currency)".to_string()
+    }
+}
+
 /// Execute `stockwise backtest <STRATEGY> [--symbols ...] [--walkforward] [--cpcv] [--monte-carlo N]`.
 pub async fn run_backtest(
     cfg: &WorkspaceConfig,
@@ -609,10 +640,12 @@ pub async fn run_backtest(
         let mut bars = vault.read_bars(id, SegmentKind::Bars1d, i64::MIN, i64::MAX)?;
         if bars.is_empty() {
             let router = KeylessRouter::new()?;
-            bars = router
-                .fetch_bars(id, "1d", 500)
-                .await
-                .with_context(|| format!("no local vault bars and failed to fetch {id}"))?;
+            bars = router.fetch_bars(id, "1d", 500).await.map_err(|e| {
+                let hint = symbols::not_found_hint(id, &e);
+                anyhow::Error::new(e).context(format!(
+                    "no local vault bars and failed to fetch {id}{hint}"
+                ))
+            })?;
             if let Err(err) = vault.write_bars(id, SegmentKind::Bars1d, &bars) {
                 eprintln!("warning: failed to persist fetched bars for {id} into vault: {err}");
             }
@@ -753,7 +786,7 @@ pub async fn run_backtest(
         }
         OutputFormat::Human => {
             let r = &report.result;
-            let ccy = r.initial_cash.currency.code();
+            let ccy = currency_label(&ids, r.initial_cash.currency);
             println!(
                 "Backtest: {} on {} ({} bars)",
                 r.strategy, report.symbol, report.bars
@@ -845,9 +878,11 @@ pub async fn run_paper_order(
     intraday: bool,
     format: OutputFormat,
 ) -> Result<()> {
+    symbols::refuse_for_order(symbol_raw)?;
     let id: InstrumentId = symbol_raw
         .parse()
         .with_context(|| format!("invalid symbol `{symbol_raw}`"))?;
+    ensure_supported(&id)?;
     let Some(cost_model) = CostModel::for_order(&id, intraday) else {
         bail_invalid!("--intraday applies only to Indian (NSE/BSE) symbols, got {id}");
     };
@@ -855,6 +890,16 @@ pub async fn run_paper_order(
         .with_context(|| format!("invalid decimal quantity `{qty_raw}`"))?;
     if qty_dec <= Decimal::ZERO {
         bail_invalid!("order quantity must be strictly positive, got {qty_dec}");
+    }
+    if !quote_currency_known(&id) {
+        // Read the ledger only if there is one: a dry run must not create it.
+        let path = paper_db_path();
+        let positions = if path.exists() {
+            PaperBackplane::open(&path)?.positions()?
+        } else {
+            Vec::new()
+        };
+        ensure_bookable(&id, side, Qty::new(qty_dec), &positions)?;
     }
     let order_type = match limit_raw {
         Some(raw) => {
@@ -1098,6 +1143,9 @@ pub async fn run_live_or_paper(
     let ids = parse_ids(&list)?;
     let mut strat = resolve_strategy(strategy_spec, Qty::new(dec!(1)))
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
+    for id in &ids {
+        ensure_bookable(id, Side::Buy, Qty::new(dec!(1)), &[])?;
+    }
     let router = KeylessRouter::new()?;
     let clock = WallClock::new();
     let interval = Duration::from_millis(cfg.refresh_ms.max(500));
@@ -1362,5 +1410,54 @@ pub async fn run_mcp(cfg: &WorkspaceConfig, transport: &str, port: Option<u16>) 
         "stdio" => stockwise_mcp::serve_stdio(ctx).await,
         "http" => stockwise_mcp::serve_http(ctx, port.unwrap_or(8787)).await,
         other => bail_invalid!("unsupported MCP transport `{other}`: expected `stdio` or `http`"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_holding_the_feeds_cannot_price_is_marked_at_cost() {
+        let mut paper = PaperBackplane::open_in_memory().unwrap();
+        paper
+            .deposit(Money::new(DEFAULT_PAPER_CASH, Currency::USD))
+            .unwrap();
+        let id: InstrumentId = "KRAKEN:BTC-USD".parse().unwrap();
+        let price = Price::try_new(dec!(100)).unwrap();
+        let intent = OrderIntent::Submit {
+            client_order_id: "old-holding".into(),
+            instrument: id.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(1)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Day,
+        };
+        paper
+            .execute_order(
+                &intent,
+                price,
+                Currency::USD,
+                &CostModel::none(),
+                &WorkspaceConfig::default().risk,
+            )
+            .unwrap();
+        let cost = paper.positions().unwrap()[0].lots[0].unit_cost;
+
+        let router = KeylessRouter::new().unwrap();
+        let marks = fetch_open_position_marks(&router, &paper, Currency::USD, &BTreeMap::new())
+            .await
+            .unwrap();
+        assert_eq!(marks[&id], cost);
+    }
+
+    #[test]
+    fn backtest_does_not_name_a_fallback_currency() {
+        let ids = |raw: &str| vec![raw.parse::<InstrumentId>().unwrap()];
+        assert_eq!(currency_label(&ids("AAPL"), Currency::USD), "USD");
+        assert_eq!(
+            currency_label(&ids("VWRL.L"), Currency::USD),
+            "(quote currency)"
+        );
     }
 }

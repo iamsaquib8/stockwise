@@ -4,7 +4,7 @@
 //! anything else (still connecting, disconnected, quiet or unknown symbol) it answers `None`
 //! and the caller polls the REST feed.
 
-use crate::feeds::{binance, coinbase, route_venue};
+use crate::feeds::{binance, coinbase, ensure_supported, route_venue};
 use crate::http::{DEFAULT_CONNECT_TIMEOUT_SECS, now_ts_ns};
 use crate::traits::{ReconnectPolicy, VenueError};
 use futures_util::{SinkExt, StreamExt};
@@ -166,7 +166,8 @@ impl QuoteStream {
         ] {
             let targets: Vec<(String, InstrumentId)> = instruments
                 .iter()
-                .filter(|id| route_venue(id) == venue.id())
+                // `KRAKEN:BTC-USD` routes by its symbol, so refuse unknown prefixes here too.
+                .filter(|id| ensure_supported(id).is_ok() && route_venue(id) == venue.id())
                 .map(|id| (venue.wire_symbol(id), id.clone()))
                 .collect();
             if !targets.is_empty() {
@@ -462,6 +463,16 @@ mod tests {
         ws.send(Message::text(live)).await.unwrap();
         let tick = until(|| stream.latest(&btc)).await;
         assert_eq!(tick.last.as_decimal(), dec!(35450.01));
+    }
+
+    #[tokio::test]
+    async fn unknown_prefix_never_opens_another_venues_stream() {
+        let (listener, url) = server().await;
+        let ids = ["KRAKEN:BTC-USD".parse().unwrap()];
+        let stream = QuoteStream::start_with(&ids, &url, &url, FAST);
+        let connected = timeout(Duration::from_millis(200), listener.accept()).await;
+        assert!(connected.is_err(), "opened a socket for an unknown prefix");
+        assert!(stream.latest(&ids[0]).is_none());
     }
 
     #[tokio::test]
