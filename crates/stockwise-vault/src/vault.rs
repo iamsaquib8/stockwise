@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
-use stockwise_types::{Bar, InstrumentId, Tick, TypesError, private_fs};
+use stockwise_types::{Bar, Dividend, InstrumentId, Tick, TypesError, private_fs};
 
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 
@@ -369,7 +369,41 @@ impl Vault {
         self.catalog.add_coverage(instrument, kind, from_ns, to_ns)
     }
 
-    /// Delete every stored bar of one series, with its coverage.
+    /// Time ranges whose dividends are known for a series.
+    pub fn dividend_coverage(
+        &self,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+    ) -> Result<Vec<(i64, i64)>, VaultError> {
+        self.catalog.dividend_coverage(instrument, kind)
+    }
+
+    /// Save the dividends of a downloaded range; see [`Catalog::replace_dividends`].
+    pub fn replace_dividends(
+        &self,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+        asked: (i64, i64),
+        dividends: &[Dividend],
+        known: (i64, i64),
+    ) -> Result<(), VaultError> {
+        let _writer = self.lock_writer()?;
+        self.catalog
+            .replace_dividends(instrument, kind, asked, dividends, known)
+    }
+
+    /// Saved dividends with an ex-date in `[from_ns, to_ns]`, oldest first.
+    pub fn dividends(
+        &self,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<Vec<Dividend>, VaultError> {
+        self.catalog.dividends(instrument, kind, from_ns, to_ns)
+    }
+
+    /// Delete every stored bar of one series, with its coverage and dividends.
     pub fn remove_series(
         &self,
         instrument: &InstrumentId,

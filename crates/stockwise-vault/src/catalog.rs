@@ -2,11 +2,13 @@
 
 use crate::{SegmentKind, VaultError};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Mutex;
-use stockwise_types::{InstrumentId, private_fs};
+use stockwise_types::{Dividend, InstrumentId, private_fs};
 
 const SCHEMA_SQL: &str = "
 PRAGMA journal_mode = WAL;
@@ -48,6 +50,15 @@ CREATE TABLE IF NOT EXISTS coverage (
     from_ns INTEGER NOT NULL,
     to_ns INTEGER NOT NULL,
     PRIMARY KEY (venue, symbol, kind, from_ns)
+);
+
+CREATE TABLE IF NOT EXISTS dividends (
+    venue TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    ex_ns INTEGER NOT NULL,
+    amount TEXT NOT NULL,
+    PRIMARY KEY (venue, symbol, kind, ex_ns)
 );
 ";
 
@@ -266,7 +277,7 @@ impl Catalog {
         kind: SegmentKind,
     ) -> Result<Vec<(i64, i64)>, VaultError> {
         let conn = self.lock_conn()?;
-        query_coverage(&conn, instrument, kind)
+        query_coverage(&conn, instrument, kind.as_str())
             .map_err(|err| sqlite_err("read coverage".to_string(), err))
     }
 
@@ -278,52 +289,124 @@ impl Catalog {
         from_ns: i64,
         to_ns: i64,
     ) -> Result<(), VaultError> {
-        if from_ns > to_ns {
-            return Ok(());
-        }
         let mut conn = self.lock_conn()?;
         let fail = |err| sqlite_err("write coverage".to_string(), err);
         let tx = conn.transaction().map_err(fail)?;
-        let mut ranges = query_coverage(&tx, instrument, kind).map_err(fail)?;
-        ranges.push((from_ns, to_ns));
-        ranges.sort_unstable();
-        let mut merged: Vec<(i64, i64)> = Vec::with_capacity(ranges.len());
-        for (from, to) in ranges {
-            match merged.last_mut() {
-                Some(last) if from <= last.1.saturating_add(1) => last.1 = last.1.max(to),
-                _ => merged.push((from, to)),
-            }
-        }
-        let series = params![instrument.venue(), instrument.symbol(), kind.as_str()];
-        tx.execute(
-            "DELETE FROM coverage WHERE venue = ?1 AND symbol = ?2 AND kind = ?3",
-            series,
-        )
-        .map_err(fail)?;
-        for (from, to) in merged {
-            tx.execute(
-                "INSERT INTO coverage (venue, symbol, kind, from_ns, to_ns) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![instrument.venue(), instrument.symbol(), kind.as_str(), from, to],
-            )
-            .map_err(fail)?;
-        }
+        extend_coverage(&tx, instrument, kind.as_str(), (from_ns, to_ns)).map_err(fail)?;
         tx.commit().map_err(fail)
     }
 
-    /// Forget a series: its coverage ranges and segment rows.
+    /// Time ranges whose dividends are known, ascending and disjoint.
+    pub fn dividend_coverage(
+        &self,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+    ) -> Result<Vec<(i64, i64)>, VaultError> {
+        let conn = self.lock_conn()?;
+        query_coverage(&conn, instrument, &dividend_kind(kind))
+            .map_err(|err| sqlite_err("read dividend coverage".to_string(), err))
+    }
+
+    /// Replace the dividends with an ex-date in the inclusive range `asked`, and record `known` as
+    /// covered. They belong to one bar series, as their amounts are in its split adjustment.
+    pub fn replace_dividends(
+        &self,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+        asked: (i64, i64),
+        dividends: &[Dividend],
+        known: (i64, i64),
+    ) -> Result<(), VaultError> {
+        // A regular and a special dividend can share an ex-date.
+        let mut per_date: BTreeMap<i64, Decimal> = BTreeMap::new();
+        for dividend in dividends {
+            let sum = per_date.entry(dividend.ex_ns).or_default();
+            *sum = sum
+                .checked_add(dividend.amount)
+                .filter(|_| dividend.amount > Decimal::ZERO && dividend.instrument == *instrument)
+                .ok_or_else(|| VaultError::InvalidRecord {
+                    reason: format!("dividend of {} for {instrument}", dividend.amount),
+                })?;
+        }
+        let mut conn = self.lock_conn()?;
+        let fail = |err| sqlite_err("write dividends".to_string(), err);
+        let tx = conn.transaction().map_err(fail)?;
+        let (venue, symbol, kind_name) = (instrument.venue(), instrument.symbol(), kind.as_str());
+        tx.execute(
+            "DELETE FROM dividends WHERE venue = ?1 AND symbol = ?2 AND kind = ?3 AND ex_ns BETWEEN ?4 AND ?5",
+            params![venue, symbol, kind_name, asked.0, asked.1],
+        )
+        .map_err(fail)?;
+        for (ex_ns, amount) in per_date {
+            tx.execute(
+                "INSERT OR REPLACE INTO dividends (venue, symbol, kind, ex_ns, amount) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![venue, symbol, kind_name, ex_ns, amount.to_string()],
+            )
+            .map_err(fail)?;
+        }
+        extend_coverage(&tx, instrument, &dividend_kind(kind), known).map_err(fail)?;
+        tx.commit().map_err(fail)
+    }
+
+    /// Saved dividends with an ex-date in `[from_ns, to_ns]`, oldest first.
+    pub fn dividends(
+        &self,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<Vec<Dividend>, VaultError> {
+        let conn = self.lock_conn()?;
+        let fail = |err| sqlite_err("read dividends".to_string(), err);
+        let mut stmt = conn
+            .prepare(
+                "SELECT ex_ns, amount FROM dividends WHERE venue = ?1 AND symbol = ?2 AND kind = ?3 AND ex_ns BETWEEN ?4 AND ?5 ORDER BY ex_ns",
+            )
+            .map_err(fail)?;
+        let rows: Vec<(i64, String)> = stmt
+            .query_map(
+                params![
+                    instrument.venue(),
+                    instrument.symbol(),
+                    kind.as_str(),
+                    from_ns,
+                    to_ns
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(fail)?
+            .collect::<Result<_, _>>()
+            .map_err(fail)?;
+        rows.into_iter()
+            .map(|(ex_ns, amount)| {
+                Ok(Dividend {
+                    instrument: instrument.clone(),
+                    ex_ns,
+                    amount: amount.parse().map_err(|_| VaultError::InvalidRecord {
+                        reason: format!("saved dividend `{amount}` for {instrument}"),
+                    })?,
+                })
+            })
+            .collect()
+    }
+
+    /// Forget a series: its coverage ranges, dividends and segment rows.
     pub fn delete_series(
         &self,
         instrument: &InstrumentId,
         kind: SegmentKind,
     ) -> Result<(), VaultError> {
         let conn = self.lock_conn()?;
-        for sql in [
-            "DELETE FROM coverage WHERE venue = ?1 AND symbol = ?2 AND kind = ?3",
-            "DELETE FROM segments WHERE venue = ?1 AND symbol = ?2 AND kind = ?3",
+        let dividend_coverage = dividend_kind(kind);
+        for (table, kind) in [
+            ("coverage", kind.as_str()),
+            ("coverage", dividend_coverage.as_str()),
+            ("dividends", kind.as_str()),
+            ("segments", kind.as_str()),
         ] {
             conn.execute(
-                sql,
-                params![instrument.venue(), instrument.symbol(), kind.as_str()],
+                &format!("DELETE FROM {table} WHERE venue = ?1 AND symbol = ?2 AND kind = ?3"),
+                params![instrument.venue(), instrument.symbol(), kind],
             )
             .map_err(|err| sqlite_err("delete series".to_string(), err))?;
         }
@@ -614,16 +697,53 @@ struct RawSegmentRow {
     updated_at_ns: i64,
 }
 
+/// Name of a series' dividends in the `coverage` table.
+fn dividend_kind(kind: SegmentKind) -> String {
+    format!("{}:dividends", kind.as_str())
+}
+
+fn extend_coverage(
+    conn: &Connection,
+    instrument: &InstrumentId,
+    kind: &str,
+    range: (i64, i64),
+) -> rusqlite::Result<()> {
+    if range.0 > range.1 {
+        return Ok(());
+    }
+    let mut ranges = query_coverage(conn, instrument, kind)?;
+    ranges.push(range);
+    ranges.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = Vec::with_capacity(ranges.len());
+    for (from, to) in ranges {
+        match merged.last_mut() {
+            Some(last) if from <= last.1.saturating_add(1) => last.1 = last.1.max(to),
+            _ => merged.push((from, to)),
+        }
+    }
+    conn.execute(
+        "DELETE FROM coverage WHERE venue = ?1 AND symbol = ?2 AND kind = ?3",
+        params![instrument.venue(), instrument.symbol(), kind],
+    )?;
+    for (from, to) in merged {
+        conn.execute(
+            "INSERT INTO coverage (venue, symbol, kind, from_ns, to_ns) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![instrument.venue(), instrument.symbol(), kind, from, to],
+        )?;
+    }
+    Ok(())
+}
+
 fn query_coverage(
     conn: &Connection,
     instrument: &InstrumentId,
-    kind: SegmentKind,
+    kind: &str,
 ) -> rusqlite::Result<Vec<(i64, i64)>> {
     let mut stmt = conn.prepare(
         "SELECT from_ns, to_ns FROM coverage WHERE venue = ?1 AND symbol = ?2 AND kind = ?3 ORDER BY from_ns",
     )?;
     stmt.query_map(
-        params![instrument.venue(), instrument.symbol(), kind.as_str()],
+        params![instrument.venue(), instrument.symbol(), kind],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?
     .collect()
