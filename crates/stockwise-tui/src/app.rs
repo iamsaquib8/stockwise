@@ -5,7 +5,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::cmp::{Ordering, Reverse};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use stockwise_types::{
     Bar, Currency, Fill, InstrumentId, Money, OrderBookL2, Position, Price, SessionState, Side,
@@ -724,6 +724,14 @@ impl DeskState {
             }
         }
         marks
+    }
+
+    /// Instruments whose price in [`Self::marks_map`] is left over from an earlier update.
+    pub fn stale_marks(&self) -> BTreeSet<InstrumentId> {
+        self.rows()
+            .filter(|row| row.stale || row.error.is_some())
+            .map(|row| row.instrument.clone())
+            .collect()
     }
 
     /// Toggle the emergency kill switch and return its new armed state.

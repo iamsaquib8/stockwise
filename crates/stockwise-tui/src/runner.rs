@@ -299,6 +299,7 @@ fn handle_submit_order(
         tif,
     };
 
+    paper.set_not_current(state.stale_marks());
     match paper.execute_order_with_marks(
         &intent,
         reference_price,

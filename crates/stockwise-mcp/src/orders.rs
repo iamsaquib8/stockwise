@@ -316,6 +316,7 @@ pub(crate) async fn submit(
         .open_orders()
         .map_err(|e| format!("failed to read waiting orders: {e}"))?;
     let reducing = reduces(order, &held, &waiting);
+    let quoted = market.marks();
     // An exit is not held back by another holding's price: carry that one at cost.
     if reducing {
         for pos in &held {
@@ -338,6 +339,8 @@ pub(crate) async fn submit(
             order_type: order.order_type(),
             tif: TimeInForce::Gtc,
         };
+        let at_cost = marks.keys().filter(|id| !quoted.contains_key(id));
+        paper.set_not_current(at_cost.cloned().collect());
         paper
             .execute_order_with_marks(
                 &intent,
