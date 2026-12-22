@@ -19,6 +19,34 @@ use stockwise_types::{Bar, InstrumentId, Tick, TypesError, private_fs};
 
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 
+/// Held while writing; both locks are released on drop.
+struct WriterLock<'a> {
+    _file: fs::File,
+    _thread: std::sync::MutexGuard<'a, ()>,
+}
+
+/// Open `path` owner-only and take an exclusive lock on it, waiting for other holders.
+fn lock_file(path: &Path) -> std::io::Result<fs::File> {
+    let file = match private_fs::create_new(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            fs::OpenOptions::new().write(true).open(path)?
+        }
+        created => created?,
+    };
+    match file.lock() {
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| {
+                eprintln!(
+                    "warning: this filesystem cannot lock files; do not run two vault writers at once"
+                );
+            });
+        }
+        locked => locked?,
+    }
+    Ok(file)
+}
+
 /// What makes two bars of a series the same bar: the UTC day for daily bars,
 /// otherwise the opening timestamp.
 #[must_use]
@@ -59,6 +87,7 @@ impl Vault {
             message: err.to_string(),
         })?;
         let catalog = Catalog::open_with_root(&root.join("catalog.db"), Some(root))?;
+        private_fs::tighten(&root.join("writer.lock"));
         Ok(Self {
             root: root.to_path_buf(),
             segments_dir,
@@ -336,6 +365,7 @@ impl Vault {
         from_ns: i64,
         to_ns: i64,
     ) -> Result<(), VaultError> {
+        let _writer = self.lock_writer()?;
         self.catalog.add_coverage(instrument, kind, from_ns, to_ns)
     }
 
@@ -447,10 +477,21 @@ impl Vault {
         Ok(())
     }
 
-    fn lock_writer(&self) -> Result<std::sync::MutexGuard<'_, ()>, VaultError> {
-        self.write_lock.lock().map_err(|_| VaultError::Io {
+    /// Writes read, merge and replace whole month files, so only one writer may run at
+    /// a time, in this process (the mutex) or any other (the lock on `writer.lock`).
+    fn lock_writer(&self) -> Result<WriterLock<'_>, VaultError> {
+        let thread = self.write_lock.lock().map_err(|_| VaultError::Io {
             context: "lock vault writer".to_string(),
             message: "mutex poisoned".to_string(),
+        })?;
+        let path = self.root.join("writer.lock");
+        let file = lock_file(&path).map_err(|err| VaultError::Io {
+            context: format!("lock vault writer {}", path.display()),
+            message: err.to_string(),
+        })?;
+        Ok(WriterLock {
+            _file: file,
+            _thread: thread,
         })
     }
 
