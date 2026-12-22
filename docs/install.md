@@ -28,6 +28,20 @@ directory and `STOCKWISE_VERSION` pins a version. It checks the download against
 file and stops if it cannot; `STOCKWISE_SKIP_CHECKSUM=1` overrides that. With the GitHub CLI
 signed in, it also checks build provenance where the release has it.
 
+## Verify a download
+
+This applies to releases from 0.9.0. With the GitHub CLI signed in, check that a file was built by
+this repository's release workflow:
+
+```bash
+gh attestation verify stockwise-aarch64-apple-darwin.tar.gz --repo iamsaquib8/stockwise
+gh attestation verify oci://ghcr.io/iamsaquib8/stockwise:0.9.0 --repo iamsaquib8/stockwise
+```
+
+The first form also works for `.zip`, `.deb`, `.rpm` and `.mcpb` files. Each file's `.sha256` catches
+a corrupted download. Each platform lists its bundled crates in `stockwise-<target>.cdx.json`, and
+their licences are in `THIRD-PARTY-LICENSES.txt` inside the download.
+
 ## Next
 
 [Quickstart](quickstart.md). StockWise sends no telemetry and does not update itself.
