@@ -327,7 +327,10 @@ fn handle_submit_order(
             let _ = sync_paper_state(state, paper);
         }
         Ok(ExecutionEvent::Accepted { venue_order_id, .. }) => {
-            state.status_line = format!("PAPER ACCEPTED: {venue_order_id} ({inst})");
+            // Nothing fills a waiting order later yet, so do not let it pass for a fill.
+            state.status_line = format!(
+                "NOT FILLED: {venue_order_id} is off the price of {reference_price}; it will not fill later"
+            );
             state.order_ticket = None;
             let _ = sync_paper_state(state, paper);
         }
@@ -462,6 +465,9 @@ mod tests {
         assert_eq!(submit(&mut state, "NVDA"), 0, "nobody updates that price");
         state.groups[0].rows[0].status = stockwise_venues::SymbolStatus::Polling;
         assert_eq!(submit(&mut state, "NVDA"), 1);
+        state.groups[0].rows[0].last = Some(Price::try_new(dec!(151)).unwrap());
+        assert_eq!(submit(&mut state, "NVDA"), 1);
+        assert!(state.status_line.starts_with("NOT FILLED"));
         assert_eq!(state.paper_positions[0].avg_unit_cost(), Some(dec!(141)));
     }
 }
