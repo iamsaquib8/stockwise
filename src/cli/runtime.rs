@@ -5,6 +5,7 @@ use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{bail_invalid, bail_rejected};
 use crate::cli::history;
 use crate::cli::record;
+use crate::cli::report::{self, BacktestOutput};
 use crate::cli::symbols;
 use crate::cli::{OutputFormat, VaultCommand, csv_escape, output};
 use anyhow::{Context, Result, bail};
@@ -19,9 +20,8 @@ use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use stockwise_bus::{Clock, EventEnvelope, EventPriority, MonotonicSeq, WallClock};
 use stockwise_engine::{
-    CostModel, CpcvReport, CpcvTrial, EngineError, LiveBackplane, LiveConfirmation,
-    LiveOrderRouter, MonteCarloSummary, PaperBackplane, ReplayConfig, ReplayResult,
-    StrategyContext, WalkForwardReport, check_order_pricing, monte_carlo_bootstrap,
+    CostModel, EngineError, LiveBackplane, LiveConfirmation, LiveOrderRouter, PaperBackplane,
+    ReplayConfig, StrategyContext, benchmark::assess, check_order_pricing, monte_carlo_bootstrap,
     resolve_strategy, resolve_strategy_spec, run_cpcv, run_replay, run_walk_forward,
 };
 use stockwise_types::{
@@ -48,20 +48,6 @@ pub struct QuoteRow {
     pub spread: Option<String>,
     pub size: String,
     pub ts_ns: i64,
-}
-
-/// Combined backtest report returned by `stockwise backtest`.
-#[derive(Debug, Clone, Serialize)]
-pub struct BacktestOutput {
-    pub symbol: String,
-    pub bars: usize,
-    pub result: ReplayResult,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub walk_forward: Option<WalkForwardReport>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub monte_carlo: Option<MonteCarloSummary>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cpcv: Option<CpcvReport>,
 }
 
 /// Bridge any `stockwise_venues::ExecutionVenue` into `stockwise_engine::LiveOrderRouter`.
@@ -469,39 +455,17 @@ fn emit_verify(format: OutputFormat, results: &[VerifyResult]) -> Result<()> {
     Ok(())
 }
 
-/// A replay keeps prices as quoted, so do not name a currency that is only the fallback.
-fn currency_label(ids: &[InstrumentId], currency: Currency) -> String {
-    if ids.iter().all(quote_currency_known) {
-        currency.code().to_string()
-    } else {
-        "(quote currency)".to_string()
-    }
-}
-
-fn cpcv_trial_csv_row(report: &BacktestOutput, trial: &CpcvTrial) -> String {
-    format!(
-        "{},{}{}{},{:.4},{:.4},{}",
-        csv_escape(&report.symbol),
-        csv_escape(&report.result.strategy),
-        // From `bars` to `cpcv_best_dsr`.
-        ",".repeat(19),
-        csv_escape(&trial.params),
-        trial.total_return_pct,
-        trial.sharpe,
-        trial.fills
-    )
-}
-
 /// Execute `stockwise backtest <STRATEGY> [--symbols ...] [--walkforward] [--cpcv] [--monte-carlo N]`.
 pub async fn run_backtest(
     cfg: &WorkspaceConfig,
-    strategy_spec: &str,
-    walkforward: bool,
-    cpcv: bool,
-    monte_carlo: Option<u32>,
-    query: &history::BarQuery,
+    args: &report::BacktestArgs,
     format: OutputFormat,
 ) -> Result<()> {
+    let strategy_spec = args.strategy.as_str();
+    let query = &args.query;
+    if let Some(path) = &args.report {
+        report::check_target(path, args.force)?;
+    }
     let list = default_backtest_symbols_or_fallback(&query.symbols);
     let raw_ids = parse_ids(&list)?;
     // Deduplicate instruments while preserving first-seen order.
@@ -565,7 +529,7 @@ pub async fn run_backtest(
     let result = run_replay(strat.as_mut(), &events, &replay_cfg)
         .with_context(|| format!("backtest replay failed for `{strategy_spec}`"))?;
 
-    let wf = if walkforward {
+    let wf = if args.walkforward {
         if events.len() < 40 {
             bail!(
                 "`--walkforward` requires at least 40 bars across selected symbols; got {}",
@@ -590,12 +554,12 @@ pub async fn run_backtest(
         None
     };
 
-    let mc = monte_carlo.and_then(|iters| {
+    let mc = args.monte_carlo.and_then(|iters| {
         let rets = result.period_returns();
         monte_carlo_bootstrap(rets.get(1..)?, iters as usize, 42)
     });
 
-    let cv = if cpcv {
+    let cv = if args.cpcv {
         Some(
             run_cpcv(&spec, &events, &replay_cfg)
                 .with_context(|| format!("cross-validation failed for `{strategy_spec}`"))?,
@@ -604,164 +568,26 @@ pub async fn run_backtest(
         None
     };
 
-    let dedup_symbols: Vec<String> = ids.iter().map(ToString::to_string).collect();
-    let report = BacktestOutput {
-        symbol: dedup_symbols.join(","),
+    let index = report::index_bars(&router, &vault, &ids, kind, &events).await;
+    let assessment = assess(
+        &result,
+        &events,
+        &replay_cfg.cost_model,
+        index,
+        spec.warmup_bars(),
+    )?;
+    let symbols: Vec<String> = ids.iter().map(ToString::to_string).collect();
+    let output = BacktestOutput {
+        symbol: symbols.join(","),
         bars: total_bars,
         result,
         walk_forward: wf,
         monte_carlo: mc,
         cpcv: cv,
+        assessment,
     };
-
-    match format {
-        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
-        OutputFormat::Csv => {
-            println!(
-                "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr,trial_params,trial_return_pct,trial_sharpe,trial_fills"
-            );
-            println!(
-                "{},{},{},{},{:.4},{:.4},{},{},{},{},{},{},{},{},{},{},,,,",
-                csv_escape(&report.symbol),
-                csv_escape(&report.result.strategy),
-                report.bars,
-                report.result.final_equity,
-                report.result.total_return_pct,
-                report.result.max_drawdown_pct,
-                report
-                    .result
-                    .sharpe
-                    .map(|v| format!("{v:.4}"))
-                    .unwrap_or_default(),
-                report.result.trades,
-                report
-                    .result
-                    .win_rate
-                    .map(|v| format!("{v:.4}"))
-                    .unwrap_or_default(),
-                report.result.total_fees,
-                report
-                    .walk_forward
-                    .as_ref()
-                    .map(|w| w.folds.len().to_string())
-                    .unwrap_or_default(),
-                report
-                    .walk_forward
-                    .as_ref()
-                    .map(|w| format!("{:.4}", w.avg_oos_return_pct))
-                    .unwrap_or_default(),
-                report
-                    .monte_carlo
-                    .as_ref()
-                    .map(|m| format!("{:.4}", m.return_p5_pct))
-                    .unwrap_or_default(),
-                report
-                    .monte_carlo
-                    .as_ref()
-                    .map(|m| format!("{:.4}", m.return_p50_pct))
-                    .unwrap_or_default(),
-                report
-                    .monte_carlo
-                    .as_ref()
-                    .map(|m| format!("{:.4}", m.return_p95_pct))
-                    .unwrap_or_default(),
-                report.cpcv.as_ref().map_or_else(
-                    || ",,,,".to_string(),
-                    |c| format!(
-                        "{},{:.4},{:.4},{},{}",
-                        c.trials.len(),
-                        c.pbo.pbo,
-                        c.pbo.median_oos_sharpe,
-                        csv_escape(&c.best_params),
-                        c.best_dsr.map(|v| format!("{v:.4}")).unwrap_or_default()
-                    )
-                ),
-            );
-            // One row per parameter set, with the summary columns left empty.
-            for t in report.cpcv.iter().flat_map(|c| &c.trials) {
-                println!("{}", cpcv_trial_csv_row(&report, t));
-            }
-        }
-        OutputFormat::Human => {
-            let r = &report.result;
-            let ccy = currency_label(&ids, r.initial_cash.currency);
-            println!(
-                "Backtest: {} on {} ({} bars)",
-                r.strategy, report.symbol, report.bars
-            );
-            println!("  Initial Cash : {} {ccy}", r.initial_cash.amount);
-            println!("  Final Equity : {} {ccy}", r.final_equity);
-            println!("  Return       : {:.2}%", r.total_return_pct);
-            println!("  Max Drawdown : {:.2}%", r.max_drawdown_pct);
-            if let Some(s) = r.sharpe {
-                println!("  Sharpe       : {s:.3}");
-            }
-            if let Some(s) = r.sortino {
-                println!("  Sortino      : {s:.3}");
-            }
-            if let Some(p) = r.psr {
-                println!("  PSR          : {:.3}", p);
-            }
-            println!(
-                "  Trades       : {} (wins: {}, fees: {} {ccy})",
-                r.trades, r.winning_trades, r.total_fees
-            );
-            if let Some(w) = &report.walk_forward {
-                println!(
-                    "  Walk-Forward : {} folds | IS avg {:.2}% | OOS avg {:.2}%",
-                    w.folds.len(),
-                    w.avg_is_return_pct,
-                    w.avg_oos_return_pct
-                );
-            }
-            if let Some(m) = &report.monte_carlo {
-                println!(
-                    "  Monte Carlo  : {} runs | p5 {:.2}% | p50 {:.2}% | p95 {:.2}%",
-                    m.iterations, m.return_p5_pct, m.return_p50_pct, m.return_p95_pct
-                );
-            }
-            if let Some(c) = &report.cpcv {
-                println!(
-                    "  CPCV         : {} parameter sets | {} splits over {} periods (purge {}, embargo {})",
-                    c.trials.len(),
-                    c.pbo.n_splits,
-                    c.periods,
-                    c.purge,
-                    c.embargo
-                );
-                println!(
-                    "    Overfitting (PBO)   : in {:.0}% of splits the best in-sample settings ranked at or below the median out of sample",
-                    c.pbo.pbo * 100.0
-                );
-                println!(
-                    "    Out-of-sample Sharpe: {:.2} (median across splits)",
-                    c.pbo.median_oos_sharpe
-                );
-                println!(
-                    "    Best settings       : {}{}",
-                    c.best_params,
-                    c.best_dsr
-                        .map(|v| format!(" (deflated Sharpe probability {v:.2})"))
-                        .unwrap_or_default()
-                );
-                println!(
-                    "    {:<38} {:>9} {:>8} {:>6}",
-                    "SETTINGS", "RETURN", "SHARPE*", "FILLS"
-                );
-                for t in &c.trials {
-                    println!(
-                        "    {:<38} {:>8.2}% {:>8.2} {:>6}",
-                        t.params, t.total_return_pct, t.sharpe, t.fills
-                    );
-                }
-                println!(
-                    "    * Leaves out the indicators' warm-up, so it can differ from the Sharpe above"
-                );
-            }
-            println!("  Note         : Rule-based educational simulation. See DISCLAIMER.md.");
-        }
-    }
-    Ok(())
+    let run = report::Run::new(args, ids, spec, replay_cfg, kind, &events);
+    report::emit(&output, &run, format)
 }
 
 /// Execute `stockwise order buy|sell` against persistent SQLite `PaperBackplane`.
@@ -1354,15 +1180,5 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(marks[&id], cost);
-    }
-
-    #[test]
-    fn backtest_does_not_name_a_fallback_currency() {
-        let ids = |raw: &str| vec![raw.parse::<InstrumentId>().unwrap()];
-        assert_eq!(currency_label(&ids("AAPL"), Currency::USD), "USD");
-        assert_eq!(
-            currency_label(&ids("VWRL.L"), Currency::USD),
-            "(quote currency)"
-        );
     }
 }

@@ -100,7 +100,8 @@ pub(super) fn export_format(global: OutputFormat, flag: Option<&str>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::runtime::{BacktestOutput, QuoteRow};
+    use crate::cli::report::BacktestOutput;
+    use crate::cli::runtime::QuoteRow;
     use crate::cli::{Cli, CommandStatus, OrderPreview, VenueStatus};
     use clap::CommandFactory;
     use rust_decimal_macros::dec;
@@ -108,8 +109,8 @@ mod tests {
     use serde_json::Value;
     use std::collections::BTreeSet;
     use stockwise_engine::{
-        CostModel, ReplayConfig, monte_carlo_bootstrap, resolve_strategy, resolve_strategy_spec,
-        run_cpcv, run_replay, run_walk_forward,
+        CostModel, ReplayConfig, benchmark::assess, monte_carlo_bootstrap, resolve_strategy,
+        resolve_strategy_spec, run_cpcv, run_replay, run_walk_forward,
     };
     use stockwise_mcp::ConnectReport;
     use stockwise_types::{Bar, Currency, Fill, InstrumentId, Lot, MarketEvent, Price, Qty, Side};
@@ -311,6 +312,7 @@ mod tests {
                 run_walk_forward(&events, 150, 60, 60, &cfg, |_| strategy()).unwrap(),
             ),
             cpcv: Some(run_cpcv(&spec, &events, &cfg).unwrap()),
+            assessment: assess(&result, &events, &cfg.cost_model, Ok(bars()), 30).unwrap(),
             result,
         }
     }
