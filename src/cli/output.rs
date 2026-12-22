@@ -103,7 +103,7 @@ mod tests {
     use crate::cli::quotes::QuoteRow;
     use crate::cli::runtime::BacktestOutput;
     use crate::cli::{Cli, CommandStatus, OrderPreview, VenueStatus};
-    use clap::CommandFactory;
+    use clap::{CommandFactory, Parser};
     use rust_decimal_macros::dec;
     use serde::Serialize;
     use serde_json::Value;
@@ -247,6 +247,33 @@ mod tests {
         let listed: BTreeSet<String> = MACHINE_OUTPUT.iter().map(|(c, _)| c.to_string()).collect();
         assert_eq!(listed, actual, "update MACHINE_OUTPUT");
         assert_eq!(listed.len(), MACHINE_OUTPUT.len(), "duplicate row");
+    }
+
+    #[test]
+    fn every_command_has_a_working_example_in_plain_words() {
+        fn check(cmd: &mut clap::Command, path: &str) {
+            let help = cmd.render_long_help().to_string();
+            for term in ["WASM", "backplane", "Phase"] {
+                assert!(!help.contains(term), "`{path}` help says {term}");
+            }
+            let example = cmd.get_after_help().map(ToString::to_string);
+            let example = example.unwrap_or_default();
+            let line = example.strip_prefix("Example: ").unwrap_or_default();
+            assert!(line.starts_with("stockwise"), "`{path}` has no example");
+            assert!(
+                line.contains(path),
+                "`{path}` example is for another command"
+            );
+            let parsed = Cli::try_parse_from(line.split_whitespace());
+            assert!(parsed.is_ok(), "{line}: {parsed:?}");
+            for sub in cmd.get_subcommands_mut() {
+                if sub.get_name() != "help" {
+                    let child = format!("{path} {}", sub.get_name());
+                    check(sub, child.trim_start());
+                }
+            }
+        }
+        check(&mut Cli::command(), "");
     }
 
     fn odd_keys(value: &Value, out: &mut BTreeSet<String>) {
