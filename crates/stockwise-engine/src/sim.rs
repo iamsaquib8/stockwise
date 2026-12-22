@@ -33,10 +33,11 @@ pub(crate) const fn utc_day_index(ts_ns: i64) -> i64 {
 #[serde(rename_all = "kebab-case")]
 pub enum FillTiming {
     /// Market, `Ioc` and `Fok` orders fill at the close that produced the signal, a price that
-    /// could no longer be traded. Limits and stops wait for the next event.
-    #[default]
+    /// could no longer be traded. Limits and stops wait for the next event. Kept so that results
+    /// from before the next open became the default can be reproduced.
     SameClose,
     /// Every order waits for the next price: the next bar's open, or the next quote.
+    #[default]
     NextOpen,
 }
 

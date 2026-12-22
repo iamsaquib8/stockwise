@@ -259,7 +259,7 @@ pub enum Command {
         /// Number of Monte Carlo bootstrap iterations.
         #[arg(long)]
         monte_carlo: Option<u32>,
-        /// Price at which orders fill: the close of the bar that gave the signal (default), or the next bar's open.
+        /// Price at which orders fill: the next bar's open (default), or the close of the bar that gave the signal.
         #[arg(long, value_enum)]
         fill: Option<FillPrice>,
         /// Override symbols from configuration.
