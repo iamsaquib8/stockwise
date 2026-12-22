@@ -1,6 +1,7 @@
 //! Declarative TOML v2 strategy parser and strategy resolver.
 
 use crate::error::EngineError;
+use crate::exits::{AtrStop, TrailingStopStrategy};
 use crate::strategies::{BreakoutStrategy, RsiReversionStrategy, SmaCrossStrategy};
 use crate::strategy::Strategy;
 use rust_decimal::Decimal;
@@ -43,6 +44,13 @@ pub struct TomlStrategySpec {
     pub overbought: Option<f64>,
     /// Breakout prior lookback bars (for `breakout`).
     pub lookback: Option<usize>,
+    /// Exit a long when a close is this many percent below the highest close since entry, as an
+    /// exact decimal string (`"5"` means 5%).
+    pub trailing_stop_pct: Option<String>,
+    /// Exit a long when a close is this many ATRs below the highest close since entry.
+    pub atr_stop_mult: Option<f64>,
+    /// ATR period for `atr_stop_mult` (default 14).
+    pub atr_period: Option<usize>,
 }
 
 impl TomlStrategySpec {
@@ -58,6 +66,9 @@ impl TomlStrategySpec {
             oversold: None,
             overbought: None,
             lookback: None,
+            trailing_stop_pct: None,
+            atr_stop_mult: None,
+            atr_period: None,
         }
     }
 
@@ -85,10 +96,54 @@ impl TomlStrategySpec {
         self.lookback.unwrap_or(20)
     }
 
-    /// Effective tunable parameters, e.g. `"fast=10 slow=30"`.
+    fn atr_period(&self) -> usize {
+        self.atr_period.unwrap_or(14)
+    }
+
+    /// Validated trailing percentage and ATR `(multiple, period)`.
+    fn stops(&self) -> Result<(Option<Decimal>, Option<AtrStop>), EngineError> {
+        let pct = match &self.trailing_stop_pct {
+            None => None,
+            Some(raw) => {
+                let pct = Decimal::from_str(raw.trim()).map_err(|e| {
+                    EngineError::InvalidStrategySpec(format!(
+                        "invalid exact decimal trailing_stop_pct {raw:?}: {e}"
+                    ))
+                })?;
+                if pct <= Decimal::ZERO || pct >= Decimal::ONE_HUNDRED {
+                    return Err(EngineError::InvalidStrategySpec(format!(
+                        "trailing_stop_pct must be between 0 and 100, got {pct}"
+                    )));
+                }
+                Some(pct)
+            }
+        };
+        let atr = match self.atr_stop_mult {
+            None if self.atr_period.is_some() => {
+                return Err(EngineError::InvalidStrategySpec(
+                    "atr_period has no effect without atr_stop_mult".into(),
+                ));
+            }
+            None => None,
+            Some(mult) if !mult.is_finite() || mult <= 0.0 => {
+                return Err(EngineError::InvalidStrategySpec(format!(
+                    "atr_stop_mult must be a positive number, got {mult}"
+                )));
+            }
+            Some(_) if self.atr_period() == 0 => {
+                return Err(EngineError::InvalidStrategySpec(
+                    "atr_stop_mult requires atr_period > 0".into(),
+                ));
+            }
+            Some(mult) => Some((mult, self.atr_period())),
+        };
+        Ok((pct, atr))
+    }
+
+    /// Effective tunable parameters and stops, e.g. `"fast=10 slow=30 trailing_stop_pct=5"`.
     #[must_use]
     pub fn params_label(&self) -> String {
-        match self.kind {
+        let mut label = match self.kind {
             StrategyKind::SmaCross => format!("fast={} slow={}", self.fast(), self.slow()),
             StrategyKind::RsiReversion => format!(
                 "period={} oversold={} overbought={}",
@@ -97,7 +152,17 @@ impl TomlStrategySpec {
                 self.overbought()
             ),
             StrategyKind::Breakout => format!("lookback={}", self.lookback()),
+        };
+        if let Some(pct) = &self.trailing_stop_pct {
+            label.push_str(&format!(" trailing_stop_pct={}", pct.trim()));
         }
+        if let Some(mult) = self.atr_stop_mult {
+            label.push_str(&format!(
+                " atr_stop_mult={mult} atr_period={}",
+                self.atr_period()
+            ));
+        }
+        label
     }
 
     /// Bars needed before the strategy can emit its first signal.
@@ -111,7 +176,7 @@ impl TomlStrategySpec {
     }
 
     /// This spec (first) plus the valid parameter sets around it: each window at 0.5x, 1x and
-    /// 1.5x (`breakout` also 0.75x, 1.25x and 2x), and RSI thresholds 5 points either side.
+    /// 1.5x (`breakout` also 0.75x, 1.25x and 2x), and RSI thresholds 5 points either side. Stops stay as they are.
     #[must_use]
     pub fn parameter_neighbourhood(&self) -> Vec<Self> {
         let scale = |n: usize, quarters: usize| n.saturating_mul(quarters).div_ceil(4);
@@ -178,8 +243,9 @@ impl TomlStrategySpec {
             )));
         }
         let qty = Qty::new(qty_dec);
+        let (trailing_pct, atr) = self.stops()?;
 
-        match self.kind {
+        let strategy: Box<dyn Strategy> = match self.kind {
             StrategyKind::SmaCross => {
                 let fast = self.fast();
                 let slow = self.slow();
@@ -188,12 +254,7 @@ impl TomlStrategySpec {
                         "sma_cross requires 0 < fast < slow, got fast={fast}, slow={slow}"
                     )));
                 }
-                Ok(Box::new(SmaCrossStrategy::new(
-                    trimmed_name,
-                    fast,
-                    slow,
-                    qty,
-                )))
+                Box::new(SmaCrossStrategy::new(trimmed_name, fast, slow, qty))
             }
             StrategyKind::RsiReversion => {
                 let period = self.period();
@@ -214,13 +275,13 @@ impl TomlStrategySpec {
                         "rsi_reversion requires 0 < oversold < overbought < 100, got ({oversold}, {overbought})"
                     )));
                 }
-                Ok(Box::new(RsiReversionStrategy::new(
+                Box::new(RsiReversionStrategy::new(
                     trimmed_name,
                     period,
                     oversold,
                     overbought,
                     qty,
-                )))
+                ))
             }
             StrategyKind::Breakout => {
                 let lookback = self.lookback();
@@ -229,9 +290,17 @@ impl TomlStrategySpec {
                         "breakout requires lookback > 0".into(),
                     ));
                 }
-                Ok(Box::new(BreakoutStrategy::new(trimmed_name, lookback, qty)))
+                Box::new(BreakoutStrategy::new(trimmed_name, lookback, qty))
             }
+        };
+        if trailing_pct.is_none() && atr.is_none() {
+            return Ok(strategy);
         }
+        Ok(Box::new(TrailingStopStrategy::new(
+            strategy,
+            trailing_pct,
+            atr,
+        )))
     }
 }
 
@@ -373,6 +442,61 @@ mod tests {
             "#,
         );
         assert!(matches!(bad_rsi, Err(EngineError::InvalidStrategySpec(_))));
+    }
+
+    fn spec_with(extra: &str) -> TomlStrategySpec {
+        toml::from_str(&format!(
+            "name = 't'\nkind = 'breakout'\norder_qty = '1'\n{extra}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn rejects_invalid_stops() {
+        for (extra, needle) in [
+            ("trailing_stop_pct = '0'", "trailing_stop_pct"),
+            ("trailing_stop_pct = '-5'", "trailing_stop_pct"),
+            ("trailing_stop_pct = '100'", "trailing_stop_pct"),
+            ("trailing_stop_pct = '5%'", "trailing_stop_pct"),
+            ("atr_stop_mult = 0.0", "atr_stop_mult"),
+            ("atr_stop_mult = -1.0", "atr_stop_mult"),
+            ("atr_stop_mult = nan", "atr_stop_mult"),
+            ("atr_stop_mult = inf", "atr_stop_mult"),
+            ("atr_stop_mult = 3.0\natr_period = 0", "atr_period"),
+            ("atr_period = 14", "atr_stop_mult"),
+        ] {
+            match spec_with(extra).build() {
+                Err(EngineError::InvalidStrategySpec(msg)) => {
+                    assert!(msg.contains(needle), "{extra}: {msg}");
+                }
+                Err(e) => panic!("{extra}: unexpected error {e}"),
+                Ok(_) => panic!("{extra}: accepted"),
+            }
+        }
+        // Exact decimals are strings, like order_qty.
+        assert!(
+            parse_toml_strategy(
+                "name = 't'\nkind = 'breakout'\norder_qty = '1'\ntrailing_stop_pct = 5.0"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn stops_show_in_the_label_and_survive_the_neighbourhood() {
+        let spec = spec_with("trailing_stop_pct = '7.5'\natr_stop_mult = 3.0");
+        assert_eq!(
+            spec.params_label(),
+            "lookback=20 trailing_stop_pct=7.5 atr_stop_mult=3 atr_period=14"
+        );
+        let sets = spec.parameter_neighbourhood();
+        assert_eq!(sets.len(), 6);
+        for s in sets {
+            assert!(
+                s.params_label()
+                    .ends_with("trailing_stop_pct=7.5 atr_stop_mult=3 atr_period=14")
+            );
+        }
     }
 
     #[test]
