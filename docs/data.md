@@ -39,6 +39,8 @@ Without `--from`, a first pull takes 5 years of daily bars or 7 days of minute b
 about 30 days of minute bars. Prices are split-adjusted. `record` saves every streamed price (10
 seconds by default). `export` writes daily bars.
 
+On Linux and macOS, new data folders are readable only by you (0700) and files are 0600.
+
 ## Official Indian prices
 
 StockWise can use the exchanges' own end-of-day files. No login is needed. The exchanges' terms apply.
@@ -58,5 +60,3 @@ stockwise backtest sma-cross --symbols RELIANCE.NS --source nse
 - BSE (`--source bse`, from January 2024) is not adjusted at all.
 - `^NSEI`, `^NSEBANK`, `^CNXIT` and `^INDIAVIX` come from NSE's index file.
 - A renamed share starts at its new symbol.
-
-On Linux and macOS, new data folders are readable only by you (0700) and files are 0600.

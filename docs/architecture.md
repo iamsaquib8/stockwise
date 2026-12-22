@@ -10,6 +10,13 @@ src/                  the CLI
   cli/runtime.rs      command handlers
   cli/config.rs       stockwise.toml
   cli/error.rs        --json error codes
+  cli/history.rs      downloading price history
+  cli/orders.rs       order commands
+  cli/quotes.rs       quotes
+  cli/record.rs       vault record
+  cli/portfolio.rs    watch and statusbar --portfolio
+  cli/report*.rs      backtest report, text and HTML
+  cli/alerts*         price alerts
   cli/output.rs       CSV and JSON shapes
   cli/statusbar.rs    status bar formats
   cli/symbols.rs      company-name hints

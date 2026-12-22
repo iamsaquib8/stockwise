@@ -26,7 +26,7 @@ Live prices on 22 December 2026, with made-up holdings. Waiting for downloads is
 
 ## Install
 
-StockWise 0.9 is not released yet. Build it from source with Rust 1.97 or newer:
+Build from source with Rust 1.97 or newer:
 
 ```bash
 git clone https://github.com/iamsaquib8/stockwise

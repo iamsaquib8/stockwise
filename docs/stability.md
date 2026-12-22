@@ -47,8 +47,6 @@ next major one.
 
 StockWise cannot keep the table above until these are done.
 
-- `paper.db` records a schema version and converts older ledgers. That path
-  has to be kept for every later change.
 - `.swv` files have only the `SWV1` marker and no converter. `vault export`
   writes your data to CSV or JSON. The vault index (`catalog.db`) has one
   one-off upgrade step and no schema version.
