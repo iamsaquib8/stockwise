@@ -1,0 +1,546 @@
+//! Trailing stops that wrap any [`Strategy`], so every run mode shares one implementation.
+
+use crate::indicators::AtrState;
+use crate::strategy::{Strategy, StrategyContext};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+use std::collections::BTreeMap;
+use stockwise_bus::EventEnvelope;
+use stockwise_types::{
+    ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, OrderType, Qty, Side, TimeInForce,
+};
+
+/// ATR stop distance as `(multiple, period)`.
+pub type AtrStop = (f64, usize);
+
+/// Highest close since entry, and the stop price it has earned so far.
+#[derive(Debug, Clone, Copy)]
+struct Trail {
+    highest: Decimal,
+    stop: Option<Decimal>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ExitState {
+    atr: Option<AtrState>,
+    trail: Option<Trail>,
+}
+
+/// Wraps a strategy and sells the whole long position when a close falls below its trailing stop.
+///
+/// - The stop is the highest close since entry, minus a percentage and/or a multiple of ATR. With
+///   both, the higher (tighter) stop wins. It only ever moves up, even when ATR grows.
+/// - It decides on the event just seen and sends a market order, like the built-in strategies. The
+///   entry event sets the first stop, so the earliest exit is the next event.
+/// - ATR and closes are measured per event: a tick counts as a bar with `high = low = close`. Until
+///   ATR has seen `atr_period` events, the ATR stop is inactive.
+/// - When the stop fires, the inner strategy's new orders for that instrument in that event are
+///   dropped, so there is one exit and no instant re-buy. From the next event on it may buy again;
+///   there is no cool-down, and the new position gets a fresh stop.
+/// - Short positions are left untouched.
+pub struct TrailingStopStrategy {
+    inner: Box<dyn Strategy>,
+    trailing_pct: Option<Decimal>,
+    atr: Option<AtrStop>,
+    seq: u64,
+    states: BTreeMap<InstrumentId, ExitState>,
+}
+
+impl TrailingStopStrategy {
+    /// Wrap `inner` with a stop `trailing_pct` percent and/or `atr` below
+    /// the highest close since entry.
+    #[must_use]
+    pub fn new(
+        inner: Box<dyn Strategy>,
+        trailing_pct: Option<Decimal>,
+        atr: Option<AtrStop>,
+    ) -> Self {
+        Self {
+            inner,
+            trailing_pct,
+            atr,
+            seq: 0,
+            states: BTreeMap::new(),
+        }
+    }
+
+    /// Move `inst`'s trail up for `close`, starting it if needed, and return the current stop.
+    fn advance(&mut self, inst: &InstrumentId, close: Decimal) -> Option<Decimal> {
+        let state = self.states.entry(inst.clone()).or_default();
+        let highest = state.trail.map_or(close, |t| t.highest.max(close));
+        let pct_stop = self
+            .trailing_pct
+            .map(|pct| highest * (Decimal::ONE - pct / Decimal::ONE_HUNDRED));
+        let atr_stop = self.atr.and_then(|(mult, _)| {
+            let distance = Decimal::from_f64(mult * state.atr.as_ref()?.value()?)?;
+            highest.checked_sub(distance)
+        });
+        let stop = state.trail.and_then(|t| t.stop).max(pct_stop).max(atr_stop);
+        state.trail = Some(Trail { highest, stop });
+        stop
+    }
+}
+
+fn long_qty(ctx: &StrategyContext<'_>, inst: &InstrumentId) -> Option<Decimal> {
+    ctx.ledger
+        .position(inst)
+        .map(|p| p.net_qty())
+        .filter(|q| *q > Decimal::ZERO)
+}
+
+impl Strategy for TrailingStopStrategy {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn on_event(
+        &mut self,
+        env: &EventEnvelope<MarketEvent>,
+        ctx: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        let mut intents = self.inner.on_event(env, ctx);
+        let (high, low, close) = match &env.payload {
+            MarketEvent::Bar(bar) => (
+                bar.high.as_decimal(),
+                bar.low.as_decimal(),
+                bar.close.as_decimal(),
+            ),
+            MarketEvent::Tick(tick) => {
+                let p = tick.last.as_decimal();
+                (p, p, p)
+            }
+            MarketEvent::BookSnapshot(book) => {
+                let Some(p) = book.mid() else {
+                    return intents;
+                };
+                (p, p, p)
+            }
+        };
+        let inst = env.payload.instrument();
+        let state = self.states.entry(inst.clone()).or_default();
+        if let Some((_, period)) = self.atr
+            && let (Some(h), Some(l), Some(c)) = (high.to_f64(), low.to_f64(), close.to_f64())
+        {
+            state
+                .atr
+                .get_or_insert_with(|| AtrState::new(period))
+                .update(h, l, c);
+        }
+
+        let Some(qty) = long_qty(ctx, inst) else {
+            state.trail = None;
+            return intents;
+        };
+        if self.advance(inst, close).is_none_or(|stop| close >= stop) {
+            return intents;
+        }
+
+        intents
+            .retain(|i| !matches!(i, OrderIntent::Submit { instrument, .. } if instrument == inst));
+        // ponytail: assumes the fill reaches the ledger before the next event, as in replay and
+        // paper. A venue that fills later needs in-flight tracking here, or this sells twice.
+        self.seq = self.seq.saturating_add(1);
+        intents.push(OrderIntent::Submit {
+            client_order_id: format!("{}-stop-{}", self.inner.name(), self.seq),
+            instrument: inst.clone(),
+            side: Side::Sell,
+            qty: Qty::new(qty),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Ioc,
+        });
+        intents
+    }
+
+    fn on_execution(&mut self, env: &EventEnvelope<ExecutionEvent>, ctx: &StrategyContext<'_>) {
+        // Start the trail on the entry event itself, so its close counts towards the highest.
+        if let ExecutionEvent::Filled(fill) = &env.payload
+            && long_qty(ctx, &fill.instrument).is_some()
+            && let Some(close) = ctx.last_price(&fill.instrument)
+        {
+            self.advance(&fill.instrument, close.as_decimal());
+        }
+        self.inner.on_execution(env, ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::costs::CostModel;
+    use crate::ledger::PortfolioLedger;
+    use crate::replay::{ReplayConfig, run_replay};
+    use crate::toml_strategy::parse_toml_strategy;
+    use rust_decimal_macros::dec;
+    use stockwise_bus::{EventPriority, MonotonicSeq, SimulatedClock};
+    use stockwise_types::{Bar, Currency, Fill, Money, Price, RiskLimits};
+
+    fn px(v: Decimal) -> Price {
+        Price::try_new(v).unwrap()
+    }
+
+    fn bar(inst: &InstrumentId, ts: i64, high: Decimal, low: Decimal, close: Decimal) -> Bar {
+        Bar {
+            instrument: inst.clone(),
+            open_ts_ns: ts,
+            close_ts_ns: ts,
+            open: px(close),
+            high: px(high),
+            low: px(low),
+            close: px(close),
+            volume: dec!(1000),
+        }
+    }
+
+    fn order(inst: &InstrumentId, side: Side, qty: Decimal) -> OrderIntent {
+        OrderIntent::Submit {
+            client_order_id: "inner".into(),
+            instrument: inst.clone(),
+            side,
+            qty: Qty::new(qty),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Ioc,
+        }
+    }
+
+    /// Emits the same orders on every event.
+    struct Always(Vec<OrderIntent>);
+
+    impl Strategy for Always {
+        fn name(&self) -> &str {
+            "t"
+        }
+
+        fn on_event(
+            &mut self,
+            _env: &EventEnvelope<MarketEvent>,
+            _ctx: &StrategyContext<'_>,
+        ) -> Vec<OrderIntent> {
+            self.0.clone()
+        }
+    }
+
+    /// Buys one unit whenever flat.
+    struct BuyWhenFlat;
+
+    impl Strategy for BuyWhenFlat {
+        fn name(&self) -> &str {
+            "t"
+        }
+
+        fn on_event(
+            &mut self,
+            env: &EventEnvelope<MarketEvent>,
+            ctx: &StrategyContext<'_>,
+        ) -> Vec<OrderIntent> {
+            let inst = env.payload.instrument();
+            match long_qty(ctx, inst) {
+                Some(_) => Vec::new(),
+                None => vec![order(inst, Side::Buy, dec!(1))],
+            }
+        }
+    }
+
+    struct Rig {
+        strat: TrailingStopStrategy,
+        ledger: PortfolioLedger,
+        prices: BTreeMap<InstrumentId, Price>,
+        clock: SimulatedClock,
+    }
+
+    impl Rig {
+        fn new(pct: Option<Decimal>, atr: Option<(f64, usize)>, inner: Vec<OrderIntent>) -> Self {
+            Self {
+                strat: TrailingStopStrategy::new(Box::new(Always(inner)), pct, atr),
+                ledger: PortfolioLedger::new(),
+                prices: BTreeMap::new(),
+                clock: SimulatedClock::new(0),
+            }
+        }
+
+        fn event(&mut self, event: MarketEvent, close: Decimal) -> Vec<OrderIntent> {
+            self.prices.insert(event.instrument().clone(), px(close));
+            let env = EventEnvelope::new(MonotonicSeq(1), 1, EventPriority::Market, event);
+            let ctx = StrategyContext::new(&self.clock, &self.ledger, &self.prices);
+            self.strat.on_event(&env, &ctx)
+        }
+
+        fn bar(
+            &mut self,
+            i: &InstrumentId,
+            h: Decimal,
+            l: Decimal,
+            c: Decimal,
+        ) -> Vec<OrderIntent> {
+            self.event(MarketEvent::Bar(bar(i, 1, h, l, c)), c)
+        }
+
+        fn close(&mut self, inst: &InstrumentId, c: Decimal) -> Vec<OrderIntent> {
+            self.bar(inst, c, c, c)
+        }
+
+        /// Fill at the last price, as the backplanes do for a market order.
+        fn fill(&mut self, inst: &InstrumentId, side: Side, qty: Decimal) {
+            let fill = Fill {
+                client_order_id: "x".into(),
+                venue_order_id: "x".into(),
+                instrument: inst.clone(),
+                side,
+                fill_price: self.prices[inst],
+                fill_qty: Qty::new(qty),
+                fee: Money::new(Decimal::ZERO, Currency::USD),
+                ts_ns: 1,
+            };
+            self.ledger
+                .apply_fill(&fill, Currency::USD, Decimal::ONE)
+                .unwrap();
+            let env = EventEnvelope::new(
+                MonotonicSeq(1),
+                1,
+                EventPriority::Execution,
+                ExecutionEvent::Filled(fill),
+            );
+            let ctx = StrategyContext::new(&self.clock, &self.ledger, &self.prices);
+            self.strat.on_execution(&env, &ctx);
+        }
+    }
+
+    fn sold(intents: &[OrderIntent]) -> Option<(String, Decimal)> {
+        match intents {
+            [] => None,
+            [
+                OrderIntent::Submit {
+                    instrument,
+                    side: Side::Sell,
+                    qty,
+                    order_type: OrderType::Market,
+                    ..
+                },
+            ] => Some((instrument.to_string(), qty.as_decimal())),
+            other => panic!("unexpected intents: {other:?}"),
+        }
+    }
+
+    fn aapl() -> InstrumentId {
+        "ALPACA:AAPL".parse().unwrap()
+    }
+
+    fn cfg() -> ReplayConfig {
+        ReplayConfig {
+            initial_cash: Money::new(dec!(100000), Currency::USD),
+            cost_model: CostModel::none(),
+            risk_limits: RiskLimits {
+                max_order_notional: dec!(50000),
+                max_position_weight_pct: dec!(50),
+                max_daily_loss: dec!(10000),
+                kill_switch_armed: false,
+            },
+            allow_short: false,
+        }
+    }
+
+    fn closes(closes: &[Decimal]) -> Vec<MarketEvent> {
+        closes
+            .iter()
+            .zip(1..)
+            .map(|(&c, ts)| MarketEvent::Bar(bar(&aapl(), ts * 1_000, c, c, c)))
+            .collect()
+    }
+
+    #[test]
+    fn percent_stop_trails_the_highest_close_and_sells_everything() {
+        let i = aapl();
+        let mut rig = Rig::new(Some(dec!(10)), None, vec![]);
+        rig.close(&i, dec!(100));
+        rig.fill(&i, Side::Buy, dec!(3));
+        // Entry close 100 -> stop 90. A bar's high does not count, only its close.
+        assert_eq!(sold(&rig.bar(&i, dec!(150), dec!(80), dec!(90))), None);
+        assert_eq!(sold(&rig.close(&i, dec!(120))), None); // stop 108
+        assert_eq!(sold(&rig.close(&i, dec!(108))), None);
+        assert_eq!(
+            sold(&rig.close(&i, dec!(107.99))),
+            Some((i.to_string(), dec!(3)))
+        );
+    }
+
+    #[test]
+    fn entry_close_counts_as_the_first_high() {
+        let i = aapl();
+        let mut rig = Rig::new(Some(dec!(10)), None, vec![]);
+        rig.close(&i, dec!(500)); // before entry: must not count
+        rig.close(&i, dec!(100));
+        rig.fill(&i, Side::Buy, dec!(1));
+        assert_eq!(
+            sold(&rig.close(&i, dec!(89))),
+            Some((i.to_string(), dec!(1)))
+        );
+    }
+
+    #[test]
+    fn atr_stop_matches_hand_computed_levels_and_never_widens() {
+        let i = aapl();
+        let mut rig = Rig::new(None, Some((2.0, 2)), vec![]);
+        rig.bar(&i, dec!(101), dec!(99), dec!(100)); // TR 2
+        rig.bar(&i, dec!(102), dec!(100), dec!(101)); // TR 2, ATR 2
+        rig.fill(&i, Side::Buy, dec!(1)); // stop 101 - 4 = 97
+        // TR 5, ATR 3.5, stop 105 - 7 = 98.
+        assert_eq!(sold(&rig.bar(&i, dec!(106), dec!(104), dec!(105))), None);
+        // TR 8, ATR 5.75 would put the stop at 93.5; it stays at 98.
+        assert_eq!(sold(&rig.bar(&i, dec!(99), dec!(97), dec!(98))), None);
+        // TR 2, ATR 3.875 would put the stop at 97.25; 97.5 is below the kept 98.
+        assert_eq!(
+            sold(&rig.bar(&i, dec!(98), dec!(96), dec!(97.5))),
+            Some((i.to_string(), dec!(1)))
+        );
+    }
+
+    #[test]
+    fn tighter_stop_wins_and_percent_covers_atr_warm_up() {
+        let i = aapl();
+        for (pct, mult) in [(dec!(4), 50.0), (dec!(50), 2.0)] {
+            // At entry: ATR 2, close 100. Stops are 96 and 0, then 50 and 96.
+            let mut rig = Rig::new(Some(pct), Some((mult, 1)), vec![]);
+            rig.bar(&i, dec!(101), dec!(99), dec!(100));
+            rig.fill(&i, Side::Buy, dec!(1));
+            assert_eq!(sold(&rig.close(&i, dec!(96))), None);
+            assert!(sold(&rig.close(&i, dec!(95.9))).is_some());
+        }
+
+        let mut rig = Rig::new(Some(dec!(10)), Some((1.0, 14)), vec![]);
+        rig.close(&i, dec!(100));
+        rig.fill(&i, Side::Buy, dec!(1));
+        assert_eq!(sold(&rig.close(&i, dec!(91))), None);
+        assert!(sold(&rig.close(&i, dec!(89))).is_some());
+    }
+
+    #[test]
+    fn instruments_trail_independently() {
+        let (a, b) = (aapl(), "ALPACA:NVDA".parse().unwrap());
+        let mut rig = Rig::new(Some(dec!(10)), None, vec![]);
+        for (inst, qty) in [(&a, dec!(1)), (&b, dec!(2))] {
+            rig.close(inst, dec!(100));
+            rig.fill(inst, Side::Buy, qty);
+        }
+        rig.close(&a, dec!(200)); // a: stop 180, b: stop 90
+        assert_eq!(sold(&rig.close(&b, dec!(95))), None);
+        assert_eq!(
+            sold(&rig.close(&a, dec!(170))),
+            Some((a.to_string(), dec!(1)))
+        );
+        assert_eq!(
+            sold(&rig.close(&b, dec!(89))),
+            Some((b.to_string(), dec!(2)))
+        );
+    }
+
+    #[test]
+    fn ticks_drive_the_stop_too() {
+        let i = aapl();
+        let mut rig = Rig::new(Some(dec!(10)), None, vec![]);
+        let tick = |p: Decimal| {
+            MarketEvent::Tick(stockwise_types::Tick {
+                instrument: aapl(),
+                ts_ns: 1,
+                last: px(p),
+                bid: None,
+                ask: None,
+                size: Qty::new(dec!(0)),
+                session: stockwise_types::SessionState::Regular,
+            })
+        };
+        rig.event(tick(dec!(100)), dec!(100));
+        rig.fill(&i, Side::Buy, dec!(1));
+        assert_eq!(sold(&rig.event(tick(dec!(90)), dec!(90))), None);
+        assert!(sold(&rig.event(tick(dec!(89)), dec!(89))).is_some());
+    }
+
+    #[test]
+    fn stop_replaces_the_inner_orders_for_that_instrument_only() {
+        let (a, b): (InstrumentId, InstrumentId) = (aapl(), "ALPACA:NVDA".parse().unwrap());
+        for side in [Side::Buy, Side::Sell] {
+            let other = order(&b, Side::Buy, dec!(7));
+            let inner = vec![order(&a, side, dec!(5)), other.clone()];
+            let mut rig = Rig::new(Some(dec!(10)), None, inner.clone());
+            rig.close(&a, dec!(100));
+            rig.fill(&a, Side::Buy, dec!(5));
+            assert_eq!(rig.close(&a, dec!(95)), inner);
+            let out = rig.close(&a, dec!(80));
+            assert_eq!(out[0], other);
+            assert_eq!(sold(&out[1..]), Some((a.to_string(), dec!(5))));
+        }
+    }
+
+    #[test]
+    fn position_closed_by_the_inner_strategy_resets_the_trail() {
+        let i = aapl();
+        let mut rig = Rig::new(Some(dec!(10)), None, vec![]);
+        rig.close(&i, dec!(200));
+        rig.fill(&i, Side::Buy, dec!(1));
+        rig.fill(&i, Side::Sell, dec!(1));
+        assert_eq!(sold(&rig.close(&i, dec!(100))), None);
+        rig.fill(&i, Side::Buy, dec!(1));
+        assert_eq!(sold(&rig.close(&i, dec!(95))), None); // new stop 90, not 180
+    }
+
+    #[test]
+    fn short_positions_are_left_alone() {
+        let i = aapl();
+        let mut rig = Rig::new(Some(dec!(10)), Some((1.0, 1)), vec![]);
+        rig.close(&i, dec!(100));
+        rig.fill(&i, Side::Sell, dec!(1));
+        for c in [dec!(50), dec!(200), dec!(20)] {
+            assert_eq!(sold(&rig.close(&i, c)), None);
+        }
+    }
+
+    #[test]
+    fn replay_rebuys_from_the_next_event_with_a_fresh_stop() {
+        let mut s = TrailingStopStrategy::new(Box::new(BuyWhenFlat), Some(dec!(10)), None);
+        let events = closes(&[dec!(100), dec!(80), dec!(75), dec!(70), dec!(60)]);
+        let fills = run_replay(&mut s, &events, &cfg()).unwrap().fills;
+        let got: Vec<_> = fills
+            .iter()
+            .map(|f| (f.side, f.fill_price.as_decimal()))
+            .collect();
+        // Bought again at 75: stop 67.5, so 70 holds and 60 exits.
+        assert_eq!(
+            got,
+            [
+                (Side::Buy, dec!(100)),
+                (Side::Sell, dec!(80)),
+                (Side::Buy, dec!(75)),
+                (Side::Sell, dec!(60)),
+            ]
+        );
+    }
+
+    #[test]
+    fn replay_fills_the_toml_stop_on_the_bar_that_broke_it() {
+        let toml = "name = 'bo'\nkind = 'breakout'\norder_qty = '2'\nlookback = 4\n";
+        let events = closes(&[
+            dec!(90),
+            dec!(95),
+            dec!(100),
+            dec!(100),
+            dec!(110), // breakout buy
+            dec!(120), // stop 108
+            dec!(109),
+            dec!(107), // exit; still above the 4-bar low, so breakout alone would hold
+            dec!(107),
+        ]);
+        let mut plain = parse_toml_strategy(toml).unwrap();
+        let r = run_replay(plain.as_mut(), &events, &cfg()).unwrap();
+        assert_eq!(r.fills.len(), 1);
+
+        let mut stopped =
+            parse_toml_strategy(&format!("{toml}trailing_stop_pct = '10'\n")).unwrap();
+        let r = run_replay(stopped.as_mut(), &events, &cfg()).unwrap();
+        assert_eq!(r.fills.len(), 2);
+        let exit = &r.fills[1];
+        assert_eq!(exit.client_order_id, "bo-stop-1");
+        assert_eq!(exit.side, Side::Sell);
+        assert_eq!(exit.fill_qty.as_decimal(), dec!(2));
+        assert_eq!(exit.fill_price.as_decimal(), dec!(107));
+        assert_eq!(exit.ts_ns, 8_000);
+        assert_eq!(r.final_equity, dec!(99994));
+    }
+}

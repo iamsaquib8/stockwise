@@ -4,6 +4,7 @@
 
 pub mod costs;
 pub mod error;
+pub mod exits;
 pub mod indicators;
 pub mod ledger;
 pub mod live;
@@ -18,6 +19,7 @@ pub mod validation;
 
 pub use costs::{Brokerage, Charges, CostEstimate, CostModel};
 pub use error::{EngineError, RiskRejectReason};
+pub use exits::TrailingStopStrategy;
 pub use indicators::{
     AtrState, BollingerBands, BollingerState, EmaState, MacdState, MacdValue, RsiState, SmaState,
     VwapState,
