@@ -184,6 +184,9 @@ testers when a live response differs. Anything that only reads from a real accou
 
 ## Changelog entries
 
+Changing a command, an output, a file format or an MCP tool? Check the proposed
+[stability policy](docs/stability.md).
+
 Do not edit `CHANGELOG.md` in a pull request: add one small file to
 `changelog.d/` per user-visible change, so pull requests never conflict. Name it
 `<issue-or-slug>.<type>.md` with a type of `added`, `changed`, `deprecated`,

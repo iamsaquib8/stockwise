@@ -46,6 +46,7 @@
 # Project
 
 - [Roadmap](roadmap.md)
+- [Stability (proposed)](stability.md)
 - [Changelog](changelog.md)
 - [Contributing](contributing.md)
 - [Architecture](architecture.md)
