@@ -4,8 +4,8 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use stockwise_bus::EventEnvelope;
 use stockwise_engine::{
-    CostModel, FillTiming, OrderTerms, PortfolioLedger, ReplayConfig, ReplayResult, SimBroker,
-    Strategy, StrategyContext, run_replay,
+    CostModel, EngineError, FillTiming, OrderTerms, PortfolioLedger, ReplayConfig, ReplayResult,
+    SimBroker, Strategy, StrategyContext, run_replay,
 };
 use stockwise_types::{
     Bar, BookLevel, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderBookL2,
@@ -859,5 +859,69 @@ fn orders_are_measured_at_the_price_they_will_get_not_at_their_own() {
                 "rejected {id}: order notional 11700 exceeds limit 10000"
             )]
         );
+    }
+}
+
+#[test]
+fn numbers_too_large_for_the_ledger_are_refused_without_a_panic() {
+    let huge = |scale| Decimal::from_i128_with_scale(50_000_000_000_000_000_000_000_000_000, scale);
+    let at = |ts_ns, price| {
+        let MarketEvent::Tick(t) = tick("A", ts_ns, 1, 1, 1) else {
+            unreachable!()
+        };
+        MarketEvent::Tick(Tick {
+            last: px(price),
+            bid: None,
+            ask: None,
+            ..t
+        })
+    };
+    // Selling 10 for 5e28 fits, 40% of it as a fee is computed as 40 times that and does not.
+    let mut ledger = broker(10, limits(), false).ledger().clone();
+    let terms = OrderTerms::Fixed {
+        currency: Currency::USD,
+        cost_model: CostModel::crypto_bps(dec!(4000)),
+    };
+    let mut b = SimBroker::new(ledger.clone(), limits(), terms, NextOpen, false).unwrap();
+    quote(&mut b, 1, 100);
+    send(&mut b, 1, order("exit", Sell, 10, limit(dec!(200)), Gtc));
+    let events = b.on_market(&at(2, huge(1)), 2);
+    assert_eq!(
+        short(&events),
+        ["rejected exit: decimal overflow during order fee"]
+    );
+    let sold = b.submit(&order("exit", Sell, 10, Market, Ioc), 2);
+    assert!(
+        matches!(sold, Err(EngineError::Overflow("order fee"))),
+        "{sold:?}"
+    );
+
+    // Two orders whose quantities no longer add up.
+    ledger = broker(0, limits(), false).ledger().clone();
+    let terms = OrderTerms::Fixed {
+        currency: Currency::USD,
+        cost_model: CostModel::none(),
+    };
+    let mut b = SimBroker::new(ledger, limits(), terms, NextOpen, false).unwrap();
+    let tiny = Decimal::new(1, 26);
+    b.on_market(&at(1, tiny), 1);
+    let mut buy = |id: &str| {
+        let intent = OrderIntent::Submit {
+            client_order_id: id.into(),
+            instrument: inst("A"),
+            side: Buy,
+            qty: Qty::new(huge(0)),
+            order_type: limit(Decimal::new(1, 27)),
+            tif: Gtc,
+        };
+        b.submit(&intent, 1)
+    };
+    assert_eq!(short(&buy("one").unwrap()), ["accepted one"]);
+    for id in ["two", "three"] {
+        let sent = buy(id).map(|events| short(&events));
+        match sent {
+            Ok(out) => assert!(out[0].contains("overflow") || id == "two", "{out:?}"),
+            Err(e) => assert!(matches!(e, EngineError::Overflow(_)), "{e}"),
+        }
     }
 }

@@ -308,7 +308,8 @@ impl CostModel {
             .expect("fee overflow")
     }
 
-    fn checked_fees(
+    /// Same as [`Self::compute_fees`], or `None` when the arithmetic overflows.
+    pub(crate) fn checked_fees(
         &self,
         side: Side,
         price: Price,

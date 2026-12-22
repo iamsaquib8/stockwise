@@ -378,7 +378,11 @@ impl SimBroker {
 
         order.order.order_type = once_triggered(order_type);
         let held = self.held(&instrument);
-        let after = held + side.sign() * fill_qty.as_decimal();
+        let Some(after) = held.checked_add(side.sign() * fill_qty.as_decimal()) else {
+            let overflow = EngineError::Overflow("position quantity");
+            self.reject(&client_order_id, &overflow.to_string(), out);
+            return false;
+        };
         let mut blocked = None;
         if !is_strictly_reducing(held, after)
             && let Err(why) = self.may_add_risk(order, price, fill_qty, after)
@@ -490,7 +494,8 @@ impl SimBroker {
         let o = &mut order.order;
         let fee = order
             .cost_model
-            .compute_fees(o.side, price, qty, Decimal::ONE, order.currency);
+            .checked_fees(o.side, price, qty, Decimal::ONE, order.currency)
+            .ok_or(EngineError::Overflow("order fee"))?;
         let fill = Fill {
             client_order_id: o.client_order_id.clone(),
             venue_order_id: order.venue_order_id.clone(),
@@ -531,7 +536,7 @@ impl SimBroker {
             return Err(EngineError::MissingReferencePrice(unpriced));
         }
         let reference = self.last_prices.get(&order.instrument).copied();
-        let working = self.working_qty(&order.instrument, order.side, None);
+        let working = self.working_qty(&order.instrument, order.side, None)?;
         if let Err(reason) = self
             .gate
             .check_order_with_working(
@@ -550,7 +555,7 @@ impl SimBroker {
             self.refuse_new(&order, working, None, &reason, out);
             return Ok(());
         }
-        if !self.allow_short && self.opens_short(&order) {
+        if !self.allow_short && self.opens_short(&order)? {
             self.reject(&id, "short selling disabled", out);
             return Ok(());
         }
@@ -720,7 +725,7 @@ impl SimBroker {
         if let Some(unpriced) = self.unpriced_holding(currency) {
             return Err(EngineError::MissingReferencePrice(unpriced));
         }
-        let working = self.working_qty(instrument, amended.side, Some(index));
+        let working = self.working_qty(instrument, amended.side, Some(index))?;
         let checked = self.gate.check_amend(
             intent,
             amended.side,
@@ -773,31 +778,29 @@ impl SimBroker {
         instrument: &InstrumentId,
         side: Side,
         exclude: Option<usize>,
-    ) -> Decimal {
-        self.waiting
-            .iter()
-            .enumerate()
-            .filter(|(i, w)| {
-                Some(*i) != exclude && w.order.side == side && w.order.instrument == *instrument
-            })
-            .map(|(_, w)| w.order.qty.as_decimal())
-            .sum()
+    ) -> Result<Decimal, EngineError> {
+        let others = self.waiting.iter().enumerate().filter(|(i, w)| {
+            Some(*i) != exclude && w.order.side == side && w.order.instrument == *instrument
+        });
+        total_qty(others.map(|(_, w)| w))
     }
 
     /// Whether a sell is larger than what is held plus what waiting market orders are about to buy.
     /// The check is repeated when a waiting sell fills.
-    fn opens_short(&self, order: &OpenOrder) -> bool {
-        let arriving: Decimal = self
-            .waiting
-            .iter()
-            .filter(|w| {
-                w.order.side == Side::Buy
-                    && w.order.instrument == order.instrument
-                    && matches!(w.order.order_type, OrderType::Market)
-            })
-            .map(|w| w.order.qty.as_decimal())
-            .sum();
-        order.side == Side::Sell && self.held(&order.instrument) + arriving < order.qty.as_decimal()
+    fn opens_short(&self, order: &OpenOrder) -> Result<bool, EngineError> {
+        if order.side == Side::Buy {
+            return Ok(false);
+        }
+        let arriving = total_qty(self.waiting.iter().filter(|w| {
+            w.order.side == Side::Buy
+                && w.order.instrument == order.instrument
+                && matches!(w.order.order_type, OrderType::Market)
+        }))?;
+        let available = self
+            .held(&order.instrument)
+            .checked_add(arriving)
+            .ok_or(EngineError::Overflow("position quantity"))?;
+        Ok(available < order.qty.as_decimal())
     }
 
     /// A position in `currency` that has no price, so that equity is unknown.
@@ -828,7 +831,10 @@ impl SimBroker {
         };
         let invalid = |what: &str| RiskRejectReason::InvalidOrder(what.to_string());
         let held = self.held(&order.instrument);
-        let projected = held + order.side.sign() * (working + order.qty.as_decimal());
+        let projected = working
+            .checked_add(order.qty.as_decimal())
+            .and_then(|adding| held.checked_add(order.side.sign() * adding))
+            .ok_or_else(|| invalid("position quantity overflow"))?;
         if projected.abs() <= held.abs() {
             return Ok(());
         }
@@ -909,6 +915,16 @@ impl SimBroker {
             reason,
         });
     }
+}
+
+fn total_qty<'a>(
+    mut orders: impl Iterator<Item = &'a WaitingOrder>,
+) -> Result<Decimal, EngineError> {
+    orders
+        .try_fold(Decimal::ZERO, |sum, w| {
+            sum.checked_add(w.order.qty.as_decimal())
+        })
+        .ok_or(EngineError::Overflow("waiting order quantity"))
 }
 
 /// What an order whose price was reached is from then on: a stop-limit does not trigger twice.
