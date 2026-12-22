@@ -143,6 +143,11 @@ pub struct WatchRow {
 }
 
 impl WatchRow {
+    /// Whether `last` is a price from the latest update.
+    fn is_current(&self) -> bool {
+        self.error.is_none() && !self.stale && self.status != SymbolStatus::Connecting
+    }
+
     /// Construct a flat row that waits for its first quote.
     #[must_use]
     pub fn new(instrument: InstrumentId) -> Self {
@@ -639,13 +644,12 @@ impl DeskState {
             ));
         }
         let row = self.rows().find(|row| row.instrument == *instrument);
-        let current = |row: &&WatchRow| {
-            row.error.is_none() && !row.stale && row.status != SymbolStatus::Connecting
-        };
-        row.filter(current).and_then(|row| row.last).ok_or_else(|| {
-            let name = instrument.symbol();
-            format!("No order placed: no current price for {name}. Try again shortly.")
-        })
+        row.filter(|row| row.is_current())
+            .and_then(|row| row.last)
+            .ok_or_else(|| {
+                let name = instrument.symbol();
+                format!("No order placed: no current price for {name}. Try again shortly.")
+            })
     }
 
     fn rows(&self) -> impl Iterator<Item = &WatchRow> {
@@ -729,7 +733,7 @@ impl DeskState {
     /// Instruments whose price in [`Self::marks_map`] is left over from an earlier update.
     pub fn stale_marks(&self) -> BTreeSet<InstrumentId> {
         self.rows()
-            .filter(|row| row.stale || row.error.is_some())
+            .filter(|row| !row.is_current())
             .map(|row| row.instrument.clone())
             .collect()
     }

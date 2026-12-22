@@ -42,8 +42,8 @@ the order's currency. Fees count. Deposits do not.
   and today's first one (the lower for a short), and a gain on that holding is ignored. The day
   after a holiday is treated this way too.
 - With no earlier price at all, as on the first day after an update, the cost takes its place. Live
-  orders work the same way, because a broker's balances do not say what a holding was worth at
-  midnight.
+  orders also count from the cost unless this run saw a price in the previous session, because a
+  broker's balances do not say what a holding was worth at midnight.
 
 ## Statistics
 

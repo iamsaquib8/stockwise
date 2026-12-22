@@ -195,6 +195,13 @@ impl TradingDay {
         self.day = self.day.max(Some(day));
     }
 
+    /// Drop the prices that are too old to stand for the start of `day`, so that those holdings
+    /// count from their cost.
+    pub(crate) fn forget_old(&mut self, day: i64) {
+        self.seen
+            .retain(|instrument, seen| seen.day >= previous_session(instrument, day));
+    }
+
     /// Note a market price that counts for `day`.
     pub(crate) fn see(
         &mut self,

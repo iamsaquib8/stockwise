@@ -141,6 +141,7 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
             return Err(EngineError::LiveNotConfirmed);
         }
         let day = utc_day_index(now_ns);
+        self.today.forget_old(day);
         self.today.start(&mut self.ledger, day);
         let own = reference_price.map(|price| (intent.instrument(), price));
         for (instrument, price) in marks.iter().map(|(i, p)| (i, *p)).chain(own) {
@@ -1035,7 +1036,9 @@ mod tests {
             ts_ns: 0,
         })
         .unwrap();
-        live.ledger.set_positions(&[held], |_| None).unwrap();
+        live.ledger
+            .set_positions(std::slice::from_ref(&held), |_| None)
+            .unwrap();
 
         let buy = |live: &mut LiveBackplane<MockRouter>, id: &str, day: i64, aapl_now| {
             let order = OrderIntent::Submit {
@@ -1077,5 +1080,9 @@ mod tests {
         assert!(live.ledger().positions.is_empty());
         assert_eq!(buy(&mut live, "e", 5, 1000), Some((dec!(-500), 0)));
         assert_eq!(buy(&mut live, "f", 6, 1000), None);
+        // A price from last week is no start either: the whole loss counts, as it always did.
+        live.ledger.set_positions(&[held], |_| None).unwrap();
+        assert_eq!(buy(&mut live, "g", 6, 600), Some((dec!(-4000), 1)));
+        assert_eq!(buy(&mut live, "h", 12, 600), Some((dec!(-4000), 1)));
     }
 }

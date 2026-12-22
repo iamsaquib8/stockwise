@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -155,6 +155,12 @@ async fn fetch_open_position_marks(
         marks.insert(pos.instrument, px);
     }
     Ok(marks)
+}
+
+/// Holdings no feed can price, which [`fetch_open_position_marks`] carries at cost.
+fn carried_at_cost(marks: &BTreeMap<InstrumentId, Price>) -> BTreeSet<InstrumentId> {
+    let ids = marks.keys().filter(|id| ensure_supported(id).is_err());
+    ids.cloned().collect()
 }
 
 pub(super) fn parse_ids(symbols: &[String]) -> Result<Vec<InstrumentId>> {
@@ -686,6 +692,7 @@ pub async fn run_paper_order(
     initial_marks.insert(id.clone(), ref_price);
     let marks = fetch_open_position_marks(&router, &paper, currency, &initial_marks).await?;
     let held = held_qty(&id)?;
+    paper.set_not_current(carried_at_cost(&marks));
     let event = paper.execute_order_with_marks(
         &intent,
         ref_price,
@@ -894,6 +901,7 @@ pub async fn run_live_or_paper(
     let mut seq = 0u64;
     let mut first_csv_exec = true;
     let mut last_prices = BTreeMap::new();
+    let mut failed = BTreeSet::new();
     eprintln!(
         "running strategy `{}` in PAPER mode on {} (Ctrl+C to stop)...",
         strat.name(),
@@ -903,6 +911,7 @@ pub async fn run_live_or_paper(
         for id in &ids {
             if let Ok(tick) = router.fetch_quote(id).await {
                 last_prices.insert(id.clone(), tick.last);
+                failed.remove(id);
                 let ts_ns = tick.ts_ns;
                 let evt = MarketEvent::Tick(tick);
                 let env = EventEnvelope::new(MonotonicSeq(seq), ts_ns, EventPriority::Market, evt);
@@ -948,6 +957,7 @@ pub async fn run_live_or_paper(
                                 continue;
                             }
                         };
+                    paper.set_not_current(&carried_at_cost(&marks) | &failed);
                     match paper.execute_order_with_marks(
                         &namespaced,
                         ref_px,
@@ -972,6 +982,8 @@ pub async fn run_live_or_paper(
                         Err(e) => eprintln!("paper order error: {e}"),
                     }
                 }
+            } else {
+                failed.insert(id.clone());
             }
         }
         tokio::select! {
