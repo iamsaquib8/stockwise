@@ -7,21 +7,79 @@ use stockwise_venues::VenueError;
 
 use super::error::bail_invalid;
 
-/// Names that are no exchange's ticker and have one obvious instrument.
+/// Names that are no US ticker and have one obvious instrument: Indian large caps
+/// (the Nifty 50), index names and a few company names.
 const ALIASES: &[(&str, &str)] = &[
+    ("ADANIENT", "ADANIENT.NS"),
+    ("ADANIPORTS", "ADANIPORTS.NS"),
     ("AIRTEL", "BHARTIARTL.NS"),
     ("AMAZON", "AMZN"),
+    ("APOLLOHOSP", "APOLLOHOSP.NS"),
     ("APPLE", "AAPL"),
+    ("ASIANPAINT", "ASIANPAINT.NS"),
+    ("AXISBANK", "AXISBANK.NS"),
+    ("BAJAJ-AUTO", "BAJAJ-AUTO.NS"),
+    ("BAJAJFINSV", "BAJAJFINSV.NS"),
+    ("BAJFINANCE", "BAJFINANCE.NS"),
+    ("BANKNIFTY", "^NSEBANK"),
+    ("BEL", "BEL.NS"),
+    ("BHARTIARTL", "BHARTIARTL.NS"),
     ("BITCOIN", "BTC-USD"),
+    ("CIPLA", "CIPLA.NS"),
+    ("COALINDIA", "COALINDIA.NS"),
     ("DOGECOIN", "DOGE-USD"),
+    ("DOWJONES", "^DJI"),
+    ("DRREDDY", "DRREDDY.NS"),
+    ("EICHERMOT", "EICHERMOT.NS"),
+    ("ETERNAL", "ETERNAL.NS"),
     ("ETHEREUM", "ETH-USD"),
     ("FACEBOOK", "META"),
+    ("GRASIM", "GRASIM.NS"),
+    ("HCLTECH", "HCLTECH.NS"),
+    ("HDFCBANK", "HDFCBANK.NS"),
+    ("HDFCLIFE", "HDFCLIFE.NS"),
+    ("HINDALCO", "HINDALCO.NS"),
+    ("HINDUNILVR", "HINDUNILVR.NS"),
+    ("ICICIBANK", "ICICIBANK.NS"),
+    ("INDIGO", "INDIGO.NS"),
     ("INFOSYS", "INFY.NS"),
+    ("ITC", "ITC.NS"),
+    ("JIOFIN", "JIOFIN.NS"),
+    ("JSWSTEEL", "JSWSTEEL.NS"),
+    ("KOTAKBANK", "KOTAKBANK.NS"),
+    ("LT", "LT.NS"),
+    ("M&M", "M&M.NS"),
+    ("MARUTI", "MARUTI.NS"),
+    ("MAXHEALTH", "MAXHEALTH.NS"),
     ("MICROSOFT", "MSFT"),
+    ("NASDAQ", "^IXIC"),
+    ("NESTLEIND", "NESTLEIND.NS"),
     ("NETFLIX", "NFLX"),
+    ("NIFTY", "^NSEI"),
+    ("NIFTY50", "^NSEI"),
+    ("NTPC", "NTPC.NS"),
     ("NVIDIA", "NVDA"),
+    ("ONGC", "ONGC.NS"),
+    ("POWERGRID", "POWERGRID.NS"),
+    ("SBILIFE", "SBILIFE.NS"),
+    ("SBIN", "SBIN.NS"),
+    ("SENSEX", "^BSESN"),
+    ("SHRIRAMFIN", "SHRIRAMFIN.NS"),
     ("SOLANA", "SOL-USD"),
+    ("SP500", "^GSPC"),
+    ("SPX", "^GSPC"),
+    ("SUNPHARMA", "SUNPHARMA.NS"),
+    ("TATACONSUM", "TATACONSUM.NS"),
+    ("TATASTEEL", "TATASTEEL.NS"),
+    ("TCS", "TCS.NS"),
+    ("TECHM", "TECHM.NS"),
     ("TESLA", "TSLA"),
+    ("TITAN", "TITAN.NS"),
+    ("TMPV", "TMPV.NS"),
+    ("TRENT", "TRENT.NS"),
+    ("ULTRACEMCO", "ULTRACEMCO.NS"),
+    ("WIPRO", "WIPRO.NS"),
+    ("ZOMATO", "ETERNAL.NS"),
 ];
 
 /// Names that could mean more than one instrument: suggested, never substituted.
@@ -34,8 +92,15 @@ const AMBIGUOUS: &[(&str, &str)] = &[
     ("TATAMOTORS", "TMPV.NS (passenger) or TMCV.NS (commercial)"),
 ];
 
-/// Real tickers that are often typed meaning something else: hinted, and still usable.
-const LISTED: &[(&str, &str)] = &[("SBI", "SBIN.NS")];
+/// Real US tickers that are often typed meaning something else: hinted, and still usable.
+const LISTED: &[(&str, &str)] = &[
+    ("BTC", "BTC-USD"),
+    ("DOW", "^DJI (the Dow Jones index)"),
+    ("ETH", "ETH-USD"),
+    ("HAL", "HAL.NS"),
+    ("INFY", "INFY.NS"),
+    ("SBI", "SBIN.NS"),
+];
 
 fn find(table: &[(&str, &'static str)], name: &str) -> Option<&'static str> {
     table
@@ -51,13 +116,18 @@ pub fn resolve(raw: &str) -> String {
         eprintln!("note: using {ticker} for `{}`", raw.trim());
         return ticker.to_string();
     }
+    note_listed(raw);
+    raw.to_string()
+}
+
+/// Say what else a real US ticker is often typed to mean. It stays as typed.
+pub fn note_listed(raw: &str) {
     if let Some(other) = find(LISTED, raw) {
         eprintln!(
-            "note: `{}` is a US-listed ticker; did you mean {other}?",
-            raw.trim()
+            "note: using the US listing `{}`; did you mean {other}?",
+            raw.trim().to_ascii_uppercase()
         );
     }
-    raw.to_string()
 }
 
 /// Orders never guess: a company name is refused with the ticker to type instead.
@@ -84,6 +154,7 @@ pub fn not_found_hint(id: &InstrumentId, err: &VenueError) -> String {
     [ALIASES, AMBIGUOUS, LISTED]
         .into_iter()
         .find_map(|table| find(table, name))
+        .filter(|tickers| *tickers != symbol)
         .map(|tickers| format!(" (did you mean {tickers}?)"))
         .unwrap_or_default()
 }
@@ -109,6 +180,32 @@ mod tests {
         ] {
             assert_eq!(resolve(kept), kept);
         }
+    }
+
+    #[test]
+    fn index_and_indian_names_never_reach_another_instrument() {
+        for (typed, want) in [
+            ("tcs", "TCS.NS"),
+            ("Nifty", "^NSEI"),
+            ("BANKNIFTY", "^NSEBANK"),
+            ("sensex", "^BSESN"),
+            ("SPX", "^GSPC"),
+            ("NASDAQ", "^IXIC"),
+            ("m&m", "M&M.NS"),
+        ] {
+            assert_eq!(resolve(typed), want);
+            assert!(refuse_for_order(typed).is_err(), "{typed}");
+        }
+        for listed in ["BTC", "ETH", "DOW", "INFY", "HAL"] {
+            assert_eq!(resolve(listed), listed);
+            assert!(find(LISTED, listed).is_some() && refuse_for_order(listed).is_ok());
+        }
+        for (name, ticker) in ALIASES {
+            assert!(find(LISTED, name).is_none() && find(AMBIGUOUS, name).is_none());
+            assert!(ticker.parse::<InstrumentId>().is_ok(), "{ticker}");
+        }
+        let missing = VenueError::NotFound("404".into());
+        assert_eq!(not_found_hint(&"ITC.NS".parse().unwrap(), &missing), "");
     }
 
     #[test]

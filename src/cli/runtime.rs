@@ -777,6 +777,7 @@ pub async fn run_paper_order(
     format: OutputFormat,
 ) -> Result<()> {
     symbols::refuse_for_order(symbol_raw)?;
+    symbols::note_listed(symbol_raw);
     let id: InstrumentId = symbol_raw
         .parse()
         .with_context(|| format!("invalid symbol `{symbol_raw}`"))?;
