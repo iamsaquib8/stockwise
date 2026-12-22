@@ -2,13 +2,15 @@
 
 use crate::error::EngineError;
 use crate::exits::{AtrStop, TrailingStopStrategy};
+use crate::rules::{self, RuleCondition, RuleText, RulesStrategy};
+use crate::sizing::{DEFAULT_ORDER_QTY, SizeRule, SizedStrategy, parse_pct};
 use crate::strategies::{BreakoutStrategy, RsiReversionStrategy, SmaCrossStrategy};
 use crate::strategy::Strategy;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use std::path::Path;
 use std::str::FromStr;
-use stockwise_types::Qty;
+use stockwise_types::{Qty, RiskLimits};
 
 /// Supported built-in declarative strategy kinds for TOML v2 files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -20,6 +22,8 @@ pub enum StrategyKind {
     RsiReversion,
     /// Donchian-style channel breakout.
     Breakout,
+    /// Conditions written in the file.
+    Rules,
 }
 
 /// Strictly validated TOML v2 declarative strategy specification (`deny_unknown_fields`).
@@ -30,8 +34,22 @@ pub struct TomlStrategySpec {
     pub name: String,
     /// Strategy family.
     pub kind: StrategyKind,
-    /// Exact decimal string for order quantity (e.g. `"1.5"`).
-    pub order_qty: String,
+    /// Fixed order quantity as an exact decimal string (e.g. `"1.5"`). A file sets exactly one of
+    /// this, `size` and `risk_per_trade`.
+    pub order_qty: Option<String>,
+    /// Buy this share of account equity, such as `"25%"`.
+    pub size: Option<String>,
+    /// Buy so much that a fall to the first stop loses this share of account equity, such as
+    /// `"1%"`. Needs `trailing_stop_pct` or `atr_stop_mult`.
+    pub risk_per_trade: Option<String>,
+    /// Only `"long"`, the default, is supported.
+    pub side: Option<String>,
+    /// Conditions that must all hold to buy (for `rules`).
+    pub entry: Option<Vec<RuleCondition>>,
+    /// Conditions that must all hold to sell (for `rules`).
+    pub exit: Option<Vec<RuleCondition>>,
+    /// More conditions that must all hold to buy (for `rules`).
+    pub filter: Option<Vec<RuleCondition>>,
     /// Fast SMA period (for `sma_cross`).
     pub fast: Option<usize>,
     /// Slow SMA period (for `sma_cross`).
@@ -59,7 +77,13 @@ impl TomlStrategySpec {
         Self {
             name: name.into(),
             kind,
-            order_qty: order_qty.as_decimal().to_string(),
+            order_qty: Some(order_qty.as_decimal().to_string()),
+            size: None,
+            risk_per_trade: None,
+            side: None,
+            entry: None,
+            exit: None,
+            filter: None,
             fast: None,
             slow: None,
             period: None,
@@ -98,6 +122,124 @@ impl TomlStrategySpec {
 
     fn atr_period(&self) -> usize {
         self.atr_period.unwrap_or(14)
+    }
+
+    /// Replace the size with `raw`: `"25%"` of account equity, or a fixed quantity such as `"10"`.
+    pub fn with_size(mut self, raw: &str) -> Result<Self, EngineError> {
+        let raw = raw.trim().to_string();
+        self.risk_per_trade = None;
+        (self.size, self.order_qty) = if raw.ends_with('%') {
+            (Some(raw), None)
+        } else {
+            (None, Some(raw))
+        };
+        self.sizing()?;
+        Ok(self)
+    }
+
+    /// Fail when `limits` would refuse every order of this size.
+    pub fn check_limits(&self, limits: &RiskLimits) -> Result<(), EngineError> {
+        let max = limits.max_position_weight_pct;
+        match self.sizing()?.1.and_then(|rule| rule.known_weight_pct()) {
+            Some(weight) if weight > max => Err(EngineError::InvalidStrategySpec(format!(
+                "each buy would be {}% of the account, above max_position_weight_pct = {max} in \
+                 the risk limits, so it would be refused; use a smaller size{}, or raise the limit",
+                weight.round_dp(2).normalize(),
+                if self.risk_per_trade.is_some() {
+                    " or a wider stop"
+                } else {
+                    ""
+                }
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Quantity to build the strategy with, and the rule that replaces it on every buy, if any.
+    fn sizing(&self) -> Result<(Qty, Option<SizeRule>), EngineError> {
+        let invalid = EngineError::InvalidStrategySpec;
+        let any = Qty::new(DEFAULT_ORDER_QTY);
+        match (&self.order_qty, &self.size, &self.risk_per_trade) {
+            (Some(raw), None, None) => {
+                let qty = Decimal::from_str(raw.trim()).map_err(|e| {
+                    invalid(format!("invalid exact decimal order_qty {raw:?}: {e}"))
+                })?;
+                if qty <= Decimal::ZERO {
+                    return Err(invalid(format!(
+                        "order_qty must be strictly positive, got {qty}"
+                    )));
+                }
+                Ok((Qty::new(qty), None))
+            }
+            (None, Some(raw), None) => {
+                let pct = parse_pct("size", raw).map_err(|e| {
+                    invalid(format!("{e} (use order_qty for a fixed number of shares)"))
+                })?;
+                Ok((any, Some(SizeRule::Equity(pct))))
+            }
+            (None, None, Some(raw)) => {
+                let risk_pct = parse_pct("risk_per_trade", raw).map_err(invalid)?;
+                let (stop_pct, atr) = self.stops()?;
+                if stop_pct.is_none() && atr.is_none() {
+                    return Err(invalid(
+                        "risk_per_trade needs a stop to measure the risk: set trailing_stop_pct or \
+                         atr_stop_mult"
+                            .into(),
+                    ));
+                }
+                let rule = SizeRule::Risk {
+                    risk_pct,
+                    stop_pct,
+                    atr,
+                };
+                Ok((any, Some(rule)))
+            }
+            _ => Err(invalid(
+                "set exactly one of size (such as \"25%\"), order_qty (such as \"10\") and \
+                 risk_per_trade (such as \"1%\")"
+                    .into(),
+            )),
+        }
+    }
+
+    /// Fail on fields that the strategy kind would ignore, and on short strategies.
+    fn check_fields(&self) -> Result<(), EngineError> {
+        let invalid = |message| Err(EngineError::InvalidStrategySpec(message));
+        if let Some(side) = self.side.as_deref().filter(|s| *s != "long") {
+            return invalid(format!(
+                "side = {side:?} is not supported: strategy files are long only for now"
+            ));
+        }
+        let rules = [&self.entry, &self.exit, &self.filter];
+        if self.kind != StrategyKind::Rules {
+            if rules.iter().any(|list| list.is_some()) {
+                return invalid("entry, exit and filter need kind = \"rules\"".into());
+            }
+            return Ok(());
+        }
+        let unused = [
+            ("fast", self.fast.is_some()),
+            ("slow", self.slow.is_some()),
+            ("period", self.period.is_some()),
+            ("oversold", self.oversold.is_some()),
+            ("overbought", self.overbought.is_some()),
+            ("lookback", self.lookback.is_some()),
+        ];
+        match unused.iter().find(|(_, set)| *set) {
+            Some((name, _)) => invalid(format!(
+                "`{name}` has no effect with kind = \"rules\"; write the number in a condition"
+            )),
+            None => Ok(()),
+        }
+    }
+
+    fn rule_text(&self) -> RuleText {
+        let list = |l: &Option<Vec<RuleCondition>>| l.clone().unwrap_or_default();
+        RuleText {
+            entry: list(&self.entry),
+            exit: list(&self.exit),
+            filter: list(&self.filter),
+        }
     }
 
     /// Validated trailing percentage and ATR `(multiple, period)`.
@@ -152,6 +294,9 @@ impl TomlStrategySpec {
                 self.overbought()
             ),
             StrategyKind::Breakout => format!("lookback={}", self.lookback()),
+            StrategyKind::Rules => {
+                rules::label(&self.rule_text()).unwrap_or_else(|e| e.to_string())
+            }
         };
         if let Some(pct) = &self.trailing_stop_pct {
             label.push_str(&format!(" trailing_stop_pct={}", pct.trim()));
@@ -168,15 +313,24 @@ impl TomlStrategySpec {
     /// Bars needed before the strategy can emit its first signal.
     #[must_use]
     pub fn warmup_bars(&self) -> usize {
-        match self.kind {
+        let signal = match self.kind {
             StrategyKind::SmaCross => self.slow(),
             StrategyKind::RsiReversion => self.period(),
             StrategyKind::Breakout => self.lookback(),
-        }
+            // Rules that do not parse never run.
+            StrategyKind::Rules => rules::warmup_bars(&self.rule_text()).unwrap_or(0),
+        };
+        // Without another stop, a size from the risk waits for the ATR.
+        let needs_atr = self.risk_per_trade.is_some()
+            && self.atr_stop_mult.is_some()
+            && self.trailing_stop_pct.is_none();
+        signal.max(if needs_atr { self.atr_period() } else { 0 })
     }
 
     /// This spec (first) plus the valid parameter sets around it: each window at 0.5x, 1x and
-    /// 1.5x (`breakout` also 0.75x, 1.25x and 2x), and RSI thresholds 5 points either side. Stops stay as they are.
+    /// 1.5x (`breakout` also 0.75x, 1.25x and 2x), and RSI thresholds 5 points either side. For
+    /// `rules`, each indicator's window alone, then all of them together. Stops, sizes and the other
+    /// numbers in conditions stay as they are.
     #[must_use]
     pub fn parameter_neighbourhood(&self) -> Vec<Self> {
         let scale = |n: usize, quarters: usize| n.saturating_mul(quarters).div_ceil(4);
@@ -219,6 +373,16 @@ impl TomlStrategySpec {
                     });
                 }
             }
+            StrategyKind::Rules => {
+                for text in rules::neighbours(&self.rule_text()).unwrap_or_default() {
+                    push(Self {
+                        entry: Some(text.entry),
+                        exit: Some(text.exit),
+                        filter: self.filter.as_ref().map(|_| text.filter),
+                        ..self.clone()
+                    });
+                }
+            }
         }
         out
     }
@@ -231,18 +395,8 @@ impl TomlStrategySpec {
                 "strategy name must not be empty".into(),
             ));
         }
-        let qty_dec = Decimal::from_str(self.order_qty.trim()).map_err(|e| {
-            EngineError::InvalidStrategySpec(format!(
-                "invalid exact decimal order_qty {:?}: {e}",
-                self.order_qty
-            ))
-        })?;
-        if qty_dec <= Decimal::ZERO {
-            return Err(EngineError::InvalidStrategySpec(format!(
-                "order_qty must be strictly positive, got {qty_dec}"
-            )));
-        }
-        let qty = Qty::new(qty_dec);
+        self.check_fields()?;
+        let (qty, size_rule) = self.sizing()?;
         let (trailing_pct, atr) = self.stops()?;
 
         let strategy: Box<dyn Strategy> = match self.kind {
@@ -292,15 +446,19 @@ impl TomlStrategySpec {
                 }
                 Box::new(BreakoutStrategy::new(trimmed_name, lookback, qty))
             }
+            StrategyKind::Rules => {
+                Box::new(RulesStrategy::new(trimmed_name, &self.rule_text(), qty)?)
+            }
         };
-        if trailing_pct.is_none() && atr.is_none() {
-            return Ok(strategy);
-        }
-        Ok(Box::new(TrailingStopStrategy::new(
-            strategy,
-            trailing_pct,
-            atr,
-        )))
+        let stopped: Box<dyn Strategy> = if trailing_pct.is_none() && atr.is_none() {
+            strategy
+        } else {
+            Box::new(TrailingStopStrategy::new(strategy, trailing_pct, atr))
+        };
+        Ok(match size_rule {
+            Some(rule) => Box::new(SizedStrategy::new(stopped, rule)),
+            None => stopped,
+        })
     }
 }
 

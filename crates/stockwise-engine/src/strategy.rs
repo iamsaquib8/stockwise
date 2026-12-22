@@ -1,9 +1,11 @@
 //! Write-once strategy contract shared by historical replay, paper trading, and live execution.
 
+use crate::error::EngineError;
 use crate::ledger::PortfolioLedger;
+use rust_decimal::Decimal;
 use std::collections::BTreeMap;
 use stockwise_bus::{Clock, EventEnvelope};
-use stockwise_types::{ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, Price};
+use stockwise_types::{Currency, ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, Price};
 
 /// Read-only execution context provided to a [`Strategy`] on every event callback.
 pub struct StrategyContext<'a> {
@@ -34,6 +36,26 @@ impl<'a> StrategyContext<'a> {
     pub fn last_price(&self, inst: &InstrumentId) -> Option<Price> {
         self.last_prices.get(inst).copied()
     }
+
+    /// Cash plus open positions at their last prices, in `currency`.
+    pub fn equity(&self, currency: Currency) -> Result<Decimal, EngineError> {
+        self.ledger.equity(currency, self.last_prices)
+    }
+
+    /// Currency `inst` trades in: its position knows; otherwise go by the symbol, then by the
+    /// account's only currency.
+    #[must_use]
+    pub fn currency_of(&self, inst: &InstrumentId) -> Currency {
+        self.ledger.position(inst).map_or_else(
+            || {
+                inst.infer_currency(match self.ledger.cash.keys().collect::<Vec<_>>()[..] {
+                    [only] => *only,
+                    _ => Currency::USD,
+                })
+            },
+            |position| position.currency,
+        )
+    }
 }
 
 /// Deterministic trading strategy consuming sequenced market and execution events.
@@ -53,4 +75,10 @@ pub trait Strategy: Send {
 
     /// React to a sequenced execution event (ack, fill, cancel, reject).
     fn on_execution(&mut self, _env: &EventEnvelope<ExecutionEvent>, _ctx: &StrategyContext<'_>) {}
+
+    /// What the user should know after a run, such as signals that gave no order. Each problem is
+    /// listed once.
+    fn warnings(&self) -> Vec<String> {
+        Vec::new()
+    }
 }

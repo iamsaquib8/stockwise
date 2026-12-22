@@ -12,8 +12,10 @@ pub mod live;
 pub mod paper;
 pub mod replay;
 pub mod risk_gate;
+pub mod rules;
 pub mod session;
 pub mod sim;
+pub mod sizing;
 pub mod stats;
 pub mod strategies;
 pub mod strategy;
@@ -24,16 +26,18 @@ pub use costs::{Brokerage, Charges, CostEstimate, CostModel};
 pub use error::{EngineError, RiskRejectReason};
 pub use exits::TrailingStopStrategy;
 pub use indicators::{
-    AtrState, BollingerBands, BollingerState, EmaState, MacdState, MacdValue, RsiState, SmaState,
-    VwapState,
+    AtrState, BollingerBands, BollingerState, EmaState, MacdState, MacdValue, PriorExtremeState,
+    RsiState, SmaState, VwapState,
 };
 pub use ledger::PortfolioLedger;
 pub use live::{LiveBackplane, LiveConfirmation, LiveOrderRouter};
 pub use paper::{PaperBackplane, PaperBroker, check_order_pricing};
 pub use replay::{ReplayConfig, ReplayResult, run_replay};
 pub use risk_gate::RiskGate;
+pub use rules::{RuleCondition, RulesStrategy};
 pub use session::{Broker, step};
 pub use sim::{FillTiming, OpenOrder, OrderTerms, SimBroker};
+pub use sizing::{DEFAULT_ORDER_QTY, SizeRule, SizedStrategy};
 pub use stats::{deflated_sharpe, expected_max_sharpe, norm_cdf, norm_ppf, probabilistic_sharpe};
 pub use strategies::{BreakoutStrategy, RsiReversionStrategy, SmaCrossStrategy, event_price_f64};
 pub use strategy::{Strategy, StrategyContext};
