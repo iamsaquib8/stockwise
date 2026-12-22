@@ -111,7 +111,7 @@ impl LiveOrderRouter for VenueRouterAdapter {
     }
 }
 
-fn default_symbols_or_fallback(symbols: &[String]) -> Vec<String> {
+pub(super) fn default_symbols_or_fallback(symbols: &[String]) -> Vec<String> {
     if symbols.is_empty() {
         vec![
             "BTC-USD".into(),
@@ -163,7 +163,7 @@ async fn fetch_open_position_marks(
     Ok(marks)
 }
 
-fn parse_ids(symbols: &[String]) -> Result<Vec<InstrumentId>> {
+pub(super) fn parse_ids(symbols: &[String]) -> Result<Vec<InstrumentId>> {
     symbols
         .iter()
         .map(|s| {
@@ -222,21 +222,6 @@ fn make_client_order_id(prefix: &str) -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("{prefix}-{ns}")
-}
-
-fn statusbar_cache_path(symbols: &[String]) -> PathBuf {
-    let mut key: Vec<String> = symbols.iter().map(|s| s.to_ascii_uppercase()).collect();
-    key.sort();
-    // FNV-1a 64-bit hash keeps cache paths short, safe, and keyed by the exact symbol set.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in key.join(",").bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    let name = format!("statusbar-{hash:016x}.txt");
-    dirs::cache_dir()
-        .map(|d| d.join("stockwise").join(&name))
-        .unwrap_or_else(|| PathBuf::from(format!(".stockwise-{name}")))
 }
 
 /// Execute `stockwise watch [SYMBOLS...] [--stream]`.
@@ -348,57 +333,6 @@ fn emit_quotes(
     }
     for e in errors {
         eprintln!("warning: {e}");
-    }
-    Ok(())
-}
-
-/// Execute `stockwise statusbar` (cached `<5ms` fast path keyed by requested symbols, fresh 5s).
-pub async fn run_statusbar(symbols: &[String], format: OutputFormat) -> Result<()> {
-    let list = default_symbols_or_fallback(symbols);
-    let cache = statusbar_cache_path(&list);
-    if format == OutputFormat::Human
-        && let Ok(meta) = std::fs::metadata(&cache)
-        && let Ok(modified) = meta.modified()
-        && modified.elapsed().unwrap_or(Duration::MAX) < Duration::from_secs(5)
-        && let Ok(cached) = std::fs::read_to_string(&cache)
-    {
-        print!("{cached}");
-        return Ok(());
-    }
-
-    let ids = parse_ids(&list)?;
-    let router = KeylessRouter::new().context("failed to initialize keyless feed router")?;
-    let mut parts = Vec::new();
-    let mut rows = Vec::new();
-    for id in ids.iter().take(6) {
-        if let Ok(tick) = router.fetch_quote(id).await {
-            parts.push(format!("{} {}", id.symbol(), tick.last));
-            rows.push(QuoteRow {
-                symbol: tick.instrument.to_string(),
-                venue: route_venue(id).to_string(),
-                last: tick.last.to_string(),
-                bid: tick.bid.map(|p| p.to_string()),
-                ask: tick.ask.map(|p| p.to_string()),
-                spread: tick.spread().map(|d| d.to_string()),
-                size: tick.size.as_decimal().to_string(),
-                ts_ns: tick.ts_ns,
-            });
-        }
-    }
-    let line = if parts.is_empty() {
-        "stockwise: offline\n".to_string()
-    } else {
-        format!("{}\n", parts.join(" | "))
-    };
-    if let Some(parent) = cache.parent() {
-        let _ = stockwise_types::private_fs::create_dir_all(parent);
-    }
-    let _ = stockwise_types::private_fs::write(&cache, line.as_bytes());
-
-    match format {
-        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&rows)?),
-        OutputFormat::Csv => emit_quotes(OutputFormat::Csv, &rows, &[], true)?,
-        OutputFormat::Human => print!("{line}"),
     }
     Ok(())
 }

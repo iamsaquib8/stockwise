@@ -4,6 +4,7 @@ pub mod config;
 pub mod error;
 mod output;
 pub mod runtime;
+pub mod statusbar;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -212,7 +213,14 @@ pub enum Command {
         stream: bool,
     },
     /// Emit a compact quote/P&L snippet for terminal status bars.
-    Statusbar,
+    Statusbar {
+        /// Status bar dialect (plain text when omitted).
+        #[arg(long, value_enum)]
+        format: Option<statusbar::StatusbarFormat>,
+        /// Show percent changes only, never a price.
+        #[arg(long)]
+        pct_only: bool,
+    },
     /// Manage local binary `.swv` historical and recorded datasets.
     Vault {
         /// Vault operation.
@@ -606,9 +614,12 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             };
             runtime::run_watch(&cfg, &watch_list, *stream, format).await
         }
-        Some(Command::Statusbar) => {
+        Some(Command::Statusbar {
+            format: bar,
+            pct_only,
+        }) => {
             let effective_symbols = resolve_symbols(&cfg, cli.watch.as_deref())?;
-            runtime::run_statusbar(&effective_symbols, format).await
+            statusbar::run_statusbar(&effective_symbols, *bar, *pct_only, format).await
         }
         Some(Command::Vault { action }) => runtime::run_vault(action, format).await,
         Some(Command::Backtest {

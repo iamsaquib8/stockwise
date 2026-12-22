@@ -4,7 +4,7 @@ use crate::secrets::SecretError;
 use async_trait::async_trait;
 use std::time::Duration;
 use stockwise_types::{
-    Bar, ExecutionEvent, InstrumentId, Money, OrderBookL2, OrderIntent, Position, Tick,
+    Bar, ExecutionEvent, InstrumentId, Money, OrderBookL2, OrderIntent, Position, Price, Tick,
 };
 use thiserror::Error;
 
@@ -122,6 +122,16 @@ pub trait MarketFeed: Send + Sync {
 
     /// Fetch the latest top-of-book / last quote for `instrument`.
     async fn fetch_quote(&self, instrument: &InstrumentId) -> Result<Tick, VenueError>;
+
+    /// [`Self::fetch_quote`] plus the price its change is measured from: the previous
+    /// session's close, or for round-the-clock crypto venues the price 24 hours ago.
+    /// `None` when the venue does not say.
+    async fn fetch_quote_with_prev_close(
+        &self,
+        instrument: &InstrumentId,
+    ) -> Result<(Tick, Option<Price>), VenueError> {
+        Ok((self.fetch_quote(instrument).await?, None))
+    }
 
     /// Fetch up to `limit` historical OHLCV bars at `resolution` (`1m`, `5m`, `15m`, `1h`, `1d`).
     async fn fetch_bars(
