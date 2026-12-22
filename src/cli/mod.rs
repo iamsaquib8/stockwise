@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod error;
+pub mod history;
 mod output;
 pub mod runtime;
 pub mod statusbar;
@@ -244,6 +245,16 @@ pub enum Command {
         /// Override symbols from configuration.
         #[arg(long, value_delimiter = ',')]
         symbols: Option<Vec<String>>,
+        /// First day to test (`YYYY-MM-DD`). Default: every saved bar, or on a first
+        /// download the last 5 years (`1d`) or 7 days (`1m`).
+        #[arg(long)]
+        from: Option<String>,
+        /// Last day to test (`YYYY-MM-DD`).
+        #[arg(long)]
+        to: Option<String>,
+        /// Bar size: `1d` or `1m`.
+        #[arg(long, default_value = "1d")]
+        resolution: String,
     },
     /// Execute strategies against live streaming feeds (`--paper` is default).
     Run {
@@ -296,14 +307,15 @@ pub enum Command {
 /// Vault management subcommands.
 #[derive(Debug, Clone, Subcommand)]
 pub enum VaultCommand {
-    /// Pull historical bars/ticks into the local vault.
+    /// Download a range of finished bars; a second run fetches only what is missing.
     Pull {
         /// Symbol to download.
         symbol: String,
-        /// Bar or tick resolution (e.g. `1m`, `1h`, `1d`).
+        /// Bar size: `1d` or `1m`.
         #[arg(long, default_value = "1d")]
         resolution: String,
-        /// Optional inclusive start date (`YYYY-MM-DD`).
+        /// Inclusive start date (`YYYY-MM-DD`). Default: from the first saved bar, or
+        /// on a first download 5 years ago (`1d`) or 7 days ago (`1m`).
         #[arg(long)]
         from: Option<String>,
         /// Optional inclusive end date (`YYYY-MM-DD`).
@@ -630,6 +642,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             cpcv,
             monte_carlo,
             symbols,
+            from,
+            to,
+            resolution,
         }) => {
             let watch_list = match symbols {
                 Some(list) => parse_symbol_list(list)?,
@@ -638,10 +653,15 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             runtime::run_backtest(
                 &cfg,
                 strategy,
-                &watch_list,
                 *walkforward,
                 *cpcv,
                 *monte_carlo,
+                &history::BarQuery {
+                    symbols: watch_list,
+                    from: from.clone(),
+                    to: to.clone(),
+                    resolution: resolution.clone(),
+                },
                 format,
             )
             .await

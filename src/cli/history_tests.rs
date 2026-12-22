@@ -1,0 +1,280 @@
+use super::*;
+use std::sync::{Arc, Mutex};
+use stockwise_types::{Price, private_fs};
+use stockwise_venues::{BinanceFeed, CoinbaseFeed, YahooFeed};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const DAY: i64 = 86_400;
+const OPEN: i64 = 52_200;
+
+/// A venue with one bar a day since 2015, today's included.
+#[derive(Default)]
+struct Venue {
+    requests: Vec<String>,
+    /// Answer only this many requests, then 404.
+    serve: Option<usize>,
+    /// Answer 429 this many times first.
+    throttle: usize,
+    /// Every price is divided by this, as after a split.
+    split: i64,
+}
+
+fn today() -> i64 {
+    now_ns() / DAY_NS
+}
+
+fn answer(venue: &mut Venue, path: &str) -> (&'static str, String) {
+    if venue.throttle > 0 {
+        venue.throttle -= 1;
+        return ("429 Too Many Requests", "{}".to_string());
+    }
+    if venue.serve.is_some_and(|n| venue.requests.len() >= n) {
+        return ("404 Not Found", "{}".to_string());
+    }
+    venue.requests.push(path.to_string());
+    let param = |name: &str| -> i64 {
+        path.split(['?', '&'])
+            .find_map(|p| p.strip_prefix(name)?.strip_prefix('='))
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let price = |day: i64| 1_000 * (1 + day % 7) / venue.split.max(1);
+    if path.starts_with("/api/v3/klines") {
+        let (start, end) = (param("startTime") / 1_000, param("endTime") / 1_000);
+        let rows: Vec<String> = (((start + DAY - 1) / DAY)..=(end / DAY).min(today()))
+            .take(usize::try_from(param("limit")).unwrap())
+            .map(|d| {
+                let (p, open) = (price(d), d * DAY * 1_000);
+                let close = open + DAY * 1_000 - 1;
+                format!(r#"[{open},"{p}","{p}","{p}","{p}","1",{close}]"#)
+            })
+            .collect();
+        return ("200 OK", format!("[{}]", rows.join(",")));
+    }
+    if path.starts_with("/products/") {
+        let (start, end) = (param("start"), param("end"));
+        assert!((end - start) / DAY < 300, "coinbase page too long");
+        let rows: Vec<String> = (((start + DAY - 1) / DAY)..=(end / DAY).min(today()))
+            .rev()
+            .map(|d| {
+                let p = price(d);
+                format!("[{},{p},{p},{p},{p},1]", d * DAY)
+            })
+            .collect();
+        return ("200 OK", format!("[{}]", rows.join(",")));
+    }
+    let (p1, p2) = (param("period1"), param("period2"));
+    let days: Vec<i64> = ((p1 / DAY)..=today())
+        .filter(|d| (p1..p2).contains(&(d * DAY + OPEN)))
+        .collect();
+    let list = |f: &dyn Fn(i64) -> i64| {
+        let v: Vec<String> = days.iter().map(|&d| f(d).to_string()).collect();
+        v.join(",")
+    };
+    let prices = list(&price);
+    // Today's session is still running whatever the time of day.
+    let start = today() * DAY + OPEN;
+    let body = format!(
+        r#"{{"chart":{{"result":[{{"meta":{{"currentTradingPeriod":{{"regular":{{"start":{start},"end":{}}}}}}},"timestamp":[{}],"indicators":{{"quote":[{{"open":[{prices}],"high":[{prices}],"low":[{prices}],"close":[{prices}],"volume":[{}]}}]}}}}]}}}}"#,
+        now_ns() / 1_000_000_000 + DAY,
+        list(&|d| d * DAY + OPEN),
+        list(&|_| 1),
+    );
+    ("200 OK", body)
+}
+
+async fn stub() -> (Arc<Mutex<Venue>>, KeylessRouter) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let venue = Arc::new(Mutex::new(Venue::default()));
+    let shared = venue.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = request.split_whitespace().nth(1).unwrap_or("");
+                let (status, body) = answer(&mut shared.lock().unwrap(), path);
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nretry-after: 0\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    (venue, router(&url))
+}
+
+fn router(url: &str) -> KeylessRouter {
+    KeylessRouter::from_feeds(
+        BinanceFeed::with_base_url(url).unwrap(),
+        CoinbaseFeed::with_base_url(url).unwrap(),
+        YahooFeed::with_base_url(url).unwrap(),
+    )
+}
+
+struct TempVault(std::path::PathBuf, Vault);
+
+impl TempVault {
+    fn new(tag: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("stockwise-history-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        private_fs::create_dir_all(&dir).unwrap();
+        let vault = Vault::open(&dir).unwrap();
+        Self(dir, vault)
+    }
+}
+
+impl Drop for TempVault {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn days_ago(n: i64) -> i64 {
+    (today() - n) * DAY_NS
+}
+
+/// Day numbers of the saved bars, which must run without a hole up to yesterday.
+fn assert_days(vault: &Vault, id: &InstrumentId, first_ago: i64) -> Vec<Bar> {
+    let bars = vault
+        .read_bars(id, SegmentKind::Bars1d, i64::MIN, i64::MAX)
+        .unwrap();
+    let days: Vec<i64> = bars.iter().map(|b| b.open_ts_ns / DAY_NS).collect();
+    let expected: Vec<i64> = (today() - first_ago..today()).collect();
+    assert_eq!(days, expected);
+    bars
+}
+
+async fn run(router: &KeylessRouter, vault: &Vault, id: &InstrumentId, ago: i64) -> Result<Synced> {
+    sync(
+        router,
+        vault,
+        id,
+        SegmentKind::Bars1d,
+        days_ago(ago),
+        now_ns(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn pages_join_and_a_second_run_asks_only_for_the_tail() {
+    let (venue, router) = stub().await;
+    let v = TempVault::new("pages");
+    let btc: InstrumentId = "COINBASE:BTC-USD".parse().unwrap();
+    venue.lock().unwrap().throttle = 1;
+    assert_eq!(run(&router, &v.1, &btc, 700).await.unwrap().new_bars, 700);
+    // Today's candle was served and is not saved.
+    assert_days(&v.1, &btc, 700);
+    assert_eq!(venue.lock().unwrap().requests.len(), 3);
+
+    venue.lock().unwrap().requests.clear();
+    assert_eq!(
+        run(&router, &v.1, &btc, 700).await.unwrap(),
+        Synced::default()
+    );
+    assert_eq!(venue.lock().unwrap().requests.len(), 1);
+}
+
+#[tokio::test]
+async fn one_range_request_pages_through_binance() {
+    let (venue, router) = stub().await;
+    let btc: InstrumentId = "BINANCE:BTCUSDT".parse().unwrap();
+    let bars = router
+        .fetch_bars_between(&btc, "1d", days_ago(2_500), now_ns())
+        .await
+        .unwrap();
+    let days: Vec<i64> = bars.iter().map(|b| b.open_ts_ns / DAY_NS).collect();
+    assert_eq!(days, (today() - 2_500..today()).collect::<Vec<_>>());
+    assert_eq!(venue.lock().unwrap().requests.len(), 3);
+}
+
+#[tokio::test]
+async fn interrupted_downloads_resume_without_holes() {
+    let (venue, router) = stub().await;
+    let v = TempVault::new("resume");
+    let btc: InstrumentId = "COINBASE:BTC-USD".parse().unwrap();
+    run(&router, &v.1, &btc, 50).await.unwrap();
+    // An earlier start is added in front, and dies after one page.
+    venue.lock().unwrap().requests.clear();
+    venue.lock().unwrap().serve = Some(1);
+    assert!(run(&router, &v.1, &btc, 700).await.is_err());
+
+    venue.lock().unwrap().requests.clear();
+    venue.lock().unwrap().serve = None;
+    run(&router, &v.1, &btc, 700).await.unwrap();
+    assert_days(&v.1, &btc, 700);
+    // The first page is not asked for again: two for the rest of the head, one for the tail.
+    assert_eq!(venue.lock().unwrap().requests.len(), 3);
+}
+
+#[tokio::test]
+async fn a_running_session_is_not_saved_and_a_split_replaces_the_series() {
+    let (venue, router) = stub().await;
+    let v = TempVault::new("split");
+    let aapl: InstrumentId = "AAPL".parse().unwrap();
+    run(&router, &v.1, &aapl, 400).await.unwrap();
+    let before = assert_days(&v.1, &aapl, 400);
+
+    // A download that dies part way leaves the old prices alone.
+    venue.lock().unwrap().split = 4;
+    venue.lock().unwrap().requests.clear();
+    venue.lock().unwrap().serve = Some(2);
+    assert!(run(&router, &v.1, &aapl, 400).await.is_err());
+    assert_eq!(assert_days(&v.1, &aapl, 400), before);
+    venue.lock().unwrap().serve = None;
+    let report = run(&router, &v.1, &aapl, 400).await.unwrap();
+    assert!(report.redownloaded);
+    let after = assert_days(&v.1, &aapl, 400);
+    for (old, new) in before.iter().zip(&after) {
+        assert_eq!(
+            old.close.as_decimal() / dec!(4),
+            new.close.as_decimal(),
+            "every bar is rescaled, not only the tail"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stale_vault_is_topped_up_and_works_offline() {
+    let (_venue, router) = stub().await;
+    let v = TempVault::new("offline");
+    let aapl: InstrumentId = "AAPL".parse().unwrap();
+    let kind = SegmentKind::Bars1d;
+    sync(&router, &v.1, &aapl, kind, days_ago(30), days_ago(10))
+        .await
+        .unwrap();
+    // A bar saved mid-session under the trade time gives way to the finished one.
+    let mut odd = v.1.read_bars(&aapl, kind, i64::MIN, i64::MAX).unwrap()[5].clone();
+    odd.open_ts_ns += 3_600_000_000_000;
+    odd.close = Price::try_new(odd.close.as_decimal()).unwrap();
+    v.1.write_bars(&aapl, kind, &[odd]).unwrap();
+
+    let bars = load_bars(&router, &v.1, &aapl, kind, None, None)
+        .await
+        .unwrap();
+    assert_eq!(bars.len(), 30);
+    assert_days(&v.1, &aapl, 30);
+
+    let closed = router_to_nowhere();
+    let offline = load_bars(&closed, &v.1, &aapl, kind, None, None)
+        .await
+        .unwrap();
+    assert_eq!(offline, bars);
+    let msft: InstrumentId = "MSFT".parse().unwrap();
+    assert!(
+        load_bars(&closed, &v.1, &msft, kind, None, None)
+            .await
+            .is_err()
+    );
+}
+
+fn router_to_nowhere() -> KeylessRouter {
+    router("http://127.0.0.1:1")
+}
