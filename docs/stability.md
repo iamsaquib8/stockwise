@@ -1,0 +1,63 @@
+# What you can rely on
+
+> **Proposal.** Nothing here is a promise until the maintainer approves it and
+> 1.0 is released. Before 1.0, anything may change in any release.
+
+"Stable" means: after 1.0, we break it only in a new major version (2.0).
+Adding things is not a break. A security or safety fix may tighten behaviour
+in any release, and the changelog will say so.
+
+## Proposed for 1.0
+
+| Part | Stable | May still change |
+|---|---|---|
+| Commands and flags | Names, arguments and what they do | New commands, flags and accepted names; help text; the screen layout of `tui` and of normal text output |
+| Exit codes | `0` success, `1` the command failed, `2` the arguments could not be parsed | Nothing |
+| `--json` errors | `{"error": {"code", "message"}}` on stderr. Codes: `usage`, `invalid_input`, `rejected`, `not_found`, `io`, `auth`, `network`, `rate_limited`, `venue`, `error` | The `message` text. New codes. A failure that is now `error` may get a more exact code. `--csv` errors stay plain text |
+| `--json` and `--csv` output | Existing JSON keys and CSV column names, on the commands that offer them | New keys and columns, and their order: ignore keys you do not know and find columns by name. Free-text fields |
+| `.swv` files (vault) | A newer StockWise reads files written since 1.0 | A new format would get a new marker (today `SWV1`). Older versions need not read it |
+| `paper.db` (paper ledger) | A newer StockWise opens a ledger written since 1.0, converting it if needed | The tables inside. Use `order` commands, not SQL |
+| TOML strategy files | A file that works keeps loading and means the same | New optional settings. An older StockWise refuses a file that uses them |
+| `stockwise.toml` | Same as strategy files | Same as strategy files |
+| MCP (`stockwise mcp`) | Tool and resource names, their arguments, and existing result fields | New tools, resources, arguments and fields; descriptions and error text; the bundled agent skill |
+
+Keys in `--json` output use `snake_case`. The exception is the event name of an
+order event: `Accepted`, `Filled`, `Cancelled` or `Rejected`.
+
+Backtest results and order cost estimates are not frozen. Charges change when
+brokers and tax rules change, and bug fixes change numbers. The changelog will
+say when.
+
+## Experimental: may change or be removed in any release
+
+- **Broker connectors.** They have not been checked against real accounts.
+- **`run --live`.** It stops before trading, with an error.
+- **WASM strategies.** They do not load.
+- **Rust crates** (`stockwise-*`). The supported interface is the `stockwise`
+  program. The crate APIs carry no promise, so pin an exact version.
+
+## How changes are announced
+
+Every change you can see goes in the [changelog](../CHANGELOG.md), under
+Changed, Deprecated or Removed when it can affect you. Proposed after 1.0: list
+something as Deprecated in at least one minor release before removing it in the
+next major one.
+
+## Gaps to close before 1.0
+
+StockWise cannot keep the table above until these are done.
+
+- `paper.db` records no schema version and has no way to convert an older
+  ledger.
+- `.swv` files have only the `SWV1` marker and no converter. `vault export`
+  writes your data to CSV or JSON. The vault index (`catalog.db`) has one
+  one-off upgrade step and no schema version.
+- Strategy files and `stockwise.toml` carry no version number. "TOML v2" is
+  only a name. A 0.8.2 config is refused, not converted.
+- `--json` and `--csv` output carries no schema version.
+- MCP tool errors are a plain `error` string, not the `code` and `message`
+  object that `--json` uses.
+- Nothing warns you at run time that something is deprecated.
+- Some output still holds development labels, such as `phase` and
+  `validated-phase-3-pending`, and `run --headless` has no effect. Fix or
+  remove them before they become stable.
