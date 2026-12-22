@@ -1072,3 +1072,19 @@ fn an_order_placed_before_the_first_price_is_checked_when_it_fills() {
         assert_eq!(quote(&mut b, 2, 100), [want]);
     }
 }
+
+#[test]
+fn a_sell_that_fills_at_once_is_not_covered_by_a_buy_that_still_waits() {
+    let mut b = broker(0, limits(), false);
+    quote(&mut b, 1, 100);
+    let decided = bar("B", 0, HOUR, [50, 50, 50, 50]);
+    b.on_market(&decided, HOUR);
+    send(&mut b, HOUR, order("buy", Buy, 5, Market, Ioc));
+    // A late quote, from before the buy was placed, so it does not fill it.
+    let late = tick("A", HOUR - 1, 100, 100, 100);
+    assert!(b.on_market(&late, HOUR).is_empty());
+    assert_eq!(
+        send(&mut b, HOUR, order("sell", Sell, 5, Market, Ioc)),
+        ["rejected sell: short selling disabled"]
+    );
+}

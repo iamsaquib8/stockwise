@@ -612,6 +612,14 @@ impl SimBroker {
                 )?;
                 match matched {
                     Match::Fill { price, qty } => {
+                        // A waiting buy covers a sell that waits behind it, not one that fills now.
+                        if !self.allow_short
+                            && side == Side::Sell
+                            && self.held(&order.instrument) < qty.as_decimal()
+                        {
+                            self.reject(&id, "short selling disabled", out);
+                            return Ok(());
+                        }
                         if let Err(reason) =
                             self.check_executable(&waiting, price, qty, working, now_ns)
                         {
