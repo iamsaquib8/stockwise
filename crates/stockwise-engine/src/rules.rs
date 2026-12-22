@@ -177,6 +177,11 @@ impl Indicator {
         }
     }
 
+    /// Whether both are lines of one indicator, such as `macd(12, 26, 9)` and its signal.
+    fn belongs_with(&self, other: &Self) -> bool {
+        self.name.split('_').next() == other.name.split('_').next() && self.windows == other.windows
+    }
+
     /// The same indicator with every window at `quarters / 4`, rounded up.
     fn scaled(&self, quarters: usize) -> Self {
         let mut out = self.clone();
@@ -718,7 +723,8 @@ pub(crate) fn label(text: &RuleText) -> Result<String, EngineError> {
     })
 }
 
-/// The rules with other windows: each indicator alone at 0.5x and 1.5x wherever it is used, then
+/// The rules with other windows: each indicator alone at 0.5x and 1.5x wherever it is used (with
+/// its other lines, as for `macd` and `macd_signal`), then
 /// all together at 0.5x, 0.75x, 1.25x and 1.5x. Sets that turn a shorter window of an indicator into
 /// the longer one (or the same) are left out: they are a different strategy.
 pub(crate) fn neighbours(text: &RuleText) -> Result<Vec<RuleText>, EngineError> {
@@ -730,9 +736,8 @@ pub(crate) fn neighbours(text: &RuleText) -> Result<Vec<RuleText>, EngineError> 
     for (only, quarters) in alone.chain(together) {
         let changed: Vec<Indicator> = base
             .iter()
-            .enumerate()
-            .map(|(i, indicator)| {
-                if only.is_none_or(|o| o == i) {
+            .map(|indicator| {
+                if only.is_none_or(|o| indicator.belongs_with(base[o])) {
                     indicator.scaled(quarters)
                 } else {
                     (*indicator).clone()
@@ -1100,8 +1105,13 @@ mod tests {
         let sized =
             spec("entry = ['close > sma(3)']\nexit = ['close < sma(3)']\natr_stop_mult = 3.0");
         assert_eq!(sized.warmup_bars(), 3);
-        let by_risk = sized.with_size("10%").unwrap();
-        assert_eq!(by_risk.warmup_bars(), 3);
+        // A size from the risk needs the ATR of the stop, 14 bars by default.
+        let by_risk = TomlStrategySpec {
+            order_qty: None,
+            risk_per_trade: Some("1%".into()),
+            ..sized
+        };
+        assert_eq!(by_risk.warmup_bars(), 14);
     }
 
     #[test]
@@ -1203,6 +1213,21 @@ mod tests {
             ]
         );
         assert!(sets.into_iter().all(|s| s.build().is_ok()));
+        let macd = spec(
+            "entry = ['macd(12, 26, 9) crosses above macd_signal(12, 26, 9)', 'close > sma(200)']\n\
+             exit = ['close < 1']",
+        );
+        let labels: Vec<String> = macd
+            .parameter_neighbourhood()
+            .iter()
+            .map(TomlStrategySpec::params_label)
+            .collect();
+        assert_eq!(labels.len(), 9);
+        assert_eq!(labels[1], "macd(6, 13, 5) macd_signal(6, 13, 5) sma(200)");
+        for label in labels {
+            let (line, rest) = label.split_once(") macd_signal").unwrap();
+            assert!(rest.starts_with(&line["macd".len()..]), "{label}");
+        }
         let fixed = spec("entry = ['close > open']\nexit = ['close < open']");
         assert_eq!(fixed.params_label(), "no windows");
         assert_eq!(fixed.parameter_neighbourhood().len(), 1);

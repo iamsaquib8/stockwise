@@ -701,6 +701,9 @@ pub async fn run_backtest(
     for warning in strat.warnings() {
         eprintln!("warning: {warning}");
     }
+    for (reason, count) in &result.reject_reasons {
+        eprintln!("warning: {count} orders refused: {reason}");
+    }
 
     let wf = if walkforward {
         if events.len() < 40 {
