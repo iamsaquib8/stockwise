@@ -19,8 +19,8 @@ use stockwise_bus::{Clock, EventEnvelope, EventPriority, MonotonicSeq, WallClock
 use stockwise_engine::{
     CostModel, CpcvReport, EngineError, LiveBackplane, LiveConfirmation, LiveOrderRouter,
     MonteCarloSummary, PaperBackplane, ReplayConfig, ReplayResult, StrategyContext,
-    WalkForwardReport, monte_carlo_bootstrap, resolve_strategy, resolve_strategy_spec, run_cpcv,
-    run_replay, run_walk_forward,
+    WalkForwardReport, check_order_pricing, monte_carlo_bootstrap, resolve_strategy,
+    resolve_strategy_spec, run_cpcv, run_replay, run_walk_forward,
 };
 use stockwise_types::{
     Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Position,
@@ -885,6 +885,7 @@ pub async fn run_backtest(
 }
 
 /// Execute `stockwise order buy|sell` against persistent SQLite `PaperBackplane`.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_paper_order(
     cfg: &WorkspaceConfig,
     side: Side,
@@ -892,11 +893,15 @@ pub async fn run_paper_order(
     qty_raw: &str,
     limit_raw: Option<&str>,
     dry_run: bool,
+    intraday: bool,
     format: OutputFormat,
 ) -> Result<()> {
     let id: InstrumentId = symbol_raw
         .parse()
         .with_context(|| format!("invalid symbol `{symbol_raw}`"))?;
+    let Some(cost_model) = CostModel::for_order(&id, intraday) else {
+        bail_invalid!("--intraday applies only to Indian (NSE/BSE) symbols, got {id}");
+    };
     let qty_dec = Decimal::from_str(qty_raw.trim())
         .with_context(|| format!("invalid decimal quantity `{qty_raw}`"))?;
     if qty_dec <= Decimal::ZERO {
@@ -931,7 +936,16 @@ pub async fn run_paper_order(
             qty_raw,
             Some(&preview_price.to_string()),
         )?;
-        preview.costs = cost_model_for(&id).estimate_order(
+        if intraday && matches!(order_type, OrderType::Limit { .. }) {
+            // Whether the limit fills at once depends on the market, as for the real order.
+            let last = KeylessRouter::new()?
+                .fetch_quote(&id)
+                .await
+                .with_context(|| format!("failed to fetch live reference price for {id}"))?
+                .last;
+            check_order_pricing(order_type, side, last, &cost_model)?;
+        }
+        preview.costs = cost_model.estimate_order(
             side,
             preview_price,
             Qty::new(qty_dec),
@@ -969,7 +983,7 @@ pub async fn run_paper_order(
         &intent,
         ref_price,
         currency,
-        &cost_model_for(&id),
+        &cost_model,
         &cfg.risk,
         &marks,
     )?;
