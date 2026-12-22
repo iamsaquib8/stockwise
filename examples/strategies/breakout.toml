@@ -1,7 +1,11 @@
-# Channel breakout (the "turtle" entry).
-# Buy a close above the highest high of the previous `lookback` bars, sell a
-# close below their lowest low.
+# Breakout with volume: buy a close above the highest high of the 55 days before, on busy trading.
+# Run it with `stockwise backtest examples/strategies/breakout.toml --symbols AAPL`.
 name = "breakout"
-kind = "breakout"
-order_qty = "1"
-lookback = 55
+kind = "rules"
+size = "25%"
+entry = [
+  "close > highest(55)",
+  # Half as much again as the average of the last 20 days, today included.
+  "volume > 1.5 * avg_volume(20)",
+]
+exit = ["close < lowest(20)"]

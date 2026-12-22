@@ -1,9 +1,12 @@
-# A trend follower with a trailing stop. It enters like `breakout.toml` and also
-# sells when a close is 3 ATRs below the highest close since entry.
-# `trailing_stop_pct = "10"` trails by a percentage instead.
+# Trend with filter: buy when the 20-day average crosses above the 50-day one in a long uptrend.
+# Run it with `stockwise backtest examples/strategies/trend_trail.toml --symbols AAPL`.
 name = "trend_trail"
-kind = "breakout"
-order_qty = "1"
-lookback = 55
-atr_stop_mult = 3
-atr_period = 14
+kind = "rules"
+# Each buy is a quarter of the account.
+size = "25%"
+entry = ["sma(20) crosses above sma(50)"]
+# The filter must hold too, but only when buying.
+filter = ["close > sma(200)"]
+exit = ["sma(20) crosses below sma(50)"]
+# Also sell when a close is 15% below the highest close since the buy.
+trailing_stop_pct = "15"

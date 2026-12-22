@@ -19,12 +19,33 @@ pub fn event_price_f64(event: &MarketEvent) -> Option<f64> {
     dec.to_f64().filter(|v| v.is_finite())
 }
 
-fn next_order_id(prefix: &str, seq: &mut u64) -> String {
+/// High, low and close of an event. A tick or a book counts as a bar with one price.
+pub(crate) fn event_high_low_close(event: &MarketEvent) -> Option<(Decimal, Decimal, Decimal)> {
+    let price = match event {
+        MarketEvent::Bar(bar) => {
+            return Some((
+                bar.high.as_decimal(),
+                bar.low.as_decimal(),
+                bar.close.as_decimal(),
+            ));
+        }
+        MarketEvent::Tick(tick) => tick.last.as_decimal(),
+        MarketEvent::BookSnapshot(book) => book.mid()?,
+    };
+    Some((price, price, price))
+}
+
+pub(crate) fn next_order_id(prefix: &str, seq: &mut u64) -> String {
     *seq = seq.saturating_add(1);
     format!("{prefix}-{seq}")
 }
 
-fn market_submit(id: String, instrument: InstrumentId, side: Side, qty: Qty) -> OrderIntent {
+pub(crate) fn market_submit(
+    id: String,
+    instrument: InstrumentId,
+    side: Side,
+    qty: Qty,
+) -> OrderIntent {
     OrderIntent::Submit {
         client_order_id: id,
         instrument,
@@ -281,22 +302,8 @@ impl Strategy for BreakoutStrategy {
         if self.lookback == 0 || self.order_qty.as_decimal() <= Decimal::ZERO {
             return Vec::new();
         }
-        let (high, low, close) = match &env.payload {
-            MarketEvent::Bar(bar) => (
-                bar.high.as_decimal(),
-                bar.low.as_decimal(),
-                bar.close.as_decimal(),
-            ),
-            MarketEvent::Tick(tick) => {
-                let p = tick.last.as_decimal();
-                (p, p, p)
-            }
-            MarketEvent::BookSnapshot(book) => {
-                let Some(p) = book.mid() else {
-                    return Vec::new();
-                };
-                (p, p, p)
-            }
+        let Some((high, low, close)) = event_high_low_close(&env.payload) else {
+            return Vec::new();
         };
         let inst = env.payload.instrument().clone();
         let win = self

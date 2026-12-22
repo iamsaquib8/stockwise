@@ -444,6 +444,63 @@ impl MacdState {
     }
 }
 
+/// Highest or lowest value of the `period` observations before the current one.
+#[derive(Debug, Clone)]
+pub struct PriorExtremeState {
+    period: usize,
+    /// `1.0` to track the highest value, `-1.0` for the lowest.
+    sign: f64,
+    seen: usize,
+    /// `(index, sign * value)`, falling from front to back, so the front is the extreme.
+    window: VecDeque<(usize, f64)>,
+}
+
+impl PriorExtremeState {
+    /// Track the highest of the last `period` observations.
+    #[must_use]
+    pub fn highest(period: usize) -> Self {
+        Self {
+            period,
+            sign: 1.0,
+            seen: 0,
+            window: VecDeque::new(),
+        }
+    }
+
+    /// Track the lowest of the last `period` observations.
+    #[must_use]
+    pub fn lowest(period: usize) -> Self {
+        Self {
+            sign: -1.0,
+            ..Self::highest(period)
+        }
+    }
+
+    /// Return the extreme of the `period` observations before `value`, then take `value` in.
+    pub fn update(&mut self, value: f64) -> Option<f64> {
+        if self.period == 0 || !value.is_finite() {
+            return None;
+        }
+        let prior = (self.seen >= self.period)
+            .then(|| self.window.front().map(|(_, v)| v * self.sign))
+            .flatten();
+        let signed = value * self.sign;
+        while self.window.back().is_some_and(|(_, v)| *v <= signed) {
+            self.window.pop_back();
+        }
+        self.window.push_back((self.seen, signed));
+        self.seen += 1;
+        while self
+            .window
+            .front()
+            .is_some_and(|(i, _)| i + self.period < self.seen)
+        {
+            self.window.pop_front();
+        }
+        prior
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -552,5 +609,26 @@ mod tests {
         let m = macd.update(50.0).unwrap();
         assert!((m.histogram - (m.macd - m.signal)).abs() < 1e-12);
         assert!(m.macd > 0.0);
+    }
+
+    #[test]
+    fn prior_extremes_leave_out_the_current_value_and_match_a_plain_scan() {
+        let values = [
+            5.0, 3.0, 4.0, 9.0, 1.0, 1.0, 2.0, 8.0, 7.0, 6.0, 5.0, 4.0, 10.0,
+        ];
+        for period in 1..=5 {
+            let mut high = PriorExtremeState::highest(period);
+            let mut low = PriorExtremeState::lowest(period);
+            for (i, v) in values.iter().enumerate() {
+                let prior = i.checked_sub(period).map(|from| &values[from..i]);
+                let max = prior.map(|w| w.iter().copied().fold(f64::MIN, f64::max));
+                let min = prior.map(|w| w.iter().copied().fold(f64::MAX, f64::min));
+                assert_eq!(
+                    (high.update(*v), low.update(*v)),
+                    (max, min),
+                    "{period} {i}"
+                );
+            }
+        }
     }
 }

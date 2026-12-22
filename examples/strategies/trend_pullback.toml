@@ -1,0 +1,11 @@
+# Mean reversion with filter: buy a dip, but only in shares above their 200-day average.
+# Run it with `stockwise backtest examples/strategies/trend_pullback.toml --symbols AAPL`.
+name = "trend_pullback"
+kind = "rules"
+# Buy so much that a fall to the stop below loses about 1% of the account.
+risk_per_trade = "1%"
+trailing_stop_pct = "8"
+entry = ["rsi(14) < 40"]
+filter = ["close > sma(200)"]
+# Sell when either of these holds: the dip is over, or the uptrend is.
+exit = [{ any_of = ["rsi(14) > 60", "close < sma(200)"] }]

@@ -1,6 +1,7 @@
 //! Trailing stops that wrap any [`Strategy`], so every run mode shares one implementation.
 
 use crate::indicators::AtrState;
+use crate::strategies::event_high_low_close;
 use crate::strategy::{Strategy, StrategyContext};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
@@ -99,22 +100,8 @@ impl Strategy for TrailingStopStrategy {
         ctx: &StrategyContext<'_>,
     ) -> Vec<OrderIntent> {
         let mut intents = self.inner.on_event(env, ctx);
-        let (high, low, close) = match &env.payload {
-            MarketEvent::Bar(bar) => (
-                bar.high.as_decimal(),
-                bar.low.as_decimal(),
-                bar.close.as_decimal(),
-            ),
-            MarketEvent::Tick(tick) => {
-                let p = tick.last.as_decimal();
-                (p, p, p)
-            }
-            MarketEvent::BookSnapshot(book) => {
-                let Some(p) = book.mid() else {
-                    return intents;
-                };
-                (p, p, p)
-            }
+        let Some((high, low, close)) = event_high_low_close(&env.payload) else {
+            return intents;
         };
         let inst = env.payload.instrument();
         let state = self.states.entry(inst.clone()).or_default();
@@ -160,6 +147,10 @@ impl Strategy for TrailingStopStrategy {
             self.advance(&fill.instrument, close.as_decimal());
         }
         self.inner.on_execution(env, ctx);
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        self.inner.warnings()
     }
 }
 

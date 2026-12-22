@@ -65,6 +65,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
         cpcv: true,
         monte_carlo: None,
         fill_timing: FillTiming::SameClose,
+        size: None,
         query: BarQuery {
             symbols: Vec::new(),
             from: None,
@@ -212,10 +213,13 @@ fn settings_describe_a_strategy_that_parses_back() {
     let (_, mut run) = backtest("AUTO:AAPL", bars("AAPL", 30, wave), dec!(100));
     assert_eq!(
         run.command(),
-        "stockwise backtest breakout --symbols AAPL --from 2024-01-01 --to 2024-01-30 --resolution 1d --cpcv"
+        "stockwise backtest breakout --symbols AAPL --from 2024-01-01 --to 2024-01-30 --resolution 1d --fill close --cpcv"
     );
     run.args.strategy = "/tmp/it's mine.toml".into();
     assert!(run.command().contains(" 'it'\\''s mine.toml' "));
+
+    run.args.size = Some("25%".into());
+    assert!(run.command().ends_with("--fill close --size 25% --cpcv"));
 }
 
 #[test]

@@ -37,6 +37,8 @@ pub struct BacktestArgs {
     pub monte_carlo: Option<u32>,
     /// The price at which orders fill.
     pub fill_timing: FillTiming,
+    /// Size of each buy, instead of the strategy's own.
+    pub size: Option<String>,
     /// Symbols, dates and bar size.
     pub query: BarQuery,
     /// Where to save the HTML page.
@@ -149,8 +151,18 @@ impl Run {
         std::fs::read_to_string(self.args.strategy.trim())
             .ok()
             // A file edited since the run would describe a different strategy.
-            .filter(|text| toml::from_str(text).is_ok_and(|s: TomlStrategySpec| s == self.spec))
+            .filter(|text| {
+                toml::from_str(text).is_ok_and(|s| self.sized(s).as_ref() == Some(&self.spec))
+            })
             .unwrap_or_else(|| spec_toml(&self.spec))
+    }
+
+    /// `spec` with the `--size` of this run, which is part of the command and not of the file.
+    fn sized(&self, spec: TomlStrategySpec) -> Option<TomlStrategySpec> {
+        match &self.args.size {
+            Some(size) => spec.with_size(size).ok(),
+            None => Some(spec),
+        }
     }
 
     /// The command that repeats this run.
@@ -164,6 +176,12 @@ impl Run {
         words.extend(["--symbols".into(), self.symbols().join(",")]);
         words.extend(["--from".into(), from, "--to".into(), to]);
         words.extend(["--resolution".into(), resolution.into()]);
+        if self.args.fill_timing == FillTiming::SameClose {
+            words.extend(["--fill".into(), "close".into()]);
+        }
+        if let Some(size) = &self.args.size {
+            words.extend(["--size".into(), size.clone()]);
+        }
         if self.args.walkforward {
             words.push("--walkforward".into());
         }
@@ -179,7 +197,7 @@ impl Run {
 }
 
 fn shell_quote(word: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./,:".contains(c);
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./,:%".contains(c);
     if !word.is_empty() && word.chars().all(plain) {
         word.to_string()
     } else {
@@ -193,14 +211,22 @@ fn spec_toml(spec: &TomlStrategySpec) -> String {
         StrategyKind::SmaCross => "sma_cross",
         StrategyKind::RsiReversion => "rsi_reversion",
         StrategyKind::Breakout => "breakout",
+        StrategyKind::Rules => {
+            return "# The rules file was changed or removed after this run.\n".into();
+        }
     };
     // JSON and TOML escape a quoted string the same way.
     let text = |s: &str| serde_json::Value::from(s).to_string();
-    let mut out = format!(
-        "name = {}\nkind = \"{kind}\"\norder_qty = {}\n",
-        text(&spec.name),
-        text(&spec.order_qty)
-    );
+    let mut out = format!("name = {}\nkind = \"{kind}\"\n", text(&spec.name));
+    for (key, value) in [
+        ("order_qty", &spec.order_qty),
+        ("size", &spec.size),
+        ("risk_per_trade", &spec.risk_per_trade),
+    ] {
+        if let Some(value) = value {
+            out.push_str(&format!("{key} = {}\n", text(value)));
+        }
+    }
     for setting in spec.params_label().split(' ') {
         if let Some((key, value)) = setting.split_once('=') {
             let value = if key == "trailing_stop_pct" {
@@ -465,7 +491,7 @@ pub(super) fn setting_hint(setting: &str) -> String {
     let place = format!("`{setting}` under `[risk]` in stockwise.toml");
     match setting {
         "max_order_notional" | "max_position_weight_pct" => {
-            format!("Lower `order_qty` in the strategy, or raise {place}.")
+            format!("Lower the size in the strategy or with `--size`, or raise {place}.")
         }
         "kill_switch_armed" => format!("To trade again, set {place} to false."),
         _ => format!("The limit is {place}."),
