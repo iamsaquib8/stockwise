@@ -3,6 +3,7 @@
 
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{bail_invalid, bail_rejected};
+use crate::cli::symbols;
 use crate::cli::{OutputFormat, VaultCommand, csv_escape};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -29,7 +30,7 @@ use stockwise_types::{
 use stockwise_vault::{SegmentKind, SegmentMeta, Vault, VerifyResult};
 use stockwise_venues::{
     ExecutionVenue, KeylessRouter, MarketFeed, OsKeyring, SecretBackend, build_venue_catalog,
-    open_execution_venue, route_venue, venue_account_key,
+    ensure_supported, open_execution_venue, route_venue, venue_account_key,
 };
 
 const DEFAULT_PAPER_CASH: Decimal = dec!(100_000);
@@ -272,7 +273,8 @@ pub async fn run_watch(
                     });
                 }
                 Err(err) => {
-                    errors.push(format!("{id}: {err}"));
+                    let hint = symbols::not_found_hint(id, &err);
+                    errors.push(format!("{id}: {err}{hint}"));
                     first_error.get_or_insert(err);
                 }
             }
@@ -285,7 +287,8 @@ pub async fn run_watch(
         if !stream {
             return match first_error {
                 Some(err) if all_failed && errors.len() == 1 => {
-                    Err(err).with_context(|| format!("quote failed for {}", ids[0]))
+                    let hint = symbols::not_found_hint(&ids[0], &err);
+                    Err(err).with_context(|| format!("quote failed for {}{hint}", ids[0]))
                 }
                 Some(err) if all_failed => {
                     Err(err).with_context(|| format!("all quotes failed: {}", errors.join("; ")))
@@ -355,6 +358,8 @@ fn emit_quotes(
 /// Execute `stockwise statusbar` (cached `<5ms` fast path keyed by requested symbols, fresh 5s).
 pub async fn run_statusbar(symbols: &[String], format: OutputFormat) -> Result<()> {
     let list = default_symbols_or_fallback(symbols);
+    let ids = parse_ids(&list)?;
+    ids.iter().try_for_each(ensure_supported)?;
     let cache = statusbar_cache_path(&list);
     if format == OutputFormat::Human
         && let Ok(meta) = std::fs::metadata(&cache)
@@ -366,7 +371,6 @@ pub async fn run_statusbar(symbols: &[String], format: OutputFormat) -> Result<(
         return Ok(());
     }
 
-    let ids = parse_ids(&list)?;
     let router = KeylessRouter::new().context("failed to initialize keyless feed router")?;
     let mut parts = Vec::new();
     let mut rows = Vec::new();
@@ -416,7 +420,7 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             from,
             to,
         } => {
-            let id: InstrumentId = symbol
+            let id: InstrumentId = symbols::resolve(symbol)
                 .parse()
                 .with_context(|| format!("invalid symbol `{symbol}`"))?;
             let kind = resolution_to_segment_kind(resolution)?;
@@ -434,7 +438,11 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             let bars: Vec<_> = router
                 .fetch_bars(&id, resolution, 500)
                 .await
-                .with_context(|| format!("failed to pull {resolution} bars for {id}"))?
+                .map_err(|e| {
+                    let hint = symbols::not_found_hint(&id, &e);
+                    anyhow::Error::new(e)
+                        .context(format!("failed to pull {resolution} bars for {id}{hint}"))
+                })?
                 .into_iter()
                 .filter(|b| b.open_ts_ns >= from_ns && b.open_ts_ns <= to_ns)
                 .collect();
@@ -449,8 +457,10 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             symbols,
             duration_secs,
         } => {
-            let list = default_symbols_or_fallback(symbols);
+            let typed: Vec<String> = symbols.iter().map(|s| symbols::resolve(s)).collect();
+            let list = default_symbols_or_fallback(&typed);
             let ids = parse_ids(&list)?;
+            ids.iter().try_for_each(ensure_supported)?;
             let router = KeylessRouter::new()?;
             let secs = duration_secs.unwrap_or(10);
             let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
@@ -462,7 +472,8 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
                         Ok(tick) => collected.entry(id.clone()).or_default().push(tick),
                         Err(e) => {
                             if errors.len() < 10 {
-                                errors.push(format!("{id}: {e}"));
+                                let hint = symbols::not_found_hint(id, &e);
+                                errors.push(format!("{id}: {e}{hint}"));
                             }
                         }
                     }
@@ -504,7 +515,7 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
         VaultCommand::Verify { symbol } => {
             let filter = symbol
                 .as_deref()
-                .map(|s| s.parse::<InstrumentId>())
+                .map(|s| symbols::resolve(s).parse::<InstrumentId>())
                 .transpose()
                 .context("invalid symbol filter")?;
             let results = vault.verify_all(filter.as_ref())?;
@@ -526,7 +537,7 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
                     "unsupported vault export format `{export_fmt}`: expected `csv` or `json`"
                 );
             }
-            let id: InstrumentId = symbol
+            let id: InstrumentId = symbols::resolve(symbol)
                 .parse()
                 .with_context(|| format!("invalid symbol `{symbol}`"))?;
             let content = if fmt_norm == "json" {
@@ -660,10 +671,12 @@ pub async fn run_backtest(
         let mut bars = vault.read_bars(id, SegmentKind::Bars1d, i64::MIN, i64::MAX)?;
         if bars.is_empty() {
             let router = KeylessRouter::new()?;
-            bars = router
-                .fetch_bars(id, "1d", 500)
-                .await
-                .with_context(|| format!("no local vault bars and failed to fetch {id}"))?;
+            bars = router.fetch_bars(id, "1d", 500).await.map_err(|e| {
+                let hint = symbols::not_found_hint(id, &e);
+                anyhow::Error::new(e).context(format!(
+                    "no local vault bars and failed to fetch {id}{hint}"
+                ))
+            })?;
             if let Err(err) = vault.write_bars(id, SegmentKind::Bars1d, &bars) {
                 eprintln!("warning: failed to persist fetched bars for {id} into vault: {err}");
             }
@@ -894,9 +907,11 @@ pub async fn run_paper_order(
     dry_run: bool,
     format: OutputFormat,
 ) -> Result<()> {
+    symbols::refuse_for_order(symbol_raw)?;
     let id: InstrumentId = symbol_raw
         .parse()
         .with_context(|| format!("invalid symbol `{symbol_raw}`"))?;
+    ensure_supported(&id)?;
     let qty_dec = Decimal::from_str(qty_raw.trim())
         .with_context(|| format!("invalid decimal quantity `{qty_raw}`"))?;
     if qty_dec <= Decimal::ZERO {
@@ -1150,6 +1165,7 @@ pub async fn run_live_or_paper(
     let ids = parse_ids(&list)?;
     let mut strat = resolve_strategy(strategy_spec, Qty::new(dec!(1)))
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
+    ids.iter().try_for_each(ensure_supported)?;
     let router = KeylessRouter::new()?;
     let clock = WallClock::new();
     let interval = Duration::from_millis(cfg.refresh_ms.max(500));

@@ -9,10 +9,10 @@ use stockwise_venues::brokers::{alpaca, angel, dhan, fyers, ibkr, upstox, zerodh
 use stockwise_venues::feeds::{binance, coinbase, yahoo};
 use stockwise_venues::{
     AlpacaCredentials, AlpacaVenue, AngelCredentials, AngelVenue, DhanCredentials, DhanVenue,
-    ExecutionVenue, FyersCredentials, FyersVenue, IbkrConfig, IbkrVenue, MemoryKeyring,
-    ReconnectPolicy, Secret, SecretBackend, UpstoxCredentials, UpstoxVenue, VenueError,
-    ZerodhaCredentials, ZerodhaVenue, build_venue_catalog, kite_checksum, open_execution_venue,
-    route_venue, venue_account_key,
+    ExecutionVenue, FyersCredentials, FyersVenue, IbkrConfig, IbkrVenue, KeylessRouter, MarketFeed,
+    MemoryKeyring, ReconnectPolicy, Secret, SecretBackend, UpstoxCredentials, UpstoxVenue,
+    VenueError, ZerodhaCredentials, ZerodhaVenue, build_venue_catalog, ensure_supported,
+    kite_checksum, open_execution_venue, route_venue, venue_account_key,
 };
 
 fn sample_limit_intent(venue: &str, symbol: &str, client_id: &str) -> OrderIntent {
@@ -999,4 +999,87 @@ fn all_indian_brokers_reject_fractional_quantities_and_yahoo_normalizes_indices(
         yahoo::normalize_symbol(&"^BSESN".parse().unwrap()),
         "^BSESN"
     );
+}
+
+#[tokio::test]
+async fn router_refuses_unknown_exchange_prefixes_before_any_request() {
+    let dead = "http://127.0.0.1:1";
+    let router = KeylessRouter::from_feeds(
+        binance::BinanceFeed::with_base_url(dead).unwrap(),
+        coinbase::CoinbaseFeed::with_base_url(dead).unwrap(),
+        yahoo::YahooFeed::with_base_url(dead).unwrap(),
+    );
+    for raw in ["KRAKEN:BTC-USD", "TSE:7203", "CME:ESZ6", "LONN:VWRL"] {
+        let id: InstrumentId = raw.parse().unwrap();
+        for err in [
+            router.fetch_quote(&id).await.unwrap_err(),
+            router.fetch_bars(&id, "1d", 5).await.unwrap_err(),
+            router.fetch_book(&id, 5).await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(&err, VenueError::Unsupported(m) if m.contains("unknown exchange prefix")),
+                "{raw}: {err}"
+            );
+        }
+    }
+    for raw in [
+        "AAPL",
+        "NSE:INFY",
+        "NYSE:IBM",
+        "ALPACA:BTC-USD",
+        "ZERODHA:TCS",
+        "LON:VOD",
+    ] {
+        assert!(ensure_supported(&raw.parse().unwrap()).is_ok(), "{raw}");
+    }
+    assert_eq!(route_venue(&"ALPACA:BTC-USD".parse().unwrap()), "coinbase");
+    assert_eq!(route_venue(&"LON:X-USD".parse().unwrap()), "yahoo");
+}
+
+#[test]
+fn exchange_prefixes_become_yahoo_suffixes() {
+    for (raw, want) in [
+        ("LON:VWRL", "VWRL.L"),
+        ("LSE:BP.", "BP.L"),
+        ("LON:VOD.L", "VOD.L"),
+        ("XETRA:SAP", "SAP.DE"),
+        ("TSX:RCI.B", "RCI-B.TO"),
+        ("ASX:BHP", "BHP.AX"),
+        ("HKEX:5", "0005.HK"),
+        ("HKEX:00700", "0700.HK"),
+        ("HKEX:80700", "80700.HK"),
+        ("TYO:7203", "7203.T"),
+        ("NSE_EQ:TCS", "TCS.NS"),
+        ("NSE:INFY", "INFY.NS"),
+        ("BSE:TCS", "TCS.BO"),
+        ("NYSE:BRK.B", "BRK.B"),
+        ("ALPACA:AAPL", "AAPL"),
+        ("XETR:SAP", "SAP.DE"),
+        ("ETR:SAP", "SAP.DE"),
+        ("FRA:SAP", "SAP.F"),
+        ("EPA:MC", "MC.PA"),
+        ("AMS:ASML", "ASML.AS"),
+        ("EBR:KBC", "KBC.BR"),
+        ("BIT:ENI", "ENI.MI"),
+        ("BME:SAN", "SAN.MC"),
+        ("SWX:NESN", "NESN.SW"),
+        ("STO:VOLV.B", "VOLV-B.ST"),
+        ("CPH:MAERSK.B", "MAERSK-B.CO"),
+        ("HEL:NOKIA", "NOKIA.HE"),
+        ("OSL:EQNR", "EQNR.OL"),
+        ("TSXV:ABC", "ABC.V"),
+        ("CVE:ABC", "ABC.V"),
+        ("NZE:AIR", "AIR.NZ"),
+        ("HKG:5", "0005.HK"),
+        ("SEHK:9988", "9988.HK"),
+        ("SGX:D05", "D05.SI"),
+        ("SHA:600519", "600519.SS"),
+        ("SHE:000001", "000001.SZ"),
+        ("BVMF:PETR4", "PETR4.SA"),
+        ("BMV:WALMEX", "WALMEX.MX"),
+        ("BSE_EQ:TCS", "TCS.BO"),
+    ] {
+        let id: InstrumentId = raw.parse().unwrap();
+        assert_eq!(yahoo::normalize_symbol(&id), want, "{raw}");
+    }
 }

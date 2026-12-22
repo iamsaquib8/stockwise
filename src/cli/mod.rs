@@ -3,6 +3,7 @@
 pub mod config;
 pub mod error;
 pub mod runtime;
+pub mod symbols;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -482,6 +483,7 @@ pub fn validate_order_preview(
     if !matches!(side_norm.as_str(), "buy" | "sell") {
         bail_invalid!("invalid order side `{side}`: expected `buy` or `sell`");
     }
+    symbols::refuse_for_order(symbol_raw)?;
     let instrument: InstrumentId = symbol_raw
         .parse()
         .with_context(|| format!("invalid symbol `{symbol_raw}`"))?;
@@ -754,7 +756,7 @@ fn load_config(explicit_path: Option<&Path>) -> Result<WorkspaceConfig> {
 fn parse_symbol_list(raw: &[String]) -> Result<Vec<String>> {
     let mut out = Vec::with_capacity(raw.len());
     for item in raw {
-        let id = item
+        let id = symbols::resolve(item)
             .parse::<InstrumentId>()
             .with_context(|| format!("invalid symbol `{item}`"))?;
         out.push(id.to_string());

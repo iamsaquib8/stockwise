@@ -7,5 +7,5 @@ pub mod yahoo;
 
 pub use binance::BinanceFeed;
 pub use coinbase::CoinbaseFeed;
-pub use router::{KeylessRouter, route_venue};
+pub use router::{KeylessRouter, ensure_supported, route_venue};
 pub use yahoo::YahooFeed;
