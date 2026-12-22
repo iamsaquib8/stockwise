@@ -238,8 +238,7 @@ pub async fn run_watch(
         match router.fetch_quote(id).await {
             Ok(tick) => rows.push(record::quote_row(id, &tick)),
             Err(err) => {
-                let hint = symbols::not_found_hint(id, &err);
-                errors.push(format!("{id}: {err}{hint}"));
+                errors.push(symbols::plain_error(id, &err));
                 first_error.get_or_insert(err);
             }
         }
@@ -249,12 +248,13 @@ pub async fn run_watch(
     let warnings: &[String] = if all_failed { &[] } else { &errors };
     emit_quotes(format, &rows, warnings, true)?;
     match first_error {
-        Some(err) if all_failed && errors.len() == 1 => {
-            let hint = symbols::not_found_hint(&ids[0], &err);
-            Err(err).with_context(|| format!("quote failed for {}{hint}", ids[0]))
-        }
         Some(err) if all_failed => {
-            Err(err).with_context(|| format!("all quotes failed: {}", errors.join("; ")))
+            let reasons = errors.join("; ");
+            if format == OutputFormat::Json {
+                Err(err).with_context(|| reasons)
+            } else {
+                bail!("{reasons}")
+            }
         }
         _ => Ok(()),
     }

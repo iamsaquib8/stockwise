@@ -159,6 +159,22 @@ pub fn not_found_hint(id: &InstrumentId, err: &VenueError) -> String {
         .unwrap_or_default()
 }
 
+/// Why `id` has no quote, in one plain sentence. The venue's raw reply stays in the
+/// `--json` error object.
+pub fn plain_error(id: &InstrumentId, err: &VenueError) -> String {
+    let hint = not_found_hint(id, err);
+    if !matches!(err, VenueError::NotFound(_)) {
+        return format!("{id}: {err}");
+    }
+    let symbol = id.symbol();
+    let advice = if hint.is_empty() {
+        ". Check the ticker; Indian shares end in .NS or .BO, such as INFY.NS"
+    } else {
+        ""
+    };
+    format!("no instrument called `{symbol}` was found{hint}{advice}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,6 +286,17 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("quote currency"), "{err}");
+    }
+
+    #[test]
+    fn a_missing_symbol_is_one_plain_sentence() {
+        let id: InstrumentId = "ZZZZ".parse().unwrap();
+        let raw = VenueError::NotFound("yahoo: HTTP 404 {\"chart\":null}".into());
+        let text = plain_error(&id, &raw);
+        assert!(text.contains("`ZZZZ`") && text.contains(".NS"), "{text}");
+        assert!(!text.contains('{') && !text.contains("HTTP"), "{text}");
+        let down = VenueError::Timeout("yahoo".into());
+        assert!(plain_error(&id, &down).contains("yahoo"));
     }
 
     #[test]

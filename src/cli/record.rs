@@ -128,8 +128,8 @@ fn summary_line(state: &SymbolState, ticks: u64) -> String {
         line.push_str(", no gaps");
     }
     if let Some(err) = &state.error {
-        let hint = symbols::not_found_hint(&state.instrument, err);
-        line.push_str(&format!("; last error: {err}{hint}"));
+        let why = symbols::plain_error(&state.instrument, err);
+        line.push_str(&format!("; last error: {why}"));
     }
     line
 }
@@ -177,8 +177,7 @@ pub(super) async fn record(
             .iter()
             .filter_map(|s| {
                 let err = s.error.as_ref()?;
-                let hint = symbols::not_found_hint(&s.instrument, err);
-                Some(format!("{}: {err}{hint}", s.instrument))
+                Some(symbols::plain_error(&s.instrument, err))
             })
             .collect();
         if !errors.is_empty() {
@@ -251,8 +250,7 @@ pub(super) async fn watch_stream(
                 continue;
             };
             if let Some(err) = state.error {
-                let hint = symbols::not_found_hint(id, &err);
-                warnings.push(format!("{id}: {err}{hint}"));
+                warnings.push(symbols::plain_error(id, &err));
             } else if let Some(tick) = state.latest {
                 rows.push(quote_row(id, &tick));
             }
