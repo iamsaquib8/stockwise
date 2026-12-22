@@ -40,7 +40,7 @@ const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 
 /// Slower first retry than [`ReconnectPolicy::default`], to stay inside the venues'
 /// per-address connection limits.
-const RECONNECT: ReconnectPolicy = ReconnectPolicy::new(1_000, 30_000, None);
+pub(crate) const RECONNECT: ReconnectPolicy = ReconnectPolicy::new(1_000, 30_000, None);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamVenue {
@@ -125,6 +125,10 @@ impl StreamVenue {
     }
 }
 
+/// Receives every streamed tick in arrival order, with the venue's own timestamp when the
+/// message carries one.
+pub(crate) type TickSink = Arc<dyn Fn(Tick, Option<String>) + Send + Sync>;
+
 #[derive(Debug, Default)]
 struct Shared {
     quotes: BTreeMap<InstrumentId, (Instant, Tick)>,
@@ -158,6 +162,17 @@ impl QuoteStream {
         coinbase_url: &str,
         policy: ReconnectPolicy,
     ) -> Self {
+        Self::start_sinking(instruments, binance_url, coinbase_url, policy, None)
+    }
+
+    /// [`QuoteStream::start_with`] that also hands every tick to `sink`.
+    pub(crate) fn start_sinking(
+        instruments: &[InstrumentId],
+        binance_url: &str,
+        coinbase_url: &str,
+        policy: ReconnectPolicy,
+        sink: Option<TickSink>,
+    ) -> Self {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let mut tasks = JoinSet::new();
         for (venue, url) in [
@@ -177,6 +192,7 @@ impl QuoteStream {
                     targets,
                     shared: Arc::clone(&shared),
                     warned_message: false,
+                    sink: sink.clone(),
                 };
                 tasks.spawn(worker.run(policy));
             }
@@ -211,6 +227,7 @@ struct Worker {
     targets: Vec<(String, InstrumentId)>,
     shared: Arc<Mutex<Shared>>,
     warned_message: bool,
+    sink: Option<TickSink>,
 }
 
 impl Worker {
@@ -297,12 +314,20 @@ impl Worker {
         if self.venue == StreamVenue::Coinbase && seen.insert(symbol.clone()) {
             return Ok(false);
         }
+        // Coinbase stamps each match; Binance book tickers carry no time.
+        let venue_time = self.sink.as_ref().and_then(|_| {
+            let msg: Value = serde_json::from_str(text).ok()?;
+            msg.get("time")?.as_str().map(str::to_string)
+        });
         let mut stored = false;
         for (_, id) in self.targets.iter().filter(|(s, _)| *s == symbol) {
             let tick = self.venue.parse_quote(text, id)?;
             lock(&self.shared)
                 .quotes
-                .insert(id.clone(), (Instant::now(), tick));
+                .insert(id.clone(), (Instant::now(), tick.clone()));
+            if let Some(sink) = &self.sink {
+                sink(tick, venue_time.clone());
+            }
             stored = true;
         }
         Ok(stored)
