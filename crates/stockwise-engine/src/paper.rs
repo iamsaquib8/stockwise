@@ -13,7 +13,7 @@ use std::time::Duration;
 use stockwise_bus::{Clock, WallClock};
 use stockwise_types::{
     Currency, ExecutionEvent, Fill, InstrumentId, Money, OrderIntent, OrderType, Position, Price,
-    Qty, RiskLimits, Side,
+    Qty, RiskLimits, Side, private_fs,
 };
 
 const NS_PER_UTC_DAY: i64 = 86_400 * 1_000_000_000;
@@ -330,11 +330,12 @@ impl PaperBackplane {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent).map_err(|source| EngineError::Io {
+            private_fs::create_dir_all(parent).map_err(|source| EngineError::Io {
                 path: parent.display().to_string(),
                 source,
             })?;
         }
+        private_fs::prepare_sqlite(path);
         let conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA_SQL)?;

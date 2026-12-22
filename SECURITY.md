@@ -20,41 +20,52 @@ with you.
 
 ## Scope — please pay special attention to
 
-- Broker credentials and API keys for **Angel One SmartAPI, Zerodha Kite,
-  Upstox, Dhan and Fyers**; the OS keyring and the owner-only credential-file
-  fallback. See [broker setup and order safeguards](docs/brokers.md).
-- The **`trade`** command's live-order boundary (`place_live_order`), including
-  placing, modifying or cancelling orders, `enable_orders`, `max_order_value`,
-  dry runs and confirmation checks. The **daemon is paper-only**: report
-  anything that makes it reach a broker.
-- Local portfolio, watchlist, notification and configuration data, including
-  notification tokens/passwords supplied through environment variables or
-  `[notify]` in `config.toml`.
-- The read-only **`serve` API** and **`mcp --http`** network surfaces. Both bind
-  to loopback by default; exposing them with `--allow-remote` requires
-  `STOCKWISE_API_TOKEN` and relies on Host/Origin checks. They use **plain
-  HTTP**: do not expose them unprotected to the public internet. See
-  [server security](docs/server.md) and [AI/MCP setup](docs/ai.md).
-- The web dashboard, including its Content Security Policy (CSP), bearer-token
-  handling and rendering of API data as text rather than executable markup.
-- Data sent by **`ask`**, **`report`** and **`--ai`** to opt-in cloud AI
-  providers (OpenAI, Anthropic or Google Gemini). Ollama is local by default;
-  review prompts and portfolio data before selecting a hosted provider. See
-  [AI integration](docs/ai.md).
-- The WASM plugin sandbox (restricted imports, execution-fuel budget and
-  memory limits), the `install.sh` installer and published release artifacts.
+- **Venue credentials** for Alpaca, Interactive Brokers, Zerodha, Angel One,
+  Upstox, Dhan and Fyers. `stockwise venue login <VENUE>` reads them from
+  standard input and stores them only in the OS keyring. Report any way they
+  reach a file, a log, an error message, a URL or an MCP reply.
+- **The live-order boundary.** `order`, `tui`, `mcp` and `run` use the paper
+  ledger. `run --live` needs `--yes-live`, valid risk limits, a kill switch that
+  is off and Alpaca credentials in the keyring; in this version it then stops
+  without sending an order. Report anything that makes a command send an order
+  to a broker, or that gets a paper order past the risk limits.
+- **Local data.** `paper.db` (cash, orders and fills) and the market vault
+  (`catalog.db` and `.swv` files) are in the `stockwise` folder of your user data
+  directory; `statusbar` keeps a small quote cache in your user cache directory.
+  On Linux and macOS, StockWise creates these folders owner-only (0700) and these
+  files owner-only (0600), and tightens a readable file when it next opens it. It
+  does not change folders that already exist. On Windows, access follows the
+  permissions of your user profile.
+- **The MCP server.** `stockwise mcp` uses standard input and output.
+  `stockwise mcp --transport http` listens on `127.0.0.1` only and checks the
+  `Host` header, but uses plain HTTP and has no login: any program or user on the
+  same machine can connect, read paper positions and place paper orders.
+- **`stockwise connect <CLIENT>`**, which registers StockWise with an AI app. When
+  it edits an existing configuration file, it first copies it to a
+  `.stockwise.bak` file beside it. For some apps it runs `claude mcp add`, adds a
+  `SKILL.md`, or only prints the command to use.
+- **Text from venues.** Terminal control characters, except line breaks and tabs,
+  are removed before commands print it. Report any way around this, and any CSV
+  output that a spreadsheet would run as a formula.
+- The `install.sh` installer and the published release files.
 
 ## Good security hygiene for users
 
-- Never commit `config`, credentials, or exported portfolio data.
-- Keep broker secrets and notification tokens out of logs and shared files;
-  restrict permissions on local credential/configuration files.
-- Prefer paper trading (`sim`) and `trade --dry-run` before explicitly enabling
-  live **`trade`** orders. The daemon is paper-only and cannot place live orders.
-- Keep `serve` and `mcp --http` on loopback unless you have configured the API
-  token and a trusted, encrypted reverse proxy; see [docs/server.md](docs/server.md).
-- Use the local AI provider when portfolio data must remain on your machine;
-  see [docs/ai.md](docs/ai.md) before opting in to a cloud model.
+- Never commit `stockwise.toml` if it lists your holdings (`[[lots]]`), and never
+  commit `paper.db`.
+- Type or pipe credentials into `stockwise venue login`; do not put them in
+  `stockwise.toml` or on a command line. Delete any file you piped them from.
+- If an earlier version created your data folder, make it private once with
+  `chmod 700`. Until then other accounts may list its contents and read vault
+  files that StockWise has not opened since; `stockwise vault verify` opens every
+  file in the catalog.
+- Files written by `vault export --out` get your normal file permissions.
+- Use `--transport http` only on a machine whose users and programs you trust,
+  and do not forward the port to a network. Prefer the default `stdio`.
+- An AI app connected to the MCP server can read your paper positions and fills,
+  and may send them to its model provider.
+- Try a strategy with `backtest` and `run --paper` first, and set `[risk]` limits
+  in `stockwise.toml`.
 
 ## Supported versions
 
