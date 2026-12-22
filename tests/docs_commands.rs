@@ -12,6 +12,9 @@ fn subcommands(command: &[&str]) -> BTreeSet<String> {
     let out = Command::new(env!("CARGO_BIN_EXE_stockwise"))
         .args(command)
         .arg("--help")
+        // CI forces colour for the whole test run.
+        .env_remove("CLICOLOR_FORCE")
+        .env("NO_COLOR", "1")
         .output()
         .expect("run stockwise --help");
     let text = String::from_utf8(out.stdout).expect("help is UTF-8");
