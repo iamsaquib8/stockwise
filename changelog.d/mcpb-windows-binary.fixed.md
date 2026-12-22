@@ -1,0 +1,1 @@
+- The Windows Claude Desktop extension points at `stockwise.exe`, the binary it actually contains.

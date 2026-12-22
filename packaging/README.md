@@ -6,7 +6,7 @@ checksums are never edited by hand: `render.sh` fills them in from a release's
 
 | Channel | Source | How it is published |
 |---------|--------|---------------------|
-| Release archives | `.github/workflows/release.yml` | Automatic on every `v*` tag: binary, README, LICENSE, CHANGELOG and DISCLAIMER; also `aarch64-linux-android` for Termux |
+| Release archives | `.github/workflows/release.yml` | Automatic on every `v*` tag: binary, README, LICENSE, CHANGELOG, DISCLAIMER and `THIRD-PARTY-LICENSES.txt`, plus a CycloneDX SBOM per target (both from `notices.py`); also `aarch64-linux-android` for Termux |
 | `.deb` / `.rpm` | `linux/build-packages.sh`, `[package.metadata.deb]` and `[package.metadata.generate-rpm]` in `../Cargo.toml` | Automatic on every `v*` tag: `stockwise_{amd64,arm64}.deb` and `stockwise-{x86_64,aarch64}.rpm` |
 | Homebrew | `homebrew/stockwise.rb` | `homebrew` job pushes `Formula/stockwise.rb` to `iamsaquib8/homebrew-tap`, only when the `HOMEBREW_TAP_TOKEN` secret exists |
 | Scoop | `scoop/stockwise.json` | `packaging` job attaches the rendered manifest to the release (`scoop install <release URL>`); `checkver`/`autoupdate` also suit a bucket |
@@ -25,9 +25,12 @@ Placeholders: `@VERSION@` and `@SHA256_<TARGET>@` (the Rust target in upper case
 with `_` for `-`, e.g. `@SHA256_AARCH64_APPLE_DARWIN@`). Lines starting with
 `#:` are template notes and are dropped from the output.
 
+The templates install `THIRD-PARTY-LICENSES.txt`, so they need archives from
+0.9.0 or newer.
+
 ```bash
-gh release download v0.8.2 -R iamsaquib8/stockwise --pattern '*.sha256' --dir sums
-packaging/render.sh 0.8.2 sums dist
+gh release download v0.9.0 -R iamsaquib8/stockwise --pattern '*.sha256' --dir sums
+packaging/render.sh 0.9.0 sums dist
 ```
 
 Every tagged release also uploads the rendered set as the `packaging-manifests`
