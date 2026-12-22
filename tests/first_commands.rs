@@ -63,3 +63,18 @@ fn previews_carry_no_internal_labels() {
     assert!(!text.to_lowercase().contains("phase"), "{text}");
     std::fs::remove_dir_all(&home).unwrap();
 }
+
+#[test]
+fn a_dry_run_sell_of_nothing_held_says_it_would_short() {
+    let home = home("short");
+    let out = command(
+        &home,
+        &["order", "sell", "TSLA", "1", "--limit", "100", "--dry-run"],
+    )
+    .output()
+    .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{out:?}");
+    assert!(err.contains("would open a short position"), "{err}");
+    std::fs::remove_dir_all(&home).unwrap();
+}

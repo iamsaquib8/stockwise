@@ -3,6 +3,7 @@
 pub mod config;
 pub mod error;
 pub mod history;
+mod orders;
 mod output;
 mod quotes;
 mod record;
