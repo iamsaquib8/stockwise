@@ -26,6 +26,25 @@ The model follows the instrument. Percentages are of the order value.
 
 `order --dry-run` prints each charge. Real charges depend on your broker and can change.
 
+## Today's loss
+
+`max_daily_loss` is compared with the account's value now less its value when the UTC day began, in
+the order's currency. Fees count. Deposits do not.
+
+- A holding is measured from its last price before the day began, so an overnight gap belongs to the
+  new day. A position opened today is measured from what it cost.
+- Selling does not change the figure: only what the holding lost today counts.
+- A daily bar counts for the day it opened on.
+- Paper trading keeps the last price it saw of each holding in `paper.db`, for every program that
+  uses the file. It only sees prices when it places an order or runs a strategy.
+- If that price is older than the previous session (the weekday before, or the day before for
+  crypto), a rise or fall may have been missed. The loss then counts from the higher of that price
+  and today's first one (the lower for a short), and a gain on that holding is ignored. The day
+  after a holiday is treated this way too.
+- With no earlier price at all, as on the first day after an update, the cost takes its place. Live
+  orders work the same way, because a broker's balances do not say what a holding was worth at
+  midnight.
+
 ## Statistics
 
 - **Sharpe, Sortino**: from one return per timestamp, annualised as 252 periods a year for every

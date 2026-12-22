@@ -34,11 +34,14 @@ Every order passes a risk check.
 [risk]
 max_order_notional = "100000"     # largest value of one order
 max_position_weight_pct = "25"    # largest share of the account in one instrument
-max_daily_loss = "5000"           # stop adding risk after this loss in one UTC day
+max_daily_loss = "5000"           # stop adding risk after losing this much today (UTC)
 kill_switch_armed = false         # true stops new risk
 ```
 
 The values above are the defaults. A refused order says why, and `order` exits with code 1.
+
+The daily loss limit counts [today's result](methodology.md#todays-loss) only. A share that fell
+last month does not block a new order, and an old gain does not hide today's loss.
 
 The kill switch and the daily loss limit still let an order through if it only reduces a position.
 A `--dry-run` is refused while the kill switch is armed in the config file. In the desk, `!` arms
