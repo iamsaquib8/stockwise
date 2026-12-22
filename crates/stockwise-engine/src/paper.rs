@@ -500,8 +500,11 @@ impl PaperBackplane {
              ON CONFLICT(currency) DO UPDATE SET amount = excluded.amount",
             params![encoded_ccy, updated.amount.to_string()],
         )?;
+        // All of it, because another process may have traded since it was last loaded.
+        let (ledger, fill_seq) =
+            load_ledger_from_conn(&tx, utc_day_index(WallClock::new().now_ns()))?;
         tx.commit()?;
-        self.ledger.set_cash(updated);
+        (self.ledger, self.fill_seq) = (ledger, fill_seq);
         Ok(())
     }
 
@@ -519,16 +522,18 @@ impl PaperBackplane {
                 |r| r.get(0),
             )
             .optional()?;
-        if exists.is_some() {
-            return Ok(false);
+        let seeded = exists.is_none();
+        if seeded {
+            tx.execute(
+                "INSERT INTO cash (currency, amount) VALUES (?1, ?2)",
+                params![encoded_ccy, money.amount.to_string()],
+            )?;
         }
-        tx.execute(
-            "INSERT INTO cash (currency, amount) VALUES (?1, ?2)",
-            params![encoded_ccy, money.amount.to_string()],
-        )?;
+        let (ledger, fill_seq) =
+            load_ledger_from_conn(&tx, utc_day_index(WallClock::new().now_ns()))?;
         tx.commit()?;
-        self.ledger.set_cash(money);
-        Ok(true)
+        (self.ledger, self.fill_seq) = (ledger, fill_seq);
+        Ok(seeded)
     }
 
     /// Place, cancel or amend an order for a caller that has just fetched `reference_price`.
@@ -856,25 +861,10 @@ impl PaperBackplane {
             .collect())
     }
 
-    /// Return all persisted cash balances ordered deterministically by currency.
+    /// Return all cash balances ordered deterministically by currency. They are as old as
+    /// [`Self::positions`], so that the two always fit together.
     pub fn cash_balances(&self) -> Result<Vec<Money>, EngineError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT currency, amount FROM cash ORDER BY currency ASC")?;
-        let rows = stmt.query_map([], |row| {
-            let ccy: String = row.get(0)?;
-            let amt: String = row.get(1)?;
-            Ok((ccy, amt))
-        })?;
-        let mut out = Vec::new();
-        for item in rows {
-            let (ccy_raw, amt_raw) = item?;
-            out.push(Money::new(
-                decode_decimal(&amt_raw, "cash.amount")?,
-                decode_currency(&ccy_raw)?,
-            ));
-        }
-        Ok(out)
+        Ok(self.ledger.cash.values().copied().collect())
     }
 
     /// Return the most recent `limit` persisted fills (newest first).
@@ -1010,7 +1000,10 @@ impl PaperBackplane {
 
     fn reload_ledger_at(&mut self, now_ns: i64) -> Result<(), EngineError> {
         let today_day = utc_day_index(now_ns);
-        let (ledger, fill_seq) = load_ledger_from_conn(&self.conn, today_day)?;
+        // Cash and fills have to come from one snapshot, or a trade in between shows in only one.
+        let tx = self.conn.transaction()?;
+        let (ledger, fill_seq) = load_ledger_from_conn(&tx, today_day)?;
+        tx.commit()?;
         self.ledger = ledger;
         self.fill_seq = fill_seq;
         Ok(())

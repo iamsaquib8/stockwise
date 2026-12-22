@@ -677,3 +677,75 @@ fn a_day_order_that_is_over_does_not_block_a_real_exit() {
     // Two of the four exits sold. The next waiting order has to fit what is left.
     assert_eq!(paper.positions().unwrap()[0].net_qty(), dec!(8));
 }
+
+/// Cash plus the units held at 100, the price of every trade in the tests below.
+fn worth(paper: &PaperBackplane) -> Decimal {
+    let units: Decimal = paper.positions().unwrap().iter().map(|p| p.net_qty()).sum();
+    paper.cash_balances().unwrap()[0].amount + units * dec!(100)
+}
+
+#[test]
+fn a_ledger_opened_during_trades_is_consistent() {
+    let db = TempDb::new("snapshot");
+    let mut writer = db.open();
+    funded(&mut writer);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    assert_eq!(worth(&db.open()), dec!(100000));
+                }
+            });
+        }
+        // Stops the readers even when a trade panics.
+        struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let _stop = Stop(&done);
+        for i in 0..400 {
+            let buy = order(
+                "ALPACA:AAPL",
+                &format!("b{i}"),
+                Buy,
+                dec!(1),
+                OrderType::Market,
+                Ioc,
+            );
+            send(&mut writer, &buy, dec!(100));
+        }
+    });
+}
+
+#[test]
+fn cash_and_positions_fit_together_after_another_process_traded() {
+    let db = TempDb::new("two");
+    let (mut first, mut second) = (db.open(), db.open());
+    funded(&mut first);
+    let buy = |id| order("ALPACA:AAPL", id, Buy, dec!(5), OrderType::Market, Ioc);
+    assert!(
+        !second
+            .ensure_currency_cash(Money::zero(Currency::USD))
+            .unwrap()
+    );
+    assert_eq!(worth(&second), dec!(100000));
+
+    send(&mut first, &buy("one"), dec!(100));
+    assert_eq!(worth(&second), dec!(100000));
+    second.deposit(Money::new(dec!(1), Currency::USD)).unwrap();
+    assert_eq!(worth(&second), dec!(100001));
+    assert_eq!(second.positions().unwrap()[0].net_qty(), dec!(5));
+
+    send(&mut first, &buy("two"), dec!(100));
+    assert!(
+        second
+            .ensure_currency_cash(Money::zero(Currency::INR))
+            .unwrap()
+    );
+    let usd = second.ledger().cash_balance(Currency::USD).amount;
+    assert_eq!(usd, dec!(99001));
+    assert_eq!(second.positions().unwrap()[0].net_qty(), dec!(10));
+}
