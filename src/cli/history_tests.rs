@@ -342,6 +342,24 @@ async fn dividends_come_with_the_bars_and_follow_a_split() {
 }
 
 #[tokio::test]
+async fn minute_history_older_than_the_venue_costs_few_requests() {
+    let (venue, router) = stub().await;
+    let v = TempVault::new("old-minutes");
+    let ko: InstrumentId = "KO".parse().unwrap();
+    venue.lock().unwrap().dividends_from = Some(today() - 350);
+    let kind = SegmentKind::Bars1m;
+    sync(&router, &v.1, &ko, kind, days_ago(400), now_ns())
+        .await
+        .unwrap();
+    // Two for the dividends of the older year, then one or two a day for the last 29 days.
+    let asked = venue.lock().unwrap().requests.len();
+    assert!(asked < 40, "{asked} requests");
+    let saved = v.1.dividends(&ko, kind, i64::MIN, i64::MAX).unwrap();
+    let ago: Vec<i64> = saved.iter().map(|d| today() - d.ex_ns / DAY_NS).collect();
+    assert_eq!(ago, [350, 250, 150, 50]);
+}
+
+#[tokio::test]
 async fn a_vault_without_dividends_fetches_them_and_notices_an_old_split() {
     let (venue, router) = stub().await;
     let kind = SegmentKind::Bars1d;

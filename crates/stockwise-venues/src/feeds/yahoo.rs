@@ -281,8 +281,10 @@ pub fn parse_chart_bars_json(
 
 /// Dividends of a chart payload requested with `events=div`.
 ///
-/// Yahoo stamps one with the open of its ex-date and gives the amount in the units of the closes
-/// next to it: adjusted for every split since, and in pence for a London share quoted in pence.
+/// Yahoo stamps one with the open of its ex-date and gives the amount in the units of its closes:
+/// adjusted for every split and bonus since, and in pence for a London share quoted in pence.
+/// Closes from before a demerger are scaled down for it too, but most amounts are not, so those
+/// dividends count a few percent too high. No event tells of a demerger, so it stays that way.
 fn parse_dividends(result: &Value, instrument: &InstrumentId) -> Result<Vec<Dividend>, VenueError> {
     let Some(events) = result
         .pointer("/events/dividends")

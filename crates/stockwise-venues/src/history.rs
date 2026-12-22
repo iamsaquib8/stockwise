@@ -152,12 +152,22 @@ fn both(a: &[(i64, i64)], b: &[(i64, i64)]) -> Vec<(i64, i64)> {
         .collect()
 }
 
-/// One stretch to request: daily history fits a year in few requests, minutes do not.
-fn page_ns(kind: SegmentKind) -> i64 {
-    if kind == SegmentKind::Bars1m {
-        DAY_NS
+/// Venues with dividends serve minute bars for about this long.
+const RECENT_MINUTES_NS: i64 = 29 * DAY_NS;
+
+/// Last nanosecond of the stretch to request from `start` on. Daily history fits a year in few
+/// requests, minutes do not. Where only dividends are left to find, one request does for a year.
+fn page_end(feed: &dyn MarketFeed, id: &InstrumentId, kind: SegmentKind, start: i64) -> i64 {
+    let year = start.saturating_add(300 * DAY_NS - 1);
+    if kind != SegmentKind::Bars1m {
+        return year;
+    }
+    let recent = now_ns() - RECENT_MINUTES_NS;
+    // A day of slack: `recent` moves on during a download, and pages must not creep after it.
+    if recent - start > DAY_NS && feed.has_dividends(id) {
+        year.min(recent - 1)
     } else {
-        300 * DAY_NS
+        start.saturating_add(DAY_NS - 1)
     }
 }
 
@@ -265,7 +275,7 @@ pub async fn sync(
             gap_to
         };
         while start <= end {
-            let stop = start.saturating_add(page_ns(kind) - 1).min(end);
+            let stop = page_end(feed, id, kind, start).min(end);
             let (bars, dividends) = fetch_page(feed, id, kind, start, stop, report).await?;
             if rescaled(&saved, kind, &bars) {
                 let first = saved_bars.first().map_or(from, |b| b.open_ts_ns);
@@ -302,7 +312,7 @@ async fn redownload(
     let (mut bars, mut dividends) = (Vec::new(), Vec::new());
     let mut start = from;
     while start <= to {
-        let stop = start.saturating_add(page_ns(kind) - 1).min(to);
+        let stop = page_end(feed, id, kind, start).min(to);
         let (more, paid) = fetch_page(feed, id, kind, start, stop, report).await?;
         bars.extend(more);
         dividends.extend(paid);

@@ -577,7 +577,7 @@ fn limits_section(output: &BacktestOutput, run: &Run) -> String {
     )];
     if let Some(dividends) = &output.assessment.dividends {
         items.push(if dividends.counted {
-            "Prices are adjusted for splits, and dividends are added as cash on the ex-date, to the strategy and to buy and hold alike. They are not reinvested and no tax is taken off. In reality the cash comes days or weeks later. The index name says whether it counts dividends.".into()
+            "Prices are adjusted for splits, and dividends are added as cash on the ex-date, to the strategy and to buy and hold alike. They are not reinvested and no tax is taken off. In reality the cash comes days or weeks later. Dividends from before a demerger can count a few percent too high. The index name says whether it counts dividends; one that does reinvests them.".into()
         } else {
             "Prices are adjusted for splits but not for dividends. Dividends are left out of the strategy, of buy and hold and of the index alike, so holding is understated the most.".to_string()
         });
