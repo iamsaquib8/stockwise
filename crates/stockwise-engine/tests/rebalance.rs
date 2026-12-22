@@ -1,0 +1,490 @@
+//! Baskets held at target weights: timing, quantities, cash, and the same trades in paper trading.
+
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use stockwise_bus::SimulatedClock;
+use stockwise_engine::{
+    CostModel, FillTiming, PaperBackplane, PaperBroker, ReplayConfig, ReplayResult,
+    TomlStrategySpec, resolve_strategy_spec, run_cpcv, run_replay, step,
+};
+use stockwise_types::{
+    Bar, Currency, Fill, InstrumentId, MarketEvent, Money, Price, Qty, RiskLimits, Side,
+};
+
+use Side::{Buy, Sell};
+
+const DAY_NS: i64 = 86_400 * 1_000_000_000;
+
+// Trading days of 2025, counted from 1970-01-01.
+const JAN_30: i64 = 20_118;
+const JAN_31: i64 = 20_119;
+const FEB_3: i64 = 20_122;
+const FEB_4: i64 = 20_123;
+const FEB_5: i64 = 20_124;
+const FEB_6: i64 = 20_125;
+
+fn id(symbol: &str) -> InstrumentId {
+    symbol.parse().unwrap()
+}
+
+/// A daily bar as Yahoo sends it: from 14:30 UTC until just before 14:30 the next day.
+fn bar(symbol: &str, day: i64, open: Decimal, close: Decimal) -> MarketEvent {
+    let px = |v| Price::try_new(v).unwrap();
+    let open_ts_ns = day * DAY_NS + DAY_NS * 29 / 48;
+    MarketEvent::Bar(Bar {
+        instrument: id(symbol),
+        open_ts_ns,
+        close_ts_ns: open_ts_ns + DAY_NS - 1,
+        open: px(open),
+        high: px(open.max(close)),
+        low: px(open.min(close)),
+        close: px(close),
+        volume: dec!(1000),
+    })
+}
+
+/// One bar per symbol and day that opens and closes at the given price; 0 means no bar.
+fn table(symbols: &[&str], rows: &[(i64, &[i64])]) -> Vec<MarketEvent> {
+    let mut out = Vec::new();
+    for (day, prices) in rows {
+        for (symbol, price) in symbols.iter().zip(*prices).filter(|(_, p)| **p > 0) {
+            out.push(bar(
+                symbol,
+                *day,
+                Decimal::from(*price),
+                Decimal::from(*price),
+            ));
+        }
+    }
+    out
+}
+
+fn limits(weight: Decimal) -> RiskLimits {
+    RiskLimits {
+        max_order_notional: dec!(10_000_000),
+        max_position_weight_pct: weight,
+        max_daily_loss: dec!(10_000_000),
+        kill_switch_armed: false,
+    }
+}
+
+fn cfg(cash: Decimal, cost_model: CostModel) -> ReplayConfig {
+    ReplayConfig {
+        initial_cash: Money::new(cash, Currency::USD),
+        cost_model,
+        risk_limits: limits(dec!(100)),
+        allow_short: false,
+        fill_timing: FillTiming::NextOpen,
+    }
+}
+
+fn spec(symbols: &[&str], body: &str) -> TomlStrategySpec {
+    let ids: Vec<InstrumentId> = symbols.iter().map(|s| id(s)).collect();
+    toml::from_str::<TomlStrategySpec>(&format!("name = 'b'\nkind = 'rebalance'\n{body}"))
+        .unwrap()
+        .with_symbols(&ids)
+}
+
+fn run(spec: &TomlStrategySpec, events: &[MarketEvent], cfg: &ReplayConfig) -> ReplayResult {
+    let mut strategy = spec.clone().build().unwrap();
+    let result = run_replay(strategy.as_mut(), events, cfg).unwrap();
+    assert_eq!(
+        result.reject_reasons.len(),
+        0,
+        "{:?}",
+        result.reject_reasons
+    );
+    result
+}
+
+fn fills(result: &ReplayResult) -> Vec<(&str, i64, Side, Decimal)> {
+    let row = |f: &Fill| (f.ts_ns / DAY_NS, f.side, f.fill_qty.as_decimal());
+    let rows = result.fills.iter().map(|f| (f.instrument.symbol(), row(f)));
+    rows.map(|(s, (day, side, qty))| (s, day, side, qty))
+        .collect()
+}
+
+/// Cash after each fill.
+fn cash_path(start: Decimal, fills: &[Fill]) -> Vec<Decimal> {
+    let mut cash = start;
+    let mut out = Vec::new();
+    for f in fills {
+        cash -= f.side.sign() * f.notional(Decimal::ONE).unwrap() + f.fee.amount;
+        out.push(cash);
+    }
+    out
+}
+
+#[test]
+fn two_rebalances_match_the_numbers_worked_out_by_hand() {
+    let events = table(
+        &["AAA", "BBB"],
+        &[
+            (JAN_30, &[100, 50]),
+            (JAN_31, &[100, 50]),
+            (FEB_3, &[120, 40]),
+            (FEB_4, &[120, 41]),
+            (FEB_5, &[120, 41]),
+            (FEB_6, &[150, 41]),
+        ],
+    );
+    let spec = spec(
+        &["AAA", "BBB"],
+        "every = 'month'\n[weights]\nAAA = '50%'\nBBB = '30%'",
+    );
+    // 0.1% slippage and 0.1% fees.
+    let result = run(
+        &spec,
+        &events,
+        &cfg(dec!(10000), CostModel::crypto_bps(dec!(10))),
+    );
+    assert_eq!(
+        fills(&result),
+        [
+            // 30 January: 50% and 30% of 10,000 at 100 and 50.
+            ("AAA", JAN_31, Buy, dec!(50)),
+            ("BBB", JAN_31, Buy, dec!(60)),
+            // 3 February: equity 1,983.99 + 6,000 + 2,400 = 10,383.99, so 43 AAA are wanted.
+            ("AAA", FEB_4, Sell, dec!(7)),
+            // 4 February: equity 2,822.31 + 5,160 + 2,460 = 10,442.31, so 76 BBB are wanted.
+            ("BBB", FEB_5, Buy, dec!(16)),
+        ]
+    );
+    assert_eq!(
+        cash_path(dec!(10000), &result.fills),
+        // 5,005 and 3,003, then 839.16, then 656.656, each with 0.1% in fees, to the cent.
+        [dec!(4989.99), dec!(1983.99), dec!(2822.31), dec!(2164.994)]
+    );
+    assert_eq!(
+        result.final_equity,
+        dec!(2164.994) + dec!(6450) + dec!(3116)
+    );
+}
+
+#[test]
+fn drift_restores_the_weights_only_beyond_the_limit() {
+    let events = table(
+        &["AAA", "BBB"],
+        &[
+            (JAN_30, &[100, 100]),
+            // 52.4% is within 10 points of 50%.
+            (JAN_31, &[110, 100]),
+            // 8,000 of 13,000 is 61.5%.
+            (FEB_3, &[160, 100]),
+            (FEB_4, &[160, 100]),
+            (FEB_5, &[160, 100]),
+        ],
+    );
+    let spec = spec(
+        &["AAA", "BBB"],
+        "drift = '10%'\nweights = { AAA = '50%', BBB = '40%' }",
+    );
+    // Bought at the open of 31 January, 110 for AAA, so 500 less cash than at 100.
+    let result = run(&spec, &events, &cfg(dec!(10500), CostModel::none()));
+    assert_eq!(
+        fills(&result),
+        [
+            ("AAA", JAN_31, Buy, dec!(52)),
+            ("BBB", JAN_31, Buy, dec!(42)),
+            // Equity 580 + 8,320 + 4,200 = 13,100: 40 AAA and 52 BBB are wanted.
+            ("AAA", FEB_4, Sell, dec!(12)),
+            ("BBB", FEB_5, Buy, dec!(10)),
+        ]
+    );
+}
+
+/// The same events with the symbols of each day in the opposite order.
+fn reversed_within_days(events: &[MarketEvent]) -> Vec<MarketEvent> {
+    let days = events.chunk_by(|a, b| a.ts_ns() == b.ts_ns());
+    days.flat_map(|day| day.iter().rev().cloned()).collect()
+}
+
+fn assert_order_does_not_matter(spec: &TomlStrategySpec, events: &[MarketEvent], cash: Decimal) {
+    let cfg = cfg(cash, CostModel::us_zero());
+    let sorted = |events: &[MarketEvent]| {
+        let result = run(spec, events, &cfg);
+        let mut fills = result.fills;
+        fills.sort_by(|a, b| a.client_order_id.cmp(&b.client_order_id));
+        fills.iter_mut().for_each(|f| f.venue_order_id.clear());
+        (fills, result.final_equity)
+    };
+    assert_eq!(sorted(events), sorted(&reversed_within_days(events)));
+}
+
+#[test]
+fn missing_days_and_late_listings_wait_without_guessing() {
+    let symbols = ["AAA", "BBB", "CCC"];
+    let events = table(
+        &symbols,
+        &[
+            // CCC is not listed yet, so nothing is decided until the day after.
+            (JAN_30, &[100, 100, 0]),
+            (JAN_31, &[100, 100, 0]),
+            // BBB has no bar: its order waits, and so does the rebalance of February.
+            (FEB_3, &[100, 0, 100]),
+            (FEB_4, &[100, 100, 100]),
+            (FEB_5, &[100, 100, 100]),
+        ],
+    );
+    let spec = spec(&symbols, "every = 'month'");
+    let result = run(&spec, &events, &cfg(dec!(10000), CostModel::none()));
+    assert_eq!(
+        fills(&result),
+        [
+            ("AAA", FEB_3, Buy, dec!(33)),
+            ("BBB", FEB_4, Buy, dec!(33)),
+            // 33 would cost 3,300, but 95% of the 3,400 in cash is 3,230.
+            ("CCC", FEB_5, Buy, dec!(32)),
+        ]
+    );
+    assert_order_does_not_matter(&spec, &events, dec!(10000));
+}
+
+#[test]
+fn a_symbol_that_stopped_trading_does_not_hold_up_the_others() {
+    let events = table(
+        &["AAA", "BBB"],
+        &[
+            (JAN_30, &[100, 100]),
+            (JAN_31, &[100, 100]),
+            (FEB_3, &[100, 0]),
+            // Ten days after its last bar, BBB is no longer waited for.
+            (JAN_31 + 10, &[50, 0]),
+            (JAN_31 + 11, &[50, 0]),
+        ],
+    );
+    let spec = spec(&["AAA", "BBB"], "every = 'month'\nmin_trade = '1%'");
+    let result = run(&spec, &events, &cfg(dec!(10000), CostModel::none()));
+    // Both buys are cut to 95% of the cash. Equity is then 600 + 2,350 + 4,700 = 7,650, of which
+    // half is 76 AAA; the cash allows 11 of the 29 that are missing.
+    assert_eq!(
+        fills(&result),
+        [
+            ("AAA", JAN_31, Buy, dec!(47)),
+            ("BBB", JAN_31, Buy, dec!(47)),
+            ("AAA", JAN_31 + 11, Buy, dec!(11)),
+        ]
+    );
+}
+
+#[test]
+fn the_strongest_symbols_that_pass_the_filter_are_held() {
+    let symbols = ["AAA", "BBB", "CCC"];
+    let body = "every = 'month'\ntop = 1\nrank_by = 'return(1)'\nhold_if = ['close > 90']";
+    let bought = |last: &[i64]| {
+        let events = table(
+            &symbols,
+            &[
+                (JAN_30, &[100, 100, 40]),
+                (JAN_31, &[100, 100, 40]),
+                (FEB_3, last),
+                (FEB_4, last),
+            ],
+        );
+        let result = run(
+            &spec(&symbols, body),
+            &events,
+            &cfg(dec!(10000), CostModel::none()),
+        );
+        let names = result
+            .fills
+            .iter()
+            .map(|f| f.instrument.symbol().to_string());
+        names.collect::<Vec<_>>()
+    };
+    // CCC rose most, but closes below 90.
+    assert_eq!(bought(&[110, 120, 80]), ["BBB"]);
+    // A tie goes to the first symbol in the alphabet.
+    assert_eq!(bought(&[120, 120, 80]), ["AAA"]);
+    assert!(bought(&[80, 85, 80]).is_empty());
+}
+
+/// Five symbols on random walks, with holes and one late listing.
+fn market(days: i64) -> Vec<MarketEvent> {
+    let mut seed = 7_u64;
+    let mut next = |span: i64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) as i64 % (2 * span + 1) - span
+    };
+    let mut last = [10_000_i64, 4_000, 25_000, 8_000, 15_000];
+    let mut out = Vec::new();
+    for day in (JAN_30..JAN_30 + days).filter(|d| (d - 4).rem_euclid(7) < 5) {
+        for (symbol, price) in SYMBOLS.iter().zip(&mut last) {
+            let open = *price * (1_000 + next(10)) / 1_000;
+            *price = open * (1_000 + next(30)) / 1_000;
+            let missing = next(100) > 97 || (*symbol == "EEE" && day < JAN_30 + 100);
+            if !missing {
+                out.push(bar(
+                    symbol,
+                    day,
+                    Decimal::new(open, 2),
+                    Decimal::new(*price, 2),
+                ));
+            }
+        }
+    }
+    out
+}
+
+const SYMBOLS: [&str; 5] = ["AAA", "BBB", "CCC", "DDD", "EEE"];
+
+const BASKETS: [&str; 3] = [
+    "every = 'week'\ndrift = '2%'",
+    "every = 'month'\ntop = 2\nrank_by = 'return(20)'\nhold_if = ['close > sma(30)']",
+    "every = 'month'\nweights = { AAA = '40%', BBB = '30%', CCC = '20%', DDD = '5%', EEE = '5%' }",
+];
+
+#[test]
+fn baskets_never_overdraw_and_trade_the_same_in_paper_and_in_any_symbol_order() {
+    let events = market(700);
+    for body in BASKETS {
+        let spec = spec(&SYMBOLS, body);
+        let cost_model = CostModel::for_instrument(&id("AAA"));
+        let replayed = run(&spec, &events, &cfg(dec!(100000), cost_model));
+        assert!(replayed.fills.len() > 20, "{body}");
+        let cash = cash_path(dec!(100000), &replayed.fills);
+        assert!(cash.iter().all(|c| *c >= Decimal::ZERO), "{body}");
+        assert_order_does_not_matter(&spec, &events, dec!(100000));
+
+        let mut account = PaperBackplane::open_in_memory().unwrap();
+        account
+            .deposit(Money::new(dec!(100000), Currency::USD))
+            .unwrap();
+        account.set_allow_short(false);
+        let mut broker = PaperBroker::new(&mut account, limits(dec!(100)), Currency::USD);
+        let mut strategy = spec.build().unwrap();
+        let clock = SimulatedClock::new(0);
+        let mut seq = 0;
+        for event in &events {
+            clock.advance_to(event.ts_ns()).unwrap();
+            step(strategy.as_mut(), &mut broker, event, &clock, &mut seq).unwrap();
+        }
+        let mut paper = account.recent_fills(usize::MAX >> 1).unwrap();
+        paper.reverse();
+        let mut expected = replayed.fills;
+        for fill in paper.iter_mut().chain(&mut expected) {
+            fill.venue_order_id.clear();
+        }
+        assert_eq!(paper, expected, "{body}");
+        assert_eq!(
+            account.cash_balances().unwrap()[0].amount,
+            cash[cash.len() - 1]
+        );
+    }
+}
+
+#[test]
+fn cross_validation_tries_other_periods_and_windows() {
+    let events = market(700);
+    let cfg = cfg(dec!(100000), CostModel::us_zero());
+    let labels = |body: &str| -> Vec<String> {
+        let report = run_cpcv(&spec(&SYMBOLS, body), &events, &cfg).unwrap();
+        report.trials.into_iter().map(|t| t.params).collect()
+    };
+    assert_eq!(
+        labels("every = 'quarter'\ndrift = '4%'"),
+        [
+            "every=quarter drift=4%",
+            "every=week drift=4%",
+            "every=month drift=4%",
+            "every=year drift=4%",
+            "every=quarter drift=2%",
+            "every=quarter drift=6%",
+        ]
+    );
+    let ranked = labels(BASKETS[1]);
+    assert_eq!(ranked[0], "every=month top=2 sma(30) return(20)");
+    assert!(ranked.contains(&"every=month top=2 sma(30) return(10)".to_string()));
+    assert!(ranked.contains(&"every=month top=2 sma(45) return(30)".to_string()));
+}
+
+#[test]
+fn files_that_cannot_work_are_refused_before_the_run() {
+    let abc = ["AAA", "BBB", "CCC"];
+    let error = |symbols: &[&str], body: &str| {
+        let spec = spec(symbols, body);
+        spec.build().err().expect(body).to_string()
+    };
+    for (body, needle) in [
+        ("", "needs every = \"month\""),
+        (
+            "every = 'month'\nweights = { AAA = '60%', BBB = '30%', CCC = '20%' }",
+            "add up to 110%",
+        ),
+        (
+            "every = 'month'\nweights = { AAA = '60%' }",
+            "names AAA, but the run has AAA, BBB, CCC",
+        ),
+        (
+            "every = 'month'\nweights = { AAA = '60%', aaa = '1%' }",
+            "two weights",
+        ),
+        (
+            "every = 'month'\nweights = { AAA = '60' }",
+            "must be a percentage",
+        ),
+        ("every = 'month'\nweights = 'best'", "is not known"),
+        (
+            "every = 'month'\ntop = 4\nrank_by = 'return(5)'",
+            "from 1 to the number of symbols",
+        ),
+        ("every = 'month'\ntop = 2", "belong together"),
+        ("every = 'month'\nrank_by = 'return(5)'", "belong together"),
+        ("drift = '5%'\nhold_if = ['close > 1']", "need every"),
+        (
+            "every = 'month'\nhold_if = ['close >']",
+            "hold_if item 1 \"close >\", character 8",
+        ),
+        (
+            "every = 'month'\ntop = 1\nrank_by = 'sma(5) > 1'",
+            "rank_by \"sma(5) > 1\", character 8",
+        ),
+        (
+            "every = 'month'\ntop = 1\nrank_by = '5'",
+            "the same for every symbol",
+        ),
+        ("every = 'month'\nsize = '10%'", "`size` can't be used"),
+        (
+            "every = 'month'\ntrailing_stop_pct = '10'",
+            "`trailing_stop_pct` can't be used",
+        ),
+    ] {
+        let message = error(&abc, body);
+        assert!(message.contains(needle), "{body}: {message}");
+    }
+    assert!(error(&[], "every = 'month'").contains("has to know its symbols"));
+    assert!(error(&["AAA", "TCS.NS"], "every = 'month'").contains("same currency"));
+    let other = "name = 'x'\nkind = 'sma_cross'\norder_qty = '1'\nevery = 'month'";
+    let other: TomlStrategySpec = toml::from_str(other).unwrap();
+    let message = other.build().err().unwrap().to_string();
+    assert!(message.contains("`every` needs kind"), "{message}");
+
+    // A third of the account is above a limit of 25%, and so is one of two chosen symbols.
+    let equal = spec(&abc, "every = 'month'");
+    let message = equal
+        .check_limits(&limits(dec!(25)))
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("AAA is 33.33%"), "{message}");
+    assert!(equal.check_limits(&limits(dec!(34))).is_ok());
+    let top = spec(&abc, "every = 'month'\ntop = 2\nrank_by = 'return(5)'");
+    assert!(top.check_limits(&limits(dec!(49))).is_err());
+    assert!(equal.with_size("10%").is_err());
+}
+
+#[test]
+fn the_example_baskets_load_and_pass_the_default_limits() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/strategies");
+    let events = market(700);
+    let ids = SYMBOLS.map(id);
+    for name in ["quarterly_basket", "momentum_basket"] {
+        let path = dir.join(format!("{name}.toml"));
+        let spec = resolve_strategy_spec(path.to_str().unwrap(), Qty::new(Decimal::ONE))
+            .unwrap()
+            .with_symbols(&ids);
+        spec.check_limits(&limits(dec!(25))).unwrap();
+        let mut cfg = cfg(dec!(100000), CostModel::us_zero());
+        cfg.risk_limits = limits(dec!(25));
+        assert!(!run(&spec, &events, &cfg).fills.is_empty(), "{name}");
+    }
+}

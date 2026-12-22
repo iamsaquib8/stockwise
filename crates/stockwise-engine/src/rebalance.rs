@@ -1,0 +1,676 @@
+//! A basket of symbols held at target weights (`kind = "rebalance"`).
+//!
+//! A day counts as finished when every symbol that traded in the last [`LIVE_DAYS`] days has
+//! finished its first bar of that day. Everything is decided at that moment, once a day, so the
+//! order in which symbols arrive does not matter and no decision uses an unfinished bar. A
+//! rebalance is due on the first finished day of a new period.
+//!
+//! Sells go out first and fill at the next open. Buys follow on the next finished day, sized from
+//! the cash that is there by then.
+
+use crate::error::EngineError;
+use crate::fill::first_price_ts_ns;
+use crate::rules::{self, RuleText, Screen};
+use crate::sim::utc_day_index;
+use crate::sizing::{CASH_RESERVE_PCT, parse_pct, round_down};
+use crate::strategies::{market_submit, next_order_id};
+use crate::strategy::{Strategy, StrategyContext};
+use crate::toml_strategy::TomlStrategySpec;
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+use stockwise_bus::EventEnvelope;
+use stockwise_types::{
+    Currency, ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, Price, Qty, Side,
+};
+
+/// Orders below this percent of the account are left out unless the file says otherwise.
+const DEFAULT_MIN_TRADE_PCT: Decimal = dec!(0.5);
+
+/// A symbol without a bar for more than this many days is not waited for and gets no order.
+const LIVE_DAYS: i64 = 7;
+
+/// How often a basket is rebalanced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Every {
+    /// In every week, starting on Monday.
+    Week,
+    /// In every calendar month.
+    Month,
+    /// In every calendar quarter.
+    Quarter,
+    /// In every calendar year.
+    Year,
+}
+
+impl Every {
+    const ALL: [Self; 4] = [Self::Week, Self::Month, Self::Quarter, Self::Year];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Week => "week",
+            Self::Month => "month",
+            Self::Quarter => "quarter",
+            Self::Year => "year",
+        }
+    }
+
+    /// Number of the period that `day`, counted from 1970-01-01, falls in.
+    fn period(self, day: i64) -> i64 {
+        let (year, month) = year_month(day);
+        match self {
+            // 1970-01-05 was a Monday.
+            Self::Week => (day - 4).div_euclid(7),
+            Self::Month => year * 12 + month - 1,
+            Self::Quarter => year * 4 + (month - 1) / 3,
+            Self::Year => year,
+        }
+    }
+}
+
+/// Civil year and month of a day counted from 1970-01-01. Years are taken to start in March, so
+/// that the leap day comes last.
+fn year_month(day: i64) -> (i64, i64) {
+    let days = day + 719_468;
+    let (era, d) = (days.div_euclid(146_097), days.rem_euclid(146_097));
+    let year = (d - d / 1_460 + d / 36_524 - d / 146_096) / 365;
+    let day_of_year = d - (365 * year + year / 4 - year / 100);
+    let month = (5 * day_of_year + 2) / 153;
+    if month < 10 {
+        (era * 400 + year, month + 3)
+    } else {
+        (era * 400 + year + 1, month - 9)
+    }
+}
+
+/// The date a bar or quote trades on. Some feeds stamp Indian daily bars at midnight in India,
+/// which is still the day before in UTC.
+fn trading_day(event: &MarketEvent) -> i64 {
+    const INDIA_OFFSET_NS: i64 = 19_800 * 1_000_000_000;
+    let offset = if event.instrument().is_indian_market() {
+        INDIA_OFFSET_NS
+    } else {
+        0
+    };
+    utc_day_index(first_price_ts_ns(event).saturating_add(offset))
+}
+
+/// `weights` of a strategy file.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(
+    untagged,
+    expecting = "weights must be \"equal\" or a table of percentages such as AAPL = \"40%\"; put \
+                 quotes around a symbol with a dot or a colon, as in \"RELIANCE.NS\" = \"40%\""
+)]
+pub enum Weights {
+    /// `"equal"`.
+    Word(String),
+    /// A percentage for each symbol.
+    Table(BTreeMap<String, String>),
+}
+
+/// Checked settings of a basket. All numbers are percentages.
+#[derive(Debug, Clone)]
+pub(crate) struct Plan {
+    every: Option<Every>,
+    drift: Option<Decimal>,
+    min_trade: Decimal,
+    /// The weight each symbol gets when it is held.
+    weights: BTreeMap<InstrumentId, Decimal>,
+    top: Option<usize>,
+}
+
+impl Plan {
+    /// Fail when a target is above the position limit `max`, in percent.
+    pub(crate) fn check_weight(&self, max: Decimal) -> Result<(), EngineError> {
+        // The first symbol among equals.
+        let largest = self.weights.iter().rev().max_by_key(|(_, w)| **w);
+        match largest {
+            Some((instrument, weight)) if *weight > max => invalid(format!(
+                "the target weight of {instrument} is {}%, above max_position_weight_pct = {max} \
+                 in the risk limits, so its orders would be refused; use more symbols or smaller \
+                 weights, or raise the limit",
+                weight.round_dp(2).normalize()
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn invalid<T>(message: String) -> Result<T, EngineError> {
+    Err(EngineError::InvalidStrategySpec(message))
+}
+
+fn names<'a>(symbols: impl Iterator<Item = &'a InstrumentId>) -> String {
+    let names: Vec<&str> = symbols.map(InstrumentId::symbol).collect();
+    names.join(", ")
+}
+
+/// The parts of a strategy file that only `rebalance` uses.
+impl TomlStrategySpec {
+    /// The first field in the file that only `rebalance` understands.
+    pub(crate) fn rebalance_field(&self) -> Option<&'static str> {
+        let fields = [
+            ("every", self.every.is_some()),
+            ("drift", self.drift.is_some()),
+            ("weights", self.weights.is_some()),
+            ("hold_if", self.hold_if.is_some()),
+            ("top", self.top.is_some()),
+            ("rank_by", self.rank_by.is_some()),
+            ("min_trade", self.min_trade.is_some()),
+        ];
+        fields.iter().find(|(_, set)| *set).map(|(name, _)| *name)
+    }
+
+    /// Fail on fields that `rebalance` would ignore.
+    pub(crate) fn check_rebalance_fields(&self) -> Result<(), EngineError> {
+        let unused = [
+            ("order_qty", self.order_qty.is_some()),
+            ("size", self.size.is_some()),
+            ("risk_per_trade", self.risk_per_trade.is_some()),
+            ("entry", self.entry.is_some()),
+            ("exit", self.exit.is_some()),
+            ("filter", self.filter.is_some()),
+            ("fast", self.fast.is_some()),
+            ("slow", self.slow.is_some()),
+            ("period", self.period.is_some()),
+            ("oversold", self.oversold.is_some()),
+            ("overbought", self.overbought.is_some()),
+            ("lookback", self.lookback.is_some()),
+            ("trailing_stop_pct", self.trailing_stop_pct.is_some()),
+            ("atr_stop_mult", self.atr_stop_mult.is_some()),
+            ("atr_period", self.atr_period.is_some()),
+        ];
+        match unused.iter().find(|(_, set)| *set) {
+            Some((name, _)) => invalid(format!(
+                "`{name}` can't be used with kind = \"rebalance\"; it uses weights, every, drift, \
+                 hold_if, top, rank_by and min_trade"
+            )),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn rebalance_plan(&self) -> Result<Plan, EngineError> {
+        let pct = |field: &str, raw: &str| {
+            parse_pct(field, raw).map_err(EngineError::InvalidStrategySpec)
+        };
+        let drift = self.drift.as_deref().map(|raw| pct("drift", raw));
+        let min_trade = self.min_trade.as_deref().map(|raw| pct("min_trade", raw));
+
+        let screened = self.hold_if.is_some() || self.top.is_some() || self.rank_by.is_some();
+        match self.every {
+            None if self.drift.is_none() => {
+                return invalid(
+                    "kind = \"rebalance\" needs every = \"month\" (or week, quarter, year), \
+                     drift = \"5%\", or both"
+                        .into(),
+                );
+            }
+            None if screened => {
+                return invalid(
+                    "hold_if, top and rank_by are judged once in each period, so they need every \
+                     = \"month\" (or week, quarter, year)"
+                        .into(),
+                );
+            }
+            _ => {}
+        }
+
+        let given: BTreeSet<InstrumentId> = self.symbols.iter().cloned().collect();
+        let weights = match &self.weights {
+            Some(Weights::Table(table)) => {
+                if self.top.is_some() {
+                    return invalid(
+                        "top gives every chosen symbol the same weight; leave out [weights]".into(),
+                    );
+                }
+                let mut weights = BTreeMap::new();
+                for (symbol, raw) in table {
+                    let instrument: InstrumentId = symbol.parse()?;
+                    let weight = pct(&format!("the weight of {symbol}"), raw)?;
+                    if weights.insert(instrument, weight).is_some() {
+                        return invalid(format!("{symbol} has two weights"));
+                    }
+                }
+                let sum: Decimal = weights.values().sum();
+                if sum > Decimal::ONE_HUNDRED {
+                    return invalid(format!(
+                        "the weights add up to {}%; use at most 100%, and the rest stays in cash",
+                        sum.normalize()
+                    ));
+                }
+                if weights.is_empty() {
+                    return invalid("[weights] needs at least one symbol".into());
+                }
+                let same = given.iter().eq(weights.keys());
+                if !given.is_empty() && !same {
+                    return invalid(format!(
+                        "[weights] names {}, but the run has {}; use the same symbols in both",
+                        names(weights.keys()),
+                        names(given.iter())
+                    ));
+                }
+                weights
+            }
+            Some(Weights::Word(word)) if word != "equal" => {
+                return invalid(format!(
+                    "weights = {word:?} is not known; use \"equal\" or a [weights] table"
+                ));
+            }
+            _ => {
+                if given.is_empty() {
+                    return invalid(
+                        "an equal-weight basket has to know its symbols, and this command does \
+                         not name them to the strategy; use a [weights] table or `backtest`"
+                            .into(),
+                    );
+                }
+                let held = self.top.unwrap_or(given.len());
+                if held == 0 || held > given.len() {
+                    return invalid(format!(
+                        "top must be from 1 to the number of symbols in the run, {}, got {held}",
+                        given.len()
+                    ));
+                }
+                let each = Decimal::ONE_HUNDRED / Decimal::from(held);
+                given.into_iter().map(|symbol| (symbol, each)).collect()
+            }
+        };
+        if self.top.is_some() != self.rank_by.is_some() {
+            return invalid(
+                "top and rank_by belong together, such as top = 5 and rank_by = \"return(126)\""
+                    .into(),
+            );
+        }
+        let currencies: BTreeSet<Currency> = weights
+            .keys()
+            .map(|i| i.infer_currency(Currency::USD))
+            .collect();
+        if currencies.len() > 1 {
+            return invalid("all symbols of a basket must trade in the same currency".into());
+        }
+        Ok(Plan {
+            every: self.every,
+            drift: drift.transpose()?,
+            min_trade: min_trade.transpose()?.unwrap_or(DEFAULT_MIN_TRADE_PCT),
+            weights,
+            top: self.top,
+        })
+    }
+
+    pub(crate) fn rebalance_label(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(every) = self.every {
+            parts.push(format!("every={}", every.label()));
+        }
+        if let Some(drift) = &self.drift {
+            parts.push(format!("drift={}", drift.trim()));
+        }
+        if let Some(top) = self.top {
+            parts.push(format!("top={top}"));
+        }
+        let text = self.rule_text();
+        if text != RuleText::default() {
+            parts.push(rules::label(&text).unwrap_or_else(|e| e.to_string()));
+        }
+        parts.join(" ")
+    }
+}
+
+/// Specs around `spec`: the other periods, the drift at 0.5x and 1.5x, and other windows in
+/// `hold_if` and `rank_by`.
+pub(crate) fn neighbours(spec: &TomlStrategySpec) -> Vec<TomlStrategySpec> {
+    let mut out = Vec::new();
+    if spec.every.is_some() {
+        out.extend(Every::ALL.map(|every| TomlStrategySpec {
+            every: Some(every),
+            ..spec.clone()
+        }));
+    }
+    if let Some(Ok(drift)) = spec.drift.as_deref().map(|raw| parse_pct("drift", raw)) {
+        out.extend([dec!(0.5), dec!(1.5)].map(|factor| TomlStrategySpec {
+            drift: Some(format!("{}%", (drift * factor).normalize())),
+            ..spec.clone()
+        }));
+    }
+    for text in rules::neighbours(&spec.rule_text()).unwrap_or_default() {
+        out.push(TomlStrategySpec {
+            hold_if: spec.hold_if.as_ref().map(|_| text.hold_if),
+            rank_by: text.rank_by,
+            ..spec.clone()
+        });
+    }
+    out
+}
+
+/// An order that has not been answered yet.
+struct Pending {
+    client_order_id: String,
+    /// What a buy is expected to cost; zero for a sell.
+    cost: Decimal,
+}
+
+/// Holds a basket at its target weights.
+///
+/// Weights are shares of the account: cash plus open positions at their last closes. The weight of
+/// a symbol that is not held (no price yet, `hold_if` fails, not among the `top`) stays in cash.
+pub struct RebalanceStrategy {
+    name: String,
+    plan: Plan,
+    screen: Screen,
+    seq: u64,
+    /// The day of the latest event.
+    day: Option<i64>,
+    /// Symbols this day has to wait for. Only they can be traded on it.
+    live: BTreeSet<InstrumentId>,
+    /// Symbols of `live` without a finished bar on this day.
+    awaited: BTreeSet<InstrumentId>,
+    last_day: BTreeMap<InstrumentId, i64>,
+    closes: BTreeMap<InstrumentId, Price>,
+    period: Option<i64>,
+    /// Weights from the last rebalance, for every symbol. Empty before the first one.
+    targets: BTreeMap<InstrumentId, Decimal>,
+    /// Sells went out, and the buys that they pay for did not.
+    owes_buys: bool,
+    pending: BTreeMap<InstrumentId, Pending>,
+    warnings: BTreeMap<InstrumentId, String>,
+}
+
+impl RebalanceStrategy {
+    pub(crate) fn new(
+        name: impl Into<String>,
+        plan: Plan,
+        text: &RuleText,
+    ) -> Result<Self, EngineError> {
+        Ok(Self {
+            name: name.into(),
+            plan,
+            screen: Screen::new(text)?,
+            seq: 0,
+            day: None,
+            live: BTreeSet::new(),
+            awaited: BTreeSet::new(),
+            last_day: BTreeMap::new(),
+            closes: BTreeMap::new(),
+            period: None,
+            targets: BTreeMap::new(),
+            owes_buys: false,
+            pending: BTreeMap::new(),
+            warnings: BTreeMap::new(),
+        })
+    }
+
+    fn start_day(&mut self, day: i64) {
+        self.day = Some(day);
+        self.live = self
+            .last_day
+            .iter()
+            .filter(|(_, last)| day - **last <= LIVE_DAYS)
+            .map(|(instrument, _)| instrument.clone())
+            .collect();
+        if self.live.is_empty() {
+            self.live = self.plan.weights.keys().cloned().collect();
+        }
+        self.awaited.clone_from(&self.live);
+    }
+
+    /// Weight of every symbol until the next rebalance.
+    fn choose(&self) -> BTreeMap<InstrumentId, Decimal> {
+        let mut targets = self.plan.weights.clone();
+        for (instrument, weight) in &mut targets {
+            // Without conditions a symbol keeps its target before it is listed, so that the drift
+            // rule buys it as soon as it trades.
+            let held = !self.screen.has_conditions()
+                || (self.live.contains(instrument) && self.screen.passes(instrument));
+            if self.plan.top.is_some() || !held {
+                *weight = Decimal::ZERO;
+            }
+        }
+        if let Some(top) = self.plan.top {
+            let mut ranked: Vec<(f64, &InstrumentId)> = self
+                .live
+                .iter()
+                .filter(|i| self.screen.passes(i))
+                .filter_map(|i| Some((self.screen.rank(i)?, i)))
+                .collect();
+            ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+            for (_, instrument) in ranked.into_iter().take(top) {
+                targets.insert(instrument.clone(), self.plan.weights[instrument]);
+            }
+        }
+        targets
+    }
+
+    /// Decide what to do at the end of `day`.
+    fn finish_day(&mut self, day: i64, ctx: &StrategyContext<'_>) -> Vec<OrderIntent> {
+        let Some(currency) = self.plan.weights.keys().next().map(|i| ctx.currency_of(i)) else {
+            return Vec::new();
+        };
+        // Symbols outside the basket belong to the account too.
+        let mut marks = self.closes.clone();
+        for instrument in ctx.ledger.positions.keys() {
+            if let Some(price) = ctx.last_price(instrument) {
+                marks.entry(instrument.clone()).or_insert(price);
+            }
+        }
+        // An unknown equity leaves the rebalance due, so the next day tries again.
+        let equity = match ctx.ledger.equity(currency, &marks) {
+            Ok(equity) if equity > Decimal::ZERO => equity,
+            _ => return Vec::new(),
+        };
+
+        let period = self.plan.every.map(|every| every.period(day));
+        if self.targets.is_empty() || period != self.period {
+            self.targets = self.choose();
+            self.period = period;
+        } else if self.owes_buys {
+            return self.buys(ctx, currency, equity);
+        } else if !self.drifted(ctx, equity) {
+            return Vec::new();
+        }
+
+        let sells = self.sells(ctx, equity);
+        if sells.is_empty() {
+            return self.buys(ctx, currency, equity);
+        }
+        self.owes_buys = true;
+        sells
+    }
+
+    /// Symbols that can be traded now, with their close, holding and target weight.
+    fn tradable(
+        &self,
+        ctx: &StrategyContext<'_>,
+    ) -> Vec<(InstrumentId, Decimal, Decimal, Decimal)> {
+        self.live
+            .iter()
+            .filter(|i| !self.pending.contains_key(i))
+            .filter_map(|i| {
+                let close = self.closes.get(i)?.as_decimal();
+                let held = ctx
+                    .ledger
+                    .position(i)
+                    .map_or(Decimal::ZERO, |p| p.net_qty());
+                let target = self.targets.get(i).copied()?;
+                (close > Decimal::ZERO).then(|| (i.clone(), close, held, target))
+            })
+            .collect()
+    }
+
+    fn drifted(&self, ctx: &StrategyContext<'_>, equity: Decimal) -> bool {
+        let Some(limit) = self.plan.drift else {
+            return false;
+        };
+        self.tradable(ctx).iter().any(|(_, close, held, target)| {
+            let weight = held * close / equity * Decimal::ONE_HUNDRED;
+            (weight - target).abs() > limit
+        })
+    }
+
+    fn worth_it(&self, qty: Decimal, close: Decimal, equity: Decimal) -> bool {
+        qty > Decimal::ZERO && qty * close * Decimal::ONE_HUNDRED >= self.plan.min_trade * equity
+    }
+
+    fn sells(&mut self, ctx: &StrategyContext<'_>, equity: Decimal) -> Vec<OrderIntent> {
+        let mut out = Vec::new();
+        for (instrument, close, held, target) in self.tradable(ctx) {
+            let goal = goal(&instrument, close, target, equity);
+            let qty = held - goal;
+            if self.worth_it(qty, close, equity) {
+                out.push(self.order(instrument, Side::Sell, qty, Decimal::ZERO));
+            }
+        }
+        out
+    }
+
+    /// Buy up to the targets with the cash that is there. When it is not enough for all, every buy
+    /// shrinks by the same factor.
+    fn buys(
+        &mut self,
+        ctx: &StrategyContext<'_>,
+        currency: Currency,
+        equity: Decimal,
+    ) -> Vec<OrderIntent> {
+        self.owes_buys = false;
+        let mut wanted = Vec::new();
+        for (instrument, close, held, target) in self.tradable(ctx) {
+            let goal = goal(&instrument, close, target, equity);
+            if goal.is_zero() && target > Decimal::ZERO {
+                self.warnings.entry(instrument.clone()).or_insert_with(|| {
+                    format!(
+                        "{instrument}: {}% of the account was not enough for one share at {close}",
+                        target.round_dp(2).normalize()
+                    )
+                });
+            }
+            if self.worth_it(goal - held, close, equity) {
+                wanted.push((instrument, close, goal - held));
+            }
+        }
+        let promised: Decimal = self.pending.values().map(|p| p.cost).sum();
+        let spendable = (ctx.ledger.cash_balance(currency).amount - promised)
+            * (Decimal::ONE - CASH_RESERVE_PCT / Decimal::ONE_HUNDRED);
+        let cost: Decimal = wanted.iter().map(|(_, close, qty)| close * qty).sum();
+        let mut out = Vec::new();
+        for (instrument, close, mut qty) in wanted {
+            if cost > spendable {
+                qty = round_down(&instrument, qty * spendable.max(Decimal::ZERO) / cost);
+            }
+            if self.worth_it(qty, close, equity) {
+                out.push(self.order(instrument, Side::Buy, qty, qty * close));
+            }
+        }
+        out
+    }
+
+    fn order(
+        &mut self,
+        instrument: InstrumentId,
+        side: Side,
+        qty: Decimal,
+        cost: Decimal,
+    ) -> OrderIntent {
+        let id = next_order_id(&self.name, &mut self.seq);
+        let pending = Pending {
+            client_order_id: id.clone(),
+            cost,
+        };
+        self.pending.insert(instrument.clone(), pending);
+        market_submit(id, instrument, side, Qty::new(qty))
+    }
+}
+
+/// Quantity that makes up `target` percent of `equity`, rounded down.
+fn goal(instrument: &InstrumentId, close: Decimal, target: Decimal, equity: Decimal) -> Decimal {
+    round_down(instrument, equity * target / Decimal::ONE_HUNDRED / close)
+}
+
+impl Strategy for RebalanceStrategy {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn on_event(
+        &mut self,
+        env: &EventEnvelope<MarketEvent>,
+        ctx: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        let event = &env.payload;
+        let instrument = event.instrument();
+        if !self.plan.weights.contains_key(instrument) || !self.screen.update(event) {
+            return Vec::new();
+        }
+        let day = trading_day(event);
+        if self.day.is_none_or(|current| day > current) {
+            self.start_day(day);
+        }
+        self.last_day.insert(instrument.clone(), day);
+        // A symbol that just appeared, or came back, takes part from its next day on. Until then
+        // nothing may depend on whether its bar arrived before or after the others.
+        if !self.live.contains(instrument) {
+            return Vec::new();
+        }
+        if let Some(close) = ctx.last_price(instrument) {
+            self.closes.insert(instrument.clone(), close);
+        }
+        if self.awaited.remove(instrument) && self.awaited.is_empty() {
+            return self.finish_day(day, ctx);
+        }
+        Vec::new()
+    }
+
+    fn on_execution(&mut self, env: &EventEnvelope<ExecutionEvent>, _ctx: &StrategyContext<'_>) {
+        let answered = match &env.payload {
+            ExecutionEvent::Accepted { .. } => return,
+            ExecutionEvent::Filled(fill) => &fill.client_order_id,
+            ExecutionEvent::Cancelled { client_order_id }
+            | ExecutionEvent::Rejected {
+                client_order_id, ..
+            } => client_order_id,
+        };
+        self.pending
+            .retain(|_, order| order.client_order_id != *answered);
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        let mut all: Vec<String> = self.warnings.values().cloned().collect();
+        if self.targets.is_empty() {
+            all.push(
+                "nothing was decided: there was no day on which all symbols of the basket traded"
+                    .into(),
+            );
+        }
+        all
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn periods_follow_the_calendar() {
+        // 2023-12-31 (a Sunday), 2024-01-01, 02-29, 03-01, 04-01 and 12-31.
+        let days = [19_722, 19_723, 19_782, 19_783, 19_814, 20_088];
+        let dates = days.map(year_month);
+        assert_eq!(
+            dates,
+            [
+                (2023, 12),
+                (2024, 1),
+                (2024, 2),
+                (2024, 3),
+                (2024, 4),
+                (2024, 12)
+            ]
+        );
+        assert_eq!(year_month(-1), (1969, 12));
+        let periods = |every: Every| days.map(|d| every.period(d) - every.period(days[1]));
+        assert_eq!(periods(Every::Month), [-1, 0, 1, 2, 3, 11]);
+        assert_eq!(periods(Every::Quarter), [-1, 0, 0, 0, 1, 3]);
+        assert_eq!(periods(Every::Year), [-1, 0, 0, 0, 0, 0]);
+        assert_eq!(periods(Every::Week), [-1, 0, 8, 8, 13, 52]);
+    }
+}
