@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use reqwest::Client;
 use rust_decimal::Decimal;
 use serde_json::Value;
-use stockwise_types::{Bar, InstrumentId, Qty, SessionState, Tick};
+use stockwise_types::{Bar, InstrumentId, Price, Qty, SessionState, Tick};
 
 /// Default Yahoo Finance public chart API base URL.
 pub const DEFAULT_BASE_URL: &str = "https://query1.finance.yahoo.com";
@@ -118,6 +118,19 @@ pub fn parse_chart_quote_json(body: &str, instrument: &InstrumentId) -> Result<T
     tick.validate_l1()
         .map_err(|e| VenueError::Parse(format!("yahoo quote invariant: {e}")))?;
     Ok(tick)
+}
+
+/// Previous session's close from a `range=1d` chart payload. Over a longer range
+/// `chartPreviousClose` is the close before the range, so only pass one-day bodies.
+#[must_use]
+pub fn parse_chart_prev_close_json(body: &str) -> Option<Price> {
+    let result = chart_result(body).ok()?;
+    let meta = result.get("meta")?;
+    ["previousClose", "chartPreviousClose"]
+        .iter()
+        .filter_map(|key| meta.get(key).filter(|v| !v.is_null()))
+        .find_map(|v| parse_price_value(v, "previousClose").ok())
+        .filter(|p| p.as_decimal() > Decimal::ZERO)
 }
 
 /// Parse a Yahoo `/v8/finance/chart/{sym}` JSON payload into ascending OHLCV [`Bar`]s,
@@ -249,6 +262,13 @@ impl MarketFeed for YahooFeed {
     }
 
     async fn fetch_quote(&self, instrument: &InstrumentId) -> Result<Tick, VenueError> {
+        Ok(self.fetch_quote_with_prev_close(instrument).await?.0)
+    }
+
+    async fn fetch_quote_with_prev_close(
+        &self,
+        instrument: &InstrumentId,
+    ) -> Result<(Tick, Option<Price>), VenueError> {
         let sym = encode_yahoo_path_symbol(&normalize_symbol(instrument));
         let resp = self
             .client
@@ -258,7 +278,8 @@ impl MarketFeed for YahooFeed {
             .await
             .map_err(|e| map_reqwest_error(self.id(), e))?;
         let body = read_checked_body(self.id(), resp).await?;
-        parse_chart_quote_json(&body, instrument)
+        let tick = parse_chart_quote_json(&body, instrument)?;
+        Ok((tick, parse_chart_prev_close_json(&body)))
     }
 
     async fn fetch_bars(

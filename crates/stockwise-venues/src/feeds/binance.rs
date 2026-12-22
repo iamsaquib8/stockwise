@@ -10,7 +10,7 @@ use reqwest::Client;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
-use stockwise_types::{Bar, BookLevel, InstrumentId, OrderBookL2, SessionState, Tick};
+use stockwise_types::{Bar, BookLevel, InstrumentId, OrderBookL2, Price, SessionState, Tick};
 
 /// Default Binance public spot REST API base URL.
 pub const DEFAULT_BASE_URL: &str = "https://api.binance.com";
@@ -120,6 +120,15 @@ pub fn parse_quote_json(
     tick.validate_l1()
         .map_err(|e| VenueError::Parse(format!("binance quote invariant: {e}")))?;
     Ok(tick)
+}
+
+/// Price 24 hours ago (`openPrice`) from a `/api/v3/ticker/24hr` response.
+#[must_use]
+pub fn parse_24h_open_json(body: &str) -> Option<Price> {
+    let root: Value = serde_json::from_str(body).ok()?;
+    parse_price_str(root.get("openPrice")?.as_str()?, "openPrice")
+        .ok()
+        .filter(|p| p.as_decimal() > Decimal::ZERO)
 }
 
 /// Parse a Binance `/api/v3/klines` JSON array strictly using `Decimal` strings.
@@ -267,6 +276,24 @@ impl MarketFeed for BinanceFeed {
             .map_err(|e| map_reqwest_error(self.id(), e))?;
         let body = read_checked_body(self.id(), resp).await?;
         parse_quote_json(&body, instrument, now_ts_ns())
+    }
+
+    async fn fetch_quote_with_prev_close(
+        &self,
+        instrument: &InstrumentId,
+    ) -> Result<(Tick, Option<Price>), VenueError> {
+        let sym = normalize_symbol(instrument);
+        // Carries the same best bid and ask as `bookTicker`, plus the 24-hour open.
+        let resp = self
+            .client
+            .get(format!("{}/api/v3/ticker/24hr", self.base_url))
+            .query(&[("symbol", sym.as_str())])
+            .send()
+            .await
+            .map_err(|e| map_reqwest_error(self.id(), e))?;
+        let body = read_checked_body(self.id(), resp).await?;
+        let tick = parse_quote_json(&body, instrument, now_ts_ns())?;
+        Ok((tick, parse_24h_open_json(&body)))
     }
 
     async fn fetch_bars(
