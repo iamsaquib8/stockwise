@@ -1013,6 +1013,18 @@ fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Result<Valu
     let initial_cash = parse_positive_decimal(initial_cash_raw, "initial_cash")?;
     let order_qty = Qty::new(parse_positive_decimal(qty_raw, "qty")?);
 
+    // Exchange files are stored as traded: a split in them would look like a crash.
+    if instrument.venue().ends_with("-RAW") {
+        return Err(format!(
+            "`{instrument}` holds prices as traded, without splits; run `stockwise backtest {strategy_spec} --symbols {} --source {}` instead",
+            instrument.symbol(),
+            instrument
+                .venue()
+                .trim_end_matches("-RAW")
+                .to_ascii_lowercase()
+        ));
+    }
+
     let vault = Vault::open(&ctx.vault_dir).map_err(|e| format!("failed to open vault: {e}"))?;
     let bars = vault
         .read_bars(&instrument, kind, i64::MIN, i64::MAX)
@@ -1565,6 +1577,16 @@ mod tests {
         assert!(run1["monte_carlo"].is_object());
         assert!(run1["disclaimer"].as_str().unwrap().contains("educational"));
         assert!(run1["note"].as_str().unwrap().contains("not guarantees"));
+    }
+
+    #[tokio::test]
+    async fn run_backtest_refuses_exchange_prices_stored_as_traded() {
+        let dir = TempDir::new("raw");
+        let server = StockWiseMcpServer::new(test_ctx(&dir));
+        let params = args(json!({"strategy": "sma-cross", "symbol": "NSE-RAW:ACME.NS"}));
+        let err = server.dispatch_tool("run_backtest", &params).await;
+        let err = format!("{:?}", err.unwrap_err());
+        assert!(err.contains("--symbols ACME.NS --source nse"), "{err}");
     }
 
     #[tokio::test]

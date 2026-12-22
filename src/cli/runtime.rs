@@ -54,6 +54,9 @@ pub struct QuoteRow {
 #[derive(Debug, Clone, Serialize)]
 pub struct BacktestOutput {
     pub symbol: String,
+    /// Exchange whose daily files the prices are from, when one was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<&'static str>,
     pub bars: usize,
     pub result: ReplayResult,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -321,13 +324,16 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
     match action {
         VaultCommand::Pull {
             symbol,
+            source,
+            market,
             resolution,
             from,
             to,
         } => {
             history::pull(
                 &vault,
-                symbol,
+                symbol.as_deref(),
+                source.or(*market),
                 resolution,
                 from.as_deref(),
                 to.as_deref(),
@@ -538,7 +544,8 @@ pub async fn run_backtest(
     let mut events = Vec::new();
     let mut total_bars = 0usize;
     for id in &ids {
-        let bars = history::load_bars(&router, &vault, id, kind, from_ns, to_ns).await?;
+        let bars =
+            history::load_from(query.source, &router, &vault, id, kind, from_ns, to_ns).await?;
         if bars.len() < 5 {
             bail!("insufficient bars for backtest on {id}: got {}", bars.len());
         }
@@ -607,6 +614,7 @@ pub async fn run_backtest(
     let dedup_symbols: Vec<String> = ids.iter().map(ToString::to_string).collect();
     let report = BacktestOutput {
         symbol: dedup_symbols.join(","),
+        source: query.source.map(super::bhavcopy::Source::name),
         bars: total_bars,
         result,
         walk_forward: wf,

@@ -355,6 +355,26 @@ impl Catalog {
 
     /// Atomically upsert an instrument and its segment metadata row.
     pub fn upsert_segment(&self, meta: &SegmentMeta) -> Result<(), VaultError> {
+        self.upsert_segments([meta])
+    }
+
+    /// Upsert many segments, all or none.
+    pub fn upsert_segments<'a>(
+        &self,
+        metas: impl IntoIterator<Item = &'a SegmentMeta>,
+    ) -> Result<(), VaultError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|err| sqlite_err("begin upsert transaction".to_string(), err))?;
+        for meta in metas {
+            Self::upsert_in(&tx, meta)?;
+        }
+        tx.commit()
+            .map_err(|err| sqlite_err("commit upsert transaction".to_string(), err))
+    }
+
+    fn upsert_in(tx: &rusqlite::Transaction<'_>, meta: &SegmentMeta) -> Result<(), VaultError> {
         if meta.price_scale > 28 {
             return Err(VaultError::InvalidScale {
                 field: "price_scale",
@@ -383,11 +403,6 @@ impl Catalog {
             reason: format!("byte_len {} exceeds SQLite i64::MAX", meta.byte_len),
         })?;
         let crc_i64 = i64::from(meta.crc32);
-
-        let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction()
-            .map_err(|err| sqlite_err("begin upsert transaction".to_string(), err))?;
 
         tx.execute(
             "INSERT INTO instruments (venue, symbol, price_scale, qty_scale)
@@ -436,9 +451,6 @@ impl Catalog {
             ],
         )
         .map_err(|err| sqlite_err("upsert segment".to_string(), err))?;
-
-        tx.commit()
-            .map_err(|err| sqlite_err("commit upsert transaction".to_string(), err))?;
         Ok(())
     }
 

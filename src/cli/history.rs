@@ -1,7 +1,7 @@
 //! Downloading bar history into the vault and loading it for backtests.
 
 use crate::cli::error::bail_invalid;
-use crate::cli::{OutputFormat, runtime, symbols};
+use crate::cli::{OutputFormat, bhavcopy, runtime, symbols};
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate};
 use rust_decimal::Decimal;
@@ -12,7 +12,7 @@ use stockwise_types::{Bar, InstrumentId};
 use stockwise_vault::{SegmentKind, Vault, series_key};
 use stockwise_venues::{KeylessRouter, MarketFeed};
 
-const DAY_NS: i64 = 86_400 * 1_000_000_000;
+pub(crate) const DAY_NS: i64 = 86_400 * 1_000_000_000;
 const HOUR_NS: i64 = 3_600 * 1_000_000_000;
 
 /// Which bars a command asked for, as typed.
@@ -26,6 +26,8 @@ pub struct BarQuery {
     pub to: Option<String>,
     /// `1d` or `1m`.
     pub resolution: String,
+    /// Exchange files to use instead of the default feed.
+    pub source: Option<bhavcopy::Source>,
 }
 
 /// What [`sync`] did.
@@ -66,13 +68,13 @@ pub fn date_range(from: Option<&str>, to: Option<&str>) -> Result<(Option<i64>, 
     Ok((from, to))
 }
 
-fn day_of(ts_ns: i64) -> String {
+pub(crate) fn day_of(ts_ns: i64) -> String {
     DateTime::from_timestamp_nanos(ts_ns)
         .date_naive()
         .to_string()
 }
 
-fn now_ns() -> i64 {
+pub(crate) fn now_ns() -> i64 {
     stockwise_venues::http::now_ts_ns()
 }
 
@@ -106,7 +108,7 @@ fn start_of(
 }
 
 /// Parts of `[from, to]` that `covered` (ascending, disjoint) does not include.
-fn missing(covered: &[(i64, i64)], from: i64, to: i64) -> Vec<(i64, i64)> {
+pub(crate) fn missing(covered: &[(i64, i64)], from: i64, to: i64) -> Vec<(i64, i64)> {
     let mut gaps = Vec::new();
     let mut next = from;
     for &(a, b) in covered {
@@ -289,9 +291,26 @@ async fn redownload(
     })
 }
 
-fn clear_progress() {
+pub(crate) fn clear_progress() {
     if std::io::stderr().is_terminal() {
         eprint!("\r\x1b[K");
+    }
+}
+
+/// Bars for a backtest from the exchange files or feed that was asked for.
+pub async fn load_from(
+    source: Option<bhavcopy::Source>,
+    feed: &dyn MarketFeed,
+    vault: &Vault,
+    id: &InstrumentId,
+    kind: SegmentKind,
+    from: Option<i64>,
+    to: Option<i64>,
+) -> Result<Vec<Bar>> {
+    bhavcopy::refuse_raw(id)?;
+    match source {
+        Some(source) => bhavcopy::load_bars(source, vault, id, kind, from, to).await,
+        None => load_bars(feed, vault, id, kind, from, to).await,
     }
 }
 
@@ -326,15 +345,26 @@ pub async fn load_bars(
 /// `stockwise vault pull`.
 pub(crate) async fn pull(
     vault: &Vault,
-    symbol: &str,
+    symbol: Option<&str>,
+    source: Option<bhavcopy::Source>,
     resolution: &str,
     from: Option<&str>,
     to: Option<&str>,
     format: OutputFormat,
 ) -> Result<()> {
+    if let Some(source) = source {
+        if bar_kind(resolution)? != SegmentKind::Bars1d {
+            bail_invalid!("exchange files have daily bars only; use `--resolution 1d`");
+        }
+        return bhavcopy::pull(vault, source, symbol, from, to, format).await;
+    }
+    let Some(symbol) = symbol else {
+        bail_invalid!("name a symbol, or a whole market with `--market`");
+    };
     let id: InstrumentId = symbols::resolve(symbol)
         .parse()
         .with_context(|| format!("invalid symbol `{symbol}`"))?;
+    bhavcopy::refuse_raw(&id)?;
     let kind = bar_kind(resolution)?;
     let (from, to) = date_range(from, to)?;
     let end = to.unwrap_or_else(now_ns);

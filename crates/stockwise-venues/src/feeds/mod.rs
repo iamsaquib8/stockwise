@@ -1,5 +1,6 @@
 //! Keyless instant market-data feeds (Binance, Coinbase, Yahoo) and auto-router.
 
+pub mod bhavcopy;
 pub mod binance;
 pub mod coinbase;
 pub mod live;

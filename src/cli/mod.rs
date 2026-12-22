@@ -1,5 +1,6 @@
 //! 9-command `clap` CLI definitions, output formatters, and Phase 1 handlers.
 
+pub mod bhavcopy;
 pub mod config;
 pub mod error;
 pub mod history;
@@ -256,6 +257,10 @@ pub enum Command {
         /// Bar size: `1d` or `1m`.
         #[arg(long, default_value = "1d")]
         resolution: String,
+        /// Use an exchange's official daily files (Indian shares), adjusted for splits
+        /// and bonuses on NSE. Default: the keyless feed for the symbol.
+        #[arg(long, value_enum)]
+        source: Option<bhavcopy::Source>,
     },
     /// Execute strategies against live streaming feeds (`--paper` is default).
     Run {
@@ -311,7 +316,15 @@ pub enum VaultCommand {
     /// Download a range of finished bars; a second run fetches only what is missing.
     Pull {
         /// Symbol to download.
-        symbol: String,
+        #[arg(required_unless_present = "market")]
+        symbol: Option<String>,
+        /// Take the symbol from an exchange's official daily files instead of the
+        /// default feed. The files are kept in the vault and never downloaded twice.
+        #[arg(long, value_enum)]
+        source: Option<bhavcopy::Source>,
+        /// Load every share of an exchange from its official daily files.
+        #[arg(long, value_enum, conflicts_with_all = ["symbol", "source"])]
+        market: Option<bhavcopy::Source>,
         /// Bar size: `1d` or `1m`.
         #[arg(long, default_value = "1d")]
         resolution: String,
@@ -646,6 +659,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             from,
             to,
             resolution,
+            source,
         }) => {
             let watch_list = match symbols {
                 Some(list) => parse_symbol_list(list)?,
@@ -662,6 +676,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                     from: from.clone(),
                     to: to.clone(),
                     resolution: resolution.clone(),
+                    source: *source,
                 },
                 format,
             )

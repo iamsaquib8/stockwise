@@ -1,0 +1,443 @@
+use super::*;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const HOLIDAY: &str = "2024-07-17";
+const SATURDAY_SESSION: &str = "2024-07-20";
+const EX_DATE: &str = "2024-07-15";
+
+fn day(raw: &str) -> NaiveDate {
+    raw.parse().unwrap()
+}
+
+/// An invented exchange with one bonus of 1:1, a holiday and a Saturday session.
+#[derive(Default)]
+struct Exchange {
+    requests: Vec<String>,
+    /// Answer this status to every request after so many.
+    fail_after: Option<(usize, &'static str)>,
+}
+
+fn is_open(d: NaiveDate) -> bool {
+    d == day(SATURDAY_SESSION) || (!is_weekend(d) && d != day(HOLIDAY))
+}
+
+/// A close as traded: about 1000 before the bonus and 500 after.
+fn close(d: NaiveDate) -> Decimal {
+    let base = if d < day(EX_DATE) {
+        dec!(1000)
+    } else {
+        dec!(500)
+    };
+    base + Decimal::from(d.ordinal() % 7)
+}
+
+fn session_before(d: NaiveDate) -> NaiveDate {
+    (1..)
+        .map(|n| d - Days::new(n))
+        .find(|d| is_open(*d))
+        .unwrap()
+}
+
+/// A zip archive holding `text` uncompressed.
+fn zip(name: &str, text: &str) -> Vec<u8> {
+    let u32s = |n: usize| u32::try_from(n).unwrap().to_le_bytes();
+    let mut shared = vec![20, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    shared.extend(stockwise_vault::crc32(text.as_bytes()).to_le_bytes());
+    shared.extend(u32s(text.len()));
+    shared.extend(u32s(text.len()));
+    shared.extend([u8::try_from(name.len()).unwrap(), 0, 0, 0]);
+    let mut out = [
+        b"PK\x03\x04".as_slice(),
+        &shared,
+        name.as_bytes(),
+        text.as_bytes(),
+    ]
+    .concat();
+    let start = out.len();
+    out.extend(b"PK\x01\x02\x14\x00");
+    out.extend(&shared);
+    out.extend([0; 14]);
+    out.extend(name.as_bytes());
+    let size = out.len() - start;
+    out.extend(b"PK\x05\x06\0\0\0\0\x01\0\x01\0");
+    out.extend(u32s(size));
+    out.extend(u32s(start));
+    out.extend([0, 0]);
+    out
+}
+
+fn answer(path: &str) -> Option<Vec<u8>> {
+    let file = path.rsplit('/').next().unwrap();
+    let date = |text: &str, format: &str| NaiveDate::parse_from_str(text, format).unwrap();
+    if let Some(rest) = file.strip_prefix("PR") {
+        let d = date(&rest[..6], "%d%m%y");
+        let mut text = "SERIES,SYMBOL,SECURITY,RECORD_DT,BC_STRT_DT,BC_END_DT,EX_DT,ND_STRT_DT,ND_END_DT,PURPOSE\n".to_string();
+        // Listed for two series, and from days before the ex-date.
+        for series in ["BE", "EQ"] {
+            text.push_str(&format!(
+                "{series},ACME,Acme,15/07/2024, , ,15/07/2024, , ,BONUS 1:1                \n"
+            ));
+        }
+        return is_open(d).then(|| zip("Bc.csv", &text));
+    }
+    let (d, old) = if let Some(rest) = file.strip_prefix("cm") {
+        (date(&rest[..9], "%d%b%Y"), true)
+    } else {
+        let rest = file.strip_prefix("BhavCopy_NSE_CM_0_0_0_").unwrap();
+        (date(&rest[..8], "%Y%m%d"), false)
+    };
+    // Each layout is served only for its own dates.
+    if !is_open(d) || old != (d <= day("2024-07-05")) {
+        return None;
+    }
+    let (now, before) = (close(d), close(session_before(d)));
+    let text = if old {
+        format!(
+            "SYMBOL,SERIES,OPEN,HIGH,LOW,CLOSE,LAST,PREVCLOSE,TOTTRDQTY,TIMESTAMP,\n\
+             ACME,EQ,{now},{now},{now},{now},{now},{before},100,{},\n",
+            d.format("%d-%b-%Y").to_string().to_uppercase()
+        )
+    } else {
+        format!(
+            "TradDt,TckrSymb,SctySrs,OpnPric,HghPric,LwPric,ClsPric,PrvsClsgPric,TtlTradgVol\n\
+             {d},ACME,EQ,{now},{now},{now},{now},{before},100\n\
+             {d},OTHER,BE,7,7,7,7,7,5\n\
+             {d},BROKEN,EQ,7,6,8,7,7,5\n"
+        )
+    };
+    Some(zip("prices.csv", &text))
+}
+
+async fn serve(exchange: Exchange) -> (BhavcopyClient, Arc<Mutex<Exchange>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let shared = Arc::new(Mutex::new(exchange));
+    let state = shared.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0; 8_192];
+            let n = socket.read(&mut buffer).await.unwrap();
+            let request = String::from_utf8_lossy(&buffer[..n]).to_string();
+            let path = request.split(' ').nth(1).unwrap().to_string();
+            let (status, body) = {
+                let mut exchange = state.lock().unwrap();
+                exchange.requests.push(path.clone());
+                match exchange.fail_after {
+                    Some((n, status)) if exchange.requests.len() > n => (status, Vec::new()),
+                    _ => match answer(&path) {
+                        Some(body) => ("200 OK", body),
+                        None => ("404 Not Found", b"<html>".to_vec()),
+                    },
+                }
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(&body).await;
+        }
+    });
+    (BhavcopyClient::with_base(&base).unwrap(), shared)
+}
+
+struct TempVault(PathBuf, Vault);
+
+impl TempVault {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "stockwise-bhavcopy-{name}-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let vault = Vault::open(&dir).unwrap();
+        Self(dir, vault)
+    }
+}
+
+impl Drop for TempVault {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn acme() -> InstrumentId {
+    "ACME.NS".parse().unwrap()
+}
+
+async fn sync_acme(client: &BhavcopyClient, vault: &Vault, from: &str, to: &str) -> Result<Synced> {
+    let wanted = Wanted::new(Source::Nse, &acme()).unwrap();
+    sync(
+        client,
+        vault,
+        Source::Nse,
+        Some(&wanted),
+        day(from),
+        day(to),
+    )
+    .await
+}
+
+async fn load(vault: &Vault, from: &str, to: &str) -> Vec<Bar> {
+    let (from, to) = date_range(Some(from), Some(to)).unwrap();
+    load_bars(Source::Nse, vault, &acme(), KIND, from, to)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_month_with_a_format_switch_a_holiday_and_a_bonus() {
+    let (client, exchange) = serve(Exchange::default()).await;
+    let vault = TempVault::new("month");
+    let synced = sync_acme(&client, &vault.1, "2024-07-01", "2024-07-31")
+        .await
+        .unwrap();
+    // 23 weekdays, less the holiday, plus the Saturday session.
+    assert_eq!((synced.sessions, synced.bars), (23, 23));
+    assert_eq!(
+        synced.bad_rows, 18,
+        "one broken row in each new-layout file"
+    );
+    let asked = |weekend: &str| {
+        let name = weekend.replace('-', "");
+        exchange
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|r| r.contains(&name))
+    };
+    assert!(
+        asked(SATURDAY_SESSION),
+        "a break in the closes shows a missed session"
+    );
+    assert!(!asked("2024-07-13"), "an ordinary weekend is not asked for");
+
+    // Stored as traded, away from any other venue's series.
+    let raw: InstrumentId = "NSE-RAW:ACME.NS".parse().unwrap();
+    let stored = vault.1.read_bars(&raw, KIND, 0, i64::MAX).unwrap();
+    assert_eq!(stored[0].close.as_decimal(), close(day("2024-07-01")));
+    assert!(
+        vault
+            .1
+            .read_bars(&acme(), KIND, 0, i64::MAX)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Read with the bonus applied once, on the ex-date.
+    let bars = load(&vault.1, "2024-07-01", "2024-07-31").await;
+    assert_eq!(bars.len(), 23);
+    for bar in &bars {
+        let d = date_of(bar.open_ts_ns);
+        let before = d < day(EX_DATE);
+        let factor = if before { dec!(2) } else { dec!(1) };
+        assert_eq!(bar.close.as_decimal(), close(d) / factor, "{d}");
+        assert_eq!(bar.volume, dec!(100) * factor, "{d}");
+        assert_eq!(bar.instrument, acme());
+    }
+
+    // Another symbol of the same days needs no download at all.
+    let before = exchange.lock().unwrap().requests.len();
+    let other = Wanted::new(Source::Nse, &"OTHER.NS".parse().unwrap()).unwrap();
+    let (from, to) = (day("2024-07-01"), day("2024-07-31"));
+    let synced = sync(&client, &vault.1, Source::Nse, Some(&other), from, to)
+        .await
+        .unwrap();
+    assert_eq!(synced.bars, 18);
+    assert_eq!(exchange.lock().unwrap().requests.len(), before);
+}
+
+#[tokio::test]
+async fn an_interrupted_run_carries_on_and_never_turns_an_error_into_a_holiday() {
+    let vault = TempVault::new("resume");
+    let (client, first) = serve(Exchange {
+        fail_after: Some((9, "403 Forbidden")),
+        ..Exchange::default()
+    })
+    .await;
+    let failed = sync_acme(&client, &vault.1, "2024-07-01", "2024-07-31").await;
+    assert!(failed.unwrap_err().to_string().contains("refused"));
+    assert_eq!(
+        first.lock().unwrap().requests.len(),
+        10,
+        "a refusal is not retried"
+    );
+    assert_eq!(load(&vault.1, "2024-07-01", "2024-07-04").await.len(), 4);
+    let closed = |d: &str| {
+        let store = Store::new(&vault.1);
+        matches!(
+            store.read(DayFile::NseShares, day(d)).unwrap(),
+            Stored::Closed
+        )
+    };
+    assert!(!closed("2024-07-05"));
+
+    let (client, second) = serve(Exchange::default()).await;
+    let synced = sync_acme(&client, &vault.1, "2024-07-01", "2024-07-31")
+        .await
+        .unwrap();
+    assert_eq!(synced.sessions, 19);
+    let all: Vec<String> = [&first, &second]
+        .iter()
+        .flat_map(|e| e.lock().unwrap().requests.clone())
+        .collect();
+    let unique: BTreeSet<_> = all.iter().collect();
+    assert_eq!(
+        all.len(),
+        unique.len() + 1,
+        "only the refused file is asked for twice"
+    );
+    assert_eq!(load(&vault.1, "2024-07-01", "2024-07-31").await.len(), 23);
+    assert!(closed(HOLIDAY));
+}
+
+#[tokio::test]
+async fn a_day_without_a_file_is_a_holiday_only_once_a_later_file_exists() {
+    let vault = TempVault::new("holiday");
+    let (client, exchange) = serve(Exchange::default()).await;
+    let synced = sync_acme(&client, &vault.1, "2024-07-15", HOLIDAY)
+        .await
+        .unwrap();
+    assert_eq!(synced.not_there, [day(HOLIDAY)]);
+    let store = Store::new(&vault.1);
+    let stored = || store.read(DayFile::NseShares, day(HOLIDAY)).unwrap();
+    assert!(matches!(stored(), Stored::Unknown));
+
+    sync_acme(&client, &vault.1, "2024-07-15", "2024-07-18")
+        .await
+        .unwrap();
+    assert!(matches!(stored(), Stored::Closed));
+    let before = exchange.lock().unwrap().requests.len();
+    sync_acme(&client, &vault.1, "2024-07-15", "2024-07-18")
+        .await
+        .unwrap();
+    assert_eq!(exchange.lock().unwrap().requests.len(), before);
+}
+
+#[tokio::test]
+async fn files_that_moved_are_an_error_not_a_long_holiday() {
+    let vault = TempVault::new("moved");
+    let (client, _) = serve(Exchange {
+        fail_after: Some((0, "404 Not Found")),
+        ..Exchange::default()
+    })
+    .await;
+    let failed = sync_acme(&client, &vault.1, "2024-07-01", "2024-07-31").await;
+    assert!(failed.unwrap_err().to_string().contains("no daily files"));
+}
+
+#[tokio::test]
+async fn a_whole_market_load_covers_every_share() {
+    let vault = TempVault::new("market");
+    let (client, exchange) = serve(Exchange::default()).await;
+    let (from, to) = (Some("2024-07-08"), Some("2024-07-12"));
+    pull_with(
+        &client,
+        &vault.1,
+        Source::Nse,
+        None,
+        from,
+        to,
+        OutputFormat::Csv,
+    )
+    .await
+    .unwrap();
+    let before = exchange.lock().unwrap().requests.len();
+    for symbol in ["ACME.NS", "NSE:OTHER"] {
+        pull_with(
+            &client,
+            &vault.1,
+            Source::Nse,
+            Some(symbol),
+            from,
+            to,
+            OutputFormat::Csv,
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(exchange.lock().unwrap().requests.len(), before);
+    let missing = pull_with(
+        &client,
+        &vault.1,
+        Source::Nse,
+        Some("BROKEN.NS"),
+        from,
+        to,
+        OutputFormat::Csv,
+    );
+    assert!(
+        missing
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("not in the NSE files")
+    );
+    assert!(vault.1.verify_all(None).unwrap().iter().all(|r| r.ok));
+}
+
+#[test]
+fn ratios_compound_and_unreadable_actions_change_nothing() {
+    let bar = |d: &str, price| {
+        let row = DayRow {
+            symbol: "ACME".into(),
+            code: String::new(),
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            prev_close: price,
+            volume: dec!(300),
+        };
+        bar_of(&row, &acme(), day(d)).unwrap()
+    };
+    let action = |d: &str, effect| CorporateAction {
+        symbol: "ACME".into(),
+        ex_date: day(d),
+        effect,
+    };
+    let ratio = |num, den| ActionEffect::Factor { num, den };
+    let actions = [
+        action("2024-01-02", ratio(dec!(3), dec!(4))),
+        action("2024-01-03", ratio(dec!(2), dec!(10))),
+        action("2024-01-04", ActionEffect::Unknown("DEMERGER".into())),
+    ];
+    let mut bars = vec![
+        bar("2024-01-01", dec!(100)),
+        bar("2024-01-02", dec!(75)),
+        bar("2024-01-03", dec!(15)),
+        bar("2024-01-04", dec!(5)),
+    ];
+    adjust(&mut bars, &actions).unwrap();
+    let closes: Vec<Decimal> = bars.iter().map(|b| b.close.as_decimal()).collect();
+    assert_eq!(closes, [dec!(15), dec!(15), dec!(15), dec!(5)]);
+    assert_eq!(bars[0].volume, dec!(2000));
+    assert_eq!(jumps(&bars, &actions), ["2024-01-04 (15 to 5)"]);
+}
+
+#[test]
+fn symbols_map_to_their_exchange_only() {
+    let wanted = |source, raw: &str| Wanted::new(source, &raw.parse().unwrap());
+    for (source, raw, want) in [
+        (Source::Nse, "M&M.NS", "NSE-RAW:M&M.NS"),
+        (Source::Nse, "NSE:RELIANCE", "NSE-RAW:RELIANCE.NS"),
+        (Source::Nse, "^NSEI", "NSE-RAW:^NSEI"),
+        (Source::Bse, "500325.BO", "BSE-RAW:500325.BO"),
+    ] {
+        assert_eq!(wanted(source, raw).unwrap().raw.to_string(), want);
+    }
+    for (source, raw) in [
+        (Source::Nse, "RELIANCE"),
+        (Source::Nse, "RELIANCE.BO"),
+        (Source::Bse, "RELIANCE.NS"),
+        (Source::Bse, "^NSEI"),
+        (Source::Nse, "AAPL"),
+        (Source::Nse, "^GSPC"),
+    ] {
+        assert!(wanted(source, raw).is_err(), "{raw}");
+    }
+    assert!(refuse_raw(&"NSE-RAW:RELIANCE.NS".parse().unwrap()).is_err());
+}
