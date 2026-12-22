@@ -79,7 +79,7 @@ fn table(rows: &[QuoteRow]) -> String {
     let mut out = line(["SYMBOL", "VENUE", "LAST", "CHG%", "CCY", "BID", "ASK"]);
     for r in rows.iter().filter(|r| r.error.is_none()) {
         let change = match &r.change_pct {
-            Some(c) if !c.starts_with(['-', '0']) => format!("+{c}%"),
+            Some(c) if !c.starts_with('-') && c != "0.00" => format!("+{c}%"),
             Some(c) => format!("{c}%"),
             None => "-".into(),
         };
@@ -174,6 +174,8 @@ mod tests {
         assert_eq!(rows[0].currency.as_deref(), Some("USD"));
         assert_eq!(rows[1].change_pct.as_deref(), Some("-1.00"));
         assert_eq!(rows[1].currency.as_deref(), Some("INR"));
+        assert!(table(&[row("AAPL", 10_077, 10_000)]).contains("+0.77%"));
+        assert!(table(&[row("AAPL", 100, 100)]).contains(" 0.00%"));
         for no_currency in ["^NSEI", "VOD.L"] {
             assert_eq!(row(no_currency, 100, 100).currency, None, "{no_currency}");
         }
