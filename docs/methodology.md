@@ -38,9 +38,10 @@ the order's currency. Fees count. Deposits do not.
 - Paper trading keeps the last price it saw of each holding in `paper.db`, for every program that
   uses the file. It only sees prices when it places an order or runs a strategy.
 - If that price is older than the previous session (the weekday before, or the day before for
-  crypto), a rise or fall may have been missed. The loss then counts from the higher of that price
-  and today's first one (the lower for a short), and a gain on that holding is ignored. The day
-  after a holiday is treated this way too.
+  crypto), a rise or fall may have been missed. The loss then counts from the highest of the
+  cost, that price and today's first one (the lowest for a short), and a gain on that holding is
+  ignored. So the limit is never looser there than one that counts from the purchase. The day after
+  a holiday is treated this way too.
 - With no earlier price at all, as on the first day after an update, the cost takes its place. Live
   orders also count from the cost unless this run saw a price in the previous session, because a
   broker's balances do not say what a holding was worth at midnight.

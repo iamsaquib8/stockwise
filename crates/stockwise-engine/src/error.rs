@@ -74,8 +74,8 @@ fn start_unknown(unsure: &[InstrumentId]) -> String {
     }
     let names: Vec<_> = unsure.iter().map(ToString::to_string).collect();
     format!(
-        " (no recent price from before today for {}, so a loss there counts from an older price or \
-         the cost, and a gain does not count)",
+        " (no recent price from before today for {}, so a loss there counts from the cost or an \
+         older price, whichever is worse, and a gain does not count)",
         names.join(", ")
     )
 }

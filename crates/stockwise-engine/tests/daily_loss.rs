@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{
-    Broker, FillTiming, OrderTerms, PaperBackplane, PaperBroker, PortfolioLedger, RiskGate,
-    RiskRejectReason, SimBroker,
+    Broker, CostModel, EngineError, FillTiming, OrderTerms, PaperBackplane, PaperBroker,
+    PortfolioLedger, RiskGate, RiskRejectReason, SimBroker,
 };
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price,
@@ -146,7 +146,53 @@ fn everywhere(scenario: impl Fn(&mut dyn Broker)) {
     for money in cash() {
         account.deposit(money).unwrap();
     }
-    scenario(&mut PaperBroker::new(&mut account, limits(), Currency::USD));
+    scenario(&mut SeesCloses {
+        paper: PaperBroker::new(&mut account, limits(), Currency::USD),
+        last: BTreeMap::new(),
+    });
+}
+
+/// A paper account that is running when the market closes, and so sees every day's last price.
+struct SeesCloses<'a> {
+    paper: PaperBroker<'a>,
+    last: BTreeMap<InstrumentId, Tick>,
+}
+
+impl Broker for SeesCloses<'_> {
+    fn on_market(
+        &mut self,
+        event: &MarketEvent,
+        now_ns: i64,
+    ) -> Result<Vec<ExecutionEvent>, EngineError> {
+        for tick in self.last.values_mut() {
+            let close = at(tick.ts_ns.div_euclid(24 * HOUR), 22);
+            if tick.ts_ns < close && close < event.ts_ns() {
+                tick.ts_ns = close;
+                self.paper
+                    .on_market(&MarketEvent::Tick(tick.clone()), close)?;
+            }
+        }
+        if let MarketEvent::Tick(tick) = event {
+            self.last.insert(tick.instrument.clone(), tick.clone());
+        }
+        self.paper.on_market(event, now_ns)
+    }
+
+    fn submit(
+        &mut self,
+        intent: &OrderIntent,
+        now_ns: i64,
+    ) -> Result<Vec<ExecutionEvent>, EngineError> {
+        self.paper.submit(intent, now_ns)
+    }
+
+    fn ledger(&self) -> &PortfolioLedger {
+        self.paper.ledger()
+    }
+
+    fn last_prices(&self) -> &BTreeMap<InstrumentId, Price> {
+        self.paper.last_prices()
+    }
 }
 
 struct TempDb(PathBuf);
@@ -378,7 +424,7 @@ fn currencies_are_judged_apart() {
 fn a_restart_or_a_second_process_sees_the_same_loss() {
     let db = TempDb::new("restart");
     db.process(|b| trade(b, AAPL, Buy, 10, at(4, 15), 1000));
-    db.process(|b| quote(b, AAPL, at(4, 20), 1200));
+    db.process(|b| quote(b, AAPL, at(4, 22), 1200));
     db.process(|b| {
         quote(b, AAPL, at(5, 14), 1160);
         assert_eq!(refused(b, at(5, 14)), None);
@@ -407,7 +453,7 @@ fn a_restart_or_a_second_process_sees_the_same_loss() {
 #[test]
 fn money_paid_in_is_not_a_profit() {
     let db = TempDb::new("deposit");
-    db.process(|b| trade(b, AAPL, Buy, 10, at(4, 15), 1000));
+    db.process(|b| trade(b, AAPL, Buy, 10, at(4, 22), 1000));
     db.process(|b| quote(b, AAPL, at(5, 15), 940));
     db.open()
         .deposit(Money::new(dec!(5000), Currency::USD))
@@ -435,7 +481,7 @@ fn fridays_price_is_good_on_monday_but_an_older_one_only_counts_against_you() {
     let monday = |last_seen: i64| {
         let db = TempDb::new("monday");
         db.process(|b| trade(b, AAPL, Buy, 10, at(4, 15), 500));
-        db.process(|b| quote(b, AAPL, at(last_seen, 20), 1000));
+        db.process(|b| quote(b, AAPL, at(last_seen, 22), 1000));
         db.process(|b| {
             quote(b, AAPL, at(11, 14), 1100);
             quote(b, AAPL, at(11, 15), 1040);
@@ -467,7 +513,7 @@ fn an_unknown_start_never_offsets_a_loss_elsewhere() {
     db.process(|b| {
         trade(b, AAPL, Buy, 10, at(4, 15), 1000);
         trade(b, MSFT, Buy, 10, at(4, 15), 1000);
-        quote(b, MSFT, at(8, 20), 1000);
+        quote(b, MSFT, at(8, 22), 1000);
     });
     db.process(|b| {
         // AAPL's price is a week old. It is up, which proves nothing about today.
@@ -507,11 +553,11 @@ fn a_loss_on_a_bar_from_yesterday_is_not_booked_away() {
     // day 5's loss when another process sends it.
     let db = TempDb::new("bar");
     db.process(|b| {
-        trade(b, AAPL, Buy, 10, at(4, 15), 1000);
+        trade(b, AAPL, Buy, 10, at(4, 22), 1000);
         bar(b, AAPL, at(5, 14), at(6, 14), 1000, 940);
     });
     let mut paper = db.open();
-    let free = stockwise_engine::CostModel::none();
+    let free = CostModel::none();
     let sent = paper.submit_for_next_price(
         &limit_order("next", AAPL, Buy, 1, 1),
         px(dec!(940)),
@@ -537,7 +583,7 @@ fn a_price_that_is_not_current_is_not_kept_for_tomorrow() {
             paper.set_not_current([inst(MSFT)].into());
         }
         let marks = BTreeMap::from([(inst(MSFT), px(dec!(777)))]);
-        let free = stockwise_engine::CostModel::none();
+        let free = CostModel::none();
         paper
             .execute_order_with_marks(
                 &limit_order("o", AAPL, Buy, 1, 1),
@@ -641,4 +687,21 @@ fn only_the_daily_loss_rule_differs_from_the_gate_before() {
     }
     println!("refused by both {both}, now {only_new}, before {only_old}, neither {other}");
     assert!(both > 100 && only_new > 100 && only_old > 100 && other > 100);
+}
+
+/// Quote `price` and tell what a small buy is refused for, without the note on unknown starts.
+fn refused_at(b: &mut dyn Broker, ts_ns: i64, price: i64) -> Option<String> {
+    quote(b, AAPL, ts_ns, price);
+    refused(b, ts_ns).map(|reason| reason.split(" (no ").next().unwrap().to_string())
+}
+
+#[test]
+fn an_unknown_start_counts_from_the_cost_when_the_older_price_is_lower() {
+    let db = TempDb::new("three_weeks");
+    db.process(|b| {
+        trade(b, AAPL, Buy, 10, at(4, 15), 1000);
+        quote(b, AAPL, at(5, 15), 700);
+    });
+    // Three weeks later. Nobody knows when it fell, so the loss since the purchase counts.
+    db.process(|b| assert_eq!(refused_at(b, at(25, 15), 700), loss(3000)));
 }

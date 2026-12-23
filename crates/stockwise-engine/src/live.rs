@@ -141,7 +141,6 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
             return Err(EngineError::LiveNotConfirmed);
         }
         let day = utc_day_index(now_ns);
-        self.today.forget_old(day);
         self.today.start(&mut self.ledger, day);
         let own = reference_price.map(|price| (intent.instrument(), price));
         for (instrument, price) in marks.iter().map(|(i, p)| (i, *p)).chain(own) {

@@ -104,17 +104,21 @@ impl DayStart {
 
     /// What the holding was worth when the day began.
     ///
-    /// When that is not known, the worst case of what is: its last known price, however old, or
-    /// its cost if it never had one, and the first price seen today.
+    /// When that is not known, the worst case of what is: its cost, its last known price, however
+    /// old, and the first price seen today. With the cost among them the loss is never less than
+    /// the one since the purchase.
     fn value(&self) -> Result<Decimal, EngineError> {
-        let before = match self.price {
-            Some(price) => self.held.checked_market_value(price)?,
-            None => cost_of(&self.held)?,
-        };
-        match self.first {
-            Some(first) if self.unsure() => Ok(before.max(self.held.checked_market_value(first)?)),
-            _ => Ok(before),
+        let at = |price: Price| self.held.checked_market_value(price);
+        if let Some(price) = self.price
+            && !self.unsure()
+        {
+            return Ok(at(price)?);
         }
+        let mut worst = cost_of(&self.held)?;
+        for price in [self.price, self.first].into_iter().flatten() {
+            worst = worst.max(at(price)?);
+        }
+        Ok(worst)
     }
 }
 
@@ -141,10 +145,13 @@ pub(crate) fn result_today(
     price: Option<Price>,
 ) -> Result<Decimal, EngineError> {
     let held = held.filter(|p| !p.net_qty().is_zero());
-    let worth = match (held, price.or(start.and_then(|s| s.price))) {
-        (None, _) => Decimal::ZERO,
-        (Some(p), Some(price)) => p.checked_market_value(price)?,
-        (Some(p), None) => cost_of(p)?,
+    let known = start.filter(|s| !s.unsure()).and_then(|s| s.price);
+    let old = start.and_then(|s| s.price);
+    let worth = match (held, price.or(known), old) {
+        (None, ..) => Decimal::ZERO,
+        (Some(p), Some(price), _) => p.checked_market_value(price)?,
+        (Some(p), None, Some(old)) => p.checked_market_value(old)?.min(cost_of(p)?),
+        (Some(p), None, None) => cost_of(p)?,
     };
     let (began, flow, sure) = match (start, held) {
         (Some(s), _) => (s.value()?, s.flow, !s.unsure()),
@@ -193,13 +200,6 @@ impl TradingDay {
             });
         }
         self.day = self.day.max(Some(day));
-    }
-
-    /// Drop the prices that are too old to stand for the start of `day`, so that those holdings
-    /// count from their cost.
-    pub(crate) fn forget_old(&mut self, day: i64) {
-        self.seen
-            .retain(|instrument, seen| seen.day >= previous_session(instrument, day));
     }
 
     /// Note a market price that counts for `day`.
