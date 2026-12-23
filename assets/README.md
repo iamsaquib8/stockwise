@@ -31,7 +31,7 @@ vhs assets/demo.tape
 ```bash
 stockwise backtest sma-cross --symbols AAPL --size 25% --report aapl.html
 "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless=new \
-  --hide-scrollbars --window-size=1000,890 --force-device-scale-factor=1.6 \
+  --hide-scrollbars --window-size=1000,930 --force-device-scale-factor=1.6 \
   --screenshot=assets/report.png "file://$PWD/aapl.html"
 ```
 
