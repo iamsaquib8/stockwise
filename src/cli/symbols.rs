@@ -234,7 +234,7 @@ pub fn plain_error(id: &InstrumentId, err: &VenueError) -> String {
 }
 
 /// [`plain_error`], but for a symbol that the venue does not have and the tables do
-/// not know, one short search offers up to three matches. A failed search changes nothing.
+/// not know, one short search offers up to three matches or says that it failed.
 pub async fn searched_error(feed: &YahooFeed, id: &InstrumentId, err: &VenueError) -> String {
     let plain = plain_error(id, err);
     if !matches!(err, VenueError::NotFound(_))
@@ -249,20 +249,26 @@ pub async fn searched_error(feed: &YahooFeed, id: &InstrumentId, err: &VenueErro
         .or_else(|| symbol.strip_suffix(".BO"))
         .unwrap_or(symbol);
     match search_matches(feed, query, symbol).await {
-        Some(matches) => {
+        Ok(Some(matches)) => {
             format!("no instrument called `{symbol}` was found (did you mean {matches}?)")
         }
-        None => plain,
+        Ok(None) => plain,
+        Err(_) => format!("{plain}. {SEARCH_FAILED}"),
     }
 }
 
-/// Up to three `SYMBOL (name)` matches for `query`, leaving out `typed`; `None` when the
-/// search fails or finds nothing else.
-async fn search_matches(feed: &YahooFeed, query: &str, typed: &str) -> Option<String> {
+const SEARCH_FAILED: &str = "The search for similar names got no usable answer; try again";
+
+/// Up to three `SYMBOL (name)` matches for `query`, leaving out `typed`; `None` when there
+/// are no others.
+async fn search_matches(
+    feed: &YahooFeed,
+    query: &str,
+    typed: &str,
+) -> Result<Option<String>, VenueError> {
     let matches: Vec<String> = feed
         .search(query)
-        .await
-        .ok()?
+        .await?
         .into_iter()
         .filter(|(found, _)| {
             !found.eq_ignore_ascii_case(typed) && found.parse::<InstrumentId>().is_ok()
@@ -270,7 +276,7 @@ async fn search_matches(feed: &YahooFeed, query: &str, typed: &str) -> Option<St
         .take(3)
         .map(|(found, name)| format!("{found} ({name})"))
         .collect();
-    (!matches.is_empty()).then(|| matches.join(", "))
+    Ok((!matches.is_empty()).then(|| matches.join(", ")))
 }
 
 /// The first name with spaces that the tables do not know. It can never be quoted.
@@ -284,13 +290,14 @@ pub fn unknown_name(typed: &[String]) -> Option<&str> {
     })
 }
 
-/// For `watch` only: refuse an [`unknown_name`] with matches from one search. Without any,
+/// For `watch` only: refuse an [`unknown_name`] with matches from one search. If there are none,
 /// [`parse`] refuses it.
 pub async fn offer_matches(feed: &YahooFeed, name: &str) -> anyhow::Result<()> {
-    if let Some(matches) = search_matches(feed, name, "").await {
-        bail_invalid!("`{name}` is not a ticker (did you mean {matches}?)");
+    match search_matches(feed, name, "").await {
+        Ok(Some(matches)) => bail_invalid!("`{name}` is not a ticker (did you mean {matches}?)"),
+        Ok(None) => Ok(()),
+        Err(_) => bail_invalid!("`{name}` is not a ticker. {SEARCH_FAILED}, or type the ticker"),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -507,6 +514,13 @@ mod tests {
         let (broken, thread) = server("not json");
         assert_eq!(
             searched_error(&broken, &id("ZZZZ"), &missing).await,
+            format!("{}. {SEARCH_FAILED}", plain_error(&id("ZZZZ"), &missing))
+        );
+        thread.join().unwrap();
+
+        let (empty, thread) = server(r#"{"quotes":[]}"#);
+        assert_eq!(
+            searched_error(&empty, &id("ZZZZ"), &missing).await,
             plain_error(&id("ZZZZ"), &missing)
         );
         thread.join().unwrap();
@@ -538,7 +552,12 @@ mod tests {
         );
 
         let (broken, thread) = server("not json");
-        assert!(offer_matches(&broken, name).await.is_ok());
+        let err = offer_matches(&broken, name).await.unwrap_err().to_string();
+        assert!(err.contains(SEARCH_FAILED), "{err}");
+        thread.join().unwrap();
+
+        let (empty, thread) = server(r#"{"quotes":[]}"#);
+        assert!(offer_matches(&empty, name).await.is_ok());
         thread.join().unwrap();
     }
 
