@@ -387,17 +387,22 @@ fn parse_history_page(
         }
         // Once Yahoo describes the next session, that length can be wrong for this one: only one of
         // the two may be a half day. Sessions end on the half hour, just before Yahoo's last price.
+        // A last trade can fall there as well, so a day only gets shorter for the one early close New
+        // York has, at 13:00.
         // The final bars keep the length, because `run` reads the hours of the next session from it.
-        let priced = result
-            .pointer("/meta/regularMarketTime")
-            .and_then(Value::as_i64)
+        let meta = |key: &str| result.pointer(key).and_then(Value::as_i64);
+        let priced = meta("/meta/regularMarketTime")
             .filter(|secs| secs.rem_euclid(1_800) < 60)
-            .map(|secs| (secs - secs.rem_euclid(1_800)).saturating_mul(1_000_000_000));
-        if let (Some(bar), Some(ended)) = (&mut unofficial, priced)
+            .map(|secs| secs - secs.rem_euclid(1_800));
+        if let (Some(bar), Some(secs)) = (&mut unofficial, priced)
+            && let ended = secs.saturating_mul(1_000_000_000)
             && ended < start
-            && ended > bar.open_ts_ns
         {
-            bar.close_ts_ns = ended - 1;
+            let local = secs + meta("/meta/gmtoffset").unwrap_or(0);
+            let early = instrument.is_us_listing() && local.rem_euclid(DAY_SECS) == 13 * 3_600;
+            if early || ended > bar.close_ts_ns {
+                bar.close_ts_ns = ended - 1;
+            }
         }
     }
     // A day that Yahoo lists twice counts once, with its final bar.
@@ -803,8 +808,11 @@ mod tests {
         assert_eq!(end(noon + 1, next), noon);
         // The evening before a half day.
         assert_eq!(end(CLOSE + 1, (NEXT, NEXT + 12_600)), CLOSE);
-        // A share whose last trade was at 15:20 does not tell when its session ended.
+        // A share whose last trade was at 15:20, or just after a half hour, does not tell when its
+        // session ended.
         assert_eq!(end(CLOSE - 2_400, next), CLOSE);
+        assert_eq!(end(CLOSE - 1_795, next), CLOSE);
+        assert_eq!(end(CLOSE - 7_195, next), CLOSE);
         // Closes at the low and the high, which Yahoo rounds to 32 bits.
         let low = unofficial(&late("340.72", CLOSE, next)).unwrap();
         assert_eq!(low.close, low.low);

@@ -42,8 +42,9 @@ seconds by default). `export` writes daily bars.
 ### The last day before its official close
 
 Yahoo can list a finished US session for 10 hours or more without its close. Until the close is
-there or the next session opens, `backtest`, `run` and `run_backtest` of the AI server use Yahoo's last
-price of that session, and say so. If the next session opens first, the day is missing until Yahoo has its close:
+there, `backtest`, `run` and `run_backtest` of the AI server use Yahoo's last price of that session, and say
+so. That works until Yahoo lists the next session, usually when it opens. Then the day is missing until
+Yahoo has its close:
 
 - Only for the newest daily bar, only once the session is over, and only if the price lies between
   the day's low and high. Never a pre-market or after-hours price. Otherwise the day stays missing.

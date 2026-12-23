@@ -719,10 +719,11 @@ async fn an_order_never_fills_on_the_day_it_was_decided_on() {
         }
         // Asleep over the close, awake in the night: the last quote is the closing one.
         let close = bars[fill_bar - 1].close_ts_ns;
-        session.sleep = Some((close - 4 * HOUR_NS, close + 9 * HOUR_NS));
+        let from = after(&bars, 4);
+        session.sleep = Some((close - 4 * HOUR_NS - from, 13 * HOUR_NS));
         let db = Db::new(if official { "short-day" } else { "short-late" });
         let to = bars[fill_bar].close_ts_ns;
-        let said = session.run(&db, sma(), after(&bars, 4), to).await;
+        let said = session.run(&db, sma(), from, to).await;
         assert_eq!(trades(&db.fills(), &bars), want[..1], "{said:#?}");
     }
 }
@@ -824,9 +825,9 @@ fn bars_of_one_day_stay_together_when_they_end_hours_apart() {
     let next = day + 1;
     let want = [
         vec![(2, day)],
-        vec![(0, day), (1, day)],
+        vec![(1, day), (0, day)],
         vec![(2, next)],
-        vec![(0, next), (1, next)],
+        vec![(1, next), (0, next)],
     ];
     assert_eq!(groups, want);
     // A basket decides on the last bar, so one that may not trade comes first.
@@ -839,6 +840,67 @@ fn bars_of_one_day_stay_together_when_they_end_hours_apart() {
     let minutes = walk(AAPL, 3, opens, MINUTE_NS);
     let groups = side_by_side(minutes.into_iter().map(|b| (0, true, b)).collect());
     assert_eq!(groups.len(), 3);
+}
+
+/// Writes down the coin's price at every bar of the share.
+struct CoinPrice(Arc<std::sync::Mutex<Vec<(i64, Option<Price>)>>>);
+
+impl Strategy for CoinPrice {
+    fn name(&self) -> &str {
+        "coin-price"
+    }
+
+    fn on_event(
+        &mut self,
+        env: &stockwise_bus::EventEnvelope<MarketEvent>,
+        ctx: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        if let MarketEvent::Bar(bar) = &env.payload
+            && bar.instrument == inst(AAPL)
+        {
+            let price = ctx.last_price(&inst("BTC-USD"));
+            self.0.lock().unwrap().push((bar.open_ts_ns, price));
+        }
+        Vec::new()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_decision_does_not_know_a_close_from_later_that_day() {
+    let us = us_days(12);
+    // A coin at 1,000 that is at 400 when its day 7 ends, three hours after New York, and back at once.
+    let coins = us.iter().enumerate().map(|(n, day)| {
+        let open_ts_ns = day.open_ts_ns.div_euclid(DAY_NS) * DAY_NS;
+        let close = px(if n == 7 { dec!(400) } else { dec!(1000) });
+        Bar {
+            instrument: inst("BTC-USD"),
+            open_ts_ns,
+            close_ts_ns: open_ts_ns + DAY_NS - 1,
+            open: px(dec!(1000)),
+            high: px(dec!(1000)),
+            low: close,
+            close,
+            volume: dec!(1000),
+        }
+    });
+    let mut bars = us.clone();
+    bars.extend(coins);
+    let seen = Arc::default();
+    let strategy = CoinPrice(Arc::clone(&seen));
+    let mut session = Session1::daily(&bars);
+    // Asleep over both closes of day 7, so that they come together.
+    let midnight = us[7].open_ts_ns.div_euclid(DAY_NS) * DAY_NS + DAY_NS;
+    let (from, asleep) = (after(&us, 5), us[7].close_ts_ns - HOUR_NS);
+    session.sleep = Some((asleep - from, midnight + HOUR_NS / 2 - asleep));
+    let db = Db::new("later-close");
+    session
+        .run(&db, Box::new(strategy), from, us[8].close_ts_ns)
+        .await;
+    // Day 7 is decided at 1,000, the last price before the share closed.
+    let day = us[7].open_ts_ns;
+    let seen = seen.lock().unwrap();
+    let at_share = seen.iter().find(|(open_ns, _)| *open_ns == day).unwrap();
+    assert_eq!(at_share.1, Some(px(dec!(1000))));
 }
 
 #[test]
@@ -868,9 +930,9 @@ fn orders_due_at_one_open_do_not_know_the_closes_of_that_bar() {
     };
     let show = |broker: &mut RunBroker, day, prices, orders: &[OrderIntent]| {
         let bars = bars(day, prices);
-        broker
-            .show_together(&bars.iter().collect::<Vec<_>>())
-            .unwrap();
+        let together: Vec<_> = bars.iter().collect();
+        broker.show_opens(&together).unwrap();
+        broker.show_closes(&together);
         for bar in bars {
             let now_ns = bar.close_ts_ns;
             Broker::on_market(broker, &MarketEvent::Bar(bar), now_ns).unwrap();

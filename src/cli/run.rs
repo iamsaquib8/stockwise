@@ -416,9 +416,8 @@ impl RunBroker {
         Ok(())
     }
 
-    /// Fill waiting orders from bars that run side by side, before the close of any counts. Then
-    /// take in all the closes, so that what the strategy sees does not depend on their order.
-    fn show_together(&mut self, bars: &[&Bar]) -> Result<(), EngineError> {
+    /// Fill waiting orders from bars that run side by side, before the close of any counts.
+    fn show_opens(&mut self, bars: &[&Bar]) -> Result<(), EngineError> {
         let mut marks = self.prices.clone();
         marks.extend(bars.iter().map(|b| (b.instrument.clone(), b.open)));
         for bar in bars {
@@ -430,10 +429,15 @@ impl RunBroker {
             let events = waiting::on_price(&mut self.paper, &event, limits, &marks, now_ns)?;
             self.record(&bar.instrument, events);
         }
+        Ok(())
+    }
+
+    /// Take in the closes of bars that end together, so that what the strategy sees does not depend
+    /// on their order.
+    fn show_closes(&mut self, bars: &[&Bar]) {
         let closes = bars.iter().map(|b| (b.instrument.clone(), b.close));
         self.prices.extend(closes);
         self.closed = bars.iter().map(|b| b.instrument.clone()).collect();
-        Ok(())
     }
 
     /// The stored id of the strategy's order `id`, which an earlier run may have placed.
@@ -795,21 +799,18 @@ fn drop_unsettled(bars: &mut Vec<Bar>, unofficial: Option<Bar>, now_ns: i64) -> 
     None
 }
 
-/// Bars in the order of time, those that run side by side in one group and in the order of their
-/// symbols. Around a half day the bars of one day can end hours apart, and an order that fills at
-/// the open of one must not know the close of another.
+/// Bars in the order of time, those that run side by side in one group. As in a backtest, bars that
+/// end together keep the order of the symbols. Around a half day the bars of one day can end hours
+/// apart, and an order that fills at the open of one must not know the close of another.
 fn side_by_side(mut due: Vec<(usize, bool, Bar)>) -> Vec<Vec<(usize, bool, Bar)>> {
-    due.sort_by_key(|(_, _, b)| b.close_ts_ns);
+    // A basket decides on the last one, so bars that may not trade come first.
+    due.sort_by_key(|(i, trade, b)| (b.close_ts_ns, *trade, *i));
     let mut groups: Vec<Vec<(usize, bool, Bar)>> = Vec::new();
     for one in due {
         match groups.last_mut() {
             Some(group) if one.2.open_ts_ns < group[0].2.close_ts_ns => group.push(one),
             _ => groups.push(vec![one]),
         }
-    }
-    for group in &mut groups {
-        // A basket decides on the last one, so bars that may not trade come first.
-        group.sort_by_key(|(i, trade, _)| (*trade, *i));
     }
     groups
 }
@@ -1252,11 +1253,19 @@ impl Runner<'_> {
         }
         'all: for group in side_by_side(due) {
             let bars: Vec<_> = group.iter().map(|(_, _, b)| b).collect();
-            if let Err(e) = self.broker.show_together(&bars) {
+            if let Err(e) = self.broker.show_opens(&bars) {
                 self.note(format!("warning: the paper account is not available: {e}"));
                 break;
             }
-            for (i, trade, bar) in group {
+            let mut ended_ns = i64::MIN;
+            for n in 0..group.len() {
+                let (i, trade, bar) = group[n].clone();
+                if bar.close_ts_ns != ended_ns {
+                    ended_ns = bar.close_ts_ns;
+                    let bars = group.iter().map(|(_, _, b)| b);
+                    let ended: Vec<_> = bars.filter(|b| b.close_ts_ns == ended_ns).collect();
+                    self.broker.show_closes(&ended);
+                }
                 let open_ns = bar.open_ts_ns;
                 if daily {
                     let id = bar.instrument.clone();
