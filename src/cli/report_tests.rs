@@ -64,7 +64,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
     };
     let spec = resolve_strategy_spec("breakout", Qty::new(dec!(1))).unwrap();
     let result = run_replay(spec.clone().build().unwrap().as_mut(), &events, &config).unwrap();
-    let assessment = assess(&result, &events, &config, Ok(index), 20).unwrap();
+    let assessment = assess(&result, &events, &config, Ok(index), 20, Vec::new()).unwrap();
     let output = BacktestOutput {
         symbol: symbol.into(),
         source: None,
@@ -202,6 +202,24 @@ fn refused_orders_are_shown_in_every_format() {
 
     let html = report_html::render(&output, &run).unwrap();
     assert!(html.contains(why) && html.contains("There were no trades"));
+}
+
+#[test]
+fn strategy_warnings_are_shown_in_every_format() {
+    let (mut output, run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
+    let why = "AUTO:AAPL: a buy signal gave no order";
+    output.assessment.warnings = vec![why.into()];
+
+    let text = human(&output, &run);
+    assert!(text.contains(why), "{text}");
+    assert_eq!(serde_json::to_value(&output).unwrap()["warnings"][0], why);
+    let table = csv(&output);
+    assert!(CSV_HEADER.ends_with(",warnings"));
+    assert!(table.lines().nth(1).unwrap().ends_with(why), "{table}");
+    for line in table.lines() {
+        assert_eq!(line.split(',').count(), CSV_HEADER.split(',').count());
+    }
+    assert!(report_html::render(&output, &run).unwrap().contains(why));
 }
 
 #[test]

@@ -630,6 +630,13 @@ pub(super) fn render(output: &BacktestOutput, run: &Run) -> Result<String> {
     if let Some(why) = &a.no_trades_reason {
         let _ = writeln!(out, "<p>There were no trades: {}.</p>", esc(why));
     }
+    for warning in a
+        .warnings
+        .iter()
+        .filter(|w| Some(*w) != a.no_trades_reason.as_ref())
+    {
+        let _ = writeln!(out, "<p>Warning: {}.</p>", esc(warning));
+    }
 
     let ratio = |v: Option<f64>| v.map_or_else(|| "n/a".into(), |v| format!("{v:.2}"));
     let value_label = format!("Final value, {}", run.currency());

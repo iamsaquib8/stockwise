@@ -1144,8 +1144,9 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
     let warmup = resolve_strategy_spec(strategy_spec, order_qty)
         .map_err(|e| format!("failed to resolve strategy `{strategy_spec}`: {e}"))?
         .warmup_bars();
+    let warnings = strategy.warnings();
     drop(strategy);
-    let assessment = assess(&result, &events, &cfg, index, warmup)
+    let assessment = assess(&result, &events, &cfg, index, warmup, warnings)
         .map_err(|e| format!("comparison failed: {e}"))?;
 
     let cpcv_report = cpcv

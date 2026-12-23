@@ -479,7 +479,14 @@ pub async fn run_backtest(
         replay_cfg.dividends.is_total_return(),
     )
     .await;
-    let mut assessment = assess(&result, &events, &replay_cfg, index, spec.warmup_bars())?;
+    let mut assessment = assess(
+        &result,
+        &events,
+        &replay_cfg,
+        index,
+        spec.warmup_bars(),
+        strat.warnings(),
+    )?;
     if let Some(source) = query.source {
         report::explain_no_dividends(&mut assessment, source);
     }
