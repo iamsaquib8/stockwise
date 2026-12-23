@@ -18,6 +18,10 @@ struct Exchange {
     fail_after: Option<(usize, &'static str)>,
     /// The bundle whose corporate-action list is empty.
     empty_list: Option<&'static str>,
+    /// A session whose file is answered with 404.
+    gone: Option<&'static str>,
+    /// The bundle that lists a split of another share without its ex-date.
+    undated: Option<String>,
 }
 
 fn is_open(d: NaiveDate) -> bool {
@@ -131,6 +135,16 @@ async fn serve(exchange: Exchange) -> (BhavcopyClient, Arc<Mutex<Exchange>>) {
                     _ if exchange.empty_list.is_some_and(|name| path.contains(name)) => {
                         ("200 OK", zip("Bc.csv", ""))
                     }
+                    _ if exchange.gone.is_some_and(|name| path.contains(name)) => {
+                        ("404 Not Found", b"<html>".to_vec())
+                    }
+                    _ if exchange.undated.as_ref().is_some_and(|n| path.contains(n)) => (
+                        "200 OK",
+                        zip(
+                            "Bc.csv",
+                            "SERIES,SYMBOL,EX_DT,PURPOSE\nEQ,OTHER,,CNSLDATNRE1 TO RS10\n",
+                        ),
+                    ),
                     _ => match answer(&path) {
                         Some(body) => ("200 OK", body),
                         None => ("404 Not Found", b"<html>".to_vec()),
@@ -267,47 +281,48 @@ async fn an_empty_action_list_is_replaced_by_the_one_before() {
         .await
         .unwrap();
     let store = Store::new(&vault.1);
-    let actions = || stored_actions(&store, "ACME", day("2024-07-08"), day("2024-07-19"));
-    let (found, unlisted) = actions().unwrap();
-    assert_eq!((found.len(), unlisted.len()), (1, 0));
-    assert_eq!(found[0].ex_date, day(EX_DATE));
+    let raw: InstrumentId = "NSE-RAW:ACME.NS".parse().unwrap();
+    let bars = vault.1.read_bars(&raw, KIND, 0, i64::MAX).unwrap();
+    let found = stored_actions(&store, "ACME", &bars).unwrap();
+    assert_eq!((found.actions.len(), found.unlisted.len()), (1, 0));
+    assert_eq!(found.actions[0].ex_date, day(EX_DATE));
+    assert!(found.doubts.is_empty(), "the price halved");
     // With no list near the day, the user is told that it is not covered.
     for d in store.days(DayFile::NseActions).unwrap() {
         std::fs::remove_file(store.path(DayFile::NseActions, d)).unwrap();
     }
-    let (found, unlisted) = actions().unwrap();
-    assert!(found.is_empty());
-    assert!(unlisted.contains(&day(EX_DATE)));
+    let found = stored_actions(&store, "ACME", &bars).unwrap();
+    assert!(found.actions.is_empty());
+    assert!(found.unlisted.contains(&day(EX_DATE)));
 }
 
 #[test]
 fn both_lists_around_an_ex_date_count_and_each_action_once() {
-    let vault = TempVault::new("lists");
-    let store = Store::new(&vault.1);
-    let days = ["2023-03-01", "2023-03-02", "2023-03-03"];
-    let found = |before: &[(&str, &str)], own: &[(&str, &str)]| {
-        for (d, rows) in days.iter().zip([&[], before, own]) {
-            let mut text = "SERIES,SYMBOL,EX_DT,PURPOSE\n".to_string();
-            for (ex, purpose) in rows {
-                text.push_str(&format!("EQ,ACME,{ex}/03/2023,{purpose}\n"));
-            }
-            let path = store.path(DayFile::NseActions, day(d));
-            store.write(&path, text.as_bytes()).unwrap();
-            store
-                .write(&store.path(DayFile::NseShares, day(d)), b"")
-                .unwrap();
-        }
-        let (found, unlisted) =
-            stored_actions(&store, "ACME", day("2023-03-01"), day("2023-03-03")).unwrap();
-        assert!(unlisted.is_empty());
-        found.len()
+    // Actions applied and doubts, when the share goes from 100 to `open` on the 3rd.
+    let found = |open: Decimal, before: &[(&str, &str)], own: &[(&str, &str)]| {
+        let days: [(u32, Decimal, &[(&str, &str)]); 3] =
+            [(1, dec!(100), &[]), (2, dec!(100), before), (3, open, own)];
+        let vault = listed("lists", &days);
+        let raw = "NSE-RAW:ACME.NS".parse().unwrap();
+        let bars = vault.1.read_bars(&raw, KIND, 0, i64::MAX).unwrap();
+        let found = stored_actions(&Store::new(&vault.1), "ACME", &bars).unwrap();
+        assert!(found.unlisted.is_empty());
+        (found.actions.len(), found.doubts.len())
     };
     let (bonus, split) = (("03", "BONUS 1:1"), ("03", "FVSPLT FRM RS 2 TO RE 1"));
-    assert_eq!(found(&[bonus], &[bonus]), 1);
-    assert_eq!(found(&[bonus], &[]), 1, "left out on the ex-date");
-    assert_eq!(found(&[], &[bonus]), 1, "announced late");
-    assert_eq!(found(&[bonus, split], &[]), 2, "same ratio, two actions");
-    assert_eq!(found(&[bonus], &[("10", "BONUS 1:1")]), 0, "postponed");
+    let (half, same) = (dec!(51), dec!(98));
+    assert_eq!(found(half, &[bonus], &[bonus]), (1, 0));
+    assert_eq!(found(half, &[bonus], &[]), (1, 0), "left out on the day");
+    assert_eq!(found(half, &[], &[bonus]), (1, 0), "announced late");
+    let both = found(dec!(24), &[bonus, split], &[]);
+    assert_eq!(both, (2, 0), "same ratio, two actions");
+    assert_eq!(found(dec!(24), &[bonus, split], &[split]), (2, 0));
+    let later = [("10", "BONUS 1:1")];
+    assert_eq!(found(same, &[bonus], &later), (0, 0), "postponed");
+    assert_eq!(found(same, &[bonus], &[]), (0, 1), "called off");
+    assert_eq!(found(half, &[bonus, split], &[]), (0, 1), "one of two");
+    let small = [("03", "BONUS 1:10")];
+    assert_eq!(found(dec!(91), &small, &[]), (1, 1), "could be either");
 }
 
 #[tokio::test]
@@ -446,19 +461,7 @@ async fn a_whole_market_load_covers_every_share() {
 
 #[test]
 fn ratios_compound_and_unreadable_actions_change_nothing() {
-    let bar = |d: &str, price| {
-        let row = DayRow {
-            symbol: "ACME".into(),
-            code: String::new(),
-            open: price,
-            high: price,
-            low: price,
-            close: price,
-            prev_close: price,
-            volume: dec!(300),
-        };
-        bar_of(&row, &acme(), day(d)).unwrap()
-    };
+    let bar = |d: &str, price| flat_bar(&acme(), day(d), price);
     let action = |d: &str, effect| CorporateAction {
         symbol: "ACME".into(),
         ex_date: day(d),
@@ -506,4 +509,132 @@ fn symbols_map_to_their_exchange_only() {
         assert!(wanted(source, raw).is_err(), "{raw}");
     }
     assert!(refuse_raw(&"NSE-RAW:RELIANCE.NS".parse().unwrap()).is_err());
+}
+
+fn stored_days(vault: &Vault, symbol: &str) -> Vec<NaiveDate> {
+    let raw: InstrumentId = format!("NSE-RAW:{symbol}.NS").parse().unwrap();
+    let bars = vault.read_bars(&raw, KIND, 0, i64::MAX).unwrap();
+    bars.iter().map(|b| date_of(b.open_ts_ns)).collect()
+}
+
+/// A vault with ACME at `(day of March 2023, price, rows of that day's action list)`.
+fn listed(name: &str, days: &[(u32, Decimal, &[(&str, &str)])]) -> TempVault {
+    let vault = TempVault::new(name);
+    let store = Store::new(&vault.1);
+    let raw: InstrumentId = "NSE-RAW:ACME.NS".parse().unwrap();
+    let mut bars = Vec::new();
+    for (d, price, rows) in days {
+        let d = NaiveDate::from_ymd_opt(2023, 3, *d).unwrap();
+        let mut text = "SERIES,SYMBOL,EX_DT,PURPOSE\n".to_string();
+        for (ex, purpose) in *rows {
+            let ex = if ex.is_empty() {
+                String::new()
+            } else {
+                format!("{ex}/03/2023")
+            };
+            text.push_str(&format!("EQ,ACME,{ex},{purpose}\n"));
+        }
+        let list = store.path(DayFile::NseActions, d);
+        store.write(&list, text.as_bytes()).unwrap();
+        let prices = store.path(DayFile::NseShares, d);
+        store.write(&prices, b"").unwrap();
+        bars.push(flat_bar(&raw, d, *price));
+    }
+    vault.1.write_bars(&raw, KIND, &bars).unwrap();
+    let (first, last) = (bars[0].open_ts_ns, bars[bars.len() - 1].open_ts_ns);
+    let start = day_ns(date_of(first));
+    let end = day_ns(date_of(last)) + DAY_NS - 1;
+    vault.1.add_coverage(&raw, KIND, start, end).unwrap();
+    vault
+}
+
+fn flat_bar(id: &InstrumentId, d: NaiveDate, price: Decimal) -> Bar {
+    let row = DayRow {
+        symbol: "ACME".into(),
+        code: String::new(),
+        open: price,
+        high: price,
+        low: price,
+        close: price,
+        prev_close: price,
+        volume: dec!(300),
+    };
+    bar_of(&row, id, d).unwrap()
+}
+
+const BONUS: &str = "BONUS 2:1";
+const SPLIT: &str = "FVSPLT FRM RS 10 TO RE 1";
+
+/// Announced for the 3rd, dropped from that day's list, and done on the 8th.
+fn postponed(name: &str) -> TempVault {
+    let (third, eighth) = (
+        [("03", BONUS), ("03", SPLIT)],
+        [("08", BONUS), ("08", SPLIT)],
+    );
+    listed(
+        name,
+        &[
+            (1, dec!(150), &third),
+            (2, dec!(150), &third),
+            (3, dec!(150), &[]),
+            (6, dec!(150), &eighth),
+            (7, dec!(150), &eighth),
+            (8, dec!(5), &[]),
+        ],
+    )
+}
+
+#[tokio::test]
+async fn a_postponed_split_is_applied_once() {
+    let vault = postponed("postponed");
+    let bars = load(&vault.1, "2023-03-01", "2023-03-08").await;
+    let closes: Vec<Decimal> = bars.iter().map(|b| b.close.as_decimal()).collect();
+    assert_eq!(closes, [dec!(5); 6], "150 / 30 on every day before the 8th");
+}
+
+#[test]
+fn a_split_that_was_called_off_is_warned_about() {
+    let vault = postponed("called-off");
+    let wanted = Wanted::new(Source::Nse, &acme()).unwrap();
+    let got = read_adjusted(&vault.1, &wanted, &acme(), 0, i64::MAX).unwrap();
+    assert_eq!(got.actions.len(), 2, "both on the 8th");
+    assert_eq!(got.warnings.len(), 1, "{:?}", got.warnings);
+    assert!(got.warnings[0].contains("2023-03-03"), "{:?}", got.warnings);
+}
+
+#[test]
+fn a_ratio_that_the_price_did_not_follow_is_reported() {
+    // A split of 5 to 1 was applied on the 2nd, but the share opened where it had closed.
+    let bars = [
+        flat_bar(&acme(), day("2024-01-01"), dec!(20)),
+        flat_bar(&acme(), day("2024-01-02"), dec!(100)),
+    ];
+    let split = CorporateAction {
+        symbol: "ACME".into(),
+        ex_date: day("2024-01-02"),
+        kind: "split",
+        effect: ActionEffect::Factor {
+            num: dec!(2),
+            den: dec!(10),
+        },
+    };
+    assert_eq!(
+        jumps(&bars, std::slice::from_ref(&split)),
+        ["2024-01-02 (20 to 100)"]
+    );
+
+    // A bonus of 1:10 moves little, but no change at all does not show it.
+    let bars = [
+        flat_bar(&acme(), day("2024-01-01"), dec!(100)),
+        flat_bar(&acme(), day("2024-01-02"), dec!(110)),
+    ];
+    let bonus = CorporateAction {
+        kind: "bonus",
+        effect: ActionEffect::Factor {
+            num: dec!(10),
+            den: dec!(11),
+        },
+        ..split
+    };
+    assert_eq!(jumps(&bars, &[bonus]), ["2024-01-02 (100 to 110)"]);
 }
