@@ -436,4 +436,38 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn each_volume_bar_stands_under_its_candle() {
+        let mut state = DeskState::new(Vec::new(), Currency::USD, 1_000);
+        state.tab = DeskTab::Chart;
+        for days in [3_usize, 60, 250] {
+            for day in [0, days / 3, days - 1] {
+                // Only this day reaches the top of the chart, and only this day has volume.
+                state.bars = (0..days)
+                    .map(|i| Bar {
+                        instrument: "AAPL".parse().unwrap(),
+                        open_ts_ns: i as i64,
+                        close_ts_ns: i as i64 + 1,
+                        open: Price::try_new(dec!(100)).unwrap(),
+                        high: Price::try_new(if i == day { dec!(200) } else { dec!(101) }).unwrap(),
+                        low: Price::try_new(dec!(99)).unwrap(),
+                        close: Price::try_new(dec!(100)).unwrap(),
+                        volume: if i == day { dec!(1000) } else { dec!(0) },
+                    })
+                    .collect();
+                for width in [80, 120, 200] {
+                    let screen = render_text(&state, width, 40);
+                    let columns = |wanted: fn(char) -> bool| -> Vec<usize> {
+                        let line = screen.lines().find(|l| l.contains(wanted)).unwrap();
+                        let found = line.chars().enumerate().filter(|(_, c)| wanted(*c));
+                        found.map(|(i, _)| i).collect()
+                    };
+                    let wick = columns(|c| ('\u{2801}'..='\u{28ff}').contains(&c));
+                    let volume = columns(|c| ('\u{2581}'..='\u{2588}').contains(&c));
+                    assert_eq!(wick, volume, "day {day} of {days} at {width} columns");
+                }
+            }
+        }
+    }
 }
