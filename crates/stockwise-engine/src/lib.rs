@@ -55,7 +55,7 @@ pub use toml_strategy::{
 };
 pub use validation::{
     CpcvReport, CpcvTrial, MAX_CPCV_SPLITS, MonteCarloSummary, PboResult, SplitRange,
-    WalkForwardFold, WalkForwardReport, cold_symbols, cpcv_pbo, cpcv_pbo_purged,
+    WalkForwardFold, WalkForwardReport, cold_symbols, cpcv_pbo, cpcv_pbo_purged, lead_bars,
     monte_carlo_bootstrap, period_count, run_cpcv, run_walk_forward, split_warmup,
     walk_forward_splits,
 };

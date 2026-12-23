@@ -589,7 +589,8 @@ impl SimBroker {
                     .fill_price
                     .as_decimal()
                     .checked_mul(f.fill_qty.as_decimal())?;
-                cash.checked_sub(sold.checked_sub(f.fee.amount)?)
+                // Charges can be more than a small sale brings. Those are gone already.
+                cash.checked_sub(sold.checked_sub(f.fee.amount)?.max(Decimal::ZERO))
             })?;
         let paid = self.dividend_payments.iter().rev();
         paid.take_while(|p| p.ts_ns >= at_ns)
@@ -771,7 +772,10 @@ impl SimBroker {
             // When everything in this currency is worth nothing or less, no limit can be a share of
             // it. Say what is missing.
             let worth = self.ledger.equity(currency, &self.last_prices);
+            // A buy that only repeats a waiting exit is refused below, with the order to cancel.
+            let exits = only_reduces(&self.ledger, &order.instrument, signed, Decimal::ZERO);
             if order.side == Side::Buy
+                && !exits
                 && self.ledger.cash_balance(currency).amount <= Decimal::ZERO
                 && worth.is_ok_and(|worth| worth <= Decimal::ZERO)
             {
@@ -979,10 +983,14 @@ impl SimBroker {
             self.reject(&id, &reason, out);
             return Ok(());
         }
-        if let Some(unpriced) = self.unpriced_holding(currency) {
+        let working = self.working_qty(instrument, amended.side, Some(index))?;
+        let sign = amended.side.sign();
+        let signed = sign * new_qty.unwrap_or(amended.qty).as_decimal();
+        if !only_reduces(&self.ledger, instrument, signed, sign * working)
+            && let Some(unpriced) = self.unpriced_holding(currency)
+        {
             return Err(unpriced);
         }
-        let working = self.working_qty(instrument, amended.side, Some(index))?;
         let checked = self.gate.check_amend(
             intent,
             amended.side,

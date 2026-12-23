@@ -29,7 +29,8 @@ use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{
     CostModel, DividendSet, PaperBackplane, ReplayConfig,
     benchmark::{assess, covers_window, is_crypto, market_index, total_return_index},
-    monte_carlo_bootstrap, resolve_strategy_spec, run_replay, run_walk_forward, split_warmup,
+    lead_bars, monte_carlo_bootstrap, resolve_strategy_spec, run_replay, run_walk_forward,
+    split_warmup,
 };
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, Price, Qty, RiskLimits, Side,
@@ -1106,7 +1107,7 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
         .map_err(|e| format!("failed to resolve strategy `{strategy_spec}`: {e}"))?;
     // Earlier bars get the indicators ready, so that the first day asked for can already trade.
     let warmup = spec.warmup_bars();
-    let lead_ns = history::warmup_lead_ns(warmup, kind);
+    let lead_ns = history::warmup_lead_ns(lead_bars(warmup), kind);
     let load_range = (range.0.map(|from| from.saturating_sub(lead_ns)), range.1);
     let bars = backtest_bars(ctx, &vault, &instrument, kind, load_range, &notes).await?;
     if bars.is_empty() {
@@ -1117,16 +1118,21 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
     }
 
     let cost_model = CostModel::for_instrument(&instrument);
-    let mut dividends = DividendSet::new(count_dividends && !is_crypto(&cost_model));
-    if dividends.counted {
-        let (known, complete) = history::saved_dividends(&vault, &instrument, kind, &bars)
-            .map_err(|e| format!("failed to read the dividends of {instrument}: {e:#}"))?;
-        dividends.add(&instrument, known, complete);
-    }
-    let all_events: Vec<MarketEvent> = bars.into_iter().map(MarketEvent::Bar).collect();
-    let (earlier, events) = split_warmup(all_events.clone(), range.0, warmup);
+    let all_events: Vec<MarketEvent> = bars.iter().cloned().map(MarketEvent::Bar).collect();
+    let (earlier, events) = split_warmup(all_events, range.0, warmup);
     if events.is_empty() {
         return Err(format!("no bars of {instrument} in the asked dates"));
+    }
+    let mut dividends = DividendSet::new(count_dividends && !is_crypto(&cost_model));
+    if dividends.counted {
+        let (known, complete) = history::saved_dividends(
+            &vault,
+            &instrument,
+            kind,
+            &bars[bars.len() - events.len()..],
+        )
+        .map_err(|e| format!("failed to read the dividends of {instrument}: {e:#}"))?;
+        dividends.add(&instrument, known, complete);
     }
     if earlier.len() < warmup {
         notes.push(format!(
@@ -1160,7 +1166,8 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
             let step = test_len;
             let warm = |before: &[MarketEvent]| spec.build_warm(before, cfg.initial_cash);
             let first = earlier.len();
-            match run_walk_forward(&all_events, first, train_len, test_len, step, &cfg, warm) {
+            let all = [&earlier[..], &events[..]].concat();
+            match run_walk_forward(&all, first, train_len, test_len, step, &cfg, warm) {
                 Ok(report) => serde_json::to_value(report).ok(),
                 Err(e) => Some(json!({ "error": e.to_string() })),
             }

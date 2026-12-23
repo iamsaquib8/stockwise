@@ -125,20 +125,17 @@ pub fn start_of(
         .unwrap_or(end - lookback * DAY_NS))
 }
 
-/// How far before a test to start loading, so that a strategy which needs `warmup` bars is ready on
-/// the first day. RSI and ATR settle over several times their period, so it gets more than that.
-/// Holidays and closed hours are allowed for.
+/// How far before a test to start loading to get `bars` bars. Holidays and closed hours are allowed for.
 #[must_use]
-pub fn warmup_lead_ns(warmup: usize, kind: SegmentKind) -> i64 {
+pub fn warmup_lead_ns(bars: usize, kind: SegmentKind) -> i64 {
     const MINUTES_PER_SESSION: usize = 375;
-    if warmup == 0 {
+    if bars == 0 {
         return 0;
     }
-    let bars = warmup.saturating_mul(4).max(250);
     let days = if kind == SegmentKind::Bars1m {
         bars.div_ceil(MINUTES_PER_SESSION) * 3 / 2 + 5
     } else {
-        bars * 3 / 2 + 15
+        bars.saturating_mul(3) / 2 + 15
     };
     i64::try_from(days)
         .unwrap_or(i64::MAX)

@@ -219,11 +219,7 @@ fn hold(
         let value = held.values().try_fold(left, |sum, (qty, price)| {
             sum.checked_add(qty.as_decimal().checked_mul(price.as_decimal())?)
         });
-        push_value(
-            &mut equity_curve,
-            event.ts_ns(),
-            value.ok_or_else(overflow)?,
-        );
+        push_value(&mut equity_curve, event, value.ok_or_else(overflow)?);
     }
     let final_equity = equity_curve.last().map_or(cash, |p| p.1);
     Ok(Benchmark {

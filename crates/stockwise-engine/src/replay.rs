@@ -3,6 +3,7 @@
 use crate::costs::CostModel;
 use crate::dividends::{self, DividendPayment, DividendSet, closed_results};
 use crate::error::EngineError;
+use crate::fill::first_price_ts_ns;
 use crate::ledger::PortfolioLedger;
 use crate::session::step;
 use crate::sim::{FillTiming, OpenOrder, OrderTerms, SimBroker};
@@ -123,12 +124,18 @@ fn trade_stats(
     Ok(stats)
 }
 
-/// Add the account's value at `ts_ns`, in place of an earlier one at the same time. The bars of one
-/// day arrive one symbol after the other, and only after the last one is every price of that day in.
-pub(crate) fn push_value(curve: &mut Vec<(i64, Decimal)>, ts_ns: i64, value: Decimal) {
+/// Whether `event` belongs to the period that ends at `end_ns`: it ends then too, or began before. The
+/// daily bars of two symbols can end at different times, when one was saved on a day that closed early.
+pub(crate) fn same_period(event: &MarketEvent, end_ns: i64) -> bool {
+    event.ts_ns() == end_ns || first_price_ts_ns(event) < end_ns
+}
+
+/// Add the account's value after `event`, in place of an earlier one of the same period. The bars of
+/// one day arrive one symbol after the other, and only after the last one is every price of that day in.
+pub(crate) fn push_value(curve: &mut Vec<(i64, Decimal)>, event: &MarketEvent, value: Decimal) {
     match curve.last_mut() {
-        Some(last) if last.0 == ts_ns => last.1 = value,
-        _ => curve.push((ts_ns, value)),
+        Some(last) if same_period(event, last.0) => *last = (last.0.max(event.ts_ns()), value),
+        _ => curve.push((event.ts_ns(), value)),
     }
 }
 
@@ -206,7 +213,7 @@ pub fn run_replay(
         }
         step(strategy, &mut broker, &event, &clock, &mut seq)?;
         let equity = broker.ledger.equity(currency, &broker.last_prices)?;
-        push_value(&mut equity_curve, env.ts_ns, equity);
+        push_value(&mut equity_curve, &event, equity);
     }
 
     let open_orders = broker.open_orders();

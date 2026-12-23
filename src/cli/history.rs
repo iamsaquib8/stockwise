@@ -103,7 +103,9 @@ pub async fn sync(
     synced
 }
 
-/// Bars for a backtest from the exchange files or feed that was asked for.
+/// Bars for a backtest from the exchange files or feed that was asked for, starting up to `lead_ns`
+/// before `from`. From exchange files, the earlier ones are only the saved ones.
+#[allow(clippy::too_many_arguments)]
 pub async fn load_from(
     source: Option<bhavcopy::Source>,
     feed: &dyn MarketFeed,
@@ -112,11 +114,15 @@ pub async fn load_from(
     kind: SegmentKind,
     from: Option<i64>,
     to: Option<i64>,
+    lead_ns: i64,
 ) -> Result<Vec<Bar>> {
     bhavcopy::refuse_raw(id)?;
     match source {
-        Some(source) => bhavcopy::load_bars(source, vault, id, kind, from, to).await,
-        None => load_bars(feed, vault, id, kind, from, to).await,
+        Some(source) => bhavcopy::load_bars(source, vault, id, kind, from, to, lead_ns).await,
+        None => {
+            let from = from.map(|from| from.saturating_sub(lead_ns));
+            load_bars(feed, vault, id, kind, from, to).await
+        }
     }
 }
 

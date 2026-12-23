@@ -4,7 +4,7 @@
 use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
 use crate::replay::{
-    ReplayConfig, ReplayResult, TRADING_DAYS_PER_YEAR, return_moments, run_replay,
+    ReplayConfig, ReplayResult, TRADING_DAYS_PER_YEAR, return_moments, run_replay, same_period,
 };
 use crate::stats::deflated_sharpe;
 use crate::strategy::Strategy;
@@ -22,6 +22,9 @@ const CPCV_GROUPS: usize = 8;
 
 /// Fewest periods per group for [`run_cpcv`]; shorter groups give meaningless Sharpe ratios.
 const MIN_CPCV_GROUP_PERIODS: usize = 10;
+
+/// Fewest bars before the first day for a strategy that needs any.
+const MIN_LEAD_BARS: usize = 250;
 
 /// Fewer days than this are not worth a test of their own.
 const MIN_TESTED_PERIODS: usize = 5;
@@ -97,24 +100,43 @@ pub fn walk_forward_splits(
     splits
 }
 
+/// Bars to show a strategy before its first day when it needs `warmup` for a first signal. RSI and ATR
+/// settle over several times their period, so it is more than that.
+#[must_use]
+pub fn lead_bars(warmup: usize) -> usize {
+    if warmup == 0 {
+        0
+    } else {
+        warmup.saturating_mul(4).max(MIN_LEAD_BARS)
+    }
+}
+
 /// Divide sorted `events` into those that only warm a strategy up and those that are tested.
 ///
-/// The test starts at the first price from `from_ns` on. Without it, the first `warmup` bars of the
-/// symbol that has them soonest warm the strategy up, unless hardly anything would be left to test.
+/// The test starts at the first price from `from_ns` on. Without it, the first [`lead_bars`] of the
+/// symbol that has them soonest warm the strategy up, or just `warmup` when that would take half of the
+/// history, or none when hardly anything would be left. At most [`lead_bars`] days are used either way,
+/// so naming the first tested day repeats a test.
 #[must_use]
 pub fn split_warmup(
     mut events: Vec<MarketEvent>,
     from_ns: Option<i64>,
     warmup: usize,
 ) -> (Vec<MarketEvent>, Vec<MarketEvent>) {
+    let lead = lead_bars(warmup);
     let start = from_ns.or_else(|| {
+        let first = if period_count(&events) > lead.saturating_mul(2) {
+            lead
+        } else {
+            warmup
+        };
         let mut seen: BTreeMap<&InstrumentId, usize> = BTreeMap::new();
         let first_ready = events.iter().position(|event| {
             let bars = seen.entry(event.instrument()).or_default();
             *bars += 1;
-            *bars > warmup
+            *bars > first
         })?;
-        let left = period_starts(&events[first_ready..]).len();
+        let left = period_count(&events[first_ready..]);
         (left >= MIN_TESTED_PERIODS).then(|| first_price_ts_ns(&events[first_ready]))
     });
     let Some(start) = start else {
@@ -122,17 +144,29 @@ pub fn split_warmup(
     };
     let first = events.partition_point(|event| first_price_ts_ns(event) < start);
     let tested = events.split_off(first);
+    let days = period_starts(&events);
+    if let Some(&unused) = days.len().checked_sub(lead).and_then(|n| days.get(n)) {
+        events.drain(..unused);
+    } else if lead == 0 {
+        events.clear();
+    }
     (events, tested)
 }
 
-/// Where each new timestamp begins. The bars of one day share one.
+/// Where each new period begins. The bars of one day share one.
 fn period_starts(events: &[MarketEvent]) -> Vec<usize> {
-    (0..events.len())
-        .filter(|&i| i == 0 || events[i].ts_ns() != events[i - 1].ts_ns())
-        .collect()
+    let mut starts = Vec::new();
+    let mut end_ns = None;
+    for (i, event) in events.iter().enumerate() {
+        if end_ns.is_none_or(|end_ns| !same_period(event, end_ns)) {
+            starts.push(i);
+        }
+        end_ns = end_ns.max(Some(event.ts_ns()));
+    }
+    starts
 }
 
-/// How many timestamps `events` have: days for daily bars, whatever the number of symbols.
+/// How many periods `events` have: days for daily bars, whatever the number of symbols.
 #[must_use]
 pub fn period_count(events: &[MarketEvent]) -> usize {
     period_starts(events).len()

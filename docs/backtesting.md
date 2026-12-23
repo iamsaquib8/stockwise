@@ -129,17 +129,19 @@ basket needs at least four symbols.
 - A first download takes the last 5 years of daily bars (7 days of minute bars). `--from` and
   `--to` choose the range, and `--resolution 1m` uses minute bars.
 - Averages and other indicators are ready on the first day: earlier bars are loaded and shown to the
-  strategy without trading. Without `--from`, the first saved bars do this and the test starts after
-  them. A crossover still waits for the next cross. If there is too little history, a note says so.
+  strategy without trading. Without `--from`, the first saved bars do this (250 of them, or four times the
+  longest average) and the test starts after them. Exchange files are not downloaded for this; the
+  saved ones are used. A crossover still waits for the next cross. If there is too little history, a note says so.
 - An order decided on a bar fills at the next bar's open. `--fill close` fills at the signal bar's
   close, the price earlier versions used.
 - With several symbols, all of a day's opens and fills come before the first close. Signals of the same
   day are handled in the order of `--symbols`, which matters when the cash is not enough for all.
 - Backtest and paper trading share one fill model.
 - Starting cash is 100,000 in the instrument's currency.
-- A buy gets what the free cash pays for, charges included. The rest is refused and counted. With
-  `--fill close`, and on paper against a live price, such a buy is refused whole. Money from a sale or
-  a dividend counts from the next bar.
+- A buy gets what the free cash pays for, charges included. The rest is refused and counted. An
+  order that fills the moment it is placed, as with `--fill close` or `order buy` at a live price, is
+  refused whole. Money from a sale or a dividend counts from the next bar. Buying back a short always
+  works. Charges on a small sale can be more than it brings, so cash can end slightly below zero.
 - The [cost model](methodology.md#costs) follows the instrument.
 - The [risk limits](paper.md#risk-limits) apply. Refused orders are counted, with the setting to change.
 - Symbols in one run share one currency and cost model.
@@ -184,6 +186,10 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **The daily loss limit starts again at midnight UTC**, not when the exchange opens. It counts only
   [today's loss](methodology.md#todays-loss), dividends included. Paper trading counts the loss since
   purchase where it does not know a day's starting price, so it can refuse an order that a backtest fills.
+- **When the cash is not enough for every order of a day, `run` and a backtest can choose differently.**
+  `run` fills orders as prices arrive, one symbol after the other, and money from a sale can pay for a
+  buy later that day. A backtest fills them in the order they were placed, and counts that money from
+  the next bar.
 - **Paper orders fill at the last price while the market is closed**, however old it is.
 - **With markets that open at different hours in one backtest**, a fill can be checked against an older
   price of another symbol, never against a later one.

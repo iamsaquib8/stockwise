@@ -251,8 +251,7 @@ fn buys_cost_at_most_the_cash_from_before_that_open() {
         let mut waiting: Vec<&Order> = Vec::new();
         let (mut want, mut want_refused) = (Vec::new(), 0);
         for (day, row) in table.iter().enumerate().skip(1) {
-            // What comes in at this open can be spent from the next one on. The charges on a small sale
-            // can be more than it brings, so this can be a little below zero.
+            // What comes in at this open can be spent from the next one on.
             let mut free = cash;
             let mut arriving = held[payer] * dec!(7);
             if day as i64 != ex_day {
@@ -292,7 +291,10 @@ fn buys_cost_at_most_the_cash_from_before_that_open() {
                     free -= price * qty + fee;
                     held[i] += qty;
                 } else {
-                    arriving += price * qty - fee;
+                    let net = price * qty - fee;
+                    // Charges above what the sale brings are gone at once.
+                    free += net.min(Decimal::ZERO);
+                    arriving += net.max(Decimal::ZERO);
                     held[i] -= qty;
                     sold += 1;
                 }

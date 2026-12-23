@@ -16,11 +16,12 @@ use std::io::{IsTerminal, Read};
 use std::time::Duration;
 use stockwise_engine::{
     CostModel, DEFAULT_ORDER_QTY, DividendSet, EngineError, FillTiming, LiveOrderRouter,
-    ReplayConfig, benchmark::assess, benchmark::is_crypto, cold_symbols, monte_carlo_bootstrap,
-    period_count, resolve_strategy_spec, run_cpcv, run_replay, run_walk_forward, split_warmup,
+    ReplayConfig, benchmark::assess, benchmark::is_crypto, cold_symbols, lead_bars,
+    monte_carlo_bootstrap, period_count, resolve_strategy_spec, run_cpcv, run_replay,
+    run_walk_forward, split_warmup,
 };
 use stockwise_types::{
-    ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, Position, Qty,
+    Bar, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, Position, Qty,
 };
 use stockwise_vault::{SegmentKind, SegmentMeta, Vault, VerifyResult};
 use stockwise_venues::history::saved_dividends;
@@ -335,6 +336,15 @@ fn emit_verify(format: OutputFormat, results: &[VerifyResult]) -> Result<()> {
     Ok(())
 }
 
+/// The bars of `id` in `events`.
+fn bars_of(id: &InstrumentId, events: &[MarketEvent]) -> Vec<Bar> {
+    let bar = |event: &MarketEvent| match event {
+        MarketEvent::Bar(bar) if bar.instrument == *id => Some(bar.clone()),
+        _ => None,
+    };
+    events.iter().filter_map(bar).collect()
+}
+
 /// Execute `stockwise backtest <STRATEGY> [--symbols ...] [--walkforward] [--cpcv] [--monte-carlo N]`.
 pub async fn run_backtest(
     cfg: &WorkspaceConfig,
@@ -391,8 +401,7 @@ pub async fn run_backtest(
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
     // Earlier bars get the indicators ready, so that the first day asked for can already trade.
     let warmup = spec.warmup_bars();
-    let load_from_ns =
-        from_ns.map(|from| from.saturating_sub(history::warmup_lead_ns(warmup, kind)));
+    let lead_ns = history::warmup_lead_ns(lead_bars(warmup), kind);
     let router = KeylessRouter::new()?;
     let mut events = Vec::new();
     let mut missing_days = Vec::new();
@@ -400,8 +409,17 @@ pub async fn run_backtest(
     let mut dividends =
         DividendSet::new(args.dividends && query.source.is_none() && !is_crypto(&base_cost_model));
     for id in &ids {
-        let bars = history::load_from(query.source, &router, &vault, id, kind, load_from_ns, to_ns)
-            .await?;
+        let bars = history::load_from(
+            query.source,
+            &router,
+            &vault,
+            id,
+            kind,
+            from_ns,
+            to_ns,
+            lead_ns,
+        )
+        .await?;
         let asked = bars
             .iter()
             .filter(|b| from_ns.is_none_or(|from| b.open_ts_ns >= from))
@@ -414,21 +432,21 @@ pub async fn run_backtest(
                 source, &vault, id, from_ns, to_ns,
             )?);
         }
-        if dividends.counted {
-            let (known, complete) = saved_dividends(&vault, id, kind, &bars)?;
-            dividends.add(id, known, complete);
-        }
         events.extend(bars.into_iter().map(MarketEvent::Bar));
     }
-    // Merge all requested symbol streams deterministically by (open_ts_ns, instrument).
     // Bars that end together keep the order in which the symbols were given, so that the result does
     // not depend on their names. Results with `--fill close` are kept as they were, by name.
     events.sort_by_key(|e| {
         let by_name = args.fill_timing == FillTiming::SameClose;
         (e.ts_ns(), by_name.then(|| e.instrument().to_string()))
     });
-    let all_events = events;
-    let (earlier, events) = split_warmup(all_events.clone(), from_ns, warmup);
+    let (earlier, events) = split_warmup(events, from_ns, warmup);
+    if dividends.counted {
+        for id in &ids {
+            let (known, complete) = saved_dividends(&vault, id, kind, &bars_of(id, &events))?;
+            dividends.add(id, known, complete);
+        }
+    }
     let cold = cold_symbols(&earlier, &events, warmup);
     for (id, bars) in &cold {
         eprintln!(
@@ -461,7 +479,7 @@ pub async fn run_backtest(
         }
         let test = (days / 5).max(10);
         Some(run_walk_forward(
-            &all_events,
+            &[&earlier[..], &events[..]].concat(),
             earlier.len(),
             (days / 2).max(20),
             test,

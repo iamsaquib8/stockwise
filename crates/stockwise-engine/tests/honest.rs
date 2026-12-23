@@ -660,3 +660,78 @@ fn one_share_with_two_names_is_one_position_and_one_purse() {
     let open = broker.ledger().positions.values();
     assert_eq!(open.filter(|p| !p.net_qty().is_zero()).count(), 0);
 }
+
+#[test]
+fn an_exit_can_be_changed_and_a_second_one_names_the_first() {
+    let mut broker = holding(&[("NASDAQ:AAPL", 10), ("NASDAQ:MSFT", 10)], 0);
+    let aapl: InstrumentId = "NASDAQ:AAPL".parse().unwrap();
+    let limit = |price: i64| Price::try_new(Decimal::from(price)).unwrap();
+    trade(&mut broker, 1, "NASDAQ:AAPL", Side::Sell, 1).unwrap();
+    let exit = OrderIntent::Submit {
+        client_order_id: "exit".into(),
+        instrument: aapl.clone(),
+        side: Side::Sell,
+        qty: Qty::new(Decimal::from(9)),
+        order_type: OrderType::Limit { price: limit(110) },
+        tif: TimeInForce::Gtc,
+    };
+    broker.submit(&exit, 2 * DAY_NS).unwrap();
+    // The other holding has no price yet.
+    let lower = OrderIntent::Amend {
+        client_order_id: "exit".into(),
+        instrument: aapl.clone(),
+        new_qty: None,
+        new_limit: Some(limit(105)),
+    };
+    let answer = broker.submit(&lower, 2 * DAY_NS).unwrap();
+    assert!(
+        matches!(answer[..], [ExecutionEvent::Accepted { .. }]),
+        "{answer:?}"
+    );
+
+    let mut broker = holding(&[("NASDAQ:AAPL", -10)], -5_000);
+    let cover = |id: &str| OrderIntent::Submit {
+        client_order_id: id.into(),
+        instrument: aapl.clone(),
+        side: Side::Buy,
+        qty: Qty::new(Decimal::from(10)),
+        order_type: OrderType::Limit { price: limit(90) },
+        tif: TimeInForce::Gtc,
+    };
+    broker.submit(&cover("first"), DAY_NS).unwrap();
+    let second = trade(&mut broker, 1, "NASDAQ:AAPL", Side::Buy, 10).unwrap_err();
+    assert!(
+        second.contains("first") && second.contains("cancel"),
+        "{second}"
+    );
+}
+
+/// One share was saved on a day that closed early, so all its bars end three hours sooner.
+#[test]
+fn a_day_is_one_day_when_its_bars_end_at_different_times() {
+    let mut short = bars("NSE:A", &[(100, 100), (100, 100), (100, 50)]);
+    for event in &mut short {
+        if let MarketEvent::Bar(bar) = event {
+            bar.close_ts_ns -= 3 * HOUR_NS;
+        }
+    }
+    let long = bars("NSE:B", &[(100, 100), (100, 100), (100, 150)]);
+    let events = in_order([short, long].concat());
+    assert_eq!(period_count(&events), 3);
+    let mut both = Script(vec![
+        (0, "NSE:A", Side::Buy, 200, TimeInForce::Ioc),
+        (0, "NSE:B", Side::Buy, 200, TimeInForce::Ioc),
+    ]);
+    let r = run_replay(&mut both, &events, &config(CostModel::none())).unwrap();
+    assert_eq!((r.fills.len(), r.equity_curve.len()), (2, 3));
+    assert_eq!(r.max_drawdown_pct, 0.0);
+}
+
+#[test]
+fn naming_the_first_tested_day_repeats_the_test() {
+    let prices = random_prices(5);
+    let (earlier, tested) = split_warmup(prices.clone(), None, 14);
+    assert_eq!(earlier.len(), 250);
+    let first = tested[0].ts_ns() - 6 * HOUR_NS;
+    assert_eq!(split_warmup(prices, Some(first), 14), (earlier, tested));
+}
