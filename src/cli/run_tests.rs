@@ -766,6 +766,45 @@ async fn after_a_long_outage_only_the_newest_bar_trades() {
 }
 
 #[test]
+fn bars_of_one_day_stay_together_when_they_end_hours_apart() {
+    let mut due: Vec<(usize, bool, Bar)> = Vec::new();
+    // Symbol 0 ends three hours after symbol 1, as around a half day. Symbol 2 is Indian.
+    let india = us_days(2).into_iter().map(|mut b| {
+        b.open_ts_ns = b.open_ts_ns.div_euclid(DAY_NS) * DAY_NS + 15 * HOUR_NS / 4;
+        b.close_ts_ns = b.open_ts_ns + 25 * HOUR_NS / 4 - 1;
+        b
+    });
+    due.extend(india.map(|b| (2, true, b)));
+    due.extend(us_days(2).into_iter().map(|b| (0, true, b)));
+    due.extend(us_days(2).into_iter().map(|mut b| {
+        b.close_ts_ns -= 3 * HOUR_NS;
+        (1, true, b)
+    }));
+    let groups: Vec<Vec<(usize, i64)>> = side_by_side(due)
+        .into_iter()
+        .map(|g| {
+            g.iter()
+                .map(|(i, _, b)| (*i, b.open_ts_ns / DAY_NS))
+                .collect()
+        })
+        .collect();
+    let day = us_days(1)[0].open_ts_ns / DAY_NS;
+    let next = day + 1;
+    let want = [
+        vec![(2, day)],
+        vec![(0, day), (1, day)],
+        vec![(2, next)],
+        vec![(0, next), (1, next)],
+    ];
+    assert_eq!(groups, want);
+    // One minute after the other.
+    let opens = (0..3).map(|m| at("2026-06-02T13:30:00Z") + m * MINUTE_NS);
+    let minutes = walk(AAPL, 3, opens, MINUTE_NS);
+    let groups = side_by_side(minutes.into_iter().map(|b| (0, true, b)).collect());
+    assert_eq!(groups.len(), 3);
+}
+
+#[test]
 fn orders_due_at_one_open_do_not_know_the_closes_of_that_bar() {
     let mut paper = PaperBackplane::open_in_memory().unwrap();
     paper

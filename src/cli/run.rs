@@ -411,7 +411,7 @@ impl RunBroker {
         Ok(())
     }
 
-    /// Fill waiting orders from bars that end together, before the close of any of them counts. Then
+    /// Fill waiting orders from bars that run side by side, before the close of any counts. Then
     /// take in all the closes, so that what the strategy sees does not depend on their order.
     fn show_together(&mut self, bars: &[&Bar]) -> Result<(), EngineError> {
         let mut marks = self.prices.clone();
@@ -777,6 +777,24 @@ async fn next_quote(quotes: &mut Option<Quotes>) -> MarketEvent {
         return event;
     }
     std::future::pending().await
+}
+
+/// Bars in the order of time, those that run side by side in one group and in the order of their
+/// symbols. Around a half day the bars of one day can end hours apart, and an order that fills at
+/// the open of one must not know the close of another.
+fn side_by_side(mut due: Vec<(usize, bool, Bar)>) -> Vec<Vec<(usize, bool, Bar)>> {
+    due.sort_by_key(|(_, _, b)| b.close_ts_ns);
+    let mut groups: Vec<Vec<(usize, bool, Bar)>> = Vec::new();
+    for one in due {
+        match groups.last_mut() {
+            Some(group) if one.2.open_ts_ns < group[0].2.close_ts_ns => group.push(one),
+            _ => groups.push(vec![one]),
+        }
+    }
+    for group in &mut groups {
+        group.sort_by_key(|(i, _, _)| *i);
+    }
+    groups
 }
 
 /// `2026-12-22`, or `2026-12-22 15:01 UTC` for a minute.
@@ -1214,30 +1232,25 @@ impl Runner<'_> {
                 }
             }
         }
-        // As in a backtest, bars that end together keep the order of the symbols.
-        due.sort_by_key(|(i, _, b)| (b.close_ts_ns, *i));
-        let ends: Vec<i64> = due.iter().map(|(_, _, b)| b.close_ts_ns).collect();
-        for n in 0..due.len() {
-            if n == 0 || ends[n] != ends[n - 1] {
-                let together = due[n..].iter().map(|(_, _, b)| b);
-                let together: Vec<_> = together.take_while(|b| b.close_ts_ns == ends[n]).collect();
-                if let Err(e) = self.broker.show_together(&together) {
-                    self.note(format!("warning: the paper account is not available: {e}"));
-                    break;
-                }
-            }
-            let (i, trade, bar) = (due[n].0, due[n].1, due[n].2.clone());
-            let open_ns = bar.open_ts_ns;
-            if daily {
-                let id = bar.instrument.clone();
-                self.note_missing_days(&id, self.tracks[i].last_open_ns, open_ns);
-            }
-            if let Err(e) = self.on_bar(bar, trade) {
-                // Nothing was changed: this bar and the later ones are asked for again.
+        'all: for group in side_by_side(due) {
+            let bars: Vec<_> = group.iter().map(|(_, _, b)| b).collect();
+            if let Err(e) = self.broker.show_together(&bars) {
                 self.note(format!("warning: the paper account is not available: {e}"));
                 break;
             }
-            self.tracks[i].last_open_ns = open_ns;
+            for (i, trade, bar) in group {
+                let open_ns = bar.open_ts_ns;
+                if daily {
+                    let id = bar.instrument.clone();
+                    self.note_missing_days(&id, self.tracks[i].last_open_ns, open_ns);
+                }
+                if let Err(e) = self.on_bar(bar, trade) {
+                    // Nothing was changed: this bar and the later ones are asked for again.
+                    self.note(format!("warning: the paper account is not available: {e}"));
+                    break 'all;
+                }
+                self.tracks[i].last_open_ns = open_ns;
+            }
         }
         // The orders just placed can trade at the current quote, if it is newer than their bar.
         self.show_quotes();
