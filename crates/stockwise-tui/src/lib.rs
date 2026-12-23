@@ -224,7 +224,7 @@ mod tests {
             for tab in DeskTab::ALL {
                 state.set_tab(tab);
                 let rendered = render_text(&state, w, h);
-                assert!(rendered.contains("StockWise v0.9"));
+                assert!(rendered.contains("StockWise"));
                 assert!(rendered.contains("PAPER"));
                 match tab {
                     DeskTab::Watchlist => {
@@ -419,5 +419,21 @@ mod tests {
         });
         assert_eq!(short_row.market_value, Some(dec!(-7100.50)));
         assert_eq!(short_row.unrealized_pnl, Some(dec!(-300.50)));
+    }
+
+    #[test]
+    fn the_badge_says_that_orders_are_paper_at_every_usual_width() {
+        let mut state = DeskState::new(Vec::new(), Currency::INR, 1_000);
+        state.last_updated = Some("14:23:05Z".into());
+        for width in [80, 100, 160] {
+            let screen = render_text(&state, width, 24);
+            let header = screen.lines().next().unwrap();
+            for part in ["StockWise", "[4] Exec", "PAPER ORDERS", "14:23:05Z"] {
+                assert!(
+                    header.contains(part),
+                    "{width}: {part} missing in {header:?}"
+                );
+            }
+        }
     }
 }

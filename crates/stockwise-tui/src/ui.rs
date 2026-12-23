@@ -65,7 +65,7 @@ pub fn draw(frame: &mut Frame<'_>, state: &DeskState) {
 
 fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     let brand = Span::styled(
-        " StockWise v0.9 ",
+        " StockWise ",
         Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
     );
     let border = |text| Span::styled(text, Style::default().fg(BORDER_MUTED));
@@ -89,7 +89,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     let (word, fg, bg) = if state.kill_switch_armed {
         (" HALTED ", Color::White, DOWN)
     } else {
-        (" PAPER ", Color::Black, WARN)
+        (" PAPER ORDERS ", Color::Black, WARN)
     };
     let badge = Span::styled(
         word,
