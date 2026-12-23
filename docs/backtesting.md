@@ -138,7 +138,7 @@ basket needs at least four symbols.
 ## The report
 
 It shows return, largest drawdown, Sharpe, Sortino, PSR, trades, fees and time invested, next to
-buy and hold and the S&P 500 (the Nifty 50 for Indian shares).
+buy and hold and the S&P 500 (the Nifty 50 for Indian shares). A line says what dividends added.
 
 ```bash
 stockwise backtest sma-cross --symbols AAPL --report aapl.html
@@ -163,7 +163,11 @@ None of these proves a strategy will make money.
 
 This is the one list of known gaps. The [roadmap](roadmap.md) says what is planned.
 
-- **Dividends are not counted yet.**
+- **Dividends are simplified.** A backtest pays them as cash on the ex-date for the shares held over
+  the close before, before tax and not reinvested. `--dividends off` leaves them out. US shares are
+  compared with the S&P 500 with dividends, Indian shares with the Nifty 50 without; the names say so.
+  Not counted: on paper, and with `--source nse` or `bse`. Amounts from before some Indian demergers
+  are a few percent too high. Bars saved by an older version are downloaded once more.
 - **The daily loss limit counts the whole unrealised loss since purchase**, not only today's. A
   position that is down can block new buys until it recovers. Baskets can hit this.
 - **An account can spend more cash than it has.** Fixed quantities are not checked against cash, in

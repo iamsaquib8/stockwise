@@ -76,7 +76,7 @@ than the plain backtest alone. Use an earlier `from` for more history.
   before, in full and not reinvested; buy and hold gets the same. `dividends` in
   the JSON says how much they added or that none were available: say which when
   you report a return. `--dividends off` leaves them out. Paper trading does not
-  count them.
+  count them, nor does `--source nse` or `bse`.
 - `index.includes_dividends` tells a total return index (`^SP500TR`) from a price
   index (`^NSEI`, `^GSPC`). Do not present a return with dividends as beating an
   index without them.
