@@ -781,15 +781,20 @@ impl Runner<'_> {
         self.catch_up().await?;
         self.refresh_sessions().await;
         let now_ns = self.clock.now_ns();
+        if self.broker.paper.clock_in_doubt() {
+            self.note(format!("warning: {}", waiting::CLOCK_IN_DOUBT));
+        }
+        let mut dates = BTreeMap::new();
         for id in paper::priced_instruments(&self.broker.paper)? {
             // Without a price the engine refuses orders that add risk in that currency.
-            match self.feed.fetch_quote(&id).await {
-                Ok(tick) => {
+            match waiting::fetch_dated_quote(&*self.feed, &id, now_ns).await {
+                Ok((tick, date)) => {
+                    dates.insert(id.clone(), date);
                     self.broker.prices.insert(id, tick.last);
                 }
                 Err(e) => {
                     let held = self.broker.paper.ledger().position(&id);
-                    let cost = held.and_then(|p| p.lots.last()).map(|l| l.unit_cost);
+                    let cost = held.and_then(waiting::average_cost);
                     match cost.filter(|_| ensure_supported(&id).is_err()) {
                         Some(cost) => {
                             self.note(format!("warning: no quote for {id}, valuing it at cost"));
@@ -800,6 +805,7 @@ impl Runner<'_> {
                 }
             }
         }
+        self.broker.paper.set_quote_dates(&dates);
         self.warm_up(history, now_ns)
     }
 
@@ -1170,7 +1176,7 @@ impl Runner<'_> {
     /// Show the quotes in `unsaved` to the waiting orders.
     fn show_quotes(&mut self) {
         for (id, tick) in std::mem::take(&mut self.unsaved) {
-            let now_ns = self.clock.now_ns().max(tick.ts_ns);
+            let now_ns = self.clock.now_ns();
             match self.broker.price(&MarketEvent::Tick(tick.clone()), now_ns) {
                 Ok(()) => {
                     self.broker.quotes.insert(id, tick);

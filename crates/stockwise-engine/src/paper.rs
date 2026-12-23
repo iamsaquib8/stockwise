@@ -5,10 +5,14 @@ use crate::error::EngineError;
 use crate::fill::{Match, match_price, price_quote};
 use crate::ledger::PortfolioLedger;
 use crate::session::Broker;
-use crate::sim::{FillTiming, OpenOrder, OrderTerms, SimBroker, WaitingOrder, utc_day_index};
+use crate::sim::{FillTiming, OpenOrder, OrderTerms, SimBroker, WaitingOrder};
+use crate::today::{
+    CLOCK_SKEW_NS, DayStart, PriceDate, QuoteDate, SeenPrice, StartPrice, TradingDay, event_day,
+    order_day, utc_day_index, within_day,
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rust_decimal::Decimal;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
@@ -55,10 +59,10 @@ CREATE TABLE IF NOT EXISTS fills (
 "#;
 
 /// Stored in the file as `PRAGMA user_version`. Files from before it was used have 0.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// `booked_ns` is the time a fill counts at for the daily loss limit. A fill from a bar is dated at
-/// the bar's open, but it becomes known, and is booked, at the close, which can be the next day.
+/// the bar's open. Until version 3 it was booked at the close, which can be the next day.
 ///
 /// The other columns are what a waiting order needs to fill later. They are empty for orders that have ended and
 /// for those stored by an older version, which may still be running on the same file.
@@ -79,6 +83,39 @@ ALTER TABLE orders ADD COLUMN limits_checked INTEGER;
 PRAGMA user_version = 2;
 "#;
 
+/// `trading_day` is the UTC day the daily loss limit is counting, for every process on the file.
+/// `day_start` has the price of each holding when a day began, whether that is sure, and the first
+/// price of the day if it is not. It is kept for that day and the one before, in case a clock was
+/// ahead. `clock_doubts` has the days on which the clock is known to have been wrong. With `direct`
+/// set it was seen on the day itself, and the next day is in doubt too: the real day may have been
+/// later than the clock showed. `last_prices` has the last market price of every
+/// instrument and when it was made, from which the next day's `day_start` is made.
+const MIGRATE_TO_V3_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS trading_day (
+    id  INTEGER PRIMARY KEY CHECK (id = 1),
+    day INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS day_start (
+    day         INTEGER NOT NULL,
+    instrument  TEXT NOT NULL,
+    price       TEXT,
+    known       INTEGER NOT NULL,
+    first_price TEXT,
+    PRIMARY KEY (day, instrument)
+);
+CREATE TABLE IF NOT EXISTS clock_doubts (
+    day    INTEGER PRIMARY KEY,
+    direct INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS last_prices (
+    instrument TEXT PRIMARY KEY,
+    price      TEXT NOT NULL,
+    day        INTEGER NOT NULL,
+    ts_ns      INTEGER NOT NULL
+);
+PRAGMA user_version = 3;
+"#;
+
 fn schema_version(conn: &Connection) -> Result<i64, EngineError> {
     let found = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if found > SCHEMA_VERSION {
@@ -97,7 +134,11 @@ fn prepare_schema(conn: &mut Connection) -> Result<(), EngineError> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Another process may have migrated the file while this one waited for the lock.
         let found = schema_version(&tx)?;
-        for (version, sql) in [(1, MIGRATE_TO_V1_SQL), (2, MIGRATE_TO_V2_SQL)] {
+        for (version, sql) in [
+            (1, MIGRATE_TO_V1_SQL),
+            (2, MIGRATE_TO_V2_SQL),
+            (3, MIGRATE_TO_V3_SQL),
+        ] {
             if found < version {
                 tx.execute_batch(sql)?;
             }
@@ -199,11 +240,191 @@ fn intraday_would_wait(reference_price: Price) -> EngineError {
     }
 }
 
+fn decode_price(raw: &str) -> Result<Price, EngineError> {
+    Ok(Price::try_new(decode_decimal(raw, "price")?)?)
+}
+
+/// Load the latest day the ledger was at and the last price of every instrument.
+fn load_trading_day(conn: &Connection) -> Result<TradingDay, EngineError> {
+    let day = conn
+        .query_row("SELECT day FROM trading_day", [], |r| r.get(0))
+        .optional()?;
+    let mut today = TradingDay {
+        day,
+        ..TradingDay::default()
+    };
+    let mut stmt = conn.prepare("SELECT instrument, price, day, ts_ns FROM last_prices")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let seen = SeenPrice {
+            price: decode_price(&row.get::<_, String>(1)?)?,
+            date: PriceDate {
+                day: row.get(2)?,
+                ts_ns: row.get(3)?,
+            },
+        };
+        today.seen.insert(row.get::<_, String>(0)?.parse()?, seen);
+    }
+    Ok(today)
+}
+
+/// Give the holdings `ledger` began `day` with their stored prices.
+fn load_day_start(
+    conn: &Connection,
+    day: i64,
+    ledger: &mut PortfolioLedger,
+) -> Result<(), EngineError> {
+    let mut stmt =
+        conn.prepare("SELECT instrument, price, known, first_price FROM day_start WHERE day = ?1")?;
+    let mut rows = stmt.query([day])?;
+    while let Some(row) = rows.next()? {
+        let instrument: InstrumentId = row.get::<_, String>(0)?.parse()?;
+        let price = |raw: Option<String>| raw.as_deref().map(decode_price).transpose();
+        if let Some(start) = ledger.today.get_mut(&instrument) {
+            start.price = price(row.get(1)?)?;
+            start.known = row.get::<_, bool>(2)? && start.price.is_some();
+            start.first = price(row.get(3)?)?;
+        }
+    }
+    Ok(())
+}
+
+/// Save the prices that differ from `seen_before`, the day, and how it began.
+fn save_trading_day(
+    conn: &Connection,
+    stored_day: Option<i64>,
+    seen_before: &BTreeMap<InstrumentId, SeenPrice>,
+    today: &TradingDay,
+    starts: &BTreeMap<InstrumentId, DayStart>,
+    doubt: Doubt,
+) -> Result<(), EngineError> {
+    let text = |price: Option<Price>| price.map(|p| p.as_decimal().to_string());
+    if today.day > stored_day {
+        conn.execute(
+            "INSERT INTO trading_day (id, day) VALUES (1, ?1)
+             ON CONFLICT(id) DO UPDATE SET day = excluded.day",
+            params![today.day],
+        )?;
+        conn.execute("DELETE FROM day_start WHERE day < ?1", params![stored_day])?;
+        conn.execute(
+            "DELETE FROM clock_doubts WHERE day < ?1",
+            params![today.day],
+        )?;
+    }
+    if doubt != Doubt::None {
+        conn.execute(
+            "INSERT INTO clock_doubts (day, direct) VALUES (?1, ?2)
+             ON CONFLICT(day) DO UPDATE SET direct = max(direct, excluded.direct)",
+            params![today.day.max(stored_day), doubt == Doubt::Direct],
+        )?;
+    }
+    let mut upsert = conn.prepare_cached(
+        "INSERT INTO day_start (day, instrument, price, known, first_price)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(day, instrument) DO UPDATE SET
+            price = excluded.price, known = excluded.known, first_price = excluded.first_price
+         WHERE (price, known, first_price) IS NOT
+            (excluded.price, excluded.known, excluded.first_price)",
+    )?;
+    for (instrument, start) in starts {
+        let later = start.later.as_deref().map(|later| (stored_day, later));
+        for (day, start) in [(today.day, start)].into_iter().chain(later) {
+            upsert.execute(params![
+                day,
+                instrument.to_string(),
+                text(start.price),
+                start.known,
+                text(start.first),
+            ])?;
+        }
+    }
+    for (instrument, seen) in &today.seen {
+        if seen_before.get(instrument) == Some(seen) {
+            continue;
+        }
+        conn.execute(
+            "INSERT INTO last_prices (instrument, price, day, ts_ns) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(instrument) DO UPDATE SET
+                price = excluded.price, day = excluded.day, ts_ns = excluded.ts_ns",
+            params![
+                instrument.to_string(),
+                text(Some(seen.price)),
+                seen.date.day,
+                seen.date.ts_ns,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether the computer's clock is known to have been wrong, see `clock_doubts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Doubt {
+    None,
+    /// Left over from the day before, or from the order of the fills.
+    Carried,
+    Direct,
+}
+
+/// The account as it stood after the last operation, seen from the day of the next one.
+struct Loaded {
+    ledger: PortfolioLedger,
+    /// `day` is the day of the next operation.
+    today: TradingDay,
+    /// The latest day of an operation before.
+    stored_day: Option<i64>,
+    doubt: Doubt,
+    fill_seq: u64,
+    /// The clock's time, or that of a quote that shows the clock to be behind.
+    now_ns: i64,
+}
+
+/// Load the account for an operation that counts for `day` at `now_ns`.
+///
+/// The day never goes back for an old bar. With `by_clock` set `now_ns` is the clock's time. If the
+/// clock was already on a later day, it was wrong then or is wrong now. Both days are then counted
+/// from the cost, with every fill since they began, and for each holding the worse result counts.
+///
+/// `quote_times` are those of the quotes given with the operation. One that is later than the clock
+/// shows that the clock is behind, and moves the operation to its time. Those of crypto venues do
+/// not move it, because some come from this computer's clock, perhaps before it was set right.
+///
+/// Fills are applied in the order they were made, whatever day they were booked on: that is the
+/// only order in which every position is sure to add up.
 fn load_ledger_from_conn(
     conn: &Connection,
-    today_day: i64,
-) -> Result<(PortfolioLedger, u64), EngineError> {
-    let mut ledger = PortfolioLedger::new();
+    day: i64,
+    by_clock: bool,
+    clock_ns: i64,
+    quote_times: &[(&InstrumentId, i64)],
+) -> Result<Loaded, EngineError> {
+    let mut today = load_trading_day(conn)?;
+    let stored_day = today.day;
+    let (mut now_ns, mut behind) = (clock_ns, false);
+    if by_clock {
+        let late = |ts_ns: i64| ts_ns > clock_ns.saturating_add(CLOCK_SKEW_NS);
+        for (instrument, ts_ns) in quote_times.iter().filter(|(_, ts_ns)| late(*ts_ns)) {
+            behind = true;
+            if !instrument.is_crypto_pair() {
+                now_ns = now_ns.max(*ts_ns);
+            }
+        }
+        behind |= today.seen.values().any(|seen| late(seen.date.ts_ns));
+        today.doubt_after(now_ns.saturating_add(CLOCK_SKEW_NS));
+    }
+    let clock_day = utc_day_index(now_ns);
+    // Another program can have begun the new day just before one that took its time a little earlier.
+    let latest_day = utc_day_index(now_ns.saturating_add(CLOCK_SKEW_NS));
+    let went_back = by_clock && stored_day.is_some_and(|stored| latest_day < stored);
+    let day = if went_back {
+        clock_day
+    } else {
+        let day = if behind { day.max(clock_day) } else { day };
+        stored_day.map_or(day, |stored| stored.max(day))
+    };
+    today.day = Some(day);
+
+    let mut cash = PortfolioLedger::new();
     {
         let mut cash_stmt =
             conn.prepare("SELECT currency, amount FROM cash ORDER BY currency ASC")?;
@@ -214,7 +435,7 @@ fn load_ledger_from_conn(
         })?;
         for item in cash_rows {
             let (ccy_raw, amt_raw) = item?;
-            ledger.set_cash(Money::new(
+            cash.set_cash(Money::new(
                 decode_decimal(&amt_raw, "cash.amount")?,
                 decode_currency(&ccy_raw)?,
             ));
@@ -232,29 +453,81 @@ fn load_ledger_from_conn(
          ORDER BY id ASC",
     )?;
     let rows = stmt.query_map([], |row| Ok((row_to_fill(row), row.get::<_, i64>(9)?)))?;
+    let mut fills = Vec::new();
     for item in rows {
         let (fill, booked_ns) = item?;
-        let fill = fill?;
-        let currency = fill.fee.currency;
-        let mut position = ledger
-            .position_to_update(&fill.instrument, currency)
-            .cloned()
-            .unwrap_or_else(|| Position::new(fill.instrument.clone(), currency, Decimal::ONE));
-        let realized_delta = position.apply_fill(&fill)?;
-        ledger.positions.insert(fill.instrument.clone(), position);
-        if utc_day_index(booked_ns) == today_day && !realized_delta.is_zero() {
-            let entry = ledger
-                .daily_realized_pnl
-                .entry(currency)
-                .or_insert(Decimal::ZERO);
-            *entry = entry
-                .checked_add(realized_delta)
-                .ok_or(EngineError::Overflow("daily realized pnl"))?;
-        }
-        ledger.fills.push(fill);
+        fills.push((fill?, utc_day_index(booked_ns)));
     }
 
-    Ok((ledger, fill_seq))
+    let seen_from = |day: i64| -> Result<PortfolioLedger, EngineError> {
+        let mut ledger = cash.clone();
+        let first = fills.iter().position(|(_, booked)| *booked >= day);
+        let (before, since) = fills.split_at(first.unwrap_or(fills.len()));
+        for (fill, _) in before {
+            let currency = fill.fee.currency;
+            let mut position = ledger
+                .position_to_update(&fill.instrument, currency)
+                .cloned()
+                .unwrap_or_else(|| Position::new(fill.instrument.clone(), currency, Decimal::ONE));
+            position.apply_fill(fill)?;
+            ledger.positions.insert(fill.instrument.clone(), position);
+            ledger.fills.push(fill.clone());
+        }
+        ledger.start_day(|instrument| today.price_before(instrument, day));
+        load_day_start(conn, day, &mut ledger)?;
+        ledger.doubtful = since.iter().any(|(_, booked)| *booked < day);
+        for (fill, _) in since {
+            let late = utc_day_index(fill.ts_ns) < day;
+            ledger.book_fill(fill, fill.fee.currency, Decimal::ONE, late)?;
+        }
+        load_day_start(conn, day, &mut ledger)?;
+        // First traded today, so the day's beginning was not noted for them.
+        for (instrument, start) in &mut ledger.today {
+            if start.price.is_none()
+                && let Some((price, known)) = today.price_before(instrument, day)
+            {
+                (start.price, start.known) = (Some(price), known);
+            }
+        }
+        Ok(ledger)
+    };
+    let mut ledger = seen_from(day)?;
+    let noted = |day: i64| -> Result<Option<bool>, EngineError> {
+        let sql = "SELECT direct FROM clock_doubts WHERE day = ?1";
+        Ok(conn.query_row(sql, [day], |r| r.get(0)).optional()?)
+    };
+    let day_before = stored_day.filter(|stored| *stored < day);
+    let doubt = if went_back || behind {
+        Doubt::Direct
+    } else if ledger.doubtful
+        || noted(day)?.is_some()
+        || day_before.map(noted).transpose()?.flatten() == Some(true)
+    {
+        Doubt::Carried
+    } else {
+        Doubt::None
+    };
+    ledger.doubtful = doubt != Doubt::None;
+    for start in ledger.today.values_mut() {
+        start.doubtful = ledger.doubtful;
+    }
+    if went_back && let Some(stored) = stored_day {
+        let mut later = seen_from(stored)?.today;
+        for (instrument, start) in &mut ledger.today {
+            start.later = later.remove(instrument).map(|mut later| {
+                later.doubtful = true;
+                Box::new(later)
+            });
+        }
+    }
+    Ok(Loaded {
+        ledger,
+        today,
+        stored_day,
+        doubt,
+        fill_seq,
+        now_ns,
+    })
 }
 
 /// Load the open orders in the order they were placed. The flag marks an order stored without the
@@ -419,6 +692,10 @@ pub struct PaperBackplane {
     ledger: PortfolioLedger,
     fill_seq: u64,
     allow_short: bool,
+    not_current: BTreeSet<InstrumentId>,
+    quote_times: BTreeMap<InstrumentId, i64>,
+    starts: BTreeMap<InstrumentId, StartPrice>,
+    clock_in_doubt: bool,
 }
 
 /// What a [`SimBroker`] is given besides the stored state, for one operation.
@@ -427,6 +704,12 @@ struct Operation<'a> {
     terms: OrderTerms,
     last_prices: BTreeMap<InstrumentId, Price>,
     current: Option<MarketEvent>,
+    /// The UTC day the operation counts for, begun before anything else is done.
+    day: i64,
+    /// Whether `now_ns` is the clock's time and not that of a bar.
+    by_clock: bool,
+    /// Which of `last_prices` were quoted at `now_ns`. The others may be older.
+    quoted: BTreeSet<InstrumentId>,
     now_ns: i64,
 }
 
@@ -450,6 +733,10 @@ impl PaperBackplane {
             ledger: PortfolioLedger::new(),
             fill_seq: 0,
             allow_short: true,
+            not_current: BTreeSet::new(),
+            quote_times: BTreeMap::new(),
+            starts: BTreeMap::new(),
+            clock_in_doubt: false,
         };
         backplane.reload_ledger()?;
         Ok(backplane)
@@ -464,6 +751,10 @@ impl PaperBackplane {
             ledger: PortfolioLedger::new(),
             fill_seq: 0,
             allow_short: true,
+            not_current: BTreeSet::new(),
+            quote_times: BTreeMap::new(),
+            starts: BTreeMap::new(),
+            clock_in_doubt: false,
         })
     }
 
@@ -473,9 +764,42 @@ impl PaperBackplane {
         &self.ledger
     }
 
+    /// Whether the clock is known to have been wrong, so that the day of the last operation may not
+    /// be the right one or may lack a trade.
+    ///
+    /// The daily loss limit then counts the whole loss since purchase if that is worse, and no gain
+    /// offsets a loss. Worth a warning, because it may refuse orders for some days.
+    #[must_use]
+    pub const fn clock_in_doubt(&self) -> bool {
+        self.clock_in_doubt
+    }
+
     /// Allow or refuse orders that open a short position. Allowed unless changed.
     pub const fn set_allow_short(&mut self, allow_short: bool) {
         self.allow_short = allow_short;
+    }
+
+    /// Name the instruments whose prices in `marks` are not current market prices, for example a
+    /// holding carried at cost. They still value the account, but are not kept as the last price,
+    /// from which the next day's loss is counted.
+    pub fn set_not_current(&mut self, instruments: BTreeSet<InstrumentId>) {
+        self.not_current = instruments;
+    }
+
+    /// Say when the prices given with the next orders were made, and what their holdings were worth
+    /// when the day began. It replaces what an earlier call said.
+    ///
+    /// Without this a price may be from any time before the order. Then it does not tell what the
+    /// next day began with, and the daily loss limit counts from the cost or an older price.
+    pub fn set_quote_dates(&mut self, dates: &BTreeMap<InstrumentId, QuoteDate>) {
+        let times = dates
+            .iter()
+            .filter_map(|(i, d)| Some((i.clone(), d.ts_ns?)));
+        self.quote_times = times.collect();
+        let starts = dates
+            .iter()
+            .filter_map(|(i, d)| Some((i.clone(), d.start?)));
+        self.starts = starts.collect();
     }
 
     /// Deposit exact `money` into the persistent paper cash ledger.
@@ -502,10 +826,10 @@ impl PaperBackplane {
             params![encoded_ccy, updated.amount.to_string()],
         )?;
         // All of it, because another process may have traded since it was last loaded.
-        let (ledger, fill_seq) =
-            load_ledger_from_conn(&tx, utc_day_index(WallClock::new().now_ns()))?;
+        let now_ns = WallClock::new().now_ns();
+        let loaded = load_ledger_from_conn(&tx, utc_day_index(now_ns), true, now_ns, &[])?;
         tx.commit()?;
-        (self.ledger, self.fill_seq) = (ledger, fill_seq);
+        self.take(loaded);
         Ok(())
     }
 
@@ -530,10 +854,10 @@ impl PaperBackplane {
                 params![encoded_ccy, money.amount.to_string()],
             )?;
         }
-        let (ledger, fill_seq) =
-            load_ledger_from_conn(&tx, utc_day_index(WallClock::new().now_ns()))?;
+        let now_ns = WallClock::new().now_ns();
+        let loaded = load_ledger_from_conn(&tx, utc_day_index(now_ns), true, now_ns, &[])?;
         tx.commit()?;
-        (self.ledger, self.fill_seq) = (ledger, fill_seq);
+        self.take(loaded);
         Ok(seeded)
     }
 
@@ -666,7 +990,17 @@ impl PaperBackplane {
         let mut last_prices = marks.clone();
         last_prices.insert(intent.instrument().clone(), reference_price);
         // A finished bar can have opened the day before it closed, and so can the next to arrive.
+        // It may then still belong to that day, whose loss must not be forgotten.
         let today = utc_day_index(now_ns) - i64::from(quote.is_none());
+        let quoted = if quote.is_some() {
+            let all = last_prices.keys();
+            all.filter(|i| *i == intent.instrument() || !self.not_current.contains(i))
+                .cloned()
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let by_clock = quote.is_some();
         let must_fill = quote.is_some() && cost_model.is_intraday();
         let operation = Operation {
             limits: risk,
@@ -676,11 +1010,14 @@ impl PaperBackplane {
             },
             last_prices,
             current: quote,
+            day: today,
+            by_clock,
+            quoted,
             now_ns,
         };
-        let (mut events, _) = self.operate(operation, Some(intent), |sim| {
+        let (mut events, _) = self.operate(operation, Some(intent), |sim, now_ns| {
             sim.end_stale_day_orders(today);
-            let events = sim.submit(intent, now_ns)?;
+            let events = sim.submit_today(intent, now_ns)?;
             let waits = matches!(events[..], [ExecutionEvent::Accepted { .. }]);
             if must_fill && waits && matches!(intent, OrderIntent::Submit { .. }) {
                 return Err(intraday_would_wait(reference_price));
@@ -707,7 +1044,8 @@ impl PaperBackplane {
     ///
     /// `marks` are prices of the other holdings. While one is missing, orders that would add risk
     /// in its currency keep waiting; exits still fill. `now_ns` is a bar's close time, or the
-    /// clock's time for a live quote. A fill from a bar carries the bar's open time.
+    /// clock's time for a live quote, also when the quote is dated later: that shows a wrong clock.
+    /// A fill from a bar carries the bar's open time.
     pub fn on_market(
         &mut self,
         event: &MarketEvent,
@@ -722,10 +1060,16 @@ impl PaperBackplane {
                 fallback: Currency::USD,
             },
             last_prices: marks.clone(),
-            current: None,
+            current: Some(event.clone()),
+            day: event_day(event, now_ns),
+            by_clock: !matches!(event, MarketEvent::Bar(_)),
+            // `event` may be an old bar, and the marks newer than it.
+            quoted: BTreeSet::new(),
             now_ns,
         };
-        let (events, _) = self.operate(operation, None, |sim| Ok(sim.on_market(event, now_ns)))?;
+        let (events, _) = self.operate(operation, None, |sim, now_ns| {
+            Ok(sim.on_market(event, now_ns))
+        })?;
         Ok(events)
     }
 
@@ -739,20 +1083,38 @@ impl PaperBackplane {
     ///
     /// Everything happens in one `BEGIN IMMEDIATE` transaction: a second process waits for it and
     /// then sees the orders this one filled as closed, so no order fills twice. When `action`
-    /// fails nothing is saved. `submitted` is the intent `action` sends, if any.
+    /// fails only the day and the prices given are saved. `submitted` is the intent `action` sends, if any.
     // ponytail: rebuilds positions from every stored fill each time. Store positions once ledgers
     // hold enough fills for that to show.
     fn operate(
         &mut self,
         operation: Operation<'_>,
         submitted: Option<&OrderIntent>,
-        action: impl FnOnce(&mut SimBroker) -> Result<Vec<ExecutionEvent>, EngineError>,
+        action: impl FnOnce(&mut SimBroker, i64) -> Result<Vec<ExecutionEvent>, EngineError>,
     ) -> Result<(Vec<ExecutionEvent>, SimBroker), EngineError> {
-        let now_ns = operation.now_ns;
+        let mut quote_times: Vec<_> = self.quote_times.iter().map(|(i, ts)| (i, *ts)).collect();
+        if let Some(MarketEvent::Tick(tick)) = &operation.current {
+            quote_times.push((&tick.instrument, tick.ts_ns));
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (ledger, fill_seq) = load_ledger_from_conn(&tx, utc_day_index(now_ns))?;
+        let loaded = load_ledger_from_conn(
+            &tx,
+            operation.day,
+            operation.by_clock,
+            operation.now_ns,
+            &quote_times,
+        )?;
+        let Loaded {
+            ledger,
+            today,
+            stored_day,
+            doubt,
+            fill_seq,
+            now_ns,
+        } = loaded;
+        let seen_before = today.seen.clone();
         let before = load_waiting_from_conn(&tx, &ledger)?;
         let (fills_before, cash_before) = (ledger.fills.len(), ledger.cash.clone());
 
@@ -765,22 +1127,51 @@ impl PaperBackplane {
         )?;
         sim.venue_prefix = "paper";
         sim.venue_seq = fill_seq;
+        sim.today = today;
+        let day = sim.today.day.unwrap_or(operation.day);
+        for (instrument, start) in &self.starts {
+            if start.day == day {
+                sim.ledger.set_start_price(instrument, start.price, true);
+            }
+        }
+        for instrument in &operation.quoted {
+            if let Some(price) = operation.last_prices.get(instrument) {
+                let time = self.quote_times.get(instrument);
+                let date = time.map_or(PriceDate::unknown(day), |ts| {
+                    PriceDate::seen_at(*ts, now_ns)
+                });
+                sim.today.see(&mut sim.ledger, instrument, *price, date);
+            }
+        }
         sim.last_prices = operation.last_prices;
         sim.current = operation.current;
         sim.waiting = before.iter().map(|(w, _)| w.clone()).collect();
 
-        if let Some(OrderIntent::Submit {
-            client_order_id, ..
-        }) = submitted
-            && status_of(&tx, client_order_id)?.is_some()
-        {
-            let refused = ExecutionEvent::Rejected {
-                client_order_id: client_order_id.clone(),
+        let duplicate = match submitted {
+            Some(OrderIntent::Submit {
+                client_order_id, ..
+            }) => status_of(&tx, client_order_id)?.is_some(),
+            _ => false,
+        };
+        let began = (sim.today.clone(), sim.ledger.today.clone());
+        let acted = if duplicate {
+            let client_order_id = submitted.map_or("", OrderIntent::client_order_id).into();
+            Ok(vec![ExecutionEvent::Rejected {
+                client_order_id,
                 reason: "an order with this id already exists".into(),
-            };
-            return Ok((vec![refused], sim));
-        }
-        let events = action(&mut sim)?;
+            }])
+        } else {
+            action(&mut sim, now_ns)
+        };
+        let events = match acted {
+            Ok(events) => events,
+            Err(e) => {
+                // The day has begun and its prices were seen, whatever became of the order.
+                save_trading_day(&tx, stored_day, &seen_before, &began.0, &began.1, doubt)?;
+                tx.commit()?;
+                return Err(e);
+            }
+        };
 
         for waiting in &sim.waiting {
             let id = &waiting.order.client_order_id;
@@ -811,6 +1202,7 @@ impl PaperBackplane {
             order_type,
             tif,
         }) = submitted
+            && !duplicate
             && !waits(client_order_id)
         {
             let status = final_status(&events, client_order_id);
@@ -830,8 +1222,17 @@ impl PaperBackplane {
             insert_order(&tx, &order, &format!("paper-{}", sim.venue_seq), status)?;
         }
         for fill in &sim.ledger.fills[fills_before..] {
-            insert_fill(&tx, fill, now_ns)?;
+            let day = sim.today.day.unwrap_or(operation.day);
+            insert_fill(&tx, fill, within_day(now_ns, day))?;
         }
+        save_trading_day(
+            &tx,
+            stored_day,
+            &seen_before,
+            &sim.today,
+            &sim.ledger.today,
+            doubt,
+        )?;
         for (currency, cash) in &sim.ledger.cash {
             if cash_before.get(currency) != Some(cash) {
                 tx.execute(
@@ -843,6 +1244,7 @@ impl PaperBackplane {
         }
         tx.commit()?;
         self.fill_seq = sim.venue_seq;
+        self.clock_in_doubt = doubt != Doubt::None;
         self.ledger = std::mem::take(&mut sim.ledger);
         Ok((events, sim))
     }
@@ -1000,14 +1402,19 @@ impl PaperBackplane {
     }
 
     fn reload_ledger_at(&mut self, now_ns: i64) -> Result<(), EngineError> {
-        let today_day = utc_day_index(now_ns);
+        let day = utc_day_index(now_ns);
         // Cash and fills have to come from one snapshot, or a trade in between shows in only one.
         let tx = self.conn.transaction()?;
-        let (ledger, fill_seq) = load_ledger_from_conn(&tx, today_day)?;
+        let loaded = load_ledger_from_conn(&tx, day, true, now_ns, &[])?;
         tx.commit()?;
-        self.ledger = ledger;
-        self.fill_seq = fill_seq;
+        self.take(loaded);
         Ok(())
+    }
+
+    fn take(&mut self, loaded: Loaded) {
+        self.clock_in_doubt = loaded.doubt != Doubt::None;
+        self.ledger = loaded.ledger;
+        self.fill_seq = loaded.fill_seq;
     }
 }
 
@@ -1023,6 +1430,8 @@ pub struct PaperBroker<'a> {
     fallback: Currency,
     last_prices: BTreeMap<InstrumentId, Price>,
     current: Option<MarketEvent>,
+    /// Marked since the last operation.
+    marked: BTreeSet<InstrumentId>,
 }
 
 impl<'a> PaperBroker<'a> {
@@ -1039,20 +1448,30 @@ impl<'a> PaperBroker<'a> {
             fallback,
             last_prices: BTreeMap::new(),
             current: None,
+            marked: BTreeSet::new(),
         }
     }
 
     /// Set the price of a holding the run gets no events for. Orders that add risk need one for
-    /// every holding in their currency.
+    /// every holding in their currency. It counts as seen at the next price or order, and may be
+    /// from any time before.
     pub fn mark(&mut self, instrument: InstrumentId, price: Price) {
+        self.marked.insert(instrument.clone());
         self.last_prices.insert(instrument, price);
+    }
+
+    /// Say what a holding was worth when a day began, for the daily loss limit. Needed when the run
+    /// did not see its last price before that day.
+    pub fn set_start(&mut self, instrument: InstrumentId, start: StartPrice) {
+        self.paper.starts.insert(instrument, start);
     }
 
     fn operate(
         &mut self,
         submitted: Option<&OrderIntent>,
+        day: i64,
         now_ns: i64,
-        action: impl FnOnce(&mut SimBroker) -> Result<Vec<ExecutionEvent>, EngineError>,
+        action: impl FnOnce(&mut SimBroker, i64) -> Result<Vec<ExecutionEvent>, EngineError>,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
         let operation = Operation {
             limits: &self.limits,
@@ -1061,11 +1480,15 @@ impl<'a> PaperBroker<'a> {
             },
             last_prices: self.last_prices.clone(),
             current: self.current.clone(),
+            day,
+            by_clock: !matches!(self.current, Some(MarketEvent::Bar(_))),
+            quoted: self.marked.clone(),
             now_ns,
         };
         let (events, sim) = self.paper.operate(operation, submitted, action)?;
         self.last_prices = sim.last_prices;
         self.current = sim.current;
+        self.marked.clear();
         Ok(events)
     }
 }
@@ -1076,7 +1499,11 @@ impl Broker for PaperBroker<'_> {
         event: &MarketEvent,
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
-        self.operate(None, now_ns, |sim| Ok(sim.on_market(event, now_ns)))
+        // Of the event before, whose kind says whether `now_ns` is the clock's time.
+        self.current = Some(event.clone());
+        self.operate(None, event_day(event, now_ns), now_ns, |sim, now_ns| {
+            Ok(sim.on_market(event, now_ns))
+        })
     }
 
     /// A failure is reported as a refusal, because nothing was stored: the run goes on.
@@ -1085,7 +1512,10 @@ impl Broker for PaperBroker<'_> {
         intent: &OrderIntent,
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
-        let sent = self.operate(Some(intent), now_ns, |sim| sim.submit(intent, now_ns));
+        let day = order_day(self.current.as_ref(), now_ns);
+        let sent = self.operate(Some(intent), day, now_ns, |sim, now_ns| {
+            sim.submit_today(intent, now_ns)
+        });
         Ok(sent.unwrap_or_else(|e| {
             vec![ExecutionEvent::Rejected {
                 client_order_id: intent.client_order_id().to_string(),

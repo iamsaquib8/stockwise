@@ -13,7 +13,7 @@ use crate::benchmark::display_money;
 use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
 use crate::ledger::PortfolioLedger;
-use crate::sim::utc_day_index;
+use crate::today::utc_day_index;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::{Signed, ToPrimitive};
 use serde::{Deserialize, Serialize};
@@ -162,9 +162,7 @@ pub(crate) fn pay(
         return Ok(None);
     }
     let cash = cash_for(qty, dividend.amount)?;
-    let daily = add(ledger.daily_pnl(currency), cash)?;
-    ledger.deposit(Money::new(cash, currency))?;
-    ledger.daily_realized_pnl.insert(currency, daily);
+    ledger.pay_dividend(&dividend.instrument, Money::new(cash, currency))?;
     Ok(Some(DividendPayment {
         instrument: dividend.instrument.clone(),
         ts_ns,

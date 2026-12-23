@@ -18,7 +18,7 @@ struct Running {
     symbols: BTreeSet<InstrumentId>,
     live: LiveFeed,
     events: mpsc::Receiver<MarketEvent>,
-    closes: mpsc::UnboundedReceiver<(InstrumentId, Price)>,
+    closes: mpsc::UnboundedReceiver<(Tick, Option<Price>)>,
     _close_tasks: JoinSet<()>,
 }
 
@@ -73,8 +73,8 @@ impl DeskFeeds {
                 changed = true;
             }
         }
-        while let Ok((instrument, close)) = running.closes.try_recv() {
-            state.apply_prev_close(&instrument, close);
+        while let Ok((tick, close)) = running.closes.try_recv() {
+            state.apply_prev_close(&tick, close, crate::runner::now_ns());
             changed = true;
         }
         // Rates that did not move are not repeated on the channel, but still count as current.
@@ -133,14 +133,12 @@ fn start(
 async fn watch_close(
     market: Arc<dyn MarketFeed>,
     instrument: InstrumentId,
-    closes: mpsc::UnboundedSender<(InstrumentId, Price)>,
+    closes: mpsc::UnboundedSender<(Tick, Option<Price>)>,
 ) {
     loop {
         let wait = match market.fetch_quote_with_prev_close(&instrument).await {
-            Ok((_, close)) => {
-                if let Some(close) = close {
-                    let _ = closes.send((instrument.clone(), close));
-                }
+            Ok(quote) => {
+                let _ = closes.send(quote);
                 SLOW_POLL
             }
             Err(_) => CLOSE_RETRY,

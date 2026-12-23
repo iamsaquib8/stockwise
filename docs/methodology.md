@@ -27,6 +27,55 @@ The model follows the instrument. Percentages are of the order value.
 
 `order --dry-run` prints each charge. Real charges depend on your broker and can change.
 
+## Today's loss
+
+`max_daily_loss` is compared with the account's value now less its value when the UTC day began, in
+the order's currency. Fees count. Deposits do not.
+
+- A holding is measured from its last price before the day began, so an overnight gap belongs to the
+  new day. A position opened today is measured from what it cost.
+- Selling does not change the figure: only what the holding lost today counts.
+- A daily bar counts for the day it opened on.
+- A waiting order can be filled by a bar from yesterday that only arrives today. What it gained
+  yesterday does not count today; a loss on it does.
+- For US and Indian shares paper trading takes the start from the venue's previous close, which comes
+  with the quote. It also keeps the last price it saw of each holding in `paper.db`, for every
+  program that uses the file.
+- Without a previous close, the last price counts as the start only if it was made after the previous
+  weekday's close (for crypto, at midnight UTC). Otherwise a rise or fall may have been missed: the
+  start is not known. Crypto and other markets have no usable previous close, so this is the usual
+  case there. The loss then counts from the highest of the
+  cost, that price and today's first one (the lowest for a short), and a gain on that holding is
+  ignored. So the limit is never looser there than one that counts from the purchase. After a holiday
+  or a session that closed early, this holds until the venue has a quote from the new day.
+- With no earlier price at all, as on the first day after an update, the cost takes its place. Live
+  orders always count holdings from before today this way, because a broker's balances do not say
+  what a holding was worth at midnight.
+
+- **Wrong clock.** When the account shows that the computer's clock is or was wrong, for example
+  because it is more than two minutes behind a day it showed before, or a quote is dated more than two
+  minutes after it, it is not sure what happened today. Paper orders
+  then take the worse of today's result and the older rule: the losses realised today plus the whole
+  loss since purchase, gains left out. This lasts until a day after the latest day that the clock or a
+  share quote has shown. If that day is far away, only a [new paper account](paper.md) ends it sooner.
+  `order`, `run`, the desk and the AI server warn. Live orders may only reduce a position while the clock is
+  behind an earlier order. An order that only reduces a position always passes.
+
+- In a backtest a dividend counts on its ex-date, together with the price drop it explains.
+
+Three gaps remain. In each nothing tells the program that something is missing, so it judges the order
+as on any other day:
+
+- **Clock ahead.** An order sent while the computer's clock shows a later day is judged for that day, so
+  losses already realised today are missed. This shows only once an order is sent with the right
+  clock before that later day. If none is, trades made ahead count for the later day.
+- **Clock behind, and nothing shows it.** A sale made while the clock shows yesterday is booked on
+  yesterday. If no share quote is dated later than the clock, for example while the market is closed or
+  with crypto only, nobody can know the real day, and the loss is missing from today.
+- **Live restart.** Live orders only count what was realised since the program started. After a restart,
+  losses already taken that day are forgotten; those on open positions still count. This has to be
+  solved, by storing the day's result, before live orders are enabled. Today they cannot be sent.
+
 ## Statistics
 
 - **Sharpe, Sortino**: from one return per timestamp, annualised as 252 periods a year for every

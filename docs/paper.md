@@ -54,7 +54,7 @@ stockwise run sma-cross --symbols AAPL,RELIANCE.NS
 [risk]
 max_order_notional = "100000"     # largest value of one order
 max_position_weight_pct = "25"    # largest share of the account in one instrument
-max_daily_loss = "5000"           # stop adding risk after this loss
+max_daily_loss = "5000"           # stop adding risk after losing this much today (UTC)
 kill_switch_armed = false         # true stops new risk
 ```
 
@@ -65,7 +65,9 @@ The values above are the defaults. A refused order says why, and `order` exits w
 - An order that only reduces a position passes the kill switch, the daily loss limit and
   `max_order_notional`.
 - A waiting exit that would now open a position closes what you hold and cancels the rest.
-- The daily loss count includes the whole unrealised loss since you bought, not only today's.
+- The daily loss limit counts [today's result](methodology.md#todays-loss) only. A share that fell last
+  month does not block a new order, and an old gain does not hide today's loss. Where paper trading
+  does not know what a holding was worth when the day began, the loss since you bought counts.
 - A `--dry-run` is refused while the kill switch is armed in the config file. In the desk, `!` arms it.
 
 Risk limits reduce mistakes. They do not prevent losses.

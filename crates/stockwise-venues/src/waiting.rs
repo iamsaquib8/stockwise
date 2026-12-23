@@ -5,7 +5,7 @@ use crate::{MarketFeed, VenueError, ensure_supported, route_venue};
 use anyhow::Context;
 use std::collections::BTreeMap;
 use std::time::Duration;
-use stockwise_engine::{EngineError, OpenOrder, PaperBackplane};
+use stockwise_engine::{EngineError, OpenOrder, PaperBackplane, QuoteDate};
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Position, Price, RiskLimits, Side,
     Tick,
@@ -17,42 +17,89 @@ const DAY_NS: i64 = 86_400 * 1_000_000_000;
 /// Longest a caller waits for the prices its waiting orders missed.
 const TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Warning for when [`PaperBackplane::clock_in_doubt`].
+pub const CLOCK_IN_DOUBT: &str = "this computer's clock is or was wrong, so the daily loss limit \
+     also counts the whole loss since you bought, until a day after the latest day seen";
+
+/// Prices for the risk checks. A holding carried at cost has no date.
+#[derive(Debug, Default)]
+pub struct Quotes {
+    pub prices: BTreeMap<InstrumentId, Price>,
+    pub dates: BTreeMap<InstrumentId, QuoteDate>,
+}
+
+impl Quotes {
+    pub fn insert(&mut self, tick: &Tick, date: QuoteDate) {
+        self.prices.insert(tick.instrument.clone(), tick.last);
+        self.dates.insert(tick.instrument.clone(), date);
+    }
+
+    /// Tell `paper` when the prices were made and which of them are none of the market's.
+    pub fn date_in(&self, paper: &mut PaperBackplane) {
+        let undated = self.prices.keys().filter(|i| !self.dates.contains_key(i));
+        paper.set_not_current(undated.cloned().collect());
+        paper.set_quote_dates(&self.dates);
+    }
+}
+
+/// A quote with its date and what its day began at, in no more requests than a plain quote needs.
+pub async fn fetch_dated_quote(
+    feed: &dyn MarketFeed,
+    id: &InstrumentId,
+    now_ns: i64,
+) -> Result<(Tick, QuoteDate), VenueError> {
+    // Crypto venues have no previous close, and some need a second request to say so.
+    let (tick, prev) = if id.is_crypto_pair() {
+        (feed.fetch_quote(id).await?, None)
+    } else {
+        feed.fetch_quote_with_prev_close(id).await?
+    };
+    let date = QuoteDate::of(&tick, prev, now_ns);
+    Ok((tick, date))
+}
+
+/// What a holding cost per unit. Every lot counts, because the daily loss limit does too.
+#[must_use]
+pub fn average_cost(position: &Position) -> Option<Price> {
+    Price::try_new(position.avg_unit_cost()?).ok()
+}
+
 /// What waiting orders have to be shown before any newer price, from [`missed_prices`].
 #[derive(Debug, Default)]
 pub struct Missed {
     /// Finished bars since the orders were placed and then the current quotes, oldest first.
     events: Vec<MarketEvent>,
     /// Current price of each holding and ordered instrument.
-    marks: BTreeMap<InstrumentId, Price>,
+    quotes: Quotes,
 }
 
-/// Current prices of the holdings in `currency` that `marks` lacks, which an order that adds risk
+/// Current prices of the holdings in `currency` that `quotes` lacks, which an order that adds risk
 /// is judged by.
 pub async fn fetch_marks(
     feed: &dyn MarketFeed,
     positions: &[Position],
     currency: Currency,
-    marks: &mut BTreeMap<InstrumentId, Price>,
+    now_ns: i64,
+    quotes: &mut Quotes,
     notes: &mut Vec<String>,
 ) -> anyhow::Result<()> {
     for pos in positions.iter().filter(|p| p.currency == currency) {
         let id = &pos.instrument;
-        if marks.contains_key(id) {
+        if quotes.prices.contains_key(id) {
             continue;
         }
         // A holding the feeds cannot price is carried at cost so it does not block other orders.
         if ensure_supported(id).is_err()
-            && let Some(lot) = pos.lots.last()
+            && let Some(cost) = average_cost(pos)
         {
             notes.push(format!("no quote for {id}, valuing it at cost"));
-            marks.insert(id.clone(), lot.unit_cost);
+            quotes.prices.insert(id.clone(), cost);
             continue;
         }
-        let quote = feed
-            .fetch_quote(id)
+        let (tick, date) = fetch_dated_quote(feed, id, now_ns)
             .await
             .with_context(|| format!("failed to fetch live mark price for open position {id}"))?;
-        marks.insert(id.clone(), quote.last);
+        quotes.insert(&tick, date);
     }
     Ok(())
 }
@@ -137,7 +184,8 @@ async fn fetch_missed(
         *first = o.placed_ns.min(*first);
     }
     let mut events = Vec::new();
-    let mut quotes: Vec<Tick> = Vec::new();
+    let mut ticks: Vec<Tick> = Vec::new();
+    let mut quotes = Quotes::default();
     for (id, since_ns) in since {
         if since_ns < now_ns {
             match bars_since(feed, id, since_ns, now_ns, notes).await {
@@ -149,26 +197,25 @@ async fn fetch_missed(
                 }
             }
         }
-        match feed.fetch_quote(id).await {
-            Ok(tick) => quotes.push(tick),
+        match fetch_dated_quote(feed, id, now_ns).await {
+            Ok((tick, date)) => {
+                quotes.insert(&tick, date);
+                ticks.push(tick);
+            }
             Err(e) => notes.push(format!("no quote for {id}: {e}")),
         }
     }
-    let mut marks: BTreeMap<_, _> = quotes
-        .iter()
-        .map(|t| (t.instrument.clone(), t.last))
-        .collect();
     for pos in positions {
         // Without its price, orders that add risk in that currency go on waiting.
         let one = std::slice::from_ref(pos);
-        if let Err(e) = fetch_marks(feed, one, pos.currency, &mut marks, notes).await {
+        if let Err(e) = fetch_marks(feed, one, pos.currency, now_ns, &mut quotes, notes).await {
             notes.push(format!("{e:#}"));
         }
     }
     events.sort_by_key(|e| (e.ts_ns(), e.instrument().to_string()));
-    quotes.sort_by_key(|t| t.ts_ns);
-    events.extend(quotes.into_iter().map(MarketEvent::Tick));
-    Missed { events, marks }
+    ticks.sort_by_key(|t| t.ts_ns);
+    events.extend(ticks.into_iter().map(MarketEvent::Tick));
+    Missed { events, quotes }
 }
 
 /// Show `missed` to the waiting orders: fill those that a price has reached, and end those whose
@@ -184,12 +231,15 @@ pub fn show_missed(
     limits: &RiskLimits,
     now_ns: i64,
 ) -> Result<Vec<ExecutionEvent>, EngineError> {
-    let mut marks = missed.marks;
+    if !missed.events.is_empty() {
+        missed.quotes.date_in(paper);
+    }
+    let mut marks = missed.quotes.prices;
     let mut out = Vec::new();
     for event in &missed.events {
         let (acted_ns, last) = match event {
             MarketEvent::Bar(bar) => (bar.close_ts_ns, bar.close),
-            MarketEvent::Tick(tick) => (now_ns.max(tick.ts_ns), tick.last),
+            MarketEvent::Tick(tick) => (now_ns, tick.last),
             MarketEvent::BookSnapshot(_) => continue,
         };
         out.extend(on_price(paper, event, limits, &marks, acted_ns)?);
@@ -235,4 +285,141 @@ pub fn on_price(
 pub fn strategy_order_id(stored: &str) -> Option<&str> {
     let (time, id) = stored.strip_prefix("run-")?.split_once('-')?;
     time.bytes().all(|b| b.is_ascii_digit()).then_some(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+    use stockwise_engine::{CostModel, StartPrice};
+    use stockwise_types::{Fill, Money, OrderIntent, OrderType, Qty, SessionState, TimeInForce};
+
+    const LIMITS: RiskLimits = RiskLimits {
+        max_order_notional: dec!(100000),
+        max_position_weight_pct: dec!(100),
+        max_daily_loss: dec!(100000),
+        kill_switch_armed: false,
+    };
+
+    fn px(price: i64) -> Price {
+        Price::try_new(price.into()).unwrap()
+    }
+
+    fn tick(symbol: &str, price: i64, ts_ns: i64) -> Tick {
+        Tick {
+            instrument: symbol.parse().unwrap(),
+            ts_ns,
+            last: px(price),
+            size: Qty::new(dec!(1)),
+            bid: None,
+            ask: None,
+            session: SessionState::Regular,
+        }
+    }
+
+    fn buy(symbol: &str, qty: i64) -> OrderIntent {
+        OrderIntent::Submit {
+            client_order_id: format!("buy-{symbol}"),
+            instrument: symbol.parse().unwrap(),
+            side: Side::Buy,
+            qty: Qty::new(qty.into()),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Gtc,
+        }
+    }
+
+    /// An account that bought 10 AAPL at 100 three weeks ago.
+    fn old_holding(now_ns: i64) -> PaperBackplane {
+        let mut paper = PaperBackplane::open_in_memory().unwrap();
+        paper
+            .deposit(Money::new(dec!(100000), Currency::USD))
+            .unwrap();
+        let (then, none, free) = (now_ns - 21 * DAY_NS, BTreeMap::new(), CostModel::none());
+        let (order, usd) = (buy("AAPL", 10), Currency::USD);
+        paper
+            .submit_for_next_price(&order, px(100), usd, &free, &LIMITS, &none, then)
+            .unwrap();
+        let event = MarketEvent::Tick(tick("AAPL", 100, then));
+        paper.on_market(&event, &LIMITS, &none, then).unwrap();
+        assert_eq!(paper.positions().unwrap().len(), 1);
+        paper
+    }
+
+    fn now() -> i64 {
+        use stockwise_bus::Clock;
+        stockwise_bus::WallClock::new().now_ns()
+    }
+
+    #[test]
+    fn a_holding_carried_at_cost_has_no_market_price() {
+        let mut paper = old_holding(now());
+        let mut quotes = Quotes::default();
+        quotes.prices.insert("AAPL".parse().unwrap(), px(150));
+        let msft = tick("MSFT", 10, now());
+        quotes.insert(&msft, QuoteDate::of(&msft, None, now()));
+        quotes.date_in(&mut paper);
+        let (order, free) = (buy("MSFT", 1), CostModel::none());
+        paper
+            .execute_order_with_marks(
+                &order,
+                px(10),
+                Currency::USD,
+                &free,
+                &LIMITS,
+                &quotes.prices,
+            )
+            .unwrap();
+        // Had 150 been a price of today, 100 would be a loss of 500.
+        let result = paper.ledger().today_pnl(Currency::USD, |i| {
+            Some(px(if i.symbol() == "AAPL" { 100 } else { 10 }))
+        });
+        assert_eq!(result.unwrap().0, dec!(0));
+    }
+
+    #[test]
+    fn missed_prices_come_with_the_start_of_the_day() {
+        let mut paper = old_holding(now());
+        let (msft, now_ns) = (tick("MSFT", 10, now()), now());
+        let mut missed = Missed {
+            events: vec![MarketEvent::Tick(msft)],
+            ..Missed::default()
+        };
+        let start = StartPrice {
+            price: px(70),
+            day: now_ns.div_euclid(DAY_NS),
+        };
+        let date = QuoteDate {
+            ts_ns: Some(now_ns),
+            start: Some(start),
+        };
+        missed.quotes.insert(&tick("AAPL", 69, now_ns), date);
+        show_missed(&mut paper, missed, &LIMITS, now_ns).unwrap();
+        let (today, unsure) = paper
+            .ledger()
+            .today_pnl(Currency::USD, |_| Some(px(69)))
+            .unwrap();
+        assert_eq!((today, unsure), (dec!(-10), Vec::new()));
+    }
+
+    #[test]
+    fn a_holding_that_cannot_be_priced_is_carried_at_the_cost_of_all_its_lots() {
+        let id: InstrumentId = "AAPL".parse().unwrap();
+        let mut held = Position::new(id.clone(), Currency::USD, dec!(1));
+        for (n, price) in [dec!(1000), dec!(500)].into_iter().enumerate() {
+            held.apply_fill(&Fill {
+                client_order_id: n.to_string(),
+                venue_order_id: n.to_string(),
+                instrument: id.clone(),
+                side: Side::Buy,
+                fill_price: Price::try_new(price).unwrap(),
+                fill_qty: Qty::new(dec!(10)),
+                fee: Money::zero(Currency::USD),
+                ts_ns: 0,
+            })
+            .unwrap();
+        }
+        let cost = average_cost(&held).unwrap();
+        assert_eq!(cost.as_decimal(), dec!(750));
+        assert_eq!(held.checked_unrealized_pnl(cost).unwrap(), dec!(0));
+    }
 }
