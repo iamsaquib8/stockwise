@@ -32,6 +32,7 @@ Effort: S under a day, M a few days, L a week or more.
 - ✅ Backtests with next-open fills, exact decimals, costs, refused orders explained, and walk-forward,
   Monte Carlo and CPCV ([#394](https://github.com/iamsaquib8/stockwise/issues/394)). Why: Look-ahead and short history are the top trust questions
 - ✅ A comparison with buy and hold and the S&P 500 or Nifty 50, and a one-page report. Why: Asked for in [NautilusTrader](https://github.com/nautechsystems/nautilus_trader/issues/4229) and [TradingAgents](https://github.com/TauricResearch/TradingAgents/issues/628). The report: Reporting is the top request in [bt](https://github.com/pmorissette/bt/issues/235)
+- ✅ Dividends in backtests, as cash on the ex-date ([#394](https://github.com/iamsaquib8/stockwise/issues/394)). Why: [vectorbt #243](https://github.com/polakowo/vectorbt/issues/243), [Lean #10284](https://github.com/QuantConnect/Lean/issues/10284)
 - ✅ Your own rules in one file, position sizes, and baskets with rebalancing
   ([#480](https://github.com/iamsaquib8/stockwise/issues/480)). Why: Three fixed strategies are too few. Baskets: Top request of [backtesting.py](https://github.com/kernc/backtesting.py/issues/20) since 2019; 0.8.2 could do it
 - ✅ `run`: forward-test on the same finished bars as the backtest; it survives a restart. Why: Asked for in [freqtrade](https://github.com/freqtrade/freqtrade/issues/7190)
@@ -88,7 +89,6 @@ README.
 | | You could now ... | Why we think so | Effort |
 |---|---|---|---|
 | 📋 | **See how far `run` has drifted from the backtest.** | Asked for in [freqtrade](https://github.com/freqtrade/freqtrade/issues/7190) | S |
-| 📋 | **Count dividends.** Total return next to price return, with splits handled. | [vectorbt #243](https://github.com/polakowo/vectorbt/issues/243), [Lean #10284](https://github.com/QuantConnect/Lean/issues/10284); 0.8.2 could do it | M |
 | 📋 | **Bring your own prices** from a CSV file. | The way out when a source breaks | S |
 
 **AI**

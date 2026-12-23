@@ -109,7 +109,8 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 | `--size` | `25%` of the account, or a quantity |
 | `--fill` | `next-open` (default) or `close` |
 | `--report <FILE>`, `--force` | Save one HTML page; replace a file StockWise did not write |
-| `--source` | `nse` or `bse`: the exchange's own files |
+| `--source` | `nse` or `bse`: the exchange's own files, without dividends |
+| `--dividends` | `on` (default) or `off`. See [current limits](backtesting.md#current-limits) |
 | `--walkforward`, `--monte-carlo <N>`, `--cpcv` | [Checks for luck](backtesting.md#checking-for-luck) |
 
 ## run
