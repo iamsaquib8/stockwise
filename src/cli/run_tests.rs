@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use stockwise_engine::{
     FillTiming, ReplayConfig, SmaCrossStrategy, StrategyContext, TrailingStopStrategy, run_replay,
 };
-use stockwise_types::{OrderType, SessionState, TimeInForce};
+use stockwise_types::{OrderType, RiskLimits, SessionState, TimeInForce};
 use stockwise_venues::ReconnectPolicy;
+use stockwise_venues::risk::ReadLimits;
 
 const AAPL: &str = "AAPL";
 const RELIANCE: &str = "RELIANCE.NS";
@@ -200,6 +201,10 @@ fn limits() -> RiskLimits {
     }
 }
 
+fn fixed(limits: RiskLimits) -> LiveRisk {
+    LiveRisk::new(limits, Arc::new(move || Ok(limits)))
+}
+
 fn sma() -> Box<dyn Strategy> {
     Box::new(SmaCrossStrategy::new("sma", 2, 5, Qty::new(dec!(3))))
 }
@@ -291,6 +296,8 @@ struct Session1 {
     down: Option<(i64, i64)>,
     sleep: Option<(i64, i64)>,
     basket: bool,
+    /// Reads the settings file; without it the limits never change.
+    risk: Option<ReadLimits>,
 }
 
 impl Session1 {
@@ -303,6 +310,7 @@ impl Session1 {
             down: None,
             sleep: None,
             basket: false,
+            risk: None,
         }
     }
 
@@ -327,7 +335,6 @@ impl Session1 {
         let settings = Settings {
             symbols,
             kind: self.kind,
-            limits: limits(),
             fallback: Currency::USD,
             live: LiveConfig {
                 // Not in step with the loop, so that a quote can be what wakes it.
@@ -362,6 +369,9 @@ impl Session1 {
         let nanos = u64::try_from(to_ns - from_ns).unwrap();
         run(
             settings,
+            self.risk
+                .clone()
+                .map_or_else(|| fixed(limits()), |read| LiveRisk::new(limits(), read)),
             strategy,
             account,
             history,
@@ -405,6 +415,27 @@ async fn daily_bars_trade_as_in_the_backtest() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn two_names_of_one_share_trade_as_one() {
+    let bars = us_days(25);
+    let want = backtest(trailing(), &bars);
+    assert!(want.len() > 3, "{want:?}");
+    // The backtest and the run get every second bar under the other name.
+    let mut mixed = bars.clone();
+    for bar in mixed.iter_mut().step_by(2) {
+        bar.instrument = inst("NASDAQ:AAPL");
+    }
+    assert_eq!(backtest(trailing(), &mixed), want);
+    let db = Db::new("names");
+    let said = Session1::daily(&mixed)
+        .run(&db, trailing(), after(&bars, 4), after(&bars, 24))
+        .await;
+    assert_eq!(trades(&db.fills(), &bars), want, "{said:#?}");
+    // One decision for each bar, not one for each name.
+    let decided = said.iter().filter(|s| s.contains(" close ")).count();
+    assert_eq!(decided, 20, "{said:#?}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn minute_bars_trade_as_in_the_backtest() {
     // Two sessions of an hour, on a Tuesday and a Wednesday.
     let days = [at("2026-06-02T13:30:00Z"), at("2026-06-03T13:30:00Z")];
@@ -423,6 +454,57 @@ async fn minute_bars_trade_as_in_the_backtest() {
         .run(&db, sma(), from, bars[119].close_ts_ns + MINUTE_NS)
         .await;
     assert_eq!(trades(&db.fills(), &bars), want);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_settings_file_halts_a_run_that_is_going() {
+    let bars = us_days(30);
+    let want = backtest(sma(), &bars);
+    let (first_buy, first_sell) = (want[0].0, want[1].0);
+    assert!(want.len() > 3);
+    for broken in [false, true] {
+        let db = Db::new(if broken { "broken" } else { "halted" });
+        let mut session = Session1::daily(&bars);
+        let clock = Arc::new(std::sync::OnceLock::new());
+        let read_clock = Arc::clone(&clock);
+        let from = after(&bars, 4);
+        // Halted from the middle of the first holding until long after its exit.
+        let resume = want[3].0 + DAY_NS / 2;
+        session.risk = Some(Arc::new(move || {
+            let since: &tokio::time::Instant = read_clock.get_or_init(tokio::time::Instant::now);
+            let now = from + i64::try_from(since.elapsed().as_nanos()).unwrap();
+            let halted = (first_buy + HOUR_NS..resume).contains(&now);
+            if halted && broken {
+                return Err("line 3 is broken".into());
+            }
+            Ok(RiskLimits {
+                kill_switch_armed: halted,
+                ..limits()
+            })
+        }));
+        let said = session.run(&db, sma(), from, after(&bars, 29)).await;
+        let got = trades(&db.fills(), &bars);
+        assert_eq!(got[..2], want[..2], "the exit passes: {said:#?}");
+        assert!(
+            got[2..]
+                .iter()
+                .all(|t| t.0 > first_sell && t.0 >= resume - DAY_NS),
+            "bought while halted: {said:#?}"
+        );
+        let count = |text: &str| said.iter().filter(|s| s.contains(text)).count();
+        let (stop, go) = if broken {
+            ("note warning: the risk limits are not known", "read again")
+        } else {
+            ("note trading is halted", "note trading goes on")
+        };
+        assert_eq!((count(stop), count(go)), (1, 1), "{said:#?}");
+        let why = if broken { "line 3" } else { "kill" };
+        assert!(
+            said.iter()
+                .any(|s| s.contains("BUY") && s.contains("refused") && s.contains(why)),
+            "{said:#?}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -587,7 +669,7 @@ fn orders_due_at_one_open_do_not_know_the_closes_of_that_bar() {
     paper
         .deposit(Money::new(dec!(100000), Currency::USD))
         .unwrap();
-    let mut broker = RunBroker::new(paper, limits(), Currency::USD, "run-1".into(), false);
+    let mut broker = RunBroker::new(paper, fixed(limits()), Currency::USD, "run-1".into(), false);
     broker.trading = true;
     let bars = |day: i64, prices: [(i64, i64); 2]| -> Vec<Bar> {
         let bars = [AAPL, "MSFT"].into_iter().zip(prices);

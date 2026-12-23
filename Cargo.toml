@@ -32,6 +32,7 @@ colored = "3"
 dirs = "7"
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+getrandom = "0.4"
 keyring = "4"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
 rayon = "1.10"
@@ -118,9 +119,12 @@ stockwise-mcp = { workspace = true }
 
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+axum = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }
+clap_complete = { workspace = true, features = ["unstable-dynamic"] }
 dirs = { workspace = true }
+getrandom = { workspace = true }
 rust_decimal = { workspace = true }
 rust_decimal_macros = { workspace = true }
 serde = { workspace = true }
@@ -130,6 +134,7 @@ tokio = { workspace = true }
 toml = { workspace = true }
 
 [dev-dependencies]
+rusqlite = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
 [features]

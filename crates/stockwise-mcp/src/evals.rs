@@ -383,6 +383,7 @@ impl Ollama {
                 max_daily_loss: Decimal::ZERO,
                 kill_switch_armed: true,
             },
+            risk_source: None,
             allow_short: false,
             router: None,
         })

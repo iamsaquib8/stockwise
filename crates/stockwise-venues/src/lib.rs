@@ -4,7 +4,10 @@ pub mod brokers;
 pub mod feeds;
 pub mod history;
 pub mod http;
+pub mod instruments;
+pub mod risk;
 pub mod secrets;
+pub mod session;
 pub mod traits;
 pub mod waiting;
 
@@ -15,16 +18,32 @@ pub use brokers::{
     load_credentials, open_execution_venue,
 };
 pub use feeds::{
-    BinanceFeed, CoinbaseFeed, KeylessRouter, LiveConfig, LiveFeed, MIN_POLL_INTERVAL, Source,
-    SymbolState, SymbolStatus, YahooFeed, ensure_bookable, ensure_supported, quote_currency_known,
-    route_venue,
+    BinanceFeed, CoinbaseFeed, KeylessRouter, Listing, LiveConfig, LiveFeed, MIN_POLL_INTERVAL,
+    Source, SymbolState, SymbolStatus, YahooFeed, ensure_bookable, ensure_supported,
+    quote_currency_known, route_venue,
 };
 pub use http::{USER_AGENT, build_http_client, sha256_hex};
 pub use secrets::{
     MemoryKeyring, OsKeyring, PLACEHOLDER_PREFIX, SERVICE, Secret, SecretBackend, SecretError,
     is_real, venue_account_key,
 };
+pub use session::{Login, LoginState};
 pub use traits::{ExecutionVenue, MarketFeed, ReconnectPolicy, VenueError};
+
+/// A previous close is used only for prices this near the quote it came with, so one left over from
+/// the session before is not.
+const SAME_SESSION_NS: i64 = 2 * 3600 * 1_000_000_000;
+
+/// `prev`, a close and the time of the quote it came with, if it belongs to the session of a price
+/// made at `ts_ns`.
+#[must_use]
+pub fn close_for(
+    ts_ns: i64,
+    prev: Option<(stockwise_types::Price, i64)>,
+) -> Option<stockwise_types::Price> {
+    prev.filter(|(_, quoted_ns)| ts_ns.abs_diff(*quoted_ns) <= SAME_SESSION_NS.unsigned_abs())
+        .map(|(close, _)| close)
+}
 
 /// Crate identifier used during workspace initialization checks.
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");

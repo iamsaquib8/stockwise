@@ -1,7 +1,7 @@
 # Commands
 
-Nine commands: `tui`, `watch`, `statusbar`, `vault`, `backtest`, `run`, `order`, `venue` and
-`mcp`, plus `connect`, which registers `mcp` with AI hosts. `stockwise <command> --help` is the
+Ten commands: `tui`, `watch`, `dashboard`, `statusbar`, `vault`, `backtest`, `run`, `order`,
+`venue` and `mcp`, plus `connect`, which registers `mcp` with AI hosts. `stockwise <command> --help` is the
 full reference.
 
 ## Options for every command
@@ -18,6 +18,19 @@ With `--json`, a failed command prints `{"error": {"code": "...", "message": "..
 Codes: `usage`, `invalid_input`, `rejected`, `not_found`, `io`, `auth`, `network`,
 `rate_limited`, `venue`, `error`. Exit code `0` is success, `2` is bad arguments, `1` is any other
 failure.
+
+## Tab completion
+
+For symbols, strategies, venues and AI hosts. **Check `stockwise --version` first: it must be 0.9.0 or
+newer.** Version 0.8.2 answers with its help page, and your shell would run that text as commands.
+Then add one line to your shell's start-up file:
+
+```bash
+source <(COMPLETE=zsh stockwise)    # ~/.zshrc, after compinit
+source <(COMPLETE=bash stockwise)   # ~/.bashrc, bash 4 or newer
+```
+
+Your own watch list and `[[lots]]` come first. It works offline.
 
 ## tui
 
@@ -54,6 +67,9 @@ stockwise watch --portfolio
 One-shot quotes. `--stream` keeps updating until `Ctrl+C`. Without symbols it uses `-w`, then the
 config groups, then a built-in list.
 
+Well-known company names work: `"State Bank of India"` is `SBIN.NS`. For a symbol or name it does not
+know, `watch` searches Yahoo once and suggests up to three matches. `order` takes exact symbols only.
+
 `--portfolio` shows what your `[[lots]]` are worth, today's change and total gain, per currency and
 converted to your configured `currency`. With `--paper` it shows the paper account instead. A holding
 without a price or a current exchange rate is named and left out of the total. It takes no symbols.
@@ -68,6 +84,33 @@ stockwise watch AAPL --stream --alert "AAPL > 350" --notify desktop
 alerts fire only in regular hours. An alert fires once, and again only after the price is back past
 the level by 0.1%. Alerts work only while the command runs. `--notify` takes `desktop` (macOS and
 Linux) and `webhook`; set `alert_webhook` in the config or `STOCKWISE_ALERT_WEBHOOK`.
+
+## dashboard
+
+```bash
+stockwise dashboard
+stockwise dashboard --port 9000 --no-open
+```
+
+Opens a page in your browser: how your `[[lots]]` did today, which of them did it, and what needs
+attention. It refreshes every 5 seconds while its tab is visible. `--json` prints the same once.
+
+| Option | Meaning |
+|---|---|
+| `--port <N>` | Port on this computer. Default 8788 |
+| `--no-open` | Print the address without opening the browser |
+
+- **"Why" is which holding moved the total.** StockWise reads no news and gives no advice.
+- **"Today" is today at the holding's own exchange.** Older prices are named by their day.
+- **Two currencies are added only through a current exchange rate.** Without one, each gets its own
+  sentence.
+- **Something needs attention when** a price, symbol or exchange rate is missing, one holding is 40%
+  or more of the total, a holding moved 3% or more, or it is 20% or more below what you paid.
+- **Paper limits come from the risk checks themselves.** The page only looks at the paper account: it
+  changes nothing in it, fills no order, and never adds paper money to your holdings.
+- **The page is private.** Only this computer can open it, and only with the key in its address. Each
+  start makes a new key, so a bookmark does not work: run the command again. The page cannot place
+  orders or change anything, and it loads nothing from outside.
 
 ## statusbar
 
@@ -125,7 +168,7 @@ trade yet. `--headless` is accepted and has no effect.
 
 ## order
 
-Paper orders only. See [Paper trading and risk limits](paper.md).
+Paper orders, plus `order check` for an order from Kite CLI. No command sends a real order. See [Paper trading and risk limits](paper.md).
 
 | Command | Options |
 |---|---|
@@ -134,6 +177,28 @@ Paper orders only. See [Paper trading and risk limits](paper.md).
 | `stockwise order cancel <ORDER_ID>` | |
 | `stockwise order status` | `--order-id <ID>`. Lists recent fills and waiting orders |
 | `stockwise order positions` | Cash and open positions |
+| `stockwise order check` | Reads an order preview from Zerodha's Kite CLI. See below |
+
+### Check a Kite order before you send it
+
+```bash
+kite --json orders place --exchange NSE --tradingsymbol INFY --transaction-type BUY \
+  --order-type LIMIT --quantity 10 --product CNC --price 1106 | stockwise order check
+```
+
+Without `--confirm`, `kite` only prints the order. `order check` reads that and shows Zerodha's
+[charges](methodology.md#costs), the breakeven price, how far your limit is from the last price, and
+whether the order keeps to `max_order_notional` and the kill switch in your `[risk]` settings.
+
+- It sends nothing and needs no Zerodha login. It cannot stop an order: that is up to you.
+- It covers new market and limit orders for shares on NSE and BSE, delivery (CNC) or intraday (MIS).
+- It exits with code 1 when the order breaks a limit, or when a market order has no price to size it.
+  A price more than 5 days old does not count. A delivery sell is taken as an exit and never failed for
+  a limit. An intraday sell can be, because it may open a short.
+- It warns when a limit is more than 5% on the costly side of the last price.
+- It does not check your funds, today's loss or your other holdings. The last price is from the free
+  feed and can be late. Funds (ETFs) and bonds are charged as shares, which can be wrong,
+  and BSE charges more for some share groups.
 
 ## venue
 
@@ -141,7 +206,7 @@ Broker credentials in your OS keyring. See [Brokers](brokers.md).
 
 | Command | What it does |
 |---|---|
-| `stockwise venue ls` | List venues and whether credentials are stored |
+| `stockwise venue ls` | List venues, whether credentials are stored and whether a saved login has expired (`login` and `login_expires_at` in JSON and CSV) |
 | `stockwise venue status [VENUE]` | The same, for one venue |
 | `stockwise venue login <VENUE>` | Read credential JSON from stdin and store it |
 | `stockwise venue test <VENUE>` | Fetch a quote, or ask the broker for balances |

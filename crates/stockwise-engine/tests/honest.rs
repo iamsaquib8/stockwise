@@ -6,15 +6,16 @@ use serde_json::Value;
 use std::path::Path;
 use stockwise_bus::EventEnvelope;
 use stockwise_engine::{
-    CostModel, DividendSet, FillTiming, PaperBackplane, PaperBroker, ReplayConfig, ReplayResult,
-    SizeRule, SizedStrategy, Strategy, StrategyContext, TomlStrategySpec,
+    CostModel, DividendSet, FillTiming, OrderTerms, PaperBackplane, PaperBroker, PortfolioLedger,
+    ReplayConfig, ReplayResult, SimBroker, SizeRule, SizedStrategy, Strategy, StrategyContext,
+    TomlStrategySpec,
     benchmark::{assess, timing_confidence},
     cold_symbols, period_count, resolve_strategy_spec, run_replay, run_walk_forward,
     session::Broker,
     split_warmup,
 };
 use stockwise_types::{
-    Bar, Currency, Dividend, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent,
+    Bar, Currency, Dividend, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent,
     OrderType, Price, Qty, RiskLimits, SessionState, Side, Tick, TimeInForce,
 };
 
@@ -563,4 +564,99 @@ fn same_day_dividends_do_not_pay_for_buys_whatever_the_names() {
         let days: Vec<_> = r.fills.iter().map(|f| f.ts_ns / DAY_NS).collect();
         assert_eq!(days, [1, 3], "{payer} pays for {bought}");
     }
+}
+
+/// An account that holds `shares` and has `cash` dollars, before any price has arrived.
+fn holding(shares: &[(&str, i64)], cash: i64) -> SimBroker {
+    let mut ledger = PortfolioLedger::new();
+    for (i, (symbol, qty)) in shares.iter().enumerate() {
+        let fill = Fill {
+            client_order_id: format!("before-{i}"),
+            venue_order_id: format!("before-{i}"),
+            instrument: symbol.parse().unwrap(),
+            side: if *qty > 0 { Side::Buy } else { Side::Sell },
+            fill_price: Price::try_new(Decimal::ONE_HUNDRED).unwrap(),
+            fill_qty: Qty::new(Decimal::from(qty.abs())),
+            fee: Money::new(Decimal::ZERO, Currency::USD),
+            ts_ns: i as i64,
+        };
+        ledger
+            .apply_fill(&fill, Currency::USD, Decimal::ONE)
+            .unwrap();
+    }
+    ledger.set_cash(Money::new(Decimal::from(cash), Currency::USD));
+    let terms = OrderTerms::PerInstrument {
+        fallback: Currency::USD,
+    };
+    let mut limits = config(CostModel::none()).risk_limits;
+    limits.max_position_weight_pct = Decimal::ONE_THOUSAND;
+    SimBroker::new(ledger, limits, terms, FillTiming::NextOpen, false).unwrap()
+}
+
+/// Shows a price of 100 for `symbol` and sends an order for it. Says whether it filled, or why not.
+fn trade(
+    broker: &mut SimBroker,
+    step: i64,
+    symbol: &str,
+    side: Side,
+    qty: i64,
+) -> Result<(), String> {
+    let instrument: InstrumentId = symbol.parse().unwrap();
+    let now_ns = DAY_NS + step * HOUR_NS;
+    let quote = MarketEvent::Tick(Tick {
+        instrument: instrument.clone(),
+        ts_ns: now_ns,
+        last: Price::try_new(Decimal::ONE_HUNDRED).unwrap(),
+        size: Qty::new(Decimal::ZERO),
+        bid: None,
+        ask: None,
+        session: SessionState::Regular,
+    });
+    broker.on_market(&quote, now_ns);
+    let order = OrderIntent::Submit {
+        client_order_id: format!("o{step}"),
+        instrument,
+        side,
+        qty: Qty::new(Decimal::from(qty)),
+        order_type: OrderType::Market,
+        tif: TimeInForce::Day,
+    };
+    match broker
+        .submit(&order, now_ns)
+        .map_err(|e| e.to_string())?
+        .pop()
+    {
+        Some(ExecutionEvent::Filled(_)) => Ok(()),
+        Some(ExecutionEvent::Rejected { reason, .. }) => Err(reason),
+        other => Err(format!("{other:?}")),
+    }
+}
+
+#[test]
+fn neither_missing_cash_nor_a_missing_price_holds_back_an_exit() {
+    // Below zero, and the other holding has no price yet.
+    let mut broker = holding(&[("NASDAQ:AAPL", 10), ("NASDAQ:MSFT", 10)], -5_000);
+    assert_eq!(trade(&mut broker, 1, "NASDAQ:AAPL", Side::Sell, 4), Ok(()));
+    let no_price = trade(&mut broker, 2, "NASDAQ:AAPL", Side::Buy, 1).unwrap_err();
+    assert!(no_price.contains("MSFT"), "{no_price}");
+    assert_eq!(trade(&mut broker, 3, "NASDAQ:MSFT", Side::Sell, 1), Ok(()));
+    // Every holding has a price now, so the cash is what is missing.
+    let no_cash = trade(&mut broker, 4, "NASDAQ:AAPL", Side::Buy, 1);
+    assert_eq!(no_cash, Err(NO_CASH.to_string()));
+    assert_eq!(trade(&mut broker, 5, "NASDAQ:AAPL", Side::Sell, 6), Ok(()));
+
+    // Buying back a short is an exit too.
+    let mut broker = holding(&[("NASDAQ:AAPL", -10), ("NASDAQ:MSFT", 10)], -5_000);
+    assert_eq!(trade(&mut broker, 1, "NASDAQ:AAPL", Side::Buy, 10), Ok(()));
+}
+
+#[test]
+fn one_share_with_two_names_is_one_position_and_one_purse() {
+    let mut broker = holding(&[("AAPL", 10)], 1_000);
+    assert_eq!(trade(&mut broker, 1, "NASDAQ:AAPL", Side::Buy, 9), Ok(()));
+    let no_cash = trade(&mut broker, 2, "AAPL", Side::Buy, 9);
+    assert_eq!(no_cash, Err(NO_CASH.to_string()));
+    assert_eq!(trade(&mut broker, 3, "YAHOO:AAPL", Side::Sell, 19), Ok(()));
+    let open = broker.ledger().positions.values();
+    assert_eq!(open.filter(|p| !p.net_qty().is_zero()).count(), 0);
 }

@@ -164,7 +164,73 @@ fn is_us_ticker(symbol: &str) -> bool {
     class_ok && letters(base) && base.len() <= 5
 }
 
+/// Prefixes that do not change which listing a US ticker means.
+const US_VENUES: &[&str] = &[
+    "NASDAQ", "NYSE", "AMEX", "ARCA", "NYSEARCA", "BATS", "ALPACA",
+];
+
+/// Brokers that trade on several exchanges, so that only a full ticker (`INFY.NS`) settles which
+/// listing is meant.
+const BROKERS: &[&str] = &["IBKR", "ZERODHA", "ANGEL", "UPSTOX", "DHAN", "FYERS"];
+
 impl InstrumentId {
+    /// Yahoo ticker of this listing (`NSE:RELIANCE` -> `RELIANCE.NS`, `LON:VWRL` -> `VWRL.L`,
+    /// `HKEX:5` -> `0005.HK`, `NASDAQ:AAPL` -> `AAPL`).
+    #[must_use]
+    pub fn yahoo_ticker(&self) -> String {
+        let symbol = self.symbol();
+        let Some(suffix) = exchange_suffix(self.venue()).filter(|_| !symbol.starts_with('^'))
+        else {
+            return symbol.to_string();
+        };
+        // Indian tickers are passed through when already dotted.
+        if matches!(suffix, "NS" | "BO") {
+            return if symbol.contains('.') {
+                symbol.to_string()
+            } else {
+                format!("{symbol}.{suffix}")
+            };
+        }
+        // Elsewhere a dot is a share class that Yahoo writes as a dash (`RCI.B` -> `RCI-B.TO`).
+        let base = symbol
+            .strip_suffix(suffix)
+            .and_then(|s| s.strip_suffix('.'))
+            .unwrap_or(symbol)
+            .trim_end_matches('.')
+            .replace('.', "-");
+        match base.parse::<u32>() {
+            Ok(code) if suffix == "HK" => format!("{code:04}.HK"),
+            _ => format!("{base}.{suffix}"),
+        }
+    }
+
+    /// Whether this name has a broker's prefix and a ticker that does not say which exchange is
+    /// meant (`ZERODHA:INFY`), so that it cannot be told from another name of the same share.
+    #[must_use]
+    pub fn exchange_unstated(&self) -> bool {
+        BROKERS.contains(&self.venue()) && self.is_canonical()
+    }
+
+    /// [`Self::yahoo_ticker`] when this name has a prefix that surely means that listing. `None`
+    /// for a name without one, for crypto venues, and for a prefix that leaves a doubt.
+    pub(crate) fn listing_ticker(&self) -> Option<String> {
+        let (venue, symbol) = (self.venue(), self.symbol());
+        let dotted = || {
+            let suffix = symbol.rsplit_once('.').map(|(_, suffix)| suffix);
+            EXCHANGES.iter().any(|(_, s, _)| suffix == Some(*s))
+        };
+        let sure = venue == "YAHOO"
+            || (exchange_suffix(venue).is_some() && {
+                let indian = self.is_indian_market() && !symbol.starts_with('^');
+                !indian || !symbol.contains('.') || dotted()
+            })
+            || (US_VENUES.contains(&venue) && (is_us_ticker(symbol) || dotted()))
+            || (BROKERS.contains(&venue) && dotted())
+            || ((US_VENUES.contains(&venue) || BROKERS.contains(&venue))
+                && symbol.starts_with('^'));
+        sure.then(|| self.yahoo_ticker())
+    }
+
     /// Quote currency of this instrument, following the ticker the keyless feeds request, or
     /// the reason the symbol cannot settle it, in which case it must not be booked.
     pub fn quote_currency(&self) -> Result<Currency, &'static str> {

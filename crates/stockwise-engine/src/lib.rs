@@ -9,6 +9,7 @@ pub mod error;
 pub mod exits;
 pub mod fill;
 pub mod indicators;
+pub mod insights;
 pub mod ledger;
 pub mod live;
 pub mod paper;

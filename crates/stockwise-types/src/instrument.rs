@@ -5,27 +5,108 @@ use crate::money::{Currency, Price, Qty};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 
-/// Canonical uppercase `VENUE:SYMBOL` identifier (shorthand `"AAPL"` normalizes to `"AUTO:AAPL"`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+/// Uppercase `VENUE:SYMBOL` identifier (shorthand `"AAPL"` normalizes to `"AUTO:AAPL"`).
+///
+/// It keeps the name it was given, which decides where quotes and broker orders go. Two names of
+/// one listing (`NSE:INFY` and `INFY.NS`) are equal, sort alike and are the same map key, so
+/// positions, limits and orders cannot tell them apart. See [`Self::canonical`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct InstrumentId {
-    venue: String,
-    symbol: String,
+    venue: Box<str>,
+    symbol: Box<str>,
+    /// Yahoo ticker of the listing, when this name is not already `AUTO:` and that ticker.
+    ticker: Option<Box<Ticker>>,
+}
+
+/// Boxed as a whole, to keep the identifier and the errors that hold it small.
+#[derive(Debug, Clone)]
+struct Ticker(String);
+
+const AUTO: &str = "AUTO";
+
+impl PartialEq for InstrumentId {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for InstrumentId {}
+
+impl PartialOrd for InstrumentId {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for InstrumentId {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
+impl Hash for InstrumentId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
+    }
 }
 
 impl InstrumentId {
+    fn new(venue: &str, symbol: &str) -> Self {
+        let mut id = Self {
+            venue: venue.to_ascii_uppercase().into(),
+            symbol: symbol.to_ascii_uppercase().into(),
+            ticker: None,
+        };
+        id.ticker = id.listing_ticker().map(|t| Box::new(Ticker(t)));
+        id
+    }
+
+    fn key(&self) -> (&str, &str) {
+        match &self.ticker {
+            Some(ticker) => (AUTO, &ticker.0),
+            None => (&self.venue, &self.symbol),
+        }
+    }
+
+    /// The one name used for this listing wherever it is stored (`NASDAQ:AAPL` -> `AUTO:AAPL`,
+    /// `NSE:INFY` -> `AUTO:INFY.NS`).
+    #[must_use]
+    pub fn canonical(&self) -> Self {
+        let (venue, symbol) = self.key();
+        Self {
+            venue: venue.into(),
+            symbol: symbol.into(),
+            ticker: None,
+        }
+    }
+
+    /// `ids` without the later names of a listing that is already in the list.
+    #[must_use]
+    pub fn one_per_listing(mut ids: Vec<Self>) -> Vec<Self> {
+        let mut seen = BTreeSet::new();
+        ids.retain(|id| seen.insert(id.clone()));
+        ids
+    }
+
+    /// Whether this is the name [`Self::canonical`] gives.
+    #[must_use]
+    pub const fn is_canonical(&self) -> bool {
+        self.ticker.is_none()
+    }
+
     /// Construct a validated, uppercase-normalized `InstrumentId` from explicit `venue` and `symbol`.
     pub fn try_new(venue: &str, symbol: &str) -> Result<Self, TypesError> {
         let raw = format!("{venue}:{symbol}");
         Self::validate_segment(venue, &raw)?;
         Self::validate_segment(symbol, &raw)?;
-        Ok(Self {
-            venue: venue.to_ascii_uppercase(),
-            symbol: symbol.to_ascii_uppercase(),
-        })
+        Ok(Self::new(venue, symbol))
     }
 
     /// Normalized uppercase venue identifier (e.g. `"BINANCE"`, `"AUTO"`).
@@ -88,17 +169,11 @@ impl FromStr for InstrumentId {
             Some((venue, symbol)) => {
                 Self::validate_segment(venue, raw)?;
                 Self::validate_segment(symbol, raw)?;
-                Ok(Self {
-                    venue: venue.to_ascii_uppercase(),
-                    symbol: symbol.to_ascii_uppercase(),
-                })
+                Ok(Self::new(venue, symbol))
             }
             None => {
                 Self::validate_segment(trimmed, raw)?;
-                Ok(Self {
-                    venue: "AUTO".to_string(),
-                    symbol: trimmed.to_ascii_uppercase(),
-                })
+                Ok(Self::new(AUTO, trimmed))
             }
         }
     }
@@ -226,6 +301,73 @@ mod tests {
         assert!("   ".parse::<InstrumentId>().is_err());
         assert!("A:B:C".parse::<InstrumentId>().is_err());
         assert!("BIN ANCE:BTCUSDT".parse::<InstrumentId>().is_err());
+    }
+
+    #[test]
+    fn every_name_of_a_listing_is_one_instrument_and_other_listings_are_not() {
+        let id = |s: &str| s.parse::<InstrumentId>().unwrap();
+        // Names in one row are one instrument; no two rows are.
+        let rows: &[&[&str]] = &[
+            &[
+                "AAPL",
+                "AUTO:AAPL",
+                "YAHOO:AAPL",
+                "NASDAQ:AAPL",
+                "NYSE:AAPL",
+                "ALPACA:AAPL",
+            ],
+            &[
+                "INFY.NS",
+                "NSE:INFY",
+                "NSE_EQ:INFY",
+                "NSE:INFY.NS",
+                "YAHOO:INFY.NS",
+                "ZERODHA:INFY.NS",
+            ],
+            &["INFY.BO", "BSE:INFY", "BSE:INFY.BO"],
+            &["INFY", "NYSE:INFY"],
+            &["RELIANCE.BO", "BSE:RELIANCE"],
+            &["RELIANCE.NS", "NSE:RELIANCE"],
+            &["M&M.NS", "NSE:M&M"],
+            &["^NSEI", "NSE:^NSEI"],
+            &["VOD.L", "LON:VOD", "LSE:VOD"],
+            &["VOD", "NASDAQ:VOD"],
+            &["0005.HK", "HKEX:5", "SEHK:0005"],
+            &["RCI-B.TO", "TSX:RCI.B"],
+            &["BTC-USD", "YAHOO:BTC-USD"],
+            &["COINBASE:BTC-USD"],
+            &["BINANCE:BTCUSDT"],
+            &["ALPACA:BTC-USD"],
+            // A broker that trades on several exchanges does not say which one is meant.
+            &["ZERODHA:INFY"],
+            &["IBKR:INFY"],
+            &["NSE-RAW:INFY"],
+            &["BLAH:AAPL"],
+        ];
+        for (i, a) in rows.iter().enumerate() {
+            for (j, b) in rows.iter().enumerate() {
+                for (x, y) in a.iter().flat_map(|x| b.iter().map(move |y| (id(x), id(y)))) {
+                    assert_eq!(x == y, i == j, "{x} and {y}");
+                    assert_eq!(x.cmp(&y).is_eq(), i == j, "{x} and {y}");
+                    if i == j {
+                        assert_eq!(x.canonical().to_string(), y.canonical().to_string());
+                        assert_eq!(x.quote_currency(), y.quote_currency(), "{x} and {y}");
+                    }
+                }
+            }
+            for name in *a {
+                let again = id(&id(name).canonical().to_string());
+                assert!(again.is_canonical() && again == id(name), "{name}");
+            }
+        }
+        let list = ["NSE:INFY", "AAPL", "INFY.NS", "INFY.BO"].map(id).to_vec();
+        let names: Vec<_> = InstrumentId::one_per_listing(list)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(names, ["NSE:INFY", "AUTO:AAPL", "AUTO:INFY.BO"]);
+        // The name typed still says where to route.
+        assert_eq!(id("alpaca:aapl").to_string(), "ALPACA:AAPL");
     }
 
     #[test]

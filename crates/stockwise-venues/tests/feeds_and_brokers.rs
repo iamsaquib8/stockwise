@@ -1,5 +1,6 @@
 //! 100% offline deterministic unit tests for feeds, router, reconnect policy, and brokers.
 
+use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::time::Duration;
 use stockwise_types::{
@@ -8,6 +9,7 @@ use stockwise_types::{
 };
 use stockwise_venues::brokers::{alpaca, angel, dhan, fyers, ibkr, upstox, zerodha};
 use stockwise_venues::feeds::{binance, coinbase, yahoo};
+use stockwise_venues::instruments::{Exchange, Listing};
 use stockwise_venues::{
     AlpacaCredentials, AlpacaVenue, AngelCredentials, AngelVenue, DhanCredentials, DhanVenue,
     ExecutionVenue, FyersCredentials, FyersVenue, IbkrConfig, IbkrVenue, KeylessRouter, MarketFeed,
@@ -16,6 +18,16 @@ use stockwise_venues::{
     ensure_supported, kite_checksum, open_execution_venue, quote_currency_known, route_venue,
     venue_account_key,
 };
+
+fn listing() -> Listing {
+    Listing {
+        exchange: Exchange::Nse,
+        ticker: "SBIN".into(),
+        trading_symbol: "SBIN-EQ".into(),
+        id: "3045".into(),
+        code: "3045".into(),
+    }
+}
 
 fn sample_limit_intent(venue: &str, symbol: &str, client_id: &str) -> OrderIntent {
     OrderIntent::Submit {
@@ -469,7 +481,8 @@ fn broker_payload_response_parsing_and_secret_redaction() {
     let a_venue = AngelVenue::new(a_creds.clone()).unwrap();
     assert!(!format!("{a_creds:?}").contains(secret_marker));
     assert!(!format!("{a_venue:?}").contains(secret_marker));
-    let a_body = angel::build_submit_body(&sample_limit_intent("NSE", "SBIN", "ang1")).unwrap();
+    let a_body =
+        angel::build_submit_body(&listing(), &sample_limit_intent("NSE", "SBIN", "ang1")).unwrap();
     assert_eq!(a_body["ordertype"], "LIMIT");
     assert!(matches!(
         angel::parse_order_response(r#"{"status":true,"data":{"orderid":"ANG99"}}"#, "ang1").unwrap(),
@@ -491,7 +504,8 @@ fn broker_payload_response_parsing_and_secret_redaction() {
     let u_venue = UpstoxVenue::new(u_creds.clone()).unwrap();
     assert!(!format!("{u_creds:?}").contains(secret_marker));
     assert!(!format!("{u_venue:?}").contains(secret_marker));
-    let u_body = upstox::build_submit_body(&sample_limit_intent("NSE", "TCS", "u1")).unwrap();
+    let u_body =
+        upstox::build_submit_body(&listing(), &sample_limit_intent("NSE", "TCS", "u1")).unwrap();
     assert_eq!(u_body["order_type"], "LIMIT");
     assert!(matches!(
         upstox::parse_order_response(r#"{"status":"success","data":{"order_id":"UP123"}}"#, "u1").unwrap(),
@@ -514,7 +528,9 @@ fn broker_payload_response_parsing_and_secret_redaction() {
     let d_venue = DhanVenue::new(d_creds.clone()).unwrap();
     assert!(!format!("{d_creds:?}").contains(secret_marker));
     assert!(!format!("{d_venue:?}").contains(secret_marker));
-    let d_body = dhan::build_submit_body("cid", &sample_limit_intent("NSE", "HDFC", "d1")).unwrap();
+    let d_body =
+        dhan::build_submit_body("cid", &listing(), &sample_limit_intent("NSE", "HDFC", "d1"))
+            .unwrap();
     assert_eq!(d_body["orderType"], "LIMIT");
     assert!(matches!(
         dhan::parse_order_response(r#"{"orderId":"DH45","orderStatus":"TRANSIT"}"#, "d1").unwrap(),
@@ -717,11 +733,11 @@ fn indian_brokers_reject_unsupported_exchange_and_tif_and_validate_cancel() {
             Err(VenueError::Unsupported(_))
         ));
         assert!(matches!(
-            angel::build_submit_body(&intent),
+            angel::build_submit_body(&listing(), &intent),
             Err(VenueError::Unsupported(_))
         ));
         assert!(matches!(
-            dhan::build_submit_body("cid", &intent),
+            dhan::build_submit_body("cid", &listing(), &intent),
             Err(VenueError::Unsupported(_))
         ));
         assert!(matches!(
@@ -729,7 +745,7 @@ fn indian_brokers_reject_unsupported_exchange_and_tif_and_validate_cancel() {
             Err(VenueError::Unsupported(_))
         ));
         assert!(matches!(
-            upstox::build_submit_body(&intent),
+            upstox::build_submit_body(&listing(), &intent),
             Err(VenueError::Unsupported(_))
         ));
     }
@@ -828,7 +844,7 @@ fn indian_brokers_reject_unsupported_exchange_and_tif_and_validate_cancel() {
 #[test]
 fn upstox_numeric_payload_and_position_multiplier_and_price_fallback() {
     let intent = sample_intent_with_tif("NSE", "TCS", "u-num-1", TimeInForce::Day);
-    let body = upstox::build_submit_body(&intent).unwrap();
+    let body = upstox::build_submit_body(&listing(), &intent).unwrap();
     assert_eq!(body["quantity"].as_i64(), Some(2));
     assert!(body["price"].is_number());
     assert!(body["trigger_price"].is_number());
@@ -845,7 +861,7 @@ fn upstox_numeric_payload_and_position_multiplier_and_price_fallback() {
         tif: TimeInForce::Day,
     };
     assert!(matches!(
-        upstox::build_submit_body(&frac_intent),
+        upstox::build_submit_body(&listing(), &frac_intent),
         Err(VenueError::Rejected { venue, .. }) if venue == "upstox"
     ));
 
@@ -973,11 +989,11 @@ fn all_indian_brokers_reject_fractional_quantities_and_yahoo_normalizes_indices(
         Err(VenueError::Rejected { venue, .. }) if venue == "zerodha"
     ));
     assert!(matches!(
-        angel::build_submit_body(&frac),
+        angel::build_submit_body(&listing(), &frac),
         Err(VenueError::Rejected { venue, .. }) if venue == "angel"
     ));
     assert!(matches!(
-        dhan::build_submit_body("cid", &frac),
+        dhan::build_submit_body("cid", &listing(), &frac),
         Err(VenueError::Rejected { venue, .. }) if venue == "dhan"
     ));
     assert!(matches!(
@@ -985,7 +1001,7 @@ fn all_indian_brokers_reject_fractional_quantities_and_yahoo_normalizes_indices(
         Err(VenueError::Rejected { venue, .. }) if venue == "fyers"
     ));
     assert!(matches!(
-        upstox::build_submit_body(&frac),
+        upstox::build_submit_body(&listing(), &frac),
         Err(VenueError::Rejected { venue, .. }) if venue == "upstox"
     ));
 
@@ -1205,4 +1221,75 @@ fn a_holding_in_the_wrong_currency_can_be_closed_but_not_added_to() {
     assert!(ensure_bookable(&id, Side::Sell, Qty::new(dec!(2)), &held).is_ok());
     let err = buy(&held).unwrap_err().to_string();
     assert!(err.contains("held in USD") && err.contains("EUR"), "{err}");
+}
+
+#[test]
+fn a_broker_name_without_an_exchange_can_only_be_closed() {
+    let id = |raw: &str| raw.parse::<InstrumentId>().unwrap();
+    let one = Qty::new(dec!(1));
+    for broker in ["IBKR", "ZERODHA", "ANGEL", "UPSTOX", "DHAN", "FYERS"] {
+        let bare = id(&format!("{broker}:INFY"));
+        for side in [Side::Buy, Side::Sell] {
+            let err = ensure_bookable(&bare, side, one, &[])
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("AAPL") && err.contains("INFY.NS"), "{err}");
+        }
+        // Quotes do not change, and a full ticker or another prefix settles the exchange.
+        assert!(ensure_supported(&bare).is_ok());
+        let full = id(&format!("{broker}:INFY.NS"));
+        assert!(ensure_bookable(&full, Side::Buy, one, &[]).is_ok());
+
+        let mut held = Position::new(bare.clone(), Currency::USD, dec!(1));
+        held.apply_fill(&stockwise_types::Fill {
+            client_order_id: "old".into(),
+            venue_order_id: "old".into(),
+            instrument: bare.clone(),
+            side: Side::Buy,
+            fill_price: Price::try_new(dec!(10)).unwrap(),
+            fill_qty: Qty::new(dec!(2)),
+            fee: stockwise_types::Money::zero(Currency::USD),
+            ts_ns: 0,
+        })
+        .unwrap();
+        let held = [held];
+        assert!(ensure_bookable(&bare, Side::Sell, Qty::new(dec!(2)), &held).is_ok());
+        assert!(ensure_bookable(&bare, Side::Sell, Qty::new(dec!(3)), &held).is_err());
+        assert!(ensure_bookable(&bare, Side::Buy, one, &held).is_err());
+    }
+    assert!(ensure_bookable(&id("ALPACA:AAPL"), Side::Buy, one, &[]).is_ok());
+}
+
+#[test]
+fn a_coin_pair_is_not_booked_under_a_stock_exchange_or_broker() {
+    let id = |raw: &str| raw.parse::<InstrumentId>().unwrap();
+    let one = Qty::new(dec!(1));
+    for (raw, instead) in [
+        ("NASDAQ:BTC-USD", "write BTC-USD, COINBASE:BTC-USD"),
+        ("NYSE:BTC-EUR", "write BTC-EUR"),
+        ("ALPACA:BTC-USD", "write BTC-USD"),
+        ("IBKR:BTCUSDT", "write BINANCE:BTCUSDT"),
+    ] {
+        let err = ensure_bookable(&id(raw), Side::Buy, one, &[]).unwrap_err();
+        assert!(err.to_string().contains(instead), "{err}");
+        let mut held = Position::new(id(raw), Currency::USD, Decimal::ONE);
+        held.lots.push(Lot {
+            qty: one,
+            unit_cost: Price::try_new(dec!(5)).unwrap(),
+            fee: Decimal::ZERO,
+            opened_ts_ns: 0,
+        });
+        assert!(ensure_bookable(&id(raw), Side::Sell, one, &[held]).is_ok());
+    }
+    for raw in [
+        "BTC-USD",
+        "YAHOO:BTC-USD",
+        "COINBASE:BTC-USD",
+        "BINANCE:BTCUSDT",
+    ] {
+        assert!(
+            ensure_bookable(&id(raw), Side::Buy, one, &[]).is_ok(),
+            "{raw}"
+        );
+    }
 }

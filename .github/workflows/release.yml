@@ -218,6 +218,56 @@ jobs:
             fi
           done
 
+  # Builds the npm packages from the release archives and publishes them with
+  # trusted publishing (no token). Off unless the repository variable
+  # NPM_PUBLISH is "true"; see packaging/README.md for the one-time setup.
+  publish-npm:
+    name: publish to npm
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: startsWith(github.ref, 'refs/tags/v') && vars.NPM_PUBLISH == 'true'
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing and provenance
+      attestations: read # check that the archives came from this workflow
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Trusted publishing needs Node 22.14+ and npm 11.5.1+; Node 24 has both.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+
+      - name: Download release archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" \
+            --pattern '*.tar.gz' --pattern '*.tar.gz.sha256' \
+            --pattern '*.zip' --pattern '*.zip.sha256' --dir archives
+
+      # A checksum downloaded next to an archive does not say who built it.
+      - name: Check that this release's build made the archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for archive in archives/*.tar.gz archives/*.zip; do
+            gh attestation verify "$archive" -R "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF"
+          done
+
+      # One job builds and publishes: upload-artifact would drop the executable bit.
+      - name: Build the packages
+        run: python3 packaging/npm/build.py "${GITHUB_REF_NAME#v}" archives dist/npm
+
+      - name: Publish
+        run: packaging/npm/publish.sh dist/npm "${GITHUB_REF_NAME#v}"
+
   # Fills the Homebrew, Scoop, winget and AUR templates in packaging/ with this
   # release's checksums. Tags: from the release assets; the Scoop manifest is
   # attached to the release. Manual runs: from the dry-run build artifacts.

@@ -2,6 +2,7 @@
 
 pub mod catalog;
 pub mod crc32;
+mod names;
 pub mod segment;
 pub mod vault;
 

@@ -56,7 +56,7 @@ What does not work yet is on one page:
 
 ## 0.9: install it, trust it, show it
 
-[Milestone](https://github.com/iamsaquib8/stockwise/milestone/2), target 31 December 2026.
+[Milestone](https://github.com/iamsaquib8/stockwise/milestone/2), the current work, target 31 December 2026.
 
 | | You could now ... | Why we think so | Effort |
 |---|---|---|---|
@@ -102,7 +102,8 @@ rebalanced basket of US or Indian shares with dividends, without writing code.
 
 ## 1.0: stable, and launched
 
-[Milestone](https://github.com/iamsaquib8/stockwise/milestone/3), target 28 February 2027.
+[Milestone](https://github.com/iamsaquib8/stockwise/milestone/3). There is no date
+for 1.0 yet: more will be added, and there may be further 0.x releases after 0.10. The list so far:
 
 - 📋 **Live orders, on one broker first**, after the same loop has run against a mock venue and the
   broker's paper account: it checks itself against the broker, survives a restart and stops on the
@@ -119,8 +120,8 @@ rebalanced basket of US or Indian shares with dividends, without writing code.
 - 🔑 More packages: winget, Scoop, AUR, npm, Docker Hub, nixpkgs, Termux
   ([#257](https://github.com/iamsaquib8/stockwise/issues/257))
 
-Done when: two weeks pass on the release candidate with no open bug that loses data or misprices an
-order.
+Done when, among other things, two weeks pass on the release candidate with no open bug that loses
+data or misprices an order.
 
 ## Maybe later
 

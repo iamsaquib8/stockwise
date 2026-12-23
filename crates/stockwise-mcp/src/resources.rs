@@ -14,8 +14,9 @@ pub(crate) fn list() -> Vec<Resource> {
     vec![
         Resource::new(RISK_URI, "risk-state")
             .with_description(
-                "Pre-trade risk limits and kill switch this server enforces on paper orders, as \
-                 loaded when it started.",
+                "Pre-trade risk limits and kill switch this server enforces on paper orders, read \
+                 from the settings file now. `error` says why they cannot be read; then only orders \
+                 that reduce a position are accepted.",
             )
             .with_mime_type(MIME),
         Resource::new(POSITIONS_URI, "paper-positions")
@@ -26,11 +27,15 @@ pub(crate) fn list() -> Vec<Resource> {
 
 pub(crate) fn read(ctx: &McpContext, uri: &str) -> Result<ReadResourceResult, ErrorData> {
     let value = match uri {
-        RISK_URI => json!({
-            "limits": ctx.risk_limits,
-            "backtest_allow_short": ctx.allow_short,
-            "disclaimer": DISCLAIMER,
-        }),
+        RISK_URI => {
+            let limits = ctx.limits();
+            json!({
+                "limits": limits.as_ref().ok(),
+                "error": limits.as_ref().err(),
+                "backtest_allow_short": ctx.allow_short,
+                "disclaimer": DISCLAIMER,
+            })
+        }
         POSITIONS_URI => positions(ctx).map_err(|e| ErrorData::internal_error(e, None))?,
         _ => {
             return Err(ErrorData::resource_not_found(

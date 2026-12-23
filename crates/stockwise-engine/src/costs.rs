@@ -187,6 +187,34 @@ impl CostModel {
         }
     }
 
+    /// Zerodha's charges for a share on NSE or BSE, or `None` for any other listing. Rates from
+    /// <https://zerodha.com/charges>, read on 23 December 2026: no brokerage on delivery, `₹20`
+    /// or `0.03%` intraday, and `₹15.34` (GST included) for a delivery sell. BSE charges more in
+    /// some share groups, which the symbol does not tell.
+    #[must_use]
+    pub fn zerodha(instrument: &InstrumentId, intraday: bool) -> Option<Self> {
+        let exchange_pct = match instrument.venue() {
+            "NSE" => dec!(0.00307),
+            "BSE" => dec!(0.00375),
+            _ => return None,
+        };
+        Some(if intraday {
+            Self {
+                name: "zerodha-intraday".into(),
+                exchange_pct,
+                ..Self::in_intraday()
+            }
+        } else {
+            Self {
+                name: "zerodha-delivery".into(),
+                brokerage: Brokerage::default(),
+                exchange_pct,
+                dp_per_sell: dec!(15.34),
+                ..Self::in_delivery()
+            }
+        })
+    }
+
     /// Commission-free US equities preset with `5 bps` default slippage.
     #[must_use]
     pub fn us_zero() -> Self {
@@ -784,6 +812,25 @@ mod tests {
             CostModel::for_instrument(&"AAPL".parse().unwrap()).name,
             "us-zero"
         );
+    }
+
+    #[test]
+    fn zerodha_charges_match_its_price_list() {
+        let total = |symbol: &str, intraday, side| {
+            CostModel::zerodha(&symbol.parse().unwrap(), intraday)
+                .unwrap()
+                .charges(side, dec!(100_000))
+                .total()
+        };
+        // Per 100,000: STT 100, stamp 15, exchange 3.07 (BSE 3.75), SEBI 0.10, GST 18% of the
+        // last two and of brokerage, depository 15.34.
+        assert_eq!(total("NSE:INFY", false, Side::Buy), dec!(118.7406));
+        assert_eq!(total("NSE:INFY", false, Side::Sell), dec!(119.0806));
+        assert_eq!(total("BSE:SBIN", false, Side::Buy), dec!(119.543));
+        // Intraday: brokerage 20, STT 25 on the sell, stamp 3 on the buy.
+        assert_eq!(total("NSE:INFY", true, Side::Buy), dec!(30.3406));
+        assert_eq!(total("NSE:INFY", true, Side::Sell), dec!(52.3406));
+        assert!(CostModel::zerodha(&"AAPL".parse().unwrap(), false).is_none());
     }
 
     #[test]

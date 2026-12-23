@@ -62,6 +62,13 @@ The values above are the defaults. A refused order says why, and `order` exits w
 
 - Limits are checked when an order is placed. The kill switch and the daily loss are checked again
   when it fills.
+- Every name of a share is one position: `INFY.NS` and `NSE:INFY`, or `AAPL` and `NASDAQ:AAPL`. The
+  same company on another exchange, such as `INFY.BO`, is a different one.
+- Coins count per venue: `BTC-USD`, `COINBASE:BTC-USD` and `BINANCE:BTCUSDT` are three positions, each
+  with its own limit. A coin under a stock exchange or broker, such as `NASDAQ:BTC-USD`, is refused.
+- A holding without a price stops orders that add risk in its currency. If its symbol no longer
+  exists, `order sell SYMBOL QTY --limit PRICE` closes it at the price you give. A price more than twice
+  what it cost and its last known price is refused (for closing a short, less than half).
 - An order that only reduces a position passes the kill switch, the daily loss limit and
   `max_order_notional`.
 - A waiting order that was no larger than your holding when you placed it is an exit. If you hold less
@@ -69,6 +76,12 @@ The values above are the defaults. A refused order says why, and `order` exits w
 - The daily loss limit counts [today's result](methodology.md#todays-loss) only. A share that fell last
   month does not block a new order, and an old gain does not hide today's loss. Where paper trading
   does not know what a holding was worth when the day began, the loss since you bought counts.
-- A `--dry-run` is refused while the kill switch is armed in the config file. In the desk, `!` arms it.
+- A `--dry-run` is refused for the same reasons as the real order. It needs a current price too.
+- `run`, the desk and the AI server read `[risk]` in the settings file again before each order, so a
+  stricter limit there works at once, and a looser one once the file has not been written to for a second.
+  If the file cannot be read, or a limit that was in it is gone, only orders that reduce a position pass.
+  The `order` command itself does not start with a broken file: repair it, or pass `--config` with a valid one.
+- In the desk, `!` halts trading too. The desk says whether you, the file or both did; `!` cannot undo
+  a halt from the file.
 
 Risk limits reduce mistakes. They do not prevent losses.

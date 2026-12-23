@@ -187,3 +187,32 @@ fn the_example_for_a_missing_lot_is_valid() {
     let example = &NO_LOTS[NO_LOTS.find("[[lots]]").unwrap()..];
     assert_eq!(config(example).lots.len(), 1);
 }
+
+#[test]
+fn lots_under_two_names_of_a_share_are_one_holding() {
+    let lot = |symbol: &str, qty: u32| {
+        format!("[[lots]]\nsymbol = \"{symbol}\"\nqty = \"{qty}\"\nunit_cost = \"100\"\n")
+    };
+    let text = lot("NSE:INFY", 10) + &lot("INFY.NS", 5) + &lot("INFY.BO", 3);
+    let held = declared_positions(&WorkspaceConfig::load_from_str(&text).unwrap());
+    let qty: Vec<_> = held.iter().map(Position::net_qty).collect();
+    assert_eq!(qty, [dec!(15), dec!(3)]);
+}
+
+#[test]
+fn a_holding_carries_the_time_the_market_made_its_price() {
+    let (positions, mut rows) = holdings();
+    rows[0].ts_ns = Some((NOW - 900) * NS_PER_SEC);
+    rows[1].last = None;
+    let report = report(&positions, &rows, Currency::USD, NOW);
+    let [apple, reliance] = report.holdings.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(apple.price_ts_ns, Some((NOW - 900) * NS_PER_SEC));
+    assert_eq!(
+        apple.as_of,
+        Some(NOW),
+        "fetched just now, made 15 minutes ago"
+    );
+    assert_eq!(reliance.price_ts_ns, None);
+}

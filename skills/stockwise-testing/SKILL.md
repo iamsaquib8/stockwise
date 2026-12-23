@@ -1,0 +1,96 @@
+---
+name: stockwise-testing
+description: Use for testing a trading strategy with StockWise - backtests on US or Indian shares, ETFs, indices or crypto, writing strategy files, walk-forward, Monte Carlo and CPCV cross-validation, and avoiding overfitting and lookahead.
+license: MIT
+---
+
+# StockWise Testing
+
+## MCP Tools
+
+- Only read: `list_strategies`
+- Change local data: `run_backtest`
+
+`run_backtest` first downloads missing or stale bars into the vault, then replays
+one symbol. It takes `from`, `to`, `walkforward`, `cpcv` and `monte_carlo`,
+compares with buy and hold and the market index, and says why orders were refused
+or never placed.
+
+## CLI
+
+```bash
+stockwise backtest sma-cross --symbols RELIANCE.NS,TCS.NS --walkforward --monte-carlo 200
+stockwise backtest rsi-reversion --symbols AAPL --from 2022-01-01 --size 25% --report report.html
+```
+
+- Built-in strategies: `sma-cross`, `rsi-reversion`, `breakout`. A TOML strategy
+  file path works too.
+- `--from` and `--to` (`YYYY-MM-DD`) pick the range; bars the vault lacks are
+  downloaded first. `--resolution` is `1d` or `1m`.
+- `--report FILE` also writes an HTML report. `--size` sets the size of each buy.
+- Orders are not checked against cash, so a result can include borrowed money and
+  the report does not say so. A size in percent makes that less likely.
+- The user's `[risk]` limits apply. If orders were refused, report why.
+- Do not mix currencies or cost models in one run: test each market separately.
+
+## Strategy Files
+
+`kind` is `sma_cross`, `rsi_reversion`, `breakout`, `rules` (your own `entry`,
+`exit` and `filter` conditions, such as `close > sma(200)`) or `rebalance` (a
+basket held at target weights; run it from the CLI). `list_strategies` returns
+the schema.
+
+```toml
+name = "my-sma"
+kind = "sma_cross"
+order_qty = "10"
+fast = 20
+slow = 50
+trailing_stop_pct = "5"
+```
+
+## Check for Overfitting
+
+A good backtest of settings picked after trying several is weak evidence. Before
+reporting one, cross-validate it: `run_backtest` with `"cpcv": true`, or
+`stockwise backtest sma-cross --symbols AAPL --cpcv --json`. It replays nearby
+parameter sets and reports under `cpcv`:
+
+- `pbo.pbo`: probability of backtest overfitting, 0 to 1. Above 0.5, the
+  settings that did best in-sample usually trail the median out of sample.
+- `best_dsr`: deflated Sharpe, a probability from 0 to 1 (not a Sharpe ratio)
+  that the best set's Sharpe is more than luck across the sets tried. Near or
+  below 0.5 is weak evidence, not proof of luck: the best of that many sets
+  without skill would often do as well. Closer to 1 is stronger evidence.
+- `pbo.median_oos_sharpe`: median out-of-sample Sharpe across the splits.
+- `trials`: every set tried. `best_params` can differ from the set you asked for.
+
+Both numbers correct only for the sets in that run, not for other strategies or
+symbols you tried yourself, so say how many you tried. If cross-validation is
+refused (too little history, or fewer than two sets traded), report that rather
+than the plain backtest alone. Use an earlier `from` for more history.
+
+## Avoid Lookahead
+
+- A replay shows a strategy one bar at a time and fills its orders at the next
+  bar's open, plus slippage. `stockwise backtest sma-cross --symbols AAPL --fill close`
+  gives the older, more optimistic fills.
+- Dividends are paid as cash on the ex-date to the shares held over the close
+  before, in full and not reinvested; buy and hold gets the same. `dividends` in
+  the JSON says how much they added or that none were available: say which when
+  you report a return. `--dividends off` leaves them out. Paper trading does not
+  count them, nor does `--source nse` or `bse`.
+- `index.includes_dividends` tells a total return index (`^SP500TR`) from a price
+  index (`^NSEI`, `^GSPC`). Do not present a return with dividends as beating an
+  index without them.
+- Do not choose settings, symbols or strategies by their result and then present
+  that same history as an independent test.
+- `--walkforward` compares the same settings on earlier and later windows; it
+  does not replace `--cpcv`.
+
+## Reporting Results
+
+Metrics (Sharpe, Sortino, PSR, DSR, Monte Carlo percentiles) describe historical
+samples only and are not forecasts or guarantees. Explain them exactly as
+returned. Never invent buy/sell calls, price targets, stop losses or forecasts,
+and do not turn a backtest into a recommendation. This is not financial advice.

@@ -759,21 +759,26 @@ impl SimBroker {
     ) -> Result<(), EngineError> {
         let id = order.client_order_id.clone();
         let (currency, cost_model) = self.terms.of(&order.instrument);
-        if let Some(unpriced) = self.unpriced_holding(currency) {
-            return Err(EngineError::MissingReferencePrice(unpriced));
-        }
-        // Without anything in this currency every limit is a share of nothing. Say what is missing.
-        let has_cash = self.ledger.cash_balance(currency).amount > Decimal::ZERO;
-        let mut positions = self.ledger.positions.values();
-        if order.side == Side::Buy
-            && !has_cash
-            && !positions.any(|p| p.currency == currency && !p.net_qty().is_zero())
-        {
-            self.reject(&id, NO_CASH, out);
-            return Ok(());
-        }
         let reference = self.last_prices.get(&order.instrument).copied();
         let working = self.working_qty(&order.instrument, order.side, None)?;
+        // An exit is not measured against the account's value, so no other holding holds it back.
+        let sign = order.side.sign();
+        let (signed, same_side) = (sign * order.qty.as_decimal(), sign * working);
+        if !only_reduces(&self.ledger, &order.instrument, signed, same_side) {
+            if let Some(unpriced) = self.unpriced_holding(currency) {
+                return Err(unpriced);
+            }
+            // When everything in this currency is worth nothing or less, no limit can be a share of
+            // it. Say what is missing.
+            let worth = self.ledger.equity(currency, &self.last_prices);
+            if order.side == Side::Buy
+                && self.ledger.cash_balance(currency).amount <= Decimal::ZERO
+                && worth.is_ok_and(|worth| worth <= Decimal::ZERO)
+            {
+                self.reject(&id, NO_CASH, out);
+                return Ok(());
+            }
+        }
         if let Err(reason) = self
             .gate
             .check_order_with_working(
@@ -975,7 +980,7 @@ impl SimBroker {
             return Ok(());
         }
         if let Some(unpriced) = self.unpriced_holding(currency) {
-            return Err(EngineError::MissingReferencePrice(unpriced));
+            return Err(unpriced);
         }
         let working = self.working_qty(instrument, amended.side, Some(index))?;
         let checked = self.gate.check_amend(
@@ -1067,7 +1072,7 @@ impl SimBroker {
     }
 
     /// A position in `currency` that has no price, so that equity is unknown.
-    fn unpriced_holding(&self, currency: Currency) -> Option<InstrumentId> {
+    fn unpriced_holding(&self, currency: Currency) -> Option<EngineError> {
         self.ledger
             .positions
             .values()
@@ -1076,7 +1081,7 @@ impl SimBroker {
                     && !p.net_qty().is_zero()
                     && !self.last_prices.contains_key(&p.instrument)
             })
-            .map(|p| p.instrument.clone())
+            .map(EngineError::unpriced)
     }
 
     /// Position limit with the other `working` orders on the same side filled, valued at the

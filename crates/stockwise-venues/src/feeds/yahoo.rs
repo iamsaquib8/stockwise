@@ -21,81 +21,12 @@ const MINUTE_PAGE_SECS: i64 = 7 * DAY_SECS;
 /// Default Yahoo Finance public chart API base URL.
 pub const DEFAULT_BASE_URL: &str = "https://query1.finance.yahoo.com";
 
-/// Exchange prefix -> Yahoo ticker suffix, only where the exchange is unambiguous.
-pub(crate) const EXCHANGE_SUFFIXES: &[(&str, &str)] = &[
-    ("NSE", "NS"),
-    ("NSE_EQ", "NS"),
-    ("BSE", "BO"),
-    ("BSE_EQ", "BO"),
-    ("LON", "L"),
-    ("LSE", "L"),
-    ("XETRA", "DE"),
-    ("XETR", "DE"),
-    ("ETR", "DE"),
-    ("FRA", "F"),
-    ("EPA", "PA"),
-    ("AMS", "AS"),
-    ("EBR", "BR"),
-    ("BIT", "MI"),
-    ("BME", "MC"),
-    ("SWX", "SW"),
-    ("STO", "ST"),
-    ("CPH", "CO"),
-    ("HEL", "HE"),
-    ("OSL", "OL"),
-    ("TSX", "TO"),
-    ("TSXV", "V"),
-    ("CVE", "V"),
-    ("ASX", "AX"),
-    ("NZE", "NZ"),
-    ("HKEX", "HK"),
-    ("HKG", "HK"),
-    ("SEHK", "HK"),
-    ("TYO", "T"),
-    ("SGX", "SI"),
-    ("SHA", "SS"),
-    ("SHE", "SZ"),
-    ("BVMF", "SA"),
-    ("BMV", "MX"),
-];
-
-pub(crate) fn exchange_suffix(venue: &str) -> Option<&'static str> {
-    EXCHANGE_SUFFIXES
-        .iter()
-        .find(|(prefix, _)| *prefix == venue)
-        .map(|&(_, suffix)| suffix)
-}
-
 /// Normalize an [`InstrumentId`] into a Yahoo Finance ticker symbol
 /// (e.g. `NSE:RELIANCE` -> `RELIANCE.NS`, `LON:VWRL` -> `VWRL.L`, `HKEX:5` -> `0005.HK`,
 /// `NASDAQ:AAPL` -> `AAPL`).
 #[must_use]
 pub fn normalize_symbol(instrument: &InstrumentId) -> String {
-    let symbol = instrument.symbol().to_ascii_uppercase();
-    if symbol.starts_with('^') {
-        return symbol;
-    }
-    let Some(suffix) = exchange_suffix(instrument.venue()) else {
-        return symbol;
-    };
-    // Indian tickers are passed through when already dotted.
-    if matches!(suffix, "NS" | "BO") {
-        return if symbol.contains('.') {
-            symbol
-        } else {
-            format!("{symbol}.{suffix}")
-        };
-    }
-    // Elsewhere a dot is a share class that Yahoo writes as a dash (`RCI.B` -> `RCI-B.TO`).
-    let base = symbol
-        .strip_suffix(&format!(".{suffix}"))
-        .unwrap_or(&symbol)
-        .trim_end_matches('.')
-        .replace('.', "-");
-    match base.parse::<u32>() {
-        Ok(code) if suffix == "HK" => format!("{code:04}.HK"),
-        _ => format!("{base}.{suffix}"),
-    }
+    instrument.yahoo_ticker()
 }
 
 /// Percent-encode URL-path-sensitive characters in Yahoo tickers (e.g. `M&M.NS` -> `M%26M.NS`,
@@ -139,6 +70,35 @@ pub fn map_interval_and_range(
             "yahoo interval '{other}' not supported"
         ))),
     }
+}
+
+/// Shares, funds and indices from a `/v1/finance/search` reply.
+fn parse_search_json(body: &str) -> Result<Vec<(String, String)>, VenueError> {
+    let root: Value =
+        serde_json::from_str(body).map_err(|e| VenueError::Parse(format!("yahoo search: {e}")))?;
+    let text = |quote: &Value, key: &str| {
+        let raw = quote.get(key)?.as_str()?;
+        Some(raw.chars().filter(|c| !c.is_control()).collect::<String>())
+    };
+    let quotes = root["quotes"]
+        .as_array()
+        .ok_or_else(|| VenueError::Parse("yahoo search: no quotes list".into()))?;
+    Ok(quotes
+        .iter()
+        .filter(|quote| {
+            matches!(
+                quote["quoteType"].as_str(),
+                Some("EQUITY" | "ETF" | "INDEX" | "MUTUALFUND")
+            )
+        })
+        .filter_map(|quote| {
+            let symbol = text(quote, "symbol")?;
+            let name = text(quote, "shortname")
+                .or_else(|| text(quote, "longname"))
+                .unwrap_or_else(|| symbol.clone());
+            Some((symbol, name))
+        })
+        .collect())
 }
 
 fn chart_result(body: &str) -> Result<Value, VenueError> {
@@ -431,6 +391,53 @@ impl YahooFeed {
             Err(err) => Err(err),
         }
     }
+
+    /// Send `request`, once more on a new connection when setting the first one up timed out.
+    async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, VenueError> {
+        let again = request.try_clone();
+        let sent = match (request.send().await, again) {
+            (Err(e), Some(again)) if e.is_connect() && e.is_timeout() => again.send().await,
+            (sent, _) => sent,
+        };
+        sent.map_err(|e| map_reqwest_error(self.id(), e))
+    }
+
+    /// `(symbol, name)` of the listed instruments matching `query`, best first.
+    /// Gives up after two tries of three seconds.
+    pub async fn search(&self, query: &str) -> Result<Vec<(String, String)>, VenueError> {
+        self.search_within(query, Duration::from_secs(3)).await
+    }
+
+    async fn search_within(
+        &self,
+        query: &str,
+        limit: Duration,
+    ) -> Result<Vec<(String, String)>, VenueError> {
+        // Yahoo answers in about a second or, now and then, not at all on that connection.
+        match self.search_once(query, limit).await {
+            Err(VenueError::Timeout(_)) => self.search_once(query, limit).await,
+            answered => answered,
+        }
+    }
+
+    async fn search_once(
+        &self,
+        query: &str,
+        limit: Duration,
+    ) -> Result<Vec<(String, String)>, VenueError> {
+        let resp = self
+            .client
+            .get(format!("{}/v1/finance/search", self.base_url))
+            .query(&[("q", query), ("quotesCount", "8"), ("newsCount", "0")])
+            .timeout(limit)
+            .send()
+            .await
+            .map_err(|e| map_reqwest_error(self.id(), e))?;
+        parse_search_json(&read_checked_body(self.id(), resp).await?)
+    }
 }
 
 #[async_trait]
@@ -448,13 +455,11 @@ impl MarketFeed for YahooFeed {
         instrument: &InstrumentId,
     ) -> Result<(Tick, Option<Price>), VenueError> {
         let sym = encode_yahoo_path_symbol(&normalize_symbol(instrument));
-        let resp = self
+        let request = self
             .client
             .get(format!("{}/v8/finance/chart/{sym}", self.base_url))
-            .query(&[("interval", "1d"), ("range", "1d")])
-            .send()
-            .await
-            .map_err(|e| map_reqwest_error(self.id(), e))?;
+            .query(&[("interval", "1d"), ("range", "1d")]);
+        let resp = self.send(request).await?;
         let body = read_checked_body(self.id(), resp).await?;
         let tick = parse_chart_quote_json(&body, instrument)?;
         Ok((tick, parse_chart_prev_close_json(&body)))
@@ -468,13 +473,11 @@ impl MarketFeed for YahooFeed {
     ) -> Result<Vec<Bar>, VenueError> {
         let sym = encode_yahoo_path_symbol(&normalize_symbol(instrument));
         let (interval, range) = map_interval_and_range(resolution, limit)?;
-        let resp = self
+        let request = self
             .client
             .get(format!("{}/v8/finance/chart/{sym}", self.base_url))
-            .query(&[("interval", interval), ("range", range)])
-            .send()
-            .await
-            .map_err(|e| map_reqwest_error(self.id(), e))?;
+            .query(&[("interval", interval), ("range", range)]);
+        let resp = self.send(request).await?;
         let body = read_checked_body(self.id(), resp).await?;
         let mut bars = parse_chart_bars_json(&body, instrument, interval_secs(interval))?;
         if limit > 0 && bars.len() > limit {
@@ -545,6 +548,63 @@ impl MarketFeed for YahooFeed {
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn a_search_reply_needs_a_quotes_list() {
+        assert_eq!(parse_search_json(r#"{"quotes":[]}"#).unwrap(), []);
+        assert!(parse_search_json(r#"{"quotes":null}"#).is_err());
+        assert!(parse_search_json("{}").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_stalls_is_tried_once_more() {
+        // Accepts, but never answers the TLS handshake.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = Client::builder()
+            .connect_timeout(Duration::from_millis(300))
+            .build()
+            .unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let feed = YahooFeed::with_client(url, client);
+        let id: InstrumentId = "ZEEL.NS".parse().unwrap();
+        let err = feed.fetch_quote(&id).await.unwrap_err();
+        assert!(matches!(err, VenueError::Timeout(_)), "{err}");
+        assert!(feed.fetch_bars(&id, "1d", 5).await.is_err());
+        listener.set_nonblocking(true).unwrap();
+        let tries = std::iter::from_fn(|| listener.accept().ok()).count();
+        assert_eq!(tries, 4, "two for the quote, two for the bars");
+    }
+
+    #[tokio::test]
+    async fn a_search_that_hangs_is_tried_once_more() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let feed =
+            YahooFeed::with_base_url(format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let limit = Duration::from_millis(500);
+        let server = std::thread::spawn(move || {
+            let hung = listener.accept().unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]).unwrap();
+            let body =
+                r#"{"quotes":[{"symbol":"ZEEL.NS","shortname":"Zee","quoteType":"EQUITY"}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            drop(stream);
+            (listener, hung)
+        });
+        let found = feed.search_within("Zee", limit).await.unwrap();
+        assert_eq!(found, [("ZEEL.NS".to_string(), "Zee".to_string())]);
+
+        // Nothing answers any more: two tries, then the timeout is reported.
+        let _open = server.join().unwrap();
+        let err = feed.search_within("Zee", limit).await.unwrap_err();
+        assert!(matches!(err, VenueError::Timeout(_)), "{err}");
+    }
 
     #[test]
     fn a_finished_sydney_friday_keeps_its_open_when_monday_is_already_named() {

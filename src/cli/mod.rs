@@ -1,10 +1,15 @@
-//! 9-command `clap` CLI definitions, output formatters, and Phase 1 handlers.
+//! `clap` CLI definitions, output formatters, and Phase 1 handlers.
 
 mod alerts;
 pub mod bhavcopy;
+pub mod complete;
 pub mod config;
+mod dashboard;
 pub mod error;
+mod exchange_time;
 pub mod history;
+mod kite_order;
+mod last_test;
 mod orders;
 mod output;
 mod paper;
@@ -13,12 +18,14 @@ mod quotes;
 mod record;
 mod report;
 mod report_html;
+pub mod risk;
 mod run;
 pub mod runtime;
 pub mod statusbar;
 pub mod symbols;
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, SecondsFormat, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
 use config::WorkspaceConfig;
 use error::{bail_invalid, bail_rejected};
@@ -29,8 +36,7 @@ use std::str::FromStr;
 use stockwise_engine::{CostEstimate, FillTiming};
 use stockwise_mcp::{ConnectReport, clients, register_client};
 use stockwise_tui::parse_size;
-use stockwise_types::{InstrumentId, Price};
-use stockwise_venues::{OsKeyring, SecretBackend, is_real};
+use stockwise_venues::{Login, LoginState, OsKeyring, SecretBackend, is_real, session};
 
 /// Descriptor for a planned open retail venue adapter.
 #[derive(Debug, Clone, Copy)]
@@ -111,6 +117,10 @@ pub struct VenueStatus {
     pub status: String,
     /// Secret backend label.
     pub backend: &'static str,
+    /// Whether the saved login still looks valid, for brokers whose logins expire.
+    pub login: Option<LoginState>,
+    /// When the saved login expires, if known.
+    pub login_expires_at: Option<DateTime<Utc>>,
 }
 
 /// Output format selected via global `--json` / `--csv` flags.
@@ -232,7 +242,7 @@ pub enum Switch {
     Off,
 }
 
-/// 9-command CLI tree (`Tui`, `Watch`, `Statusbar`, `Vault`, `Backtest`, `Run`, `Order`, `Venue`, `Mcp`, plus `Connect`).
+/// CLI tree (`Tui`, `Watch`, `Dashboard`, `Statusbar`, `Vault`, `Backtest`, `Run`, `Order`, `Venue`, `Mcp`, plus `Connect`).
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
     /// Open the live full-screen desk (the default command).
@@ -265,6 +275,18 @@ pub enum Command {
         /// With `--portfolio`: the paper account instead of your `[[lots]]`.
         #[arg(long, requires = "portfolio")]
         paper: bool,
+    },
+    /// Open a private page in your browser: what changed today, why, and what needs attention.
+    ///
+    /// Only this computer can open the page, and it only reads. `--json` prints the same once.
+    #[command(after_help = "Example: stockwise dashboard")]
+    Dashboard {
+        /// Port on this computer.
+        #[arg(long, default_value_t = dashboard::DEFAULT_PORT)]
+        port: u16,
+        /// Print the address without opening the browser.
+        #[arg(long)]
+        no_open: bool,
     },
     /// Print one short line of prices for a terminal status bar.
     #[command(after_help = "Example: stockwise statusbar --format tmux")]
@@ -513,6 +535,11 @@ pub enum OrderCommand {
     /// Show your paper cash and holdings.
     #[command(after_help = "Example: stockwise order positions")]
     Positions,
+    /// Check an order from Zerodha's Kite CLI before you send it. Sends nothing.
+    ///
+    /// Pipe the order in without `--confirm`: `kite --json orders place ... | stockwise order check`.
+    #[command(after_help = "Example: stockwise order check")]
+    Check,
 }
 
 /// Venue subcommands.
@@ -543,12 +570,13 @@ pub enum VenueCommand {
 
 /// Check the OS keyring status for every planned open venue without writing anything.
 #[must_use]
-pub fn list_venues(backend: &dyn SecretBackend) -> Vec<VenueStatus> {
+pub fn list_venues(backend: &dyn SecretBackend, now: DateTime<Utc>) -> Vec<VenueStatus> {
     let backend_name = backend.name();
     let keyring_ok = backend.available().is_ok();
     PLANNED_VENUES
         .iter()
         .map(|v| {
+            let mut login = None;
             let status = if !v.auth_required {
                 "keyless".to_string()
             } else if !keyring_ok {
@@ -556,7 +584,10 @@ pub fn list_venues(backend: &dyn SecretBackend) -> Vec<VenueStatus> {
             } else {
                 let account = format!("venue:{}", v.id);
                 match backend.get(&account) {
-                    Ok(Some(secret)) if is_real(&secret) => "configured".to_string(),
+                    Ok(Some(secret)) if is_real(&secret) => {
+                        login = session::login(v.id, &secret, backend, now);
+                        "configured".to_string()
+                    }
                     Ok(_) => "unconfigured".to_string(),
                     Err(_) => "keyring-unavailable".to_string(),
                 }
@@ -567,6 +598,8 @@ pub fn list_venues(backend: &dyn SecretBackend) -> Vec<VenueStatus> {
                 auth_required: v.auth_required,
                 status,
                 backend: backend_name,
+                login: login.map(|l| l.state),
+                login_expires_at: login.and_then(|l| l.expires_at),
             }
         })
         .collect()
@@ -578,6 +611,7 @@ pub fn run_connect_with_home(
     list: bool,
     home: &Path,
     bin_path: &Path,
+    config: Option<&Path>,
 ) -> Result<Vec<ConnectReport>> {
     let all = clients(home);
     if list || client_id.is_none() {
@@ -613,81 +647,7 @@ pub fn run_connect_with_home(
                 "unknown MCP client `{target}`; run `stockwise connect --list` to inspect supported hosts"
             )
         })?;
-    Ok(vec![register_client(client, bin_path)?])
-}
-
-/// Validate an order preview against canonical types and configured `RiskLimits`.
-///
-/// `reduces` says that the order only shrinks a position. Like the real order it then passes the
-/// kill switch and the order size limit.
-pub fn validate_order_preview(
-    cfg: &WorkspaceConfig,
-    side: &str,
-    symbol_raw: &str,
-    qty_raw: &str,
-    limit_raw: Option<&str>,
-    reduces: bool,
-) -> Result<OrderPreview> {
-    let side_norm = side.trim().to_ascii_lowercase();
-    if !matches!(side_norm.as_str(), "buy" | "sell") {
-        bail_invalid!("invalid order side `{side}`: expected `buy` or `sell`");
-    }
-    symbols::refuse_for_order(symbol_raw)?;
-    let instrument: InstrumentId = symbol_raw
-        .parse()
-        .with_context(|| format!("invalid symbol `{symbol_raw}`"))?;
-    let qty = Decimal::from_str(qty_raw.trim())
-        .with_context(|| format!("invalid decimal quantity `{qty_raw}`"))?;
-    if qty <= Decimal::ZERO {
-        bail_invalid!("order quantity must be strictly positive, got {qty}");
-    }
-
-    let limit_price = match limit_raw {
-        None => None,
-        Some(raw) => {
-            let dec = Decimal::from_str(raw.trim())
-                .with_context(|| format!("invalid limit price `{raw}`"))?;
-            Some(Price::try_new(dec).with_context(|| format!("invalid limit price `{raw}`"))?)
-        }
-    };
-
-    cfg.risk
-        .validate()
-        .context("risk configuration is invalid")?;
-    if cfg.risk.kill_switch_armed && !reduces {
-        bail_rejected!("order blocked: kill switch is armed in risk configuration");
-    }
-
-    let estimated_notional = if let Some(px) = limit_price {
-        let notional = qty
-            .checked_mul(px.as_decimal())
-            .context("order notional calculation overflowed")?;
-        if notional > cfg.risk.max_order_notional && !reduces {
-            bail_rejected!(
-                "order blocked: notional {notional} exceeds max_order_notional {}",
-                cfg.risk.max_order_notional
-            );
-        }
-        Some(notional.to_string())
-    } else {
-        // Without a live quote feed (Phase 2), market orders cannot prove compliance with
-        // max_order_notional. Require an explicit `--limit` price until live marks are wired.
-        bail_invalid!(
-            "a market order preview needs `--limit` so the order can be checked against max_order_notional ({})",
-            cfg.risk.max_order_notional
-        );
-    };
-
-    Ok(OrderPreview {
-        side: side_norm,
-        symbol: instrument.to_string(),
-        qty: qty.to_string(),
-        limit: limit_price.map(|p| p.to_string()),
-        estimated_notional,
-        status: "validated".to_string(),
-        dry_run: true,
-        costs: None,
-    })
+    Ok(vec![register_client(client, bin_path, config)?])
 }
 
 /// `--portfolio` is about the holdings, so a watch list would be silently ignored.
@@ -709,14 +669,26 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             let home = dirs::home_dir()
                 .context("cannot determine home directory for `connect` command")?;
             let bin_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("stockwise"));
-            let reports = run_connect_with_home(client.as_deref(), *list, &home, &bin_path)?;
+            let config = config::WorkspaceConfig::path_in_use(cli.config.as_deref())
+                .context("cannot look for the settings file")?;
+            if let Some(path) = &config {
+                std::fs::metadata(path)
+                    .with_context(|| format!("cannot use settings file {}", path.display()))?;
+            }
+            let reports = run_connect_with_home(
+                client.as_deref(),
+                *list,
+                &home,
+                &bin_path,
+                config.as_deref(),
+            )?;
             return emit_connect_reports(format, &reports);
         }
         Some(Command::Venue {
             action: VenueCommand::Ls,
         }) => {
             let keyring = OsKeyring;
-            let statuses = list_venues(&keyring);
+            let statuses = list_venues(&keyring, Utc::now());
             return emit_venues(format, &statuses);
         }
         Some(Command::Venue {
@@ -726,7 +698,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 ensure_known_venue(v)?;
             }
             let keyring = OsKeyring;
-            let statuses: Vec<VenueStatus> = list_venues(&keyring)
+            let statuses: Vec<VenueStatus> = list_venues(&keyring, Utc::now())
                 .into_iter()
                 .filter(|s| {
                     venue
@@ -745,7 +717,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
         None | Some(Command::Tui { .. }) => {
             let effective_symbols = resolve_symbols(&cfg, cli.watch.as_deref())?;
             if format == OutputFormat::Human {
-                runtime::run_tui(&cfg, &effective_symbols).await
+                runtime::run_tui(&cfg, cli.config.as_deref(), &effective_symbols).await
             } else {
                 runtime::run_watch(&cfg, &effective_symbols, false, format).await
             }
@@ -781,6 +753,14 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                     note: None,
                     notify: notify.clone(),
                 }));
+            let typed = if symbols.is_empty() {
+                cli.watch.as_deref().unwrap_or_default()
+            } else {
+                symbols
+            };
+            if let Some(name) = symbols::unknown_name(typed) {
+                symbols::offer_matches(&stockwise_venues::YahooFeed::new()?, name).await?;
+            }
             let watch_list = if symbols.is_empty() {
                 resolve_symbols(&cfg, cli.watch.as_deref())?
             } else {
@@ -870,7 +850,16 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 Some(list) => parse_symbol_list(list)?,
                 None => resolve_symbols(&cfg, cli.watch.as_deref())?,
             };
-            run::paper(&cfg, strategy, &list, size.as_deref(), resolution, format).await
+            run::paper(
+                &cfg,
+                cli.config.as_deref(),
+                strategy,
+                &list,
+                size.as_deref(),
+                resolution,
+                format,
+            )
+            .await
         }
         Some(Command::Order { action }) => match action {
             OrderCommand::Buy {
@@ -916,6 +905,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 paper::status(&cfg, order_id.as_deref(), format).await
             }
             OrderCommand::Positions => paper::positions(&cfg, format).await,
+            OrderCommand::Check => kite_order::run(&cfg, format).await,
         },
         Some(Command::Venue { action }) => match action {
             VenueCommand::Ls | VenueCommand::Status { .. } => {
@@ -930,6 +920,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 runtime::run_venue_test(venue, format).await
             }
         },
+        Some(Command::Dashboard { port, no_open }) => {
+            dashboard::run(cli.config.as_deref(), cfg, *port, !no_open, format).await
+        }
         Some(Command::Mcp { transport, port }) => {
             let transport_norm = transport.trim().to_ascii_lowercase();
             if !matches!(transport_norm.as_str(), "stdio" | "http") {
@@ -943,7 +936,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             if *port == Some(0) {
                 bail_invalid!("`--port` must be in 1..=65535");
             }
-            runtime::run_mcp(&cfg, &transport_norm, *port).await
+            runtime::run_mcp(&cfg, cli.config.as_deref(), &transport_norm, *port).await
         }
         Some(Command::Connect { .. }) => unreachable!("handled before loading config"),
     }
@@ -981,9 +974,7 @@ fn load_config(explicit_path: Option<&Path>) -> Result<WorkspaceConfig> {
 fn parse_symbol_list(raw: &[String]) -> Result<Vec<String>> {
     let mut out = Vec::with_capacity(raw.len());
     for item in raw {
-        let id = symbols::resolve(item)
-            .parse::<InstrumentId>()
-            .with_context(|| format!("invalid symbol `{item}`"))?;
+        let id = symbols::parse(item)?;
         out.push(id.to_string());
     }
     Ok(out)
@@ -1035,16 +1026,59 @@ fn csv_escape(field: &str) -> String {
 /// Format venue status rows as RFC 4180 CSV.
 #[must_use]
 pub fn format_venues_csv(statuses: &[VenueStatus]) -> String {
-    let mut out = String::from("id,market,auth_required,status,backend\n");
+    let mut out = String::from("id,market,auth_required,status,backend,login,login_expires_at\n");
     for s in statuses {
         out.push_str(&format!(
-            "{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{}\n",
             csv_escape(s.id),
             csv_escape(s.market),
             s.auth_required,
             csv_escape(&s.status),
             csv_escape(s.backend),
+            s.login.map_or("", login_label),
+            s.login_expires_at
+                .map(|at| at.to_rfc3339_opts(SecondsFormat::Secs, true))
+                .unwrap_or_default(),
         ));
+    }
+    out
+}
+
+fn login_label(state: LoginState) -> &'static str {
+    match state {
+        LoginState::Active => "active",
+        LoginState::ExpiringSoon => "expiring_soon",
+        LoginState::Expired => "expired",
+        LoginState::Unknown => "unknown",
+    }
+}
+
+fn format_venues_human(statuses: &[VenueStatus]) -> String {
+    let row = |cells: [&str; 6]| {
+        let [id, market, auth, status, backend, login] = cells;
+        let line = format!("{id:<16} {market:<8} {auth:<6} {status:<20} {backend:<26} {login}");
+        format!("{}\n", line.trim_end())
+    };
+    let mut out = row(["VENUE", "MARKET", "AUTH", "STATUS", "BACKEND", "LOGIN"]);
+    for s in statuses {
+        let login = s.login.map(|state| {
+            let expires_at = s.login_expires_at;
+            Login { state, expires_at }.to_string()
+        });
+        out.push_str(&row([
+            s.id,
+            s.market,
+            if s.auth_required { "yes" } else { "no" },
+            &s.status,
+            s.backend,
+            login.as_deref().unwrap_or(""),
+        ]));
+    }
+    if statuses.iter().any(|s| s.login.is_some()) {
+        out.push_str(
+            "\nThe login state is read from what you saved; the broker was not asked.\n\
+             These broker connectors have not been checked against real accounts.\n",
+        );
     }
     out
 }
@@ -1058,20 +1092,7 @@ fn emit_venues(format: OutputFormat, statuses: &[VenueStatus]) -> Result<()> {
             print!("{}", format_venues_csv(statuses));
         }
         OutputFormat::Human => {
-            println!(
-                "{:<16} {:<8} {:<6} {:<20} BACKEND",
-                "VENUE", "MARKET", "AUTH", "STATUS"
-            );
-            for s in statuses {
-                println!(
-                    "{:<16} {:<8} {:<6} {:<20} {}",
-                    s.id,
-                    s.market,
-                    if s.auth_required { "yes" } else { "no" },
-                    s.status,
-                    s.backend
-                );
-            }
+            print!("{}", format_venues_human(statuses));
         }
     }
     Ok(())
@@ -1331,7 +1352,7 @@ mod tests {
         let kr = MemoryKeyring::new();
         kr.set("venue:binance", r#"{"key":"k"}"#).unwrap();
 
-        let statuses = list_venues(&kr);
+        let statuses = list_venues(&kr, Utc::now());
         let ids: Vec<&str> = statuses.iter().map(|v| v.id).collect();
         assert_eq!(
             ids,
@@ -1361,15 +1382,55 @@ mod tests {
         assert_eq!(keyless.status, "keyless");
 
         let csv = format_venues_csv(&statuses);
-        assert!(csv.starts_with("id,market,auth_required,status,backend\n"));
-        assert!(csv.contains("binance,crypto,true,configured,in-memory keyring"));
+        assert!(csv.starts_with("id,market,auth_required,status,backend,login,login_expires_at\n"));
+        assert!(csv.contains("binance,crypto,true,configured,in-memory keyring,,\n"));
+        assert!(!format_venues_human(&statuses).contains("real accounts"));
+    }
+
+    #[test]
+    fn venue_status_reports_the_login_without_showing_the_token() {
+        let kr = MemoryKeyring::new();
+        // The middle part is {"exp":1798000000}.
+        let token = "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjE3OTgwMDAwMDB9.c2ln";
+        kr.set(
+            "venue:dhan",
+            &format!(r#"{{"client_id":"1","access_token":"{token}"}}"#),
+        )
+        .unwrap();
+        kr.set("venue:upstox", r#"{"access_token":"opaque-token"}"#)
+            .unwrap();
+        let now = DateTime::from_timestamp(1_797_900_000, 0).unwrap();
+        let statuses = list_venues(&kr, now);
+
+        let human = format_venues_human(&statuses);
+        assert!(human.contains("active until 23 Dec 2026"), "{human}");
+        assert!(human.contains("unknown, no expiry time stored"), "{human}");
+        assert!(human.contains("not been checked against real accounts"));
+        let csv = format_venues_csv(&statuses);
+        assert!(
+            csv.contains("dhan,in,true,configured,in-memory keyring,active,2026-12-"),
+            "{csv}"
+        );
+        assert!(csv.contains("upstox,in,true,configured,in-memory keyring,unknown,\n"));
+        let json = serde_json::to_value(&statuses).unwrap();
+        let row = |id: &str| {
+            let rows = json.as_array().unwrap();
+            rows.iter().find(|r| r["id"] == id).unwrap().clone()
+        };
+        assert_eq!(row("dhan")["status"], "configured");
+        assert_eq!(row("dhan")["login"], "active");
+        assert_eq!(row("upstox")["login"], "unknown");
+        assert!(row("alpaca")["login"].is_null());
+        for shown in [human, csv, json.to_string()] {
+            assert!(!shown.contains("eyJ") && !shown.contains("opaque"));
+        }
     }
 
     #[test]
     fn connect_registers_client_in_isolated_temp_home() {
         let tmp = TempDir::new("connect");
         let bin = PathBuf::from("/usr/local/bin/stockwise");
-        let reports = run_connect_with_home(Some("cursor"), false, &tmp.0, &bin).unwrap();
+        let reports = run_connect_with_home(Some("cursor"), false, &tmp.0, &bin, None).unwrap();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].client, "cursor");
         assert_eq!(reports[0].status, "connected");
@@ -1381,39 +1442,12 @@ mod tests {
             "/usr/local/bin/stockwise"
         );
 
-        let all = run_connect_with_home(None, true, &tmp.0, &bin).unwrap();
+        let all = run_connect_with_home(None, true, &tmp.0, &bin, None).unwrap();
         assert_eq!(all.len(), stockwise_mcp::CLIENT_IDS.len());
     }
 
     #[test]
-    fn order_validation_enforces_kill_switch_and_notional_limit() {
-        let mut cfg = config::WorkspaceConfig::default();
-        let res = validate_order_preview(&cfg, "buy", "AAPL", "10", Some("150.00"), false).unwrap();
-        assert_eq!(res.estimated_notional.as_deref(), Some("1500.00"));
-        assert!(res.dry_run);
-
-        // Zero/negative quantity and non-positive limit rejected
-        assert!(validate_order_preview(&cfg, "buy", "AAPL", "0", Some("150.00"), false).is_err());
-        assert!(validate_order_preview(&cfg, "buy", "AAPL", "-5", Some("150.00"), false).is_err());
-        assert!(validate_order_preview(&cfg, "buy", "AAPL", "1", Some("-10.00"), false).is_err());
-
-        // Exceeds max_order_notional
-        cfg.risk.max_order_notional = rust_decimal_macros::dec!(1000);
-        let too_big = validate_order_preview(&cfg, "buy", "AAPL", "10", Some("150.00"), false);
-        assert!(too_big.is_err());
-
-        // Kill switch armed
-        cfg.risk.max_order_notional = rust_decimal_macros::dec!(100000);
-        cfg.risk.kill_switch_armed = true;
-        let killed = validate_order_preview(&cfg, "buy", "AAPL", "1", Some("150.00"), false);
-        assert!(killed.is_err());
-
-        // Invalid side and unbounded market order rejected
-        cfg.risk.kill_switch_armed = false;
-        assert!(validate_order_preview(&cfg, "short", "AAPL", "1", Some("150.00"), false).is_err());
-        assert!(validate_order_preview(&cfg, "buy", "AAPL", "1", None, false).is_err());
-
-        // Spreadsheet formula neutralization preserves negative decimals
+    fn csv_cells_are_never_formulas() {
         assert_eq!(csv_escape("=SUM(A1:A2)"), "'=SUM(A1:A2)");
         assert_eq!(csv_escape("-10.50"), "-10.50");
         assert_eq!(csv_escape("-cmd"), "'-cmd");

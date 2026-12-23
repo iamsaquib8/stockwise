@@ -1,9 +1,10 @@
 //! End-to-end runtime handlers wiring `stockwise-vault`, `stockwise-venues`, and
-//! `stockwise-engine` into the 9-command StockWise CLI.
+//! `stockwise-engine` into the StockWise CLI.
 
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
 use crate::cli::history;
+use crate::cli::last_test;
 use crate::cli::quotes::{self, emit_quotes};
 use crate::cli::record;
 use crate::cli::report::{self, BacktestOutput};
@@ -24,8 +25,8 @@ use stockwise_types::{
 use stockwise_vault::{SegmentKind, SegmentMeta, Vault, VerifyResult};
 use stockwise_venues::history::saved_dividends;
 use stockwise_venues::{
-    ExecutionVenue, KeylessRouter, MarketFeed, OsKeyring, SecretBackend, build_venue_catalog,
-    ensure_supported, open_execution_venue, venue_account_key,
+    ExecutionVenue, KeylessRouter, MarketFeed, OsKeyring, SecretBackend, YahooFeed,
+    build_venue_catalog, ensure_supported, open_execution_venue, session, venue_account_key,
 };
 
 /// Bridge any `stockwise_venues::ExecutionVenue` into `stockwise_engine::LiveOrderRouter`.
@@ -139,12 +140,19 @@ pub async fn run_watch(
     let mut rows = Vec::with_capacity(ids.len());
     let mut errors = Vec::new();
     let mut first_error = None;
+    let mut searches = 3;
     for id in &ids {
         match router.fetch_quote_with_prev_close(id).await {
             Ok((tick, prev)) => rows.push(quotes::quote_row(id, &tick, prev)),
             Err(err) => {
-                errors.push(symbols::plain_error(id, &err));
-                rows.push(quotes::failed_row(id, &err));
+                let mut row = quotes::failed_row(id, &err);
+                if searches > 0 && symbols::worth_a_search(id, &err) {
+                    searches -= 1;
+                    let feed = YahooFeed::new().context("failed to initialize search")?;
+                    row.error = Some(symbols::searched_error(&feed, id, &err).await);
+                }
+                errors.extend(row.error.clone());
+                rows.push(row);
                 first_error.get_or_insert(err);
             }
         }
@@ -217,7 +225,7 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
         VaultCommand::Verify { symbol } => {
             let filter = symbol
                 .as_deref()
-                .map(|s| symbols::resolve(s).parse::<InstrumentId>())
+                .map(symbols::parse)
                 .transpose()
                 .context("invalid symbol filter")?;
             let results = vault.verify_all(filter.as_ref())?;
@@ -234,9 +242,7 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             out,
         } => {
             let fmt_norm = output::export_format(format, export_fmt.as_deref())?;
-            let id: InstrumentId = symbols::resolve(symbol)
-                .parse()
-                .with_context(|| format!("invalid symbol `{symbol}`"))?;
+            let id = symbols::parse(symbol)?;
             let content = if fmt_norm == "json" {
                 vault.export_bars_json(&id, SegmentKind::Bars1d, i64::MIN, i64::MAX)?
             } else {
@@ -515,7 +521,10 @@ pub async fn run_backtest(
         assessment,
     };
     let run = report::Run::new(args, ids, spec, replay_cfg, kind, &events);
-    report::emit(&output, &run, format)
+    report::emit(&output, &run, format)?;
+    let now = chrono::Utc::now().timestamp();
+    last_test::save(&last_test::path(), &output, &run, now);
+    Ok(())
 }
 
 /// Execute `stockwise venue login <VENUE>` reading credential JSON from stdin (never argv).
@@ -552,7 +561,7 @@ pub fn run_venue_login(venue_id: &str, format: OutputFormat) -> Result<()> {
     }
     let kr = OsKeyring;
     kr.available().context("OS keyring unavailable")?;
-    kr.set(&venue_account_key(&id), trimmed)
+    session::store_credentials(&id, trimmed, &kr, chrono::Utc::now())
         .context("failed storing credentials in OS keyring")?;
     println!("stored credentials for `{id}` in {}", kr.name());
     Ok(())
@@ -610,7 +619,13 @@ pub async fn run_venue_test(venue_id: &str, format: OutputFormat) -> Result<()> 
 }
 
 /// Launch the live terminal desk.
-pub async fn run_tui(cfg: &WorkspaceConfig, symbols: &[String]) -> Result<()> {
+///
+/// `config` is the `--config` file, whose risk limits are read again while the desk is open.
+pub async fn run_tui(
+    cfg: &WorkspaceConfig,
+    config: Option<&std::path::Path>,
+    symbols: &[String],
+) -> Result<()> {
     if !std::io::stdout().is_terminal() {
         bail_invalid!(
             "the desk needs an interactive terminal; use `stockwise watch` to print quotes"
@@ -621,7 +636,7 @@ pub async fn run_tui(cfg: &WorkspaceConfig, symbols: &[String]) -> Result<()> {
     let paper_path = paper::db_path();
     // Ensure default paper cash is seeded before opening the desk.
     let _ = paper::open_account(cfg.currency)?;
-    stockwise_tui::run_desk(state, router, cfg.risk, paper_path).await
+    stockwise_tui::run_desk(state, router, super::risk::live(cfg, config), paper_path).await
 }
 
 /// The desk as it opens, before any quote. `symbols` holds the configured symbols unless
@@ -652,7 +667,6 @@ fn desk_state(cfg: &WorkspaceConfig, symbols: &[String]) -> Result<stockwise_tui
     }
 
     let mut state = stockwise_tui::DeskState::new(groups, cfg.currency, cfg.refresh_ms);
-    state.kill_switch_armed = cfg.risk.kill_switch_armed;
     state.risk_limits = Some(cfg.risk);
     state.declared_positions = declared;
     state.holdings_group = holdings_group;
@@ -660,13 +674,22 @@ fn desk_state(cfg: &WorkspaceConfig, symbols: &[String]) -> Result<stockwise_tui
 }
 
 /// Launch the 15-tool `rmcp` MCP server (`stdio` or loopback-only streamable HTTP).
-pub async fn run_mcp(cfg: &WorkspaceConfig, transport: &str, port: Option<u16>) -> Result<()> {
+///
+/// `config` is the `--config` file, which is read again for each order.
+pub async fn run_mcp(
+    cfg: &WorkspaceConfig,
+    config: Option<&std::path::Path>,
+    transport: &str,
+    port: Option<u16>,
+) -> Result<()> {
+    let risk = super::risk::RiskSource::new(config, None).starting_from(cfg.risk);
     let router = KeylessRouter::new().ok();
     let ctx = stockwise_mcp::McpContext {
         vault_dir: Vault::default_dir(),
         paper_db_path: paper::db_path(),
         default_currency: cfg.currency,
         risk_limits: cfg.risk,
+        risk_source: Some(std::sync::Arc::new(move || risk.current())),
         allow_short: false,
         router,
     };

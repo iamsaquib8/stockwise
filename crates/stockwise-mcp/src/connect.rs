@@ -5,8 +5,25 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
-/// Embedded agent skill installed into AI hosts that support `SKILL.md` directories.
+/// Embedded core agent skill installed into AI hosts that support `SKILL.md` directories.
 pub const SKILL: &str = include_str!("../skills/stockwise/SKILL.md");
+
+/// Every embedded skill as (directory name, text), the core one first.
+pub const SKILLS: [(&str, &str); 4] = [
+    ("stockwise", SKILL),
+    (
+        "stockwise-research",
+        include_str!("../skills/stockwise-research/SKILL.md"),
+    ),
+    (
+        "stockwise-testing",
+        include_str!("../skills/stockwise-testing/SKILL.md"),
+    ),
+    (
+        "stockwise-paper-trading",
+        include_str!("../skills/stockwise-paper-trading/SKILL.md"),
+    ),
+];
 
 /// Canonical identifiers for all 14 supported AI hosts, matching [`clients`] ordering.
 pub const CLIENT_IDS: &[&str] = &[
@@ -58,7 +75,7 @@ pub struct Client {
     pub paths: Vec<PathBuf>,
     /// Directory whose presence indicates the host is installed.
     pub marker: Option<PathBuf>,
-    /// Skills root directory (`<dir>/stockwise/SKILL.md`), if supported.
+    /// Skills root directory (`<dir>/<skill>/SKILL.md`), if supported.
     pub skills: Option<PathBuf>,
     /// Manual setup hint for [`Format::Manual`] hosts.
     pub hint: &'static str,
@@ -75,7 +92,7 @@ pub struct ConnectReport {
     pub config_path: Option<PathBuf>,
     /// Backup file created before overwriting an existing config, if any.
     pub backup_path: Option<PathBuf>,
-    /// Installed `SKILL.md` path, if written.
+    /// Installed core `SKILL.md` path, if skills were written.
     pub skill_path: Option<PathBuf>,
     /// Human-readable detail or manual instruction snippet.
     pub detail: String,
@@ -573,18 +590,50 @@ fn backup_path_for(path: &Path) -> PathBuf {
 }
 
 fn write_skill(skills_root: &Path) -> Result<PathBuf> {
-    let path = skills_root.join("stockwise").join("SKILL.md");
-    write_file_atomic(&path, SKILL)?;
-    Ok(path)
+    let path = |name: &str| skills_root.join(name).join("SKILL.md");
+    // The core skill points to the others, so it goes last: a failure keeps the old one.
+    for (name, text) in SKILLS.into_iter().rev() {
+        write_file_atomic(&path(name), text)?;
+    }
+    Ok(path(SKILLS[0].0))
 }
 
-/// Register the `stockwise` MCP server (and optional `SKILL.md`) for `client`.
-pub fn register_client(client: &Client, bin_path: &Path) -> Result<ConnectReport> {
+/// Register the `stockwise` MCP server (and its skills, where supported) for `client`.
+///
+/// `config` is the settings file the server is to read. An AI host starts the server in a folder of
+/// its own, where it would not find one next to the user's project.
+pub fn register_client(
+    client: &Client,
+    bin_path: &Path,
+    config: Option<&Path>,
+) -> Result<ConnectReport> {
     let command = bin_path
         .to_str()
         .with_context(|| format!("binary path is not valid UTF-8: {}", bin_path.display()))?
         .to_string();
-    let args = ["mcp"];
+    let mut args = vec!["mcp"];
+    if let Some(config) = config {
+        let path = config
+            .to_str()
+            .with_context(|| format!("settings path is not valid UTF-8: {}", config.display()))?;
+        args.extend(["--config", path]);
+    }
+    let shown = std::iter::once(command.as_str())
+        .chain(args.iter().copied())
+        .map(|part| {
+            if part.contains(char::is_whitespace) {
+                format!("\"{part}\"")
+            } else {
+                part.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let settings = if config.is_some() {
+        ""
+    } else {
+        " (no settings file found, so it uses the default risk limits)"
+    };
 
     if client.format == Format::Manual {
         return Ok(ConnectReport {
@@ -593,7 +642,7 @@ pub fn register_client(client: &Client, bin_path: &Path) -> Result<ConnectReport
             config_path: None,
             backup_path: None,
             skill_path: None,
-            detail: format!("{}: {} mcp", client.hint, command),
+            detail: format!("{}: {shown}{settings}", client.hint),
         });
     }
 
@@ -601,7 +650,7 @@ pub fn register_client(client: &Client, bin_path: &Path) -> Result<ConnectReport
         let status = std::process::Command::new("claude")
             .args(["mcp", "add", "--scope", "user", "stockwise", "--"])
             .arg(&command)
-            .args(args)
+            .args(&args)
             .status();
         match status {
             Ok(s) if s.success() => {}
@@ -615,7 +664,7 @@ pub fn register_client(client: &Client, bin_path: &Path) -> Result<ConnectReport
             config_path: None,
             backup_path: None,
             skill_path,
-            detail: format!("registered via `claude mcp add`: {command} mcp"),
+            detail: format!("registered via `claude mcp add`: {shown}{settings}"),
         });
     }
 
@@ -677,7 +726,7 @@ pub fn register_client(client: &Client, bin_path: &Path) -> Result<ConnectReport
         config_path: Some(cfg_path),
         backup_path,
         skill_path,
-        detail: format!("registered `{command} mcp`"),
+        detail: format!("registered `{shown}`{settings}"),
     })
 }
 
@@ -718,26 +767,68 @@ mod tests {
     }
 
     #[test]
-    fn embedded_skill_describes_engine_without_tax_or_rsu_references() {
-        assert!(SKILL.contains("name: stockwise"));
-        assert!(SKILL.contains("stockwise-vault"));
-        assert!(SKILL.contains("stockwise.toml"));
-        assert!(SKILL.contains("9-Command CLI"));
-        let lower = SKILL.to_ascii_lowercase();
-        for forbidden in ["tax", "rsu", "capital-gains", "mutual fund", "sip"] {
+    fn embedded_skills_are_named_synced_and_without_removed_features() {
+        for (name, text) in SKILLS {
             assert!(
-                !lower.contains(forbidden),
-                "SKILL.md must not reference `{forbidden}`"
+                text.starts_with(&format!("---\nname: {name}\ndescription: ")),
+                "{name}: bad frontmatter"
+            );
+            let lower = text.to_ascii_lowercase();
+            for forbidden in ["tax", "rsu", "capital-gains", "mutual fund", "sip"] {
+                assert!(
+                    !lower.contains(forbidden),
+                    "{name} must not reference `{forbidden}`"
+                );
+            }
+            assert!(
+                lower.contains("never invent buy/sell calls"),
+                "{name}: safety rule missing"
+            );
+            // Keep the repo-root copy in sync with the embedded one.
+            let repo =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../skills/{name}/SKILL.md"));
+            assert_eq!(
+                std::fs::read_to_string(&repo).unwrap(),
+                text,
+                "skills/{name}/SKILL.md drifted from the embedded copy"
             );
         }
-        // Keep repo-root Agent Skill copy in sync with the embedded MCP skill.
-        let repo_skill_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../skills/stockwise/SKILL.md");
-        let repo_skill = std::fs::read_to_string(&repo_skill_path).unwrap();
-        assert_eq!(
-            repo_skill, SKILL,
-            "skills/stockwise/SKILL.md drifted from embedded SKILL.md"
-        );
+        assert!(SKILL.contains("stockwise-vault"));
+        assert!(SKILL.contains("stockwise.toml"));
+        for (name, _) in &SKILLS[1..] {
+            assert!(SKILL.contains(&format!("`{name}`")), "core omits {name}");
+        }
+    }
+
+    #[test]
+    fn installs_every_skill_and_leaves_other_skills_alone() {
+        let tmp = TempHome::new("skills");
+        let root = tmp.0.join("skills");
+        let other = root.join("someone-else").join("SKILL.md");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, "not ours").unwrap();
+        std::fs::create_dir_all(root.join("stockwise")).unwrap();
+        std::fs::write(root.join("stockwise").join("SKILL.md"), "old big skill").unwrap();
+
+        for _ in 0..2 {
+            let core = write_skill(&root).unwrap();
+            assert_eq!(core, root.join("stockwise").join("SKILL.md"));
+        }
+        for (name, text) in SKILLS {
+            let installed = std::fs::read_to_string(root.join(name).join("SKILL.md")).unwrap();
+            assert_eq!(installed, text, "{name}");
+        }
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "not ours");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), SKILLS.len() + 1);
+
+        // One skill cannot be written: the old core stays.
+        let blocked = tmp.0.join("blocked");
+        std::fs::create_dir_all(blocked.join("stockwise")).unwrap();
+        std::fs::write(blocked.join("stockwise").join("SKILL.md"), "old big skill").unwrap();
+        std::fs::write(blocked.join("stockwise-research"), "a file in the way").unwrap();
+        assert!(write_skill(&blocked).is_err());
+        let core = std::fs::read_to_string(blocked.join("stockwise").join("SKILL.md")).unwrap();
+        assert_eq!(core, "old big skill");
     }
 
     #[test]
@@ -771,7 +862,7 @@ mod tests {
 
         for id in ["claude-desktop", "cursor", "antigravity"] {
             let c = list.iter().find(|c| c.id == id).unwrap();
-            let report = register_client(c, bin).unwrap();
+            let report = register_client(c, bin, None).unwrap();
             assert_eq!(report.client, id);
             assert_eq!(report.status, "connected");
             let cfg_path = report.config_path.expect("config path");
@@ -801,7 +892,7 @@ mod tests {
             "model = \"o4\"\n\n[mcp_servers.github]\ncommand = \"gh\"\n",
         )
         .unwrap();
-        let report = register_client(codex, bin).unwrap();
+        let report = register_client(codex, bin, None).unwrap();
         assert_eq!(report.status, "connected");
         assert!(report.backup_path.expect("backup path").exists());
         let text = std::fs::read_to_string(codex_path).unwrap();
@@ -813,14 +904,14 @@ mod tests {
         );
 
         // Idempotent second run produces no duplicate table.
-        let second = register_client(codex, bin).unwrap();
+        let second = register_client(codex, bin, None).unwrap();
         assert_eq!(second.backup_path, None);
         let text2 = std::fs::read_to_string(codex_path).unwrap();
         assert_eq!(text2, text);
 
         // Manual host prints snippet.
         let goose = list.iter().find(|c| c.id == "goose").unwrap();
-        let goose_report = register_client(goose, bin).unwrap();
+        let goose_report = register_client(goose, bin, None).unwrap();
         assert_eq!(goose_report.status, "manual");
         assert!(goose_report.detail.contains("/usr/local/bin/stockwise mcp"));
     }
@@ -839,7 +930,7 @@ mod tests {
         std::fs::create_dir_all(link.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&real, link).unwrap();
 
-        let report = register_client(ag, bin).unwrap();
+        let report = register_client(ag, bin, None).unwrap();
         assert_eq!(report.status, "connected");
         assert!(
             std::fs::symlink_metadata(link)

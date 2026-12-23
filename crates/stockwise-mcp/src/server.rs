@@ -68,6 +68,9 @@ pub const TOOL_NAMES: &[&str] = &[
 
 static ORDER_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Gives the risk limits as they are now, or why they cannot be read.
+pub type RiskSource = Arc<dyn Fn() -> Result<RiskLimits, String> + Send + Sync>;
+
 /// Runtime configuration shared across all MCP tool invocations.
 #[derive(Clone)]
 pub struct McpContext {
@@ -77,12 +80,23 @@ pub struct McpContext {
     pub paper_db_path: PathBuf,
     /// Default settlement currency for paper execution and backtests.
     pub default_currency: Currency,
-    /// Pre-trade risk limits enforced identically by `preview_order`, `place_paper_order`, and `run_backtest`.
+    /// Risk limits at the start. The tools use [`Self::limits`].
     pub risk_limits: RiskLimits,
+    /// Reads the limits again for each paper order and backtest (`None` keeps `risk_limits`).
+    pub risk_source: Option<RiskSource>,
     /// Whether short selling is permitted in backtest replays.
     pub allow_short: bool,
     /// Optional live keyless market-data router (`None` keeps execution strictly offline).
     pub router: Option<KeylessRouter>,
+}
+
+impl McpContext {
+    /// The risk limits as they are now, or why they are not known.
+    pub fn limits(&self) -> Result<RiskLimits, String> {
+        self.risk_source
+            .as_ref()
+            .map_or(Ok(self.risk_limits), |read| read())
+    }
 }
 
 /// `rmcp` [`ServerHandler`] exposing StockWise's 15 trading, vault, backtest, and paper-order tools.
@@ -110,6 +124,7 @@ impl StockWiseMcpServer {
         name: &str,
         args: &Map<String, Value>,
     ) -> Result<Value, DispatchError> {
+        crate::arguments::check(name, args).map_err(DispatchError::Tool)?;
         match name {
             "get_quote" => tool_get_quote(&self.ctx, args)
                 .await
@@ -306,7 +321,7 @@ pub fn all_tools() -> Vec<Tool> {
     vec![
         Tool::new(
             "get_quote",
-            "Only reads: fetches a live L1 quote and bid/ask spread. Deterministic market data only, not financial advice.",
+            "Only reads: fetches the last price and any bid/ask spread. Say the price with its `currency` (GBp is pence, not pounds) and, when `market_open` is not true, with its `price_time`. Market data only, not financial advice.",
             schema_obj(
                 json!({
                     "symbol": { "type": "string", "description": "Instrument identifier (e.g. AAPL, BTCUSDT, BINANCE:BTCUSDT, RELIANCE.NS)." }
@@ -317,7 +332,7 @@ pub fn all_tools() -> Vec<Tool> {
         .with_annotations(read_only_remote()),
         Tool::new(
             "get_bars",
-            "Only reads: returns OHLCV bars from the local .swv vault, or from the live feed when none are saved. Informational data only.",
+            "Only reads: returns the latest OHLCV bars, from the local .swv vault when it is up to date, else from the live feed. If `note` is set, the bars are old: say so. Informational data only.",
             schema_obj(
                 json!({
                     "symbol": { "type": "string", "description": "Instrument identifier." },
@@ -406,7 +421,7 @@ pub fn all_tools() -> Vec<Tool> {
             "Changes local data: first downloads missing or stale bars into the local vault, then replays a strategy over them. Orders fill at the next bar's open. Dividends are paid as cash on the ex-date to the shares held, before tax and not reinvested; `dividends` in the result says how much of the return they are, or that none were available. Compares with buy and hold and the market index (^SP500TR, which counts dividends, else ^GSPC or ^NSEI, which do not; see `index.includes_dividends`) and says why orders were refused or never placed. Historical samples only, not forecasts or advice.",
             schema_obj(
                 json!({
-                    "strategy": { "type": "string", "description": "Built-in strategy (sma-cross, rsi-reversion, breakout) or TOML v2 file path; see list_strategies. Only one symbol, so no rebalance baskets." },
+                    "strategy": { "type": "string", "description": "Built-in strategy (sma-cross, rsi-reversion, breakout) or the path of a .toml strategy file (TOML v2); see list_strategies. Only one symbol, so no rebalance baskets." },
                     "symbol": { "type": "string", "description": "Instrument identifier present in the local vault." },
                     "initial_cash": { "type": "string", "description": "Exact decimal starting cash. Default: 100000." },
                     "qty": { "type": "string", "description": "Exact decimal per-trade quantity. Default: 1." },
@@ -630,12 +645,12 @@ async fn tool_get_quote(ctx: &McpContext, args: &Map<String, Value>) -> Result<V
         .router
         .as_ref()
         .ok_or_else(|| "live keyless router is not enabled (offline mode)".to_string())?;
-    let tick = router
-        .fetch_quote(&instrument)
+    let (tick, about) = crate::quote::quote(router, &instrument)
         .await
         .map_err(|e| format!("failed to fetch quote for {instrument}: {e}"))?;
     let mut obj = tick_to_json(&tick);
     if let Some(map) = obj.as_object_mut() {
+        map.extend(about);
         map.insert("symbol".into(), json!(instrument.symbol()));
         map.insert("venue".into(), json!(instrument.venue()));
         map.insert("disclaimer".into(), json!(DISCLAIMER));
@@ -649,41 +664,63 @@ async fn tool_get_bars(ctx: &McpContext, args: &Map<String, Value>) -> Result<Va
     let resolution = optional_str(args, "resolution").unwrap_or("1d");
     let limit = optional_usize(args, "limit", 100, 1, 5000)?;
 
+    let now = stockwise_venues::http::now_ts_ns();
+    let mut old = Vec::new();
+    let answer = |source: &str, bars: &[Bar], note: Option<String>| {
+        json!({
+            "symbol": instrument.to_string(),
+            "resolution": resolution,
+            "source": source,
+            "count": bars.len(),
+            "first_day": bars.first().map(|b| history::day_of(b.open_ts_ns)),
+            "last_day": bars.last().map(|b| history::day_of(b.open_ts_ns)),
+            "note": note,
+            "bars": bars.iter().map(bar_to_json).collect::<Vec<_>>(),
+            "disclaimer": DISCLAIMER,
+        })
+    };
     if let Ok(kind) = parse_bar_kind(resolution)
         && let Ok(vault) = Vault::open(&ctx.vault_dir)
         && let Ok(mut bars) = vault.read_bars(&instrument, kind, i64::MIN, i64::MAX)
-        && !bars.is_empty()
+        && let Some(last) = bars.last()
     {
+        let latest = crate::bars::is_latest(kind, last, now);
         if bars.len() > limit {
             bars = bars.split_off(bars.len() - limit);
         }
-        return Ok(json!({
-            "symbol": instrument.to_string(),
-            "resolution": resolution,
-            "source": "vault",
-            "count": bars.len(),
-            "bars": bars.iter().map(bar_to_json).collect::<Vec<_>>(),
-            "disclaimer": DISCLAIMER,
-        }));
+        if latest {
+            return Ok(answer("vault", &bars, None));
+        }
+        old = bars;
     }
 
-    let router = ctx.router.as_ref().ok_or_else(|| {
-        format!(
-            "no local vault bars found for {instrument} ({resolution}) and live router is not enabled"
-        )
-    })?;
-    let bars = router
-        .fetch_bars(&instrument, resolution, limit)
-        .await
-        .map_err(|e| format!("failed to fetch bars for {instrument}: {e}"))?;
-    Ok(json!({
-        "symbol": instrument.to_string(),
-        "resolution": resolution,
-        "source": "live",
-        "count": bars.len(),
-        "bars": bars.iter().map(bar_to_json).collect::<Vec<_>>(),
-        "disclaimer": DISCLAIMER,
-    }))
+    let fetched = match &ctx.router {
+        Some(router) => match router.fetch_bars(&instrument, resolution, limit).await {
+            Ok(bars) if bars.is_empty() && !old.is_empty() => {
+                Err(format!("the venue returned no bars for {instrument}"))
+            }
+            Ok(bars) => Ok(bars),
+            Err(e) => Err(format!("failed to fetch bars for {instrument}: {e}")),
+        },
+        None => Err("the live router is not enabled (offline mode)".to_string()),
+    };
+    match (fetched, old.last()) {
+        (Ok(bars), _) => {
+            let late = bars.last().filter(|last| {
+                parse_bar_kind(resolution) == Ok(SegmentKind::Bars1d)
+                    && !crate::bars::is_latest(SegmentKind::Bars1d, last, now)
+            });
+            let note = late.map(crate::bars::late_venue_note);
+            Ok(answer("live", &bars, note))
+        }
+        (Err(why), Some(last)) => {
+            let note = crate::bars::old_bars_note(last, now, &why);
+            Ok(answer("vault", &old, Some(note)))
+        }
+        (Err(why), None) => Err(format!(
+            "no local vault bars found for {instrument} ({resolution}): {why}"
+        )),
+    }
 }
 
 async fn tool_get_orderbook(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, String> {
@@ -1017,7 +1054,7 @@ async fn backtest_bars(
 }
 
 async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, String> {
-    let strategy_spec = required_str(args, "strategy")?;
+    let strategy_spec = &crate::strategy_file::checked(required_str(args, "strategy")?)?;
     let symbol = required_str(args, "symbol")?;
     let instrument = parse_instrument(symbol)?;
     let initial_cash_raw = optional_str(args, "initial_cash").unwrap_or("100000");
@@ -1102,7 +1139,9 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
     let cfg = ReplayConfig {
         initial_cash: Money::new(initial_cash, currency),
         cost_model,
-        risk_limits: ctx.risk_limits,
+        risk_limits: ctx.limits().map_err(|why| {
+            format!("the risk limits are not known, so no backtest can use them: {why}")
+        })?,
         allow_short: ctx.allow_short,
         fill_timing: stockwise_engine::FillTiming::default(),
         dividends,
@@ -1263,13 +1302,22 @@ pub(crate) fn tool_get_paper_positions(ctx: &McpContext) -> Result<Value, String
 fn tool_get_paper_fills(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, String> {
     let order_id = optional_str(args, "order_id");
     let limit = optional_usize(args, "limit", 50, 1, 500)?;
-    let paper = PaperBackplane::open(&ctx.paper_db_path)
-        .map_err(|e| format!("failed to open paper ledger: {e}"))?;
-    let fills = paper
-        .recent_fills_filtered(order_id, limit)
-        .map_err(|e| format!("failed to read paper fills: {e}"))?;
+    // Opening the ledger would create it, and this tool only reads.
+    let exists = ctx
+        .paper_db_path
+        .try_exists()
+        .map_err(|e| format!("failed to check paper ledger: {e}"))?;
+    let fills = if exists {
+        PaperBackplane::open(&ctx.paper_db_path)
+            .map_err(|e| format!("failed to open paper ledger: {e}"))?
+            .recent_fills_filtered(order_id, limit)
+            .map_err(|e| format!("failed to read paper fills: {e}"))?
+    } else {
+        Vec::new()
+    };
     Ok(json!({
         "paper_only": true,
+        "ledger_exists": exists,
         "order_id_filter": order_id,
         "count": fills.len(),
         "fills": fills,
@@ -1417,7 +1465,8 @@ mod tests {
             .split(['?', '/'])
             .find_map(|part| venue.prices.get(part));
         let Some(price) = symbol else {
-            return ("404 Not Found", "{}".into());
+            let gone = r#"{"chart":{"result":null,"error":{"code":"Not Found"}}}"#;
+            return ("404 Not Found", gone.into());
         };
         let bars: &[(i64, i64)] = if path.contains("interval=1m") {
             &venue.minutes
@@ -1645,7 +1694,8 @@ mod tests {
             .dispatch_tool("place_paper_order", &args(more))
             .await
             .unwrap_err();
-        assert!(format!("{err:?}").contains("MSFT"), "{err:?}");
+        let clear = "stockwise order sell MSFT 1 --limit PRICE";
+        assert!(format!("{err:?}").contains(clear), "{err:?}");
         let exit = json!({ "side": "sell", "symbol": "AAPL", "qty": "1" });
         let placed = call(&server, "place_paper_order", exit).await;
         assert!(placed["event"]["Filled"].is_object(), "{placed}");
@@ -1734,9 +1784,35 @@ mod tests {
                 max_daily_loss: dec!(10000),
                 kill_switch_armed: false,
             },
+            risk_source: None,
             allow_short: false,
             router: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_backtest_uses_the_limits_as_they_are_now() {
+        let dir = TempDir::new("live-backtest");
+        let mut ctx = test_ctx(&dir);
+        seed_bars(&ctx, "AAPL", 60);
+        let start = ctx.risk_limits;
+        let now = Arc::new(std::sync::Mutex::new(Ok(start)));
+        let read = Arc::clone(&now);
+        ctx.risk_source = Some(Arc::new(move || read.lock().unwrap().clone()));
+        let args = json!({"strategy": "breakout", "symbol": "AAPL"});
+        let args = args.as_object().unwrap();
+        let before = tool_run_backtest(&ctx, args).await.unwrap().to_string();
+        *now.lock().unwrap() = Ok(RiskLimits {
+            max_order_notional: dec!(1),
+            ..start
+        });
+        let after = tool_run_backtest(&ctx, args).await.unwrap().to_string();
+        let unfilled = "\"fill_count\":0,";
+        assert!(!before.contains(unfilled), "{before}");
+        assert!(after.contains(unfilled), "{after}");
+        *now.lock().unwrap() = Err("line 3".into());
+        let err = tool_run_backtest(&ctx, args).await.unwrap_err();
+        assert!(err.contains("line 3"), "{err}");
     }
 
     fn seed_bars(ctx: &McpContext, symbol: &str, count: usize) -> InstrumentId {

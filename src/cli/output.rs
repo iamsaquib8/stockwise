@@ -218,6 +218,7 @@ mod tests {
         ("order cancel", "json, csv"),
         ("order status", "json, csv"),
         ("order positions", "json, csv"),
+        ("order check", "json, csv"),
         ("venue ls", "json, csv"),
         (
             "venue login",
@@ -225,6 +226,7 @@ mod tests {
         ),
         ("venue status", "json, csv"),
         ("venue test", "json, csv"),
+        ("dashboard", "json (once, then it exits); csv is refused"),
         ("mcp", "none: stdout carries the MCP protocol"),
         ("connect", "json, csv"),
     ];
@@ -409,6 +411,8 @@ mod tests {
                 auth_required: true,
                 status: "unconfigured".into(),
                 backend: "memory",
+                login: None,
+                login_expires_at: None,
             }),
             json(&ConnectReport {
                 client: "cursor".into(),

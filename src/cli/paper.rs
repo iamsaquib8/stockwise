@@ -4,7 +4,7 @@
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{bail_invalid, bail_rejected};
 use crate::cli::orders::{When, open_order_lines, short_note};
-use crate::cli::{OutputFormat, csv_escape, output, symbols};
+use crate::cli::{OrderPreview, OutputFormat, csv_escape, output, symbols};
 use anyhow::{Context, Result};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -12,12 +12,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::str::FromStr;
 use stockwise_bus::{Clock, WallClock};
-use stockwise_engine::{CostModel, OpenOrder, PaperBackplane, check_order_pricing};
+use stockwise_engine::{CostModel, OpenOrder, PaperBackplane, QuoteDate};
+use stockwise_mcp::{McpContext, Order, Outcome, ScratchLedger};
 use stockwise_types::{
     Currency, ExecutionEvent, Fill, InstrumentId, Money, OrderIntent, OrderType, Position, Price,
-    Qty, RiskLimits, Side, TimeInForce,
+    Qty, RiskLimits, Side, Tick, TimeInForce,
 };
-use stockwise_venues::{KeylessRouter, MarketFeed, ensure_bookable, ensure_supported, waiting};
+use stockwise_vault::Vault;
+pub(super) use stockwise_venues::risk::only_reduces;
+use stockwise_venues::{
+    KeylessRouter, MarketFeed, VenueError, ensure_bookable, ensure_supported, waiting,
+};
 
 pub(super) const DEFAULT_PAPER_CASH: Decimal = dec!(100_000);
 
@@ -40,26 +45,6 @@ pub(super) fn open_account(default_currency: Currency) -> Result<PaperBackplane>
 
 pub(super) fn new_order_id(prefix: &str) -> String {
     format!("{prefix}-{}", WallClock::new().now_ns())
-}
-
-/// Whether an order only shrinks a position, also once the open orders on its side have filled.
-/// The risk gate lets such an order through its size limit and its kill switch.
-pub(super) fn only_reduces(
-    paper: &PaperBackplane,
-    instrument: &InstrumentId,
-    side: Side,
-    qty: Qty,
-) -> Result<bool> {
-    let Some(held) = paper.ledger().position(instrument) else {
-        return Ok(false);
-    };
-    let working: Decimal = paper
-        .open_orders()?
-        .iter()
-        .filter(|o| o.instrument == *instrument && o.side == side)
-        .map(|o| o.qty.as_decimal())
-        .sum();
-    Ok(qty.as_decimal() <= held.closable_qty(side) - working)
 }
 
 /// Signed units of `id` among `positions`.
@@ -103,12 +88,234 @@ async fn refresh(
 ) -> Result<()> {
     let mut notes = Vec::new();
     let now_ns = WallClock::new().now_ns();
-    let events = waiting::catch_up(feed, paper, limits, now_ns, &mut notes).await?;
+    let events = waiting::catch_up(feed, paper, |_| limits.into(), now_ns, &mut notes).await?;
     warn(&notes);
     for event in events {
         eprintln!("note: waiting order {}", event_line(&event));
     }
     Ok(())
+}
+
+/// The market price an order is judged by. Always a live quote, so that a limit order cannot pass
+/// off its own limit as market data and fill at it.
+///
+/// `None` only for a limit order that closes a holding whose symbol is gone from the venue: that
+/// one is booked at the user's own price, and `notes` says so.
+async fn market_price(
+    feed: &dyn MarketFeed,
+    id: &InstrumentId,
+    order_type: OrderType,
+    reduces: bool,
+    now_ns: i64,
+    notes: &mut Vec<String>,
+) -> Result<Option<(Tick, QuoteDate)>> {
+    let error = match waiting::fetch_dated_quote(feed, id, now_ns).await {
+        Ok(quote) => return Ok(Some(quote)),
+        Err(error) => error,
+    };
+    let gone = reduces && matches!(error, VenueError::NotFound(_));
+    if gone && matches!(order_type, OrderType::Limit { .. }) {
+        notes.push(format!(
+            "{id} has no market price any more. This closes it at the price you gave, which no market confirms"
+        ));
+        return Ok(None);
+    }
+    let error =
+        anyhow::Error::new(error).context(format!("failed to fetch live reference price for {id}"));
+    Err(if gone {
+        error.context(format!(
+            "{id} has no market price any more; to close it at a price of your own, add --limit"
+        ))
+    } else {
+        error
+    })
+}
+
+/// Refuse a price of the user's own that is far better than any known one: most likely a slip, and
+/// it would book money that nobody paid.
+fn check_own_price(
+    paper: &PaperBackplane,
+    held: &[Position],
+    id: &InstrumentId,
+    side: Side,
+    price: Price,
+) -> Result<()> {
+    let cost = held.iter().find(|p| p.instrument == *id);
+    let cost = cost.and_then(waiting::average_cost);
+    let known = cost.into_iter().chain(paper.last_seen_price(id)?);
+    let known = known.map(|p| p.as_decimal());
+    let two = dec!(2);
+    match side {
+        Side::Sell => {
+            if let Some(high) = known.max()
+                && price.as_decimal() / two > high
+            {
+                bail_rejected!(
+                    "{price} is more than twice {high}, the higher of what {id} cost and its last known price; check the price (up to {} is accepted)",
+                    high * two
+                );
+            }
+        }
+        Side::Buy => {
+            if let Some(low) = known.min()
+                && price.as_decimal() < low / two
+            {
+                bail_rejected!(
+                    "{price} is less than half of {low}, the lower of what {id} was sold for and its last known price; check the price (down to {} is accepted)",
+                    low / two
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Send `intent` to the account with the `quote` that [`market_price`] gave for it.
+async fn submit(
+    feed: &dyn MarketFeed,
+    paper: &mut PaperBackplane,
+    cfg: &WorkspaceConfig,
+    intent: &OrderIntent,
+    cost_model: &CostModel,
+    quote: Option<(Tick, QuoteDate)>,
+    notes: &mut Vec<String>,
+) -> Result<ExecutionEvent> {
+    let OrderIntent::Submit {
+        instrument: id,
+        side,
+        qty,
+        order_type,
+        ..
+    } = intent
+    else {
+        bail_invalid!("only a new order can be sent");
+    };
+    let held = paper.positions()?;
+    let reduces = only_reduces(paper, id, *side, *qty)?;
+    let mut quotes = waiting::Quotes::default();
+    let reference = match (&quote, order_type) {
+        (Some((tick, date)), _) => {
+            quotes.insert(tick, *date);
+            tick.last
+        }
+        (None, OrderType::Limit { price }) if reduces => {
+            check_own_price(paper, &held, id, *side, *price)?;
+            quotes.prices.insert(id.clone(), *price);
+            *price
+        }
+        _ => bail_rejected!("{id} has no market price, and this order would not only close it"),
+    };
+    let currency = id.booking_currency(*side, *qty, &held, cfg.currency);
+    paper.ensure_currency_cash(Money::new(DEFAULT_PAPER_CASH, currency))?;
+    if reduces {
+        // The risk checks do not value the other holdings for an exit, so they must not block it.
+        mark_at_cost(&held, currency, &mut quotes.prices);
+    } else {
+        let now_ns = WallClock::new().now_ns();
+        waiting::fetch_marks(feed, &held, currency, now_ns, &mut quotes, notes).await?;
+    }
+    quotes.date_in(paper);
+    Ok(paper.execute_order_with_marks(
+        intent,
+        reference,
+        currency,
+        cost_model,
+        &cfg.risk,
+        &quotes.prices,
+    )?)
+}
+
+/// [`preview`] for an exit whose symbol is gone, which the AI tools do not close at a price of the
+/// user's own. `None` when the order has a market price or is no exit.
+async fn preview_own_price(
+    ctx: &McpContext,
+    order: &Order,
+) -> Result<Option<(Outcome, Vec<String>)>> {
+    let (id, side, qty) = (&order.instrument, order.side, order.qty);
+    let (Some(feed), true) = (&ctx.router, ctx.paper_db_path.exists()) else {
+        return Ok(None);
+    };
+    let copy = ScratchLedger::of(&ctx.paper_db_path).map_err(anyhow::Error::msg)?;
+    let mut paper = PaperBackplane::open(&copy.path())?;
+    if !only_reduces(&paper, id, side, qty)? {
+        return Ok(None);
+    }
+    let order_type = order
+        .limit
+        .map_or(OrderType::Market, |price| OrderType::Limit { price });
+    let (now_ns, mut notes) = (WallClock::new().now_ns(), Vec::new());
+    let quote = market_price(feed, id, order_type, true, now_ns, &mut notes).await?;
+    let (None, Some(reference_price)) = (quote, order.limit) else {
+        return Ok(None);
+    };
+    let cfg = WorkspaceConfig {
+        risk: ctx.risk_limits,
+        currency: ctx.default_currency,
+        ..WorkspaceConfig::default()
+    };
+    // As the real order does first. What it says about other orders is not about this one.
+    let limits = |_: &mut Vec<String>| (&cfg.risk).into();
+    let settled = waiting::catch_up(feed, &mut paper, limits, now_ns, &mut Vec::new()).await?;
+    let currency = id.booking_currency(side, qty, &paper.positions()?, cfg.currency);
+    let intent = OrderIntent::Submit {
+        client_order_id: order.client_order_id.clone(),
+        instrument: id.clone(),
+        side,
+        qty,
+        order_type,
+        tif: TimeInForce::Day,
+    };
+    let costs = &order.cost_model;
+    let event = submit(feed, &mut paper, &cfg, &intent, costs, None, &mut notes).await?;
+    let outcome = Outcome {
+        reference_price,
+        currency,
+        verdict: Ok(event),
+        settled,
+    };
+    Ok(Some((outcome, notes)))
+}
+
+/// What `order` would do, found out on a copy of the account that is thrown away.
+async fn preview(ctx: &McpContext, order: &Order) -> Result<OrderPreview> {
+    let (outcome, notes) = match preview_own_price(ctx, order).await? {
+        Some(found) => found,
+        None => stockwise_mcp::preview_order(ctx, order)
+            .await
+            .map_err(anyhow::Error::msg)?,
+    };
+    warn(&notes);
+    if let Ok(ExecutionEvent::Rejected { reason, .. }) | Err(reason) = outcome.verdict {
+        bail_rejected!("order rejected: {reason}");
+    }
+    let (id, qty) = (&order.instrument, order.qty.as_decimal());
+    let price = order.limit.unwrap_or(outcome.reference_price);
+    let costs = order.cost_model.estimate_order(
+        order.side,
+        price,
+        order.qty,
+        outcome.currency,
+        order.limit.is_none(),
+    );
+    let notional = qty.checked_mul(price.as_decimal());
+    let (Some(costs), Some(notional)) = (costs, notional) else {
+        bail_invalid!("cannot estimate the cost of {qty} {id}: quantity out of range");
+    };
+    Ok(OrderPreview {
+        side: if order.side == Side::Buy {
+            "buy"
+        } else {
+            "sell"
+        }
+        .into(),
+        symbol: id.to_string(),
+        qty: qty.to_string(),
+        limit: Some(price.to_string()),
+        estimated_notional: Some(notional.to_string()),
+        status: "validated".into(),
+        dry_run: true,
+        costs: Some(costs),
+    })
 }
 
 /// Execute `stockwise order buy|sell` against the paper account.
@@ -151,53 +358,36 @@ pub async fn order(
         (Vec::new(), false, Decimal::ZERO)
     };
     ensure_bookable(&id, side, qty, &held)?;
-    let order_type = match limit_raw {
+    let limit = match limit_raw {
         Some(raw) => {
             let p = Decimal::from_str(raw.trim())
                 .with_context(|| format!("invalid limit price `{raw}`"))?;
-            OrderType::Limit {
-                price: Price::try_new(p)?,
-            }
+            Some(Price::try_new(p)?)
         }
-        None => OrderType::Market,
+        None => None,
     };
+    let order_type = limit.map_or(OrderType::Market, |price| OrderType::Limit { price });
     let feed = KeylessRouter::new()?;
     let now_ns = WallClock::new().now_ns();
-    let reference_quote = async || {
-        waiting::fetch_dated_quote(&feed, &id, now_ns)
-            .await
-            .with_context(|| format!("failed to fetch live reference price for {id}"))
-    };
     if dry_run {
-        // Preview uses explicit limit price if provided, otherwise fetches live reference quote.
-        let preview_price = match order_type {
-            OrderType::Limit { price } => price,
-            _ => reference_quote().await?.0.last,
+        let ctx = McpContext {
+            vault_dir: Vault::default_dir(),
+            paper_db_path: path,
+            default_currency: cfg.currency,
+            risk_limits: cfg.risk,
+            risk_source: None,
+            allow_short: false,
+            router: Some(feed),
         };
-        let mut preview = crate::cli::validate_order_preview(
-            cfg,
-            if side == Side::Buy { "buy" } else { "sell" },
-            symbol_raw,
-            qty_raw,
-            Some(&preview_price.to_string()),
-            reduces,
-        )?;
-        if intraday && matches!(order_type, OrderType::Limit { .. }) {
-            // Whether the limit fills at once depends on the market, as for the real order.
-            let last = reference_quote().await?.0.last;
-            check_order_pricing(order_type, side, last, &cost_model)?;
-        }
-        let costs = cost_model.estimate_order(
+        let order = Order {
+            client_order_id: new_order_id("cli"),
+            instrument: id.clone(),
             side,
-            preview_price,
             qty,
-            id.booking_currency(side, qty, &held, cfg.currency),
-            matches!(order_type, OrderType::Market),
-        );
-        if costs.is_none() {
-            bail_invalid!("cannot estimate the cost of {qty_dec} {id}: quantity out of range");
-        }
-        preview.costs = costs;
+            limit,
+            cost_model,
+        };
+        let preview = preview(&ctx, &order).await?;
         crate::cli::emit_order_preview(format, &preview)?;
         let had = held_qty(&held, &id);
         if let Some(note) = short_note(When::DryRun, side, qty_dec, had, selling, &id) {
@@ -206,12 +396,14 @@ pub async fn order(
         return Ok(());
     }
 
-    // Always use a live market quote as reference_price for paper execution so an unmarketable
-    // limit order cannot masquerade as market data and self-fill at its own limit price.
-    let (tick, date) = reference_quote().await?;
-    let reference = tick.last;
+    let mut notes = Vec::new();
+    let quote = market_price(&feed, &id, order_type, reduces, now_ns, &mut notes).await;
+    warn(&notes);
+    let quote = quote?;
     let mut paper = open_account(cfg.currency)?;
     refresh(&feed, &mut paper, &cfg.risk).await?;
+    let held = paper.positions()?;
+    let selling = waiting_sells(&paper.open_orders()?, &id);
     let intent = OrderIntent::Submit {
         client_order_id: new_order_id("cli"),
         instrument: id.clone(),
@@ -220,31 +412,19 @@ pub async fn order(
         order_type,
         tif: TimeInForce::Day,
     };
-    let held = paper.positions()?;
-    let selling = waiting_sells(&paper.open_orders()?, &id);
-    let currency = id.booking_currency(side, qty, &held, cfg.currency);
-    paper.ensure_currency_cash(Money::new(DEFAULT_PAPER_CASH, currency))?;
-    let mut quotes = waiting::Quotes::default();
-    quotes.insert(&tick, date);
-    if only_reduces(&paper, &id, side, qty)? {
-        // The risk checks do not value the other holdings for an exit, so they must not block it.
-        mark_at_cost(&held, currency, &mut quotes.prices);
-    } else {
-        let mut notes = Vec::new();
-        let fetched =
-            waiting::fetch_marks(&feed, &held, currency, now_ns, &mut quotes, &mut notes).await;
-        warn(&notes);
-        fetched?;
-    }
-    quotes.date_in(&mut paper);
-    let event = paper.execute_order_with_marks(
+    let mut notes = Vec::new();
+    let event = submit(
+        &feed,
+        &mut paper,
+        cfg,
         &intent,
-        reference,
-        currency,
         &cost_model,
-        &cfg.risk,
-        &quotes.prices,
-    )?;
+        quote,
+        &mut notes,
+    )
+    .await;
+    warn(&notes);
+    let event = event?;
     if paper.clock_in_doubt() {
         warn(&[waiting::CLOCK_IN_DOUBT.into()]);
     }

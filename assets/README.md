@@ -26,6 +26,14 @@ cargo build --release
 vhs assets/demo.tape
 ```
 
+`dashboard.gif` is recorded from the real page by `dashboard.mjs`. It needs Node 22, Google Chrome and
+ffmpeg. In a folder with `demo.toml` saved as `stockwise.toml`, run a backtest, then
+`stockwise dashboard --no-open`, and give the address to the script:
+
+```bash
+node assets/dashboard.mjs "http://127.0.0.1:8788/k/.../"
+```
+
 `report.png` is the top of a real report page:
 
 ```bash

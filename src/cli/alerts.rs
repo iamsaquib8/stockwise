@@ -17,15 +17,12 @@ use tokio::sync::mpsc::Receiver;
 
 /// A price older than this never fires. Wide enough for feeds delayed by 15 minutes.
 const MAX_AGE_NS: i64 = 20 * 60 * 1_000_000_000;
-/// A previous close is used only for ticks this near the quote it came with, so one
-/// left over from the session before is not.
-const SAME_SESSION_NS: i64 = 2 * 3600 * 1_000_000_000;
 
 /// `prev`, a close and the time of the quote it came with, if it belongs to `tick`'s session.
 pub(super) fn close_for(tick: &Tick, prev: Option<(Price, i64)>) -> Option<Price> {
-    prev.filter(|p| (tick.ts_ns - p.1).abs() <= SAME_SESSION_NS)
-        .map(|p| p.0)
+    stockwise_venues::close_for(tick.ts_ns, prev)
 }
+
 /// A silence this long is a new session, which arms a percent alert again.
 const NEW_SESSION_NS: i64 = 6 * 3600 * 1_000_000_000;
 /// How far back past the level (0.1% of it) a price must go before the alert is armed again.

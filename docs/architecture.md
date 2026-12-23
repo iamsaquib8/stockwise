@@ -28,7 +28,7 @@ crates/
   stockwise-engine    indicators, strategies, costs, ledger, risk gate, replay, paper, live
   stockwise-tui       the ratatui desk
   stockwise-mcp       MCP server and the AI host installer
-skills/               the agent skill (a copy is embedded in stockwise-mcp)
+skills/               the agent skills (copies are embedded in stockwise-mcp)
 site/                 builds these docs with mdBook
 scripts/              changelog and release helpers
 packaging/            installers and package recipes
