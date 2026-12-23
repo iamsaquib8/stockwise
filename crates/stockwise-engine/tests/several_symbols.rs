@@ -118,6 +118,19 @@ fn an_order_stopped_by_the_daily_loss_at_its_fill_is_counted() {
     assert!(rule.contains("daily loss"), "{rule}");
 }
 
+#[test]
+fn a_coin_in_euros_is_sized_like_one_in_dollars() {
+    let text = "name='r'\nkind='rules'\nsize='25%'\nentry=['close > 1']\nexit=['close < 1']";
+    let bought = |symbol: &str| {
+        let events = days(symbol, 0, &[(90_000, 90_000); 3]);
+        fills(&run(text, &[], &events, &cfg(dec!(5_000))))
+    };
+    let dollars = bought("BTC-USD");
+    assert_eq!(dollars[0].1, dec!(0.27777777));
+    assert_eq!(bought("BTC-EUR"), dollars);
+    assert_eq!(bought("BTC-INR"), dollars);
+}
+
 struct Rng(u64);
 
 impl Rng {

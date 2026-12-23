@@ -3,7 +3,6 @@
 use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
 use crate::ledger::PortfolioLedger;
-use crate::sizing::is_crypto;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -71,8 +70,8 @@ fn previous_session(instrument: &InstrumentId, today: i64) -> i64 {
     // Day 0 was a Thursday, so this is 0 on Mondays.
     let weekday = (today + 3).rem_euclid(7);
     match weekday {
-        0 if !is_crypto(instrument) => today - 3,
-        6 if !is_crypto(instrument) => today - 2,
+        0 if !instrument.is_crypto_pair() => today - 3,
+        6 if !instrument.is_crypto_pair() => today - 2,
         _ => today - 1,
     }
 }
@@ -82,7 +81,7 @@ fn previous_session(instrument: &InstrumentId, today: i64) -> i64 {
 ///
 /// `None` where the hours are not known here. Some of those markets trade through midnight UTC.
 fn last_close(instrument: &InstrumentId, today: i64) -> Option<i64> {
-    if is_crypto(instrument) {
+    if instrument.is_crypto_pair() {
         // It never closes, so only a bar that ends at midnight will do.
         return Some(day_start_ns(today));
     }
@@ -117,7 +116,7 @@ impl StartPrice {
     #[must_use]
     pub fn from_quote(tick: &Tick, prev_close: Option<Price>, now_ns: i64) -> Option<Self> {
         let instrument = &tick.instrument;
-        if is_crypto(instrument) {
+        if instrument.is_crypto_pair() {
             return None;
         }
         let day = utc_day_index(now_ns);
