@@ -326,7 +326,10 @@ pub async fn index_bars(
     let (bars, late) = history::load_from(None, feed, vault, &id, kind, opens().min(), last)
         .await
         .map_err(|e| format!("the {} could not be loaded: {e:#}", index_name(symbol)))?;
-    unofficial.extend(late);
+    // An index that does not cover the backtest is left out of the report.
+    if covers_window(&bars, events) {
+        unofficial.extend(late);
+    }
     Ok(bars)
 }
 

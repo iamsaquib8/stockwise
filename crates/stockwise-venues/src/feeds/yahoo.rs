@@ -385,6 +385,20 @@ fn parse_history_page(
             }
             bar.close_ts_ns = bar.open_ts_ns.saturating_add(length - 1);
         }
+        // Once Yahoo describes the next session, that length can be wrong for this one: only one of
+        // the two may be a half day. Sessions end on the half hour, just before Yahoo's last price.
+        // The final bars keep the length, because `run` reads the hours of the next session from it.
+        let priced = result
+            .pointer("/meta/regularMarketTime")
+            .and_then(Value::as_i64)
+            .filter(|secs| secs.rem_euclid(1_800) < 60)
+            .map(|secs| (secs - secs.rem_euclid(1_800)).saturating_mul(1_000_000_000));
+        if let (Some(bar), Some(ended)) = (&mut unofficial, priced)
+            && ended < start
+            && ended > bar.open_ts_ns
+        {
+            bar.close_ts_ns = ended - 1;
+        }
     }
     // A day that Yahoo lists twice counts once, with its final bar.
     let last = bars
@@ -780,8 +794,17 @@ mod tests {
         assert!(unofficial(&late("341.54", CLOSE, (OPEN, CLOSE))).is_some());
         // A half day ends at 13:00; the evening after it shows the next full session.
         let noon = OPEN + 12_600;
-        assert!(unofficial(&late("341.54", noon + 1, (OPEN, noon))).is_some());
-        assert!(unofficial(&late("341.54", noon + 1, next)).is_some());
+        let end = |priced, period| {
+            let bar = unofficial(&late("341.54", priced, period)).unwrap();
+            assert_eq!(bar.open_ts_ns, OPEN * 1_000_000_000);
+            (bar.close_ts_ns + 1) / 1_000_000_000
+        };
+        assert_eq!(end(noon + 1, (OPEN, noon)), noon);
+        assert_eq!(end(noon + 1, next), noon);
+        // The evening before a half day.
+        assert_eq!(end(CLOSE + 1, (NEXT, NEXT + 12_600)), CLOSE);
+        // A share whose last trade was at 15:20 does not tell when its session ended.
+        assert_eq!(end(CLOSE - 2_400, next), CLOSE);
         // Closes at the low and the high, which Yahoo rounds to 32 bits.
         let low = unofficial(&late("340.72", CLOSE, next)).unwrap();
         assert_eq!(low.close, low.low);
@@ -805,6 +828,8 @@ mod tests {
         let day = |body: &str| parse_history_page(body, &bhp, "1d").unwrap().unofficial;
         let bar = day(&page(&format!("{open},"), "null,")).unwrap();
         assert_eq!(bar.open_ts_ns, open * 1_000_000_000);
+        let text = crate::history::unofficial_text(&bar);
+        assert!(text.contains("on 2026-12-23 is not"), "{text}");
         // Without the row at its open, nobody knows which session the last trade belongs to.
         assert_eq!(day(&page("", "")), None);
     }

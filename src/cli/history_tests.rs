@@ -1,6 +1,6 @@
 use super::*;
 use std::sync::{Arc, Mutex};
-use stockwise_types::{Price, private_fs};
+use stockwise_types::{MarketEvent, Price, private_fs};
 use stockwise_venues::{BinanceFeed, CoinbaseFeed, YahooFeed};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -371,6 +371,60 @@ async fn a_day_without_an_official_close_is_used_but_not_saved_until_it_has_one(
     let (bars, unofficial) = load().await;
     assert_eq!((bars.len(), close(&bars)), (31, official.into()));
     assert_eq!(unofficial, None);
+}
+
+#[tokio::test]
+async fn a_day_without_an_official_close_is_kept_when_a_page_ends_on_it() {
+    let (venue, router) = stub().await;
+    {
+        let mut venue = venue.lock().unwrap();
+        venue.session_over = true;
+        venue.no_close = Some(today());
+        venue.session_price = Some(1_000 * (1 + today() % 7));
+    }
+    let ko: InstrumentId = "KO".parse().unwrap();
+    let kind = SegmentKind::Bars1d;
+    // The page after the one that ends on today's bar has no bar at all.
+    for saved_until in 290..=302 {
+        let v = TempVault::new(&format!("page-edge-{saved_until}"));
+        let (from, saved) = (days_ago(400), days_ago(saved_until));
+        sync(&router, &v.1, &ko, kind, from, saved).await.unwrap();
+        let (_, unofficial) = load_from(None, &router, &v.1, &ko, kind, Some(from), None)
+            .await
+            .unwrap();
+        assert!(unofficial.is_some(), "saved until {saved_until} days ago");
+    }
+}
+
+#[tokio::test]
+async fn an_index_that_is_left_out_is_not_named_as_unofficial() {
+    let (venue, router) = stub().await;
+    {
+        let mut venue = venue.lock().unwrap();
+        venue.session_over = true;
+        venue.no_close = Some(today());
+        venue.session_price = Some(1_000 * (1 + today() % 7));
+    }
+    let v = TempVault::new("index-left-out");
+    let aapl: InstrumentId = "AAPL".parse().unwrap();
+    let kind = SegmentKind::Bars1d;
+    let (bars, _) = load_from(None, &router, &v.1, &aapl, kind, Some(days_ago(30)), None)
+        .await
+        .unwrap();
+    // With shares that go on for a month longer, the index does not cover the backtest.
+    for (days_longer, named) in [(0, 1), (30, 0)] {
+        let mut events: Vec<_> = bars.iter().cloned().map(MarketEvent::Bar).collect();
+        let mut later = bars.last().unwrap().clone();
+        later.open_ts_ns += days_longer * DAY_NS;
+        later.close_ts_ns += days_longer * DAY_NS;
+        events.push(MarketEvent::Bar(later));
+        let mut unofficial = Vec::new();
+        let ids = std::slice::from_ref(&aapl);
+        crate::cli::report::index_bars(&router, &v.1, ids, kind, &events, false, &mut unofficial)
+            .await
+            .unwrap();
+        assert_eq!(unofficial.len(), named, "{days_longer}");
+    }
 }
 
 #[tokio::test]

@@ -38,7 +38,8 @@ pub fn unofficial_text(bar: &Bar) -> String {
     format!(
         "the official close of {} on {} is not published yet, using Yahoo's last price of that session: {}",
         bar.instrument,
-        day_of(bar.open_ts_ns),
+        // Sydney opens on the evening before in UTC, but closes on its own day.
+        day_of(bar.close_ts_ns),
         bar.close.as_decimal().normalize()
     )
 }
@@ -418,7 +419,7 @@ pub async fn sync(
             }
             let (a, b) = settled_bars(kind, start, stop, bars);
             vault.add_coverage(id, kind, a, b)?;
-            synced.unofficial = page.unofficial;
+            synced.unofficial = page.unofficial.or(synced.unofficial);
             start = stop + 1;
         }
     }
@@ -444,7 +445,7 @@ async fn redownload(
         let page = fetch_page(feed, id, kind, start, stop, report).await?;
         all.bars.extend(page.bars);
         all.dividends.extend(page.dividends);
-        all.unofficial = page.unofficial;
+        all.unofficial = page.unofficial.or(all.unofficial);
         start = stop + 1;
     }
     let bars = &all.bars;
