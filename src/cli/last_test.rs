@@ -67,7 +67,7 @@ fn fact(output: &BacktestOutput, run: &Run, now: i64) -> TestFact {
             .map(|l| (result.max_drawdown_pct, l.drawdown_pct)),
         pbo: output.cpcv.as_ref().map(|c| c.pbo.pbo),
         no_trades: assessment.no_trades_reason.clone(),
-        note: report::not_bought_note(output),
+        note: note(output),
         command: again.command(),
         larger: larger.command(),
         curves: lines
@@ -79,6 +79,30 @@ fn fact(output: &BacktestOutput, run: &Run, now: i64) -> TestFact {
             .collect(),
         symbols,
     }
+}
+
+/// What the numbers do not show, for the page's few lines.
+fn note(output: &BacktestOutput) -> Option<String> {
+    let missing = output.missing_days.iter();
+    let warnings = output.assessment.warnings.iter();
+    let notes: Vec<String> = [
+        report::not_bought_note(output),
+        first_of(missing.map(|m| format!("This test has {}.", m.text()))),
+        first_of(warnings.map(|w| format!("Warning: {w}."))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!notes.is_empty()).then(|| notes.join(" "))
+}
+
+/// The first of `texts`, and how many others the backtest itself lists.
+fn first_of(mut texts: impl Iterator<Item = String>) -> Option<String> {
+    let first = texts.next()?;
+    Some(match texts.count() {
+        0 => first,
+        more => format!("{first} The backtest lists {more} more like this."),
+    })
 }
 
 /// At most [`MAX_POINTS`] points, always with the last one.

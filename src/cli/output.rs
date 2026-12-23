@@ -336,13 +336,14 @@ mod tests {
         BacktestOutput {
             symbol: "NASDAQ:AAPL".into(),
             source: None,
+            missing_days: Vec::new(),
             bars: events.len(),
             monte_carlo: monte_carlo_bootstrap(&[0.01, -0.01, 0.02], 10, 42),
             walk_forward: Some(
                 run_walk_forward(&events, 150, 60, 60, &cfg, |_| strategy()).unwrap(),
             ),
             cpcv: Some(run_cpcv(&spec, &events, &cfg).unwrap()),
-            assessment: assess(&result, &events, &cfg, Ok(bars()), 30).unwrap(),
+            assessment: assess(&result, &events, &cfg, Ok(bars()), 30, Vec::new()).unwrap(),
             result,
         }
     }

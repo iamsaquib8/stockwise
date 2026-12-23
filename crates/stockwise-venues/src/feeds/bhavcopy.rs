@@ -146,6 +146,10 @@ pub enum ActionEffect {
     Unknown(String),
 }
 
+/// Kind of an action listed without a readable ex-date. Its `ex_date` is the day of the list
+/// and its effect is unknown.
+pub const UNDATED: &str = "undated";
+
 /// A corporate action that moves the price of one share.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CorporateAction {
@@ -153,7 +157,7 @@ pub struct CorporateAction {
     pub symbol: String,
     /// First day the share trades without the entitlement.
     pub ex_date: NaiveDate,
-    /// `bonus`, `split` or `other`: a bonus of 1:1 and a split of 2 to 1 on one day are two
+    /// `bonus`, `split`, `other` or [`UNDATED`]: a bonus of 1:1 and a split of 2 to 1 on one day are two
     /// actions, although their ratios are the same.
     pub kind: &'static str,
     /// What it does to the price.
@@ -284,7 +288,7 @@ impl BhavcopyClient {
         if file == DayFile::NseActions {
             body = unzip(&body, |name| name.to_ascii_lowercase().starts_with("bc"))
                 .map_err(|e| bad(file, day, &e))?;
-            parse_actions(&body)?;
+            parse_actions(day, &body)?;
         } else {
             parse_day(file, day, &body)?;
         }
@@ -408,7 +412,7 @@ fn layout(file: DayFile, day: NaiveDate) -> Layout {
             symbol: "Index Name",
             code: None,
             series: None,
-            date: ("Index Date", &["%d-%m-%Y"]),
+            date: ("Index Date", &["%d-%m-%Y", "%d/%m/%Y"]),
             prices: [
                 "Open Index Value",
                 "High Index Value",
@@ -549,8 +553,9 @@ pub fn parse_day(file: DayFile, day: NaiveDate, body: &[u8]) -> Result<ParsedDay
 }
 
 /// Read NSE's corporate-action list, keeping what moves a share price beyond a dividend.
-/// The same action is listed once per series; it is returned once.
-pub fn parse_actions(body: &[u8]) -> Result<Vec<CorporateAction>, VenueError> {
+/// The same action is listed once per series; it is returned once. `listed` is the day of the
+/// list.
+pub fn parse_actions(listed: NaiveDate, body: &[u8]) -> Result<Vec<CorporateAction>, VenueError> {
     let text = String::from_utf8_lossy(body);
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
     let header = fields(lines.next().unwrap_or_default());
@@ -578,20 +583,18 @@ pub fn parse_actions(body: &[u8]) -> Result<Vec<CorporateAction>, VenueError> {
             2 => "%d/%m/%y",
             _ => "%d/%m/%Y",
         };
-        let Ok(ex_date) = NaiveDate::parse_from_str(raw_date, format) else {
-            // Without its date a split or bonus would be missed in silence.
-            if effects(get(purpose))
-                .iter()
-                .any(|(_, effect)| matches!(effect, ActionEffect::Factor { .. }))
-            {
-                return Err(VenueError::Parse(format!(
-                    "nse corporate actions: {} has a split or bonus with the unreadable date `{raw_date}`",
-                    get(symbol)
-                )));
-            }
-            continue;
-        };
+        let ex_date = NaiveDate::parse_from_str(raw_date, format).ok();
         for (kind, effect) in effects(get(purpose)) {
+            // NSE has listed splits without a date. One share's gap must not cost the others
+            // their prices, and its owner must hear of it.
+            let (ex_date, kind, effect) = match ex_date {
+                Some(ex_date) => (ex_date, kind, effect),
+                None => (
+                    listed,
+                    UNDATED,
+                    ActionEffect::Unknown(get(purpose).to_string()),
+                ),
+            };
             let action = CorporateAction {
                 symbol: get(symbol).to_string(),
                 ex_date,

@@ -15,15 +15,16 @@ use chrono::{DateTime, Datelike, Days, NaiveDate, Weekday};
 use clap::ValueEnum;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use stockwise_types::{Bar, InstrumentId, Price, private_fs};
-use stockwise_vault::{SegmentKind, Vault};
+use stockwise_vault::{SegmentKind, SegmentMeta, Vault};
 use stockwise_venues::VenueError;
 use stockwise_venues::feeds::bhavcopy::{
-    ActionEffect, BhavcopyClient, CorporateAction, DayFile, DayRow, ParsedDay, parse_actions,
-    parse_day,
+    ActionEffect, BhavcopyClient, CorporateAction, DayFile, DayRow, ParsedDay, UNDATED,
+    parse_actions, parse_day,
 };
 
 const KIND: SegmentKind = SegmentKind::Bars1d;
@@ -273,14 +274,17 @@ fn bar_of(row: &DayRow, id: &InstrumentId, day: NaiveDate) -> Option<Bar> {
     })
 }
 
+fn closes(parsed: ParsedDay) -> HashMap<String, Decimal> {
+    let rows = parsed.rows.into_iter();
+    rows.map(|r| (r.symbol, r.close)).collect()
+}
+
 /// What [`sync`] did.
 #[derive(Debug, Default)]
 struct Synced {
     sessions: usize,
     bars: usize,
     bad_rows: usize,
-    /// Last days asked for that have no file, or not yet.
-    not_there: Vec<NaiveDate>,
 }
 
 /// One pass over a stretch of days.
@@ -347,6 +351,51 @@ impl Pass<'_> {
         same * 2 > compared
     }
 
+    /// Closes of the session before this stretch, downloaded when its file is not saved.
+    async fn closes_before(&self) -> Result<Option<HashMap<String, Decimal>>> {
+        for back in 1..=10 {
+            let day = self.from - Days::new(back);
+            if day < self.file.first_day() {
+                break;
+            }
+            if let Some(parsed) = self.rows(day).await? {
+                return Ok(Some(closes(parsed)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Decide about the days without a file before the session of `day`. They were holidays
+    /// if it continues from the session before them. If not, they stay uncovered, so that
+    /// the next run asks for them again.
+    fn settle(&mut self, day: NaiveDate, parsed: &ParsedDay) -> Result<()> {
+        let (gone, later): (Vec<_>, Vec<_>) = self.missing.iter().partition(|d| **d < day);
+        self.missing = later;
+        if gone.is_empty() {
+            return Ok(());
+        }
+        if self.follows(parsed) {
+            for closed in gone {
+                self.store.mark_closed(self.file, closed)?;
+            }
+            return Ok(());
+        }
+        let days: Vec<String> = gone.iter().map(ToString::to_string).collect();
+        eprintln!(
+            "warning: {} has no file for {}, and {}",
+            self.source.name().to_uppercase(),
+            days.join(", "),
+            if self.prev.is_some() {
+                "the next one shows that shares traded in between; run the command again later"
+            } else {
+                "there is no earlier one to tell whether it was a holiday"
+            }
+        );
+        self.flush()?;
+        (self.from, self.last) = (day, None);
+        Ok(())
+    }
+
     /// NSE's corporate actions for a session; `false` while they are not published yet.
     async fn have_actions(&self, day: NaiveDate) -> Result<bool> {
         let file = DayFile::NseActions;
@@ -410,13 +459,7 @@ impl Pass<'_> {
                     .is_none_or(|w| w.keys.iter().any(|k| k.eq_ignore_ascii_case(name)))
             })
             .count();
-        self.prev = Some(
-            parsed
-                .rows
-                .into_iter()
-                .map(|r| (r.symbol, r.close))
-                .collect(),
-        );
+        self.prev = Some(closes(parsed));
         self.last = Some(day);
         Ok(true)
     }
@@ -454,11 +497,16 @@ impl Pass<'_> {
                 }
                 continue;
             };
+            let unsure = !(self.missing.is_empty() && self.skipped.is_empty());
+            if unsure && self.prev.is_none() {
+                self.prev = self.closes_before().await?;
+            }
             // Exchanges sometimes trade on a weekend. The next file shows it.
             if !self.follows(&parsed) {
                 for weekend in std::mem::take(&mut self.skipped) {
                     match self.rows(weekend).await? {
                         Some(extra) => {
+                            self.settle(weekend, &extra)?;
                             if !self.session(weekend, extra).await? {
                                 return Ok(());
                             }
@@ -466,23 +514,11 @@ impl Pass<'_> {
                         None => self.missing.push(weekend),
                     }
                 }
-                if self.prev.is_some() && !self.follows(&parsed) {
-                    eprintln!(
-                        "warning: {} seems to have traded between {} and {day}, but has no file for it",
-                        self.source.name().to_uppercase(),
-                        self.last
-                            .map_or_else(|| "the last saved day".into(), |d| d.to_string())
-                    );
-                    self.missing.clear();
-                }
             }
+            self.settle(day, &parsed)?;
             if !self.session(day, parsed).await? {
                 self.missing.push(day);
                 break;
-            }
-            // A later file exists, so these days really had none.
-            for closed in std::mem::take(&mut self.missing) {
-                self.store.mark_closed(self.file, closed)?;
             }
             self.skipped.clear();
         }
@@ -516,6 +552,87 @@ fn gaps(
         .collect())
 }
 
+/// Weekdays of `[from, to]` without prices that are not known to be holidays.
+fn missing_days(
+    vault: &Vault,
+    source: Source,
+    wanted: Option<&Wanted>,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<Vec<NaiveDate>> {
+    let store = Store::new(vault);
+    let file = wanted.map_or(source.shares().0, |w| w.file);
+    let mut days = Vec::new();
+    for (first, last) in gaps(vault, source, wanted, from, to)? {
+        for day in first.iter_days().take_while(|d| *d <= last) {
+            if !is_weekend(day) && !matches!(store.read(file, day)?, Stored::Closed) {
+                days.push(day);
+            }
+        }
+    }
+    Ok(days)
+}
+
+/// Days for which a backtest has no prices of one symbol.
+#[derive(Debug, Clone, Serialize)]
+pub struct MissingDays {
+    /// Symbol as asked for.
+    pub symbol: String,
+    /// Weekdays not known to be holidays, `YYYY-MM-DD`.
+    pub days: Vec<String>,
+}
+
+impl MissingDays {
+    /// What is missing and why, for a reader.
+    pub fn text(&self) -> String {
+        const SHOWN: usize = 5;
+        let mut days = self.days[..self.days.len().min(SHOWN)].join(", ");
+        if self.days.len() > SHOWN {
+            days.push_str(&format!(" and {} more", self.days.len() - SHOWN));
+        }
+        format!(
+            "no {} prices for {days}: a holiday, or the exchange has not published all files of the day yet (they come in the evening)",
+            self.symbol
+        )
+    }
+}
+
+fn dates(days: &[NaiveDate]) -> Vec<String> {
+    days.iter().map(ToString::to_string).collect()
+}
+
+/// First and last day of a backtest; no first day when nothing is asked for or saved.
+fn test_range(
+    vault: &Vault,
+    wanted: &Wanted,
+    from: Option<i64>,
+    to: Option<i64>,
+) -> Result<(Option<NaiveDate>, NaiveDate)> {
+    let today = today_in_india();
+    let saved = vault.read_bars(&wanted.raw, KIND, i64::MIN, i64::MAX)?;
+    let start = from.or(saved.first().map(|b| b.open_ts_ns)).map(date_of);
+    Ok((start, to.map_or(today, date_of).min(today)))
+}
+
+/// Which days [`load_bars`] had to leave out.
+pub fn missing_for(
+    source: Source,
+    vault: &Vault,
+    id: &InstrumentId,
+    from: Option<i64>,
+    to: Option<i64>,
+) -> Result<Option<MissingDays>> {
+    let wanted = Wanted::new(source, id)?;
+    let (Some(start), end) = test_range(vault, &wanted, from, to)? else {
+        return Ok(None);
+    };
+    let days = missing_days(vault, source, Some(&wanted), start, end)?;
+    Ok((!days.is_empty()).then(|| MissingDays {
+        symbol: id.symbol().to_string(),
+        days: dates(&days),
+    }))
+}
+
 /// Download and store what is missing of `[from, to]`. What was finished before an error
 /// stays saved, and the next run carries on from there.
 async fn sync(
@@ -536,27 +653,10 @@ async fn sync(
     }
     let mut report = Synced::default();
     for (gap_from, gap_to) in gaps(vault, source, wanted, from, to)? {
-        let store = Store::new(vault);
-        let mut prev = None;
-        for back in 1..=10 {
-            let day = gap_from - Days::new(back);
-            if let Stored::File(body) = store.read(file, day)?
-                && let Ok(parsed) = parse_day(file, day, &body)
-            {
-                prev = Some(
-                    parsed
-                        .rows
-                        .into_iter()
-                        .map(|r| (r.symbol, r.close))
-                        .collect(),
-                );
-                break;
-            }
-        }
         let mut pass = Pass {
             client,
             vault,
-            store,
+            store: Store::new(vault),
             file,
             wanted,
             source,
@@ -565,7 +665,7 @@ async fn sync(
                 None => source.whole_market()?,
             },
             from: gap_from,
-            prev,
+            prev: None,
             last: None,
             skipped: Vec::new(),
             missing: Vec::new(),
@@ -578,25 +678,50 @@ async fn sync(
         ran?;
         saved?;
         report = pass.report;
-        report.not_there = pass.missing;
     }
     Ok(report)
 }
 
-/// NSE's corporate actions for `symbol` that go ex after `first` and up to `last`, and the
-/// days on which one could have been missed for want of a list.
-fn stored_actions(
-    store: &Store,
-    symbol: &str,
-    first: NaiveDate,
-    last: NaiveDate,
-) -> Result<(Vec<CorporateAction>, Vec<NaiveDate>)> {
+/// Whether an open is about where a close and a ratio put it.
+fn is_near(ratio: Decimal) -> bool {
+    (dec!(0.75)..=dec!(1.3)).contains(&ratio)
+}
+
+/// The ratios of `actions` together.
+fn combined<'a>(actions: impl IntoIterator<Item = &'a CorporateAction>) -> Decimal {
+    actions
+        .into_iter()
+        .fold(Decimal::ONE, |all, action| match action.effect {
+            ActionEffect::Factor { num, den } => all * num / den,
+            ActionEffect::Unknown(_) => all,
+        })
+}
+
+/// What NSE's lists say about one share.
+#[derive(Debug, Default)]
+struct Listed {
+    /// Actions that went ex.
+    actions: Vec<CorporateAction>,
+    /// Days on which one could have been missed for want of a list.
+    unlisted: Vec<NaiveDate>,
+    /// What the user has to check.
+    doubts: Vec<String>,
+}
+
+/// NSE's corporate actions for `symbol` that go ex after the first of `bars`, which are as
+/// traded, and up to the last.
+fn stored_actions(store: &Store, symbol: &str, bars: &[Bar]) -> Result<Listed> {
+    let mut listed = Listed::default();
+    let (Some(first), Some(last)) = (bars.first(), bars.last()) else {
+        return Ok(listed);
+    };
+    let (first, last) = (date_of(first.open_ts_ns), date_of(last.open_ts_ns));
     let needle = format!(",{symbol},");
     let lists: BTreeSet<NaiveDate> = store.days(DayFile::NseActions)?.into_iter().collect();
     let sessions = store.days(DayFile::NseShares)?;
     let start = sessions.partition_point(|d| *d <= first);
     let mut before = first;
-    let (mut actions, mut unlisted) = (Vec::new(), Vec::new());
+    let mut undated = BTreeSet::new();
     for &day in &sessions[start..] {
         if day > last {
             break;
@@ -609,7 +734,7 @@ fn stored_actions(
             .filter(|d| **d + Days::new(7) >= day);
         let own = lists.get(&day);
         if own.is_none() && earlier.is_none() {
-            unlisted.push(day);
+            listed.unlisted.push(day);
         }
         let read = |list: Option<&NaiveDate>| -> Result<Vec<CorporateAction>> {
             let Some(list) = list else {
@@ -621,29 +746,66 @@ fn stored_actions(
             if !String::from_utf8_lossy(&body).contains(&needle) {
                 return Ok(Vec::new());
             }
-            let mut found = parse_actions(&body)?;
+            let mut found = parse_actions(*list, &body)?;
             found.retain(|a| a.symbol == symbol);
             Ok(found)
         };
-        let own = read(own)?;
+        let (mut own, mut earlier) = (read(own)?, read(earlier)?);
+        for list in [&mut earlier, &mut own] {
+            for action in list.extract_if(.., |a| a.kind == UNDATED) {
+                let ActionEffect::Unknown(text) = &action.effect else {
+                    continue;
+                };
+                if undated.insert(text.clone()) {
+                    listed.doubts.push(format!(
+                        "NSE's list of {} has `{}` without its date, so its effect is unknown; it is adjusted for only if another list gives the date",
+                        action.ex_date,
+                        text.trim()
+                    ));
+                }
+            }
+        }
         let same =
             |a: &CorporateAction, b: &CorporateAction| (a.kind, &a.effect) == (b.kind, &b.effect);
         // An ex-date on which the market turned out to be closed goes to the next session.
         let due = |a: &CorporateAction| a.ex_date > before && a.ex_date <= day;
         let mut today: Vec<CorporateAction> = own.iter().filter(|a| due(a)).cloned().collect();
-        for action in read(earlier)?.into_iter().filter(due) {
-            // Listed again, for the same day or because it was postponed.
-            if !own
-                .iter()
-                .any(|a| same(a, &action) && a.ex_date >= action.ex_date)
-            {
-                today.push(action);
+        let mut dropped = earlier;
+        // Listed again, for the same day or because it was postponed.
+        dropped.retain(|action| {
+            let again = |a: &CorporateAction| same(a, action) && a.ex_date >= action.ex_date;
+            due(action) && !own.iter().any(again)
+        });
+        // An action that its own day no longer lists may also have been called off, so the
+        // price has to allow it.
+        let ratio = combined(&dropped);
+        let mut happened = true;
+        if ratio != Decimal::ONE {
+            let at = bars.partition_point(|b| date_of(b.open_ts_ns) < day);
+            let (close, open) = (bars[at - 1].close.as_decimal(), bars[at].open.as_decimal());
+            let moved = open / close / combined(&today);
+            happened = is_near(moved / ratio);
+            // A small ratio can look like an ordinary day. Lists leave out more actions than
+            // companies call off, so it counts, but the user hears of it.
+            if !happened || is_near(moved) {
+                listed.doubts.push(format!(
+                    "NSE announced a split or bonus for {day} but left it out of that day's list; the price ({close} to {open}) {}",
+                    if happened {
+                        "allows it, so it is adjusted for, but does not prove it"
+                    } else {
+                        "does not fit it, so it is not adjusted for"
+                    }
+                ));
             }
         }
-        actions.extend(today);
+        if !happened {
+            dropped.retain(|a| matches!(a.effect, ActionEffect::Unknown(_)));
+        }
+        today.append(&mut dropped);
+        listed.actions.append(&mut today);
         before = day;
     }
-    Ok((actions, unlisted))
+    Ok(listed)
 }
 
 /// Restate bars before each ex-date in today's shares: prices by the ratio, volume by its
@@ -669,75 +831,96 @@ fn adjust(bars: &mut [Bar], actions: &[CorporateAction]) -> Result<()> {
     Ok(())
 }
 
-/// Sessions that open more than 40% away from the close before. No ratio is taken from
-/// them; they only tell the user where to look.
-fn jumps(bars: &[Bar], known: &[CorporateAction]) -> Vec<String> {
+/// How far a ratio is from no change, the same for a rise and a fall.
+fn distance(ratio: Decimal) -> Decimal {
+    ratio.max(Decimal::ONE / ratio)
+}
+
+/// Sessions of adjusted `bars` whose open does not fit the close before: more than 40% away,
+/// or, where a ratio was applied, more than about 30% away or closer to the price without
+/// the ratio. No ratio is taken from them; they only tell the user where to look.
+fn jumps(bars: &[Bar], applied: &[CorporateAction]) -> Vec<String> {
     bars.windows(2)
         .filter_map(|pair| {
             let (before, after) = (pair[0].close.as_decimal(), pair[1].open.as_decimal());
             let ratio = after / before;
             let day = date_of(pair[1].open_ts_ns);
-            let explained = known
+            let last = date_of(pair[0].open_ts_ns);
+            let due = applied
                 .iter()
-                .any(|a| a.ex_date == day && matches!(a.effect, ActionEffect::Factor { .. }));
-            (!explained && !(dec!(0.6)..=dec!(1.67)).contains(&ratio))
-                .then(|| format!("{day} ({before} to {after})"))
+                .filter(|a| a.ex_date > last && a.ex_date <= day);
+            let factor = combined(due);
+            let fine = if factor != Decimal::ONE {
+                is_near(ratio) && distance(ratio) <= distance(ratio * factor)
+            } else {
+                (dec!(0.6)..=dec!(1.67)).contains(&ratio)
+            };
+            (!fine).then(|| format!("{day} ({before} to {after})"))
         })
         .collect()
 }
 
-/// Stored bars of one series, adjusted for splits and bonuses up to the last of them, with
-/// the actions applied.
+/// Bars of one series as they are used.
+struct Adjusted {
+    bars: Vec<Bar>,
+    /// The actions applied, and those of unknown effect.
+    actions: Vec<CorporateAction>,
+    /// What the user has to know about the prices.
+    warnings: Vec<String>,
+}
+
+/// Stored bars of one series, adjusted for splits and bonuses up to the last of them.
 fn read_adjusted(
     vault: &Vault,
     wanted: &Wanted,
     id: &InstrumentId,
     from: i64,
     to: i64,
-) -> Result<(Vec<Bar>, Vec<CorporateAction>)> {
+) -> Result<Adjusted> {
     let mut bars = vault.read_bars(&wanted.raw, KIND, from, to)?;
-    let mut actions = Vec::new();
-    if let (Some(first), Some(last)) = (bars.first(), bars.last())
-        && wanted.file != DayFile::NseIndices
-    {
-        let (first, last) = (date_of(first.open_ts_ns), date_of(last.open_ts_ns));
+    let (mut actions, mut warnings) = (Vec::new(), Vec::new());
+    if !bars.is_empty() && wanted.file != DayFile::NseIndices {
         if wanted.file == DayFile::NseShares {
-            let store = Store::new(vault);
-            let unlisted;
-            (actions, unlisted) = stored_actions(&store, &wanted.keys[0], first, last)?;
-            if let Some(day) = unlisted.first() {
-                eprintln!(
-                    "warning: NSE has no corporate-action list for {} days, the first {day}; a split of {id} on one of them would not be applied",
-                    unlisted.len()
-                );
+            let listed = stored_actions(&Store::new(vault), &wanted.keys[0], &bars)?;
+            if let Some(day) = listed.unlisted.first() {
+                warnings.push(format!(
+                    "NSE has no corporate-action list for {} days, the first {day}; a split of {id} on one of them would not be applied",
+                    listed.unlisted.len()
+                ));
             }
+            actions = listed.actions;
             for action in &actions {
                 if let ActionEffect::Unknown(text) = &action.effect {
-                    eprintln!(
-                        "warning: {id}: `{}` on {} is not adjusted for; prices before it are not comparable",
+                    warnings.push(format!(
+                        "{id}: `{}` on {} is not adjusted for; prices before it are not comparable",
                         text.trim(),
                         action.ex_date
-                    );
+                    ));
                 }
             }
+            warnings.extend(listed.doubts.iter().map(|doubt| format!("{id}: {doubt}")));
         } else {
-            eprintln!(
-                "warning: {id}: BSE prices are as traded; splits and bonuses are not adjusted for (NSE files are: `--source nse`)"
-            );
+            warnings.push(format!(
+                "{id}: BSE prices are as traded; splits and bonuses are not adjusted for (NSE files are: `--source nse`)"
+            ));
         }
         adjust(&mut bars, &actions)?;
         let found = jumps(&bars, &actions);
         if !found.is_empty() {
-            eprintln!(
-                "warning: {id} opens more than 40% away from the close before, and no split explains it: {}",
+            warnings.push(format!(
+                "{id}: the open does not fit the close before, also after adjusting; a split may be missing, or applied with a wrong ratio or date: {}",
                 found[..found.len().min(5)].join(", ")
-            );
+            ));
         }
     }
     for bar in &mut bars {
         bar.instrument = id.clone();
     }
-    Ok((bars, actions))
+    Ok(Adjusted {
+        bars,
+        actions,
+        warnings,
+    })
 }
 
 /// Bars for a backtest from an exchange's files, topped up when only the last weeks are
@@ -754,11 +937,7 @@ pub async fn load_bars(
         bail_invalid!("exchange files have daily bars only; use `--resolution 1d`");
     }
     let wanted = Wanted::new(source, id)?;
-    let end = to
-        .map_or_else(today_in_india, date_of)
-        .min(today_in_india());
-    let saved = vault.read_bars(&wanted.raw, KIND, i64::MIN, i64::MAX)?;
-    let start = from.or(saved.first().map(|b| b.open_ts_ns)).map(date_of);
+    let (start, end) = test_range(vault, &wanted, from, to)?;
     let pull = |from: NaiveDate| {
         format!(
             "stockwise vault pull {} --source {} --from {from}",
@@ -787,7 +966,10 @@ pub async fn load_bars(
     let client = BhavcopyClient::new()?;
     let synced = sync(&client, vault, source, Some(&wanted), start, end).await;
     let range = (day_ns(start), day_ns(end) + DAY_NS - 1);
-    let (bars, _) = read_adjusted(vault, &wanted, id, range.0, range.1)?;
+    let Adjusted { bars, warnings, .. } = read_adjusted(vault, &wanted, id, range.0, range.1)?;
+    for warning in &warnings {
+        eprintln!("warning: {warning}");
+    }
     let Some(last) = bars.last() else {
         synced?;
         bail_invalid!(
@@ -806,6 +988,15 @@ pub async fn load_bars(
         source.name().to_uppercase()
     );
     Ok(bars)
+}
+
+/// The JSON list of `segments`, each with the days that could not be loaded.
+fn with_missing_days(segments: &[SegmentMeta], missing: &MissingDays) -> Result<String> {
+    let mut rows = serde_json::to_value(segments)?;
+    for row in rows.as_array_mut().into_iter().flatten() {
+        row["missing_days"] = serde_json::to_value(&missing.days)?;
+    }
+    Ok(serde_json::to_string_pretty(&rows)?)
 }
 
 /// `stockwise vault pull --source` and `--market`. Without `symbol`, every share.
@@ -877,26 +1068,26 @@ async fn pull_with(
     if synced.bad_rows > 0 {
         eprintln!("note: left out {} unreadable rows", synced.bad_rows);
     }
-    if let Some(first) = synced.not_there.first() {
-        eprintln!(
-            "note: no {} file for {first}{}: a holiday, or not published yet (it comes in the evening)",
-            source.name().to_uppercase(),
-            if synced.not_there.len() > 1 {
-                " and later"
-            } else {
-                ""
-            }
-        );
-    }
     let mut summary = format!(
         "read {} trading days of official {} files, {} bars",
         synced.sessions,
         source.name().to_uppercase(),
         synced.bars
     );
+    let missing = MissingDays {
+        symbol: source.name().to_uppercase(),
+        days: dates(&missing_days(vault, source, wanted.as_ref(), from, to)?),
+    };
     let (range_from, range_to) = (day_ns(from), day_ns(to) + DAY_NS - 1);
     if let (Some(id), Some(wanted)) = (&id, &wanted) {
-        let (bars, actions) = read_adjusted(vault, wanted, id, range_from, range_to)?;
+        let Adjusted {
+            bars,
+            actions,
+            warnings,
+        } = read_adjusted(vault, wanted, id, range_from, range_to)?;
+        for warning in &warnings {
+            eprintln!("warning: {warning}");
+        }
         let (Some(first), Some(last)) = (bars.first(), bars.last()) else {
             bail_invalid!(
                 "{id} is not in the {} files from {from} to {to}; check the symbol",
@@ -944,6 +1135,17 @@ async fn pull_with(
             source.name().to_uppercase()
         ));
         segments.clear();
+    }
+    if !missing.days.is_empty() {
+        if format == OutputFormat::Human {
+            summary.push_str(&format!("\nmissing: {}", missing.text()));
+        } else {
+            eprintln!("warning: {}", missing.text());
+        }
+    }
+    if format == OutputFormat::Json && !missing.days.is_empty() {
+        println!("{}", with_missing_days(&segments, &missing)?);
+        return Ok(());
     }
     runtime::emit_segments(format, &segments, &summary)
 }

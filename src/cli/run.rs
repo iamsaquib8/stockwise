@@ -271,6 +271,9 @@ struct RunBroker {
     /// Executions that a quote caused. The strategy hears of them just before its next bar of that
     /// instrument, as in a backtest, so a trailing stop starts from the same price.
     untold: BTreeMap<InstrumentId, Vec<ExecutionEvent>>,
+    /// Instruments of the bars last given to [`Self::show_together`], until the strategy sees the
+    /// first of them and hears of the fills of all.
+    closed: Vec<InstrumentId>,
     /// Off while missed bars are caught up: they fill waiting orders but place none.
     trading: bool,
     /// The bar being decided on is a whole session.
@@ -317,6 +320,32 @@ fn renamed(intent: &OrderIntent, id: String) -> OrderIntent {
 }
 
 impl RunBroker {
+    fn new(
+        paper: PaperBackplane,
+        limits: RiskLimits,
+        fallback: Currency,
+        prefix: String,
+        basket: bool,
+    ) -> Self {
+        Self {
+            paper,
+            limits,
+            fallback,
+            prefix,
+            prices: BTreeMap::new(),
+            quotes: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            untold: BTreeMap::new(),
+            closed: Vec::new(),
+            trading: false,
+            after_session: false,
+            signals: Vec::new(),
+            executions: Vec::new(),
+            basket,
+            no_money: PortfolioLedger::default(),
+        }
+    }
+
     /// Note what happened, and keep the strategy's own part of it for the strategy.
     fn record(&mut self, instrument: &InstrumentId, events: Vec<ExecutionEvent>) {
         for event in events {
@@ -345,6 +374,23 @@ impl RunBroker {
         if let Some(last) = last {
             self.prices.insert(instrument, last);
         }
+        Ok(())
+    }
+
+    /// Fill waiting orders from bars that end together, before the close of any of them counts. Then
+    /// take in all the closes, so that what the strategy sees does not depend on their order.
+    fn show_together(&mut self, bars: &[&Bar]) -> Result<(), EngineError> {
+        let mut marks = self.prices.clone();
+        marks.extend(bars.iter().map(|b| (b.instrument.clone(), b.open)));
+        for bar in bars {
+            let event = MarketEvent::Bar((*bar).clone());
+            let now_ns = bar.close_ts_ns;
+            let events = waiting::on_price(&mut self.paper, &event, &self.limits, &marks, now_ns)?;
+            self.record(&bar.instrument, events);
+        }
+        let closes = bars.iter().map(|b| (b.instrument.clone(), b.close));
+        self.prices.extend(closes);
+        self.closed = bars.iter().map(|b| b.instrument.clone()).collect();
         Ok(())
     }
 
@@ -431,7 +477,10 @@ impl Broker for RunBroker {
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
         self.price(event, now_ns)?;
-        Ok(self.untold.remove(event.instrument()).unwrap_or_default())
+        let mut about = std::mem::take(&mut self.closed);
+        about.push(event.instrument().clone());
+        let told = about.iter().filter_map(|id| self.untold.remove(id));
+        Ok(told.flatten().collect())
     }
 
     /// A failure is reported as a refusal, because nothing was stored: the run goes on.
@@ -614,22 +663,13 @@ async fn run(
             told_late: false,
         })
         .collect();
-    let broker = RunBroker {
-        paper: account,
-        limits: settings.limits,
-        fallback: settings.fallback,
-        prefix: format!("run-{}", settings.started_ns),
-        prices: BTreeMap::new(),
-        quotes: BTreeMap::new(),
-        sessions: BTreeMap::new(),
-        untold: BTreeMap::new(),
-        trading: false,
-        after_session: false,
-        signals: Vec::new(),
-        executions: Vec::new(),
-        basket: settings.basket,
-        no_money: PortfolioLedger::default(),
-    };
+    let broker = RunBroker::new(
+        account,
+        settings.limits,
+        settings.fallback,
+        format!("run-{}", settings.started_ns),
+        settings.basket,
+    );
     let mut runner = Runner {
         settings,
         strategy,
@@ -1090,8 +1130,19 @@ impl Runner<'_> {
                 }
             }
         }
-        due.sort_by_key(|(_, _, b)| (b.close_ts_ns, b.instrument.to_string()));
-        for (i, trade, bar) in due {
+        // As in a backtest, bars that end together keep the order of the symbols.
+        due.sort_by_key(|(i, _, b)| (b.close_ts_ns, *i));
+        let ends: Vec<i64> = due.iter().map(|(_, _, b)| b.close_ts_ns).collect();
+        for n in 0..due.len() {
+            if n == 0 || ends[n] != ends[n - 1] {
+                let together = due[n..].iter().map(|(_, _, b)| b);
+                let together: Vec<_> = together.take_while(|b| b.close_ts_ns == ends[n]).collect();
+                if let Err(e) = self.broker.show_together(&together) {
+                    self.note(format!("warning: the paper account is not available: {e}"));
+                    break;
+                }
+            }
+            let (i, trade, bar) = (due[n].0, due[n].1, due[n].2.clone());
             let open_ns = bar.open_ts_ns;
             if daily {
                 let id = bar.instrument.clone();

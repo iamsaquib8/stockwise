@@ -578,6 +578,12 @@ fn limits_section(output: &BacktestOutput, run: &Run) -> String {
         "Prices are free data from {}. They can be wrong, late or incomplete.",
         source(run)
     )];
+    items.extend(
+        output
+            .missing_days
+            .iter()
+            .map(|m| format!("This test has {}.", m.text())),
+    );
     if let Some(dividends) = &output.assessment.dividends {
         items.push(if dividends.counted {
             "Prices are adjusted for splits, and dividends are added as cash on the ex-date, to the strategy and to buy and hold alike. They are not reinvested and no tax is taken off. In reality the cash comes days or weeks later. Dividends from before a demerger can count a few percent too high. The index name says whether it counts dividends; one that does reinvests them.".into()
@@ -629,6 +635,13 @@ pub(super) fn render(output: &BacktestOutput, run: &Run) -> Result<String> {
     );
     if let Some(why) = &a.no_trades_reason {
         let _ = writeln!(out, "<p>There were no trades: {}.</p>", esc(why));
+    }
+    for warning in a
+        .warnings
+        .iter()
+        .filter(|w| Some(*w) != a.no_trades_reason.as_ref())
+    {
+        let _ = writeln!(out, "<p>Warning: {}.</p>", esc(warning));
     }
 
     let ratio = |v: Option<f64>| v.map_or_else(|| "n/a".into(), |v| format!("{v:.2}"));

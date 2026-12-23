@@ -1,6 +1,6 @@
 //! `vault record` and `watch --stream`, both fed by one [`LiveFeed`].
 
-use crate::cli::alerts::Alerts;
+use crate::cli::alerts::{Alerts, close_for};
 use crate::cli::quotes::{emit_quotes, failed_row, quote_row};
 use crate::cli::runtime::emit_segments;
 use crate::cli::{OutputFormat, symbols};
@@ -286,7 +286,7 @@ pub(super) async fn watch_stream(
                 warnings.push(symbols::plain_error(id, &err));
                 rows.push(failed_row(id, &err));
             } else if let Some(tick) = state.latest {
-                let prev = closes.borrow().get(id).map(|c| c.0);
+                let prev = close_for(&tick, closes.borrow().get(id).copied());
                 rows.push(quote_row(id, &tick, prev));
                 quoted = true;
             }
@@ -337,6 +337,20 @@ mod tests {
     fn stored(root: &std::path::Path, id: &InstrumentId) -> usize {
         let vault = Vault::open(root).unwrap();
         vault.read_ticks(id, i64::MIN, i64::MAX).unwrap().len()
+    }
+
+    #[test]
+    fn a_close_is_only_used_for_its_own_session() {
+        let id: InstrumentId = "AAPL".parse().unwrap();
+        let MarketEvent::Tick(tick) = event(&id, 0) else {
+            unreachable!()
+        };
+        let close = Price::from_mantissa(100, 0).unwrap();
+        let quoted = |hours_ago: i64| Some((close, tick.ts_ns - hours_ago * 3_600_000_000_000));
+        assert_eq!(close_for(&tick, quoted(0)), Some(close));
+        assert_eq!(close_for(&tick, quoted(1)), Some(close));
+        // Just after the open, with a quote from before it: its close is a day too old.
+        assert_eq!(close_for(&tick, quoted(17)), None);
     }
 
     #[test]
