@@ -5,12 +5,12 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::cmp::{Ordering, Reverse};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
-use stockwise_engine::OpenOrder;
+use stockwise_engine::{OpenOrder, QuoteDate, StartPrice};
 use stockwise_types::{
-    Bar, Currency, Fill, InstrumentId, Money, OrderBookL2, Position, Price, SessionState, Side,
-    Tick,
+    Bar, Currency, Fill, InstrumentId, Money, OrderBookL2, Position, Price, RiskLimits,
+    SessionState, Side, Tick,
 };
 use stockwise_venues::{SymbolState, SymbolStatus, route_venue};
 
@@ -56,6 +56,26 @@ impl DeskTab {
             Self::Chart => "Chart",
             Self::OrderBook => "Book",
             Self::Execution => "Exec",
+        }
+    }
+}
+
+/// Whose positions the watchlist and its totals show. The two are never added together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Account {
+    /// What the user declared with `[[lots]]`.
+    Holdings,
+    /// The paper account.
+    Paper,
+}
+
+impl Account {
+    /// Name shown in the summary line.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Holdings => "Holdings",
+            Self::Paper => "Paper",
         }
     }
 }
@@ -117,6 +137,8 @@ pub struct WatchRow {
     pub spread: Option<Decimal>,
     /// Previous session close price for change % calculation.
     pub prev_close: Option<Price>,
+    /// What the day began at, when the venue was last asked for the previous close.
+    pub start: Option<StartPrice>,
     /// Percentage change versus `prev_close` (`((last - prev_close) / prev_close) * 100`).
     pub change_pct: Option<Decimal>,
     /// Whether anything is held, even when long and short lots cancel out.
@@ -144,6 +166,11 @@ pub struct WatchRow {
 }
 
 impl WatchRow {
+    /// Whether `last` is a price from the latest update.
+    fn is_current(&self) -> bool {
+        self.error.is_none() && !self.stale && self.status != SymbolStatus::Connecting
+    }
+
     /// Construct a flat row that waits for its first quote.
     #[must_use]
     pub fn new(instrument: InstrumentId) -> Self {
@@ -156,6 +183,7 @@ impl WatchRow {
             ask: None,
             spread: None,
             prev_close: None,
+            start: None,
             change_pct: None,
             held: false,
             qty: Decimal::ZERO,
@@ -389,6 +417,8 @@ pub struct DeskState {
     pub refresh_ms: u64,
     /// Emergency kill-switch status (`true` renders prominent red `HALTED` banner).
     pub kill_switch_armed: bool,
+    /// The limits the risk gate holds orders to, to be shown.
+    pub risk_limits: Option<RiskLimits>,
     /// Short status/feedback message displayed in the header and execution panel.
     pub status_line: String,
     /// Last successful refresh timestamp label (e.g. `"14:23:05Z"`).
@@ -409,8 +439,12 @@ pub struct DeskState {
     pub paper_positions: Vec<Position>,
     /// Paper orders waiting for a price, whose symbols need live quotes too.
     pub waiting_orders: Vec<OpenOrder>,
-    /// Holdings the user declared with `[[lots]]`, shown next to the paper positions.
+    /// Holdings the user declared with `[[lots]]`, shown instead of the paper positions.
     pub declared_positions: Vec<Position>,
+    /// The user asked for the paper account although holdings are declared.
+    pub show_paper: bool,
+    /// The group made for declared symbols that no other group lists.
+    pub holdings_group: Option<usize>,
     /// Most recent persisted paper fills (newest first).
     pub recent_fills: Vec<Fill>,
     /// Active modal order ticket, if opened.
@@ -436,6 +470,7 @@ impl DeskState {
             currency,
             refresh_ms,
             kill_switch_armed: false,
+            risk_limits: None,
             status_line: String::new(),
             last_updated: None,
             unlisted: Vec::new(),
@@ -447,6 +482,8 @@ impl DeskState {
             paper_positions: Vec::new(),
             waiting_orders: Vec::new(),
             declared_positions: Vec::new(),
+            show_paper: false,
+            holdings_group: None,
             recent_fills: Vec::new(),
             order_ticket: None,
             fx: FxRates::default(),
@@ -464,10 +501,7 @@ impl DeskState {
     /// Return rows of the active group sorted according to `self.sort`.
     #[must_use]
     pub fn sorted_rows(&self) -> Vec<&WatchRow> {
-        let Some(group) = self.active_group_state() else {
-            return Vec::new();
-        };
-        let mut rows: Vec<&WatchRow> = group.rows.iter().collect();
+        let mut rows = self.active_rows();
         match self.sort {
             SortOrder::ChangePct => rows.sort_by(|a, b| {
                 cmp_opt_desc(a.change_pct, b.change_pct)
@@ -495,6 +529,47 @@ impl DeskState {
         rows
     }
 
+    /// The account on screen: the declared holdings where there are any, unless the user
+    /// asked for paper.
+    #[must_use]
+    pub fn account(&self) -> Account {
+        if self.show_paper || self.declared_positions.iter().all(|p| p.lots.is_empty()) {
+            Account::Paper
+        } else {
+            Account::Holdings
+        }
+    }
+
+    /// Rows of the active group. The holdings group lists what the account on screen holds,
+    /// so on paper that includes paper positions that no group lists.
+    fn active_rows(&self) -> Vec<&WatchRow> {
+        let Some(group) = self.active_group_state() else {
+            return Vec::new();
+        };
+        if self.holdings_group == Some(self.active_group) && self.account() == Account::Paper {
+            let held = group.rows.iter().filter(|r| r.held);
+            held.chain(&self.unlisted).collect()
+        } else {
+            group.rows.iter().collect()
+        }
+    }
+
+    /// Switch between the declared holdings and the paper account.
+    fn toggle_account(&mut self) -> Option<DeskCommand> {
+        if self.account() == Account::Paper && !self.show_paper {
+            self.status_line = "No [[lots]] declared: there is only the paper account".into();
+            return None;
+        }
+        let selected = self.selected_instrument();
+        self.show_paper = !self.show_paper;
+        self.sync_positions();
+        self.select(selected.as_ref());
+        self.status_line = format!("Showing: {}", self.account().label());
+        let now = self.selected_instrument();
+        now.filter(|id| Some(id) != selected.as_ref())
+            .map(DeskCommand::SelectInstrument)
+    }
+
     /// Return the currently selected [`WatchRow`] inside the active sorted view.
     #[must_use]
     pub fn selected_watch_row(&self) -> Option<&WatchRow> {
@@ -505,25 +580,19 @@ impl DeskState {
     /// Return the currently selected [`InstrumentId`], if any.
     #[must_use]
     pub fn selected_instrument(&self) -> Option<InstrumentId> {
-        self.selected_watch_row()
-            .map(|row| row.instrument.clone())
-            .or_else(|| {
-                self.active_group_state()
-                    .and_then(|g| g.symbols.get(self.selected_row).cloned())
-            })
+        self.selected_watch_row().map(|row| row.instrument.clone())
     }
 
     /// Value and unrealized P&L of the active group, by currency.
     #[must_use]
     pub fn totals(&self) -> Totals {
-        let rows = self.active_group_state().map_or(&[][..], |g| &g.rows);
-        Totals::of(rows, &self.fx, self.currency, self.now_ns)
+        Totals::of(self.active_rows(), &self.fx, self.currency, self.now_ns)
     }
 
     /// Exchange-rate quotes that the active group's totals need.
     #[must_use]
     pub fn needed_rates(&self) -> Vec<InstrumentId> {
-        let rows = self.active_group_state().map_or(&[][..], |g| &g.rows);
+        let rows = self.active_rows();
         FxRates::needed(rows.iter().filter_map(|r| r.currency), self.currency)
     }
 
@@ -604,10 +673,12 @@ impl DeskState {
         }
     }
 
-    /// Set the price that `instrument`'s change is measured from.
-    pub fn apply_prev_close(&mut self, instrument: &InstrumentId, close: Price) {
-        for row in self.rows_mut().filter(|r| r.instrument == *instrument) {
-            row.prev_close = Some(close);
+    /// Set the price that a symbol's change is measured from, which came with `tick`.
+    pub(crate) fn apply_prev_close(&mut self, tick: &Tick, close: Option<Price>, now_ns: i64) {
+        let start = StartPrice::from_quote(tick, close, now_ns);
+        for row in self.rows_mut().filter(|r| r.instrument == tick.instrument) {
+            row.start = start;
+            row.prev_close = close.or(row.prev_close);
             row.recompute_change();
         }
     }
@@ -650,13 +721,12 @@ impl DeskState {
             ));
         }
         let row = self.rows().find(|row| row.instrument == *instrument);
-        let current = |row: &&WatchRow| {
-            row.error.is_none() && !row.stale && row.status != SymbolStatus::Connecting
-        };
-        row.filter(current).and_then(|row| row.last).ok_or_else(|| {
-            let name = instrument.symbol();
-            format!("No order placed: no current price for {name}. Try again shortly.")
-        })
+        row.filter(|row| row.is_current())
+            .and_then(|row| row.last)
+            .ok_or_else(|| {
+                let name = instrument.symbol();
+                format!("No order placed: no current price for {name}. Try again shortly.")
+            })
     }
 
     fn rows(&self) -> impl Iterator<Item = &WatchRow> {
@@ -686,12 +756,14 @@ impl DeskState {
         }
     }
 
-    /// Everything held of `instrument`: the paper position plus the declared lots.
+    /// What the account on screen holds of `instrument`.
     fn holding(&self, instrument: &InstrumentId) -> Option<Position> {
-        let mut all = self
-            .paper_positions
+        let positions = match self.account() {
+            Account::Holdings => &self.declared_positions,
+            Account::Paper => &self.paper_positions,
+        };
+        let mut all = positions
             .iter()
-            .chain(&self.declared_positions)
             .filter(|p| p.instrument == *instrument && !p.lots.is_empty());
         let mut held = all.next()?.clone();
         for more in all {
@@ -737,13 +809,32 @@ impl DeskState {
         marks
     }
 
+    /// When the prices in [`Self::marks_map`] were made, and what their day began at.
+    pub fn quote_dates(&self) -> BTreeMap<InstrumentId, QuoteDate> {
+        let date = |row: &WatchRow| QuoteDate {
+            ts_ns: (row.session == SessionState::Regular).then_some(row.price_ts_ns),
+            start: row.start,
+        };
+        self.rows()
+            .map(|row| (row.instrument.clone(), date(row)))
+            .collect()
+    }
+
+    /// Instruments whose price in [`Self::marks_map`] is left over from an earlier update.
+    pub fn stale_marks(&self) -> BTreeSet<InstrumentId> {
+        self.rows()
+            .filter(|row| !row.is_current())
+            .map(|row| row.instrument.clone())
+            .collect()
+    }
+
     /// Toggle the emergency kill switch and return its new armed state.
     pub fn toggle_kill_switch(&mut self) -> bool {
         self.kill_switch_armed = !self.kill_switch_armed;
         self.status_line = if self.kill_switch_armed {
-            "HALTED: Kill switch ARMED — new risk-increasing orders blocked".into()
+            "Trading: halted by you (!). Orders that add risk are blocked".into()
         } else {
-            "Kill switch disarmed — PAPER mode ready".into()
+            "Trading: allowed (paper)".into()
         };
         self.kill_switch_armed
     }
@@ -855,6 +946,7 @@ impl DeskState {
                 self.status_line = format!("Sorted by {}", self.sort.label());
                 None
             }
+            KeyCode::Char('a') | KeyCode::Char('A') => self.toggle_account(),
             KeyCode::Char('o') | KeyCode::Char('O') => {
                 self.open_order_ticket();
                 None
@@ -945,5 +1037,98 @@ fn cmp_opt_desc(a: Option<Decimal>, b: Option<Decimal>) -> Ordering {
         (Some(_), None) => Ordering::Less,
         (None, Some(_)) => Ordering::Greater,
         (None, None) => Ordering::Equal,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stockwise_types::{Lot, Qty};
+
+    fn position(symbol: &str, qty: Decimal, cost: Decimal) -> Position {
+        let mut position = Position::new(symbol.parse().unwrap(), Currency::USD, Decimal::ONE);
+        position.lots.push(Lot {
+            qty: Qty::new(qty),
+            unit_cost: Price::try_new(cost).unwrap(),
+            fee: Decimal::ZERO,
+            opened_ts_ns: 0,
+        });
+        position
+    }
+
+    fn press(state: &mut DeskState, c: char) {
+        state.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+
+    fn figures(state: &DeskState) -> Vec<(&str, Decimal, Decimal, Decimal)> {
+        let held = state.sorted_rows().into_iter().filter(|r| r.held);
+        held.map(|r| {
+            (
+                r.instrument.symbol(),
+                r.qty,
+                r.market_value.unwrap_or_default(),
+                r.unrealized_pnl.unwrap_or_default(),
+            )
+        })
+        .collect()
+    }
+
+    /// 15 AAPL declared at 150 and 20 on paper at 180, now 200; 5 MSFT on paper only.
+    #[test]
+    fn holdings_and_paper_are_never_added_together() {
+        let group =
+            |name: &str, symbol: &str| WatchGroupState::new(name, vec![symbol.parse().unwrap()]);
+        let groups = vec![group("us", "NVDA"), group("holdings", "AAPL")];
+        let mut state = DeskState::new(groups, Currency::USD, 1_000);
+        state.holdings_group = Some(1);
+        state.active_group = 1;
+        state.declared_positions = vec![position("AAPL", dec!(15), dec!(150))];
+        state.paper_positions = vec![
+            position("AAPL", dec!(20), dec!(180)),
+            position("MSFT", dec!(5), dec!(90)),
+        ];
+        state.sync_positions();
+        for (symbol, last) in [("AAPL", dec!(200)), ("MSFT", dec!(100))] {
+            let id: InstrumentId = symbol.parse().unwrap();
+            for row in state.rows_mut().filter(|r| r.instrument == id) {
+                row.last = Some(Price::try_new(last).unwrap());
+            }
+        }
+        state.sync_positions();
+
+        assert_eq!(state.account(), Account::Holdings);
+        assert_eq!(figures(&state), [("AAPL", dec!(15), dec!(3000), dec!(750))]);
+        assert_eq!(state.totals().by_currency[0].value, dec!(3000));
+        let screen = crate::render_text(&state, 80, 24);
+        assert!(
+            screen.contains("Holdings") && !screen.contains("35"),
+            "{screen}"
+        );
+
+        press(&mut state, 'a');
+        assert_eq!(state.account(), Account::Paper);
+        state.sort = SortOrder::Value;
+        assert_eq!(
+            figures(&state),
+            [
+                ("AAPL", dec!(20), dec!(4000), dec!(400)),
+                ("MSFT", dec!(5), dec!(500), dec!(50)),
+            ]
+        );
+        assert_eq!(state.totals().by_currency[0].value, dec!(4500));
+        let screen = crate::render_text(&state, 80, 24);
+        assert!(
+            screen.contains("Paper │") && !screen.contains("35"),
+            "{screen}"
+        );
+
+        press(&mut state, 'a');
+        assert_eq!(figures(&state), [("AAPL", dec!(15), dec!(3000), dec!(750))]);
+
+        state.declared_positions.clear();
+        state.sync_positions();
+        press(&mut state, 'a');
+        assert_eq!(state.account(), Account::Paper);
+        assert!(state.status_line.contains("only the paper account"));
     }
 }

@@ -2,8 +2,10 @@ use super::*;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use stockwise_engine::benchmark::assess;
-use stockwise_engine::{CostModel, FillTiming, resolve_strategy_spec, run_cpcv, run_replay};
-use stockwise_types::{Money, Price, Qty, RiskLimits};
+use stockwise_engine::{
+    CostModel, DividendSet, FillTiming, resolve_strategy_spec, run_cpcv, run_replay,
+};
+use stockwise_types::{Dividend, Money, Price, Qty, RiskLimits};
 
 const DAY: i64 = 86_400_000_000_000;
 
@@ -34,6 +36,7 @@ fn wave(i: i64) -> i64 {
 /// Run a breakout strategy as the command does, without the vault.
 fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput, Run) {
     let index = self::bars("^GSPC", 400, |i| 4_000 + i);
+    let bars_of = bars[0].instrument.clone();
     let events: Vec<MarketEvent> = bars.into_iter().map(MarketEvent::Bar).collect();
     let config = ReplayConfig {
         initial_cash: Money::new(dec!(100_000), Currency::USD),
@@ -46,10 +49,22 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
         },
         allow_short: false,
         fill_timing: FillTiming::SameClose,
+        // One a month, on a day the price does not know about.
+        dividends: DividendSet {
+            counted: true,
+            dividends: (1..10)
+                .map(|i| Dividend {
+                    instrument: bars_of.clone(),
+                    ex_ns: 1_704_119_400_000_000_000 + i * 30 * DAY,
+                    amount: dec!(2),
+                })
+                .collect(),
+            missing: Vec::new(),
+        },
     };
     let spec = resolve_strategy_spec("breakout", Qty::new(dec!(1))).unwrap();
     let result = run_replay(spec.clone().build().unwrap().as_mut(), &events, &config).unwrap();
-    let assessment = assess(&result, &events, &config.cost_model, Ok(index), 20).unwrap();
+    let assessment = assess(&result, &events, &config, Ok(index), 20).unwrap();
     let output = BacktestOutput {
         symbol: symbol.into(),
         source: None,
@@ -66,6 +81,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
         cpcv: true,
         monte_carlo: None,
         fill_timing: FillTiming::SameClose,
+        dividends: true,
         size: None,
         query: BarQuery {
             symbols: Vec::new(),
@@ -105,6 +121,44 @@ fn human_output_is_rounded_compared_and_fits_the_terminal() {
     for line in before_cpcv.lines() {
         assert!(line.chars().count() <= WIDTH, "{line}");
     }
+}
+
+#[test]
+fn dividends_are_shown_in_every_format() {
+    let (output, mut run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
+    let r = &output.result;
+    // One share at a time, 2 for each ex-date it was held over.
+    assert!(!r.dividend_payments.is_empty());
+    let paid = Decimal::from(2 * r.dividend_payments.len());
+    assert_eq!(r.total_dividends, paid);
+
+    let text = human(&output, &run);
+    assert!(
+        text.contains(&format!("Dividends    : {paid}.00 received before tax")),
+        "{text}"
+    );
+    assert!(text.contains("S&P 500 without dividends"), "{text}");
+
+    let json = serde_json::to_value(&output).unwrap();
+    assert_eq!(json["dividends"]["received"], paid.to_string());
+    assert_eq!(json["dividends"]["counted"], true);
+    assert_eq!(json["index"]["includes_dividends"], false);
+    assert_eq!(json["buy_and_hold"]["includes_dividends"], true);
+
+    let table = csv(&output);
+    let mut rows = table.lines();
+    let header: Vec<&str> = rows.next().unwrap().split(',').collect();
+    let cells: Vec<&str> = rows.next().unwrap().split(',').collect();
+    let at = header
+        .iter()
+        .position(|h| *h == "dividends_received")
+        .unwrap();
+    assert_eq!(cells[at], paid.to_string());
+
+    let html = report_html::render(&output, &run).unwrap();
+    assert!(html.contains("dividends of the shares sold") && html.contains("not reinvested"));
+    run.args.dividends = false;
+    assert!(run.command().contains(" --dividends off"));
 }
 
 #[test]
@@ -258,7 +312,7 @@ async fn no_index_is_loaded_for_crypto_or_foreign_shares() {
     let feed = stockwise_venues::KeylessRouter::new().unwrap();
     for symbol in ["BTC-USD", "VWRL.L"] {
         let ids = [symbol.parse().unwrap()];
-        let got = index_bars(&feed, &vault, &ids, SegmentKind::Bars1d, &[]).await;
+        let got = index_bars(&feed, &vault, &ids, SegmentKind::Bars1d, &[], true).await;
         assert!(got.unwrap_err().contains("no index"), "{symbol}");
     }
     drop(vault);
@@ -275,6 +329,9 @@ fn exchange_files_are_named_and_repeated() {
     let source = crate::cli::bhavcopy::Source::Nse;
     output.source = Some(source.name());
     run.args.query.source = Some(source);
+    run.config.dividends = DividendSet::new(false);
+    explain_no_dividends(&mut output.assessment, source);
+    assert!(human(&output, &run).contains("Not counted: the NSE daily files have none"));
     assert_eq!(serde_json::to_value(&output).unwrap()["source"], "nse");
     assert!(human(&output, &run).contains("Prices       : NSE daily files"));
     assert!(run.command().contains("--source nse"));

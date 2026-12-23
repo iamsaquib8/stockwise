@@ -225,6 +225,13 @@ impl From<FillPrice> for FillTiming {
     }
 }
 
+/// An on or off value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Switch {
+    On,
+    Off,
+}
+
 /// 9-command CLI tree (`Tui`, `Watch`, `Statusbar`, `Vault`, `Backtest`, `Run`, `Order`, `Venue`, `Mcp`, plus `Connect`).
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
@@ -301,6 +308,9 @@ pub enum Command {
         /// Price at which orders fill: the next bar's open (default), or the close of the bar that gave the signal.
         #[arg(long, value_enum)]
         fill: Option<FillPrice>,
+        /// Pay dividends in cash on their ex-dates to the shares held, before tax. Off gives the price return alone.
+        #[arg(long, value_enum, default_value = "on")]
+        dividends: Switch,
         /// Size of each buy, instead of the strategy's own: a share of the account (`25%`) or a quantity (`10`).
         #[arg(long)]
         size: Option<String>,
@@ -793,6 +803,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             cpcv,
             monte_carlo,
             fill,
+            dividends,
             size,
             symbols,
             from,
@@ -814,6 +825,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                     cpcv: *cpcv,
                     monte_carlo: *monte_carlo,
                     fill_timing: fill.map_or_else(FillTiming::default, FillTiming::from),
+                    dividends: *dividends == Switch::On,
                     size: size.clone(),
                     query: history::BarQuery {
                         symbols: watch_list,

@@ -23,9 +23,9 @@ A bare ticker is a US listing. Use `RELIANCE.NS` or `NSE:RELIANCE` for India.
 stockwise backtest sma-cross --symbols AAPL
 ```
 
-This downloads daily bars into your local vault and replays the strategy with 100,000 of paper
-cash. The default order size is 1 share, so the return on that cash is tiny. To set the size, write
-a [strategy file](backtesting.md#strategy-files). Read the
+This downloads 5 years of daily bars into your local vault and replays the strategy with 100,000 of
+paper cash. The default size is 1 share, so the return on that cash is tiny. Add `--size 25%` to use
+a quarter of the account, and `--report aapl.html` to save a page. Read the
 [current limits](backtesting.md#current-limits) before you trust any number.
 
 ## 4. Paper-trade

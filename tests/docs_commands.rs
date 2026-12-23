@@ -1,4 +1,4 @@
-//! Every `stockwise <subcommand>` written in the docs must exist in the binary.
+//! Every `stockwise <subcommand>` and long flag written in the docs must exist in the binary.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -72,6 +72,57 @@ fn unknown_commands(text: &str, top: &BTreeSet<String>) -> Vec<String> {
     bad
 }
 
+/// Flags the docs describe before the binary has them.
+// Remove once the `run` on finished bars and official NSE/BSE price changes are merged.
+/// Long flags that `stockwise <command> --help` lists as options.
+fn flags(command: &[&str]) -> BTreeSet<String> {
+    let out = Command::new(env!("CARGO_BIN_EXE_stockwise"))
+        .args(command)
+        .arg("--help")
+        .env_remove("CLICOLOR_FORCE")
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("run stockwise --help");
+    String::from_utf8(out.stdout)
+        .expect("help is UTF-8")
+        .lines()
+        // Descriptions mention other flags, so only lines that define one count.
+        .filter(|l| l.trim_start().starts_with('-'))
+        .filter_map(|l| l.split_whitespace().find(|t| t.starts_with("--")))
+        .map(String::from)
+        .collect()
+}
+
+fn unknown_flags(text: &str, top: &BTreeSet<String>) -> Vec<String> {
+    let mut cache = std::collections::BTreeMap::new();
+    let mut bad = Vec::new();
+    for snippet in code(text) {
+        let snippet = snippet.split('#').next().unwrap_or_default();
+        let mut tokens = snippet
+            .split_whitespace()
+            .skip_while(|t| t.rsplit('/').next() != Some("stockwise"))
+            .skip(1)
+            .peekable();
+        let Some(first) = tokens.next().filter(|t| top.contains(*t)) else {
+            continue;
+        };
+        let mut command = vec![first];
+        if GROUPS.contains(&first) {
+            command.extend(tokens.next_if(|t| word(t)));
+        }
+        let name = command.join(" ");
+        let known = cache.entry(name.clone()).or_insert_with(|| flags(&command));
+        for token in tokens.take_while(|t| !["|", ";", "&&"].contains(t)) {
+            let flag = token.trim_start_matches('[').trim_end_matches([']', ',']);
+            let flag = flag.split('=').next().unwrap_or_default();
+            if flag.starts_with("--") && flag.len() > 2 && !known.contains(flag) {
+                bad.push(format!("stockwise {name} {flag}"));
+            }
+        }
+    }
+    bad
+}
+
 fn pages(root: &Path) -> Vec<PathBuf> {
     let mut pages: Vec<PathBuf> = ["README.md", "CONTRIBUTING.md", "AGENTS.md", "site/index.md"]
         .iter()
@@ -94,6 +145,11 @@ fn docs_name_only_real_commands() {
         ["stockwise quote", "stockwise order amend"]
     );
 
+    assert_eq!(
+        unknown_flags("`stockwise vault pull X --from D --symbol Y`", &top),
+        ["stockwise vault pull --symbol"]
+    );
+
     let mut bad = Vec::new();
     // The published package leaves most pages out.
     for page in pages(Path::new(env!("CARGO_MANIFEST_DIR"))) {
@@ -103,8 +159,13 @@ fn docs_name_only_real_commands() {
         bad.extend(
             unknown_commands(&text, &top)
                 .into_iter()
+                .chain(unknown_flags(&text, &top))
                 .map(|c| format!("{}: {c}", page.display())),
         );
     }
-    assert!(bad.is_empty(), "unknown commands:\n{}", bad.join("\n"));
+    assert!(
+        bad.is_empty(),
+        "unknown commands or flags:\n{}",
+        bad.join("\n")
+    );
 }

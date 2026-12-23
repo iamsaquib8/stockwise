@@ -6,6 +6,7 @@ use stockwise_engine::{
     FillTiming, ReplayConfig, SmaCrossStrategy, StrategyContext, TrailingStopStrategy, run_replay,
 };
 use stockwise_types::{OrderType, SessionState, TimeInForce};
+use stockwise_venues::ReconnectPolicy;
 
 const AAPL: &str = "AAPL";
 const RELIANCE: &str = "RELIANCE.NS";
@@ -234,6 +235,7 @@ fn backtest(mut strategy: Box<dyn Strategy>, bars: &[Bar]) -> Vec<Trade> {
         risk_limits: limits(),
         allow_short: false,
         fill_timing: FillTiming::NextOpen,
+        dividends: Default::default(),
     };
     let events: Vec<_> = bars.iter().cloned().map(MarketEvent::Bar).collect();
     let result = run_replay(strategy.as_mut(), &events, &cfg).unwrap();
@@ -263,6 +265,20 @@ impl Db {
 impl Drop for Db {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// No quote stream. The real one would look up its host again every 30 simulated seconds, and
+/// the paused clock stands still for each of those real lookups.
+fn offline() -> LiveConfig {
+    let nowhere = || "ws://127.0.0.1:1".to_string();
+    LiveConfig {
+        yahoo_url: nowhere(),
+        binance_url: nowhere(),
+        coinbase_url: nowhere(),
+        // One failed attempt per session is enough.
+        reconnect: ReconnectPolicy::new(86_400_000, 86_400_000, None),
+        ..LiveConfig::default()
     }
 }
 
@@ -313,12 +329,15 @@ impl Session1 {
             kind: self.kind,
             limits: limits(),
             fallback: Currency::USD,
-            // Not in step with the loop, so that a quote can be what wakes it.
-            poll_interval: Duration::from_secs(if self.kind == SegmentKind::Bars1d {
-                29
-            } else {
-                1
-            }),
+            live: LiveConfig {
+                // Not in step with the loop, so that a quote can be what wakes it.
+                poll_interval: Duration::from_secs(if self.kind == SegmentKind::Bars1d {
+                    29
+                } else {
+                    1
+                }),
+                ..offline()
+            },
             started_ns: from_ns,
             basket: self.basket,
         };
@@ -377,6 +396,7 @@ async fn daily_bars_trade_as_in_the_backtest() {
         let decided = said.iter().filter(|s| s.contains(" close ")).count();
         assert_eq!(decided, 25, "{said:#?}");
         assert!(said.iter().any(|s| s.ends_with(": no signal")));
+        assert!(!said.iter().any(|s| s.contains("no closing price")));
         assert!(
             said.iter()
                 .any(|s| s.contains("BUY 3 at market, waits for the next price"))
@@ -483,6 +503,40 @@ async fn a_late_bar_fills_at_a_later_price_never_at_one_already_gone() {
     assert_eq!(
         Some(fills[0].fill_price),
         costs.try_fill_price(Side::Buy, base)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_day_without_a_close_is_reported_and_never_traded() {
+    let bars = us_days(25);
+    let want = backtest(sma(), &bars);
+    let fill_bar = bars.iter().position(|b| b.open_ts_ns == want[0].0).unwrap();
+    let unknown = &bars[fill_bar - 1];
+    let day = bar_time(SegmentKind::Bars1d, unknown.open_ts_ns);
+    let mut session = Session1::daily(&bars);
+    session.late = Some((unknown.open_ts_ns, 365 * DAY_NS));
+    let db = Db::new("no-close");
+    let to = after(&bars, fill_bar);
+    let said = session.run(&db, sma(), after(&bars, 4), to).await;
+    let notes: Vec<_> = said
+        .iter()
+        .filter(|s| s.contains(&format!("no closing price for AUTO:AAPL on {day}")))
+        .collect();
+    // Once while it is awaited, however often it is asked for, and once when it is passed over.
+    assert_eq!(notes.len(), 2, "{said:#?}");
+    assert!(notes[0].contains("decides nothing"), "{notes:?}");
+    assert!(notes[1].contains("goes on without that day"), "{notes:?}");
+    assert!(!said.iter().any(|s| s.starts_with(&day)), "{said:#?}");
+    // Nothing was bought on the session after it.
+    assert!(db.fills().is_empty(), "{said:#?}");
+
+    // A start with the hole in its history says so too.
+    session.bars.retain(|b| b.open_ts_ns != unknown.open_ts_ns);
+    let db = Db::new("no-close-start");
+    let said = session.run(&db, sma(), to, to + HOUR_NS).await;
+    assert!(
+        said[1].contains(&day) && said[1].contains("goes on without that day"),
+        "{said:#?}"
     );
 }
 

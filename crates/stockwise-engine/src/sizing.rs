@@ -67,7 +67,7 @@ pub(crate) fn parse_pct(field: &str, raw: &str) -> Result<Decimal, String> {
 }
 
 /// Same test as [`crate::CostModel::for_instrument`] uses to tell crypto pairs from shares.
-fn is_crypto(instrument: &InstrumentId) -> bool {
+pub(crate) fn is_crypto(instrument: &InstrumentId) -> bool {
     let symbol = instrument.symbol();
     matches!(instrument.venue(), "BINANCE" | "COINBASE")
         || symbol.ends_with("USDT")
@@ -300,6 +300,7 @@ mod tests {
             risk_limits: limits(dec!(100)),
             allow_short: false,
             fill_timing: FillTiming::NextOpen,
+            dividends: Default::default(),
         }
     }
 

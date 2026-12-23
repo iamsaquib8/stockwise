@@ -1,6 +1,7 @@
 //! Deterministic historical `ReplayBackplane` running the exact [`Strategy`] contract.
 
 use crate::costs::CostModel;
+use crate::dividends::{self, DividendPayment, DividendSet, closed_results};
 use crate::error::EngineError;
 use crate::ledger::PortfolioLedger;
 use crate::session::step;
@@ -30,6 +31,9 @@ pub struct ReplayConfig {
     /// When orders decided on a finished bar fill.
     #[serde(default)]
     pub fill_timing: FillTiming,
+    /// Dividends to pay on the positions held over their ex-dates.
+    #[serde(default)]
+    pub dividends: DividendSet,
 }
 
 /// Complete deterministic result of a historical replay run.
@@ -76,9 +80,15 @@ pub struct ReplayResult {
     /// How often each rule refused one. The counts add up to `rejected_orders`.
     #[serde(default)]
     pub reject_reasons: BTreeMap<String, usize>,
+    /// Dividends booked, in order. They are part of the equity and of the trades' results.
+    #[serde(default)]
+    pub dividend_payments: Vec<DividendPayment>,
+    /// Cash from dividends, less what short positions paid.
+    #[serde(default)]
+    pub total_dividends: Decimal,
 }
 
-/// Closed trades, worked out from the fills.
+/// Closed trades, worked out from the fills and dividends.
 #[derive(Default)]
 struct TradeStats {
     trades: usize,
@@ -88,19 +98,19 @@ struct TradeStats {
     total_fees: Decimal,
 }
 
-fn trade_stats(fills: &[Fill], currency: Currency) -> Result<TradeStats, EngineError> {
+fn trade_stats(
+    fills: &[Fill],
+    payments: &[DividendPayment],
+    currency: Currency,
+) -> Result<TradeStats, EngineError> {
     let mut stats = TradeStats::default();
-    let mut book = PortfolioLedger::new();
-    for fill in fills {
-        let held = book
-            .position(&fill.instrument)
-            .map_or(Decimal::ZERO, |p| p.net_qty());
-        let realized = book.apply_fill(fill, currency, Decimal::ONE)?;
+    let results = closed_results(fills, payments, currency)?;
+    for (fill, realized) in fills.iter().zip(results) {
         stats.total_fees = stats
             .total_fees
             .checked_add(fill.fee.amount)
             .ok_or(EngineError::Overflow("total fees"))?;
-        if held * fill.side.sign() < Decimal::ZERO {
+        if let Some(realized) = realized {
             stats.trades += 1;
             if realized > Decimal::ZERO {
                 stats.winning_trades += 1;
@@ -134,7 +144,8 @@ pub fn run_replay(
         },
         cfg.fill_timing,
         cfg.allow_short,
-    )?;
+    )?
+    .with_dividends(cfg.dividends.payable());
 
     let clock = SimulatedClock::new(events.iter().map(MarketEvent::ts_ns).min().unwrap_or(0));
     let mut queue = ReplayQueue::new();
@@ -154,6 +165,8 @@ pub fn run_replay(
 
     let open_orders = broker.open_orders();
     let reject_reasons = broker.rejections().clone();
+    let dividend_payments = broker.dividend_payments().to_vec();
+    let total_dividends = dividends::total(&dividend_payments)?;
     let fills = broker.ledger.fills;
     let TradeStats {
         trades,
@@ -161,7 +174,7 @@ pub fn run_replay(
         gross_profit,
         gross_loss,
         total_fees,
-    } = trade_stats(&fills, currency)?;
+    } = trade_stats(&fills, &dividend_payments, currency)?;
 
     let final_equity = equity_curve
         .last()
@@ -211,6 +224,8 @@ pub fn run_replay(
         open_orders,
         rejected_orders: reject_reasons.values().sum(),
         reject_reasons,
+        dividend_payments,
+        total_dividends,
     })
 }
 
@@ -410,6 +425,7 @@ mod tests {
             },
             allow_short,
             fill_timing: FillTiming::default(),
+            dividends: Default::default(),
         }
     }
 

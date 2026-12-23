@@ -2,7 +2,7 @@ use super::*;
 use async_trait::async_trait;
 use stockwise_types::{Bar, MarketEvent, Tick};
 use stockwise_venues::VenueError;
-use stockwise_venues::waiting::{fetch_marks, strategy_order_id};
+use stockwise_venues::waiting::{Quotes, fetch_marks, strategy_order_id};
 
 const MINUTE_NS: i64 = 60 * 1_000_000_000;
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
@@ -230,17 +230,19 @@ async fn a_holding_the_feeds_cannot_price_is_marked_at_cost() {
         )
         .unwrap();
     let held = paper.positions().unwrap();
-    let mut marks = BTreeMap::new();
+    let mut quotes = Quotes::default();
     fetch_marks(
         &Feed::default(),
         &held,
         Currency::USD,
-        &mut marks,
+        DAY0,
+        &mut quotes,
         &mut Vec::new(),
     )
     .await
     .unwrap();
-    assert_eq!(marks[&id], held[0].lots[0].unit_cost);
+    assert_eq!(quotes.prices[&id], held[0].lots[0].unit_cost);
+    assert!(quotes.dates.is_empty());
 }
 
 #[test]

@@ -14,14 +14,15 @@ use async_trait::async_trait;
 use std::io::{IsTerminal, Read};
 use std::time::Duration;
 use stockwise_engine::{
-    CostModel, DEFAULT_ORDER_QTY, EngineError, LiveOrderRouter, ReplayConfig, StrategyKind,
-    benchmark::assess, monte_carlo_bootstrap, resolve_strategy_spec, run_cpcv, run_replay,
-    run_walk_forward,
+    CostModel, DEFAULT_ORDER_QTY, DividendSet, EngineError, LiveOrderRouter, ReplayConfig,
+    StrategyKind, benchmark::assess, benchmark::is_crypto, monte_carlo_bootstrap,
+    resolve_strategy_spec, run_cpcv, run_replay, run_walk_forward,
 };
 use stockwise_types::{
     ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, Position, Qty,
 };
 use stockwise_vault::{SegmentKind, SegmentMeta, Vault, VerifyResult};
+use stockwise_venues::history::saved_dividends;
 use stockwise_venues::{
     ExecutionVenue, KeylessRouter, MarketFeed, OsKeyring, SecretBackend, build_venue_catalog,
     ensure_supported, open_execution_venue, venue_account_key,
@@ -374,6 +375,9 @@ pub async fn run_backtest(
     let router = KeylessRouter::new()?;
     let mut events = Vec::new();
     let mut total_bars = 0usize;
+    // Yahoo's dividends are in the units of Yahoo's prices, so they do not fit exchange files.
+    let mut dividends =
+        DividendSet::new(args.dividends && query.source.is_none() && !is_crypto(&base_cost_model));
     for id in &ids {
         let bars =
             history::load_from(query.source, &router, &vault, id, kind, from_ns, to_ns).await?;
@@ -381,6 +385,10 @@ pub async fn run_backtest(
             bail!("insufficient bars for backtest on {id}: got {}", bars.len());
         }
         total_bars += bars.len();
+        if dividends.counted {
+            let (known, complete) = saved_dividends(&vault, id, kind, &bars)?;
+            dividends.add(id, known, complete);
+        }
         events.extend(bars.into_iter().map(MarketEvent::Bar));
     }
     // Merge all requested symbol streams deterministically by (open_ts_ns, instrument).
@@ -391,6 +399,7 @@ pub async fn run_backtest(
         risk_limits: cfg.risk,
         allow_short: false,
         fill_timing: args.fill_timing,
+        dividends,
     };
     // Read a strategy file once, so every part of the report describes the same settings.
     let mut spec = resolve_strategy_spec(strategy_spec, Qty::new(DEFAULT_ORDER_QTY))
@@ -461,14 +470,19 @@ pub async fn run_backtest(
         None
     };
 
-    let index = report::index_bars(&router, &vault, &ids, kind, &events).await;
-    let assessment = assess(
-        &result,
+    let index = report::index_bars(
+        &router,
+        &vault,
+        &ids,
+        kind,
         &events,
-        &replay_cfg.cost_model,
-        index,
-        spec.warmup_bars(),
-    )?;
+        replay_cfg.dividends.is_total_return(),
+    )
+    .await;
+    let mut assessment = assess(&result, &events, &replay_cfg, index, spec.warmup_bars())?;
+    if let Some(source) = query.source {
+        report::explain_no_dividends(&mut assessment, source);
+    }
     let symbols: Vec<String> = ids.iter().map(ToString::to_string).collect();
     let output = BacktestOutput {
         symbol: symbols.join(","),
@@ -611,13 +625,17 @@ fn desk_state(cfg: &WorkspaceConfig, symbols: &[String]) -> Result<stockwise_tui
         .map(|p| p.instrument.clone())
         .filter(|id| groups.iter().all(|g| !g.symbols.contains(id)))
         .collect();
+    let mut holdings_group = None;
     if !unlisted.is_empty() {
+        holdings_group = Some(groups.len());
         groups.push(group("holdings", unlisted));
     }
 
     let mut state = stockwise_tui::DeskState::new(groups, cfg.currency, cfg.refresh_ms);
     state.kill_switch_armed = cfg.risk.kill_switch_armed;
+    state.risk_limits = Some(cfg.risk);
     state.declared_positions = declared;
+    state.holdings_group = holdings_group;
     Ok(state)
 }
 

@@ -30,21 +30,16 @@ any program on your machine can call it.
 
 ## Tools
 
-There are 15 tools.
+There are 15 tools, grouped here by what they change.
 
-| Tool | What it does |
+| What it does | Tools |
 |---|---|
-| `get_quote` | Latest price |
-| `get_bars` | OHLCV bars |
-| `get_orderbook` | Order book levels |
-| `list_venues` | Venues and whether credentials are stored (never the values) |
-| `vault_list`, `vault_verify`, `vault_export` | Read the local vault |
-| `vault_pull` | Download bars into the vault |
-| `list_strategies` | Built-in strategies and the file format |
-| `run_backtest` | Backtest on bars already in the vault |
-| `get_paper_positions`, `get_paper_fills` | Read the paper account |
-| `preview_order` | Risk check and costs without trading |
-| `place_paper_order`, `cancel_paper_order` | Change the paper account |
+| Only reads | `get_quote`, `get_bars`, `get_orderbook`, `list_venues`, `vault_list`, `vault_verify`, `vault_export`, `list_strategies`, `get_paper_fills`, `preview_order` |
+| Changes saved price history | `vault_pull`, `run_backtest` |
+| Changes the paper account | `get_paper_positions` (fills waiting orders first), `cancel_paper_order` |
+| Places a paper order | `place_paper_order` |
+
+There is no live order tool. `run_backtest` takes one symbol at a time.
 
 ## Resources
 
