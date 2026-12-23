@@ -7,8 +7,8 @@ use std::path::Path;
 use stockwise_bus::EventEnvelope;
 use stockwise_engine::{
     CostModel, FillTiming, PaperBackplane, PaperBroker, ReplayConfig, ReplayResult, SizeRule,
-    SizedStrategy, Strategy, StrategyContext, TomlStrategySpec, resolve_strategy_spec, run_replay,
-    session::Broker,
+    SizedStrategy, Strategy, StrategyContext, TomlStrategySpec, period_count,
+    resolve_strategy_spec, run_replay, run_walk_forward, session::Broker, split_warmup,
 };
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price,
@@ -329,5 +329,86 @@ fn paper_buys_need_cash_in_the_currency_of_the_share() {
             }
             other => panic!("{symbol} x {qty}: {other:?}"),
         }
+    }
+}
+
+fn above_average(days: usize) -> TomlStrategySpec {
+    let toml = format!(
+        "name = \"above\"\nkind = \"rules\"\nsize = \"20%\"\nentry = [\"close > sma({days})\"]\n\
+         exit = [\"close < sma({days})\"]\n"
+    );
+    toml::from_str(&toml).unwrap()
+}
+
+/// Prices that rise by one a day, so every close is above its average.
+fn rising(symbol: &str, days: i64) -> Vec<MarketEvent> {
+    bars(
+        symbol,
+        &(0..days).map(|d| (1000 + d, 1000 + d)).collect::<Vec<_>>(),
+    )
+}
+
+#[test]
+fn indicators_are_ready_on_the_first_day_asked_for() {
+    let spec = above_average(200);
+    let cfg = config(CostModel::none());
+    let (earlier, tested) = split_warmup(rising("NSE:A", 260), Some(230 * DAY_NS), 200);
+    assert_eq!((earlier.len(), tested.len()), (230, 30));
+    let mut ready = spec.build_warm(&earlier, cfg.initial_cash).unwrap();
+    let warm = run_replay(ready.as_mut(), &tested, &cfg).unwrap();
+    assert_eq!(warm.fills[0].ts_ns, 231 * DAY_NS);
+    assert_eq!(warm.equity_curve[0].1, cfg.initial_cash.amount);
+    let cold = run_replay(spec.build().unwrap().as_mut(), &tested, &cfg).unwrap();
+    assert!(cold.fills.is_empty());
+}
+
+#[test]
+fn without_a_start_the_first_bars_warm_up() {
+    let (earlier, tested) = split_warmup(rising("NSE:A", 100), None, 30);
+    assert_eq!((earlier.len(), tested.len()), (30, 70));
+    // Too little history: test what there is instead of nothing.
+    let (earlier, tested) = split_warmup(rising("NSE:A", 100), None, 98);
+    assert_eq!((earlier.len(), tested.len()), (0, 100));
+}
+
+#[test]
+fn a_basket_still_buys_on_its_first_day() {
+    let toml =
+        "name = \"b\"\nkind = \"rebalance\"\nevery = \"year\"\nhold_if = [\"close > sma(20)\"]\n";
+    let ids = ["NSE:A", "NSE:B"];
+    let spec: TomlStrategySpec = toml::from_str(toml).unwrap();
+    let spec = spec.with_symbols(&ids.map(|s| s.parse().unwrap()));
+    let cfg = config(CostModel::none());
+    let events = in_order(ids.iter().flat_map(|s| rising(s, 60)).collect());
+    let (earlier, tested) = split_warmup(events, Some(40 * DAY_NS), 20);
+    let mut basket = spec.build_warm(&earlier, cfg.initial_cash).unwrap();
+    let r = run_replay(basket.as_mut(), &tested, &cfg).unwrap();
+    assert_eq!(r.fills.len(), 2);
+    assert!(r.fills.iter().all(|f| f.ts_ns <= 42 * DAY_NS));
+}
+
+#[test]
+fn every_walk_forward_fold_starts_ready_and_on_a_new_day() {
+    let spec = above_average(50);
+    let cfg = config(CostModel::none());
+    let events = in_order(
+        ["NSE:A", "NSE:B", "NSE:C"]
+            .iter()
+            .flat_map(|s| rising(s, 200))
+            .collect(),
+    );
+    let (earlier, tested) = split_warmup(events.clone(), None, 50);
+    assert_eq!(period_count(&tested), 150);
+    let make = |before: &[MarketEvent]| spec.build_warm(before, cfg.initial_cash);
+    let report = run_walk_forward(&events, earlier.len(), 70, 25, 25, &cfg, make).unwrap();
+    assert_eq!(report.folds.len(), 3);
+    for fold in &report.folds {
+        assert_ne!(
+            tested[fold.train.end - 1].ts_ns(),
+            tested[fold.test.start].ts_ns()
+        );
+        assert_eq!(fold.test.len(), 25 * 3);
+        assert_eq!(fold.out_of_sample.fills.len(), 3);
+        assert_eq!(fold.in_sample.fills.len(), 3);
     }
 }

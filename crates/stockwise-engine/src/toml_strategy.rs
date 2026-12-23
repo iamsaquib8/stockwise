@@ -4,6 +4,7 @@ use crate::error::EngineError;
 use crate::exits::{AtrStop, TrailingStopStrategy};
 use crate::rebalance::{self, Every, RebalanceStrategy, Weights};
 use crate::rules::{self, RuleCondition, RuleText, RulesStrategy};
+use crate::session::warm_up;
 use crate::sizing::{DEFAULT_ORDER_QTY, SizeRule, SizedStrategy, parse_pct};
 use crate::strategies::{BreakoutStrategy, RsiReversionStrategy, SmaCrossStrategy};
 use crate::strategy::Strategy;
@@ -11,7 +12,7 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use std::path::Path;
 use std::str::FromStr;
-use stockwise_types::{InstrumentId, Qty, RiskLimits};
+use stockwise_types::{InstrumentId, MarketEvent, Money, Qty, RiskLimits};
 
 /// Supported built-in declarative strategy kinds for TOML v2 files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -446,6 +447,18 @@ impl TomlStrategySpec {
             StrategyKind::Rebalance => rebalance::neighbours(self).into_iter().for_each(push),
         }
         out
+    }
+
+    /// [`Self::build`], then show the strategy the `earlier` bars so that its indicators are ready.
+    pub fn build_warm(
+        &self,
+        earlier: &[MarketEvent],
+        cash: Money,
+    ) -> Result<Box<dyn Strategy>, EngineError> {
+        let mut strategy = self.clone().build()?;
+        let cash = (self.kind != StrategyKind::Rebalance).then_some(cash);
+        warm_up(strategy.as_mut(), earlier, cash)?;
+        Ok(strategy)
     }
 
     /// Validate and instantiate this declarative spec as a boxed [`Strategy`].

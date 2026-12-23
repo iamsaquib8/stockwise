@@ -13,7 +13,7 @@ use stockwise_venues::history::{self, Note, Reporter, start_of};
 use stockwise_venues::{KeylessRouter, MarketFeed, VenueError};
 
 pub use history::Synced;
-pub(crate) use history::{DAY_NS, day_of, missing, now_ns};
+pub(crate) use history::{DAY_NS, day_of, missing, now_ns, warmup_lead_ns};
 
 /// Which bars a command asked for, as typed.
 #[derive(Debug, Clone)]

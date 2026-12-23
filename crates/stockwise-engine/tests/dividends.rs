@@ -274,8 +274,8 @@ fn folds_pay_only_what_they_held_themselves() {
     let events = daily("KO", &[dec!(100); 12]);
     // Ex-dates: inside the first training part, on its last bar, on the first bar of its test.
     let cfg = cfg([2, 5, 6].map(|d| on_day("KO", d, dec!(1))).to_vec());
-    let report = run_walk_forward(&events, 6, 3, 3, &cfg, |_| {
-        Box::new(Script(vec![(0, "KO", Side::Buy, 10)], 0))
+    let report = run_walk_forward(&events, 0, 6, 3, 3, &cfg, |_| {
+        Ok(Box::new(Script(vec![(0, "KO", Side::Buy, 10)], 0)))
     })
     .unwrap();
     let paid: Vec<_> = report

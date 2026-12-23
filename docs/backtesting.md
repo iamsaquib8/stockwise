@@ -127,6 +127,9 @@ basket needs at least four symbols.
 - Saved bars come from the [vault](data.md) and are refreshed first. Offline, the saved ones are used.
 - A first download takes the last 5 years of daily bars (7 days of minute bars). `--from` and
   `--to` choose the range, and `--resolution 1m` uses minute bars.
+- Averages and other indicators are ready on the first day: earlier bars are loaded and shown to the
+  strategy without trading. Without `--from`, the first saved bars do this and the test starts after
+  them. A crossover still waits for the next cross. If there is too little history, a note says so.
 - An order decided on a bar fills at the next bar's open. `--fill close` fills at the signal bar's
   close, which gives the numbers of earlier versions.
 - Backtest and paper trading share one fill model.
@@ -173,8 +176,6 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **The daily loss limit starts again at midnight UTC**, not when the exchange opens. It counts only
   [today's loss](methodology.md#todays-loss), dividends included. Paper trading counts the loss since
   purchase where it does not know a day's starting price, so it can refuse an order that a backtest fills.
-- **Averages start cold.** With `--from`, and in each `--walkforward` fold, a long average has no
-  earlier bars, so the first signals are missing. Start earlier than the period you care about.
 - **The largest fall can be too large with several symbols**, because it is measured after each
   symbol's bar and not once a day.
 - **Some Yahoo bars for Indian shares are on days without trading**, and orders can fill on them.

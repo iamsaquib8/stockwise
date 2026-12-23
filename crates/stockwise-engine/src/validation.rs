@@ -2,6 +2,7 @@
 //! and deterministic bootstrap Monte Carlo stress testing.
 
 use crate::error::EngineError;
+use crate::fill::first_price_ts_ns;
 use crate::replay::{
     ReplayConfig, ReplayResult, TRADING_DAYS_PER_YEAR, return_moments, run_replay,
 };
@@ -9,8 +10,9 @@ use crate::stats::deflated_sharpe;
 use crate::strategy::Strategy;
 use crate::toml_strategy::TomlStrategySpec;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::ops::Range;
-use stockwise_types::MarketEvent;
+use stockwise_types::{InstrumentId, MarketEvent};
 
 /// Maximum number of CPCV splits evaluated in a single call to bound combinatorial runtime.
 pub const MAX_CPCV_SPLITS: usize = 1_000;
@@ -20,6 +22,9 @@ const CPCV_GROUPS: usize = 8;
 
 /// Fewest periods per group for [`run_cpcv`]; shorter groups give meaningless Sharpe ratios.
 const MIN_CPCV_GROUP_PERIODS: usize = 10;
+
+/// Fewer days than this are not worth a test of their own.
+const MIN_TESTED_PERIODS: usize = 5;
 
 /// Single rolling train/test index split for walk-forward evaluation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,9 +97,55 @@ pub fn walk_forward_splits(
     splits
 }
 
-/// Execute walk-forward validation across `events`, instantiating a fresh strategy per window.
+/// Divide sorted `events` into those that only warm a strategy up and those that are tested.
+///
+/// The test starts at the first price from `from_ns` on. Without it, the first `warmup` bars of the
+/// symbol that has them soonest warm the strategy up, unless hardly anything would be left to test.
+#[must_use]
+pub fn split_warmup(
+    mut events: Vec<MarketEvent>,
+    from_ns: Option<i64>,
+    warmup: usize,
+) -> (Vec<MarketEvent>, Vec<MarketEvent>) {
+    let start = from_ns.or_else(|| {
+        let mut seen: BTreeMap<&InstrumentId, usize> = BTreeMap::new();
+        let first_ready = events.iter().position(|event| {
+            let bars = seen.entry(event.instrument()).or_default();
+            *bars += 1;
+            *bars > warmup
+        })?;
+        let left = period_starts(&events[first_ready..]).len();
+        (left >= MIN_TESTED_PERIODS).then(|| first_price_ts_ns(&events[first_ready]))
+    });
+    let Some(start) = start else {
+        return (Vec::new(), events);
+    };
+    let first = events.partition_point(|event| first_price_ts_ns(event) < start);
+    let tested = events.split_off(first);
+    (events, tested)
+}
+
+/// Where each new timestamp begins. The bars of one day share one.
+fn period_starts(events: &[MarketEvent]) -> Vec<usize> {
+    (0..events.len())
+        .filter(|&i| i == 0 || events[i].ts_ns() != events[i - 1].ts_ns())
+        .collect()
+}
+
+/// How many timestamps `events` have: days for daily bars, whatever the number of symbols.
+#[must_use]
+pub fn period_count(events: &[MarketEvent]) -> usize {
+    period_starts(events).len()
+}
+
+/// Execute walk-forward validation across `events` after the first `warmup_events`.
+///
+/// Lengths count timestamps, so the bars of one day stay together. `make_strategy` gets all events
+/// before a window and returns a strategy that is ready to trade on its first day. The ranges in the
+/// report count the tested events only.
 pub fn run_walk_forward<F>(
     events: &[MarketEvent],
+    warmup_events: usize,
     train_len: usize,
     test_len: usize,
     step: usize,
@@ -102,9 +153,13 @@ pub fn run_walk_forward<F>(
     mut make_strategy: F,
 ) -> Result<WalkForwardReport, EngineError>
 where
-    F: FnMut(usize) -> Box<dyn Strategy>,
+    F: FnMut(&[MarketEvent]) -> Result<Box<dyn Strategy>, EngineError>,
 {
-    let splits = walk_forward_splits(events.len(), train_len, test_len, step);
+    let tested = &events[warmup_events..];
+    let mut starts = period_starts(tested);
+    let splits = walk_forward_splits(starts.len(), train_len, test_len, step);
+    starts.push(tested.len());
+    let in_events = |r: Range<usize>| starts[r.start]..starts[r.end];
     let mut folds = Vec::with_capacity(splits.len());
     let mut is_returns = Vec::with_capacity(splits.len());
     let mut oos_returns = Vec::with_capacity(splits.len());
@@ -112,10 +167,16 @@ where
     let mut oos_sharpes = Vec::new();
 
     for (idx, split) in splits.into_iter().enumerate() {
-        let mut is_strat = make_strategy(idx);
-        let in_sample = run_replay(is_strat.as_mut(), &events[split.train.clone()], cfg)?;
-        let mut oos_strat = make_strategy(idx);
-        let out_of_sample = run_replay(oos_strat.as_mut(), &events[split.test.clone()], cfg)?;
+        let split = SplitRange {
+            train: in_events(split.train),
+            test: in_events(split.test),
+        };
+        let mut replay = |window: &Range<usize>| {
+            let mut strategy = make_strategy(&events[..warmup_events + window.start])?;
+            run_replay(strategy.as_mut(), &tested[window.clone()], cfg)
+        };
+        let in_sample = replay(&split.train)?;
+        let out_of_sample = replay(&split.test)?;
 
         is_returns.push(in_sample.total_return_pct);
         oos_returns.push(out_of_sample.total_return_pct);
@@ -666,8 +727,9 @@ mod tests {
             fill_timing: crate::sim::FillTiming::default(),
             dividends: Default::default(),
         };
-        let report = run_walk_forward(&events, 10, 5, 5, &cfg, |_| {
-            Box::new(SmaCrossStrategy::new("wf-sma", 2, 4, Qty::new(dec!(5))))
+        let report = run_walk_forward(&events, 0, 10, 5, 5, &cfg, |_| {
+            let strategy = SmaCrossStrategy::new("wf-sma", 2, 4, Qty::new(dec!(5)));
+            Ok(Box::new(strategy))
         })
         .unwrap();
         assert_eq!(report.folds.len(), 3);

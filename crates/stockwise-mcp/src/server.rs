@@ -29,7 +29,7 @@ use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{
     CostModel, DividendSet, PaperBackplane, ReplayConfig,
     benchmark::{assess, covers_window, is_crypto, market_index, total_return_index},
-    monte_carlo_bootstrap, resolve_strategy, resolve_strategy_spec, run_replay, run_walk_forward,
+    monte_carlo_bootstrap, resolve_strategy_spec, run_replay, run_walk_forward, split_warmup,
 };
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, Price, Qty, RiskLimits, Side,
@@ -1050,7 +1050,13 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
     let vault = Vault::open(&ctx.vault_dir).map_err(|e| format!("failed to open vault: {e}"))?;
     let range = date_args(args)?;
     let notes = Notes::default();
-    let bars = backtest_bars(ctx, &vault, &instrument, kind, range, &notes).await?;
+    let spec = resolve_strategy_spec(strategy_spec, order_qty)
+        .map_err(|e| format!("failed to resolve strategy `{strategy_spec}`: {e}"))?;
+    // Earlier bars get the indicators ready, so that the first day asked for can already trade.
+    let warmup = spec.warmup_bars();
+    let lead_ns = history::warmup_lead_ns(warmup, kind);
+    let load_range = (range.0.map(|from| from.saturating_sub(lead_ns)), range.1);
+    let bars = backtest_bars(ctx, &vault, &instrument, kind, load_range, &notes).await?;
     if bars.is_empty() {
         return Err(format!(
             "no `{}` bars found in vault for {instrument}; run `vault_pull` first",
@@ -1065,9 +1071,11 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
             .map_err(|e| format!("failed to read the dividends of {instrument}: {e:#}"))?;
         dividends.add(&instrument, known, complete);
     }
-    let events: Vec<MarketEvent> = bars.into_iter().map(MarketEvent::Bar).collect();
-    let mut strategy = resolve_strategy(strategy_spec, order_qty)
-        .map_err(|e| format!("failed to resolve strategy `{strategy_spec}`: {e}"))?;
+    let all_events: Vec<MarketEvent> = bars.into_iter().map(MarketEvent::Bar).collect();
+    let (earlier, events) = split_warmup(all_events.clone(), range.0, warmup);
+    if events.is_empty() {
+        return Err(format!("no bars of {instrument} in the asked dates"));
+    }
     let currency = instrument.infer_currency(ctx.default_currency);
     let cfg = ReplayConfig {
         initial_cash: Money::new(initial_cash, currency),
@@ -1078,6 +1086,9 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
         dividends,
     };
 
+    let mut strategy = spec
+        .build_warm(&earlier, cfg.initial_cash)
+        .map_err(|e| format!("failed to resolve strategy `{strategy_spec}`: {e}"))?;
     let result =
         run_replay(strategy.as_mut(), &events, &cfg).map_err(|e| format!("replay failed: {e}"))?;
 
@@ -1086,10 +1097,9 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
             let train_len = events.len() / 2;
             let test_len = (events.len() / 4).max(2);
             let step = test_len;
-            match run_walk_forward(&events, train_len, test_len, step, &cfg, |_| {
-                resolve_strategy(strategy_spec, order_qty)
-                    .expect("strategy spec already validated above")
-            }) {
+            let warm = |before: &[MarketEvent]| spec.build_warm(before, cfg.initial_cash);
+            let first = earlier.len();
+            match run_walk_forward(&all_events, first, train_len, test_len, step, &cfg, warm) {
                 Ok(report) => serde_json::to_value(report).ok(),
                 Err(e) => Some(json!({ "error": e.to_string() })),
             }
@@ -1141,12 +1151,15 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
             }
         }
     };
-    let warmup = resolve_strategy_spec(strategy_spec, order_qty)
-        .map_err(|e| format!("failed to resolve strategy `{strategy_spec}`: {e}"))?
-        .warmup_bars();
     drop(strategy);
-    let assessment = assess(&result, &events, &cfg, index, warmup)
-        .map_err(|e| format!("comparison failed: {e}"))?;
+    let assessment = assess(
+        &result,
+        &events,
+        &cfg,
+        index,
+        warmup.saturating_sub(earlier.len()),
+    )
+    .map_err(|e| format!("comparison failed: {e}"))?;
 
     let cpcv_report = cpcv
         .then(|| crate::cpcv::report(strategy_spec, order_qty, &events, &cfg))
@@ -1891,7 +1904,8 @@ mod tests {
         assert_eq!(run1["final_equity"], run2["final_equity"]);
         assert_eq!(run1["total_fees"], run2["total_fees"]);
         assert_eq!(run1["trades"], run2["trades"]);
-        assert_eq!(run1["bar_count"], 60);
+        // The first 30 of the 60 bars get the slow average ready.
+        assert_eq!(run1["bar_count"], 30);
         assert!(run1["walkforward"].is_object());
         assert!(run1["monte_carlo"].is_object());
         assert!(run1["disclaimer"].as_str().unwrap().contains("educational"));
@@ -1908,8 +1922,9 @@ mod tests {
             .dispatch_tool("run_backtest", &params)
             .await
             .unwrap();
-        // First open 97, 5 bps of slippage: 1030 shares at 97.0485, and a last close of 128.
-        assert_eq!(run["buy_and_hold"]["final_equity"], "131880.0450");
+        // 20 bars get the strategy ready. Then an open of 113 with 5 bps of slippage: 884 shares at
+        // 113.0565, and a last close of 128.
+        assert_eq!(run["buy_and_hold"]["final_equity"], "113210.0540");
         assert!(run["index_note"].as_str().unwrap().contains("^GSPC"));
         assert!(run["no_trades_reason"].is_null());
 
@@ -1969,14 +1984,14 @@ mod tests {
             .unwrap();
         drop(vault);
         let on = run(json!({})).await.unwrap();
-        // 1030 shares, as without dividends.
-        assert_eq!(on["buy_and_hold"]["final_equity"], "132395.0450");
-        assert_eq!(on["dividends"]["buy_and_hold_received"], "515.0");
+        // 884 shares, as without dividends.
+        assert_eq!(on["buy_and_hold"]["final_equity"], "113652.0540");
+        assert_eq!(on["dividends"]["buy_and_hold_received"], "442.0");
         assert_eq!(on["index"]["symbol"], "AUTO:^SP500TR");
         assert_eq!(on["index"]["includes_dividends"], true);
 
         let off = run(json!({ "dividends": "off" })).await.unwrap();
-        assert_eq!(off["buy_and_hold"]["final_equity"], "131880.0450");
+        assert_eq!(off["buy_and_hold"]["final_equity"], "113210.0540");
         assert_eq!(off["index"]["symbol"], "AUTO:^GSPC");
         assert!(run(json!({ "dividends": "maybe" })).await.is_err());
     }
