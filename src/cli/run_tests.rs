@@ -1241,6 +1241,108 @@ fn basket() -> Box<dyn Strategy> {
         .unwrap()
 }
 
+/// Bars that open and close at `prices`, one for each of `days`, and end `sooner_ns` before those.
+fn priced(symbol: &str, days: &[Bar], prices: &[(i64, i64)], sooner_ns: i64) -> Vec<Bar> {
+    let bars = days.iter().zip(prices).map(|(day, (open, close))| {
+        let [open, close] = [open, close].map(|p| px((*p).into()));
+        Bar {
+            instrument: inst(symbol),
+            open_ts_ns: day.open_ts_ns,
+            close_ts_ns: day.close_ts_ns - sooner_ns,
+            open,
+            high: open.max(close),
+            low: open.min(close),
+            close,
+            volume: dec!(1000),
+        }
+    });
+    bars.collect()
+}
+
+/// Buys after a day that closes above its open.
+fn buy_after_a_rise(size: &str) -> Box<dyn Strategy> {
+    let text =
+        "name = \"rise\"\nkind = \"rules\"\nentry = [\"close > open\"]\nexit = [\"close < 1\"]\n";
+    let spec: stockwise_engine::TomlStrategySpec = toml::from_str(text).unwrap();
+    let spec = spec.with_size(size).unwrap();
+    spec.with_symbols(&[inst(AAPL), inst("MSFT")])
+        .build()
+        .unwrap()
+}
+
+/// The backtest with `cash`, and `run` with the same from day 4 on.
+async fn both_ways(
+    tag: &str,
+    strategy: impl Fn() -> Box<dyn Strategy>,
+    days: &[Bar],
+    bars: &[Bar],
+    cash: Decimal,
+) -> [Vec<Trade>; 2] {
+    let cash = Money::new(cash, Currency::USD);
+    let cfg = ReplayConfig {
+        initial_cash: cash,
+        cost_model: CostModel::for_instrument(&inst(AAPL)),
+        risk_limits: limits(),
+        allow_short: false,
+        fill_timing: FillTiming::NextOpen,
+        dividends: Default::default(),
+    };
+    let events: Vec<_> = bars.iter().cloned().map(MarketEvent::Bar).collect();
+    let tested = run_replay(strategy().as_mut(), &events, &cfg).unwrap();
+    let db = Db::new(tag);
+    db.open().ensure_currency_cash(cash).unwrap();
+    let to = days.last().unwrap().close_ts_ns;
+    Session1::daily(bars)
+        .run(&db, strategy(), after(days, 4), to)
+        .await;
+    [trades(&tested.fills, bars), trades(&db.fills(), bars)]
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_share_of_the_account_is_the_same_when_bars_end_hours_apart() {
+    let days = us_days(10);
+    let mut long = vec![(100, 100); 10];
+    let mut short = long.clone();
+    // The first buy fills on day 6, and the other share gives its signal at that day's earlier end.
+    (long[5], short[6]) = ((99, 100), (99, 100));
+    let mut bars = priced(AAPL, &days, &long, 0);
+    bars.extend(priced("MSFT", &days, &short, 3 * HOUR_NS));
+    let strategy = || buy_after_a_rise("45%");
+    let [tested, ran] = both_ways("sized", strategy, &days, &bars, dec!(30000)).await;
+    let bought: Vec<_> = tested.iter().map(|t| t.2.as_decimal()).collect();
+    assert_eq!(bought, [dec!(135), dec!(134)]);
+    assert_eq!(ran, tested);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_trailing_stop_starts_at_the_close_when_bars_end_hours_apart() {
+    let days = us_days(12);
+    let mut long = vec![(100, 100); 12];
+    // Bought at 100 on day 6, which closes at 94: the stop is 89.30, not 95.
+    (long[5], long[6], long[7]) = ((99, 100), (100, 94), (94, 93));
+    long[8] = (93, 89);
+    for day in &mut long[9..] {
+        *day = (89, 89);
+    }
+    let mut bars = priced(AAPL, &days, &long, 0);
+    bars.extend(priced("MSFT", &days, &[(100, 100); 12], 3 * HOUR_NS));
+    let strategy = || -> Box<dyn Strategy> {
+        Box::new(TrailingStopStrategy::new(
+            buy_after_a_rise("3"),
+            Some(dec!(5)),
+            None,
+        ))
+    };
+    let [tested, ran] = both_ways("trail-apart", strategy, &days, &bars, dec!(30000)).await;
+    let when: Vec<_> = tested.iter().map(|t| (t.0, t.1)).collect();
+    let want = [
+        (days[6].open_ts_ns, Side::Buy),
+        (days[9].open_ts_ns, Side::Sell),
+    ];
+    assert_eq!(when, want);
+    assert_eq!(ran, tested);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_basket_is_bought_at_the_start_and_kept_over_a_restart() {
     let (days, bars) = (us_days(25), two_shares());
