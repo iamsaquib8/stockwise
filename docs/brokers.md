@@ -41,7 +41,8 @@ session earlier.
 
 Angel One, Dhan and Upstox orders must say which exchange: `SBIN.NS` or `SBIN.BO`. The connector looks
 up the broker's own id in the list that broker publishes each day and keeps that list for the day.
-Without the day's list and one exact match it sends no order.
+Without the day's list and one exact match it sends no order. If the list cannot be saved to disk, it
+is still used, and the next order downloads it again (up to about 40 MB).
 
 ## Help verify a broker
 

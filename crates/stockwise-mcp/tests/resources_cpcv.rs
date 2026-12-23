@@ -197,6 +197,12 @@ async fn resources_are_read_only_and_never_create_the_ledger() {
             .unwrap()
             .contains("unknown resource")
     );
+    let server = StockWiseMcpServer::new(ctx.clone());
+    let no_args = serde_json::Map::new();
+    let fills = server.dispatch_tool("get_paper_fills", &no_args).await;
+    let fills = fills.unwrap();
+    assert_eq!(fills["ledger_exists"], false);
+    assert_eq!(fills["fills"], json!([]));
     assert!(!ctx.paper_db_path.parent().unwrap().exists());
 
     let mut paper = PaperBackplane::open(&ctx.paper_db_path).unwrap();
@@ -221,6 +227,10 @@ async fn resources_are_read_only_and_never_create_the_ledger() {
         )
         .unwrap();
     drop(paper);
+    let fills = server.dispatch_tool("get_paper_fills", &no_args).await;
+    let fills = fills.unwrap();
+    assert_eq!(fills["ledger_exists"], true);
+    assert_eq!(fills["count"], 1);
 
     let mut armed = ctx;
     armed.risk_limits.kill_switch_armed = true;

@@ -37,12 +37,11 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # macOS takes about 25 minutes with a warm cache.
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -62,6 +61,26 @@ jobs:
         env:
           CLICOLOR_FORCE: "1"
         run: cargo test --workspace --locked
+
+  # Not part of ci-ok: GitHub often has no free Mac and cancels the job, which
+  # would block merging without a failed test. A real failure still shows red.
+  test-macos:
+    name: test (macos-latest)
+    runs-on: macos-latest
+    # About 25 minutes with a warm cache.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build
+        run: cargo build --workspace --locked --all-targets --verbose
+      - name: Test
+        run: cargo test --workspace --locked --verbose
 
   fmt:
     name: rustfmt
@@ -151,7 +170,8 @@ jobs:
           persist-credentials: false
       - run: shellcheck install.sh packaging/render.sh
 
-  # The one check to require before merging: it fails unless every job above passed.
+  # The one check to require before merging: it fails unless every job above
+  # except macOS passed.
   ci-ok:
     name: ci-ok
     if: always()
