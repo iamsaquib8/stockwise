@@ -408,7 +408,7 @@ fn layout(file: DayFile, day: NaiveDate) -> Layout {
             symbol: "Index Name",
             code: None,
             series: None,
-            date: ("Index Date", &["%d-%m-%Y"]),
+            date: ("Index Date", &["%d-%m-%Y", "%d/%m/%Y"]),
             prices: [
                 "Open Index Value",
                 "High Index Value",

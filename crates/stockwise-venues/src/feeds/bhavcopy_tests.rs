@@ -135,6 +135,19 @@ fn index_file_gives_the_previous_close_and_allows_no_volume() {
 }
 
 #[test]
+fn index_file_may_write_its_date_with_slashes() {
+    let text = |date| {
+        format!(
+            "Index Name,Index Date,Open Index Value,High Index Value,Low Index Value,Closing Index Value,Points Change,Change(%),Volume\n\
+             CNX Nifty,{date},8000,8035,7990,8030,75.5,.95,1000\n"
+        )
+    };
+    let parse = |text: String| parse_day(DayFile::NseIndices, day(2014, 9, 1), text.as_bytes());
+    assert_eq!(parse(text("01/09/2014")).unwrap().rows[0].close, dec!(8030));
+    assert!(parse(text("09/01/2014")).is_err(), "the day comes first");
+}
+
+#[test]
 fn damaged_archives_are_refused() {
     let good = zip(&[("An.txt", "news"), ("Bc010124.csv", "hello hello hello")]);
     assert_eq!(
