@@ -51,7 +51,9 @@ stockwise order status
 - A paper order needs a current quote: a limit price or a saved close is not one.
   While the market is closed that quote is the last price, however old. Say so
   when you report such a fill.
-- Orders are not checked against the paper cash, so it can go below zero.
+- A buy must be covered by the paper cash in the share's currency, charges
+  included, or it is refused as "not enough cash". A waiting buy that no longer
+  fits is cut to what the cash pays for. Selling, and closing a short, always work.
 - A limit the market has not reached waits. When a tool or command next checks
   it, it is compared with the 1-minute bars since it was placed (daily bars
   where minutes no longer reach) and the current quote. If reached, it still has
