@@ -38,7 +38,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: shellcheck packaging/render.sh
+      - run: shellcheck packaging/render.sh packaging/npm/publish.sh
       - run: python3 scripts/test_packaging.py
       - name: Render with placeholder checksums
         run: |
@@ -146,6 +146,24 @@ jobs:
       - run: shellcheck packaging/linux/build-packages.sh
       - run: cargo build --release --locked --target x86_64-unknown-linux-gnu
       - run: packaging/linux/build-packages.sh x86_64-unknown-linux-gnu dist
+      - name: npm packages from this build install and run
+        run: |
+          target=x86_64-unknown-linux-gnu
+          staging="$RUNNER_TEMP/release/stockwise-$target"
+          mkdir -p "$staging" "$RUNNER_TEMP/tarballs" "$RUNNER_TEMP/try"
+          cp "target/$target/release/stockwise" LICENSE DISCLAIMER.md "$staging/"
+          python3 packaging/notices.py "$staging/THIRD-PARTY-LICENSES.txt" --target "$target"
+          tar czf "$staging.tar.gz" -C "$RUNNER_TEMP/release" "stockwise-$target"
+          (cd "$RUNNER_TEMP/release" && sha256sum "stockwise-$target.tar.gz" > "stockwise-$target.tar.gz.sha256")
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          python3 packaging/npm/build.py "$version" "$RUNNER_TEMP/release" "$RUNNER_TEMP/npm" --only linux-x64
+          for package in "$RUNNER_TEMP/npm/platform/linux-x64" "$RUNNER_TEMP/npm/stockwise"; do
+            npm pack "$package" --pack-destination "$RUNNER_TEMP/tarballs"
+          done
+          cd "$RUNNER_TEMP/try"
+          # Offline: the other platform packages must never be fetched from the public registry.
+          npm install --ignore-scripts --offline "$RUNNER_TEMP"/tarballs/*.tgz
+          test "$(npx --no-install stockwise --version)" = "stockwise $version"
       - name: Install the .deb
         run: |
           dpkg-deb --info dist/stockwise_amd64.deb
