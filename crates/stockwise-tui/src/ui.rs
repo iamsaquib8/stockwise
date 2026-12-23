@@ -65,7 +65,7 @@ pub fn draw(frame: &mut Frame<'_>, state: &DeskState) {
 
 fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     let brand = Span::styled(
-        " StockWise v0.9 ",
+        " StockWise ",
         Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
     );
     let border = |text| Span::styled(text, Style::default().fg(BORDER_MUTED));
@@ -89,7 +89,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     let (word, fg, bg) = if state.kill_switch_armed {
         (" HALTED ", Color::White, DOWN)
     } else {
-        (" PAPER ", Color::Black, WARN)
+        (" PAPER ORDERS ", Color::Black, WARN)
     };
     let badge = Span::styled(
         word,
@@ -674,16 +674,35 @@ fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
             }
         })
         .collect();
+    let volume = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(BORDER_MUTED))
+        .title(" Volume ");
+    let plot = Rect {
+        x: chart_split[1].x,
+        width: chart_split[1].width.saturating_sub(1),
+        ..volume.inner(chunks[2])
+    };
+    frame.render_widget(volume, chunks[2]);
+    let columns = volume_columns(&vol_data, plot.width);
     let sparkline = Sparkline::default()
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(BORDER_MUTED))
-                .title(" Volume "),
-        )
-        .data(&vol_data)
+        .data(&columns)
         .style(Style::default().fg(ACCENT));
-    frame.render_widget(sparkline, chunks[2]);
+    frame.render_widget(sparkline, plot);
+}
+
+/// One value for each of `width` columns, with every volume in the column where the braille canvas
+/// draws the middle of its candle. Days that share a column show the largest.
+fn volume_columns(volumes: &[u64], width: u16) -> Vec<u64> {
+    let mut columns = vec![0; usize::from(width)];
+    let last_dot = f64::from(width) * 2.0 - 1.0;
+    for (idx, volume) in volumes.iter().enumerate() {
+        let dot = (idx as f64 + 0.5) / volumes.len() as f64 * last_dot;
+        if let Some(column) = columns.get_mut(dot.round() as usize / 2) {
+            *column = (*volume).max(*column);
+        }
+    }
+    columns
 }
 
 fn paint_series(

@@ -1,58 +1,28 @@
 # StockWise
 
+**Know if your trading idea beats doing nothing, before it costs you money.**
+
+StockWise watches, backtests and paper-trades US and Indian shares in your terminal. One Rust program, on your computer, with no account and no API key.
+
 [![CI](https://github.com/iamsaquib8/stockwise/actions/workflows/ci.yml/badge.svg)](https://github.com/iamsaquib8/stockwise/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Watch, backtest and paper-trade US and Indian shares in your terminal: it runs on your computer, with no account and no API key.
+![The StockWise desk with live US and Indian share prices, a candle chart, then a backtest compared with buy and hold and the S&P 500](assets/demo.gif)
 
-The desk (`stockwise --config lots.toml -w AAPL,MSFT,...`, where `lots.toml` lists two sample holdings):
+Live prices on 22 December 2026, with made-up holdings. Waiting for downloads is cut.
 
-```text
- StockWise v0.9 │ [1] Watch [2] Chart [3] Book [4] Exec │ PAPER  USD │ 16:11:05Z
-┌ Watchlist Summary ───────────────────────────────────────────────────────────────────────┐
-│ Group: watch │ Sort: CHG% │ 8 symbols                                                    │
-│ INR 61750.00  P&L +1750.00                                                               │
-│ USD 3414.90  P&L +1614.90                                                                │
-│ All ≈ USD 4080.45  P&L +1633.76  (USDINR=X 92.78, 1h old)                                │
-└──────────────────────────────────────────────────────────────────────────────────────────┘
-┌ Watchlist — watch ───────────────────────────────────────────────────────────────────────┐
-│  SYMBOL                STATE             LAST CCY     CHG%     QTY       VALUE      U.PNL│
-│  TCS.NS                ○ closed       2533.00 INR   +0.77%       —           —          —│
-│  RELIANCE.NS           ○ closed       1235.00 INR   -0.04%      50    61750.00   +1750.00│
-│▸ AAPL                  ● live          341.49 USD   -0.15%      10     3414.90   +1614.90│
-│  MSFT                  ● live          457.59 USD   -0.26%       —           —          —│
-│  HDFCBANK.NS           ○ closed        864.70 INR   -0.43%       —           —          —│
-│  SPY                   ● live          726.81 USD   -0.64%       —           —          —│
-│  ^NSEI                 ○ closed      25562.60 INR   -0.65%       —           —          —│
-│  NVDA                  ● live          135.34 USD   -4.31%       —           —          —│
-│                                                                                          │
-│                                                                                          │
-└ AAPL: streamed live ─────────────────────────────────────────────────────────────────────┘
- 1-4 Tabs  Tab Group  j/k Move  s Sort  o Order  ! Halt  r Refresh  q Quit
-```
+## Why StockWise
 
-A backtest, next to simply holding the share and the index (`stockwise backtest sma-cross --symbols AAPL --size 25%`). This strategy lost to both (chart and note left out):
+- **It tells you when you lose to holding.** A backtest is set against buy and hold, and US or Indian shares also against the S&P 500 or the Nifty 50. Dividends count for all of them except the Nifty 50. The example above lost to both, and says so.
+- **It checks for luck.** Walk-forward, Monte Carlo and cross-validation help you see whether a good result came from the strategy or from trying many settings.
+- **It counts what you really pay.** Indian orders include brokerage, STT, stamp duty, GST and depository charges, and show the price you need to break even.
+- **It never adds rupees to dollars without a rate.** Each currency has its own total. The combined one shows the exchange rate and its age.
+- **Your data stays with you.** Prices, holdings and paper trades are files on your computer. There is no telemetry.
 
-```text
-Backtest: sma-cross on AAPL (1253 bars)
-  Period       : 2021-12-23 to 2026-12-21
-  Initial Cash : 100,000.00 USD
-  Final Equity : 108,064.47 USD
-  Return       : 8.06%
-  Max Drawdown : 8.08%
-  Sharpe       : 0.355
-  Sortino      : 0.524
-  PSR          : 0.786
-  Trades       : 23 closed, 9 at a profit; fees 0.00 USD
-  Invested     : 57% of the time, 14.9% of the account on average
+## A result you can share
 
-                       RETURN   MAX DRAWDOWN         FINAL VALUE
-  This strategy         8.06%          8.08%          108,064.47
-  Buy and hold         94.33%         33.42%          194,328.94
-  S&P 500              56.23%         25.43%          156,233.48
-  Behind buy and hold by 86.3 points, behind the S&P 500 by 48.2 points.
-```
+`stockwise backtest sma-cross --symbols AAPL --size 25% --report aapl.html` saves one HTML page with the curves, every trade, the costs and the settings to repeat it. It loads nothing from the internet.
 
-These are real runs from 22 December 2026. Your numbers will differ.
+![A backtest report: the strategy returned less than buy and hold and the S&P 500, with a chart of all three](assets/report.png)
 
 ## Install
 
@@ -64,13 +34,7 @@ cd stockwise
 cargo install --path . --locked
 ```
 
-The install script installs the latest release:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/iamsaquib8/stockwise/main/install.sh | sh
-```
-
-StockWise 0.9 is not released yet: the latest release, 0.8.2, is the older finance app, not the one described here.
+The packages and the install script still give 0.8.2, the older finance app. One-line install comes with 0.9.
 
 ## Try it
 
@@ -120,6 +84,8 @@ Paper trading is the default. Risk limits check every paper order; they reduce m
 ## Docs
 
 [Quickstart](docs/quickstart.md) · [Install](docs/install.md) · [Commands](docs/commands.md) · [Data](docs/data.md) · [Paper trading](docs/paper.md) · [Methodology](docs/methodology.md) · [Troubleshooting](docs/troubleshooting.md) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md)
+
+If StockWise helped you test an idea, a star helps other people find it. Found a wrong number? Please [open an issue](https://github.com/iamsaquib8/stockwise/issues).
 
 MIT licensed. See [LICENSE](LICENSE).
 

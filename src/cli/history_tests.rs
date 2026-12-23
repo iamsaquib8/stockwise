@@ -395,6 +395,43 @@ async fn a_vault_without_dividends_fetches_them_and_notices_an_old_split() {
     }
 }
 
+#[tokio::test]
+async fn old_minute_bars_get_dividends_only_in_their_own_units() {
+    let (venue, router) = stub().await;
+    let kind = SegmentKind::Bars1m;
+    let ko: InstrumentId = "KO".parse().unwrap();
+    venue.lock().unwrap().dividends_from = Some(today() - 55);
+    let daily = router
+        .fetch_bars_between(&ko, "1d", days_ago(60), days_ago(40))
+        .await
+        .unwrap();
+    // One minute a day, all older than the minutes Yahoo still has.
+    let minute = |b: &Bar| Bar {
+        close_ts_ns: b.open_ts_ns + 60_000_000_000,
+        ..b.clone()
+    };
+    let bars: Vec<Bar> = daily.iter().map(minute).collect();
+    for (split, fits) in [(1, true), (4, false)] {
+        let v = TempVault::new(&format!("minute-units-{split}"));
+        v.1.write_bars(&ko, kind, &bars).unwrap();
+        v.1.add_coverage(&ko, kind, days_ago(60), days_ago(39))
+            .unwrap();
+        venue.lock().unwrap().split = split;
+        sync(&router, &v.1, &ko, kind, days_ago(60), now_ns())
+            .await
+            .unwrap();
+        let (paid, complete) = history::saved_dividends(&v.1, &ko, kind, &bars).unwrap();
+        let paid: Vec<_> = paid
+            .iter()
+            .map(|d| (today() - d.ex_ns / DAY_NS, d.amount))
+            .collect();
+        let want = if fits { vec![(55, dec!(8))] } else { vec![] };
+        assert_eq!((paid, complete), (want, fits), "split {split}");
+        let kept = v.1.read_bars(&ko, kind, i64::MIN, days_ago(39)).unwrap();
+        assert_eq!(kept, bars, "minutes Yahoo no longer has are kept");
+    }
+}
+
 fn router_to_nowhere() -> KeylessRouter {
     router("http://127.0.0.1:1")
 }
