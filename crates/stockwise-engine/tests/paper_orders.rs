@@ -177,7 +177,8 @@ fn an_old_ledger_migrates_and_its_orders_fill_only_on_later_prices() {
         .unwrap();
     for (id, tif, status) in [
         ("z-first", "\"Gtc\"", "open"),
-        ("a-second", "\"Day\"", "accepted"),
+        ("a-second", "\"Gtc\"", "accepted"),
+        ("day", "\"Day\"", "open"),
         ("ioc", "\"Ioc\"", "open"),
         ("done", "\"Gtc\"", "cancelled"),
     ] {
@@ -187,8 +188,9 @@ fn an_old_ledger_migrates_and_its_orders_fill_only_on_later_prices() {
     drop(old);
 
     let mut paper = db.open();
-    assert_eq!(user_version(&db.path()), 3);
-    // In the order they were placed. An unfilled Ioc order should never have been left open.
+    assert_eq!(user_version(&db.path()), 4);
+    // In the order they were placed. Unfilled Ioc and Day orders should not have been
+    // left open.
     assert_eq!(open_ids(&paper), ["z-first", "a-second"]);
     let orders = paper.open_orders().unwrap();
     assert_eq!(orders[0].placed_ns, 5);
@@ -232,6 +234,16 @@ fn an_old_ledger_migrates_and_its_orders_fill_only_on_later_prices() {
         price(&mut paper, &tick("NSE:RELIANCE", soon(), dec!(900))).len(),
         1
     );
+    // Its Day orders are for the day they were placed on.
+    Connection::open(db.path())
+        .unwrap()
+        .execute(INSERT_V0_ORDER, ["late-day", "paper-10", "\"Day\"", "open"])
+        .unwrap();
+    let events = price(&mut paper, &tick("NSE:RELIANCE", soon(), dec!(900)));
+    assert!(
+        matches!(events[..], [ExecutionEvent::Cancelled { .. }]),
+        "{events:?}"
+    );
 }
 
 #[test]
@@ -239,7 +251,7 @@ fn a_ledger_from_a_newer_version_is_refused_and_left_alone() {
     let db = TempDb::new("newer");
     drop(db.open());
     let raw = Connection::open(db.path()).unwrap();
-    raw.execute_batch("PRAGMA user_version = 4; DROP TABLE cash;")
+    raw.execute_batch("PRAGMA user_version = 5; DROP TABLE cash;")
         .unwrap();
     let Err(err) = PaperBackplane::open(&db.path()) else {
         panic!("a newer ledger was opened");
@@ -247,8 +259,8 @@ fn a_ledger_from_a_newer_version_is_refused_and_left_alone() {
     assert!(matches!(
         err,
         EngineError::NewerPaperLedger {
-            found: 4,
-            supported: 3
+            found: 5,
+            supported: 4
         }
     ));
     assert!(err.to_string().contains("update stockwise"), "{err}");
@@ -273,7 +285,7 @@ fn processes_opening_an_old_ledger_together_migrate_it_once() {
             s.spawn(|| db.open());
         }
     });
-    assert_eq!(user_version(&db.path()), 3);
+    assert_eq!(user_version(&db.path()), 4);
 }
 
 #[test]
@@ -781,11 +793,14 @@ fn a_waiting_exit_from_format_1_is_checked_when_it_fills() {
     drop(paper);
     Connection::open(db.path())
         .unwrap()
-        .execute_batch("ALTER TABLE orders DROP COLUMN limits_checked; PRAGMA user_version = 1;")
+        .execute_batch(
+            "ALTER TABLE orders DROP COLUMN limits_checked;
+             ALTER TABLE orders DROP COLUMN closes_only; PRAGMA user_version = 1;",
+        )
         .unwrap();
 
     let mut paper = db.open();
-    assert_eq!(user_version(&db.path()), 3);
+    assert_eq!(user_version(&db.path()), 4);
     let event = tick(aapl, soon(), dec!(120));
     let events = paper
         .on_market(&event, &small, &BTreeMap::new(), event.ts_ns())
@@ -795,4 +810,118 @@ fn a_waiting_exit_from_format_1_is_checked_when_it_fills() {
             if reason.contains("order notional 10800")),
         "{events:?}"
     );
+}
+
+fn held(paper: &PaperBackplane) -> Decimal {
+    let position = paper.ledger().position(&inst("AAPL"));
+    position.map_or(dec!(0), |p| p.net_qty())
+}
+
+#[test]
+fn a_waiting_exit_closes_what_is_left_and_never_opens_a_position() {
+    for (open, close, reached) in [(Buy, Sell, dec!(111)), (Sell, Buy, dec!(89))] {
+        let exit = limit(if close == Sell { dec!(110) } else { dec!(90) });
+        for (id, by_hand, fills) in [("gone", dec!(100), 0), ("half", dec!(50), 1)] {
+            let db = TempDb::new(id);
+            let mut paper = db.open();
+            funded(&mut paper);
+            let market = |id, side, qty| order("AAPL", id, side, qty, OrderType::Market, Gtc);
+            send(&mut paper, &market("in", open, dec!(100)), dec!(100));
+            let waiting = order("AAPL", "exit", close, dec!(100), exit, Gtc);
+            send(&mut paper, &waiting, dec!(100));
+            send(&mut paper, &market("by-hand", close, by_hand), dec!(100));
+            drop(paper);
+
+            let mut paper = db.open();
+            let events = price(&mut paper, &tick("AAPL", soon(), reached));
+            assert_eq!(held(&paper), dec!(0), "{close:?} {id}: {events:?}");
+            assert_eq!(events.len(), fills + 1);
+            assert!(
+                matches!(events.last(), Some(ExecutionEvent::Rejected { reason, .. })
+                    if reason.contains("nothing is left")),
+                "{events:?}"
+            );
+            assert!(open_ids(&paper).is_empty());
+        }
+    }
+}
+
+#[test]
+fn two_waiting_exits_close_a_holding_once_but_a_larger_sell_may_go_short() {
+    let mut paper = PaperBackplane::open_in_memory().unwrap();
+    funded(&mut paper);
+    let buy = order("AAPL", "in", Buy, dec!(100), OrderType::Market, Gtc);
+    send(&mut paper, &buy, dec!(100));
+    for id in ["take-1", "take-2"] {
+        let sell = order("AAPL", id, Sell, dec!(100), limit(dec!(110)), Gtc);
+        send(&mut paper, &sell, dec!(100));
+    }
+    price(&mut paper, &tick("AAPL", soon(), dec!(111)));
+    assert_eq!(held(&paper), dec!(0));
+    let short = order("AAPL", "short", Sell, dec!(10), limit(dec!(120)), Gtc);
+    send(&mut paper, &short, dec!(100));
+    price(&mut paper, &tick("AAPL", soon(), dec!(121)));
+    assert_eq!(held(&paper), dec!(-10));
+}
+
+#[test]
+fn a_waiting_exit_from_format_3_never_goes_short() {
+    let db = TempDb::new("format_3");
+    let mut paper = db.open();
+    funded(&mut paper);
+    let buy = order("AAPL", "in", Buy, dec!(100), OrderType::Market, Gtc);
+    send(&mut paper, &buy, dec!(100));
+    let exit = order("AAPL", "exit", Sell, dec!(100), limit(dec!(110)), Gtc);
+    send(&mut paper, &exit, dec!(100));
+    let entry = order("AAPL", "entry", Buy, dec!(7), limit(dec!(90)), Gtc);
+    send(&mut paper, &entry, dec!(100));
+    drop(paper);
+    Connection::open(db.path())
+        .unwrap()
+        .execute_batch("ALTER TABLE orders DROP COLUMN closes_only; PRAGMA user_version = 3;")
+        .unwrap();
+
+    let mut paper = db.open();
+    assert_eq!(user_version(&db.path()), 4);
+    let sell = order("AAPL", "by-hand", Sell, dec!(100), OrderType::Market, Gtc);
+    send(&mut paper, &sell, dec!(100));
+    price(&mut paper, &tick("AAPL", soon(), dec!(111)));
+    assert_eq!(held(&paper), dec!(0));
+    price(&mut paper, &tick("AAPL", soon(), dec!(89)));
+    assert_eq!(held(&paper), dec!(7));
+}
+
+#[test]
+fn a_day_order_lasts_for_a_session_that_runs_through_midnight_utc() {
+    const HOUR_NS: i64 = DAY_NS / 24;
+    // January 14, 2026: Sydney trades from 23:00 to 05:00 UTC, Auckland from 21:00 to 03:45.
+    for (symbol, opens_at) in [("BHP.AX", 23), ("ASX:BHP", 23), ("AIR.NZ", 21)] {
+        let open = 20_467 * DAY_NS + opens_at * HOUR_NS;
+        for (hours_later, fills) in [(4, true), (24, false)] {
+            let mut paper = PaperBackplane::open_in_memory().unwrap();
+            funded(&mut paper);
+            let buy = order(symbol, "day", Buy, dec!(10), limit(dec!(40)), Day);
+            let (free, marks) = (CostModel::none(), BTreeMap::new());
+            paper
+                .submit_for_next_price(
+                    &buy,
+                    px(dec!(42)),
+                    Currency::USD,
+                    &free,
+                    &risk(),
+                    &marks,
+                    open,
+                )
+                .unwrap();
+            assert_eq!(price(&mut paper, &tick(symbol, open, dec!(42))), []);
+            // The other markets go on with the new UTC day meanwhile.
+            let midnight = 20_468 * DAY_NS;
+            assert_eq!(price(&mut paper, &tick("AAPL", midnight, dec!(1))), []);
+            let later = open + hours_later * HOUR_NS;
+            let events = price(&mut paper, &tick(symbol, later, dec!(39)));
+            let filled = matches!(events[..], [ExecutionEvent::Filled(_)]);
+            assert_eq!(filled, fills, "{symbol} {hours_later}: {events:?}");
+            assert_eq!(events.len(), 1);
+        }
+    }
 }

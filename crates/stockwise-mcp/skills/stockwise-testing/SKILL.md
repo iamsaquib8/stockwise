@@ -28,6 +28,8 @@ stockwise backtest rsi-reversion --symbols AAPL --from 2022-01-01 --size 25% --r
 - `--from` and `--to` (`YYYY-MM-DD`) pick the range; bars the vault lacks are
   downloaded first. `--resolution` is `1d` or `1m`.
 - `--report FILE` also writes an HTML report. `--size` sets the size of each buy.
+- Orders are not checked against cash, so a result can include borrowed money and
+  the report does not say so. A size in percent makes that less likely.
 - The user's `[risk]` limits apply. If orders were refused, report why.
 - Do not mix currencies or cost models in one run: test each market separately.
 

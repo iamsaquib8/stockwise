@@ -118,6 +118,7 @@ min_trade = "0.5%"                # default
 | `min_trade` | Leave out orders below this share of the account |
 
 Sells fill at the next open. Buys are sized at the close of that day and fill at the open after it.
+A buy that is refused is tried again the next day.
 All symbols share one currency. Only whole shares are bought, never short. Stops and `--size` cannot
 be used. A target above `max_position_weight_pct` (25% by default) is refused, so an equal-weight
 basket needs at least four symbols.
@@ -129,6 +130,8 @@ basket needs at least four symbols.
   `--to` choose the range, and `--resolution 1m` uses minute bars.
 - An order decided on a bar fills at the next bar's open. `--fill close` fills at the signal bar's
   close, which gives the numbers of earlier versions.
+- With several symbols, all of a day's opens and fills come before the first close. Signals of the same
+  day are handled in the order of `--symbols`, which matters when the cash is not enough for all.
 - Backtest and paper trading share one fill model.
 - Starting cash is 100,000 in the instrument's currency.
 - The [cost model](methodology.md#costs) follows the instrument.
@@ -173,7 +176,15 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
   purchase where it does not know a day's starting price, so it can refuse an order that a backtest fills.
 - **An account can spend more cash than it has.** Fixed quantities are not checked against cash, in
   backtests or on paper, so a result can include borrowed money and the report does not say so. A
-  size in percent keeps 5% back, which a larger gap can still exceed.
+  size in percent keeps 5% back, but for one buy only: several buys that fill at the same open, or a
+  larger gap, can still exceed the cash.
+- **Paper orders fill at the last price while the market is closed**, however old it is.
+- **With markets that open at different hours in one backtest**, a fill can be checked against an older
+  price of another symbol, never against a later one.
+- **A backtest does not say when Yahoo has no closing price for a day.** `run` does, and so do the
+  exchange files.
+- **A damaged or deleted file in the vault blocks its symbol**, and no command repairs it yet. Move the
+  whole `vault` folder away; prices are then downloaded again.
 - **Averages start cold.** With `--from`, and in each `--walkforward` fold, a long average has no
   earlier bars, so the first signals are missing. Start earlier than the period you care about.
 - **The largest fall can be too large with several symbols**, because it is measured after each

@@ -61,7 +61,7 @@
     },
     {
       "name": "list_strategies",
-      "description": "Only reads: lists the built-in strategies (sma-cross, rsi-reversion, breakout) and the TOML v2 strategy schema."
+      "description": "Only reads: lists the built-in strategies (sma-cross, rsi-reversion, breakout) and the TOML v2 strategy schema, with rules, baskets, position sizes and stops."
     },
     {
       "name": "run_backtest",

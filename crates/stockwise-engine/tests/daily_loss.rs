@@ -550,7 +550,7 @@ fn a_ledger_from_before_starts_counts_from_the_cost_for_one_day() {
     });
     db.sql(
         "DROP TABLE trading_day; DROP TABLE day_start; DROP TABLE last_prices;
-         PRAGMA user_version = 2;",
+         ALTER TABLE orders DROP COLUMN closes_only; PRAGMA user_version = 2;",
     );
     db.process(|b| {
         // 200 lost on MSFT earlier today and 300 on AAPL at some time.

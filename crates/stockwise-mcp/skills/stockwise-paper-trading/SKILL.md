@@ -46,7 +46,11 @@ stockwise order status
 
 ## Orders and Waiting Orders
 
+- Send `qty` and `limit` to the tools as strings, such as `"10"`.
 - A paper order needs a current quote: a limit price or a saved close is not one.
+  While the market is closed that quote is the last price, however old. Say so
+  when you report such a fill.
+- Orders are not checked against the paper cash, so it can go below zero.
 - A limit the market has not reached waits. When a tool or command next checks
   it, it is compared with the 1-minute bars since it was placed (daily bars
   where minutes no longer reach) and the current quote, and filled if reached.

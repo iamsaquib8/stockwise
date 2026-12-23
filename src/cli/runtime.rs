@@ -14,8 +14,8 @@ use async_trait::async_trait;
 use std::io::{IsTerminal, Read};
 use std::time::Duration;
 use stockwise_engine::{
-    CostModel, DEFAULT_ORDER_QTY, DividendSet, EngineError, LiveOrderRouter, ReplayConfig,
-    StrategyKind, benchmark::assess, benchmark::is_crypto, monte_carlo_bootstrap,
+    CostModel, DEFAULT_ORDER_QTY, DividendSet, EngineError, FillTiming, LiveOrderRouter,
+    ReplayConfig, StrategyKind, benchmark::assess, benchmark::is_crypto, monte_carlo_bootstrap,
     resolve_strategy_spec, run_cpcv, run_replay, run_walk_forward,
 };
 use stockwise_types::{
@@ -380,6 +380,7 @@ pub async fn run_backtest(
     let router = KeylessRouter::new()?;
     let mut events = Vec::new();
     let mut total_bars = 0usize;
+    let mut missing_days = Vec::new();
     // Yahoo's dividends are in the units of Yahoo's prices, so they do not fit exchange files.
     let mut dividends =
         DividendSet::new(args.dividends && query.source.is_none() && !is_crypto(&base_cost_model));
@@ -390,14 +391,23 @@ pub async fn run_backtest(
             bail!("insufficient bars for backtest on {id}: got {}", bars.len());
         }
         total_bars += bars.len();
+        if let Some(source) = query.source {
+            missing_days.extend(super::bhavcopy::missing_for(
+                source, &vault, id, from_ns, to_ns,
+            )?);
+        }
         if dividends.counted {
             let (known, complete) = saved_dividends(&vault, id, kind, &bars)?;
             dividends.add(id, known, complete);
         }
         events.extend(bars.into_iter().map(MarketEvent::Bar));
     }
-    // Merge all requested symbol streams deterministically by (open_ts_ns, instrument).
-    events.sort_by_key(|e| (e.ts_ns(), e.instrument().to_string()));
+    // Bars that end together keep the order in which the symbols were given, so that the result does
+    // not depend on their names. Results with `--fill close` are kept as they were, by name.
+    events.sort_by_key(|e| {
+        let by_name = args.fill_timing == FillTiming::SameClose;
+        (e.ts_ns(), by_name.then(|| e.instrument().to_string()))
+    });
     let replay_cfg = ReplayConfig {
         initial_cash: Money::new(paper::DEFAULT_PAPER_CASH, base_currency),
         cost_model: base_cost_model,
@@ -484,7 +494,14 @@ pub async fn run_backtest(
         replay_cfg.dividends.is_total_return(),
     )
     .await;
-    let mut assessment = assess(&result, &events, &replay_cfg, index, spec.warmup_bars())?;
+    let mut assessment = assess(
+        &result,
+        &events,
+        &replay_cfg,
+        index,
+        spec.warmup_bars(),
+        strat.warnings(),
+    )?;
     if let Some(source) = query.source {
         report::explain_no_dividends(&mut assessment, source);
     }
@@ -492,6 +509,7 @@ pub async fn run_backtest(
     let output = BacktestOutput {
         symbol: symbols.join(","),
         source: query.source.map(super::bhavcopy::Source::name),
+        missing_days,
         bars: total_bars,
         result,
         walk_forward: wf,

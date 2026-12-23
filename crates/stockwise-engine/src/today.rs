@@ -3,12 +3,13 @@
 use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
 use crate::ledger::PortfolioLedger;
-use crate::sizing::is_crypto;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use stockwise_bus::{Clock, SimulatedClock, TzRule};
-use stockwise_types::{Bar, Fill, InstrumentId, MarketEvent, Position, Price, SessionState, Tick};
+use stockwise_types::{
+    Bar, Fill, InstrumentId, MarketEvent, Position, Price, SessionState, Tick, exchange_suffix,
+};
 
 const NS_PER_HOUR: i64 = 3_600 * 1_000_000_000;
 const NS_PER_UTC_DAY: i64 = 24 * NS_PER_HOUR;
@@ -22,6 +23,21 @@ pub(crate) const CLOCK_SKEW_NS: i64 = 2 * 60 * 1_000_000_000;
 /// Compute the UTC calendar day bucket for a nanosecond epoch timestamp.
 pub(crate) const fn utc_day_index(ts_ns: i64) -> i64 {
     ts_ns.div_euclid(NS_PER_UTC_DAY)
+}
+
+/// The day of the session that `ts_ns` falls in: the UTC day, except in Australia and New Zealand,
+/// whose sessions run through midnight UTC.
+pub(crate) fn session_day(instrument: &InstrumentId, ts_ns: i64) -> i64 {
+    let after_dot = || Some(instrument.symbol().rsplit_once('.')?.1);
+    let zone = match exchange_suffix(instrument.venue()).or_else(after_dot) {
+        Some("AX") => TzRule::AuEastern,
+        // Summer time does not matter: an hour more or less, the session stays within one day.
+        Some("NZ") => TzRule::FixedMinutes(12 * 60),
+        _ => return utc_day_index(ts_ns),
+    };
+    let utc = SimulatedClock::new(ts_ns).now_utc();
+    let offset_secs = i64::from(zone.offset_at(utc).local_minus_utc());
+    utc_day_index(ts_ns.saturating_add(offset_secs * 1_000_000_000))
 }
 
 pub(crate) const fn day_start_ns(day: i64) -> i64 {
@@ -71,8 +87,8 @@ fn previous_session(instrument: &InstrumentId, today: i64) -> i64 {
     // Day 0 was a Thursday, so this is 0 on Mondays.
     let weekday = (today + 3).rem_euclid(7);
     match weekday {
-        0 if !is_crypto(instrument) => today - 3,
-        6 if !is_crypto(instrument) => today - 2,
+        0 if !instrument.is_crypto_pair() => today - 3,
+        6 if !instrument.is_crypto_pair() => today - 2,
         _ => today - 1,
     }
 }
@@ -82,7 +98,7 @@ fn previous_session(instrument: &InstrumentId, today: i64) -> i64 {
 ///
 /// `None` where the hours are not known here. Some of those markets trade through midnight UTC.
 fn last_close(instrument: &InstrumentId, today: i64) -> Option<i64> {
-    if is_crypto(instrument) {
+    if instrument.is_crypto_pair() {
         // It never closes, so only a bar that ends at midnight will do.
         return Some(day_start_ns(today));
     }
@@ -117,7 +133,7 @@ impl StartPrice {
     #[must_use]
     pub fn from_quote(tick: &Tick, prev_close: Option<Price>, now_ns: i64) -> Option<Self> {
         let instrument = &tick.instrument;
-        if is_crypto(instrument) {
+        if instrument.is_crypto_pair() {
             return None;
         }
         let day = utc_day_index(now_ns);
@@ -455,6 +471,10 @@ impl TradingDay {
     ) {
         match self.day {
             Some(today) if date.day == today => ledger.see_first_price(instrument, price),
+            // With different opening hours, a bar can open before another's of the day before closes.
+            Some(today) if self.complete && date.day < today => {
+                ledger.set_start_price(instrument, price, true);
+            }
             Some(today) if !self.complete && begins(instrument, date, today) => {
                 ledger.set_start_price(instrument, price, false);
             }

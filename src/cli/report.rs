@@ -1,5 +1,6 @@
 //! What `stockwise backtest` prints and saves.
 
+use crate::cli::bhavcopy::MissingDays;
 use crate::cli::error::bail_invalid;
 use crate::cli::history::{self, BarQuery};
 use crate::cli::{OutputFormat, csv_escape, report_html};
@@ -59,6 +60,9 @@ pub struct BacktestOutput {
     /// Exchange whose daily files the prices are from, when one was asked for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<&'static str>,
+    /// Days left out because the exchange's files are not there.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_days: Vec<MissingDays>,
     pub bars: usize,
     pub result: ReplayResult,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -356,6 +360,11 @@ pub fn emit(output: &BacktestOutput, run: &Run, format: OutputFormat) -> Result<
         std::fs::write(path, report_html::render(output, run)?)
             .with_context(|| format!("cannot write `{}`", path.display()))?;
     }
+    if format != OutputFormat::Human {
+        for missing in &output.missing_days {
+            eprintln!("warning: {}", missing.text());
+        }
+    }
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(output)?),
         OutputFormat::Csv => print!("{}", csv(output)),
@@ -372,7 +381,7 @@ pub fn emit(output: &BacktestOutput, run: &Run, format: OutputFormat) -> Result<
     Ok(())
 }
 
-const CSV_HEADER: &str = "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr,trial_params,trial_return_pct,trial_sharpe,trial_fills,rejected_orders,top_reject_reason,open_orders,no_trades_reason,buy_hold_final_equity,buy_hold_return_pct,index_symbol,index_return_pct,time_in_market_pct,avg_cash_used_pct,dividends_counted,dividends_received,dividend_return_pct,buy_hold_dividends_received,index_includes_dividends";
+const CSV_HEADER: &str = "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr,trial_params,trial_return_pct,trial_sharpe,trial_fills,rejected_orders,top_reject_reason,open_orders,no_trades_reason,buy_hold_final_equity,buy_hold_return_pct,index_symbol,index_return_pct,time_in_market_pct,avg_cash_used_pct,dividends_counted,dividends_received,dividend_return_pct,buy_hold_dividends_received,index_includes_dividends,warnings";
 
 /// One summary row, then one row per cross-validated parameter set. New columns go at the end.
 fn csv(report: &BacktestOutput) -> String {
@@ -438,6 +447,7 @@ fn csv(report: &BacktestOutput) -> String {
             .as_ref()
             .map(|b| b.includes_dividends.to_string())
             .unwrap_or_default(),
+        csv_escape(&a.warnings.join("; ")),
     ];
     let mut out = format!("{CSV_HEADER}\n{}\n", cells.join(","));
     for trial in cv.iter().flat_map(|c| &c.trials) {
@@ -459,7 +469,7 @@ fn trial_csv_row(report: &BacktestOutput, trial: &CpcvTrial) -> String {
         trial.sharpe,
         trial.fills,
         // From `rejected_orders` on.
-        ",".repeat(15),
+        ",".repeat(16),
     )
 }
 
@@ -608,6 +618,9 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
     if let Some(source) = run.args.query.source {
         out.push_str(&row("Prices", source.label()));
     }
+    for missing in &report.missing_days {
+        out.push_str(&row("Missing", &missing.text()));
+    }
     out.push_str(&row("Initial Cash", &money(r.initial_cash.amount)));
     out.push_str(&row("Final Equity", &money(r.final_equity)));
     out.push_str(&row("Return", &format!("{:.2}%", r.total_return_pct)));
@@ -626,6 +639,13 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
     }
     if let Some(dividends) = &a.dividends {
         out.push_str(&row("Dividends", &dividends.note));
+    }
+    for warning in a
+        .warnings
+        .iter()
+        .filter(|w| Some(*w) != a.no_trades_reason.as_ref())
+    {
+        out.push_str(&row("Warning", warning));
     }
     out.push_str(&row(
         "Invested",
