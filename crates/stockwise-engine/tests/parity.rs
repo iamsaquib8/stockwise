@@ -98,7 +98,9 @@ fn limits() -> RiskLimits {
     }
 }
 
-/// Everything that has to be equal. Venue order numbers differ by design, so they are blanked.
+/// Everything that has to be equal. Venue order numbers differ by design, so they are blanked. So does
+/// the order of what happens to several symbols at one moment: a backtest takes their bars together,
+/// and paper trading gets them one by one. Fills are therefore sorted by time and id, and answers by id.
 #[derive(Debug, PartialEq)]
 struct Outcome {
     fills: Vec<Fill>,
@@ -129,6 +131,8 @@ impl Outcome {
                 _ => {}
             }
         }
+        fills.sort_by(|a, b| (a.ts_ns, &a.client_order_id).cmp(&(b.ts_ns, &b.client_order_id)));
+        answers.sort_by(|a, b| a.client_order_id().cmp(b.client_order_id()));
         Self {
             fills,
             cash,
@@ -293,11 +297,11 @@ fn a_script_of_every_order_type_trades_the_same_in_backtest_and_paper() {
     assert_eq!(
         got,
         [
-            ("x-10", dec!(1021.02), 1),
             ("ioc-hit", dec!(103), 1),
+            ("x-10", dec!(1021.02), 1),
             ("rest", dec!(975), 2),
-            ("x-2", dec!(97.097), 2),
             ("sl", dec!(105), 2),
+            ("x-2", dec!(97.097), 2),
             ("stop", dec!(899.1), 8),
             ("next-day", dec!(101.101), 11),
             ("x-3", dec!(100.899), 11),
@@ -311,7 +315,7 @@ fn a_script_of_every_order_type_trades_the_same_in_backtest_and_paper() {
             _ => None,
         })
         .collect();
-    assert_eq!(cancelled, ["ioc-miss", "day", "halted"]);
+    assert_eq!(cancelled, ["day", "halted", "ioc-miss"]);
     let refused: Vec<_> = replayed
         .answers
         .iter()
@@ -322,7 +326,7 @@ fn a_script_of_every_order_type_trades_the_same_in_backtest_and_paper() {
             _ => None,
         })
         .collect();
-    assert_eq!(refused, ["too-big", "short", "same-day"]);
+    assert_eq!(refused, ["same-day", "short", "too-big"]);
     assert_eq!(replayed.open.len(), 1);
 }
 

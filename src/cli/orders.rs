@@ -12,18 +12,25 @@ pub(super) enum When {
     Waiting,
 }
 
-/// What to say when a sell goes beyond the holding and so sells short; `None` otherwise.
+/// What to say when a sell goes beyond the holding and so sells short; `None` otherwise. `waiting`
+/// is what other sells of the same symbol, still waiting, may take first. A sell that fits the
+/// holding never opens a short, whatever they take.
 pub(super) fn short_note(
     when: When,
     side: Side,
     qty: Decimal,
     held: Decimal,
+    waiting: Decimal,
     id: &InstrumentId,
 ) -> Option<String> {
-    let short_after = qty.checked_sub(held)?;
-    if side != Side::Sell || short_after <= Decimal::ZERO {
+    if side != Side::Sell || qty <= held {
         return None;
     }
+    let waiting = match when {
+        When::Filled => Decimal::ZERO,
+        When::DryRun | When::Waiting => waiting,
+    };
+    let short_after = qty.checked_sub(held)?.checked_add(waiting)?;
     let verb = match (when, held.is_sign_negative() && !held.is_zero()) {
         (When::DryRun, false) => "this sell would open a short position",
         (When::DryRun, true) => "this sell would add to your short position",
@@ -33,8 +40,13 @@ pub(super) fn short_note(
         (When::Waiting, true) => "if this order fills it adds to your short position",
     };
     let held = held.max(Decimal::ZERO);
+    let others = if waiting.is_zero() {
+        String::new()
+    } else {
+        format!(" and sells of {} already wait", waiting.normalize())
+    };
     Some(format!(
-        "note: {verb} in {id}: you hold {held}, so you would owe {} afterwards (paper). \
+        "note: {verb} in {id}: you hold {held}{others}, so you would owe {} afterwards (paper). \
          Buy them back to close it",
         short_after.normalize()
     ))
@@ -77,13 +89,26 @@ mod tests {
     #[test]
     fn only_a_sell_beyond_the_holding_is_short() {
         let id: InstrumentId = "TSLA".parse().unwrap();
-        let note = |side, qty, held| short_note(When::DryRun, side, qty, held, &id);
+        let note = |side, qty, held| short_note(When::DryRun, side, qty, held, dec!(0), &id);
         assert_eq!(note(Side::Sell, dec!(2), dec!(2)), None);
         assert_eq!(note(Side::Buy, dec!(2), dec!(0)), None);
         let opened = note(Side::Sell, dec!(3), dec!(2)).unwrap();
         assert!(
             opened.contains("open a short") && opened.contains("owe 1 "),
             "{opened}"
+        );
+        // Another sell may take the holding first.
+        let note_beside = |when, qty| short_note(when, Side::Sell, qty, dec!(2), dec!(2), &id);
+        let more = note_beside(When::Waiting, dec!(3)).unwrap();
+        assert!(
+            more.contains("sells of 2 already wait") && more.contains("owe 3 "),
+            "{more}"
+        );
+        assert_eq!(note_beside(When::Waiting, dec!(2)), None);
+        assert!(
+            note_beside(When::Filled, dec!(3))
+                .unwrap()
+                .contains("owe 1 ")
         );
         let added = note(Side::Sell, dec!(1), dec!(-2)).unwrap();
         assert!(

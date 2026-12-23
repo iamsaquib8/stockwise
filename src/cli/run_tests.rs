@@ -581,6 +581,61 @@ async fn after_a_long_outage_only_the_newest_bar_trades() {
     );
 }
 
+#[test]
+fn orders_due_at_one_open_do_not_know_the_closes_of_that_bar() {
+    let mut paper = PaperBackplane::open_in_memory().unwrap();
+    paper
+        .deposit(Money::new(dec!(100000), Currency::USD))
+        .unwrap();
+    let mut broker = RunBroker::new(paper, limits(), Currency::USD, "run-1".into(), false);
+    broker.trading = true;
+    let bars = |day: i64, prices: [(i64, i64); 2]| -> Vec<Bar> {
+        let bars = [AAPL, "MSFT"].into_iter().zip(prices);
+        bars.map(|(symbol, (open, close))| {
+            let [o, c] = [open, close].map(|p| Price::try_new(p.into()).unwrap());
+            Bar {
+                instrument: inst(symbol),
+                open_ts_ns: day * DAY_NS,
+                close_ts_ns: (day + 1) * DAY_NS - 1,
+                open: o,
+                high: o.max(c),
+                low: o.min(c),
+                close: c,
+                volume: dec!(1),
+            }
+        })
+        .collect()
+    };
+    let show = |broker: &mut RunBroker, day, prices, orders: &[OrderIntent]| {
+        let bars = bars(day, prices);
+        broker
+            .show_together(&bars.iter().collect::<Vec<_>>())
+            .unwrap();
+        for bar in bars {
+            let now_ns = bar.close_ts_ns;
+            Broker::on_market(broker, &MarketEvent::Bar(bar), now_ns).unwrap();
+        }
+        for order in orders {
+            Broker::submit(broker, order, (day + 1) * DAY_NS - 1).unwrap();
+        }
+    };
+    let mut second = order("msft", Side::Buy, 1, None);
+    if let OrderIntent::Submit { instrument, .. } = &mut second {
+        *instrument = inst("MSFT");
+    }
+    let calm = [(100, 100), (100, 100)];
+    show(
+        &mut broker,
+        20_000,
+        calm,
+        &[order("aapl", Side::Buy, 200, None)],
+    );
+    show(&mut broker, 20_001, calm, &[second]);
+    // AAPL loses 16,000 in the course of the day on which MSFT is bought at the open.
+    show(&mut broker, 20_002, [(100, 20), (100, 100)], &[]);
+    assert_eq!(broker.paper.positions().unwrap().len(), 2);
+}
+
 #[tokio::test(start_paused = true)]
 async fn two_symbols_trade_in_their_own_currencies() {
     let us = us_days(25);

@@ -68,6 +68,14 @@ fn held_qty(positions: &[Position], id: &InstrumentId) -> Decimal {
     held.map_or(Decimal::ZERO, Position::net_qty)
 }
 
+/// What waiting sells of `id` add up to.
+fn waiting_sells(orders: &[OpenOrder], id: &InstrumentId) -> Decimal {
+    let sells = orders
+        .iter()
+        .filter(|o| o.side == Side::Sell && o.instrument == *id);
+    sells.map(|o| o.qty.as_decimal()).sum()
+}
+
 /// Value every holding in `currency` that `marks` lacks at what it cost.
 pub(super) fn mark_at_cost(
     positions: &[Position],
@@ -132,11 +140,15 @@ pub async fn order(
     let qty = Qty::new(qty_dec);
     // Read the ledger only if there is one: a dry run must not create it.
     let path = db_path();
-    let (held, reduces) = if path.exists() {
+    let (held, reduces, selling) = if path.exists() {
         let paper = PaperBackplane::open(&path)?;
-        (paper.positions()?, only_reduces(&paper, &id, side, qty)?)
+        (
+            paper.positions()?,
+            only_reduces(&paper, &id, side, qty)?,
+            waiting_sells(&paper.open_orders()?, &id),
+        )
     } else {
-        (Vec::new(), false)
+        (Vec::new(), false, Decimal::ZERO)
     };
     ensure_bookable(&id, side, qty, &held)?;
     let order_type = match limit_raw {
@@ -187,7 +199,8 @@ pub async fn order(
         }
         preview.costs = costs;
         crate::cli::emit_order_preview(format, &preview)?;
-        if let Some(note) = short_note(When::DryRun, side, qty_dec, held_qty(&held, &id), &id) {
+        let had = held_qty(&held, &id);
+        if let Some(note) = short_note(When::DryRun, side, qty_dec, had, selling, &id) {
             eprintln!("{note}");
         }
         return Ok(());
@@ -208,6 +221,7 @@ pub async fn order(
         tif: TimeInForce::Day,
     };
     let held = paper.positions()?;
+    let selling = waiting_sells(&paper.open_orders()?, &id);
     let currency = id.booking_currency(side, qty, &held, cfg.currency);
     paper.ensure_currency_cash(Money::new(DEFAULT_PAPER_CASH, currency))?;
     let mut quotes = waiting::Quotes::default();
@@ -241,7 +255,7 @@ pub async fn order(
         _ => None,
     };
     let had = held_qty(&held, &id);
-    if let Some(note) = when.and_then(|w| short_note(w, side, qty_dec, had, &id)) {
+    if let Some(note) = when.and_then(|w| short_note(w, side, qty_dec, had, selling, &id)) {
         eprintln!("{note}");
     }
     if let ExecutionEvent::Rejected {

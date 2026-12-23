@@ -118,6 +118,7 @@ min_trade = "0.5%"                # default
 | `min_trade` | Leave out orders below this share of the account |
 
 Sells fill at the next open. Buys are sized at the close of that day and fill at the open after it.
+A buy that is refused is tried again the next day.
 All symbols share one currency. Only whole shares are bought, never short. Stops and `--size` cannot
 be used. A target above `max_position_weight_pct` (25% by default) is refused, so an equal-weight
 basket needs at least four symbols.
@@ -129,6 +130,8 @@ basket needs at least four symbols.
   `--to` choose the range, and `--resolution 1m` uses minute bars.
 - An order decided on a bar fills at the next bar's open. `--fill close` fills at the signal bar's
   close, which gives the numbers of earlier versions.
+- With several symbols, all of a day's opens and fills come before the first close. Signals of the same
+  day are handled in the order of `--symbols`, which matters when the cash is not enough for all.
 - Backtest and paper trading share one fill model.
 - Starting cash is 100,000 in the instrument's currency.
 - The [cost model](methodology.md#costs) follows the instrument.
