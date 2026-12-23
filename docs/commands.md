@@ -21,7 +21,9 @@ failure.
 
 ## Tab completion
 
-For symbols, strategies, venues and AI hosts. Add one line to your shell's start-up file:
+For symbols, strategies, venues and AI hosts. **Check `stockwise --version` first: it must be 0.9.0 or
+newer.** Version 0.8.2 answers with its help page, and your shell would run that text as commands.
+Then add one line to your shell's start-up file:
 
 ```bash
 source <(COMPLETE=zsh stockwise)    # ~/.zshrc, after compinit
