@@ -26,7 +26,7 @@ use stockwise_types::{
 use stockwise_vault::{SegmentKind, Vault, series_key};
 use stockwise_venues::{
     KeylessRouter, LiveConfig, LiveFeed, MarketFeed, OsKeyring, VenueError, ensure_bookable,
-    ensure_supported, open_execution_venue, waiting,
+    ensure_supported, history::days_between, open_execution_venue, waiting,
 };
 use tokio::sync::mpsc::Receiver;
 
@@ -572,6 +572,8 @@ struct Track {
     misses: u32,
     next_try_ns: i64,
     failing: bool,
+    /// The user knows that this bar is late.
+    told_late: bool,
 }
 
 /// Quotes of the markets that are open.
@@ -625,6 +627,7 @@ async fn run(
             misses: 0,
             next_try_ns: 0,
             failing: false,
+            told_late: false,
         })
         .collect();
     let broker = RunBroker {
@@ -751,6 +754,16 @@ impl Runner<'_> {
         }
     }
 
+    /// Say which days between two daily bars the strategy never sees.
+    fn note_missing_days(&mut self, id: &InstrumentId, before_ns: i64, after_ns: i64) {
+        for day in days_between(before_ns, after_ns) {
+            self.note(format!(
+                "warning: no closing price for {id} on {day}: its market did not open that day, or the venue does \
+                 not have the price. The strategy goes on without that day; a later start of `run` asks for it again"
+            ));
+        }
+    }
+
     fn report_executions(&mut self) {
         for event in std::mem::take(&mut self.broker.executions) {
             (self.report)(Report::Execution(&event));
@@ -848,9 +861,14 @@ impl Runner<'_> {
         let clock = SimulatedClock::new(history.first().map_or(0, |b| b.close_ts_ns));
         let bars = history.len();
         let last_ns = history.last().map(|b| b.open_ts_ns);
+        let mut gaps = Vec::new();
         for bar in history {
             clock.advance_to(bar.close_ts_ns)?;
             if let Some(track) = self.tracks.iter_mut().find(|t| t.id == bar.instrument) {
+                if self.settings.kind == SegmentKind::Bars1d && bar.open_ts_ns > now_ns - 7 * DAY_NS
+                {
+                    gaps.push((track.id.clone(), track.last_open_ns, bar.open_ts_ns));
+                }
                 track.last_open_ns = bar.open_ts_ns;
             }
             let event = MarketEvent::Bar(bar);
@@ -896,6 +914,9 @@ impl Runner<'_> {
             },
             self.next_bar_end(now_ns),
         ));
+        for (id, before_ns, after_ns) in gaps {
+            self.note_missing_days(&id, before_ns, after_ns);
+        }
         if self.settings.basket {
             // All it can say so far is that nothing was decided, which is by design.
             self.warned.extend(self.strategy.warnings());
@@ -1010,6 +1031,7 @@ impl Runner<'_> {
             if track.wanted_ns != end_ns {
                 track.wanted_ns = end_ns;
                 track.misses = 0;
+                track.told_late = false;
                 track.next_try_ns = end_ns + if minutes { 3 * SECOND_NS } else { MINUTE_NS };
             }
             if now_ns < track.next_try_ns {
@@ -1044,6 +1066,7 @@ impl Runner<'_> {
         } else {
             MINUTE_NS
         };
+        let daily = self.settings.kind == SegmentKind::Bars1d;
         let mut due = Vec::new();
         for (i, asked_ns, result) in fetched {
             let track = &mut self.tracks[i];
@@ -1054,6 +1077,15 @@ impl Runner<'_> {
             match result {
                 Ok(bars) => {
                     track.failing = false;
+                    let late = daily && bars.is_empty() && asked_ns - track.wanted_ns >= HOUR_NS;
+                    if late && !std::mem::replace(&mut track.told_late, true) {
+                        let day = bar_time(SegmentKind::Bars1d, track.wanted_ns - 1);
+                        self.note(format!(
+                            "warning: no closing price for {id} on {day} yet: its market did not open that day, or \
+                             the venue is late. The strategy decides nothing on {id} until the next closing price \
+                             comes; it is asked for at least every hour"
+                        ));
+                    }
                     let newest = bars.len().saturating_sub(1);
                     for (n, bar) in bars.into_iter().enumerate() {
                         // A signal is only worth its order while its bar is the latest.
@@ -1071,6 +1103,10 @@ impl Runner<'_> {
         due.sort_by_key(|(_, _, b)| (b.close_ts_ns, b.instrument.to_string()));
         for (i, trade, bar) in due {
             let open_ns = bar.open_ts_ns;
+            if daily {
+                let id = bar.instrument.clone();
+                self.note_missing_days(&id, self.tracks[i].last_open_ns, open_ns);
+            }
             if let Err(e) = self.on_bar(bar, trade) {
                 // Nothing was changed: this bar and the later ones are asked for again.
                 self.note(format!("warning: the paper account is not available: {e}"));
