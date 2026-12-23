@@ -53,11 +53,12 @@ the order's currency. Fees count. Deposits do not.
   what a holding was worth at midnight.
 
 - **Wrong clock.** When the account shows that the computer's clock is or was wrong, for example
-  because it now shows an earlier day than before or a quote is dated more than two minutes after it,
-  it is not sure what happened today. Paper orders
+  because it is more than two minutes behind a day it showed before, or a quote is dated more than two
+  minutes after it, it is not sure what happened today. Paper orders
   then take the worse of today's result and the older rule: the losses realised today plus the whole
-  loss since purchase, gains left out. This lasts until a day after the clock is right, and `order`,
-  `run`, the desk and the AI server warn. Live orders may only reduce a position while the clock is
+  loss since purchase, gains left out. This lasts until a day after the latest day that the clock or a
+  share quote has shown. If that day is far away, only a [new paper account](paper.md) ends it sooner.
+  `order`, `run`, the desk and the AI server warn. Live orders may only reduce a position while the clock is
   behind an earlier order. An order that only reduces a position always passes.
 
 - In a backtest a dividend counts on its ex-date, together with the price drop it explains.

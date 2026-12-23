@@ -413,7 +413,9 @@ fn load_ledger_from_conn(
         today.doubt_after(now_ns.saturating_add(CLOCK_SKEW_NS));
     }
     let clock_day = utc_day_index(now_ns);
-    let went_back = by_clock && stored_day.is_some_and(|stored| clock_day < stored);
+    // Another program can have begun the new day just before one that took its time a little earlier.
+    let latest_day = utc_day_index(now_ns.saturating_add(CLOCK_SKEW_NS));
+    let went_back = by_clock && stored_day.is_some_and(|stored| latest_day < stored);
     let day = if went_back {
         clock_day
     } else {

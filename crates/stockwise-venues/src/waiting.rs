@@ -19,7 +19,7 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Warning for when [`PaperBackplane::clock_in_doubt`].
 pub const CLOCK_IN_DOUBT: &str = "this computer's clock is or was wrong, so the daily loss limit \
-     also counts the whole loss since you bought, until a day after the clock is right";
+     also counts the whole loss since you bought, until a day after the latest day seen";
 
 /// Prices for the risk checks. A holding carried at cost has no date.
 #[derive(Debug, Default)]

@@ -1401,7 +1401,12 @@ fn a_time_after_the_clock_is_noticed_on_the_event_and_on_the_other_quotes() {
     let (evening, wed) = (at(5, 21) + HOUR / 2, at(6, 15));
     let soon = HOUR / 60;
     // How far after the clock AAPL's price is dated, and whether that shows a wrong clock.
-    for (made, wrong) in [(wed, true), (evening + soon, false)] {
+    let cases = [
+        (wed, true),
+        (evening + 3 * soon, true),
+        (evening + soon, false),
+    ];
+    for (made, wrong) in cases {
         for on_event in [true, false] {
             let db = TempDb::new("noticed");
             program(
@@ -1622,4 +1627,67 @@ fn random_paper_trading_with_a_wrong_clock_is_never_looser_than_before() {
     }
     println!("in doubt {doubted}, refused {refused}, exits {exits}, ahead and behind {jumps:?}");
     assert!(doubted > 500 && refused > 500 && exits > 200 && jumps[0] > 100 && jumps[1] > 100);
+}
+
+/// Whether a quote with the clock at `clock` leaves the clock in doubt.
+fn doubt_at(db: &TempDb, clock: i64) -> bool {
+    let mut paper = db.open();
+    let mut b = PaperBroker::new(&mut paper, limits(), Currency::USD);
+    quote(&mut b, MSFT, clock, 100);
+    paper.clock_in_doubt()
+}
+
+#[test]
+fn two_programs_around_midnight_do_not_doubt_the_clock() {
+    let (midnight, second) = (at(6, 0), HOUR / 3600);
+    // One program takes its time before a slow download, the other is done by then.
+    for (behind, wrong) in [(second, false), (180 * second, true)] {
+        let db = TempDb::new("midnight");
+        program(&db, AAPL, (at(5, 15), at(5, 15)), (1000, None), (Buy, 10));
+        let sale = midnight + second;
+        program(&db, AAPL, (sale, sale), (940, None), (Sell, 10));
+        assert_eq!(doubt_at(&db, midnight - behind), wrong);
+        assert_eq!(doubt_at(&db, midnight + 2 * second), wrong);
+        // The loss of the new day counts for both programs.
+        let clock = midnight - second;
+        let answer = program(&db, MSFT, (clock, clock), (100, None), (Buy, 1));
+        assert_eq!(Some(answer), loss(600));
+    }
+}
+
+#[test]
+fn a_stored_price_from_after_the_clocks_time_shows_a_wrong_clock() {
+    let db = TempDb::new("stored_later");
+    assert!(!doubt_at(&db, at(5, 20)));
+    assert!(doubt_at(&db, at(5, 15)));
+}
+
+#[test]
+fn fills_booked_out_of_order_show_a_wrong_clock() {
+    for (days, wrong) in [([7, 6], true), ([6, 7], false)] {
+        let db = TempDb::new("booked_order");
+        for (n, day) in days.into_iter().enumerate() {
+            db.sql(&format!(
+                "INSERT INTO fills (client_order_id, venue_order_id, instrument, side, fill_price,
+                    fill_qty, fee_amount, fee_currency, ts_ns, booked_ns)
+                 VALUES ('x{n}', 'x{n}', '{AAPL}', 'BUY', '100', '1', '0', 'USD:2', {ts}, {ts})",
+                ts = at(day, 15)
+            ));
+        }
+        assert_eq!(doubt_at(&db, at(7, 16)), wrong);
+    }
+}
+
+#[test]
+fn only_a_share_quote_moves_an_order_to_its_day() {
+    for (symbol, day) in [(AAPL, 6), ("COINBASE:BTC-USD", 5)] {
+        let db = TempDb::new("moved");
+        let out = program(&db, symbol, (at(6, 15), at(5, 15)), (100, None), (Buy, 1));
+        assert_eq!(out, "filled");
+        let raw = Connection::open(db.0.join("paper.db")).unwrap();
+        let booked: i64 = raw
+            .query_row("SELECT booked_ns FROM fills", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(booked.div_euclid(24 * HOUR), day, "{symbol}");
+    }
 }
