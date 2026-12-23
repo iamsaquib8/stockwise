@@ -49,6 +49,10 @@ the order's currency. Fees count. Deposits do not.
   orders always count holdings from before today this way, because a broker's balances do not say
   what a holding was worth at midnight.
 
+- If the clock shows an earlier day than before, one of the two was wrong. Until the later day comes,
+  paper orders count both days from the cost and take the worse result, and `order` warns. Live
+  orders may then only reduce a position.
+
 ## Statistics
 
 - **Sharpe, Sortino**: from one return per timestamp, annualised as 252 periods a year for every

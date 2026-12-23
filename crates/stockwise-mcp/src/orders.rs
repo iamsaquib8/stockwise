@@ -365,6 +365,13 @@ pub(crate) async fn submit(
             )
             .map_err(|e| e.to_string())
     };
+    if paper.clock_went_back() {
+        notes.push(
+            "the clock showed a later day before, so the daily loss limit counts from what the \
+             holdings cost until it gets there again"
+                .into(),
+        );
+    }
     Ok(Outcome {
         reference_price,
         currency,

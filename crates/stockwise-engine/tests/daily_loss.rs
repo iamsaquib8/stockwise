@@ -460,8 +460,7 @@ fn a_restart_or_a_second_process_sees_the_same_loss() {
         quote(b, AAPL, at(5, 20), 1300);
         assert_eq!(refused(b, at(5, 20)), loss(500));
         // An event from yesterday does not bring yesterday back.
-        quote(b, AAPL, at(4, 21), 1200);
-        assert_eq!(refused(b, at(4, 21)), loss(500));
+        assert_eq!(refused_at(b, at(4, 21), 1200), loss(500));
         quote(b, AAPL, at(6, 14), 1300);
         assert_eq!(refused(b, at(6, 14)), None);
     });
@@ -762,4 +761,39 @@ fn yesterdays_close_seen_after_midnight_is_not_a_price_of_today() {
     });
     // Tuesday's own prices were never seen.
     db.process(|b| assert_eq!(refused_at(b, at(6, 15), 1000), loss(2000)));
+}
+
+#[test]
+fn a_clock_that_was_ahead_does_not_lose_todays_loss() {
+    for ahead in [1, 30] {
+        let db = TempDb::new("ahead");
+        db.process(|b| {
+            trade(b, AAPL, Buy, 10, at(11, 14), 1000);
+            assert_eq!(refused_at(b, at(11, 15), 940), loss(600));
+        });
+        db.process(|b| quote(b, AAPL, at(11 + ahead, 16), 940));
+        db.process(|b| assert_eq!(refused_at(b, at(11, 17), 940), loss(600)));
+        // The days until the clock is right again count their own losses.
+        db.process(|b| quote(b, AAPL, at(12, 15), 1500));
+        db.process(|b| quote(b, AAPL, at(13, 15), 1500));
+        db.process(|b| assert_eq!(refused_at(b, at(13, 16), 1000), loss(5000)));
+    }
+}
+
+#[test]
+fn a_clock_that_was_behind_does_not_lose_todays_loss() {
+    for behind in [1, 6] {
+        let db = TempDb::new("behind");
+        db.process(|b| {
+            trade(b, AAPL, Buy, 10, at(11, 15), 1000);
+            quote(b, AAPL, at(11, 22), 1200);
+        });
+        db.process(|b| {
+            trade(b, AAPL, Sell, 10, at(12, 15), 1140);
+            assert_eq!(refused(b, at(12, 15)), loss(600));
+        });
+        db.process(|b| assert!(refused_at(b, at(12 - behind, 16), 1140).is_some()));
+        db.process(|b| assert!(refused_at(b, at(12, 17), 1140).is_some()));
+        db.process(|b| assert_eq!(refused_at(b, at(13, 17), 1140), None));
+    }
 }

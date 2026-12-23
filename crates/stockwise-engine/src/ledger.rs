@@ -153,10 +153,7 @@ impl PortfolioLedger {
             Some(today) => today.clone(),
             None => DayStart::new(next_position.clone(), None),
         };
-        today.flow = today
-            .flow
-            .checked_add(cash_delta)
-            .ok_or(EngineError::Overflow("today's cash flow"))?;
+        today.book(cash_delta)?;
         let realized_delta = next_position.apply_fill(fill)?;
         let next_daily = prev_daily
             .checked_add(realized_delta)

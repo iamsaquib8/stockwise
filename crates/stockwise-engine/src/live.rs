@@ -3,7 +3,7 @@
 
 use crate::error::{EngineError, RiskRejectReason};
 use crate::ledger::PortfolioLedger;
-use crate::risk_gate::RiskGate;
+use crate::risk_gate::{RiskGate, only_reduces};
 use crate::today::{PriceDate, TradingDay, utc_day_index};
 use async_trait::async_trait;
 use rust_decimal::Decimal;
@@ -203,6 +203,31 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
                 working(instrument, Some(*side))? - side.sign() * *rem,
                 *notional,
             );
+        }
+        // The loss of the day the clock was on before is no longer known here.
+        if self.today.day > Some(day) && checked.is_ok() {
+            let reduces = match intent {
+                OrderIntent::Cancel { .. } => true,
+                OrderIntent::Amend { .. } => false,
+                OrderIntent::Submit {
+                    instrument,
+                    side,
+                    qty,
+                    ..
+                } => only_reduces(
+                    &self.ledger,
+                    instrument,
+                    side.sign() * qty.as_decimal(),
+                    same_side_signed_qty,
+                ),
+            };
+            if !reduces {
+                checked = Err(RiskRejectReason::InvalidOrder(
+                    "the clock went back to an earlier day, so today's loss is not known; only \
+                     orders that reduce a position are accepted"
+                        .into(),
+                ));
+            }
         }
         if let Err(reason) = checked {
             return Err(EngineError::RiskRejected {
@@ -1084,5 +1109,22 @@ mod tests {
         live.ledger.set_positions(&[held], |_| None).unwrap();
         assert_eq!(buy(&mut live, "g", 6, 600), Some((dec!(-4000), 1)));
         assert_eq!(buy(&mut live, "h", 12, 600), Some((dec!(-4000), 1)));
+
+        // The clock went back. What was lost on that day is gone, so nothing may add risk.
+        let msft: InstrumentId = "ALPACA:MSFT".parse().unwrap();
+        let order = |side| OrderIntent::Submit {
+            client_order_id: format!("back-{side}"),
+            instrument: if side == Side::Buy { &msft } else { &aapl }.clone(),
+            side,
+            qty: Qty::new(dec!(1)),
+            order_type: OrderType::Limit { price: px(1) },
+            tif: TimeInForce::Gtc,
+        };
+        let marks = BTreeMap::from([(aapl.clone(), px(1000))]);
+        for (side, price, allowed) in [(Side::Buy, 1, false), (Side::Sell, 1000, true)] {
+            let (order, price) = (order(side), Some(px(price)));
+            let sent = live.submit_order(&order, price, Currency::USD, dec!(1), &marks, 11 * DAY);
+            assert_eq!(block_on_simple(sent).is_ok(), allowed);
+        }
     }
 }

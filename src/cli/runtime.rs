@@ -117,6 +117,9 @@ fn default_backtest_symbols_or_fallback(symbols: &[String]) -> Vec<String> {
     }
 }
 
+const CLOCK_WENT_BACK: &str = "this computer's clock showed a later day before, so the daily loss \
+     limit counts from what your holdings cost until it gets there again";
+
 /// A quote with its date and what its day began at. Costs no more than [`MarketFeed::fetch_quote`].
 async fn fetch_dated_quote(
     router: &KeylessRouter,
@@ -718,6 +721,9 @@ pub async fn run_paper_order(
         &cfg.risk,
         &marks,
     )?;
+    if paper.clock_went_back() {
+        eprintln!("warning: {CLOCK_WENT_BACK}");
+    }
     emit_execution_event(format, &event, true)?;
     let when = match event {
         ExecutionEvent::Filled(_) => Some(When::Filled),

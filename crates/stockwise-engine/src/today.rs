@@ -161,6 +161,12 @@ pub struct DayStart {
     pub(crate) first: Option<Price>,
     /// Cash received less cash paid for today's fills, fees included.
     pub(crate) flow: Decimal,
+    /// The clock went back on this day, so what counts as today is not sure. Treated as a start
+    /// that is not known, whatever `known` says.
+    pub(crate) doubtful: bool,
+    /// The same instrument counted from the later day the clock showed before. The worse of the
+    /// two results counts, because either day can be the right one.
+    pub(crate) later: Option<Box<DayStart>>,
 }
 
 impl DayStart {
@@ -175,12 +181,26 @@ impl DayStart {
             known,
             first: None,
             flow: Decimal::ZERO,
+            doubtful: false,
+            later: None,
         }
     }
 
     /// Whether the result since the start of the day can only be bounded.
     pub(crate) fn unsure(&self) -> bool {
-        !self.known && !self.held.net_qty().is_zero()
+        self.doubtful || (!self.known && !self.held.net_qty().is_zero())
+    }
+
+    /// Count the cash a fill of today moved.
+    pub(crate) fn book(&mut self, cash_delta: Decimal) -> Result<(), EngineError> {
+        self.flow = self
+            .flow
+            .checked_add(cash_delta)
+            .ok_or(EngineError::Overflow("today's cash flow"))?;
+        match &mut self.later {
+            Some(later) => later.book(cash_delta),
+            None => Ok(()),
+        }
     }
 
     /// What the holding was worth when the day began.
@@ -239,14 +259,16 @@ pub(crate) fn result_today(
         (None, Some(p)) => (cost_of(p)?, Decimal::ZERO, false),
         (None, None) => return Ok(Decimal::ZERO),
     };
-    let result = worth
+    let mut result = worth
         .checked_add(flow)
         .and_then(|v| v.checked_sub(began))
         .ok_or(EngineError::Overflow("today's result"))?;
-    if sure && (held.is_none() || price.is_some()) {
-        Ok(result)
-    } else {
-        Ok(result.min(Decimal::ZERO))
+    if !sure || (held.is_some() && price.is_none()) {
+        result = result.min(Decimal::ZERO);
+    }
+    match start.and_then(|s| s.later.as_deref()) {
+        Some(later) => Ok(result.min(result_today(held, Some(later), price)?)),
+        None => Ok(result),
     }
 }
 
@@ -308,8 +330,19 @@ impl TradingDay {
         self.day = self.day.max(Some(day));
     }
 
+    /// Doubt the times that `now_ns` has not reached yet, so that any price replaces theirs.
+    pub(crate) fn doubt_after(&mut self, now_ns: i64) {
+        for seen in self.seen.values_mut().filter(|s| s.date.ts_ns > now_ns) {
+            seen.date = PriceDate::unknown(i64::MIN);
+        }
+    }
+
     /// The last price from before `day`, and whether it is sure to be what the day began with.
-    fn price_before(&self, instrument: &InstrumentId, day: i64) -> Option<(Price, bool)> {
+    pub(crate) fn price_before(
+        &self,
+        instrument: &InstrumentId,
+        day: i64,
+    ) -> Option<(Price, bool)> {
         let seen = self.seen.get(instrument)?;
         let known = self.complete || begins(instrument, seen.date, day);
         Some((seen.price, known))
