@@ -843,3 +843,39 @@ fn the_gain_of_a_fill_from_yesterday_does_not_hide_todays_loss() {
     assert_eq!(scenario(0), None);
     assert_eq!(scenario(60), loss(600));
 }
+
+#[test]
+fn a_refused_order_still_saves_the_day_and_the_price() {
+    let stored = |db: &TempDb, sql: &str| {
+        let raw = Connection::open(db.0.join("paper.db")).unwrap();
+        raw.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap()
+    };
+    for duplicate in [true, false] {
+        let db = TempDb::new("refused");
+        db.process(|b| trade(b, AAPL, Buy, 10, at(4, 15), 1000));
+        let old = format!("{AAPL}-Buy-{}", at(4, 15));
+        let (id, costs) = if duplicate {
+            (old.as_str(), CostModel::none())
+        } else {
+            ("new", CostModel::in_intraday())
+        };
+        let mut paper = db.open();
+        let sent = paper.execute_order(
+            &limit_order(id, AAPL, Buy, 1, 1),
+            px(dec!(1500)),
+            Currency::USD,
+            &costs,
+            &limits(),
+        );
+        assert_eq!(sent.is_ok(), duplicate, "{sent:?}");
+        assert_eq!(stored(&db, "SELECT price FROM last_prices"), "1500");
+        let day: i64 = stored(&db, "SELECT CAST(day AS TEXT) FROM trading_day")
+            .parse()
+            .unwrap();
+        assert!(day > 4);
+        assert_eq!(
+            stored(&db, "SELECT CAST(COUNT(*) AS TEXT) FROM orders"),
+            "1"
+        );
+    }
+}

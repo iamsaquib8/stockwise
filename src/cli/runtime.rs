@@ -152,13 +152,13 @@ async fn fetch_open_position_marks(
         }
         // A holding the feeds cannot price is carried at cost so it does not block other orders.
         if ensure_supported(&pos.instrument).is_err()
-            && let Some(lot) = pos.lots.last()
+            && let Some(cost) = pos.avg_unit_cost()
         {
             eprintln!(
                 "warning: no quote for {}, valuing it at cost",
                 pos.instrument
             );
-            marks.insert(pos.instrument, lot.unit_cost);
+            marks.insert(pos.instrument, Price::try_new(cost)?);
             continue;
         }
         let (tick, date) = fetch_dated_quote(router, &pos.instrument)

@@ -1012,7 +1012,7 @@ impl PaperBackplane {
     ///
     /// Everything happens in one `BEGIN IMMEDIATE` transaction: a second process waits for it and
     /// then sees the orders this one filled as closed, so no order fills twice. When `action`
-    /// fails nothing is saved. `submitted` is the intent `action` sends, if any.
+    /// fails only the day and the prices given are saved. `submitted` is the intent `action` sends, if any.
     // ponytail: rebuilds positions from every stored fill each time. Store positions once ledgers
     // hold enough fills for that to show.
     fn operate(
@@ -1065,18 +1065,31 @@ impl PaperBackplane {
         sim.current = operation.current;
         sim.waiting = before.iter().map(|(w, _)| w.clone()).collect();
 
-        if let Some(OrderIntent::Submit {
-            client_order_id, ..
-        }) = submitted
-            && status_of(&tx, client_order_id)?.is_some()
-        {
-            let refused = ExecutionEvent::Rejected {
-                client_order_id: client_order_id.clone(),
+        let duplicate = match submitted {
+            Some(OrderIntent::Submit {
+                client_order_id, ..
+            }) => status_of(&tx, client_order_id)?.is_some(),
+            _ => false,
+        };
+        let began = (sim.today.clone(), sim.ledger.today.clone());
+        let acted = if duplicate {
+            let client_order_id = submitted.map_or("", OrderIntent::client_order_id).into();
+            Ok(vec![ExecutionEvent::Rejected {
+                client_order_id,
                 reason: "an order with this id already exists".into(),
-            };
-            return Ok((vec![refused], sim));
-        }
-        let events = action(&mut sim)?;
+            }])
+        } else {
+            action(&mut sim)
+        };
+        let events = match acted {
+            Ok(events) => events,
+            Err(e) => {
+                // The day has begun and its prices were seen, whatever became of the order.
+                save_trading_day(&tx, stored_day, &seen_before, &began.0, &began.1)?;
+                tx.commit()?;
+                return Err(e);
+            }
+        };
 
         for waiting in &sim.waiting {
             let id = &waiting.order.client_order_id;
@@ -1107,6 +1120,7 @@ impl PaperBackplane {
             order_type,
             tif,
         }) = submitted
+            && !duplicate
             && !waits(client_order_id)
         {
             let status = final_status(&events, client_order_id);

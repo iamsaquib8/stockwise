@@ -55,6 +55,9 @@ the order's currency. Fees count. Deposits do not.
   paper orders count both days from the cost and take the worse result, and `order` warns. Live
   orders may then only reduce a position.
 
+- Live orders only count what was realised since the program started: after a restart, losses already
+  taken earlier that day are forgotten. Losses on open positions still count.
+
 ## Statistics
 
 - **Sharpe, Sortino**: from one return per timestamp, annualised as 252 periods a year for every

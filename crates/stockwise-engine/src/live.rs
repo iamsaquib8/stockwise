@@ -129,6 +129,8 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
     /// what a holding was worth then, and the prices given here have no date, so a holding from
     /// before today counts from its cost, or from an older price if that is worse, and only if that
     /// is a loss.
+    ///
+    /// What was realised today is known only to this backplane. After a restart it starts from zero.
     pub async fn submit_order(
         &mut self,
         intent: &OrderIntent,

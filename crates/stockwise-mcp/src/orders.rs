@@ -277,6 +277,11 @@ fn reduces(order: &Order, held: &[Position], waiting: &[OpenOrder]) -> bool {
         .any(|p| order.qty.as_decimal() + queued <= p.closable_qty(order.side))
 }
 
+/// Every lot counts, because the daily loss limit starts from the cost of all of them.
+fn average_cost(pos: &Position) -> Option<Price> {
+    Price::try_new(pos.avg_unit_cost()?).ok()
+}
+
 pub(crate) async fn submit(
     ctx: &McpContext,
     order: &Order,
@@ -314,10 +319,10 @@ pub(crate) async fn submit(
         if pos.currency != currency || pos.net_qty().is_zero() || marks.contains_key(other) {
             continue;
         }
-        match pos.lots.last() {
+        match average_cost(pos) {
             // No feed can ever price it, so carry it at cost rather than block every order.
-            Some(lot) if ensure_supported(other).is_err() => {
-                marks.insert(other.clone(), lot.unit_cost);
+            Some(cost) if ensure_supported(other).is_err() => {
+                marks.insert(other.clone(), cost);
             }
             _ => unpriced.push(format!(
                 "{other} ({})",
@@ -333,8 +338,8 @@ pub(crate) async fn submit(
     // An exit is not held back by another holding's price: carry that one at cost.
     if reducing {
         for pos in &held {
-            if let Some(lot) = pos.lots.last() {
-                marks.entry(pos.instrument.clone()).or_insert(lot.unit_cost);
+            if let Some(cost) = average_cost(pos) {
+                marks.entry(pos.instrument.clone()).or_insert(cost);
             }
         }
     }
