@@ -4,6 +4,7 @@
 //! accept, refuse, fill and expire orders by the same rules.
 
 use crate::costs::CostModel;
+use crate::dividends::{DividendBook, DividendPayment, pay};
 use crate::error::{EngineError, RiskRejectReason};
 use crate::fill::{Match, first_price_ts_ns, is_one_shot, match_now, match_waiting, price_quote};
 use crate::ledger::PortfolioLedger;
@@ -17,8 +18,8 @@ use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use stockwise_types::{
-    Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, OrderIntent, OrderType, Price, Qty,
-    RiskLimits, Side, TimeInForce,
+    Currency, Dividend, ExecutionEvent, Fill, InstrumentId, MarketEvent, OrderIntent, OrderType,
+    Price, Qty, RiskLimits, Side, TimeInForce,
 };
 
 /// No stock market stays closed for longer, holidays included.
@@ -138,6 +139,8 @@ pub struct SimBroker {
     allow_short: bool,
     pub(crate) today: TradingDay,
     rejections: BTreeMap<String, usize>,
+    dividends: DividendBook,
+    dividend_payments: Vec<DividendPayment>,
 }
 
 impl SimBroker {
@@ -166,7 +169,34 @@ impl SimBroker {
                 ..TradingDay::default()
             },
             rejections: BTreeMap::new(),
+            dividends: DividendBook::default(),
+            dividend_payments: Vec::new(),
         })
+    }
+
+    /// Pay `dividends` on their ex-dates to the positions held then. Only [`Broker::on_market`]
+    /// pays them, which is what a backtest calls.
+    #[must_use]
+    pub fn with_dividends(mut self, dividends: &[Dividend]) -> Self {
+        self.dividends = DividendBook::new(dividends);
+        self
+    }
+
+    /// Dividends booked so far.
+    #[must_use]
+    pub fn dividend_payments(&self) -> &[DividendPayment] {
+        &self.dividend_payments
+    }
+
+    /// Before `event` meets any order, so that only what was held over the close before counts.
+    fn pay_dividends(&mut self, event: &MarketEvent, now_ns: i64) -> Result<(), EngineError> {
+        let day = event_day(event, now_ns);
+        self.today.start(&mut self.ledger, day);
+        for dividend in self.dividends.take_due(event) {
+            let paid = pay(&mut self.ledger, &dividend, first_price_ts_ns(event))?;
+            self.dividend_payments.extend(paid);
+        }
+        Ok(())
     }
 
     /// Cash, positions and fills.
@@ -967,6 +997,7 @@ impl Broker for SimBroker {
         event: &MarketEvent,
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
+        self.pay_dividends(event, now_ns)?;
         Ok(Self::on_market(self, event, now_ns))
     }
 

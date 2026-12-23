@@ -423,14 +423,16 @@ fn load_ledger_from_conn(
         let mut ledger = cash.clone();
         for (fill, _) in fills.iter().filter(|(_, booked)| *booked < day) {
             let currency = fill.fee.currency;
-            let pos = ledger
-                .positions
-                .entry(fill.instrument.clone())
-                .or_insert_with(|| Position::new(fill.instrument.clone(), currency, Decimal::ONE));
-            pos.apply_fill(fill)?;
+            let mut position = ledger
+                .position_to_update(&fill.instrument, currency)
+                .cloned()
+                .unwrap_or_else(|| Position::new(fill.instrument.clone(), currency, Decimal::ONE));
+            position.apply_fill(fill)?;
+            ledger.positions.insert(fill.instrument.clone(), position);
             ledger.fills.push(fill.clone());
         }
         ledger.start_day(|instrument| today.price_before(instrument, day));
+        load_day_start(conn, day, &mut ledger)?;
         for (fill, _) in fills.iter().filter(|(_, booked)| *booked >= day) {
             let late = utc_day_index(fill.ts_ns) < day;
             ledger.book_fill(fill, fill.fee.currency, Decimal::ONE, late)?;
@@ -496,8 +498,8 @@ fn row_to_waiting(
         Some(raw) => decode_currency(&raw)?,
         // The position knows; otherwise go by the symbol, then by the account's only currency.
         None => match ledger.position(&instrument) {
-            Some(position) => position.currency,
-            None => instrument.infer_currency(match ledger.cash.keys().collect::<Vec<_>>()[..] {
+            Some(position) if !position.net_qty().is_zero() => position.currency,
+            _ => instrument.infer_currency(match ledger.cash.keys().collect::<Vec<_>>()[..] {
                 [only] => *only,
                 _ => Currency::USD,
             }),
@@ -726,7 +728,9 @@ impl PaperBackplane {
     /// Without this a price may be from any time before the order. Then it does not tell what the
     /// next day began with, and the daily loss limit counts from the cost or an older price.
     pub fn set_quote_dates(&mut self, dates: &BTreeMap<InstrumentId, QuoteDate>) {
-        let times = dates.iter().map(|(i, d)| (i.clone(), d.ts_ns));
+        let times = dates
+            .iter()
+            .filter_map(|(i, d)| Some((i.clone(), d.ts_ns?)));
         self.quote_times = times.collect();
         let starts = dates
             .iter()

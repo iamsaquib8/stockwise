@@ -19,7 +19,8 @@ The model follows the instrument. Percentages are of the order value.
 
 | Model | Used for | Charges | Slippage |
 |---|---|---|---|
-| `us-zero` | US and other stocks | none | 5 basis points |
+| `us-zero` | US stocks, ETFs and indices | none | 5 basis points |
+| `generic-bps` | Other exchanges (an assumption, not a broker's tariff) | 0.25% each way, no local taxes | 10 basis points |
 | `crypto-bps` | Crypto | 10 basis points | 10 basis points |
 | `in-delivery` | NSE/BSE | Brokerage (lower of 20 or 0.1%), STT 0.1% each side, exchange, SEBI, stamp duty, GST 18%, DP charge 15.93 per sell | 5 basis points |
 | `in-intraday` | NSE/BSE with `--intraday` | Brokerage (lower of 20 or 0.03%), STT 0.025% on sells, exchange, SEBI, stamp duty, GST | 5 basis points |
@@ -55,13 +56,20 @@ the order's currency. Fees count. Deposits do not.
   paper orders count both days from the cost and take the worse result, and `order` warns. Live
   orders may then only reduce a position.
 
-- Live orders only count what was realised since the program started: after a restart, losses already
-  taken earlier that day are forgotten. Losses on open positions still count.
+- In a backtest a dividend counts on its ex-date, together with the price drop it explains.
+
+Two gaps remain. In both the limit is as strict as one that counts from the purchase, not stricter:
+
+- **Clock ahead.** An order sent while the computer's clock shows a later day is judged for that day, so
+  losses already realised today are missed. This shows only once the clock is right again.
+- **Live restart.** Live orders only count what was realised since the program started. After a restart,
+  losses already taken that day are forgotten; those on open positions still count. This has to be
+  solved, by storing the day's result, before live orders are enabled. Today they cannot be sent.
 
 ## Statistics
 
 - **Sharpe, Sortino**: from one return per timestamp, annualised as 252 periods a year for every
-  market and bar size.
+  market and bar size. With minute bars the annual figure is therefore not comparable.
 - **PSR**: the probability that the true Sharpe ratio is above zero (Bailey and López de Prado).
 - **PBO**: from `--cpcv`. The history is cut into 8 groups, giving 70 train and test splits, with
   purge and embargo gaps. PBO is the share of splits where the best in-sample settings ranked at or

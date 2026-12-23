@@ -107,6 +107,7 @@ fn cfg(fill_timing: FillTiming) -> ReplayConfig {
         risk_limits: limits(),
         allow_short: false,
         fill_timing,
+        dividends: Default::default(),
     }
 }
 

@@ -65,7 +65,7 @@
     },
     {
       "name": "run_backtest",
-      "description": "Changes local data: first downloads missing or stale bars into the local vault, then replays a strategy over them. Orders fill at the next bar's open and dividends are not included. Compares with buy and hold and the market index (^GSPC or ^NSEI) and says why orders were refused or never placed. Historical samples only, not forecasts or advice."
+      "description": "Changes local data: first downloads missing or stale bars into the local vault, then replays a strategy over them. Orders fill at the next bar's open. Dividends are paid as cash on the ex-date to the shares held, before tax and not reinvested; `dividends` in the result says how much of the return they are, or that none were available. Compares with buy and hold and the market index (^SP500TR, which counts dividends, else ^GSPC or ^NSEI, which do not; see `index.includes_dividends`) and says why orders were refused or never placed. Historical samples only, not forecasts or advice."
     },
     {
       "name": "get_paper_positions",

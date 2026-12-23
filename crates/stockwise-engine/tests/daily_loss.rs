@@ -15,8 +15,8 @@ use stockwise_engine::{
     PortfolioLedger, RiskGate, RiskRejectReason, SimBroker, StartPrice,
 };
 use stockwise_types::{
-    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price,
-    Qty, RiskLimits, SessionState, Side, Tick, TimeInForce,
+    Bar, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
+    Price, Qty, RiskLimits, SessionState, Side, Tick, TimeInForce,
 };
 
 use Side::{Buy, Sell};
@@ -1140,4 +1140,69 @@ fn random_paper_trading_is_never_looser_than_before_when_the_start_is_not_known(
     }
     println!("exact {exact}, refused while unsure {unsure_refused}, jumps {jumps}, late {late}");
     assert!(exact > 300 && unsure_refused > 300 && jumps > 50 && late > 50);
+}
+
+#[test]
+fn a_bar_that_ends_at_the_close_begins_the_next_day_and_one_before_it_does_not() {
+    let refused_after = |from: i64, to: i64| {
+        let db = TempDb::new("bars");
+        db.process(|b| {
+            trade(b, AAPL, Buy, 10, at(4, 15), 1000);
+            bar(b, AAPL, from, to - 1, 700, 700);
+        });
+        db.process(|b| refused_at(b, at(5, 15), 700))
+    };
+    let minute = HOUR / 60;
+    // A daily bar and the last minute of the session. Feeds end a bar just before the next.
+    assert_eq!(refused_after(at(4, 14) + 30 * minute, at(4, 21)), None);
+    assert_eq!(refused_after(at(4, 21) - minute, at(4, 21)), None);
+    assert_eq!(refused_after(at(4, 18), at(4, 18) + minute), loss(3000));
+}
+
+#[test]
+fn a_price_after_hours_is_not_the_close() {
+    let db = TempDb::new("after_hours");
+    db.process(|b| {
+        trade(b, AAPL, Buy, 10, at(4, 15), 1000);
+        let event = MarketEvent::Tick(Tick {
+            instrument: inst(AAPL),
+            ts_ns: at(4, 22),
+            last: px(dec!(700)),
+            size: Qty::new(dec!(1)),
+            bid: None,
+            ask: None,
+            session: SessionState::PostMarket,
+        });
+        b.on_market(&event, at(4, 22)).unwrap();
+    });
+    db.process(|b| assert_eq!(refused_at(b, at(5, 15), 700), loss(3000)));
+}
+
+#[test]
+fn a_loss_stays_when_the_holding_is_opened_again_in_another_currency() {
+    let mut ledger = PortfolioLedger::new();
+    let mut fill = |side, price: Decimal, currency| {
+        let fill = Fill {
+            client_order_id: "f".into(),
+            venue_order_id: "f".into(),
+            instrument: inst(AAPL),
+            side,
+            fill_price: px(price),
+            fill_qty: Qty::new(dec!(10)),
+            fee: Money::zero(currency),
+            ts_ns: 0,
+        };
+        ledger.apply_fill(&fill, currency, Decimal::ONE).unwrap();
+    };
+    fill(Buy, dec!(1000), Currency::USD);
+    fill(Sell, dec!(940), Currency::USD);
+    fill(Buy, dec!(100), Currency::INR);
+    let figure = |currency| {
+        ledger
+            .today_pnl(currency, |_| Some(px(dec!(90))))
+            .unwrap()
+            .0
+    };
+    assert_eq!(figure(Currency::USD), dec!(-600));
+    assert_eq!(figure(Currency::INR), dec!(-100));
 }

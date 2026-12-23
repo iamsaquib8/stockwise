@@ -27,6 +27,8 @@ pub(crate) struct DeskFeeds {
     market: Arc<dyn MarketFeed>,
     config: LiveConfig,
     running: Option<Running>,
+    /// Quotes the waiting orders have not been shown yet.
+    ticks: Vec<Tick>,
 }
 
 impl DeskFeeds {
@@ -35,12 +37,18 @@ impl DeskFeeds {
             market,
             config,
             running: None,
+            ticks: Vec::new(),
         }
     }
 
     /// Forget the current feeds, so that the next [`Self::pump`] asks for everything again.
     pub(crate) fn restart(&mut self) {
         self.running = None;
+    }
+
+    /// The quotes since the last call for instruments with a waiting order.
+    pub(crate) fn take_ticks(&mut self) -> Vec<Tick> {
+        std::mem::take(&mut self.ticks)
     }
 
     /// Bring `state` up to date without waiting. Returns whether a price arrived.
@@ -61,7 +69,7 @@ impl DeskFeeds {
         let mut changed = false;
         while let Ok(event) = running.events.try_recv() {
             if let MarketEvent::Tick(tick) = event {
-                on_tick(state, &tick);
+                on_tick(state, &mut self.ticks, tick);
                 changed = true;
             }
         }
@@ -87,8 +95,11 @@ impl DeskFeeds {
 }
 
 /// Every quote the desk receives comes through here, once and in order.
-fn on_tick(state: &mut DeskState, tick: &Tick) {
-    state.apply_quote(tick);
+fn on_tick(state: &mut DeskState, ticks: &mut Vec<Tick>, tick: Tick) {
+    state.apply_quote(&tick);
+    if state.is_waiting(&tick.instrument) {
+        ticks.push(tick);
+    }
 }
 
 fn start(

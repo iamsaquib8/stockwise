@@ -40,27 +40,28 @@ pub(super) fn short_note(
     ))
 }
 
+/// `at market`, `limit 200`, `stop 180` or `stop 180 limit 179`.
+pub(super) fn price_terms(order_type: OrderType) -> String {
+    match order_type {
+        OrderType::Market => "at market".into(),
+        OrderType::Limit { price } => format!("limit {price}"),
+        OrderType::Stop { trigger } => format!("stop {trigger}"),
+        OrderType::StopLimit { trigger, limit } => format!("stop {trigger} limit {limit}"),
+    }
+}
+
 /// One line per order still waiting for a price.
-// Printed by `order status` once the paper ledger can list waiting orders.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(super) fn open_order_lines(orders: &[OpenOrder]) -> Vec<String> {
     orders
         .iter()
         .map(|o| {
-            let price = match o.order_type {
-                OrderType::Market => "at market".to_string(),
-                OrderType::Limit { price } => format!("limit {price}"),
-                OrderType::Stop { trigger } => format!("stop {trigger}"),
-                OrderType::StopLimit { trigger, limit } => {
-                    format!("stop {trigger} limit {limit}")
-                }
-            };
             format!(
-                "{} {:?} {} {} {price} (waiting, {:?})",
+                "{} {:?} {} {} {} (waiting, {:?})",
                 o.client_order_id,
                 o.side,
                 o.qty.as_decimal(),
                 o.instrument,
+                price_terms(o.order_type),
                 o.tif
             )
         })

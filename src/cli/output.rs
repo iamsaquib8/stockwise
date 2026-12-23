@@ -326,6 +326,7 @@ mod tests {
             risk_limits: crate::cli::config::WorkspaceConfig::default().risk,
             allow_short: false,
             fill_timing: stockwise_engine::FillTiming::default(),
+            dividends: Default::default(),
         };
         let qty = Qty::new(dec!(1));
         let strategy = || resolve_strategy("sma-cross", qty).unwrap();
@@ -333,13 +334,14 @@ mod tests {
         let spec = resolve_strategy_spec("sma-cross", qty).unwrap();
         BacktestOutput {
             symbol: "NASDAQ:AAPL".into(),
+            source: None,
             bars: events.len(),
             monte_carlo: monte_carlo_bootstrap(&[0.01, -0.01, 0.02], 10, 42),
             walk_forward: Some(
                 run_walk_forward(&events, 150, 60, 60, &cfg, |_| strategy()).unwrap(),
             ),
             cpcv: Some(run_cpcv(&spec, &events, &cfg).unwrap()),
-            assessment: assess(&result, &events, &cfg.cost_model, Ok(bars()), 30).unwrap(),
+            assessment: assess(&result, &events, &cfg, Ok(bars()), 30).unwrap(),
             result,
         }
     }

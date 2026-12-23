@@ -9,7 +9,10 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use stockwise_engine::benchmark::{Assessment, Benchmark, display_money, index_name, market_index};
+use stockwise_engine::benchmark::{
+    Assessment, Benchmark, covers_window, display_money, index_name, market_index,
+    total_return_index,
+};
 use stockwise_engine::{
     CpcvReport, CpcvTrial, FillTiming, MonteCarloSummary, ReplayConfig, ReplayResult, StrategyKind,
     TomlStrategySpec, WalkForwardReport,
@@ -37,6 +40,8 @@ pub struct BacktestArgs {
     pub monte_carlo: Option<u32>,
     /// The price at which orders fill.
     pub fill_timing: FillTiming,
+    /// Pay dividends to the shares held.
+    pub dividends: bool,
     /// Size of each buy, instead of the strategy's own.
     pub size: Option<String>,
     /// Symbols, dates and bar size.
@@ -51,6 +56,9 @@ pub struct BacktestArgs {
 #[derive(Debug, Clone, Serialize)]
 pub struct BacktestOutput {
     pub symbol: String,
+    /// Exchange whose daily files the prices are from, when one was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<&'static str>,
     pub bars: usize,
     pub result: ReplayResult,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -178,8 +186,14 @@ impl Run {
         words.extend(["--symbols".into(), self.symbols().join(",")]);
         words.extend(["--from".into(), from, "--to".into(), to]);
         words.extend(["--resolution".into(), resolution.into()]);
+        if let Some(source) = self.args.query.source {
+            words.extend(["--source".into(), source.name().into()]);
+        }
         if self.args.fill_timing == FillTiming::SameClose {
             words.extend(["--fill".into(), "close".into()]);
+        }
+        if !self.args.dividends {
+            words.extend(["--dividends".into(), "off".into()]);
         }
         if let Some(size) = &self.args.size {
             words.extend(["--size".into(), size.clone()]);
@@ -260,13 +274,25 @@ fn currency_label(ids: &[InstrumentId], currency: Currency) -> String {
     }
 }
 
-/// Bars of the market index for the dates of `events`, or why there are none.
+/// Say that dividends are left out because the files of `source` have none.
+pub fn explain_no_dividends(assessment: &mut Assessment, source: super::bhavcopy::Source) {
+    if let Some(dividends) = &mut assessment.dividends {
+        dividends.note = format!(
+            "Not counted: the {} have none, so holding shares is understated.",
+            source.label()
+        );
+    }
+}
+
+/// Bars of the market index for the dates of `events`, or why there are none. With `total_return`
+/// the index that counts dividends comes first, if it goes back far enough.
 pub async fn index_bars(
     feed: &dyn MarketFeed,
     vault: &Vault,
     ids: &[InstrumentId],
     kind: SegmentKind,
     events: &[MarketEvent],
+    total_return: bool,
 ) -> Result<Vec<Bar>, String> {
     let known = ids.iter().all(quote_currency_known);
     let Some(symbol) = market_index(ids).filter(|_| known) else {
@@ -279,6 +305,13 @@ pub async fn index_bars(
         })
     };
     let last = events.iter().map(MarketEvent::ts_ns).max();
+    if let Some(better) = total_return_index(symbol).filter(|_| total_return)
+        && let Ok(id) = better.parse()
+        && let Ok(bars) = history::load_bars(feed, vault, &id, kind, opens().min(), last).await
+        && covers_window(&bars, events)
+    {
+        return Ok(bars);
+    }
     let id = symbol.parse().map_err(|_| "bad index symbol".to_string())?;
     history::load_bars(feed, vault, &id, kind, opens().min(), last)
         .await
@@ -339,13 +372,14 @@ pub fn emit(output: &BacktestOutput, run: &Run, format: OutputFormat) -> Result<
     Ok(())
 }
 
-const CSV_HEADER: &str = "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr,trial_params,trial_return_pct,trial_sharpe,trial_fills,rejected_orders,top_reject_reason,open_orders,no_trades_reason,buy_hold_final_equity,buy_hold_return_pct,index_symbol,index_return_pct,time_in_market_pct,avg_cash_used_pct";
+const CSV_HEADER: &str = "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr,trial_params,trial_return_pct,trial_sharpe,trial_fills,rejected_orders,top_reject_reason,open_orders,no_trades_reason,buy_hold_final_equity,buy_hold_return_pct,index_symbol,index_return_pct,time_in_market_pct,avg_cash_used_pct,dividends_counted,dividends_received,dividend_return_pct,buy_hold_dividends_received,index_includes_dividends";
 
 /// One summary row, then one row per cross-validated parameter set. New columns go at the end.
 fn csv(report: &BacktestOutput) -> String {
     let ratio = |v: Option<f64>| v.map(|v| format!("{v:.4}")).unwrap_or_default();
     let r = &report.result;
     let a = &report.assessment;
+    let dividends = a.dividends.as_ref();
     let wf = report.walk_forward.as_ref();
     let mc = report.monte_carlo.as_ref();
     let cv = report.cpcv.as_ref();
@@ -392,6 +426,18 @@ fn csv(report: &BacktestOutput) -> String {
         ratio(a.index.as_ref().map(|b| b.total_return_pct)),
         ratio(Some(a.exposure.time_in_market_pct)),
         ratio(Some(a.exposure.avg_cash_used_pct)),
+        dividends.map(|d| d.counted.to_string()).unwrap_or_default(),
+        dividends
+            .map(|d| d.received.to_string())
+            .unwrap_or_default(),
+        ratio(dividends.map(|d| d.return_pct)),
+        dividends
+            .map(|d| d.buy_and_hold_received.to_string())
+            .unwrap_or_default(),
+        a.index
+            .as_ref()
+            .map(|b| b.includes_dividends.to_string())
+            .unwrap_or_default(),
     ];
     let mut out = format!("{CSV_HEADER}\n{}\n", cells.join(","));
     for trial in cv.iter().flat_map(|c| &c.trials) {
@@ -413,7 +459,7 @@ fn trial_csv_row(report: &BacktestOutput, trial: &CpcvTrial) -> String {
         trial.sharpe,
         trial.fills,
         // From `rejected_orders` on.
-        ",".repeat(10),
+        ",".repeat(15),
     )
 }
 
@@ -539,6 +585,8 @@ fn sparklines(lines: &[Line<'_>]) -> String {
             .iter()
             .map(|v| BARS[((v - low) / (high - low) * 7.0).round() as usize])
             .collect();
+        // The dividends part of an index name is in the table above.
+        let name = name.split(" with").next().unwrap_or(name);
         out.push_str(&format!("    {name:<14}{bars}\n"));
     }
     out
@@ -557,6 +605,9 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
         report.bars
     );
     out.push_str(&row("Period", &format!("{from} to {to}")));
+    if let Some(source) = run.args.query.source {
+        out.push_str(&row("Prices", source.label()));
+    }
     out.push_str(&row("Initial Cash", &money(r.initial_cash.amount)));
     out.push_str(&row("Final Equity", &money(r.final_equity)));
     out.push_str(&row("Return", &format!("{:.2}%", r.total_return_pct)));
@@ -572,6 +623,9 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
             "Trades",
             &format!("{}; fees {}", trades_text(report), money(r.total_fees)),
         )),
+    }
+    if let Some(dividends) = &a.dividends {
+        out.push_str(&row("Dividends", &dividends.note));
     }
     out.push_str(&row(
         "Invested",
@@ -599,19 +653,19 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
 
     let lines = lines(report);
     out.push_str(&format!(
-        "\n  {:<16}{:>11}{:>15}{:>20}\n",
+        "\n  {:<28}{:>11}{:>15}{:>20}\n",
         "", "RETURN", "MAX DRAWDOWN", "FINAL VALUE"
     ));
     for l in &lines {
         out.push_str(&format!(
-            "  {:<16}{:>10.2}%{:>14.2}%{:>20}\n",
+            "  {:<28}{:>10.2}%{:>14.2}%{:>20}\n",
             l.name,
             l.return_pct,
             l.drawdown_pct,
             display_money(l.value, currency)
         ));
     }
-    out.push_str(&format!("  {}\n", a.verdict));
+    out.push_str(&format!("  {}\n", a.verdict.replace(", ", ",\n  ")));
     if let Some(note) = not_bought_note(report) {
         out.push_str(&format!("  {note}\n"));
     }

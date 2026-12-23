@@ -1,0 +1,21 @@
+# Sample settings for the recording in demo.tape. The holdings are made up.
+currency = "USD"
+
+[[groups]]
+name = "Shares"
+watch = ["AAPL", "NVDA", "MSFT", "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "^GSPC", "^NSEI"]
+
+[[lots]]
+symbol = "AAPL"
+qty = "15"
+unit_cost = "210"
+
+[[lots]]
+symbol = "NVDA"
+qty = "10"
+unit_cost = "120"
+
+[[lots]]
+symbol = "RELIANCE.NS"
+qty = "100"
+unit_cost = "1200"

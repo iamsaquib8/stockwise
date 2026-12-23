@@ -4,6 +4,7 @@
 
 pub mod benchmark;
 pub mod costs;
+pub mod dividends;
 pub mod error;
 pub mod exits;
 pub mod fill;
@@ -26,6 +27,7 @@ pub mod toml_strategy;
 pub mod validation;
 
 pub use costs::{Brokerage, Charges, CostEstimate, CostModel};
+pub use dividends::{DividendPayment, DividendSet, DividendSummary, closed_results};
 pub use error::{EngineError, RiskRejectReason};
 pub use exits::TrailingStopStrategy;
 pub use indicators::{

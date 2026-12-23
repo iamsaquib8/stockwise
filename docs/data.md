@@ -12,25 +12,51 @@ No API key is needed.
 
 These are free public feeds. They can be delayed, rate limited, wrong or unavailable.
 
+`watch --stream` and the desk stream US shares and ETFs from Yahoo's unofficial feed (about 2 seconds
+behind, often about one price a second) and crypto from Binance and Coinbase. Everything else is
+polled, and indices are in effect polled. The desk marks each row live, polled, stale, failing or
+closed. No live price means no order.
+
 ## The vault
 
 Bars and recorded quotes are stored on your machine in `stockwise/vault/` in your OS data
 directory (`~/.local/share` on Linux, `~/Library/Application Support` on macOS).
 
-- `segments/`: binary `.swv` files, one per instrument, kind and month, each with a CRC32 checksum.
+- `segments/`: binary `.swv` files, each with a CRC32 checksum.
 - `catalog.db`: a SQLite index of those files.
 
 ```bash
-stockwise vault pull AAPL
+stockwise vault pull AAPL --from 2016-01-01
 stockwise vault pull BTC-USD --resolution 1m
-stockwise vault record BTC-USD --duration-secs 60
+stockwise vault record AAPL --duration-secs 60
 stockwise vault ls
 stockwise vault verify
 stockwise vault export AAPL --out aapl.csv
 ```
 
-`pull` accepts `1d` and `1m`. `--from` and `--to` filter what was fetched; they do not fetch
-older data (see [current limits](backtesting.md#current-limits)). `record` polls quotes about once
-a second. `export` writes daily bars.
+`pull` takes `1d` or `1m`. It downloads the range, resumes, and later fetches only what is new.
+Without `--from`, a first pull takes 5 years of daily bars or 7 days of minute bars. Yahoo keeps
+about 30 days of minute bars. Prices are split-adjusted. `record` saves every streamed price (10
+seconds by default). `export` writes daily bars.
 
 On Linux and macOS, new data folders are readable only by you (0700) and files are 0600.
+
+## Official Indian prices
+
+StockWise can use the exchanges' own end-of-day files. No login is needed. The exchanges' terms apply.
+
+```bash
+stockwise vault pull RELIANCE.NS --source nse --from 2020-01-01
+stockwise vault pull --market nse --from 2026-01-01 --to 2026-03-31
+stockwise backtest sma-cross --symbols RELIANCE.NS --source nse
+```
+
+- Files are downloaded one at a time and kept. A long first load can take an hour or more. You can
+  stop it and run it again. Today's file appears in the evening.
+- Prices are stored as traded and never mixed with other sources.
+- NSE prices are adjusted for splits and bonuses with NSE's published ratios. Ratios are never guessed.
+- Rights issues, demergers and capital reductions are not adjusted; you get a warning. For
+  dividends see [current limits](backtesting.md#current-limits).
+- BSE (`--source bse`, from January 2024) is not adjusted at all.
+- `^NSEI`, `^NSEBANK`, `^CNXIT` and `^INDIAVIX` come from NSE's index file.
+- A renamed share starts at its new symbol.

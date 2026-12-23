@@ -17,12 +17,25 @@ pass `--config <file>`. Unknown keys are errors.
 - `unknown exchange prefix`: use a supported prefix, or the Yahoo ticker such as `VOD.L`.
 - Network errors and rate limits come from the free feeds. Wait and try again.
 
+## A price looks old
+
+Look at the row's state on the desk: live, polled, stale, failing or closed. A closed market shows
+its last price.
+
+## The stream is unavailable
+
+The Yahoo stream is unofficial and can stop working. StockWise then has to poll, and the row says so.
+Try again later.
+
+## The first NSE load is very slow
+
+Exchange files are downloaded one at a time. A long range can take an hour or more. You can stop it
+and run the same command again; it resumes.
+
 ## A backtest shows 0 trades or a tiny return
 
-The default order size is 1. Set `order_qty` in a
-[strategy file](backtesting.md#strategy-files). For an expensive instrument, one unit may exceed
-the [risk limits](paper.md#risk-limits), and every order is refused. Raise
-`max_order_notional` or lower the size.
+The default size is 1. Add `--size 25%`. If orders were refused, the report says why and which
+setting to change under [risk limits](paper.md#risk-limits).
 
 ## A backtest refuses to run
 
@@ -32,7 +45,7 @@ the [risk limits](paper.md#risk-limits), and every order is refused. Raise
 
 ## A backtest gives old numbers
 
-It reuses saved bars. Run `stockwise vault pull <SYMBOL>` again.
+`backtest` refreshes saved bars first. Offline, or if the download fails, it uses what is saved.
 
 ## An order is refused
 
@@ -49,9 +62,10 @@ unlocked. Quotes, backtests and paper trading do not need it.
 Run `stockwise connect --list`, connect again, then restart the host. See
 [MCP and AI hosts](ai.md).
 
-## A limit order stays unfilled, or `run` behaves oddly
+## A limit order stays unfilled
 
-See the [current limits](backtesting.md#current-limits).
+It fills while `run` or the desk is open, or the next time you use an `order` command. See
+[orders and fills](paper.md#orders-and-fills).
 
 ## Still stuck
 

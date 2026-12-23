@@ -281,7 +281,7 @@ pub(super) fn report(positions: &[Position], rows: &[Row], base: Currency, now: 
 
 /// The paper account's open positions and cash.
 fn paper_account(cfg: &WorkspaceConfig) -> Result<(Vec<Position>, Vec<Money>)> {
-    let paper = super::runtime::open_paper_backplane(cfg.currency)?;
+    let paper = super::paper::open_account(cfg.currency)?;
     let mut positions = paper.positions()?;
     positions.retain(|p| !p.lots.is_empty());
     Ok((positions, paper.cash_balances()?))

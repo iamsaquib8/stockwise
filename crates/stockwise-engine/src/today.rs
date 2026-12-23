@@ -8,7 +8,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use stockwise_bus::{Clock, SimulatedClock, TzRule};
-use stockwise_types::{Bar, Fill, InstrumentId, MarketEvent, Position, Price, Tick};
+use stockwise_types::{Bar, Fill, InstrumentId, MarketEvent, Position, Price, SessionState, Tick};
 
 const NS_PER_HOUR: i64 = 3_600 * 1_000_000_000;
 const NS_PER_UTC_DAY: i64 = 24 * NS_PER_HOUR;
@@ -81,7 +81,7 @@ fn previous_session(instrument: &InstrumentId, today: i64) -> i64 {
 fn last_close(instrument: &InstrumentId, today: i64) -> Option<i64> {
     if is_crypto(instrument) {
         // It never closes, so only a bar that ends at midnight will do.
-        return Some(day_start_ns(today).saturating_sub(BAR_END_SLACK_NS));
+        return Some(day_start_ns(today));
     }
     let day = day_start_ns(previous_session(instrument, today));
     let after = |ns: i64| Some(day.saturating_add(ns));
@@ -121,7 +121,9 @@ impl StartPrice {
         let close = last_close(instrument, day)?;
         let price = if utc_day_index(tick.ts_ns) == day {
             prev_close?
-        } else if (close..day_start_ns(day)).contains(&tick.ts_ns) {
+        } else if tick.session == SessionState::Regular
+            && (close..day_start_ns(day)).contains(&tick.ts_ns)
+        {
             tick.last
         } else {
             return None;
@@ -133,7 +135,8 @@ impl StartPrice {
 /// When a quote was made, and what its day began at if that is sure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuoteDate {
-    pub ts_ns: i64,
+    /// `None` for a price from outside regular trading, which is not a session's close.
+    pub ts_ns: Option<i64>,
     pub start: Option<StartPrice>,
 }
 
@@ -142,7 +145,7 @@ impl QuoteDate {
     #[must_use]
     pub fn of(tick: &Tick, prev_close: Option<Price>, now_ns: i64) -> Self {
         Self {
-            ts_ns: tick.ts_ns,
+            ts_ns: (tick.session == SessionState::Regular).then_some(tick.ts_ns),
             start: StartPrice::from_quote(tick, prev_close, now_ns),
         }
     }
@@ -196,6 +199,20 @@ impl DayStart {
         let in_time = self.in_time.as_ref().map(|(held, _)| held);
         let holds = [Some(&self.held), in_time].into_iter().flatten();
         self.doubtful || (!self.known && holds.into_iter().any(|p| !p.net_qty().is_zero()))
+    }
+
+    /// Count cash paid to the holder today.
+    pub(crate) fn add_cash(&mut self, cash: Decimal) -> Result<(), EngineError> {
+        let in_time = self.in_time.as_mut().map(|(_, flow)| flow);
+        for flow in [Some(&mut self.flow), in_time].into_iter().flatten() {
+            *flow = flow
+                .checked_add(cash)
+                .ok_or(EngineError::Overflow("today's cash flow"))?;
+        }
+        match &mut self.later {
+            Some(later) => later.add_cash(cash),
+            None => Ok(()),
+        }
     }
 
     /// Count a fill booked today and the cash it moved. `late` says that it is from before today.
@@ -325,8 +342,8 @@ impl PriceDate {
         }
     }
 
-    /// For a price first seen on `day` that may be older. At midnight it cannot be taken for one
-    /// from after that day's close.
+    /// For a price first seen on `day` that may be older, or is not a close. [`begins`] never takes a
+    /// price from exactly midnight for one that a day began with.
     pub(crate) const fn unknown(day: i64) -> Self {
         Self {
             day,
@@ -337,7 +354,10 @@ impl PriceDate {
 
 /// Whether a price made at `date` is sure to be what `day` began with.
 fn begins(instrument: &InstrumentId, date: PriceDate, day: i64) -> bool {
-    date.day < day && last_close(instrument, day).is_some_and(|close| date.ts_ns >= close)
+    date.day < day
+        && date.ts_ns > day_start_ns(date.day)
+        && last_close(instrument, day)
+            .is_some_and(|close| date.ts_ns >= close.saturating_sub(BAR_END_SLACK_NS))
 }
 
 /// Notices when a new UTC day begins and values the holdings at the last prices before it.
@@ -392,7 +412,17 @@ impl TradingDay {
                 day,
                 ts_ns: ts_ns.min(now_ns),
             }),
-            _ => [PriceDate::at(first_price_ts_ns(event).min(now_ns)); 2],
+            _ => {
+                let date = PriceDate::at(first_price_ts_ns(event).min(now_ns));
+                // A price from before or after regular trading is not that session's close.
+                let regular = !matches!(event, MarketEvent::Tick(tick)
+                    if tick.session != SessionState::Regular);
+                [if regular {
+                    date
+                } else {
+                    PriceDate::unknown(date.day)
+                }; 2]
+            }
         }
     }
 

@@ -16,6 +16,8 @@ struct Venue {
     throttle: usize,
     /// Every price is divided by this, as after a split.
     split: i64,
+    /// The oldest day of a dividend; it pays 8 every 100 days, adjusted for the split.
+    dividends_from: Option<i64>,
     /// Today's session is over; otherwise it is still running.
     session_over: bool,
 }
@@ -83,8 +85,19 @@ fn answer(venue: &mut Venue, path: &str) -> (&'static str, String) {
     };
     // Today's row carries the last trade time, not the session open.
     let stamp = |d: i64| if d == today() { p2 - 1 } else { d * DAY };
+    let events: Vec<String> = venue
+        .dividends_from
+        .into_iter()
+        .flat_map(|first| (first..today()).step_by(100))
+        .filter(|d| (p1..p2).contains(&(d * DAY)))
+        .map(|d| {
+            let (date, amount) = (d * DAY, 8 / venue.split.max(1));
+            format!(r#""{date}":{{"amount":{amount},"date":{date}}}"#)
+        })
+        .collect();
+    let events = events.join(",");
     let body = format!(
-        r#"{{"chart":{{"result":[{{"meta":{{"currentTradingPeriod":{{"regular":{{"start":{start},"end":{end}}}}}}},"timestamp":[{}],"indicators":{{"quote":[{{"open":[{prices}],"high":[{prices}],"low":[{prices}],"close":[{prices}],"volume":[{}]}}]}}}}]}}}}"#,
+        r#"{{"chart":{{"result":[{{"meta":{{"currentTradingPeriod":{{"regular":{{"start":{start},"end":{end}}}}}}},"events":{{"dividends":{{{events}}}}},"timestamp":[{}],"indicators":{{"quote":[{{"open":[{prices}],"high":[{prices}],"low":[{prices}],"close":[{prices}],"volume":[{}]}}]}}}}]}}}}"#,
         list(&stamp),
         list(&|_| 1),
     );
@@ -298,6 +311,125 @@ async fn a_stale_vault_is_topped_up_and_works_offline() {
             .await
             .is_err()
     );
+}
+
+/// Days ago and amount of every saved dividend, and whether they cover the saved bars.
+fn dividends(vault: &Vault, id: &InstrumentId) -> (Vec<(i64, rust_decimal::Decimal)>, bool) {
+    let kind = SegmentKind::Bars1d;
+    let bars = vault.read_bars(id, kind, i64::MIN, i64::MAX).unwrap();
+    let (saved, complete) = history::saved_dividends(vault, id, kind, &bars).unwrap();
+    let rows = saved.iter().map(|d| (today() - d.ex_ns / DAY_NS, d.amount));
+    (rows.collect(), complete)
+}
+
+#[tokio::test]
+async fn dividends_come_with_the_bars_and_follow_a_split() {
+    let (venue, router) = stub().await;
+    let v = TempVault::new("dividends");
+    let ko: InstrumentId = "KO".parse().unwrap();
+    venue.lock().unwrap().dividends_from = Some(today() - 650);
+    // The first run dies after one of its three pages; the next one goes on from there.
+    venue.lock().unwrap().serve = Some(1);
+    assert!(run(&router, &v.1, &ko, 700).await.is_err());
+    venue.lock().unwrap().serve = None;
+    run(&router, &v.1, &ko, 700).await.unwrap();
+    let all = |amount| [650, 550, 450, 350, 250, 150, 50].map(|ago| (ago, amount));
+    assert_eq!(dividends(&v.1, &ko), (all(dec!(8)).to_vec(), true));
+
+    venue.lock().unwrap().split = 4;
+    assert!(run(&router, &v.1, &ko, 700).await.unwrap().redownloaded);
+    assert_eq!(dividends(&v.1, &ko), (all(dec!(2)).to_vec(), true));
+}
+
+#[tokio::test]
+async fn minute_history_older_than_the_venue_costs_few_requests() {
+    let (venue, router) = stub().await;
+    let v = TempVault::new("old-minutes");
+    let ko: InstrumentId = "KO".parse().unwrap();
+    venue.lock().unwrap().dividends_from = Some(today() - 350);
+    let kind = SegmentKind::Bars1m;
+    sync(&router, &v.1, &ko, kind, days_ago(400), now_ns())
+        .await
+        .unwrap();
+    // Two for the dividends of the older year, then one or two a day for the last 29 days.
+    let asked = venue.lock().unwrap().requests.len();
+    assert!(asked < 40, "{asked} requests");
+    let saved = v.1.dividends(&ko, kind, i64::MIN, i64::MAX).unwrap();
+    let ago: Vec<i64> = saved.iter().map(|d| today() - d.ex_ns / DAY_NS).collect();
+    assert_eq!(ago, [350, 250, 150, 50]);
+}
+
+#[tokio::test]
+async fn a_vault_without_dividends_fetches_them_and_notices_an_old_split() {
+    let (venue, router) = stub().await;
+    let kind = SegmentKind::Bars1d;
+    for split in [1, 4] {
+        let v = TempVault::new(&format!("no-dividends-{split}"));
+        let ko: InstrumentId = "KO".parse().unwrap();
+        // What an older version left: bars and their coverage only.
+        venue.lock().unwrap().split = 1;
+        let bars = router
+            .fetch_bars_between(&ko, "1d", days_ago(400), now_ns())
+            .await
+            .unwrap();
+        v.1.write_bars(&ko, kind, &bars).unwrap();
+        v.1.add_coverage(&ko, kind, days_ago(400), days_ago(1))
+            .unwrap();
+        assert_eq!(dividends(&v.1, &ko), (Vec::new(), false));
+
+        venue.lock().unwrap().split = split;
+        venue.lock().unwrap().dividends_from = Some(today() - 350);
+        let bars = load_bars(&router, &v.1, &ko, kind, None, None)
+            .await
+            .unwrap();
+        assert_eq!(bars.len(), 400);
+        let amount = dec!(8) / rust_decimal::Decimal::from(split);
+        let want = [350, 250, 150, 50].map(|ago| (ago, amount));
+        assert_eq!(dividends(&v.1, &ko), (want.to_vec(), true));
+        let highest = bars.iter().map(|b| b.close.as_decimal()).max().unwrap();
+        assert_eq!(
+            highest,
+            dec!(875) * amount,
+            "the bars are in the same units"
+        );
+    }
+}
+
+#[tokio::test]
+async fn old_minute_bars_get_dividends_only_in_their_own_units() {
+    let (venue, router) = stub().await;
+    let kind = SegmentKind::Bars1m;
+    let ko: InstrumentId = "KO".parse().unwrap();
+    venue.lock().unwrap().dividends_from = Some(today() - 55);
+    let daily = router
+        .fetch_bars_between(&ko, "1d", days_ago(60), days_ago(40))
+        .await
+        .unwrap();
+    // One minute a day, all older than the minutes Yahoo still has.
+    let minute = |b: &Bar| Bar {
+        close_ts_ns: b.open_ts_ns + 60_000_000_000,
+        ..b.clone()
+    };
+    let bars: Vec<Bar> = daily.iter().map(minute).collect();
+    for (split, fits) in [(1, true), (4, false)] {
+        let v = TempVault::new(&format!("minute-units-{split}"));
+        v.1.write_bars(&ko, kind, &bars).unwrap();
+        v.1.add_coverage(&ko, kind, days_ago(60), days_ago(39))
+            .unwrap();
+        venue.lock().unwrap().split = split;
+        sync(&router, &v.1, &ko, kind, days_ago(60), now_ns())
+            .await
+            .unwrap();
+        let (paid, complete) = history::saved_dividends(&v.1, &ko, kind, &bars).unwrap();
+        let paid: Vec<_> = paid
+            .iter()
+            .map(|d| (today() - d.ex_ns / DAY_NS, d.amount))
+            .collect();
+        let want = if fits { vec![(55, dec!(8))] } else { vec![] };
+        assert_eq!((paid, complete), (want, fits), "split {split}");
+        let kept = v.1.read_bars(&ko, kind, i64::MIN, days_ago(39)).unwrap();
+        assert_eq!(kept, bars, "minutes Yahoo no longer has are kept");
+    }
 }
 
 fn router_to_nowhere() -> KeylessRouter {

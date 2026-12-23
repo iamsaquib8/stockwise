@@ -75,6 +75,7 @@ fn cfg(cash: Decimal, cost_model: CostModel) -> ReplayConfig {
         risk_limits: limits(dec!(100)),
         allow_short: false,
         fill_timing: FillTiming::NextOpen,
+        dividends: Default::default(),
     }
 }
 

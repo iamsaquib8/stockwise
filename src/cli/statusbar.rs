@@ -456,6 +456,14 @@ fn csv(rows: &[Row], pct_only: bool) -> String {
     out
 }
 
+/// The symbols on the line: each once, in order, although two groups may list it.
+fn line_ids(mut ids: Vec<InstrumentId>) -> Vec<InstrumentId> {
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|id| seen.insert(id.clone()));
+    ids.truncate(MAX_SYMBOLS);
+    ids
+}
+
 /// Execute `stockwise statusbar`.
 pub async fn run_statusbar(
     symbols: &[String],
@@ -466,8 +474,8 @@ pub async fn run_statusbar(
     if format.is_some() && output != OutputFormat::Human {
         bail_invalid!("`--format` cannot be combined with `--json` or `--csv`");
     }
-    let mut ids = super::runtime::parse_ids(&super::runtime::default_symbols_or_fallback(symbols))?;
-    ids.truncate(MAX_SYMBOLS);
+    let symbols = super::runtime::default_symbols_or_fallback(symbols);
+    let ids = line_ids(super::runtime::parse_ids(&symbols)?);
     let path = cache_path(&ids);
     let now = chrono::Utc::now().timestamp();
     let router = || KeylessRouter::new().context("failed to initialize keyless feed router");
@@ -973,6 +981,15 @@ mod tests {
             render_portfolio(&no_prev, None, false, &Utc),
             "$3.5k -0.4% (1 not in today's change)"
         );
+    }
+
+    #[test]
+    fn a_symbol_in_two_groups_is_on_the_line_once() {
+        let listed = ids(&[
+            "AAPL", "NVDA", "AAPL", "MSFT", "TCS.NS", "INFY.NS", "SPY", "QQQ",
+        ]);
+        let once = ids(&["AAPL", "NVDA", "MSFT", "TCS.NS", "INFY.NS", "SPY"]);
+        assert_eq!(line_ids(listed), once);
     }
 
     #[test]

@@ -145,6 +145,7 @@ fn backtest(strategy: impl Strategy, events: &[MarketEvent]) -> Outcome {
         risk_limits: limits(),
         allow_short: false,
         fill_timing: FillTiming::NextOpen,
+        dividends: Default::default(),
     };
     let mut strategy = Recorded {
         inner: strategy,

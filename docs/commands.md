@@ -37,8 +37,9 @@ quotes once instead.
 | `j` `k`, arrows | Move |
 | `Enter` | Chart for the selected symbol |
 | `s` | Change sort order |
-| `o` | Paper order ticket (`Esc` closes it) |
-| `!` | Arm or disarm the kill switch |
+| `o` | Paper order ticket (`Esc` closes it). Needs a live price |
+| `a` | Switch between your holdings (`[[lots]]`) and the paper account; they are never added together |
+| `!` | Halt or allow new trades (the kill switch) |
 | `r` | Refresh now |
 | `q`, `Ctrl+C` | Quit |
 
@@ -46,21 +47,38 @@ quotes once instead.
 
 ```bash
 stockwise watch AAPL RELIANCE.NS
-stockwise watch BINANCE:BTCUSDT COINBASE:ETH-USD --stream
+stockwise watch AAPL MSFT --stream
+stockwise watch --portfolio
 ```
 
 One-shot quotes. `--stream` keeps updating until `Ctrl+C`. Without symbols it uses `-w`, then the
 config groups, then a built-in list.
 
+`--portfolio` shows what your `[[lots]]` are worth, today's change and total gain, per currency and
+converted to your configured `currency`. With `--paper` it shows the paper account instead. A holding
+without a price or a current exchange rate is named and left out of the total. It takes no symbols.
+
+## Alerts
+
+```bash
+stockwise watch AAPL --stream --alert "AAPL > 350" --notify desktop
+```
+
+`--alert` (repeatable) takes `>`, `<`, `crosses`, or a percent move such as `+5%` or `-5%`. Percent
+alerts fire only in regular hours. An alert fires once, and again only after the price is back past
+the level by 0.1%. Alerts work only while the command runs. `--notify` takes `desktop` (macOS and
+Linux) and `webhook`; set `alert_webhook` in the config or `STOCKWISE_ALERT_WEBHOOK`.
+
 ## statusbar
 
 ```bash
-stockwise statusbar -w AAPL,BTC-USD --format tmux
+stockwise statusbar -w AAPL,RELIANCE.NS --format tmux
+stockwise statusbar --portfolio
 ```
 
-A one-line quote summary with the change since the previous close.
-`--format` takes `tmux`, `waybar`, `sketchybar` or `starship`; leave it out for plain text.
-`--pct-only` hides prices.
+A one-line quote summary with the change since the previous close. `--format` takes `tmux`,
+`waybar`, `sketchybar` or `starship`; leave it out for plain text. `--pct-only` hides prices and
+amounts. `--portfolio` prints your total and today's change; add `--paper` for the paper account.
 
 ## vault
 
@@ -68,7 +86,8 @@ Local market data. See [Data and vault](data.md).
 
 | Command | Options |
 |---|---|
-| `stockwise vault pull <SYMBOL>` | `--resolution 1d` (default) or `1m`, `--from`, `--to` (`YYYY-MM-DD`) |
+| `stockwise vault pull <SYMBOL>` | `--resolution 1d` (default) or `1m`, `--from`, `--to` (`YYYY-MM-DD`), `--source nse` or `bse` |
+| `stockwise vault pull --market nse` | `--from`, `--to`: the whole market's daily files |
 | `stockwise vault record [SYMBOLS]...` | `--duration-secs <N>` (default 10) |
 | `stockwise vault ls` | |
 | `stockwise vault verify` | `--symbol <SYMBOL>` |
@@ -81,18 +100,28 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 ```
 
 `<STRATEGY>` is `sma-cross`, `rsi-reversion`, `breakout` or a path to a strategy file.
-Options: `--symbols`, `--walkforward`, `--monte-carlo <N>`, `--cpcv`. Without symbols it uses
-`-w`, then the config groups, then `AAPL,NVDA`. See [Strategies and backtesting](backtesting.md).
+
+| Option | Meaning |
+|---|---|
+| `--symbols` | Symbols to test. Else `-w`, then the config groups, then `AAPL,NVDA` |
+| `--from`, `--to` | First and last day (`YYYY-MM-DD`) |
+| `--resolution` | `1d` (default) or `1m` |
+| `--size` | `25%` of the account, or a quantity |
+| `--fill` | `next-open` (default) or `close` |
+| `--report <FILE>`, `--force` | Save one HTML page; replace a file StockWise did not write |
+| `--source` | `nse` or `bse`: the exchange's own files, without dividends |
+| `--dividends` | `on` (default) or `off`. See [current limits](backtesting.md#current-limits) |
+| `--walkforward`, `--monte-carlo <N>`, `--cpcv` | [Checks for luck](backtesting.md#checking-for-luck) |
 
 ## run
 
 ```bash
-stockwise run sma-cross -w BTC-USD
+stockwise run sma-cross --symbols AAPL --resolution 1d
 ```
 
-Runs a strategy on new quotes against the paper account until `Ctrl+C`. `--paper` is the default.
-`--live` needs `--yes-live` and does not trade yet. `--headless` is accepted and has no effect.
-There is no `--symbols` option here; use `-w` or the config file.
+Runs a strategy on finished bars against the paper account until `Ctrl+C`. See
+[Paper trading](paper.md#run). `--paper` is the default. `--live` needs `--yes-live` and does not
+trade yet. `--headless` is accepted and has no effect.
 
 ## order
 
@@ -103,7 +132,7 @@ Paper orders only. See [Paper trading and risk limits](paper.md).
 | `stockwise order buy <SYMBOL> <QTY>` | `--limit <PRICE>`, `--dry-run`, `--intraday` (NSE/BSE) |
 | `stockwise order sell <SYMBOL> <QTY>` | same as buy |
 | `stockwise order cancel <ORDER_ID>` | |
-| `stockwise order status` | `--order-id <ID>`. Lists recent fills |
+| `stockwise order status` | `--order-id <ID>`. Lists recent fills and waiting orders |
 | `stockwise order positions` | Cash and open positions |
 
 ## venue
@@ -144,8 +173,7 @@ Registers the MCP server with an AI host. Without a host, or with `--list`, it c
 | Crypto | `BTC-USD`, `COINBASE:ETH-USD`, `BINANCE:BTCUSDT`, `ETHUSDT` |
 | Other exchanges | `LON:VWRL`, `HKEX:700`, or a Yahoo ticker such as `VOD.L` |
 
-A few company names, such as `INFOSYS` or `BITCOIN`, are accepted by `watch`, `backtest` and
-`vault`. `order` needs the exact ticker. Unknown `VENUE:` prefixes are refused.
+`watch` accepts names such as `TCS`, `NIFTY`, `BANKNIFTY`, `SENSEX` and `SPX`. `order` needs the exact ticker. Unknown `VENUE:` prefixes are refused.
 
 ## Configuration
 
@@ -157,6 +185,7 @@ error, so a 0.8.2 config file is refused.
 refresh_ms = 1000
 currency = "USD"
 default_mode = "paper"        # "live" is refused
+# alert_webhook = "https://..."
 sort = "change_pct"           # change_pct, alpha, value, custom
 
 [display]
@@ -174,6 +203,11 @@ symbol = "NVDA"
 qty = "25"
 unit_cost = "118.40"
 fee = "1.00"
+
+[[alerts]]
+when = "AAPL > 350"
+note = "take a look"
+notify = ["desktop"]
 
 [risk]
 max_order_notional = "100000"
