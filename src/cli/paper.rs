@@ -75,8 +75,8 @@ pub(super) fn mark_at_cost(
     marks: &mut BTreeMap<InstrumentId, Price>,
 ) {
     for p in positions.iter().filter(|p| p.currency == currency) {
-        if let Some(lot) = p.lots.last() {
-            marks.entry(p.instrument.clone()).or_insert(lot.unit_cost);
+        if let Some(cost) = waiting::average_cost(p) {
+            marks.entry(p.instrument.clone()).or_insert(cost);
         }
     }
 }
@@ -150,18 +150,17 @@ pub async fn order(
         None => OrderType::Market,
     };
     let feed = KeylessRouter::new()?;
-    let reference_price = async || -> Result<Price> {
-        let quote = feed
-            .fetch_quote(&id)
+    let now_ns = WallClock::new().now_ns();
+    let reference_quote = async || {
+        waiting::fetch_dated_quote(&feed, &id, now_ns)
             .await
-            .with_context(|| format!("failed to fetch live reference price for {id}"))?;
-        Ok(quote.last)
+            .with_context(|| format!("failed to fetch live reference price for {id}"))
     };
     if dry_run {
         // Preview uses explicit limit price if provided, otherwise fetches live reference quote.
         let preview_price = match order_type {
             OrderType::Limit { price } => price,
-            _ => reference_price().await?,
+            _ => reference_quote().await?.0.last,
         };
         let mut preview = crate::cli::validate_order_preview(
             cfg,
@@ -173,7 +172,8 @@ pub async fn order(
         )?;
         if intraday && matches!(order_type, OrderType::Limit { .. }) {
             // Whether the limit fills at once depends on the market, as for the real order.
-            check_order_pricing(order_type, side, reference_price().await?, &cost_model)?;
+            let last = reference_quote().await?.0.last;
+            check_order_pricing(order_type, side, last, &cost_model)?;
         }
         let costs = cost_model.estimate_order(
             side,
@@ -195,7 +195,8 @@ pub async fn order(
 
     // Always use a live market quote as reference_price for paper execution so an unmarketable
     // limit order cannot masquerade as market data and self-fill at its own limit price.
-    let reference = reference_price().await?;
+    let (tick, date) = reference_quote().await?;
+    let reference = tick.last;
     let mut paper = open_account(cfg.currency)?;
     refresh(&feed, &mut paper, &cfg.risk).await?;
     let intent = OrderIntent::Submit {
@@ -209,24 +210,30 @@ pub async fn order(
     let held = paper.positions()?;
     let currency = id.booking_currency(side, qty, &held, cfg.currency);
     paper.ensure_currency_cash(Money::new(DEFAULT_PAPER_CASH, currency))?;
-    let mut marks = BTreeMap::from([(id.clone(), reference)]);
+    let mut quotes = waiting::Quotes::default();
+    quotes.insert(&tick, date);
     if only_reduces(&paper, &id, side, qty)? {
         // The risk checks do not value the other holdings for an exit, so they must not block it.
-        mark_at_cost(&held, currency, &mut marks);
+        mark_at_cost(&held, currency, &mut quotes.prices);
     } else {
         let mut notes = Vec::new();
-        let fetched = waiting::fetch_marks(&feed, &held, currency, &mut marks, &mut notes).await;
+        let fetched =
+            waiting::fetch_marks(&feed, &held, currency, now_ns, &mut quotes, &mut notes).await;
         warn(&notes);
         fetched?;
     }
+    quotes.date_in(&mut paper);
     let event = paper.execute_order_with_marks(
         &intent,
         reference,
         currency,
         &cost_model,
         &cfg.risk,
-        &marks,
+        &quotes.prices,
     )?;
+    if paper.clock_in_doubt() {
+        warn(&[waiting::CLOCK_IN_DOUBT.into()]);
+    }
     emit_execution_event(format, &event, true)?;
     let when = match event {
         ExecutionEvent::Filled(_) => Some(When::Filled),

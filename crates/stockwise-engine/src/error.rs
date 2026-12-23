@@ -42,13 +42,18 @@ pub enum RiskRejectReason {
         limit_pct: Decimal,
     },
 
-    /// Cumulative daily realized loss breached `max_daily_loss`.
-    #[error("daily realized P&L {daily_pnl} breached max daily loss {limit}")]
+    /// Today's loss, realized and unrealized together, reached `max_daily_loss`.
+    #[error(
+        "today's loss of {} has reached the daily loss limit of {limit}{}",
+        (-*.daily_pnl).normalize(), start_unknown(.unsure)
+    )]
     DailyLossExceeded {
-        /// Current daily realized P&L.
+        /// Today's profit (`> 0`) or loss (`< 0`).
         daily_pnl: Decimal,
         /// Configured positive max daily loss limit.
         limit: Decimal,
+        /// Holdings whose value at the start of the day is not known.
+        unsure: Vec<InstrumentId>,
     },
 
     /// Duplicate/rapid order submission within `min_order_interval_ns`.
@@ -61,6 +66,18 @@ pub enum RiskRejectReason {
         /// Elapsed nanoseconds since previous submission.
         elapsed_ns: i64,
     },
+}
+
+fn start_unknown(unsure: &[InstrumentId]) -> String {
+    if unsure.is_empty() {
+        return String::new();
+    }
+    let names: Vec<_> = unsure.iter().map(ToString::to_string).collect();
+    format!(
+        " (no recent price from before today for {}, so a loss there counts from the cost or an \
+         older price, whichever is worse, and a gain does not count)",
+        names.join(", ")
+    )
 }
 
 impl RiskRejectReason {

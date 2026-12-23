@@ -12,7 +12,9 @@ pub struct RiskLimits {
     pub max_order_notional: Decimal,
     /// Maximum gross position notional as a percentage of account equity (`> 0`, e.g. `25` for 25%).
     pub max_position_weight_pct: Decimal,
-    /// Maximum cumulative daily realized + unrealized loss before halting new risk (`> 0`).
+    /// Loss since the start of the UTC day at which no more risk is added (`> 0`). It is the account
+    /// value now less the value then, without deposits, in the order's currency. What a holding
+    /// gained or lost on earlier days does not count.
     pub max_daily_loss: Decimal,
     /// Emergency kill-switch flag; when `true`, all new risk-increasing order submissions are blocked.
     pub kill_switch_armed: bool,

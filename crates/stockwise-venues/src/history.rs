@@ -3,7 +3,7 @@
 
 use crate::{MarketFeed, VenueError};
 use anyhow::Result;
-use chrono::{DateTime, NaiveDate};
+use chrono::{DateTime, Datelike, NaiveDate, Weekday};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::collections::BTreeMap;
@@ -279,6 +279,39 @@ fn settled(from: i64, to: i64, bars: &[Bar]) -> (i64, i64) {
     (from, last.min(to))
 }
 
+/// Weekdays between two daily bars that have no bar: holidays, or closes the venue has not
+/// published. Opens are moved by four hours, because Sydney and Auckland open the evening before
+/// in UTC.
+pub fn days_between(before_ns: i64, after_ns: i64) -> Vec<NaiveDate> {
+    let day = |open_ns: i64| (open_ns + 4 * HOUR_NS).div_euclid(DAY_NS);
+    (day(before_ns) + 1..day(after_ns))
+        .map(|d| DateTime::from_timestamp_nanos(d * DAY_NS).date_naive())
+        .filter(|d| !matches!(d.weekday(), Weekday::Sat | Weekday::Sun))
+        .collect()
+}
+
+/// [`settled`] for the bars themselves. Yahoo can list a day for hours without its close, and
+/// have the next day's by then, so daily bars only count up to the first recent weekday without
+/// one. A holiday is asked for again as well, for a week.
+fn settled_bars(kind: SegmentKind, from: i64, to: i64, bars: &[Bar]) -> (i64, i64) {
+    let settled = settled(from, to, bars);
+    if kind != SegmentKind::Bars1d {
+        return settled;
+    }
+    let recent = DateTime::from_timestamp_nanos(now_ns() - 7 * DAY_NS).date_naive();
+    let mut before = from - DAY_NS;
+    for bar in bars {
+        if days_between(before, bar.open_ts_ns)
+            .iter()
+            .any(|day| *day > recent)
+        {
+            return (from, before.max(from - 1));
+        }
+        before = bar.open_ts_ns;
+    }
+    settled
+}
+
 /// Download what the vault lacks of `[from, to]`, saving page by page so that an
 /// interrupted run carries on where it stopped. Dividends come with the bars; a range saved
 /// without them is asked for again, which also shows whether a split has changed its prices.
@@ -347,6 +380,7 @@ pub async fn sync(
             if dividends_known {
                 vault.replace_dividends(id, kind, (start, stop), &dividends, (a, b))?;
             }
+            let (a, b) = settled_bars(kind, start, stop, &bars);
             vault.add_coverage(id, kind, a, b)?;
             start = stop + 1;
         }
@@ -391,6 +425,7 @@ async fn redownload(
     if feed.has_dividends(id) {
         vault.replace_dividends(id, kind, (from, to), &dividends, (a, b))?;
     }
+    let (a, b) = settled_bars(kind, from, to, &bars);
     vault.add_coverage(id, kind, a, b)?;
     Ok(Synced {
         new_bars: bars.len(),

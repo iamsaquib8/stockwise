@@ -168,8 +168,9 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
   compared with the S&P 500 with dividends, Indian shares with the Nifty 50 without; the names say so.
   Not counted: on paper, and with `--source nse` or `bse`. Amounts from before some Indian demergers
   are a few percent too high. Bars saved by an older version are downloaded once more.
-- **The daily loss limit counts the whole unrealised loss since purchase**, not only today's. A
-  position that is down can block new buys until it recovers. Baskets can hit this.
+- **The daily loss limit starts again at midnight UTC**, not when the exchange opens. It counts only
+  [today's loss](methodology.md#todays-loss), dividends included. Paper trading counts the loss since
+  purchase where it does not know a day's starting price, so it can refuse an order that a backtest fills.
 - **An account can spend more cash than it has.** Fixed quantities are not checked against cash, in
   backtests or on paper, so a result can include borrowed money and the report does not say so. A
   size in percent keeps 5% back, which a larger gap can still exceed.

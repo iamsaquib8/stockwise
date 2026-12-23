@@ -43,5 +43,7 @@ fn two_handles_writing_the_same_month_keep_every_bar() {
         .read_bars(&id, SegmentKind::Bars1m, i64::MIN, i64::MAX)
         .unwrap();
     assert_eq!(bars.len() as i64, 2 * EACH);
+    // Windows does not delete open files.
+    drop(vault);
     std::fs::remove_dir_all(&root).unwrap();
 }

@@ -342,3 +342,56 @@ fn buy_and_hold_gets_the_same_dividends_and_the_result_says_so() {
     let a = assess(&r, &events, &cfg, Err("none".into()), 0).unwrap();
     assert!(a.dividends.unwrap().note.starts_with("Not counted"));
 }
+
+/// Today's result after every bar, and what the old rule, the loss since purchase, says.
+struct Daily(Vec<(Decimal, Decimal)>, usize);
+
+impl Strategy for Daily {
+    fn name(&self) -> &str {
+        "daily"
+    }
+
+    fn on_event(
+        &mut self,
+        env: &EventEnvelope<MarketEvent>,
+        ctx: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        let price_of = |i: &InstrumentId| ctx.last_price(i);
+        let (today, unsure) = ctx.ledger.today_pnl(Currency::USD, price_of).unwrap();
+        assert!(unsure.is_empty());
+        let open = ctx
+            .ledger
+            .position(env.payload.instrument())
+            .map_or(dec!(0), |p| {
+                let price = ctx.last_price(&p.instrument).unwrap();
+                p.checked_unrealized_pnl(price).unwrap()
+            });
+        let before = ctx.ledger.daily_pnl(Currency::USD) + open;
+        self.0.push((today, before));
+        self.1 += 1;
+        if self.1 > 1 {
+            return Vec::new();
+        }
+        vec![OrderIntent::Submit {
+            client_order_id: "in".into(),
+            instrument: env.payload.instrument().clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(10)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Gtc,
+        }]
+    }
+}
+
+#[test]
+fn a_dividend_offsets_the_drop_on_its_ex_date_and_leaves_the_next_day_clean() {
+    // Bought on day 1. On day 3 the price drops by the dividend of 10 and by 2 more.
+    let prices = [100, 100, 100, 88, 88].map(Decimal::from);
+    let mut strategy = Daily(Vec::new(), 0);
+    let cfg = cfg(vec![on_day("AAPL", 3, dec!(10))]);
+    run_replay(&mut strategy, &daily("AAPL", &prices), &cfg).unwrap();
+    let (today, before): (Vec<_>, Vec<_>) = strategy.0.into_iter().unzip();
+    assert_eq!(today, [0, 0, 0, -20, 0].map(Decimal::from));
+    // The loss since purchase forgot the dividend the day after.
+    assert_eq!(before, [0, 0, 0, -20, -120].map(Decimal::from));
+}

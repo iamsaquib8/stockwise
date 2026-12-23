@@ -4,7 +4,6 @@
 use crate::server::McpContext;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,7 +14,9 @@ use stockwise_types::{
     Side, TimeInForce, private_fs,
 };
 use stockwise_venues::history::{Note, Reporter, day_of};
-use stockwise_venues::{MarketFeed, ensure_bookable, ensure_supported, waiting};
+use stockwise_venues::{ensure_bookable, ensure_supported, waiting};
+
+const OFFLINE: &str = "live quotes are not enabled (offline mode)";
 
 /// Starting paper cash of each currency, the same as the `stockwise order` command's.
 const DEFAULT_PAPER_CASH: Decimal = dec!(100_000);
@@ -63,14 +64,20 @@ fn open(ctx: &McpContext) -> Result<PaperBackplane, String> {
         .map_err(|e| format!("failed to open paper ledger: {e}"))
 }
 
-/// The current price of `id`, or why there is none.
-async fn quote(ctx: &McpContext, id: &InstrumentId) -> Result<Price, String> {
-    ensure_supported(id).map_err(|e| e.to_string())?;
-    let Some(router) = &ctx.router else {
-        return Err("live quotes are not enabled (offline mode)".into());
-    };
-    let tick = router.fetch_quote(id).await.map_err(|e| e.to_string())?;
-    Ok(tick.last)
+/// Add the current price of `position` to `quotes`, or say why there is none.
+async fn quote_holding(
+    ctx: &McpContext,
+    position: &Position,
+    quotes: &mut waiting::Quotes,
+    notes: &Notes,
+) -> Result<(), String> {
+    let router = ctx.router.as_ref().ok_or(OFFLINE)?;
+    let (one, now_ns) = (std::slice::from_ref(position), WallClock::new().now_ns());
+    let mut found = Vec::new();
+    let fetched =
+        waiting::fetch_marks(router, one, position.currency, now_ns, quotes, &mut found).await;
+    found.into_iter().for_each(|note| notes.push(note));
+    fetched.map_err(|e| e.root_cause().to_string())
 }
 
 /// Show the waiting orders of `paper` the prices since they were placed.
@@ -167,11 +174,19 @@ pub(crate) async fn submit(
         Vec::new()
     };
     ensure_bookable(id, order.side, order.qty, &saved).map_err(|e| e.to_string())?;
-    let reference_price = quote(ctx, id).await.map_err(|e| {
+    let now_ns = WallClock::new().now_ns();
+    let quote = match &ctx.router {
+        Some(router) => waiting::fetch_dated_quote(router, id, now_ns)
+            .await
+            .map_err(|e| e.to_string()),
+        None => Err(OFFLINE.to_string()),
+    };
+    let (tick, date) = quote.map_err(|e| {
         format!(
             "no current quote for {id}, so no paper order: {e}. A limit price or a saved close is not a market price"
         )
     })?;
+    let reference_price = tick.last;
     let mut paper = open(ctx)?;
     let settled = settle(ctx, &mut paper, notes).await?;
     let held: Vec<Position> = paper.ledger().positions.values().cloned().collect();
@@ -181,22 +196,16 @@ pub(crate) async fn submit(
         .ensure_currency_cash(Money::new(DEFAULT_PAPER_CASH, currency))
         .map_err(|e| format!("failed to seed paper cash: {e}"))?;
 
-    let mut marks = BTreeMap::from([(id.clone(), reference_price)]);
+    let mut quotes = waiting::Quotes::default();
+    quotes.insert(&tick, date);
     let mut unpriced = Vec::new();
     for pos in &held {
         let other = &pos.instrument;
-        if pos.currency != currency || pos.net_qty().is_zero() || marks.contains_key(other) {
+        if pos.currency != currency || pos.net_qty().is_zero() {
             continue;
         }
-        match (quote(ctx, other).await, pos.lots.last()) {
-            (Ok(price), _) => {
-                marks.insert(other.clone(), price);
-            }
-            // No feed can ever price it, so carry it at cost rather than block every order.
-            (Err(_), Some(lot)) if ensure_supported(other).is_err() => {
-                marks.insert(other.clone(), lot.unit_cost);
-            }
-            (Err(e), _) => unpriced.push(format!("{other} ({e})")),
+        if let Err(e) = quote_holding(ctx, pos, &mut quotes, notes).await {
+            unpriced.push(format!("{other} ({e})"));
         }
     }
     let waiting = paper
@@ -206,8 +215,9 @@ pub(crate) async fn submit(
     // An exit is not held back by another holding's price: carry that one at cost.
     if reducing {
         for pos in &held {
-            if let Some(lot) = pos.lots.last() {
-                marks.entry(pos.instrument.clone()).or_insert(lot.unit_cost);
+            if let Some(cost) = waiting::average_cost(pos) {
+                let other = pos.instrument.clone();
+                quotes.prices.entry(other).or_insert(cost);
             }
         }
     }
@@ -225,6 +235,7 @@ pub(crate) async fn submit(
             order_type: order.order_type(),
             tif: TimeInForce::Gtc,
         };
+        quotes.date_in(&mut paper);
         paper
             .execute_order_with_marks(
                 &intent,
@@ -232,10 +243,13 @@ pub(crate) async fn submit(
                 currency,
                 &order.cost_model,
                 &ctx.risk_limits,
-                &marks,
+                &quotes.prices,
             )
             .map_err(|e| e.to_string())
     };
+    if paper.clock_in_doubt() {
+        notes.push(waiting::CLOCK_IN_DOUBT.into());
+    }
     Ok(Outcome {
         reference_price,
         currency,
