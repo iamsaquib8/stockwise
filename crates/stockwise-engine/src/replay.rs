@@ -74,7 +74,7 @@ pub struct ReplayResult {
     /// Orders still waiting for a price when the data ended.
     #[serde(default)]
     pub open_orders: Vec<OpenOrder>,
-    /// How many orders, cancels and amends were refused.
+    /// How many orders, cancels and amends were refused, at once or when an order was due to fill.
     #[serde(default)]
     pub rejected_orders: usize,
     /// How often each rule refused one. The counts add up to `rejected_orders`.

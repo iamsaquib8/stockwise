@@ -112,7 +112,7 @@ enum Blocked {
     /// A holding has no price, so the daily loss is unknown.
     NoPrice,
     /// Kill switch or daily loss limit.
-    Halted,
+    Halted(RiskRejectReason),
     Limit(RiskRejectReason),
 }
 
@@ -246,7 +246,9 @@ impl SimBroker {
         self.waiting.iter().map(|w| w.order.clone()).collect()
     }
 
-    /// How often each rule refused an order, cancel or amend. Sums to the `Rejected` events sent.
+    /// How often each rule refused an order, cancel or amend, or stopped an order at its fill. That is
+    /// one for each `Rejected` event sent, and for each order that the kill switch or the daily loss
+    /// limit cancelled.
     #[must_use]
     pub const fn rejections(&self) -> &BTreeMap<String, usize> {
         &self.rejections
@@ -564,7 +566,7 @@ impl SimBroker {
         let (ledger, marks) = (&self.ledger, &self.last_prices);
         self.gate
             .check_halted(&order.instrument, waiting.currency, ledger, marks)
-            .map_err(|_| Blocked::Halted)?;
+            .map_err(Blocked::Halted)?;
         if waiting.limits_checked {
             return Ok(());
         }
@@ -594,9 +596,14 @@ impl SimBroker {
         let id = &order.order.client_order_id;
         match why {
             Blocked::NoPrice if !order.is_one_shot() => return true,
-            Blocked::NoPrice | Blocked::Halted => out.push(ExecutionEvent::Cancelled {
-                client_order_id: id.clone(),
-            }),
+            Blocked::NoPrice | Blocked::Halted(_) => {
+                if let Blocked::Halted(reason) = why {
+                    *self.rejections.entry(reason.rule()).or_default() += 1;
+                }
+                out.push(ExecutionEvent::Cancelled {
+                    client_order_id: id.clone(),
+                });
+            }
             Blocked::NoShorts => self.reject(id, "short selling disabled", out),
             Blocked::ClosesOnly => self.reject(
                 id,

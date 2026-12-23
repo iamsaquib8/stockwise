@@ -107,6 +107,17 @@ fn a_fill_at_the_open_does_not_know_that_days_close() {
     }
 }
 
+#[test]
+fn an_order_stopped_by_the_daily_loss_at_its_fill_is_counted() {
+    // The held share opens 21% lower, which is known when the buy is due.
+    let gap = [(99, 100), (100, 100), (100, 100), (79, 79), (79, 79)];
+    let got = two("AAA", OPEN, gap);
+    assert_eq!(got.fills.len(), 1);
+    assert_eq!(got.rejected_orders, 1);
+    let rule = got.reject_reasons.keys().next().unwrap();
+    assert!(rule.contains("daily loss"), "{rule}");
+}
+
 struct Rng(u64);
 
 impl Rng {
