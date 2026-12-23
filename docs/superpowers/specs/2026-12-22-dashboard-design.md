@@ -65,11 +65,15 @@ and the script shrinks to refresh, copy and keys.
 - Rupees and dollars are added only through a current rate, shown with its age. Without one, each
   currency gets its own sentence and its own bars.
 - A holding that cannot be counted is named, with the reason. It is never counted as zero.
-- "Today" is used only when every counted price comes from today's session of its own market. If all
+- "Today" is used only when every counted price was made today, by the date at its own exchange. If all
   come from one earlier day, the sentence names it: "Down ₹5,096 on Friday." If they differ, it says
-  "in each market's latest session", and each bar says which day.
+  "in each market's latest session", and each bar says which day. This happens every Indian morning.
+- Coins have no closing price: their change is over 24 hours, and their bar says so.
+- The age of a price is counted from when the market made it, not from when StockWise fetched it. A
+  price delayed by 15 minutes says 15 minutes.
 - Direction is never colour alone: a sign, an arrow and the side of the line say it too.
-- No advice. Next steps are alerts, tests, fixes and settings. They never tell you to buy or sell.
+- Holdings are "as typed in stockwise.toml", because no broker confirms them.
+- No advice, and the page says so. Next steps are alerts, tests, fixes and settings. They never tell you to buy or sell.
 
 ## What needs attention: the list
 
@@ -79,7 +83,7 @@ Fixed rules, in this order. Inside a group, the largest amount of money comes fi
 |---|---|---|
 | **Fix** | `stockwise.toml` cannot be read | the last version that could |
 | | a symbol is not found | shares left out |
-| | a holding has no price, or none for 5 minutes while its market is open | last price and time |
+| | a holding has no price, or its price source has not answered for 5 minutes | last price and time |
 | | a needed exchange rate is missing or older than 3 days | last rate |
 | | no price source answers | time of the last answer |
 | **Limit** | paper loss today is 80% or more of its limit | the limit |
@@ -97,15 +101,19 @@ The 80, 40, 3 and 20 are my starting values. They are constants in one place, no
 - The three limits come from `[risk]` and apply per currency. The panel shows the currency closest to
   a limit and names it.
 - "Lost today" uses the engine's new definition: account value now minus its value at the start of
-  the UTC day (branch `fix/394-daily-loss-today`). The panel says "since 05:30" in Indian time.
+  the UTC day. The panel says "since 05:30" in Indian time. That change is still in review, so this
+  line waits for it.
+- The percentages come from the same calculation as the risk check that refuses orders, so the page
+  and a refusal can never disagree.
+- Orders still waiting to fill are listed as waiting. The page never fills them.
 - If a paper position has no current price, the panel says what it is waiting for. It does not say
   "Yes".
-- With no paper trades yet, the panel is one sentence and the command to try one.
+- With no paper account yet, the panel is one sentence and the command to try one.
 
 ## Strategy
 
 `backtest` does not save its result today. It will now also keep the latest one in the data folder:
-settings, returns, largest falls, share of the account invested, the luck check if it ran, and three
+settings, returns, largest fall, share of the account invested, the luck check if it ran, and three
 thinned curves. One file, replaced each time. If saving fails, the backtest still succeeds.
 
 The first sentence depends on the result:
@@ -119,7 +127,9 @@ The first sentence depends on the result:
 Then the luck check: "Probably luck" when PBO is 50% or more, otherwise the plain figure. If it did
 not run: "Not checked for luck", with the command.
 
-The panel always gives the date of the test and says it used past prices.
+The panel always gives the date of the test and says it used past prices. It links to the known limits
+of backtests. For a test of several symbols it leaves out the largest fall, which the engine
+currently overstates.
 
 ## Hard states
 
@@ -130,7 +140,7 @@ The panel always gives the date of the test and says it used past prices.
 | Offline | Keeps the last numbers, says "at 18:42" in the headline, retries |
 | Old price | Leaves that holding out of the total and names it |
 | Old exchange rate | Splits into two currencies |
-| Market closed | Names the day of the prices and the next opening, when known |
+| Market closed | Says "closed, last price Tue 15:30". It gives no next opening, because StockWise has no holiday calendar and would be wrong before a holiday. The mockup showed one |
 | Symbol not found | Totals without it, with the line to correct |
 | A loss | Same calm layout, same size of type, no red page |
 | StockWise stopped | The page says so and how to start it again. The old numbers are dimmed |
@@ -138,9 +148,10 @@ The panel always gives the date of the test and says it used past prices.
 ## Refresh and speed
 
 - The page asks for new content every 5 seconds, and stops while its tab is hidden.
-- Prices go through the cache `statusbar` already uses, so three open tabs make no extra requests.
-- The first page is drawn from files and saved prices, without waiting for the network. Target: under
-  200 ms in a release build, measured.
+- Prices go through the cache `statusbar` already uses, with one refresh at a time shared by every
+  open tab, so three tabs make no extra requests.
+- The first page is drawn from files and saved prices, however old, with their age. It does not wait
+  for the network. Target: under 200 ms in a release build, measured.
 - A refresh keeps the open lines, the keyboard position and the scroll position.
 - `stockwise.toml` is read again on each refresh, so a corrected symbol appears by itself.
 
@@ -150,13 +161,21 @@ The page shows someone's holdings, so it is as private as the files it reads (ow
 
 - Listens on `127.0.0.1` only. No option changes that.
 - The address contains a long random key, kept in an owner-only file so bookmarks keep working.
-  Without it the server answers 404. This stops other people who use the same computer.
+  Without it the server answers 404. This stops other people who use the same computer. Deleting the
+  file makes a new key.
+- The browser is started with a small owner-only file that forwards to the address. Programs running
+  on the computer can see how other programs were started, and the key must not appear there.
 - Requests must name `127.0.0.1` or `localhost` with the right port, which stops a website that
-  points its own name at your computer. Requests that come from another site are refused.
+  points its own name at your computer. Opening the page with the right key is allowed. Every other
+  request that comes from another site is refused.
 - Only reading is possible. There is no route that changes anything.
+- Opening the paper account today creates its file, updates its format and deposits the starting cash.
+  The page does none of that. It opens the file read-only, says "no paper account yet" if there is
+  none, and asks you to run a paper command if the format is old. A test checks that a visit leaves
+  the file unchanged.
 - The page loads nothing from outside. The browser is told to block outside files, inline scripts,
   framing and forms, and not to store the page or send its address on.
-- The key is never logged. It is printed once, in the address.
+- The key is never logged. It is printed once, in your own terminal, as part of the address.
 - Text from files or feeds is escaped before it reaches the page.
 
 ## Sizes, keys and access
@@ -173,14 +192,17 @@ The page shows someone's holdings, so it is as private as the files it reads (ow
 | Part | Where | Notes |
 |---|---|---|
 | Sentences and rules | `crates/stockwise-engine/src/insights.rs`, new | No files, no network, no clock. Facts in, insights out. The terminal tab uses it later |
-| Gathering the facts | `src/cli/dashboard/facts.rs`, new | Reuses `portfolio::report`, the price cache and the paper account |
-| Server and checks | `src/cli/dashboard/server.rs`, new | `axum`, already in StockWise |
+| Gathering the facts | `src/cli/dashboard/facts.rs`, new | Reuses `portfolio::report` and the price cache |
+| Market time of each price | `src/cli/portfolio.rs`, `src/cli/statusbar.rs`, small additions | Shared files. `run` already maps a symbol to its exchange's clock: move that where both can use it |
+| Read-only paper account | `crates/stockwise-engine/src/paper.rs`, a new way to open it | Shared file |
+| Server and checks | `src/cli/dashboard/server.rs`, new | `axum`, already used by the MCP server |
 | Page | `src/cli/dashboard/page.rs`, `app.css`, `app.js`, new | Script under 120 lines |
-| Saved result | `src/cli/report.rs`, a small addition | Owned by the StockWise 1.0 session: agreed with it first |
+| Saved result | `src/cli/report.rs`, a small addition | Shared file |
 | Command | `src/cli/mod.rs` | `stockwise dashboard [--port N] [--no-open]`; with `--json` it prints the insights once and exits |
 
-- `getrandom` becomes a direct dependency for the key. It is already built into StockWise through
-  other libraries. Nothing else is added.
+- Shared files are being changed by other work. Each change is agreed with its owner first.
+- `getrandom` (for the key) and `axum` become direct dependencies. Both are already built into
+  StockWise through other parts. Nothing new is downloaded.
 - Default port 8788, because the MCP server uses 8787. If it is taken, the command says so and
   suggests `--port`.
 - The old `web/` folder (2,540 lines for the removed app, used by nothing) is deleted.
@@ -197,8 +219,11 @@ This page will not rank, label or reword an idea. Until then there is no empty s
 - One test for each hard state, on the finished page.
 - Money: the bars add up to the headline; two currencies are never added without a rate; paper never
   enters a holdings total.
-- "Today": Indian morning with US prices from yesterday, a weekend, and a holiday in one market.
-- Safety: wrong key, wrong host name, request from another site, a method other than reading, and a
+- "Today": Indian morning with US prices from yesterday, a weekend, a holiday in one market, a coin,
+  and a delayed price.
+- Limits: the panel and the risk check give the same answer exactly at a limit.
+- Reading only: the paper file is byte for byte the same after a visit, and is not created.
+- Safety: wrong key, wrong host name, request from another site, opening through the forwarding file, a method other than reading, and a
   symbol containing HTML.
 - By eye: the real page next to the mockup at three widths in light and dark, and the first page timed.
 
@@ -216,5 +241,5 @@ than the latest backtest, news, value over time, and the terminal tab.
 5. Saved backtest result and its panel.
 6. Compare with the mockup, time it, record the GIF for the README.
 
-It starts from `integrate/road-1` once the daily-loss change is merged there. Steps 1 to 4 can begin
-before that.
+It starts from `integrate/road-1`. Steps 1 to 4 can begin at once; only the "Lost today" line needs the
+daily-loss change to be merged first.
