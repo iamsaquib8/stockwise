@@ -792,7 +792,8 @@ fn side_by_side(mut due: Vec<(usize, bool, Bar)>) -> Vec<Vec<(usize, bool, Bar)>
         }
     }
     for group in &mut groups {
-        group.sort_by_key(|(i, _, _)| *i);
+        // A basket decides on the last one, so bars that may not trade come first.
+        group.sort_by_key(|(i, trade, _)| (*trade, *i));
     }
     groups
 }

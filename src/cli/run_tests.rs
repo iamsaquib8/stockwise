@@ -797,6 +797,11 @@ fn bars_of_one_day_stay_together_when_they_end_hours_apart() {
         vec![(0, next), (1, next)],
     ];
     assert_eq!(groups, want);
+    // A basket decides on the last bar, so one that may not trade comes first.
+    let day = us_days(1).remove(0);
+    let groups = side_by_side(vec![(0, true, day.clone()), (1, false, day)]);
+    let order: Vec<_> = groups[0].iter().map(|(i, trade, _)| (*i, *trade)).collect();
+    assert_eq!(order, [(1, false), (0, true)]);
     // One minute after the other.
     let opens = (0..3).map(|m| at("2026-06-02T13:30:00Z") + m * MINUTE_NS);
     let minutes = walk(AAPL, 3, opens, MINUTE_NS);
@@ -1192,6 +1197,30 @@ async fn a_basket_that_missed_its_day_is_bought_on_the_newest_one() {
     let fills = db.fills();
     assert_eq!(fills.len(), 2, "{said:#?}");
     assert!(fills.iter().all(|f| f.ts_ns >= days[12].open_ts_ns));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_basket_started_between_two_ends_of_one_day_buys_the_next_morning() {
+    let days = us_days(25);
+    for short in [AAPL, "MSFT"] {
+        let db = Db::new(&format!("basket-between-{short}"));
+        let mut session = Session1::daily(&two_shares());
+        session.basket = true;
+        // The venue gives one share's bars the end of a half day.
+        for bar in &mut session.daily {
+            if bar.instrument == inst(short) {
+                bar.close_ts_ns -= 3 * HOUR_NS;
+            }
+        }
+        // Started between the two ends, while the venue is down: both closes come together.
+        let from = days[10].close_ts_ns - HOUR_NS;
+        session.down = Some((from, days[10].close_ts_ns + HOUR_NS));
+        let said = session.run(&db, basket(), from, after(&days, 12)).await;
+        let fills = db.fills();
+        assert!(fills.len() >= 2, "{short}: {said:#?}");
+        let first = (days[11].open_ts_ns..=days[11].close_ts_ns).contains(&fills[0].ts_ns);
+        assert!(first, "{short}: {said:#?}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
