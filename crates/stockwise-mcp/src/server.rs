@@ -1248,13 +1248,22 @@ pub(crate) fn tool_get_paper_positions(ctx: &McpContext) -> Result<Value, String
 fn tool_get_paper_fills(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, String> {
     let order_id = optional_str(args, "order_id");
     let limit = optional_usize(args, "limit", 50, 1, 500)?;
-    let paper = PaperBackplane::open(&ctx.paper_db_path)
-        .map_err(|e| format!("failed to open paper ledger: {e}"))?;
-    let fills = paper
-        .recent_fills_filtered(order_id, limit)
-        .map_err(|e| format!("failed to read paper fills: {e}"))?;
+    // Opening the ledger would create it, and this tool only reads.
+    let exists = ctx
+        .paper_db_path
+        .try_exists()
+        .map_err(|e| format!("failed to check paper ledger: {e}"))?;
+    let fills = if exists {
+        PaperBackplane::open(&ctx.paper_db_path)
+            .map_err(|e| format!("failed to open paper ledger: {e}"))?
+            .recent_fills_filtered(order_id, limit)
+            .map_err(|e| format!("failed to read paper fills: {e}"))?
+    } else {
+        Vec::new()
+    };
     Ok(json!({
         "paper_only": true,
+        "ledger_exists": exists,
         "order_id_filter": order_id,
         "count": fills.len(),
         "fills": fills,

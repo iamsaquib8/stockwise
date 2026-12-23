@@ -24,13 +24,18 @@ const ANGEL: &str = r#"[
 {"token":"500112","symbol":"SBIN","name":"SBIN","instrumenttype":"","exch_seg":"BSE"},
 {"token":"937501","symbol":"930EFSL31","name":"930EFSL31","instrumenttype":"","exch_seg":"BSE"},
 {"token":"105732","symbol":"SBIN29DEC261410CE","name":"SBIN","instrumenttype":"OPTSTK","exch_seg":"NFO"},
-{"token":null,"symbol":"ODD-EQ","instrumenttype":"","exch_seg":"NSE"}]"#;
+{"token":null,"symbol":"ODD-EQ","instrumenttype":"","exch_seg":"NSE"},
+{"token":"601","symbol":"HALF-EQ","instrumenttype":"","exch_seg":"NSE"},
+{"token":null,"symbol":"HALF-BE","instrumenttype":"","exch_seg":"NSE"}]"#;
 
 const DHAN: &str = "\
 SEM_EXM_EXCH_ID,SEM_SEGMENT,SEM_SMST_SECURITY_ID,SEM_INSTRUMENT_NAME,SEM_EXPIRY_CODE,SEM_TRADING_SYMBOL,SEM_LOT_UNITS,SEM_CUSTOM_SYMBOL,SEM_EXPIRY_DATE,SEM_STRIKE_PRICE,SEM_OPTION_TYPE,SEM_TICK_SIZE,SEM_EXPIRY_FLAG,SEM_EXCH_INSTRUMENT_TYPE,SEM_SERIES,SM_SYMBOL_NAME
 BSE,D,1161548,OPTSTK,0,SBIN-Dec2026-1100-CE,500.0,SBIN 31 DEC 1100 CALL,2026-12-31 15:30:00,1100.00000,CE,5.0000,M,OPTSTK,,SBINOPT
 NSE,E,3045,EQUITY,0,SBIN,1.0,State Bank of India,,,,5.0000,NA,ES,EQ,STATE BANK OF INDIA
 NSE,E,20959,EQUITY,0,719JK29,100.0,SDL JK 7.19% 2029,,,,1.0000,NA,DBT,SG,SDL JK 7.19% 2029
+NSE,E,,EQUITY,0,ODD,1.0,Odd,,,,5.0000,NA,ES,EQ,ODD
+NSE,E,601,EQUITY,0,HALF,1.0,Half,,,,5.0000,NA,ES,EQ,HALF
+NSE,E,,EQUITY,0,HALF,1.0,Half,,,,5.0000,NA,ES,BE,HALF
 NSE,E,501,EQUITY,0,TWICE,1.0,Twice,,,,5.0000,NA,ES,EQ,TWICE
 NSE,E,502,EQUITY,0,TWICE,1.0,\"Twice, again\",,,,5.0000,NA,ES,BE,TWICE
 BSE,E,500112,EQUITY,0,SBIN,1.0,State Bank of India,,,,5.0000,NA,ES,A,STATE BANK OF INDIA
@@ -41,6 +46,9 @@ const UPSTOX_NSE: &str = r#"[
 {"segment":"NSE_EQ","instrument_type":"EQ","instrument_key":"NSE_EQ|INE062A01020","exchange_token":"3045","trading_symbol":"SBIN"},
 {"segment":"NSE_EQ","instrument_type":"EQ","instrument_key":"NSE_EQ|INE1","exchange_token":"501","trading_symbol":"TWICE"},
 {"segment":"NSE_EQ","instrument_type":"BE","instrument_key":"NSE_EQ|INE2","exchange_token":"502","trading_symbol":"TWICE"},
+{"segment":"NSE_EQ","instrument_type":"EQ","instrument_key":null,"trading_symbol":"ODD"},
+{"segment":"NSE_EQ","instrument_type":"EQ","instrument_key":"NSE_EQ|INE6","trading_symbol":"HALF"},
+{"segment":"NSE_EQ","instrument_type":"BE","instrument_key":null,"trading_symbol":"HALF"},
 {"segment":"NSE_FO","instrument_type":"CE","instrument_key":"NSE_FO|1","trading_symbol":null}]"#;
 
 const UPSTOX_BSE: &str = r#"[
@@ -247,6 +255,8 @@ async fn an_unclear_unknown_or_doubled_share_is_refused() {
             ("BSE:930EFSL31", "is not a share"),
             ("BSE:775IRFC33", "is not a share"),
             ("NSE:TWICE", "matches more than one share"),
+            ("NSE:HALF", "matches more than one share"),
+            ("NSE:ODD", "has no id"),
             ("BSE:TWICE", "is not a share"),
         ] {
             let err = list.resolve(&order(symbol), at(NOON)).await.unwrap_err();
@@ -260,7 +270,7 @@ async fn the_list_is_downloaded_once_a_day_and_older_days_are_removed() {
     let (base, seen) = serve(all_files()).await;
     let dir = TempDir::new("daily");
     std::fs::create_dir_all(&dir.0).unwrap();
-    std::fs::write(dir.0.join("dhan-2026-12-21.json"), "[]").unwrap();
+    std::fs::write(dir.0.join("dhan-v2-2026-12-21.json"), "[]").unwrap();
     let requests = || seen.lock().unwrap().len();
 
     let first = list(ListBroker::Angel, &base, &dir.0);
@@ -279,11 +289,11 @@ async fn the_list_is_downloaded_once_a_day_and_older_days_are_removed() {
     assert_eq!(requests(), 2);
     assert_eq!(
         dir.files(),
-        ["angel-2026-12-23.json", "dhan-2026-12-21.json"]
+        ["angel-v2-2026-12-23.json", "dhan-v2-2026-12-21.json"]
     );
 
     // A damaged file is fetched again, not trusted.
-    std::fs::write(dir.0.join("angel-2026-12-23.json"), "[{\"exch").unwrap();
+    std::fs::write(dir.0.join("angel-v2-2026-12-23.json"), "[{\"exch").unwrap();
     second.resolve(&order("SBIN.NS"), next_day).await.unwrap();
     assert_eq!(requests(), 3);
 }
@@ -339,6 +349,65 @@ async fn a_list_the_broker_has_not_renewed_is_refused() {
 }
 
 #[tokio::test]
+async fn an_exchange_without_any_id_is_not_kept_as_the_days_list() {
+    let no_nse_ids = DHAN
+        .lines()
+        .map(|line| match line.strip_prefix("NSE,E,") {
+            Some(rest) => format!("NSE,E,,{}\n", rest.split_once(',').unwrap().1),
+            None => format!("{line}\n"),
+        })
+        .collect::<String>();
+    let (broken, _) = serve(vec![("/list", no_nse_ids.into())]).await;
+    let (repaired, _) = serve(vec![("/list", DHAN.into())]).await;
+    let dir = TempDir::new("no-ids");
+    let from = |base: &str| {
+        let urls = vec![format!("{base}/list")];
+        InstrumentList::with_source(ListBroker::Dhan, urls, dir.0.clone()).unwrap()
+    };
+    let err = from(&broken).resolve(&order("SBIN.NS"), at(NOON)).await;
+    assert!(matches!(err, Err(VenueError::Parse(_))), "{err:?}");
+    assert!(dir.files().is_empty());
+    let found = from(&repaired).resolve(&order("SBIN.NS"), at(NOON)).await;
+    assert_eq!(found.unwrap().id, "3045");
+}
+
+#[tokio::test]
+async fn a_list_saved_by_an_older_version_is_not_used() {
+    let (base, seen) = serve(all_files()).await;
+    let dir = TempDir::new("older");
+    let list = list(ListBroker::Dhan, &base, &dir.0);
+    assert!(list.resolve(&order("SBIN.NS"), at(NOON)).await.is_ok());
+    let saved = dir.files().remove(0);
+    // The older version had dropped the share without an id, which hides that HALF is unclear.
+    let old = std::fs::read_to_string(dir.0.join(&saved)).unwrap();
+    let mut rows: Vec<serde_json::Value> = serde_json::from_str(&old).unwrap();
+    rows.retain(|row| row["id"] != "");
+    std::fs::remove_file(dir.0.join(&saved)).unwrap();
+    let old_name = saved.replace("-v2", "");
+    std::fs::write(dir.0.join(&old_name), serde_json::to_vec(&rows).unwrap()).unwrap();
+
+    let err = list.resolve(&order("HALF.NS"), at(NOON)).await.unwrap_err();
+    assert!(err.to_string().contains("more than one share"), "{err}");
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert_eq!(dir.files(), [saved], "the older file is removed");
+}
+
+#[tokio::test]
+async fn a_list_that_cannot_be_saved_is_still_used() {
+    let (base, seen) = serve(all_files()).await;
+    let dir = TempDir::new("unsaved");
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let blocked = dir.0.join("a-file");
+    std::fs::write(&blocked, "").unwrap();
+    let list = list(ListBroker::Dhan, &base, &blocked);
+    for downloads in 1..=2 {
+        let found = list.resolve(&order("SBIN.NS"), at(NOON)).await.unwrap();
+        assert_eq!(found.id, "3045");
+        assert_eq!(seen.lock().unwrap().len(), downloads);
+    }
+}
+
+#[tokio::test]
 async fn a_download_that_stops_early_is_an_error() {
     let (base, _) = serve(vec![("/cut", DHAN.into())]).await;
     let dir = TempDir::new("cut");
@@ -356,7 +425,7 @@ async fn a_cut_off_or_changed_list_is_an_error() {
     let list = InstrumentList::with_source(ListBroker::Dhan, urls, dir.0.clone()).unwrap();
     // Another process has already saved a later day's list; an earlier refresh must keep it.
     std::fs::create_dir_all(&dir.0).unwrap();
-    std::fs::write(dir.0.join("dhan-2999-01-01.json"), "[]").unwrap();
+    std::fs::write(dir.0.join("dhan-v2-2999-01-01.json"), "[]").unwrap();
     assert!(list.resolve(&order("SBIN.NS"), at(NOON)).await.is_ok());
     assert_eq!(dir.files().len(), 2, "{:?}", dir.files());
 
