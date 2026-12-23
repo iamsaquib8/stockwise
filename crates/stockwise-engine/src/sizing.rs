@@ -300,6 +300,7 @@ mod tests {
             risk_limits: limits(dec!(100)),
             allow_short: false,
             fill_timing: FillTiming::NextOpen,
+            dividends: Default::default(),
         }
     }
 

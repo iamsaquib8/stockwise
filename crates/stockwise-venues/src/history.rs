@@ -7,7 +7,7 @@ use chrono::{DateTime, NaiveDate};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::collections::BTreeMap;
-use stockwise_types::{Bar, InstrumentId};
+use stockwise_types::{Bar, Dividend, InstrumentId};
 use stockwise_vault::{SegmentKind, Vault, series_key};
 
 /// Something worth telling the person while history is downloaded.
@@ -144,12 +144,30 @@ pub fn missing(covered: &[(i64, i64)], from: i64, to: i64) -> Vec<(i64, i64)> {
     gaps
 }
 
-/// One stretch to request: daily history fits a year in few requests, minutes do not.
-fn page_ns(kind: SegmentKind) -> i64 {
-    if kind == SegmentKind::Bars1m {
-        DAY_NS
+/// Parts that both `a` and `b` (ascending, disjoint) include.
+fn both(a: &[(i64, i64)], b: &[(i64, i64)]) -> Vec<(i64, i64)> {
+    a.iter()
+        .flat_map(|&(from, to)| b.iter().map(move |r| (r.0.max(from), r.1.min(to))))
+        .filter(|(from, to)| from <= to)
+        .collect()
+}
+
+/// Venues with dividends serve minute bars for about this long.
+const RECENT_MINUTES_NS: i64 = 29 * DAY_NS;
+
+/// Last nanosecond of the stretch to request from `start` on. Daily history fits a year in few
+/// requests, minutes do not. Where only dividends are left to find, one request does for a year.
+fn page_end(feed: &dyn MarketFeed, id: &InstrumentId, kind: SegmentKind, start: i64) -> i64 {
+    let year = start.saturating_add(300 * DAY_NS - 1);
+    if kind != SegmentKind::Bars1m {
+        return year;
+    }
+    let recent = now_ns() - RECENT_MINUTES_NS;
+    // A day of slack: `recent` moves on during a download, and pages must not creep after it.
+    if recent - start > DAY_NS && feed.has_dividends(id) {
+        year.min(recent - 1)
     } else {
-        300 * DAY_NS
+        start.saturating_add(DAY_NS - 1)
     }
 }
 
@@ -184,7 +202,7 @@ async fn fetch_page(
     from: i64,
     to: i64,
     report: &dyn Reporter,
-) -> Result<Vec<Bar>> {
+) -> Result<(Vec<Bar>, Vec<Dividend>)> {
     let resolution = if kind == SegmentKind::Bars1m {
         "1m"
     } else {
@@ -195,7 +213,7 @@ async fn fetch_page(
         resolution,
         from_ns: from,
     });
-    feed.fetch_bars_between(id, resolution, from, to)
+    feed.fetch_history_between(id, resolution, from, to)
         .await
         .map_err(|e| {
             let hint = report.hint(id, &e);
@@ -215,7 +233,8 @@ fn settled(from: i64, to: i64, bars: &[Bar]) -> (i64, i64) {
 }
 
 /// Download what the vault lacks of `[from, to]`, saving page by page so that an
-/// interrupted run carries on where it stopped.
+/// interrupted run carries on where it stopped. Dividends come with the bars; a range saved
+/// without them is asked for again, which also shows whether a split has changed its prices.
 pub async fn sync(
     feed: &dyn MarketFeed,
     vault: &Vault,
@@ -237,7 +256,12 @@ pub async fn sync(
         .iter()
         .map(|b| series_key(kind, b.open_ts_ns))
         .collect();
-    for (gap_from, gap_to) in missing(&vault.coverage(id, kind)?, from, to) {
+    let mut covered = vault.coverage(id, kind)?;
+    let dividends_known = feed.has_dividends(id);
+    if dividends_known {
+        covered = both(&covered, &vault.dividend_coverage(id, kind)?);
+    }
+    for (gap_from, gap_to) in missing(&covered, from, to) {
         // Reach into saved bars on either side so the prices can be compared.
         let pad = overlap_ns(kind);
         let mut start = if saved_bars.first().is_some_and(|b| b.open_ts_ns < gap_from) {
@@ -251,8 +275,8 @@ pub async fn sync(
             gap_to
         };
         while start <= end {
-            let stop = start.saturating_add(page_ns(kind) - 1).min(end);
-            let bars = fetch_page(feed, id, kind, start, stop, report).await?;
+            let stop = page_end(feed, id, kind, start).min(end);
+            let (bars, dividends) = fetch_page(feed, id, kind, start, stop, report).await?;
             if rescaled(&saved, kind, &bars) {
                 let first = saved_bars.first().map_or(from, |b| b.open_ts_ns);
                 return redownload(feed, vault, id, kind, first.min(from), report).await;
@@ -263,6 +287,9 @@ pub async fn sync(
                 .filter(|b| known.insert(series_key(kind, b.open_ts_ns)))
                 .count();
             let (a, b) = settled(start, stop, &bars);
+            if dividends_known {
+                vault.replace_dividends(id, kind, (start, stop), &dividends, (a, b))?;
+            }
             vault.add_coverage(id, kind, a, b)?;
             start = stop + 1;
         }
@@ -282,11 +309,13 @@ async fn redownload(
 ) -> Result<Synced> {
     report.note(Note::Rewritten { id });
     let to = now_ns();
-    let mut bars = Vec::new();
+    let (mut bars, mut dividends) = (Vec::new(), Vec::new());
     let mut start = from;
     while start <= to {
-        let stop = start.saturating_add(page_ns(kind) - 1).min(to);
-        bars.extend(fetch_page(feed, id, kind, start, stop, report).await?);
+        let stop = page_end(feed, id, kind, start).min(to);
+        let (more, paid) = fetch_page(feed, id, kind, start, stop, report).await?;
+        bars.extend(more);
+        dividends.extend(paid);
         start = stop + 1;
     }
     let old = vault.read_bars(id, kind, i64::MIN, i64::MAX)?;
@@ -302,6 +331,9 @@ async fn redownload(
     vault.remove_series(id, kind)?;
     vault.write_bars(id, kind, &bars)?;
     let (a, b) = settled(from, to, &bars);
+    if feed.has_dividends(id) {
+        vault.replace_dividends(id, kind, (from, to), &dividends, (a, b))?;
+    }
     vault.add_coverage(id, kind, a, b)?;
     Ok(Synced {
         new_bars: bars.len(),
@@ -337,4 +369,21 @@ pub async fn load_bars(
         });
     }
     Ok(bars)
+}
+
+/// The dividends saved for `bars`, and whether they are known for all of those dates.
+pub fn saved_dividends(
+    vault: &Vault,
+    id: &InstrumentId,
+    kind: SegmentKind,
+    bars: &[Bar],
+) -> Result<(Vec<Dividend>, bool)> {
+    let (Some(first), Some(last)) = (bars.first(), bars.last()) else {
+        return Ok((Vec::new(), true));
+    };
+    let known = vault.dividend_coverage(id, kind)?;
+    Ok((
+        vault.dividends(id, kind, first.open_ts_ns, last.close_ts_ns)?,
+        missing(&known, first.open_ts_ns, last.open_ts_ns).is_empty(),
+    ))
 }

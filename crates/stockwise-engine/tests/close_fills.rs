@@ -150,6 +150,7 @@ fn cfg() -> ReplayConfig {
         },
         allow_short: false,
         fill_timing: stockwise_engine::FillTiming::SameClose,
+        dividends: Default::default(),
     }
 }
 

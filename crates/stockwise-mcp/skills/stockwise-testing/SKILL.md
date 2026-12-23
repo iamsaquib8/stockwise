@@ -71,7 +71,15 @@ than the plain backtest alone. Use an earlier `from` for more history.
 
 - A replay shows a strategy one bar at a time and fills its orders at the next
   bar's open, plus slippage. `stockwise backtest --fill close` gives the older,
-  more optimistic fills. Dividends are not included.
+  more optimistic fills.
+- Dividends are paid as cash on the ex-date to the shares held over the close
+  before, in full and not reinvested; buy and hold gets the same. `dividends` in
+  the JSON says how much they added or that none were available: say which when
+  you report a return. `--dividends off` leaves them out. Paper trading does not
+  count them.
+- `index.includes_dividends` tells a total return index (`^SP500TR`) from a price
+  index (`^NSEI`, `^GSPC`). Do not present a return with dividends as beating an
+  index without them.
 - Do not choose settings, symbols or strategies by their result and then present
   that same history as an independent test.
 - `--walkforward` compares the same settings on earlier and later windows; it
