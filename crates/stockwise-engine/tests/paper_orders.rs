@@ -177,7 +177,8 @@ fn an_old_ledger_migrates_and_its_orders_fill_only_on_later_prices() {
         .unwrap();
     for (id, tif, status) in [
         ("z-first", "\"Gtc\"", "open"),
-        ("a-second", "\"Day\"", "accepted"),
+        ("a-second", "\"Gtc\"", "accepted"),
+        ("day", "\"Day\"", "open"),
         ("ioc", "\"Ioc\"", "open"),
         ("done", "\"Gtc\"", "cancelled"),
     ] {
@@ -188,7 +189,8 @@ fn an_old_ledger_migrates_and_its_orders_fill_only_on_later_prices() {
 
     let mut paper = db.open();
     assert_eq!(user_version(&db.path()), 4);
-    // In the order they were placed. An unfilled Ioc order should never have been left open.
+    // In the order they were placed. Unfilled Ioc and Day orders should not have been
+    // left open.
     assert_eq!(open_ids(&paper), ["z-first", "a-second"]);
     let orders = paper.open_orders().unwrap();
     assert_eq!(orders[0].placed_ns, 5);
@@ -231,6 +233,16 @@ fn an_old_ledger_migrates_and_its_orders_fill_only_on_later_prices() {
     assert_eq!(
         price(&mut paper, &tick("NSE:RELIANCE", soon(), dec!(900))).len(),
         1
+    );
+    // Its Day orders are for the day they were placed on.
+    Connection::open(db.path())
+        .unwrap()
+        .execute(INSERT_V0_ORDER, ["late-day", "paper-10", "\"Day\"", "open"])
+        .unwrap();
+    let events = price(&mut paper, &tick("NSE:RELIANCE", soon(), dec!(900)));
+    assert!(
+        matches!(events[..], [ExecutionEvent::Cancelled { .. }]),
+        "{events:?}"
     );
 }
 

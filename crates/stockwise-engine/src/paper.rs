@@ -64,6 +64,9 @@ const SCHEMA_VERSION: i64 = 4;
 /// `booked_ns` is the time a fill counts at for the daily loss limit. A fill from a bar is dated at
 /// the bar's open. Until version 3 it was booked at the close, which can be the next day.
 ///
+/// Unfilled `Day` orders end here. The program that stored them never ended or filled one, so their
+/// day can be long over.
+///
 /// The other columns are what a waiting order needs to fill later. They are empty for orders that have ended and
 /// for those stored by an older version, which may still be running on the same file.
 const MIGRATE_TO_V1_SQL: &str = r#"
@@ -73,7 +76,7 @@ ALTER TABLE orders ADD COLUMN eligible_ns INTEGER;
 ALTER TABLE orders ADD COLUMN first_day INTEGER;
 ALTER TABLE fills ADD COLUMN booked_ns INTEGER;
 UPDATE orders SET status = 'cancelled'
-WHERE status IN ('open', 'accepted') AND tif IN ('"Ioc"', '"Fok"');
+WHERE status IN ('open', 'accepted') AND tif IN ('"Ioc"', '"Fok"', '"Day"');
 PRAGMA user_version = 1;
 "#;
 
@@ -579,6 +582,7 @@ fn row_to_waiting(
             }),
         },
     };
+    let placed_ns = row.get(7)?;
     let cost_model = match cost_model {
         Some(raw) => serde_json::from_str(&raw)?,
         None => CostModel::for_instrument(&instrument),
@@ -590,7 +594,7 @@ fn row_to_waiting(
             qty: Qty::new(decode_decimal(&text(4)?, "orders.qty")?),
             order_type: serde_json::from_str(&text(5)?)?,
             tif: serde_json::from_str(&text(6)?)?,
-            placed_ns: row.get(7)?,
+            placed_ns,
             instrument,
         },
         venue_order_id: text(1)?,
@@ -598,7 +602,10 @@ fn row_to_waiting(
         cost_model,
         // The real time, not that of the event being handled: a past price must not fill it.
         eligible_ns: eligible_ns.unwrap_or_else(|| WallClock::new().now_ns()),
-        first_day: row.get(11)?,
+        // An older program on the same file never ends its `Day` orders: they count from their placing.
+        first_day: row
+            .get::<_, Option<i64>>(11)?
+            .or_else(|| incomplete.then(|| utc_day_index(placed_ns))),
         limits_checked: row.get::<_, Option<bool>>(12)?.unwrap_or(false),
         closes_only: row.get::<_, Option<bool>>(13)?.unwrap_or(false),
     };
