@@ -129,9 +129,10 @@ basket needs at least four symbols.
 - A first download takes the last 5 years of daily bars (7 days of minute bars). `--from` and
   `--to` choose the range, and `--resolution 1m` uses minute bars.
 - Averages and other indicators are ready on the first day: earlier bars are loaded and shown to the
-  strategy without trading. Without `--from`, the first saved bars do this (250 of them, or four times the
-  longest average) and the test starts after them. Exchange files are not downloaded for this; the
-  saved ones are used. A crossover still waits for the next cross. If there is too little history, a note says so.
+  strategy without trading. Without `--from`, the first saved bars do this and the test starts after them:
+  four times as many as the strategy needs and at least 250, or only as many as it needs when that
+  would take half of the history. Exchange files are not downloaded for this; the saved ones are used.
+  A crossover still waits for the next cross. If there is too little history, a note says so.
 - An order decided on a bar fills at the next bar's open. `--fill close` fills at the signal bar's
   close, the price earlier versions used.
 - With several symbols, all of a day's opens and fills come before the first close. Signals of the same

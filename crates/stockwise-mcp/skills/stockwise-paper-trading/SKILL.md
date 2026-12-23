@@ -53,7 +53,8 @@ stockwise order status
   when you report such a fill.
 - A buy must be covered by the paper cash in the share's currency, charges
   included, or it is refused as "not enough cash". A waiting buy that no longer
-  fits is cut to what the cash pays for. Selling, and closing a short, always work.
+  fits is cut to what the cash pays for. An order that only reduces a position
+  needs no cash; other rules, such as those for its price, still apply.
 - A limit the market has not reached waits. When a tool or command next checks
   it, it is compared with the 1-minute bars since it was placed (daily bars
   where minutes no longer reach) and the current quote. If reached, it still has

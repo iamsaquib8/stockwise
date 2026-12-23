@@ -27,8 +27,8 @@ trade in it. There is no reset command; remove the file to start again.
 - `--intraday` uses intraday charges for NSE and BSE orders that fill at once.
 - `--dry-run` shows the expected fill, slippage, charges and breakeven price. It writes nothing.
 - Selling more than you hold goes short.
-- A buy that the cash in its currency does not pay for, charges included, is refused. A waiting buy
-  is cut to what the cash pays for when it fills.
+- A buy that the cash in its currency does not pay for, charges included, is refused, unless it only
+  closes a short. A waiting buy is cut to what the cash pays for when it fills.
 
 ## Currencies
 
