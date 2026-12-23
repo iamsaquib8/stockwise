@@ -9,6 +9,7 @@ checksums are never edited by hand: `render.sh` fills them in from a release's
 | Release archives | `.github/workflows/release.yml` | Automatic on every `v*` tag: binary, README, LICENSE, CHANGELOG, DISCLAIMER and `THIRD-PARTY-LICENSES.txt`, plus a CycloneDX SBOM per target (both from `notices.py`); also `aarch64-linux-android` for Termux |
 | `.deb` / `.rpm` | `linux/build-packages.sh`, `[package.metadata.deb]` and `[package.metadata.generate-rpm]` in `../Cargo.toml` | Automatic on every `v*` tag: `stockwise_{amd64,arm64}.deb` and `stockwise-{x86_64,aarch64}.rpm` |
 | Homebrew | `homebrew/stockwise.rb` | `homebrew` job pushes `Formula/stockwise.rb` to `iamsaquib8/homebrew-tap`, only when the `HOMEBREW_TAP_TOKEN` secret exists |
+| crates.io | `../Cargo.toml`, `../crates/` | `publish-crate` job publishes the eight workspace crates in order, only when the variable `CRATES_PUBLISH` is `true`; needs the `CARGO_REGISTRY_TOKEN` secret |
 | npm | `npm/` (`build.py`, `publish.sh`, `bin/stockwise.js`) | `publish-npm` job publishes `stockwise` and one `@stockwise/<os>-<cpu>` package per desktop and Termux archive, only when the variable `NPM_PUBLISH` is `true` |
 | Scoop | `scoop/stockwise.json` | `packaging` job attaches the rendered manifest to the release (`scoop install <release URL>`); `checkver`/`autoupdate` also suit a bucket |
 | winget | `winget/*.yaml` | Manual pull request to `microsoft/winget-pkgs` |
