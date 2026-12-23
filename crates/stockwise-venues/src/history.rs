@@ -180,19 +180,28 @@ fn overlap_ns(kind: SegmentKind) -> i64 {
     }
 }
 
-/// A split rescales every saved close. One odd bar is a venue correction.
+/// Whether the venue now gives saved closes multiplied by one ratio, as after a split. Bars
+/// that changed each by their own amount, or only some of them, are corrections. One or two
+/// bars prove little, so there the change must also be larger than a usual correction.
 fn rescaled(saved: &BTreeMap<i64, Decimal>, kind: SegmentKind, fetched: &[Bar]) -> bool {
-    let mut compared = 0;
-    let mut differing = 0;
-    for bar in fetched {
-        if let Some(old) = saved.get(&series_key(kind, bar.open_ts_ns)) {
-            compared += 1;
-            if (bar.close.as_decimal() - *old).abs() > *old * dec!(0.005) {
-                differing += 1;
-            }
-        }
-    }
-    differing >= compared.min(2) && differing > 0
+    let mut ratios: Vec<Decimal> = fetched
+        .iter()
+        .filter_map(|bar| {
+            let old = saved.get(&series_key(kind, bar.open_ts_ns))?;
+            Some(bar.close.as_decimal() / *old)
+        })
+        .collect();
+    ratios.sort_unstable();
+    let Some(&ratio) = ratios.get(ratios.len() / 2) else {
+        return false;
+    };
+    let least = if ratios.len() < 3 {
+        dec!(0.05)
+    } else {
+        dec!(0.005)
+    };
+    let alike = |r: &&Decimal| (**r - ratio).abs() <= ratio * dec!(0.005);
+    (ratio - Decimal::ONE).abs() > least && ratios.iter().filter(alike).count() * 2 > ratios.len()
 }
 
 /// Whether saved minute bars are in the units of the venue's `daily` bars. Minutes too old to
@@ -497,6 +506,38 @@ mod tests {
             close: price(close),
             volume: dec!(1),
         }
+    }
+
+    #[test]
+    fn only_one_ratio_across_most_bars_is_a_split() {
+        const MINUTE: i64 = 60_000_000_000;
+        // Saved closes of 100, and what the venue now says for them.
+        let found = |fetched: &[Decimal]| {
+            let bars: Vec<Bar> = (0_i64..)
+                .zip(fetched)
+                .map(|(m, close)| bar(m * MINUTE, *close, *close, *close))
+                .collect();
+            let saved = bars.iter().map(|b| (b.open_ts_ns, dec!(100))).collect();
+            rescaled(&saved, SegmentKind::Bars1m, &bars)
+        };
+        let hour = |odd: &[Decimal]| {
+            let mut closes = vec![dec!(100); 60 - odd.len()];
+            closes.extend(odd);
+            closes
+        };
+        assert!(!found(&hour(&[dec!(100.6); 2])), "two corrected minutes");
+        assert!(!found(&hour(&[dec!(100.6); 29])), "less than half");
+        assert!(found(&hour(&[dec!(25); 60])), "a split of 4 to 1");
+        assert!(found(&hour(&[dec!(90.9); 58])), "with two odd bars");
+        let mixed = [dec!(101), dec!(104), dec!(97), dec!(110), dec!(93)];
+        assert!(!found(&mixed), "corrections, each its own");
+        // A few days around a weekend are enough.
+        assert!(found(&[dec!(50), dec!(50.1)]));
+        assert!(found(&[dec!(50), dec!(50), dec!(100)]));
+        assert!(!found(&[dec!(100.6), dec!(100)]));
+        assert!(found(&[dec!(50)]), "one bar, and far off");
+        assert!(!found(&[dec!(101)]), "one bar, corrected");
+        assert!(!found(&[]));
     }
 
     #[test]
