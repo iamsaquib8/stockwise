@@ -432,9 +432,18 @@ fn load_ledger_from_conn(
         }
         ledger.start_day(|instrument| today.price_before(instrument, day));
         for (fill, _) in fills.iter().filter(|(_, booked)| *booked >= day) {
-            ledger.book_fill(fill, fill.fee.currency, Decimal::ONE)?;
+            let late = utc_day_index(fill.ts_ns) < day;
+            ledger.book_fill(fill, fill.fee.currency, Decimal::ONE, late)?;
         }
         load_day_start(conn, day, &mut ledger)?;
+        // First traded today, so the day's beginning was not noted for them.
+        for (instrument, start) in &mut ledger.today {
+            if start.price.is_none()
+                && let Some((price, known)) = today.price_before(instrument, day)
+            {
+                (start.price, start.known) = (Some(price), known);
+            }
+        }
         Ok(ledger)
     };
     let mut ledger = seen_from(day)?;

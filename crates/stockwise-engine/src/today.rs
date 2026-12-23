@@ -8,7 +8,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use stockwise_bus::{Clock, SimulatedClock, TzRule};
-use stockwise_types::{Bar, InstrumentId, MarketEvent, Position, Price, Tick};
+use stockwise_types::{Bar, Fill, InstrumentId, MarketEvent, Position, Price, Tick};
 
 const NS_PER_HOUR: i64 = 3_600 * 1_000_000_000;
 const NS_PER_UTC_DAY: i64 = 24 * NS_PER_HOUR;
@@ -161,6 +161,10 @@ pub struct DayStart {
     pub(crate) first: Option<Price>,
     /// Cash received less cash paid for today's fills, fees included.
     pub(crate) flow: Decimal,
+    /// `held` and `flow` as they would be if the fills from before today that were only booked today
+    /// had been booked in time. The worse of the two results counts, so what such a fill gained
+    /// before today does not hide a loss made today, and what it lost still counts.
+    pub(crate) in_time: Option<(Position, Decimal)>,
     /// The clock went back on this day, so what counts as today is not sure. Treated as a start
     /// that is not known, whatever `known` says.
     pub(crate) doubtful: bool,
@@ -181,6 +185,7 @@ impl DayStart {
             known,
             first: None,
             flow: Decimal::ZERO,
+            in_time: None,
             doubtful: false,
             later: None,
         }
@@ -188,34 +193,52 @@ impl DayStart {
 
     /// Whether the result since the start of the day can only be bounded.
     pub(crate) fn unsure(&self) -> bool {
-        self.doubtful || (!self.known && !self.held.net_qty().is_zero())
+        let in_time = self.in_time.as_ref().map(|(held, _)| held);
+        let holds = [Some(&self.held), in_time].into_iter().flatten();
+        self.doubtful || (!self.known && holds.into_iter().any(|p| !p.net_qty().is_zero()))
     }
 
-    /// Count the cash a fill of today moved.
-    pub(crate) fn book(&mut self, cash_delta: Decimal) -> Result<(), EngineError> {
-        self.flow = self
-            .flow
-            .checked_add(cash_delta)
-            .ok_or(EngineError::Overflow("today's cash flow"))?;
+    /// Count a fill booked today and the cash it moved. `late` says that it is from before today.
+    pub(crate) fn book(
+        &mut self,
+        fill: &Fill,
+        cash_delta: Decimal,
+        late: bool,
+    ) -> Result<(), EngineError> {
+        let add = |flow: Decimal| {
+            flow.checked_add(cash_delta)
+                .ok_or(EngineError::Overflow("today's cash flow"))
+        };
+        if late && self.in_time.is_none() {
+            self.in_time = Some((self.held.clone(), self.flow));
+        }
+        if let Some((held, flow)) = &mut self.in_time {
+            if late {
+                held.apply_fill(fill)?;
+            } else {
+                *flow = add(*flow)?;
+            }
+        }
+        self.flow = add(self.flow)?;
         match &mut self.later {
-            Some(later) => later.book(cash_delta),
+            Some(later) => later.book(fill, cash_delta, late),
             None => Ok(()),
         }
     }
 
-    /// What the holding was worth when the day began.
+    /// What `held`, the holding when the day began, was worth then.
     ///
     /// When that is not known, the worst case of what is: its cost, its last known price, however
     /// old, and the first price seen today. With the cost among them the loss is never less than
     /// the one since the purchase.
-    fn value(&self) -> Result<Decimal, EngineError> {
-        let at = |price: Price| self.held.checked_market_value(price);
+    fn value(&self, held: &Position) -> Result<Decimal, EngineError> {
+        let at = |price: Price| held.checked_market_value(price);
         if let Some(price) = self.price
             && !self.unsure()
         {
             return Ok(at(price)?);
         }
-        let mut worst = cost_of(&self.held)?;
+        let mut worst = cost_of(held)?;
         for price in [self.price, self.first].into_iter().flatten() {
             worst = worst.max(at(price)?);
         }
@@ -246,29 +269,36 @@ pub(crate) fn result_today(
     price: Option<Price>,
 ) -> Result<Decimal, EngineError> {
     let held = held.filter(|p| !p.net_qty().is_zero());
-    let known = start.filter(|s| !s.unsure()).and_then(|s| s.price);
-    let old = start.and_then(|s| s.price);
-    let worth = match (held, price.or(known), old) {
+    let Some(start) = start else {
+        return match held {
+            Some(p) => result_today(held, Some(&DayStart::new(p.clone(), None)), price),
+            None => Ok(Decimal::ZERO),
+        };
+    };
+    let unsure = start.unsure();
+    let worth = match (held, price, start.price) {
         (None, ..) => Decimal::ZERO,
         (Some(p), Some(price), _) => p.checked_market_value(price)?,
-        (Some(p), None, Some(old)) => p.checked_market_value(old)?.min(cost_of(p)?),
+        (Some(p), None, Some(old)) if unsure => p.checked_market_value(old)?.min(cost_of(p)?),
+        (Some(p), None, Some(old)) => p.checked_market_value(old)?,
         (Some(p), None, None) => cost_of(p)?,
     };
-    let (began, flow, sure) = match (start, held) {
-        (Some(s), _) => (s.value()?, s.flow, !s.unsure()),
-        (None, Some(p)) => (cost_of(p)?, Decimal::ZERO, false),
-        (None, None) => return Ok(Decimal::ZERO),
+    let result = |held: &Position, flow: Decimal| {
+        worth
+            .checked_add(flow)
+            .and_then(|v| v.checked_sub(start.value(held).ok()?))
+            .ok_or(EngineError::Overflow("today's result"))
     };
-    let mut result = worth
-        .checked_add(flow)
-        .and_then(|v| v.checked_sub(began))
-        .ok_or(EngineError::Overflow("today's result"))?;
-    if !sure || (held.is_some() && price.is_none()) {
-        result = result.min(Decimal::ZERO);
+    let mut worst = result(&start.held, start.flow)?;
+    if let Some((held, flow)) = &start.in_time {
+        worst = worst.min(result(held, *flow)?);
     }
-    match start.and_then(|s| s.later.as_deref()) {
-        Some(later) => Ok(result.min(result_today(held, Some(later), price)?)),
-        None => Ok(result),
+    if unsure || (held.is_some() && price.is_none()) {
+        worst = worst.min(Decimal::ZERO);
+    }
+    match start.later.as_deref() {
+        Some(later) => Ok(worst.min(result_today(held, Some(later), price)?)),
+        None => Ok(worst),
     }
 }
 
@@ -344,6 +374,9 @@ impl TradingDay {
         day: i64,
     ) -> Option<(Price, bool)> {
         let seen = self.seen.get(instrument)?;
+        if !self.complete && seen.date.day >= day {
+            return None;
+        }
         let known = self.complete || begins(instrument, seen.date, day);
         Some((seen.price, known))
     }
@@ -361,6 +394,11 @@ impl TradingDay {
             }),
             _ => [PriceDate::at(first_price_ts_ns(event).min(now_ns)); 2],
         }
+    }
+
+    /// Whether a fill made at `ts_ns` is from before today, as one on an old bar can be.
+    pub(crate) fn is_late(&self, ts_ns: i64) -> bool {
+        !self.complete && self.day.is_some_and(|today| utc_day_index(ts_ns) < today)
     }
 
     /// Note a market price made at `date`.

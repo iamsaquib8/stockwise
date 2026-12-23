@@ -35,6 +35,8 @@ the order's currency. Fees count. Deposits do not.
   new day. A position opened today is measured from what it cost.
 - Selling does not change the figure: only what the holding lost today counts.
 - A daily bar counts for the day it opened on.
+- A waiting order can be filled by a bar from yesterday that only arrives today. What it gained
+  yesterday does not count today; a loss on it does.
 - For US and Indian shares paper trading takes the start from the venue's previous close, which comes
   with the quote. It also keeps the last price it saw of each holding in `paper.db`, for every
   program that uses the file.

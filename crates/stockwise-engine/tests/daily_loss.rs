@@ -813,3 +813,33 @@ fn fills_booked_after_the_stored_day_count_for_the_first_order_of_the_new_day() 
         assert_eq!(refused(&mut b, at(12, hour)), loss(600));
     }
 }
+
+#[test]
+fn the_gain_of_a_fill_from_yesterday_does_not_hide_todays_loss() {
+    let scenario = |fall: i64| {
+        let db = TempDb::new("late_fill");
+        db.process(|b| {
+            trade(b, MSFT, Buy, 10, at(4, 15), 1000);
+            quote(b, AAPL, at(4, 15), 1000);
+            let wait = limit_order("w", AAPL, Buy, 10, 900);
+            b.submit(&wait, at(4, 15)).unwrap();
+        });
+        db.process(|b| {
+            quote(b, MSFT, at(5, 14), 1000);
+            // Yesterday's bar arrives only now. It fills the order and closes at 1000.
+            bar(b, AAPL, at(4, 20), at(4, 21), 900, 1000);
+            assert_eq!(b.ledger().fills.len(), 2);
+            quote(b, AAPL, at(5, 15), 1000);
+            quote(b, MSFT, at(5, 15), 940);
+            let now = refused(b, at(5, 15)).unwrap();
+            assert!(now.starts_with("today's loss of 600 "), "{now}");
+        });
+        // The same after a restart, and for a loss on the late holding itself.
+        db.process(|b| {
+            quote(b, MSFT, at(5, 16), 1000);
+            refused_at(b, at(5, 16), 1000 - fall)
+        })
+    };
+    assert_eq!(scenario(0), None);
+    assert_eq!(scenario(60), loss(600));
+}

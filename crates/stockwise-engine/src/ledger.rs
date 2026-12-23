@@ -80,13 +80,24 @@ impl PortfolioLedger {
         currency: Currency,
         multiplier: Decimal,
     ) -> Result<Decimal, EngineError> {
+        self.apply_dated_fill(fill, currency, multiplier, false)
+    }
+
+    /// [`Self::apply_fill`] for a fill that is `late`: made before today and only booked now.
+    pub(crate) fn apply_dated_fill(
+        &mut self,
+        fill: &Fill,
+        currency: Currency,
+        multiplier: Decimal,
+        late: bool,
+    ) -> Result<Decimal, EngineError> {
         let cash_delta = Self::cash_delta(fill, currency, multiplier)?;
         let next_cash_amount = self
             .cash_balance(currency)
             .amount
             .checked_add(cash_delta)
             .ok_or(EngineError::Overflow("cash balance update"))?;
-        let realized_delta = self.book_fill(fill, currency, multiplier)?;
+        let realized_delta = self.book_fill(fill, currency, multiplier, late)?;
         self.cash
             .insert(currency, Money::new(next_cash_amount, currency));
         Ok(realized_delta)
@@ -116,12 +127,13 @@ impl PortfolioLedger {
         }
     }
 
-    /// [`Self::apply_fill`] for a fill of today whose cash is already in the balance.
+    /// [`Self::apply_dated_fill`] for a fill whose cash is already in the balance.
     pub(crate) fn book_fill(
         &mut self,
         fill: &Fill,
         currency: Currency,
         multiplier: Decimal,
+        late: bool,
     ) -> Result<Decimal, EngineError> {
         let cash_delta = Self::cash_delta(fill, currency, multiplier)?;
         // Validate existing position metadata before mutating any state.
@@ -153,7 +165,7 @@ impl PortfolioLedger {
             Some(today) => today.clone(),
             None => DayStart::new(next_position.clone(), None),
         };
-        today.book(cash_delta)?;
+        today.book(fill, cash_delta, late)?;
         let realized_delta = next_position.apply_fill(fill)?;
         let next_daily = prev_daily
             .checked_add(realized_delta)

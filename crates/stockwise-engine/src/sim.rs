@@ -508,8 +508,9 @@ impl SimBroker {
             fee,
             ts_ns: filled_ns,
         };
+        let late = self.today.is_late(filled_ns);
         self.ledger
-            .apply_fill(&fill, order.currency, Decimal::ONE)?;
+            .apply_dated_fill(&fill, order.currency, Decimal::ONE, late)?;
         out.push(ExecutionEvent::Filled(fill));
         let left = o.qty.as_decimal() - qty.as_decimal();
         if left <= Decimal::ZERO {
