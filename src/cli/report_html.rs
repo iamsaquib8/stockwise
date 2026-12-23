@@ -578,6 +578,12 @@ fn limits_section(output: &BacktestOutput, run: &Run) -> String {
         "Prices are free data from {}. They can be wrong, late or incomplete.",
         source(run)
     )];
+    items.extend(
+        output
+            .missing_days
+            .iter()
+            .map(|m| format!("This test has {}.", m.text())),
+    );
     if let Some(dividends) = &output.assessment.dividends {
         items.push(if dividends.counted {
             "Prices are adjusted for splits, and dividends are added as cash on the ex-date, to the strategy and to buy and hold alike. They are not reinvested and no tax is taken off. In reality the cash comes days or weeks later. Dividends from before a demerger can count a few percent too high. The index name says whether it counts dividends; one that does reinvests them.".into()

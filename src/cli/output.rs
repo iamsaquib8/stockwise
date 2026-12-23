@@ -335,6 +335,7 @@ mod tests {
         BacktestOutput {
             symbol: "NASDAQ:AAPL".into(),
             source: None,
+            missing_days: Vec::new(),
             bars: events.len(),
             monte_carlo: monte_carlo_bootstrap(&[0.01, -0.01, 0.02], 10, 42),
             walk_forward: Some(

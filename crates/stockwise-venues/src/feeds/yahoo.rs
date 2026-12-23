@@ -329,6 +329,20 @@ fn parse_history_page(
         return Ok((Vec::new(), dividends));
     }
     let mut bars = parse_chart_bars_json(body, instrument, interval_secs(interval))?;
+    // Yahoo stamps the latest session with its last trade, after an empty row at its open.
+    let rows = |path: &str| result.pointer(path).and_then(Value::as_array);
+    if interval == "1d"
+        && let (Some([.., open, live]), Some([.., close, _])) = (
+            rows("/timestamp").map(Vec::as_slice),
+            rows("/indicators/quote/0/close").map(Vec::as_slice),
+        )
+        && let (Some(open), Some(live), true) = (open.as_i64(), live.as_i64(), close.is_null())
+        && live - open < DAY_SECS
+        && let Some(bar) = bars.last_mut()
+        && bar.open_ts_ns == live.saturating_mul(1_000_000_000)
+    {
+        bar.open_ts_ns = open.saturating_mul(1_000_000_000);
+    }
     let session = |key: &str| {
         result
             .pointer(&format!("/meta/currentTradingPeriod/regular/{key}"))
@@ -531,6 +545,26 @@ impl MarketFeed for YahooFeed {
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn a_finished_sydney_friday_keeps_its_open_when_monday_is_already_named() {
+        // Opens at 23:00 UTC the evening before; Friday's last trade is at 05:14 UTC.
+        let page = |thursday: &str| {
+            format!(
+                r#"{{"chart":{{"result":[{{"meta":{{"currentTradingPeriod":{{"regular":{{"start":1797807600,"end":1797829920}}}}}},
+                "timestamp":[1797462000,1797548400,1797570895],"indicators":{{"quote":[{{"open":[58,{thursday},59],"high":[58,{thursday},59],
+                "low":[58,{thursday},59],"close":[58,{thursday},59],"volume":[1,{thursday},1]}}]}}}}]}}}}"#
+            )
+        };
+        let bhp: InstrumentId = "BHP.AX".parse().unwrap();
+        let opens = |thursday: &str| -> Vec<i64> {
+            let (bars, _) = parse_history_page(&page(thursday), &bhp, "1d").unwrap();
+            bars.iter().map(|b| b.open_ts_ns / 1_000_000_000).collect()
+        };
+        assert_eq!(opens("null"), [1_797_462_000, 1_797_548_400]);
+        // With a price of its own, the row before is another session.
+        assert_eq!(opens("57").len(), 3);
+    }
 
     #[test]
     fn dividends_keep_their_exact_amount_and_the_open_of_the_ex_date() {
