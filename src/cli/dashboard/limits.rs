@@ -18,13 +18,15 @@ use stockwise_venues::{ensure_supported, waiting};
 
 const NS_PER_SEC: i64 = 1_000_000_000;
 const DAY_SECS: i64 = 86_400;
+const TRIES: usize = 3;
 
 /// The paper panel. Its money is never added to anything else on the page.
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct Paper {
     /// Whether the limits are kept, in one sentence.
     pub answer: String,
-    pub fact: PaperFact,
+    /// The currency the answer is about, and the others after it.
+    pub facts: Vec<PaperFact>,
     /// Local time at which today's count began: the start of the UTC day.
     pub since: String,
     pub cash: Vec<String>,
@@ -59,21 +61,27 @@ pub(super) fn wanted(path: &Path) -> Vec<InstrumentId> {
 }
 
 pub(super) fn account(path: &Path, cfg: &WorkspaceConfig, rows: &[Row], now: i64) -> Account {
-    match look(path, cfg, rows, now) {
-        Ok(Some(paper)) => Account::Open(Box::new(paper)),
-        Ok(None) => Account::None,
-        Err(err) => Account::Unreadable(err.to_string()),
+    // A program that trades meanwhile can mix two states in one reading. Then it is read again.
+    for _ in 0..TRIES {
+        match look(path, cfg, rows, now) {
+            Ok(Look::Torn) => {}
+            Ok(Look::Seen(paper)) => return Account::Open(paper),
+            Ok(Look::NoAccount) => return Account::None,
+            Err(err) => return Account::Unreadable(err.to_string()),
+        }
     }
+    Account::Unreadable("another program is changing the account right now".into())
 }
 
-fn look(
-    path: &Path,
-    cfg: &WorkspaceConfig,
-    rows: &[Row],
-    now: i64,
-) -> Result<Option<Paper>, EngineError> {
+enum Look {
+    NoAccount,
+    Torn,
+    Seen(Box<Paper>),
+}
+
+fn look(path: &Path, cfg: &WorkspaceConfig, rows: &[Row], now: i64) -> Result<Look, EngineError> {
     let Some(mut account) = PaperBackplane::open_read_only(path)? else {
-        return Ok(None);
+        return Ok(Look::NoAccount);
     };
     let positions = account.positions()?;
     let quotes: BTreeMap<&str, &Row> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
@@ -81,7 +89,8 @@ fn look(
     for position in &positions {
         let id = &position.instrument;
         let row = quotes.get(id.to_string().as_str());
-        let row = row.filter(|r| !r.stale || now - r.fetched_at <= MAX_SILENCE_SECS);
+        // By age alone: rows saved at the last visit are not marked as old. An order would ask anew.
+        let row = row.filter(|r| (0..=MAX_SILENCE_SECS).contains(&(now - r.fetched_at)));
         if let Some((tick, date)) = row.and_then(|r| dated(id, r, now)) {
             prices.insert(&tick, date);
         } else if ensure_supported(id).is_err()
@@ -117,11 +126,8 @@ fn look(
             &mut unsure,
         )?);
     }
-    // The currency nearest to a limit. One that still waits for a price comes first.
-    let fact = facts
-        .into_iter()
-        .max_by_key(|f| (f.lost_today.is_none(), used(f)))
-        .expect("there is always one currency");
+    // What refuses orders now comes first, then what is not known, then the nearest limit.
+    facts.sort_by_key(|f| std::cmp::Reverse((refuses(f), f.lost_today.is_none(), used(f))));
 
     let mut notes = Vec::new();
     if account.clock_in_doubt() {
@@ -134,9 +140,9 @@ fn look(
         ));
     }
     let start = DateTime::from_timestamp(now - now.rem_euclid(DAY_SECS), 0);
-    Ok(Some(Paper {
-        answer: answer(&fact, positions.len()),
-        fact,
+    let paper = Paper {
+        answer: answer(&facts, &positions),
+        facts,
         since: start.map_or_else(String::new, |t| {
             t.with_timezone(&Local).format("%H:%M").to_string()
         }),
@@ -156,7 +162,12 @@ fn look(
             })
             .collect(),
         notes,
-    }))
+    };
+    Ok(if account.is_current() {
+        Look::Seen(Box::new(paper))
+    } else {
+        Look::Torn
+    })
 }
 
 /// The row as the quote it came from, for the engine to date.
@@ -189,12 +200,14 @@ fn fact(
     let priced = own().all(|p| prices.contains_key(&p.instrument));
     let mut lost_today = None;
     let mut largest = None;
+    let mut worthless = false;
     if priced {
         let price_of = |id: &InstrumentId| prices.get(id).copied();
         let (result, not_known) = account.ledger().today_pnl(currency, price_of)?;
         lost_today = Some((-result).max(Decimal::ZERO));
         unsure.extend(not_known.iter().map(|id| short(&id.to_string())));
         let equity = account.ledger().equity(currency, prices)?;
+        worthless = equity <= Decimal::ZERO;
         largest = own()
             .filter_map(|p| {
                 let value = p.checked_market_value(*prices.get(&p.instrument)?).ok()?;
@@ -214,6 +227,7 @@ fn fact(
         largest,
         weight_limit: cfg.risk.max_position_weight_pct,
         stopped: cfg.risk.kill_switch_armed,
+        worthless,
     })
 }
 
@@ -225,40 +239,66 @@ fn used(fact: &PaperFact) -> Decimal {
     lost.max(share(size, fact.weight_limit))
 }
 
-fn answer(fact: &PaperFact, positions: usize) -> String {
+/// Whether an order that adds risk is refused now, whatever its size.
+fn refuses(fact: &PaperFact) -> bool {
+    fact.stopped
+        || fact.worthless
+        || fact.lost_today.is_some_and(|lost| lost >= fact.loss_limit)
+        || fact
+            .largest
+            .as_ref()
+            .is_some_and(|l| l.1 > fact.weight_limit)
+}
+
+/// About the first of `facts`, which names its currency when there are others.
+fn answer(facts: &[PaperFact], positions: &[Position]) -> String {
+    let fact = &facts[0];
+    let code = fact.currency.code();
+    let money = if facts.len() > 1 {
+        format!("{code} ")
+    } else {
+        String::new()
+    };
     let near = dec!(80);
     let lost = fact.lost_today.unwrap_or_default();
     let lost_share = weight_pct(lost, fact.loss_limit).unwrap_or(dec!(100));
-    let size_share = fact.largest.as_ref().map_or(Decimal::ZERO, |l| {
-        weight_pct(l.1, fact.weight_limit).unwrap_or(dec!(100))
-    });
-    let hundred = Decimal::ONE_HUNDRED;
+    let (symbol, size) = fact
+        .largest
+        .as_ref()
+        .map_or(("", Decimal::ZERO), |l| (l.0.as_str(), l.1));
+    let size_share = weight_pct(size, fact.weight_limit).unwrap_or(dec!(100));
+    let open = positions
+        .iter()
+        .filter(|p| p.currency == fact.currency)
+        .count();
     if fact.stopped {
         "The stop switch is on: orders that add risk are refused.".into()
+    } else if fact.worthless {
+        format!(
+            "No. The paper account has no money left in {code}, so orders that add risk are refused."
+        )
+    } else if lost >= fact.loss_limit {
+        format!("No. Today\u{2019}s {money}paper loss has reached its limit.")
+    } else if size > fact.weight_limit {
+        format!("No. {symbol} is larger than the limit for one position.")
     } else if fact.lost_today.is_none() {
-        let need = if positions == 1 {
+        let need = if open == 1 {
             "position needs"
         } else {
             "positions need"
         };
-        format!("Checking. Your open {need} a current price first.")
-    } else if lost_share >= hundred {
-        "No. Today\u{2019}s paper loss has reached its limit.".into()
-    } else if size_share > hundred {
-        let symbol = fact.largest.as_ref().map_or("", |l| l.0.as_str());
-        format!("No. {symbol} is larger than the limit for one position.")
+        format!("Checking. Your open {money}{need} a current price first.")
     } else if lost_share >= near {
         format!(
-            "Yes, but close. The paper loss is at {} of its limit.",
+            "Yes, but close. The {money}paper loss is at {} of its limit.",
             share_text(lost_share, 0)
         )
     } else if size_share >= near {
-        let symbol = fact.largest.as_ref().map_or("", |l| l.0.as_str());
         format!(
             "Yes, but close. {symbol} is at {} of the limit for one position.",
             share_text(size_share, 0)
         )
-    } else if positions == 0 {
+    } else if positions.is_empty() {
         "Yes. Nothing is open.".into()
     } else {
         "Yes. Nothing is close to a limit.".into()

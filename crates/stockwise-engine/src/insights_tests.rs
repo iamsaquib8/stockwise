@@ -267,7 +267,7 @@ fn facts_of(found: &[Insight]) -> Vec<&str> {
 }
 
 fn look(holdings: &[HoldingFact]) -> Vec<Insight> {
-    attention(holdings, Currency::USD, &[], &[], None)
+    attention(holdings, Currency::USD, &[], &[], &[])
 }
 
 fn usd(symbol: &str, qty: Decimal, last: Decimal, prev: Decimal) -> HoldingFact {
@@ -282,11 +282,12 @@ fn paper() -> PaperFact {
         largest: Some(("AAPL".into(), dec!(6.9))),
         weight_limit: dec!(25),
         stopped: false,
+        worthless: false,
     }
 }
 
 fn limit_facts(paper: &PaperFact) -> Vec<String> {
-    let found = attention(&[], Currency::USD, &[], &[], Some(paper));
+    let found = attention(&[], Currency::USD, &[], &[], std::slice::from_ref(paper));
     assert!(found.iter().all(|i| i.kind == Kind::Limit));
     found.into_iter().map(|i| i.fact).collect()
 }
@@ -300,7 +301,7 @@ fn an_ordinary_day_has_three_things_to_look_at() {
         pct: dec!(-0.57),
         day: Day::Today,
     });
-    let found = attention(&facts, Currency::INR, &dollars(), &[], None);
+    let found = attention(&facts, Currency::INR, &dollars(), &[], &[]);
     assert_eq!(
         facts_of(&found),
         [
@@ -341,7 +342,7 @@ fn one_holding_is_never_too_concentrated() {
 
 #[test]
 fn shares_of_the_total_need_every_rate() {
-    let found = attention(&four(), Currency::INR, &[], &[], None);
+    let found = attention(&four(), Currency::INR, &[], &[], &[]);
     assert_eq!(facts_of(&found), ["NVDA is down 4.33%."]);
 }
 
@@ -407,7 +408,7 @@ fn reaching_the_loss_limit_says_that_orders_are_refused() {
         lost_today: Some(dec!(10000)),
         ..paper()
     };
-    let found = attention(&[], Currency::USD, &[], &[], Some(&hit));
+    let found = attention(&[], Currency::USD, &[], &[], std::slice::from_ref(&hit));
     assert_eq!(
         found[0].compare,
         "The limit is $10,000, so orders that add risk are refused."
@@ -445,7 +446,13 @@ fn urgent_things_come_first() {
         stopped: true,
         ..paper()
     };
-    let found = attention(&facts, Currency::INR, &dollars(), &troubles, Some(&stopped));
+    let found = attention(
+        &facts,
+        Currency::INR,
+        &dollars(),
+        &troubles,
+        std::slice::from_ref(&stopped),
+    );
     let kinds: Vec<Kind> = found.iter().map(|i| i.kind).collect();
     assert!(kinds.is_sorted(), "{kinds:?}");
     assert_eq!(found[0].fact, "stockwise.toml cannot be read.");
@@ -466,7 +473,7 @@ fn offline_is_said_once_and_not_for_each_holding() {
             why: RateGap::Old { secs: 4 * 86_400 },
         },
     ];
-    let found = attention(&facts, Currency::INR, &[], &troubles, None);
+    let found = attention(&facts, Currency::INR, &[], &troubles, &[]);
     assert_eq!(
         facts_of(&found),
         [
@@ -488,7 +495,13 @@ fn no_sentence_tells_anyone_to_trade() {
         stopped: true,
         ..paper()
     };
-    let found = attention(&facts, Currency::INR, &dollars(), &[], Some(&near));
+    let found = attention(
+        &facts,
+        Currency::INR,
+        &dollars(),
+        &[],
+        std::slice::from_ref(&near),
+    );
     assert!(found.len() >= 6, "{found:?}");
     let c = changes(&facts, Currency::INR, &dollars(), None);
     let mut text = c.headline + " " + &c.detail;
@@ -715,7 +728,7 @@ fn a_missing_rate_gives_its_own_reason() {
             currency: Currency::USD,
             why,
         };
-        let i = attention(&[], Currency::INR, &[], &[trouble], None).remove(0);
+        let i = attention(&[], Currency::INR, &[], &[trouble], &[]).remove(0);
         (i.compare, i.detail)
     };
     assert_eq!(said(RateGap::Never).0, "");
@@ -733,7 +746,7 @@ fn a_number_typed_far_too_large_is_left_out_not_a_crash() {
         assert!(c.headline.contains("NVDA"), "{}", c.headline);
         let bar = c.groups[0].bars.last().unwrap();
         assert!(bar.why.ends_with("number too large."), "{}", bar.why);
-        let _ = attention(&facts, Currency::INR, &dollars(), &[], None);
+        let _ = attention(&facts, Currency::INR, &dollars(), &[], &[]);
     }
 }
 
@@ -741,7 +754,7 @@ fn a_number_typed_far_too_large_is_left_out_not_a_crash() {
 fn lines_about_different_things_have_different_ids() {
     let mut facts = four();
     facts[3].cost = Some(dec!(900));
-    let found = attention(&facts, Currency::INR, &dollars(), &[], None);
+    let found = attention(&facts, Currency::INR, &dollars(), &[], &[]);
     let mut ids: Vec<&str> = found.iter().map(|i| i.id.as_str()).collect();
     assert!(
         ids.contains(&"large AAPL") && ids.contains(&"cost AAPL"),
@@ -770,4 +783,26 @@ fn shares_are_rounded_and_not_cut_off() {
         ..paper()
     };
     assert_eq!(limit_facts(&near), ["AAPL is 20.5% of the paper account."]);
+}
+
+#[test]
+fn every_currency_has_its_own_limits_and_one_stop_switch() {
+    let hit = |currency| PaperFact {
+        currency,
+        lost_today: Some(dec!(10000)),
+        stopped: true,
+        ..paper()
+    };
+    let both = [hit(Currency::USD), hit(Currency::INR)];
+    let found = attention(&[], Currency::USD, &[], &[], &both);
+    let ids: Vec<&str> = found.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(ids, ["limit stop", "limit loss USD", "limit loss INR"]);
+    let empty = PaperFact {
+        worthless: true,
+        ..paper()
+    };
+    assert_eq!(
+        limit_facts(&empty),
+        ["The paper account has no money left in USD."]
+    );
 }

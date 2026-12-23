@@ -179,3 +179,32 @@ fn the_loss_shown_is_the_loss_an_order_is_refused_for() {
     let above = buy(&mut paper, "above", dec!(80), shown + dec!(0.01)).unwrap();
     assert_eq!(refused(above), None);
 }
+
+#[test]
+fn a_trade_made_while_looking_is_noticed() {
+    let dir = folder("torn");
+    let path = account(&dir);
+    let look = PaperBackplane::open_read_only(&path).unwrap().unwrap();
+    assert!(look.is_current());
+    let mut writer = PaperBackplane::open(&path).unwrap();
+    assert!(!look.is_current(), "a writer is there");
+    buy(&mut writer, "second", dec!(100), dec!(500)).unwrap();
+    drop(writer);
+    assert!(!look.is_current(), "a writer was there");
+    let again = PaperBackplane::open_read_only(&path).unwrap().unwrap();
+    assert!(again.is_current());
+    assert_eq!(again.positions().unwrap()[0].net_qty(), dec!(2));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_account_behind_a_link_shows_its_latest_trades() {
+    let dir = folder("link");
+    let path = account(&dir);
+    let link = folder("link-to").join("paper.db");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    let mut writer = PaperBackplane::open(&path).unwrap();
+    buy(&mut writer, "second", dec!(100), dec!(500)).unwrap();
+    let look = PaperBackplane::open_read_only(&link).unwrap().unwrap();
+    assert_eq!(look.positions().unwrap()[0].net_qty(), dec!(2));
+}

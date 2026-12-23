@@ -203,8 +203,8 @@ pub(super) fn view(from: &Sources<'_>) -> View {
     };
     let mut changes = insights::changes(&facts, cfg.currency, &rates, as_of.as_deref());
     let paper = match &from.paper {
-        Account::Open(paper) => Some(&paper.fact),
-        _ => None,
+        Account::Open(paper) => paper.facts.as_slice(),
+        _ => &[],
     };
     let mut attention = insights::attention(&facts, cfg.currency, &rates, &troubles, paper);
     match state {

@@ -91,7 +91,7 @@ attention. It refreshes every 5 seconds while its tab is visible. `--json` print
 - **Something needs attention when** a price, symbol or exchange rate is missing, one holding is 40%
   or more of the total, a holding moved 3% or more, or it is 20% or more below what you paid.
 - **Paper limits come from the risk checks themselves.** The page only looks at the paper account: it
-  creates, changes and fills nothing, and never adds paper money to your holdings.
+  changes nothing in it, fills no order, and never adds paper money to your holdings.
 - **The page is private.** Only this computer can open it, and only with the key in its address. Each
   start makes a new key, so a bookmark does not work: run the command again. The page cannot place
   orders or change anything, and it loads nothing from outside.

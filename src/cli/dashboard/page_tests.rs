@@ -190,7 +190,7 @@ fn broken_settings_are_named_before_there_is_a_holding() {
 fn sample_paper() -> Paper {
     Paper {
         answer: "Yes. Nothing is close to a limit.".into(),
-        fact: stockwise_engine::insights::PaperFact {
+        facts: vec![stockwise_engine::insights::PaperFact {
             currency: stockwise_types::Currency::USD,
             lost_today: Some(Decimal::from(8336)),
             loss_limit: Decimal::from(10000),
@@ -198,7 +198,8 @@ fn sample_paper() -> Paper {
             largest: Some(("NVDA".into(), Decimal::new(2047, 2))),
             weight_limit: Decimal::from(25),
             stopped: false,
-        },
+            worthless: false,
+        }],
         since: "05:30".into(),
         cash: vec!["$43,224".into(), "₹1,00,000".into()],
         positions: vec![super::super::limits::Held {
@@ -231,8 +232,8 @@ fn a_paper_account_that_waits_or_is_missing_never_says_yes() {
     let mut view = ordinary();
     let mut paper = sample_paper();
     paper.answer = "Checking. Your open position needs a current price first.".into();
-    paper.fact.lost_today = None;
-    paper.fact.largest = None;
+    paper.facts[0].lost_today = None;
+    paper.facts[0].largest = None;
     paper.positions[0].value = None;
     paper.positions[0].gain = None;
     view.paper = Account::Open(Box::new(paper));

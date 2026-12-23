@@ -229,7 +229,7 @@ fn paper(account: &Account, state: State) -> String {
 }
 
 fn paper_open(paper: &Paper) -> String {
-    let fact = &paper.fact;
+    let fact = &paper.facts[0];
     let limit = money(fact.loss_limit, fact.currency);
     let mut out = format!("<div><div><p class=\"answer\">{}</p>", esc(&paper.answer));
     out += &meter(

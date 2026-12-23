@@ -543,7 +543,7 @@ pub enum RateGap {
     },
 }
 
-/// The paper account in the currency that is closest to a limit.
+/// The paper account in one currency. Every limit counts for each currency.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PaperFact {
     pub currency: Currency,
@@ -554,6 +554,8 @@ pub struct PaperFact {
     pub largest: Option<(String, Decimal)>,
     pub weight_limit: Decimal,
     pub stopped: bool,
+    /// The account is worth nothing or less, so nothing can be added to it.
+    pub worthless: bool,
 }
 
 /// What needs attention, most urgent first and then by the money involved.
@@ -563,7 +565,7 @@ pub fn attention(
     base: Currency,
     rates: &[Rate],
     troubles: &[Trouble],
-    paper: Option<&PaperFact>,
+    paper: &[PaperFact],
 ) -> Vec<Insight> {
     let offline = troubles
         .iter()
@@ -600,7 +602,7 @@ pub fn attention(
         }
     }
     found.extend(concentrated(holdings, &in_base));
-    found.extend(paper.into_iter().flat_map(limits).map(|i| (None, i)));
+    found.extend(limits(paper).into_iter().map(|i| (None, i)));
     found.sort_by_key(|(size, insight)| (insight.kind, Reverse(*size)));
     found.into_iter().map(|(_, insight)| insight).collect()
 }
@@ -812,11 +814,23 @@ fn concentrated(
     Some((Some(*value), insight))
 }
 
-fn limits(paper: &PaperFact) -> Vec<Insight> {
+fn limits(paper: &[PaperFact]) -> Vec<Insight> {
+    let mut found: Vec<Insight> = Vec::new();
+    for insight in paper.iter().flat_map(limits_of) {
+        // The stop switch is one for all currencies.
+        if found.iter().all(|f| f.id != insight.id) {
+            found.push(insight);
+        }
+    }
+    found
+}
+
+fn limits_of(paper: &PaperFact) -> Vec<Insight> {
+    let code = paper.currency.code();
     let near = |amount: Decimal, limit: Decimal| {
         percent(amount, limit).is_some_and(|pct| pct >= NEAR_LIMIT_PCT)
     };
-    let limit = |id: &str, fact: String, compare: String, detail: &str| Insight {
+    let limit = |id: String, fact: String, compare: String, detail: &str| Insight {
         id: format!("limit {id}"),
         kind: Kind::Limit,
         fact,
@@ -827,17 +841,25 @@ fn limits(paper: &PaperFact) -> Vec<Insight> {
     let mut out = Vec::new();
     if paper.stopped {
         out.push(limit(
-            "stop",
+            "stop".into(),
             "The stop switch for paper orders is on.".into(),
             "Orders that add risk are refused.".into(),
             "Orders that only reduce a position still work.",
+        ));
+    }
+    if paper.worthless {
+        out.push(limit(
+            format!("empty {code}"),
+            format!("The paper account has no money left in {code}."),
+            "Orders that add risk are refused.".into(),
+            "Its cash and positions together are worth zero or less.",
         ));
     }
     let lost = paper.lost_today.unwrap_or_default();
     if near(lost, paper.loss_limit) {
         let allowed = money(paper.loss_limit, paper.currency);
         out.push(limit(
-            "loss",
+            format!("loss {code}"),
             format!(
                 "The paper account has lost {} today.",
                 money(lost, paper.currency)
@@ -854,7 +876,7 @@ fn limits(paper: &PaperFact) -> Vec<Insight> {
         && near(*pct, paper.weight_limit)
     {
         out.push(limit(
-            "size",
+            format!("size {code}"),
             format!("{symbol} is {} of the paper account.", share_text(*pct, 1)),
             format!("The limit is {}%.", paper.weight_limit.normalize()),
             "An order that takes a position over the limit is refused.",

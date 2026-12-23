@@ -2877,6 +2877,7 @@ dependencies = [
  "clap",
  "dirs",
  "getrandom 0.4.3",
+ "rusqlite",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",
