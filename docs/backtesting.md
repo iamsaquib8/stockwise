@@ -129,6 +129,8 @@ basket needs at least four symbols.
   `--to` choose the range, and `--resolution 1m` uses minute bars.
 - An order decided on a bar fills at the next bar's open. `--fill close` fills at the signal bar's
   close, which gives the numbers of earlier versions.
+- With several symbols, all of a day's opens and fills come before the first close. Signals of the same
+  day are handled in the order of `--symbols`, which matters when the cash is not enough for all.
 - Backtest and paper trading share one fill model.
 - Starting cash is 100,000 in the instrument's currency.
 - The [cost model](methodology.md#costs) follows the instrument.

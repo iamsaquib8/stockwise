@@ -236,14 +236,27 @@ pub fn show_missed(
     }
     let mut marks = missed.quotes.prices;
     let mut out = Vec::new();
-    for event in &missed.events {
-        let (acted_ns, last) = match event {
-            MarketEvent::Bar(bar) => (bar.close_ts_ns, bar.close),
-            MarketEvent::Tick(tick) => (now_ns, tick.last),
-            MarketEvent::BookSnapshot(_) => continue,
-        };
-        out.extend(on_price(paper, event, limits, &marks, acted_ns)?);
-        marks.insert(event.instrument().clone(), last);
+    // Bars that end together are shown to the orders before any of their closes counts.
+    for together in missed.events.chunk_by(|a, b| a.ts_ns() == b.ts_ns()) {
+        marks.extend(together.iter().filter_map(|event| match event {
+            MarketEvent::Bar(bar) => Some((bar.instrument.clone(), bar.open)),
+            _ => None,
+        }));
+        for event in together {
+            let acted_ns = match event {
+                MarketEvent::Bar(bar) => bar.close_ts_ns,
+                _ => now_ns,
+            };
+            out.extend(on_price(paper, event, limits, &marks, acted_ns)?);
+        }
+        marks.extend(together.iter().filter_map(|event| {
+            let last = match event {
+                MarketEvent::Bar(bar) => bar.close,
+                MarketEvent::Tick(tick) => tick.last,
+                MarketEvent::BookSnapshot(_) => return None,
+            };
+            Some((event.instrument().clone(), last))
+        }));
     }
     Ok(out)
 }
@@ -399,6 +412,42 @@ mod tests {
             .today_pnl(Currency::USD, |_| Some(px(69)))
             .unwrap();
         assert_eq!((today, unsure), (dec!(-10), Vec::new()));
+    }
+
+    #[test]
+    fn a_missed_open_is_judged_without_the_closes_of_its_minute() {
+        // AAPL opens a minute at 100 and loses 500 by its end; MSFT was due at that open.
+        let mut paper = old_holding(now());
+        let limits = RiskLimits {
+            max_daily_loss: dec!(400),
+            ..LIMITS
+        };
+        let open_ts_ns = (now() / MINUTE_NS - 5) * MINUTE_NS;
+        let bar = |symbol: &str, open, close| {
+            MarketEvent::Bar(Bar {
+                instrument: symbol.parse().unwrap(),
+                open_ts_ns,
+                close_ts_ns: open_ts_ns + MINUTE_NS - 1,
+                open: px(open),
+                high: px(open.max(close)),
+                low: px(open.min(close)),
+                close: px(close),
+                volume: dec!(1),
+            })
+        };
+        let marks = BTreeMap::from([("AAPL".parse().unwrap(), px(100))]);
+        let free = CostModel::none();
+        let (order, usd) = (buy("MSFT", 1), Currency::USD);
+        paper
+            .submit_for_next_price(&order, px(10), usd, &free, &limits, &marks, open_ts_ns)
+            .unwrap();
+        let mut missed = Missed {
+            events: vec![bar("AAPL", 100, 50), bar("MSFT", 10, 10)],
+            ..Missed::default()
+        };
+        missed.quotes.prices = marks;
+        let out = show_missed(&mut paper, missed, &limits, now()).unwrap();
+        assert!(matches!(out[..], [ExecutionEvent::Filled(_)]), "{out:?}");
     }
 
     #[test]

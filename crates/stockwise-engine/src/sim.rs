@@ -12,14 +12,14 @@ use crate::risk_gate::{
     RiskGate, effective_amend_order_type, expected_price, is_strictly_reducing, only_reduces,
 };
 use crate::session::Broker;
-use crate::today::{BAR_END_SLACK_NS, TradingDay, event_day, order_day, utc_day_index};
+use crate::today::{BAR_END_SLACK_NS, PriceDate, TradingDay, event_day, order_day, utc_day_index};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use stockwise_types::{
-    Currency, Dividend, ExecutionEvent, Fill, InstrumentId, MarketEvent, OrderIntent, OrderType,
-    Price, Qty, RiskLimits, Side, TimeInForce,
+    Bar, Currency, Dividend, ExecutionEvent, Fill, InstrumentId, MarketEvent, OrderIntent,
+    OrderType, Price, Qty, RiskLimits, Side, TimeInForce,
 };
 
 /// No stock market stays closed for longer, holidays included.
@@ -77,6 +77,27 @@ pub(crate) struct WaitingOrder {
 impl WaitingOrder {
     fn is_one_shot(&self) -> bool {
         is_one_shot(self.order.order_type, self.order.tif)
+    }
+}
+
+/// An event on its way through the broker, and what it did to the orders.
+#[derive(Debug, Clone)]
+struct Shown {
+    event: MarketEvent,
+    /// `event` less the book levels already taken.
+    seen: MarketEvent,
+    now_ns: i64,
+    executions: Vec<ExecutionEvent>,
+}
+
+impl Shown {
+    fn new(event: MarketEvent, now_ns: i64) -> Self {
+        Self {
+            seen: event.clone(),
+            event,
+            now_ns,
+            executions: Vec::new(),
+        }
     }
 }
 
@@ -141,6 +162,12 @@ pub struct SimBroker {
     rejections: BTreeMap<String, usize>,
     dividends: DividendBook,
     dividend_payments: Vec<DividendPayment>,
+    /// Bars given to [`Self::begin_bars`] whose close has not come yet.
+    begun: Vec<Shown>,
+    /// Instruments whose begun bar has closed, but which [`Broker::on_market`] has not been given.
+    closed: Vec<InstrumentId>,
+    /// What the bars in `closed` did to the orders.
+    untold: Vec<ExecutionEvent>,
 }
 
 impl SimBroker {
@@ -171,6 +198,9 @@ impl SimBroker {
             rejections: BTreeMap::new(),
             dividends: DividendBook::default(),
             dividend_payments: Vec::new(),
+            begun: Vec::new(),
+            closed: Vec::new(),
+            untold: Vec::new(),
         })
     }
 
@@ -222,50 +252,102 @@ impl SimBroker {
     /// While orders are matched a bar counts as its open, so nothing depends on the close before
     /// the bar has reached it. Afterwards the last price is the close.
     pub fn on_market(&mut self, event: &MarketEvent, now_ns: i64) -> Vec<ExecutionEvent> {
-        let day = event_day(event, now_ns);
-        self.today.start(&mut self.ledger, day);
-        let mut out = Vec::new();
-        let first_ts_ns = first_price_ts_ns(event);
-        let first_day = utc_day_index(first_ts_ns);
-        self.expire_day_orders(None, first_day, &mut out);
+        let mut shown = Shown::new(event.clone(), now_ns);
+        self.open(std::slice::from_mut(&mut shown));
+        self.close(&mut shown);
+        self.current = Some(shown.seen);
+        shown.executions
+    }
 
-        let instrument = event.instrument();
-        let (first, last) = match event {
-            MarketEvent::Bar(bar) => (Some(bar.open), Some(bar.close)),
-            MarketEvent::Tick(tick) => (Some(tick.last), Some(tick.last)),
-            MarketEvent::BookSnapshot(book) => {
-                let mid = book.mid().and_then(|mid| Price::try_new(mid).ok());
-                (mid, mid)
-            }
-        };
-        let [first_date, last_date] = self.today.dates(event, now_ns);
-        if let Some(price) = first {
-            self.last_prices.insert(instrument.clone(), price);
-            self.today
-                .see(&mut self.ledger, instrument, price, first_date);
+    /// Fill orders from `bars`, which all open now, before any of them has closed: a fill at the
+    /// open must not know a close that comes later, not even that of another instrument. Each bar
+    /// closes when [`Broker::on_market`] is given the first one with its close time.
+    pub(crate) fn begin_bars<'a>(
+        &mut self,
+        bars: impl Iterator<Item = &'a Bar>,
+    ) -> Result<(), EngineError> {
+        let mut shown: Vec<_> = bars
+            .map(|bar| Shown::new(MarketEvent::Bar(bar.clone()), bar.close_ts_ns))
+            .collect();
+        for bar in &shown {
+            self.pay_dividends(&bar.event, bar.now_ns)?;
         }
-        let mut seen = event.clone();
-        for mut order in std::mem::take(&mut self.waiting) {
-            let can_fill =
-                order.order.instrument == *instrument && first_ts_ns >= order.eligible_ns;
-            if can_fill {
-                order.first_day.get_or_insert(first_day);
-            }
-            if !can_fill || self.meet(&mut order, &mut seen, now_ns, &mut out) {
-                self.waiting.push(order);
+        self.open(&mut shown);
+        self.begun.append(&mut shown);
+        Ok(())
+    }
+
+    /// End expired orders, take in every first price of `shown`, then match the waiting orders.
+    fn open(&mut self, shown: &mut [Shown]) {
+        for s in &mut *shown {
+            let day = event_day(&s.event, s.now_ns);
+            self.today.start(&mut self.ledger, day);
+            let first_day = utc_day_index(first_price_ts_ns(&s.event));
+            self.expire_day_orders(None, first_day, &mut s.executions);
+            let [date, _] = self.today.dates(&s.event, s.now_ns);
+            let [price, _] = first_and_last(&s.event);
+            self.note_price(s.event.instrument(), price, date);
+        }
+        let mut waiting = std::mem::take(&mut self.waiting);
+        let mut turns: Vec<usize> = (0..waiting.len()).collect();
+        if shown.len() > 1 {
+            // What trades at the open comes before what the bars may only reach later.
+            turns.sort_by_key(|&n| !waiting[n].is_one_shot());
+        }
+        let mut waits = vec![true; waiting.len()];
+        for n in turns {
+            let order = &mut waiting[n];
+            let own = |s: &&mut Shown| *s.event.instrument() == order.order.instrument;
+            let Some(s) = shown.iter_mut().find(own) else {
+                continue;
+            };
+            let first_ts_ns = first_price_ts_ns(&s.event);
+            if first_ts_ns >= order.eligible_ns {
+                order.first_day.get_or_insert(utc_day_index(first_ts_ns));
+                waits[n] = self.meet(order, &mut s.seen, s.now_ns, &mut s.executions);
             }
         }
-        if let Some(price) = last {
-            self.last_prices.insert(instrument.clone(), price);
-            self.today
-                .see(&mut self.ledger, instrument, price, last_date);
-        }
+        let mut waits = waits.into_iter();
+        waiting.retain(|_| waits.next() == Some(true));
+        self.waiting = waiting;
+    }
+
+    /// Take in the last price, and end the `Day` orders of a bar that ends a day.
+    fn close(&mut self, shown: &mut Shown) {
+        let event = &shown.event;
+        let [_, date] = self.today.dates(event, shown.now_ns);
+        let [_, price] = first_and_last(event);
+        self.note_price(event.instrument(), price, date);
         if let MarketEvent::Bar(bar) = event {
             let next_day = utc_day_index(bar.close_ts_ns.saturating_add(BAR_END_SLACK_NS));
-            self.expire_day_orders(Some(instrument), next_day, &mut out);
+            self.expire_day_orders(Some(&bar.instrument), next_day, &mut shown.executions);
         }
-        self.current = Some(seen);
-        out
+    }
+
+    fn note_price(&mut self, instrument: &InstrumentId, price: Option<Price>, date: PriceDate) {
+        if let Some(price) = price {
+            self.last_prices.insert(instrument.clone(), price);
+            self.today.see(&mut self.ledger, instrument, price, date);
+        }
+    }
+
+    /// Close the begun bars that end with `event`, if it is one of them.
+    fn close_begun(&mut self, event: &MarketEvent) {
+        let ends = |s: &Shown| s.event.ts_ns() == event.ts_ns();
+        if !self
+            .begun
+            .iter()
+            .any(|s| ends(s) && s.event.instrument() == event.instrument())
+        {
+            return;
+        }
+        let (closing, begun) = std::mem::take(&mut self.begun).into_iter().partition(ends);
+        self.begun = begun;
+        for mut shown in closing {
+            self.close(&mut shown);
+            self.untold.append(&mut shown.executions);
+            self.closed.push(shown.event.instrument().clone());
+        }
     }
 
     /// Place, cancel or amend an order decided on the event last given to [`Self::on_market`].
@@ -961,6 +1043,14 @@ impl SimBroker {
     }
 }
 
+fn first_and_last(event: &MarketEvent) -> [Option<Price>; 2] {
+    match event {
+        MarketEvent::Bar(bar) => [Some(bar.open), Some(bar.close)],
+        MarketEvent::Tick(tick) => [Some(tick.last); 2],
+        MarketEvent::BookSnapshot(book) => [book.mid().and_then(|mid| Price::try_new(mid).ok()); 2],
+    }
+}
+
 fn total_qty<'a>(
     mut orders: impl Iterator<Item = &'a WaitingOrder>,
 ) -> Result<Decimal, EngineError> {
@@ -997,6 +1087,14 @@ impl Broker for SimBroker {
         event: &MarketEvent,
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
+        self.close_begun(event);
+        let closed = self.closed.iter().position(|i| i == event.instrument());
+        if let Some(n) = closed {
+            // The strategy hears of all the fills before it sees the first of these bars.
+            self.closed.swap_remove(n);
+            self.current = Some(event.clone());
+            return Ok(std::mem::take(&mut self.untold));
+        }
         self.pay_dividends(event, now_ns)?;
         Ok(Self::on_market(self, event, now_ns))
     }

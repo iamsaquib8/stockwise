@@ -14,8 +14,8 @@ use async_trait::async_trait;
 use std::io::{IsTerminal, Read};
 use std::time::Duration;
 use stockwise_engine::{
-    CostModel, DEFAULT_ORDER_QTY, DividendSet, EngineError, LiveOrderRouter, ReplayConfig,
-    StrategyKind, benchmark::assess, benchmark::is_crypto, monte_carlo_bootstrap,
+    CostModel, DEFAULT_ORDER_QTY, DividendSet, EngineError, FillTiming, LiveOrderRouter,
+    ReplayConfig, StrategyKind, benchmark::assess, benchmark::is_crypto, monte_carlo_bootstrap,
     resolve_strategy_spec, run_cpcv, run_replay, run_walk_forward,
 };
 use stockwise_types::{
@@ -391,8 +391,12 @@ pub async fn run_backtest(
         }
         events.extend(bars.into_iter().map(MarketEvent::Bar));
     }
-    // Merge all requested symbol streams deterministically by (open_ts_ns, instrument).
-    events.sort_by_key(|e| (e.ts_ns(), e.instrument().to_string()));
+    // Bars that end together keep the order in which the symbols were given, so that the result does
+    // not depend on their names. Results with `--fill close` are kept as they were, by name.
+    events.sort_by_key(|e| {
+        let by_name = args.fill_timing == FillTiming::SameClose;
+        (e.ts_ns(), by_name.then(|| e.instrument().to_string()))
+    });
     let replay_cfg = ReplayConfig {
         initial_cash: Money::new(paper::DEFAULT_PAPER_CASH, base_currency),
         cost_model: base_cost_model,

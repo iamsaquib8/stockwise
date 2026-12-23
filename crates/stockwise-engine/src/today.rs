@@ -455,6 +455,10 @@ impl TradingDay {
     ) {
         match self.day {
             Some(today) if date.day == today => ledger.see_first_price(instrument, price),
+            // With different opening hours, a bar can open before another's of the day before closes.
+            Some(today) if self.complete && date.day < today => {
+                ledger.set_start_price(instrument, price, true);
+            }
             Some(today) if !self.complete && begins(instrument, date, today) => {
                 ledger.set_start_price(instrument, price, false);
             }
