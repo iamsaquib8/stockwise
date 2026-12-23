@@ -174,6 +174,16 @@ pub(crate) fn finished_in_range(mut bars: Vec<Bar>, from_ns: i64, to_ns: i64) ->
     bars
 }
 
+/// Answer of [`MarketFeed::fetch_history`].
+#[derive(Debug, Clone, Default)]
+pub struct History {
+    pub bars: Vec<Bar>,
+    pub dividends: Vec<Dividend>,
+    /// The newest daily bar, when its session is over but the venue has not published the official
+    /// close: it closes at the venue's last price of that session. Not to be saved.
+    pub unofficial: Option<Bar>,
+}
+
 /// Normalized market-data feed producing exact-`Decimal` ticks, bars, and L2 books.
 #[async_trait]
 pub trait MarketFeed: Send + Sync {
@@ -237,6 +247,25 @@ pub trait MarketFeed: Send + Sync {
             .fetch_bars_between(instrument, resolution, from_ns, to_ns)
             .await?;
         Ok((bars, Vec::new()))
+    }
+
+    /// [`Self::fetch_history_between`] plus a last day without an official close yet, kept apart so
+    /// that nobody takes it for a final bar.
+    async fn fetch_history(
+        &self,
+        instrument: &InstrumentId,
+        resolution: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<History, VenueError> {
+        let (bars, dividends) = self
+            .fetch_history_between(instrument, resolution, from_ns, to_ns)
+            .await?;
+        Ok(History {
+            bars,
+            dividends,
+            unofficial: None,
+        })
     }
 
     /// Fetch a Level-2 order book snapshot up to `depth` levels per side.

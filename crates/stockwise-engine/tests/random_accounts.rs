@@ -52,16 +52,22 @@ fn table(random: &mut Random) -> Table {
         .collect()
 }
 
+/// Some shares end some days three hours sooner than the others, as around a half day.
 fn bars(table: &Table) -> Vec<MarketEvent> {
     let price = |p: i64| Price::try_new(Decimal::from(p)).unwrap();
     let mut events = Vec::new();
     for (day, row) in table.iter().enumerate() {
-        for (name, &(open, close)) in NAMES.iter().zip(row) {
+        for (i, (name, &(open, close))) in NAMES.iter().zip(row).enumerate() {
             let open_ts_ns = day as i64 * DAY_NS;
             events.push(MarketEvent::Bar(Bar {
                 instrument: name.parse().unwrap(),
                 open_ts_ns,
-                close_ts_ns: open_ts_ns + DAY_NS / 4,
+                close_ts_ns: open_ts_ns
+                    + if (day + i) % 3 == 0 {
+                        DAY_NS / 8
+                    } else {
+                        DAY_NS / 4
+                    },
                 open: price(open),
                 high: price(open.max(close)),
                 low: price(open.min(close)),
@@ -152,6 +158,7 @@ fn run(table: &Table, seed: u64, cfg: &ReplayConfig, largest_buy: i64) -> (Repla
         asked: Vec::new(),
     };
     let result = run_replay(&mut trader, &bars(table), cfg).unwrap();
+    assert_eq!(result.equity_curve.len(), table.len(), "one value per day");
     (result, trader)
 }
 

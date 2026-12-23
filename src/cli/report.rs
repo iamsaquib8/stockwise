@@ -20,7 +20,7 @@ use stockwise_engine::{
 };
 use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent};
 use stockwise_vault::{SegmentKind, Vault};
-use stockwise_venues::{MarketFeed, quote_currency_known};
+use stockwise_venues::{MarketFeed, history::unofficial_text, quote_currency_known};
 
 /// Widest line of the text output, for a default terminal window.
 const WIDTH: usize = 80;
@@ -64,6 +64,9 @@ pub struct BacktestOutput {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing_days: Vec<MissingDays>,
     pub bars: usize,
+    /// Last bars that close at the venue's last price, because the official close is not out yet.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unofficial_closes: Vec<Bar>,
     pub result: ReplayResult,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub walk_forward: Option<WalkForwardReport>,
@@ -297,6 +300,7 @@ pub async fn index_bars(
     kind: SegmentKind,
     events: &[MarketEvent],
     total_return: bool,
+    unofficial: &mut Vec<Bar>,
 ) -> Result<Vec<Bar>, String> {
     let known = ids.iter().all(quote_currency_known);
     let Some(symbol) = market_index(ids).filter(|_| known) else {
@@ -311,15 +315,22 @@ pub async fn index_bars(
     let last = events.iter().map(MarketEvent::ts_ns).max();
     if let Some(better) = total_return_index(symbol).filter(|_| total_return)
         && let Ok(id) = better.parse()
-        && let Ok(bars) = history::load_bars(feed, vault, &id, kind, opens().min(), last).await
+        && let Ok((bars, late)) =
+            history::load_from(None, feed, vault, &id, kind, opens().min(), last, 0).await
         && covers_window(&bars, events)
     {
+        unofficial.extend(late);
         return Ok(bars);
     }
     let id = symbol.parse().map_err(|_| "bad index symbol".to_string())?;
-    history::load_bars(feed, vault, &id, kind, opens().min(), last)
+    let (bars, late) = history::load_from(None, feed, vault, &id, kind, opens().min(), last, 0)
         .await
-        .map_err(|e| format!("the {} could not be loaded: {e:#}", index_name(symbol)))
+        .map_err(|e| format!("the {} could not be loaded: {e:#}", index_name(symbol)))?;
+    // An index that does not cover the backtest is left out of the report.
+    if covers_window(&bars, events) {
+        unofficial.extend(late);
+    }
+    Ok(bars)
 }
 
 /// Refuse a report path that cannot be written or holds something else, before any work is done.
@@ -623,6 +634,9 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
     }
     for missing in &report.missing_days {
         out.push_str(&row("Missing", &missing.text()));
+    }
+    for bar in &report.unofficial_closes {
+        out.push_str(&row("Last close", &unofficial_text(bar)));
     }
     out.push_str(&row("Initial Cash", &money(r.initial_cash.amount)));
     out.push_str(&row("Final Equity", &money(r.final_equity)));

@@ -24,7 +24,7 @@ use stockwise_types::{
     Bar, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, Position, Qty,
 };
 use stockwise_vault::{SegmentKind, SegmentMeta, Vault, VerifyResult};
-use stockwise_venues::history::saved_dividends;
+use stockwise_venues::history::{saved_dividends, unofficial_text};
 use stockwise_venues::{
     ExecutionVenue, KeylessRouter, MarketFeed, OsKeyring, SecretBackend, YahooFeed,
     build_venue_catalog, ensure_supported, open_execution_venue, session, venue_account_key,
@@ -405,11 +405,12 @@ pub async fn run_backtest(
     let router = KeylessRouter::new()?;
     let mut events = Vec::new();
     let mut missing_days = Vec::new();
+    let mut unofficial_closes = Vec::new();
     // Yahoo's dividends are in the units of Yahoo's prices, so they do not fit exchange files.
     let mut dividends =
         DividendSet::new(args.dividends && query.source.is_none() && !is_crypto(&base_cost_model));
     for id in &ids {
-        let bars = history::load_from(
+        let (bars, unofficial) = history::load_from(
             query.source,
             &router,
             &vault,
@@ -420,6 +421,7 @@ pub async fn run_backtest(
             lead_ns,
         )
         .await?;
+        unofficial_closes.extend(unofficial);
         let asked = bars
             .iter()
             .filter(|b| from_ns.is_none_or(|from| b.open_ts_ns >= from))
@@ -512,8 +514,15 @@ pub async fn run_backtest(
         kind,
         &events,
         replay_cfg.dividends.is_total_return(),
+        &mut unofficial_closes,
     )
     .await;
+    // The other formats have them in the result.
+    if format == OutputFormat::Csv {
+        for bar in &unofficial_closes {
+            eprintln!("note: {}", unofficial_text(bar));
+        }
+    }
     let mut assessment = assess(
         &result,
         &events,
@@ -531,6 +540,7 @@ pub async fn run_backtest(
         symbol: symbols.join(","),
         source: query.source.map(super::bhavcopy::Source::name),
         missing_days,
+        unofficial_closes,
         bars: events.len(),
         result,
         walk_forward: wf,

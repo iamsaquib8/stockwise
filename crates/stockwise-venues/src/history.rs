@@ -1,7 +1,7 @@
 //! Downloading bar history into the vault and loading it, shared by the commands and the MCP
 //! server. Callers word the messages themselves through a [`Reporter`].
 
-use crate::{MarketFeed, VenueError};
+use crate::{History, MarketFeed, VenueError};
 use anyhow::Result;
 use chrono::{DateTime, Datelike, NaiveDate, Weekday};
 use rust_decimal::Decimal;
@@ -29,6 +29,19 @@ pub enum Note<'a> {
         last_ns: i64,
         error: &'a anyhow::Error,
     },
+    /// The last bar has no official close yet; see [`unofficial_text`].
+    Unofficial { bar: &'a Bar },
+}
+
+/// What to tell the person about a bar that closes at the venue's last price of the session.
+pub fn unofficial_text(bar: &Bar) -> String {
+    format!(
+        "the official close of {} on {} is not published yet, using Yahoo's last price of that session: {}",
+        bar.instrument,
+        // Sydney opens on the evening before in UTC, but closes on its own day.
+        day_of(bar.close_ts_ns),
+        bar.close.as_decimal().normalize()
+    )
 }
 
 /// Where a caller's messages come from.
@@ -50,6 +63,9 @@ pub struct Synced {
     pub new_bars: usize,
     /// The venue's prices no longer matched the saved ones, so the series was replaced.
     pub redownloaded: bool,
+    /// The last day, when its official close is not published yet. It is not saved and stays
+    /// uncovered, so that it is asked for again until the official close is there.
+    pub unofficial: Option<Bar>,
 }
 
 /// The vault series for `1m` or `1d`.
@@ -258,8 +274,8 @@ async fn old_dividends(
 ) -> Result<Option<Vec<Dividend>>> {
     // Reach back, so that a stretch added after saved minutes is compared with them.
     let reach = from - overlap_ns(SegmentKind::Bars1d);
-    let (daily, mut dividends) =
-        fetch_page(feed, id, SegmentKind::Bars1d, reach, to, report).await?;
+    let page = fetch_page(feed, id, SegmentKind::Bars1d, reach, to, report).await?;
+    let (daily, mut dividends) = (page.bars, page.dividends);
     dividends.retain(|d| d.ex_ns >= from);
     let minutes: Vec<&Bar> = saved
         .iter()
@@ -275,7 +291,7 @@ async fn fetch_page(
     from: i64,
     to: i64,
     report: &dyn Reporter,
-) -> Result<(Vec<Bar>, Vec<Dividend>)> {
+) -> Result<History> {
     let resolution = if kind == SegmentKind::Bars1m {
         "1m"
     } else {
@@ -286,7 +302,7 @@ async fn fetch_page(
         resolution,
         from_ns: from,
     });
-    feed.fetch_history_between(id, resolution, from, to)
+    feed.fetch_history(id, resolution, from, to)
         .await
         .map_err(|e| {
             let hint = report.hint(id, &e);
@@ -303,6 +319,17 @@ fn settled(from: i64, to: i64, bars: &[Bar]) -> (i64, i64) {
     }
     let last = bars.last().map_or(from - 1, |b| b.open_ts_ns);
     (from, last.min(to))
+}
+
+/// [`settled`] for the dividends. Those of a day without an official close are known as well.
+fn settled_dividends(from: i64, to: i64, page: &History) -> (i64, i64) {
+    settled(
+        from,
+        to,
+        page.unofficial
+            .as_ref()
+            .map_or(&page.bars, std::slice::from_ref),
+    )
 }
 
 /// Weekdays between two daily bars that have no bar: holidays, or closes the venue has not
@@ -392,22 +419,24 @@ pub async fn sync(
                 start = stop + 1;
                 continue;
             }
-            let (bars, dividends) = fetch_page(feed, id, kind, start, stop, report).await?;
-            if rescaled(&saved, kind, &bars) {
+            let page = fetch_page(feed, id, kind, start, stop, report).await?;
+            let bars = &page.bars;
+            if rescaled(&saved, kind, bars) {
                 let first = saved_bars.first().map_or(from, |b| b.open_ts_ns);
                 return redownload(feed, vault, id, kind, first.min(from), report).await;
             }
-            vault.write_bars(id, kind, &bars)?;
+            vault.write_bars(id, kind, bars)?;
             synced.new_bars += bars
                 .iter()
                 .filter(|b| known.insert(series_key(kind, b.open_ts_ns)))
                 .count();
-            let (a, b) = settled(start, stop, &bars);
             if dividends_known {
-                vault.replace_dividends(id, kind, (start, stop), &dividends, (a, b))?;
+                let known = settled_dividends(start, stop, &page);
+                vault.replace_dividends(id, kind, (start, stop), &page.dividends, known)?;
             }
-            let (a, b) = settled_bars(kind, start, stop, &bars);
+            let (a, b) = settled_bars(kind, start, stop, bars);
             vault.add_coverage(id, kind, a, b)?;
+            synced.unofficial = page.unofficial.or(synced.unofficial);
             start = stop + 1;
         }
     }
@@ -426,15 +455,17 @@ async fn redownload(
 ) -> Result<Synced> {
     report.note(Note::Rewritten { id });
     let to = now_ns();
-    let (mut bars, mut dividends) = (Vec::new(), Vec::new());
+    let mut all = History::default();
     let mut start = from;
     while start <= to {
         let stop = page_end(feed, id, kind, start).min(to);
-        let (more, paid) = fetch_page(feed, id, kind, start, stop, report).await?;
-        bars.extend(more);
-        dividends.extend(paid);
+        let page = fetch_page(feed, id, kind, start, stop, report).await?;
+        all.bars.extend(page.bars);
+        all.dividends.extend(page.dividends);
+        all.unofficial = page.unofficial.or(all.unofficial);
         start = stop + 1;
     }
+    let bars = &all.bars;
     let old = vault.read_bars(id, kind, i64::MIN, i64::MAX)?;
     let (Some(first), Some(old_first)) = (bars.first(), old.first()) else {
         anyhow::bail!("{id}: the venue returned no bars, so the saved ones were kept");
@@ -446,16 +477,17 @@ async fn redownload(
         });
     }
     vault.remove_series(id, kind)?;
-    vault.write_bars(id, kind, &bars)?;
-    let (a, b) = settled(from, to, &bars);
+    vault.write_bars(id, kind, bars)?;
     if feed.has_dividends(id) {
-        vault.replace_dividends(id, kind, (from, to), &dividends, (a, b))?;
+        let known = settled_dividends(from, to, &all);
+        vault.replace_dividends(id, kind, (from, to), &all.dividends, known)?;
     }
-    let (a, b) = settled_bars(kind, from, to, &bars);
+    let (a, b) = settled_bars(kind, from, to, bars);
     vault.add_coverage(id, kind, a, b)?;
     Ok(Synced {
         new_bars: bars.len(),
         redownloaded: true,
+        unofficial: all.unofficial,
     })
 }
 
@@ -476,15 +508,30 @@ pub async fn load_bars(
     report.note(Note::Finished);
     let mut bars = vault.read_bars(id, kind, start, end)?;
     bars.retain(|b| b.close_ts_ns <= now_ns());
-    if let Err(err) = synced {
-        if bars.is_empty() {
-            return Err(err.context("no local vault bars"));
+    match synced {
+        Err(err) => {
+            if bars.is_empty() {
+                return Err(err.context("no local vault bars"));
+            }
+            report.note(Note::Stale {
+                id,
+                last_ns: bars[bars.len() - 1].open_ts_ns,
+                error: &err,
+            });
         }
-        report.note(Note::Stale {
-            id,
-            last_ns: bars[bars.len() - 1].open_ts_ns,
-            error: &err,
-        });
+        // An official close saved earlier stays, should the venue withdraw it for a while.
+        Ok(Synced {
+            unofficial: Some(bar),
+            ..
+        }) if (start..=end).contains(&bar.open_ts_ns)
+            && bars.last().is_none_or(|b| {
+                series_key(kind, b.open_ts_ns) < series_key(kind, bar.open_ts_ns)
+            }) =>
+        {
+            report.note(Note::Unofficial { bar: &bar });
+            bars.push(bar);
+        }
+        Ok(_) => {}
     }
     Ok(bars)
 }

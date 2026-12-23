@@ -13,7 +13,7 @@ use stockwise_types::{
     Currency, ExecutionEvent, InstrumentId, Money, OrderIntent, OrderType, Position, Price, Qty,
     RiskLimits, Side, TimeInForce, private_fs,
 };
-use stockwise_venues::history::{Note, Reporter, day_of};
+use stockwise_venues::history::{Note, Reporter, day_of, unofficial_text};
 use stockwise_venues::risk::ForWaiting;
 use stockwise_venues::{ensure_bookable, ensure_supported, waiting};
 
@@ -56,6 +56,7 @@ impl Reporter for Notes {
                 "could not refresh {id}, using saved bars up to {}: {error:#}",
                 day_of(last_ns)
             )),
+            Note::Unofficial { bar } => self.push(unofficial_text(bar)),
         }
     }
 }
