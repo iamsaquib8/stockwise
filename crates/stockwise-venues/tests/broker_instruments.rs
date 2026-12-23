@@ -270,7 +270,7 @@ async fn the_list_is_downloaded_once_a_day_and_older_days_are_removed() {
     let (base, seen) = serve(all_files()).await;
     let dir = TempDir::new("daily");
     std::fs::create_dir_all(&dir.0).unwrap();
-    std::fs::write(dir.0.join("dhan-2026-12-21.json"), "[]").unwrap();
+    std::fs::write(dir.0.join("dhan-v2-2026-12-21.json"), "[]").unwrap();
     let requests = || seen.lock().unwrap().len();
 
     let first = list(ListBroker::Angel, &base, &dir.0);
@@ -289,11 +289,11 @@ async fn the_list_is_downloaded_once_a_day_and_older_days_are_removed() {
     assert_eq!(requests(), 2);
     assert_eq!(
         dir.files(),
-        ["angel-2026-12-23.json", "dhan-2026-12-21.json"]
+        ["angel-v2-2026-12-23.json", "dhan-v2-2026-12-21.json"]
     );
 
     // A damaged file is fetched again, not trusted.
-    std::fs::write(dir.0.join("angel-2026-12-23.json"), "[{\"exch").unwrap();
+    std::fs::write(dir.0.join("angel-v2-2026-12-23.json"), "[{\"exch").unwrap();
     second.resolve(&order("SBIN.NS"), next_day).await.unwrap();
     assert_eq!(requests(), 3);
 }
