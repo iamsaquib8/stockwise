@@ -3,6 +3,7 @@
 use rust_decimal_macros::dec;
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
+use stockwise_engine::TomlStrategySpec;
 use stockwise_mcp::{McpContext, StockWiseMcpServer};
 use stockwise_types::{Bar, Currency, InstrumentId, Price, RiskLimits};
 use stockwise_vault::{SegmentKind, Vault};
@@ -79,4 +80,34 @@ async fn a_signal_too_small_for_a_share_is_explained() {
     let why = report["no_trades_reason"].as_str().unwrap();
     assert!(why.contains("a buy signal gave no order"), "{why}");
     assert_eq!(report["warnings"][0], why);
+}
+
+#[tokio::test]
+async fn every_listed_strategy_example_is_accepted() {
+    let dir = TempDir::new("examples");
+    let list = call(&server(&dir), "list_strategies", json!({})).await;
+    let schema = &list["toml_v2_schema"];
+    let examples = schema["examples"].as_object().expect("examples");
+    let symbols: Vec<InstrumentId> = ["AAPL", "MSFT", "NVDA", "AMZN"]
+        .iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    let limits = RiskLimits {
+        max_order_notional: dec!(100000),
+        max_position_weight_pct: dec!(25),
+        max_daily_loss: dec!(5000),
+        kill_switch_armed: false,
+    };
+    for name in ["sma_cross", "rules", "sized_by_risk", "rebalance"] {
+        let text = examples[name].as_str().expect(name);
+        let spec = toml::from_str::<TomlStrategySpec>(text)
+            .expect(name)
+            .with_symbols(&symbols);
+        spec.check_limits(&limits).expect(name);
+        spec.build().expect(name);
+    }
+    let text = schema.to_string();
+    for field in ["size", "risk_per_trade", "atr_stop_mult", "--symbols"] {
+        assert!(text.contains(field), "{field}");
+    }
 }
