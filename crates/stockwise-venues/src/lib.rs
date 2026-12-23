@@ -4,6 +4,7 @@ pub mod brokers;
 pub mod feeds;
 pub mod history;
 pub mod http;
+pub mod instruments;
 pub mod secrets;
 pub mod session;
 pub mod traits;
