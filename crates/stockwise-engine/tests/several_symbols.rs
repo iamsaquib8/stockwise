@@ -131,6 +131,44 @@ fn a_coin_in_euros_is_sized_like_one_in_dollars() {
     assert_eq!(bought("BTC-INR"), dollars);
 }
 
+/// The top four change on April 1. The sells fill on April 2, when the other two holdings fall so
+/// far that the daily loss limit refuses the buys.
+#[test]
+fn a_basket_tries_its_refused_buys_again() {
+    let ids = ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF"];
+    let text = "name='b'\nkind='rebalance'\nevery='month'\ntop=4\nrank_by='return(1)'";
+    let march = [104, 103, 102, 101, 100, 100];
+    let april = [104, 103, 110, 109, 108, 107];
+    let fallen = [104, 103, 95, 94, 108, 107];
+    let mut events = Vec::new();
+    let mut last = [100; 6];
+    // 20147 is 2025-02-28 and 20179 is April 1.
+    for day in 20_147..20_190 {
+        let prices = match day {
+            20_147 => [100; 6],
+            20_148..20_179 => march,
+            20_179 => april,
+            _ => fallen,
+        };
+        for ((id, open), close) in ids.iter().zip(last).zip(prices) {
+            let (o, c) = (Decimal::from(open), Decimal::from(close));
+            events.push(bar(id, day * DAY + OPEN, [o, o.max(c), o.min(c), c]));
+        }
+        last = prices;
+    }
+    let mut cfg = cfg(dec!(5_000));
+    cfg.risk_limits.max_position_weight_pct = dec!(25);
+    let result = run(text, &ids, &events, &cfg);
+    assert!(result.rejected_orders > 0);
+    let spent: Decimal = result
+        .fills
+        .iter()
+        .map(|f| f.side.sign() * f.fill_qty.as_decimal() * f.fill_price.as_decimal())
+        .sum();
+    let cash = dec!(100_000) - spent;
+    assert!(cash < result.final_equity / dec!(10), "{cash} is not spent");
+}
+
 struct Rng(u64);
 
 impl Rng {

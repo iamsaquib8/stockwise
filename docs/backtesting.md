@@ -118,6 +118,7 @@ min_trade = "0.5%"                # default
 | `min_trade` | Leave out orders below this share of the account |
 
 Sells fill at the next open. Buys are sized at the close of that day and fill at the open after it.
+A buy that is refused is tried again the next day.
 All symbols share one currency. Only whole shares are bought, never short. Stops and `--size` cannot
 be used. A target above `max_position_weight_pct` (25% by default) is refused, so an equal-weight
 basket needs at least four symbols.

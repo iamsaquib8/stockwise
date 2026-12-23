@@ -632,8 +632,14 @@ impl Strategy for RebalanceStrategy {
                 client_order_id, ..
             } => client_order_id,
         };
-        self.pending
-            .retain(|_, order| order.client_order_id != *answered);
+        let filled = matches!(env.payload, ExecutionEvent::Filled(_));
+        let owes_buys = &mut self.owes_buys;
+        self.pending.retain(|_, order| {
+            let done = order.client_order_id == *answered;
+            // A buy that did not happen is due again on the next finished day. Sells cost nothing.
+            *owes_buys |= done && !filled && !order.cost.is_zero();
+            !done
+        });
     }
 
     fn warnings(&self) -> Vec<String> {
