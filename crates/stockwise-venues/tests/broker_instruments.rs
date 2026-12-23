@@ -24,13 +24,18 @@ const ANGEL: &str = r#"[
 {"token":"500112","symbol":"SBIN","name":"SBIN","instrumenttype":"","exch_seg":"BSE"},
 {"token":"937501","symbol":"930EFSL31","name":"930EFSL31","instrumenttype":"","exch_seg":"BSE"},
 {"token":"105732","symbol":"SBIN29DEC261410CE","name":"SBIN","instrumenttype":"OPTSTK","exch_seg":"NFO"},
-{"token":null,"symbol":"ODD-EQ","instrumenttype":"","exch_seg":"NSE"}]"#;
+{"token":null,"symbol":"ODD-EQ","instrumenttype":"","exch_seg":"NSE"},
+{"token":"601","symbol":"HALF-EQ","instrumenttype":"","exch_seg":"NSE"},
+{"token":null,"symbol":"HALF-BE","instrumenttype":"","exch_seg":"NSE"}]"#;
 
 const DHAN: &str = "\
 SEM_EXM_EXCH_ID,SEM_SEGMENT,SEM_SMST_SECURITY_ID,SEM_INSTRUMENT_NAME,SEM_EXPIRY_CODE,SEM_TRADING_SYMBOL,SEM_LOT_UNITS,SEM_CUSTOM_SYMBOL,SEM_EXPIRY_DATE,SEM_STRIKE_PRICE,SEM_OPTION_TYPE,SEM_TICK_SIZE,SEM_EXPIRY_FLAG,SEM_EXCH_INSTRUMENT_TYPE,SEM_SERIES,SM_SYMBOL_NAME
 BSE,D,1161548,OPTSTK,0,SBIN-Dec2026-1100-CE,500.0,SBIN 31 DEC 1100 CALL,2026-12-31 15:30:00,1100.00000,CE,5.0000,M,OPTSTK,,SBINOPT
 NSE,E,3045,EQUITY,0,SBIN,1.0,State Bank of India,,,,5.0000,NA,ES,EQ,STATE BANK OF INDIA
 NSE,E,20959,EQUITY,0,719JK29,100.0,SDL JK 7.19% 2029,,,,1.0000,NA,DBT,SG,SDL JK 7.19% 2029
+NSE,E,,EQUITY,0,ODD,1.0,Odd,,,,5.0000,NA,ES,EQ,ODD
+NSE,E,601,EQUITY,0,HALF,1.0,Half,,,,5.0000,NA,ES,EQ,HALF
+NSE,E,,EQUITY,0,HALF,1.0,Half,,,,5.0000,NA,ES,BE,HALF
 NSE,E,501,EQUITY,0,TWICE,1.0,Twice,,,,5.0000,NA,ES,EQ,TWICE
 NSE,E,502,EQUITY,0,TWICE,1.0,\"Twice, again\",,,,5.0000,NA,ES,BE,TWICE
 BSE,E,500112,EQUITY,0,SBIN,1.0,State Bank of India,,,,5.0000,NA,ES,A,STATE BANK OF INDIA
@@ -41,6 +46,9 @@ const UPSTOX_NSE: &str = r#"[
 {"segment":"NSE_EQ","instrument_type":"EQ","instrument_key":"NSE_EQ|INE062A01020","exchange_token":"3045","trading_symbol":"SBIN"},
 {"segment":"NSE_EQ","instrument_type":"EQ","instrument_key":"NSE_EQ|INE1","exchange_token":"501","trading_symbol":"TWICE"},
 {"segment":"NSE_EQ","instrument_type":"BE","instrument_key":"NSE_EQ|INE2","exchange_token":"502","trading_symbol":"TWICE"},
+{"segment":"NSE_EQ","instrument_type":"EQ","instrument_key":null,"trading_symbol":"ODD"},
+{"segment":"NSE_EQ","instrument_type":"EQ","instrument_key":"NSE_EQ|INE6","trading_symbol":"HALF"},
+{"segment":"NSE_EQ","instrument_type":"BE","instrument_key":null,"trading_symbol":"HALF"},
 {"segment":"NSE_FO","instrument_type":"CE","instrument_key":"NSE_FO|1","trading_symbol":null}]"#;
 
 const UPSTOX_BSE: &str = r#"[
@@ -247,6 +255,8 @@ async fn an_unclear_unknown_or_doubled_share_is_refused() {
             ("BSE:930EFSL31", "is not a share"),
             ("BSE:775IRFC33", "is not a share"),
             ("NSE:TWICE", "matches more than one share"),
+            ("NSE:HALF", "matches more than one share"),
+            ("NSE:ODD", "has no id"),
             ("BSE:TWICE", "is not a share"),
         ] {
             let err = list.resolve(&order(symbol), at(NOON)).await.unwrap_err();
@@ -336,6 +346,21 @@ async fn a_list_the_broker_has_not_renewed_is_refused() {
             .is_err()
     );
     assert!(list.resolve(&order, at(NOON)).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_list_that_cannot_be_saved_is_still_used() {
+    let (base, seen) = serve(all_files()).await;
+    let dir = TempDir::new("unsaved");
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let blocked = dir.0.join("a-file");
+    std::fs::write(&blocked, "").unwrap();
+    let list = list(ListBroker::Dhan, &base, &blocked);
+    for downloads in 1..=2 {
+        let found = list.resolve(&order("SBIN.NS"), at(NOON)).await.unwrap();
+        assert_eq!(found.id, "3045");
+        assert_eq!(seen.lock().unwrap().len(), downloads);
+    }
 }
 
 #[tokio::test]

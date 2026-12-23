@@ -72,8 +72,20 @@ fn unknown_commands(text: &str, top: &BTreeSet<String>) -> Vec<String> {
     bad
 }
 
-/// Flags the docs describe before the binary has them.
-// Remove once the `run` on finished bars and official NSE/BSE price changes are merged.
+/// Whether `stockwise <command>` cannot run without a value such as `<STRATEGY>`.
+fn needs_a_value(command: &[&str]) -> bool {
+    let out = Command::new(env!("CARGO_BIN_EXE_stockwise"))
+        .args(command)
+        .arg("--help")
+        .env_remove("CLICOLOR_FORCE")
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("run stockwise --help");
+    let text = String::from_utf8(out.stdout).expect("help is UTF-8");
+    text.lines()
+        .any(|l| l.starts_with("Usage:") && l.contains(" <") && !l.contains("<COMMAND>"))
+}
+
 /// Long flags that `stockwise <command> --help` lists as options.
 fn flags(command: &[&str]) -> BTreeSet<String> {
     let out = Command::new(env!("CARGO_BIN_EXE_stockwise"))
@@ -111,7 +123,17 @@ fn unknown_flags(text: &str, top: &BTreeSet<String>) -> Vec<String> {
             command.extend(tokens.next_if(|t| word(t)));
         }
         let name = command.join(" ");
-        let known = cache.entry(name.clone()).or_insert_with(|| flags(&command));
+        let (known, needs_a_value) = cache
+            .entry(name.clone())
+            .or_insert_with(|| (flags(&command), needs_a_value(&command)));
+        // Shown with an option but without its value, the example would fail.
+        if *needs_a_value
+            && tokens
+                .peek()
+                .is_some_and(|t| t.starts_with("--") && *t != "--help")
+        {
+            bad.push(format!("stockwise {name} without its value"));
+        }
         for token in tokens.take_while(|t| !["|", ";", "&&"].contains(t)) {
             let flag = token.trim_start_matches('[').trim_end_matches([']', ',']);
             let flag = flag.split('=').next().unwrap_or_default();
@@ -151,6 +173,13 @@ fn docs_name_only_real_commands() {
     assert_eq!(
         unknown_flags("`stockwise vault pull X --from D --symbol Y`", &top),
         ["stockwise vault pull --symbol"]
+    );
+    assert_eq!(
+        unknown_flags(
+            "`stockwise backtest --fill close`, `stockwise watch --stream`",
+            &top
+        ),
+        ["stockwise backtest without its value"]
     );
 
     let mut bad = Vec::new();

@@ -17,7 +17,8 @@ over MCP or the desk. Place, sell or cancel only what the user asked for.
 
 `preview_order` runs the same checks as `place_paper_order` on a copy of the
 ledger. Preview before placing. `get_paper_positions` changes the ledger: it
-first fills or ends waiting orders.
+first fills or ends waiting orders. In `get_paper_fills`, `ledger_exists: false`
+means that there is no paper account yet.
 
 Resources, which only read:
 
@@ -37,8 +38,8 @@ stockwise order status
 ```
 
 - Also `stockwise order sell` and `stockwise order cancel <ORDER_ID>`.
-  `order status` and `order cancel` first check waiting orders, so they can
-  change the ledger.
+  `order status`, `order positions` and `order cancel` first check waiting
+  orders, so they can change the ledger.
 - `--dry-run` writes nothing, but it checks less than a real order: a dry run
   that passes can still be refused for position weight or daily loss.
 - `stockwise run sma-cross --symbols AAPL` runs a strategy on live prices with
@@ -53,8 +54,10 @@ stockwise order status
 - Orders are not checked against the paper cash, so it can go below zero.
 - A limit the market has not reached waits. When a tool or command next checks
   it, it is compared with the 1-minute bars since it was placed (daily bars
-  where minutes no longer reach) and the current quote, and filled if reached.
-  Nothing fills while no tool or command is checking.
+  where minutes no longer reach) and the current quote. If reached, it still has
+  to pass the risk checks before it fills, and an order that adds risk goes on
+  waiting while another holding has no price. Nothing fills while no tool or
+  command is checking.
 - `intraday` (`--intraday`) uses intraday charges, for NSE and BSE orders that
   fill at once.
 - Each currency has its own paper cash, created on first use.

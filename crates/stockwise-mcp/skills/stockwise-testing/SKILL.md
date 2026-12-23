@@ -60,7 +60,8 @@ parameter sets and reports under `cpcv`:
   settings that did best in-sample usually trail the median out of sample.
 - `best_dsr`: deflated Sharpe, a probability from 0 to 1 (not a Sharpe ratio)
   that the best set's Sharpe is more than luck across the sets tried. Near or
-  below 0.5, luck explains it; closer to 1 is stronger evidence.
+  below 0.5 is weak evidence, not proof of luck: the best of that many sets
+  without skill would often do as well. Closer to 1 is stronger evidence.
 - `pbo.median_oos_sharpe`: median out-of-sample Sharpe across the splits.
 - `trials`: every set tried. `best_params` can differ from the set you asked for.
 
@@ -72,8 +73,8 @@ than the plain backtest alone. Use an earlier `from` for more history.
 ## Avoid Lookahead
 
 - A replay shows a strategy one bar at a time and fills its orders at the next
-  bar's open, plus slippage. `stockwise backtest --fill close` gives the older,
-  more optimistic fills.
+  bar's open, plus slippage. `stockwise backtest sma-cross --symbols AAPL --fill close`
+  gives the older, more optimistic fills.
 - Dividends are paid as cash on the ex-date to the shares held over the close
   before, in full and not reinvested; buy and hold gets the same. `dividends` in
   the JSON says how much they added or that none were available: say which when

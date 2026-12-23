@@ -120,7 +120,7 @@ struct AngelRow {
 fn parse_angel(body: &[u8]) -> Result<Vec<Listing>, VenueError> {
     let rows: Vec<AngelRow> = serde_json::from_slice(body).map_err(|e| bad_list("angel", e))?;
     let listing = |r: AngelRow| {
-        let (token, symbol) = (r.token?, r.symbol?);
+        let (token, symbol) = (r.token.unwrap_or_default(), r.symbol?);
         let exchange = Exchange::parse(&r.exch_seg?)?;
         // Shares and bonds have an empty type; indices and contracts name theirs.
         if !r.instrumenttype?.is_empty() {
@@ -157,9 +157,10 @@ struct UpstoxRow {
 fn parse_upstox(body: &[u8]) -> Result<Vec<Listing>, VenueError> {
     let rows: Vec<UpstoxRow> = serde_json::from_slice(body).map_err(|e| bad_list("upstox", e))?;
     let listing = |r: UpstoxRow| {
-        let (segment, id, ticker) = (r.segment?, r.instrument_key?, r.trading_symbol?);
+        let (segment, ticker) = (r.segment?, r.trading_symbol?);
+        let id = r.instrument_key.unwrap_or_default();
         let exchange = Exchange::parse(&segment)?;
-        let keyed = id.split_once('|')?.0 == segment;
+        let keyed = id.is_empty() || id.split_once('|')?.0 == segment;
         (keyed && exchange.is_equity_series(&r.instrument_type?)).then(|| Listing {
             exchange,
             trading_symbol: ticker.clone(),
@@ -280,6 +281,9 @@ fn find(
     if found.any(|other| other.id != first.id) {
         return Err(refuse("matches more than one share"));
     }
+    if first.id.is_empty() {
+        return Err(refuse("has no id"));
+    }
     Ok(first.clone())
 }
 
@@ -359,16 +363,12 @@ impl InstrumentList {
                 ListBroker::Upstox => parse_upstox(&body)?,
             });
         }
-        listings.retain(|l| !l.id.is_empty() && !l.ticker.is_empty());
+        listings.retain(|l| !l.ticker.is_empty());
         if !is_complete(&listings) {
             return Err(bad_list(broker, "it has no NSE or no BSE shares"));
         }
-        self.keep(&path, &listings).map_err(|e| {
-            VenueError::Http(format!(
-                "cannot save the {broker} instrument list to {}: {e}",
-                path.display()
-            ))
-        })?;
+        // The list is good even if it cannot be saved; the next order downloads it again.
+        let _ = self.keep(&path, &listings);
         Ok(listings)
     }
 

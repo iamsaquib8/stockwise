@@ -13,6 +13,8 @@ See the `stockwise` skill for symbols, currencies and config.
 - Only read: `get_quote`, `get_bars`, `get_orderbook`, `list_venues`, `vault_list`, `vault_verify`, `vault_export`
 - Change local data: `vault_pull`
 
+`get_bars` and the vault tools that only read still create an empty vault if there
+is none, and bring one from an older version up to date.
 `list_venues` says which venues have keyring credentials and never shows secrets.
 `vault_pull` takes `from` and `to` (`YYYY-MM-DD`), downloads only what is missing
 and keeps finished bars only. A series whose prices changed at the venue (a
