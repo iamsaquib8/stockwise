@@ -46,6 +46,44 @@ fn closed_output_ends_quietly() {
 }
 
 #[test]
+fn the_exchanges_own_files_are_off() {
+    let home = home("exchange-files");
+    for args in [
+        &["vault", "pull", "RELIANCE.NS", "--source", "nse"][..],
+        &["vault", "pull", "RELIANCE.NS", "--source", "bse"],
+        &["vault", "pull", "--market", "nse"],
+        &["vault", "pull", "NSE-RAW:RELIANCE.NS"],
+        &[
+            "backtest",
+            "sma-cross",
+            "--symbols",
+            "RELIANCE.NS",
+            "--source",
+            "nse",
+        ],
+    ] {
+        let out = command(&home, args).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(err.contains("are off in this version"), "{args:?}: {err}");
+        assert!(err.contains("stockwise vault pull RELIANCE.NS`"), "{err}");
+        assert_eq!(err.trim().lines().count(), 1, "{err}");
+        let vaults = ["Library/Application Support", ".local/share"];
+        let files = vaults.map(|v| home.join(v).join("stockwise/vault/bhavcopy"));
+        assert!(files.iter().all(|f| !f.exists()), "{args:?}");
+    }
+    for args in [&["vault", "pull", "--help"][..], &["backtest", "--help"]] {
+        let out = command(&home, args).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !text.contains("--source") && !text.contains("--market"),
+            "{text}"
+        );
+    }
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
 fn previews_carry_no_internal_labels() {
     let home = home("labels");
     let out = command(

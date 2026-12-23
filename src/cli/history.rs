@@ -145,7 +145,10 @@ pub async fn load_from(
     bhavcopy::refuse_raw(id)?;
     let report = ForReport::default();
     let bars = match source {
-        Some(source) => bhavcopy::load_bars(source, vault, id, kind, from, to, lead_ns).await?,
+        Some(source) => {
+            bhavcopy::ensure_enabled()?;
+            bhavcopy::load_bars(source, vault, id, kind, from, to, lead_ns).await?
+        }
         None => {
             let range = (from, to);
             history::load_with_lead(feed, vault, id, kind, range, lead_ns, &report).await?
@@ -181,6 +184,7 @@ pub(crate) async fn pull(
     format: OutputFormat,
 ) -> Result<()> {
     if let Some(source) = source {
+        bhavcopy::ensure_enabled()?;
         if bar_kind(resolution)? != SegmentKind::Bars1d {
             bail_invalid!("exchange files have daily bars only; use `--resolution 1d`");
         }

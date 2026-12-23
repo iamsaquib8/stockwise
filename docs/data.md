@@ -56,24 +56,8 @@ Yahoo has its close:
 
 On Linux and macOS, new data folders are readable only by you (0700) and files are 0600.
 
-## Official Indian prices
+## Indian prices
 
-StockWise can use the exchanges' own end-of-day files. No login is needed. The exchanges' terms apply.
-
-```bash
-stockwise vault pull RELIANCE.NS --source nse --from 2020-01-01
-stockwise vault pull --market nse --from 2026-01-01 --to 2026-03-31
-stockwise backtest sma-cross --symbols RELIANCE.NS --source nse
-```
-
-- Files are downloaded one at a time and kept. A long first load can take an hour or more. You can
-  stop it and run it again. Today's file appears in the evening. Days without prices are named in the
-  result, and as `missing_days` in `--json`.
-- Prices are stored as traded and never mixed with other sources.
-- NSE prices are adjusted for splits and bonuses with NSE's published ratios. Ratios are never guessed.
-  You get a warning when the prices do not fit a ratio, or when NSE lists a split without its date.
-- Rights issues, demergers and capital reductions are not adjusted; you get a warning. For
-  dividends see [current limits](backtesting.md#current-limits).
-- BSE (`--source bse`, from January 2024) is not adjusted at all.
-- `^NSEI`, `^NSEBANK`, `^CNXIT` and `^INDIAVIX` come from NSE's index file.
-- A renamed share starts at its new symbol.
+Indian shares and indices such as `^NSEI` come from Yahoo, like US shares. Loading the daily files of NSE
+and BSE is off in this version while we check the exchanges' terms. Files that an earlier build
+downloaded stay in the vault folder.

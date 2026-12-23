@@ -163,9 +163,6 @@ stockwise backtest sma-cross --symbols AAPL --report aapl.html
 
 `--report` also saves one HTML page. `--force` replaces a file StockWise did not write.
 
-For Indian shares you can test on the exchanges' own files with `--source nse`. See
-[official Indian prices](data.md#official-indian-prices).
-
 ## Checking for luck
 
 | Option | What it does |
@@ -183,8 +180,7 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **Dividends are simplified.** A backtest pays them as cash on the ex-date for the shares held over
   the close before, before tax and not reinvested. `--dividends off` leaves them out. US shares are
   compared with the S&P 500 with dividends, Indian shares with the Nifty 50 without; the names say so.
-  Not counted: on paper, and with `--source nse` or `bse`. Amounts from before some Indian demergers
-  are a few percent too high. Bars saved by an older version are downloaded once more.
+  Not counted on paper. Amounts from before some Indian demergers are a few percent too high. Bars saved by an older version are downloaded once more.
 - **The daily loss limit starts again at midnight UTC**, not when the exchange opens. It counts only
   [today's loss](methodology.md#todays-loss), dividends included. Paper trading counts the loss since
   purchase where it does not know a day's starting price, so it can refuse an order that a backtest fills.
@@ -199,8 +195,7 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
   price from after the close it decides on. No built-in strategy uses limit orders.
 - **When a market closes while `run` is loading**, `run` asks for that close again and decides once Yahoo
   answers.
-- **A backtest does not say when Yahoo has no closing price for a day.** `run` does, and so do the
-  exchange files.
+- **A backtest does not say when Yahoo has no closing price for a day.** `run` does.
 - **A first download on the day of an early close** in London, Paris, Toronto, Sydney or another market
   outside the US saves every day as if it ended early. This matters only in a test with several symbols.
   Move the `vault` folder away and download again on a full trading day.

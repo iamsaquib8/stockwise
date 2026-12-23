@@ -129,8 +129,7 @@ Local market data. See [Data and vault](data.md).
 
 | Command | Options |
 |---|---|
-| `stockwise vault pull <SYMBOL>` | `--resolution 1d` (default) or `1m`, `--from`, `--to` (`YYYY-MM-DD`), `--source nse` or `bse` |
-| `stockwise vault pull --market nse` | `--from`, `--to`: the whole market's daily files |
+| `stockwise vault pull <SYMBOL>` | `--resolution 1d` (default) or `1m`, `--from`, `--to` (`YYYY-MM-DD`) |
 | `stockwise vault record [SYMBOLS]...` | `--duration-secs <N>` (default 10) |
 | `stockwise vault ls` | |
 | `stockwise vault verify` | `--symbol <SYMBOL>` |
@@ -152,7 +151,6 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 | `--size` | `25%` of the account, or a quantity |
 | `--fill` | `next-open` (default) or `close` |
 | `--report <FILE>`, `--force` | Save one HTML page; replace a file StockWise did not write |
-| `--source` | `nse` or `bse`: the exchange's own files, without dividends |
 | `--dividends` | `on` (default) or `off`. See [current limits](backtesting.md#current-limits) |
 | `--walkforward`, `--monte-carlo <N>`, `--cpcv` | [Checks for luck](backtesting.md#checking-for-luck) |
 

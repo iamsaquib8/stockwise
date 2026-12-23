@@ -23,7 +23,7 @@ use stockwise_types::{Bar, InstrumentId, Price, private_fs};
 use stockwise_vault::{SegmentKind, SegmentMeta, Vault};
 use stockwise_venues::VenueError;
 use stockwise_venues::feeds::bhavcopy::{
-    ActionEffect, BhavcopyClient, CorporateAction, DayFile, DayRow, ParsedDay, UNDATED,
+    ActionEffect, BhavcopyClient, CorporateAction, DayFile, DayRow, ENABLED, ParsedDay, UNDATED,
     parse_actions, parse_day,
 };
 use stockwise_venues::history::without_hole;
@@ -94,9 +94,21 @@ impl Source {
     }
 }
 
+/// Refuse the exchange files while they are switched off, before anything is loaded.
+pub fn ensure_enabled() -> Result<()> {
+    if !ENABLED {
+        bail_invalid!(
+            "prices from the exchanges' own files are off in this version while we check the terms of NSE and BSE; \
+             Indian shares work with Yahoo's prices, for example `stockwise vault pull RELIANCE.NS`"
+        );
+    }
+    Ok(())
+}
+
 /// Refuse stored exchange prices where the splits would not be applied.
 pub fn refuse_raw(id: &InstrumentId) -> Result<()> {
     if id.venue().ends_with("-RAW") {
+        ensure_enabled()?;
         bail_invalid!(
             "`{id}` holds prices as traded, without splits; use `{} --source {}`",
             id.symbol(),

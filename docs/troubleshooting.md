@@ -27,11 +27,6 @@ its last price.
 The Yahoo stream is unofficial and can stop working. StockWise then has to poll, and the row says so.
 Try again later.
 
-## The first NSE load is very slow
-
-Exchange files are downloaded one at a time. A long range can take an hour or more. You can stop it
-and run the same command again; it resumes.
-
 ## A backtest shows 0 trades or a tiny return
 
 The default size is 1. Add `--size 25%`. If orders were refused, the report says why and which

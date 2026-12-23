@@ -28,7 +28,6 @@ Effort: S under a day, M a few days, L a week or more.
   ([#482](https://github.com/iamsaquib8/stockwise/issues/482)). Why: [cointop #75](https://github.com/cointop-sh/cointop/issues/75), [openalgo #272](https://github.com/marketcalls/openalgo/issues/272)
 - ✅ A local store of daily and one-minute bars and recorded ticks, with checksums. A range downloads
   once and only new bars are fetched
-- ✅ Official NSE daily prices, adjusted for splits and bonuses, and BSE daily prices as traded. Why: Libraries for this break often ([jugaad-data #81](https://github.com/jugaad-py/jugaad-data/issues/81))
 - ✅ Backtests with next-open fills, exact decimals, costs, refused orders explained, and walk-forward,
   Monte Carlo and CPCV ([#394](https://github.com/iamsaquib8/stockwise/issues/394)). Why: Look-ahead and short history are the top trust questions
 - ✅ A comparison with buy and hold and the S&P 500 or Nifty 50, and a one-page report. Why: Asked for in [NautilusTrader](https://github.com/nautechsystems/nautilus_trader/issues/4229) and [TradingAgents](https://github.com/TauricResearch/TradingAgents/issues/628). The report: Reporting is the top request in [bt](https://github.com/pmorissette/bt/issues/235)
@@ -52,7 +51,8 @@ What does not work yet is on one page:
 | 📋 | **Fill the same orders in `run` and in a backtest when the cash is short.** | M |
 | 📋 | **Handle a split while you hold a paper position.** | M |
 | 📋 | **Backtest baskets from the AI server.** It takes one symbol at a time. | S |
-| 📋 | **Adjust BSE prices, follow renamed shares and repair a damaged price file** ([#278](https://github.com/iamsaquib8/stockwise/issues/278)). | M |
+| 📋 | **Official NSE and BSE prices.** Built, but off since 0.9.0 until the exchanges' terms are clear. Then: adjust BSE prices and follow renamed shares ([#278](https://github.com/iamsaquib8/stockwise/issues/278)). | M |
+| 📋 | **Repair a damaged price file** ([#278](https://github.com/iamsaquib8/stockwise/issues/278)). | M |
 | 📋 | **Order on London and mixed exchanges**, booked in the currency the price feed reports ([#388](https://github.com/iamsaquib8/stockwise/issues/388)). | M |
 
 ## 0.9: install it, trust it, show it

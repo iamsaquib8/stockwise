@@ -1095,6 +1095,12 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
 
     // Exchange files are stored as traded: a split in them would look like a crash.
     if instrument.venue().ends_with("-RAW") {
+        if !stockwise_venues::feeds::bhavcopy::ENABLED {
+            return Err(format!(
+                "`{instrument}` holds prices as traded, without splits, and cannot be tested in this version; use {}",
+                instrument.symbol()
+            ));
+        }
         return Err(format!(
             "`{instrument}` holds prices as traded, without splits; run `stockwise backtest {strategy_spec} --symbols {} --source {}` instead",
             instrument.symbol(),
@@ -2058,7 +2064,12 @@ mod tests {
         let params = args(json!({"strategy": "sma-cross", "symbol": "NSE-RAW:ACME.NS"}));
         let err = server.dispatch_tool("run_backtest", &params).await;
         let err = format!("{:?}", err.unwrap_err());
-        assert!(err.contains("--symbols ACME.NS --source nse"), "{err}");
+        let says = if stockwise_venues::feeds::bhavcopy::ENABLED {
+            "--symbols ACME.NS --source nse"
+        } else {
+            "cannot be tested in this version; use ACME.NS"
+        };
+        assert!(err.contains(says), "{err}");
     }
 
     #[tokio::test]
