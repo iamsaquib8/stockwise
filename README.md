@@ -20,9 +20,9 @@ Live prices on 23 December 2026, with made-up holdings. Waiting for downloads is
 
 ## Your day in one page
 
-`stockwise dashboard` opens a private page in your browser. It says how your holdings did today, which of them did it, what needs your attention, and whether your last backtest beat holding.
+`stockwise dashboard` opens a private page in your browser. It says how your holdings did today, which of them did it, what needs your attention, whether your paper account is within its limits, and whether your last backtest beat holding.
 
-![The StockWise dashboard: the day's change with one bar for each holding, a list of what needs attention, and a strategy compared with holding](assets/dashboard.gif)
+![The StockWise dashboard: the day's change with one bar for each holding, a list of what needs attention, the paper account's limits, and a strategy compared with holding](assets/dashboard.gif)
 
 Only your computer can open the page, and it can only read. "Why" means which holding moved the total: StockWise reads no news and gives no advice.
 
