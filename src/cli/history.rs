@@ -149,6 +149,7 @@ pub async fn load_from(
 }
 
 /// Bars for a backtest: the saved ones, topped up first.
+#[cfg(test)]
 pub async fn load_bars(
     feed: &dyn MarketFeed,
     vault: &Vault,

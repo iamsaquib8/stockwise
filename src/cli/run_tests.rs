@@ -842,8 +842,8 @@ fn bars_of_one_day_stay_together_when_they_end_hours_apart() {
     assert_eq!(groups.len(), 3);
 }
 
-/// Writes down the coin's price at every bar of the share.
-struct CoinPrice(Arc<std::sync::Mutex<Vec<(i64, Option<Price>)>>>);
+/// Writes down the coin's price at every bar of the share, by its open.
+struct CoinPrice(Arc<std::sync::Mutex<BTreeMap<i64, Option<Price>>>>);
 
 impl Strategy for CoinPrice {
     fn name(&self) -> &str {
@@ -859,7 +859,7 @@ impl Strategy for CoinPrice {
             && bar.instrument == inst(AAPL)
         {
             let price = ctx.last_price(&inst("BTC-USD"));
-            self.0.lock().unwrap().push((bar.open_ts_ns, price));
+            self.0.lock().unwrap().insert(bar.open_ts_ns, price);
         }
         Vec::new()
     }
@@ -897,10 +897,8 @@ async fn a_decision_does_not_know_a_close_from_later_that_day() {
         .run(&db, Box::new(strategy), from, us[8].close_ts_ns)
         .await;
     // Day 7 is decided at 1,000, the last price before the share closed.
-    let day = us[7].open_ts_ns;
-    let seen = seen.lock().unwrap();
-    let at_share = seen.iter().find(|(open_ns, _)| *open_ns == day).unwrap();
-    assert_eq!(at_share.1, Some(px(dec!(1000))));
+    let price = seen.lock().unwrap()[&us[7].open_ts_ns];
+    assert_eq!(price, Some(px(dec!(1000))));
 }
 
 #[test]
