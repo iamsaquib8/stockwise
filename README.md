@@ -18,6 +18,14 @@ Live prices on 23 December 2026, with made-up holdings. Waiting for downloads is
 - **It never adds rupees to dollars without a rate.** Each currency has its own total. The combined one shows the exchange rate and its age.
 - **Your data stays with you.** Prices, holdings and paper trades are files on your computer. There is no telemetry.
 
+## Your day in one page
+
+`stockwise dashboard` opens a private page in your browser. It says how your holdings did today, which of them did it, what needs your attention, whether your paper account is within its limits, and whether your last backtest beat holding.
+
+![The StockWise dashboard: the day's change with one bar for each holding, a list of what needs attention, the paper account's limits, and a strategy compared with holding](assets/dashboard.gif)
+
+Only your computer can open the page, and it can only read. "Why" means which holding moved the total: StockWise reads no news and gives no advice.
+
 ## A result you can share
 
 `stockwise backtest sma-cross --symbols AAPL --size 25% --report aapl.html` saves one HTML page with the curves, every trade, the costs and the settings to repeat it. It loads nothing from the internet.
@@ -60,6 +68,7 @@ stockwise watch AAPL --stream --alert "AAPL > 350"
 |---|---|---|
 | Watch prices | `stockwise watch`, the desk, `stockwise statusbar` | [Commands](docs/commands.md) |
 | See your portfolio's value | `stockwise watch --portfolio` | [Commands](docs/commands.md#watch) |
+| See your day in one page | `stockwise dashboard` | [Commands](docs/commands.md#dashboard) |
 | Get price alerts | `stockwise watch --stream --alert` | [Commands](docs/commands.md#alerts) |
 | Backtest a strategy | `stockwise backtest` | [Backtesting](docs/backtesting.md) |
 | Write your own rules | a TOML file | [Rules](docs/backtesting.md#rules) |

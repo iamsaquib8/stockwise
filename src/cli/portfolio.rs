@@ -21,7 +21,7 @@ use stockwise_venues::{KeylessRouter, route_venue};
 
 const NS_PER_SEC: i64 = 1_000_000_000;
 /// A price the feed stopped answering for longer than this is not added to a total.
-const MAX_SILENCE_SECS: i64 = 5 * 60;
+pub(super) const MAX_SILENCE_SECS: i64 = 5 * 60;
 
 /// In `left_out` for a holding whose value is in the total but whose change is not.
 pub(super) const NO_PREV: &str = "no previous close, not in today's change";
@@ -81,7 +81,10 @@ pub(super) struct Holding {
     pub day: Option<Decimal>,
     pub gain: Option<Decimal>,
     pub stale: bool,
+    /// Unix seconds of the fetch.
     pub as_of: Option<i64>,
+    /// When the market made the price.
+    pub price_ts_ns: Option<i64>,
 }
 
 /// What some holdings add up to.
@@ -187,6 +190,7 @@ pub(super) fn report(positions: &[Position], rows: &[Row], base: Currency, now: 
             prev: row.and_then(|r| r.prev),
             stale: row.is_some_and(|r| r.stale),
             as_of: row.filter(|r| r.last.is_some()).map(|r| r.fetched_at),
+            price_ts_ns: row.filter(|r| r.last.is_some()).and_then(|r| r.ts_ns),
             ..Holding::default()
         };
         let mark = h.last.and_then(|p| Price::try_new(p).ok());

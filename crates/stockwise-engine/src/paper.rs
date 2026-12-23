@@ -10,7 +10,7 @@ use crate::today::{
     CLOCK_SKEW_NS, DayStart, PriceDate, QuoteDate, SeenPrice, StartPrice, TradingDay, event_day,
     order_day, session_day, utc_day_index, within_day,
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -717,6 +717,48 @@ pub struct PaperBackplane {
     quote_times: BTreeMap<InstrumentId, i64>,
     starts: BTreeMap<InstrumentId, StartPrice>,
     clock_in_doubt: bool,
+    /// Set when the file is read without locks: where it is and its state before.
+    plain_file: Option<(std::path::PathBuf, Option<FileState>)>,
+}
+
+/// What changes when a database file is written: its change counter, size and time.
+type FileState = ([u8; 4], u64, std::time::SystemTime);
+
+/// `None` while another program has the file open for writing, or when it cannot be read.
+fn file_state(path: &Path) -> Option<FileState> {
+    use std::io::Read;
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    if Path::new(&wal).exists() {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0_u8; 28];
+    file.read_exact(&mut header).ok()?;
+    let about = file.metadata().ok()?;
+    let counter = header[24..].try_into().ok()?;
+    Some((counter, about.len(), about.modified().ok()?))
+}
+
+/// Tell `ledger` and `today` what the holdings are worth now and what the day began with.
+fn note_prices<'a>(
+    (ledger, today): (&mut PortfolioLedger, &mut TradingDay),
+    prices: impl Iterator<Item = (&'a InstrumentId, Price)>,
+    times: &BTreeMap<InstrumentId, i64>,
+    starts: &BTreeMap<InstrumentId, StartPrice>,
+    (day, now_ns): (i64, i64),
+) {
+    for (instrument, start) in starts {
+        if start.day == day {
+            ledger.set_start_price(instrument, start.price, true);
+        }
+    }
+    for (instrument, price) in prices {
+        let date = times.get(instrument).map_or(PriceDate::unknown(day), |ts| {
+            PriceDate::seen_at(*ts, now_ns)
+        });
+        today.see(ledger, instrument, price, date);
+    }
 }
 
 /// What a [`SimBroker`] is given besides the stored state, for one operation.
@@ -758,6 +800,7 @@ impl PaperBackplane {
             quote_times: BTreeMap::new(),
             starts: BTreeMap::new(),
             clock_in_doubt: false,
+            plain_file: None,
         };
         backplane.reload_ledger()?;
         Ok(backplane)
@@ -776,7 +819,106 @@ impl PaperBackplane {
             quote_times: BTreeMap::new(),
             starts: BTreeMap::new(),
             clock_in_doubt: false,
+            plain_file: None,
         })
+    }
+
+    /// Open the account at `path` to look at it only: it is not created, migrated or changed, and
+    /// every operation that would is refused by SQLite. After a crash SQLite may put back its own
+    /// helper file beside it. `None` when there is no account yet.
+    pub fn open_read_only(path: &Path) -> Result<Option<Self>, EngineError> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        // SQLite keeps the `-wal` beside the file itself, not beside a link to it.
+        let path = &path.canonicalize().map_err(|source| EngineError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        let mut plain_file = None;
+        // Reading a WAL file normally creates its helper files, so while nobody writes it is read
+        // as a plain file, without locks. See `is_current` for a program that starts writing.
+        let conn = if Path::new(&wal).exists() {
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
+        } else {
+            plain_file = Some((path.clone(), file_state(path)));
+            let plain = path.to_string_lossy();
+            let plain = plain
+                .trim_start_matches(r"\\?\")
+                .replace('%', "%25")
+                .replace('?', "%3f")
+                .replace('#', "%23");
+            #[cfg(windows)]
+            let plain = format!("/{}", plain.replace('\\', "/"));
+            Connection::open_with_flags(
+                format!("file:{plain}?immutable=1"),
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+            )?
+        };
+        conn.busy_timeout(Duration::from_secs(1))?;
+        let found = schema_version(&conn)?;
+        if found != SCHEMA_VERSION {
+            return Err(EngineError::OlderPaperLedger {
+                found,
+                current: SCHEMA_VERSION,
+            });
+        }
+        let mut look = Self {
+            conn,
+            ledger: PortfolioLedger::new(),
+            fill_seq: 0,
+            allow_short: true,
+            not_current: BTreeSet::new(),
+            quote_times: BTreeMap::new(),
+            starts: BTreeMap::new(),
+            clock_in_doubt: false,
+            plain_file,
+        };
+        look.reload_ledger()?;
+        Ok(Some(look))
+    }
+
+    /// Whether all that was read since [`Self::open_read_only`] is from one state of the account.
+    /// If not, another program wrote it meanwhile: open it again.
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        self.plain_file
+            .as_ref()
+            .is_none_or(|(path, before)| before.is_some() && *before == file_state(path))
+    }
+
+    /// Bring the account in memory to now, as an order does before its checks, and save nothing.
+    /// `prices` are current; see [`Self::set_quote_dates`] and [`Self::set_not_current`].
+    pub fn look_at(&mut self, prices: &BTreeMap<InstrumentId, Price>) -> Result<(), EngineError> {
+        self.look_at_time(prices, WallClock::new().now_ns())
+    }
+
+    fn look_at_time(
+        &mut self,
+        prices: &BTreeMap<InstrumentId, Price>,
+        now_ns: i64,
+    ) -> Result<(), EngineError> {
+        let times: Vec<_> = self.quote_times.iter().map(|(i, ts)| (i, *ts)).collect();
+        let day = utc_day_index(now_ns);
+        let mut loaded = {
+            let tx = self.conn.transaction()?;
+            load_ledger_from_conn(&tx, day, true, now_ns, &times)?
+        };
+        let current = prices
+            .iter()
+            .filter(|(i, _)| !self.not_current.contains(*i));
+        let at = (loaded.today.day.unwrap_or(day), loaded.now_ns);
+        note_prices(
+            (&mut loaded.ledger, &mut loaded.today),
+            current.map(|(i, price)| (i, *price)),
+            &self.quote_times,
+            &self.starts,
+            at,
+        );
+        self.take(loaded);
+        Ok(())
     }
 
     /// Read-only reference to the in-memory synchronized [`PortfolioLedger`].
@@ -1150,20 +1292,14 @@ impl PaperBackplane {
         sim.venue_seq = fill_seq;
         sim.today = today;
         let day = sim.today.day.unwrap_or(operation.day);
-        for (instrument, start) in &self.starts {
-            if start.day == day {
-                sim.ledger.set_start_price(instrument, start.price, true);
-            }
-        }
-        for instrument in &operation.quoted {
-            if let Some(price) = operation.last_prices.get(instrument) {
-                let time = self.quote_times.get(instrument);
-                let date = time.map_or(PriceDate::unknown(day), |ts| {
-                    PriceDate::seen_at(*ts, now_ns)
-                });
-                sim.today.see(&mut sim.ledger, instrument, *price, date);
-            }
-        }
+        let quoted = operation.quoted.iter();
+        note_prices(
+            (&mut sim.ledger, &mut sim.today),
+            quoted.filter_map(|i| Some((i, *operation.last_prices.get(i)?))),
+            &self.quote_times,
+            &self.starts,
+            (day, now_ns),
+        );
         sim.last_prices = operation.last_prices;
         sim.current = operation.current;
         sim.waiting = before.iter().map(|(w, _)| w.clone()).collect();
@@ -1567,6 +1703,91 @@ mod tests {
             max_daily_loss: dec!(10000),
             kill_switch_armed: false,
         }
+    }
+
+    /// 10 shares bought at 100 on day 20,000, looked at on the next day at 80.
+    #[test]
+    fn a_look_on_the_next_day_agrees_with_the_order_check() {
+        let dir = std::env::temp_dir().join(format!("sw-next-day-{}", std::process::id()));
+        let id: InstrumentId = "ALPACA:AAPL".parse().unwrap();
+        let px = |p| Price::try_new(p).unwrap();
+        let hour = 3_600 * 1_000_000_000;
+        let today = 20_001;
+        let now = (today * 24 + 16) * hour;
+        let start = StartPrice {
+            price: px(dec!(90)),
+            day: today,
+        };
+        // Known to have begun at 90 the day has lost 100; unknown, it counts from the last price seen.
+        for (name, start, lost) in [("known", Some(start), dec!(100)), ("last", None, dec!(200))] {
+            let dir = dir.join(name);
+            let _ = std::fs::remove_dir_all(&dir);
+            let path = dir.join("paper.db");
+            let buy = |paper: &mut PaperBackplane, client_id: &str, qty, price, limit, at| {
+                let order = OrderIntent::Submit {
+                    client_order_id: client_id.into(),
+                    instrument: id.clone(),
+                    side: Side::Buy,
+                    qty: Qty::new(qty),
+                    order_type: OrderType::Limit { price: px(price) },
+                    tif: TimeInForce::Day,
+                };
+                let risk = RiskLimits {
+                    max_daily_loss: limit,
+                    ..test_risk()
+                };
+                let marks = BTreeMap::from([(id.clone(), px(price))]);
+                let costs = CostModel::none();
+                paper
+                    .execute_order_at(&order, px(price), Currency::USD, &costs, &risk, &marks, at)
+                    .unwrap()
+            };
+            let mut paper = PaperBackplane::open(&path).unwrap();
+            paper
+                .deposit(Money::new(dec!(10000), Currency::USD))
+                .unwrap();
+            buy(
+                &mut paper,
+                "a",
+                dec!(10),
+                dec!(100),
+                dec!(5000),
+                now - 24 * hour,
+            );
+            drop(paper);
+
+            let dates = BTreeMap::from([(
+                id.clone(),
+                QuoteDate {
+                    ts_ns: Some(now),
+                    start,
+                },
+            )]);
+            let prices = BTreeMap::from([(id.clone(), px(dec!(80)))]);
+            let mut look = PaperBackplane::open_read_only(&path).unwrap().unwrap();
+            look.set_quote_dates(&dates);
+            look.look_at_time(&prices, now).unwrap();
+            let result = look
+                .ledger()
+                .today_pnl(Currency::USD, |i| prices.get(i).copied());
+            assert_eq!(result.unwrap().0, -lost, "{name}");
+            assert!(look.is_current());
+            drop(look);
+
+            let mut paper = PaperBackplane::open(&path).unwrap();
+            paper.set_quote_dates(&dates);
+            let at = buy(&mut paper, "b", dec!(1), dec!(80), lost, now);
+            assert!(
+                matches!(at, ExecutionEvent::Rejected { .. }),
+                "{name}: {at:?}"
+            );
+            let above = buy(&mut paper, "c", dec!(1), dec!(80), lost + dec!(0.01), now);
+            assert!(
+                !matches!(above, ExecutionEvent::Rejected { .. }),
+                "{name}: {above:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

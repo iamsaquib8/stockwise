@@ -1,0 +1,464 @@
+//! The dashboard as finished HTML, so that every sentence and every escape is in one tested place.
+
+use super::facts::{Market, Next, State, Tested, View};
+use super::limits::{Account, Paper};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use std::fmt::Write as _;
+use stockwise_engine::insights::{Bar, Curve, Group, Insight, Kind, money, share_text};
+
+/// Lines of the attention list shown before "and 2 more".
+const SHOWN: usize = 3;
+/// The only address outside this computer on the page: a link, never loaded by itself.
+const LIMITS: &str =
+    "https://github.com/iamsaquib8/stockwise/blob/main/docs/backtesting.md#current-limits";
+
+/// The whole page.
+pub(super) fn page(view: &View) -> String {
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <meta name=\"color-scheme\" content=\"light dark\">\n<title>StockWise</title>\n\
+         <link rel=\"stylesheet\" href=\"app.css\">\n<script src=\"app.js\" defer></script>\n\
+         </head>\n<body>\n<p id=\"stopped\" role=\"alert\" hidden>StockWise has stopped, so these \
+         numbers no longer change. Run <code>stockwise dashboard</code> again: it opens a new page.</p>\n\
+         <main id=\"content\">{}</main>\n\
+         <p id=\"said\" class=\"quiet\" aria-live=\"polite\"></p>\n<footer class=\"wrap\">\
+         <p>This page runs on your computer and only reads. It cannot place orders. Holdings are as \
+         typed in stockwise.toml. Educational software, not financial advice.</p>\
+         <noscript><p>Reload the page for new prices.</p></noscript>\
+         <p><kbd>j</kbd> <kbd>k</kbd> move, <kbd>Enter</kbd> opens, <kbd>r</kbd> refreshes, \
+         <kbd>?</kbd> shows the keys.</p></footer>\n</body>\n</html>\n",
+        content(view)
+    )
+}
+
+/// What a refresh replaces.
+pub(super) fn content(view: &View) -> String {
+    let mut out = String::from("<div class=\"band\"><div class=\"wrap\"><header><b>StockWise</b>");
+    for market in &view.markets {
+        out += &market_text(market);
+    }
+    let groups = view.changes.groups.iter();
+    let moves: String = groups.map(|g| group_html(g, view.state)).collect();
+    let _ = write!(
+        out,
+        "</header><div class=\"hero{}\"><section><h1>{}</h1><p>{}</p></section>",
+        if moves.is_empty() { " alone" } else { "" },
+        esc(&view.changes.headline),
+        esc(&view.changes.detail)
+    );
+    if !moves.is_empty() {
+        let _ = write!(out, "<section class=\"moves\">{moves}</section>");
+    }
+    out += "</div></div></div>";
+    if view.state != State::FirstRun || !view.attention.is_empty() {
+        out += &attention(view);
+    }
+    out += &paper(&view.paper, view.state);
+    if let Some(tested) = &view.test {
+        out += &strategy(tested);
+    }
+    out += &next(view.state, &view.next);
+    out
+}
+
+fn market_text(market: &Market) -> String {
+    format!(
+        "<span class=\"{}\">{} {}</span>",
+        if market.moving { "moving" } else { "still" },
+        esc(market.name),
+        esc(&market.text)
+    )
+}
+
+fn group_html(group: &Group, state: State) -> String {
+    if group.bars.is_empty() {
+        return String::new();
+    }
+    let amounts = || {
+        group
+            .bars
+            .iter()
+            .filter_map(|b| b.amount?.to_f64())
+            .filter(|a| a.is_finite())
+    };
+    let top = amounts().fold(0.0, f64::max);
+    let bottom = amounts().fold(0.0, f64::min);
+    let scale = Scale { top, bottom };
+    let mut out = format!("<h2>{}</h2><ul>", esc(&group.title));
+    for bar in &group.bars {
+        out += &bar_html(bar, group, &scale, state);
+    }
+    out + "</ul>"
+}
+
+/// Where amounts go on a line 1000 units wide, with zero at the same place for every bar.
+struct Scale {
+    top: f64,
+    bottom: f64,
+}
+
+impl Scale {
+    fn at(&self, amount: f64) -> f64 {
+        let span = self.top - self.bottom;
+        if span > 0.0 {
+            10.0 + (amount - self.bottom) / span * 980.0
+        } else {
+            10.0
+        }
+    }
+}
+
+fn bar_html(bar: &Bar, group: &Group, scale: &Scale, state: State) -> String {
+    let (drawing, amount) = match bar.amount {
+        Some(amount) => {
+            let zero = scale.at(0.0);
+            let end = scale.at(amount.to_f64().unwrap_or(0.0));
+            let width = (end - zero)
+                .abs()
+                .max(if amount.is_zero() { 0.0 } else { 6.0 });
+            let left = if amount.is_sign_negative() {
+                zero - width
+            } else {
+                zero
+            };
+            (
+                format!(
+                    "<svg viewBox=\"0 0 1000 10\" preserveAspectRatio=\"none\" aria-hidden=\"true\">\
+                     <rect class=\"{}\" x=\"{left:.1}\" y=\"0\" width=\"{width:.1}\" height=\"10\"/>\
+                     <rect class=\"zero\" x=\"{zero:.1}\" y=\"-6\" width=\"2\" height=\"22\"/></svg>",
+                    direction(amount)
+                ),
+                signed(amount, &money(amount, group.currency)),
+            )
+        }
+        None if state == State::Loading => ("<i></i>".into(), "getting price".into()),
+        None => ("<i></i>".into(), "left out".into()),
+    };
+    format!(
+        "<li><details data-id=\"bar {0}\"><summary><b>{0}</b>{drawing}<span class=\"amount\">{amount}</span></summary><p>{1}</p></details></li>",
+        esc(&bar.symbol),
+        esc(&bar.why)
+    )
+}
+
+fn direction(amount: Decimal) -> &'static str {
+    match (amount.is_zero(), amount.is_sign_negative()) {
+        (true, _) => "flat",
+        (_, true) => "down",
+        (_, false) => "up",
+    }
+}
+
+/// Sign and arrow, because colour alone does not reach everyone.
+fn signed(amount: Decimal, text: &str) -> String {
+    match direction(amount) {
+        "down" => format!("<i class=\"down\">▼</i> −{text}"),
+        "up" => format!("<i class=\"up\">▲</i> +{text}"),
+        _ => text.to_string(),
+    }
+}
+
+fn attention(view: &View) -> String {
+    let mut out =
+        String::from("<section class=\"wrap attention\"><h2>What needs my attention?</h2>");
+    if view.attention.is_empty() {
+        if view.state == State::Loading {
+            out += "<p>This fills in when the prices arrive.</p>";
+        } else {
+            let checked = esc(&view.checked);
+            let _ = write!(
+                out,
+                "<p>Nothing needs you right now. Checked at {checked}.</p>"
+            );
+        }
+        return out + "</section>";
+    }
+    let (first, more) = view.attention.split_at(view.attention.len().min(SHOWN));
+    out += "<ul>";
+    out.extend(first.iter().map(insight));
+    out += "</ul>";
+    if !more.is_empty() {
+        let _ = write!(
+            out,
+            "<details class=\"more\" data-id=\"more\"><summary>and {} more</summary><ul>",
+            more.len()
+        );
+        out.extend(more.iter().map(insight));
+        out += "</ul></details>";
+    }
+    out + "</section>"
+}
+
+fn insight(insight: &Insight) -> String {
+    let (class, mark, word) = match insight.kind {
+        Kind::Fix => ("fix", "◆", "Fix"),
+        Kind::Limit => ("limit", "▲", "Limit"),
+        Kind::Look => ("look", "○", "Look"),
+    };
+    format!(
+        "<li><details data-id=\"{}\"><summary><span class=\"kind {class}\"><i>{mark}</i> {word}</span><strong>{} <span>{}</span></strong><span class=\"age\">{}</span></summary><p>{}</p></details></li>",
+        esc(&insight.id),
+        esc(&insight.fact),
+        esc(&insight.compare),
+        esc(&insight.age),
+        esc(&insight.detail)
+    )
+}
+
+fn paper(account: &Account, state: State) -> String {
+    let open = "<section class=\"paper\"><div class=\"wrap\"><h2>Am I within my limits? \
+                <em>Paper money</em></h2>";
+    match account {
+        // The first run already offers to practise.
+        Account::None if state == State::FirstRun => String::new(),
+        Account::None => format!(
+            "{open}<p>You have no paper account yet. <code>stockwise order buy AAPL 5 --dry-run</code> \
+             shows what an order would cost.</p></div></section>"
+        ),
+        Account::Unreadable(why) => {
+            format!(
+                "{open}<p class=\"answer\">Not known: {}.</p></div></section>",
+                esc(why)
+            )
+        }
+        Account::Open(paper) => format!("{open}{}</div></section>", paper_open(paper)),
+    }
+}
+
+fn paper_open(paper: &Paper) -> String {
+    let fact = &paper.facts[0];
+    let limit = money(fact.loss_limit, fact.currency);
+    let mut out = format!("<div><div><p class=\"answer\">{}</p>", esc(&paper.answer));
+    out += &meter(
+        &format!("Lost today, since {}", paper.since),
+        fact.lost_today,
+        fact.loss_limit,
+        &match fact.lost_today {
+            Some(lost) => format!("{} of {limit}", money(lost, fact.currency)),
+            None => format!("waiting, limit {limit}"),
+        },
+    );
+    let most = fact.weight_limit.normalize();
+    let (name, share) = match &fact.largest {
+        Some((symbol, share)) => (format!("Largest position, {symbol}"), Some(*share)),
+        None => ("Largest position".into(), None),
+    };
+    out += &meter(
+        &name,
+        share,
+        fact.weight_limit,
+        &match (share, fact.lost_today) {
+            (Some(share), _) => format!("{} of {most}%", share_text(share, 1)),
+            (None, Some(_)) => format!("none of {most}%"),
+            (None, None) => format!("waiting, limit {most}%"),
+        },
+    );
+    for note in &paper.notes {
+        let _ = write!(out, "<p class=\"small\">{}</p>", esc(note));
+    }
+    out += "</div><table><thead><tr><th>Open on paper</th><th>Value</th><th>Gain</th></tr></thead><tbody>";
+    for held in &paper.positions {
+        let gain = held.gain.as_ref();
+        let _ = write!(
+            out,
+            "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+            esc(&held.name),
+            held.value.as_deref().map_or_else(|| "waiting".into(), esc),
+            gain.map_or_else(String::new, |(amount, text)| signed(*amount, &esc(text)))
+        );
+    }
+    let _ = write!(
+        out,
+        "<tr><td>Cash</td><td colspan=\"2\">{}</td></tr>",
+        esc(&paper.cash.join(" and "))
+    );
+    if !paper.waiting.is_empty() {
+        let _ = write!(
+            out,
+            "<tr><td>Waiting orders</td><td colspan=\"2\">{}</td></tr>",
+            esc(&paper.waiting.join(", "))
+        );
+    }
+    out + "</tbody></table></div><p class=\"small\">Paper money is never added to your holdings. \
+           The limits are in [risk] in stockwise.toml, and hold for each currency.</p>"
+}
+
+fn meter(name: &str, amount: Option<Decimal>, limit: Decimal, text: &str) -> String {
+    let share = amount.and_then(|a| a.checked_div(limit)?.to_f64());
+    let share = share.unwrap_or(0.0).clamp(0.0, 1.0) * 1000.0;
+    let class = if share >= 800.0 { "near" } else { "fill" };
+    format!(
+        "<div class=\"meter\"><p><span>{}</span><b>{}</b></p><svg viewBox=\"0 0 1000 10\" \
+         preserveAspectRatio=\"none\" aria-hidden=\"true\"><rect class=\"{class}\" width=\"{share:.0}\" \
+         height=\"10\"/></svg></div>",
+        esc(name),
+        esc(text)
+    )
+}
+
+fn strategy(tested: &Tested) -> String {
+    let verdict = &tested.verdict;
+    let mut out = format!(
+        "<section class=\"wrap strategy\"><h2>Is my strategy better than holding?</h2>\
+         <div><div><p class=\"answer\">{}</p><p>{}</p>",
+        esc(&verdict.answer),
+        esc(&verdict.compare)
+    );
+    if !verdict.luck.is_empty() {
+        let _ = write!(out, "<p>{}</p>", esc(&verdict.luck));
+    }
+    let _ = write!(
+        out,
+        "<p class=\"small\">Tested {} with past prices, not real trades. \
+         <a href=\"{LIMITS}\" rel=\"noreferrer\" target=\"_blank\">What a backtest cannot show</a></p></div>",
+        esc(&tested.when)
+    );
+    out += &chart(&tested.fact.curves);
+    out + "</div></section>"
+}
+
+/// The strategy, holding and the index on one scale. The numbers are also in the text beside it.
+fn chart(curves: &[Curve]) -> String {
+    const LEFT: f64 = 64.0;
+    const RIGHT: f64 = 590.0;
+    const TOP: f64 = 12.0;
+    const BOTTOM: f64 = 232.0;
+    let curves: Vec<&Curve> = curves
+        .iter()
+        .filter(|c| c.points.len() > 1 && c.points.iter().all(|(_, p)| p.is_finite()))
+        .take(3)
+        .collect();
+    let all = || curves.iter().flat_map(|c| c.points.iter());
+    let (Some(first), Some(last)) = (all().map(|p| p.0).min(), all().map(|p| p.0).max()) else {
+        return String::new();
+    };
+    let high = all().map(|p| p.1).fold(0.0, f64::max);
+    let low = all().map(|p| p.1).fold(0.0, f64::min);
+    let step = nice_step(high - low);
+    let (low, high) = ((low / step).floor() * step, (high / step).ceil() * step);
+    if first >= last || high <= low {
+        return String::new();
+    }
+    let x = |t: i64| LEFT + (t - first) as f64 / (last - first) as f64 * (RIGHT - LEFT);
+    let y = |p: f64| BOTTOM - (p - low) / (high - low) * (BOTTOM - TOP);
+    let mut out = String::from(
+        "<figure><svg viewBox=\"0 0 600 262\" role=\"img\" aria-label=\"Return over time\">",
+    );
+    let lines = ((high - low) / step).round() as i32;
+    for i in 0..=lines {
+        let level = low + f64::from(i) * step;
+        let _ = write!(
+            out,
+            "<path class=\"grid\" d=\"M{LEFT} {0:.1}H{RIGHT}\"/><text class=\"end\" x=\"56\" y=\"{1:.1}\">{2}</text>",
+            y(level),
+            y(level) + 5.0,
+            percent(level)
+        );
+    }
+    for year in years(first, last) {
+        let _ = write!(
+            out,
+            "<text class=\"mid\" x=\"{:.1}\" y=\"254\">{}</text>",
+            x(year.1),
+            year.0
+        );
+    }
+    // The strategy is drawn last, on top.
+    for (i, curve) in curves.iter().enumerate().rev() {
+        let points: Vec<String> = curve
+            .points
+            .iter()
+            .map(|(t, p)| format!("{:.1},{:.1}", x(*t), y(*p)))
+            .collect();
+        let _ = write!(
+            out,
+            "<polyline class=\"line s{i}\" points=\"{}\"/>",
+            points.join(" ")
+        );
+    }
+    out += "</svg><figcaption>";
+    for (i, curve) in curves.iter().enumerate() {
+        let end = curve.points.last().map_or(0.0, |p| p.1);
+        let _ = write!(
+            out,
+            "<span><svg viewBox=\"0 0 24 4\" aria-hidden=\"true\"><path class=\"line s{i}\" d=\"M0 2H24\"/></svg>{} {}</span>",
+            esc(&curve.name),
+            percent(end)
+        );
+    }
+    out + "</figcaption></figure>"
+}
+
+fn percent(value: f64) -> String {
+    match value.round() {
+        0.0 => "0%".into(),
+        v if v < 0.0 => format!("−{:.0}%", v.abs()),
+        v => format!("+{v:.0}%"),
+    }
+}
+
+/// A round step that gives three to six lines.
+fn nice_step(span: f64) -> f64 {
+    let rough = (span / 5.0).max(0.2);
+    let unit = 10_f64.powf(rough.log10().floor());
+    let step = [1.0, 2.0, 5.0, 10.0]
+        .into_iter()
+        .find(|m| rough <= m * unit)
+        .unwrap_or(10.0);
+    (step * unit).max(1.0)
+}
+
+/// The first day of each year in the range, at most six of them.
+fn years(first: i64, last: i64) -> Vec<(i32, i64)> {
+    let year = |t| DateTime::from_timestamp(t, 0).map_or(1970, |d| d.year());
+    let starts: Vec<(i32, i64)> = (year(first)..=year(last))
+        .filter_map(|y| {
+            let day = NaiveDate::from_ymd_opt(y, 1, 1)?;
+            Some((y, day.and_time(NaiveTime::MIN).and_utc().timestamp()))
+        })
+        .filter(|(_, t)| (first..=last).contains(t))
+        .collect();
+    let every = starts.len().div_ceil(6).max(1);
+    starts.into_iter().step_by(every).collect()
+}
+
+fn next(state: State, steps: &[Next]) -> String {
+    let title = if state == State::FirstRun {
+        "Three ways to start"
+    } else {
+        "What can I do next?"
+    };
+    let mut out = format!("<section class=\"next\"><div class=\"wrap\"><h2>{title}</h2><ul>");
+    for step in steps {
+        let _ = write!(
+            out,
+            "<li><h3>{}</h3><pre>{}</pre><button type=\"button\" class=\"copy\">Copy</button></li>",
+            esc(&step.title),
+            esc(&step.copy)
+        );
+    }
+    out + "</ul></div></section>"
+}
+
+/// Make `raw` safe in HTML text and in quoted attributes.
+fn esc(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[path = "page_tests.rs"]
+mod tests;
