@@ -638,3 +638,49 @@ fn a_ratio_that_the_price_did_not_follow_is_reported() {
     };
     assert_eq!(jumps(&bars, &[bonus]), ["2024-01-02 (100 to 110)"]);
 }
+
+#[tokio::test]
+async fn a_session_without_a_file_is_asked_for_again() {
+    let vault = TempVault::new("gone");
+    let (client, _) = serve(Exchange {
+        gone: Some("CM_0_0_0_20240724"),
+        ..Exchange::default()
+    })
+    .await;
+    // Every second try still has no file, which must not turn the day into a holiday.
+    for _ in 0..2 {
+        sync_acme(&client, &vault.1, "2024-07-22", "2024-07-31")
+            .await
+            .unwrap();
+        assert_eq!(stored_days(&vault.1, "ACME").len(), 7);
+    }
+    let (client, exchange) = serve(Exchange::default()).await;
+    sync_acme(&client, &vault.1, "2024-07-22", "2024-07-31")
+        .await
+        .unwrap();
+    assert_eq!(stored_days(&vault.1, "ACME").len(), 8);
+    let asked = exchange.lock().unwrap().requests.len();
+    assert_eq!(asked, 2, "only that day's prices and actions");
+}
+
+#[tokio::test]
+async fn a_first_day_without_a_file_is_compared_with_the_session_before() {
+    let vault = TempVault::new("first-day");
+    let (client, _) = serve(Exchange {
+        gone: Some("CM_0_0_0_20240724"),
+        ..Exchange::default()
+    })
+    .await;
+    let closed = |d: &str| {
+        let stored = Store::new(&vault.1).read(DayFile::NseShares, day(d));
+        matches!(stored.unwrap(), Stored::Closed)
+    };
+    sync_acme(&client, &vault.1, "2024-07-24", "2024-07-26")
+        .await
+        .unwrap();
+    assert!(!closed("2024-07-24"), "a session is no holiday");
+    sync_acme(&client, &vault.1, HOLIDAY, "2024-07-19")
+        .await
+        .unwrap();
+    assert!(closed(HOLIDAY), "the 18th continues from the 16th");
+}

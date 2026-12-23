@@ -273,6 +273,11 @@ fn bar_of(row: &DayRow, id: &InstrumentId, day: NaiveDate) -> Option<Bar> {
     })
 }
 
+fn closes(parsed: ParsedDay) -> HashMap<String, Decimal> {
+    let rows = parsed.rows.into_iter();
+    rows.map(|r| (r.symbol, r.close)).collect()
+}
+
 /// What [`sync`] did.
 #[derive(Debug, Default)]
 struct Synced {
@@ -347,6 +352,51 @@ impl Pass<'_> {
         same * 2 > compared
     }
 
+    /// Closes of the session before this stretch, downloaded when its file is not saved.
+    async fn closes_before(&self) -> Result<Option<HashMap<String, Decimal>>> {
+        for back in 1..=10 {
+            let day = self.from - Days::new(back);
+            if day < self.file.first_day() {
+                break;
+            }
+            if let Some(parsed) = self.rows(day).await? {
+                return Ok(Some(closes(parsed)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Decide about the days without a file before the session of `day`. They were holidays
+    /// if it continues from the session before them. If not, they stay uncovered, so that
+    /// the next run asks for them again.
+    fn settle(&mut self, day: NaiveDate, parsed: &ParsedDay) -> Result<()> {
+        let (gone, later): (Vec<_>, Vec<_>) = self.missing.iter().partition(|d| **d < day);
+        self.missing = later;
+        if gone.is_empty() {
+            return Ok(());
+        }
+        if self.follows(parsed) {
+            for closed in gone {
+                self.store.mark_closed(self.file, closed)?;
+            }
+            return Ok(());
+        }
+        let days: Vec<String> = gone.iter().map(ToString::to_string).collect();
+        eprintln!(
+            "warning: {} has no file for {}, and {}",
+            self.source.name().to_uppercase(),
+            days.join(", "),
+            if self.prev.is_some() {
+                "the next one shows that shares traded in between; run the command again later"
+            } else {
+                "there is no earlier one to tell whether it was a holiday"
+            }
+        );
+        self.flush()?;
+        (self.from, self.last) = (day, None);
+        Ok(())
+    }
+
     /// NSE's corporate actions for a session; `false` while they are not published yet.
     async fn have_actions(&self, day: NaiveDate) -> Result<bool> {
         let file = DayFile::NseActions;
@@ -410,13 +460,7 @@ impl Pass<'_> {
                     .is_none_or(|w| w.keys.iter().any(|k| k.eq_ignore_ascii_case(name)))
             })
             .count();
-        self.prev = Some(
-            parsed
-                .rows
-                .into_iter()
-                .map(|r| (r.symbol, r.close))
-                .collect(),
-        );
+        self.prev = Some(closes(parsed));
         self.last = Some(day);
         Ok(true)
     }
@@ -454,11 +498,16 @@ impl Pass<'_> {
                 }
                 continue;
             };
+            let unsure = !(self.missing.is_empty() && self.skipped.is_empty());
+            if unsure && self.prev.is_none() {
+                self.prev = self.closes_before().await?;
+            }
             // Exchanges sometimes trade on a weekend. The next file shows it.
             if !self.follows(&parsed) {
                 for weekend in std::mem::take(&mut self.skipped) {
                     match self.rows(weekend).await? {
                         Some(extra) => {
+                            self.settle(weekend, &extra)?;
                             if !self.session(weekend, extra).await? {
                                 return Ok(());
                             }
@@ -466,23 +515,11 @@ impl Pass<'_> {
                         None => self.missing.push(weekend),
                     }
                 }
-                if self.prev.is_some() && !self.follows(&parsed) {
-                    eprintln!(
-                        "warning: {} seems to have traded between {} and {day}, but has no file for it",
-                        self.source.name().to_uppercase(),
-                        self.last
-                            .map_or_else(|| "the last saved day".into(), |d| d.to_string())
-                    );
-                    self.missing.clear();
-                }
             }
+            self.settle(day, &parsed)?;
             if !self.session(day, parsed).await? {
                 self.missing.push(day);
                 break;
-            }
-            // A later file exists, so these days really had none.
-            for closed in std::mem::take(&mut self.missing) {
-                self.store.mark_closed(self.file, closed)?;
             }
             self.skipped.clear();
         }
@@ -536,27 +573,10 @@ async fn sync(
     }
     let mut report = Synced::default();
     for (gap_from, gap_to) in gaps(vault, source, wanted, from, to)? {
-        let store = Store::new(vault);
-        let mut prev = None;
-        for back in 1..=10 {
-            let day = gap_from - Days::new(back);
-            if let Stored::File(body) = store.read(file, day)?
-                && let Ok(parsed) = parse_day(file, day, &body)
-            {
-                prev = Some(
-                    parsed
-                        .rows
-                        .into_iter()
-                        .map(|r| (r.symbol, r.close))
-                        .collect(),
-                );
-                break;
-            }
-        }
         let mut pass = Pass {
             client,
             vault,
-            store,
+            store: Store::new(vault),
             file,
             wanted,
             source,
@@ -565,7 +585,7 @@ async fn sync(
                 None => source.whole_market()?,
             },
             from: gap_from,
-            prev,
+            prev: None,
             last: None,
             skipped: Vec::new(),
             missing: Vec::new(),
