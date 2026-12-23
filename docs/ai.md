@@ -14,8 +14,8 @@ stockwise connect cursor          # register with one host
 Hosts: `claude-desktop`, `claude-code`, `cursor`, `windsurf`, `vscode`, `cline`, `gemini-cli`,
 `antigravity`, `codex`, `zed`, `lm-studio`, `opencode`, `goose`, `continue`. For `goose` and
 `continue`, `connect` prints the steps and you add the entry yourself. A config file that changes
-is backed up first (`.stockwise.bak`). `claude-code` and `antigravity` also get the StockWise
-agent skill.
+is backed up first (`.stockwise.bak`). `claude-code` and `antigravity` also get four StockWise
+skills: `stockwise`, `stockwise-research`, `stockwise-testing` and `stockwise-paper-trading`.
 
 To add it by hand, run the command `stockwise` with the argument `mcp`.
 

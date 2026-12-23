@@ -4,9 +4,11 @@ use crate::http::{
     DEFAULT_TIMEOUT_SECS, build_http_client, map_reqwest_error, now_ts_ns, parse_decimal_value,
     parse_price_value, read_checked_body,
 };
+use crate::instruments::{InstrumentList, ListBroker, Listing};
 use crate::secrets::Secret;
 use crate::traits::{ExecutionVenue, VenueError};
 use async_trait::async_trait;
+use chrono::Utc;
 use reqwest::Client;
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -55,18 +57,19 @@ fn decimal_to_json_number(d: Decimal, field: &str) -> Result<Value, VenueError> 
 }
 
 /// Build the JSON payload for `POST /v2/order/place`.
-pub fn build_submit_body(intent: &OrderIntent) -> Result<Value, VenueError> {
+/// `listing` is the share being ordered, as the broker lists it.
+pub fn build_submit_body(listing: &Listing, intent: &OrderIntent) -> Result<Value, VenueError> {
     intent.validate().map_err(|e| VenueError::Rejected {
         venue: "upstox".into(),
         reason: e.to_string(),
     })?;
     let OrderIntent::Submit {
         client_order_id,
-        instrument,
         side,
         qty,
         order_type,
         tif,
+        ..
     } = intent
     else {
         return Err(VenueError::Unsupported(
@@ -95,14 +98,13 @@ pub fn build_submit_body(intent: &OrderIntent) -> Result<Value, VenueError> {
         OrderType::StopLimit { trigger, limit } => ("SL", limit.as_decimal(), trigger.as_decimal()),
     };
 
-    let instrument_token = format!("{}:{}", instrument.venue(), instrument.symbol());
     Ok(json!({
         "quantity": qty_int,
         "product": "D",
         "validity": validity,
         "price": decimal_to_json_number(price, "price")?,
         "tag": client_order_id.chars().take(20).collect::<String>(),
-        "instrument_token": instrument_token,
+        "instrument_token": listing.id,
         "order_type": ord_type,
         "transaction_type": tx_type,
         "disclosed_quantity": 0,
@@ -269,6 +271,7 @@ pub struct UpstoxVenue {
     base_url: String,
     creds: UpstoxCredentials,
     client: Client,
+    instruments: InstrumentList,
 }
 
 impl fmt::Debug for UpstoxVenue {
@@ -297,7 +300,15 @@ impl UpstoxVenue {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             creds,
             client,
+            instruments: InstrumentList::new(ListBroker::Upstox)?,
         })
+    }
+
+    /// Look instrument ids up in `instruments` instead of the broker's published list.
+    #[must_use]
+    pub fn with_instruments(mut self, instruments: InstrumentList) -> Self {
+        self.instruments = instruments;
+        self
     }
 
     fn auth_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -316,7 +327,8 @@ impl ExecutionVenue for UpstoxVenue {
     }
 
     async fn submit(&self, intent: &OrderIntent) -> Result<ExecutionEvent, VenueError> {
-        let payload = build_submit_body(intent)?;
+        let listing = self.instruments.resolve(intent, Utc::now()).await?;
+        let payload = build_submit_body(&listing, intent)?;
         let resp = self
             .auth_headers(
                 self.client

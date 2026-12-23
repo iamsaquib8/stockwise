@@ -2,6 +2,7 @@
 
 mod alerts;
 pub mod bhavcopy;
+pub mod complete;
 pub mod config;
 pub mod error;
 pub mod history;
@@ -19,6 +20,7 @@ pub mod statusbar;
 pub mod symbols;
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, SecondsFormat, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
 use config::WorkspaceConfig;
 use error::{bail_invalid, bail_rejected};
@@ -30,7 +32,7 @@ use stockwise_engine::{CostEstimate, FillTiming};
 use stockwise_mcp::{ConnectReport, clients, register_client};
 use stockwise_tui::parse_size;
 use stockwise_types::{InstrumentId, Price};
-use stockwise_venues::{OsKeyring, SecretBackend, is_real};
+use stockwise_venues::{Login, LoginState, OsKeyring, SecretBackend, is_real, session};
 
 /// Descriptor for a planned open retail venue adapter.
 #[derive(Debug, Clone, Copy)]
@@ -111,6 +113,10 @@ pub struct VenueStatus {
     pub status: String,
     /// Secret backend label.
     pub backend: &'static str,
+    /// Whether the saved login still looks valid, for brokers whose logins expire.
+    pub login: Option<LoginState>,
+    /// When the saved login expires, if known.
+    pub login_expires_at: Option<DateTime<Utc>>,
 }
 
 /// Output format selected via global `--json` / `--csv` flags.
@@ -543,12 +549,13 @@ pub enum VenueCommand {
 
 /// Check the OS keyring status for every planned open venue without writing anything.
 #[must_use]
-pub fn list_venues(backend: &dyn SecretBackend) -> Vec<VenueStatus> {
+pub fn list_venues(backend: &dyn SecretBackend, now: DateTime<Utc>) -> Vec<VenueStatus> {
     let backend_name = backend.name();
     let keyring_ok = backend.available().is_ok();
     PLANNED_VENUES
         .iter()
         .map(|v| {
+            let mut login = None;
             let status = if !v.auth_required {
                 "keyless".to_string()
             } else if !keyring_ok {
@@ -556,7 +563,10 @@ pub fn list_venues(backend: &dyn SecretBackend) -> Vec<VenueStatus> {
             } else {
                 let account = format!("venue:{}", v.id);
                 match backend.get(&account) {
-                    Ok(Some(secret)) if is_real(&secret) => "configured".to_string(),
+                    Ok(Some(secret)) if is_real(&secret) => {
+                        login = session::login(v.id, &secret, backend, now);
+                        "configured".to_string()
+                    }
                     Ok(_) => "unconfigured".to_string(),
                     Err(_) => "keyring-unavailable".to_string(),
                 }
@@ -567,6 +577,8 @@ pub fn list_venues(backend: &dyn SecretBackend) -> Vec<VenueStatus> {
                 auth_required: v.auth_required,
                 status,
                 backend: backend_name,
+                login: login.map(|l| l.state),
+                login_expires_at: login.and_then(|l| l.expires_at),
             }
         })
         .collect()
@@ -716,7 +728,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             action: VenueCommand::Ls,
         }) => {
             let keyring = OsKeyring;
-            let statuses = list_venues(&keyring);
+            let statuses = list_venues(&keyring, Utc::now());
             return emit_venues(format, &statuses);
         }
         Some(Command::Venue {
@@ -726,7 +738,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 ensure_known_venue(v)?;
             }
             let keyring = OsKeyring;
-            let statuses: Vec<VenueStatus> = list_venues(&keyring)
+            let statuses: Vec<VenueStatus> = list_venues(&keyring, Utc::now())
                 .into_iter()
                 .filter(|s| {
                     venue
@@ -781,6 +793,14 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                     note: None,
                     notify: notify.clone(),
                 }));
+            let typed = if symbols.is_empty() {
+                cli.watch.as_deref().unwrap_or_default()
+            } else {
+                symbols
+            };
+            if let Some(name) = symbols::unknown_name(typed) {
+                symbols::offer_matches(&stockwise_venues::YahooFeed::new()?, name).await?;
+            }
             let watch_list = if symbols.is_empty() {
                 resolve_symbols(&cfg, cli.watch.as_deref())?
             } else {
@@ -981,9 +1001,7 @@ fn load_config(explicit_path: Option<&Path>) -> Result<WorkspaceConfig> {
 fn parse_symbol_list(raw: &[String]) -> Result<Vec<String>> {
     let mut out = Vec::with_capacity(raw.len());
     for item in raw {
-        let id = symbols::resolve(item)
-            .parse::<InstrumentId>()
-            .with_context(|| format!("invalid symbol `{item}`"))?;
+        let id = symbols::parse(item)?;
         out.push(id.to_string());
     }
     Ok(out)
@@ -1035,16 +1053,59 @@ fn csv_escape(field: &str) -> String {
 /// Format venue status rows as RFC 4180 CSV.
 #[must_use]
 pub fn format_venues_csv(statuses: &[VenueStatus]) -> String {
-    let mut out = String::from("id,market,auth_required,status,backend\n");
+    let mut out = String::from("id,market,auth_required,status,backend,login,login_expires_at\n");
     for s in statuses {
         out.push_str(&format!(
-            "{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{}\n",
             csv_escape(s.id),
             csv_escape(s.market),
             s.auth_required,
             csv_escape(&s.status),
             csv_escape(s.backend),
+            s.login.map_or("", login_label),
+            s.login_expires_at
+                .map(|at| at.to_rfc3339_opts(SecondsFormat::Secs, true))
+                .unwrap_or_default(),
         ));
+    }
+    out
+}
+
+fn login_label(state: LoginState) -> &'static str {
+    match state {
+        LoginState::Active => "active",
+        LoginState::ExpiringSoon => "expiring_soon",
+        LoginState::Expired => "expired",
+        LoginState::Unknown => "unknown",
+    }
+}
+
+fn format_venues_human(statuses: &[VenueStatus]) -> String {
+    let row = |cells: [&str; 6]| {
+        let [id, market, auth, status, backend, login] = cells;
+        let line = format!("{id:<16} {market:<8} {auth:<6} {status:<20} {backend:<26} {login}");
+        format!("{}\n", line.trim_end())
+    };
+    let mut out = row(["VENUE", "MARKET", "AUTH", "STATUS", "BACKEND", "LOGIN"]);
+    for s in statuses {
+        let login = s.login.map(|state| {
+            let expires_at = s.login_expires_at;
+            Login { state, expires_at }.to_string()
+        });
+        out.push_str(&row([
+            s.id,
+            s.market,
+            if s.auth_required { "yes" } else { "no" },
+            &s.status,
+            s.backend,
+            login.as_deref().unwrap_or(""),
+        ]));
+    }
+    if statuses.iter().any(|s| s.login.is_some()) {
+        out.push_str(
+            "\nThe login state is read from what you saved; the broker was not asked.\n\
+             These broker connectors have not been checked against real accounts.\n",
+        );
     }
     out
 }
@@ -1058,20 +1119,7 @@ fn emit_venues(format: OutputFormat, statuses: &[VenueStatus]) -> Result<()> {
             print!("{}", format_venues_csv(statuses));
         }
         OutputFormat::Human => {
-            println!(
-                "{:<16} {:<8} {:<6} {:<20} BACKEND",
-                "VENUE", "MARKET", "AUTH", "STATUS"
-            );
-            for s in statuses {
-                println!(
-                    "{:<16} {:<8} {:<6} {:<20} {}",
-                    s.id,
-                    s.market,
-                    if s.auth_required { "yes" } else { "no" },
-                    s.status,
-                    s.backend
-                );
-            }
+            print!("{}", format_venues_human(statuses));
         }
     }
     Ok(())
@@ -1331,7 +1379,7 @@ mod tests {
         let kr = MemoryKeyring::new();
         kr.set("venue:binance", r#"{"key":"k"}"#).unwrap();
 
-        let statuses = list_venues(&kr);
+        let statuses = list_venues(&kr, Utc::now());
         let ids: Vec<&str> = statuses.iter().map(|v| v.id).collect();
         assert_eq!(
             ids,
@@ -1361,8 +1409,48 @@ mod tests {
         assert_eq!(keyless.status, "keyless");
 
         let csv = format_venues_csv(&statuses);
-        assert!(csv.starts_with("id,market,auth_required,status,backend\n"));
-        assert!(csv.contains("binance,crypto,true,configured,in-memory keyring"));
+        assert!(csv.starts_with("id,market,auth_required,status,backend,login,login_expires_at\n"));
+        assert!(csv.contains("binance,crypto,true,configured,in-memory keyring,,\n"));
+        assert!(!format_venues_human(&statuses).contains("real accounts"));
+    }
+
+    #[test]
+    fn venue_status_reports_the_login_without_showing_the_token() {
+        let kr = MemoryKeyring::new();
+        // The middle part is {"exp":1798000000}.
+        let token = "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjE3OTgwMDAwMDB9.c2ln";
+        kr.set(
+            "venue:dhan",
+            &format!(r#"{{"client_id":"1","access_token":"{token}"}}"#),
+        )
+        .unwrap();
+        kr.set("venue:upstox", r#"{"access_token":"opaque-token"}"#)
+            .unwrap();
+        let now = DateTime::from_timestamp(1_797_900_000, 0).unwrap();
+        let statuses = list_venues(&kr, now);
+
+        let human = format_venues_human(&statuses);
+        assert!(human.contains("active until 23 Dec 2026"), "{human}");
+        assert!(human.contains("unknown, no expiry time stored"), "{human}");
+        assert!(human.contains("not been checked against real accounts"));
+        let csv = format_venues_csv(&statuses);
+        assert!(
+            csv.contains("dhan,in,true,configured,in-memory keyring,active,2026-12-"),
+            "{csv}"
+        );
+        assert!(csv.contains("upstox,in,true,configured,in-memory keyring,unknown,\n"));
+        let json = serde_json::to_value(&statuses).unwrap();
+        let row = |id: &str| {
+            let rows = json.as_array().unwrap();
+            rows.iter().find(|r| r["id"] == id).unwrap().clone()
+        };
+        assert_eq!(row("dhan")["status"], "configured");
+        assert_eq!(row("dhan")["login"], "active");
+        assert_eq!(row("upstox")["login"], "unknown");
+        assert!(row("alpaca")["login"].is_null());
+        for shown in [human, csv, json.to_string()] {
+            assert!(!shown.contains("eyJ") && !shown.contains("opaque"));
+        }
     }
 
     #[test]

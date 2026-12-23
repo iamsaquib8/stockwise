@@ -409,6 +409,8 @@ mod tests {
                 auth_required: true,
                 status: "unconfigured".into(),
                 backend: "memory",
+                login: None,
+                login_expires_at: None,
             }),
             json(&ConnectReport {
                 client: "cursor".into(),

@@ -35,7 +35,7 @@ fn bad(what: &str) -> VenueError {
     VenueError::Parse(format!("yahoo stream: {what}"))
 }
 
-fn base64(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64(text: &str) -> Option<Vec<u8>> {
     if text.len() > MAX_PAYLOAD_BYTES * 4 / 3 + 4 {
         return None;
     }

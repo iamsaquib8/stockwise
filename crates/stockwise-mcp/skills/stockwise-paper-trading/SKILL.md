@@ -1,0 +1,106 @@
+---
+name: stockwise-paper-trading
+description: Use for paper (simulated) trading with StockWise - previewing, placing or cancelling orders for US or Indian shares, ETFs or crypto, checking positions, fills and waiting orders, running a strategy on paper, risk limits, the kill switch and broker connections.
+license: MIT
+---
+
+# StockWise Paper Trading
+
+Every order here is a paper order in `paper.db`. No real money moves and no
+broker is involved. Live broker order execution is intentionally never exposed
+over MCP or the desk. Place, sell or cancel only what the user asked for.
+
+## MCP Tools
+
+- Only read: `get_paper_fills`, `preview_order`
+- Change local data: `get_paper_positions`, `place_paper_order`, `cancel_paper_order`
+
+`preview_order` runs the same checks as `place_paper_order` on a copy of the
+ledger. Preview before placing. `get_paper_positions` changes the ledger: it
+first fills or ends waiting orders.
+
+Resources, which only read:
+
+- `stockwise://risk/state`: the risk limits and kill switch the server enforces,
+  as loaded from the config when it started.
+- `stockwise://paper/positions`: paper cash and open positions.
+  `ledger_exists: false` means no paper account has been created yet.
+
+## CLI
+
+```bash
+stockwise order buy RELIANCE.NS 10 --dry-run
+stockwise order buy RELIANCE.NS 10 --limit 1250
+stockwise order buy AAPL 1
+stockwise order positions
+stockwise order status
+```
+
+- Also `stockwise order sell` and `stockwise order cancel <ORDER_ID>`.
+  `order status` and `order cancel` first check waiting orders, so they can
+  change the ledger.
+- `--dry-run` writes nothing, but it checks less than a real order: a dry run
+  that passes can still be refused for position weight or daily loss.
+- `stockwise run sma-cross --symbols AAPL` runs a strategy on live prices with
+  paper money until stopped. Start it only when the user asks.
+
+## Orders and Waiting Orders
+
+- Send `qty` and `limit` to the tools as strings, such as `"10"`.
+- A paper order needs a current quote: a limit price or a saved close is not one.
+  While the market is closed that quote is the last price, however old. Say so
+  when you report such a fill.
+- Orders are not checked against the paper cash, so it can go below zero.
+- A limit the market has not reached waits. When a tool or command next checks
+  it, it is compared with the 1-minute bars since it was placed (daily bars
+  where minutes no longer reach) and the current quote, and filled if reached.
+  Nothing fills while no tool or command is checking.
+- `intraday` (`--intraday`) uses intraday charges, for NSE and BSE orders that
+  fill at once.
+- Each currency has its own paper cash, created on first use.
+
+## Risk Limits and Kill Switch
+
+Every order passes the risk gate: largest order value, largest position weight,
+largest daily loss and the kill switch, from `[risk]` in the config.
+
+```toml
+[risk]
+max_order_notional = "100000"
+max_position_weight_pct = "25"
+max_daily_loss = "5000"
+kill_switch_armed = false
+```
+
+- An armed kill switch or a reached daily loss limit stops new risk. An order
+  that only reduces a position is still allowed, even above the order size limit
+  or when another holding has no price.
+- `max_daily_loss` counts only what the account lost today (UTC), fees included.
+  A share that fell last month does not block an order, and an old gain does not
+  hide today's loss. Where the price at the start of the day is not known, which
+  is usual for crypto, the loss since purchase can count instead.
+- A warning about the computer's clock means that today's loss is uncertain. The
+  limit is then at least as strict as the loss since purchase. Pass the warning
+  on and ask the user to check the clock.
+- A refused order says why. Report it. Never raise a limit, disarm the switch,
+  split an order or change `--config` to get past a refusal.
+- The MCP server reads the limits when it starts, so restart it after a change.
+- In the desk (`stockwise tui`), `!` toggles the kill switch for that desk only.
+  It does not stop CLI or MCP orders.
+- Limits reduce mistakes. They do not prevent losses.
+
+## Live Trading and Brokers
+
+`stockwise run` is paper by default. `--live` requires `--yes-live` and passes
+the kill switch and `RiskGate` checks, but it only checks the setup: no real
+orders are sent yet. Never pass `--live` or `--yes-live` yourself. `--headless`
+has no effect yet.
+
+Broker connectors keep credentials in the OS keyring: `zerodha`, `angel`,
+`upstox`, `dhan`, `fyers`, `alpaca` and `ibkr`. `stockwise venue` manages them;
+`stockwise venue login` handles secrets, so let the user run it. The Indian
+connectors accept `NSE` and `BSE`, `Day` and `Ioc` orders (not `Gtc` or `Fok`)
+and whole shares only.
+
+Never invent buy/sell calls, price targets, stop losses or forecasts. This is
+not financial advice.
