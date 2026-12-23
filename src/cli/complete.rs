@@ -33,10 +33,18 @@ fn attach(command: Command) -> Command {
                     .map(|v| CompletionCandidate::new(v.id))
                     .collect()
             })),
+            "config" | "report" | "out" => arg.add(ArgValueCompleter::new(path_candidates)),
             "client" => arg.add(ArgValueCandidates::new(client_candidates)),
             _ => arg,
         })
         .mut_subcommands(attach)
+}
+
+/// Bash inserts a candidate unquoted, so a symbol such as `X;id` in a downloaded folder's
+/// `stockwise.toml`, or a file named like that, would run as a command. Only plain text is offered.
+fn is_plain(text: &str) -> bool {
+    text.chars()
+        .all(|c| c.is_alphanumeric() || "./-_^=:~".contains(c))
 }
 
 /// The watch list and lots from the default config, then the known tickers. A config
@@ -53,8 +61,7 @@ fn symbol_candidates() -> Vec<CompletionCandidate> {
         });
     let mut seen = HashSet::new();
     mine.chain(symbols::known_tickers().map(str::to_string))
-        // Bash inserts a candidate unquoted, so `M&M.NS` would split the command in two.
-        .filter(|symbol| !symbol.contains('&') && seen.insert(symbol.clone()))
+        .filter(|symbol| is_plain(symbol) && seen.insert(symbol.clone()))
         .enumerate()
         .map(|(order, symbol)| CompletionCandidate::new(symbol).display_order(Some(order)))
         .collect()
@@ -71,8 +78,16 @@ fn strategy_candidates(current: &OsStr) -> Vec<CompletionCandidate> {
     found.extend(
         PathCompleter::file()
             .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
-            .complete(current),
+            .complete(current)
+            .into_iter()
+            .filter(|c| is_plain(&c.get_value().to_string_lossy())),
     );
+    found
+}
+
+fn path_candidates(current: &OsStr) -> Vec<CompletionCandidate> {
+    let mut found = PathCompleter::any().complete(current);
+    found.retain(|c| is_plain(&c.get_value().to_string_lossy()));
     found
 }
 
@@ -121,6 +136,51 @@ mod tests {
             assert!(found.iter().any(|f| f == want), "{typed:?}: {found:?}");
         }
         let all = complete(&["stockwise", "watch", ""]);
-        assert!(!all.iter().any(|f| f.contains('&')), "{all:?}");
+        assert!(all.iter().all(|f| is_plain(f)), "{all:?}");
+    }
+
+    #[test]
+    fn names_a_shell_would_run_are_never_offered() {
+        for bad in [
+            "X;id", "M&M.NS", "$(id)", "`id`", "a b", "a|b", "a>b", "a\nb", "a'b",
+        ] {
+            assert!(!is_plain(bad), "{bad}");
+        }
+        for good in [
+            "BRK-B",
+            "^NSEI",
+            "BINANCE:BTCUSDT",
+            "EURUSD=X",
+            "~/rules/my_sma.toml",
+        ] {
+            assert!(is_plain(good), "{good}");
+        }
+
+        let dir = std::env::temp_dir().join(format!("stockwise-complete-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["plain.toml", "x;id.toml"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        let typed = format!("{}/", dir.display());
+        for words in [
+            vec!["stockwise", "--config", &typed],
+            vec!["stockwise", "backtest", &typed],
+            vec!["stockwise", "backtest", "sma-cross", "--report", &typed],
+            vec!["stockwise", "vault", "export", "AAPL", "--out", &typed],
+        ] {
+            let found = complete(&words);
+            assert!(
+                !found.iter().any(|f| f.contains(';')),
+                "{words:?}: {found:?}"
+            );
+            // Windows temp paths have backslashes, which are not offered either.
+            if cfg!(unix) {
+                assert!(
+                    found.iter().any(|f| f.ends_with("plain.toml")),
+                    "{words:?}: {found:?}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
