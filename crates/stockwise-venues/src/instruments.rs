@@ -186,6 +186,11 @@ fn parse_dhan(body: &[u8]) -> Result<Vec<Listing>, VenueError> {
     let symbol = column("SEM_TRADING_SYMBOL")?;
     let kind = column("SEM_EXCH_INSTRUMENT_TYPE")?;
     let series = column("SEM_SERIES")?;
+    // A list that ends inside a row is not whole; the shares after it would look unlisted.
+    let last = text.trim_end().lines().last().unwrap_or_default();
+    if last.split(',').count() < header.len() {
+        return Err(bad_list("dhan", "it ends in the middle of a row"));
+    }
     let listing = |line: &str| {
         let cells: Vec<&str> = line.split(',').collect();
         // A quoted comma would shift the columns, so such a row is left out.
@@ -426,7 +431,9 @@ impl InstrumentList {
         for entry in std::fs::read_dir(&self.dir)?.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with(&prefix) && name.ends_with(".json") && entry.path() != path {
+            // Older days only: another process may already have saved a newer one.
+            if name.starts_with(&prefix) && name.ends_with(".json") && entry.path().as_path() < path
+            {
                 let _ = std::fs::remove_file(entry.path());
             }
         }

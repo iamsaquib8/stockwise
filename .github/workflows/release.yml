@@ -230,6 +230,7 @@ jobs:
     permissions:
       contents: read
       id-token: write # npm trusted publishing and provenance
+      attestations: read # check that the archives came from this workflow
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -248,6 +249,17 @@ jobs:
           gh release download "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" \
             --pattern '*.tar.gz' --pattern '*.tar.gz.sha256' \
             --pattern '*.zip' --pattern '*.zip.sha256' --dir archives
+
+      # A checksum downloaded next to an archive does not say who built it.
+      - name: Check that this release's build made the archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for archive in archives/*.tar.gz archives/*.zip; do
+            gh attestation verify "$archive" -R "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF"
+          done
 
       # One job builds and publishes: upload-artifact would drop the executable bit.
       - name: Build the packages

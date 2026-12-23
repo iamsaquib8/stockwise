@@ -591,7 +591,8 @@ fn backup_path_for(path: &Path) -> PathBuf {
 
 fn write_skill(skills_root: &Path) -> Result<PathBuf> {
     let path = |name: &str| skills_root.join(name).join("SKILL.md");
-    for (name, text) in SKILLS {
+    // The core skill points to the others, so it goes last: a failure keeps the old one.
+    for (name, text) in SKILLS.into_iter().rev() {
         write_file_atomic(&path(name), text)?;
     }
     Ok(path(SKILLS[0].0))
@@ -790,6 +791,15 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "not ours");
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), SKILLS.len() + 1);
+
+        // One skill cannot be written: the old core stays.
+        let blocked = tmp.0.join("blocked");
+        std::fs::create_dir_all(blocked.join("stockwise")).unwrap();
+        std::fs::write(blocked.join("stockwise").join("SKILL.md"), "old big skill").unwrap();
+        std::fs::write(blocked.join("stockwise-research"), "a file in the way").unwrap();
+        assert!(write_skill(&blocked).is_err());
+        let core = std::fs::read_to_string(blocked.join("stockwise").join("SKILL.md")).unwrap();
+        assert_eq!(core, "old big skill");
     }
 
     #[test]

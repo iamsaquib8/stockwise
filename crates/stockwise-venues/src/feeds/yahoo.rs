@@ -149,10 +149,11 @@ fn parse_search_json(body: &str) -> Result<Vec<(String, String)>, VenueError> {
         let raw = quote.get(key)?.as_str()?;
         Some(raw.chars().filter(|c| !c.is_control()).collect::<String>())
     };
-    Ok(root["quotes"]
+    let quotes = root["quotes"]
         .as_array()
-        .into_iter()
-        .flatten()
+        .ok_or_else(|| VenueError::Parse("yahoo search: no quotes list".into()))?;
+    Ok(quotes
+        .iter()
         .filter(|quote| {
             matches!(
                 quote["quoteType"].as_str(),
@@ -602,6 +603,13 @@ impl MarketFeed for YahooFeed {
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn a_search_reply_needs_a_quotes_list() {
+        assert_eq!(parse_search_json(r#"{"quotes":[]}"#).unwrap(), []);
+        assert!(parse_search_json(r#"{"quotes":null}"#).is_err());
+        assert!(parse_search_json("{}").is_err());
+    }
 
     #[tokio::test]
     async fn a_connection_that_stalls_is_tried_once_more() {

@@ -4,6 +4,7 @@
 //! verified and the broker may end a session earlier than its token says.
 
 use crate::feeds::yahoo_stream::base64;
+use crate::http::sha256_hex;
 use crate::secrets::{Secret, SecretBackend, SecretError, venue_account_key};
 use chrono::{DateTime, Duration, FixedOffset, NaiveTime, Utc};
 use serde::Serialize;
@@ -98,7 +99,8 @@ fn next_six_am_ist(saved: DateTime<Utc>) -> Option<DateTime<Utc>> {
     Some(at.with_timezone(&Utc))
 }
 
-/// Keyring account holding when a login was saved, kept apart from what the user typed.
+/// Keyring account holding when a login was saved and the hash of its token, kept apart from
+/// what the user typed. Two logins at once, or an older program, can leave another token's time.
 fn saved_at_key(venue_id: &str) -> String {
     format!("{}:saved_at", venue_account_key(venue_id))
 }
@@ -118,7 +120,11 @@ pub fn login(
             return jwt_expiry(token.expose());
         }
         let saved = backend.get(&saved_at_key(venue_id)).ok()??;
-        let saved = DateTime::parse_from_rfc3339(&saved).ok()?.to_utc();
+        let (saved, hash) = saved.split_once(' ')?;
+        if hash != sha256_hex(token.expose()) {
+            return None;
+        }
+        let saved = DateTime::parse_from_rfc3339(saved).ok()?.to_utc();
         (saved <= now).then(|| next_six_am_ist(saved))?
     });
     let state = match expires_at {
@@ -142,16 +148,15 @@ pub fn store_credentials(
     if venue_id != "zerodha" {
         return backend.set(&key, credentials);
     }
+    let new = token(venue_id, credentials);
     // Saving the same token again does not make it last longer.
     let old = backend.get(&key)?.and_then(|old| token(venue_id, &old));
-    if old.is_some() && old == token(venue_id, credentials) {
-        return backend.set(&key, credentials);
-    }
-    // The old time goes first, so a failure part-way leaves "unknown", not a wrong time.
-    backend.delete(&saved_at_key(venue_id))?;
     backend.set(&key, credentials)?;
-    // The login itself is stored; without this the state is only "unknown".
-    let _ = backend.set(&saved_at_key(venue_id), &now.to_rfc3339());
+    if let Some(new) = new.filter(|new| old.as_ref() != Some(new)) {
+        let saved = format!("{} {}", now.to_rfc3339(), sha256_hex(new.expose()));
+        // The login itself is stored; without this the state is only "unknown".
+        let _ = backend.set(&saved_at_key(venue_id), &saved);
+    }
     Ok(())
 }
 
@@ -263,6 +268,14 @@ mod tests {
         store_credentials("zerodha", new, &kr, day1).unwrap();
         assert_eq!(state(new, day1), LoginState::Active);
         assert_eq!(state(new, day1 - Duration::hours(1)), LoginState::Unknown);
+        // A time that belongs to another token says nothing about this one.
+        assert_eq!(state(old, day1), LoginState::Unknown);
+        assert!(
+            !kr.get("venue:zerodha:saved_at")
+                .unwrap()
+                .unwrap()
+                .contains("\"b\"")
+        );
         // Pasting yesterday's token again does not renew it.
         store_credentials("zerodha", new, &kr, day2).unwrap();
         assert_eq!(state(new, day2), LoginState::Expired);

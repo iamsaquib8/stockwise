@@ -237,10 +237,7 @@ pub fn plain_error(id: &InstrumentId, err: &VenueError) -> String {
 /// not know, one short search offers up to three matches or says that it failed.
 pub async fn searched_error(feed: &YahooFeed, id: &InstrumentId, err: &VenueError) -> String {
     let plain = plain_error(id, err);
-    if !matches!(err, VenueError::NotFound(_))
-        || !not_found_hint(id, err).is_empty()
-        || route_venue(id) != "yahoo"
-    {
+    if !worth_a_search(id, err) {
         return plain;
     }
     let symbol = id.symbol();
@@ -255,6 +252,13 @@ pub async fn searched_error(feed: &YahooFeed, id: &InstrumentId, err: &VenueErro
         Ok(None) => plain,
         Err(_) => format!("{plain}. {SEARCH_FAILED}"),
     }
+}
+
+/// Whether Yahoo lacks `id` and the tables have no hint for it.
+pub fn worth_a_search(id: &InstrumentId, err: &VenueError) -> bool {
+    matches!(err, VenueError::NotFound(_))
+        && not_found_hint(id, err).is_empty()
+        && route_venue(id) == "yahoo"
 }
 
 const SEARCH_FAILED: &str = "The search for similar names got no usable answer; try again";
@@ -500,6 +504,8 @@ mod tests {
             YahooFeed::with_base_url(format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let id = |s: &str| s.parse::<InstrumentId>().unwrap();
         let missing = VenueError::NotFound("404".into());
+        assert!(worth_a_search(&id("ZZZZ"), &missing));
+        assert!(!worth_a_search(&id("APPLE.NS"), &missing));
         for (typed, err) in [
             ("ZZZZ", VenueError::Timeout("yahoo".into())),
             ("NSE:HDFC", VenueError::NotFound("404".into())),

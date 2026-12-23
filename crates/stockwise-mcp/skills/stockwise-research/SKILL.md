@@ -32,7 +32,8 @@ stockwise statusbar -w INFY.NS,AAPL,BTC-USD --pct-only
 
 - `stockwise statusbar --format` takes `tmux`, `waybar`, `sketchybar` or
   `starship`. It prints a cached quote line with the change since the previous close.
-- `stockwise vault record` saves live events until stopped, or for `--duration-secs`.
+- `stockwise vault record` saves live events for 10 seconds. Set `--duration-secs`
+  to the time the user asked for.
 - `stockwise venue ls` lists venues and keyring status.
 
 ## The Vault

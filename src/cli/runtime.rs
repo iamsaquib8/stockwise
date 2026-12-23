@@ -24,7 +24,7 @@ use stockwise_types::{
 use stockwise_vault::{SegmentKind, SegmentMeta, Vault, VerifyResult};
 use stockwise_venues::history::saved_dividends;
 use stockwise_venues::{
-    ExecutionVenue, KeylessRouter, MarketFeed, OsKeyring, SecretBackend, VenueError, YahooFeed,
+    ExecutionVenue, KeylessRouter, MarketFeed, OsKeyring, SecretBackend, YahooFeed,
     build_venue_catalog, ensure_supported, open_execution_venue, session, venue_account_key,
 };
 
@@ -145,7 +145,7 @@ pub async fn run_watch(
             Ok((tick, prev)) => rows.push(quotes::quote_row(id, &tick, prev)),
             Err(err) => {
                 let mut row = quotes::failed_row(id, &err);
-                if searches > 0 && matches!(err, VenueError::NotFound(_)) {
+                if searches > 0 && symbols::worth_a_search(id, &err) {
                     searches -= 1;
                     let feed = YahooFeed::new().context("failed to initialize search")?;
                     row.error = Some(symbols::searched_error(&feed, id, &err).await);

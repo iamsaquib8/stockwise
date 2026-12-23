@@ -338,6 +338,16 @@ async fn a_list_the_broker_has_not_renewed_is_refused() {
 
 #[tokio::test]
 async fn a_cut_off_or_changed_list_is_an_error() {
+    let (base, _) = serve(vec![("/list", format!("{DHAN}\n\n").into())]).await;
+    let dir = TempDir::new("blank-end");
+    let urls = vec![format!("{base}/list")];
+    let list = InstrumentList::with_source(ListBroker::Dhan, urls, dir.0.clone()).unwrap();
+    // Another process has already saved a later day's list; an earlier refresh must keep it.
+    std::fs::create_dir_all(&dir.0).unwrap();
+    std::fs::write(dir.0.join("dhan-2999-01-01.json"), "[]").unwrap();
+    assert!(list.resolve(&order("SBIN.NS"), at(NOON)).await.is_ok());
+    assert_eq!(dir.files().len(), 2, "{:?}", dir.files());
+
     let half = &UPSTOX_NSE[..200];
     for (broker, file) in [
         (ListBroker::Angel, half.to_string()),
@@ -345,6 +355,8 @@ async fn a_cut_off_or_changed_list_is_an_error() {
         (ListBroker::Dhan, DHAN.replace("SEM_SERIES", "SERIES")),
         // Ends before the BSE shares.
         (ListBroker::Dhan, DHAN.split("BSE,E").next().unwrap().into()),
+        // Both exchanges are there, but the last row is cut off.
+        (ListBroker::Dhan, format!("{}\nNSE,E,99", DHAN.trim_end())),
         (ListBroker::Upstox, "<html>busy</html>".to_string()),
     ] {
         let (base, _) = serve(vec![("/list", file.into())]).await;
