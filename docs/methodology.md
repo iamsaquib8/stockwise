@@ -80,7 +80,12 @@ as on any other day:
 
 - **Sharpe, Sortino**: from one return per timestamp, annualised as 252 periods a year for every
   market and bar size. With minute bars the annual figure is therefore not comparable.
-- **PSR**: the probability that the true Sharpe ratio is above zero (Bailey and López de Prado).
+- **PSR**: the probability that the true Sharpe ratio is above zero (Bailey and López de Prado). It is
+  in the JSON output only: on random prices that rise 15% a year, about 4 in 10 strategies without
+  skill reach 0.95.
+- **Timing**: the same probability for what is left after taking away holding. A strategy that had 30%
+  of the account invested on average is compared with 30% held all the time. On the same random
+  prices about 4 in 100 reach 0.95. It counts one try; trying many settings still finds lucky ones.
 - **PBO**: from `--cpcv`. The history is cut into 8 groups, giving 70 train and test splits, with
   purge and embargo gaps. PBO is the share of splits where the best in-sample settings ranked at or
   below the median out of sample.

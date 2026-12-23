@@ -4,8 +4,9 @@
 use crate::costs::CostModel;
 use crate::dividends::{self, DividendBook, DividendSummary, cash_from};
 use crate::error::EngineError;
-use crate::replay::{ReplayConfig, ReplayResult, push_value};
+use crate::replay::{ReplayConfig, ReplayResult, period_returns, push_value, return_moments};
 use crate::sim::NO_CASH;
+use crate::stats::probabilistic_sharpe;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
@@ -77,6 +78,8 @@ pub struct Assessment {
     /// What dividends added. `None` for crypto, which pays none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dividends: Option<DividendSummary>,
+    /// [`timing_confidence`] against `buy_and_hold`.
+    pub timing_confidence: Option<f64>,
     /// One sentence that compares the returns.
     pub verdict: String,
     /// Refused orders, most frequent reason first.
@@ -312,6 +315,49 @@ fn exposure(result: &ReplayResult) -> Exposure {
     }
 }
 
+/// How sure it is that the timing of `own` was worth something, from 0 to 1.
+///
+/// In a rising market almost any strategy makes money, so `own` is compared with holding the same
+/// average amount all the time: `avg_invested` (1 is everything) of `held`. What is left over is
+/// the timing, and this is the probability that its Sharpe ratio is above zero. Of strategies
+/// without skill, about 5 in 100 reach 0.95. It knows about one try only.
+///
+/// `None` when nothing was invested, or when the strategy did the same as holding.
+#[must_use]
+pub fn timing_confidence(own: &[f64], held: &[f64], avg_invested: f64) -> Option<f64> {
+    if own.len() != held.len() || avg_invested <= 0.0 {
+        return None;
+    }
+    let timing: Vec<f64> = own
+        .iter()
+        .zip(held)
+        .map(|(own, held)| own - avg_invested * held)
+        .collect();
+    let m = return_moments(&timing)?;
+    probabilistic_sharpe(m.sharpe, 0.0, timing.len(), m.skew, m.kurt)
+}
+
+/// What [`timing_confidence`] means, in one sentence.
+#[must_use]
+pub fn timing_sentence(confidence: f64) -> String {
+    let chance = (1.0 - confidence) * 100.0;
+    if confidence < 0.95 {
+        return format!(
+            "no proof that it beats holding the same average amount (score {:.0}, needs 95)",
+            (confidence * 100.0).floor()
+        );
+    }
+    let how_many = if chance < 1.0 {
+        "fewer than 1".to_string()
+    } else {
+        format!("about {chance:.0}")
+    };
+    format!(
+        "better than holding the same average amount; {how_many} in 100 strategies without skill \
+         score this well (one try)"
+    )
+}
+
 /// Plain words for a key of [`ReplayResult::reject_reasons`], and the setting behind it.
 fn explain(rule: &str) -> (String, Option<&'static str>) {
     if let Some(limit) = rule.strip_prefix("order notional exceeds limit ") {
@@ -491,6 +537,12 @@ pub fn assess(
         Ok(index) => (Some(index), None),
         Err(note) => (None, Some(note)),
     };
+    let exposure = exposure(result);
+    let timing_confidence = timing_confidence(
+        &result.period_returns(),
+        &period_returns(cash, &buy_and_hold.equity_curve),
+        exposure.avg_cash_used_pct / 100.0,
+    );
     let refused = refused(result);
     let dividends = (!is_crypto(cost_model)).then(|| {
         dividends::summarize(
@@ -503,7 +555,8 @@ pub fn assess(
     Ok(Assessment {
         dividends,
         verdict: verdict(result, &buy_and_hold, index.as_ref()),
-        exposure: exposure(result),
+        exposure,
+        timing_confidence,
         no_trades_reason: no_trades_reason(result, &refused, events, warmup),
         buy_and_hold,
         index,

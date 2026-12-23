@@ -7,8 +7,11 @@ use std::path::Path;
 use stockwise_bus::EventEnvelope;
 use stockwise_engine::{
     CostModel, FillTiming, PaperBackplane, PaperBroker, ReplayConfig, ReplayResult, SizeRule,
-    SizedStrategy, Strategy, StrategyContext, TomlStrategySpec, benchmark::assess, period_count,
-    resolve_strategy_spec, run_replay, run_walk_forward, session::Broker, split_warmup,
+    SizedStrategy, Strategy, StrategyContext, TomlStrategySpec,
+    benchmark::{assess, timing_confidence},
+    period_count, resolve_strategy_spec, run_replay, run_walk_forward,
+    session::Broker,
+    split_warmup,
 };
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price,
@@ -436,4 +439,59 @@ fn opposite_moves_on_one_day_are_no_drawdown() {
         .buy_and_hold;
     assert_eq!(held.equity_curve.len(), 3);
     assert_eq!(held.max_drawdown_pct, 0.0);
+}
+
+/// Daily closes with no pattern at all, rising 15% a year on average.
+fn random_prices(seed: u64) -> Vec<MarketEvent> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut uniform = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as f64 / (1_u64 << 53) as f64
+    };
+    let mut close = 1_000_000.0_f64;
+    let days: Vec<(i64, i64)> = (0..2_750)
+        .map(|_| {
+            let normal = (0..12).map(|_| uniform()).sum::<f64>() - 6.0;
+            let open = close;
+            close *= (0.0006 - 0.015 * 0.015 / 2.0 + 0.015 * normal).exp();
+            (open as i64, close as i64)
+        })
+        .collect();
+    bars("NSE:RANDOM", &days)
+}
+
+#[test]
+fn random_prices_rarely_look_like_skill() {
+    let mut cfg = config(CostModel::us_zero());
+    cfg.initial_cash = Money::new(Decimal::from(1_000_000_000), Currency::INR);
+    cfg.risk_limits.max_order_notional = Decimal::from(1_000_000_000);
+    let spec = built_in("sma-cross");
+    let (mut by_psr, mut by_timing) = (0, 0);
+    for seed in 1..=200 {
+        let events = random_prices(seed);
+        let r = run_replay(spec.clone().build().unwrap().as_mut(), &events, &cfg).unwrap();
+        let a = assess(&r, &events, &cfg, Err("none".into()), 0).unwrap();
+        by_psr += usize::from(r.psr.unwrap() >= 0.95);
+        by_timing += usize::from(a.timing_confidence.unwrap() >= 0.95);
+    }
+    assert!(by_timing <= 20, "{by_timing} of 200 looked skilled");
+    assert!(by_psr > 2 * by_timing, "PSR {by_psr}, timing {by_timing}");
+}
+
+#[test]
+fn a_planted_edge_is_found() {
+    let held: Vec<f64> = (0..500)
+        .map(|d| if d % 2 == 0 { 0.01 } else { -0.009 } + f64::from(d % 5) * 1e-4)
+        .collect();
+    let own: Vec<f64> = held.iter().map(|r| r.max(0.0)).collect();
+    assert!(timing_confidence(&own, &held, 0.5).unwrap() > 0.99);
+}
+
+#[test]
+fn no_trades_and_plain_holding_give_no_figure() {
+    let held = [0.01, -0.02, 0.03, 0.01];
+    assert_eq!(timing_confidence(&[0.0; 4], &held, 0.0), None);
+    assert_eq!(timing_confidence(&held, &held, 1.0), None);
 }

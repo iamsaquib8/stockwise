@@ -162,6 +162,43 @@ fn dividends_are_shown_in_every_format() {
 }
 
 #[test]
+fn timing_is_shown_in_every_format_and_psr_only_in_json() {
+    let (mut output, run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
+    for (confidence, words) in [
+        (
+            0.612,
+            "no proof that it beats holding the same average amount (score 61, needs 95)",
+        ),
+        (0.949_9, "(score 94, needs 95)"),
+        (
+            0.97,
+            "about 3 in 100 strategies without skill score this well (one try)",
+        ),
+        (0.999, "fewer than 1 in 100"),
+    ] {
+        output.assessment.timing_confidence = Some(confidence);
+        let text = human(&output, &run);
+        let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(one_line.contains(words), "{text}");
+        assert!(!text.contains("PSR"), "{text}");
+        assert!(report_html::render(&output, &run).unwrap().contains(words));
+    }
+    let json = serde_json::to_value(&output).unwrap();
+    assert_eq!(json["timing_confidence"], 0.999);
+    assert!(json["result"]["psr"].is_number());
+    assert!(
+        csv(&output)
+            .lines()
+            .next()
+            .unwrap()
+            .ends_with(",timing_confidence")
+    );
+
+    output.assessment.timing_confidence = None;
+    assert!(!human(&output, &run).contains("Timing"));
+}
+
+#[test]
 fn refused_orders_are_shown_in_every_format() {
     let (output, run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(50));
     let refused = output.result.rejected_orders;

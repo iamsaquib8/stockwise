@@ -142,8 +142,12 @@ basket needs at least four symbols.
 
 ## The report
 
-It shows return, largest drawdown, Sharpe, Sortino, PSR, trades, fees and time invested, next to
+It shows return, largest drawdown, Sharpe, Sortino, trades, fees and time invested, next to
 buy and hold and the S&P 500 (the Nifty 50 for Indian shares). A line says what dividends added.
+
+**Timing** says whether the strategy did better than [holding the same average
+amount](methodology.md#statistics). In a rising market almost any strategy makes money; this line asks
+whether its buying and selling added anything. A score below 95 is no proof.
 
 ```bash
 stockwise backtest sma-cross --symbols AAPL --report aapl.html

@@ -239,7 +239,7 @@ pub fn run_replay(
 }
 
 /// One return per point of the equity curve, starting from `initial_cash`.
-fn period_returns(initial_cash: Decimal, equity_curve: &[(i64, Decimal)]) -> Vec<f64> {
+pub(crate) fn period_returns(initial_cash: Decimal, equity_curve: &[(i64, Decimal)]) -> Vec<f64> {
     let mut prev = initial_cash;
     equity_curve
         .iter()
