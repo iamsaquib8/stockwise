@@ -71,6 +71,13 @@ kill_switch_armed = false
 - An armed kill switch or a reached daily loss limit stops new risk. An order
   that only reduces a position is still allowed, even above the order size limit
   or when another holding has no price.
+- `max_daily_loss` counts only what the account lost today (UTC), fees included.
+  A share that fell last month does not block an order, and an old gain does not
+  hide today's loss. Where the price at the start of the day is not known, which
+  is usual for crypto, the loss since purchase can count instead.
+- A warning about the computer's clock means that today's loss is uncertain. The
+  limit is then at least as strict as the loss since purchase. Pass the warning
+  on and ask the user to check the clock.
 - A refused order says why. Report it. Never raise a limit, disarm the switch,
   split an order or change `--config` to get past a refusal.
 - The MCP server reads the limits when it starts, so restart it after a change.
