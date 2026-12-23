@@ -4,7 +4,7 @@ use crate::feeds::yahoo::exchange_suffix;
 use crate::feeds::{BinanceFeed, CoinbaseFeed, YahooFeed};
 use crate::traits::{MarketFeed, VenueError};
 use async_trait::async_trait;
-use stockwise_types::{Bar, InstrumentId, OrderBookL2, Position, Price, Qty, Side, Tick};
+use stockwise_types::{Bar, Dividend, InstrumentId, OrderBookL2, Position, Price, Qty, Side, Tick};
 
 /// Determine the keyless venue responsible for `instrument`:
 /// - `BINANCE:*` -> `"binance"`
@@ -164,6 +164,23 @@ impl MarketFeed for KeylessRouter {
     ) -> Result<Vec<Bar>, VenueError> {
         self.select(instrument)?
             .fetch_bars_between(instrument, resolution, from_ns, to_ns)
+            .await
+    }
+
+    fn has_dividends(&self, instrument: &InstrumentId) -> bool {
+        self.select(instrument)
+            .is_ok_and(|feed| feed.has_dividends(instrument))
+    }
+
+    async fn fetch_history_between(
+        &self,
+        instrument: &InstrumentId,
+        resolution: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<(Vec<Bar>, Vec<Dividend>), VenueError> {
+        self.select(instrument)?
+            .fetch_history_between(instrument, resolution, from_ns, to_ns)
             .await
     }
 

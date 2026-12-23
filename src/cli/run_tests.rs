@@ -234,6 +234,7 @@ fn backtest(mut strategy: Box<dyn Strategy>, bars: &[Bar]) -> Vec<Trade> {
         risk_limits: limits(),
         allow_short: false,
         fill_timing: FillTiming::NextOpen,
+        dividends: Default::default(),
     };
     let events: Vec<_> = bars.iter().cloned().map(MarketEvent::Bar).collect();
     let result = run_replay(strategy.as_mut(), &events, &cfg).unwrap();
