@@ -6,6 +6,7 @@ use stockwise_engine::{
     FillTiming, ReplayConfig, SmaCrossStrategy, StrategyContext, TrailingStopStrategy, run_replay,
 };
 use stockwise_types::{OrderType, SessionState, TimeInForce};
+use stockwise_venues::ReconnectPolicy;
 
 const AAPL: &str = "AAPL";
 const RELIANCE: &str = "RELIANCE.NS";
@@ -267,6 +268,20 @@ impl Drop for Db {
     }
 }
 
+/// No quote stream. The real one would look up its host again every 30 simulated seconds, and
+/// the paused clock stands still for each of those real lookups.
+fn offline() -> LiveConfig {
+    let nowhere = || "ws://127.0.0.1:1".to_string();
+    LiveConfig {
+        yahoo_url: nowhere(),
+        binance_url: nowhere(),
+        coinbase_url: nowhere(),
+        // One failed attempt per session is enough.
+        reconnect: ReconnectPolicy::new(86_400_000, 86_400_000, None),
+        ..LiveConfig::default()
+    }
+}
+
 /// One start of the real loop, from `from_ns` to `to_ns`.
 struct Session1 {
     kind: SegmentKind,
@@ -314,12 +329,15 @@ impl Session1 {
             kind: self.kind,
             limits: limits(),
             fallback: Currency::USD,
-            // Not in step with the loop, so that a quote can be what wakes it.
-            poll_interval: Duration::from_secs(if self.kind == SegmentKind::Bars1d {
-                29
-            } else {
-                1
-            }),
+            live: LiveConfig {
+                // Not in step with the loop, so that a quote can be what wakes it.
+                poll_interval: Duration::from_secs(if self.kind == SegmentKind::Bars1d {
+                    29
+                } else {
+                    1
+                }),
+                ..offline()
+            },
             started_ns: from_ns,
             basket: self.basket,
         };

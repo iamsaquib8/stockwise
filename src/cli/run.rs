@@ -112,7 +112,10 @@ pub(super) async fn paper(
         kind,
         limits: cfg.risk,
         fallback: cfg.currency,
-        poll_interval: Duration::from_millis(cfg.refresh_ms.max(500)),
+        live: LiveConfig {
+            poll_interval: Duration::from_millis(cfg.refresh_ms.max(500)),
+            ..LiveConfig::default()
+        },
         started_ns,
         basket,
     };
@@ -163,7 +166,8 @@ struct Settings {
     kind: SegmentKind,
     limits: RiskLimits,
     fallback: Currency,
-    poll_interval: Duration,
+    /// How quotes are fetched while a market is open.
+    live: LiveConfig,
     /// Bars that ended before this only warm the strategy up.
     started_ns: i64,
     /// The strategy holds a basket at target weights.
@@ -1166,10 +1170,7 @@ impl Runner<'_> {
             self.quotes = None;
             if !ids.is_empty() {
                 let list: Vec<_> = ids.iter().cloned().collect();
-                let config = LiveConfig {
-                    poll_interval: self.settings.poll_interval,
-                    ..LiveConfig::default()
-                };
+                let config = self.settings.live.clone();
                 let (feed, events) = LiveFeed::start(&list, Arc::clone(&self.feed), config);
                 self.quotes = Some(Quotes { ids, feed, events });
             }
