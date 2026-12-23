@@ -2,6 +2,7 @@
 
 mod alerts;
 pub mod bhavcopy;
+pub mod complete;
 pub mod config;
 pub mod error;
 pub mod history;

@@ -22,6 +22,7 @@ pub const LINKED_CRATES: [&str; 7] = [
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    cli::complete::answer_shell();
     let _ = LINKED_CRATES;
     let args = match cli::Cli::try_parse() {
         Ok(args) => args,

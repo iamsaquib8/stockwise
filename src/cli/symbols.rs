@@ -133,6 +133,11 @@ const LISTED: &[(&str, &str)] = &[
     ("SBI", "SBIN.NS"),
 ];
 
+/// Every ticker the tables can produce, for shell completion.
+pub(super) fn known_tickers() -> impl Iterator<Item = &'static str> {
+    ALIASES.iter().map(|&(_, ticker)| ticker)
+}
+
 /// Keys carry no spaces, so `State Bank of India` finds `STATEBANKOFINDIA`.
 fn find(table: &[(&str, &'static str)], name: &str) -> Option<&'static str> {
     let name: String = name.split_whitespace().collect();
