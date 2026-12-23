@@ -841,7 +841,7 @@ mod tests {
         let spec = resolve_strategy_spec("sma-cross", Qty::new(dec!(5))).unwrap();
         let events = wavy_events(&["AAPL", "MSFT"], 300);
         let r = run_replay(spec.build().unwrap().as_mut(), &events, &cpcv_cfg()).unwrap();
-        assert_eq!(r.equity_curve.len(), 600);
+        assert_eq!(r.equity_curve.len(), 300);
         let returns = r.period_returns();
         assert_eq!(returns.len(), 300);
         let want = return_moments(&returns).unwrap().sharpe * TRADING_DAYS_PER_YEAR.sqrt();

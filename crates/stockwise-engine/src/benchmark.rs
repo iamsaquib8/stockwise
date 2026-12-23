@@ -4,7 +4,7 @@
 use crate::costs::CostModel;
 use crate::dividends::{self, DividendBook, DividendSummary, cash_from};
 use crate::error::EngineError;
-use crate::replay::{ReplayConfig, ReplayResult};
+use crate::replay::{ReplayConfig, ReplayResult, push_value};
 use crate::sim::NO_CASH;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
@@ -36,7 +36,7 @@ pub struct Benchmark {
     /// Symbols whose share of the cash did not buy one share.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_bought: Vec<InstrumentId>,
-    /// Value after each event `(ts_ns, equity)`.
+    /// Value at each time `(ts_ns, equity)`.
     #[serde(skip)]
     pub equity_curve: Vec<(i64, Decimal)>,
 }
@@ -214,7 +214,11 @@ fn hold(
         let value = held.values().try_fold(left, |sum, (qty, price)| {
             sum.checked_add(qty.as_decimal().checked_mul(price.as_decimal())?)
         });
-        equity_curve.push((event.ts_ns(), value.ok_or_else(overflow)?));
+        push_value(
+            &mut equity_curve,
+            event.ts_ns(),
+            value.ok_or_else(overflow)?,
+        );
     }
     let final_equity = equity_curve.last().map_or(cash, |p| p.1);
     Ok(Benchmark {
@@ -277,12 +281,7 @@ fn exposure(result: &ReplayResult) -> Exposure {
     let mut fills = result.fills.iter().peekable();
     let mut paid = result.dividend_payments.iter().peekable();
     let (mut points, mut invested, mut used) = (0_usize, 0_usize, 0.0_f64);
-    // The curve has a point per event; the last one at each time has every symbol in it.
-    for (ts, equity) in result
-        .equity_curve
-        .chunk_by(|a, b| a.0 == b.0)
-        .filter_map(<[_]>::last)
-    {
+    for (ts, equity) in &result.equity_curve {
         while let Some(fill) = fills.next_if(|f| f.ts_ns <= *ts) {
             let signed = fill.side.sign() * fill.fill_qty.as_decimal();
             cash -= signed * fill.fill_price.as_decimal() + fill.fee.amount;
@@ -693,10 +692,7 @@ mod tests {
         )
         .unwrap();
         let curve: Vec<Decimal> = b.equity_curve.iter().map(|p| p.1).collect();
-        assert_eq!(
-            curve,
-            [dec!(1000), dec!(1000), dec!(1000), dec!(1500), dec!(1250)]
-        );
+        assert_eq!(curve, [dec!(1000), dec!(1000), dec!(1250)]);
     }
 
     #[test]

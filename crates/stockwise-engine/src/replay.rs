@@ -69,7 +69,7 @@ pub struct ReplayResult {
     pub total_fees: Decimal,
     /// Ordered list of executed fills.
     pub fills: Vec<Fill>,
-    /// Mark-to-market equity curve sampled after each market event `(ts_ns, equity)`.
+    /// Account value at each time, once every symbol's price of that time is in `(ts_ns, equity)`.
     pub equity_curve: Vec<(i64, Decimal)>,
     /// Orders still waiting for a price when the data ended.
     #[serde(default)]
@@ -123,6 +123,15 @@ fn trade_stats(
     Ok(stats)
 }
 
+/// Add the account's value at `ts_ns`, in place of an earlier one at the same time. The bars of one
+/// day arrive one symbol after the other, and only after the last one is every price of that day in.
+pub(crate) fn push_value(curve: &mut Vec<(i64, Decimal)>, ts_ns: i64, value: Decimal) {
+    match curve.last_mut() {
+        Some(last) if last.0 == ts_ns => last.1 = value,
+        _ => curve.push((ts_ns, value)),
+    }
+}
+
 /// Run a deterministic event-driven historical replay over `events`.
 ///
 /// Orders are accepted, checked, matched and booked by [`SimBroker`], and each event goes through
@@ -160,7 +169,7 @@ pub fn run_replay(
         };
         step(strategy, &mut broker, &event, &clock, &mut seq)?;
         let equity = broker.ledger.equity(currency, &broker.last_prices)?;
-        equity_curve.push((env.ts_ns, equity));
+        push_value(&mut equity_curve, env.ts_ns, equity);
     }
 
     let open_orders = broker.open_orders();
@@ -229,13 +238,11 @@ pub fn run_replay(
     })
 }
 
-/// One return per timestamp, starting from `initial_cash`. The equity curve has a point per event,
-/// so a multi-symbol replay repeats timestamps; only the last equity at each one counts.
+/// One return per point of the equity curve, starting from `initial_cash`.
 fn period_returns(initial_cash: Decimal, equity_curve: &[(i64, Decimal)]) -> Vec<f64> {
     let mut prev = initial_cash;
     equity_curve
-        .chunk_by(|a, b| a.0 == b.0)
-        .filter_map(<[_]>::last)
+        .iter()
         .map(|&(_, equity)| {
             let r = (prev > Decimal::ZERO)
                 .then(|| equity.checked_sub(prev)?.checked_div(prev)?.to_f64())

@@ -7,7 +7,7 @@ use std::path::Path;
 use stockwise_bus::EventEnvelope;
 use stockwise_engine::{
     CostModel, FillTiming, PaperBackplane, PaperBroker, ReplayConfig, ReplayResult, SizeRule,
-    SizedStrategy, Strategy, StrategyContext, TomlStrategySpec, period_count,
+    SizedStrategy, Strategy, StrategyContext, TomlStrategySpec, benchmark::assess, period_count,
     resolve_strategy_spec, run_replay, run_walk_forward, session::Broker, split_warmup,
 };
 use stockwise_types::{
@@ -411,4 +411,29 @@ fn every_walk_forward_fold_starts_ready_and_on_a_new_day() {
         assert_eq!(fold.out_of_sample.fills.len(), 3);
         assert_eq!(fold.in_sample.fills.len(), 3);
     }
+}
+
+#[test]
+fn opposite_moves_on_one_day_are_no_drawdown() {
+    let events = in_order(
+        [
+            bars("NSE:A", &[(100, 100), (100, 100), (100, 50)]),
+            bars("NSE:B", &[(100, 100), (100, 100), (100, 150)]),
+        ]
+        .concat(),
+    );
+    let mut both = Script(vec![
+        (0, "NSE:A", Side::Buy, 200, TimeInForce::Ioc),
+        (0, "NSE:B", Side::Buy, 200, TimeInForce::Ioc),
+    ]);
+    let cfg = config(CostModel::none());
+    let r = run_replay(&mut both, &events, &cfg).unwrap();
+    assert_eq!(r.fills.len(), 2);
+    assert_eq!(r.equity_curve.len(), 3);
+    assert_eq!(r.max_drawdown_pct, 0.0);
+    let held = assess(&r, &events, &cfg, Err("none".into()), 0)
+        .unwrap()
+        .buy_and_hold;
+    assert_eq!(held.equity_curve.len(), 3);
+    assert_eq!(held.max_drawdown_pct, 0.0);
 }

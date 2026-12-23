@@ -176,8 +176,6 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **The daily loss limit starts again at midnight UTC**, not when the exchange opens. It counts only
   [today's loss](methodology.md#todays-loss), dividends included. Paper trading counts the loss since
   purchase where it does not know a day's starting price, so it can refuse an order that a backtest fills.
-- **The largest fall can be too large with several symbols**, because it is measured after each
-  symbol's bar and not once a day.
 - **Some Yahoo bars for Indian shares are on days without trading**, and orders can fill on them.
 - **Without `--from`, the period depends on what is already saved.** Give the dates to repeat a test.
 - **A split while you hold a paper position is not handled.**
