@@ -33,6 +33,16 @@ Credentials are read from stdin, never from the command line, and stored in your
 For the Indian brokers it reads your real account. Daily tokens expire; StockWise does not renew
 them.
 
+`venue status` shows whether a saved Zerodha, Angel One, Upstox, Dhan or Fyers login is active, about
+to expire, expired or unknown. It reads what you saved and does not ask the broker, which can end a
+session earlier.
+
+## Which share an order names
+
+Angel One, Dhan and Upstox orders must say which exchange: `SBIN.NS` or `SBIN.BO`. The connector looks
+up the broker's own id in the list that broker publishes each day and keeps that list for the day.
+Without the day's list and one exact match it sends no order.
+
 ## Help verify a broker
 
 Run `stockwise venue test <venue>` with your own account and

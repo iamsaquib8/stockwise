@@ -19,7 +19,7 @@ in any release, and the changelog will say so.
 | `paper.db` (paper ledger) | A newer StockWise opens a ledger written since 1.0, converting it if needed | The tables inside. Use `order` commands, not SQL |
 | TOML strategy files | A file that works keeps loading and means the same | New optional settings. An older StockWise refuses a file that uses them |
 | `stockwise.toml` | Same as strategy files | Same as strategy files |
-| MCP (`stockwise mcp`) | Tool and resource names, their arguments, and existing result fields | New tools, resources, arguments and fields; descriptions and error text; the bundled agent skill |
+| MCP (`stockwise mcp`) | Tool and resource names, their arguments, and existing result fields | New tools, resources, arguments and fields; descriptions and error text; the bundled agent skills |
 
 Keys in `--json` output use `snake_case`. The exception is the event name of an
 order event: `Accepted`, `Filled`, `Cancelled` or `Rejected`.
