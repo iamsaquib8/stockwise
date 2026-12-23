@@ -187,7 +187,7 @@ fn an_old_ledger_migrates_and_its_orders_fill_only_on_later_prices() {
     drop(old);
 
     let mut paper = db.open();
-    assert_eq!(user_version(&db.path()), 2);
+    assert_eq!(user_version(&db.path()), 3);
     // In the order they were placed. An unfilled Ioc order should never have been left open.
     assert_eq!(open_ids(&paper), ["z-first", "a-second"]);
     let orders = paper.open_orders().unwrap();
@@ -239,7 +239,7 @@ fn a_ledger_from_a_newer_version_is_refused_and_left_alone() {
     let db = TempDb::new("newer");
     drop(db.open());
     let raw = Connection::open(db.path()).unwrap();
-    raw.execute_batch("PRAGMA user_version = 3; DROP TABLE cash;")
+    raw.execute_batch("PRAGMA user_version = 4; DROP TABLE cash;")
         .unwrap();
     let Err(err) = PaperBackplane::open(&db.path()) else {
         panic!("a newer ledger was opened");
@@ -247,8 +247,8 @@ fn a_ledger_from_a_newer_version_is_refused_and_left_alone() {
     assert!(matches!(
         err,
         EngineError::NewerPaperLedger {
-            found: 3,
-            supported: 2
+            found: 4,
+            supported: 3
         }
     ));
     assert!(err.to_string().contains("update stockwise"), "{err}");
@@ -273,7 +273,7 @@ fn processes_opening_an_old_ledger_together_migrate_it_once() {
             s.spawn(|| db.open());
         }
     });
-    assert_eq!(user_version(&db.path()), 2);
+    assert_eq!(user_version(&db.path()), 3);
 }
 
 #[test]
@@ -785,7 +785,7 @@ fn a_waiting_exit_from_format_1_is_checked_when_it_fills() {
         .unwrap();
 
     let mut paper = db.open();
-    assert_eq!(user_version(&db.path()), 2);
+    assert_eq!(user_version(&db.path()), 3);
     let event = tick(aapl, soon(), dec!(120));
     let events = paper
         .on_market(&event, &small, &BTreeMap::new(), event.ts_ns())

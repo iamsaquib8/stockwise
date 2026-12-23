@@ -32,6 +32,8 @@
             fileset = pkgs.lib.fileset.unions [
               ./Cargo.toml
               ./Cargo.lock
+              # A test compares the report's disclaimer with it.
+              ./DISCLAIMER.md
               ./crates
               ./src
             ];

@@ -1504,8 +1504,7 @@ mod tests {
             (&ids[0], dec!(130000.55), dec!(65000)),
             (&ids[1], dec!(143.25), dec!(98765)),
         ] {
-            state.apply_prev_close(id, px(close));
-            state.apply_quote(&Tick {
+            let tick = Tick {
                 instrument: id.clone(),
                 ts_ns: state.now_ns,
                 last: px(last),
@@ -1513,7 +1512,9 @@ mod tests {
                 bid: Some(px(last)),
                 ask: Some(px(last + dec!(1234.5))),
                 session: SessionState::Regular,
-            });
+            };
+            state.apply_prev_close(&tick, Some(px(close)), state.now_ns);
+            state.apply_quote(&tick);
         }
         let level = |price, qty| BookLevel {
             price: px(price),

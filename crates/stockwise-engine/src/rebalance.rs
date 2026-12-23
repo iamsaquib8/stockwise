@@ -11,10 +11,10 @@
 use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
 use crate::rules::{self, RuleText, Screen};
-use crate::sim::utc_day_index;
 use crate::sizing::{CASH_RESERVE_PCT, parse_pct, round_down};
 use crate::strategies::{market_submit, next_order_id};
 use crate::strategy::{Strategy, StrategyContext};
+use crate::today::utc_day_index;
 use crate::toml_strategy::TomlStrategySpec;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;

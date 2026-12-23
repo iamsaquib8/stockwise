@@ -120,6 +120,12 @@ impl Outcome {
             match answer {
                 ExecutionEvent::Accepted { venue_order_id, .. }
                 | ExecutionEvent::Filled(Fill { venue_order_id, .. }) => venue_order_id.clear(),
+                // The coins here have no prices at the weekend, which paper trading remarks on.
+                ExecutionEvent::Rejected { reason, .. } => {
+                    if let Some(at) = reason.find(" (no recent price") {
+                        reason.truncate(at);
+                    }
+                }
                 _ => {}
             }
         }
@@ -135,7 +141,7 @@ impl Outcome {
 fn backtest(strategy: impl Strategy, events: &[MarketEvent]) -> Outcome {
     let cfg = ReplayConfig {
         initial_cash: Money::new(dec!(100000), Currency::USD),
-        cost_model: CostModel::for_instrument(&inst(BTC)),
+        cost_model: CostModel::for_instrument(events[0].instrument()),
         risk_limits: limits(),
         allow_short: false,
         fill_timing: FillTiming::NextOpen,
@@ -405,4 +411,66 @@ fn daily_bars_that_close_the_next_day_trade_the_same_in_backtest_and_paper() {
         .map(|f| (f.client_order_id.as_str(), f.ts_ns / DAY_NS))
         .collect();
     assert_eq!(got, [("buy", 4), ("sell", 5), ("allowed", 7)]);
+}
+
+#[test]
+fn a_long_held_share_and_todays_losses_trade_the_same_in_backtest_and_paper() {
+    // Weekdays from Monday, day 4. The share is bought at 1000, falls to 600, and recovers.
+    let prices = [
+        [1000, 1000],
+        [1000, 1000],
+        [960, 900],
+        [900, 800],
+        [800, 800],
+        [770, 700],
+        [600, 600],
+        [600, 600],
+        [600, 650],
+        [640, 590],
+        [590, 590],
+    ];
+    let days = (4..).filter(|d| d % 7 != 2 && d % 7 != 3);
+    let share = "ALPACA:AAPL";
+    let events: Vec<_> = days
+        .zip(prices)
+        .map(|(day, [open, close])| {
+            let (open, close) = (px(Decimal::from(open)), px(Decimal::from(close)));
+            MarketEvent::Bar(Bar {
+                instrument: inst(share),
+                open_ts_ns: day * DAY_NS + DAY_NS * 29 / 48,
+                close_ts_ns: day * DAY_NS + DAY_NS * 29 / 48 + DAY_NS - 1,
+                open,
+                high: open.max(close),
+                low: open.min(close),
+                close,
+                volume: dec!(1000),
+            })
+        })
+        .collect();
+    // One order after each bar from the second on, for the next bar's open. The limit is 500.
+    let script = || Script {
+        seen: 0,
+        orders: (0..prices.len())
+            .map(|n| {
+                let qty = if n == 0 { 10 } else { 1 };
+                (n, order(share, &format!("o{n}"), Buy, qty, Market, Ioc))
+            })
+            .collect(),
+    };
+    let replayed = backtest(script(), &events);
+    assert_eq!(paper(script(), &events), replayed);
+    let refused: Vec<_> = replayed
+        .answers
+        .iter()
+        .filter_map(|a| match a {
+            ExecutionEvent::Rejected {
+                client_order_id, ..
+            } => Some(client_order_id.as_str()),
+            ExecutionEvent::Cancelled { client_order_id } => Some(client_order_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    // Bars 2, 3, 5 and 6 lost 1,000 or more and bar 9 lost 780. Bar 5 opened only 330 down, so o4
+    // filled there. By their cost the shares were over 500 down from bar 2 to the end.
+    assert_eq!(refused, ["o2", "o3", "o5", "o6", "o9"]);
 }
