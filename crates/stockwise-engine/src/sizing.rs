@@ -76,6 +76,16 @@ pub(crate) fn quantity_step(instrument: &InstrumentId) -> Decimal {
     }
 }
 
+/// A price for people: two decimals, or four digits when it is below 1.
+fn readable(price: Decimal) -> Decimal {
+    let rounded = if price < Decimal::ONE {
+        price.round_sf(4).unwrap_or(price)
+    } else {
+        price.round_dp(2)
+    };
+    rounded.normalize()
+}
+
 /// Round down to what can be traded: whole shares, or 8 decimals of a coin.
 pub(crate) fn round_down(instrument: &InstrumentId, qty: Decimal) -> Decimal {
     qty.trunc_with_scale(if instrument.is_crypto_pair() { 8 } else { 0 })
@@ -180,7 +190,8 @@ impl SizedStrategy {
             return Err((
                 "small",
                 format!(
-                    "the size is too small for {unit} at {price} (equity {} {}, spendable cash {})",
+                    "the size is too small for {unit} at {} (equity {} {}, spendable cash {})",
+                    readable(price),
                     equity.round_dp(2),
                     currency.code(),
                     spendable.max(Decimal::ZERO).round_dp(2)
@@ -468,6 +479,18 @@ mod tests {
             warnings[0].contains("too small for one share at 500"),
             "{warnings:?}"
         );
+    }
+
+    #[test]
+    fn prices_in_warnings_are_rounded() {
+        for (price, shown) in [
+            (dec!(1145.3041992187500), "1145.3"),
+            (dec!(99.996), "100"),
+            (dec!(500), "500"),
+            (dec!(0.0000123456), "0.00001235"),
+        ] {
+            assert_eq!(readable(price).to_string(), shown);
+        }
     }
 
     #[test]
