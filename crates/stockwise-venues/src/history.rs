@@ -195,6 +195,53 @@ fn rescaled(saved: &BTreeMap<i64, Decimal>, kind: SegmentKind, fetched: &[Bar]) 
     differing >= compared.min(2) && differing > 0
 }
 
+/// Whether saved minute bars are in the units of the venue's `daily` bars. Minutes too old to
+/// download again can only be checked this way. A close must be within its day's range, with
+/// some room for the auction; one odd day is a venue correction. Minutes without a daily bar
+/// prove nothing, so when no day can be compared the answer is no.
+fn minutes_fit(minutes: &[&Bar], daily: &[Bar]) -> bool {
+    let mut days: BTreeMap<i64, bool> = BTreeMap::new();
+    for minute in minutes {
+        let next = daily.partition_point(|d| d.open_ts_ns <= minute.open_ts_ns);
+        let Some(day) = next.checked_sub(1).map(|i| &daily[i]) else {
+            continue;
+        };
+        if minute.open_ts_ns - day.open_ts_ns >= DAY_NS {
+            continue;
+        }
+        let close = minute.close.as_decimal();
+        // The last minute of the day decides.
+        days.insert(
+            day.open_ts_ns,
+            close >= day.low.as_decimal() * dec!(0.99)
+                && close <= day.high.as_decimal() * dec!(1.01),
+        );
+    }
+    let differing = days.values().filter(|fits| !**fits).count();
+    minutes.is_empty() || (!days.is_empty() && differing < days.len().min(2))
+}
+
+/// Dividends of `[from, to]`, older than the venue's minute bars, or `None` when the minute bars
+/// saved there are not known to be in the same units.
+async fn old_dividends(
+    feed: &dyn MarketFeed,
+    id: &InstrumentId,
+    saved: &[Bar],
+    (from, to): (i64, i64),
+    report: &dyn Reporter,
+) -> Result<Option<Vec<Dividend>>> {
+    // Reach back, so that a stretch added after saved minutes is compared with them.
+    let reach = from - overlap_ns(SegmentKind::Bars1d);
+    let (daily, mut dividends) =
+        fetch_page(feed, id, SegmentKind::Bars1d, reach, to, report).await?;
+    dividends.retain(|d| d.ex_ns >= from);
+    let minutes: Vec<&Bar> = saved
+        .iter()
+        .filter(|b| (reach..=to).contains(&b.open_ts_ns))
+        .collect();
+    Ok(minutes_fit(&minutes, &daily).then_some(dividends))
+}
+
 async fn fetch_page(
     feed: &dyn MarketFeed,
     id: &InstrumentId,
@@ -276,6 +323,16 @@ pub async fn sync(
         };
         while start <= end {
             let stop = page_end(feed, id, kind, start).min(end);
+            if kind == SegmentKind::Bars1m && dividends_known && stop < now_ns() - RECENT_MINUTES_NS
+            {
+                let page = (start, stop);
+                if let Some(paid) = old_dividends(feed, id, &saved_bars, page, report).await? {
+                    vault.replace_dividends(id, kind, page, &paid, page)?;
+                }
+                vault.add_coverage(id, kind, start, stop)?;
+                start = stop + 1;
+                continue;
+            }
             let (bars, dividends) = fetch_page(feed, id, kind, start, stop, report).await?;
             if rescaled(&saved, kind, &bars) {
                 let first = saved_bars.first().map_or(from, |b| b.open_ts_ns);
@@ -386,4 +443,43 @@ pub fn saved_dividends(
         vault.dividends(id, kind, first.open_ts_ns, last.close_ts_ns)?,
         missing(&known, first.open_ts_ns, last.open_ts_ns).is_empty(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stockwise_types::Price;
+
+    fn bar(open_ts_ns: i64, low: Decimal, high: Decimal, close: Decimal) -> Bar {
+        let price = |p| Price::try_new(p).unwrap();
+        Bar {
+            instrument: "KO".parse().unwrap(),
+            open_ts_ns,
+            close_ts_ns: open_ts_ns + 60_000_000_000,
+            open: price(low),
+            high: price(high),
+            low: price(low),
+            close: price(close),
+            volume: dec!(1),
+        }
+    }
+
+    #[test]
+    fn saved_minutes_are_judged_by_the_range_of_their_day() {
+        let day = |d: i64| bar(d * DAY_NS, dec!(98), dec!(102), dec!(100));
+        let minute = |d: i64, close| bar(d * DAY_NS + HOUR_NS, close, close, close);
+        let daily: Vec<Bar> = (0..5).map(day).collect();
+        let fit = |minutes: &[Bar]| minutes_fit(&minutes.iter().collect::<Vec<_>>(), &daily);
+        let all = |close| (0..5).map(|d| minute(d, close)).collect::<Vec<_>>();
+        assert!(fit(&[]));
+        assert!(fit(&all(dec!(102.5))));
+        // A bonus of one share for ten.
+        assert!(!fit(&all(dec!(110))));
+        assert!(!fit(&[minute(0, dec!(400))]));
+        let mut one_odd = all(dec!(100));
+        one_odd[2] = minute(2, dec!(130));
+        assert!(fit(&one_odd));
+        // No daily bar for the only minute.
+        assert!(!fit(&[minute(9, dec!(100))]));
+    }
 }
