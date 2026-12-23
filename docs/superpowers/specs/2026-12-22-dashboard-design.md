@@ -1,7 +1,8 @@
 # Dashboard: design
 
 - **Date:** 22 December 2026
-- **Status:** draft, waiting for the owner's approval. Nothing is built.
+- **Status:** approved by the owner on 23 December 2026. One change since: a new key at each start,
+  so bookmarks do not work (see Privacy and safety).
 - **Decided by the owner:** the web page comes first, the terminal tab after it.
 - **Mockup:** the "Web page" design of the approved mockups. The first version should look like it.
 
@@ -160,9 +161,10 @@ currently overstates.
 The page shows someone's holdings, so it is as private as the files it reads (owner-only today).
 
 - Listens on `127.0.0.1` only. No option changes that.
-- The address contains a long random key, kept in an owner-only file so bookmarks keep working.
-  Without it the server answers 404. This stops other people who use the same computer. Deleting the
-  file makes a new key.
+- The address contains a long random key. Without it the server answers 404. This stops other people
+  who use the same computer. Each start makes a new key. The first plan kept one key so that bookmarks
+  would work; the review showed that a tab left open keeps sending it after StockWise stops, and
+  another user's program could then collect it and read the page later.
 - The browser is started with a small owner-only file that forwards to the address. Programs running
   on the computer can see how other programs were started, and the key must not appear there.
 - Requests must name `127.0.0.1` or `localhost` with the right port, which stops a website that

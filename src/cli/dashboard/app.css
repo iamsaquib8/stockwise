@@ -12,6 +12,7 @@ i{font-style:normal}
 .quiet{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 #stopped{padding:12px 28px;background:var(--alert);color:var(--page);font-weight:600}
 .old #content{opacity:.5}
+a{color:inherit}
 summary{cursor:pointer;list-style:none}
 summary::-webkit-details-marker{display:none}
 summary:hover b,summary:hover strong{text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:4px}

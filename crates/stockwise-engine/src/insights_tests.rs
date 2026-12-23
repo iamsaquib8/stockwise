@@ -13,7 +13,8 @@ fn share(
         symbol: symbol.into(),
         currency: Some(currency),
         qty,
-        cost: prev,
+        cost: Some(prev),
+        coin: false,
         price: Ok(PriceFact {
             last,
             prev: Some(prev),
@@ -56,7 +57,7 @@ fn on(mut fact: HoldingFact, day: &str) -> HoldingFact {
 
 #[test]
 fn the_headline_names_the_change_and_its_cause() {
-    let c = changes(&four(), Currency::INR, &dollars());
+    let c = changes(&four(), Currency::INR, &dollars(), None);
     assert_eq!(
         c.headline,
         "Down ₹5,096 today. NVDA took off ₹5,683; everything else added ₹587."
@@ -69,13 +70,13 @@ fn the_headline_names_the_change_and_its_cause() {
     assert_eq!(order, ["NVDA", "TCS.NS", "AAPL", "RELIANCE.NS"]);
     assert_eq!(
         c.groups[0].bars[0].why,
-        "10 shares × −$6.13 = −$61.25, or −₹5,683 at ₹92.78 to the dollar. −4.33% since the previous close."
+        "10 shares × −$6.13 = −$61.25, or −₹5,683 at ₹92.78 to the dollar. −4.33% since the previous close. The price is 2s old."
     );
 }
 
 #[test]
 fn the_bars_add_up_to_the_total() {
-    let c = changes(&four(), Currency::INR, &dollars());
+    let c = changes(&four(), Currency::INR, &dollars(), None);
     let bars: Decimal = c.groups[0].bars.iter().filter_map(|b| b.amount).sum();
     // 336 rupees, and -58.55 dollars at 92.78.
     assert_eq!(bars, dec!(336) + dec!(-58.55) * dec!(92.78));
@@ -83,7 +84,7 @@ fn the_bars_add_up_to_the_total() {
 
 #[test]
 fn two_currencies_without_a_rate_get_two_sentences() {
-    let c = changes(&four(), Currency::INR, &[]);
+    let c = changes(&four(), Currency::INR, &[], None);
     assert_eq!(
         c.headline,
         "US shares are down $58.55 today. Indian shares are up ₹336."
@@ -107,7 +108,7 @@ fn dollars_as_the_base_read_the_same_rate() {
         rate: Decimal::ONE / dec!(92.78),
         age_secs: HOUR,
     }];
-    let c = changes(&four(), Currency::USD, &rupees);
+    let c = changes(&four(), Currency::USD, &rupees, None);
     assert!(
         c.headline
             .starts_with("Down $54.93 today. NVDA took off $61.25;"),
@@ -133,6 +134,7 @@ fn the_lead_explains_the_direction_even_if_another_move_is_larger() {
         ],
         Currency::USD,
         &[],
+        None,
     );
     assert_eq!(
         c.headline,
@@ -142,21 +144,21 @@ fn the_lead_explains_the_direction_even_if_another_move_is_larger() {
 
 #[test]
 fn one_holding_has_no_everything_else() {
-    let c = changes(&four()[2..3], Currency::INR, &dollars());
+    let c = changes(&four()[2..3], Currency::INR, &dollars(), None);
     assert_eq!(c.headline, "Down ₹5,683 today, all from NVDA.");
 }
 
 #[test]
 fn no_change_says_so() {
     let flat = share("KO", Currency::USD, dec!(5), dec!(70), dec!(70));
-    let c = changes(&[flat], Currency::USD, &[]);
+    let c = changes(&[flat], Currency::USD, &[], None);
     assert_eq!(c.headline, "No change today.");
 }
 
 #[test]
 fn prices_from_an_earlier_day_name_it() {
     let friday: Vec<_> = four().into_iter().map(|f| on(f, "on Friday")).collect();
-    let c = changes(&friday, Currency::INR, &dollars());
+    let c = changes(&friday, Currency::INR, &dollars(), None);
     assert!(
         c.headline.starts_with("Down ₹5,096 on Friday. NVDA"),
         "{}",
@@ -165,21 +167,21 @@ fn prices_from_an_earlier_day_name_it() {
     assert!(
         c.groups[0].bars[0]
             .why
-            .ends_with("since the previous close, on Friday.")
+            .contains("since the previous close, on Friday.")
     );
 
     // Morning in India: Indian prices are today's, US prices last night's.
     let mut mixed = four();
     let us = mixed.split_off(2);
     mixed.extend(us.into_iter().map(|f| on(f, "on Monday")));
-    let c = changes(&mixed, Currency::INR, &dollars());
+    let c = changes(&mixed, Currency::INR, &dollars(), None);
     assert!(
         c.headline
             .starts_with("Down ₹5,096 in the latest sessions."),
         "{}",
         c.headline
     );
-    let apart = changes(&mixed, Currency::INR, &[]);
+    let apart = changes(&mixed, Currency::INR, &[], None);
     assert_eq!(
         apart.headline,
         "US shares fell $58.55 on Monday. Indian shares are up ₹336 today."
@@ -190,7 +192,7 @@ fn prices_from_an_earlier_day_name_it() {
 fn a_holding_without_a_price_is_named_and_not_counted() {
     let mut facts = four();
     facts[2].price = Err(Unpriced::Silent { secs: 26 * 60 });
-    let c = changes(&facts, Currency::INR, &dollars());
+    let c = changes(&facts, Currency::INR, &dollars(), None);
     assert!(c.headline.starts_with("Up ₹587 today."), "{}", c.headline);
     assert!(c.detail.contains("without NVDA."), "{}", c.detail);
     let last = c.groups[0].bars.last().unwrap();
@@ -205,7 +207,7 @@ fn a_holding_without_a_price_is_named_and_not_counted() {
 fn a_holding_without_a_previous_close_counts_in_the_value_only() {
     let mut facts = four();
     facts[1].price.as_mut().unwrap().prev = None;
-    let c = changes(&facts, Currency::INR, &dollars());
+    let c = changes(&facts, Currency::INR, &dollars(), None);
     assert!(c.detail.contains("to ₹7,75,931."), "{}", c.detail);
     assert!(
         c.detail
@@ -219,7 +221,7 @@ fn a_holding_without_a_previous_close_counts_in_the_value_only() {
 fn without_any_price_there_is_no_total() {
     let mut facts = four()[..1].to_vec();
     facts[0].price = Err(Unpriced::NoPrice);
-    let c = changes(&facts, Currency::INR, &[]);
+    let c = changes(&facts, Currency::INR, &[], None);
     assert_eq!(c.headline, "No prices yet.");
     assert_eq!(c.detail, "Left out: RELIANCE.NS.");
     assert_eq!(c.groups[0].bars.len(), 1);
@@ -234,11 +236,12 @@ fn a_coin_says_24_hours() {
         dec!(45000),
         dec!(44000),
     );
+    coin.coin = true;
     coin.price.as_mut().unwrap().over_24h = true;
-    let c = changes(&[coin], Currency::USD, &[]);
+    let c = changes(&[coin], Currency::USD, &[], None);
     assert_eq!(
         c.groups[0].bars[0].why,
-        "0.5 units × +$1,000.00 = +$500.00. +2.27% over 24 hours."
+        "0.5 units × +$1,000.00 = +$500.00. +2.27% over 24 hours. The price is 2s old."
     );
 }
 
@@ -291,10 +294,11 @@ fn limit_facts(paper: &PaperFact) -> Vec<String> {
 #[test]
 fn an_ordinary_day_has_three_things_to_look_at() {
     let mut facts = four();
-    facts[1].cost = dec!(3900);
+    facts[1].cost = Some(dec!(3900));
     facts[2].index = Some(IndexMove {
         name: "S&P 500".into(),
         pct: dec!(-0.57),
+        day: Day::Today,
     });
     let found = attention(&facts, Currency::INR, &dollars(), &[], None);
     assert_eq!(
@@ -355,7 +359,7 @@ fn a_move_shows_from_three_percent_either_way() {
 fn a_loss_on_cost_shows_from_twenty_percent() {
     let held = |cost: Decimal| {
         let mut fact = usd("A", dec!(1), dec!(80), dec!(80));
-        fact.cost = cost;
+        fact.cost = Some(cost);
         look(&[fact])
     };
     assert_eq!(
@@ -459,7 +463,7 @@ fn offline_is_said_once_and_not_for_each_holding() {
         Trouble::Offline { since_secs: 10_000 },
         Trouble::NoRate {
             currency: Currency::USD,
-            age_secs: Some(4 * 86_400),
+            why: RateGap::Old { secs: 4 * 86_400 },
         },
     ];
     let found = attention(&facts, Currency::INR, &[], &troubles, None);
@@ -477,7 +481,7 @@ fn offline_is_said_once_and_not_for_each_holding() {
 fn no_sentence_tells_anyone_to_trade() {
     let mut facts = four();
     facts[0].price = Err(Unpriced::NotFound);
-    facts[1].cost = dec!(3900);
+    facts[1].cost = Some(dec!(3900));
     let near = PaperFact {
         lost_today: Some(dec!(9000)),
         largest: Some(("NVDA".into(), dec!(24))),
@@ -486,7 +490,7 @@ fn no_sentence_tells_anyone_to_trade() {
     };
     let found = attention(&facts, Currency::INR, &dollars(), &[], Some(&near));
     assert!(found.len() >= 6, "{found:?}");
-    let c = changes(&facts, Currency::INR, &dollars());
+    let c = changes(&facts, Currency::INR, &dollars(), None);
     let mut text = c.headline + " " + &c.detail;
     for i in &found {
         text += &format!(" {} {} {}", i.fact, i.compare, i.detail);
@@ -515,7 +519,9 @@ pub(crate) fn tested() -> TestFact {
         falls_pct: Some((27.19, 33.42)),
         pbo: Some(0.9),
         no_trades: None,
+        note: None,
         command: String::new(),
+        larger: String::new(),
         curves: Vec::new(),
     }
 }
@@ -585,4 +591,172 @@ fn a_test_without_trades_gives_the_reason() {
         "Nothing to compare: sma-cross on AAPL made no trades."
     );
     assert_eq!(v.compare, "The rule never fired.");
+}
+
+#[test]
+fn an_unknown_change_is_not_called_no_change() {
+    let mut fact = on(four().remove(1), "on Friday");
+    fact.price.as_mut().unwrap().prev = None;
+    let c = changes(std::slice::from_ref(&fact), Currency::INR, &[], None);
+    assert_eq!(c.headline, "The change is not known.");
+    assert!(c.detail.starts_with("₹50,660."), "{}", c.detail);
+    let apart = changes(&[fact, four().remove(2)], Currency::INR, &[], None);
+    assert_eq!(
+        apart.headline,
+        "US shares are down $61.25 today. Indian shares: the change is not known."
+    );
+}
+
+#[test]
+fn a_short_position_is_worth_less_than_nothing() {
+    // Short 10 at 250, up from 240: a loss of 100 on something worth minus 2,500.
+    let short = usd("TSLA", dec!(-10), dec!(250), dec!(240));
+    let c = changes(std::slice::from_ref(&short), Currency::USD, &[], None);
+    assert_eq!(c.headline, "Down $100.00 today, all from TSLA.");
+    assert_eq!(c.detail, "−$2,500.");
+    let mixed = [four().remove(1), short];
+    let c = changes(&mixed, Currency::INR, &dollars(), None);
+    assert!(
+        c.detail.contains("−$2,500 of it is in US shares"),
+        "{}",
+        c.detail
+    );
+}
+
+#[test]
+fn old_prices_name_their_time() {
+    let c = changes(&four(), Currency::INR, &dollars(), Some("18:42"));
+    assert!(
+        c.headline
+            .ends_with("everything else added ₹587. As of 18:42.")
+    );
+}
+
+#[test]
+fn coins_are_not_called_shares() {
+    let mut coin = usd("BTC-USD", dec!(1), dec!(45500), dec!(45000));
+    coin.coin = true;
+    let c = changes(std::slice::from_ref(&coin), Currency::INR, &dollars(), None);
+    assert!(
+        c.detail.contains("$45,500 of it is in USD,"),
+        "{}",
+        c.detail
+    );
+    let c = changes(&[coin.clone(), four().remove(1)], Currency::INR, &[], None);
+    assert!(
+        c.headline
+            .starts_with("Holdings in USD are up $500.00 today."),
+        "{}",
+        c.headline
+    );
+    coin.price = Err(Unpriced::NoPrice);
+    assert_eq!(
+        look(&[coin])[0].compare,
+        "1 units are left out of the total."
+    );
+}
+
+#[test]
+fn small_prices_keep_enough_digits_to_add_up() {
+    let mut doge = usd("DOGE-USD", dec!(1000), dec!(0.131), dec!(0.127));
+    doge.coin = true;
+    let c = changes(std::slice::from_ref(&doge), Currency::USD, &[], None);
+    assert!(
+        c.groups[0].bars[0]
+            .why
+            .starts_with("1,000 units × +$0.0040 = +$4.00."),
+        "{}",
+        c.groups[0].bars[0].why
+    );
+    assert!(
+        look(&[doge])[0]
+            .detail
+            .starts_with("$0.1310 against $0.1270 ")
+    );
+}
+
+#[test]
+fn a_share_of_the_whole_needs_every_price() {
+    let mut facts = vec![
+        usd("A", dec!(1000), dec!(100), dec!(100)),
+        usd("B", dec!(1), dec!(100), dec!(100)),
+        usd("C", dec!(1), dec!(50), dec!(50)),
+    ];
+    assert_eq!(look(&facts)[0].id, "large A");
+    facts[0].price = Err(Unpriced::NoPrice);
+    let ids: Vec<String> = look(&facts).into_iter().map(|i| i.id).collect();
+    assert_eq!(ids, ["price A"]);
+}
+
+#[test]
+fn mixed_lots_have_no_price_that_was_paid() {
+    let mut fact = usd("X", dec!(50), dec!(105), dec!(105));
+    fact.cost = None;
+    assert!(look(&[fact]).is_empty());
+}
+
+#[test]
+fn an_index_of_another_day_is_not_compared() {
+    let mut fact = on(usd("X", dec!(1), dec!(95), dec!(100)), "on Friday");
+    fact.index = Some(IndexMove {
+        name: "S&P 500".into(),
+        pct: dec!(1),
+        day: Day::Today,
+    });
+    let found = look(&[fact]);
+    assert_eq!(found[0].fact, "X fell 5.00% on Friday.");
+    assert_eq!(found[0].compare, "");
+}
+
+#[test]
+fn a_missing_rate_gives_its_own_reason() {
+    let said = |why| {
+        let trouble = Trouble::NoRate {
+            currency: Currency::USD,
+            why,
+        };
+        let i = attention(&[], Currency::INR, &[], &[trouble], None).remove(0);
+        (i.compare, i.detail)
+    };
+    assert_eq!(said(RateGap::Never).0, "");
+    let (compare, detail) = said(RateGap::Silent { secs: 600 });
+    assert_eq!(compare, "The price source has not answered for 10m.");
+    assert!(detail.contains("5 minutes") && !detail.contains("3 days"));
+    assert!(said(RateGap::Old { secs: 400_000 }).1.contains("3 days"));
+}
+
+#[test]
+fn a_number_typed_far_too_large_is_left_out_not_a_crash() {
+    for qty in [Decimal::MAX, dec!(100000000000000000000000000)] {
+        let facts = [usd("A", qty, dec!(100), dec!(99)), four().remove(2)];
+        let c = changes(&facts, Currency::INR, &dollars(), None);
+        assert!(c.headline.contains("NVDA"), "{}", c.headline);
+        let bar = c.groups[0].bars.last().unwrap();
+        assert!(bar.why.ends_with("number too large."), "{}", bar.why);
+        let _ = attention(&facts, Currency::INR, &dollars(), &[], None);
+    }
+}
+
+#[test]
+fn lines_about_different_things_have_different_ids() {
+    let mut facts = four();
+    facts[3].cost = Some(dec!(900));
+    let found = attention(&facts, Currency::INR, &dollars(), &[], None);
+    let mut ids: Vec<&str> = found.iter().map(|i| i.id.as_str()).collect();
+    assert!(
+        ids.contains(&"large AAPL") && ids.contains(&"cost AAPL"),
+        "{ids:?}"
+    );
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), found.len());
+}
+
+#[test]
+fn a_comparison_that_is_not_fair_says_why() {
+    let v = judge(&TestFact {
+        note: Some("Buy and hold could not buy BRK.A.".into()),
+        ..tested()
+    });
+    assert!(v.compare.ends_with(" Buy and hold could not buy BRK.A."));
 }

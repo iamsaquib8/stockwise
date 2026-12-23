@@ -13,7 +13,7 @@ use facts::{Sources, View, view, wanted};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use stockwise_types::{InstrumentId, private_fs};
+use stockwise_types::InstrumentId;
 use stockwise_venues::KeylessRouter;
 use tokio::sync::Mutex;
 
@@ -33,7 +33,10 @@ struct App {
     /// Where `backtest` keeps its latest result.
     last_test: PathBuf,
     now: fn() -> i64,
+    /// Never held while the network is asked.
     last: Mutex<Last>,
+    /// Held while the network is asked, so that many tabs ask once.
+    asking: Mutex<()>,
 }
 
 struct Last {
@@ -66,37 +69,56 @@ impl App {
                 rows: Vec::new(),
                 asked_at: None,
             }),
+            asking: Mutex::new(()),
         }
     }
 
-    /// From files alone, so that the first page never waits for the network.
-    async fn at_once(&self) -> View {
-        let mut last = self.last.lock().await;
-        self.reload(&mut last);
-        let loading = last.asked_at.is_none();
-        self.view(&last, loading)
+    /// From what is known already, so that the first page never waits for the network. Prices are
+    /// asked for behind it: the script fetches them next, and without one a reload shows them.
+    async fn at_once(self: Arc<Self>) -> View {
+        let view = {
+            let mut last = self.last.lock().await;
+            self.reload(&mut last);
+            self.view(&last, last.asked_at.is_none())
+        };
+        tokio::spawn(async move { self.refresh().await });
+        view
     }
 
-    /// With current prices. Callers wait for one another, so many tabs ask once.
+    /// With current prices.
     async fn current(&self) -> View {
-        let mut last = self.last.lock().await;
-        self.reload(&mut last);
-        let now = (self.now)();
-        let fresh = last
-            .asked_at
-            .is_some_and(|t| (0..FRESH_SECS).contains(&(now - t)));
-        if !fresh {
-            match (self.fetch)(last.ids.clone(), now).await {
-                Ok(rows) => last.rows = rows,
-                // Nothing answered: the numbers stay, marked as old.
-                Err(_) => last.rows.iter_mut().for_each(|r| r.stale = true),
-            }
-            last.asked_at = Some(now);
-        }
+        self.refresh().await;
+        let last = self.last.lock().await;
         self.view(&last, false)
     }
 
-    /// Read the settings again. New holdings start from the saved prices.
+    async fn refresh(&self) {
+        let _asking = self.asking.lock().await;
+        let now = (self.now)();
+        let ids = {
+            let mut last = self.last.lock().await;
+            self.reload(&mut last);
+            let fresh = |t| (0..FRESH_SECS).contains(&(now - t));
+            if last.asked_at.is_some_and(fresh) {
+                return;
+            }
+            last.ids.clone()
+        };
+        let answer = (self.fetch)(ids.clone(), now).await;
+        let mut last = self.last.lock().await;
+        // The settings changed meanwhile: these prices are for the old holdings.
+        if last.ids != ids {
+            return;
+        }
+        match answer {
+            Ok(rows) => last.rows = rows,
+            // Nothing answered: the numbers stay, marked as old.
+            Err(_) => last.rows.iter_mut().for_each(|r| r.stale = true),
+        }
+        last.asked_at = Some(now);
+    }
+
+    /// Read the settings again. Holdings start from the newest price known for them.
     fn reload(&self, last: &mut Last) {
         match load_config(self.config.as_deref()) {
             Ok(cfg) => {
@@ -107,7 +129,16 @@ impl App {
         }
         let ids = wanted(&last.cfg);
         if ids != last.ids {
-            last.rows = (self.saved)(&ids);
+            let mut known = std::mem::take(&mut last.rows);
+            known.extend((self.saved)(&ids));
+            last.rows = ids
+                .iter()
+                .filter_map(|id| {
+                    let id = id.to_string();
+                    let own = known.iter().filter(|r| r.id == id && r.last.is_some());
+                    own.max_by_key(|r| r.fetched_at).cloned()
+                })
+                .collect();
             last.ids = ids;
             last.asked_at = None;
         }
@@ -141,22 +172,28 @@ pub(super) async fn run(
         OutputFormat::Csv => bail_invalid!("`dashboard` has no CSV output; use `--json`"),
         OutputFormat::Human => {}
     }
-    let folder = paper::db_path();
-    let folder = folder.parent().unwrap_or(Path::new("."));
-    private_fs::create_dir_all(folder)
-        .with_context(|| format!("failed to create {}", folder.display()))?;
-    let key = server::load_key(&folder.join("dashboard.key"))?;
     let listener = server::listen(port).await?;
+    // `--port 0` lets the system choose.
+    let port = listener.local_addr()?.port();
+    let key = server::new_key()?;
     let url = format!("http://127.0.0.1:{port}/k/{key}/");
     println!("Dashboard: {url}");
     println!("It only reads, and only this computer can open it. Press Ctrl+C to stop.");
+    let door = paper::db_path().with_file_name(format!("dashboard-open-{port}.html"));
     if open {
-        let door = folder.join("dashboard-open.html");
-        if let Err(err) = server::open_browser(&door, &url) {
-            eprintln!("warning: could not open the browser ({err}). Open the address above.");
+        match server::open_browser(&door, &url) {
+            Ok(()) if cfg!(target_os = "linux") => {
+                println!("If the browser shows an error, open the address above.");
+            }
+            Ok(()) => {}
+            Err(err) => {
+                eprintln!("warning: could not open the browser ({err:#}). Open the address above.");
+            }
         }
     }
-    server::serve(listener, Arc::new(app), key, port).await
+    let served = server::serve(listener, Arc::new(app), key, port).await;
+    let _ = std::fs::remove_file(&door);
+    served
 }
 
 #[cfg(test)]

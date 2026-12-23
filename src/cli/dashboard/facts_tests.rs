@@ -87,6 +87,7 @@ fn an_ordinary_evening() {
     );
     assert_eq!(v.attention[2].compare, "The S&P 500 is down 0.57%.");
     assert_eq!(v.attention[1].age, "6h old");
+    assert!(!v.changes.headline.contains("As of"));
     let moving: Vec<_> = v.markets.iter().map(|m| (m.name, m.moving)).collect();
     assert_eq!(moving, [("NSE", false), ("New York", true)]);
     assert!(
@@ -165,17 +166,17 @@ fn offline_keeps_the_last_numbers_and_says_when() {
         rows: &rows,
         test: None,
         loading: false,
-        now: NOW + 3 * 3_600,
+        now: NOW + 2 * 3_600,
     });
     assert_eq!(v.state, State::Offline);
+    assert!(v.changes.headline.starts_with("Down ₹5,096 today."));
     assert!(
-        v.changes.headline.starts_with("Down ₹5,096 at "),
+        v.changes.headline.contains(" As of "),
         "{}",
         v.changes.headline
     );
-    assert!(!v.changes.headline.contains("today"));
     assert_eq!(facts_of(&v)[0], "StockWise cannot reach its price source.");
-    assert_eq!(v.attention[0].compare, "Prices are 3h old.");
+    assert_eq!(v.attention[0].compare, "The last answer came 2h ago.");
 }
 
 #[test]
@@ -343,7 +344,8 @@ fn a_command_to_copy_cannot_run_what_a_symbol_says() {
         symbol: "A$(id)`id`'".into(),
         currency: Some(Currency::USD),
         qty: dec!(1),
-        cost: dec!(1),
+        cost: Some(dec!(1)),
+        coin: false,
         price: Err(Unpriced::NoPrice),
         index: None,
     };
@@ -379,7 +381,9 @@ fn the_last_test_decides_the_next_step() {
         falls_pct: None,
         pbo: None,
         no_trades: None,
-        command: "stockwise backtest sma-cross --symbols AAPL".into(),
+        note: None,
+        command: "again".into(),
+        larger: "larger".into(),
         curves: Vec::new(),
     };
     let steps = |fact: TestFact| {
@@ -400,22 +404,126 @@ fn the_last_test_decides_the_next_step() {
     assert!(
         small
             .iter()
-            .any(|(title, copy)| title.contains("larger size")
-                && copy == "stockwise backtest sma-cross --symbols AAPL --size 25% --cpcv")
+            .any(|(title, copy)| title.contains("larger size") && copy == "larger")
     );
     let unchecked = steps(TestFact {
         invested_pct: 50.0,
         ..fact.clone()
     });
-    assert!(
-        unchecked
-            .iter()
-            .any(|(_, copy)| copy == "stockwise backtest sma-cross --symbols AAPL --cpcv")
-    );
+    assert!(unchecked.iter().any(|(_, copy)| copy == "again"));
     let done = steps(TestFact {
         invested_pct: 50.0,
         pbo: Some(0.2),
         ..fact
     });
-    assert!(done.iter().all(|(_, copy)| !copy.contains("backtest")));
+    assert!(
+        done.iter()
+            .all(|(_, copy)| copy != "again" && copy != "larger")
+    );
+}
+
+#[test]
+fn prices_saved_hours_ago_say_so_before_new_ones_arrive() {
+    let cfg = config();
+    let saved = rows();
+    let first_page = |now| {
+        view(&Sources {
+            cfg: &cfg,
+            config_error: None,
+            rows: &saved,
+            test: None,
+            loading: true,
+            now,
+        })
+    };
+    let v = first_page(NOW + 3 * 3_600);
+    assert_eq!(v.state, State::Ready);
+    assert!(
+        v.changes.headline.contains(" As of "),
+        "{}",
+        v.changes.headline
+    );
+    assert_eq!(v.changes.groups.len(), 1, "the rate was current then");
+    assert!(
+        v.attention.iter().all(|i| i.kind == insights::Kind::Look),
+        "{:?}",
+        v.attention
+    );
+    assert!(!first_page(NOW).changes.headline.contains("As of"));
+}
+
+#[test]
+fn offline_over_a_weekend_keeps_the_real_day() {
+    let sunday = NOW + 5 * 86_400;
+    let mut rows = rows();
+    for row in &mut rows {
+        row.stale = true;
+        row.fetched_at = sunday - 300;
+    }
+    rows[4].ts_ns = Some((sunday - 86_400) * NS_PER_SEC);
+    let v = view(&Sources {
+        cfg: &config(),
+        config_error: None,
+        rows: &rows,
+        test: None,
+        loading: false,
+        now: sunday,
+    });
+    assert!(
+        v.changes.headline.starts_with("Down ₹5,096 on Tuesday."),
+        "{}",
+        v.changes.headline
+    );
+    let nvda = v.attention.iter().find(|i| i.id == "moved NVDA").unwrap();
+    assert_eq!(nvda.fact, "NVDA fell 4.33% on Tuesday.");
+}
+
+#[test]
+fn an_exchange_in_the_symbol_stays_in_labels_and_commands() {
+    let cfg = WorkspaceConfig::load_from_str(
+        "[[lots]]\nsymbol = \"NSE:INFY\"\nqty = \"1\"\nunit_cost = \"1500\"\n",
+    )
+    .unwrap();
+    let v = see(&cfg, &[row("NSE:INFY", dec!(1450), dec!(1500), NOW)]);
+    assert_eq!(v.changes.groups[0].bars[0].symbol, "NSE:INFY");
+    assert!(
+        v.next[0].copy.contains("'NSE:INFY < 1380'"),
+        "{}",
+        v.next[0].copy
+    );
+}
+
+#[test]
+fn another_fall_is_only_said_after_a_fall() {
+    let mut rows = rows();
+    for row in &mut rows[..4] {
+        row.last = row.prev.map(|p| p * dec!(1.01));
+    }
+    let v = see(&config(), &rows);
+    assert!(v.next[0].title.ends_with("falls 5%"), "{}", v.next[0].title);
+}
+
+#[test]
+fn a_rate_never_seen_does_not_borrow_the_age_of_another() {
+    let mut rows = rows();
+    rows.remove(4);
+    let v = see(&config(), &rows);
+    let rate = v.attention.iter().find(|i| i.id == "rate USD").unwrap();
+    assert_eq!(rate.compare, "");
+}
+
+#[test]
+fn lots_bought_and_sold_have_no_average_price() {
+    let cost = |lots: &str| {
+        let cfg = WorkspaceConfig::load_from_str(lots).unwrap();
+        average_cost(&portfolio::declared_positions(&cfg)[0])
+    };
+    let lot = |qty: &str, cost: &str| {
+        format!("[[lots]]\nsymbol = \"X\"\nqty = \"{qty}\"\nunit_cost = \"{cost}\"\n")
+    };
+    assert_eq!(
+        cost(&(lot("100", "100") + &lot("100", "200"))),
+        Some(dec!(150))
+    );
+    assert_eq!(cost(&(lot("100", "100") + &lot("-50", "200"))), None);
 }

@@ -1,6 +1,6 @@
 use super::*;
 use facts::tests::{NOW, config, rows};
-use server::{command_line, load_key, open_browser, router};
+use server::{new_key, prepare_browser, router};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -91,11 +91,6 @@ async fn the_page_and_its_parts_are_served() {
     assert!(
         page.contains("Getting the price of your holding."),
         "{page}"
-    );
-    assert_eq!(
-        server.asked.load(Ordering::SeqCst),
-        0,
-        "the first page waits for nothing"
     );
     let (status, content) = server
         .get("/content", &["Sec-Fetch-Site: same-origin"])
@@ -263,44 +258,104 @@ async fn a_feed_that_stops_leaves_the_last_prices_marked_as_old() {
     let view = app.current().await;
     assert_eq!(view.state, facts::State::Offline);
     assert!(
-        view.changes.headline.starts_with("Up ₹386 at "),
+        view.changes.headline.contains("As of"),
         "{}",
         view.changes.headline
     );
 }
 
 #[test]
-fn the_key_is_random_private_and_kept() {
-    let dir = folder("keyfile");
-    let path = dir.join("dashboard.key");
-    let key = load_key(&path).unwrap();
-    assert_eq!(key.len(), 64);
-    assert_eq!(load_key(&path).unwrap(), key);
-    assert_ne!(load_key(&dir.join("other.key")).unwrap(), key);
-    std::fs::write(&path, "short").unwrap();
-    assert_eq!(
-        load_key(&path).unwrap().len(),
-        64,
-        "a damaged key is replaced"
+fn every_run_has_its_own_key() {
+    let (one, two) = (new_key().unwrap(), new_key().unwrap());
+    assert_eq!(one.len(), 64);
+    assert_ne!(one, two);
+}
+
+#[test]
+fn other_users_cannot_see_the_key_while_the_browser_opens() {
+    let dir = folder("door");
+    let door = dir.join("inner").join("dashboard-open.html");
+    let url = format!("http://127.0.0.1:1/k/{KEY}/");
+    let command = prepare_browser(&door, &url).unwrap();
+    let line = format!("{command:?}");
+    assert!(
+        line.contains("dashboard-open.html") && !line.contains(KEY),
+        "{line}"
     );
+    let html = std::fs::read_to_string(&door).unwrap();
+    assert!(html.contains(&format!("content=\"0;url={url}\"")), "{html}");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        let mode = std::fs::metadata(&door).unwrap().permissions().mode();
         assert_eq!(mode & 0o077, 0, "{mode:o}");
     }
 }
 
-#[test]
-fn the_browser_command_does_not_contain_the_key() {
-    let dir = folder("door");
-    let door = dir.join("dashboard-open.html");
-    let line = command_line(&door);
+#[tokio::test]
+async fn a_reload_without_the_script_brings_prices() {
+    let server = start("noscript").await;
+    assert!(server.get("/", &[]).await.1.contains("Getting the price"));
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        if server.get("/", &[]).await.1.contains("Up ₹386 today") {
+            return;
+        }
+    }
+    panic!("no prices after reloading");
+}
+
+#[tokio::test]
+async fn the_page_does_not_wait_while_prices_are_asked_for() {
+    let slow = app(settings(&folder("slow")), Arc::default());
+    let app = Arc::new(App {
+        fetch: Arc::new(|_, _| {
+            Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                Ok(rows())
+            })
+        }),
+        ..slow
+    });
+    let busy = Arc::clone(&app);
+    tokio::spawn(async move { busy.current().await });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let page = tokio::time::timeout(std::time::Duration::from_millis(500), app.at_once());
+    assert!(page.await.is_ok(), "the page waited for the network");
+}
+
+#[tokio::test]
+async fn a_new_holding_while_offline_keeps_the_known_prices() {
+    let dir = folder("added");
+    let path = settings(&dir);
+    let working = app(path.clone(), Arc::default());
+    let first = Arc::new(AtomicUsize::new(0));
+    let fetch = Arc::clone(&working.fetch);
+    let app = App {
+        fetch: Arc::new(move |ids, now| {
+            if first.fetch_add(1, Ordering::SeqCst) == 0 {
+                fetch(ids, now)
+            } else {
+                Box::pin(async { anyhow::bail!("no network") })
+            }
+        }),
+        ..working
+    };
+    assert!(app.current().await.changes.headline.contains("₹386"));
+    let more = std::fs::read_to_string(&path).unwrap()
+        + "[[lots]]\nsymbol = \"INFY.NS\"\nqty = \"1\"\nunit_cost = \"1\"\n";
+    std::fs::write(&path, more).unwrap();
+    let view = app.current().await;
     assert!(
-        line.contains("dashboard-open.html") && !line.contains("/k/"),
-        "{line}"
+        view.changes.headline.contains("₹386"),
+        "{}",
+        view.changes.headline
     );
-    let _ = open_browser as fn(&Path, &str) -> Result<()>;
+    assert!(
+        view.changes.detail.contains("without INFY.NS"),
+        "{}",
+        view.changes.detail
+    );
 }
 
 #[tokio::test]

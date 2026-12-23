@@ -10,6 +10,8 @@ use std::cmp::Reverse;
 use stockwise_types::{Currency, fmt_age};
 
 const NS_PER_SEC: i64 = 1_000_000_000;
+/// Far above any holding, and far below where sums of converted amounts could overflow.
+const LARGEST: Decimal = dec!(1_000_000_000_000_000);
 
 /// The day a price was made, by the date at its own exchange.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -47,6 +49,7 @@ impl Unpriced {
 pub struct IndexMove {
     pub name: String,
     pub pct: Decimal,
+    pub day: Day,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -66,8 +69,10 @@ pub struct HoldingFact {
     pub symbol: String,
     pub currency: Option<Currency>,
     pub qty: Decimal,
-    /// Average price paid.
-    pub cost: Decimal,
+    /// Average price paid; `None` when bought and sold lots are mixed, which has no such price.
+    pub cost: Option<Decimal>,
+    /// Counted in units, and not a share of anything.
+    pub coin: bool,
     pub price: Result<PriceFact, Unpriced>,
     pub index: Option<IndexMove>,
 }
@@ -114,8 +119,14 @@ struct Counted<'a> {
 }
 
 /// What changed in `holdings`. Currencies are added only when `rates` has every rate needed.
+/// `as_of` is said when the prices are not current, such as `18:42`.
 #[must_use]
-pub fn changes(holdings: &[HoldingFact], base: Currency, rates: &[Rate]) -> Changes {
+pub fn changes(
+    holdings: &[HoldingFact],
+    base: Currency,
+    rates: &[Rate],
+    as_of: Option<&str>,
+) -> Changes {
     let mut counted = Vec::new();
     let mut left_out = Vec::new();
     for fact in holdings {
@@ -164,13 +175,17 @@ pub fn changes(holdings: &[HoldingFact], base: Currency, rates: &[Rate]) -> Chan
         });
         sentences.collect::<Vec<_>>().join(" ")
     };
+    let headline = match as_of {
+        Some(time) if !counted.is_empty() => format!("{headline} As of {time}."),
+        _ => headline,
+    };
     let detail = detail(&groups, together, base, rates, &counted, &left_out);
 
     let shown_day = |g: &Sum| {
         if together {
             format!("What moved the total {}", g.day)
         } else {
-            format!("{}, in {}", market(g.currency), g.currency.code())
+            format!("{}, in {}", g.name(), g.currency.code())
         }
     };
     let mut groups: Vec<Group> = groups
@@ -184,11 +199,7 @@ pub fn changes(holdings: &[HoldingFact], base: Currency, rates: &[Rate]) -> Chan
     let missing = left_out.iter().map(|(fact, why)| Bar {
         symbol: fact.symbol.clone(),
         amount: None,
-        why: format!(
-            "{} are left out of every total: {}.",
-            units(fact.qty, false),
-            why
-        ),
+        why: format!("{} left out of every total: {why}.", are(fact)),
     });
     match groups.last_mut() {
         Some(last) => last.bars.extend(missing),
@@ -210,13 +221,17 @@ fn count(fact: &HoldingFact) -> Result<Counted<'_>, String> {
     let currency = fact
         .currency
         .ok_or_else(|| Unpriced::UnknownCurrency.text())?;
-    let value = price
-        .last
-        .checked_mul(fact.qty)
-        .ok_or_else(|| "number too large".to_string())?;
-    let change = price
-        .prev
-        .and_then(|prev| price.last.checked_sub(prev)?.checked_mul(fact.qty));
+    let worth = |price: Decimal| {
+        let value = price.checked_mul(fact.qty);
+        value
+            .filter(|v| v.abs() <= LARGEST)
+            .ok_or_else(|| "number too large".to_string())
+    };
+    let value = worth(price.last)?;
+    let change = match price.prev {
+        Some(prev) => Some(value - worth(prev)?),
+        None => None,
+    };
     Ok(Counted {
         fact,
         price,
@@ -231,9 +246,11 @@ struct Sum {
     currency: Currency,
     day: String,
     value: Decimal,
-    change: Decimal,
+    /// `None` when no holding has a previous close.
+    change: Option<Decimal>,
     /// Value at the previous close of the holdings in `change`.
     before: Decimal,
+    coins: bool,
     bars: Vec<Bar>,
 }
 
@@ -246,8 +263,9 @@ fn group<'a>(
         currency,
         day: String::new(),
         value: Decimal::ZERO,
-        change: Decimal::ZERO,
+        change: None,
         before: Decimal::ZERO,
+        coins: false,
         bars: Vec::new(),
     };
     let mut days: Vec<&Day> = Vec::new();
@@ -255,9 +273,10 @@ fn group<'a>(
         let rate = rate(c.currency).unwrap_or(Decimal::ONE);
         let value = c.value * rate;
         sum.value += value;
+        sum.coins |= c.fact.coin;
         let amount = c.change.map(|change| change * rate);
         if let Some(amount) = amount {
-            sum.change += amount;
+            sum.change = Some(sum.change.unwrap_or_default() + amount);
             sum.before += value - amount;
             days.push(&c.price.day);
         }
@@ -282,8 +301,20 @@ fn group<'a>(
 }
 
 impl Sum {
+    /// The start of a sentence about these holdings, when there are others beside them.
+    fn name(&self) -> String {
+        match self.currency.code() {
+            "USD" if !self.coins => "US shares".into(),
+            "INR" if !self.coins => "Indian shares".into(),
+            code => format!("Holdings in {code}"),
+        }
+    }
+
     fn headline(&self) -> String {
-        let total = shown(self.change, self.currency);
+        let Some(change) = self.change else {
+            return "The change is not known.".into();
+        };
+        let total = shown(change, self.currency);
         if total.is_zero() {
             return format!("No change {}.", self.day);
         }
@@ -322,7 +353,10 @@ impl Sum {
 
     /// `US shares are down $58.55 today.`, when currencies cannot be added.
     fn sentence(&self, day: &str) -> String {
-        let total = shown(self.change, self.currency);
+        let Some(change) = self.change else {
+            return format!("{}: the change is not known.", self.name());
+        };
+        let total = shown(change, self.currency);
         let now = self.day == "today";
         let verb = match (total.is_zero(), total.is_sign_negative(), now) {
             (true, _, true) => "have not changed".to_string(),
@@ -342,7 +376,7 @@ impl Sum {
         } else {
             format!(" {day}")
         };
-        format!("{} {verb}{day}.", market(self.currency))
+        format!("{} {verb}{day}.", self.name())
     }
 }
 
@@ -368,27 +402,33 @@ fn detail(
     }
     if together {
         let sum = &groups[0];
-        let pct = percent(sum.change, sum.before).map(|p| format!("{}, to ", signed_pct(p)));
+        let pct = sum.change.and_then(|change| percent(change, sum.before));
+        let pct = pct.map(|p| format!("{}, to ", signed_pct(p)));
         out.push(format!(
             "{}{}{without}.",
             pct.unwrap_or_default(),
-            money(sum.value, base)
+            total(sum.value, base)
         ));
         for rate in rates.iter().filter(|r| r.from != base) {
-            let own = counted.iter().filter(|c| c.currency == rate.from);
-            let value: Decimal = own.map(|c| c.value).sum();
+            let own = || counted.iter().filter(|c| c.currency == rate.from);
+            let value: Decimal = own().map(|c| c.value).sum();
             if !value.is_zero() {
+                let coins = own().any(|c| c.fact.coin);
                 out.push(format!(
                     "{} of it is in {}, counted at {} (rate {} old).",
-                    money(value, rate.from),
-                    in_market(rate.from),
+                    total(value, rate.from),
+                    match rate.from.code() {
+                        "USD" if !coins => "US shares",
+                        "INR" if !coins => "Indian shares",
+                        code => code,
+                    },
                     rate_text(rate.from, base, rate.rate),
                     age(rate.age_secs)
                 ));
             }
         }
     } else {
-        let values: Vec<String> = groups.iter().map(|g| money(g.value, g.currency)).collect();
+        let values: Vec<String> = groups.iter().map(|g| total(g.value, g.currency)).collect();
         out.push(format!(
             "{}{without}. Not added up, because there is no current exchange rate.",
             values.join(" and ")
@@ -409,18 +449,20 @@ fn detail(
 }
 
 fn why(c: &Counted<'_>, converted: Option<Decimal>, base: Currency, rate: Decimal) -> String {
-    let units = units(c.fact.qty, c.price.over_24h);
+    let units = units(c.fact.qty, c.fact.coin);
+    let last = c.price.last;
+    let made = format!("The price is {}.", old(c.price.age_secs));
     let Some((prev, change)) = c.price.prev.zip(c.change) else {
         return format!(
-            "{units} at {}. There is no previous close to compare with.",
-            price(c.price.last, c.currency)
+            "{units} at {}. There is no previous close to compare with. {made}",
+            price(last, c.currency)
         );
     };
-    let each = c.price.last - prev;
+    let each = last - prev;
     let mut out = format!(
         "{units} × {} = {}",
-        signed(each, &price(each, c.currency)),
-        signed(change, &price(change, c.currency))
+        signed(each, &write(each, c.currency, cents(last))),
+        signed(change, &write(change, c.currency, 2))
     );
     if let Some(converted) = converted {
         out += &format!(
@@ -436,13 +478,13 @@ fn why(c: &Counted<'_>, converted: Option<Decimal>, base: Currency, rate: Decima
         } else {
             "since the previous close"
         };
-        out += &format!(" {} {since}", signed_pct(pct));
-        match &c.price.day {
-            Day::Earlier(day) => out += &format!(", {day}."),
-            Day::Today => out.push('.'),
-        }
+        let day = match &c.price.day {
+            Day::Earlier(day) => format!(", {day}"),
+            Day::Today => String::new(),
+        };
+        out += &format!(" {} {since}{day}.", signed_pct(pct));
     }
-    out
+    format!("{out} {made}")
 }
 
 /// Share of a limit from which it is worth a mention, in percent.
@@ -468,6 +510,8 @@ pub enum Kind {
 /// One thing that needs attention.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Insight {
+    /// The rule and what it is about, the same while the numbers move.
+    pub id: String,
     pub kind: Kind,
     pub fact: String,
     /// What to compare the fact with; can be empty.
@@ -480,15 +524,22 @@ pub struct Insight {
 /// Something wrong that no single holding explains.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum Trouble {
-    Config {
-        message: String,
+    Config { message: String },
+    Offline { since_secs: i64 },
+    NoRate { currency: Currency, why: RateGap },
+}
+
+/// Why an exchange rate cannot be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum RateGap {
+    Never,
+    /// The market made it this long ago, which is too long.
+    Old {
+        secs: i64,
     },
-    Offline {
-        since_secs: i64,
-    },
-    NoRate {
-        currency: Currency,
-        age_secs: Option<i64>,
+    /// The price source stopped answering this long ago.
+    Silent {
+        secs: i64,
     },
 }
 
@@ -530,7 +581,7 @@ pub fn attention(
     // Ahead of any single holding.
     found.extend(troubles.iter().map(|t| (Some(Decimal::MAX), trouble(t))));
     for fact in holdings {
-        let paid = fact.cost.checked_mul(fact.qty);
+        let paid = fact.cost.and_then(|cost| cost.checked_mul(fact.qty));
         let paid = paid.and_then(|paid| in_base(paid, fact.currency));
         match &fact.price {
             Err(Unpriced::Silent { .. } | Unpriced::NoPrice) if offline => {}
@@ -542,10 +593,8 @@ pub fn attention(
                     found.push((change.and_then(|c| in_base(c, fact.currency)), insight));
                 }
                 if let Some(insight) = below_cost(fact, price) {
-                    found.push((
-                        gain(fact.cost).and_then(|g| in_base(g, fact.currency)),
-                        insight,
-                    ));
+                    let loss = fact.cost.and_then(gain);
+                    found.push((loss.and_then(|l| in_base(l, fact.currency)), insight));
                 }
             }
         }
@@ -557,29 +606,48 @@ pub fn attention(
 }
 
 fn trouble(trouble: &Trouble) -> Insight {
-    let (fact, compare, age, detail) = match trouble {
+    let (id, fact, compare, age, detail) = match trouble {
         Trouble::Config { message } => (
+            "config".into(),
             "stockwise.toml cannot be read.".into(),
             "This shows the last version that could.".into(),
             String::new(),
             message.clone(),
         ),
         Trouble::Offline { since_secs } => (
+            "offline".into(),
             "StockWise cannot reach its price source.".into(),
-            format!("Prices are {} old.", age(*since_secs)),
-            old(*since_secs),
+            format!("The last answer came {} ago.", age(*since_secs)),
+            String::new(),
             "Your holdings, paper account and last test are files on this computer, so they still work."
                 .into(),
         ),
-        Trouble::NoRate { currency, age_secs } => (
-            format!("There is no current exchange rate for {}.", currency.code()),
-            age_secs.map_or_else(String::new, |s| format!("The last one is {} old.", age(s))),
-            age_secs.map_or_else(String::new, old),
-            "A rate older than 3 days is not used to add two currencies. Each keeps its own total."
-                .into(),
-        ),
+        Trouble::NoRate { currency, why } => {
+            let code = currency.code();
+            let (compare, age, detail) = match *why {
+                RateGap::Never => (String::new(), String::new(), "The price source gave none."),
+                RateGap::Old { secs } => (
+                    format!("The last one is {}.", old(secs)),
+                    old(secs),
+                    "A rate older than 3 days is not used.",
+                ),
+                RateGap::Silent { secs } => (
+                    format!("The price source has not answered for {}.", age(secs)),
+                    old(secs),
+                    "A rate that is no longer answered is not used after 5 minutes.",
+                ),
+            };
+            (
+                format!("rate {code}"),
+                format!("There is no current exchange rate for {code}."),
+                compare,
+                age,
+                format!("{detail} Each currency keeps its own total."),
+            )
+        }
     };
     Insight {
+        id,
         kind: Kind::Fix,
         fact,
         compare,
@@ -609,9 +677,10 @@ fn unpriced(fact: &HoldingFact, why: Unpriced) -> Insight {
         ),
     };
     Insight {
+        id: format!("price {symbol}"),
         kind: Kind::Fix,
         fact: text,
-        compare: format!("{} are left out of the total.", units(fact.qty, false)),
+        compare: format!("{} left out of the total.", are(fact)),
         age: match why {
             Unpriced::Silent { secs } => old(secs),
             _ => String::new(),
@@ -648,18 +717,18 @@ fn moved(fact: &HoldingFact, price_fact: &PriceFact) -> Option<Insight> {
     } else {
         "at the previous close"
     };
+    // An index that moved on another day explains nothing.
+    let index = fact.index.as_ref().filter(|i| i.day == price_fact.day);
     Some(Insight {
+        id: format!("moved {}", fact.symbol),
         kind: Kind::Look,
         fact: say(&fact.symbol, pct),
-        compare: fact
-            .index
-            .as_ref()
-            .map_or_else(String::new, |i| say(&format!("The {}", i.name), i.pct)),
+        compare: index.map_or_else(String::new, |i| say(&format!("The {}", i.name), i.pct)),
         age: old(price_fact.age_secs),
         detail: format!(
             "{} against {} {since}. StockWise compares prices. It reads no news, so it cannot say what caused the move.",
             price(price_fact.last, currency),
-            price(prev, currency)
+            write(prev, currency, cents(price_fact.last))
         ),
     })
 }
@@ -669,24 +738,26 @@ fn below_cost(fact: &HoldingFact, price_fact: &PriceFact) -> Option<Insight> {
         return None;
     }
     let currency = fact.currency?;
-    let fall = fact.cost.checked_sub(price_fact.last)?;
-    let pct = percent(fall, fact.cost)?;
+    let cost = fact.cost?;
+    let fall = cost.checked_sub(price_fact.last)?;
+    let pct = percent(fall, cost)?;
     if pct < BELOW_COST_PCT {
         return None;
     }
     Some(Insight {
+        id: format!("cost {}", fact.symbol),
         kind: Kind::Look,
         fact: format!("{} is {}% below what you paid.", fact.symbol, round(pct, 0)),
         compare: format!(
             "{} against {}.",
             price(price_fact.last, currency),
-            price(fact.cost, currency)
+            write(cost, currency, cents(price_fact.last))
         ),
         age: old(price_fact.age_secs),
         detail: format!(
             "A loss of {} on {} since you got them, before charges.",
             money(fall.checked_mul(fact.qty)?, currency),
-            units(fact.qty, price_fact.over_24h)
+            units(fact.qty, fact.coin)
         ),
     })
 }
@@ -698,12 +769,13 @@ fn concentrated(
 ) -> Option<(Option<Decimal>, Insight)> {
     let mut values = Vec::new();
     for fact in holdings {
-        let Ok(price) = &fact.price else { continue };
+        // Without one of the prices, or with a short position, there is no share of the whole.
+        let counted = count(fact).ok()?;
         if fact.qty <= Decimal::ZERO {
             return None;
         }
-        let value = price.last.checked_mul(fact.qty)?;
-        values.push((in_base(value, fact.currency)?, fact, price.age_secs));
+        let value = in_base(counted.value, fact.currency)?;
+        values.push((value, fact, counted.price.age_secs));
     }
     values.sort_by_key(|(value, ..)| Reverse(*value));
     let total: Decimal = values.iter().map(|(value, ..)| *value).sum();
@@ -719,6 +791,7 @@ fn concentrated(
         .filter_map(|(v, f, _)| Some(format!("{} {:.1}%", f.symbol, round(share(*v)?, 1))))
         .collect();
     let insight = Insight {
+        id: format!("large {}", fact.symbol),
         kind: Kind::Look,
         fact: format!(
             "{} is {}% of your holdings.",
@@ -743,7 +816,8 @@ fn limits(paper: &PaperFact) -> Vec<Insight> {
     let near = |amount: Decimal, limit: Decimal| {
         percent(amount, limit).is_some_and(|pct| pct >= NEAR_LIMIT_PCT)
     };
-    let limit = |fact: String, compare: String, detail: &str| Insight {
+    let limit = |id: &str, fact: String, compare: String, detail: &str| Insight {
+        id: format!("limit {id}"),
         kind: Kind::Limit,
         fact,
         compare,
@@ -753,6 +827,7 @@ fn limits(paper: &PaperFact) -> Vec<Insight> {
     let mut out = Vec::new();
     if paper.stopped {
         out.push(limit(
+            "stop",
             "The stop switch for paper orders is on.".into(),
             "Orders that add risk are refused.".into(),
             "Orders that only reduce a position still work.",
@@ -762,6 +837,7 @@ fn limits(paper: &PaperFact) -> Vec<Insight> {
     if near(lost, paper.loss_limit) {
         let allowed = money(paper.loss_limit, paper.currency);
         out.push(limit(
+            "loss",
             format!(
                 "The paper account has lost {} today.",
                 money(lost, paper.currency)
@@ -778,6 +854,7 @@ fn limits(paper: &PaperFact) -> Vec<Insight> {
         && near(*pct, paper.weight_limit)
     {
         out.push(limit(
+            "size",
             format!("{symbol} is {:.1}% of the paper account.", round(*pct, 1)),
             format!("The limit is {}%.", paper.weight_limit.normalize()),
             "An order that takes a position over the limit is refused.",
@@ -799,21 +876,11 @@ fn units(qty: Decimal, coin: bool) -> String {
     }
 }
 
-/// The start of a sentence about everything held in `currency`.
-fn market(currency: Currency) -> String {
-    match currency.code() {
-        "USD" => "US shares".into(),
-        "INR" => "Indian shares".into(),
-        code => format!("Holdings in {code}"),
-    }
-}
-
-fn in_market(currency: Currency) -> String {
-    match currency.code() {
-        "USD" => "US shares".into(),
-        "INR" => "Indian shares".into(),
-        code => code.to_string(),
-    }
+/// `10 shares are`, `1 share is`, `0.5 units are`.
+fn are(fact: &HoldingFact) -> String {
+    let units = units(fact.qty, fact.coin);
+    let verb = if units == "1 share" { "is" } else { "are" };
+    format!("{units} {verb}")
 }
 
 /// `₹92.78 to the dollar`, whichever way round it is needed.
@@ -886,9 +953,33 @@ pub fn money(amount: Decimal, currency: Currency) -> String {
     write(amount, currency, digits(amount, currency))
 }
 
-/// A price without its sign, with cents: `₹1,235.00`.
+/// An amount with a minus when it is negative: what a short position is worth.
+fn total(amount: Decimal, currency: Currency) -> String {
+    let text = money(amount, currency);
+    if shown(amount, currency).is_sign_negative() {
+        format!("−{text}")
+    } else {
+        text
+    }
+}
+
+/// A price without its sign: `₹1,235.00`, `$0.1270`.
 fn price(amount: Decimal, currency: Currency) -> String {
-    write(amount, currency, 2)
+    write(amount, currency, cents(amount))
+}
+
+/// Decimals for prices near `price`: two, or enough for four digits when it is under 1.
+fn cents(price: Decimal) -> u32 {
+    let mut left = price.abs();
+    if left >= Decimal::ONE || left.is_zero() {
+        return 2;
+    }
+    let mut digits = 4;
+    while left < dec!(0.1) && digits < 12 {
+        left *= Decimal::TEN;
+        digits += 1;
+    }
+    digits
 }
 
 fn write(amount: Decimal, currency: Currency, digits: u32) -> String {
@@ -952,8 +1043,12 @@ pub struct TestFact {
     pub pbo: Option<f64>,
     /// Why nothing was traded, when nothing was.
     pub no_trades: Option<String>,
-    /// How to run it again.
+    /// Something about the comparison that its numbers do not show.
+    pub note: Option<String>,
+    /// The same test, checked for luck.
     pub command: String,
+    /// The same test with a quarter of the account in each buy.
+    pub larger: String,
     pub curves: Vec<Curve>,
 }
 
@@ -1028,6 +1123,9 @@ pub fn judge(test: &TestFact) -> Verdict {
             own.abs(),
             hold.abs()
         );
+    }
+    if let Some(note) = &test.note {
+        compare += &format!(" {note}");
     }
     let luck = match test.pbo {
         None => "Not checked for luck.".into(),

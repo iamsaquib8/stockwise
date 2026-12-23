@@ -9,6 +9,9 @@ use stockwise_engine::insights::{Bar, Curve, Group, Insight, Kind, money};
 
 /// Lines of the attention list shown before "and 2 more".
 const SHOWN: usize = 3;
+/// The only address outside this computer on the page: a link, never loaded by itself.
+const LIMITS: &str =
+    "https://github.com/iamsaquib8/stockwise/blob/main/docs/backtesting.md#current-limits";
 
 /// The whole page.
 pub(super) fn page(view: &View) -> String {
@@ -18,7 +21,7 @@ pub(super) fn page(view: &View) -> String {
          <meta name=\"color-scheme\" content=\"light dark\">\n<title>StockWise</title>\n\
          <link rel=\"stylesheet\" href=\"app.css\">\n<script src=\"app.js\" defer></script>\n\
          </head>\n<body>\n<p id=\"stopped\" role=\"alert\" hidden>StockWise has stopped, so these \
-         numbers no longer change. Start it again with <code>stockwise dashboard</code>.</p>\n\
+         numbers no longer change. Run <code>stockwise dashboard</code> again: it opens a new page.</p>\n\
          <main id=\"content\">{}</main>\n\
          <p id=\"said\" class=\"quiet\" aria-live=\"polite\"></p>\n<footer class=\"wrap\">\
          <p>This page runs on your computer and only reads. It cannot place orders. Holdings are as \
@@ -49,7 +52,7 @@ pub(super) fn content(view: &View) -> String {
         let _ = write!(out, "<section class=\"moves\">{moves}</section>");
     }
     out += "</div></div></div>";
-    if view.state != State::FirstRun {
+    if view.state != State::FirstRun || !view.attention.is_empty() {
         out += &attention(view);
     }
     if let Some(tested) = &view.test {
@@ -160,11 +163,15 @@ fn attention(view: &View) -> String {
     let mut out =
         String::from("<section class=\"wrap attention\"><h2>What needs my attention?</h2>");
     if view.attention.is_empty() {
-        out += if view.state == State::Loading {
-            "<p>This fills in when the prices arrive.</p>"
+        if view.state == State::Loading {
+            out += "<p>This fills in when the prices arrive.</p>";
         } else {
-            "<p>Nothing needs you right now.</p>"
-        };
+            let checked = esc(&view.checked);
+            let _ = write!(
+                out,
+                "<p>Nothing needs you right now. Checked at {checked}.</p>"
+            );
+        }
         return out + "</section>";
     }
     let (first, more) = view.attention.split_at(view.attention.len().min(SHOWN));
@@ -189,15 +196,9 @@ fn insight(insight: &Insight) -> String {
         Kind::Limit => ("limit", "▲", "Limit"),
         Kind::Look => ("look", "○", "Look"),
     };
-    // Named by its first words, which stay the same while the numbers move.
-    let id: String = insight
-        .fact
-        .chars()
-        .take_while(|c| !c.is_ascii_digit())
-        .collect();
     format!(
-        "<li><details data-id=\"{word} {}\"><summary><span class=\"kind {class}\"><i>{mark}</i> {word}</span><strong>{} <span>{}</span></strong><span class=\"age\">{}</span></summary><p>{}</p></details></li>",
-        esc(&id),
+        "<li><details data-id=\"{}\"><summary><span class=\"kind {class}\"><i>{mark}</i> {word}</span><strong>{} <span>{}</span></strong><span class=\"age\">{}</span></summary><p>{}</p></details></li>",
+        esc(&insight.id),
         esc(&insight.fact),
         esc(&insight.compare),
         esc(&insight.age),
@@ -218,8 +219,8 @@ fn strategy(tested: &Tested) -> String {
     }
     let _ = write!(
         out,
-        "<p class=\"small\">Tested {} with past prices, not real trades. A backtest has limits: \
-         see \u{201c}Current limits\u{201d} in the backtesting guide.</p></div>",
+        "<p class=\"small\">Tested {} with past prices, not real trades. \
+         <a href=\"{LIMITS}\" rel=\"noreferrer\" target=\"_blank\">What a backtest cannot show</a></p></div>",
         esc(&tested.when)
     );
     out += &chart(&tested.fact.curves);

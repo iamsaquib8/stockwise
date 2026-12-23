@@ -45,6 +45,10 @@ fn fact(output: &BacktestOutput, run: &Run, now: i64) -> TestFact {
     let hold = lines.iter().find(|l| l.name == report::BUY_AND_HOLD);
     let index = assessment.index.as_ref();
     let symbols = run.symbols();
+    let mut again = run.clone();
+    again.args.cpcv = true;
+    let mut larger = again.clone();
+    larger.args.size = Some("25%".into());
     TestFact {
         strategy: result.strategy.clone(),
         from,
@@ -63,7 +67,9 @@ fn fact(output: &BacktestOutput, run: &Run, now: i64) -> TestFact {
             .map(|l| (result.max_drawdown_pct, l.drawdown_pct)),
         pbo: output.cpcv.as_ref().map(|c| c.pbo.pbo),
         no_trades: assessment.no_trades_reason.clone(),
-        command: run.command(),
+        note: report::not_bought_note(output),
+        command: again.command(),
+        larger: larger.command(),
         curves: lines
             .iter()
             .map(|line| Curve {

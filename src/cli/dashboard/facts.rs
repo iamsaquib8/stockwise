@@ -3,7 +3,7 @@
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::exchange_time::local_date;
 use crate::cli::portfolio::{self, MAX_SILENCE_SECS};
-use crate::cli::report::shell_quote;
+use crate::cli::report::{shell_quote, short};
 use crate::cli::statusbar::{Row, change_pct};
 use chrono::{DateTime, Local, NaiveDate};
 use rust_decimal::Decimal;
@@ -11,15 +11,17 @@ use rust_decimal_macros::dec;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use stockwise_engine::insights::{
-    self, Changes, Day, HoldingFact, IndexMove, Insight, PaperFact, PriceFact, Rate, TestFact,
-    Trouble, Unpriced, Verdict, movement,
+    self, Changes, Day, HoldingFact, IndexMove, Insight, PaperFact, PriceFact, Rate, RateGap,
+    TestFact, Trouble, Unpriced, Verdict, movement,
 };
-use stockwise_types::{Currency, FxRates, InstrumentId, Position, fmt_age};
+use stockwise_types::{Currency, FxRates, InstrumentId, Lot, Position, fmt_age};
 
 const NS_PER_SEC: i64 = 1_000_000_000;
 /// A market whose index moved more recently than this is shown as moving. Free quotes can be
 /// 15 minutes late.
 const MOVING_SECS: i64 = 20 * 60;
+/// As in `FxRates`, which decides; this only says which rule it was.
+const MAX_RATE_AGE_SECS: i64 = 3 * 86_400;
 const INDICES: [(&str, &str, &str); 2] = [
     ("^NSEI", "Nifty 50", "NSE"),
     ("^GSPC", "S&P 500", "New York"),
@@ -54,8 +56,10 @@ pub(super) struct Next {
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct View {
     pub state: State,
-    /// Unix seconds of the newest price here.
+    /// Unix seconds of the last answer from the price source.
     pub prices_at: Option<i64>,
+    /// When this was put together, such as `09:31`.
+    pub checked: String,
     pub markets: Vec<Market>,
     pub changes: Changes,
     pub attention: Vec<Insight>,
@@ -80,6 +84,7 @@ pub(super) struct Sources<'a> {
     pub config_error: Option<String>,
     pub rows: &'a [Row],
     pub test: Option<TestFact>,
+    /// No prices have been asked for yet; `rows` are the ones saved last time.
     pub loading: bool,
     /// Unix seconds.
     pub now: i64,
@@ -113,26 +118,26 @@ pub(super) fn view(from: &Sources<'_>) -> View {
         .map(|r| r.fetched_at)
         .max();
     let offline = !from.loading && rows.iter().all(|r| r.stale || r.last.is_none());
-    // Offline, everything is said as it was when the prices were last fetched.
-    let at = prices_at.filter(|_| offline).unwrap_or(from.now);
-    let moment = offline.then(|| clock(at, from.now));
+    // Prices of an earlier moment are judged as of then, and the headline names it.
+    let earlier = prices_at.filter(|t| offline || from.now - t > MAX_SILENCE_SECS);
+    let at = earlier.unwrap_or(from.now);
+    let as_of = earlier.map(|t| clock(t, from.now));
 
     let quotes: BTreeMap<&str, &Row> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
     let row = |id: &InstrumentId| quotes.get(id.to_string().as_str()).copied();
-    let day = |id: &InstrumentId, ts_ns: i64| match &moment {
-        Some(moment) => Day::Earlier(moment.clone()),
-        None => day(local_date(id, ts_ns), local_date(id, at * NS_PER_SEC)),
+    let day = |id: &InstrumentId, ts_ns: i64| {
+        day(local_date(id, ts_ns), local_date(id, from.now * NS_PER_SEC))
     };
-    let moves: Vec<(&str, Decimal, Day)> = INDICES
+    let moves: Vec<IndexMove> = INDICES
         .iter()
         .filter_map(|(symbol, name, _)| {
             let id: InstrumentId = symbol.parse().ok()?;
             let row = row(&id)?;
-            Some((
-                *name,
-                change_pct(row.last?, row.prev?)?,
-                day(&id, row.ts_ns?),
-            ))
+            Some(IndexMove {
+                name: (*name).to_string(),
+                pct: change_pct(row.last?, row.prev?)?,
+                day: day(&id, row.ts_ns?),
+            })
         })
         .collect();
 
@@ -160,10 +165,11 @@ pub(super) fn view(from: &Sources<'_>) -> View {
                 _ => Err(Unpriced::NoPrice),
             };
             HoldingFact {
-                symbol: held.symbol.clone(),
+                symbol: short(&held.id),
                 currency: held.currency,
                 qty: held.qty,
                 cost: average_cost(position),
+                coin: position.instrument.is_crypto_pair(),
                 price,
                 index: index_of(&position.instrument, &moves),
             }
@@ -179,7 +185,7 @@ pub(super) fn view(from: &Sources<'_>) -> View {
     );
     if offline {
         troubles.push(Trouble::Offline {
-            since_secs: from.now - at,
+            since_secs: prices_at.map_or(0, |t| from.now - t),
         });
     }
     if !from.loading && !offline {
@@ -188,15 +194,15 @@ pub(super) fn view(from: &Sources<'_>) -> View {
 
     let state = match () {
         () if facts.is_empty() => State::FirstRun,
-        () if from.loading => State::Loading,
+        () if from.loading && prices_at.is_none() => State::Loading,
         () if offline => State::Offline,
         () => State::Ready,
     };
-    let mut changes = insights::changes(&facts, cfg.currency, &rates);
+    let mut changes = insights::changes(&facts, cfg.currency, &rates, as_of.as_deref());
     let mut attention = insights::attention(&facts, cfg.currency, &rates, &troubles, None);
     match state {
         State::FirstRun => changes = first_run(&moves, cfg.currency),
-        State::Loading if prices_at.is_none() => {
+        State::Loading => {
             changes.headline = match facts.len() {
                 1 => "Getting the price of your holding.".into(),
                 n => format!("Getting prices for your {n} holdings."),
@@ -205,7 +211,7 @@ pub(super) fn view(from: &Sources<'_>) -> View {
             for bar in changes.groups.iter_mut().flat_map(|g| &mut g.bars) {
                 bar.why = "Waiting for its price.".into();
             }
-            attention.retain(|i| i.fact.starts_with("stockwise.toml"));
+            attention.retain(|i| i.id == "config");
         }
         State::Offline if prices_at.is_none() => {
             changes.headline = "No prices: the price source does not answer.".into();
@@ -226,6 +232,7 @@ pub(super) fn view(from: &Sources<'_>) -> View {
     View {
         state,
         prices_at,
+        checked: clock(from.now, from.now),
         markets: markets(rows, from.now),
         next: next(state, &facts, test.as_ref()),
         changes,
@@ -235,19 +242,22 @@ pub(super) fn view(from: &Sources<'_>) -> View {
     }
 }
 
-fn average_cost(position: &Position) -> Decimal {
-    position.avg_unit_cost().unwrap_or_default()
+/// What one unit cost on average. Lots bought and sold together have no such price.
+fn average_cost(position: &Position) -> Option<Decimal> {
+    let sold = |lot: &Lot| lot.qty.as_decimal().is_sign_negative();
+    let mixed = position.lots.iter().any(sold) && !position.lots.iter().all(sold);
+    position.avg_unit_cost().filter(|_| !mixed)
 }
 
-/// `at 18:42`, with the day when that was not today.
+/// `18:42`, with the day when that was not today.
 fn clock(at: i64, now: i64) -> String {
     let local = |secs| DateTime::from_timestamp(secs, 0).map(|t| t.with_timezone(&Local));
     match (local(at), local(now)) {
         (Some(at), Some(now)) if at.date_naive() == now.date_naive() => {
-            at.format("at %H:%M").to_string()
+            at.format("%H:%M").to_string()
         }
-        (Some(at), _) => at.format("at %H:%M on %-d %b").to_string(),
-        _ => "at an unknown time".into(),
+        (Some(at), _) => at.format("%H:%M on %-d %b").to_string(),
+        _ => "an unknown time".into(),
     }
 }
 
@@ -259,17 +269,14 @@ fn day(made: NaiveDate, today: NaiveDate) -> Day {
     }
 }
 
-fn index_of(id: &InstrumentId, moves: &[(&str, Decimal, Day)]) -> Option<IndexMove> {
+fn index_of(id: &InstrumentId, moves: &[IndexMove]) -> Option<IndexMove> {
     let name = match id.quote_currency().ok()? {
+        _ if id.is_crypto_pair() => return None,
         Currency::INR => "Nifty 50",
         Currency::USD if id.is_us_listing() => "S&P 500",
         _ => return None,
     };
-    let (_, pct, _) = moves.iter().find(|(n, ..)| *n == name)?;
-    Some(IndexMove {
-        name: name.into(),
-        pct: *pct,
-    })
+    moves.iter().find(|m| m.name == name).cloned()
 }
 
 /// Current rates into `base` for what is held, and trouble for each that is missing.
@@ -296,33 +303,49 @@ fn rates(
     let mut missing = Vec::new();
     for from in foreign {
         let mut used = BTreeSet::new();
-        let oldest = |used: &BTreeSet<InstrumentId>| {
-            let made = used.iter().filter_map(|id| fx.quote(id)).map(|(_, ts)| ts);
-            made.min().map(|ts| (now_ns - ts).max(0) / NS_PER_SEC)
-        };
         match fx.convert(Decimal::ONE, from, base, now_ns, &mut used) {
-            Some(rate) => found.push(Rate {
-                from,
-                rate,
-                age_secs: oldest(&used).unwrap_or_default(),
-            }),
-            None => {
-                let needed = FxRates::needed([from], base).into_iter().collect();
-                missing.push(Trouble::NoRate {
-                    currency: from,
-                    age_secs: oldest(&needed),
+            Some(rate) => {
+                let made = used.iter().filter_map(|id| fx.quote(id)).map(|(_, ts)| ts);
+                found.push(Rate {
+                    from,
+                    rate,
+                    age_secs: made.min().map_or(0, |ts| (now_ns - ts).max(0) / NS_PER_SEC),
                 });
             }
+            None => missing.push(Trouble::NoRate {
+                currency: from,
+                why: rate_gap(&FxRates::needed([from], base), rows, now),
+            }),
         }
     }
     (found, missing)
 }
 
+/// What is wrong with the first of `needed` that cannot be used.
+fn rate_gap(needed: &[InstrumentId], rows: &[Row], now: i64) -> RateGap {
+    for id in needed {
+        let id = id.to_string();
+        let row = rows.iter().find(|r| r.id == id && r.last.is_some());
+        let Some((row, ts_ns)) = row.and_then(|r| Some((r, r.ts_ns?))) else {
+            return RateGap::Never;
+        };
+        let made = now - ts_ns / NS_PER_SEC;
+        let silent = now - row.fetched_at;
+        if made > MAX_RATE_AGE_SECS {
+            return RateGap::Old { secs: made };
+        }
+        if silent > MAX_SILENCE_SECS {
+            return RateGap::Silent { secs: silent };
+        }
+    }
+    RateGap::Never
+}
+
 /// Before there are holdings, the two markets stand in for them.
-fn first_run(moves: &[(&str, Decimal, Day)], base: Currency) -> Changes {
+fn first_run(moves: &[IndexMove], base: Currency) -> Changes {
     let sentences: Vec<String> = moves
         .iter()
-        .map(|(name, pct, day)| movement(&format!("The {name}"), *pct, day))
+        .map(|m| movement(&format!("The {}", m.name), m.pct, &m.day))
         .collect();
     Changes {
         headline: if sentences.is_empty() {
@@ -394,10 +417,14 @@ fn next(state: State, facts: &[HoldingFact], test: Option<&Tested>) -> Vec<Next>
             Some((change_pct(price.last, price.prev?)?, f, price.last))
         })
         .min_by_key(|(pct, ..)| *pct);
-    if let Some((_, fact, last)) = largest_fall {
+    if let Some((pct, fact, last)) = largest_fall {
         let level = (last * dec!(0.95)).round_sf(3).unwrap_or(last).normalize();
         out.push(step(
-            &format!("Get told if {} falls another 5%", fact.symbol),
+            &format!(
+                "Get told if {} falls {}5%",
+                fact.symbol,
+                if pct < Decimal::ZERO { "another " } else { "" }
+            ),
             format!(
                 "stockwise watch {} --stream --alert {}",
                 shell_quote(&fact.symbol),
@@ -413,19 +440,12 @@ fn next(state: State, facts: &[HoldingFact], test: Option<&Tested>) -> Vec<Next>
     }
     if let Some(Tested { fact, verdict, .. }) = test {
         if verdict.too_small {
-            let symbols = shell_quote(&fact.symbols.join(","));
             out.push(step(
                 "Repeat the last test with a larger size",
-                format!(
-                    "stockwise backtest {} --symbols {symbols} --size 25% --cpcv",
-                    shell_quote(&fact.strategy)
-                ),
+                fact.larger.clone(),
             ));
         } else if fact.pbo.is_none() && fact.no_trades.is_none() {
-            out.push(step(
-                "Check the last test for luck",
-                format!("{} --cpcv", fact.command),
-            ));
+            out.push(step("Check the last test for luck", fact.command.clone()));
         }
     }
     out.push(step(

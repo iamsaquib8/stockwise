@@ -90,9 +90,9 @@ attention. It refreshes every 5 seconds while its tab is visible. `--json` print
   sentence.
 - **Something needs attention when** a price, symbol or exchange rate is missing, one holding is 40%
   or more of the total, a holding moved 3% or more, or it is 20% or more below what you paid.
-- **The page is private.** Only this computer can open it, and only with the key in its address. The
-  key is kept in `dashboard.key` in the data folder; delete that file to get a new one. The page
-  cannot place orders or change anything, and it loads nothing from outside.
+- **The page is private.** Only this computer can open it, and only with the key in its address. Each
+  start makes a new key, so a bookmark does not work: run the command again. The page cannot place
+  orders or change anything, and it loads nothing from outside.
 
 ## statusbar
 

@@ -58,7 +58,7 @@ fn text_from_outside_is_escaped() {
 
 #[test]
 fn the_page_names_no_outside_address_and_needs_no_inline_code() {
-    let html = page(&ordinary());
+    let html = page(&ordinary()).replace(LIMITS, "");
     for text in ["http:", "https:", "//", " style=", " onclick", "<style"] {
         assert!(!html.contains(text), "{text}");
     }
@@ -84,7 +84,7 @@ fn the_page_says_what_it_is_not() {
 fn a_calm_day_says_that_nothing_is_needed() {
     let mut view = ordinary();
     view.attention.clear();
-    assert!(content(&view).contains("Nothing needs you right now."));
+    assert!(content(&view).contains("Nothing needs you right now. Checked at "));
 }
 
 #[test]
@@ -173,4 +173,16 @@ fn a_return_of_nothing_has_no_sign() {
     assert_eq!(percent(-0.3), "0%");
     assert_eq!(percent(-14.0), "−14%");
     assert_eq!(percent(97.1), "+97%");
+}
+
+#[test]
+fn broken_settings_are_named_before_there_is_a_holding() {
+    let mut view = see(&WorkspaceConfig::default(), &rows()[5..]);
+    assert!(!content(&view).contains("What needs my attention?"));
+    view.attention = ordinary().attention;
+    view.attention[0].fact = "stockwise.toml cannot be read.".into();
+    let html = content(&view);
+    assert!(
+        html.contains("stockwise.toml cannot be read.") && html.contains("Three ways to start")
+    );
 }

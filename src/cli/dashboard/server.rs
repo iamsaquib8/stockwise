@@ -24,22 +24,13 @@ const POLICY: &str = "default-src 'none'; style-src 'self'; script-src 'self'; \
      frame-ancestors 'none'";
 const KEY_BYTES: usize = 32;
 
-/// The key kept in `path`, made on first use so that bookmarks keep working.
-pub(super) fn load_key(path: &Path) -> Result<String> {
-    if let Ok(key) = std::fs::read_to_string(path)
-        && key.len() == KEY_BYTES * 2
-        && key.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        private_fs::tighten(path);
-        return Ok(key);
-    }
+/// A key for this run only. A tab left open keeps asking with the old key after StockWise stops,
+/// and another user's program could then take the port and read it: by then it opens nothing.
+pub(super) fn new_key() -> Result<String> {
     let mut bytes = [0_u8; KEY_BYTES];
     getrandom::fill(&mut bytes)
         .map_err(|err| anyhow::anyhow!("no random numbers from the system: {err}"))?;
-    let key: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    private_fs::write(path, key.as_bytes())
-        .with_context(|| format!("failed to write {}", path.display()))?;
-    Ok(key)
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 pub(super) async fn listen(port: u16) -> Result<TcpListener> {
@@ -56,12 +47,7 @@ pub(super) async fn listen(port: u16) -> Result<TcpListener> {
 
 /// Opens the page through a private file, because other users can see the arguments of programs.
 pub(super) fn open_browser(door: &Path, url: &str) -> Result<()> {
-    let html = format!(
-        "<!DOCTYPE html><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\">\
-         <meta http-equiv=\"refresh\" content=\"0;url={url}\"><title>StockWise</title>"
-    );
-    private_fs::write(door, html.as_bytes())?;
-    let mut command = browser_command(door);
+    let mut command = prepare_browser(door, url)?;
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -70,17 +56,28 @@ pub(super) fn open_browser(door: &Path, url: &str) -> Result<()> {
     Ok(())
 }
 
-fn browser_command(door: &Path) -> std::process::Command {
-    let mut command;
-    if cfg!(target_os = "macos") {
-        command = std::process::Command::new("open");
-    } else if cfg!(windows) {
-        command = std::process::Command::new("explorer");
-    } else {
-        command = std::process::Command::new("xdg-open");
+/// Writes the file that forwards to `url`, and returns the command that opens the file.
+pub(super) fn prepare_browser(door: &Path, url: &str) -> Result<std::process::Command> {
+    if let Some(folder) = door.parent() {
+        private_fs::create_dir_all(folder)
+            .with_context(|| format!("failed to create {}", folder.display()))?;
     }
+    let html = format!(
+        "<!DOCTYPE html><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\">\
+         <meta http-equiv=\"refresh\" content=\"0;url={url}\"><title>StockWise</title>"
+    );
+    private_fs::write(door, html.as_bytes())
+        .with_context(|| format!("failed to write {}", door.display()))?;
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    let mut command = std::process::Command::new(program);
     command.arg(door);
-    command
+    Ok(command)
 }
 
 pub(super) async fn serve(
@@ -105,7 +102,7 @@ pub(super) fn router(app: Arc<App>, key: String, port: u16) -> Router {
     })
 }
 
-async fn answer(app: &App, key: &str, port: u16, request: &Parts) -> Response {
+async fn answer(app: &Arc<App>, key: &str, port: u16, request: &Parts) -> Response {
     if request.method != Method::GET {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
@@ -123,7 +120,10 @@ async fn answer(app: &App, key: &str, port: u16, request: &Parts) -> Response {
     let typed =
         |kind: &'static str, body: String| ([(header::CONTENT_TYPE, kind)], body).into_response();
     match rest {
-        "/" => typed("text/html; charset=utf-8", page::page(&app.at_once().await)),
+        "/" => typed(
+            "text/html; charset=utf-8",
+            page::page(&Arc::clone(app).at_once().await),
+        ),
         "/content" => typed(
             "text/html; charset=utf-8",
             page::content(&app.current().await),
@@ -137,7 +137,12 @@ async fn answer(app: &App, key: &str, port: u16, request: &Parts) -> Response {
 /// A website can point its own name at 127.0.0.1, but the browser still sends that name.
 fn names_this_computer(headers: &HeaderMap, port: u16) -> bool {
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
-    host.is_some_and(|h| h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}"))
+    host.is_some_and(|host| {
+        ["127.0.0.1", "localhost"].iter().any(|name| {
+            // Browsers leave out the usual port of a website.
+            host == format!("{name}:{port}") || (port == 80 && host == *name)
+        })
+    })
 }
 
 /// What follows `/k/<key>`. Every byte is compared, so the time taken says nothing about the key.
@@ -178,9 +183,4 @@ fn protect(mut response: Response) -> Response {
         headers.insert(name, HeaderValue::from_static(value));
     }
     response
-}
-
-#[cfg(test)]
-pub(super) fn command_line(door: &Path) -> String {
-    format!("{:?}", browser_command(door))
 }

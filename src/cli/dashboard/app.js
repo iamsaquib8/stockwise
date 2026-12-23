@@ -1,16 +1,26 @@
 // Refreshes the content, keeps the reader's place, and adds keys. The server writes the words.
 (() => {
   const EVERY_MS = 5000;
+  // Longer than the server waits for prices.
+  const PATIENCE_MS = 15000;
+  const GIVE_UP_AFTER = 5;
+  const KEEP_SELECTION_FOR = 6;
   const content = document.getElementById("content");
   const stopped = document.getElementById("stopped");
   const said = document.getElementById("said");
   let timer = 0;
   let failures = 0;
   let busy = false;
+  let postponed = 0;
 
   const headline = () => content.querySelector("h1")?.textContent ?? "";
   const rows = () => [...content.querySelectorAll("summary")].filter((s) => s.offsetParent);
   const idOf = (element) => element?.closest?.("details")?.dataset.id;
+
+  const selecting = () => {
+    const chosen = getSelection();
+    return !chosen.isCollapsed && content.contains(chosen.anchorNode);
+  };
 
   function replace(html) {
     const open = new Set([...content.querySelectorAll("details[open]")].map((d) => d.dataset.id));
@@ -32,11 +42,19 @@
     busy = true;
     clearTimeout(timer);
     try {
-      const answer = await fetch("content", { cache: "no-store" });
+      const answer = await fetch("content", {
+        cache: "no-store",
+        signal: AbortSignal.timeout(PATIENCE_MS),
+      });
       if (!answer.ok) throw new Error(answer.status);
       const html = await answer.text();
-      // Text being selected would be lost.
-      if (!String(getSelection())) replace(html);
+      // A selection would be lost, so it gets half a minute; old numbers must not stay longer.
+      if (selecting() && postponed < KEEP_SELECTION_FOR) {
+        postponed += 1;
+      } else {
+        postponed = 0;
+        replace(html);
+      }
       failures = 0;
     } catch {
       failures += 1;
@@ -44,7 +62,8 @@
     stopped.hidden = failures < 2;
     document.body.classList.toggle("old", failures >= 2);
     busy = false;
-    if (!document.hidden) timer = setTimeout(refresh, EVERY_MS);
+    // A stopped StockWise comes back with another address, so asking for ever helps nobody.
+    if (!document.hidden && failures < GIVE_UP_AFTER) timer = setTimeout(refresh, EVERY_MS);
   }
 
   document.addEventListener("visibilitychange", () => {
