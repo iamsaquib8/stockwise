@@ -18,6 +18,7 @@ mod quotes;
 mod record;
 mod report;
 mod report_html;
+pub mod risk;
 mod run;
 pub mod runtime;
 pub mod statusbar;
@@ -35,7 +36,6 @@ use std::str::FromStr;
 use stockwise_engine::{CostEstimate, FillTiming};
 use stockwise_mcp::{ConnectReport, clients, register_client};
 use stockwise_tui::parse_size;
-use stockwise_types::{InstrumentId, Price};
 use stockwise_venues::{Login, LoginState, OsKeyring, SecretBackend, is_real, session};
 
 /// Descriptor for a planned open retail venue adapter.
@@ -611,6 +611,7 @@ pub fn run_connect_with_home(
     list: bool,
     home: &Path,
     bin_path: &Path,
+    config: Option<&Path>,
 ) -> Result<Vec<ConnectReport>> {
     let all = clients(home);
     if list || client_id.is_none() {
@@ -646,81 +647,7 @@ pub fn run_connect_with_home(
                 "unknown MCP client `{target}`; run `stockwise connect --list` to inspect supported hosts"
             )
         })?;
-    Ok(vec![register_client(client, bin_path)?])
-}
-
-/// Validate an order preview against canonical types and configured `RiskLimits`.
-///
-/// `reduces` says that the order only shrinks a position. Like the real order it then passes the
-/// kill switch and the order size limit.
-pub fn validate_order_preview(
-    cfg: &WorkspaceConfig,
-    side: &str,
-    symbol_raw: &str,
-    qty_raw: &str,
-    limit_raw: Option<&str>,
-    reduces: bool,
-) -> Result<OrderPreview> {
-    let side_norm = side.trim().to_ascii_lowercase();
-    if !matches!(side_norm.as_str(), "buy" | "sell") {
-        bail_invalid!("invalid order side `{side}`: expected `buy` or `sell`");
-    }
-    symbols::refuse_for_order(symbol_raw)?;
-    let instrument: InstrumentId = symbol_raw
-        .parse()
-        .with_context(|| format!("invalid symbol `{symbol_raw}`"))?;
-    let qty = Decimal::from_str(qty_raw.trim())
-        .with_context(|| format!("invalid decimal quantity `{qty_raw}`"))?;
-    if qty <= Decimal::ZERO {
-        bail_invalid!("order quantity must be strictly positive, got {qty}");
-    }
-
-    let limit_price = match limit_raw {
-        None => None,
-        Some(raw) => {
-            let dec = Decimal::from_str(raw.trim())
-                .with_context(|| format!("invalid limit price `{raw}`"))?;
-            Some(Price::try_new(dec).with_context(|| format!("invalid limit price `{raw}`"))?)
-        }
-    };
-
-    cfg.risk
-        .validate()
-        .context("risk configuration is invalid")?;
-    if cfg.risk.kill_switch_armed && !reduces {
-        bail_rejected!("order blocked: kill switch is armed in risk configuration");
-    }
-
-    let estimated_notional = if let Some(px) = limit_price {
-        let notional = qty
-            .checked_mul(px.as_decimal())
-            .context("order notional calculation overflowed")?;
-        if notional > cfg.risk.max_order_notional && !reduces {
-            bail_rejected!(
-                "order blocked: notional {notional} exceeds max_order_notional {}",
-                cfg.risk.max_order_notional
-            );
-        }
-        Some(notional.to_string())
-    } else {
-        // Without a live quote feed (Phase 2), market orders cannot prove compliance with
-        // max_order_notional. Require an explicit `--limit` price until live marks are wired.
-        bail_invalid!(
-            "a market order preview needs `--limit` so the order can be checked against max_order_notional ({})",
-            cfg.risk.max_order_notional
-        );
-    };
-
-    Ok(OrderPreview {
-        side: side_norm,
-        symbol: instrument.to_string(),
-        qty: qty.to_string(),
-        limit: limit_price.map(|p| p.to_string()),
-        estimated_notional,
-        status: "validated".to_string(),
-        dry_run: true,
-        costs: None,
-    })
+    Ok(vec![register_client(client, bin_path, config)?])
 }
 
 /// `--portfolio` is about the holdings, so a watch list would be silently ignored.
@@ -742,7 +669,19 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             let home = dirs::home_dir()
                 .context("cannot determine home directory for `connect` command")?;
             let bin_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("stockwise"));
-            let reports = run_connect_with_home(client.as_deref(), *list, &home, &bin_path)?;
+            let config = config::WorkspaceConfig::path_in_use(cli.config.as_deref())
+                .context("cannot look for the settings file")?;
+            if let Some(path) = &config {
+                std::fs::metadata(path)
+                    .with_context(|| format!("cannot use settings file {}", path.display()))?;
+            }
+            let reports = run_connect_with_home(
+                client.as_deref(),
+                *list,
+                &home,
+                &bin_path,
+                config.as_deref(),
+            )?;
             return emit_connect_reports(format, &reports);
         }
         Some(Command::Venue {
@@ -778,7 +717,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
         None | Some(Command::Tui { .. }) => {
             let effective_symbols = resolve_symbols(&cfg, cli.watch.as_deref())?;
             if format == OutputFormat::Human {
-                runtime::run_tui(&cfg, &effective_symbols).await
+                runtime::run_tui(&cfg, cli.config.as_deref(), &effective_symbols).await
             } else {
                 runtime::run_watch(&cfg, &effective_symbols, false, format).await
             }
@@ -911,7 +850,16 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 Some(list) => parse_symbol_list(list)?,
                 None => resolve_symbols(&cfg, cli.watch.as_deref())?,
             };
-            run::paper(&cfg, strategy, &list, size.as_deref(), resolution, format).await
+            run::paper(
+                &cfg,
+                cli.config.as_deref(),
+                strategy,
+                &list,
+                size.as_deref(),
+                resolution,
+                format,
+            )
+            .await
         }
         Some(Command::Order { action }) => match action {
             OrderCommand::Buy {
@@ -988,7 +936,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             if *port == Some(0) {
                 bail_invalid!("`--port` must be in 1..=65535");
             }
-            runtime::run_mcp(&cfg, &transport_norm, *port).await
+            runtime::run_mcp(&cfg, cli.config.as_deref(), &transport_norm, *port).await
         }
         Some(Command::Connect { .. }) => unreachable!("handled before loading config"),
     }
@@ -1482,7 +1430,7 @@ mod tests {
     fn connect_registers_client_in_isolated_temp_home() {
         let tmp = TempDir::new("connect");
         let bin = PathBuf::from("/usr/local/bin/stockwise");
-        let reports = run_connect_with_home(Some("cursor"), false, &tmp.0, &bin).unwrap();
+        let reports = run_connect_with_home(Some("cursor"), false, &tmp.0, &bin, None).unwrap();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].client, "cursor");
         assert_eq!(reports[0].status, "connected");
@@ -1494,39 +1442,12 @@ mod tests {
             "/usr/local/bin/stockwise"
         );
 
-        let all = run_connect_with_home(None, true, &tmp.0, &bin).unwrap();
+        let all = run_connect_with_home(None, true, &tmp.0, &bin, None).unwrap();
         assert_eq!(all.len(), stockwise_mcp::CLIENT_IDS.len());
     }
 
     #[test]
-    fn order_validation_enforces_kill_switch_and_notional_limit() {
-        let mut cfg = config::WorkspaceConfig::default();
-        let res = validate_order_preview(&cfg, "buy", "AAPL", "10", Some("150.00"), false).unwrap();
-        assert_eq!(res.estimated_notional.as_deref(), Some("1500.00"));
-        assert!(res.dry_run);
-
-        // Zero/negative quantity and non-positive limit rejected
-        assert!(validate_order_preview(&cfg, "buy", "AAPL", "0", Some("150.00"), false).is_err());
-        assert!(validate_order_preview(&cfg, "buy", "AAPL", "-5", Some("150.00"), false).is_err());
-        assert!(validate_order_preview(&cfg, "buy", "AAPL", "1", Some("-10.00"), false).is_err());
-
-        // Exceeds max_order_notional
-        cfg.risk.max_order_notional = rust_decimal_macros::dec!(1000);
-        let too_big = validate_order_preview(&cfg, "buy", "AAPL", "10", Some("150.00"), false);
-        assert!(too_big.is_err());
-
-        // Kill switch armed
-        cfg.risk.max_order_notional = rust_decimal_macros::dec!(100000);
-        cfg.risk.kill_switch_armed = true;
-        let killed = validate_order_preview(&cfg, "buy", "AAPL", "1", Some("150.00"), false);
-        assert!(killed.is_err());
-
-        // Invalid side and unbounded market order rejected
-        cfg.risk.kill_switch_armed = false;
-        assert!(validate_order_preview(&cfg, "short", "AAPL", "1", Some("150.00"), false).is_err());
-        assert!(validate_order_preview(&cfg, "buy", "AAPL", "1", None, false).is_err());
-
-        // Spreadsheet formula neutralization preserves negative decimals
+    fn csv_cells_are_never_formulas() {
         assert_eq!(csv_escape("=SUM(A1:A2)"), "'=SUM(A1:A2)");
         assert_eq!(csv_escape("-10.50"), "-10.50");
         assert_eq!(csv_escape("-cmd"), "'-cmd");

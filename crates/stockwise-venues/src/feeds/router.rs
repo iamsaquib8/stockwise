@@ -1,10 +1,12 @@
 //! Automatic keyless feed router across Binance, Coinbase, and Yahoo Finance.
 
-use crate::feeds::yahoo::exchange_suffix;
+use crate::feeds::listing::{self, Listing};
 use crate::feeds::{BinanceFeed, CoinbaseFeed, YahooFeed};
 use crate::traits::{MarketFeed, VenueError};
 use async_trait::async_trait;
-use stockwise_types::{Bar, Dividend, InstrumentId, OrderBookL2, Position, Price, Qty, Side, Tick};
+use stockwise_types::{
+    Bar, Dividend, InstrumentId, OrderBookL2, Position, Price, Qty, Side, Tick, exchange_suffix,
+};
 
 /// Determine the keyless venue responsible for `instrument`:
 /// - `BINANCE:*` -> `"binance"`
@@ -37,6 +39,9 @@ const PLAIN_VENUES: &[&str] = &[
     "ALPACA", "IBKR", "ZERODHA", "ANGEL", "UPSTOX", "DHAN", "FYERS",
 ];
 
+/// Where a coin pair can be quoted. Each of them counts as a market of its own.
+const COIN_VENUES: &[&str] = &["AUTO", "YAHOO", "BINANCE", "COINBASE"];
+
 /// Refuse a `VENUE:` prefix the keyless feeds do not know, rather than ignore it and
 /// quote a different market.
 pub fn ensure_supported(instrument: &InstrumentId) -> Result<(), VenueError> {
@@ -56,8 +61,8 @@ pub fn quote_currency_known(instrument: &InstrumentId) -> bool {
     ensure_supported(instrument).is_ok() && instrument.quote_currency().is_ok()
 }
 
-/// Refuse to book an order whose quote currency is unknown or differs from the one the
-/// position is held in, unless it only reduces that position, so it can still be closed.
+/// Refuse to book an order whose exchange or quote currency is unknown, or whose currency differs
+/// from the one the position is held in, unless it only reduces that position, so it can still be closed.
 pub fn ensure_bookable(
     instrument: &InstrumentId,
     side: Side,
@@ -70,6 +75,23 @@ pub fn ensure_bookable(
         .find(|p| p.instrument == *instrument && !p.net_qty().is_zero());
     if held.is_some_and(|p| qty.as_decimal() <= p.closable_qty(side)) {
         return Ok(());
+    }
+    let venue = instrument.venue();
+    if instrument.is_crypto_pair() && !COIN_VENUES.contains(&venue) {
+        let symbol = instrument.symbol();
+        let instead = if symbol.contains('-') {
+            format!("{symbol}, COINBASE:{symbol}")
+        } else {
+            format!("BINANCE:{symbol}")
+        };
+        return Err(VenueError::Unsupported(format!(
+            "`{instrument}` is a coin pair, and {venue} is a stock exchange or broker here; write {instead} (an existing position can still be closed)"
+        )));
+    }
+    if instrument.exchange_unstated() {
+        return Err(VenueError::Unsupported(format!(
+            "`{instrument}` does not say which exchange the share is on, so it could count apart from the same share under another name; write the ticker alone, such as AAPL for a US share, INFY.NS for NSE or INFY.BO for BSE (an existing position can still be closed)"
+        )));
     }
     match (instrument.quote_currency(), held) {
         (Err(reason), _) => Err(VenueError::Unsupported(format!(
@@ -113,6 +135,12 @@ impl KeylessRouter {
             coinbase,
             yahoo,
         }
+    }
+
+    /// Currency and trading hours of a share, fund or index, from Yahoo.
+    pub async fn fetch_listing(&self, instrument: &InstrumentId) -> Result<Listing, VenueError> {
+        ensure_supported(instrument)?;
+        listing::fetch(self.yahoo.base_url(), instrument).await
     }
 
     fn select(&self, instrument: &InstrumentId) -> Result<&dyn MarketFeed, VenueError> {
@@ -190,17 +218,5 @@ impl MarketFeed for KeylessRouter {
         depth: usize,
     ) -> Result<OrderBookL2, VenueError> {
         self.select(instrument)?.fetch_book(instrument, depth).await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::feeds::yahoo;
-
-    #[test]
-    fn feed_and_currency_tables_list_the_same_exchanges() {
-        for (prefix, suffix) in yahoo::EXCHANGE_SUFFIXES {
-            assert_eq!(stockwise_types::exchange_suffix(prefix), Some(*suffix));
-        }
     }
 }

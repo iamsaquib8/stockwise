@@ -29,11 +29,11 @@
   "tools": [
     {
       "name": "get_quote",
-      "description": "Only reads: fetches a live L1 quote and bid/ask spread. Deterministic market data only, not financial advice."
+      "description": "Only reads: fetches the last price and any bid/ask spread. Say the price with its `currency` (GBp is pence, not pounds) and, when `market_open` is not true, with its `price_time`. Market data only, not financial advice."
     },
     {
       "name": "get_bars",
-      "description": "Only reads: returns OHLCV bars from the local .swv vault, or from the live feed when none are saved. Informational data only."
+      "description": "Only reads: returns the latest OHLCV bars, from the local .swv vault when it is up to date, else from the live feed. If `note` is set, the bars are old: say so. Informational data only."
     },
     {
       "name": "get_orderbook",

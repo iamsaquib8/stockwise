@@ -52,6 +52,13 @@ CREATE TABLE IF NOT EXISTS coverage (
     PRIMARY KEY (venue, symbol, kind, from_ns)
 );
 
+CREATE TABLE IF NOT EXISTS merged_names (
+    venue TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    PRIMARY KEY (venue, symbol, kind)
+);
+
 CREATE TABLE IF NOT EXISTS dividends (
     venue TEXT NOT NULL,
     symbol TEXT NOT NULL,
@@ -411,6 +418,50 @@ impl Catalog {
             .map_err(|err| sqlite_err("delete series".to_string(), err))?;
         }
         Ok(())
+    }
+
+    /// Series saved under a name that is not the listing's canonical one, longest first, which
+    /// [`Self::set_merged`] has not been called for.
+    pub(crate) fn unmerged_names(&self) -> Result<Vec<(InstrumentId, SegmentKind)>, VaultError> {
+        let conn = self.lock_conn()?;
+        let fail = |err| sqlite_err("list names".to_string(), err);
+        let mut stmt = conn
+            .prepare(
+                "SELECT venue, symbol, kind FROM segments
+                 WHERE venue <> 'AUTO' AND venue NOT LIKE '%-RAW'
+                   AND NOT EXISTS (SELECT 1 FROM merged_names m WHERE m.venue = segments.venue
+                       AND m.symbol = segments.symbol AND m.kind = segments.kind)
+                 GROUP BY venue, symbol, kind ORDER BY SUM(record_count) DESC",
+            )
+            .map_err(fail)?;
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(fail)?
+            .collect::<Result<_, _>>()
+            .map_err(fail)?;
+        let mut found = Vec::new();
+        for (venue, symbol, kind) in rows {
+            let id = InstrumentId::try_new(&venue, &symbol)?;
+            if !id.is_canonical() {
+                found.push((id, kind.parse()?));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Note that a series saved under another name has been dealt with.
+    pub(crate) fn set_merged(
+        &self,
+        name: &InstrumentId,
+        kind: SegmentKind,
+    ) -> Result<(), VaultError> {
+        self.lock_conn()?
+            .execute(
+                "INSERT OR IGNORE INTO merged_names (venue, symbol, kind) VALUES (?1, ?2, ?3)",
+                params![name.venue(), name.symbol(), kind.as_str()],
+            )
+            .map(|_| ())
+            .map_err(|err| sqlite_err("note merged name".to_string(), err))
     }
 
     /// Look up the stored `(price_scale, qty_scale)` for an instrument, if registered.

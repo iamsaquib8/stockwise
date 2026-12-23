@@ -212,7 +212,7 @@ pub fn not_found_hint(id: &InstrumentId, err: &VenueError) -> String {
     [ALIASES, AMBIGUOUS, LISTED]
         .into_iter()
         .find_map(|table| find(table, name))
-        .filter(|tickers| *tickers != symbol)
+        .filter(|tickers| tickers.parse::<InstrumentId>().ok().as_ref() != Some(id))
         .map(|tickers| format!(" (did you mean {tickers}?)"))
         .unwrap_or_default()
 }
@@ -245,7 +245,7 @@ pub async fn searched_error(feed: &YahooFeed, id: &InstrumentId, err: &VenueErro
         .strip_suffix(".NS")
         .or_else(|| symbol.strip_suffix(".BO"))
         .unwrap_or(symbol);
-    match search_matches(feed, query, symbol).await {
+    match search_matches(feed, query, Some(id)).await {
         Ok(Some(matches)) => {
             format!("no instrument called `{symbol}` was found (did you mean {matches}?)")
         }
@@ -263,19 +263,20 @@ pub fn worth_a_search(id: &InstrumentId, err: &VenueError) -> bool {
 
 const SEARCH_FAILED: &str = "The search for similar names got no usable answer; try again";
 
-/// Up to three `SYMBOL (name)` matches for `query`, leaving out `typed`; `None` when there
-/// are no others.
+/// Up to three `SYMBOL (name)` matches for `query`, leaving out `typed` under any of its names;
+/// `None` when there are no others.
 async fn search_matches(
     feed: &YahooFeed,
     query: &str,
-    typed: &str,
+    typed: Option<&InstrumentId>,
 ) -> Result<Option<String>, VenueError> {
     let matches: Vec<String> = feed
         .search(query)
         .await?
         .into_iter()
         .filter(|(found, _)| {
-            !found.eq_ignore_ascii_case(typed) && found.parse::<InstrumentId>().is_ok()
+            let found = found.parse::<InstrumentId>();
+            found.is_ok_and(|found| Some(&found) != typed)
         })
         .take(3)
         .map(|(found, name)| format!("{found} ({name})"))
@@ -297,7 +298,7 @@ pub fn unknown_name(typed: &[String]) -> Option<&str> {
 /// For `watch` only: refuse an [`unknown_name`] with matches from one search. If there are none,
 /// [`parse`] refuses it.
 pub async fn offer_matches(feed: &YahooFeed, name: &str) -> anyhow::Result<()> {
-    match search_matches(feed, name, "").await {
+    match search_matches(feed, name, None).await {
         Ok(Some(matches)) => bail_invalid!("`{name}` is not a ticker (did you mean {matches}?)"),
         Ok(None) => Ok(()),
         Err(_) => bail_invalid!("`{name}` is not a ticker. {SEARCH_FAILED}, or type the ticker"),
@@ -362,11 +363,7 @@ mod tests {
         for ticker in ["SBI", "AAPL", "SBIN.NS", "NSE:RELIANCE"] {
             assert!(refuse_for_order(ticker).is_ok(), "{ticker}");
         }
-        let cfg = crate::cli::config::WorkspaceConfig::default();
-        assert!(
-            crate::cli::validate_order_preview(&cfg, "buy", "APPLE", "1", Some("150"), false)
-                .is_err()
-        );
+        assert!(refuse_for_order("APPLE").is_err());
     }
 
     #[tokio::test]
@@ -407,6 +404,7 @@ mod tests {
         }
         let err = crate::cli::run::paper(
             &cfg,
+            None,
             "sma_cross",
             &["LON:VWRL".to_string()],
             None,
@@ -492,6 +490,22 @@ mod tests {
             text.ends_with(
                 "(did you mean SUZLON.NS (Suzlon Energy), SUZLON.BO (Suzlon Energy), A.NS (A)?)"
             ),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_search_does_not_offer_another_name_of_what_was_typed() {
+        let (feed, thread) = server(
+            r#"{"quotes":[
+                {"symbol":"SUZLON.NS","shortname":"typed","quoteType":"EQUITY"},
+                {"symbol":"SUZLON.BO","shortname":"Suzlon Energy","quoteType":"EQUITY"}]}"#,
+        );
+        let missing = VenueError::NotFound("404".into());
+        let text = searched_error(&feed, &"NSE:SUZLON".parse().unwrap(), &missing).await;
+        thread.join().unwrap();
+        assert!(
+            text.ends_with("(did you mean SUZLON.BO (Suzlon Energy)?)"),
             "{text}"
         );
     }

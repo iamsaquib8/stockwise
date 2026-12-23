@@ -396,6 +396,7 @@ async fn the_ai_server_gives_the_same_index_numbers_as_the_cli() {
         paper_db_path: dir.join("paper.db"),
         default_currency: Currency::USD,
         risk_limits: limits,
+        risk_source: None,
         allow_short: false,
         router: None,
     });

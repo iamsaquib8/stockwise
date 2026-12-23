@@ -189,6 +189,17 @@ fn the_example_for_a_missing_lot_is_valid() {
 }
 
 #[test]
+fn lots_under_two_names_of_a_share_are_one_holding() {
+    let lot = |symbol: &str, qty: u32| {
+        format!("[[lots]]\nsymbol = \"{symbol}\"\nqty = \"{qty}\"\nunit_cost = \"100\"\n")
+    };
+    let text = lot("NSE:INFY", 10) + &lot("INFY.NS", 5) + &lot("INFY.BO", 3);
+    let held = declared_positions(&WorkspaceConfig::load_from_str(&text).unwrap());
+    let qty: Vec<_> = held.iter().map(Position::net_qty).collect();
+    assert_eq!(qty, [dec!(15), dec!(3)]);
+}
+
+#[test]
 fn a_holding_carries_the_time_the_market_made_its_price() {
     let (positions, mut rows) = holdings();
     rows[0].ts_ns = Some((NOW - 900) * NS_PER_SEC);

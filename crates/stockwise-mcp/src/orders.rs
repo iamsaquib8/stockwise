@@ -4,16 +4,17 @@
 use crate::server::McpContext;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{CostModel, OpenOrder, PaperBackplane};
 use stockwise_types::{
     Currency, ExecutionEvent, InstrumentId, Money, OrderIntent, OrderType, Position, Price, Qty,
-    Side, TimeInForce, private_fs,
+    RiskLimits, Side, TimeInForce, private_fs,
 };
 use stockwise_venues::history::{Note, Reporter, day_of};
+use stockwise_venues::risk::ForWaiting;
 use stockwise_venues::{ensure_bookable, ensure_supported, waiting};
 
 const OFFLINE: &str = "live quotes are not enabled (offline mode)";
@@ -77,7 +78,7 @@ async fn quote_holding(
     let fetched =
         waiting::fetch_marks(router, one, position.currency, now_ns, quotes, &mut found).await;
     found.into_iter().for_each(|note| notes.push(note));
-    fetched.map_err(|e| e.root_cause().to_string())
+    fetched.map_err(|e| format!("{e:#}"))
 }
 
 /// Show the waiting orders of `paper` the prices since they were placed.
@@ -98,9 +99,24 @@ async fn settle(
         );
         return Ok(Vec::new());
     };
+    let limits = |found: &mut Vec<String>| match ctx.limits() {
+        Ok(limits) => ForWaiting::from(&limits),
+        Err(why) => {
+            found.push(format!(
+                "of the waiting orders only those that reduce a position were checked: {why}"
+            ));
+            ForWaiting {
+                limits: RiskLimits {
+                    kill_switch_armed: true,
+                    ..ctx.risk_limits
+                },
+                exits_only: true,
+            }
+        }
+    };
     let mut found = Vec::new();
     let now_ns = WallClock::new().now_ns();
-    let events = waiting::catch_up(router, paper, &ctx.risk_limits, now_ns, &mut found).await;
+    let events = waiting::catch_up(router, paper, limits, now_ns, &mut found).await;
     found.into_iter().for_each(|note| notes.push(note));
     Ok(events.unwrap_or_else(|e| {
         notes.push(format!(
@@ -121,12 +137,19 @@ pub(crate) async fn settle_waiting(
     settle(ctx, &mut open(ctx)?, notes).await
 }
 
-pub(crate) struct Order {
+/// A paper order as a tool or a command asks for it.
+pub struct Order {
+    /// Id the fills are found by.
     pub client_order_id: String,
+    /// What to trade.
     pub instrument: InstrumentId,
+    /// Buy or sell.
     pub side: Side,
+    /// How much.
     pub qty: Qty,
+    /// Worst price to accept; `None` trades at the market.
     pub limit: Option<Price>,
+    /// Charges and slippage.
     pub cost_model: CostModel,
 }
 
@@ -139,8 +162,11 @@ impl Order {
     }
 }
 
-pub(crate) struct Outcome {
+/// What became of an [`Order`].
+pub struct Outcome {
+    /// The market price it was checked against.
     pub reference_price: Price,
+    /// Currency it is booked in.
     pub currency: Currency,
     /// What the order did, or why it was refused.
     pub verdict: Result<ExecutionEvent, String>,
@@ -221,7 +247,13 @@ pub(crate) async fn submit(
             }
         }
     }
-    let verdict = if !unpriced.is_empty() && !reducing {
+    // Read last, so that a change made while the quotes were fetched still counts.
+    let limits = ctx.limits();
+    let verdict = if let (Err(why), false) = (&limits, reducing) {
+        Err(format!(
+            "the risk limits are not known, so only orders that reduce a position are accepted: {why}"
+        ))
+    } else if !unpriced.is_empty() && !reducing {
         Err(format!(
             "cannot price open position {}, so the loss and weight limits cannot be checked; only orders that reduce a position are accepted until it has a price",
             unpriced.join(", ")
@@ -235,6 +267,15 @@ pub(crate) async fn submit(
             order_type: order.order_type(),
             tif: TimeInForce::Gtc,
         };
+        let limits = limits.unwrap_or_else(|why| {
+            notes.push(format!(
+                "accepted because it only reduces a position; other orders are refused: {why}"
+            ));
+            RiskLimits {
+                kill_switch_armed: true,
+                ..ctx.risk_limits
+            }
+        });
         quotes.date_in(&mut paper);
         paper
             .execute_order_with_marks(
@@ -242,7 +283,7 @@ pub(crate) async fn submit(
                 reference_price,
                 currency,
                 &order.cost_model,
-                &ctx.risk_limits,
+                &limits,
                 &quotes.prices,
             )
             .map_err(|e| e.to_string())
@@ -258,12 +299,52 @@ pub(crate) async fn submit(
     })
 }
 
-struct Scratch(PathBuf);
+/// A copy of a paper ledger to try an order on. It is deleted when this is dropped.
+pub struct ScratchLedger(PathBuf);
 
-impl Drop for Scratch {
+impl ScratchLedger {
+    /// Copy the ledger at `path`, if there is one.
+    pub fn of(path: &Path) -> Result<Self, String> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "stockwise-preview-{}-{}-{}",
+            std::process::id(),
+            WallClock::new().now_ns(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        private_fs::create_dir_all(&dir).map_err(|e| format!("preview failed: {e}"))?;
+        let copy = Self(dir);
+        if path.exists() {
+            // A plain file copy would miss what is still in the write-ahead log.
+            let target = copy.path().to_string_lossy().into_owned();
+            rusqlite::Connection::open(path)
+                .and_then(|db| db.execute("VACUUM INTO ?1", [target]))
+                .map_err(|e| format!("preview could not copy the paper ledger: {e}"))?;
+        }
+        Ok(copy)
+    }
+
+    /// Where the copy is.
+    #[must_use]
+    pub fn path(&self) -> PathBuf {
+        self.0.join("paper.db")
+    }
+}
+
+impl Drop for ScratchLedger {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// What placing `order` would do now, and what the user should know. The ledger is not changed.
+pub async fn preview_order(
+    ctx: &McpContext,
+    order: &Order,
+) -> Result<(Outcome, Vec<String>), String> {
+    let notes = Notes::default();
+    let outcome = preview(ctx, order, &notes).await?;
+    Ok((outcome, notes.take()))
 }
 
 /// [`submit`] on a copy of the ledger, removed afterwards.
@@ -272,25 +353,10 @@ pub(crate) async fn preview(
     order: &Order,
     notes: &Notes,
 ) -> Result<Outcome, String> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "stockwise-preview-{}-{}-{}",
-        std::process::id(),
-        WallClock::new().now_ns(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    private_fs::create_dir_all(&dir).map_err(|e| format!("preview failed: {e}"))?;
-    let scratch = Scratch(dir);
+    let scratch = ScratchLedger::of(&ctx.paper_db_path)?;
     let copy = McpContext {
-        paper_db_path: scratch.0.join("paper.db"),
+        paper_db_path: scratch.path(),
         ..ctx.clone()
     };
-    if ctx.paper_db_path.exists() {
-        // A plain file copy would miss what is still in the write-ahead log.
-        let target = copy.paper_db_path.to_string_lossy().into_owned();
-        rusqlite::Connection::open(&ctx.paper_db_path)
-            .and_then(|db| db.execute("VACUUM INTO ?1", [target]))
-            .map_err(|e| format!("preview could not copy the paper ledger: {e}"))?;
-    }
     submit(&copy, order, notes).await
 }

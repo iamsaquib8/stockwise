@@ -485,6 +485,21 @@ impl WorkspaceConfig {
         paths
     }
 
+    /// Absolute path of the settings file in use: `explicit`, else the first default that exists.
+    pub fn path_in_use(explicit: Option<&Path>) -> std::io::Result<Option<PathBuf>> {
+        if let Some(path) = explicit {
+            return std::path::absolute(path).map(Some);
+        }
+        for path in Self::default_config_paths() {
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => return std::path::absolute(path).map(Some),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(None)
+    }
+
     /// Load the first existing default config (`./stockwise.toml` or `~/.config/stockwise/config.toml`),
     /// returning safe paper defaults when neither exists.
     /// Broken symlinks fail loudly with [`ConfigError::Io`] instead of falling back to defaults.

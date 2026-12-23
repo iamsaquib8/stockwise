@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{CostModel, EngineError, PaperBackplane};
 use stockwise_types::{
-    Bar, ExecutionEvent, InstrumentId, MarketEvent, OrderBookL2, OrderIntent, OrderType, Price,
-    Qty, RiskLimits, Side, Tick, TimeInForce,
+    Bar, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderBookL2, OrderIntent, OrderType,
+    Price, Qty, RiskLimits, Side, Tick, TimeInForce,
 };
+use stockwise_venues::risk::{ForWaiting, LiveRisk};
 use stockwise_venues::waiting::{self, Missed};
 use stockwise_venues::{KeylessRouter, LiveConfig, MarketFeed, VenueError, ensure_bookable};
 use tokio::sync::mpsc;
@@ -27,6 +28,11 @@ const EVENT_POLL: Duration = Duration::from_millis(50);
 const IDLE_REDRAW: Duration = Duration::from_millis(500);
 /// How often the daily bars on screen are read again.
 const BARS_REFRESH: Duration = Duration::from_secs(15);
+/// How often the limits on screen are read again. Orders do not wait for this.
+const LIMITS_REFRESH: Duration = Duration::from_secs(1);
+/// Starting paper cash of each currency, the same as the `stockwise order` command's.
+const DEFAULT_PAPER_CASH: rust_decimal::Decimal =
+    rust_decimal::Decimal::from_parts(100_000, 0, 0, false, 0);
 /// A pause of the loop longer than this means the computer slept.
 const SLEPT_NS: i64 = 5 * 60 * 1_000_000_000;
 
@@ -130,10 +136,12 @@ impl Detail {
 struct WaitingOrders {
     market: Arc<dyn MarketFeed>,
     task: JoinSet<(Missed, Vec<String>)>,
+    /// Orders missed a price because the risk limits were not known.
+    held: bool,
 }
 
 impl WaitingOrders {
-    fn catch_up(&mut self, paper: &PaperBackplane) -> Result<()> {
+    fn catch_up(&mut self, paper: &PaperBackplane) -> Result<(), EngineError> {
         let (orders, positions) = (paper.open_orders()?, paper.positions()?);
         self.task.abort_all();
         self.task = JoinSet::new();
@@ -155,20 +163,39 @@ impl WaitingOrders {
         &mut self,
         state: &mut DeskState,
         paper: &mut PaperBackplane,
-        limits: &RiskLimits,
+        risk: &mut LiveRisk,
         feeds: &mut DeskFeeds,
     ) -> bool {
         let mut changed = false;
+        if self.held {
+            changed |= read_limits(state, risk);
+            if risk.unknown().is_none() {
+                self.held = false;
+                if let Err(e) = self.catch_up(paper) {
+                    return report_waiting(state, paper, Err(e));
+                }
+            }
+        }
         if let Some(Ok((missed, notes))) = self.task.try_join_next() {
             if let Some(note) = notes.first() {
                 state.status_line.clone_from(note);
                 changed = true;
             }
+            changed |= read_limits(state, risk);
+            let limits = for_waiting(state, risk);
+            self.held |= limits.exits_only;
             let shown = waiting::show_missed(paper, missed, limits, state.now_ns);
             changed |= report_waiting(state, paper, shown);
         }
         if self.task.is_empty() {
             for tick in feeds.take_ticks() {
+                changed |= read_limits(state, risk);
+                let limits = for_waiting(state, risk);
+                // The prices missed until now come first.
+                if self.held && !limits.exits_only {
+                    continue;
+                }
+                self.held |= limits.exits_only;
                 changed |= show_tick(state, paper, limits, tick);
             }
         }
@@ -176,10 +203,43 @@ impl WaitingOrders {
     }
 }
 
+/// Read the limits in the settings file again. Returns whether `state` changed.
+fn read_limits(state: &mut DeskState, risk: &mut LiveRisk) -> bool {
+    let notes = risk.refresh();
+    let gate = risk.gate();
+    state.risk_limits = Some(gate);
+    state.settings_halt = match (gate.kill_switch_armed, risk.unknown()) {
+        (_, Some(_)) => Some("unreadable settings"),
+        (true, None) => Some("settings file"),
+        (false, None) => None,
+    };
+    if !notes.is_empty() {
+        state.status_line = notes.join("; ");
+    }
+    !notes.is_empty()
+}
+
+/// `limits` and the desk's own halt key: either halts trading.
+fn with_key(state: &DeskState, limits: RiskLimits) -> RiskLimits {
+    RiskLimits {
+        kill_switch_armed: limits.kill_switch_armed || state.kill_switch_armed,
+        ..limits
+    }
+}
+
+/// The same for the waiting orders.
+fn for_waiting(state: &DeskState, risk: &LiveRisk) -> ForWaiting {
+    let waiting = risk.for_waiting();
+    ForWaiting {
+        limits: with_key(state, waiting.limits),
+        ..waiting
+    }
+}
+
 fn show_tick(
     state: &mut DeskState,
     paper: &mut PaperBackplane,
-    limits: &RiskLimits,
+    limits: impl Into<ForWaiting>,
     tick: Tick,
 ) -> bool {
     let now_ns = state.now_ns;
@@ -228,7 +288,7 @@ fn report_waiting(
 pub async fn run_desk(
     mut state: DeskState,
     router: KeylessRouter,
-    mut risk_limits: RiskLimits,
+    mut risk: LiveRisk,
     paper_db_path: PathBuf,
 ) -> Result<()> {
     let mut paper = PaperBackplane::open(&paper_db_path)?;
@@ -238,9 +298,8 @@ pub async fn run_desk(
         state.status_line = waiting::CLOCK_IN_DOUBT.into();
     }
 
-    let armed = state.kill_switch_armed || risk_limits.kill_switch_armed;
-    state.kill_switch_armed = armed;
-    risk_limits.kill_switch_armed = armed;
+    read_limits(&mut state, &mut risk);
+    let mut limits_read = Instant::now();
 
     // `ratatui::init` would panic without a terminal.
     let _guard = RestoreGuard;
@@ -258,6 +317,7 @@ pub async fn run_desk(
     let mut waiting_orders = WaitingOrders {
         market,
         task: JoinSet::new(),
+        held: false,
     };
     waiting_orders.catch_up(&paper)?;
     let mut order_seq: u64 = 0;
@@ -265,6 +325,8 @@ pub async fn run_desk(
     let mut dirty = true;
 
     while !state.should_quit {
+        // Prices that grow old can change the order of the rows.
+        let selected = state.selected_instrument();
         let paused_ns = now_ns() - state.now_ns;
         state.now_ns += paused_ns;
         // The computer slept: the orders meet the prices of that time before any newer one.
@@ -277,8 +339,13 @@ pub async fn run_desk(
                 state.last_updated = Some(ui::fmt_utc_hms(state.now_ns));
                 dirty = true;
             }
-            dirty |= waiting_orders.pump(&mut state, &mut paper, &risk_limits, &mut feeds);
+            dirty |= waiting_orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
+            state.select(selected.as_ref());
             dirty |= detail.pump(&mut state);
+        }
+        if limits_read.elapsed() >= LIMITS_REFRESH {
+            dirty |= read_limits(&mut state, &mut risk);
+            limits_read = Instant::now();
         }
         if dirty || last_draw.is_none_or(|at| at.elapsed() >= IDLE_REDRAW) {
             terminal.draw(|frame| ui::draw(frame, &state))?;
@@ -302,26 +369,17 @@ pub async fn run_desk(
                     limit,
                 }) => {
                     order_seq = order_seq.saturating_add(1);
-                    handle_submit_order(
-                        &mut state,
-                        &mut paper,
-                        &risk_limits,
-                        symbol,
-                        side,
-                        qty,
-                        limit,
-                        order_seq,
+                    submit_with_live_limits(
+                        &mut state, &mut paper, &mut risk, symbol, side, qty, limit, order_seq,
                     );
-                }
-                Some(DeskCommand::KillSwitchToggled(armed)) => {
-                    risk_limits.kill_switch_armed = armed;
                 }
                 Some(DeskCommand::RefreshNow) => {
                     feeds.restart();
                     detail.shown = None;
                 }
                 // `Detail::pump` follows the selection by itself.
-                Some(DeskCommand::SelectInstrument(_)) | None => {}
+                Some(DeskCommand::SelectInstrument(_) | DeskCommand::KillSwitchToggled(_))
+                | None => {}
             }
             if state.should_quit {
                 break;
@@ -343,6 +401,31 @@ fn sync_paper_state(state: &mut DeskState, paper: &PaperBackplane) -> Result<()>
     state.sync_positions();
     Ok(())
 }
+
+/// [`handle_submit_order`] within the limits as they are now.
+#[allow(clippy::too_many_arguments)]
+fn submit_with_live_limits(
+    state: &mut DeskState,
+    paper: &mut PaperBackplane,
+    risk: &mut LiveRisk,
+    symbol: String,
+    side: Side,
+    qty: rust_decimal::Decimal,
+    limit: Option<rust_decimal::Decimal>,
+    order_seq: u64,
+) {
+    read_limits(state, risk);
+    let limits = with_key(state, risk.gate());
+    handle_submit_order(state, paper, &limits, symbol, side, qty, limit, order_seq);
+    if let Some(why) = risk.unknown().filter(|_| !state.kill_switch_armed)
+        && state.status_line.starts_with(REJECTED)
+    {
+        state.status_line = format!("{REJECTED}{why}");
+        set_ticket_error(state, format!("Rejected: {why}"));
+    }
+}
+
+const REJECTED: &str = "ORDER REJECTED: ";
 
 #[allow(clippy::too_many_arguments)]
 fn handle_submit_order(
@@ -398,6 +481,19 @@ fn handle_submit_order(
         }
     };
 
+    let cash = Money::new(DEFAULT_PAPER_CASH, currency);
+    match paper.ensure_currency_cash(cash) {
+        Ok(false) => {}
+        Ok(true) => {
+            let _ = sync_paper_state(state, paper);
+        }
+        Err(e) => {
+            state.status_line = format!("No order placed: {e}");
+            set_ticket_error(state, state.status_line.clone());
+            return;
+        }
+    }
+
     let ts_ns = WallClock::new().now_ns();
     let client_order_id = format!("tui-{ts_ns}-{order_seq}");
     let (order_type, tif) = match limit_px {
@@ -439,7 +535,7 @@ fn handle_submit_order(
             let _ = sync_paper_state(state, paper);
         }
         Ok(ExecutionEvent::Rejected { reason, .. }) => {
-            state.status_line = format!("ORDER REJECTED: {reason}");
+            state.status_line = format!("{REJECTED}{reason}");
             set_ticket_error(state, format!("Rejected: {reason}"));
         }
         Ok(ExecutionEvent::Cancelled { client_order_id }) => {
@@ -772,6 +868,123 @@ mod tests {
             assert!(known);
             assert!(result <= dec!(-10) && result > dec!(-20), "{result}");
         }
+    }
+
+    #[test]
+    fn the_first_order_in_a_new_currency_starts_with_its_cash() {
+        let (mut state, mut paper) = quoted("TCS.NS", &["USD"]);
+        let limits = RiskLimits {
+            max_position_weight_pct: dec!(25),
+            ..LIMITS
+        };
+        let (symbol, qty) = ("TCS.NS".to_string(), dec!(10));
+        let side = Side::Buy;
+        handle_submit_order(&mut state, &mut paper, &limits, symbol, side, qty, None, 1);
+        assert!(
+            state.status_line.contains("FILLED"),
+            "{}",
+            state.status_line
+        );
+        assert_eq!(paper.cash_balances().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_settings_file_and_the_key_both_halt_a_running_desk() {
+        use std::sync::Mutex;
+        let file = Arc::new(Mutex::new(Ok(LIMITS)));
+        let read = Arc::clone(&file);
+        let mut risk = LiveRisk::new(LIMITS, Arc::new(move || read.lock().unwrap().clone()));
+        let (mut state, mut paper) = quoted("NVDA", &["USD"]);
+        let mut order = |state: &mut DeskState, side, qty| {
+            let before = paper.recent_fills(99).unwrap().len();
+            submit_with_live_limits(
+                state,
+                &mut paper,
+                &mut risk,
+                "NVDA".into(),
+                side,
+                qty,
+                None,
+                1,
+            );
+            paper.recent_fills(99).unwrap().len() > before
+        };
+        let armed = RiskLimits {
+            kill_switch_armed: true,
+            ..LIMITS
+        };
+        assert!(order(&mut state, Side::Buy, dec!(10)));
+
+        *file.lock().unwrap() = Ok(armed);
+        assert!(!order(&mut state, Side::Buy, dec!(1)));
+        assert_eq!(state.halted_by().unwrap(), "settings file");
+        assert!(order(&mut state, Side::Sell, dec!(1)));
+        // The key cannot undo the file, nor the file the key.
+        state.toggle_kill_switch();
+        assert_eq!(state.halted_by().unwrap(), "you (!) and settings file");
+        state.toggle_kill_switch();
+        assert!(!order(&mut state, Side::Buy, dec!(1)));
+        state.toggle_kill_switch();
+        *file.lock().unwrap() = Ok(LIMITS);
+        assert!(!order(&mut state, Side::Buy, dec!(1)));
+        assert_eq!(state.halted_by().unwrap(), "you (!)");
+        state.toggle_kill_switch();
+
+        *file.lock().unwrap() = Err("broken line 3".into());
+        assert!(!order(&mut state, Side::Buy, dec!(1)));
+        assert!(
+            state.status_line.contains("broken line 3"),
+            "{}",
+            state.status_line
+        );
+        assert!(order(&mut state, Side::Sell, dec!(1)));
+        *file.lock().unwrap() = Ok(LIMITS);
+        assert!(order(&mut state, Side::Buy, dec!(1)));
+        assert_eq!(state.halted_by(), None);
+    }
+
+    #[test]
+    fn a_fill_keeps_the_cursor_and_an_open_form_on_their_share() {
+        let (mut state, mut paper) = old_holding();
+        state.sort = crate::SortOrder::Value;
+        sync_paper_state(&mut state, &paper).unwrap();
+        state.select(Some(&"NVDA".parse().unwrap()));
+        assert_eq!(state.selected_row, 1);
+        state.open_order_ticket();
+        let symbol = "NVDA".to_string();
+        let form = state.order_ticket.clone();
+        let (side, qty) = (Side::Buy, dec!(20));
+        handle_submit_order(&mut state, &mut paper, &LIMITS, symbol, side, qty, None, 1);
+        assert_eq!(state.selected_row, 0, "{}", state.status_line);
+        assert_eq!(state.selected_instrument().unwrap().symbol(), "NVDA");
+        state.order_ticket = form;
+        sync_paper_state(&mut state, &paper).unwrap();
+        assert!(state.order_ticket.unwrap().symbol.contains("NVDA"));
+    }
+
+    #[test]
+    fn the_change_is_never_measured_from_the_close_of_another_session() {
+        let (mut state, _) = quoted("NVDA", &[]);
+        let price = |p| Price::try_new(p).unwrap();
+        let tick = |hours: i64, last| Tick {
+            instrument: "NVDA".parse().unwrap(),
+            ts_ns: hours * 3_600_000_000_000,
+            last: price(last),
+            size: Qty::ZERO,
+            bid: None,
+            ask: None,
+            session: stockwise_types::SessionState::Regular,
+        };
+        let evening = tick(100, dec!(110));
+        state.apply_quote(&evening);
+        state.apply_prev_close(&evening, Some(price(dec!(100))), 0);
+        let change = |state: &DeskState| state.groups[0].rows[0].change_pct;
+        assert_eq!(change(&state), Some(dec!(10)));
+        let morning = tick(118, dec!(121));
+        state.apply_quote(&morning);
+        assert_eq!(change(&state), None, "100 is the close before the last one");
+        state.apply_prev_close(&morning, Some(price(dec!(110))), 0);
+        assert_eq!(change(&state), Some(dec!(10)));
     }
 
     #[test]

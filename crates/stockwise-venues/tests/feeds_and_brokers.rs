@@ -1,5 +1,6 @@
 //! 100% offline deterministic unit tests for feeds, router, reconnect policy, and brokers.
 
+use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::time::Duration;
 use stockwise_types::{
@@ -1220,4 +1221,75 @@ fn a_holding_in_the_wrong_currency_can_be_closed_but_not_added_to() {
     assert!(ensure_bookable(&id, Side::Sell, Qty::new(dec!(2)), &held).is_ok());
     let err = buy(&held).unwrap_err().to_string();
     assert!(err.contains("held in USD") && err.contains("EUR"), "{err}");
+}
+
+#[test]
+fn a_broker_name_without_an_exchange_can_only_be_closed() {
+    let id = |raw: &str| raw.parse::<InstrumentId>().unwrap();
+    let one = Qty::new(dec!(1));
+    for broker in ["IBKR", "ZERODHA", "ANGEL", "UPSTOX", "DHAN", "FYERS"] {
+        let bare = id(&format!("{broker}:INFY"));
+        for side in [Side::Buy, Side::Sell] {
+            let err = ensure_bookable(&bare, side, one, &[])
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("AAPL") && err.contains("INFY.NS"), "{err}");
+        }
+        // Quotes do not change, and a full ticker or another prefix settles the exchange.
+        assert!(ensure_supported(&bare).is_ok());
+        let full = id(&format!("{broker}:INFY.NS"));
+        assert!(ensure_bookable(&full, Side::Buy, one, &[]).is_ok());
+
+        let mut held = Position::new(bare.clone(), Currency::USD, dec!(1));
+        held.apply_fill(&stockwise_types::Fill {
+            client_order_id: "old".into(),
+            venue_order_id: "old".into(),
+            instrument: bare.clone(),
+            side: Side::Buy,
+            fill_price: Price::try_new(dec!(10)).unwrap(),
+            fill_qty: Qty::new(dec!(2)),
+            fee: stockwise_types::Money::zero(Currency::USD),
+            ts_ns: 0,
+        })
+        .unwrap();
+        let held = [held];
+        assert!(ensure_bookable(&bare, Side::Sell, Qty::new(dec!(2)), &held).is_ok());
+        assert!(ensure_bookable(&bare, Side::Sell, Qty::new(dec!(3)), &held).is_err());
+        assert!(ensure_bookable(&bare, Side::Buy, one, &held).is_err());
+    }
+    assert!(ensure_bookable(&id("ALPACA:AAPL"), Side::Buy, one, &[]).is_ok());
+}
+
+#[test]
+fn a_coin_pair_is_not_booked_under_a_stock_exchange_or_broker() {
+    let id = |raw: &str| raw.parse::<InstrumentId>().unwrap();
+    let one = Qty::new(dec!(1));
+    for (raw, instead) in [
+        ("NASDAQ:BTC-USD", "write BTC-USD, COINBASE:BTC-USD"),
+        ("NYSE:BTC-EUR", "write BTC-EUR"),
+        ("ALPACA:BTC-USD", "write BTC-USD"),
+        ("IBKR:BTCUSDT", "write BINANCE:BTCUSDT"),
+    ] {
+        let err = ensure_bookable(&id(raw), Side::Buy, one, &[]).unwrap_err();
+        assert!(err.to_string().contains(instead), "{err}");
+        let mut held = Position::new(id(raw), Currency::USD, Decimal::ONE);
+        held.lots.push(Lot {
+            qty: one,
+            unit_cost: Price::try_new(dec!(5)).unwrap(),
+            fee: Decimal::ZERO,
+            opened_ts_ns: 0,
+        });
+        assert!(ensure_bookable(&id(raw), Side::Sell, one, &[held]).is_ok());
+    }
+    for raw in [
+        "BTC-USD",
+        "YAHOO:BTC-USD",
+        "COINBASE:BTC-USD",
+        "BINANCE:BTCUSDT",
+    ] {
+        assert!(
+            ensure_bookable(&id(raw), Side::Buy, one, &[]).is_ok(),
+            "{raw}"
+        );
+    }
 }

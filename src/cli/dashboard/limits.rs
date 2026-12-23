@@ -84,11 +84,15 @@ fn look(path: &Path, cfg: &WorkspaceConfig, rows: &[Row], now: i64) -> Result<Lo
         return Ok(Look::NoAccount);
     };
     let positions = account.positions()?;
-    let quotes: BTreeMap<&str, &Row> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
+    // By identity: the price may have been fetched under another name of the share.
+    let quotes: BTreeMap<InstrumentId, &Row> = rows
+        .iter()
+        .filter_map(|r| Some((r.id.parse().ok()?, r)))
+        .collect();
     let mut prices = waiting::Quotes::default();
     for position in &positions {
         let id = &position.instrument;
-        let row = quotes.get(id.to_string().as_str());
+        let row = quotes.get(id);
         // By age alone: rows saved at the last visit are not marked as old. An order would ask anew.
         let row = row.filter(|r| (0..=MAX_SILENCE_SECS).contains(&(now - r.fetched_at)));
         if let Some((tick, date)) = row.and_then(|r| dated(id, r, now)) {

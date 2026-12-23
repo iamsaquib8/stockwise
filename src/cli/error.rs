@@ -161,20 +161,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn refused_orders_and_bad_values_get_their_own_codes() {
-        let mut cfg = crate::cli::config::WorkspaceConfig::default();
-        let mut code = |qty: &str, armed: bool| {
-            cfg.risk.kill_switch_armed = armed;
-            let err =
-                crate::cli::validate_order_preview(&cfg, "buy", "AAPL", qty, Some("150"), false)
-                    .unwrap_err();
-            parse(&json_error(&err)).0
-        };
-        assert_eq!(code("1000000", false), "rejected");
-        assert_eq!(code("1", true), "rejected");
-        assert_eq!(code("-5", false), "invalid_input");
-        assert_eq!(code("abc", false), "invalid_input");
+    #[tokio::test]
+    async fn bad_quantities_are_invalid_input() {
+        let cfg = crate::cli::config::WorkspaceConfig::default();
+        for qty in ["-5", "0", "abc"] {
+            let (side, format) = (stockwise_types::Side::Buy, crate::cli::OutputFormat::Json);
+            let limit = Some("150");
+            let order =
+                crate::cli::paper::order(&cfg, side, "AAPL", qty, limit, true, false, format);
+            let err = order.await.unwrap_err();
+            assert_eq!(parse(&json_error(&err)).0, "invalid_input", "{err:#}");
+        }
     }
 
     #[test]
