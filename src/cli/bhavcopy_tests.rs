@@ -373,10 +373,21 @@ async fn an_interrupted_run_carries_on_and_never_turns_an_error_into_a_holiday()
 async fn a_day_without_a_file_is_a_holiday_only_once_a_later_file_exists() {
     let vault = TempVault::new("holiday");
     let (client, exchange) = serve(Exchange::default()).await;
-    let synced = sync_acme(&client, &vault.1, "2024-07-15", HOLIDAY)
+    sync_acme(&client, &vault.1, "2024-07-15", HOLIDAY)
         .await
         .unwrap();
-    assert_eq!(synced.not_there, [day(HOLIDAY)]);
+    let left_out = |to| {
+        let wanted = Wanted::new(Source::Nse, &acme()).unwrap();
+        missing_days(
+            &vault.1,
+            Source::Nse,
+            Some(&wanted),
+            day("2024-07-15"),
+            day(to),
+        )
+        .unwrap()
+    };
+    assert_eq!(left_out(HOLIDAY), [day(HOLIDAY)]);
     let store = Store::new(&vault.1);
     let stored = || store.read(DayFile::NseShares, day(HOLIDAY)).unwrap();
     assert!(matches!(stored(), Stored::Unknown));
@@ -385,6 +396,7 @@ async fn a_day_without_a_file_is_a_holiday_only_once_a_later_file_exists() {
         .await
         .unwrap();
     assert!(matches!(stored(), Stored::Closed));
+    assert!(left_out("2024-07-18").is_empty(), "a known holiday");
     let before = exchange.lock().unwrap().requests.len();
     sync_acme(&client, &vault.1, "2024-07-15", "2024-07-18")
         .await
@@ -640,6 +652,26 @@ fn a_ratio_that_the_price_did_not_follow_is_reported() {
 }
 
 #[tokio::test]
+async fn an_undated_split_of_another_share_does_not_hold_back_prices() {
+    let vault = TempVault::new("undated");
+    // A list is waited for while its day is under a week old, so count back from today.
+    let today = today_in_india();
+    let mut open = (1..).map(|n| today - Days::new(n)).filter(|d| is_open(*d));
+    let last = open.next().unwrap();
+    let undated = open.next().unwrap();
+    let from = open.next().unwrap();
+    let (client, _) = serve(Exchange {
+        undated: Some(undated.format("PR%d%m%y").to_string()),
+        ..Exchange::default()
+    })
+    .await;
+    sync_acme(&client, &vault.1, &from.to_string(), &last.to_string())
+        .await
+        .unwrap();
+    assert_eq!(stored_days(&vault.1, "ACME"), [from, undated, last]);
+}
+
+#[tokio::test]
 async fn a_session_without_a_file_is_asked_for_again() {
     let vault = TempVault::new("gone");
     let (client, _) = serve(Exchange {
@@ -683,4 +715,42 @@ async fn a_first_day_without_a_file_is_compared_with_the_session_before() {
         .await
         .unwrap();
     assert!(closed(HOLIDAY), "the 18th continues from the 16th");
+}
+
+#[test]
+fn an_undated_split_warns_the_owner_of_that_share_once() {
+    let odd = [("", "CNSLDATNRE1 TO RS10")];
+    let price = dec!(100);
+    let vault = listed(
+        "undated-own",
+        &[(1, price, &odd), (2, price, &odd), (3, price, &[])],
+    );
+    let wanted = Wanted::new(Source::Nse, &acme()).unwrap();
+    let got = read_adjusted(&vault.1, &wanted, &acme(), 0, i64::MAX).unwrap();
+    assert!(got.actions.is_empty());
+    assert_eq!(got.warnings.len(), 1, "{:?}", got.warnings);
+    assert!(got.warnings[0].contains("CNSLDATNRE1 TO RS10"));
+}
+
+#[tokio::test]
+async fn days_without_prices_are_named() {
+    let vault = TempVault::new("missing-days");
+    let (client, _) = serve(Exchange {
+        gone: Some("CM_0_0_0_20240724"),
+        ..Exchange::default()
+    })
+    .await;
+    sync_acme(&client, &vault.1, "2024-07-22", "2024-07-26")
+        .await
+        .unwrap();
+    let (from, to) = date_range(Some("2024-07-22"), Some("2024-07-26")).unwrap();
+    let missing = missing_for(Source::Nse, &vault.1, &acme(), from, to).unwrap();
+    let missing = missing.unwrap();
+    assert_eq!(missing.days, ["2024-07-24"], "the last day has its file");
+    assert!(missing.text().contains("no ACME.NS prices for 2024-07-24"));
+    let segments = vault.1.list_segments(None).unwrap();
+    let json = with_missing_days(&segments, &missing).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(json[0]["missing_days"][0], "2024-07-24");
+    assert_eq!(json[0]["period"], "2024-07", "the other keys stay");
 }

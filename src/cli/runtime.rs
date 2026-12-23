@@ -375,6 +375,7 @@ pub async fn run_backtest(
     let router = KeylessRouter::new()?;
     let mut events = Vec::new();
     let mut total_bars = 0usize;
+    let mut missing_days = Vec::new();
     // Yahoo's dividends are in the units of Yahoo's prices, so they do not fit exchange files.
     let mut dividends =
         DividendSet::new(args.dividends && query.source.is_none() && !is_crypto(&base_cost_model));
@@ -385,6 +386,11 @@ pub async fn run_backtest(
             bail!("insufficient bars for backtest on {id}: got {}", bars.len());
         }
         total_bars += bars.len();
+        if let Some(source) = query.source {
+            missing_days.extend(super::bhavcopy::missing_for(
+                source, &vault, id, from_ns, to_ns,
+            )?);
+        }
         if dividends.counted {
             let (known, complete) = saved_dividends(&vault, id, kind, &bars)?;
             dividends.add(id, known, complete);
@@ -487,6 +493,7 @@ pub async fn run_backtest(
     let output = BacktestOutput {
         symbol: symbols.join(","),
         source: query.source.map(super::bhavcopy::Source::name),
+        missing_days,
         bars: total_bars,
         result,
         walk_forward: wf,

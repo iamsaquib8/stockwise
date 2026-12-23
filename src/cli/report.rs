@@ -1,5 +1,6 @@
 //! What `stockwise backtest` prints and saves.
 
+use crate::cli::bhavcopy::MissingDays;
 use crate::cli::error::bail_invalid;
 use crate::cli::history::{self, BarQuery};
 use crate::cli::{OutputFormat, csv_escape, report_html};
@@ -59,6 +60,9 @@ pub struct BacktestOutput {
     /// Exchange whose daily files the prices are from, when one was asked for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<&'static str>,
+    /// Days left out because the exchange's files are not there.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_days: Vec<MissingDays>,
     pub bars: usize,
     pub result: ReplayResult,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -356,6 +360,11 @@ pub fn emit(output: &BacktestOutput, run: &Run, format: OutputFormat) -> Result<
         std::fs::write(path, report_html::render(output, run)?)
             .with_context(|| format!("cannot write `{}`", path.display()))?;
     }
+    if format != OutputFormat::Human {
+        for missing in &output.missing_days {
+            eprintln!("warning: {}", missing.text());
+        }
+    }
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(output)?),
         OutputFormat::Csv => print!("{}", csv(output)),
@@ -607,6 +616,9 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
     out.push_str(&row("Period", &format!("{from} to {to}")));
     if let Some(source) = run.args.query.source {
         out.push_str(&row("Prices", source.label()));
+    }
+    for missing in &report.missing_days {
+        out.push_str(&row("Missing", &missing.text()));
     }
     out.push_str(&row("Initial Cash", &money(r.initial_cash.amount)));
     out.push_str(&row("Final Equity", &money(r.final_equity)));

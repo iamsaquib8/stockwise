@@ -221,7 +221,7 @@ fn an_action_listed_for_two_series_counts_once() {
                 EQ,ACME,Acme,28/10/2024, , ,28/10/2024, , ,BONUS 1:1                \n\
                 N1,ACME,Acme bond,28/10/2024, , ,28/10/2024, , ,BONUS 1:1                \n\
                 EQ,OTHER,Other, ,23/10/2024,30/10/2024,22/10/2024, , ,EGM                      \n";
-    let actions = parse_actions(text.as_bytes()).unwrap();
+    let actions = parse_actions(day(2024, 10, 28), text.as_bytes()).unwrap();
     assert_eq!(actions.len(), 1, "{actions:?}");
     assert_eq!(actions[0].ex_date, day(2024, 10, 28));
 }
@@ -234,10 +234,16 @@ fn a_split_is_never_missed_over_the_way_its_date_is_written() {
              EQ,ACME,Acme,28/10/2024, , ,{date}, , ,BONUS 1:1\n"
         )
     };
-    let short = parse_actions(list("28/10/24").as_bytes()).unwrap();
+    let listed = day(2024, 10, 25);
+    let short = parse_actions(listed, list("28/10/24").as_bytes()).unwrap();
     assert_eq!(short[0].ex_date, day(2024, 10, 28));
-    let iso = parse_actions(list("2024-10-28").as_bytes()).unwrap();
+    let iso = parse_actions(listed, list("2024-10-28").as_bytes()).unwrap();
     assert_eq!(iso[0].ex_date, day(2024, 10, 28));
-    let err = parse_actions(list("soon").as_bytes()).unwrap_err();
-    assert!(err.to_string().contains("ACME"), "{err}");
+    for date in ["", "soon"] {
+        let undated = parse_actions(listed, list(date).as_bytes()).unwrap();
+        assert_eq!(undated.len(), 1);
+        assert_eq!((undated[0].kind, undated[0].ex_date), (UNDATED, listed));
+        let unknown = ActionEffect::Unknown("BONUS 1:1".into());
+        assert_eq!(undated[0].effect, unknown);
+    }
 }
