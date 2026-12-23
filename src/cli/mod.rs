@@ -772,6 +772,14 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                     note: None,
                     notify: notify.clone(),
                 }));
+            let typed = if symbols.is_empty() {
+                cli.watch.as_deref().unwrap_or_default()
+            } else {
+                symbols
+            };
+            if let Some(name) = symbols::unknown_name(typed) {
+                symbols::offer_matches(&stockwise_venues::YahooFeed::new()?, name).await?;
+            }
             let watch_list = if symbols.is_empty() {
                 resolve_symbols(&cfg, cli.watch.as_deref())?
             } else {

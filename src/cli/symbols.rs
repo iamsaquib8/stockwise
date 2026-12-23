@@ -248,22 +248,49 @@ pub async fn searched_error(feed: &YahooFeed, id: &InstrumentId, err: &VenueErro
         .strip_suffix(".NS")
         .or_else(|| symbol.strip_suffix(".BO"))
         .unwrap_or(symbol);
-    let mut matches: Vec<String> = Vec::new();
-    for (found, name) in feed.search(query).await.unwrap_or_default() {
-        if matches.len() < 3
-            && !found.eq_ignore_ascii_case(symbol)
-            && found.parse::<InstrumentId>().is_ok()
-        {
-            matches.push(format!("{found} ({name})"));
+    match search_matches(feed, query, symbol).await {
+        Some(matches) => {
+            format!("no instrument called `{symbol}` was found (did you mean {matches}?)")
         }
+        None => plain,
     }
-    if matches.is_empty() {
-        return plain;
+}
+
+/// Up to three `SYMBOL (name)` matches for `query`, leaving out `typed`; `None` when the
+/// search fails or finds nothing else.
+async fn search_matches(feed: &YahooFeed, query: &str, typed: &str) -> Option<String> {
+    let matches: Vec<String> = feed
+        .search(query)
+        .await
+        .ok()?
+        .into_iter()
+        .filter(|(found, _)| {
+            !found.eq_ignore_ascii_case(typed) && found.parse::<InstrumentId>().is_ok()
+        })
+        .take(3)
+        .map(|(found, name)| format!("{found} ({name})"))
+        .collect();
+    (!matches.is_empty()).then(|| matches.join(", "))
+}
+
+/// The first name with spaces that the tables do not know. It can never be quoted.
+pub fn unknown_name(typed: &[String]) -> Option<&str> {
+    typed.iter().map(|name| name.trim()).find(|name| {
+        name.contains(char::is_whitespace)
+            && !name.contains(':')
+            && find(ALIASES, name)
+                .or_else(|| find(AMBIGUOUS, name))
+                .is_none()
+    })
+}
+
+/// For `watch` only: refuse an [`unknown_name`] with matches from one search. Without any,
+/// [`parse`] refuses it.
+pub async fn offer_matches(feed: &YahooFeed, name: &str) -> anyhow::Result<()> {
+    if let Some(matches) = search_matches(feed, name, "").await {
+        bail_invalid!("`{name}` is not a ticker (did you mean {matches}?)");
     }
-    format!(
-        "no instrument called `{symbol}` was found (did you mean {}?)",
-        matches.join(", ")
-    )
+    Ok(())
 }
 
 #[cfg(test)]
@@ -482,6 +509,36 @@ mod tests {
             searched_error(&broken, &id("ZZZZ"), &missing).await,
             plain_error(&id("ZZZZ"), &missing)
         );
+        thread.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unknown_name_with_spaces_is_refused_with_matches() {
+        let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let typed = names(&["AAPL", "Zee Entertainment"]);
+        let name = unknown_name(&typed).unwrap();
+        assert_eq!(name, "Zee Entertainment");
+        let known = names(&["State Bank of India", "Tata Motors", "SUZLON"]);
+        assert_eq!(unknown_name(&known), None);
+
+        let (feed, thread) = server(
+            r#"{"quotes":[{"symbol":"ZEEL.NS","shortname":"Zee Entertainment","quoteType":"EQUITY"}]}"#,
+        );
+        let err = offer_matches(&feed, name).await.unwrap_err();
+        thread.join().unwrap();
+        assert!(
+            err.to_string()
+                .contains("(did you mean ZEEL.NS (Zee Entertainment)?)"),
+            "{err}"
+        );
+        assert!(
+            crate::cli::error::json_error(&err)
+                .to_string()
+                .contains("invalid_input")
+        );
+
+        let (broken, thread) = server("not json");
+        assert!(offer_matches(&broken, name).await.is_ok());
         thread.join().unwrap();
     }
 

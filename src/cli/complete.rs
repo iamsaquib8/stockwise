@@ -53,7 +53,8 @@ fn symbol_candidates() -> Vec<CompletionCandidate> {
         });
     let mut seen = HashSet::new();
     mine.chain(symbols::known_tickers().map(str::to_string))
-        .filter(|symbol| seen.insert(symbol.clone()))
+        // Bash inserts a candidate unquoted, so `M&M.NS` would split the command in two.
+        .filter(|symbol| !symbol.contains('&') && seen.insert(symbol.clone()))
         .enumerate()
         .map(|(order, symbol)| CompletionCandidate::new(symbol).display_order(Some(order)))
         .collect()
@@ -119,5 +120,7 @@ mod tests {
             let found = complete(&typed);
             assert!(found.iter().any(|f| f == want), "{typed:?}: {found:?}");
         }
+        let all = complete(&["stockwise", "watch", ""]);
+        assert!(!all.iter().any(|f| f.contains('&')), "{all:?}");
     }
 }
