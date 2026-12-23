@@ -55,9 +55,12 @@ stockwise order status
 - A limit the market has not reached waits. When a tool or command next checks
   it, it is compared with the 1-minute bars since it was placed (daily bars
   where minutes no longer reach) and the current quote. If reached, it still has
-  to pass the risk checks before it fills, and an order that adds risk goes on
-  waiting while another holding in the order's currency has no price. Nothing
-  fills while no tool or command is checking.
+  to pass the risk checks before it fills. Nothing fills while no tool or command
+  is checking.
+- While a holding has no price, a waiting order that adds risk in its currency
+  goes on waiting, and a new one is refused. A waiting sell larger than the
+  holding can then fill in two parts: the part that closes the position fills,
+  and only the rest goes on waiting.
 - `intraday` (`--intraday`) uses intraday charges, for NSE and BSE orders that
   fill at once.
 - Each currency has its own paper cash, created on first use.

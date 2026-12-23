@@ -4,10 +4,11 @@ use crate::http::{
     DEFAULT_TIMEOUT_SECS, build_http_client, map_reqwest_error, now_ts_ns, parse_decimal_value,
     parse_optional_price, parse_price_value, read_checked_body,
 };
-use crate::traits::{MarketFeed, VenueError, finished_in_range, get_paced};
+use crate::traits::{History, MarketFeed, VenueError, finished_in_range, get_paced};
 use async_trait::async_trait;
 use reqwest::Client;
 use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
 use serde_json::Value;
 use std::time::Duration;
 use stockwise_types::{Bar, Dividend, InstrumentId, Price, Qty, SessionState, Tick};
@@ -273,6 +274,64 @@ fn parse_dividends(result: &Value, instrument: &InstrumentId) -> Result<Vec<Divi
     Ok(dividends)
 }
 
+/// The last listed day when Yahoo has not published its close, which can take 10 hours and more: it
+/// closes at `regularMarketPrice`, Yahoo's last price of the regular session. `None` when that
+/// session may still run or anything does not fit, so that the day stays missing.
+fn unofficial_bar(result: &Value, instrument: &InstrumentId) -> Option<Bar> {
+    let meta = result.get("meta")?;
+    let secs = |path: &str| meta.pointer(path).and_then(Value::as_i64);
+    let stamps = result.get("timestamp")?.as_array()?;
+    let (idx, mut opened) = (stamps.len().checked_sub(1)?, stamps.last()?.as_i64()?);
+    let quote = result.pointer("/indicators/quote/0")?;
+    let cell = |key: &str| quote.get(key)?.get(idx);
+    if !cell("close")?.is_null() {
+        return None;
+    }
+
+    let offset = secs("/gmtoffset")?;
+    let day = |ts: i64| (ts + offset).div_euclid(DAY_SECS);
+    let priced = secs("/regularMarketTime")?;
+    let start = secs("/currentTradingPeriod/regular/start")?;
+    let end = secs("/currentTradingPeriod/regular/end")?;
+    // Yahoo moves on to the next session some time after one ends.
+    let over = start > priced || (day(start) == day(opened) && start < end && priced >= end);
+    if day(priced) != day(opened) || !over {
+        return None;
+    }
+    // Stamped with its last trade, the session opened at the empty row before. While the session is
+    // still the current one, the caller knows its open.
+    if opened == priced && start > priced {
+        let before = idx.checked_sub(1)?;
+        opened = stamps.get(before)?.as_i64()?;
+        if !quote.get("close")?.get(before)?.is_null() || day(opened) != day(priced) {
+            return None;
+        }
+    }
+
+    let price = |key: &str| parse_price_value(cell(key)?, key).ok();
+    let (high, low) = (price("high")?, price("low")?);
+    let last = parse_price_value(meta.get("regularMarketPrice")?, "regularMarketPrice").ok()?;
+    // Highs and lows come as rounded 32-bit numbers, so a close at the low can be a hair below it.
+    let hair = high.as_decimal() * dec!(0.000001);
+    if last.as_decimal() < low.as_decimal() - hair || last.as_decimal() > high.as_decimal() + hair {
+        return None;
+    }
+    let volume = cell("volume").and_then(|v| parse_decimal_value(v, "volume").ok());
+    let open_ts_ns = opened.checked_mul(1_000_000_000)?;
+    let bar = Bar {
+        instrument: instrument.clone(),
+        open_ts_ns,
+        close_ts_ns: open_ts_ns + DAY_SECS * 1_000_000_000 - 1,
+        open: price("open")?,
+        high,
+        low,
+        close: last.max(low).min(high),
+        volume: volume.unwrap_or(Decimal::ZERO),
+    };
+    bar.validate().ok()?;
+    Some(bar)
+}
+
 /// Bars and dividends of one history page. A daily bar closes one session length after it opens, so
 /// that the session in `currentTradingPeriod` counts as finished only once it has ended.
 /// That bar is also stamped with the session open: Yahoo stamps a live bar with the last
@@ -281,12 +340,15 @@ fn parse_history_page(
     body: &str,
     instrument: &InstrumentId,
     interval: &str,
-) -> Result<(Vec<Bar>, Vec<Dividend>), VenueError> {
+) -> Result<History, VenueError> {
     let result = chart_result(body)?;
     let dividends = parse_dividends(&result, instrument)?;
     // A range with no trading has no timestamps at all.
     if result.get("timestamp").is_none() {
-        return Ok((Vec::new(), dividends));
+        return Ok(History {
+            dividends,
+            ..History::default()
+        });
     }
     let mut bars = parse_chart_bars_json(body, instrument, interval_secs(interval))?;
     // Yahoo stamps the latest session with its last trade, after an empty row at its open.
@@ -303,6 +365,9 @@ fn parse_history_page(
     {
         bar.open_ts_ns = open.saturating_mul(1_000_000_000);
     }
+    let mut unofficial = (interval == "1d")
+        .then(|| unofficial_bar(&result, instrument))
+        .flatten();
     let session = |key: &str| {
         result
             .pointer(&format!("/meta/currentTradingPeriod/regular/{key}"))
@@ -314,14 +379,24 @@ fn parse_history_page(
     {
         let day = DAY_SECS * 1_000_000_000;
         let length = end.saturating_sub(start).clamp(1, day);
-        for bar in &mut bars {
+        for bar in bars.iter_mut().chain(&mut unofficial) {
             if bar.open_ts_ns >= start && bar.open_ts_ns < end.saturating_add(day / 2) {
                 bar.open_ts_ns = start;
             }
             bar.close_ts_ns = bar.open_ts_ns.saturating_add(length - 1);
         }
     }
-    Ok((bars, dividends))
+    // A day that Yahoo lists twice counts once, with its final bar.
+    let last = bars
+        .last()
+        .map(|b| b.open_ts_ns.div_euclid(DAY_SECS * 1_000_000_000));
+    unofficial =
+        unofficial.filter(|b| last < Some(b.open_ts_ns.div_euclid(DAY_SECS * 1_000_000_000)));
+    Ok(History {
+        bars,
+        dividends,
+        unofficial,
+    })
 }
 
 fn interval_secs(interval: &str) -> i64 {
@@ -375,7 +450,7 @@ impl YahooFeed {
         interval: &str,
         start: i64,
         stop: i64,
-    ) -> Result<(Vec<Bar>, Vec<Dividend>), VenueError> {
+    ) -> Result<History, VenueError> {
         let sym = encode_yahoo_path_symbol(&normalize_symbol(instrument));
         let request = self
             .client
@@ -386,7 +461,7 @@ impl YahooFeed {
             Ok(body) => parse_history_page(&body, instrument, interval),
             // Asked for a range before the listing.
             Err(VenueError::Http(detail)) if detail.contains("Data doesn't exist") => {
-                Ok((Vec::new(), Vec::new()))
+                Ok(History::default())
             }
             Err(err) => Err(err),
         }
@@ -510,19 +585,31 @@ impl MarketFeed for YahooFeed {
         from_ns: i64,
         to_ns: i64,
     ) -> Result<(Vec<Bar>, Vec<Dividend>), VenueError> {
+        self.fetch_history(instrument, resolution, from_ns, to_ns)
+            .await
+            .map(|history| (history.bars, history.dividends))
+    }
+
+    async fn fetch_history(
+        &self,
+        instrument: &InstrumentId,
+        resolution: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<History, VenueError> {
         let (interval, _) = map_interval_and_range(resolution, 1)?;
         let now = now_ts_ns() / 1_000_000_000;
         let end = (to_ns.div_euclid(1_000_000_000) + 1).min(now + 1);
         let mut start = from_ns.div_euclid(1_000_000_000);
-        let (mut bars, mut dividends) = (Vec::new(), Vec::new());
+        let (mut bars, mut dividends, mut unofficial) = (Vec::new(), Vec::new(), None);
         let page = if interval == "1m" {
             let oldest = now - MINUTE_HISTORY_SECS;
             // Minute bars saved earlier can be older than Yahoo's; dividends still go back that far.
             if start < oldest && self.has_dividends(instrument) {
-                let (_, older) = self
+                let older = self
                     .history_page(instrument, "1d", start, oldest.min(end))
                     .await?;
-                dividends.extend(older);
+                dividends.extend(older.dividends);
             }
             start = start.max(oldest);
             MINUTE_PAGE_SECS
@@ -531,23 +618,27 @@ impl MarketFeed for YahooFeed {
         };
         while start < end {
             let stop = start.saturating_add(page).min(end);
-            let (more, paid) = self.history_page(instrument, interval, start, stop).await?;
-            bars.extend(more);
-            dividends.extend(paid);
+            let page = self.history_page(instrument, interval, start, stop).await?;
+            bars.extend(page.bars);
+            dividends.extend(page.dividends);
+            unofficial = page.unofficial;
             start = stop;
         }
         dividends.retain(|d| (from_ns..=to_ns).contains(&d.ex_ns));
         dividends.sort_by_key(|d| d.ex_ns);
         // Two pages can both report the ex-date they meet on.
         dividends.dedup_by_key(|d| d.ex_ns);
-        Ok((finished_in_range(bars, from_ns, to_ns), dividends))
+        Ok(History {
+            bars: finished_in_range(bars, from_ns, to_ns),
+            dividends,
+            unofficial: finished_in_range(unofficial.into_iter().collect(), from_ns, to_ns).pop(),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal_macros::dec;
 
     #[test]
     fn a_search_reply_needs_a_quotes_list() {
@@ -618,7 +709,9 @@ mod tests {
         };
         let bhp: InstrumentId = "BHP.AX".parse().unwrap();
         let opens = |thursday: &str| -> Vec<i64> {
-            let (bars, _) = parse_history_page(&page(thursday), &bhp, "1d").unwrap();
+            let bars = parse_history_page(&page(thursday), &bhp, "1d")
+                .unwrap()
+                .bars;
             bars.iter().map(|b| b.open_ts_ns / 1_000_000_000).collect()
         };
         assert_eq!(opens("null"), [1_797_462_000, 1_797_548_400]);
@@ -634,9 +727,9 @@ mod tests {
             "1596807000":{"amount":0.205,"date":1596807000},
             "1580000000":{"amount":0,"date":1580000000}}}}]}}"#;
         let aapl: InstrumentId = "AAPL".parse().unwrap();
-        let (bars, paid) = parse_history_page(body, &aapl, "1d").unwrap();
-        assert!(bars.is_empty());
-        let rows: Vec<_> = paid.iter().map(|d| (d.ex_ns, d.amount)).collect();
+        let page = parse_history_page(body, &aapl, "1d").unwrap();
+        assert!(page.bars.is_empty());
+        let rows: Vec<_> = page.dividends.iter().map(|d| (d.ex_ns, d.amount)).collect();
         assert_eq!(
             rows,
             [
@@ -651,5 +744,91 @@ mod tests {
                 .unwrap()
                 .has_dividends(&"^GSPC".parse().unwrap())
         );
+    }
+
+    const OPEN: i64 = 1_797_949_800; // 22 December 2026, 09:30 in New York.
+    const CLOSE: i64 = OPEN + 23_400;
+    const NEXT: i64 = OPEN + 86_400;
+
+    /// AAPL as Yahoo listed it in the night after a session: the last close is missing.
+    fn late(price: &str, priced: i64, (start, end): (i64, i64)) -> String {
+        format!(
+            r#"{{"chart":{{"result":[{{"meta":{{"gmtoffset":-18000,"regularMarketTime":{priced},
+            "regularMarketPrice":{price},"fulldayPrice":341.88,"currentTradingPeriod":{{
+            "regular":{{"start":{start},"end":{end}}}}}}},"timestamp":[{},{OPEN}],
+            "indicators":{{"quote":[{{"open":[336.2,345.0249938964844],"high":[342.6,345.6000061035156],
+            "low":[336.0,340.7200012207031],"close":[342.01,null],"volume":[39083800,32482204]}}]}}}}]}}}}"#,
+            OPEN - 86_400
+        )
+    }
+
+    fn unofficial(body: &str) -> Option<Bar> {
+        let page = parse_history_page(body, &"AAPL".parse().unwrap(), "1d").unwrap();
+        assert_eq!(page.bars.len(), 1, "never among the final bars");
+        page.unofficial
+    }
+
+    #[test]
+    fn a_missing_last_close_is_taken_from_the_finished_session() {
+        let next = (NEXT, NEXT + 23_400);
+        let bar = unofficial(&late("341.54", CLOSE + 1, next)).unwrap();
+        assert_eq!(bar.close.as_decimal(), dec!(341.54));
+        assert_eq!(bar.open_ts_ns, OPEN * 1_000_000_000);
+        assert_eq!(bar.close_ts_ns, CLOSE * 1_000_000_000 - 1);
+        assert_eq!(bar.volume, dec!(32482204));
+        // Just after the end, before Yahoo moves on to the next session.
+        assert!(unofficial(&late("341.54", CLOSE, (OPEN, CLOSE))).is_some());
+        // A half day ends at 13:00; the evening after it shows the next full session.
+        let noon = OPEN + 12_600;
+        assert!(unofficial(&late("341.54", noon + 1, (OPEN, noon))).is_some());
+        assert!(unofficial(&late("341.54", noon + 1, next)).is_some());
+        // Closes at the low and the high, which Yahoo rounds to 32 bits.
+        let low = unofficial(&late("340.72", CLOSE, next)).unwrap();
+        assert_eq!(low.close, low.low);
+        assert!(unofficial(&late("345.6", CLOSE, next)).is_some());
+    }
+
+    #[test]
+    fn a_sydney_day_without_its_close_keeps_the_open_of_its_session() {
+        // 23 December opened at 23:00 UTC the evening before; its last trade was at 05:14:55 UTC.
+        let (open, live) = (1_797_980_400_i64, 1_798_002_895_i64);
+        let page = |before: &str, rows: &str| {
+            format!(
+                r#"{{"chart":{{"result":[{{"meta":{{"gmtoffset":39600,"regularMarketTime":{live},"regularMarketPrice":59,
+                "currentTradingPeriod":{{"regular":{{"start":{},"end":{}}}}}}},"timestamp":[{before}{live}],
+                "indicators":{{"quote":[{{"open":[{rows}58],"high":[{rows}60],"low":[{rows}57],"close":[{rows}null],"volume":[{rows}1]}}]}}}}]}}}}"#,
+                open + DAY_SECS,
+                open + DAY_SECS + 22_200
+            )
+        };
+        let bhp: InstrumentId = "BHP.AX".parse().unwrap();
+        let day = |body: &str| parse_history_page(body, &bhp, "1d").unwrap().unofficial;
+        let bar = day(&page(&format!("{open},"), "null,")).unwrap();
+        assert_eq!(bar.open_ts_ns, open * 1_000_000_000);
+        // Without the row at its open, nobody knows which session the last trade belongs to.
+        assert_eq!(day(&page("", "")), None);
+    }
+
+    #[test]
+    fn a_missing_close_stays_missing_when_anything_does_not_fit() {
+        let (today, next) = ((OPEN, CLOSE), (NEXT, NEXT + 23_400));
+        let none = |body: &str| assert_eq!(unofficial(body), None, "{body}");
+        none(&late("341.54", CLOSE - 1, today)); // still trading
+        none(&late("345.61", CLOSE, next)); // outside the day's range
+        none(&late("340.71", CLOSE, next));
+        none(&late("341.54", NEXT + 60, next)); // the next session has begun
+        none(&late("341.54", NEXT + 23_400, next)); // or ended
+        none(&late("341.54", CLOSE, (OPEN - 86_400, CLOSE - 86_400))); // hours of the day before
+        let body = late("341.54", CLOSE, next);
+        for part in ["\"gmtoffset\":-18000,", "\"regularMarketPrice\":341.54,"] {
+            none(&body.replace(part, ""));
+        }
+        none(&body.replace("345.0249938964844", "null"));
+        // Only the newest day: an older one without its close is left out as before.
+        let older = body.replace("[342.01,null]", "[null,341.5]").replace(
+            &format!("\"regularMarketTime\":{CLOSE}"),
+            &format!("\"regularMarketTime\":{}", CLOSE - 86_400),
+        );
+        none(&older);
     }
 }

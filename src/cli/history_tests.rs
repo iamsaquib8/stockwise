@@ -22,6 +22,8 @@ struct Venue {
     session_over: bool,
     /// A day listed without its close.
     no_close: Option<i64>,
+    /// Yahoo's last price of today's session.
+    session_price: Option<i64>,
 }
 
 fn today() -> i64 {
@@ -78,6 +80,9 @@ fn answer(venue: &mut Venue, path: &str) -> (&'static str, String) {
         v.join(",")
     };
     let prices = list(&price);
+    let wide = i64::from(venue.session_price.is_some());
+    let highs = list(&|d| price(d) + 50 * wide);
+    let lows = list(&|d| price(d) - 50 * wide);
     let closes: Vec<String> = days
         .iter()
         .map(|&d| match venue.no_close {
@@ -93,6 +98,9 @@ fn answer(venue: &mut Venue, path: &str) -> (&'static str, String) {
     } else {
         now + DAY
     };
+    let last = venue.session_price.map_or(String::new(), |p| {
+        format!(r#""gmtoffset":0,"regularMarketTime":{end},"regularMarketPrice":{p},"#)
+    });
     // Today's row carries the last trade time, not the session open.
     let stamp = |d: i64| if d == today() { p2 - 1 } else { d * DAY };
     let events: Vec<String> = venue
@@ -107,7 +115,7 @@ fn answer(venue: &mut Venue, path: &str) -> (&'static str, String) {
         .collect();
     let events = events.join(",");
     let body = format!(
-        r#"{{"chart":{{"result":[{{"meta":{{"currentTradingPeriod":{{"regular":{{"start":{start},"end":{end}}}}}}},"events":{{"dividends":{{{events}}}}},"timestamp":[{}],"indicators":{{"quote":[{{"open":[{prices}],"high":[{prices}],"low":[{prices}],"close":[{closes}],"volume":[{}]}}]}}}}]}}}}"#,
+        r#"{{"chart":{{"result":[{{"meta":{{{last}"currentTradingPeriod":{{"regular":{{"start":{start},"end":{end}}}}}}},"events":{{"dividends":{{{events}}}}},"timestamp":[{}],"indicators":{{"quote":[{{"open":[{prices}],"high":[{highs}],"low":[{lows}],"close":[{closes}],"volume":[{}]}}]}}}}]}}}}"#,
         list(&stamp),
         list(&|_| 1),
     );
@@ -312,6 +320,57 @@ async fn a_day_listed_without_its_close_is_asked_for_again() {
     let synced = sync(&router, &v.1, &ko, SegmentKind::Bars1d, days_ago(30), to).await;
     assert_eq!(synced.unwrap().new_bars, 1);
     assert_days(&v.1, &ko, 30);
+}
+
+#[tokio::test]
+async fn a_day_without_an_official_close_is_used_but_not_saved_until_it_has_one() {
+    let (venue, router) = stub().await;
+    let v = TempVault::new("unofficial");
+    let ko: InstrumentId = "KO".parse().unwrap();
+    let kind = SegmentKind::Bars1d;
+    let official = 1_000 * (1 + today() % 7);
+    let set = |no_close| {
+        let mut venue = venue.lock().unwrap();
+        venue.requests.clear();
+        venue.session_over = true;
+        venue.no_close = no_close;
+        venue.session_price = Some(official + 20);
+    };
+    // As with `backtest --from .. --to` today.
+    let load = async || {
+        let (from, to) = (Some(days_ago(30)), Some(days_ago(-1) - 1));
+        load_from(None, &router, &v.1, &ko, kind, from, to)
+            .await
+            .unwrap()
+    };
+    let close = |bars: &[Bar]| bars.last().unwrap().close.as_decimal();
+
+    set(Some(today()));
+    for _ in 0..2 {
+        venue.lock().unwrap().requests.clear();
+        let (bars, unofficial) = load().await;
+        assert_eq!((bars.len(), close(&bars)), (31, (official + 20).into()));
+        assert_eq!(unofficial.as_ref(), bars.last());
+        assert_eq!(venue.lock().unwrap().requests.len(), 1, "asked again");
+        assert_days(&v.1, &ko, 30);
+        let (_, complete) = history::saved_dividends(&v.1, &ko, kind, &bars).unwrap();
+        assert!(complete);
+    }
+
+    // The official close is 2% to 0.3% away, and that is no split.
+    set(None);
+    let synced = run(&router, &v.1, &ko, 30).await.unwrap();
+    assert_eq!((synced.new_bars, synced.redownloaded), (1, false));
+    assert_eq!(synced.unofficial, None);
+    let (bars, unofficial) = load().await;
+    assert_eq!((bars.len(), close(&bars)), (31, official.into()));
+    assert_eq!(unofficial, None);
+
+    // Yahoo can withdraw it for a while; the saved one stays.
+    set(Some(today()));
+    let (bars, unofficial) = load().await;
+    assert_eq!((bars.len(), close(&bars)), (31, official.into()));
+    assert_eq!(unofficial, None);
 }
 
 #[tokio::test]

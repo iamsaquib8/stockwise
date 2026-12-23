@@ -339,6 +339,7 @@ mod tests {
             source: None,
             missing_days: Vec::new(),
             bars: events.len(),
+            unofficial_closes: Vec::new(),
             monte_carlo: monte_carlo_bootstrap(&[0.01, -0.01, 0.02], 10, 42),
             walk_forward: Some(
                 run_walk_forward(&events, 150, 60, 60, &cfg, |_| strategy()).unwrap(),

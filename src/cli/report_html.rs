@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use stockwise_engine::benchmark::{display_money, drawdowns, group_thousands};
 use stockwise_engine::{FillTiming, closed_results};
 use stockwise_types::{Currency, Side};
-use stockwise_venues::route_venue;
+use stockwise_venues::{history::unofficial_text, route_venue};
 
 const HOMEPAGE: &str = env!("CARGO_PKG_HOMEPAGE");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -584,6 +584,10 @@ fn limits_section(output: &BacktestOutput, run: &Run) -> String {
             .iter()
             .map(|m| format!("This test has {}.", m.text())),
     );
+    items.extend(output.unofficial_closes.iter().map(|bar| {
+        let text = unofficial_text(bar);
+        text[..1].to_uppercase() + &text[1..] + "."
+    }));
     if let Some(dividends) = &output.assessment.dividends {
         items.push(if dividends.counted {
             "Prices are adjusted for splits, and dividends are added as cash on the ex-date, to the strategy and to buy and hold alike. They are not reinvested and no tax is taken off. In reality the cash comes days or weeks later. Dividends from before a demerger can count a few percent too high. The index name says whether it counts dividends; one that does reinvests them.".into()

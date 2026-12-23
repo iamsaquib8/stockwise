@@ -39,6 +39,19 @@ Without `--from`, a first pull takes 5 years of daily bars or 7 days of minute b
 about 30 days of minute bars. Prices are split-adjusted. `record` saves every streamed price (10
 seconds by default). `export` writes daily bars.
 
+### The last day before its official close
+
+Yahoo can list a finished US session for 10 hours or more without its close. Until the close is
+there, `backtest`, `run` and `run_backtest` of the AI server use Yahoo's last price of that session, and say so:
+
+- Only for the newest daily bar, only once the session is over, and only if the price lies between
+  the day's low and high. Never a pre-market or after-hours price. Otherwise the day stays missing.
+- It is not saved in the vault, so `vault pull` and `vault export` leave the day out. Every command
+  asks for the day again until the official close is there, and then uses that.
+- `run` decides on it once, at the normal time. It does not trade again if the official close differs,
+  also not after a restart. Until you restart it, its averages keep the price it decided on.
+- `backtest --json` lists such bars under `unofficial_closes`.
+
 On Linux and macOS, new data folders are readable only by you (0700) and files are 0600.
 
 ## Official Indian prices

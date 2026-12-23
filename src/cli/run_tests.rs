@@ -6,8 +6,8 @@ use stockwise_engine::{
     FillTiming, ReplayConfig, SmaCrossStrategy, StrategyContext, TrailingStopStrategy, run_replay,
 };
 use stockwise_types::{OrderType, RiskLimits, SessionState, TimeInForce};
-use stockwise_venues::ReconnectPolicy;
 use stockwise_venues::risk::ReadLimits;
+use stockwise_venues::{History, ReconnectPolicy};
 
 const AAPL: &str = "AAPL";
 const RELIANCE: &str = "RELIANCE.NS";
@@ -47,6 +47,8 @@ struct Venue {
     daily: Vec<Bar>,
     /// Extra time before the bar that opened at the first value appears.
     late: Option<(i64, i64)>,
+    /// What a finished day closes at while its official close is late.
+    unofficial: Option<Bar>,
     /// Nothing answers between these times.
     down: Option<(i64, i64)>,
 }
@@ -131,6 +133,29 @@ impl MarketFeed for Venue {
             .filter(|b| b.close_ts_ns + late(b) <= now)
             .cloned()
             .collect())
+    }
+
+    async fn fetch_history(
+        &self,
+        id: &InstrumentId,
+        resolution: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<History, VenueError> {
+        let bars = self
+            .fetch_bars_between(id, resolution, from_ns, to_ns)
+            .await?;
+        let now = self.clock.now_ns();
+        let unofficial = self.unofficial.clone().filter(|u| {
+            u.close_ts_ns <= now
+                && (from_ns..=to_ns).contains(&u.open_ts_ns)
+                && bars.iter().all(|b| b.open_ts_ns < u.open_ts_ns)
+        });
+        Ok(History {
+            bars,
+            unofficial,
+            ..History::default()
+        })
     }
 }
 
@@ -293,6 +318,7 @@ struct Session1 {
     bars: Vec<Bar>,
     daily: Vec<Bar>,
     late: Option<(i64, i64)>,
+    unofficial: Option<Bar>,
     down: Option<(i64, i64)>,
     sleep: Option<(i64, i64)>,
     basket: bool,
@@ -307,6 +333,7 @@ impl Session1 {
             bars: bars.to_vec(),
             daily: bars.to_vec(),
             late: None,
+            unofficial: None,
             down: None,
             sleep: None,
             basket: false,
@@ -327,6 +354,7 @@ impl Session1 {
             bars: self.bars.clone(),
             daily: self.daily.clone(),
             late: self.late,
+            unofficial: self.unofficial.clone(),
             down: self.down,
         };
         let mut symbols: Vec<_> = self.bars.iter().map(|b| b.instrument.clone()).collect();
@@ -620,6 +648,80 @@ async fn a_day_without_a_close_is_reported_and_never_traded() {
         said[1].contains(&day) && said[1].contains("goes on without that day"),
         "{said:#?}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_day_without_an_official_close_is_decided_on_time_and_only_once() {
+    let bars = us_days(25);
+    let want = backtest(sma(), &bars);
+    let fill_bar = bars.iter().position(|b| b.open_ts_ns == want[0].0).unwrap();
+    let signal = &bars[fill_bar - 1];
+    let day = bar_time(SegmentKind::Bars1d, signal.open_ts_ns);
+    // The official close comes ten hours later, and with it there would be no signal.
+    let mut official = bars.clone();
+    official[fill_bar - 1].close = px(bars[fill_bar - 2].close.as_decimal() - dec!(100));
+    let mut changed = official.clone();
+    changed.truncate(fill_bar + 1);
+    assert!(backtest(sma(), &changed).is_empty());
+    let mut session = Session1::daily(&bars);
+    session.daily = official.clone();
+    session.late = Some((signal.open_ts_ns, 10 * HOUR_NS));
+    session.unofficial = Some(signal.clone());
+    let count = |said: &[String], text: &str| said.iter().filter(|s| s.contains(text)).count();
+
+    let db = Db::new("unofficial");
+    let to = bars[fill_bar].close_ts_ns;
+    let said = session.run(&db, sma(), after(&bars, 4), to).await;
+    assert_eq!(trades(&db.fills(), &bars), want[..1], "{said:#?}");
+    assert_eq!(
+        count(&said, &format!("AUTO:AAPL on {day} is not published yet")),
+        1,
+        "{said:#?}"
+    );
+    assert_eq!(count(&said, "no closing price"), 0, "{said:#?}");
+    assert_eq!(
+        count(&said, &format!("{day} AUTO:AAPL close")),
+        1,
+        "{said:#?}"
+    );
+
+    // Stopped after the decision, and started again before and after the official close came.
+    let db = Db::new("unofficial-restart");
+    let decided = after(&bars, fill_bar - 1);
+    session.run(&db, sma(), after(&bars, 4), decided).await;
+    assert_eq!(db.open().open_orders().unwrap().len(), 1);
+    let evening = decided + HOUR_NS;
+    let mut said = session.run(&db, sma(), decided + MINUTE_NS, evening).await;
+    session.bars = official;
+    said.extend(session.run(&db, sma(), evening + 11 * HOUR_NS, to).await);
+    assert_eq!(trades(&db.fills(), &bars), want[..1], "{said:#?}");
+    assert!(db.open().open_orders().unwrap().is_empty());
+}
+
+/// Before a half day Yahoo gives the day before the length of the short one as well.
+#[tokio::test(start_paused = true)]
+async fn an_order_never_fills_on_the_day_it_was_decided_on() {
+    let bars = us_days(25);
+    let want = backtest(sma(), &bars);
+    let fill_bar = bars.iter().position(|b| b.open_ts_ns == want[0].0).unwrap();
+    let mut short = bars[fill_bar - 1].clone();
+    short.close_ts_ns -= 3 * HOUR_NS;
+    for official in [true, false] {
+        let mut session = Session1::daily(&bars);
+        if official {
+            session.daily[fill_bar - 1] = short.clone();
+        } else {
+            session.daily.remove(fill_bar - 1);
+            session.unofficial = Some(short.clone());
+        }
+        // Asleep over the close, awake in the night: the last quote is the closing one.
+        let close = bars[fill_bar - 1].close_ts_ns;
+        session.sleep = Some((close - 4 * HOUR_NS, close + 9 * HOUR_NS));
+        let db = Db::new(if official { "short-day" } else { "short-late" });
+        let to = bars[fill_bar].close_ts_ns;
+        let said = session.run(&db, sma(), after(&bars, 4), to).await;
+        assert_eq!(trades(&db.fills(), &bars), want[..1], "{said:#?}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
