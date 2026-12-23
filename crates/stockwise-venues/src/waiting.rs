@@ -1,13 +1,14 @@
 //! Waiting paper orders and the prices they missed while no program was watching. The commands, the
 //! MCP server and the desk all fill them from here.
 
+use crate::risk::ForWaiting;
 use crate::{MarketFeed, VenueError, ensure_supported, route_venue};
 use anyhow::Context;
 use std::collections::BTreeMap;
 use std::time::Duration;
 use stockwise_engine::{EngineError, OpenOrder, PaperBackplane, QuoteDate};
 use stockwise_types::{
-    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Position, Price, RiskLimits, Tick,
+    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Position, Price, Tick,
 };
 
 const MINUTE_NS: i64 = 60 * 1_000_000_000;
@@ -87,7 +88,7 @@ pub async fn fetch_marks(
         if quotes.prices.contains_key(id) {
             continue;
         }
-        // A holding the feeds cannot price is carried at cost so it does not block other orders.
+        // A holding the feeds do not support is carried at cost so it does not block other orders.
         if ensure_supported(id).is_err()
             && let Some(cost) = average_cost(pos)
         {
@@ -95,10 +96,18 @@ pub async fn fetch_marks(
             quotes.prices.insert(id.clone(), cost);
             continue;
         }
-        let (tick, date) = fetch_dated_quote(feed, id, now_ns)
-            .await
-            .with_context(|| format!("failed to fetch live mark price for open position {id}"))?;
-        quotes.insert(&tick, date);
+        // One whose symbol is gone is not: its loss would be hidden from the daily loss limit.
+        match fetch_dated_quote(feed, id, now_ns).await {
+            Ok((tick, date)) => quotes.insert(&tick, date),
+            Err(e @ VenueError::NotFound(_)) => {
+                return Err(e).context(EngineError::unpriced(pos).to_string());
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed to fetch live mark price for open position {id}")
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -211,7 +220,7 @@ async fn fetch_missed(
             notes.push(format!("{e:#}"));
         }
     }
-    events.sort_by_key(|e| (e.ts_ns(), e.instrument().to_string()));
+    events.sort_by_key(|e| (e.ts_ns(), e.instrument().canonical()));
     ticks.sort_by_key(|t| t.ts_ns);
     events.extend(ticks.into_iter().map(MarketEvent::Tick));
     Missed { events, quotes }
@@ -227,9 +236,10 @@ async fn fetch_missed(
 pub fn show_missed(
     paper: &mut PaperBackplane,
     missed: Missed,
-    limits: &RiskLimits,
+    limits: impl Into<ForWaiting>,
     now_ns: i64,
 ) -> Result<Vec<ExecutionEvent>, EngineError> {
+    let limits = limits.into();
     if !missed.events.is_empty() {
         missed.quotes.date_in(paper);
     }
@@ -261,15 +271,19 @@ pub fn show_missed(
 }
 
 /// [`missed_prices`] and [`show_missed`] in one go. Without a connection this only adds notes.
+///
+/// `limits` is asked after the prices are there, which can take a while: a kill switch armed in the
+/// meantime has to count.
 pub async fn catch_up(
     feed: &dyn MarketFeed,
     paper: &mut PaperBackplane,
-    limits: &RiskLimits,
+    limits: impl FnOnce(&mut Vec<String>) -> ForWaiting,
     now_ns: i64,
     notes: &mut Vec<String>,
 ) -> Result<Vec<ExecutionEvent>, EngineError> {
     let (orders, positions) = (paper.open_orders()?, paper.positions()?);
     let missed = missed_prices(feed, &orders, &positions, now_ns, notes).await;
+    let limits = limits(notes);
     show_missed(paper, missed, limits, now_ns)
 }
 
@@ -278,11 +292,16 @@ pub async fn catch_up(
 pub fn on_price(
     paper: &mut PaperBackplane,
     event: &MarketEvent,
-    limits: &RiskLimits,
+    limits: impl Into<ForWaiting>,
     marks: &BTreeMap<InstrumentId, Price>,
     now_ns: i64,
 ) -> Result<Vec<ExecutionEvent>, EngineError> {
-    paper.on_market(event, limits, marks, now_ns)
+    let ForWaiting { limits, exits_only } = limits.into();
+    if exits_only {
+        paper.on_market_for_exits(event, &limits, marks, now_ns)
+    } else {
+        paper.on_market(event, &limits, marks, now_ns)
+    }
 }
 
 /// The id a strategy gave an order that `run` stored as `run-<time>-<id>`; `None` for others.
@@ -297,7 +316,7 @@ mod tests {
     use rust_decimal_macros::dec;
     use stockwise_engine::{CostModel, StartPrice};
     use stockwise_types::{
-        Fill, Money, OrderIntent, OrderType, Qty, SessionState, Side, TimeInForce,
+        Fill, Money, OrderIntent, OrderType, Qty, RiskLimits, SessionState, Side, TimeInForce,
     };
 
     const LIMITS: RiskLimits = RiskLimits {
@@ -472,6 +491,43 @@ mod tests {
         let event = MarketEvent::Tick(tick("AAPL", 121, later));
         let out = on_price(&mut paper, &event, &LIMITS, &none, later).unwrap();
         assert!(paper.positions().unwrap().is_empty(), "{out:?}");
+    }
+
+    /// Fails every quote in the same way.
+    struct NoQuotes(fn() -> VenueError);
+
+    #[async_trait::async_trait]
+    impl MarketFeed for NoQuotes {
+        fn id(&self) -> &str {
+            "none"
+        }
+        async fn fetch_quote(&self, _: &InstrumentId) -> Result<Tick, VenueError> {
+            Err((self.0)())
+        }
+        async fn fetch_bars(
+            &self,
+            _: &InstrumentId,
+            _: &str,
+            _: usize,
+        ) -> Result<Vec<Bar>, VenueError> {
+            Err((self.0)())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_holding_without_a_price_is_an_error_and_never_counts_at_cost() {
+        let held = old_holding(now()).positions().unwrap();
+        let gone = NoQuotes(|| VenueError::NotFound("no such symbol".into()));
+        let offline = NoQuotes(|| VenueError::Http("no connection".into()));
+        for (feed, clears) in [(gone, true), (offline, false)] {
+            let (mut quotes, mut notes) = (Quotes::default(), Vec::new());
+            let marks = fetch_marks(&feed, &held, Currency::USD, now(), &mut quotes, &mut notes);
+            let why = format!("{:#}", marks.await.unwrap_err());
+            assert!(quotes.prices.is_empty() && notes.is_empty(), "{notes:?}");
+            assert!(why.contains("AAPL"), "{why}");
+            let command = "`stockwise order sell AAPL 10 --limit PRICE`";
+            assert_eq!(why.contains(command), clears, "{why}");
+        }
     }
 
     #[test]

@@ -17,7 +17,11 @@ Hosts: `claude-desktop`, `claude-code`, `cursor`, `windsurf`, `vscode`, `cline`,
 is backed up first (`.stockwise.bak`). `claude-code` and `antigravity` also get four StockWise
 skills: `stockwise`, `stockwise-research`, `stockwise-testing` and `stockwise-paper-trading`.
 
-To add it by hand, run the command `stockwise` with the argument `mcp`.
+`connect` also registers the settings file in use, `./stockwise.toml` or the one in your config
+directory, so that the server keeps to its risk limits. Connect again if you move that file.
+
+To add it by hand, run the command `stockwise` with the arguments `mcp --config` and the full path of
+your settings file, or with `mcp` alone if you have none.
 
 ## HTTP
 
@@ -45,6 +49,11 @@ There is no live order tool. `run_backtest` takes one symbol at a time.
 
 - `stockwise://risk/state`: risk limits and kill switch.
 - `stockwise://paper/positions`: paper cash and open positions.
+
+A running server reads `[risk]` in the settings file again for each order and preview, so arming the
+kill switch there works at once. A looser limit works once the file has not been written to for a
+second. If the file cannot be read, or a limit that was in it is gone, only orders that reduce a
+position are accepted.
 
 ## Care
 

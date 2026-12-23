@@ -2,7 +2,7 @@
 
 use rust_decimal::Decimal;
 use stockwise_bus::BusError;
-use stockwise_types::{Currency, InstrumentId, Side, TypesError};
+use stockwise_types::{Currency, InstrumentId, Position, Side, TypesError};
 use thiserror::Error;
 
 /// Typed rejection reasons emitted by [`crate::risk_gate::RiskGate`].
@@ -215,6 +215,21 @@ pub enum EngineError {
     #[error("missing reference price for {0}")]
     MissingReferencePrice(InstrumentId),
 
+    /// A holding has no price, so the loss and weight limits cannot be checked.
+    #[error(
+        "{instrument} is held but has no price, so orders that add risk in its currency are refused. If its symbol no longer exists, `stockwise order {close} {typed} {qty} --limit PRICE` closes it at your own price"
+    )]
+    UnpricedHolding {
+        /// The holding.
+        instrument: InstrumentId,
+        /// The side that closes it, as typed in the command.
+        close: &'static str,
+        /// Its symbol as typed in the command.
+        typed: String,
+        /// Units held.
+        qty: Decimal,
+    },
+
     /// Adverse slippage produced a non-positive or overflowing execution price.
     #[error("invalid fill price after {slippage_bps} bps slippage on {side:?} at {price}")]
     InvalidSlippage {
@@ -241,4 +256,23 @@ pub enum EngineError {
     /// Checked decimal arithmetic overflow.
     #[error("decimal overflow during {0}")]
     Overflow(&'static str),
+}
+
+impl EngineError {
+    /// [`Self::UnpricedHolding`] for `position`.
+    #[must_use]
+    pub fn unpriced(position: &Position) -> Self {
+        let (instrument, qty) = (position.instrument.clone(), position.net_qty());
+        let name = instrument.to_string();
+        Self::UnpricedHolding {
+            typed: name.strip_prefix("AUTO:").unwrap_or(&name).to_string(),
+            close: if qty.is_sign_negative() {
+                "buy"
+            } else {
+                "sell"
+            },
+            qty: qty.abs().normalize(),
+            instrument,
+        }
+    }
 }

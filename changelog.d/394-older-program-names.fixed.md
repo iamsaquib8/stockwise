@@ -1,0 +1,1 @@
+- Paper trading joins the prices of one share again when an older version that was still open wrote them under another name ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).

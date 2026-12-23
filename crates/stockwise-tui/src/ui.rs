@@ -59,7 +59,7 @@ pub fn draw(frame: &mut Frame<'_>, state: &DeskState) {
     draw_footer(frame, chunks[3]);
 
     if let Some(ticket) = &state.order_ticket {
-        draw_order_ticket_modal(frame, area, ticket, state.kill_switch_armed);
+        draw_order_ticket_modal(frame, area, ticket, state.halted_by().is_some());
     }
 }
 
@@ -86,7 +86,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
         parts.push((rank, vec![Span::styled(label, style), Span::raw(" ")]));
     }
 
-    let (word, fg, bg) = if state.kill_switch_armed {
+    let (word, fg, bg) = if state.halted_by().is_some() {
         (" HALTED ", Color::White, DOWN)
     } else {
         (" PAPER ORDERS ", Color::Black, WARN)
@@ -113,7 +113,11 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
 
 /// The last thing that happened, on a line of its own so that it is never cut off by tabs.
 fn draw_status(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
-    let color = if state.kill_switch_armed { DOWN } else { WARN };
+    let color = if state.halted_by().is_some() {
+        DOWN
+    } else {
+        WARN
+    };
     let text = truncate(&format!(" {}", state.status_line), usize::from(area.width));
     let status = Paragraph::new(text).style(Style::default().fg(color));
     frame.render_widget(status, area);
@@ -161,9 +165,9 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
             vec![Span::styled(format!(" │ {} symbols", rows.len()), muted)],
         ),
     ];
-    if state.kill_switch_armed {
+    if let Some(by) = state.halted_by() {
         let halted = Span::styled(
-            "KILL-SWITCH ARMED (HALTED)",
+            format!("HALTED by {by}"),
             Style::default().fg(DOWN).add_modifier(Modifier::BOLD),
         );
         first.push((
@@ -189,7 +193,7 @@ fn draw_watchlist_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     let summary = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(if state.kill_switch_armed {
+            .border_style(Style::default().fg(if state.halted_by().is_some() {
                 DOWN
             } else {
                 BORDER_MUTED
@@ -1046,12 +1050,18 @@ fn draw_execution_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
         frame.render_widget(limits_line(limits, vertical[1].width), vertical[1]);
     }
 
-    let risk_lines = if state.kill_switch_armed {
+    let risk_lines = if let Some(by) = state.halted_by() {
+        // Both do not fit on one line.
+        let (by, last) = match (state.kill_switch_armed, state.settings_halt) {
+            (true, Some(also)) => ("you (!)".into(), format!("Also: {also} (PAPER ONLY)")),
+            (true, None) => (by, "Mode: PAPER ONLY  (! to allow)".into()),
+            (false, _) => (by, "Mode: PAPER ONLY".into()),
+        };
         vec![
             Line::from(vec![
                 Span::styled("Trading: ", Style::default().fg(TEXT_MUTED)),
                 Span::styled(
-                    "halted by you (!)",
+                    format!("halted by {by}"),
                     Style::default().fg(DOWN).add_modifier(Modifier::BOLD),
                 ),
             ]),
@@ -1059,10 +1069,7 @@ fn draw_execution_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
                 "Only reducing orders & cancels pass",
                 Style::default().fg(DOWN),
             )),
-            Line::from(vec![
-                Span::styled("Mode: ", Style::default().fg(TEXT_MUTED)),
-                Span::styled("PAPER ONLY  (! to allow)", Style::default().fg(WARN)),
-            ]),
+            Line::from(Span::styled(last, Style::default().fg(WARN))),
         ]
     } else {
         vec![
@@ -1093,7 +1100,7 @@ fn draw_execution_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     let risk_panel = Paragraph::new(risk_lines).block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(if state.kill_switch_armed {
+            .border_style(Style::default().fg(if state.halted_by().is_some() {
                 DOWN
             } else {
                 BORDER_MUTED
@@ -1627,6 +1634,20 @@ mod tests {
         state.kill_switch_armed = true;
         let screen = render_text(&state, 80, 24);
         assert!(screen.contains("Trading: halted by you (!)"), "{screen}");
+        for by in ["settings file", "unreadable settings"] {
+            state.settings_halt = Some(by);
+            let screen = render_text(&state, 80, 24);
+            assert!(screen.contains("halted by you (!)"), "{screen}");
+            let also = format!("Also: {by} (PAPER ONLY)");
+            assert!(screen.contains(&also), "{screen}");
+        }
+        state.kill_switch_armed = false;
+        for tab in [DeskTab::Execution, DeskTab::Watchlist] {
+            state.set_tab(tab);
+            let screen = render_text(&state, 80, 24);
+            assert!(screen.contains("by unreadable settings"), "{screen}");
+            assert!(screen.contains(" HALTED "), "{screen}");
+        }
     }
 
     #[test]

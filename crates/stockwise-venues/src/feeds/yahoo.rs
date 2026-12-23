@@ -21,81 +21,12 @@ const MINUTE_PAGE_SECS: i64 = 7 * DAY_SECS;
 /// Default Yahoo Finance public chart API base URL.
 pub const DEFAULT_BASE_URL: &str = "https://query1.finance.yahoo.com";
 
-/// Exchange prefix -> Yahoo ticker suffix, only where the exchange is unambiguous.
-pub(crate) const EXCHANGE_SUFFIXES: &[(&str, &str)] = &[
-    ("NSE", "NS"),
-    ("NSE_EQ", "NS"),
-    ("BSE", "BO"),
-    ("BSE_EQ", "BO"),
-    ("LON", "L"),
-    ("LSE", "L"),
-    ("XETRA", "DE"),
-    ("XETR", "DE"),
-    ("ETR", "DE"),
-    ("FRA", "F"),
-    ("EPA", "PA"),
-    ("AMS", "AS"),
-    ("EBR", "BR"),
-    ("BIT", "MI"),
-    ("BME", "MC"),
-    ("SWX", "SW"),
-    ("STO", "ST"),
-    ("CPH", "CO"),
-    ("HEL", "HE"),
-    ("OSL", "OL"),
-    ("TSX", "TO"),
-    ("TSXV", "V"),
-    ("CVE", "V"),
-    ("ASX", "AX"),
-    ("NZE", "NZ"),
-    ("HKEX", "HK"),
-    ("HKG", "HK"),
-    ("SEHK", "HK"),
-    ("TYO", "T"),
-    ("SGX", "SI"),
-    ("SHA", "SS"),
-    ("SHE", "SZ"),
-    ("BVMF", "SA"),
-    ("BMV", "MX"),
-];
-
-pub(crate) fn exchange_suffix(venue: &str) -> Option<&'static str> {
-    EXCHANGE_SUFFIXES
-        .iter()
-        .find(|(prefix, _)| *prefix == venue)
-        .map(|&(_, suffix)| suffix)
-}
-
 /// Normalize an [`InstrumentId`] into a Yahoo Finance ticker symbol
 /// (e.g. `NSE:RELIANCE` -> `RELIANCE.NS`, `LON:VWRL` -> `VWRL.L`, `HKEX:5` -> `0005.HK`,
 /// `NASDAQ:AAPL` -> `AAPL`).
 #[must_use]
 pub fn normalize_symbol(instrument: &InstrumentId) -> String {
-    let symbol = instrument.symbol().to_ascii_uppercase();
-    if symbol.starts_with('^') {
-        return symbol;
-    }
-    let Some(suffix) = exchange_suffix(instrument.venue()) else {
-        return symbol;
-    };
-    // Indian tickers are passed through when already dotted.
-    if matches!(suffix, "NS" | "BO") {
-        return if symbol.contains('.') {
-            symbol
-        } else {
-            format!("{symbol}.{suffix}")
-        };
-    }
-    // Elsewhere a dot is a share class that Yahoo writes as a dash (`RCI.B` -> `RCI-B.TO`).
-    let base = symbol
-        .strip_suffix(&format!(".{suffix}"))
-        .unwrap_or(&symbol)
-        .trim_end_matches('.')
-        .replace('.', "-");
-    match base.parse::<u32>() {
-        Ok(code) if suffix == "HK" => format!("{code:04}.HK"),
-        _ => format!("{base}.{suffix}"),
-    }
+    instrument.yahoo_ticker()
 }
 
 /// Percent-encode URL-path-sensitive characters in Yahoo tickers (e.g. `M&M.NS` -> `M%26M.NS`,

@@ -22,9 +22,10 @@ use stockwise_engine::{
 };
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, Price, Qty,
-    RiskLimits, Side, Tick,
+    Side, Tick,
 };
 use stockwise_vault::{SegmentKind, Vault, series_key};
+use stockwise_venues::risk::{ForWaiting, LiveRisk};
 use stockwise_venues::{
     KeylessRouter, LiveConfig, LiveFeed, MarketFeed, OsKeyring, VenueError, ensure_bookable,
     ensure_supported, history::days_between, open_execution_venue, waiting,
@@ -70,15 +71,15 @@ pub(super) fn live(cfg: &WorkspaceConfig, strategy_spec: &str, yes_live: bool) -
 /// `run` on the paper account, until Ctrl+C.
 pub(super) async fn paper(
     cfg: &WorkspaceConfig,
+    config: Option<&std::path::Path>,
     strategy_spec: &str,
     symbols: &[String],
     size: Option<&str>,
     resolution: &str,
     format: OutputFormat,
 ) -> Result<()> {
-    let mut seen = BTreeSet::new();
-    let mut ids = parse_ids(&default_backtest_symbols_or_fallback(symbols))?;
-    ids.retain(|id| seen.insert(id.clone()));
+    let ids = parse_ids(&default_backtest_symbols_or_fallback(symbols))?;
+    let ids = InstrumentId::one_per_listing(ids);
     let kind = history::bar_kind(resolution)?;
     let one = Qty::new(DEFAULT_ORDER_QTY);
     let mut spec = resolve_strategy_spec(strategy_spec, one)
@@ -111,7 +112,6 @@ pub(super) async fn paper(
     let settings = Settings {
         symbols: ids,
         kind,
-        limits: cfg.risk,
         fallback: cfg.currency,
         live: LiveConfig {
             poll_interval: Duration::from_millis(cfg.refresh_ms.max(500)),
@@ -143,6 +143,7 @@ pub(super) async fn paper(
     };
     run(
         settings,
+        super::risk::live(cfg, config),
         strategy,
         account,
         history,
@@ -165,7 +166,6 @@ struct Settings {
     symbols: Vec<InstrumentId>,
     /// Daily or 1-minute bars.
     kind: SegmentKind,
-    limits: RiskLimits,
     fallback: Currency,
     /// How quotes are fetched while a market is open.
     live: LiveConfig,
@@ -260,7 +260,11 @@ type Signal = (OrderIntent, Option<ExecutionEvent>);
 /// keeps the strategy's order ids apart from those of earlier runs.
 struct RunBroker {
     paper: PaperBackplane,
-    limits: RiskLimits,
+    risk: LiveRisk,
+    /// What the user has to know about the limits.
+    risk_notes: Vec<String>,
+    /// Waiting orders missed a price because the limits were not known.
+    held: bool,
     fallback: Currency,
     /// Put before each of the strategy's order ids.
     prefix: String,
@@ -322,14 +326,16 @@ fn renamed(intent: &OrderIntent, id: String) -> OrderIntent {
 impl RunBroker {
     fn new(
         paper: PaperBackplane,
-        limits: RiskLimits,
+        risk: LiveRisk,
         fallback: Currency,
         prefix: String,
         basket: bool,
     ) -> Self {
         Self {
             paper,
-            limits,
+            risk,
+            risk_notes: Vec::new(),
+            held: false,
             fallback,
             prefix,
             prices: BTreeMap::new(),
@@ -361,10 +367,32 @@ impl RunBroker {
         }
     }
 
+    /// Read the limits again.
+    fn read_limits(&mut self) {
+        self.risk_notes.extend(self.risk.refresh());
+    }
+
+    /// The limits for waiting orders at their next price. `None` while the prices they missed have
+    /// yet to be shown, which come before any newer one.
+    fn waiting_limits(&mut self) -> Option<ForWaiting> {
+        self.read_limits();
+        let limits = self.risk.for_waiting();
+        if self.held && !limits.exits_only {
+            return None;
+        }
+        self.held |= limits.exits_only;
+        Some(limits)
+    }
+
     /// Show a price to the waiting orders.
     fn price(&mut self, event: &MarketEvent, now_ns: i64) -> Result<(), EngineError> {
-        let events = waiting::on_price(&mut self.paper, event, &self.limits, &self.prices, now_ns)?;
         let instrument = event.instrument().clone();
+        let events = match self.waiting_limits() {
+            Some(limits) => {
+                waiting::on_price(&mut self.paper, event, limits, &self.prices, now_ns)?
+            }
+            None => Vec::new(),
+        };
         let last = match event {
             MarketEvent::Bar(bar) => Some(bar.close),
             MarketEvent::Tick(tick) => Some(tick.last),
@@ -385,7 +413,10 @@ impl RunBroker {
         for bar in bars {
             let event = MarketEvent::Bar((*bar).clone());
             let now_ns = bar.close_ts_ns;
-            let events = waiting::on_price(&mut self.paper, &event, &self.limits, &marks, now_ns)?;
+            let Some(limits) = self.waiting_limits() else {
+                continue;
+            };
+            let events = waiting::on_price(&mut self.paper, &event, limits, &marks, now_ns)?;
             self.record(&bar.instrument, events);
         }
         let closes = bars.iter().map(|b| (b.instrument.clone(), b.close));
@@ -424,6 +455,8 @@ impl RunBroker {
 
     fn place(&mut self, intent: &OrderIntent, decided_ns: i64) -> Result<ExecutionEvent> {
         let instrument = intent.instrument();
+        self.read_limits();
+        let unknown = self.risk.unknown();
         let positions = self.paper.positions()?;
         let mut marks = self.prices.clone();
         let mut currency = instrument.infer_currency(self.fallback);
@@ -438,6 +471,8 @@ impl RunBroker {
                 currency = instrument.booking_currency(*side, *qty, &positions, self.fallback);
                 if paper::only_reduces(&self.paper, instrument, *side, *qty)? {
                     paper::mark_at_cost(&positions, currency, &mut marks);
+                } else if let Some(why) = unknown {
+                    bail!(why);
                 } else {
                     self.paper
                         .ensure_currency_cash(Money::new(paper::DEFAULT_PAPER_CASH, currency))?;
@@ -449,7 +484,12 @@ impl RunBroker {
             } => return Ok(self.paper.cancel_order(&self.stored_id(client_order_id)?)?),
             OrderIntent::Amend {
                 client_order_id, ..
-            } => renamed(intent, self.stored_id(client_order_id)?),
+            } => {
+                if let Some(why) = unknown {
+                    bail!(why);
+                }
+                renamed(intent, self.stored_id(client_order_id)?)
+            }
         };
         let reference = *self
             .prices
@@ -461,7 +501,7 @@ impl RunBroker {
             reference,
             currency,
             &CostModel::for_instrument(instrument),
-            &self.limits,
+            &self.risk.gate(),
             &marks,
             self.tradable_from(instrument, decided_ns),
         );
@@ -642,6 +682,7 @@ struct Runner<'a> {
 #[allow(clippy::too_many_arguments)]
 async fn run(
     settings: Settings,
+    risk: LiveRisk,
     strategy: Box<dyn Strategy>,
     account: PaperBackplane,
     history: Vec<Bar>,
@@ -665,7 +706,7 @@ async fn run(
         .collect();
     let broker = RunBroker::new(
         account,
-        settings.limits,
+        risk,
         settings.fallback,
         format!("run-{}", settings.started_ns),
         settings.basket,
@@ -789,6 +830,9 @@ impl Runner<'_> {
     }
 
     fn report_executions(&mut self) {
+        for note in std::mem::take(&mut self.broker.risk_notes) {
+            self.note(note);
+        }
         for event in std::mem::take(&mut self.broker.executions) {
             (self.report)(Report::Execution(&event));
         }
@@ -833,23 +877,37 @@ impl Runner<'_> {
         self.warm_up(history, now_ns)
     }
 
-    /// When the computer slept, waiting orders meet the prices of that time before any newer one.
+    /// Follow the settings file. When the computer slept, or the file could not be read, waiting orders meet the prices of that time before any newer one.
     async fn after_sleep(&mut self) -> Result<()> {
         let now_ns = self.clock.now_ns();
         let paused_ns = now_ns - std::mem::replace(&mut self.awake_ns, now_ns);
-        if paused_ns > SLEPT_NS {
+        self.broker.read_limits();
+        let known_again = self.broker.held && self.broker.risk.unknown().is_none();
+        if paused_ns > SLEPT_NS || known_again {
             self.catch_up().await?;
         }
+        self.report_executions();
         Ok(())
     }
 
     /// Fill what waiting orders missed while nobody was watching.
     async fn catch_up(&mut self) -> Result<()> {
         let now_ns = self.clock.now_ns();
-        let limits = self.settings.limits;
         let mut notes = Vec::new();
-        let paper = &mut self.broker.paper;
-        let events = waiting::catch_up(&*self.feed, paper, &limits, now_ns, &mut notes).await?;
+        let RunBroker {
+            paper,
+            risk,
+            risk_notes,
+            held,
+            ..
+        } = &mut self.broker;
+        let limits = |_: &mut Vec<String>| {
+            risk_notes.extend(risk.refresh());
+            let limits = risk.for_waiting();
+            *held = limits.exits_only;
+            limits
+        };
+        let events = waiting::catch_up(&*self.feed, paper, limits, now_ns, &mut notes).await?;
         for note in notes {
             self.note(format!("warning: {note}"));
         }
@@ -868,7 +926,7 @@ impl Runner<'_> {
     /// Show the strategy every bar up to now without placing an order.
     fn warm_up(&mut self, mut history: Vec<Bar>, now_ns: i64) -> Result<()> {
         history.retain(|b| b.close_ts_ns <= now_ns);
-        history.sort_by_key(|b| (b.close_ts_ns, b.instrument.to_string()));
+        history.sort_by_key(|b| (b.close_ts_ns, b.instrument.canonical()));
         let mut broker = WarmUp::default();
         // A basket only fills its indicators here. Without money its first rebalance stays due.
         if !self.settings.basket {

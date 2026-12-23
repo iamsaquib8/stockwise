@@ -599,12 +599,41 @@ fn write_skill(skills_root: &Path) -> Result<PathBuf> {
 }
 
 /// Register the `stockwise` MCP server (and its skills, where supported) for `client`.
-pub fn register_client(client: &Client, bin_path: &Path) -> Result<ConnectReport> {
+///
+/// `config` is the settings file the server is to read. An AI host starts the server in a folder of
+/// its own, where it would not find one next to the user's project.
+pub fn register_client(
+    client: &Client,
+    bin_path: &Path,
+    config: Option<&Path>,
+) -> Result<ConnectReport> {
     let command = bin_path
         .to_str()
         .with_context(|| format!("binary path is not valid UTF-8: {}", bin_path.display()))?
         .to_string();
-    let args = ["mcp"];
+    let mut args = vec!["mcp"];
+    if let Some(config) = config {
+        let path = config
+            .to_str()
+            .with_context(|| format!("settings path is not valid UTF-8: {}", config.display()))?;
+        args.extend(["--config", path]);
+    }
+    let shown = std::iter::once(command.as_str())
+        .chain(args.iter().copied())
+        .map(|part| {
+            if part.contains(char::is_whitespace) {
+                format!("\"{part}\"")
+            } else {
+                part.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let settings = if config.is_some() {
+        ""
+    } else {
+        " (no settings file found, so it uses the default risk limits)"
+    };
 
     if client.format == Format::Manual {
         return Ok(ConnectReport {
@@ -613,7 +642,7 @@ pub fn register_client(client: &Client, bin_path: &Path) -> Result<ConnectReport
             config_path: None,
             backup_path: None,
             skill_path: None,
-            detail: format!("{}: {} mcp", client.hint, command),
+            detail: format!("{}: {shown}{settings}", client.hint),
         });
     }
 
@@ -621,7 +650,7 @@ pub fn register_client(client: &Client, bin_path: &Path) -> Result<ConnectReport
         let status = std::process::Command::new("claude")
             .args(["mcp", "add", "--scope", "user", "stockwise", "--"])
             .arg(&command)
-            .args(args)
+            .args(&args)
             .status();
         match status {
             Ok(s) if s.success() => {}
@@ -635,7 +664,7 @@ pub fn register_client(client: &Client, bin_path: &Path) -> Result<ConnectReport
             config_path: None,
             backup_path: None,
             skill_path,
-            detail: format!("registered via `claude mcp add`: {command} mcp"),
+            detail: format!("registered via `claude mcp add`: {shown}{settings}"),
         });
     }
 
@@ -697,7 +726,7 @@ pub fn register_client(client: &Client, bin_path: &Path) -> Result<ConnectReport
         config_path: Some(cfg_path),
         backup_path,
         skill_path,
-        detail: format!("registered `{command} mcp`"),
+        detail: format!("registered `{shown}`{settings}"),
     })
 }
 
@@ -833,7 +862,7 @@ mod tests {
 
         for id in ["claude-desktop", "cursor", "antigravity"] {
             let c = list.iter().find(|c| c.id == id).unwrap();
-            let report = register_client(c, bin).unwrap();
+            let report = register_client(c, bin, None).unwrap();
             assert_eq!(report.client, id);
             assert_eq!(report.status, "connected");
             let cfg_path = report.config_path.expect("config path");
@@ -863,7 +892,7 @@ mod tests {
             "model = \"o4\"\n\n[mcp_servers.github]\ncommand = \"gh\"\n",
         )
         .unwrap();
-        let report = register_client(codex, bin).unwrap();
+        let report = register_client(codex, bin, None).unwrap();
         assert_eq!(report.status, "connected");
         assert!(report.backup_path.expect("backup path").exists());
         let text = std::fs::read_to_string(codex_path).unwrap();
@@ -875,14 +904,14 @@ mod tests {
         );
 
         // Idempotent second run produces no duplicate table.
-        let second = register_client(codex, bin).unwrap();
+        let second = register_client(codex, bin, None).unwrap();
         assert_eq!(second.backup_path, None);
         let text2 = std::fs::read_to_string(codex_path).unwrap();
         assert_eq!(text2, text);
 
         // Manual host prints snippet.
         let goose = list.iter().find(|c| c.id == "goose").unwrap();
-        let goose_report = register_client(goose, bin).unwrap();
+        let goose_report = register_client(goose, bin, None).unwrap();
         assert_eq!(goose_report.status, "manual");
         assert!(goose_report.detail.contains("/usr/local/bin/stockwise mcp"));
     }
@@ -901,7 +930,7 @@ mod tests {
         std::fs::create_dir_all(link.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&real, link).unwrap();
 
-        let report = register_client(ag, bin).unwrap();
+        let report = register_client(ag, bin, None).unwrap();
         assert_eq!(report.status, "connected");
         assert!(
             std::fs::symlink_metadata(link)

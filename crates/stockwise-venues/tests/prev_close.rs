@@ -16,10 +16,13 @@ async fn stub(routes: &'static [(&'static str, &'static str)]) -> String {
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let request = String::from_utf8_lossy(&buf[..n]);
                 let path = request.split_whitespace().nth(1).unwrap_or("");
-                let (status, body) = routes
-                    .iter()
-                    .find(|(part, _)| path.contains(part))
-                    .map_or(("404 Not Found", "{}"), |(_, b)| ("200 OK", *b));
+                let (status, body) = routes.iter().find(|(part, _)| path.contains(part)).map_or(
+                    (
+                        "404 Not Found",
+                        r#"{"chart":{"result":null,"error":{"code":"Not Found"}}}"#,
+                    ),
+                    |(_, b)| ("200 OK", *b),
+                );
                 let reply = format!(
                     "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()

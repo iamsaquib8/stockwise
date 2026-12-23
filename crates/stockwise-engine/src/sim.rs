@@ -674,11 +674,16 @@ impl SimBroker {
     ) -> Result<(), EngineError> {
         let id = order.client_order_id.clone();
         let (currency, cost_model) = self.terms.of(&order.instrument);
-        if let Some(unpriced) = self.unpriced_holding(currency) {
-            return Err(EngineError::MissingReferencePrice(unpriced));
-        }
         let reference = self.last_prices.get(&order.instrument).copied();
         let working = self.working_qty(&order.instrument, order.side, None)?;
+        // An exit is not measured against the account's value, so no other holding holds it back.
+        let sign = order.side.sign();
+        let (signed, same_side) = (sign * order.qty.as_decimal(), sign * working);
+        if !only_reduces(&self.ledger, &order.instrument, signed, same_side)
+            && let Some(unpriced) = self.unpriced_holding(currency)
+        {
+            return Err(unpriced);
+        }
         if let Err(reason) = self
             .gate
             .check_order_with_working(
@@ -876,7 +881,7 @@ impl SimBroker {
             return Ok(());
         }
         if let Some(unpriced) = self.unpriced_holding(currency) {
-            return Err(EngineError::MissingReferencePrice(unpriced));
+            return Err(unpriced);
         }
         let working = self.working_qty(instrument, amended.side, Some(index))?;
         let checked = self.gate.check_amend(
@@ -968,7 +973,7 @@ impl SimBroker {
     }
 
     /// A position in `currency` that has no price, so that equity is unknown.
-    fn unpriced_holding(&self, currency: Currency) -> Option<InstrumentId> {
+    fn unpriced_holding(&self, currency: Currency) -> Option<EngineError> {
         self.ledger
             .positions
             .values()
@@ -977,7 +982,7 @@ impl SimBroker {
                     && !p.net_qty().is_zero()
                     && !self.last_prices.contains_key(&p.instrument)
             })
-            .map(|p| p.instrument.clone())
+            .map(EngineError::unpriced)
     }
 
     /// Position limit with the other `working` orders on the same side filled, valued at the

@@ -3,6 +3,7 @@
 pub mod bhavcopy;
 pub mod binance;
 pub mod coinbase;
+mod listing;
 pub mod live;
 pub mod router;
 pub mod stream;
@@ -11,6 +12,7 @@ pub(crate) mod yahoo_stream;
 
 pub use binance::BinanceFeed;
 pub use coinbase::CoinbaseFeed;
+pub use listing::Listing;
 pub use live::{LiveConfig, LiveFeed, MIN_POLL_INTERVAL, Source, SymbolState, SymbolStatus};
 pub use router::{
     KeylessRouter, ensure_bookable, ensure_supported, quote_currency_known, route_venue,

@@ -1,7 +1,6 @@
 use super::*;
 use async_trait::async_trait;
-use stockwise_types::{Bar, MarketEvent, Tick};
-use stockwise_venues::VenueError;
+use stockwise_types::{Bar, MarketEvent};
 use stockwise_venues::waiting::{Quotes, fetch_marks, strategy_order_id};
 
 const MINUTE_NS: i64 = 60 * 1_000_000_000;
@@ -16,6 +15,8 @@ struct Feed {
     daily: Vec<Bar>,
     quotes: Vec<Tick>,
     down: bool,
+    /// What the venue says it does not know.
+    gone: Vec<InstrumentId>,
 }
 
 #[async_trait]
@@ -25,6 +26,9 @@ impl MarketFeed for Feed {
     }
 
     async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
+        if self.gone.contains(id) {
+            return Err(VenueError::NotFound("test".into()));
+        }
         let quote = self.quotes.iter().find(|q| q.instrument == *id);
         quote
             .filter(|_| !self.down)
@@ -150,9 +154,15 @@ async fn a_waiting_order_fills_on_a_minute_nobody_watched() {
         quotes: vec![quote(&aapl(), dec!(105), now)],
         ..Feed::default()
     };
-    let events = waiting::catch_up(&feed, &mut paper, &limits(), now, &mut Vec::new())
-        .await
-        .unwrap();
+    let events = waiting::catch_up(
+        &feed,
+        &mut paper,
+        |_| (&limits()).into(),
+        now,
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap();
     let [ExecutionEvent::Filled(fill)] = &events[..] else {
         panic!("{events:?}");
     };
@@ -160,9 +170,15 @@ async fn a_waiting_order_fills_on_a_minute_nobody_watched() {
     assert_eq!(fill.fill_price, px(dec!(98)));
     assert_eq!(fill.ts_ns, DAY0 + 3 * MINUTE_NS);
     // Looking again changes nothing.
-    let again = waiting::catch_up(&feed, &mut paper, &limits(), now, &mut Vec::new())
-        .await
-        .unwrap();
+    let again = waiting::catch_up(
+        &feed,
+        &mut paper,
+        |_| (&limits()).into(),
+        now,
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap();
     assert!(again.is_empty(), "{again:?}");
     assert_eq!(paper.open_orders().unwrap().len(), 1);
 }
@@ -183,9 +199,15 @@ async fn an_order_older_than_the_minute_bars_is_checked_on_daily_ones_first() {
         quotes: vec![quote(&aapl(), dec!(105), now)],
         ..Feed::default()
     };
-    let events = waiting::catch_up(&feed, &mut paper, &limits(), now, &mut Vec::new())
-        .await
-        .unwrap();
+    let events = waiting::catch_up(
+        &feed,
+        &mut paper,
+        |_| (&limits()).into(),
+        now,
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap();
     let [ExecutionEvent::Filled(fill)] = &events[..] else {
         panic!("{events:?}");
     };
@@ -201,9 +223,15 @@ async fn offline_the_waiting_orders_stay_as_they_are() {
         ..Feed::default()
     };
     let now = DAY0 + DAY_NS;
-    let events = waiting::catch_up(&feed, &mut paper, &limits(), now, &mut Vec::new())
-        .await
-        .unwrap();
+    let events = waiting::catch_up(
+        &feed,
+        &mut paper,
+        |_| (&limits()).into(),
+        now,
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap();
     assert!(events.is_empty());
     assert_eq!(paper.open_orders().unwrap().len(), 1);
 }
@@ -246,68 +274,6 @@ async fn a_holding_the_feeds_cannot_price_is_marked_at_cost() {
 }
 
 #[test]
-fn the_preview_and_the_order_agree_on_what_reduces() {
-    let mut paper = account();
-    let send = |paper: &mut PaperBackplane, id: &str, side, qty, order_type, price| {
-        let intent = OrderIntent::Submit {
-            client_order_id: id.into(),
-            instrument: aapl(),
-            side,
-            qty: Qty::new(qty),
-            order_type,
-            tif: TimeInForce::Day,
-        };
-        let (costs, risk) = (CostModel::none(), limits());
-        paper
-            .execute_order(&intent, px(price), Currency::USD, &costs, &risk)
-            .unwrap()
-    };
-    send(
-        &mut paper,
-        "in",
-        Side::Buy,
-        dec!(10),
-        OrderType::Market,
-        dec!(100),
-    );
-    // The price rose, so that a sale of all ten shares is above the order limit.
-    let price = limits().max_order_notional;
-    let cfg = WorkspaceConfig::default();
-    let mut armed = cfg.clone();
-    armed.risk.kill_switch_armed = true;
-    let previewed = |cfg, side, qty: Decimal, paper: &PaperBackplane| {
-        let reduces = only_reduces(paper, &aapl(), side, Qty::new(qty)).unwrap();
-        let (name, qty) = (
-            if side == Side::Buy { "buy" } else { "sell" },
-            qty.to_string(),
-        );
-        let price = price.to_string();
-        crate::cli::validate_order_preview(cfg, name, "AAPL", &qty, Some(&price), reduces).is_ok()
-    };
-    assert!(previewed(&cfg, Side::Sell, dec!(10), &paper));
-    assert!(previewed(&armed, Side::Sell, dec!(10), &paper));
-    assert!(!previewed(&cfg, Side::Sell, dec!(11), &paper));
-    assert!(!previewed(&cfg, Side::Buy, dec!(2), &paper));
-    assert!(!previewed(&armed, Side::Buy, dec!(1), &paper));
-
-    let far = OrderType::Limit {
-        price: px(price * dec!(2)),
-    };
-    let waits = send(&mut paper, "rest", Side::Sell, dec!(6), far, price);
-    assert!(
-        matches!(waits, ExecutionEvent::Accepted { .. }),
-        "{waits:?}"
-    );
-    for (n, qty) in [dec!(5), dec!(4)].into_iter().enumerate() {
-        let shown = previewed(&cfg, Side::Sell, qty, &paper);
-        let id = format!("out-{n}");
-        let sent = send(&mut paper, &id, Side::Sell, qty, OrderType::Market, price);
-        assert_eq!(shown, matches!(sent, ExecutionEvent::Filled(_)), "{sent:?}");
-        assert_eq!(shown, qty == dec!(4));
-    }
-}
-
-#[test]
 fn status_lists_waiting_orders_after_the_fills() {
     let mut paper = account();
     wait_for(&mut paper, "cli-1", dec!(98), DAY0);
@@ -343,4 +309,332 @@ fn only_orders_of_run_belong_to_a_strategy() {
     assert_eq!(strategy_order_id("run-12-sma-cross-1"), Some("sma-cross-1"));
     assert_eq!(strategy_order_id("cli-12"), None);
     assert_eq!(strategy_order_id("run-x-1"), None);
+}
+
+/// `order` for an account holding 10 TATAMOTORS.NS, whose symbol is gone, and 10 INFY.NS at 1000.
+/// Returns what became of it and the warnings.
+async fn try_order(
+    paper: &mut PaperBackplane,
+    down: bool,
+    (symbol, side, qty, limit): (&str, Side, i64, Option<i64>),
+) -> (Result<ExecutionEvent>, Vec<String>) {
+    let now_ns = WallClock::new().now_ns();
+    let [infy, gone] = ["INFY.NS", "TATAMOTORS.NS"].map(|s| s.parse::<InstrumentId>().unwrap());
+    let feed = Feed {
+        quotes: vec![quote(&infy, dec!(1000), now_ns)],
+        gone: if down { Vec::new() } else { vec![gone] },
+        down,
+        ..Feed::default()
+    };
+    let (id, qty) = (
+        symbol.parse::<InstrumentId>().unwrap(),
+        Qty::new(qty.into()),
+    );
+    let order_type = limit.map_or(OrderType::Market, |price| OrderType::Limit {
+        price: px(price.into()),
+    });
+    let mut notes = Vec::new();
+    let reduces = only_reduces(paper, &id, side, qty).unwrap();
+    let quote = market_price(&feed, &id, order_type, reduces, now_ns, &mut notes).await;
+    let quote = match quote {
+        Ok(quote) => quote,
+        Err(e) => return (Err(e), notes),
+    };
+    let intent = OrderIntent::Submit {
+        client_order_id: format!("test-{now_ns}"),
+        instrument: id,
+        side,
+        qty,
+        order_type,
+        tif: TimeInForce::Day,
+    };
+    let (cfg, free) = (WorkspaceConfig::default(), CostModel::none());
+    let event = submit(&feed, paper, &cfg, &intent, &free, quote, &mut notes).await;
+    (event, notes)
+}
+
+fn with_a_gone_holding() -> PaperBackplane {
+    let mut paper = PaperBackplane::open_in_memory().unwrap();
+    let inr = Currency::INR;
+    paper.deposit(Money::new(DEFAULT_PAPER_CASH, inr)).unwrap();
+    let ids = ["INFY.NS", "TATAMOTORS.NS"].map(|s| s.parse::<InstrumentId>().unwrap());
+    let marks = ids.iter().map(|id| (id.clone(), px(dec!(1000)))).collect();
+    for id in &ids {
+        let buy = OrderIntent::Submit {
+            client_order_id: id.to_string(),
+            instrument: id.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(10)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Day,
+        };
+        let (price, free) = (px(dec!(1000)), CostModel::none());
+        paper
+            .execute_order_with_marks(&buy, price, inr, &free, &limits(), &marks)
+            .unwrap();
+    }
+    paper
+}
+
+#[tokio::test]
+async fn a_gone_symbol_blocks_buying_until_it_is_closed_at_the_users_price() {
+    let mut paper = with_a_gone_holding();
+    let clear = "`stockwise order sell TATAMOTORS.NS 10 --limit PRICE`";
+    let (buy, _) = try_order(&mut paper, false, ("INFY.NS", Side::Buy, 1, None)).await;
+    let why = format!("{:#}", buy.unwrap_err());
+    assert!(why.contains(clear), "{why}");
+    // Another holding can still be reduced.
+    let (exit, _) = try_order(&mut paper, false, ("NSE:INFY", Side::Sell, 1, None)).await;
+    assert!(matches!(exit, Ok(ExecutionEvent::Filled(_))), "{exit:?}");
+
+    let gone = "TATAMOTORS.NS";
+    let before = paper.positions().unwrap();
+    for (down, order, hint) in [
+        // More than is held, the other side, and without a price.
+        (false, (gone, Side::Sell, 11, Some(650)), "not found"),
+        (false, (gone, Side::Buy, 1, Some(650)), "not found"),
+        (false, (gone, Side::Sell, 10, None), "add --limit"),
+        // No connection does not mean that the symbol is gone.
+        (true, (gone, Side::Sell, 10, Some(650)), "disconnected"),
+    ] {
+        let (result, notes) = try_order(&mut paper, down, order).await;
+        let why = format!("{:#}", result.unwrap_err());
+        assert!(why.contains(hint) && notes.is_empty(), "{why} {notes:?}");
+    }
+    assert_eq!(paper.positions().unwrap(), before);
+
+    let sell = ("NSE:TATAMOTORS", Side::Sell, 10, Some(650));
+    let (closed, notes) = try_order(&mut paper, false, sell).await;
+    let Ok(ExecutionEvent::Filled(fill)) = closed else {
+        panic!("{closed:?}");
+    };
+    assert_eq!(
+        (fill.fill_price, fill.fill_qty.as_decimal()),
+        (px(dec!(650)), dec!(10))
+    );
+    assert!(notes[0].contains("which no market confirms"), "{notes:?}");
+    // 100,000 - 20,000 + 1,000 + 6,500.
+    assert_eq!(paper.cash_balances().unwrap()[0].amount, dec!(87500));
+    let (buy, notes) = try_order(&mut paper, false, ("INFY.NS", Side::Buy, 1, None)).await;
+    assert!(matches!(buy, Ok(ExecutionEvent::Filled(_))), "{buy:?}");
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+#[tokio::test]
+async fn a_price_of_the_users_own_is_checked_and_never_counts_as_a_market_price() {
+    let id: InstrumentId = "TATAMOTORS.NS".parse().unwrap();
+    let gone = "TATAMOTORS.NS";
+    let mut paper = with_a_gone_holding();
+    let (far, _) = try_order(&mut paper, false, (gone, Side::Sell, 5, Some(1_000_000))).await;
+    let why = format!("{:#}", far.unwrap_err());
+    assert!(why.contains("more than twice 1000"), "{why}");
+    let (sold, _) = try_order(&mut paper, false, (gone, Side::Sell, 5, Some(1900))).await;
+    assert!(matches!(sold, Ok(ExecutionEvent::Filled(_))), "{sold:?}");
+    assert_eq!(paper.last_seen_price(&id).unwrap(), Some(px(dec!(1000))));
+    // The 1900 does not make room for more.
+    let (far, _) = try_order(&mut paper, false, (gone, Side::Sell, 5, Some(2001))).await;
+    assert!(far.is_err());
+
+    let mut paper = PaperBackplane::open_in_memory().unwrap();
+    let inr = Currency::INR;
+    paper.deposit(Money::new(DEFAULT_PAPER_CASH, inr)).unwrap();
+    let short = OrderIntent::Submit {
+        client_order_id: "short".into(),
+        instrument: id.clone(),
+        side: Side::Sell,
+        qty: Qty::new(dec!(10)),
+        order_type: OrderType::Market,
+        tif: TimeInForce::Day,
+    };
+    let free = CostModel::none();
+    paper
+        .execute_order(&short, px(dec!(1000)), inr, &free, &limits())
+        .unwrap();
+    let (far, _) = try_order(&mut paper, false, (gone, Side::Buy, 10, Some(499))).await;
+    let why = format!("{:#}", far.unwrap_err());
+    assert!(why.contains("less than half of 1000"), "{why}");
+    let (closed, _) = try_order(&mut paper, false, (gone, Side::Buy, 10, Some(500))).await;
+    assert!(
+        matches!(closed, Ok(ExecutionEvent::Filled(_))),
+        "{closed:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_symbol_with_a_market_price_never_fills_at_the_users_price() {
+    let mut paper = with_a_gone_holding();
+    let above = ("INFY.NS", Side::Sell, 5, Some(1500));
+    let (waits, notes) = try_order(&mut paper, false, above).await;
+    assert!(
+        matches!(waits, Ok(ExecutionEvent::Accepted { .. })),
+        "{waits:?}"
+    );
+    assert!(notes.is_empty(), "{notes:?}");
+    let below = ("INFY.NS", Side::Sell, 5, Some(650));
+    let (sold, notes) = try_order(&mut paper, false, below).await;
+    let Ok(ExecutionEvent::Filled(fill)) = sold else {
+        panic!("{sold:?}");
+    };
+    assert_eq!(fill.fill_price, px(dec!(1000)));
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+/// A dry run gives the answer of the real order and leaves the account as it was.
+#[tokio::test]
+async fn a_dry_run_refuses_what_the_real_order_refuses() {
+    use stockwise_venues::{BinanceFeed, CoinbaseFeed, YahooFeed};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut request = [0_u8; 4096];
+            let n = socket.read(&mut request).await.unwrap_or(0);
+            let gone = String::from_utf8_lossy(&request[..n]).contains("TATAMOTORS");
+            let (status, body) = if gone {
+                (
+                    "404 Not Found",
+                    r#"{"chart":{"result":null,"error":{"code":"Not Found"}}}"#,
+                )
+            } else {
+                (
+                    "200 OK",
+                    r#"{"chart":{"error":null,"result":[{"meta":{"regularMarketPrice":1300,"chartPreviousClose":1300}}]}}"#,
+                )
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    let dir = std::env::temp_dir().join(format!("stockwise-dry-run-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut ctx = McpContext {
+        vault_dir: dir.join("vault"),
+        paper_db_path: dir.join("paper.db"),
+        default_currency: Currency::USD,
+        risk_limits: RiskLimits {
+            max_order_notional: dec!(100000),
+            max_position_weight_pct: dec!(25),
+            max_daily_loss: dec!(5000),
+            kill_switch_armed: false,
+        },
+        risk_source: None,
+        allow_short: false,
+        router: Some(KeylessRouter::from_feeds(
+            BinanceFeed::with_base_url(&url).unwrap(),
+            CoinbaseFeed::with_base_url(&url).unwrap(),
+            YahooFeed::with_base_url(&url).unwrap(),
+        )),
+    };
+    let id: InstrumentId = "RELIANCE.NS".parse().unwrap();
+    let order = |side, qty, limit: Option<Decimal>| Order {
+        client_order_id: "dry".into(),
+        instrument: id.clone(),
+        side,
+        qty: Qty::new(qty),
+        limit: limit.map(|p| Price::try_new(p).unwrap()),
+        cost_model: CostModel::for_instrument(&id),
+    };
+    // 40 at 1300 is 52% of the account.
+    for limit in [None, Some(dec!(1300))] {
+        let err = preview(&ctx, &order(Side::Buy, dec!(40), limit)).await;
+        let err = err.unwrap_err();
+        assert!(err.to_string().contains("weight"), "{err}");
+        assert!(crate::cli::error::json_error(&err).contains("\"rejected\""));
+    }
+    let fine = preview(&ctx, &order(Side::Buy, dec!(10), None))
+        .await
+        .unwrap();
+    assert_eq!(fine.estimated_notional.as_deref(), Some("13000"));
+    assert_eq!(fine.costs.unwrap().currency.code(), "INR");
+    assert!(!ctx.paper_db_path.exists(), "a dry run made an account");
+
+    let inr = Currency::INR;
+    let mut paper = PaperBackplane::open(&ctx.paper_db_path).unwrap();
+    paper.deposit(Money::new(dec!(100000), inr)).unwrap();
+    let price = Price::try_new(dec!(1300)).unwrap();
+    let buy = OrderIntent::Submit {
+        client_order_id: "real".into(),
+        instrument: id.clone(),
+        side: Side::Buy,
+        qty: Qty::new(dec!(10)),
+        order_type: OrderType::Market,
+        tif: TimeInForce::Day,
+    };
+    let (free, limits) = (CostModel::none(), ctx.risk_limits);
+    paper
+        .execute_order(&buy, price, inr, &free, &limits)
+        .unwrap();
+    ctx.risk_limits.kill_switch_armed = true;
+    assert!(
+        preview(&ctx, &order(Side::Buy, dec!(1), None))
+            .await
+            .is_err()
+    );
+    assert!(
+        preview(&ctx, &order(Side::Sell, dec!(10), None))
+            .await
+            .is_ok()
+    );
+    // A sale that waits already takes six of the ten.
+    let far = OrderIntent::Submit {
+        client_order_id: "waits".into(),
+        instrument: id.clone(),
+        side: Side::Sell,
+        qty: Qty::new(dec!(6)),
+        order_type: OrderType::Limit {
+            price: Price::try_new(dec!(2600)).unwrap(),
+        },
+        tif: TimeInForce::Gtc,
+    };
+    paper
+        .execute_order(&far, price, inr, &free, &limits)
+        .unwrap();
+    for (qty, passes) in [(dec!(5), false), (dec!(4), true)] {
+        let shown = preview(&ctx, &order(Side::Sell, qty, None)).await;
+        assert_eq!(shown.is_ok(), passes, "{shown:?}");
+    }
+    assert_eq!(paper.open_orders().unwrap().len(), 1);
+    assert_eq!(paper.recent_fills(9).unwrap().len(), 1);
+    // A symbol that is gone closes at the user's own price, as the real order does.
+    let gone: InstrumentId = "TATAMOTORS.NS".parse().unwrap();
+    let buy = OrderIntent::Submit {
+        client_order_id: "gone".into(),
+        instrument: gone.clone(),
+        side: Side::Buy,
+        qty: Qty::new(dec!(10)),
+        order_type: OrderType::Market,
+        tif: TimeInForce::Day,
+    };
+    let marks = BTreeMap::from([(id.clone(), price)]);
+    paper
+        .execute_order_with_marks(&buy, px(dec!(1000)), inr, &free, &limits, &marks)
+        .unwrap();
+    let close = |qty, limit| Order {
+        instrument: gone.clone(),
+        ..order(Side::Sell, qty, limit)
+    };
+    let shown = preview(&ctx, &close(dec!(10), Some(dec!(650)))).await;
+    assert_eq!(shown.unwrap().estimated_notional.as_deref(), Some("6500"));
+    for (qty, limit, why) in [
+        (dec!(10), None, "add --limit"),
+        (dec!(11), Some(dec!(650)), "no current quote"),
+        (dec!(10), Some(dec!(5000)), "more than twice"),
+    ] {
+        let err = preview(&ctx, &close(qty, limit)).await.unwrap_err();
+        assert!(format!("{err:#}").contains(why), "{err:#}");
+    }
+    let tool = stockwise_mcp::preview_order(&ctx, &close(dec!(10), Some(dec!(650)))).await;
+    assert!(
+        tool.is_err(),
+        "the AI tools do not take the user's own price"
+    );
+    assert_eq!(paper.recent_fills(9).unwrap().len(), 2);
+    drop(paper);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

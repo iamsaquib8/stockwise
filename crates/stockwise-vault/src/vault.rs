@@ -118,12 +118,14 @@ impl Vault {
         })?;
         let catalog = Catalog::open_with_root(&root.join("catalog.db"), Some(root))?;
         private_fs::tighten(&root.join("writer.lock"));
-        Ok(Self {
+        let vault = Self {
             root: root.to_path_buf(),
             segments_dir,
             catalog,
             write_lock: Mutex::new(()),
-        })
+        };
+        vault.merge_names()?;
+        Ok(vault)
     }
 
     /// Resolve the default local vault directory (`dirs::data_local_dir()/stockwise/vault`,
@@ -244,6 +246,7 @@ impl Vault {
         period: String,
         incoming: Vec<Bar>,
     ) -> Result<WrittenPeriod, VaultError> {
+        let instrument = &instrument.canonical();
         let rel_path = self.relative_segment_path(instrument, kind, &period)?;
         let abs_path = self.resolve_segment_path(&rel_path)?;
         let existed = abs_path.exists();
@@ -308,13 +311,26 @@ impl Vault {
         from_ts_ns: i64,
         to_ts_ns: i64,
     ) -> Result<Vec<Bar>, VaultError> {
+        let stored = &instrument.canonical();
+        self.read_bars_stored_as(stored, instrument, kind, from_ts_ns, to_ts_ns)
+    }
+
+    /// [`Self::read_bars`] of the series saved under exactly the name `stored`.
+    pub(crate) fn read_bars_stored_as(
+        &self,
+        stored: &InstrumentId,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+        from_ts_ns: i64,
+        to_ts_ns: i64,
+    ) -> Result<Vec<Bar>, VaultError> {
         ensure_bar_kind(kind)?;
         if from_ts_ns > to_ts_ns {
             return Ok(Vec::new());
         }
         let segments = self
             .catalog
-            .find_segments(instrument, kind, from_ts_ns, to_ts_ns)?;
+            .find_segments(stored, kind, from_ts_ns, to_ts_ns)?;
         let mut by_open_ts: BTreeMap<i64, Bar> = BTreeMap::new();
         for meta in segments {
             let path = self.resolve_segment_path(&meta.rel_path)?;
@@ -352,6 +368,7 @@ impl Vault {
         }
 
         let _writer = self.lock_writer()?;
+        let instrument = &instrument.canonical();
         let mut written = Vec::with_capacity(partitions.len());
         let updated_at_ns = now_unix_ns();
         for (period, incoming) in partitions {
@@ -416,12 +433,24 @@ impl Vault {
         from_ts_ns: i64,
         to_ts_ns: i64,
     ) -> Result<Vec<Tick>, VaultError> {
+        let stored = &instrument.canonical();
+        self.read_ticks_stored_as(stored, instrument, from_ts_ns, to_ts_ns)
+    }
+
+    /// [`Self::read_ticks`] of the series saved under exactly the name `stored`.
+    pub(crate) fn read_ticks_stored_as(
+        &self,
+        stored: &InstrumentId,
+        instrument: &InstrumentId,
+        from_ts_ns: i64,
+        to_ts_ns: i64,
+    ) -> Result<Vec<Tick>, VaultError> {
         if from_ts_ns > to_ts_ns {
             return Ok(Vec::new());
         }
         let segments =
             self.catalog
-                .find_segments(instrument, SegmentKind::Ticks, from_ts_ns, to_ts_ns)?;
+                .find_segments(stored, SegmentKind::Ticks, from_ts_ns, to_ts_ns)?;
         let mut ticks = Vec::new();
         for meta in segments {
             let path = self.resolve_segment_path(&meta.rel_path)?;
@@ -450,7 +479,7 @@ impl Vault {
         instrument: &InstrumentId,
         kind: SegmentKind,
     ) -> Result<Vec<(i64, i64)>, VaultError> {
-        self.catalog.coverage(instrument, kind)
+        self.catalog.coverage(&instrument.canonical(), kind)
     }
 
     /// Record a downloaded range; see [`Catalog::add_coverage`].
@@ -462,7 +491,8 @@ impl Vault {
         to_ns: i64,
     ) -> Result<(), VaultError> {
         let _writer = self.lock_writer()?;
-        self.catalog.add_coverage(instrument, kind, from_ns, to_ns)
+        self.catalog
+            .add_coverage(&instrument.canonical(), kind, from_ns, to_ns)
     }
 
     /// Time ranges whose dividends are known for a series.
@@ -471,7 +501,8 @@ impl Vault {
         instrument: &InstrumentId,
         kind: SegmentKind,
     ) -> Result<Vec<(i64, i64)>, VaultError> {
-        self.catalog.dividend_coverage(instrument, kind)
+        self.catalog
+            .dividend_coverage(&instrument.canonical(), kind)
     }
 
     /// Save the dividends of a downloaded range; see [`Catalog::replace_dividends`].
@@ -485,7 +516,7 @@ impl Vault {
     ) -> Result<(), VaultError> {
         let _writer = self.lock_writer()?;
         self.catalog
-            .replace_dividends(instrument, kind, asked, dividends, known)
+            .replace_dividends(&instrument.canonical(), kind, asked, dividends, known)
     }
 
     /// Saved dividends with an ex-date in `[from_ns, to_ns]`, oldest first.
@@ -496,7 +527,8 @@ impl Vault {
         from_ns: i64,
         to_ns: i64,
     ) -> Result<Vec<Dividend>, VaultError> {
-        self.catalog.dividends(instrument, kind, from_ns, to_ns)
+        self.catalog
+            .dividends(&instrument.canonical(), kind, from_ns, to_ns)
     }
 
     /// Delete every stored bar of one series, with its coverage and dividends.
@@ -506,6 +538,7 @@ impl Vault {
         kind: SegmentKind,
     ) -> Result<(), VaultError> {
         ensure_bar_kind(kind)?;
+        let instrument = &instrument.canonical();
         let _writer = self.lock_writer()?;
         let segments: Vec<SegmentMeta> = self
             .catalog
@@ -539,7 +572,8 @@ impl Vault {
         &self,
         filter: Option<&InstrumentId>,
     ) -> Result<Vec<SegmentMeta>, VaultError> {
-        self.catalog.list_segments(filter)
+        self.catalog
+            .list_segments(filter.map(InstrumentId::canonical).as_ref())
     }
 
     /// Verify integrity (path safety, existence, exact length, header metadata match, and CRC32)
@@ -548,7 +582,7 @@ impl Vault {
         &self,
         filter: Option<&InstrumentId>,
     ) -> Result<Vec<VerifyResult>, VaultError> {
-        let segments = self.catalog.list_segments(filter)?;
+        let segments = self.list_segments(filter)?;
         Ok(segments
             .into_iter()
             .map(|segment| {

@@ -21,7 +21,7 @@ pub enum VenueError {
     #[error("http error: {0}")]
     Http(String),
 
-    /// Venue answered HTTP 404: the symbol, order or endpoint does not exist.
+    /// The venue itself answered that it has no such symbol.
     #[error("not found: {0}")]
     NotFound(String),
 

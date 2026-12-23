@@ -265,13 +265,10 @@ impl TomlStrategySpec {
             return invalid(format!("`{name}` needs kind = \"rebalance\""));
         }
         let rules = [&self.entry, &self.exit, &self.filter];
-        if self.kind != StrategyKind::Rules {
-            if rules.iter().any(|list| list.is_some()) {
-                return invalid("entry, exit and filter need kind = \"rules\"".into());
-            }
-            return Ok(());
+        if self.kind != StrategyKind::Rules && rules.iter().any(|list| list.is_some()) {
+            return invalid("entry, exit and filter need kind = \"rules\"".into());
         }
-        let unused = [
+        let set = [
             ("fast", self.fast.is_some()),
             ("slow", self.slow.is_some()),
             ("period", self.period.is_some()),
@@ -279,12 +276,23 @@ impl TomlStrategySpec {
             ("overbought", self.overbought.is_some()),
             ("lookback", self.lookback.is_some()),
         ];
-        match unused.iter().find(|(_, set)| *set) {
-            Some((name, _)) => invalid(format!(
-                "`{name}` has no effect with kind = \"rules\"; write the number in a condition"
-            )),
-            None => Ok(()),
-        }
+        let (kind, used): (_, &[&str]) = match self.kind {
+            StrategyKind::SmaCross => ("sma_cross", &["fast", "slow"]),
+            StrategyKind::RsiReversion => ("rsi_reversion", &["period", "oversold", "overbought"]),
+            StrategyKind::Breakout => ("breakout", &["lookback"]),
+            StrategyKind::Rules | StrategyKind::Rebalance => ("rules", &[]),
+        };
+        let Some((name, _)) = set.iter().find(|(n, set)| *set && !used.contains(n)) else {
+            return Ok(());
+        };
+        let instead = if used.is_empty() {
+            "write the number in a condition".to_string()
+        } else {
+            format!("use {}", used.join(", "))
+        };
+        invalid(format!(
+            "`{name}` has no effect with kind = \"{kind}\"; {instead}"
+        ))
     }
 
     pub(crate) fn rule_text(&self) -> RuleText {
@@ -575,6 +583,28 @@ pub fn resolve_strategy(spec: &str, default_qty: Qty) -> Result<Box<dyn Strategy
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn a_setting_of_another_kind_is_refused_with_the_right_key() {
+        for (text, wrong, right) in [
+            ("kind='breakout'\nperiod=55", "`period`", "use lookback"),
+            (
+                "kind='sma_cross'\nlookback=55",
+                "`lookback`",
+                "use fast, slow",
+            ),
+            (
+                "kind='rsi_reversion'\nslow=20",
+                "`slow`",
+                "use period, oversold, overbought",
+            ),
+        ] {
+            let text = format!("name='t'\norder_qty='1'\n{text}");
+            let spec: TomlStrategySpec = toml::from_str(&text).unwrap();
+            let err = spec.build().map(|_| ()).unwrap_err().to_string();
+            assert!(err.contains(wrong) && err.contains(right), "{err}");
+        }
+    }
 
     #[test]
     fn resolves_builtin_strategies_and_parses_toml_v2() {

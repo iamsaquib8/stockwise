@@ -101,6 +101,15 @@ fn an_account_far_from_its_limits() {
 }
 
 #[test]
+fn a_price_fetched_under_another_name_of_the_share_counts() {
+    let mut rows = nvda(dec!(110));
+    rows[0].id = "NASDAQ:NVDA".into();
+    let paper = shown(&bought("names"), &settings("5000", "25"), &rows);
+    assert_eq!(paper.answer, "Yes. Nothing is close to a limit.");
+    assert_eq!(paper.positions[0].value.as_deref(), Some("$2,200"));
+}
+
+#[test]
 fn a_loss_close_to_its_limit_says_so_and_then_that_it_is_reached() {
     let path = bought("loss");
     // 20 shares, 40 each: 800 lost today.

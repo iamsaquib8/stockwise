@@ -12,7 +12,7 @@ use stockwise_types::{
     Bar, Currency, Fill, InstrumentId, Money, OrderBookL2, Position, Price, RiskLimits,
     SessionState, Side, Tick,
 };
-use stockwise_venues::{SymbolState, SymbolStatus, route_venue};
+use stockwise_venues::{SymbolState, SymbolStatus, close_for, route_venue};
 
 /// Active tab on the StockWise terminal desk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -137,6 +137,8 @@ pub struct WatchRow {
     pub spread: Option<Decimal>,
     /// Previous session close price for change % calculation.
     pub prev_close: Option<Price>,
+    /// The last previous close the venue gave, and the time of the quote it came with.
+    pub(crate) close: Option<(Price, i64)>,
     /// What the day began at, when the venue was last asked for the previous close.
     pub start: Option<StartPrice>,
     /// Percentage change versus `prev_close` (`((last - prev_close) / prev_close) * 100`).
@@ -183,6 +185,7 @@ impl WatchRow {
             ask: None,
             spread: None,
             prev_close: None,
+            close: None,
             start: None,
             change_pct: None,
             held: false,
@@ -244,6 +247,7 @@ impl WatchRow {
         self.ask = tick.ask;
         self.session = tick.session;
         self.price_ts_ns = tick.ts_ns;
+        self.prev_close = close_for(tick.ts_ns, self.close);
         self.recompute_metrics();
     }
 
@@ -277,6 +281,7 @@ impl WatchGroupState {
     /// Create a group whose rows wait for their first quote.
     #[must_use]
     pub fn new(name: impl Into<String>, symbols: Vec<InstrumentId>) -> Self {
+        let symbols = InstrumentId::one_per_listing(symbols);
         Self {
             name: name.into(),
             rows: symbols.iter().cloned().map(WatchRow::new).collect(),
@@ -415,8 +420,10 @@ pub struct DeskState {
     pub currency: Currency,
     /// Periodic live refresh interval in milliseconds.
     pub refresh_ms: u64,
-    /// Emergency kill-switch status (`true` renders prominent red `HALTED` banner).
+    /// The desk's own halt key, `!`. See [`Self::halted_by`] for whether trading is halted.
     pub kill_switch_armed: bool,
+    /// What else halts trading: an armed switch in the settings file, or a file nobody can read.
+    pub settings_halt: Option<&'static str>,
     /// The limits the risk gate holds orders to, to be shown.
     pub risk_limits: Option<RiskLimits>,
     /// Short status/feedback message displayed in the header and execution panel.
@@ -470,6 +477,7 @@ impl DeskState {
             currency,
             refresh_ms,
             kill_switch_armed: false,
+            settings_halt: None,
             risk_limits: None,
             status_line: String::new(),
             last_updated: None,
@@ -678,7 +686,8 @@ impl DeskState {
         let start = StartPrice::from_quote(tick, close, now_ns);
         for row in self.rows_mut().filter(|r| r.instrument == tick.instrument) {
             row.start = start;
-            row.prev_close = close.or(row.prev_close);
+            row.close = close.map(|c| (c, tick.ts_ns)).or(row.close);
+            row.prev_close = close_for(row.price_ts_ns, row.close);
             row.recompute_change();
         }
     }
@@ -776,6 +785,8 @@ impl DeskState {
 
     /// Update every row's quantity, cost, value and fee-adjusted P&L from the holdings.
     pub fn sync_positions(&mut self) {
+        // A new holding can sort its row to another place.
+        let selected = self.selected_instrument();
         let mut unlisted = std::mem::take(&mut self.unlisted);
         unlisted.retain(|row| self.is_open(&row.instrument));
         for position in &self.paper_positions {
@@ -795,6 +806,7 @@ impl DeskState {
         for row in self.rows_mut() {
             row.apply_position(held.get(&row.instrument));
         }
+        self.select(selected.as_ref());
     }
 
     /// Build a live mark-price map from all known watchlist rows for risk-gate valuation.
@@ -828,13 +840,22 @@ impl DeskState {
             .collect()
     }
 
+    /// Who halts trading: the key `!`, the settings file or both. `None` while it is allowed.
+    #[must_use]
+    pub fn halted_by(&self) -> Option<String> {
+        match (self.kill_switch_armed, self.settings_halt) {
+            (true, None) => Some("you (!)".into()),
+            (true, Some(settings)) => Some(format!("you (!) and {settings}")),
+            (false, settings) => settings.map(Into::into),
+        }
+    }
+
     /// Toggle the emergency kill switch and return its new armed state.
     pub fn toggle_kill_switch(&mut self) -> bool {
         self.kill_switch_armed = !self.kill_switch_armed;
-        self.status_line = if self.kill_switch_armed {
-            "Trading: halted by you (!). Orders that add risk are blocked".into()
-        } else {
-            "Trading: allowed (paper)".into()
+        self.status_line = match self.halted_by() {
+            Some(by) => format!("Trading: halted by {by}. Orders that add risk are blocked"),
+            None => "Trading: allowed (paper)".into(),
         };
         self.kill_switch_armed
     }

@@ -517,7 +517,7 @@ fn fridays_price_is_good_on_monday_but_an_older_one_only_counts_against_you() {
         "{after_a_rise}"
     );
     assert!(
-        after_a_rise.contains("no recent price from before today for ALPACA:AAPL"),
+        after_a_rise.contains("no recent price from before today for AUTO:AAPL"),
         "{after_a_rise}"
     );
     assert!(down.unwrap().starts_with("today's loss of 1600 "));
@@ -557,7 +557,7 @@ fn a_ledger_from_before_starts_counts_from_the_cost_for_one_day() {
         quote(b, AAPL, at(11, 16), 970);
         let reason = refused(b, at(11, 16)).unwrap();
         assert!(reason.starts_with("today's loss of 500 "), "{reason}");
-        assert!(reason.contains("ALPACA:AAPL"), "{reason}");
+        assert!(reason.contains("AUTO:AAPL"), "{reason}");
         quote(b, AAPL, at(12, 15), 970);
         assert_eq!(refused(b, at(12, 15)), None);
     });
@@ -612,7 +612,7 @@ fn a_price_that_is_not_current_is_not_kept_for_tomorrow() {
             .unwrap();
         let raw = Connection::open(db.0.join("paper.db")).unwrap();
         raw.query_row(
-            "SELECT price FROM last_prices WHERE instrument = 'ALPACA:MSFT'",
+            "SELECT price FROM last_prices WHERE instrument = 'AUTO:MSFT'",
             [],
             |r| r.get::<_, String>(0),
         )
@@ -944,7 +944,7 @@ fn a_mark_is_kept_and_counts_once() {
     let mut b = PaperBroker::new(&mut paper, limits(), Currency::USD);
     b.mark(inst(MSFT), px(dec!(990)));
     // Saved beside the event of another symbol, and still there for the orders after it.
-    let msft = "SELECT CAST(price AS INTEGER) FROM last_prices WHERE instrument = 'ALPACA:MSFT'";
+    let msft = "SELECT CAST(price AS INTEGER) FROM last_prices WHERE instrument = 'AUTO:MSFT'";
     quote(&mut b, AAPL, at(5, 15), 100);
     assert_eq!(stored(msft), 990);
     for day in 5..9 {
@@ -952,7 +952,7 @@ fn a_mark_is_kept_and_counts_once() {
         assert_eq!(refused(&mut b, at(day, 16)), None);
     }
     // It was not seen again on the days after.
-    let day = "SELECT day FROM last_prices WHERE instrument = 'ALPACA:MSFT'";
+    let day = "SELECT day FROM last_prices WHERE instrument = 'AUTO:MSFT'";
     assert_eq!(stored(day), 5);
     // Only the last two days are kept.
     assert_eq!(stored("SELECT COUNT(DISTINCT day) FROM day_start"), 2);
@@ -1391,7 +1391,7 @@ fn a_price_from_a_clock_that_was_ahead_is_replaced() {
     quote(&mut b, MSFT, at(8, 15), 100);
     quote(&mut b, AAPL, at(5, 15), 1000);
     let raw = Connection::open(db.0.join("paper.db")).unwrap();
-    let sql = "SELECT CAST(price AS INTEGER) FROM last_prices WHERE instrument = 'ALPACA:AAPL'";
+    let sql = "SELECT CAST(price AS INTEGER) FROM last_prices WHERE instrument = 'AUTO:AAPL'";
     let kept: i64 = raw.query_row(sql, [], |r| r.get(0)).unwrap();
     assert_eq!(kept, 1000);
 }

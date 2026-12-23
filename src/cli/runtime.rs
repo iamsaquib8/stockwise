@@ -617,7 +617,13 @@ pub async fn run_venue_test(venue_id: &str, format: OutputFormat) -> Result<()> 
 }
 
 /// Launch the live terminal desk.
-pub async fn run_tui(cfg: &WorkspaceConfig, symbols: &[String]) -> Result<()> {
+///
+/// `config` is the `--config` file, whose risk limits are read again while the desk is open.
+pub async fn run_tui(
+    cfg: &WorkspaceConfig,
+    config: Option<&std::path::Path>,
+    symbols: &[String],
+) -> Result<()> {
     if !std::io::stdout().is_terminal() {
         bail_invalid!(
             "the desk needs an interactive terminal; use `stockwise watch` to print quotes"
@@ -628,7 +634,7 @@ pub async fn run_tui(cfg: &WorkspaceConfig, symbols: &[String]) -> Result<()> {
     let paper_path = paper::db_path();
     // Ensure default paper cash is seeded before opening the desk.
     let _ = paper::open_account(cfg.currency)?;
-    stockwise_tui::run_desk(state, router, cfg.risk, paper_path).await
+    stockwise_tui::run_desk(state, router, super::risk::live(cfg, config), paper_path).await
 }
 
 /// The desk as it opens, before any quote. `symbols` holds the configured symbols unless
@@ -659,7 +665,6 @@ fn desk_state(cfg: &WorkspaceConfig, symbols: &[String]) -> Result<stockwise_tui
     }
 
     let mut state = stockwise_tui::DeskState::new(groups, cfg.currency, cfg.refresh_ms);
-    state.kill_switch_armed = cfg.risk.kill_switch_armed;
     state.risk_limits = Some(cfg.risk);
     state.declared_positions = declared;
     state.holdings_group = holdings_group;
@@ -667,13 +672,22 @@ fn desk_state(cfg: &WorkspaceConfig, symbols: &[String]) -> Result<stockwise_tui
 }
 
 /// Launch the 15-tool `rmcp` MCP server (`stdio` or loopback-only streamable HTTP).
-pub async fn run_mcp(cfg: &WorkspaceConfig, transport: &str, port: Option<u16>) -> Result<()> {
+///
+/// `config` is the `--config` file, which is read again for each order.
+pub async fn run_mcp(
+    cfg: &WorkspaceConfig,
+    config: Option<&std::path::Path>,
+    transport: &str,
+    port: Option<u16>,
+) -> Result<()> {
+    let risk = super::risk::RiskSource::new(config, None).starting_from(cfg.risk);
     let router = KeylessRouter::new().ok();
     let ctx = stockwise_mcp::McpContext {
         vault_dir: Vault::default_dir(),
         paper_db_path: paper::db_path(),
         default_currency: cfg.currency,
         risk_limits: cfg.risk,
+        risk_source: Some(std::sync::Arc::new(move || risk.current())),
         allow_short: false,
         router,
     };

@@ -21,8 +21,8 @@ first fills or ends waiting orders.
 
 Resources, which only read:
 
-- `stockwise://risk/state`: the risk limits and kill switch the server enforces,
-  as loaded from the config when it started.
+- `stockwise://risk/state`: the risk limits and kill switch the server enforces
+  now; `error` says why when the settings file cannot be read.
 - `stockwise://paper/positions`: paper cash and open positions.
   `ledger_exists: false` means no paper account has been created yet.
 
@@ -75,6 +75,11 @@ kill_switch_armed = false
 - An armed kill switch or a reached daily loss limit stops new risk. An order
   that only reduces a position is still allowed, even above the order size limit
   or when another holding has no price.
+- While a holding has no price, orders that add risk in its currency are refused.
+  If its symbol no longer exists, only the user can clear it, at a price of their
+  own: `stockwise order sell SYMBOL QTY --limit PRICE`.
+- Every name of a share is one position: `INFY.NS` and `NSE:INFY`, or `AAPL` and
+  `NASDAQ:AAPL`. `INFY.BO` is another listing. Write `AAPL`, not `IBKR:AAPL`.
 - `max_daily_loss` counts only what the account lost today (UTC), fees included.
   A share that fell last month does not block an order, and an old gain does not
   hide today's loss. Where the price at the start of the day is not known, which
@@ -84,7 +89,8 @@ kill_switch_armed = false
   on and ask the user to check the clock.
 - A refused order says why. Report it. Never raise a limit, disarm the switch,
   split an order or change `--config` to get past a refusal.
-- The MCP server reads the limits when it starts, so restart it after a change.
+- The MCP server reads the limits again for each order. If the settings file
+  cannot be read, it accepts only orders that reduce a position, and says why.
 - In the desk (`stockwise tui`), `!` toggles the kill switch for that desk only.
   It does not stop CLI or MCP orders.
 - Limits reduce mistakes. They do not prevent losses.

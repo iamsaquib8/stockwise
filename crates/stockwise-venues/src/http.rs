@@ -99,11 +99,23 @@ pub async fn read_checked_body(venue: &str, resp: Response) -> Result<String, Ve
         });
     }
     let detail = format!("{venue}: HTTP {} {snippet}", status.as_u16());
-    Err(if status == StatusCode::NOT_FOUND {
-        VenueError::NotFound(detail)
-    } else {
-        VenueError::Http(detail)
-    })
+    Err(
+        if status == StatusCode::NOT_FOUND && says_not_found(&body) {
+            VenueError::NotFound(detail)
+        } else {
+            VenueError::Http(detail)
+        },
+    )
+}
+
+/// Whether a 404 is the venue's own answer that it has no such symbol, and not that of a proxy or
+/// of a page that moved. Yahoo and Coinbase are the only keyless venues that answer so.
+fn says_not_found(body: &str) -> bool {
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let yahoo = |part: &str| body[part]["error"]["code"] == "Not Found";
+    yahoo("chart") || yahoo("quoteSummary") || body["message"] == "NotFound"
 }
 
 fn truncate_snippet(s: &str, max_chars: usize) -> String {
@@ -181,4 +193,28 @@ pub fn parse_optional_price(
     Price::try_new(d)
         .map(Some)
         .map_err(|e| VenueError::Parse(format!("invalid price for '{field}': {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_venues_own_words_mean_that_a_symbol_is_gone() {
+        for body in [
+            r#"{"chart":{"result":null,"error":{"code":"Not Found","description":"No data found, symbol may be delisted"}}}"#,
+            r#"{"message":"NotFound"}"#,
+        ] {
+            assert!(says_not_found(body), "{body}");
+        }
+        for body in [
+            "",
+            "{}",
+            "<html>404 Not Found</html>",
+            r#"{"message":"Not Found"}"#,
+            r#"{"chart":{"result":null,"error":{"code":"Unauthorized"}}}"#,
+        ] {
+            assert!(!says_not_found(body), "{body}");
+        }
+    }
 }

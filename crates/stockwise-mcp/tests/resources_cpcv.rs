@@ -41,6 +41,7 @@ fn ctx(dir: &TempDir) -> McpContext {
             max_daily_loss: dec!(10000),
             kill_switch_armed: false,
         },
+        risk_source: None,
         allow_short: false,
         router: None,
     }

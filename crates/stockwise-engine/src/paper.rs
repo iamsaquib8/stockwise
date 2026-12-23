@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS fills (
 "#;
 
 /// Stored in the file as `PRAGMA user_version`. Files from before it was used have 0.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 /// `booked_ns` is the time a fill counts at for the daily loss limit. A fill from a bar is dated at
 /// the bar's open. Until version 3 it was booked at the close, which can be the next day.
@@ -129,6 +129,121 @@ WHERE status IN ('open', 'accepted') AND side = 'SELL'
 PRAGMA user_version = 4;
 "#;
 
+/// Version 5 stores every listing under one name, see [`InstrumentId::canonical`]. Before, one share
+/// could be held as `INFY.NS` and as `NSE:INFY`. The fills keep their order, prices and quantities,
+/// so positions of the same share become what those fills add up to, and cash does not change.
+///
+/// An older program that still had the file open can write old names after that, so this runs again
+/// whenever the file is opened and has any.
+fn merge_names(conn: &Connection) -> Result<(), EngineError> {
+    let names = |table: &str| -> Result<Vec<(String, InstrumentId)>, EngineError> {
+        let mut stmt = conn.prepare(&format!("SELECT DISTINCT instrument FROM {table}"))?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.map(|raw| {
+            let raw = raw?;
+            let id = raw.parse()?;
+            Ok((raw, id))
+        })
+        .collect()
+    };
+    let old = |table| -> Result<Vec<_>, EngineError> {
+        let all = names(table)?.into_iter();
+        Ok(all
+            .map(|(raw, id)| (raw, id.canonical().to_string()))
+            .filter(|(raw, name)| raw != name)
+            .collect())
+    };
+    if !old("fills")?.is_empty() {
+        check_one_currency(conn)?;
+    }
+    for table in ["fills", "orders"] {
+        for (raw, name) in old(table)? {
+            conn.execute(
+                &format!("UPDATE {table} SET instrument = ?2 WHERE instrument = ?1"),
+                [raw, name],
+            )?;
+        }
+    }
+    // Where both names have a row, the newer price and the surer start of a day stay.
+    for (raw, name) in old("last_prices")? {
+        conn.execute(
+            "INSERT INTO last_prices (instrument, price, day, ts_ns)
+             SELECT ?2, price, day, ts_ns FROM last_prices WHERE instrument = ?1
+             ON CONFLICT(instrument) DO UPDATE SET
+                price = excluded.price, day = excluded.day, ts_ns = excluded.ts_ns
+             WHERE excluded.ts_ns > ts_ns",
+            [&raw, &name],
+        )?;
+        conn.execute("DELETE FROM last_prices WHERE instrument = ?1", [raw])?;
+    }
+    for (raw, name) in old("day_start")? {
+        conn.execute(
+            "INSERT INTO day_start (day, instrument, price, known, first_price)
+             SELECT day, ?2, price, known, first_price FROM day_start WHERE instrument = ?1
+             ON CONFLICT(day, instrument) DO UPDATE SET
+                price = excluded.price, known = excluded.known, first_price = excluded.first_price
+             WHERE excluded.known > known",
+            [&raw, &name],
+        )?;
+        conn.execute("DELETE FROM day_start WHERE instrument = ?1", [raw])?;
+    }
+    Ok(())
+}
+
+/// Whether anything is stored under a name that [`merge_names`] would change.
+fn has_old_names(conn: &Connection) -> Result<bool, EngineError> {
+    let mut stmt = conn.prepare(
+        "SELECT instrument FROM fills UNION SELECT instrument FROM orders
+         UNION SELECT instrument FROM last_prices UNION SELECT instrument FROM day_start",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let raw: String = row.get(0)?;
+        if raw.parse::<InstrumentId>()?.canonical().to_string() != raw {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Refuse to merge holdings of one share that were booked in two currencies: no fill can net them.
+fn check_one_currency(conn: &Connection) -> Result<(), EngineError> {
+    let mut stmt = conn.prepare(
+        "SELECT client_order_id, venue_order_id, instrument, side, fill_price, fill_qty, fee_amount, fee_currency, ts_ns
+         FROM fills ORDER BY id ASC",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut held: BTreeMap<InstrumentId, (Decimal, Fill)> = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let fill = row_to_fill(row)?;
+        let signed = fill.side.sign() * fill.fill_qty.as_decimal();
+        let before = held.get(&fill.instrument);
+        let before = before.filter(|(qty, _)| !qty.is_zero());
+        if let Some((_, other)) = before
+            && other.fee.currency != fill.fee.currency
+        {
+            return Err(EngineError::InvalidParameter {
+                name: "paper account",
+                detail: format!(
+                    "{} is held in {} and {}, the same share, in {}, so they cannot become one \
+                     position. Nothing was changed. Close one of them with the version of \
+                     stockwise that opened it, then update again",
+                    other.instrument,
+                    other.fee.currency.code(),
+                    fill.instrument,
+                    fill.fee.currency.code(),
+                ),
+            });
+        }
+        let qty = before
+            .map_or(Decimal::ZERO, |(qty, _)| *qty)
+            .checked_add(signed)
+            .ok_or(EngineError::Overflow("position quantity"))?;
+        held.insert(fill.instrument.clone(), (qty, fill));
+    }
+    Ok(())
+}
+
 fn schema_version(conn: &Connection) -> Result<i64, EngineError> {
     let found = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if found > SCHEMA_VERSION {
@@ -157,6 +272,14 @@ fn prepare_schema(conn: &mut Connection) -> Result<(), EngineError> {
                 tx.execute_batch(sql)?;
             }
         }
+        if found < 5 {
+            merge_names(&tx)?;
+            tx.execute_batch("PRAGMA user_version = 5;")?;
+        }
+        tx.commit()?;
+    } else if has_old_names(conn)? {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        merge_names(&tx)?;
         tx.commit()?;
     }
     Ok(())
@@ -277,7 +400,12 @@ fn load_trading_day(conn: &Connection) -> Result<TradingDay, EngineError> {
                 ts_ns: row.get(3)?,
             },
         };
-        today.seen.insert(row.get::<_, String>(0)?.parse()?, seen);
+        // Two names of one share, see `merge_names`: the newer price counts.
+        let instrument: InstrumentId = row.get::<_, String>(0)?.parse()?;
+        let known = today.seen.get(&instrument);
+        if known.is_none_or(|known| seen.date.ts_ns > known.date.ts_ns) {
+            today.seen.insert(instrument, seen);
+        }
     }
     Ok(today)
 }
@@ -345,7 +473,7 @@ fn save_trading_day(
         for (day, start) in [(today.day, start)].into_iter().chain(later) {
             upsert.execute(params![
                 day,
-                instrument.to_string(),
+                instrument.canonical().to_string(),
                 text(start.price),
                 start.known,
                 text(start.first),
@@ -361,7 +489,7 @@ fn save_trading_day(
              ON CONFLICT(instrument) DO UPDATE SET
                 price = excluded.price, day = excluded.day, ts_ns = excluded.ts_ns",
             params![
-                instrument.to_string(),
+                instrument.canonical().to_string(),
                 text(Some(seen.price)),
                 seen.date.day,
                 seen.date.ts_ns,
@@ -625,7 +753,7 @@ fn insert_order(
         params![
             order.client_order_id,
             venue_order_id,
-            order.instrument.to_string(),
+            order.instrument.canonical().to_string(),
             encode_side(order.side),
             order.qty.as_decimal().to_string(),
             serde_json::to_string(&order.order_type)?,
@@ -665,7 +793,7 @@ fn insert_fill(conn: &Connection, fill: &Fill, booked_ns: i64) -> Result<(), Eng
         params![
             fill.client_order_id,
             fill.venue_order_id,
-            fill.instrument.to_string(),
+            fill.instrument.canonical().to_string(),
             encode_side(fill.side),
             fill.fill_price.as_decimal().to_string(),
             fill.fill_qty.as_decimal().to_string(),
@@ -1157,7 +1285,7 @@ impl PaperBackplane {
         let today = utc_day_index(now_ns) - i64::from(quote.is_none());
         let quoted = if quote.is_some() {
             let all = last_prices.keys();
-            all.filter(|i| *i == intent.instrument() || !self.not_current.contains(i))
+            all.filter(|i| !self.not_current.contains(i))
                 .cloned()
                 .collect()
         } else {
@@ -1216,6 +1344,19 @@ impl PaperBackplane {
         marks: &BTreeMap<InstrumentId, Price>,
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
+        self.meet_market(event, limits, marks, now_ns, |sim, now_ns| {
+            sim.on_market(event, now_ns)
+        })
+    }
+
+    fn meet_market(
+        &mut self,
+        event: &MarketEvent,
+        limits: &RiskLimits,
+        marks: &BTreeMap<InstrumentId, Price>,
+        now_ns: i64,
+        show: impl FnOnce(&mut SimBroker, i64) -> Vec<ExecutionEvent>,
+    ) -> Result<Vec<ExecutionEvent>, EngineError> {
         let operation = Operation {
             limits,
             // Waiting orders carry their own terms.
@@ -1230,10 +1371,49 @@ impl PaperBackplane {
             quoted: BTreeSet::new(),
             now_ns,
         };
-        let (events, _) = self.operate(operation, None, |sim, now_ns| {
-            Ok(sim.on_market(event, now_ns))
-        })?;
+        let (events, _) = self.operate(operation, None, |sim, now_ns| Ok(show(sim, now_ns)))?;
         Ok(events)
+    }
+
+    /// [`Self::on_market`] for the orders that only reduce a position. The others do not see the
+    /// price and go on waiting, whatever `limits` say.
+    pub fn on_market_for_exits(
+        &mut self,
+        event: &MarketEvent,
+        limits: &RiskLimits,
+        marks: &BTreeMap<InstrumentId, Price>,
+        now_ns: i64,
+    ) -> Result<Vec<ExecutionEvent>, EngineError> {
+        self.meet_market(event, limits, marks, now_ns, |sim, now_ns| {
+            let (mut out, mut stay) = (Vec::new(), Vec::new());
+            // One at a time: after a fill, the next may no longer be an exit.
+            for waiting in std::mem::take(&mut sim.waiting) {
+                let order = &waiting.order;
+                let held = sim.ledger.position(&order.instrument);
+                // The fill of one marked `closes_only` is cut to what is held.
+                let exit = order.instrument == *event.instrument()
+                    && (waiting.closes_only
+                        || held
+                            .is_some_and(|p| order.qty.as_decimal() <= p.closable_qty(order.side)));
+                if exit {
+                    sim.waiting = vec![waiting];
+                    out.extend(sim.on_market(event, now_ns));
+                    stay.append(&mut sim.waiting);
+                } else {
+                    stay.push(waiting);
+                }
+            }
+            sim.waiting = stay;
+            out
+        })
+    }
+
+    /// The last market price seen for `instrument`, however old.
+    pub fn last_seen_price(&self, instrument: &InstrumentId) -> Result<Option<Price>, EngineError> {
+        Ok(load_trading_day(&self.conn)?
+            .seen
+            .get(instrument)
+            .map(|seen| seen.price))
     }
 
     /// Orders waiting for a price, in the order they were placed.
@@ -1538,7 +1718,7 @@ impl PaperBackplane {
             params![
                 client_order_id,
                 venue_order_id,
-                instrument.to_string(),
+                instrument.canonical().to_string(),
                 encode_side(*side),
                 qty.as_decimal().to_string(),
                 serde_json::to_string(order_type)?,
@@ -2373,7 +2553,7 @@ mod tests {
         reopened.reload_ledger_at(TEST_NOW_NS).unwrap();
         assert_eq!(reopened.ledger().daily_pnl(Currency::USD), dec!(-150));
 
-        // Multi-symbol order without a live mark for open MSFT must fail with MissingReferencePrice.
+        // Multi-symbol order without a live mark for open MSFT must fail and name it.
         let buy_aapl_again = OrderIntent::Submit {
             client_order_id: "c-buy-4".into(),
             instrument: aapl,
@@ -2393,7 +2573,9 @@ mod tests {
                 TEST_NOW_NS,
             )
             .unwrap_err();
-        assert!(matches!(err, EngineError::MissingReferencePrice(ref i) if *i == msft));
+        assert!(
+            matches!(err, EngineError::UnpricedHolding { ref instrument, .. } if *instrument == msft)
+        );
 
         // Providing live mark for open MSFT via marks succeeds.
         let mut marks = BTreeMap::new();
