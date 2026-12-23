@@ -393,7 +393,7 @@ fn checks_section(output: &BacktestOutput) -> String {
     if let Some(c) = &output.cpcv {
         let _ = write!(
             out,
-            "<p><b>Overfitting (PBO): {:.0}%.</b> {} nearby settings were tried on {} splits of the data. In {:.0}% of the splits, the settings that looked best on one part ranked at or below the median on the rest. Lower is better, but random prices score below 50% in about 4 of 10 cases, so a low figure alone proves nothing.</p>\
+            "<p><b>Overfitting (PBO): {:.0}%.</b> {} nearby settings were tried on {} splits of the data. In {:.0}% of the splits, the settings that looked best on one part ranked at or below the median on the rest. Lower is better, but random prices score below 50% almost half of the time, so a low figure alone proves nothing.</p>\
              <p>Median out-of-sample Sharpe: {:.2}. Best settings: {}{}.</p>\
              <div class=\"scroll\"><table><tr><th class=\"l\">Settings</th><th>Return</th><th>Sharpe after warm-up</th><th>Fills</th></tr>",
             c.pbo.pbo * 100.0,

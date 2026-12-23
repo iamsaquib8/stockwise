@@ -10,7 +10,7 @@ use stockwise_engine::{
     ReplayConfig, ReplayResult, SimBroker, SizeRule, SizedStrategy, Strategy, StrategyContext,
     TomlStrategySpec,
     benchmark::{assess, timing_confidence},
-    cold_symbols, period_count, resolve_strategy_spec, run_replay, run_walk_forward,
+    cold_symbols, period_count, resolve_strategy_spec, run_cpcv, run_replay, run_walk_forward,
     session::Broker,
     split_warmup,
 };
@@ -442,6 +442,11 @@ fn opposite_moves_on_one_day_are_no_drawdown() {
 
 /// Daily closes with no pattern at all, rising 15% a year on average.
 fn random_prices(seed: u64) -> Vec<MarketEvent> {
+    random_prices_rising(seed, 0.0006)
+}
+
+/// 2,750 days, about eleven years, that move 1.5% a day and rise by `daily` a day on average.
+fn random_prices_rising(seed: u64, daily: f64) -> Vec<MarketEvent> {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let mut uniform = || {
         state ^= state << 13;
@@ -454,7 +459,7 @@ fn random_prices(seed: u64) -> Vec<MarketEvent> {
         .map(|_| {
             let normal = (0..12).map(|_| uniform()).sum::<f64>() - 6.0;
             let open = close;
-            close *= (0.0006 - 0.015 * 0.015 / 2.0 + 0.015 * normal).exp();
+            close *= (daily - 0.015 * 0.015 / 2.0 + 0.015 * normal).exp();
             (open as i64, close as i64)
         })
         .collect();
@@ -734,4 +739,52 @@ fn naming_the_first_tested_day_repeats_the_test() {
     assert_eq!(earlier.len(), 250);
     let first = tested[0].ts_ns() - 6 * HOUR_NS;
     assert_eq!(split_warmup(prices, Some(first), 14), (earlier, tested));
+}
+
+/// Where the figures in docs/methodology.md and in the reports come from. Run it with
+/// `cargo test -p stockwise-engine --test honest -- --ignored --nocapture random_prices_look`.
+#[test]
+#[ignore = "a measurement that takes minutes"]
+fn how_often_random_prices_look_good() {
+    let mut cfg = config(CostModel::us_zero());
+    let plenty = Decimal::from(1_000_000_000);
+    cfg.initial_cash = Money::new(plenty, Currency::INR);
+    cfg.risk_limits.max_order_notional = plenty;
+    cfg.risk_limits.max_daily_loss = plenty;
+    let cfg = &cfg;
+    for (trend, daily) in [("no trend", 0.0), ("15% a year", 0.0006)] {
+        // PSR and Timing of 0.95 or more in 1,000 runs, PBO below 0.5 in 300.
+        let count = |name: &str| {
+            let (spec, mut good) = (built_in(name), [0_u32; 3]);
+            for seed in 1..=1_000 {
+                let events = random_prices_rising(seed, daily);
+                let mut strategy = spec.clone().build().unwrap();
+                let r = run_replay(strategy.as_mut(), &events, cfg).unwrap();
+                let a = assess(&r, &events, cfg, Err("none".into()), 0, 0, Vec::new()).unwrap();
+                good[0] += u32::from(r.psr.is_some_and(|p| p >= 0.95));
+                good[1] += u32::from(a.timing_confidence.is_some_and(|c| c >= 0.95));
+                if seed <= 300 {
+                    good[2] += u32::from(run_cpcv(&spec, &events, cfg).unwrap().pbo.pbo < 0.5);
+                }
+            }
+            println!(
+                "{trend}, {name}: PSR {}, Timing {} of 1000; PBO {} of 300",
+                good[0], good[1], good[2]
+            );
+            good
+        };
+        let all = std::thread::scope(|threads| {
+            ["sma-cross", "rsi-reversion", "breakout"]
+                .map(|name| threads.spawn(move || count(name)))
+                .map(|thread| thread.join().unwrap())
+        });
+        let percent = |i: usize, runs: f64| {
+            f64::from(all.iter().map(|good| good[i]).sum::<u32>()) / runs * 100.0
+        };
+        let (psr, timing, pbo) = (percent(0, 3_000.0), percent(1, 3_000.0), percent(2, 900.0));
+        println!("{trend}: PSR {psr:.1}%, Timing {timing:.1}%, PBO {pbo:.1}%");
+        // When one of these fails, the documents and reports are wrong.
+        assert!((3.0..5.0).contains(&timing) && (40.0..50.0).contains(&pbo));
+        assert!(daily == 0.0 || (35.0..45.0).contains(&psr));
+    }
 }

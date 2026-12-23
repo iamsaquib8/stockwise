@@ -752,7 +752,7 @@ fn validation(report: &BacktestOutput) -> String {
             c.pbo.pbo * 100.0
         ));
         out.push_str(
-            "                          (random prices score below 50% in about 4 of 10 cases, so a low figure alone proves nothing)\n",
+            "                          (random prices score below 50% almost half of the time, so a low figure alone proves nothing)\n",
         );
         out.push_str(&format!(
             "    Out-of-sample Sharpe: {:.2} (median across splits)\n",

@@ -318,8 +318,8 @@ fn exposure(result: &ReplayResult) -> Exposure {
 /// In a rising market almost any strategy makes money, so `own` is compared with holding the same
 /// average amount of `held` all the time. That amount is the slope of `own` on `held`, so it does
 /// not matter how much cash either account keeps. What is left over is the timing, and this is the
-/// probability that its Sharpe ratio is above zero. Of strategies without skill, about 5 in 100
-/// reach 0.95. It knows about one try only.
+/// probability that its Sharpe ratio is above zero. Of strategies without skill, about 4 in 100
+/// reached 0.95 when we measured it (docs/methodology.md). It knows about one try only.
 ///
 /// `None` when either never moved, or when the strategy did nearly the same as holding.
 #[must_use]

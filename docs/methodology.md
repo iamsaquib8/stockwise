@@ -90,12 +90,17 @@ as on any other day:
   in the JSON output only: on random prices that rise 15% a year, about 4 in 10 strategies without
   skill reach 0.95.
 - **Timing**: the same probability for what is left after taking away holding. A strategy that moved
-  with the shares as if 30% of the account was invested is compared with 30% held all the time. On the same random
-  prices about 4 in 100 reach 0.95. It counts one try; trying many settings still finds lucky ones.
+  with the shares as if 30% of the account was invested is compared with 30% held all the time. On random
+  prices about 4 in 100 reach 0.95, with or without that rise. It counts one try; trying many settings still finds lucky ones.
 - **PBO**: from `--cpcv`. The history is cut into 8 groups, giving 70 train and test splits, with
   purge and embargo gaps. PBO is the share of splits where the best in-sample settings ranked at or
-  below the median out of sample.
+  below the median out of sample. On random prices it is below 50% almost half of the time.
 - **Deflated Sharpe**: PSR adjusted for the number of settings tried.
+- **How the figures for random prices were measured**: the three built-in strategies with their default
+  settings and 20% of the account in each buy, on made-up daily prices without a pattern: eleven years
+  that move 1.5% a day, once without a trend and once rising 15% a year. 1,000 series for each strategy
+  and trend, 300 for PBO. `how_often_random_prices_look_good` in
+  `crates/stockwise-engine/tests/honest.rs` repeats it.
 - **Monte Carlo**: a bootstrap of period returns with a fixed seed, so reruns match.
 
 These describe the past data you tested. They do not predict returns.
