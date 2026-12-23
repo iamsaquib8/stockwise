@@ -4,9 +4,11 @@ use crate::http::{
     DEFAULT_TIMEOUT_SECS, build_http_client, map_reqwest_error, now_ts_ns, parse_decimal_value,
     parse_price_value, read_checked_body,
 };
+use crate::instruments::{Exchange, InstrumentList, ListBroker, Listing};
 use crate::secrets::Secret;
 use crate::traits::{ExecutionVenue, VenueError};
 use async_trait::async_trait;
+use chrono::Utc;
 use reqwest::Client;
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -49,18 +51,23 @@ impl fmt::Debug for DhanCredentials {
 }
 
 /// Build the JSON payload for `POST /v2/orders`.
-pub fn build_submit_body(client_id: &str, intent: &OrderIntent) -> Result<Value, VenueError> {
+/// `listing` is the share being ordered, as the broker lists it.
+pub fn build_submit_body(
+    client_id: &str,
+    listing: &Listing,
+    intent: &OrderIntent,
+) -> Result<Value, VenueError> {
     intent.validate().map_err(|e| VenueError::Rejected {
         venue: "dhan".into(),
         reason: e.to_string(),
     })?;
     let OrderIntent::Submit {
         client_order_id,
-        instrument,
         side,
         qty,
         order_type,
         tif,
+        ..
     } = intent
     else {
         return Err(VenueError::Unsupported(
@@ -68,10 +75,9 @@ pub fn build_submit_body(client_id: &str, intent: &OrderIntent) -> Result<Value,
         ));
     };
 
-    let segment = if instrument.venue() == "BSE" {
-        "BSE_EQ"
-    } else {
-        "NSE_EQ"
+    let segment = match listing.exchange {
+        Exchange::Nse => "NSE_EQ",
+        Exchange::Bse => "BSE_EQ",
     };
     let tx_type = match side {
         Side::Buy => "BUY",
@@ -110,7 +116,7 @@ pub fn build_submit_body(client_id: &str, intent: &OrderIntent) -> Result<Value,
         "productType": "CNC",
         "orderType": ord_type,
         "validity": validity,
-        "securityId": instrument.symbol(),
+        "securityId": listing.id,
         "quantity": qty_int.to_string(),
         "price": price,
         "triggerPrice": trigger,
@@ -261,6 +267,7 @@ pub struct DhanVenue {
     base_url: String,
     creds: DhanCredentials,
     client: Client,
+    instruments: InstrumentList,
 }
 
 impl fmt::Debug for DhanVenue {
@@ -289,7 +296,15 @@ impl DhanVenue {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             creds,
             client,
+            instruments: InstrumentList::new(ListBroker::Dhan)?,
         })
+    }
+
+    /// Look instrument ids up in `instruments` instead of the broker's published list.
+    #[must_use]
+    pub fn with_instruments(mut self, instruments: InstrumentList) -> Self {
+        self.instruments = instruments;
+        self
     }
 
     fn auth_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -306,7 +321,8 @@ impl ExecutionVenue for DhanVenue {
     }
 
     async fn submit(&self, intent: &OrderIntent) -> Result<ExecutionEvent, VenueError> {
-        let payload = build_submit_body(self.creds.client_id.expose(), intent)?;
+        let listing = self.instruments.resolve(intent, Utc::now()).await?;
+        let payload = build_submit_body(self.creds.client_id.expose(), &listing, intent)?;
         let resp = self
             .auth_headers(self.client.post(format!("{}/v2/orders", self.base_url)))
             .json(&payload)

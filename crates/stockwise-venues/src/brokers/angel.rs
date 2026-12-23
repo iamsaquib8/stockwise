@@ -4,9 +4,11 @@ use crate::http::{
     DEFAULT_TIMEOUT_SECS, build_http_client, map_reqwest_error, now_ts_ns, parse_decimal_value,
     parse_price_value, read_checked_body,
 };
+use crate::instruments::{InstrumentList, ListBroker, Listing};
 use crate::secrets::Secret;
 use crate::traits::{ExecutionVenue, VenueError};
 use async_trait::async_trait;
+use chrono::Utc;
 use reqwest::Client;
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -68,18 +70,19 @@ impl fmt::Debug for AngelCredentials {
 }
 
 /// Build the JSON payload for Angel One `placeOrder`.
-pub fn build_submit_body(intent: &OrderIntent) -> Result<Value, VenueError> {
+/// `listing` is the share being ordered, as the broker lists it.
+pub fn build_submit_body(listing: &Listing, intent: &OrderIntent) -> Result<Value, VenueError> {
     intent.validate().map_err(|e| VenueError::Rejected {
         venue: "angel".into(),
         reason: e.to_string(),
     })?;
     let OrderIntent::Submit {
         client_order_id,
-        instrument,
         side,
         qty,
         order_type,
         tif,
+        ..
     } = intent
     else {
         return Err(VenueError::Unsupported(
@@ -87,11 +90,6 @@ pub fn build_submit_body(intent: &OrderIntent) -> Result<Value, VenueError> {
         ));
     };
 
-    let exchange = if instrument.venue() == "BSE" {
-        "BSE"
-    } else {
-        "NSE"
-    };
     let tx_type = match side {
         Side::Buy => "BUY",
         Side::Sell => "SELL",
@@ -123,10 +121,10 @@ pub fn build_submit_body(intent: &OrderIntent) -> Result<Value, VenueError> {
     let qty_int = super::checked_integer_qty("angel", qty)?;
     Ok(json!({
         "variety": "NORMAL",
-        "tradingsymbol": instrument.symbol(),
-        "symboltoken": instrument.symbol(),
+        "tradingsymbol": listing.trading_symbol,
+        "symboltoken": listing.id,
         "transactiontype": tx_type,
-        "exchange": exchange,
+        "exchange": listing.exchange.as_str(),
         "ordertype": ord_type,
         "producttype": "DELIVERY",
         "duration": duration,
@@ -265,6 +263,7 @@ pub struct AngelVenue {
     base_url: String,
     creds: AngelCredentials,
     client: Client,
+    instruments: InstrumentList,
 }
 
 impl fmt::Debug for AngelVenue {
@@ -293,7 +292,15 @@ impl AngelVenue {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             creds,
             client,
+            instruments: InstrumentList::new(ListBroker::Angel)?,
         })
+    }
+
+    /// Look instrument ids up in `instruments` instead of the broker's published list.
+    #[must_use]
+    pub fn with_instruments(mut self, instruments: InstrumentList) -> Self {
+        self.instruments = instruments;
+        self
     }
 
     fn auth_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -318,7 +325,8 @@ impl ExecutionVenue for AngelVenue {
     }
 
     async fn submit(&self, intent: &OrderIntent) -> Result<ExecutionEvent, VenueError> {
-        let payload = build_submit_body(intent)?;
+        let listing = self.instruments.resolve(intent, Utc::now()).await?;
+        let payload = build_submit_body(&listing, intent)?;
         let resp = self
             .auth_headers(self.client.post(format!(
                 "{}/rest/secure/angelbroking/order/v1/placeOrder",

@@ -24,7 +24,7 @@ use stockwise_types::{
 use stockwise_vault::{SegmentKind, SegmentMeta, Vault, VerifyResult};
 use stockwise_venues::{
     ExecutionVenue, KeylessRouter, MarketFeed, OsKeyring, SecretBackend, build_venue_catalog,
-    ensure_supported, open_execution_venue, venue_account_key,
+    ensure_supported, open_execution_venue, session, venue_account_key,
 };
 
 /// Bridge any `stockwise_venues::ExecutionVenue` into `stockwise_engine::LiveOrderRouter`.
@@ -518,7 +518,7 @@ pub fn run_venue_login(venue_id: &str, format: OutputFormat) -> Result<()> {
     }
     let kr = OsKeyring;
     kr.available().context("OS keyring unavailable")?;
-    kr.set(&venue_account_key(&id), trimmed)
+    session::store_credentials(&id, trimmed, &kr, chrono::Utc::now())
         .context("failed storing credentials in OS keyring")?;
     println!("stored credentials for `{id}` in {}", kr.name());
     Ok(())
