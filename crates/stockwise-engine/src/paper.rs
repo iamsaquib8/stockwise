@@ -7,8 +7,8 @@ use crate::ledger::PortfolioLedger;
 use crate::session::Broker;
 use crate::sim::{FillTiming, OpenOrder, OrderTerms, SimBroker, WaitingOrder};
 use crate::today::{
-    DayStart, PriceDate, QuoteDate, SeenPrice, StartPrice, TradingDay, event_day, order_day,
-    utc_day_index, within_day,
+    CLOCK_SKEW_NS, DayStart, PriceDate, QuoteDate, SeenPrice, StartPrice, TradingDay, event_day,
+    order_day, utc_day_index, within_day,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rust_decimal::Decimal;
@@ -375,6 +375,8 @@ struct Loaded {
     stored_day: Option<i64>,
     doubt: Doubt,
     fill_seq: u64,
+    /// The clock's time, or that of a quote that shows the clock to be behind.
+    now_ns: i64,
 }
 
 /// Load the account for an operation that counts for `day` at `now_ns`.
@@ -383,22 +385,39 @@ struct Loaded {
 /// clock was already on a later day, it was wrong then or is wrong now. Both days are then counted
 /// from the cost, with every fill since they began, and for each holding the worse result counts.
 ///
+/// `quote_times` are those of the quotes given with the operation. One that is later than the clock
+/// shows that the clock is behind, and moves the operation to its time. Those of crypto venues do
+/// not move it, because some come from this computer's clock, perhaps before it was set right.
+///
 /// Fills are applied in the order they were made, whatever day they were booked on: that is the
 /// only order in which every position is sure to add up.
 fn load_ledger_from_conn(
     conn: &Connection,
     day: i64,
     by_clock: bool,
-    now_ns: i64,
+    clock_ns: i64,
+    quote_times: &[(&InstrumentId, i64)],
 ) -> Result<Loaded, EngineError> {
     let mut today = load_trading_day(conn)?;
     let stored_day = today.day;
+    let (mut now_ns, mut behind) = (clock_ns, false);
+    if by_clock {
+        let late = |ts_ns: i64| ts_ns > clock_ns.saturating_add(CLOCK_SKEW_NS);
+        for (instrument, ts_ns) in quote_times.iter().filter(|(_, ts_ns)| late(*ts_ns)) {
+            behind = true;
+            if !instrument.is_crypto_pair() {
+                now_ns = now_ns.max(*ts_ns);
+            }
+        }
+        behind |= today.seen.values().any(|seen| late(seen.date.ts_ns));
+        today.doubt_after(now_ns.saturating_add(CLOCK_SKEW_NS));
+    }
     let clock_day = utc_day_index(now_ns);
     let went_back = by_clock && stored_day.is_some_and(|stored| clock_day < stored);
     let day = if went_back {
-        today.doubt_after(now_ns);
         clock_day
     } else {
+        let day = if behind { day.max(clock_day) } else { day };
         stored_day.map_or(day, |stored| stored.max(day))
     };
     today.day = Some(day);
@@ -476,7 +495,7 @@ fn load_ledger_from_conn(
         Ok(conn.query_row(sql, [day], |r| r.get(0)).optional()?)
     };
     let day_before = stored_day.filter(|stored| *stored < day);
-    let doubt = if went_back {
+    let doubt = if went_back || behind {
         Doubt::Direct
     } else if ledger.doubtful
         || noted(day)?.is_some()
@@ -505,6 +524,7 @@ fn load_ledger_from_conn(
         stored_day,
         doubt,
         fill_seq,
+        now_ns,
     })
 }
 
@@ -805,7 +825,7 @@ impl PaperBackplane {
         )?;
         // All of it, because another process may have traded since it was last loaded.
         let now_ns = WallClock::new().now_ns();
-        let loaded = load_ledger_from_conn(&tx, utc_day_index(now_ns), true, now_ns)?;
+        let loaded = load_ledger_from_conn(&tx, utc_day_index(now_ns), true, now_ns, &[])?;
         tx.commit()?;
         self.take(loaded);
         Ok(())
@@ -833,7 +853,7 @@ impl PaperBackplane {
             )?;
         }
         let now_ns = WallClock::new().now_ns();
-        let loaded = load_ledger_from_conn(&tx, utc_day_index(now_ns), true, now_ns)?;
+        let loaded = load_ledger_from_conn(&tx, utc_day_index(now_ns), true, now_ns, &[])?;
         tx.commit()?;
         self.take(loaded);
         Ok(seeded)
@@ -993,7 +1013,7 @@ impl PaperBackplane {
             quoted,
             now_ns,
         };
-        let (mut events, _) = self.operate(operation, Some(intent), |sim| {
+        let (mut events, _) = self.operate(operation, Some(intent), |sim, now_ns| {
             sim.end_stale_day_orders(today);
             let events = sim.submit_today(intent, now_ns)?;
             let waits = matches!(events[..], [ExecutionEvent::Accepted { .. }]);
@@ -1022,7 +1042,8 @@ impl PaperBackplane {
     ///
     /// `marks` are prices of the other holdings. While one is missing, orders that would add risk
     /// in its currency keep waiting; exits still fill. `now_ns` is a bar's close time, or the
-    /// clock's time for a live quote. A fill from a bar carries the bar's open time.
+    /// clock's time for a live quote, also when the quote is dated later: that shows a wrong clock.
+    /// A fill from a bar carries the bar's open time.
     pub fn on_market(
         &mut self,
         event: &MarketEvent,
@@ -1037,14 +1058,16 @@ impl PaperBackplane {
                 fallback: Currency::USD,
             },
             last_prices: marks.clone(),
-            current: None,
+            current: Some(event.clone()),
             day: event_day(event, now_ns),
             by_clock: !matches!(event, MarketEvent::Bar(_)),
             // `event` may be an old bar, and the marks newer than it.
             quoted: BTreeSet::new(),
             now_ns,
         };
-        let (events, _) = self.operate(operation, None, |sim| Ok(sim.on_market(event, now_ns)))?;
+        let (events, _) = self.operate(operation, None, |sim, now_ns| {
+            Ok(sim.on_market(event, now_ns))
+        })?;
         Ok(events)
     }
 
@@ -1065,19 +1088,29 @@ impl PaperBackplane {
         &mut self,
         operation: Operation<'_>,
         submitted: Option<&OrderIntent>,
-        action: impl FnOnce(&mut SimBroker) -> Result<Vec<ExecutionEvent>, EngineError>,
+        action: impl FnOnce(&mut SimBroker, i64) -> Result<Vec<ExecutionEvent>, EngineError>,
     ) -> Result<(Vec<ExecutionEvent>, SimBroker), EngineError> {
-        let now_ns = operation.now_ns;
+        let mut quote_times: Vec<_> = self.quote_times.iter().map(|(i, ts)| (i, *ts)).collect();
+        if let Some(MarketEvent::Tick(tick)) = &operation.current {
+            quote_times.push((&tick.instrument, tick.ts_ns));
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let loaded = load_ledger_from_conn(&tx, operation.day, operation.by_clock, now_ns)?;
+        let loaded = load_ledger_from_conn(
+            &tx,
+            operation.day,
+            operation.by_clock,
+            operation.now_ns,
+            &quote_times,
+        )?;
         let Loaded {
             ledger,
             today,
             stored_day,
             doubt,
             fill_seq,
+            now_ns,
         } = loaded;
         let seen_before = today.seen.clone();
         let before = load_waiting_from_conn(&tx, &ledger)?;
@@ -1102,8 +1135,9 @@ impl PaperBackplane {
         for instrument in &operation.quoted {
             if let Some(price) = operation.last_prices.get(instrument) {
                 let time = self.quote_times.get(instrument);
-                let date =
-                    time.map_or(PriceDate::unknown(day), |ts| PriceDate::at(now_ns.min(*ts)));
+                let date = time.map_or(PriceDate::unknown(day), |ts| {
+                    PriceDate::seen_at(*ts, now_ns)
+                });
                 sim.today.see(&mut sim.ledger, instrument, *price, date);
             }
         }
@@ -1125,7 +1159,7 @@ impl PaperBackplane {
                 reason: "an order with this id already exists".into(),
             }])
         } else {
-            action(&mut sim)
+            action(&mut sim, now_ns)
         };
         let events = match acted {
             Ok(events) => events,
@@ -1369,7 +1403,7 @@ impl PaperBackplane {
         let day = utc_day_index(now_ns);
         // Cash and fills have to come from one snapshot, or a trade in between shows in only one.
         let tx = self.conn.transaction()?;
-        let loaded = load_ledger_from_conn(&tx, day, true, now_ns)?;
+        let loaded = load_ledger_from_conn(&tx, day, true, now_ns, &[])?;
         tx.commit()?;
         self.take(loaded);
         Ok(())
@@ -1435,7 +1469,7 @@ impl<'a> PaperBroker<'a> {
         submitted: Option<&OrderIntent>,
         day: i64,
         now_ns: i64,
-        action: impl FnOnce(&mut SimBroker) -> Result<Vec<ExecutionEvent>, EngineError>,
+        action: impl FnOnce(&mut SimBroker, i64) -> Result<Vec<ExecutionEvent>, EngineError>,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
         let operation = Operation {
             limits: &self.limits,
@@ -1465,7 +1499,7 @@ impl Broker for PaperBroker<'_> {
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
         // Of the event before, whose kind says whether `now_ns` is the clock's time.
         self.current = Some(event.clone());
-        self.operate(None, event_day(event, now_ns), now_ns, |sim| {
+        self.operate(None, event_day(event, now_ns), now_ns, |sim, now_ns| {
             Ok(sim.on_market(event, now_ns))
         })
     }
@@ -1477,7 +1511,7 @@ impl Broker for PaperBroker<'_> {
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
         let day = order_day(self.current.as_ref(), now_ns);
-        let sent = self.operate(Some(intent), day, now_ns, |sim| {
+        let sent = self.operate(Some(intent), day, now_ns, |sim, now_ns| {
             sim.submit_today(intent, now_ns)
         });
         Ok(sent.unwrap_or_else(|e| {

@@ -16,6 +16,9 @@ const NS_PER_UTC_DAY: i64 = 24 * NS_PER_HOUR;
 /// Some feeds end a bar one millisecond before the next one starts, others one nanosecond.
 pub(crate) const BAR_END_SLACK_NS: i64 = 1_000_000;
 
+/// How far a quote may be dated after the computer's clock before the clock counts as wrong.
+pub(crate) const CLOCK_SKEW_NS: i64 = 2 * 60 * 1_000_000_000;
+
 /// Compute the UTC calendar day bucket for a nanosecond epoch timestamp.
 pub(crate) const fn utc_day_index(ts_ns: i64) -> i64 {
     ts_ns.div_euclid(NS_PER_UTC_DAY)
@@ -119,11 +122,12 @@ impl StartPrice {
         }
         let day = utc_day_index(now_ns);
         let close = last_close(instrument, day)?;
-        let price = if utc_day_index(tick.ts_ns) == day {
+        // Outside regular trading venues differ in which close they call the previous one.
+        let price = if tick.session != SessionState::Regular {
+            return None;
+        } else if utc_day_index(tick.ts_ns) == day {
             prev_close?
-        } else if tick.session == SessionState::Regular
-            && (close..day_start_ns(day)).contains(&tick.ts_ns)
-        {
+        } else if (close..day_start_ns(day)).contains(&tick.ts_ns) {
             tick.last
         } else {
             return None;
@@ -342,6 +346,16 @@ impl PriceDate {
         }
     }
 
+    /// For a price made at `ts_ns` that was seen at `now_ns`. One dated later does not say when it
+    /// was made.
+    pub(crate) const fn seen_at(ts_ns: i64, now_ns: i64) -> Self {
+        if ts_ns > now_ns {
+            Self::unknown(utc_day_index(now_ns))
+        } else {
+            Self::at(ts_ns)
+        }
+    }
+
     /// For a price first seen on `day` that may be older, or is not a close. [`begins`] never takes a
     /// price from exactly midnight for one that a day began with.
     pub(crate) const fn unknown(day: i64) -> Self {
@@ -413,7 +427,7 @@ impl TradingDay {
                 ts_ns: ts_ns.min(now_ns),
             }),
             _ => {
-                let date = PriceDate::at(first_price_ts_ns(event).min(now_ns));
+                let date = PriceDate::seen_at(first_price_ts_ns(event), now_ns);
                 // A price from before or after regular trading is not that session's close.
                 let regular = !matches!(event, MarketEvent::Tick(tick)
                     if tick.session != SessionState::Regular);

@@ -239,7 +239,7 @@ pub fn show_missed(
     for event in &missed.events {
         let (acted_ns, last) = match event {
             MarketEvent::Bar(bar) => (bar.close_ts_ns, bar.close),
-            MarketEvent::Tick(tick) => (now_ns.max(tick.ts_ns), tick.last),
+            MarketEvent::Tick(tick) => (now_ns, tick.last),
             MarketEvent::BookSnapshot(_) => continue,
         };
         out.extend(on_price(paper, event, limits, &marks, acted_ns)?);

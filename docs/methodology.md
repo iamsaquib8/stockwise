@@ -47,13 +47,14 @@ the order's currency. Fees count. Deposits do not.
   case there. The loss then counts from the highest of the
   cost, that price and today's first one (the lowest for a short), and a gain on that holding is
   ignored. So the limit is never looser there than one that counts from the purchase. After a holiday
-  this holds until the venue has a quote from the new day.
+  or a session that closed early, this holds until the venue has a quote from the new day.
 - With no earlier price at all, as on the first day after an update, the cost takes its place. Live
   orders always count holdings from before today this way, because a broker's balances do not say
   what a holding was worth at midnight.
 
 - **Wrong clock.** When the account shows that the computer's clock is or was wrong, for example
-  because it now shows an earlier day than before, it is not sure what happened today. Paper orders
+  because it now shows an earlier day than before or a quote is dated more than two minutes after it,
+  it is not sure what happened today. Paper orders
   then take the worse of today's result and the older rule: the losses realised today plus the whole
   loss since purchase, gains left out. This lasts until a day after the clock is right, and `order`,
   `run`, the desk and the AI server warn. Live orders may only reduce a position while the clock is
@@ -61,10 +62,13 @@ the order's currency. Fees count. Deposits do not.
 
 - In a backtest a dividend counts on its ex-date, together with the price drop it explains.
 
-Two gaps remain. In both the limit is as strict as one that counts from the purchase, not stricter:
+Three gaps remain. In each the limit is as strict as one that counts from the purchase, not stricter:
 
 - **Clock ahead.** An order sent while the computer's clock shows a later day is judged for that day, so
   losses already realised today are missed. This shows only once the clock is right again.
+- **Clock behind, and nothing shows it.** A sale made while the clock shows yesterday is booked on
+  yesterday. If no share quote is dated later than the clock, for example while the market is closed or
+  with crypto only, nobody can know the real day, and the loss is missing from today.
 - **Live restart.** Live orders only count what was realised since the program started. After a restart,
   losses already taken that day are forgotten; those on open positions still count. This has to be
   solved, by storing the day's result, before live orders are enabled. Today they cannot be sent.

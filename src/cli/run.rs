@@ -1176,7 +1176,7 @@ impl Runner<'_> {
     /// Show the quotes in `unsaved` to the waiting orders.
     fn show_quotes(&mut self) {
         for (id, tick) in std::mem::take(&mut self.unsaved) {
-            let now_ns = self.clock.now_ns().max(tick.ts_ns);
+            let now_ns = self.clock.now_ns();
             match self.broker.price(&MarketEvent::Tick(tick.clone()), now_ns) {
                 Ok(()) => {
                     self.broker.quotes.insert(id, tick);

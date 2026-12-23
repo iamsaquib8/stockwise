@@ -182,7 +182,7 @@ fn show_tick(
     limits: &RiskLimits,
     tick: Tick,
 ) -> bool {
-    let now_ns = state.now_ns.max(tick.ts_ns);
+    let now_ns = state.now_ns;
     let marks = state.marks_map();
     paper.set_quote_dates(&state.quote_dates());
     let shown = waiting::on_price(paper, &MarketEvent::Tick(tick), limits, &marks, now_ns);

@@ -1301,3 +1301,30 @@ fn a_ledger_with_fills_out_of_order_opens() {
         (Currency::INR, dec!(10))
     );
 }
+
+#[test]
+fn a_loss_taken_while_the_clock_is_behind_counts_on_the_day_of_the_price() {
+    let db = TempDb::new("behind_sale");
+    let (tue, wed) = (at(5, 15), at(6, 15));
+    program(&db, AAPL, (tue, tue), (1000, Some(1000)), (Buy, 10));
+    let out = program(&db, AAPL, (wed, tue + 1), (940, Some(1000)), (Sell, 10));
+    assert_eq!(out, "filled");
+    let now = wed + 2 * HOUR;
+    let answer = program(&db, MSFT, (now, now), (100, Some(100)), (Buy, 1));
+    assert_eq!(Some(answer), loss(600));
+}
+
+#[test]
+fn a_price_from_after_the_clocks_time_is_not_a_close() {
+    for prev in [None, Some(1000)] {
+        let db = TempDb::new("behind_price");
+        let (tue, wed) = (at(5, 15), at(6, 15));
+        program(&db, AAPL, (tue, tue), (1000, Some(1000)), (Buy, 10));
+        let evening = at(5, 21) + HOUR / 2;
+        let out = program(&db, AAPL, (wed, evening), (700, prev), (Sell, 1));
+        assert_eq!(out, "filled");
+        let now = wed + HOUR;
+        let answer = program(&db, AAPL, (now, now), (700, prev), (Buy, 1));
+        assert_eq!(Some(answer), loss(3000));
+    }
+}
