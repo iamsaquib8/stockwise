@@ -19,6 +19,17 @@ Codes: `usage`, `invalid_input`, `rejected`, `not_found`, `io`, `auth`, `network
 `rate_limited`, `venue`, `error`. Exit code `0` is success, `2` is bad arguments, `1` is any other
 failure.
 
+## Tab completion
+
+For symbols, strategies, venues and AI hosts. Add one line to your shell's start-up file:
+
+```bash
+source <(COMPLETE=zsh stockwise)    # ~/.zshrc, after compinit
+source <(COMPLETE=bash stockwise)   # ~/.bashrc, bash 4 or newer
+```
+
+Your own watch list and `[[lots]]` come first. It works offline.
+
 ## tui
 
 ```bash
@@ -53,6 +64,9 @@ stockwise watch --portfolio
 
 One-shot quotes. `--stream` keeps updating until `Ctrl+C`. Without symbols it uses `-w`, then the
 config groups, then a built-in list.
+
+Well-known company names work: `"State Bank of India"` is `SBIN.NS`. For a symbol or name it does not
+know, `watch` searches Yahoo once and suggests up to three matches. `order` takes exact symbols only.
 
 `--portfolio` shows what your `[[lots]]` are worth, today's change and total gain, per currency and
 converted to your configured `currency`. With `--paper` it shows the paper account instead. A holding

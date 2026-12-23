@@ -2,6 +2,7 @@
 
 mod alerts;
 pub mod bhavcopy;
+pub mod complete;
 pub mod config;
 pub mod error;
 pub mod history;
@@ -792,6 +793,14 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                     note: None,
                     notify: notify.clone(),
                 }));
+            let typed = if symbols.is_empty() {
+                cli.watch.as_deref().unwrap_or_default()
+            } else {
+                symbols
+            };
+            if let Some(name) = symbols::unknown_name(typed) {
+                symbols::offer_matches(&stockwise_venues::YahooFeed::new()?, name).await?;
+            }
             let watch_list = if symbols.is_empty() {
                 resolve_symbols(&cfg, cli.watch.as_deref())?
             } else {
@@ -992,9 +1001,7 @@ fn load_config(explicit_path: Option<&Path>) -> Result<WorkspaceConfig> {
 fn parse_symbol_list(raw: &[String]) -> Result<Vec<String>> {
     let mut out = Vec::with_capacity(raw.len());
     for item in raw {
-        let id = symbols::resolve(item)
-            .parse::<InstrumentId>()
-            .with_context(|| format!("invalid symbol `{item}`"))?;
+        let id = symbols::parse(item)?;
         out.push(id.to_string());
     }
     Ok(out)

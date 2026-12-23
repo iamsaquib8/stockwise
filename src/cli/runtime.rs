@@ -24,8 +24,8 @@ use stockwise_types::{
 use stockwise_vault::{SegmentKind, SegmentMeta, Vault, VerifyResult};
 use stockwise_venues::history::saved_dividends;
 use stockwise_venues::{
-    ExecutionVenue, KeylessRouter, MarketFeed, OsKeyring, SecretBackend, build_venue_catalog,
-    ensure_supported, open_execution_venue, session, venue_account_key,
+    ExecutionVenue, KeylessRouter, MarketFeed, OsKeyring, SecretBackend, VenueError, YahooFeed,
+    build_venue_catalog, ensure_supported, open_execution_venue, session, venue_account_key,
 };
 
 /// Bridge any `stockwise_venues::ExecutionVenue` into `stockwise_engine::LiveOrderRouter`.
@@ -139,12 +139,19 @@ pub async fn run_watch(
     let mut rows = Vec::with_capacity(ids.len());
     let mut errors = Vec::new();
     let mut first_error = None;
+    let mut searches = 3;
     for id in &ids {
         match router.fetch_quote_with_prev_close(id).await {
             Ok((tick, prev)) => rows.push(quotes::quote_row(id, &tick, prev)),
             Err(err) => {
-                errors.push(symbols::plain_error(id, &err));
-                rows.push(quotes::failed_row(id, &err));
+                let mut row = quotes::failed_row(id, &err);
+                if searches > 0 && matches!(err, VenueError::NotFound(_)) {
+                    searches -= 1;
+                    let feed = YahooFeed::new().context("failed to initialize search")?;
+                    row.error = Some(symbols::searched_error(&feed, id, &err).await);
+                }
+                errors.extend(row.error.clone());
+                rows.push(row);
                 first_error.get_or_insert(err);
             }
         }
@@ -217,7 +224,7 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
         VaultCommand::Verify { symbol } => {
             let filter = symbol
                 .as_deref()
-                .map(|s| symbols::resolve(s).parse::<InstrumentId>())
+                .map(symbols::parse)
                 .transpose()
                 .context("invalid symbol filter")?;
             let results = vault.verify_all(filter.as_ref())?;
@@ -234,9 +241,7 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             out,
         } => {
             let fmt_norm = output::export_format(format, export_fmt.as_deref())?;
-            let id: InstrumentId = symbols::resolve(symbol)
-                .parse()
-                .with_context(|| format!("invalid symbol `{symbol}`"))?;
+            let id = symbols::parse(symbol)?;
             let content = if fmt_norm == "json" {
                 vault.export_bars_json(&id, SegmentKind::Bars1d, i64::MIN, i64::MAX)?
             } else {
