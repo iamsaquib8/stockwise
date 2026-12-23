@@ -7,8 +7,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 use stockwise_engine::{EngineError, OpenOrder, PaperBackplane, QuoteDate};
 use stockwise_types::{
-    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Position, Price, RiskLimits, Side,
-    Tick,
+    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Position, Price, RiskLimits, Tick,
 };
 
 const MINUTE_NS: i64 = 60 * 1_000_000_000;
@@ -274,8 +273,8 @@ pub async fn catch_up(
     show_missed(paper, missed, limits, now_ns)
 }
 
-/// [`PaperBackplane::on_market`], where an order of `run` never opens a short, as in a backtest,
-/// and one placed by hand may.
+/// Show one price to the waiting orders. Whether one of them may open a short was settled when it
+/// was placed: an order of `run` never does, as in a backtest, and one placed by hand may.
 pub fn on_price(
     paper: &mut PaperBackplane,
     event: &MarketEvent,
@@ -283,15 +282,7 @@ pub fn on_price(
     marks: &BTreeMap<InstrumentId, Price>,
     now_ns: i64,
 ) -> Result<Vec<ExecutionEvent>, EngineError> {
-    let by_hand = paper.open_orders()?.iter().any(|o| {
-        o.side == Side::Sell
-            && o.instrument == *event.instrument()
-            && strategy_order_id(&o.client_order_id).is_none()
-    });
-    paper.set_allow_short(by_hand);
-    let events = paper.on_market(event, limits, marks, now_ns);
-    paper.set_allow_short(true);
-    events
+    paper.on_market(event, limits, marks, now_ns)
 }
 
 /// The id a strategy gave an order that `run` stored as `run-<time>-<id>`; `None` for others.
@@ -305,7 +296,9 @@ mod tests {
     use super::*;
     use rust_decimal_macros::dec;
     use stockwise_engine::{CostModel, StartPrice};
-    use stockwise_types::{Fill, Money, OrderIntent, OrderType, Qty, SessionState, TimeInForce};
+    use stockwise_types::{
+        Fill, Money, OrderIntent, OrderType, Qty, SessionState, Side, TimeInForce,
+    };
 
     const LIMITS: RiskLimits = RiskLimits {
         max_order_notional: dec!(100000),
@@ -448,6 +441,37 @@ mod tests {
         missed.quotes.prices = marks;
         let out = show_missed(&mut paper, missed, &limits, now()).unwrap();
         assert!(matches!(out[..], [ExecutionEvent::Filled(_)]), "{out:?}");
+    }
+
+    fn sell(id: &str, qty: i64, order_type: OrderType) -> OrderIntent {
+        OrderIntent::Submit {
+            client_order_id: id.into(),
+            instrument: "AAPL".parse().unwrap(),
+            side: Side::Sell,
+            qty: Qty::new(qty.into()),
+            order_type,
+            tif: TimeInForce::Gtc,
+        }
+    }
+
+    #[test]
+    fn an_order_of_run_does_not_go_short_beside_a_sell_placed_by_hand() {
+        let mut paper = old_holding(now());
+        let (none, free, usd) = (BTreeMap::new(), CostModel::none(), Currency::USD);
+        let by_hand = sell("cli-1", 10, OrderType::Limit { price: px(120) });
+        paper
+            .execute_order(&by_hand, px(100), usd, &free, &LIMITS)
+            .unwrap();
+        let later = now() + 1_000_000_000;
+        paper.set_allow_short(false);
+        let exit = sell("run-1-s", 10, OrderType::Market);
+        paper
+            .submit_for_next_price(&exit, px(100), usd, &free, &LIMITS, &none, later)
+            .unwrap();
+        paper.set_allow_short(true);
+        let event = MarketEvent::Tick(tick("AAPL", 121, later));
+        let out = on_price(&mut paper, &event, &LIMITS, &none, later).unwrap();
+        assert!(paper.positions().unwrap().is_empty(), "{out:?}");
     }
 
     #[test]

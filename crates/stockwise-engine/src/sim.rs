@@ -72,6 +72,9 @@ pub(crate) struct WaitingOrder {
     /// for an order that only reduces a position, so if it no longer does, its fill is checked. The
     /// same goes for an order placed before its instrument had a price to measure it at.
     pub(crate) limits_checked: bool,
+    /// It was no larger than the holding when it was accepted, or was sent where short selling is
+    /// off. If the holding has shrunk by the time it fills, it closes what is left and no more.
+    pub(crate) closes_only: bool,
 }
 
 impl WaitingOrder {
@@ -104,6 +107,8 @@ impl Shown {
 /// Why a fill may not add to a position.
 enum Blocked {
     NoShorts,
+    /// The order was meant to close a position that is gone or smaller now.
+    ClosesOnly,
     /// A holding has no price, so the daily loss is unknown.
     NoPrice,
     /// Kill switch or daily loss limit.
@@ -550,6 +555,9 @@ impl SimBroker {
         if !self.allow_short && order.side == Side::Sell && after < Decimal::ZERO {
             return Err(Blocked::NoShorts);
         }
+        if waiting.closes_only {
+            return Err(Blocked::ClosesOnly);
+        }
         if self.unpriced_holding(waiting.currency).is_some() {
             return Err(Blocked::NoPrice);
         }
@@ -590,6 +598,11 @@ impl SimBroker {
                 client_order_id: id.clone(),
             }),
             Blocked::NoShorts => self.reject(id, "short selling disabled", out),
+            Blocked::ClosesOnly => self.reject(
+                id,
+                "it was to close a position of which nothing is left, and does not open a new one",
+                out,
+            ),
             Blocked::Limit(reason) => self.refuse(id, reason, out),
         }
         false
@@ -689,6 +702,7 @@ impl SimBroker {
                     order.side.sign() * order.qty.as_decimal(),
                     order.side.sign() * working,
                 ),
+            closes_only: self.closes_only(&order),
             order,
         };
         let WaitingOrder { order, .. } = &waiting;
@@ -879,8 +893,10 @@ impl SimBroker {
                 amended.side.sign() * amended.qty.as_decimal(),
                 amended.side.sign() * working,
             );
+        let closes_only = self.closes_only(&amended);
         let waiting = &mut self.waiting[index];
         waiting.order = amended;
+        waiting.closes_only = closes_only;
         waiting.limits_checked = limits_checked;
         // The new terms did not exist before now, so an earlier price cannot fill them.
         waiting.eligible_ns = waiting.eligible_ns.max(now_ns);
@@ -895,6 +911,13 @@ impl SimBroker {
         self.ledger
             .position(instrument)
             .map_or(Decimal::ZERO, |p| p.net_qty())
+    }
+
+    /// Whether `order` is accepted as an exit, whatever else waits to close the same position.
+    fn closes_only(&self, order: &OpenOrder) -> bool {
+        let qty = order.side.sign() * order.qty.as_decimal();
+        (order.side == Side::Sell && !self.allow_short)
+            || only_reduces(&self.ledger, &order.instrument, qty, Decimal::ZERO)
     }
 
     /// Open quantity on one side of an instrument. Only one side is counted, because a waiting buy

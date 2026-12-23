@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS fills (
 "#;
 
 /// Stored in the file as `PRAGMA user_version`. Files from before it was used have 0.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// `booked_ns` is the time a fill counts at for the daily loss limit. A fill from a bar is dated at
 /// the bar's open. Until version 3 it was booked at the close, which can be the next day.
@@ -116,6 +116,16 @@ CREATE TABLE IF NOT EXISTS last_prices (
 PRAGMA user_version = 3;
 "#;
 
+/// See `WaitingOrder::closes_only`. Until version 4 a waiting sell that had not been checked against
+/// the limits was an exit, and `run` sent no others. It is empty, which means no, for older orders.
+const MIGRATE_TO_V4_SQL: &str = r#"
+ALTER TABLE orders ADD COLUMN closes_only INTEGER;
+UPDATE orders SET closes_only = 1
+WHERE status IN ('open', 'accepted') AND side = 'SELL'
+  AND (limits_checked = 0 OR client_order_id LIKE 'run-%');
+PRAGMA user_version = 4;
+"#;
+
 fn schema_version(conn: &Connection) -> Result<i64, EngineError> {
     let found = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if found > SCHEMA_VERSION {
@@ -138,6 +148,7 @@ fn prepare_schema(conn: &mut Connection) -> Result<(), EngineError> {
             (1, MIGRATE_TO_V1_SQL),
             (2, MIGRATE_TO_V2_SQL),
             (3, MIGRATE_TO_V3_SQL),
+            (4, MIGRATE_TO_V4_SQL),
         ] {
             if found < version {
                 tx.execute_batch(sql)?;
@@ -538,7 +549,7 @@ fn load_waiting_from_conn(
 ) -> Result<Vec<(WaitingOrder, bool)>, EngineError> {
     let mut stmt = conn.prepare(
         "SELECT client_order_id, venue_order_id, instrument, side, qty, order_type, tif, ts_ns,
-                currency, cost_model, eligible_ns, first_day, limits_checked
+                currency, cost_model, eligible_ns, first_day, limits_checked, closes_only
          FROM orders
          WHERE status IN ('open', 'accepted')
          ORDER BY rowid ASC",
@@ -589,6 +600,7 @@ fn row_to_waiting(
         eligible_ns: eligible_ns.unwrap_or_else(|| WallClock::new().now_ns()),
         first_day: row.get(11)?,
         limits_checked: row.get::<_, Option<bool>>(12)?.unwrap_or(false),
+        closes_only: row.get::<_, Option<bool>>(13)?.unwrap_or(false),
     };
     Ok((waiting, incomplete))
 }
@@ -621,7 +633,7 @@ fn insert_order(
 fn update_waiting(conn: &Connection, waiting: &WaitingOrder) -> Result<(), EngineError> {
     conn.execute(
         "UPDATE orders SET qty = ?2, order_type = ?3, currency = ?4, cost_model = ?5,
-                eligible_ns = ?6, first_day = ?7, limits_checked = ?8
+                eligible_ns = ?6, first_day = ?7, limits_checked = ?8, closes_only = ?9
          WHERE client_order_id = ?1",
         params![
             waiting.order.client_order_id,
@@ -632,6 +644,7 @@ fn update_waiting(conn: &Connection, waiting: &WaitingOrder) -> Result<(), Engin
             waiting.eligible_ns,
             waiting.first_day,
             waiting.limits_checked,
+            waiting.closes_only,
         ],
     )?;
     Ok(())
