@@ -166,7 +166,15 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **Dividends are not counted yet.**
 - **The daily loss limit counts the whole unrealised loss since purchase**, not only today's. A
   position that is down can block new buys until it recovers. Baskets can hit this.
-- **Paper cash can go below zero** after a big gap.
+- **An account can spend more cash than it has.** Fixed quantities are not checked against cash, in
+  backtests or on paper, so a result can include borrowed money and the report does not say so. A
+  size in percent keeps 5% back, which a larger gap can still exceed.
+- **Averages start cold.** With `--from`, and in each `--walkforward` fold, a long average has no
+  earlier bars, so the first signals are missing. Start earlier than the period you care about.
+- **The largest fall can be too large with several symbols**, because it is measured after each
+  symbol's bar and not once a day.
+- **Some Yahoo bars for Indian shares are on days without trading**, and orders can fill on them.
+- **Without `--from`, the period depends on what is already saved.** Give the dates to repeat a test.
 - **A split while you hold a paper position is not handled.**
 - **Strategies do not sell short** and are long only. `order sell` can.
 - **No paper orders for London, Paris, Amsterdam, Stockholm, Swiss or Singapore listings.** They can

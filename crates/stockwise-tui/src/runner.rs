@@ -10,11 +10,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use stockwise_bus::{Clock, WallClock};
-use stockwise_engine::{CostModel, PaperBackplane};
+use stockwise_engine::{CostModel, EngineError, PaperBackplane};
 use stockwise_types::{
-    Bar, ExecutionEvent, InstrumentId, OrderBookL2, OrderIntent, OrderType, Price, Qty, RiskLimits,
-    Side, TimeInForce,
+    Bar, ExecutionEvent, InstrumentId, MarketEvent, OrderBookL2, OrderIntent, OrderType, Price,
+    Qty, RiskLimits, Side, Tick, TimeInForce,
 };
+use stockwise_venues::waiting::{self, Missed};
 use stockwise_venues::{KeylessRouter, LiveConfig, MarketFeed, VenueError, ensure_bookable};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -26,6 +27,8 @@ const EVENT_POLL: Duration = Duration::from_millis(50);
 const IDLE_REDRAW: Duration = Duration::from_millis(500);
 /// How often the daily bars on screen are read again.
 const BARS_REFRESH: Duration = Duration::from_secs(15);
+/// A pause of the loop longer than this means the computer slept.
+const SLEPT_NS: i64 = 5 * 60 * 1_000_000_000;
 
 enum DetailUpdate {
     Bars(InstrumentId, Result<Vec<Bar>, String>),
@@ -122,6 +125,100 @@ impl Detail {
     }
 }
 
+/// Fills waiting paper orders. The prices they missed come first and are read in the background;
+/// until then newer quotes are held back, because one could fill an order at a worse price.
+struct WaitingOrders {
+    market: Arc<dyn MarketFeed>,
+    task: JoinSet<(Missed, Vec<String>)>,
+}
+
+impl WaitingOrders {
+    fn catch_up(&mut self, paper: &PaperBackplane) -> Result<()> {
+        let (orders, positions) = (paper.open_orders()?, paper.positions()?);
+        self.task.abort_all();
+        self.task = JoinSet::new();
+        if !orders.is_empty() {
+            let market = Arc::clone(&self.market);
+            self.task.spawn(async move {
+                let mut notes = Vec::new();
+                let now_ns = now_ns();
+                let missed =
+                    waiting::missed_prices(&*market, &orders, &positions, now_ns, &mut notes).await;
+                (missed, notes)
+            });
+        }
+        Ok(())
+    }
+
+    /// Show the orders what has arrived. Returns whether `state` changed.
+    fn pump(
+        &mut self,
+        state: &mut DeskState,
+        paper: &mut PaperBackplane,
+        limits: &RiskLimits,
+        feeds: &mut DeskFeeds,
+    ) -> bool {
+        let mut changed = false;
+        if let Some(Ok((missed, notes))) = self.task.try_join_next() {
+            if let Some(note) = notes.first() {
+                state.status_line.clone_from(note);
+                changed = true;
+            }
+            let shown = waiting::show_missed(paper, missed, limits, state.now_ns);
+            changed |= report_waiting(state, paper, shown);
+        }
+        if self.task.is_empty() {
+            for tick in feeds.take_ticks() {
+                changed |= show_tick(state, paper, limits, tick);
+            }
+        }
+        changed
+    }
+}
+
+fn show_tick(
+    state: &mut DeskState,
+    paper: &mut PaperBackplane,
+    limits: &RiskLimits,
+    tick: Tick,
+) -> bool {
+    let now_ns = state.now_ns.max(tick.ts_ns);
+    let marks = state.marks_map();
+    let shown = waiting::on_price(paper, &MarketEvent::Tick(tick), limits, &marks, now_ns);
+    report_waiting(state, paper, shown)
+}
+
+/// Say what became of waiting orders. Returns whether anything did.
+fn report_waiting(
+    state: &mut DeskState,
+    paper: &PaperBackplane,
+    shown: Result<Vec<ExecutionEvent>, EngineError>,
+) -> bool {
+    let events = match shown {
+        Ok(events) => events,
+        Err(e) => {
+            state.status_line = format!("Waiting orders were not checked: {e}");
+            return true;
+        }
+    };
+    let Some(last) = events.last() else {
+        return false;
+    };
+    state.status_line = match last {
+        ExecutionEvent::Filled(fill) => format!(
+            "WAITING ORDER FILLED: {} {} {} @ {}",
+            fill.side, fill.fill_qty, fill.instrument, fill.fill_price
+        ),
+        ExecutionEvent::Rejected {
+            client_order_id,
+            reason,
+        } => format!("WAITING ORDER REFUSED: {client_order_id}: {reason}"),
+        other => format!("WAITING ORDER ENDED: {}", other.client_order_id()),
+    };
+    let _ = sync_paper_state(state, paper);
+    true
+}
+
 /// Launch the interactive tabbed `ratatui` live trading desk against `KeylessRouter` and
 /// a persistent SQLite `PaperBackplane`.
 ///
@@ -152,19 +249,30 @@ pub async fn run_desk(
         ..LiveConfig::default()
     };
     let mut feeds = DeskFeeds::new(Arc::clone(&market), config);
-    let mut detail = Detail::new(market, refresh);
+    let mut detail = Detail::new(Arc::clone(&market), refresh);
+    let mut waiting_orders = WaitingOrders {
+        market,
+        task: JoinSet::new(),
+    };
+    waiting_orders.catch_up(&paper)?;
     let mut order_seq: u64 = 0;
     let mut last_draw: Option<Instant> = None;
     let mut dirty = true;
 
     while !state.should_quit {
-        state.now_ns = now_ns();
+        let paused_ns = now_ns() - state.now_ns;
+        state.now_ns += paused_ns;
+        // The computer slept: the orders meet the prices of that time before any newer one.
+        if last_draw.is_some() && paused_ns > SLEPT_NS {
+            waiting_orders.catch_up(&paper)?;
+        }
         // The first frame is drawn before anything is asked of the network.
         if last_draw.is_some() {
             if feeds.pump(&mut state) {
                 state.last_updated = Some(ui::fmt_utc_hms(state.now_ns));
                 dirty = true;
             }
+            dirty |= waiting_orders.pump(&mut state, &mut paper, &risk_limits, &mut feeds);
             dirty |= detail.pump(&mut state);
         }
         if dirty || last_draw.is_none_or(|at| at.elapsed() >= IDLE_REDRAW) {
@@ -226,6 +334,7 @@ fn sync_paper_state(state: &mut DeskState, paper: &PaperBackplane) -> Result<()>
     state.paper_cash = cash;
     state.paper_positions = positions;
     state.recent_fills = fills;
+    state.waiting_orders = paper.open_orders()?;
     state.sync_positions();
     Ok(())
 }
@@ -316,9 +425,8 @@ fn handle_submit_order(
             let _ = sync_paper_state(state, paper);
         }
         Ok(ExecutionEvent::Accepted { venue_order_id, .. }) => {
-            // Nothing fills a waiting order later yet, so do not let it pass for a fill.
             state.status_line = format!(
-                "NOT FILLED: {venue_order_id} is off the price of {reference_price}; it will not fill later"
+                "WAITING: {venue_order_id} is off the price of {reference_price}; it fills once the price reaches it"
             );
             state.order_ticket = None;
             let _ = sync_paper_state(state, paper);
@@ -454,7 +562,7 @@ mod tests {
         assert_eq!(submit(&mut state, "NVDA"), 1);
         state.groups[0].rows[0].last = Some(Price::try_new(dec!(151)).unwrap());
         assert_eq!(submit(&mut state, "NVDA"), 1);
-        assert!(state.status_line.starts_with("NOT FILLED"));
+        assert!(state.status_line.starts_with("WAITING"));
         assert_eq!(state.paper_positions[0].avg_unit_cost(), Some(dec!(141)));
     }
 
@@ -518,5 +626,50 @@ mod tests {
         assert_eq!(usd.amount, dec!(10000), "{}", state.status_line);
         assert_eq!(paper.recent_fills(9).unwrap().len(), 2);
         assert!(state.paper_positions.iter().all(|p| p.lots.is_empty()));
+    }
+
+    #[test]
+    fn a_waiting_order_is_quoted_and_fills_on_a_later_price() {
+        let (mut state, mut paper) = quoted("NVDA", &["USD"]);
+        let (qty, limit) = (dec!(1), Some(dec!(90)));
+        let symbol = "NVDA".to_string();
+        handle_submit_order(
+            &mut state,
+            &mut paper,
+            &LIMITS,
+            symbol,
+            Side::Buy,
+            qty,
+            limit,
+            1,
+        );
+        assert!(
+            state.status_line.starts_with("WAITING:"),
+            "{}",
+            state.status_line
+        );
+        // Also while another group is on screen.
+        state.groups.clear();
+        let nvda: InstrumentId = "NVDA".parse().unwrap();
+        assert_eq!(state.quoted_instruments(), std::slice::from_ref(&nvda));
+
+        let tick = |price| Tick {
+            instrument: nvda.clone(),
+            ts_ns: now_ns(),
+            last: Price::try_new(price).unwrap(),
+            size: Qty::ZERO,
+            bid: None,
+            ask: None,
+            session: stockwise_types::SessionState::Regular,
+        };
+        assert!(!show_tick(&mut state, &mut paper, &LIMITS, tick(dec!(91))));
+        assert!(show_tick(&mut state, &mut paper, &LIMITS, tick(dec!(89))));
+        assert!(
+            state.status_line.starts_with("WAITING ORDER FILLED"),
+            "{}",
+            state.status_line
+        );
+        assert!(state.waiting_orders.is_empty());
+        assert_eq!(state.paper_positions[0].avg_unit_cost(), Some(dec!(89)));
     }
 }

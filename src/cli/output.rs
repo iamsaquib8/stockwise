@@ -333,6 +333,7 @@ mod tests {
         let spec = resolve_strategy_spec("sma-cross", qty).unwrap();
         BacktestOutput {
             symbol: "NASDAQ:AAPL".into(),
+            source: None,
             bars: events.len(),
             monte_carlo: monte_carlo_bootstrap(&[0.01, -0.01, 0.02], 10, 42),
             walk_forward: Some(

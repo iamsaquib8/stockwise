@@ -12,9 +12,11 @@ description = "MarketFeed and ExecutionVenue traits, OS keyring secret storage, 
 stockwise-types = { workspace = true }
 stockwise-bus = { workspace = true }
 stockwise-vault = { workspace = true }
+stockwise-engine = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
+flate2 = { workspace = true }
 futures-util = { workspace = true, features = ["sink"] }
 keyring = { workspace = true }
 reqwest = { workspace = true }

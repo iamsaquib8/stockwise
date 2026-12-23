@@ -38,7 +38,8 @@ quotes once instead.
 | `Enter` | Chart for the selected symbol |
 | `s` | Change sort order |
 | `o` | Paper order ticket (`Esc` closes it). Needs a live price |
-| `!` | Arm or disarm the kill switch |
+| `a` | Switch between your holdings (`[[lots]]`) and the paper account; they are never added together |
+| `!` | Halt or allow new trades (the kill switch) |
 | `r` | Refresh now |
 | `q`, `Ctrl+C` | Quit |
 

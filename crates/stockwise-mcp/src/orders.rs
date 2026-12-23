@@ -4,25 +4,21 @@
 use crate::server::McpContext;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{CostModel, OpenOrder, PaperBackplane};
 use stockwise_types::{
-    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
-    Position, Price, Qty, Side, Tick, TimeInForce, private_fs,
+    Currency, ExecutionEvent, InstrumentId, Money, OrderIntent, OrderType, Position, Price, Qty,
+    Side, TimeInForce, private_fs,
 };
-use stockwise_vault::{SegmentKind, Vault};
-use stockwise_venues::history::{self, Note, Reporter, day_of};
-use stockwise_venues::{MarketFeed, ensure_bookable, ensure_supported};
+use stockwise_venues::history::{Note, Reporter, day_of};
+use stockwise_venues::{MarketFeed, ensure_bookable, ensure_supported, waiting};
 
 /// Starting paper cash of each currency, the same as the `stockwise order` command's.
 const DEFAULT_PAPER_CASH: Decimal = dec!(100_000);
-
-/// How far back venues serve 1-minute bars.
-const MINUTE_HISTORY_NS: i64 = 7 * 86_400 * 1_000_000_000;
 
 /// Download messages, returned to the caller in the tool result.
 #[derive(Default)]
@@ -67,147 +63,44 @@ fn open(ctx: &McpContext) -> Result<PaperBackplane, String> {
         .map_err(|e| format!("failed to open paper ledger: {e}"))
 }
 
-/// What is needed from the venues before the ledger can be touched.
-struct Market {
-    quotes: BTreeMap<InstrumentId, Tick>,
-    failures: BTreeMap<InstrumentId, String>,
-    /// Finished 1-minute bars since the waiting orders were placed, oldest first.
-    bars: Vec<Bar>,
-    waiting: BTreeSet<InstrumentId>,
-}
-
-async fn gather(
-    ctx: &McpContext,
-    ordered: Option<&InstrumentId>,
-    notes: &Notes,
-) -> Result<Market, String> {
-    let (mut held, mut waiting): (Vec<Position>, Vec<OpenOrder>) = (Vec::new(), Vec::new());
-    // A missing ledger is empty and is not created here.
-    if ctx.paper_db_path.exists() {
-        let paper = open(ctx)?;
-        held = paper.ledger().positions.values().cloned().collect();
-        waiting = paper
-            .open_orders()
-            .map_err(|e| format!("failed to read waiting orders: {e}"))?;
-    }
-    let mut ids: BTreeSet<InstrumentId> = ordered.cloned().into_iter().collect();
-    ids.extend(
-        held.iter()
-            .filter(|p| !p.net_qty().is_zero())
-            .map(|p| p.instrument.clone()),
-    );
-    ids.extend(waiting.iter().map(|o| o.instrument.clone()));
-
-    let mut market = Market {
-        quotes: BTreeMap::new(),
-        failures: BTreeMap::new(),
-        bars: Vec::new(),
-        waiting: waiting.iter().map(|o| o.instrument.clone()).collect(),
-    };
-    for id in ids {
-        let quote = match (&ctx.router, ensure_supported(&id)) {
-            (_, Err(e)) => Err(e.to_string()),
-            (None, _) => Err("live quotes are not enabled (offline mode)".to_string()),
-            (Some(router), _) => router.fetch_quote(&id).await.map_err(|e| e.to_string()),
-        };
-        match quote {
-            Ok(tick) => {
-                market.quotes.insert(id, tick);
-            }
-            Err(e) => {
-                market.failures.insert(id, e);
-            }
-        }
-    }
-
+/// The current price of `id`, or why there is none.
+async fn quote(ctx: &McpContext, id: &InstrumentId) -> Result<Price, String> {
+    ensure_supported(id).map_err(|e| e.to_string())?;
     let Some(router) = &ctx.router else {
-        return Ok(market);
+        return Err("live quotes are not enabled (offline mode)".into());
     };
-    let now = WallClock::new().now_ns();
-    for id in &market.waiting {
-        let placed = waiting
-            .iter()
-            .filter(|o| o.instrument == *id)
-            .map(|o| o.placed_ns)
-            .min()
-            .unwrap_or(now);
-        if placed < now - MINUTE_HISTORY_NS {
-            notes.push(format!(
-                "{id}: only the last 7 days of 1-minute bars were checked for waiting orders"
-            ));
-        }
-        let from = placed.max(now - MINUTE_HISTORY_NS);
-        let bars = async {
-            let vault = Vault::open(&ctx.vault_dir)?;
-            history::load_bars(
-                router,
-                &vault,
-                id,
-                SegmentKind::Bars1m,
-                Some(from),
-                None,
-                notes,
-            )
-            .await
-        }
-        .await;
-        match bars {
-            Ok(bars) => market.bars.extend(bars),
-            Err(e) => notes.push(format!("{id}: no 1-minute bars for waiting orders: {e:#}")),
-        }
-    }
-    market.bars.sort_by_key(|b| b.close_ts_ns);
-    Ok(market)
+    let tick = router.fetch_quote(id).await.map_err(|e| e.to_string())?;
+    Ok(tick.last)
 }
 
-impl Market {
-    fn marks(&self) -> BTreeMap<InstrumentId, Price> {
-        self.quotes
-            .iter()
-            .map(|(id, tick)| (id.clone(), tick.last))
-            .collect()
+/// Show the waiting orders of `paper` the prices since they were placed.
+async fn settle(
+    ctx: &McpContext,
+    paper: &mut PaperBackplane,
+    notes: &Notes,
+) -> Result<Vec<ExecutionEvent>, String> {
+    let open = paper
+        .open_orders()
+        .map_err(|e| format!("failed to read waiting orders: {e}"))?;
+    if open.is_empty() {
+        return Ok(Vec::new());
     }
-
-    /// Offer the waiting orders the bars since they were placed, then the current quote.
-    fn settle(
-        &self,
-        ctx: &McpContext,
-        paper: &mut PaperBackplane,
-        notes: &Notes,
-    ) -> Vec<ExecutionEvent> {
-        let marks = self.marks();
-        let now = WallClock::new().now_ns();
-        let bars = self
-            .bars
-            .iter()
-            .map(|b| (MarketEvent::Bar(b.clone()), b.close_ts_ns));
-        let quotes = self
-            .waiting
-            .iter()
-            .filter_map(|id| self.quotes.get(id))
-            .map(|t| (MarketEvent::Tick(t.clone()), now));
-        let mut events = Vec::new();
-        for (event, at) in bars.chain(quotes) {
-            match paper.on_market(&event, &ctx.risk_limits, &marks, at) {
-                Ok(new) => events.extend(new),
-                Err(e) => {
-                    notes.push(format!("could not check waiting orders: {e}"));
-                    break;
-                }
-            }
-        }
-        for id in self
-            .waiting
-            .iter()
-            .filter(|id| !self.quotes.contains_key(id))
-        {
-            notes.push(format!(
-                "no current quote for {id}: {}",
-                self.failures.get(id).map_or("unknown", String::as_str)
-            ));
-        }
-        events
-    }
+    let Some(router) = &ctx.router else {
+        notes.push(
+            "waiting orders were not checked: live quotes are not enabled (offline mode)".into(),
+        );
+        return Ok(Vec::new());
+    };
+    let mut found = Vec::new();
+    let now_ns = WallClock::new().now_ns();
+    let events = waiting::catch_up(router, paper, &ctx.risk_limits, now_ns, &mut found).await;
+    found.into_iter().for_each(|note| notes.push(note));
+    Ok(events.unwrap_or_else(|e| {
+        notes.push(format!(
+            "could not check every waiting order: {e}; get_paper_fills has what was filled"
+        ));
+        Vec::new()
+    }))
 }
 
 /// Fill what can be filled of the waiting orders, when there is a ledger.
@@ -218,11 +111,7 @@ pub(crate) async fn settle_waiting(
     if !ctx.paper_db_path.exists() {
         return Ok(Vec::new());
     }
-    let market = gather(ctx, None, notes).await?;
-    if market.waiting.is_empty() {
-        return Ok(Vec::new());
-    }
-    Ok(market.settle(ctx, &mut open(ctx)?, notes))
+    settle(ctx, &mut open(ctx)?, notes).await
 }
 
 pub(crate) struct Order {
@@ -278,15 +167,13 @@ pub(crate) async fn submit(
         Vec::new()
     };
     ensure_bookable(id, order.side, order.qty, &saved).map_err(|e| e.to_string())?;
-    let market = gather(ctx, Some(id), notes).await?;
-    let Some(reference_price) = market.quotes.get(id).map(|t| t.last) else {
-        return Err(format!(
-            "no current quote for {id}, so no paper order: {}. A limit price or a saved close is not a market price",
-            market.failures.get(id).map_or("unknown", String::as_str)
-        ));
-    };
+    let reference_price = quote(ctx, id).await.map_err(|e| {
+        format!(
+            "no current quote for {id}, so no paper order: {e}. A limit price or a saved close is not a market price"
+        )
+    })?;
     let mut paper = open(ctx)?;
-    let settled = market.settle(ctx, &mut paper, notes);
+    let settled = settle(ctx, &mut paper, notes).await?;
     let held: Vec<Position> = paper.ledger().positions.values().cloned().collect();
     ensure_bookable(id, order.side, order.qty, &held).map_err(|e| e.to_string())?;
     let currency = id.booking_currency(order.side, order.qty, &held, ctx.default_currency);
@@ -294,22 +181,22 @@ pub(crate) async fn submit(
         .ensure_currency_cash(Money::new(DEFAULT_PAPER_CASH, currency))
         .map_err(|e| format!("failed to seed paper cash: {e}"))?;
 
-    let mut marks = market.marks();
+    let mut marks = BTreeMap::from([(id.clone(), reference_price)]);
     let mut unpriced = Vec::new();
     for pos in &held {
         let other = &pos.instrument;
         if pos.currency != currency || pos.net_qty().is_zero() || marks.contains_key(other) {
             continue;
         }
-        match pos.lots.last() {
+        match (quote(ctx, other).await, pos.lots.last()) {
+            (Ok(price), _) => {
+                marks.insert(other.clone(), price);
+            }
             // No feed can ever price it, so carry it at cost rather than block every order.
-            Some(lot) if ensure_supported(other).is_err() => {
+            (Err(_), Some(lot)) if ensure_supported(other).is_err() => {
                 marks.insert(other.clone(), lot.unit_cost);
             }
-            _ => unpriced.push(format!(
-                "{other} ({})",
-                market.failures.get(other).map_or("unknown", String::as_str)
-            )),
+            (Err(e), _) => unpriced.push(format!("{other} ({e})")),
         }
     }
     let waiting = paper
@@ -365,7 +252,7 @@ impl Drop for Scratch {
     }
 }
 
-/// [`submit`] on a copy of the ledger and an empty price cache, both removed afterwards.
+/// [`submit`] on a copy of the ledger, removed afterwards.
 pub(crate) async fn preview(
     ctx: &McpContext,
     order: &Order,
@@ -382,7 +269,6 @@ pub(crate) async fn preview(
     let scratch = Scratch(dir);
     let copy = McpContext {
         paper_db_path: scratch.0.join("paper.db"),
-        vault_dir: scratch.0.join("vault"),
         ..ctx.clone()
     };
     if ctx.paper_db_path.exists() {

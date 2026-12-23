@@ -74,14 +74,6 @@ fn unknown_commands(text: &str, top: &BTreeSet<String>) -> Vec<String> {
 
 /// Flags the docs describe before the binary has them.
 // Remove once the `run` on finished bars and official NSE/BSE price changes are merged.
-const ARRIVING: [(&str, &str); 5] = [
-    ("vault pull", "--source"),
-    ("vault pull", "--market"),
-    ("backtest", "--source"),
-    ("run", "--symbols"),
-    ("run", "--resolution"),
-];
-
 /// Long flags that `stockwise <command> --help` lists as options.
 fn flags(command: &[&str]) -> BTreeSet<String> {
     let out = Command::new(env!("CARGO_BIN_EXE_stockwise"))
@@ -123,11 +115,7 @@ fn unknown_flags(text: &str, top: &BTreeSet<String>) -> Vec<String> {
         for token in tokens.take_while(|t| !["|", ";", "&&"].contains(t)) {
             let flag = token.trim_start_matches('[').trim_end_matches([']', ',']);
             let flag = flag.split('=').next().unwrap_or_default();
-            if flag.starts_with("--")
-                && flag.len() > 2
-                && !known.contains(flag)
-                && !ARRIVING.contains(&(name.as_str(), flag))
-            {
+            if flag.starts_with("--") && flag.len() > 2 && !known.contains(flag) {
                 bad.push(format!("stockwise {name} {flag}"));
             }
         }

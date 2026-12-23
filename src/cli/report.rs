@@ -51,6 +51,9 @@ pub struct BacktestArgs {
 #[derive(Debug, Clone, Serialize)]
 pub struct BacktestOutput {
     pub symbol: String,
+    /// Exchange whose daily files the prices are from, when one was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<&'static str>,
     pub bars: usize,
     pub result: ReplayResult,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -178,6 +181,9 @@ impl Run {
         words.extend(["--symbols".into(), self.symbols().join(",")]);
         words.extend(["--from".into(), from, "--to".into(), to]);
         words.extend(["--resolution".into(), resolution.into()]);
+        if let Some(source) = self.args.query.source {
+            words.extend(["--source".into(), source.name().into()]);
+        }
         if self.args.fill_timing == FillTiming::SameClose {
             words.extend(["--fill".into(), "close".into()]);
         }
@@ -557,6 +563,9 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
         report.bars
     );
     out.push_str(&row("Period", &format!("{from} to {to}")));
+    if let Some(source) = run.args.query.source {
+        out.push_str(&row("Prices", source.label()));
+    }
     out.push_str(&row("Initial Cash", &money(r.initial_cash.amount)));
     out.push_str(&row("Final Equity", &money(r.final_equity)));
     out.push_str(&row("Return", &format!("{:.2}%", r.total_return_pct)));
