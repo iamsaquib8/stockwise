@@ -62,10 +62,12 @@ the order's currency. Fees count. Deposits do not.
 
 - In a backtest a dividend counts on its ex-date, together with the price drop it explains.
 
-Three gaps remain. In each the limit is as strict as one that counts from the purchase, not stricter:
+Three gaps remain. In each nothing tells the program that something is missing, so it judges the order
+as on any other day:
 
 - **Clock ahead.** An order sent while the computer's clock shows a later day is judged for that day, so
-  losses already realised today are missed. This shows only once the clock is right again.
+  losses already realised today are missed. This shows only once an order is sent with the right
+  clock before that later day. If none is, trades made ahead count for the later day.
 - **Clock behind, and nothing shows it.** A sale made while the clock shows yesterday is booked on
   yesterday. If no share quote is dated later than the clock, for example while the market is closed or
   with crypto only, nobody can know the real day, and the loss is missing from today.
