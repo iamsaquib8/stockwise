@@ -2,36 +2,52 @@
 //! portfolio ledger, pre-trade risk gate, replay/paper/live backplanes, and
 //! quantitative validation statistics for StockWise.
 
+pub mod benchmark;
 pub mod costs;
+pub mod dividends;
 pub mod error;
 pub mod exits;
+pub mod fill;
 pub mod indicators;
 pub mod ledger;
 pub mod live;
 pub mod paper;
+pub mod rebalance;
 pub mod replay;
 pub mod risk_gate;
+pub mod rules;
+pub mod session;
+pub mod sim;
+pub mod sizing;
 pub mod stats;
 pub mod strategies;
 pub mod strategy;
+pub mod today;
 pub mod toml_strategy;
 pub mod validation;
 
 pub use costs::{Brokerage, Charges, CostEstimate, CostModel};
+pub use dividends::{DividendPayment, DividendSet, DividendSummary, closed_results};
 pub use error::{EngineError, RiskRejectReason};
 pub use exits::TrailingStopStrategy;
 pub use indicators::{
-    AtrState, BollingerBands, BollingerState, EmaState, MacdState, MacdValue, RsiState, SmaState,
-    VwapState,
+    AtrState, BollingerBands, BollingerState, EmaState, MacdState, MacdValue, PriorExtremeState,
+    RsiState, SmaState, VwapState,
 };
 pub use ledger::PortfolioLedger;
 pub use live::{LiveBackplane, LiveConfirmation, LiveOrderRouter};
-pub use paper::{PaperBackplane, check_order_pricing};
+pub use paper::{PaperBackplane, PaperBroker, check_order_pricing};
+pub use rebalance::{Every, RebalanceStrategy, Weights};
 pub use replay::{ReplayConfig, ReplayResult, run_replay};
 pub use risk_gate::RiskGate;
+pub use rules::{RuleCondition, RulesStrategy};
+pub use session::{Broker, step};
+pub use sim::{FillTiming, OpenOrder, OrderTerms, SimBroker};
+pub use sizing::{DEFAULT_ORDER_QTY, SizeRule, SizedStrategy};
 pub use stats::{deflated_sharpe, expected_max_sharpe, norm_cdf, norm_ppf, probabilistic_sharpe};
 pub use strategies::{BreakoutStrategy, RsiReversionStrategy, SmaCrossStrategy, event_price_f64};
 pub use strategy::{Strategy, StrategyContext};
+pub use today::{QuoteDate, StartPrice};
 pub use toml_strategy::{
     StrategyKind, TomlStrategySpec, load_toml_strategy, parse_toml_strategy, resolve_strategy,
     resolve_strategy_spec,

@@ -1121,7 +1121,7 @@ fn exchange_prefixes_become_yahoo_suffixes() {
 }
 
 #[test]
-fn only_us_indian_and_crypto_listings_have_a_known_quote_currency() {
+fn quote_currency_is_known_only_when_the_symbol_settles_it() {
     let id = |raw: &str| raw.parse::<InstrumentId>().unwrap();
     for raw in [
         "AAPL",
@@ -1136,22 +1136,27 @@ fn only_us_indian_and_crypto_listings_have_a_known_quote_currency() {
         "ALPACA:AAPL",
         "BRK.B",
         "NYSE:BF.B",
+        "NSE_EQ:TCS",
+        "HKEX:700",
+        "0700.HK",
+        "XETRA:SAP",
+        "SAP.DE",
+        "TSX:RCI.B",
+        "005930.KS",
+        "2330.TW",
+        "BTC-EUR",
+        "BINANCE:ETHBTC",
     ] {
         assert!(quote_currency_known(&id(raw)), "{raw}");
     }
     for raw in [
         "LON:VWRL",
         "VWRL.L",
-        "HKEX:700",
-        "0700.HK",
-        "XETRA:SAP",
-        "SAP.DE",
         "NSE:VWRL.L",
-        "NSE_EQ:TCS",
-        "005930.KS",
-        "2330.TW",
         "EURUSD=X",
         "GC=F",
+        "^FTSE",
+        "KRAKEN:AAPL",
     ] {
         assert!(!quote_currency_known(&id(raw)), "{raw}");
     }
@@ -1181,4 +1186,23 @@ fn unknown_currency_can_only_be_closed() {
     ] {
         assert!(ensure_bookable(&id, side, qty(n), positions).is_err());
     }
+}
+
+#[test]
+fn a_holding_in_the_wrong_currency_can_be_closed_but_not_added_to() {
+    let id: InstrumentId = "SAP.DE".parse().unwrap();
+    let mut held = Position::new(id.clone(), Currency::USD, dec!(1));
+    let buy =
+        |positions: &[Position]| ensure_bookable(&id, Side::Buy, Qty::new(dec!(1)), positions);
+    assert!(buy(std::slice::from_ref(&held)).is_ok());
+    held.lots.push(Lot {
+        qty: Qty::new(dec!(2)),
+        unit_cost: Price::try_new(dec!(100)).unwrap(),
+        fee: dec!(0),
+        opened_ts_ns: 0,
+    });
+    let held = [held];
+    assert!(ensure_bookable(&id, Side::Sell, Qty::new(dec!(2)), &held).is_ok());
+    let err = buy(&held).unwrap_err().to_string();
+    assert!(err.contains("held in USD") && err.contains("EUR"), "{err}");
 }

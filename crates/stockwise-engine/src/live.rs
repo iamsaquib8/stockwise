@@ -1,9 +1,10 @@
 //! Safety-gated `LiveBackplane` bridging any [`LiveOrderRouter`] with mandatory
 //! dual confirmation, pre-trade [`RiskGate`], ledger reconciliation, and emergency cancel-all.
 
-use crate::error::EngineError;
+use crate::error::{EngineError, RiskRejectReason};
 use crate::ledger::PortfolioLedger;
-use crate::risk_gate::RiskGate;
+use crate::risk_gate::{RiskGate, only_reduces};
+use crate::today::{PriceDate, TradingDay, utc_day_index};
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 use std::collections::BTreeMap;
@@ -58,6 +59,7 @@ pub struct LiveBackplane<R: LiveOrderRouter> {
     risk_gate: RiskGate,
     ledger: PortfolioLedger,
     open_orders: BTreeMap<String, (InstrumentId, Side, Decimal)>,
+    today: TradingDay,
 }
 
 impl<R: LiveOrderRouter> LiveBackplane<R> {
@@ -87,6 +89,7 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
             risk_gate,
             ledger: PortfolioLedger::new(),
             open_orders: BTreeMap::new(),
+            today: TradingDay::default(),
         })
     }
 
@@ -121,6 +124,13 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
 
     /// Validate `intent` through [`RiskGate`] (with mandatory `reference_price` for market orders),
     /// route to the live venue, and reconcile the resulting [`ExecutionEvent`] into [`PortfolioLedger`].
+    ///
+    /// The daily loss limit counts from the start of the UTC day at `now_ns`. The venue does not say
+    /// what a holding was worth then, and the prices given here have no date, so a holding from
+    /// before today counts from its cost, or from an older price if that is worse, and only if that
+    /// is a loss.
+    ///
+    /// What was realised today is known only to this backplane. After a restart it starts from zero.
     pub async fn submit_order(
         &mut self,
         intent: &OrderIntent,
@@ -133,10 +143,17 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
         if !self.confirmation.is_confirmed() {
             return Err(EngineError::LiveNotConfirmed);
         }
-        let working_signed_qty = if let OrderIntent::Submit { instrument, .. } = intent {
+        let day = utc_day_index(now_ns);
+        self.today.start(&mut self.ledger, day);
+        let own = reference_price.map(|price| (intent.instrument(), price));
+        for (instrument, price) in marks.iter().map(|(i, p)| (i, *p)).chain(own) {
+            self.today
+                .see(&mut self.ledger, instrument, price, PriceDate::unknown(day));
+        }
+        let working = |instrument: &InstrumentId, only: Option<Side>| {
             let mut sum = Decimal::ZERO;
             for (inst, ord_side, rem) in self.open_orders.values() {
-                if inst == instrument {
+                if inst == instrument && only.is_none_or(|side| side == *ord_side) {
                     let signed = ord_side
                         .sign()
                         .checked_mul(*rem)
@@ -146,12 +163,19 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
                         .ok_or(EngineError::Overflow("working signed exposure"))?;
                 }
             }
-            sum
-        } else {
-            Decimal::ZERO
+            Ok::<_, EngineError>(sum)
+        };
+        let (working_signed_qty, same_side_signed_qty) = match intent {
+            OrderIntent::Submit {
+                instrument, side, ..
+            } => (
+                working(instrument, None)?,
+                working(instrument, Some(*side))?,
+            ),
+            _ => (Decimal::ZERO, Decimal::ZERO),
         };
 
-        if let Err(reason) = self.risk_gate.check_order_with_working(
+        let mut checked = self.risk_gate.check_order_with_working(
             intent,
             reference_price,
             multiplier,
@@ -159,8 +183,55 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
             &self.ledger,
             marks,
             working_signed_qty,
+            same_side_signed_qty,
             now_ns,
-        ) {
+        );
+        // An amend does not say which way its order trades, so the gate holds every one to the
+        // limit, as its last check. The order itself is known here.
+        if let (
+            OrderIntent::Amend {
+                client_order_id,
+                new_qty: Some(qty),
+                ..
+            },
+            Err(RiskRejectReason::OrderNotionalExceeded { notional, .. }),
+        ) = (intent, &checked)
+            && let Some((instrument, side, rem)) = self.open_orders.get(client_order_id)
+        {
+            checked = self.risk_gate.check_notional(
+                &self.ledger,
+                instrument,
+                side.sign() * qty.as_decimal(),
+                working(instrument, Some(*side))? - side.sign() * *rem,
+                *notional,
+            );
+        }
+        // The loss of the day the clock was on before is no longer known here.
+        if self.today.day > Some(day) && checked.is_ok() {
+            let reduces = match intent {
+                OrderIntent::Cancel { .. } => true,
+                OrderIntent::Amend { .. } => false,
+                OrderIntent::Submit {
+                    instrument,
+                    side,
+                    qty,
+                    ..
+                } => only_reduces(
+                    &self.ledger,
+                    instrument,
+                    side.sign() * qty.as_decimal(),
+                    same_side_signed_qty,
+                ),
+            };
+            if !reduces {
+                checked = Err(RiskRejectReason::InvalidOrder(
+                    "the clock went back to an earlier day, so today's loss is not known; only \
+                     orders that reduce a position are accepted"
+                        .into(),
+                ));
+            }
+        }
+        if let Err(reason) = checked {
             return Err(EngineError::RiskRejected {
                 client_order_id: intent.client_order_id().to_string(),
                 reason,
@@ -269,12 +340,9 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
     /// Refresh authoritative open positions from the venue into [`PortfolioLedger`].
     pub async fn reconcile_positions(&mut self) -> Result<Vec<Position>, EngineError> {
         let positions = self.router.positions().await?;
-        self.ledger.positions.clear();
-        for pos in &positions {
-            self.ledger
-                .positions
-                .insert(pos.instrument.clone(), pos.clone());
-        }
+        let seen = &self.today.seen;
+        self.ledger
+            .set_positions(&positions, |i| seen.get(i).map(|s| s.price))?;
         Ok(positions)
     }
 
@@ -320,7 +388,6 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::RiskRejectReason;
     use rust_decimal_macros::dec;
     use std::sync::{Arc, Mutex};
     use stockwise_types::{Fill, OrderType, Qty, TimeInForce};
@@ -881,5 +948,185 @@ mod tests {
             }
         ));
         assert_eq!(router_w.submitted.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn live_exits_may_exceed_the_order_limit_but_only_once() {
+        let conf = LiveConfirmation {
+            live: true,
+            yes_live: true,
+        };
+        let inst: InstrumentId = "ALPACA:AAPL".parse().unwrap();
+        let px = Price::try_new(dec!(100)).unwrap();
+        let marks = BTreeMap::from([(inst.clone(), px)]);
+        let limits = RiskLimits {
+            max_order_notional: dec!(500),
+            max_position_weight_pct: dec!(100),
+            ..base_limits()
+        };
+        let router = MockRouter {
+            accept_only: true,
+            ..MockRouter::default()
+        };
+        let mut live = LiveBackplane::new(router, conf, limits).unwrap();
+        block_on_simple(live.reconcile_balances()).unwrap();
+        let seed = Fill {
+            client_order_id: "seed".into(),
+            venue_order_id: "seed".into(),
+            instrument: inst.clone(),
+            side: Side::Buy,
+            fill_price: px,
+            fill_qty: Qty::new(dec!(10)),
+            fee: Money::zero(Currency::USD),
+            ts_ns: 1,
+        };
+        live.ledger
+            .apply_fill(&seed, Currency::USD, dec!(1))
+            .unwrap();
+        let order = |id: &str, side, qty| OrderIntent::Submit {
+            client_order_id: id.into(),
+            instrument: inst.clone(),
+            side,
+            qty: Qty::new(qty),
+            order_type: OrderType::Limit { price: px },
+            tif: TimeInForce::Gtc,
+        };
+        let amend = |id: &str, qty| OrderIntent::Amend {
+            client_order_id: id.into(),
+            instrument: inst.clone(),
+            new_qty: Some(Qty::new(qty)),
+            new_limit: None,
+        };
+        let mut blocked = |intent: &OrderIntent| {
+            let sent = block_on_simple(live.submit_order(
+                intent,
+                Some(px),
+                Currency::USD,
+                dec!(1),
+                &marks,
+                2,
+            ));
+            match sent {
+                Ok(_) => false,
+                Err(EngineError::RiskRejected {
+                    reason: RiskRejectReason::OrderNotionalExceeded { .. },
+                    ..
+                }) => true,
+                Err(other) => panic!("unexpected error: {other}"),
+            }
+        };
+        assert!(blocked(&order("entry", Side::Buy, dec!(6))));
+        assert!(blocked(&order("flip", Side::Sell, dec!(11))));
+        // A waiting buy must not make room for a second exit.
+        assert!(!blocked(&order("small", Side::Buy, dec!(5))));
+        assert!(!blocked(&order("more", Side::Buy, dec!(5))));
+        assert!(!blocked(&order("exit", Side::Sell, dec!(8))));
+        assert!(blocked(&order("again", Side::Sell, dec!(8))));
+        // The amended order's own old quantity does not count against it.
+        assert!(!blocked(&amend("exit", dec!(10))));
+        assert!(blocked(&amend("exit", dec!(11))));
+        assert!(blocked(&amend("small", dec!(6))));
+        assert!(blocked(&amend("unknown", dec!(6))));
+    }
+
+    #[test]
+    fn live_counts_from_the_cost_because_its_prices_have_no_date() {
+        const DAY: i64 = 86_400 * 1_000_000_000;
+        let conf = LiveConfirmation {
+            live: true,
+            yes_live: true,
+        };
+        let limits = RiskLimits {
+            max_order_notional: dec!(50000),
+            max_position_weight_pct: dec!(100),
+            max_daily_loss: dec!(500),
+            kill_switch_armed: false,
+        };
+        let router = MockRouter {
+            accept_only: true,
+            ..MockRouter::default()
+        };
+        let mut live = LiveBackplane::new(router, conf, limits).unwrap();
+        block_on_simple(live.reconcile_balances()).unwrap();
+        let aapl: InstrumentId = "ALPACA:AAPL".parse().unwrap();
+        let px = |v: i64| Price::try_new(Decimal::from(v)).unwrap();
+        // Bought at 1000 at some time before.
+        let mut held = Position::new(aapl.clone(), Currency::USD, dec!(1));
+        held.apply_fill(&Fill {
+            client_order_id: "old".into(),
+            venue_order_id: "old".into(),
+            instrument: aapl.clone(),
+            side: Side::Buy,
+            fill_price: px(1000),
+            fill_qty: Qty::new(dec!(10)),
+            fee: Money::zero(Currency::USD),
+            ts_ns: 0,
+        })
+        .unwrap();
+        live.ledger
+            .set_positions(std::slice::from_ref(&held), |_| None)
+            .unwrap();
+
+        let buy = |live: &mut LiveBackplane<MockRouter>, id: &str, day: i64, aapl_now| {
+            let order = OrderIntent::Submit {
+                client_order_id: id.into(),
+                instrument: "ALPACA:MSFT".parse().unwrap(),
+                side: Side::Buy,
+                qty: Qty::new(dec!(1)),
+                order_type: OrderType::Limit { price: px(1) },
+                tif: TimeInForce::Gtc,
+            };
+            let marks = BTreeMap::from([(aapl.clone(), px(aapl_now))]);
+            let sent = live.submit_order(
+                &order,
+                Some(px(1)),
+                Currency::USD,
+                dec!(1),
+                &marks,
+                day * DAY,
+            );
+            match block_on_simple(sent) {
+                Ok(_) => None,
+                Err(EngineError::RiskRejected {
+                    reason:
+                        RiskRejectReason::DailyLossExceeded {
+                            daily_pnl, unsure, ..
+                        },
+                    ..
+                }) => Some((daily_pnl, unsure.len())),
+                Err(other) => panic!("{other}"),
+            }
+        };
+        assert_eq!(buy(&mut live, "a", 4, 940), Some((dec!(-600), 1)));
+        assert_eq!(buy(&mut live, "b", 4, 970), None);
+        // Monday's 970 may not have been its close.
+        assert_eq!(buy(&mut live, "c", 5, 960), None);
+        assert_eq!(buy(&mut live, "d", 5, 920), Some((dec!(-800), 1)));
+        // Sold elsewhere: the loss made until then stays, as far as it was seen.
+        block_on_simple(live.reconcile_positions()).unwrap();
+        assert!(live.ledger().positions.is_empty());
+        assert_eq!(buy(&mut live, "e", 5, 1000), Some((dec!(-800), 0)));
+        assert_eq!(buy(&mut live, "f", 6, 1000), None);
+        // A price from last week is no start either: the whole loss counts, as it always did.
+        live.ledger.set_positions(&[held], |_| None).unwrap();
+        assert_eq!(buy(&mut live, "g", 6, 600), Some((dec!(-4000), 1)));
+        assert_eq!(buy(&mut live, "h", 12, 600), Some((dec!(-4000), 1)));
+
+        // The clock went back. What was lost on that day is gone, so nothing may add risk.
+        let msft: InstrumentId = "ALPACA:MSFT".parse().unwrap();
+        let order = |side| OrderIntent::Submit {
+            client_order_id: format!("back-{side}"),
+            instrument: if side == Side::Buy { &msft } else { &aapl }.clone(),
+            side,
+            qty: Qty::new(dec!(1)),
+            order_type: OrderType::Limit { price: px(1) },
+            tif: TimeInForce::Gtc,
+        };
+        let marks = BTreeMap::from([(aapl.clone(), px(1000))]);
+        for (side, price, allowed) in [(Side::Buy, 1, false), (Side::Sell, 1000, true)] {
+            let (order, price) = (order(side), Some(px(price)));
+            let sent = live.submit_order(&order, price, Currency::USD, dec!(1), &marks, 11 * DAY);
+            assert_eq!(block_on_simple(sent).is_ok(), allowed);
+        }
     }
 }

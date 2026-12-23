@@ -18,7 +18,7 @@ changelog no longer conflicts. The release script collects the fragments.
 | `performance` | Performance |
 | `security` | Security |
 
-Examples: `123.fixed.md`, `xray-etfs.changed.md`.
+Examples: `123.fixed.md`, `vault-paging.changed.md`.
 
 ## Content
 
@@ -29,8 +29,8 @@ contributors. The file starts with `- `; wrapped lines are indented by two
 spaces.
 
 ```markdown
-- `tax in` counts gold ETFs as non-equity, so they are no longer taxed as listed
-  shares ([#87](https://github.com/iamsaquib8/stockwise/issues/87)).
+- `order buy --dry-run` shows the breakeven price
+  ([#87](https://github.com/iamsaquib8/stockwise/issues/87))).
 ```
 
 ## Commands

@@ -4,12 +4,19 @@ use crate::http::{
     DEFAULT_TIMEOUT_SECS, build_http_client, map_reqwest_error, now_ts_ns, parse_decimal_value,
     parse_optional_price, parse_price_value, read_checked_body,
 };
-use crate::traits::{MarketFeed, VenueError};
+use crate::traits::{MarketFeed, VenueError, finished_in_range, get_paced};
 use async_trait::async_trait;
 use reqwest::Client;
 use rust_decimal::Decimal;
 use serde_json::Value;
-use stockwise_types::{Bar, InstrumentId, Price, Qty, SessionState, Tick};
+use std::time::Duration;
+use stockwise_types::{Bar, Dividend, InstrumentId, Price, Qty, SessionState, Tick};
+
+const PACE: Duration = Duration::from_millis(300);
+const DAY_SECS: i64 = 86_400;
+/// Yahoo serves 1-minute bars for the last 30 days only, at most 8 days per request.
+const MINUTE_HISTORY_SECS: i64 = 29 * DAY_SECS;
+const MINUTE_PAGE_SECS: i64 = 7 * DAY_SECS;
 
 /// Default Yahoo Finance public chart API base URL.
 pub const DEFAULT_BASE_URL: &str = "https://query1.finance.yahoo.com";
@@ -272,6 +279,91 @@ pub fn parse_chart_bars_json(
     Ok(bars)
 }
 
+/// Dividends of a chart payload requested with `events=div`.
+///
+/// Yahoo stamps one with the open of its ex-date and gives the amount in the units of its closes:
+/// adjusted for every split and bonus since, and in pence for a London share quoted in pence.
+/// Closes from before a demerger are scaled down for it too, but most amounts are not, so those
+/// dividends count a few percent too high. No event tells of a demerger, so it stays that way.
+fn parse_dividends(result: &Value, instrument: &InstrumentId) -> Result<Vec<Dividend>, VenueError> {
+    let Some(events) = result
+        .pointer("/events/dividends")
+        .and_then(Value::as_object)
+    else {
+        return Ok(Vec::new());
+    };
+    let mut dividends = Vec::with_capacity(events.len());
+    for event in events.values() {
+        let (Some(date), Some(amount)) = (
+            event.get("date").and_then(Value::as_i64),
+            event.get("amount").filter(|v| !v.is_null()),
+        ) else {
+            return Err(VenueError::Parse(format!("yahoo dividend: {event}")));
+        };
+        let amount = parse_decimal_value(amount, "dividend")?;
+        if amount > Decimal::ZERO {
+            dividends.push(Dividend {
+                instrument: instrument.clone(),
+                ex_ns: date.saturating_mul(1_000_000_000),
+                amount,
+            });
+        }
+    }
+    dividends.sort_by_key(|d| d.ex_ns);
+    Ok(dividends)
+}
+
+/// Bars and dividends of one history page. A daily bar closes one session length after it opens, so
+/// that the session in `currentTradingPeriod` counts as finished only once it has ended.
+/// That bar is also stamped with the session open: Yahoo stamps a live bar with the last
+/// trade time. Without the field a daily bar waits until a full day after its stamp.
+fn parse_history_page(
+    body: &str,
+    instrument: &InstrumentId,
+    interval: &str,
+) -> Result<(Vec<Bar>, Vec<Dividend>), VenueError> {
+    let result = chart_result(body)?;
+    let dividends = parse_dividends(&result, instrument)?;
+    // A range with no trading has no timestamps at all.
+    if result.get("timestamp").is_none() {
+        return Ok((Vec::new(), dividends));
+    }
+    let mut bars = parse_chart_bars_json(body, instrument, interval_secs(interval))?;
+    // Yahoo stamps the latest session with its last trade, after an empty row at its open.
+    let rows = |path: &str| result.pointer(path).and_then(Value::as_array);
+    if interval == "1d"
+        && let (Some([.., open, live]), Some([.., close, _])) = (
+            rows("/timestamp").map(Vec::as_slice),
+            rows("/indicators/quote/0/close").map(Vec::as_slice),
+        )
+        && let (Some(open), Some(live), true) = (open.as_i64(), live.as_i64(), close.is_null())
+        && live - open < DAY_SECS
+        && let Some(bar) = bars.last_mut()
+        && bar.open_ts_ns == live.saturating_mul(1_000_000_000)
+    {
+        bar.open_ts_ns = open.saturating_mul(1_000_000_000);
+    }
+    let session = |key: &str| {
+        result
+            .pointer(&format!("/meta/currentTradingPeriod/regular/{key}"))
+            .and_then(Value::as_i64)
+            .map(|secs| secs.saturating_mul(1_000_000_000))
+    };
+    if interval == "1d"
+        && let (Some(start), Some(end)) = (session("start"), session("end"))
+    {
+        let day = DAY_SECS * 1_000_000_000;
+        let length = end.saturating_sub(start).clamp(1, day);
+        for bar in &mut bars {
+            if bar.open_ts_ns >= start && bar.open_ts_ns < end.saturating_add(day / 2) {
+                bar.open_ts_ns = start;
+            }
+            bar.close_ts_ns = bar.open_ts_ns.saturating_add(length - 1);
+        }
+    }
+    Ok((bars, dividends))
+}
+
 fn interval_secs(interval: &str) -> i64 {
     match interval {
         "1m" => 60,
@@ -314,6 +406,30 @@ impl YahooFeed {
     #[must_use]
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    /// Bars and dividends between two times in seconds, or nothing before the listing.
+    async fn history_page(
+        &self,
+        instrument: &InstrumentId,
+        interval: &str,
+        start: i64,
+        stop: i64,
+    ) -> Result<(Vec<Bar>, Vec<Dividend>), VenueError> {
+        let sym = encode_yahoo_path_symbol(&normalize_symbol(instrument));
+        let request = self
+            .client
+            .get(format!("{}/v8/finance/chart/{sym}", self.base_url))
+            .query(&[("interval", interval), ("events", "div")])
+            .query(&[("period1", start), ("period2", stop)]);
+        match get_paced(self.id(), request, PACE).await {
+            Ok(body) => parse_history_page(&body, instrument, interval),
+            // Asked for a range before the listing.
+            Err(VenueError::Http(detail)) if detail.contains("Data doesn't exist") => {
+                Ok((Vec::new(), Vec::new()))
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -366,5 +482,114 @@ impl MarketFeed for YahooFeed {
             bars.drain(..drop_count);
         }
         Ok(bars)
+    }
+
+    async fn fetch_bars_between(
+        &self,
+        instrument: &InstrumentId,
+        resolution: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<Vec<Bar>, VenueError> {
+        self.fetch_history_between(instrument, resolution, from_ns, to_ns)
+            .await
+            .map(|(bars, _)| bars)
+    }
+
+    fn has_dividends(&self, instrument: &InstrumentId) -> bool {
+        !instrument.symbol().starts_with('^')
+    }
+
+    async fn fetch_history_between(
+        &self,
+        instrument: &InstrumentId,
+        resolution: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<(Vec<Bar>, Vec<Dividend>), VenueError> {
+        let (interval, _) = map_interval_and_range(resolution, 1)?;
+        let now = now_ts_ns() / 1_000_000_000;
+        let end = (to_ns.div_euclid(1_000_000_000) + 1).min(now + 1);
+        let mut start = from_ns.div_euclid(1_000_000_000);
+        let (mut bars, mut dividends) = (Vec::new(), Vec::new());
+        let page = if interval == "1m" {
+            let oldest = now - MINUTE_HISTORY_SECS;
+            // Minute bars saved earlier can be older than Yahoo's; dividends still go back that far.
+            if start < oldest && self.has_dividends(instrument) {
+                let (_, older) = self
+                    .history_page(instrument, "1d", start, oldest.min(end))
+                    .await?;
+                dividends.extend(older);
+            }
+            start = start.max(oldest);
+            MINUTE_PAGE_SECS
+        } else {
+            i64::MAX
+        };
+        while start < end {
+            let stop = start.saturating_add(page).min(end);
+            let (more, paid) = self.history_page(instrument, interval, start, stop).await?;
+            bars.extend(more);
+            dividends.extend(paid);
+            start = stop;
+        }
+        dividends.retain(|d| (from_ns..=to_ns).contains(&d.ex_ns));
+        dividends.sort_by_key(|d| d.ex_ns);
+        // Two pages can both report the ex-date they meet on.
+        dividends.dedup_by_key(|d| d.ex_ns);
+        Ok((finished_in_range(bars, from_ns, to_ns), dividends))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    #[test]
+    fn a_finished_sydney_friday_keeps_its_open_when_monday_is_already_named() {
+        // Opens at 23:00 UTC the evening before; Friday's last trade is at 05:14 UTC.
+        let page = |thursday: &str| {
+            format!(
+                r#"{{"chart":{{"result":[{{"meta":{{"currentTradingPeriod":{{"regular":{{"start":1797807600,"end":1797829920}}}}}},
+                "timestamp":[1797462000,1797548400,1797570895],"indicators":{{"quote":[{{"open":[58,{thursday},59],"high":[58,{thursday},59],
+                "low":[58,{thursday},59],"close":[58,{thursday},59],"volume":[1,{thursday},1]}}]}}}}]}}}}"#
+            )
+        };
+        let bhp: InstrumentId = "BHP.AX".parse().unwrap();
+        let opens = |thursday: &str| -> Vec<i64> {
+            let (bars, _) = parse_history_page(&page(thursday), &bhp, "1d").unwrap();
+            bars.iter().map(|b| b.open_ts_ns / 1_000_000_000).collect()
+        };
+        assert_eq!(opens("null"), [1_797_462_000, 1_797_548_400]);
+        // With a price of its own, the row before is another session.
+        assert_eq!(opens("57").len(), 3);
+    }
+
+    #[test]
+    fn dividends_keep_their_exact_amount_and_the_open_of_the_ex_date() {
+        // AAPL around its 4:1 split of 31 August 2020: 0.82 was paid in August, before it.
+        let body = r#"{"chart":{"result":[{"meta":{},"events":{"dividends":{
+            "1604673000":{"amount":0.205,"date":1604673000},
+            "1596807000":{"amount":0.205,"date":1596807000},
+            "1580000000":{"amount":0,"date":1580000000}}}}]}}"#;
+        let aapl: InstrumentId = "AAPL".parse().unwrap();
+        let (bars, paid) = parse_history_page(body, &aapl, "1d").unwrap();
+        assert!(bars.is_empty());
+        let rows: Vec<_> = paid.iter().map(|d| (d.ex_ns, d.amount)).collect();
+        assert_eq!(
+            rows,
+            [
+                (1_596_807_000_000_000_000, dec!(0.205)),
+                (1_604_673_000_000_000_000, dec!(0.205))
+            ]
+        );
+        let odd = body.replace("\"amount\":0.205,", "");
+        assert!(parse_history_page(&odd, &aapl, "1d").is_err());
+        assert!(
+            !YahooFeed::new()
+                .unwrap()
+                .has_dividends(&"^GSPC".parse().unwrap())
+        );
     }
 }

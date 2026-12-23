@@ -25,7 +25,7 @@ Keys in `--json` output use `snake_case`. The exception is the event name of an
 order event: `Accepted`, `Filled`, `Cancelled` or `Rejected`.
 
 Backtest results and order cost estimates are not frozen. Charges change when
-brokers and tax rules change, and bug fixes change numbers. The changelog will
+brokers and their charges change, and bug fixes change numbers. The changelog will
 say when.
 
 ## Experimental: may change or be removed in any release
@@ -47,8 +47,6 @@ next major one.
 
 StockWise cannot keep the table above until these are done.
 
-- `paper.db` records no schema version and has no way to convert an older
-  ledger.
 - `.swv` files have only the `SWV1` marker and no converter. `vault export`
   writes your data to CSV or JSON. The vault index (`catalog.db`) has one
   one-off upgrade step and no schema version.
@@ -58,6 +56,4 @@ StockWise cannot keep the table above until these are done.
 - MCP tool errors are a plain `error` string, not the `code` and `message`
   object that `--json` uses.
 - Nothing warns you at run time that something is deprecated.
-- Some output still holds development labels, such as `phase` and
-  `validated-phase-3-pending`, and `run --headless` has no effect. Fix or
-  remove them before they become stable.
+- `run --headless` has no effect. Fix or remove it before it becomes stable.

@@ -1,24 +1,19 @@
 //! Deterministic historical `ReplayBackplane` running the exact [`Strategy`] contract.
 
 use crate::costs::CostModel;
-use crate::error::{EngineError, RiskRejectReason};
+use crate::dividends::{self, DividendPayment, DividendSet, closed_results};
+use crate::error::EngineError;
 use crate::ledger::PortfolioLedger;
-use crate::paper::utc_day_index;
-use crate::risk_gate::RiskGate;
+use crate::session::step;
+use crate::sim::{FillTiming, OpenOrder, OrderTerms, SimBroker};
 use crate::stats::{deflated_sharpe, probabilistic_sharpe};
-use crate::strategy::{Strategy, StrategyContext};
+use crate::strategy::Strategy;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
-use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use stockwise_bus::{
-    BusEvent, EventEnvelope, EventPriority, MonotonicSeq, ReplayQueue, SimulatedClock,
-};
-use stockwise_types::{
-    Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
-    Price, Qty, RiskLimits, Side, TimeInForce,
-};
+use stockwise_bus::{BusEvent, ReplayQueue, SimulatedClock};
+use stockwise_types::{Bar, Currency, Fill, InstrumentId, MarketEvent, Money, RiskLimits};
 
 pub(crate) const TRADING_DAYS_PER_YEAR: f64 = 252.0;
 
@@ -33,6 +28,12 @@ pub struct ReplayConfig {
     pub risk_limits: RiskLimits,
     /// Whether short-selling is permitted.
     pub allow_short: bool,
+    /// When orders decided on a finished bar fill.
+    #[serde(default)]
+    pub fill_timing: FillTiming,
+    /// Dividends to pay on the positions held over their ex-dates.
+    #[serde(default)]
+    pub dividends: DividendSet,
 }
 
 /// Complete deterministic result of a historical replay run.
@@ -70,1008 +71,147 @@ pub struct ReplayResult {
     pub fills: Vec<Fill>,
     /// Mark-to-market equity curve sampled after each market event `(ts_ns, equity)`.
     pub equity_curve: Vec<(i64, Decimal)>,
+    /// Orders still waiting for a price when the data ended.
+    #[serde(default)]
+    pub open_orders: Vec<OpenOrder>,
+    /// How many orders, cancels and amends were refused, at once or when an order was due to fill.
+    #[serde(default)]
+    pub rejected_orders: usize,
+    /// How often each rule refused one. The counts add up to `rejected_orders`.
+    #[serde(default)]
+    pub reject_reasons: BTreeMap<String, usize>,
+    /// Dividends booked, in order. They are part of the equity and of the trades' results.
+    #[serde(default)]
+    pub dividend_payments: Vec<DividendPayment>,
+    /// Cash from dividends, less what short positions paid.
+    #[serde(default)]
+    pub total_dividends: Decimal,
 }
 
-#[derive(Debug, Clone)]
-struct RestingOrder {
-    client_order_id: String,
-    venue_order_id: String,
-    instrument: InstrumentId,
-    side: Side,
-    qty: Qty,
-    order_type: OrderType,
-    _tif: TimeInForce,
+/// Closed trades, worked out from the fills and dividends.
+#[derive(Default)]
+struct TradeStats {
+    trades: usize,
+    winning_trades: usize,
+    gross_profit: Decimal,
+    gross_loss: Decimal,
+    total_fees: Decimal,
 }
 
-fn event_mark_price(event: &MarketEvent) -> Option<Price> {
-    match event {
-        MarketEvent::Bar(bar) => Some(bar.close),
-        MarketEvent::Tick(tick) => Some(tick.last),
-        MarketEvent::BookSnapshot(book) => book.mid().and_then(|m| Price::try_new(m).ok()),
-    }
-}
-
-fn check_resting_trigger(
-    order: &mut RestingOrder,
-    event: &MarketEvent,
-    cost_model: &CostModel,
-) -> Result<Option<Price>, EngineError> {
-    let mut converted_to_limit = false;
-    let res = match (&order.order_type, event) {
-        (OrderType::Limit { price: limit }, MarketEvent::Bar(bar)) => match order.side {
-            Side::Buy if bar.low <= *limit => Some((*limit).min(bar.open)),
-            Side::Sell if bar.high >= *limit => Some((*limit).max(bar.open)),
-            _ => None,
-        },
-        (OrderType::Limit { price: limit }, MarketEvent::Tick(tick)) => match order.side {
-            Side::Buy => {
-                let ask = tick.ask.unwrap_or(tick.last);
-                (ask <= *limit).then(|| (*limit).min(ask))
-            }
-            Side::Sell => {
-                let bid = tick.bid.unwrap_or(tick.last);
-                (bid >= *limit).then(|| (*limit).max(bid))
-            }
-        },
-        (OrderType::Limit { price: limit }, MarketEvent::BookSnapshot(book)) => match order.side {
-            Side::Buy => book
-                .best_ask()
-                .filter(|ask| *ask <= *limit)
-                .map(|ask| (*limit).min(ask)),
-            Side::Sell => book
-                .best_bid()
-                .filter(|bid| *bid >= *limit)
-                .map(|bid| (*limit).max(bid)),
-        },
-        (OrderType::Stop { trigger }, MarketEvent::Bar(bar)) => match order.side {
-            Side::Buy if bar.high >= *trigger => {
-                let base = (*trigger).max(bar.open);
-                Some(try_slip(cost_model, Side::Buy, base)?)
-            }
-            Side::Sell if bar.low <= *trigger => {
-                let base = (*trigger).min(bar.open);
-                Some(try_slip(cost_model, Side::Sell, base)?)
-            }
-            _ => None,
-        },
-        (OrderType::Stop { trigger }, MarketEvent::Tick(tick)) => match order.side {
-            Side::Buy if tick.last >= *trigger => Some(try_slip(cost_model, Side::Buy, tick.last)?),
-            Side::Sell if tick.last <= *trigger => {
-                Some(try_slip(cost_model, Side::Sell, tick.last)?)
-            }
-            _ => None,
-        },
-        (OrderType::Stop { trigger }, MarketEvent::BookSnapshot(book)) => match order.side {
-            Side::Buy => {
-                if let Some(ask) = book.best_ask()
-                    && ask >= *trigger
-                {
-                    Some(try_slip(cost_model, Side::Buy, ask)?)
-                } else {
-                    None
-                }
-            }
-            Side::Sell => {
-                if let Some(bid) = book.best_bid()
-                    && bid <= *trigger
-                {
-                    Some(try_slip(cost_model, Side::Sell, bid)?)
-                } else {
-                    None
-                }
-            }
-        },
-        (OrderType::StopLimit { trigger, limit }, MarketEvent::Bar(bar)) => {
-            let triggered = match order.side {
-                Side::Buy => bar.high >= *trigger,
-                Side::Sell => bar.low <= *trigger,
-            };
-            if triggered {
-                converted_to_limit = true;
-                match order.side {
-                    Side::Buy if bar.low <= *limit => Some((*limit).min(bar.open)),
-                    Side::Sell if bar.high >= *limit => Some((*limit).max(bar.open)),
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        }
-        (OrderType::StopLimit { trigger, limit }, MarketEvent::Tick(tick)) => {
-            let triggered = match order.side {
-                Side::Buy => tick.last >= *trigger,
-                Side::Sell => tick.last <= *trigger,
-            };
-            if triggered {
-                converted_to_limit = true;
-                match order.side {
-                    Side::Buy => {
-                        let ask = tick.ask.unwrap_or(tick.last);
-                        (ask <= *limit).then(|| (*limit).min(ask))
-                    }
-                    Side::Sell => {
-                        let bid = tick.bid.unwrap_or(tick.last);
-                        (bid >= *limit).then(|| (*limit).max(bid))
-                    }
-                }
-            } else {
-                None
-            }
-        }
-        (OrderType::StopLimit { trigger, limit }, MarketEvent::BookSnapshot(book)) => {
-            let triggered = match order.side {
-                Side::Buy => book.best_ask().is_some_and(|ask| ask >= *trigger),
-                Side::Sell => book.best_bid().is_some_and(|bid| bid <= *trigger),
-            };
-            if triggered {
-                converted_to_limit = true;
-                match order.side {
-                    Side::Buy => book
-                        .best_ask()
-                        .filter(|ask| *ask <= *limit)
-                        .map(|ask| (*limit).min(ask)),
-                    Side::Sell => book
-                        .best_bid()
-                        .filter(|bid| *bid >= *limit)
-                        .map(|bid| (*limit).max(bid)),
-                }
-            } else {
-                None
-            }
-        }
-        (OrderType::Market, _) => None,
-    };
-
-    if converted_to_limit && let OrderType::StopLimit { limit, .. } = order.order_type {
-        order.order_type = OrderType::Limit { price: limit };
-    }
-    Ok(res)
-}
-
-fn try_slip(cost_model: &CostModel, side: Side, base: Price) -> Result<Price, EngineError> {
-    cost_model
-        .try_fill_price(side, base)
-        .ok_or(EngineError::InvalidSlippage {
-            side,
-            price: base.as_decimal(),
-            slippage_bps: cost_model.slippage_bps,
-        })
-}
-
-struct BookMatchPreview {
-    fill_price: Price,
-    fill_qty: Qty,
-    consumed: Vec<(usize, Decimal)>,
-}
-
-fn preview_book_depth(
-    book: &stockwise_types::OrderBookL2,
-    side: Side,
-    limit: Option<Price>,
-    qty: Qty,
-    tif: TimeInForce,
-) -> Option<BookMatchPreview> {
-    let mut levels: Vec<(usize, Price, Decimal)> = match side {
-        Side::Buy => book
-            .asks
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| {
-                l.qty.as_decimal() > Decimal::ZERO && limit.is_none_or(|lim| l.price <= lim)
-            })
-            .map(|(i, l)| (i, l.price, l.qty.as_decimal()))
-            .collect(),
-        Side::Sell => book
-            .bids
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| {
-                l.qty.as_decimal() > Decimal::ZERO && limit.is_none_or(|lim| l.price >= lim)
-            })
-            .map(|(i, l)| (i, l.price, l.qty.as_decimal()))
-            .collect(),
-    };
-    match side {
-        Side::Buy => levels.sort_by_key(|(_, px, _)| *px),
-        Side::Sell => levels.sort_by(|(_, px_a, _), (_, px_b, _)| px_b.cmp(px_a)),
-    }
-
-    let want = qty.as_decimal();
-    let mut remaining = want;
-    let mut filled = Decimal::ZERO;
-    let mut notional = Decimal::ZERO;
-    let mut consumed = Vec::new();
-    for (idx, px, avail) in levels {
-        if remaining <= Decimal::ZERO {
-            break;
-        }
-        let take = remaining.min(avail);
-        filled += take;
-        notional += take * px.as_decimal();
-        remaining -= take;
-        consumed.push((idx, take));
-    }
-
-    if filled <= Decimal::ZERO {
-        return None;
-    }
-    if tif == TimeInForce::Fok && filled < want {
-        return None;
-    }
-    let avg_px = notional.checked_div(filled)?;
-    let fill_price = Price::try_new(avg_px).ok()?;
-    Some(BookMatchPreview {
-        fill_price,
-        fill_qty: Qty::new(filled),
-        consumed,
-    })
-}
-
-fn commit_book_depth(
-    book: &mut stockwise_types::OrderBookL2,
-    side: Side,
-    consumed: Vec<(usize, Decimal)>,
-) {
-    let book_levels = match side {
-        Side::Buy => &mut book.asks,
-        Side::Sell => &mut book.bids,
-    };
-    for (idx, take) in consumed {
-        let next = book_levels[idx].qty.as_decimal() - take;
-        book_levels[idx].qty = Qty::new(next.max(Decimal::ZERO));
-    }
-}
-
-fn match_book_depth(
-    book: &mut stockwise_types::OrderBookL2,
-    side: Side,
-    limit: Option<Price>,
-    qty: Qty,
-    tif: TimeInForce,
-) -> Option<(Price, Qty)> {
-    let preview = preview_book_depth(book, side, limit, qty, tif)?;
-    commit_book_depth(book, side, preview.consumed);
-    Some((preview.fill_price, preview.fill_qty))
-}
-
-fn immediate_fill_at_price(
-    order_type: OrderType,
-    side: Side,
-    qty: Qty,
-    ref_px: Option<Price>,
-    cost_model: &CostModel,
-) -> Result<Option<(Price, Qty)>, EngineError> {
-    let Some(px) = ref_px else {
-        return Ok(None);
-    };
-    match order_type {
-        OrderType::Limit { price: limit } => {
-            let marketable = match side {
-                Side::Buy => px <= limit,
-                Side::Sell => px >= limit,
-            };
-            Ok(marketable.then_some((px, qty)))
-        }
-        OrderType::Stop { trigger } => {
-            let triggered = match side {
-                Side::Buy => px >= trigger,
-                Side::Sell => px <= trigger,
-            };
-            if triggered {
-                Ok(Some((try_slip(cost_model, side, px)?, qty)))
-            } else {
-                Ok(None)
-            }
-        }
-        OrderType::StopLimit { trigger, limit } => {
-            let triggered = match side {
-                Side::Buy => px >= trigger,
-                Side::Sell => px <= trigger,
-            };
-            let marketable = match side {
-                Side::Buy => px <= limit,
-                Side::Sell => px >= limit,
-            };
-            Ok((triggered && marketable).then_some((px, qty)))
-        }
-        OrderType::Market => Ok(Some((try_slip(cost_model, side, px)?, qty))),
-    }
-}
-
-fn immediate_fill_for_tif(
-    order_type: OrderType,
-    side: Side,
-    qty: Qty,
-    tif: TimeInForce,
-    event: &mut MarketEvent,
-    cost_model: &CostModel,
-) -> Result<Option<(Price, Qty)>, EngineError> {
-    match (order_type, event) {
-        (OrderType::Limit { price: limit }, MarketEvent::Bar(bar)) => {
-            let marketable = match side {
-                Side::Buy => bar.close <= limit,
-                Side::Sell => bar.close >= limit,
-            };
-            Ok(marketable.then_some((bar.close, qty)))
-        }
-        (OrderType::Limit { price: limit }, MarketEvent::Tick(tick)) => {
-            let px = match side {
-                Side::Buy => tick.ask.unwrap_or(tick.last),
-                Side::Sell => tick.bid.unwrap_or(tick.last),
-            };
-            let marketable = match side {
-                Side::Buy => px <= limit,
-                Side::Sell => px >= limit,
-            };
-            Ok(marketable.then_some((px, qty)))
-        }
-        (OrderType::Limit { price: limit }, MarketEvent::BookSnapshot(book)) => {
-            Ok(match_book_depth(book, side, Some(limit), qty, tif))
-        }
-        (OrderType::Stop { trigger }, MarketEvent::Bar(bar)) => {
-            let triggered = match side {
-                Side::Buy => bar.close >= trigger,
-                Side::Sell => bar.close <= trigger,
-            };
-            if triggered {
-                Ok(Some((try_slip(cost_model, side, bar.close)?, qty)))
-            } else {
-                Ok(None)
-            }
-        }
-        (OrderType::Stop { trigger }, MarketEvent::Tick(tick)) => {
-            let triggered = match side {
-                Side::Buy => tick.last >= trigger,
-                Side::Sell => tick.last <= trigger,
-            };
-            if triggered {
-                Ok(Some((try_slip(cost_model, side, tick.last)?, qty)))
-            } else {
-                Ok(None)
-            }
-        }
-        (OrderType::Stop { trigger }, MarketEvent::BookSnapshot(book)) => {
-            let triggered = match side {
-                Side::Buy => book.best_ask().is_some_and(|a| a >= trigger),
-                Side::Sell => book.best_bid().is_some_and(|b| b <= trigger),
-            };
-            if !triggered {
-                return Ok(None);
-            }
-            if let Some((base_px, fill_qty)) = match_book_depth(book, side, None, qty, tif) {
-                Ok(Some((try_slip(cost_model, side, base_px)?, fill_qty)))
-            } else {
-                Ok(None)
-            }
-        }
-        (OrderType::StopLimit { trigger, limit }, MarketEvent::Bar(bar)) => {
-            let triggered = match side {
-                Side::Buy => bar.close >= trigger,
-                Side::Sell => bar.close <= trigger,
-            };
-            let marketable = match side {
-                Side::Buy => bar.close <= limit,
-                Side::Sell => bar.close >= limit,
-            };
-            Ok((triggered && marketable).then_some((bar.close, qty)))
-        }
-        (OrderType::StopLimit { trigger, limit }, MarketEvent::Tick(tick)) => {
-            let triggered = match side {
-                Side::Buy => tick.last >= trigger,
-                Side::Sell => tick.last <= trigger,
-            };
-            if !triggered {
-                return Ok(None);
-            }
-            let px = match side {
-                Side::Buy => tick.ask.unwrap_or(tick.last),
-                Side::Sell => tick.bid.unwrap_or(tick.last),
-            };
-            let marketable = match side {
-                Side::Buy => px <= limit,
-                Side::Sell => px >= limit,
-            };
-            Ok(marketable.then_some((px, qty)))
-        }
-        (OrderType::StopLimit { trigger, limit }, MarketEvent::BookSnapshot(book)) => {
-            let triggered = match side {
-                Side::Buy => book.best_ask().is_some_and(|a| a >= trigger),
-                Side::Sell => book.best_bid().is_some_and(|b| b <= trigger),
-            };
-            if !triggered {
-                return Ok(None);
-            }
-            Ok(match_book_depth(book, side, Some(limit), qty, tif))
-        }
-        (OrderType::Market, _) => Ok(None),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn check_resting_weight(
-    resting: &BTreeMap<String, RestingOrder>,
-    exclude_cid: Option<&str>,
-    instrument: &InstrumentId,
-    side: Side,
-    order_qty: Qty,
-    eval_px: Price,
-    multiplier: Decimal,
+fn trade_stats(
+    fills: &[Fill],
+    payments: &[DividendPayment],
     currency: Currency,
-    ledger: &PortfolioLedger,
-    marks: &BTreeMap<InstrumentId, Price>,
-    limits: &RiskLimits,
-) -> Result<(), RiskRejectReason> {
-    let mut pending_buy = Decimal::ZERO;
-    let mut pending_sell = Decimal::ZERO;
-    for (cid, ord) in resting {
-        if Some(cid.as_str()) == exclude_cid || ord.instrument != *instrument {
-            continue;
+) -> Result<TradeStats, EngineError> {
+    let mut stats = TradeStats::default();
+    let results = closed_results(fills, payments, currency)?;
+    for (fill, realized) in fills.iter().zip(results) {
+        stats.total_fees = stats
+            .total_fees
+            .checked_add(fill.fee.amount)
+            .ok_or(EngineError::Overflow("total fees"))?;
+        if let Some(realized) = realized {
+            stats.trades += 1;
+            if realized > Decimal::ZERO {
+                stats.winning_trades += 1;
+                stats.gross_profit += realized;
+            } else {
+                stats.gross_loss -= realized;
+            }
         }
-        match ord.side {
-            Side::Buy => pending_buy += ord.qty.as_decimal(),
-            Side::Sell => pending_sell += ord.qty.as_decimal(),
+    }
+    Ok(stats)
+}
+
+/// The bars of `events` by the time their open counts. A bar does not open before the event of its
+/// own instrument that precedes it, so one instrument alone is replayed bar by bar.
+fn bar_opens(events: &[MarketEvent]) -> Vec<(i64, &Bar)> {
+    let mut sorted: Vec<_> = events.iter().collect();
+    sorted.sort_by_key(|event| event.ts_ns());
+    let mut before: BTreeMap<&InstrumentId, i64> = BTreeMap::new();
+    let mut opens = Vec::new();
+    for event in sorted {
+        let before = before.insert(event.instrument(), event.ts_ns());
+        if let MarketEvent::Bar(bar) = event {
+            let from = before.map_or(bar.open_ts_ns, |ts_ns| ts_ns.max(bar.open_ts_ns));
+            if from < bar.close_ts_ns {
+                opens.push((from, bar));
+            }
         }
     }
-    if pending_buy.is_zero() && pending_sell.is_zero() {
-        return Ok(());
-    }
-    let cur_qty = ledger
-        .position(instrument)
-        .map_or(Decimal::ZERO, |p| p.net_qty());
-    let current_notional = cur_qty
-        .abs()
-        .checked_mul(eval_px.as_decimal())
-        .and_then(|v| v.checked_mul(multiplier))
-        .ok_or_else(|| RiskRejectReason::InvalidOrder("current notional overflow".into()))?;
-    let projected_qty = match side {
-        Side::Buy => cur_qty + pending_buy + order_qty.as_decimal(),
-        Side::Sell => cur_qty - pending_sell - order_qty.as_decimal(),
-    };
-    let projected_notional = projected_qty
-        .abs()
-        .checked_mul(eval_px.as_decimal())
-        .and_then(|v| v.checked_mul(multiplier))
-        .ok_or_else(|| RiskRejectReason::InvalidOrder("projected notional overflow".into()))?;
-    if projected_notional <= current_notional {
-        return Ok(());
-    }
-    let equity = if marks.contains_key(instrument) {
-        ledger.equity(currency, marks)
-    } else {
-        let mut with_ref = marks.clone();
-        with_ref.insert(instrument.clone(), eval_px);
-        ledger.equity(currency, &with_ref)
-    }
-    .map_err(|e| RiskRejectReason::InvalidOrder(e.to_string()))?;
-    if equity <= Decimal::ZERO {
-        return Err(RiskRejectReason::PositionWeightExceeded {
-            projected_weight_pct: dec!(100),
-            limit_pct: limits.max_position_weight_pct,
-        });
-    }
-    let projected_weight_pct = projected_notional
-        .checked_mul(dec!(100))
-        .and_then(|v| v.checked_div(equity))
-        .ok_or_else(|| RiskRejectReason::InvalidOrder("weight calculation overflow".into()))?;
-    if projected_weight_pct > limits.max_position_weight_pct {
-        return Err(RiskRejectReason::PositionWeightExceeded {
-            projected_weight_pct,
-            limit_pct: limits.max_position_weight_pct,
-        });
-    }
-    Ok(())
-}
-
-fn eval_price_for_order(order_type: OrderType, ref_px: Option<Price>) -> Option<Price> {
-    match order_type {
-        OrderType::Market => ref_px,
-        OrderType::Limit { price } => Some(price),
-        OrderType::Stop { trigger } => Some(trigger),
-        OrderType::StopLimit { limit, .. } => Some(limit),
-    }
-}
-
-fn would_open_short(ledger: &PortfolioLedger, inst: &InstrumentId, side: Side, qty: Qty) -> bool {
-    if side != Side::Sell {
-        return false;
-    }
-    let cur = ledger.position(inst).map_or(Decimal::ZERO, |p| p.net_qty());
-    cur - qty.as_decimal() < Decimal::ZERO
-}
-
-fn is_closing_fill(ledger: &PortfolioLedger, inst: &InstrumentId, side: Side) -> bool {
-    let cur = ledger.position(inst).map_or(Decimal::ZERO, |p| p.net_qty());
-    (cur > Decimal::ZERO && side == Side::Sell) || (cur < Decimal::ZERO && side == Side::Buy)
+    opens.sort_by_key(|(from, _)| *from);
+    opens
 }
 
 /// Run a deterministic event-driven historical replay over `events`.
+///
+/// Orders fill at a bar's open, so bars open and close in the order of time: one that opens with
+/// others is matched before any of them closes, and bars that close together all do so before the
+/// strategy sees the first. Among bars with the same times the strategy sees them, and its orders
+/// are placed, in the order of `events`. [`FillTiming::SameClose`] takes one bar after the other.
+///
+/// Orders are accepted, checked, matched and booked by [`SimBroker`], and each event goes through
+/// [`step`], as in paper trading.
 pub fn run_replay(
     strategy: &mut dyn Strategy,
     events: &[MarketEvent],
     cfg: &ReplayConfig,
 ) -> Result<ReplayResult, EngineError> {
-    cfg.risk_limits.validate()?;
     let currency: Currency = cfg.initial_cash.currency;
-    let multiplier = Decimal::ONE;
+    let mut ledger = PortfolioLedger::new();
+    ledger.deposit(cfg.initial_cash)?;
+    let mut broker = SimBroker::new(
+        ledger,
+        cfg.risk_limits,
+        OrderTerms::Fixed {
+            currency,
+            cost_model: cfg.cost_model.clone(),
+        },
+        cfg.fill_timing,
+        cfg.allow_short,
+    )?
+    .with_dividends(cfg.dividends.payable());
 
     let clock = SimulatedClock::new(events.iter().map(MarketEvent::ts_ns).min().unwrap_or(0));
     let mut queue = ReplayQueue::new();
     for event in events {
         queue.try_push(event.ts_ns(), BusEvent::Market(event.clone()))?;
     }
-
-    let mut ledger = PortfolioLedger::new();
-    ledger.deposit(cfg.initial_cash)?;
-    let mut risk_gate = RiskGate::new(cfg.risk_limits);
-    let mut last_prices: BTreeMap<InstrumentId, Price> = BTreeMap::new();
-    let mut resting: BTreeMap<String, RestingOrder> = BTreeMap::new();
-    let mut equity_curve: Vec<(i64, Decimal)> = Vec::with_capacity(events.len());
-    let mut total_fees = Decimal::ZERO;
-    let mut trades = 0usize;
-    let mut winning_trades = 0usize;
-    let mut gross_profit = Decimal::ZERO;
-    let mut gross_loss = Decimal::ZERO;
-    let mut venue_seq = 0u64;
-    let mut exec_seq = 0u64;
-    let mut current_utc_day: Option<i64> = None;
-
-    let mut next_venue_id = || {
-        venue_seq = venue_seq.saturating_add(1);
-        format!("sim-{venue_seq}")
+    let opens = match cfg.fill_timing {
+        FillTiming::NextOpen => bar_opens(events),
+        FillTiming::SameClose => Vec::new(),
     };
-
+    let mut opens = &opens[..];
+    let mut equity_curve: Vec<(i64, Decimal)> = Vec::with_capacity(events.len());
+    let mut seq = 0;
     while let Some(env) = queue.pop_next(&clock) {
-        match env.payload {
-            BusEvent::Execution(exec) => {
-                let exec_env =
-                    EventEnvelope::new(env.seq, env.ts_ns, EventPriority::Execution, exec);
-                let ctx = StrategyContext::new(&clock, &ledger, &last_prices);
-                strategy.on_execution(&exec_env, &ctx);
-            }
-            BusEvent::KillSwitch { .. } => {
-                risk_gate.set_kill_switch(true);
-            }
-            BusEvent::Order(_) => {}
-            BusEvent::Market(market_event) => {
-                let day = utc_day_index(env.ts_ns);
-                if let Some(prev_day) = current_utc_day {
-                    if day > prev_day {
-                        ledger.reset_daily_pnl();
-                        current_utc_day = Some(day);
-                    }
-                } else {
-                    current_utc_day = Some(day);
-                }
-
-                let inst = market_event.instrument().clone();
-                if let Some(mark) = event_mark_price(&market_event) {
-                    last_prices.insert(inst.clone(), mark);
-                }
-
-                // 1. Evaluate resting limit/stop orders for this instrument.
-                let mut filled_ids = Vec::new();
-                let mut resting_events = Vec::new();
-                for (cid, order) in &mut resting {
-                    if order.instrument != inst {
-                        continue;
-                    }
-                    if let Some(fill_px) =
-                        check_resting_trigger(order, &market_event, &cfg.cost_model)?
-                    {
-                        if !cfg.allow_short
-                            && would_open_short(&ledger, &inst, order.side, order.qty)
-                        {
-                            filled_ids.push(cid.clone());
-                            resting_events.push(ExecutionEvent::Rejected {
-                                client_order_id: cid.clone(),
-                                reason: "short selling disabled".into(),
-                            });
-                            continue;
-                        }
-                        let closing = is_closing_fill(&ledger, &inst, order.side);
-                        let fee = cfg
-                            .cost_model
-                            .compute_fees(order.side, fill_px, order.qty, multiplier, currency);
-                        let fill = Fill {
-                            client_order_id: order.client_order_id.clone(),
-                            venue_order_id: order.venue_order_id.clone(),
-                            instrument: inst.clone(),
-                            side: order.side,
-                            fill_price: fill_px,
-                            fill_qty: order.qty,
-                            fee,
-                            ts_ns: env.ts_ns,
-                        };
-                        let realized = ledger.apply_fill(&fill, currency, multiplier)?;
-                        total_fees = total_fees
-                            .checked_add(fee.amount)
-                            .ok_or(EngineError::Overflow("total fees"))?;
-                        if closing {
-                            trades += 1;
-                            if realized > Decimal::ZERO {
-                                winning_trades += 1;
-                                gross_profit += realized;
-                            } else if realized < Decimal::ZERO {
-                                gross_loss += realized.abs();
-                            }
-                        }
-                        filled_ids.push(cid.clone());
-                        resting_events.push(ExecutionEvent::Filled(fill));
-                    }
-                }
-                for cid in filled_ids {
-                    resting.remove(&cid);
-                }
-                for exec in resting_events {
-                    exec_seq = exec_seq.saturating_add(1);
-                    let exec_env = EventEnvelope::new(
-                        MonotonicSeq(exec_seq),
-                        env.ts_ns,
-                        EventPriority::Execution,
-                        exec,
-                    );
-                    let ctx = StrategyContext::new(&clock, &ledger, &last_prices);
-                    strategy.on_execution(&exec_env, &ctx);
-                }
-
-                // 2. Invoke strategy with identical write-once callback.
-                let market_env = EventEnvelope::new(
-                    env.seq,
-                    env.ts_ns,
-                    EventPriority::Market,
-                    market_event.clone(),
-                );
-                let intents = {
-                    let ctx = StrategyContext::new(&clock, &ledger, &last_prices);
-                    strategy.on_event(&market_env, &ctx)
-                };
-
-                // 3. Route emitted intents through RiskGate + matching + CostModel + Ledger.
-                let mut immediate_execs = Vec::new();
-                let mut working_event = market_event.clone();
-                for intent in intents {
-                    match intent {
-                        OrderIntent::Cancel {
-                            client_order_id, ..
-                        } => {
-                            if resting.remove(&client_order_id).is_some() {
-                                immediate_execs.push(ExecutionEvent::Cancelled { client_order_id });
-                            } else {
-                                immediate_execs.push(ExecutionEvent::Rejected {
-                                    client_order_id,
-                                    reason: "order not found".into(),
-                                });
-                            }
-                        }
-                        OrderIntent::Amend {
-                            client_order_id,
-                            instrument: ref amend_inst,
-                            new_qty,
-                            new_limit,
-                        } => {
-                            let ref_px = last_prices.get(amend_inst).copied();
-                            let Some(existing_snapshot) = resting
-                                .get(&client_order_id)
-                                .map(|o| (o.side, o.qty, o.order_type))
-                            else {
-                                immediate_execs.push(ExecutionEvent::Rejected {
-                                    client_order_id,
-                                    reason: "order not found".into(),
-                                });
-                                continue;
-                            };
-                            let (existing_side, existing_qty, existing_ot) = existing_snapshot;
-                            let amend_intent = OrderIntent::Amend {
-                                client_order_id: client_order_id.clone(),
-                                instrument: amend_inst.clone(),
-                                new_qty,
-                                new_limit,
-                            };
-                            if let Err(reason) = risk_gate.check_amend(
-                                &amend_intent,
-                                existing_side,
-                                existing_qty,
-                                existing_ot,
-                                ref_px,
-                                multiplier,
-                                currency,
-                                &ledger,
-                                &last_prices,
-                                env.ts_ns,
-                            ) {
-                                immediate_execs.push(ExecutionEvent::Rejected {
-                                    client_order_id,
-                                    reason: reason.to_string(),
-                                });
-                                continue;
-                            }
-                            let eff_qty = new_qty.unwrap_or(existing_qty);
-                            let eff_ot = crate::risk_gate::effective_amend_order_type(
-                                existing_ot,
-                                new_limit,
-                            );
-                            if let Some(eval_px) = eval_price_for_order(eff_ot, ref_px)
-                                && let Err(reason) = check_resting_weight(
-                                    &resting,
-                                    Some(&client_order_id),
-                                    amend_inst,
-                                    existing_side,
-                                    eff_qty,
-                                    eval_px,
-                                    multiplier,
-                                    currency,
-                                    &ledger,
-                                    &last_prices,
-                                    &cfg.risk_limits,
-                                )
-                            {
-                                immediate_execs.push(ExecutionEvent::Rejected {
-                                    client_order_id,
-                                    reason: reason.to_string(),
-                                });
-                                continue;
-                            }
-                            if let Some(existing) = resting.get_mut(&client_order_id) {
-                                existing.qty = eff_qty;
-                                existing.order_type = eff_ot;
-                                immediate_execs.push(ExecutionEvent::Accepted {
-                                    client_order_id,
-                                    venue_order_id: existing.venue_order_id.clone(),
-                                });
-                            }
-                        }
-                        OrderIntent::Submit {
-                            client_order_id,
-                            instrument,
-                            side,
-                            qty,
-                            order_type,
-                            tif,
-                        } => {
-                            let ref_px = last_prices.get(&instrument).copied();
-                            let submit = OrderIntent::Submit {
-                                client_order_id: client_order_id.clone(),
-                                instrument: instrument.clone(),
-                                side,
-                                qty,
-                                order_type,
-                                tif,
-                            };
-                            if let Err(reason) = risk_gate.check_order(
-                                &submit,
-                                ref_px,
-                                multiplier,
-                                currency,
-                                &ledger,
-                                &last_prices,
-                                env.ts_ns,
-                            ) {
-                                immediate_execs.push(ExecutionEvent::Rejected {
-                                    client_order_id,
-                                    reason: reason.to_string(),
-                                });
-                                continue;
-                            }
-                            if let Some(eval_px) = eval_price_for_order(order_type, ref_px)
-                                && let Err(reason) = check_resting_weight(
-                                    &resting,
-                                    None,
-                                    &instrument,
-                                    side,
-                                    qty,
-                                    eval_px,
-                                    multiplier,
-                                    currency,
-                                    &ledger,
-                                    &last_prices,
-                                    &cfg.risk_limits,
-                                )
-                            {
-                                immediate_execs.push(ExecutionEvent::Rejected {
-                                    client_order_id,
-                                    reason: reason.to_string(),
-                                });
-                                continue;
-                            }
-                            if !cfg.allow_short && would_open_short(&ledger, &instrument, side, qty)
-                            {
-                                immediate_execs.push(ExecutionEvent::Rejected {
-                                    client_order_id,
-                                    reason: "short selling disabled".into(),
-                                });
-                                continue;
-                            }
-
-                            let venue_order_id = next_venue_id();
-                            match order_type {
-                                OrderType::Market => {
-                                    let matched = if instrument == inst
-                                        && let MarketEvent::BookSnapshot(book) = &mut working_event
-                                    {
-                                        match preview_book_depth(book, side, None, qty, tif) {
-                                            Some(preview) => {
-                                                let exec_px = try_slip(
-                                                    &cfg.cost_model,
-                                                    side,
-                                                    preview.fill_price,
-                                                )?;
-                                                let exec_notional = preview
-                                                    .fill_qty
-                                                    .as_decimal()
-                                                    .checked_mul(exec_px.as_decimal())
-                                                    .and_then(|v| v.checked_mul(multiplier))
-                                                    .ok_or(EngineError::Overflow(
-                                                        "executable book notional",
-                                                    ))?;
-                                                if exec_notional
-                                                    > cfg.risk_limits.max_order_notional
-                                                {
-                                                    immediate_execs.push(
-                                                        ExecutionEvent::Rejected {
-                                                            client_order_id,
-                                                            reason: RiskRejectReason::OrderNotionalExceeded {
-                                                                notional: exec_notional,
-                                                                limit: cfg.risk_limits.max_order_notional,
-                                                            }
-                                                            .to_string(),
-                                                        },
-                                                    );
-                                                    continue;
-                                                }
-                                                commit_book_depth(book, side, preview.consumed);
-                                                Some((exec_px, preview.fill_qty))
-                                            }
-                                            None => None,
-                                        }
-                                    } else {
-                                        let base_px = ref_px.ok_or_else(|| {
-                                            EngineError::MissingReferencePrice(instrument.clone())
-                                        })?;
-                                        Some((try_slip(&cfg.cost_model, side, base_px)?, qty))
-                                    };
-                                    if let Some((fill_px, fill_qty)) = matched {
-                                        let closing = is_closing_fill(&ledger, &instrument, side);
-                                        let fee = cfg.cost_model.compute_fees(
-                                            side, fill_px, fill_qty, multiplier, currency,
-                                        );
-                                        let fill = Fill {
-                                            client_order_id: client_order_id.clone(),
-                                            venue_order_id,
-                                            instrument,
-                                            side,
-                                            fill_price: fill_px,
-                                            fill_qty,
-                                            fee,
-                                            ts_ns: env.ts_ns,
-                                        };
-                                        let realized =
-                                            ledger.apply_fill(&fill, currency, multiplier)?;
-                                        total_fees = total_fees
-                                            .checked_add(fee.amount)
-                                            .ok_or(EngineError::Overflow("total fees"))?;
-                                        if closing {
-                                            trades += 1;
-                                            if realized > Decimal::ZERO {
-                                                winning_trades += 1;
-                                                gross_profit += realized;
-                                            } else if realized < Decimal::ZERO {
-                                                gross_loss += realized.abs();
-                                            }
-                                        }
-                                        immediate_execs.push(ExecutionEvent::Filled(fill));
-                                        if fill_qty.as_decimal() < qty.as_decimal() {
-                                            immediate_execs.push(ExecutionEvent::Cancelled {
-                                                client_order_id,
-                                            });
-                                        }
-                                    } else {
-                                        immediate_execs
-                                            .push(ExecutionEvent::Cancelled { client_order_id });
-                                    }
-                                }
-                                OrderType::Limit { .. }
-                                | OrderType::Stop { .. }
-                                | OrderType::StopLimit { .. } => {
-                                    if matches!(tif, TimeInForce::Ioc | TimeInForce::Fok) {
-                                        let matched = if instrument == inst {
-                                            immediate_fill_for_tif(
-                                                order_type,
-                                                side,
-                                                qty,
-                                                tif,
-                                                &mut working_event,
-                                                &cfg.cost_model,
-                                            )?
-                                        } else {
-                                            immediate_fill_at_price(
-                                                order_type,
-                                                side,
-                                                qty,
-                                                ref_px,
-                                                &cfg.cost_model,
-                                            )?
-                                        };
-                                        if let Some((fill_px, fill_qty)) = matched {
-                                            let closing =
-                                                is_closing_fill(&ledger, &instrument, side);
-                                            let fee = cfg.cost_model.compute_fees(
-                                                side, fill_px, fill_qty, multiplier, currency,
-                                            );
-                                            let fill = Fill {
-                                                client_order_id: client_order_id.clone(),
-                                                venue_order_id,
-                                                instrument,
-                                                side,
-                                                fill_price: fill_px,
-                                                fill_qty,
-                                                fee,
-                                                ts_ns: env.ts_ns,
-                                            };
-                                            let realized =
-                                                ledger.apply_fill(&fill, currency, multiplier)?;
-                                            total_fees = total_fees
-                                                .checked_add(fee.amount)
-                                                .ok_or(EngineError::Overflow("total fees"))?;
-                                            if closing {
-                                                trades += 1;
-                                                if realized > Decimal::ZERO {
-                                                    winning_trades += 1;
-                                                    gross_profit += realized;
-                                                } else if realized < Decimal::ZERO {
-                                                    gross_loss += realized.abs();
-                                                }
-                                            }
-                                            immediate_execs.push(ExecutionEvent::Filled(fill));
-                                            if fill_qty.as_decimal() < qty.as_decimal() {
-                                                immediate_execs.push(ExecutionEvent::Cancelled {
-                                                    client_order_id,
-                                                });
-                                            }
-                                        } else {
-                                            immediate_execs.push(ExecutionEvent::Cancelled {
-                                                client_order_id,
-                                            });
-                                        }
-                                    } else {
-                                        let order = RestingOrder {
-                                            client_order_id: client_order_id.clone(),
-                                            venue_order_id: venue_order_id.clone(),
-                                            instrument,
-                                            side,
-                                            qty,
-                                            order_type,
-                                            _tif: tif,
-                                        };
-                                        resting.insert(client_order_id.clone(), order);
-                                        immediate_execs.push(ExecutionEvent::Accepted {
-                                            client_order_id,
-                                            venue_order_id,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                for exec in immediate_execs {
-                    exec_seq = exec_seq.saturating_add(1);
-                    let exec_env = EventEnvelope::new(
-                        MonotonicSeq(exec_seq),
-                        env.ts_ns,
-                        EventPriority::Execution,
-                        exec,
-                    );
-                    let ctx = StrategyContext::new(&clock, &ledger, &last_prices);
-                    strategy.on_execution(&exec_env, &ctx);
-                }
-
-                // 4. Mark portfolio equity after settling this market event.
-                let equity = ledger.equity(currency, &last_prices)?;
-                equity_curve.push((env.ts_ns, equity));
-            }
+        let BusEvent::Market(event) = env.payload else {
+            continue;
+        };
+        while let Some(&(now, _)) = opens.first()
+            && now < env.ts_ns
+        {
+            let (together, later) = opens.split_at(opens.partition_point(|(from, _)| *from <= now));
+            broker.begin_bars(together.iter().map(|(_, bar)| *bar))?;
+            opens = later;
         }
+        step(strategy, &mut broker, &event, &clock, &mut seq)?;
+        let equity = broker.ledger.equity(currency, &broker.last_prices)?;
+        equity_curve.push((env.ts_ns, equity));
     }
+
+    let open_orders = broker.open_orders();
+    let reject_reasons = broker.rejections().clone();
+    let dividend_payments = broker.dividend_payments().to_vec();
+    let total_dividends = dividends::total(&dividend_payments)?;
+    let fills = broker.ledger.fills;
+    let TradeStats {
+        trades,
+        winning_trades,
+        gross_profit,
+        gross_loss,
+        total_fees,
+    } = trade_stats(&fills, &dividend_payments, currency)?;
 
     let final_equity = equity_curve
         .last()
@@ -1116,8 +256,13 @@ pub fn run_replay(
         win_rate,
         profit_factor,
         total_fees,
-        fills: ledger.fills,
+        fills,
         equity_curve,
+        open_orders,
+        rejected_orders: reject_reasons.values().sum(),
+        reject_reasons,
+        dividend_payments,
+        total_dividends,
     })
 }
 
@@ -1243,8 +388,12 @@ fn compute_return_ratios(returns: &[f64]) -> (Option<f64>, Option<f64>, Option<f
 mod tests {
     use super::*;
     use crate::strategies::SmaCrossStrategy;
+    use crate::strategy::StrategyContext;
     use rust_decimal_macros::dec;
-    use stockwise_types::Bar;
+    use stockwise_bus::EventEnvelope;
+    use stockwise_types::{
+        Bar, ExecutionEvent, InstrumentId, OrderIntent, OrderType, Price, Qty, Side, TimeInForce,
+    };
 
     fn make_bar(
         inst: &InstrumentId,
@@ -1312,6 +461,8 @@ mod tests {
                 kill_switch_armed: false,
             },
             allow_short,
+            fill_timing: FillTiming::default(),
+            dividends: Default::default(),
         }
     }
 
@@ -1347,6 +498,7 @@ mod tests {
         let events = vec![
             make_bar(&inst, 1_000, 100, 101, 99, 100),
             make_bar(&inst, 2_000, 110, 111, 109, 110),
+            make_bar(&inst, 3_000, 120, 121, 119, 120),
         ];
         let sell_intent = OrderIntent::Submit {
             client_order_id: "s1".into(),
@@ -1379,7 +531,7 @@ mod tests {
         assert!(r_blocked.fills.is_empty());
         assert_eq!(s_blocked.exec_count, 1);
 
-        // allow_short = true fills short @ 100 * (1 - 0.001) = 99.90 and covers @ 110 * 1.001 = 110.11
+        // allow_short = true fills short @ 110 * (1 - 0.001) = 109.89 and covers @ 120 * 1.001 = 120.12
         let mut short_cfg = no_short_cfg;
         short_cfg.allow_short = true;
         let mut s_short = ScriptedStrategy {
@@ -1390,8 +542,8 @@ mod tests {
         };
         let r_short = run_replay(&mut s_short, &events, &short_cfg).unwrap();
         assert_eq!(r_short.fills.len(), 2);
-        assert_eq!(r_short.fills[0].fill_price.as_decimal(), dec!(99.90));
-        assert_eq!(r_short.fills[1].fill_price.as_decimal(), dec!(110.11));
+        assert_eq!(r_short.fills[0].fill_price.as_decimal(), dec!(109.89));
+        assert_eq!(r_short.fills[1].fill_price.as_decimal(), dec!(120.12));
         assert!(r_short.total_fees > Decimal::ZERO);
         assert_eq!(r_short.trades, 1);
         assert_eq!(r_short.winning_trades, 0);
@@ -1498,9 +650,11 @@ mod tests {
         let day1 = 11 * 86_400 * 1_000_000_000_i64;
         let events = vec![
             make_bar(&inst, day0 + 1_000, 100, 101, 99, 100),
-            make_bar(&inst, day0 + 2_000, 80, 81, 79, 80), // sell loss = -200 breaches max_daily_loss=100
-            make_bar(&inst, day0 + 3_000, 80, 81, 79, 80), // same UTC day -> blocked
+            make_bar(&inst, day0 + 2_000, 100, 101, 99, 100), // bought at the open
+            // Sold at the open: loss = -200 breaches max_daily_loss=100. Same UTC day -> blocked.
+            make_bar(&inst, day0 + 3_000, 80, 81, 79, 80),
             make_bar(&inst, day1 + 1_000, 80, 81, 79, 80), // next UTC day -> allowed
+            make_bar(&inst, day1 + 2_000, 80, 81, 79, 80),
         ];
         let mut cfg = base_cfg(false);
         cfg.cost_model = CostModel::none();
@@ -1690,6 +844,7 @@ mod tests {
         let huge_events = vec![
             make_bar(&inst, 1_000, 100, 101, 99, 100),
             make_bar(&inst, 2_000, 200, 201, 199, 200),
+            make_bar(&inst, 3_000, 300, 301, 299, 300),
         ];
         let mut huge_strat = ScriptedStrategy {
             name: "huge-dec".into(),
@@ -1832,6 +987,7 @@ mod tests {
         let mut cfg = base_cfg(false);
         cfg.cost_model = CostModel::none();
         cfg.risk_limits.max_order_notional = dec!(50000);
+        cfg.fill_timing = FillTiming::SameClose;
 
         // During AAPL's bar @ 100 (idx 1):
         // - IOC Buy MSFT @ 150 must NOT fill against AAPL's 100 bar (MSFT's last price is 500).

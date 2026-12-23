@@ -1,0 +1,561 @@
+//! Downloading bar history into the vault and loading it, shared by the commands and the MCP
+//! server. Callers word the messages themselves through a [`Reporter`].
+
+use crate::{MarketFeed, VenueError};
+use anyhow::Result;
+use chrono::{DateTime, Datelike, NaiveDate, Weekday};
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use std::collections::BTreeMap;
+use stockwise_types::{Bar, Dividend, InstrumentId};
+use stockwise_vault::{SegmentKind, Vault, series_key};
+
+/// Something worth telling the person while history is downloaded.
+pub enum Note<'a> {
+    Downloading {
+        id: &'a InstrumentId,
+        resolution: &'static str,
+        from_ns: i64,
+    },
+    /// The venue's prices changed, so the series is downloaded again.
+    Rewritten { id: &'a InstrumentId },
+    /// The venue no longer offers the oldest saved bars; they were removed.
+    Truncated { id: &'a InstrumentId, first_ns: i64 },
+    /// The download ended, well or not.
+    Finished,
+    /// The refresh failed and the saved bars are used.
+    Stale {
+        id: &'a InstrumentId,
+        last_ns: i64,
+        error: &'a anyhow::Error,
+    },
+}
+
+/// Where a caller's messages come from.
+pub trait Reporter: Sync {
+    fn note(&self, note: Note<'_>);
+    /// Text to add to a failed request's message.
+    fn hint(&self, _id: &InstrumentId, _error: &VenueError) -> String {
+        String::new()
+    }
+}
+
+pub const DAY_NS: i64 = 86_400 * 1_000_000_000;
+const HOUR_NS: i64 = 3_600 * 1_000_000_000;
+
+/// What [`sync`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Synced {
+    /// Bars the vault did not have before.
+    pub new_bars: usize,
+    /// The venue's prices no longer matched the saved ones, so the series was replaced.
+    pub redownloaded: bool,
+}
+
+/// The vault series for `1m` or `1d`.
+pub fn bar_kind(resolution: &str) -> Result<SegmentKind, String> {
+    match resolution.trim().to_ascii_lowercase().as_str() {
+        "1m" => Ok(SegmentKind::Bars1m),
+        "1d" | "d" => Ok(SegmentKind::Bars1d),
+        other => Err(format!(
+            "unsupported vault bar resolution `{other}`: expected `1m` or `1d`"
+        )),
+    }
+}
+
+/// Two `YYYY-MM-DD` days as inclusive UTC nanoseconds.
+pub fn date_range(
+    from: Option<&str>,
+    to: Option<&str>,
+) -> Result<(Option<i64>, Option<i64>), String> {
+    let parse = |raw: &str| -> Result<i64, String> {
+        let Ok(date) = NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d") else {
+            return Err(format!("invalid date `{raw}` (expected YYYY-MM-DD)"));
+        };
+        date.and_hms_opt(0, 0, 0)
+            .and_then(|t| t.and_utc().timestamp_nanos_opt())
+            .ok_or_else(|| "date out of range".to_string())
+    };
+    let from = from.map(parse).transpose()?;
+    let to = to.map(parse).transpose()?.map(|t| t + DAY_NS - 1);
+    if let (Some(a), Some(b)) = (from, to)
+        && a > b
+    {
+        return Err("`--from` is after `--to`".to_string());
+    }
+    Ok((from, to))
+}
+
+pub fn day_of(ts_ns: i64) -> String {
+    DateTime::from_timestamp_nanos(ts_ns)
+        .date_naive()
+        .to_string()
+}
+
+pub fn now_ns() -> i64 {
+    crate::http::now_ts_ns()
+}
+
+/// The start to use: the one asked for, else what is already saved, else a default.
+pub fn start_of(
+    vault: &Vault,
+    id: &InstrumentId,
+    kind: SegmentKind,
+    from: Option<i64>,
+    end: i64,
+) -> Result<i64> {
+    if let Some(from) = from {
+        return Ok(from);
+    }
+    let saved = vault.read_bars(id, kind, i64::MIN, i64::MAX)?;
+    let covered = vault.coverage(id, kind)?;
+    let first = saved
+        .first()
+        .map(|b| b.open_ts_ns)
+        .into_iter()
+        .chain(covered.first().map(|r| r.0))
+        .min();
+    let lookback = if kind == SegmentKind::Bars1m {
+        7
+    } else {
+        1_826
+    };
+    Ok(first
+        .filter(|f| *f <= end)
+        .unwrap_or(end - lookback * DAY_NS))
+}
+
+/// Parts of `[from, to]` that `covered` (ascending, disjoint) does not include.
+pub fn missing(covered: &[(i64, i64)], from: i64, to: i64) -> Vec<(i64, i64)> {
+    let mut gaps = Vec::new();
+    let mut next = from;
+    for &(a, b) in covered {
+        if b < next || a > to {
+            continue;
+        }
+        if a > next {
+            gaps.push((next, a - 1));
+        }
+        next = b.saturating_add(1);
+    }
+    if next <= to {
+        gaps.push((next, to));
+    }
+    gaps
+}
+
+/// Parts that both `a` and `b` (ascending, disjoint) include.
+fn both(a: &[(i64, i64)], b: &[(i64, i64)]) -> Vec<(i64, i64)> {
+    a.iter()
+        .flat_map(|&(from, to)| b.iter().map(move |r| (r.0.max(from), r.1.min(to))))
+        .filter(|(from, to)| from <= to)
+        .collect()
+}
+
+/// Venues with dividends serve minute bars for about this long.
+const RECENT_MINUTES_NS: i64 = 29 * DAY_NS;
+
+/// Last nanosecond of the stretch to request from `start` on. Daily history fits a year in few
+/// requests, minutes do not. Where only dividends are left to find, one request does for a year.
+fn page_end(feed: &dyn MarketFeed, id: &InstrumentId, kind: SegmentKind, start: i64) -> i64 {
+    let year = start.saturating_add(300 * DAY_NS - 1);
+    if kind != SegmentKind::Bars1m {
+        return year;
+    }
+    let recent = now_ns() - RECENT_MINUTES_NS;
+    // A day of slack: `recent` moves on during a download, and pages must not creep after it.
+    if recent - start > DAY_NS && feed.has_dividends(id) {
+        year.min(recent - 1)
+    } else {
+        start.saturating_add(DAY_NS - 1)
+    }
+}
+
+/// How far a download reaches back into saved bars, to notice rewritten prices.
+fn overlap_ns(kind: SegmentKind) -> i64 {
+    if kind == SegmentKind::Bars1m {
+        HOUR_NS
+    } else {
+        7 * DAY_NS
+    }
+}
+
+/// Whether the venue now gives saved closes multiplied by one ratio, as after a split. Bars
+/// that changed each by their own amount, or only some of them, are corrections. One or two
+/// bars prove little, so there the change must also be larger than a usual correction.
+fn rescaled(saved: &BTreeMap<i64, Decimal>, kind: SegmentKind, fetched: &[Bar]) -> bool {
+    let mut ratios: Vec<Decimal> = fetched
+        .iter()
+        .filter_map(|bar| {
+            let old = saved.get(&series_key(kind, bar.open_ts_ns))?;
+            Some(bar.close.as_decimal() / *old)
+        })
+        .collect();
+    ratios.sort_unstable();
+    let Some(&ratio) = ratios.get(ratios.len() / 2) else {
+        return false;
+    };
+    let least = if ratios.len() < 3 {
+        dec!(0.05)
+    } else {
+        dec!(0.005)
+    };
+    let alike = |r: &&Decimal| (**r - ratio).abs() <= ratio * dec!(0.005);
+    (ratio - Decimal::ONE).abs() > least && ratios.iter().filter(alike).count() * 2 > ratios.len()
+}
+
+/// Whether saved minute bars are in the units of the venue's `daily` bars. Minutes too old to
+/// download again can only be checked this way. A close must be within its day's range, with
+/// some room for the auction; one odd day is a venue correction. Minutes without a daily bar
+/// prove nothing, so when no day can be compared the answer is no.
+fn minutes_fit(minutes: &[&Bar], daily: &[Bar]) -> bool {
+    let mut days: BTreeMap<i64, bool> = BTreeMap::new();
+    for minute in minutes {
+        let next = daily.partition_point(|d| d.open_ts_ns <= minute.open_ts_ns);
+        let Some(day) = next.checked_sub(1).map(|i| &daily[i]) else {
+            continue;
+        };
+        if minute.open_ts_ns - day.open_ts_ns >= DAY_NS {
+            continue;
+        }
+        let close = minute.close.as_decimal();
+        // The last minute of the day decides.
+        days.insert(
+            day.open_ts_ns,
+            close >= day.low.as_decimal() * dec!(0.99)
+                && close <= day.high.as_decimal() * dec!(1.01),
+        );
+    }
+    let differing = days.values().filter(|fits| !**fits).count();
+    minutes.is_empty() || (!days.is_empty() && differing < days.len().min(2))
+}
+
+/// Dividends of `[from, to]`, older than the venue's minute bars, or `None` when the minute bars
+/// saved there are not known to be in the same units.
+async fn old_dividends(
+    feed: &dyn MarketFeed,
+    id: &InstrumentId,
+    saved: &[Bar],
+    (from, to): (i64, i64),
+    report: &dyn Reporter,
+) -> Result<Option<Vec<Dividend>>> {
+    // Reach back, so that a stretch added after saved minutes is compared with them.
+    let reach = from - overlap_ns(SegmentKind::Bars1d);
+    let (daily, mut dividends) =
+        fetch_page(feed, id, SegmentKind::Bars1d, reach, to, report).await?;
+    dividends.retain(|d| d.ex_ns >= from);
+    let minutes: Vec<&Bar> = saved
+        .iter()
+        .filter(|b| (reach..=to).contains(&b.open_ts_ns))
+        .collect();
+    Ok(minutes_fit(&minutes, &daily).then_some(dividends))
+}
+
+async fn fetch_page(
+    feed: &dyn MarketFeed,
+    id: &InstrumentId,
+    kind: SegmentKind,
+    from: i64,
+    to: i64,
+    report: &dyn Reporter,
+) -> Result<(Vec<Bar>, Vec<Dividend>)> {
+    let resolution = if kind == SegmentKind::Bars1m {
+        "1m"
+    } else {
+        "1d"
+    };
+    report.note(Note::Downloading {
+        id,
+        resolution,
+        from_ns: from,
+    });
+    feed.fetch_history_between(id, resolution, from, to)
+        .await
+        .map_err(|e| {
+            let hint = report.hint(id, &e);
+            anyhow::Error::new(e)
+                .context(format!("failed to fetch {resolution} bars for {id}{hint}"))
+        })
+}
+
+/// What of `[from, to]` is now known. A venue can be late with a recent bar, so near
+/// the present only what was actually returned counts.
+fn settled(from: i64, to: i64, bars: &[Bar]) -> (i64, i64) {
+    if to < now_ns() - 7 * DAY_NS {
+        return (from, to);
+    }
+    let last = bars.last().map_or(from - 1, |b| b.open_ts_ns);
+    (from, last.min(to))
+}
+
+/// Weekdays between two daily bars that have no bar: holidays, or closes the venue has not
+/// published. Opens are moved by four hours, because Sydney and Auckland open the evening before
+/// in UTC.
+pub fn days_between(before_ns: i64, after_ns: i64) -> Vec<NaiveDate> {
+    let day = |open_ns: i64| (open_ns + 4 * HOUR_NS).div_euclid(DAY_NS);
+    (day(before_ns) + 1..day(after_ns))
+        .map(|d| DateTime::from_timestamp_nanos(d * DAY_NS).date_naive())
+        .filter(|d| !matches!(d.weekday(), Weekday::Sat | Weekday::Sun))
+        .collect()
+}
+
+/// [`settled`] for the bars themselves. Yahoo can list a day for hours without its close, and
+/// have the next day's by then, so daily bars only count up to the first recent weekday without
+/// one. A holiday is asked for again as well, for a week.
+fn settled_bars(kind: SegmentKind, from: i64, to: i64, bars: &[Bar]) -> (i64, i64) {
+    let settled = settled(from, to, bars);
+    if kind != SegmentKind::Bars1d {
+        return settled;
+    }
+    let recent = DateTime::from_timestamp_nanos(now_ns() - 7 * DAY_NS).date_naive();
+    let mut before = from - DAY_NS;
+    for bar in bars {
+        if days_between(before, bar.open_ts_ns)
+            .iter()
+            .any(|day| *day > recent)
+        {
+            return (from, before.max(from - 1));
+        }
+        before = bar.open_ts_ns;
+    }
+    settled
+}
+
+/// Download what the vault lacks of `[from, to]`, saving page by page so that an
+/// interrupted run carries on where it stopped. Dividends come with the bars; a range saved
+/// without them is asked for again, which also shows whether a split has changed its prices.
+pub async fn sync(
+    feed: &dyn MarketFeed,
+    vault: &Vault,
+    id: &InstrumentId,
+    kind: SegmentKind,
+    from: i64,
+    to: i64,
+    report: &dyn Reporter,
+) -> Result<Synced> {
+    let mut synced = Synced::default();
+    let saved_bars = vault.read_bars(id, kind, i64::MIN, i64::MAX)?;
+    // The newest saved bar may have been saved while still forming, so it proves nothing.
+    let saved: BTreeMap<i64, Decimal> = saved_bars
+        .iter()
+        .take(saved_bars.len().saturating_sub(1))
+        .map(|b| (series_key(kind, b.open_ts_ns), b.close.as_decimal()))
+        .collect();
+    let mut known: std::collections::BTreeSet<i64> = saved_bars
+        .iter()
+        .map(|b| series_key(kind, b.open_ts_ns))
+        .collect();
+    let mut covered = vault.coverage(id, kind)?;
+    let dividends_known = feed.has_dividends(id);
+    if dividends_known {
+        covered = both(&covered, &vault.dividend_coverage(id, kind)?);
+    }
+    for (gap_from, gap_to) in missing(&covered, from, to) {
+        // Reach into saved bars on either side so the prices can be compared.
+        let pad = overlap_ns(kind);
+        let mut start = if saved_bars.first().is_some_and(|b| b.open_ts_ns < gap_from) {
+            gap_from - pad
+        } else {
+            gap_from
+        };
+        let end = if saved_bars.last().is_some_and(|b| b.open_ts_ns > gap_to) {
+            gap_to.saturating_add(pad)
+        } else {
+            gap_to
+        };
+        while start <= end {
+            let stop = page_end(feed, id, kind, start).min(end);
+            if kind == SegmentKind::Bars1m && dividends_known && stop < now_ns() - RECENT_MINUTES_NS
+            {
+                let page = (start, stop);
+                if let Some(paid) = old_dividends(feed, id, &saved_bars, page, report).await? {
+                    vault.replace_dividends(id, kind, page, &paid, page)?;
+                }
+                vault.add_coverage(id, kind, start, stop)?;
+                start = stop + 1;
+                continue;
+            }
+            let (bars, dividends) = fetch_page(feed, id, kind, start, stop, report).await?;
+            if rescaled(&saved, kind, &bars) {
+                let first = saved_bars.first().map_or(from, |b| b.open_ts_ns);
+                return redownload(feed, vault, id, kind, first.min(from), report).await;
+            }
+            vault.write_bars(id, kind, &bars)?;
+            synced.new_bars += bars
+                .iter()
+                .filter(|b| known.insert(series_key(kind, b.open_ts_ns)))
+                .count();
+            let (a, b) = settled(start, stop, &bars);
+            if dividends_known {
+                vault.replace_dividends(id, kind, (start, stop), &dividends, (a, b))?;
+            }
+            let (a, b) = settled_bars(kind, start, stop, &bars);
+            vault.add_coverage(id, kind, a, b)?;
+            start = stop + 1;
+        }
+    }
+    Ok(synced)
+}
+
+/// Replace a whole series. Everything is fetched before the old bars are dropped, so
+/// an interrupted run leaves them as they were and tries again.
+async fn redownload(
+    feed: &dyn MarketFeed,
+    vault: &Vault,
+    id: &InstrumentId,
+    kind: SegmentKind,
+    from: i64,
+    report: &dyn Reporter,
+) -> Result<Synced> {
+    report.note(Note::Rewritten { id });
+    let to = now_ns();
+    let (mut bars, mut dividends) = (Vec::new(), Vec::new());
+    let mut start = from;
+    while start <= to {
+        let stop = page_end(feed, id, kind, start).min(to);
+        let (more, paid) = fetch_page(feed, id, kind, start, stop, report).await?;
+        bars.extend(more);
+        dividends.extend(paid);
+        start = stop + 1;
+    }
+    let old = vault.read_bars(id, kind, i64::MIN, i64::MAX)?;
+    let (Some(first), Some(old_first)) = (bars.first(), old.first()) else {
+        anyhow::bail!("{id}: the venue returned no bars, so the saved ones were kept");
+    };
+    if first.open_ts_ns > old_first.open_ts_ns + 7 * DAY_NS {
+        report.note(Note::Truncated {
+            id,
+            first_ns: first.open_ts_ns,
+        });
+    }
+    vault.remove_series(id, kind)?;
+    vault.write_bars(id, kind, &bars)?;
+    let (a, b) = settled(from, to, &bars);
+    if feed.has_dividends(id) {
+        vault.replace_dividends(id, kind, (from, to), &dividends, (a, b))?;
+    }
+    let (a, b) = settled_bars(kind, from, to, &bars);
+    vault.add_coverage(id, kind, a, b)?;
+    Ok(Synced {
+        new_bars: bars.len(),
+        redownloaded: true,
+    })
+}
+
+/// Bars for a backtest: the saved ones, topped up first. A failed download is only a
+/// warning while the vault still has something to work with.
+pub async fn load_bars(
+    feed: &dyn MarketFeed,
+    vault: &Vault,
+    id: &InstrumentId,
+    kind: SegmentKind,
+    from: Option<i64>,
+    to: Option<i64>,
+    report: &dyn Reporter,
+) -> Result<Vec<Bar>> {
+    let end = to.unwrap_or_else(now_ns);
+    let start = start_of(vault, id, kind, from, end)?;
+    let synced = sync(feed, vault, id, kind, start, end.min(now_ns()), report).await;
+    report.note(Note::Finished);
+    let mut bars = vault.read_bars(id, kind, start, end)?;
+    bars.retain(|b| b.close_ts_ns <= now_ns());
+    if let Err(err) = synced {
+        if bars.is_empty() {
+            return Err(err.context("no local vault bars"));
+        }
+        report.note(Note::Stale {
+            id,
+            last_ns: bars[bars.len() - 1].open_ts_ns,
+            error: &err,
+        });
+    }
+    Ok(bars)
+}
+
+/// The dividends saved for `bars`, and whether they are known for all of those dates.
+pub fn saved_dividends(
+    vault: &Vault,
+    id: &InstrumentId,
+    kind: SegmentKind,
+    bars: &[Bar],
+) -> Result<(Vec<Dividend>, bool)> {
+    let (Some(first), Some(last)) = (bars.first(), bars.last()) else {
+        return Ok((Vec::new(), true));
+    };
+    let known = vault.dividend_coverage(id, kind)?;
+    Ok((
+        vault.dividends(id, kind, first.open_ts_ns, last.close_ts_ns)?,
+        missing(&known, first.open_ts_ns, last.open_ts_ns).is_empty(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stockwise_types::Price;
+
+    fn bar(open_ts_ns: i64, low: Decimal, high: Decimal, close: Decimal) -> Bar {
+        let price = |p| Price::try_new(p).unwrap();
+        Bar {
+            instrument: "KO".parse().unwrap(),
+            open_ts_ns,
+            close_ts_ns: open_ts_ns + 60_000_000_000,
+            open: price(low),
+            high: price(high),
+            low: price(low),
+            close: price(close),
+            volume: dec!(1),
+        }
+    }
+
+    #[test]
+    fn only_one_ratio_across_most_bars_is_a_split() {
+        const MINUTE: i64 = 60_000_000_000;
+        // Saved closes of 100, and what the venue now says for them.
+        let found = |fetched: &[Decimal]| {
+            let bars: Vec<Bar> = (0_i64..)
+                .zip(fetched)
+                .map(|(m, close)| bar(m * MINUTE, *close, *close, *close))
+                .collect();
+            let saved = bars.iter().map(|b| (b.open_ts_ns, dec!(100))).collect();
+            rescaled(&saved, SegmentKind::Bars1m, &bars)
+        };
+        let hour = |odd: &[Decimal]| {
+            let mut closes = vec![dec!(100); 60 - odd.len()];
+            closes.extend(odd);
+            closes
+        };
+        assert!(!found(&hour(&[dec!(100.6); 2])), "two corrected minutes");
+        assert!(!found(&hour(&[dec!(100.6); 29])), "less than half");
+        assert!(found(&hour(&[dec!(25); 60])), "a split of 4 to 1");
+        assert!(found(&hour(&[dec!(90.9); 58])), "with two odd bars");
+        let mixed = [dec!(101), dec!(104), dec!(97), dec!(110), dec!(93)];
+        assert!(!found(&mixed), "corrections, each its own");
+        // A few days around a weekend are enough.
+        assert!(found(&[dec!(50), dec!(50.1)]));
+        assert!(found(&[dec!(50), dec!(50), dec!(100)]));
+        assert!(!found(&[dec!(100.6), dec!(100)]));
+        assert!(found(&[dec!(50)]), "one bar, and far off");
+        assert!(!found(&[dec!(101)]), "one bar, corrected");
+        assert!(!found(&[]));
+    }
+
+    #[test]
+    fn saved_minutes_are_judged_by_the_range_of_their_day() {
+        let day = |d: i64| bar(d * DAY_NS, dec!(98), dec!(102), dec!(100));
+        let minute = |d: i64, close| bar(d * DAY_NS + HOUR_NS, close, close, close);
+        let daily: Vec<Bar> = (0..5).map(day).collect();
+        let fit = |minutes: &[Bar]| minutes_fit(&minutes.iter().collect::<Vec<_>>(), &daily);
+        let all = |close| (0..5).map(|d| minute(d, close)).collect::<Vec<_>>();
+        assert!(fit(&[]));
+        assert!(fit(&all(dec!(102.5))));
+        // A bonus of one share for ten.
+        assert!(!fit(&all(dec!(110))));
+        assert!(!fit(&[minute(0, dec!(400))]));
+        let mut one_odd = all(dec!(100));
+        one_odd[2] = minute(2, dec!(130));
+        assert!(fit(&one_odd));
+        // No daily bar for the only minute.
+        assert!(!fit(&[minute(9, dec!(100))]));
+    }
+}

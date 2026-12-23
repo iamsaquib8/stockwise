@@ -1,0 +1,195 @@
+//! Downloading bar history into the vault and loading it for backtests. The download itself is
+//! [`stockwise_venues::history`]; this file words its messages.
+
+use crate::cli::error::bail_invalid;
+use crate::cli::{OutputFormat, bhavcopy, runtime, symbols};
+use anyhow::{Context, Result};
+#[cfg(test)]
+use rust_decimal_macros::dec;
+use std::io::IsTerminal;
+use stockwise_types::{Bar, InstrumentId};
+use stockwise_vault::{SegmentKind, Vault};
+use stockwise_venues::history::{self, Note, Reporter, start_of};
+use stockwise_venues::{KeylessRouter, MarketFeed, VenueError};
+
+pub use history::Synced;
+pub(crate) use history::{DAY_NS, day_of, missing, now_ns};
+
+/// Which bars a command asked for, as typed.
+#[derive(Debug, Clone)]
+pub struct BarQuery {
+    /// Instruments to load; empty for the default.
+    pub symbols: Vec<String>,
+    /// First day, `YYYY-MM-DD`.
+    pub from: Option<String>,
+    /// Last day, `YYYY-MM-DD`.
+    pub to: Option<String>,
+    /// `1d` or `1m`.
+    pub resolution: String,
+    /// Exchange files to use instead of the default feed.
+    pub source: Option<bhavcopy::Source>,
+}
+
+/// The vault series for a `--resolution` value.
+pub fn bar_kind(resolution: &str) -> Result<SegmentKind> {
+    match history::bar_kind(resolution) {
+        Ok(kind) => Ok(kind),
+        Err(message) => bail_invalid!("{message}"),
+    }
+}
+
+/// `--from` and `--to` as inclusive UTC nanoseconds.
+pub fn date_range(from: Option<&str>, to: Option<&str>) -> Result<(Option<i64>, Option<i64>)> {
+    match history::date_range(from, to) {
+        Ok(range) => Ok(range),
+        Err(message) => bail_invalid!("{message}"),
+    }
+}
+
+pub(crate) fn clear_progress() {
+    if std::io::stderr().is_terminal() {
+        eprint!("\r\x1b[K");
+    }
+}
+
+struct Terminal;
+
+impl Reporter for Terminal {
+    fn note(&self, note: Note<'_>) {
+        match note {
+            Note::Downloading {
+                id,
+                resolution,
+                from_ns,
+            } => {
+                if std::io::stderr().is_terminal() {
+                    eprint!(
+                        "\r{id}: downloading {resolution} bars from {} ",
+                        day_of(from_ns)
+                    );
+                }
+            }
+            Note::Rewritten { id } => eprintln!(
+                "\nnote: {id} prices changed at the venue (a split or a restatement); downloading its history again"
+            ),
+            Note::Truncated { id, first_ns } => eprintln!(
+                "note: the venue no longer offers {id} bars before {}; older ones had the old prices and were removed",
+                day_of(first_ns)
+            ),
+            Note::Finished => clear_progress(),
+            Note::Stale { id, last_ns, error } => eprintln!(
+                "warning: could not refresh {id}, using saved bars up to {}: {error:#}",
+                day_of(last_ns)
+            ),
+        }
+    }
+
+    fn hint(&self, id: &InstrumentId, error: &VenueError) -> String {
+        symbols::not_found_hint(id, error)
+    }
+}
+
+/// Download what the vault lacks of `[from, to]`.
+pub async fn sync(
+    feed: &dyn MarketFeed,
+    vault: &Vault,
+    id: &InstrumentId,
+    kind: SegmentKind,
+    from: i64,
+    to: i64,
+) -> Result<Synced> {
+    let synced = history::sync(feed, vault, id, kind, from, to, &Terminal).await;
+    clear_progress();
+    synced
+}
+
+/// Bars for a backtest from the exchange files or feed that was asked for.
+pub async fn load_from(
+    source: Option<bhavcopy::Source>,
+    feed: &dyn MarketFeed,
+    vault: &Vault,
+    id: &InstrumentId,
+    kind: SegmentKind,
+    from: Option<i64>,
+    to: Option<i64>,
+) -> Result<Vec<Bar>> {
+    bhavcopy::refuse_raw(id)?;
+    match source {
+        Some(source) => bhavcopy::load_bars(source, vault, id, kind, from, to).await,
+        None => load_bars(feed, vault, id, kind, from, to).await,
+    }
+}
+
+/// Bars for a backtest: the saved ones, topped up first.
+pub async fn load_bars(
+    feed: &dyn MarketFeed,
+    vault: &Vault,
+    id: &InstrumentId,
+    kind: SegmentKind,
+    from: Option<i64>,
+    to: Option<i64>,
+) -> Result<Vec<Bar>> {
+    history::load_bars(feed, vault, id, kind, from, to, &Terminal).await
+}
+
+/// `stockwise vault pull`.
+pub(crate) async fn pull(
+    vault: &Vault,
+    symbol: Option<&str>,
+    source: Option<bhavcopy::Source>,
+    resolution: &str,
+    from: Option<&str>,
+    to: Option<&str>,
+    format: OutputFormat,
+) -> Result<()> {
+    if let Some(source) = source {
+        if bar_kind(resolution)? != SegmentKind::Bars1d {
+            bail_invalid!("exchange files have daily bars only; use `--resolution 1d`");
+        }
+        return bhavcopy::pull(vault, source, symbol, from, to, format).await;
+    }
+    let Some(symbol) = symbol else {
+        bail_invalid!("name a symbol, or a whole market with `--market`");
+    };
+    let id: InstrumentId = symbols::resolve(symbol)
+        .parse()
+        .with_context(|| format!("invalid symbol `{symbol}`"))?;
+    bhavcopy::refuse_raw(&id)?;
+    let kind = bar_kind(resolution)?;
+    let (from, to) = date_range(from, to)?;
+    let end = to.unwrap_or_else(now_ns);
+    let start = start_of(vault, &id, kind, from, end)?;
+    let router = KeylessRouter::new()?;
+    let synced = sync(&router, vault, &id, kind, start, end.min(now_ns())).await;
+    let synced = synced?;
+
+    let bars = vault.read_bars(&id, kind, start, end)?;
+    let mut summary = format!("pulled {} new bars for {id}", synced.new_bars);
+    if let (Some(first), Some(last)) = (bars.first(), bars.last()) {
+        summary.push_str(&format!(
+            "; vault has {} from {} to {}",
+            bars.len(),
+            day_of(first.open_ts_ns),
+            day_of(last.open_ts_ns)
+        ));
+        // A week of slack covers weekends and holidays at the start.
+        if from.is_some_and(|f| first.open_ts_ns > f + 7 * DAY_NS) {
+            eprintln!(
+                "note: {id} data from the venue starts on {}, later than asked",
+                day_of(first.open_ts_ns)
+            );
+        }
+    } else {
+        eprintln!("note: the venue has no finished {resolution} bars for {id} in that range");
+    }
+    let segments: Vec<_> = vault
+        .list_segments(Some(&id))?
+        .into_iter()
+        .filter(|s| s.kind == kind)
+        .collect();
+    runtime::emit_segments(format, &segments, &summary)
+}
+
+#[cfg(test)]
+#[path = "history_tests.rs"]
+mod tests;

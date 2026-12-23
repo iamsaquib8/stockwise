@@ -2,9 +2,11 @@
 
 pub mod brokers;
 pub mod feeds;
+pub mod history;
 pub mod http;
 pub mod secrets;
 pub mod traits;
+pub mod waiting;
 
 pub use brokers::{
     AlpacaCredentials, AlpacaVenue, AngelCredentials, AngelVenue, DhanCredentials, DhanVenue,
@@ -13,8 +15,9 @@ pub use brokers::{
     load_credentials, open_execution_venue,
 };
 pub use feeds::{
-    BinanceFeed, CoinbaseFeed, KeylessRouter, YahooFeed, ensure_bookable, ensure_supported,
-    quote_currency_known, route_venue,
+    BinanceFeed, CoinbaseFeed, KeylessRouter, LiveConfig, LiveFeed, MIN_POLL_INTERVAL, Source,
+    SymbolState, SymbolStatus, YahooFeed, ensure_bookable, ensure_supported, quote_currency_known,
+    route_venue,
 };
 pub use http::{USER_AGENT, build_http_client, sha256_hex};
 pub use secrets::{

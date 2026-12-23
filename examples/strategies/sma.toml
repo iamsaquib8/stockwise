@@ -1,14 +1,8 @@
-# Moving-average crossover — the built-in `sma` strategy (alias sma_crossover).
+# Moving-average crossover: the built-in `sma-cross` family.
 # Buy when the fast average crosses above the slow one, sell on the cross back.
+# Run it with `stockwise backtest examples/strategies/sma.toml --symbols AAPL`.
 name = "sma"
-description = "SMA(20) crosses SMA(50)"
-entry = "sma($fast) crosses_above sma($slow)"
-exit = "sma($fast) crosses_below sma($slow)"
-
-[params]
+kind = "sma_cross"
+order_qty = "1"
 fast = 20
 slow = 50
-
-[grid]
-fast = [10, 20, 30]
-slow = [50, 100]

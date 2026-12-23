@@ -4,7 +4,7 @@ use crate::http::{
     DEFAULT_TIMEOUT_SECS, build_http_client, map_reqwest_error, now_ts_ns, parse_decimal_value,
     parse_price_str, parse_price_value, parse_qty_str, parse_qty_value, read_checked_body,
 };
-use crate::traits::{MarketFeed, VenueError};
+use crate::traits::{MarketFeed, VenueError, finished_in_range, get_paced};
 use async_trait::async_trait;
 use reqwest::Client;
 use rust_decimal::Decimal;
@@ -15,6 +15,10 @@ use stockwise_types::{Bar, BookLevel, InstrumentId, OrderBookL2, Price, SessionS
 
 /// Default Coinbase Exchange public REST API base URL.
 pub const DEFAULT_BASE_URL: &str = "https://api.exchange.coinbase.com";
+
+/// Candles the venue returns per request, and the pause that keeps under its limit.
+const PAGE: i64 = 300;
+const PACE: Duration = Duration::from_millis(150);
 
 /// The stats endpoint is often far slower than the ticker.
 const STATS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -290,6 +294,33 @@ impl MarketFeed for CoinbaseFeed {
             bars.drain(..drop_count);
         }
         Ok(bars)
+    }
+
+    async fn fetch_bars_between(
+        &self,
+        instrument: &InstrumentId,
+        resolution: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<Vec<Bar>, VenueError> {
+        let product = normalize_product_id(instrument);
+        let granularity = map_granularity(resolution)?;
+        let step = i64::from(granularity);
+        let end = to_ns.min(now_ts_ns()).div_euclid(1_000_000_000);
+        let mut start = from_ns.div_euclid(1_000_000_000).max(0);
+        let mut bars = Vec::new();
+        while start <= end {
+            // Both ends are inclusive.
+            let stop = start.saturating_add(PAGE * step - 1).min(end);
+            let request = self
+                .client
+                .get(format!("{}/products/{product}/candles", self.base_url))
+                .query(&[("granularity", step), ("start", start), ("end", stop)]);
+            let body = get_paced(self.id(), request, PACE).await?;
+            bars.extend(parse_bars_json(&body, instrument, granularity)?);
+            start = stop + 1;
+        }
+        Ok(finished_in_range(bars, from_ns, to_ns))
     }
 
     async fn fetch_book(

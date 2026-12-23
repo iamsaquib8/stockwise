@@ -1,0 +1,442 @@
+use super::*;
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use stockwise_engine::benchmark::assess;
+use stockwise_engine::{
+    CostModel, DividendSet, FillTiming, resolve_strategy_spec, run_cpcv, run_replay,
+};
+use stockwise_types::{Dividend, Money, Price, Qty, RiskLimits};
+use stockwise_venues::{BinanceFeed, CoinbaseFeed, KeylessRouter, YahooFeed};
+
+const DAY: i64 = 86_400_000_000_000;
+
+fn bars(symbol: &str, count: i64, price: impl Fn(i64) -> i64) -> Vec<Bar> {
+    (0..count)
+        .map(|i| {
+            let px = Price::try_new(price(i).into()).unwrap();
+            // 2024-01-01 14:30 UTC, stored with a close a full day later.
+            let open_ts_ns = 1_704_119_400_000_000_000 + i * DAY;
+            Bar {
+                instrument: symbol.parse().unwrap(),
+                open_ts_ns,
+                close_ts_ns: open_ts_ns + DAY - 1,
+                open: px,
+                high: px,
+                low: px,
+                close: px,
+                volume: dec!(1),
+            }
+        })
+        .collect()
+}
+
+fn wave(i: i64) -> i64 {
+    100 + (i % 40 - 20).abs() + i / 10
+}
+
+/// Run a breakout strategy as the command does, without the vault.
+fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput, Run) {
+    let index = self::bars("^GSPC", 400, |i| 4_000 + i);
+    let bars_of = bars[0].instrument.clone();
+    let events: Vec<MarketEvent> = bars.into_iter().map(MarketEvent::Bar).collect();
+    let config = ReplayConfig {
+        initial_cash: Money::new(dec!(100_000), Currency::USD),
+        cost_model: CostModel::us_zero(),
+        risk_limits: RiskLimits {
+            max_order_notional: max_order,
+            max_position_weight_pct: dec!(25),
+            max_daily_loss: dec!(5000),
+            kill_switch_armed: false,
+        },
+        allow_short: false,
+        fill_timing: FillTiming::SameClose,
+        // One a month, on a day the price does not know about.
+        dividends: DividendSet {
+            counted: true,
+            dividends: (1..10)
+                .map(|i| Dividend {
+                    instrument: bars_of.clone(),
+                    ex_ns: 1_704_119_400_000_000_000 + i * 30 * DAY,
+                    amount: dec!(2),
+                })
+                .collect(),
+            missing: Vec::new(),
+        },
+    };
+    let spec = resolve_strategy_spec("breakout", Qty::new(dec!(1))).unwrap();
+    let result = run_replay(spec.clone().build().unwrap().as_mut(), &events, &config).unwrap();
+    let assessment = assess(&result, &events, &config, Ok(index), 20, Vec::new()).unwrap();
+    let output = BacktestOutput {
+        symbol: symbol.into(),
+        source: None,
+        missing_days: Vec::new(),
+        bars: events.len(),
+        cpcv: run_cpcv(&spec, &events, &config).ok(),
+        result,
+        walk_forward: None,
+        monte_carlo: None,
+        assessment,
+    };
+    let args = BacktestArgs {
+        strategy: "breakout".into(),
+        walkforward: false,
+        cpcv: true,
+        monte_carlo: None,
+        fill_timing: FillTiming::SameClose,
+        dividends: true,
+        size: None,
+        query: BarQuery {
+            symbols: Vec::new(),
+            from: None,
+            to: None,
+            resolution: "1d".into(),
+            source: None,
+        },
+        report: None,
+        force: false,
+    };
+    let ids = vec![symbol.parse().unwrap()];
+    let run = Run::new(&args, ids, spec, config, SegmentKind::Bars1d, &events);
+    (output, run)
+}
+
+#[test]
+fn human_output_is_rounded_compared_and_fits_the_terminal() {
+    let (output, run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
+    let text = human(&output, &run);
+    assert!(
+        text.contains("Backtest: breakout on AAPL (300 bars)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Period       : 2024-01-01 to 2024-10-26"),
+        "{text}"
+    );
+    assert!(text.contains("Initial Cash : 100,000.00 USD"), "{text}");
+    assert!(
+        text.contains("Buy and hold") && text.contains("S&P 500"),
+        "{text}"
+    );
+    assert!(text.contains("Behind buy and hold by"), "{text}");
+    assert!(text.contains("of the account on average"), "{text}");
+    let before_cpcv = text.split("  CPCV").next().unwrap();
+    for line in before_cpcv.lines() {
+        assert!(line.chars().count() <= WIDTH, "{line}");
+    }
+}
+
+#[test]
+fn dividends_are_shown_in_every_format() {
+    let (output, mut run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
+    let r = &output.result;
+    // One share at a time, 2 for each ex-date it was held over.
+    assert!(!r.dividend_payments.is_empty());
+    let paid = Decimal::from(2 * r.dividend_payments.len());
+    assert_eq!(r.total_dividends, paid);
+
+    let text = human(&output, &run);
+    assert!(
+        text.contains(&format!("Dividends    : {paid}.00 received before tax")),
+        "{text}"
+    );
+    assert!(text.contains("S&P 500 without dividends"), "{text}");
+
+    let json = serde_json::to_value(&output).unwrap();
+    assert_eq!(json["dividends"]["received"], paid.to_string());
+    assert_eq!(json["dividends"]["counted"], true);
+    assert_eq!(json["index"]["includes_dividends"], false);
+    assert_eq!(json["buy_and_hold"]["includes_dividends"], true);
+
+    let table = csv(&output);
+    let mut rows = table.lines();
+    let header: Vec<&str> = rows.next().unwrap().split(',').collect();
+    let cells: Vec<&str> = rows.next().unwrap().split(',').collect();
+    let at = header
+        .iter()
+        .position(|h| *h == "dividends_received")
+        .unwrap();
+    assert_eq!(cells[at], paid.to_string());
+
+    let html = report_html::render(&output, &run).unwrap();
+    assert!(html.contains("dividends of the shares sold") && html.contains("not reinvested"));
+    run.args.dividends = false;
+    assert!(run.command().contains(" --dividends off"));
+}
+
+#[test]
+fn refused_orders_are_shown_in_every_format() {
+    let (output, run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(50));
+    let refused = output.result.rejected_orders;
+    assert!(refused > 0 && output.result.fills.is_empty());
+    let why = "worth more than the 50 limit for one order";
+
+    let text = human(&output, &run);
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        joined.contains("Trades : none: no order was filled"),
+        "{text}"
+    );
+    assert!(joined.contains(why), "{text}");
+    assert!(
+        joined.contains("raise `max_order_notional` under `[risk]`"),
+        "{text}"
+    );
+    assert!(text.lines().all(|l| l.chars().count() <= WIDTH), "{text}");
+
+    let json = serde_json::to_value(&output).unwrap();
+    assert_eq!(json["result"]["rejected_orders"], refused);
+    assert_eq!(json["refused"][0]["count"], refused);
+    assert_eq!(json["refused"][0]["setting"], "max_order_notional");
+    assert!(json["no_trades_reason"].as_str().unwrap().contains(why));
+    assert_eq!(json["result"]["final_equity"], "100000");
+    assert!(json["buy_and_hold"]["total_return_pct"].is_f64());
+    assert!(json["buy_and_hold"].get("equity_curve").is_none());
+
+    let table = csv(&output);
+    let mut rows = table.lines();
+    let header: Vec<&str> = rows.next().unwrap().split(',').collect();
+    let cells: Vec<&str> = rows.next().unwrap().split(',').collect();
+    assert_eq!(cells.len(), header.len());
+    let cell = |name: &str| cells[header.iter().position(|h| *h == name).unwrap()];
+    assert_eq!(cell("rejected_orders"), refused.to_string());
+    assert!(cell("top_reject_reason").contains(why));
+    assert_eq!(cell("index_symbol"), "AUTO:^GSPC");
+
+    let html = report_html::render(&output, &run).unwrap();
+    assert!(html.contains(why) && html.contains("There were no trades"));
+}
+
+#[test]
+fn strategy_warnings_are_shown_in_every_format() {
+    let (mut output, run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
+    let why = "AUTO:AAPL: a buy signal gave no order";
+    output.assessment.warnings = vec![why.into()];
+
+    let text = human(&output, &run);
+    assert!(text.contains(why), "{text}");
+    assert_eq!(serde_json::to_value(&output).unwrap()["warnings"][0], why);
+    let table = csv(&output);
+    assert!(CSV_HEADER.ends_with(",warnings"));
+    assert!(table.lines().nth(1).unwrap().ends_with(why), "{table}");
+    for line in table.lines() {
+        assert_eq!(line.split(',').count(), CSV_HEADER.split(',').count());
+    }
+    assert!(report_html::render(&output, &run).unwrap().contains(why));
+}
+
+#[test]
+fn csv_keeps_the_old_columns_first_and_every_row_as_wide() {
+    let (output, _) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
+    assert!(output.cpcv.is_some());
+    let table = csv(&output);
+    assert!(table.starts_with("symbol,strategy,bars,final_equity,total_return_pct,"));
+    assert!(CSV_HEADER.contains("trial_fills,rejected_orders,"));
+    let columns = CSV_HEADER.split(',').count();
+    assert!(table.lines().count() > 2);
+    for line in table.lines() {
+        assert_eq!(line.split(',').count(), columns, "{line}");
+    }
+}
+
+#[test]
+fn html_is_one_file_and_escapes_outside_text() {
+    let symbol = "NYSE:<IMG/SRC='X'>";
+    let (mut output, mut run) = backtest(symbol, bars(symbol, 300, wave), dec!(100_000));
+    let evil = "</title><script>alert(1)</script>&\"";
+    output.result.strategy = evil.into();
+    output.assessment.index_note = Some(evil.into());
+    run.spec.name = evil.into();
+    run.args.strategy = format!("/Users/someone/{evil}");
+    let html = report_html::render(&output, &run).unwrap();
+
+    assert!(html[..1024].contains(GENERATOR));
+    assert!(
+        !html.contains("<script") && !html.contains("<IMG"),
+        "{html}"
+    );
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;&amp;&quot;"));
+    assert!(!html.contains("someone"), "the path is private");
+    for outside in ["<link", "<img", "@import", "url(", "src="] {
+        assert!(!html.contains(outside), "{outside}");
+    }
+    assert_eq!(html.matches("<svg").count(), 2);
+    assert_eq!(html.matches("<polyline").count(), 6);
+    // Fills carry the close time, a day after the bar they belong to.
+    let first = output.result.fills[0].ts_ns;
+    let day = DateTime::from_timestamp_nanos(first - DAY + 1).date_naive();
+    assert!(html.contains(&format!("<td class=\"l\">{day}</td>")));
+    for tag in ["section", "table", "tr", "ul", "div", "p", "pre"] {
+        let open =
+            html.matches(&format!("<{tag}>")).count() + html.matches(&format!("<{tag} ")).count();
+        assert_eq!(open, html.matches(&format!("</{tag}>")).count(), "{tag}");
+    }
+}
+
+#[test]
+fn settings_describe_a_strategy_that_parses_back() {
+    let trailing = "name = \"t \\\"x\\\"\"\nkind = \"sma_cross\"\norder_qty = \"1.5\"\nfast = 3\nslow = 9\ntrailing_stop_pct = \"5\"\natr_stop_mult = 2.5\natr_period = 7\n";
+    let spec: TomlStrategySpec = toml::from_str(trailing).unwrap();
+    assert_eq!(
+        toml::from_str::<TomlStrategySpec>(&spec_toml(&spec)).unwrap(),
+        spec
+    );
+    for name in ["sma-cross", "rsi-reversion", "breakout"] {
+        let spec = resolve_strategy_spec(name, Qty::new(dec!(1))).unwrap();
+        let back: TomlStrategySpec = toml::from_str(&spec_toml(&spec)).unwrap();
+        assert_eq!(back.params_label(), spec.params_label());
+    }
+
+    let (_, mut run) = backtest("AUTO:AAPL", bars("AAPL", 30, wave), dec!(100));
+    assert_eq!(
+        run.command(),
+        "stockwise backtest breakout --symbols AAPL --from 2024-01-01 --to 2024-01-30 --resolution 1d --fill close --cpcv"
+    );
+    run.args.strategy = "/tmp/it's mine.toml".into();
+    assert!(run.command().contains(" 'it'\\''s mine.toml' "));
+
+    run.args.size = Some("25%".into());
+    assert!(run.command().ends_with("--fill close --size 25% --cpcv"));
+}
+
+#[test]
+fn a_report_replaces_only_its_own_kind() {
+    let dir = std::env::temp_dir().join(format!("stockwise-report-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("r.html");
+    check_target(&file, false).unwrap();
+    std::fs::write(&file, "my notes").unwrap();
+    let err = check_target(&file, false).unwrap_err().to_string();
+    assert!(err.contains("--force"), "{err}");
+    check_target(&file, true).unwrap();
+    std::fs::write(&file, format!("<!DOCTYPE html>{GENERATOR} 0.1\">")).unwrap();
+    check_target(&file, false).unwrap();
+    assert!(check_target(&dir, true).is_err());
+    assert!(check_target(&dir.join("none/r.html"), true).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_fallback_currency_is_not_named() {
+    let ids = |raw: &str| vec![raw.parse::<InstrumentId>().unwrap()];
+    assert_eq!(currency_label(&ids("AAPL"), Currency::USD), "USD");
+    assert_eq!(
+        currency_label(&ids("VWRL.L"), Currency::USD),
+        "(quote currency)"
+    );
+}
+
+#[tokio::test]
+async fn no_index_is_loaded_for_crypto_or_foreign_shares() {
+    let dir = std::env::temp_dir().join(format!("stockwise-no-index-{}", std::process::id()));
+    let vault = Vault::open(&dir).unwrap();
+    let feed = stockwise_venues::KeylessRouter::new().unwrap();
+    for symbol in ["BTC-USD", "VWRL.L"] {
+        let ids = [symbol.parse().unwrap()];
+        let got = index_bars(&feed, &vault, &ids, SegmentKind::Bars1d, &[], true).await;
+        assert!(got.unwrap_err().contains("no index"), "{symbol}");
+    }
+    drop(vault);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn exchange_files_are_named_and_repeated() {
+    let (mut output, mut run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
+    let json = serde_json::to_value(&output).unwrap();
+    assert!(json.get("source").is_none());
+    assert!(json.get("missing_days").is_none());
+    assert!(!run.command().contains("--source"));
+
+    let source = crate::cli::bhavcopy::Source::Nse;
+    output.source = Some(source.name());
+    output.missing_days = vec![MissingDays {
+        symbol: "ACME.NS".into(),
+        days: vec!["2026-12-14".into()],
+    }];
+    run.args.query.source = Some(source);
+    run.config.dividends = DividendSet::new(false);
+    explain_no_dividends(&mut output.assessment, source);
+    assert!(human(&output, &run).contains("Not counted: the NSE daily files have none"));
+    let json = serde_json::to_value(&output).unwrap();
+    assert_eq!(json["source"], "nse");
+    assert_eq!(json["missing_days"][0]["days"][0], "2026-12-14");
+    assert!(human(&output, &run).contains("Missing      : no ACME.NS prices for 2026-12-14"));
+    assert!(human(&output, &run).contains("Prices       : NSE daily files"));
+    assert!(run.command().contains("--source nse"));
+    let page = report_html::render(&output, &run).unwrap();
+    assert!(page.contains("bars from NSE daily files"));
+    assert!(page.contains("no ACME.NS prices for 2026-12-14"));
+    assert!(!page.contains("free data from Yahoo Finance"));
+}
+
+#[tokio::test]
+async fn the_ai_server_gives_the_same_index_numbers_as_the_cli() {
+    let dir = std::env::temp_dir().join(format!("sw-parity-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let vault = Vault::open(&dir.join("vault")).unwrap();
+    let kind = SegmentKind::Bars1d;
+    let stock = bars("AAPL", 120, wave);
+    // The index moves on its first day, so leaving that day out changes its return.
+    let mut index = bars("^GSPC", 120, |i| 4000 + i);
+    index[0].close = Price::try_new(dec!(4400)).unwrap();
+    index[0].high = index[0].close;
+    for series in [&stock, &index] {
+        vault
+            .write_bars(&series[0].instrument, kind, series)
+            .unwrap();
+    }
+    let limits = RiskLimits {
+        max_order_notional: dec!(100_000),
+        max_position_weight_pct: dec!(25),
+        max_daily_loss: dec!(5000),
+        kill_switch_armed: false,
+    };
+    let server = stockwise_mcp::StockWiseMcpServer::new(stockwise_mcp::McpContext {
+        vault_dir: dir.join("vault"),
+        paper_db_path: dir.join("paper.db"),
+        default_currency: Currency::USD,
+        risk_limits: limits,
+        allow_short: false,
+        router: None,
+    });
+    let args = serde_json::json!({ "strategy": "breakout", "symbol": "AAPL", "dividends": "off" });
+    let served = server
+        .dispatch_tool("run_backtest", args.as_object().unwrap())
+        .await
+        .unwrap();
+
+    let events: Vec<MarketEvent> = stock.into_iter().map(MarketEvent::Bar).collect();
+    let id: InstrumentId = "AAPL".parse().unwrap();
+    // No network: both sides read the same saved bars.
+    let offline = "http://127.0.0.1:1";
+    let router = KeylessRouter::from_feeds(
+        BinanceFeed::with_base_url(offline).unwrap(),
+        CoinbaseFeed::with_base_url(offline).unwrap(),
+        YahooFeed::with_base_url(offline).unwrap(),
+    );
+    let index = index_bars(
+        &router,
+        &vault,
+        std::slice::from_ref(&id),
+        kind,
+        &events,
+        false,
+    )
+    .await;
+    let config = ReplayConfig {
+        initial_cash: Money::new(dec!(100_000), Currency::USD),
+        cost_model: CostModel::for_instrument(&id),
+        risk_limits: limits,
+        allow_short: false,
+        fill_timing: FillTiming::default(),
+        dividends: DividendSet::new(false),
+    };
+    let spec = resolve_strategy_spec("breakout", Qty::new(dec!(1))).unwrap();
+    let result = run_replay(spec.clone().build().unwrap().as_mut(), &events, &config).unwrap();
+    let cli = assess(&result, &events, &config, index, 20, Vec::new()).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(cli.index.is_some(), "{:?}", cli.index_note);
+    assert_eq!(served["index"], serde_json::to_value(&cli.index).unwrap());
+    assert_eq!(served["verdict"], cli.verdict);
+}

@@ -1,7 +1,10 @@
 //! Exact `Decimal` and integer minor-unit financial domain primitives for StockWise.
 
+pub mod dividend;
 pub mod error;
+pub mod fx;
 pub mod instrument;
+pub mod listing;
 pub mod market;
 pub mod money;
 pub mod order;
@@ -9,8 +12,11 @@ pub mod position;
 pub mod private_fs;
 pub mod risk;
 
+pub use dividend::*;
 pub use error::*;
+pub use fx::*;
 pub use instrument::*;
+pub use listing::*;
 pub use market::*;
 pub use money::*;
 pub use order::*;

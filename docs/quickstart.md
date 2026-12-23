@@ -1,83 +1,52 @@
-# Quickstart: five minutes
+# Quickstart
 
-This page takes you from nothing to a quote, a portfolio with XIRR and a tax
-estimate. It assumes you have not installed StockWise yet. Each step says how
-long it takes.
+From a build to a backtest and a paper trade. No account or API key is needed. Prices come from
+the network. Nothing here places a real order.
 
-## 1. Install and check (1 minute)
+## 1. Install
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/iamsaquib8/stockwise/main/install.sh | sh
-stockwise init      # pick a market, import holdings, optional AI assistant
-stockwise doctor
-```
+See [Install](install.md).
 
-The installer works on macOS, Linux and Termux. For Windows, Docker, Nix,
-`.deb`, `.rpm` or `cargo`, see [Install](install.md).
-
-`stockwise doctor` checks your setup and prints the folder where StockWise
-keeps your data. If it reports a problem, see [Troubleshooting](troubleshooting.md).
-
-To try the commands below without touching your real data, point StockWise at a
-temporary folder first:
+## 2. Look at prices
 
 ```bash
-export STOCKWISE_HOME=$(mktemp -d)
+stockwise watch AAPL RELIANCE.NS BTC-USD
+stockwise -w AAPL,BTC-USD
 ```
 
-Close the terminal, or run `unset STOCKWISE_HOME`, to go back to your real data.
+The first command prints quotes once. The second opens the live desk. Press `q` to quit.
+A bare ticker is a US listing. Use `RELIANCE.NS` or `NSE:RELIANCE` for India.
 
-## 2. Look up a stock (30 seconds)
+## 3. Backtest a strategy
 
 ```bash
-stockwise quote RELIANCE TCS     # Indian stocks are the default
-stockwise quote AAPL NVDA -m us  # add -m us for US stocks
-stockwise TCS                    # no command needed: a one-screen overview
+stockwise backtest sma-cross --symbols AAPL
 ```
 
-Each stock prints a short block: price, change, day range, 52-week range,
-volume, market cap and P/E. Data comes from Yahoo Finance, so quotes can be
-delayed. A bare ticker such as `TCS` means `TCS.NS` on the NSE.
+This downloads 5 years of daily bars into your local vault and replays the strategy with 100,000 of
+paper cash. The default size is 1 share, so the return on that cash is tiny. Add `--size 25%` to use
+a quarter of the account, and `--report aapl.html` to save a page. Read the
+[current limits](backtesting.md#current-limits) before you trust any number.
 
-## 3. Build a portfolio (2 minutes)
-
-You can type a purchase, or import a file from your broker.
+## 4. Paper-trade
 
 ```bash
-stockwise portfolio add TCS 10 3500 --date 2023-04-12   # 10 shares at ₹3,500
-stockwise portfolio add INFY 20 1300 --date 2023-06-05
-stockwise portfolio                                      # holdings, P&L and XIRR
+stockwise order buy AAPL 1 --dry-run
+stockwise order buy AAPL 1
+stockwise order positions
+stockwise order status
 ```
 
-Every purchase is a lot with its own date, so the holding period and the XIRR
-are exact. To load real trades, use the guide
-[Import your trades and see true returns](guide-portfolio.md). It covers
-Zerodha, Groww, Upstox, INDmoney and mutual-fund CAS files.
+`--dry-run` shows the expected fill, the charges and the breakeven price. Without it, the order is
+written to a paper account on your machine. See [Paper trading](paper.md).
 
-## 4. Get a tax estimate (30 seconds)
+## 5. Connect an AI assistant (optional)
 
 ```bash
-stockwise portfolio sell TCS 4 3900   # record a sale; the oldest lots go first
-stockwise tax in                      # LTCG and STCG for this financial year
+stockwise connect --list
+stockwise connect cursor
 ```
 
-`tax in` shows realised gains from your sales, and what you would owe if you
-sold everything today. It is an estimate. The guide
-[File your Indian capital-gains tax](guide-tax.md) explains how to read it and
-how to export the rows for your ITR.
+See [MCP and AI hosts](ai.md).
 
-## 5. Connect an AI assistant (1 minute, optional)
-
-```bash
-claude mcp add stockwise -- stockwise mcp
-```
-
-This adds StockWise to Claude Code. Claude Desktop and Cursor need a small JSON
-entry instead; see [Use StockWise from Claude, Gemini, Codex or Cursor](guide-mcp.md). The
-server only reads. It cannot place orders.
-
-## Next steps
-
-- Pick a goal on [What do you want to do?](guides.md).
-- Keep the [cheatsheet](cheatsheet.md) open for the commands people use most.
-- Look up an option in the [commands reference](commands.md).
+StockWise is educational software, not financial advice. See the [disclaimer](disclaimer.md).

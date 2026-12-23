@@ -1,0 +1,555 @@
+//! Order sizes as a share of the account, or from the risk to the first stop.
+
+use crate::exits::AtrStop;
+use crate::indicators::AtrState;
+use crate::strategies::event_high_low_close;
+use crate::strategy::{Strategy, StrategyContext};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+use rust_decimal_macros::dec;
+use std::collections::BTreeMap;
+use std::str::FromStr;
+use stockwise_bus::EventEnvelope;
+use stockwise_types::{
+    Currency, ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, Qty, Side,
+};
+
+/// Shares or units a built-in strategy buys when no size is given.
+pub const DEFAULT_ORDER_QTY: Decimal = Decimal::ONE;
+
+/// Percent of free cash a sized buy never spends at the signal's close. The order fills at the next
+/// open, so this pays for a gap up of about 5%, and for charges. A larger gap still overdraws.
+pub const CASH_RESERVE_PCT: Decimal = dec!(5);
+
+/// How [`SizedStrategy`] works out the quantity of a buy.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SizeRule {
+    /// This percent of account equity.
+    Equity(Decimal),
+    /// A fall from the signal's close to the first stop loses this percent of account equity.
+    Risk {
+        /// Percent of equity to lose.
+        risk_pct: Decimal,
+        /// Stop distance in percent of the price.
+        stop_pct: Option<Decimal>,
+        /// Stop distance in ATRs. With both, the closer stop counts.
+        atr: Option<AtrStop>,
+    },
+}
+
+impl SizeRule {
+    /// Largest share of equity, in percent, known before any price is seen.
+    #[must_use]
+    pub fn known_weight_pct(&self) -> Option<Decimal> {
+        match *self {
+            Self::Equity(pct) => Some(pct),
+            Self::Risk {
+                risk_pct, stop_pct, ..
+            } => (risk_pct * Decimal::ONE_HUNDRED).checked_div(stop_pct?),
+        }
+    }
+}
+
+/// Parse a percentage such as `"25%"`: more than 0 and at most 100.
+pub(crate) fn parse_pct(field: &str, raw: &str) -> Result<Decimal, String> {
+    let number = raw
+        .trim()
+        .strip_suffix('%')
+        .ok_or_else(|| format!("{field} must be a percentage such as \"25%\", got {raw:?}"))?;
+    let pct = Decimal::from_str(number.trim())
+        .map_err(|e| format!("{field} {raw:?} is not a percentage: {e}"))?;
+    if pct <= Decimal::ZERO || pct > Decimal::ONE_HUNDRED {
+        return Err(format!(
+            "{field} must be above 0% and at most 100%, got {raw:?}"
+        ));
+    }
+    Ok(pct)
+}
+
+/// Round down to what can be traded: whole shares, or 8 decimals of a coin.
+pub(crate) fn round_down(instrument: &InstrumentId, qty: Decimal) -> Decimal {
+    qty.trunc_with_scale(if instrument.is_crypto_pair() { 8 } else { 0 })
+}
+
+/// A buy that was sent but has not been answered yet, so its cash still looks free.
+#[derive(Debug, Clone)]
+struct InFlight {
+    client_order_id: String,
+    currency: Currency,
+    notional: Decimal,
+}
+
+/// Wraps a strategy and sets the quantity of every buy from the account.
+///
+/// - Equity is cash plus open positions at their last prices, in the instrument's currency, when
+///   the signal comes.
+/// - A buy never costs more than the free cash less [`CASH_RESERVE_PCT`], at the signal's price.
+///   Buys sent for other instruments and not answered yet are not free cash.
+/// - Quantities are rounded down. A buy of nothing is dropped, and [`Strategy::warnings`] says why.
+/// - Sells pass through unchanged.
+pub struct SizedStrategy {
+    inner: Box<dyn Strategy>,
+    rule: SizeRule,
+    atrs: BTreeMap<InstrumentId, AtrState>,
+    in_flight: BTreeMap<InstrumentId, InFlight>,
+    warnings: BTreeMap<(InstrumentId, &'static str), String>,
+}
+
+impl SizedStrategy {
+    /// Wrap `inner`, whose own buy quantities are ignored.
+    #[must_use]
+    pub fn new(inner: Box<dyn Strategy>, rule: SizeRule) -> Self {
+        Self {
+            inner,
+            rule,
+            atrs: BTreeMap::new(),
+            in_flight: BTreeMap::new(),
+            warnings: BTreeMap::new(),
+        }
+    }
+
+    /// Quantity to buy and its notional, or the kind of problem and a sentence about it.
+    fn quantity(
+        &self,
+        instrument: &InstrumentId,
+        ctx: &StrategyContext<'_>,
+    ) -> Result<(Decimal, InFlight), (&'static str, String)> {
+        let currency = ctx.currency_of(instrument);
+        let overflow = || ("overflow", "the size is too large to compute".to_string());
+        let price = ctx
+            .last_price(instrument)
+            .map(|p| p.as_decimal())
+            .filter(|p| *p > Decimal::ZERO)
+            .ok_or_else(|| ("price", "there is no price yet".to_string()))?;
+        let equity = ctx
+            .equity(currency)
+            .map_err(|e| ("equity", format!("account equity is unknown ({e})")))?;
+        let share = |pct: Decimal| equity.checked_mul(pct)?.checked_div(Decimal::ONE_HUNDRED);
+
+        let wanted = match self.rule {
+            SizeRule::Equity(pct) => share(pct).and_then(|v| v.checked_div(price)),
+            SizeRule::Risk {
+                risk_pct,
+                stop_pct,
+                atr,
+            } => {
+                let by_pct = stop_pct.map(|pct| price * (pct / Decimal::ONE_HUNDRED));
+                let by_atr = atr.and_then(|(mult, _)| {
+                    Decimal::from_f64(mult * self.atrs.get(instrument)?.value()?)
+                });
+                let distance = by_pct
+                    .into_iter()
+                    .chain(by_atr)
+                    .min()
+                    .filter(|d| *d > Decimal::ZERO)
+                    .ok_or_else(|| {
+                        let why = "the stop distance is not known yet (ATR is warming up or zero)";
+                        ("stop", why.to_string())
+                    })?;
+                share(risk_pct).and_then(|v| v.checked_div(distance))
+            }
+        }
+        .ok_or_else(overflow)?;
+
+        let promised: Decimal = self
+            .in_flight
+            .values()
+            .filter(|b| b.currency == currency)
+            .map(|b| b.notional)
+            .sum();
+        let spendable = (ctx.ledger.cash_balance(currency).amount - promised)
+            * (Decimal::ONE - CASH_RESERVE_PCT / Decimal::ONE_HUNDRED);
+        let affordable = spendable.checked_div(price).ok_or_else(overflow)?;
+        let qty = round_down(instrument, wanted.min(affordable));
+        if qty <= Decimal::ZERO {
+            let unit = if instrument.is_crypto_pair() {
+                "the smallest quantity"
+            } else {
+                "one share"
+            };
+            return Err((
+                "small",
+                format!(
+                    "the size is too small for {unit} at {price} (equity {} {}, spendable cash {})",
+                    equity.round_dp(2),
+                    currency.code(),
+                    spendable.max(Decimal::ZERO).round_dp(2)
+                ),
+            ));
+        }
+        let notional = qty.checked_mul(price).ok_or_else(overflow)?;
+        let buy = InFlight {
+            client_order_id: String::new(),
+            currency,
+            notional,
+        };
+        Ok((qty, buy))
+    }
+}
+
+impl Strategy for SizedStrategy {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn on_event(
+        &mut self,
+        env: &EventEnvelope<MarketEvent>,
+        ctx: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        let instrument = env.payload.instrument();
+        // Market orders are answered by the next price of their own instrument at the latest.
+        self.in_flight.remove(instrument);
+        if let SizeRule::Risk {
+            atr: Some((_, period)),
+            ..
+        } = self.rule
+            && let Some((high, low, close)) = event_high_low_close(&env.payload)
+            && let (Some(h), Some(l), Some(c)) = (high.to_f64(), low.to_f64(), close.to_f64())
+        {
+            self.atrs
+                .entry(instrument.clone())
+                .or_insert_with(|| AtrState::new(period))
+                .update(h, l, c);
+        }
+
+        let mut out = Vec::new();
+        for mut intent in self.inner.on_event(env, ctx) {
+            if let OrderIntent::Submit {
+                client_order_id,
+                instrument,
+                side: Side::Buy,
+                qty,
+                ..
+            } = &mut intent
+            {
+                match self.quantity(instrument, ctx) {
+                    Ok((sized, mut buy)) => {
+                        *qty = Qty::new(sized);
+                        buy.client_order_id.clone_from(client_order_id);
+                        self.in_flight.insert(instrument.clone(), buy);
+                    }
+                    Err((kind, why)) => {
+                        self.warnings
+                            .entry((instrument.clone(), kind))
+                            .or_insert_with(|| {
+                                format!("{instrument}: a buy signal gave no order: {why}")
+                            });
+                        continue;
+                    }
+                }
+            }
+            out.push(intent);
+        }
+        out
+    }
+
+    fn on_execution(&mut self, env: &EventEnvelope<ExecutionEvent>, ctx: &StrategyContext<'_>) {
+        let answered = match &env.payload {
+            ExecutionEvent::Accepted { .. } => None,
+            ExecutionEvent::Filled(fill) => Some(&fill.client_order_id),
+            ExecutionEvent::Cancelled { client_order_id }
+            | ExecutionEvent::Rejected {
+                client_order_id, ..
+            } => Some(client_order_id),
+        };
+        if let Some(id) = answered {
+            self.in_flight.retain(|_, buy| buy.client_order_id != *id);
+        }
+        self.inner.on_execution(env, ctx);
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        let mut all = self.inner.warnings();
+        all.extend(self.warnings.values().cloned());
+        all
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::costs::CostModel;
+    use crate::error::EngineError;
+    use crate::replay::{ReplayConfig, ReplayResult, run_replay};
+    use crate::sim::FillTiming;
+    use crate::toml_strategy::{TomlStrategySpec, resolve_strategy_spec};
+    use stockwise_types::{Bar, Money, OrderType, Price, RiskLimits, TimeInForce};
+
+    fn limits(weight: Decimal) -> RiskLimits {
+        RiskLimits {
+            max_order_notional: dec!(10_000_000),
+            max_position_weight_pct: weight,
+            max_daily_loss: dec!(10_000_000),
+            kill_switch_armed: false,
+        }
+    }
+
+    fn cfg(cash: Decimal, currency: Currency) -> ReplayConfig {
+        ReplayConfig {
+            initial_cash: Money::new(cash, currency),
+            cost_model: CostModel::none(),
+            risk_limits: limits(dec!(100)),
+            allow_short: false,
+            fill_timing: FillTiming::NextOpen,
+            dividends: Default::default(),
+        }
+    }
+
+    fn bar(symbol: &str, day: i64, open: Decimal, close: Decimal) -> MarketEvent {
+        let px = |v| Price::try_new(v).unwrap();
+        MarketEvent::Bar(Bar {
+            instrument: symbol.parse().unwrap(),
+            open_ts_ns: day * 86_400_000_000_000,
+            close_ts_ns: day * 86_400_000_000_000 + 1,
+            open: px(open),
+            high: px(open.max(close)),
+            low: px(open.min(close)),
+            close: px(close),
+            volume: dec!(1000),
+        })
+    }
+
+    /// Buys on event 0, sells on event 2, buys on event 4, per instrument.
+    #[derive(Default)]
+    struct Scripted {
+        seen: BTreeMap<InstrumentId, usize>,
+        orders: usize,
+    }
+
+    impl Strategy for Scripted {
+        fn name(&self) -> &str {
+            "s"
+        }
+
+        fn on_event(
+            &mut self,
+            env: &EventEnvelope<MarketEvent>,
+            ctx: &StrategyContext<'_>,
+        ) -> Vec<OrderIntent> {
+            let instrument = env.payload.instrument().clone();
+            let n = self.seen.entry(instrument.clone()).or_default();
+            *n += 1;
+            let held = ctx
+                .ledger
+                .position(&instrument)
+                .map_or(Decimal::ZERO, |p| p.net_qty());
+            let (side, qty) = match *n {
+                1 | 5 => (Side::Buy, Decimal::ONE),
+                3 if held > Decimal::ZERO => (Side::Sell, held),
+                _ => return Vec::new(),
+            };
+            self.orders += 1;
+            vec![OrderIntent::Submit {
+                client_order_id: format!("s-{}", self.orders),
+                instrument,
+                side,
+                qty: Qty::new(qty),
+                order_type: OrderType::Market,
+                tif: TimeInForce::Ioc,
+            }]
+        }
+    }
+
+    fn run(
+        rule: SizeRule,
+        events: &[MarketEvent],
+        cfg: &ReplayConfig,
+    ) -> (ReplayResult, Vec<String>) {
+        let mut strategy = SizedStrategy::new(Box::new(Scripted::default()), rule);
+        let result = run_replay(&mut strategy, events, cfg).unwrap();
+        (result, strategy.warnings())
+    }
+
+    fn quantities(result: &ReplayResult) -> Vec<Decimal> {
+        result
+            .fills
+            .iter()
+            .map(|f| f.fill_qty.as_decimal())
+            .collect()
+    }
+
+    fn closes(symbol: &str, closes: &[Decimal]) -> Vec<MarketEvent> {
+        (0..)
+            .zip(closes)
+            .map(|(d, c)| bar(symbol, d, *c, *c))
+            .collect()
+    }
+
+    #[test]
+    fn shares_round_down_and_coins_keep_eight_decimals() {
+        let prices = [dec!(301), dec!(301)];
+        let usd = cfg(dec!(100_000), Currency::USD);
+        // 25,000 / 301 = 83.06 shares.
+        let (r, _) = run(SizeRule::Equity(dec!(25)), &closes("AAPL", &prices), &usd);
+        assert_eq!(quantities(&r), [dec!(83)]);
+        let usdt = cfg(dec!(100_000), Currency::USDT);
+        let (r, _) = run(
+            SizeRule::Equity(dec!(25)),
+            &closes("BTCUSDT", &prices),
+            &usdt,
+        );
+        assert_eq!(quantities(&r), [dec!(83.05647840)]);
+        let inr = cfg(dec!(100_000), Currency::INR);
+        let (r, _) = run(
+            SizeRule::Equity(dec!(25)),
+            &closes("INFY.NS", &prices),
+            &inr,
+        );
+        assert_eq!(quantities(&r), [dec!(83)]);
+    }
+
+    #[test]
+    fn the_second_buy_uses_the_equity_left_after_a_loss() {
+        // 50% of 10,000 at 100 is 50 shares; sold at 60 for a loss of 2,000. 50% of 8,000 at 60
+        // is 66.7 shares.
+        let prices = [100, 100, 60, 60, 60, 60].map(Decimal::from);
+        let account = cfg(dec!(10_000), Currency::USD);
+        let (r, _) = run(
+            SizeRule::Equity(dec!(50)),
+            &closes("AAPL", &prices),
+            &account,
+        );
+        assert_eq!(quantities(&r), [dec!(50), dec!(50), dec!(66)]);
+    }
+
+    #[test]
+    fn a_full_size_survives_a_five_percent_gap_up() {
+        let account = cfg(dec!(10_000), Currency::USD);
+        let events = [
+            bar("AAPL", 0, dec!(100), dec!(100)),
+            bar("AAPL", 1, dec!(105), dec!(105)),
+        ];
+        let (r, _) = run(SizeRule::Equity(dec!(100)), &events, &account);
+        assert_eq!(quantities(&r), [dec!(95)]);
+        // 95 shares at 105 cost 9,975.
+        assert!(dec!(95) * r.fills[0].fill_price.as_decimal() <= dec!(10_000));
+    }
+
+    #[test]
+    fn two_signals_on_one_day_share_the_cash() {
+        let account = cfg(dec!(10_000), Currency::USD);
+        let mut events = closes("AAPL", &[dec!(100), dec!(100)]);
+        events.extend(closes("MSFT", &[dec!(100), dec!(100)]));
+        events.sort_by_key(MarketEvent::ts_ns);
+        let (r, _) = run(SizeRule::Equity(dec!(60)), &events, &account);
+        // 60 shares, then 95% of the 4,000 that is not promised yet.
+        assert_eq!(quantities(&r), [dec!(60), dec!(38)]);
+    }
+
+    #[test]
+    fn a_size_below_one_share_sends_nothing_and_warns_once() {
+        let prices = [500, 500, 500, 500, 500, 500].map(Decimal::from);
+        let account = cfg(dec!(10_000), Currency::USD);
+        let (r, warnings) = run(
+            SizeRule::Equity(dec!(1)),
+            &closes("AAPL", &prices),
+            &account,
+        );
+        assert!(r.fills.is_empty());
+        assert_eq!(r.rejected_orders, 0);
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains("too small for one share at 500"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn risk_per_trade_loses_its_share_at_the_first_stop() {
+        let account = cfg(dec!(100_000), Currency::USD);
+        let events = closes("AAPL", &[dec!(200), dec!(200)]);
+        let risk = |stop_pct, atr| SizeRule::Risk {
+            risk_pct: dec!(1),
+            stop_pct,
+            atr,
+        };
+        // 1% is 1,000. A 5% stop is 10 away, so 100 shares lose 1,000 there.
+        let (r, _) = run(risk(Some(dec!(5)), None), &events, &account);
+        assert_eq!(quantities(&r), [dec!(100)]);
+
+        let wide = |day| {
+            let MarketEvent::Bar(mut b) = bar("AAPL", day, dec!(200), dec!(200)) else {
+                unreachable!()
+            };
+            b.high = Price::try_new(dec!(204)).unwrap();
+            b.low = Price::try_new(dec!(200)).unwrap();
+            MarketEvent::Bar(b)
+        };
+        let events = [wide(0), wide(1)];
+        // ATR 4 twice is 8 away, closer than the 5% stop: 125 shares.
+        for stop_pct in [None, Some(dec!(5))] {
+            let (r, _) = run(risk(stop_pct, Some((2.0, 1))), &events, &account);
+            assert_eq!(quantities(&r), [dec!(125)]);
+        }
+        // Without an ATR yet the risk is unknown, so nothing is bought.
+        let (r, warnings) = run(risk(None, Some((2.0, 14))), &events, &account);
+        assert!(r.fills.is_empty());
+        assert!(warnings[0].contains("stop distance"), "{warnings:?}");
+    }
+
+    fn spec(lines: &str) -> Result<TomlStrategySpec, toml::de::Error> {
+        toml::from_str(&format!("name = 't'\nkind = 'breakout'\n{lines}"))
+    }
+
+    #[test]
+    fn a_file_takes_exactly_one_valid_size() {
+        let build = |lines: &str| spec(lines).unwrap().build();
+        for good in [
+            "order_qty = '2'",
+            "size = '25%'",
+            "risk_per_trade = '1%'\ntrailing_stop_pct = '5'",
+            "risk_per_trade = '0.5%'\natr_stop_mult = 3.0",
+        ] {
+            assert!(build(good).is_ok(), "{good}");
+        }
+        for (bad, needle) in [
+            ("", "exactly one of"),
+            ("size = '25%'\norder_qty = '1'", "exactly one of"),
+            ("size = '25'", "percentage"),
+            ("size = '0%'", "above 0%"),
+            ("size = '101%'", "at most 100%"),
+            ("size = 'half%'", "not a percentage"),
+            ("risk_per_trade = '1%'", "needs a stop"),
+        ] {
+            let Err(EngineError::InvalidStrategySpec(msg)) = build(bad) else {
+                panic!("{bad}: accepted");
+            };
+            assert!(msg.contains(needle), "{bad}: {msg}");
+        }
+    }
+
+    #[test]
+    fn a_size_from_the_command_line_replaces_the_one_in_the_file() {
+        let file = spec("risk_per_trade = '1%'\ntrailing_stop_pct = '5'").unwrap();
+        let sized = file.clone().with_size("25%").unwrap();
+        assert_eq!(
+            (sized.size.as_deref(), &sized.risk_per_trade),
+            (Some("25%"), &None)
+        );
+        let fixed = file.with_size("10").unwrap();
+        assert_eq!(
+            (fixed.order_qty.as_deref(), &fixed.size),
+            (Some("10"), &None)
+        );
+        let builtin = resolve_strategy_spec("breakout", Qty::new(DEFAULT_ORDER_QTY)).unwrap();
+        for bad in ["", "ten", "-5", "0", "0%", "150%"] {
+            assert!(builtin.clone().with_size(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn sizes_the_risk_limits_would_refuse_fail_before_the_run() {
+        let check = |lines: &str| spec(lines).unwrap().check_limits(&limits(dec!(25)));
+        assert!(check("size = '25%'").is_ok());
+        assert!(check("order_qty = '1'").is_ok());
+        assert!(check("risk_per_trade = '1%'\ntrailing_stop_pct = '4'").is_ok());
+        for bad in [
+            "size = '25.1%'",
+            "risk_per_trade = '1%'\ntrailing_stop_pct = '3'",
+        ] {
+            let err = check(bad).unwrap_err().to_string();
+            assert!(err.contains("max_position_weight_pct"), "{err}");
+        }
+    }
+}

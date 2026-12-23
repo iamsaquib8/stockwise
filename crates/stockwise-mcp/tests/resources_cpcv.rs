@@ -6,7 +6,10 @@ use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 use stockwise_engine::{CostModel, PaperBackplane, ReplayConfig, resolve_strategy_spec, run_cpcv};
 use stockwise_mcp::{McpContext, StockWiseMcpServer};
-use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, Money, Price, Qty, RiskLimits};
+use stockwise_types::{
+    Bar, Currency, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price, Qty,
+    RiskLimits, Side, TimeInForce,
+};
 use stockwise_vault::{SegmentKind, Vault};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -96,6 +99,8 @@ async fn run_backtest_cpcv_returns_the_engine_report_or_refuses() {
             cost_model: CostModel::for_instrument(&"AAPL".parse().unwrap()),
             risk_limits: ctx.risk_limits,
             allow_short: false,
+            fill_timing: stockwise_engine::FillTiming::default(),
+            dividends: Default::default(),
         },
     )
     .unwrap();
@@ -193,18 +198,28 @@ async fn resources_are_read_only_and_never_create_the_ledger() {
     );
     assert!(!ctx.paper_db_path.parent().unwrap().exists());
 
-    PaperBackplane::open(&ctx.paper_db_path)
-        .unwrap()
+    let mut paper = PaperBackplane::open(&ctx.paper_db_path).unwrap();
+    paper
         .deposit(Money::new(dec!(1000), Currency::USD))
         .unwrap();
-    seed(&ctx, "AAPL", 5);
-    StockWiseMcpServer::new(ctx.clone())
-        .dispatch_tool(
-            "place_paper_order",
-            &args(json!({ "side": "buy", "symbol": "AAPL", "qty": "1" })),
+    let buy = OrderIntent::Submit {
+        client_order_id: "seeded".into(),
+        instrument: "AAPL".parse().unwrap(),
+        side: Side::Buy,
+        qty: Qty::new(dec!(1)),
+        order_type: OrderType::Market,
+        tif: TimeInForce::Day,
+    };
+    paper
+        .execute_order(
+            &buy,
+            Price::try_new(dec!(100)).unwrap(),
+            Currency::USD,
+            &CostModel::none(),
+            &ctx.risk_limits,
         )
-        .await
         .unwrap();
+    drop(paper);
 
     let mut armed = ctx;
     armed.risk_limits.kill_switch_armed = true;

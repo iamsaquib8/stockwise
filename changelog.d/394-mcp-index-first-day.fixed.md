@@ -1,0 +1,1 @@
+- The AI server's index comparison now includes the first day, so it gives the same numbers as `stockwise backtest`.

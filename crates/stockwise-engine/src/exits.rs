@@ -1,6 +1,7 @@
 //! Trailing stops that wrap any [`Strategy`], so every run mode shares one implementation.
 
 use crate::indicators::AtrState;
+use crate::strategies::event_high_low_close;
 use crate::strategy::{Strategy, StrategyContext};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
@@ -99,22 +100,8 @@ impl Strategy for TrailingStopStrategy {
         ctx: &StrategyContext<'_>,
     ) -> Vec<OrderIntent> {
         let mut intents = self.inner.on_event(env, ctx);
-        let (high, low, close) = match &env.payload {
-            MarketEvent::Bar(bar) => (
-                bar.high.as_decimal(),
-                bar.low.as_decimal(),
-                bar.close.as_decimal(),
-            ),
-            MarketEvent::Tick(tick) => {
-                let p = tick.last.as_decimal();
-                (p, p, p)
-            }
-            MarketEvent::BookSnapshot(book) => {
-                let Some(p) = book.mid() else {
-                    return intents;
-                };
-                (p, p, p)
-            }
+        let Some((high, low, close)) = event_high_low_close(&env.payload) else {
+            return intents;
         };
         let inst = env.payload.instrument();
         let state = self.states.entry(inst.clone()).or_default();
@@ -160,6 +147,10 @@ impl Strategy for TrailingStopStrategy {
             self.advance(&fill.instrument, close.as_decimal());
         }
         self.inner.on_execution(env, ctx);
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        self.inner.warnings()
     }
 }
 
@@ -335,6 +326,8 @@ mod tests {
                 kill_switch_armed: false,
             },
             allow_short: false,
+            fill_timing: crate::sim::FillTiming::default(),
+            dividends: Default::default(),
         }
     }
 
@@ -495,26 +488,36 @@ mod tests {
     #[test]
     fn replay_rebuys_from_the_next_event_with_a_fresh_stop() {
         let mut s = TrailingStopStrategy::new(Box::new(BuyWhenFlat), Some(dec!(10)), None);
-        let events = closes(&[dec!(100), dec!(80), dec!(75), dec!(70), dec!(60)]);
+        let events = closes(&[
+            dec!(100),
+            dec!(80),
+            dec!(75),
+            dec!(70),
+            dec!(60),
+            dec!(50),
+            dec!(44),
+            dec!(43),
+        ]);
         let fills = run_replay(&mut s, &events, &cfg()).unwrap().fills;
         let got: Vec<_> = fills
             .iter()
             .map(|f| (f.side, f.fill_price.as_decimal()))
             .collect();
-        // Bought again at 75: stop 67.5, so 70 holds and 60 exits.
+        // Each order fills at the next open. Bought at 80: stop 72, so 75 holds and 70 exits.
+        // Bought again at 50: stop 45, so 44 exits.
         assert_eq!(
             got,
             [
-                (Side::Buy, dec!(100)),
-                (Side::Sell, dec!(80)),
-                (Side::Buy, dec!(75)),
+                (Side::Buy, dec!(80)),
                 (Side::Sell, dec!(60)),
+                (Side::Buy, dec!(50)),
+                (Side::Sell, dec!(43)),
             ]
         );
     }
 
     #[test]
-    fn replay_fills_the_toml_stop_on_the_bar_that_broke_it() {
+    fn replay_fills_the_toml_stop_on_the_bar_after_the_one_that_broke_it() {
         let toml = "name = 'bo'\nkind = 'breakout'\norder_qty = '2'\nlookback = 4\n";
         let events = closes(&[
             dec!(90),
@@ -522,10 +525,10 @@ mod tests {
             dec!(100),
             dec!(100),
             dec!(110), // breakout buy
-            dec!(120), // stop 108
+            dec!(120), // bought here, stop 108
             dec!(109),
             dec!(107), // exit; still above the 4-bar low, so breakout alone would hold
-            dec!(107),
+            dec!(107), // sold here
         ]);
         let mut plain = parse_toml_strategy(toml).unwrap();
         let r = run_replay(plain.as_mut(), &events, &cfg()).unwrap();
@@ -540,7 +543,7 @@ mod tests {
         assert_eq!(exit.side, Side::Sell);
         assert_eq!(exit.fill_qty.as_decimal(), dec!(2));
         assert_eq!(exit.fill_price.as_decimal(), dec!(107));
-        assert_eq!(exit.ts_ns, 8_000);
-        assert_eq!(r.final_equity, dec!(99994));
+        assert_eq!(exit.ts_ns, 9_000);
+        assert_eq!(r.final_equity, dec!(99974));
     }
 }

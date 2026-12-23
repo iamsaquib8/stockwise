@@ -12,7 +12,7 @@ version and naming the latest release, read from the newest released section
 of CHANGELOG.md (the Markdown copies for AI assistants have no banner).
 
 After a build it also writes, for AI assistants (https://llmstxt.org):
-- `llms.txt` — what StockWise is, the docs pages and the cheatsheet's commands
+- `llms.txt` — what StockWise is and the docs pages
 - `llms-full.txt` — every page in one Markdown file
 - `<page>.md` next to each `<page>.html`, the Markdown the links point to
 
@@ -93,6 +93,9 @@ def site_target(path_from_root: str) -> str:
     if path in PROJECT_PAGES:
         return PROJECT_PAGES[path] + frag
     if path.startswith("docs/"):
+        if not (ROOT / path).exists():
+            # Old changelog entries link to pages that have since been removed.
+            return f"{REPO}/blob/v0.8.2/{path}{frag}"
         return path[len("docs/"):] + frag
     if path.startswith("assets/"):
         return path + frag
@@ -119,12 +122,7 @@ def rewrite(text: str, base: str) -> str:
 
 # Descriptions for pages whose first sentence doesn't summarize them.
 DESCRIPTIONS = {
-    "bot-design.md": "How the intraday and long-term bots and the daemon work, and what is planned.",
     "contributing.md": "How to build StockWise, run the checks and send a change.",
-    "architecture.md": "Map of the source tree, data flow, caching, storage and dependencies.",
-    "guides.md": "Task-based guides: import trades, review holdings with rule-based actions, what's hot and today's moves, finding candidates with picks, Indian capital-gains tax and broker reconciliation, quick lookups, tax-aware rebalancing, AI assistants over MCP, alerts, backtests and practice, scripting, a family continuity dossier.",
-    "quickstart.md": "Five minutes from install to a quote, a portfolio with XIRR and a tax estimate.",
-    "troubleshooting.md": "What to do when Yahoo or NSE does not answer, price data is missing, a ticker is unknown or an import skips a symbol, and where your data folder is.",
 }
 
 SUMMARY_LINK = re.compile(r"^(\s*)(?:- )?\[([^\]]+)\]\(([^)]+\.md)\)")
@@ -192,19 +190,6 @@ def site_links(md: str) -> str:
     return LINK.sub(fix, md)
 
 
-def cheatsheet_rows() -> list[tuple[str, list[tuple[str, str]]]]:
-    """(heading, [(task, command)]) from the cheatsheet's tables."""
-    out: list[tuple[str, list[tuple[str, str]]]] = []
-    for line in (ROOT / "docs" / "cheatsheet.md").read_text().splitlines():
-        if line.startswith("## "):
-            out.append((line[3:].strip(), []))
-        elif line.startswith("| ") and out and "`" in line:
-            cells = [c.strip() for c in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
-            if len(cells) >= 2:
-                out[-1][1].append((plain(cells[0]), cells[1].replace("\\|", "|")))
-    return [(h, rows) for h, rows in out if rows]
-
-
 def mcp_tool_count() -> str:
     """The number of MCP tools, as docs/ai.md states it ("There are 35 tools");
     "the" (as in "the read-only tools") if that sentence is gone."""
@@ -221,29 +206,16 @@ def write_llms_txt() -> None:
     lines = [
         "# StockWise",
         "",
-        "> Stock market toolkit for the terminal, built for Indian (NSE/BSE) and US stocks: "
-        "quotes, charts, technicals, screeners, mutual funds (AMFI), F&O option chains, "
-        "commodities, G-secs, crypto and FX, backtests, paper trading, portfolio tracking "
-        "with XIRR, capital-gains and advance tax, goal planning. One binary, no API keys, "
-        "no account. Also an MCP server (`stockwise mcp`) that gives AI assistants the same "
-        f"data as {mcp_tool_count()} read-only tools.",
+        "> Local trading engine for crypto, US and Indian (NSE/BSE) markets: live quotes, "
+        "a terminal desk, a market-data vault, backtests, paper trading behind risk limits "
+        "and an MCP server. One binary, no API key for quotes. The server "
+        f"(`stockwise mcp`) has {mcp_tool_count()} tools; orders through it are paper only.",
         "",
         "Key facts for agents:",
         "",
-        "- Install: `cargo binstall stockwise`, the one-line installer, `.deb`/`.rpm`, Scoop, "
-        "Nix or Docker (`ghcr.io/iamsaquib8/stockwise`). PyPI, Homebrew, winget and the AUR "
-        "are not published yet. Check with `stockwise doctor`.",
-        "- Bare tickers are Indian (`TCS` means `TCS.NS`); add `-m us`, `-m crypto`, `-m fx`, "
-        "`-m commodity` or an exchange (`-m uk`, `de`, `jp`, `hk`, `sg`, `ca`, `au`).",
-        "- Add `--json` for machine-readable output (many commands; tables also take `--csv`; "
-        "`stockwise <command> --help` shows which). "
-        "stdout then holds only JSON; errors go to stderr with exit code 1.",
-        "- Prefer the MCP server when it is connected: `stockwise mcp` (stdio) or "
-        "`stockwise mcp --http 127.0.0.1:8788`. Its tools are read-only; "
-        "`stockwise mcp --list-tools` prints them with their schemas.",
-        "- Live orders (`stockwise trade`) move real money: never run them for a user without "
-        "their explicit request, and they always ask for a typed confirmation.",
-        "- Output is educational information, not financial advice.",
+        "- A bare ticker is a US listing; use `RELIANCE.NS` for India and `BTC-USD` for crypto.",
+        "- Add `--json` for machine-readable output.",
+        "- `run --live` does not trade yet. Never present output as financial advice.",
         "",
         "## Docs",
         "",
@@ -257,20 +229,12 @@ def write_llms_txt() -> None:
         "",
         "## AI assistants",
         "",
-        f"- [MCP server and `stockwise ask`]({SITE_URL}ai.md): tools, resources, prompts, "
-        "client setup for Claude Desktop, Claude Code and Cursor",
+        f"- [MCP and AI hosts]({SITE_URL}ai.md): tools, resources and client setup",
         f"- [Agent Skill]({REPO}/blob/main/skills/stockwise/SKILL.md): how an agent should "
         "use the CLI and the MCP server",
         f"- [MCP registry entry]({REPO}/blob/main/server.json): `io.github.iamsaquib8/stockwise`",
         "",
-        "## Commands",
-        "",
     ]
-    for heading, rows in cheatsheet_rows():
-        lines.append(f"### {heading}")
-        lines.append("")
-        lines += [f"- {task}: {cmd}" for task, cmd in rows]
-        lines.append("")
     lines += ["## Optional", ""]
     for section, title, name in pages:
         if section == "Project":

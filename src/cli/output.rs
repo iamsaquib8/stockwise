@@ -100,16 +100,17 @@ pub(super) fn export_format(global: OutputFormat, flag: Option<&str>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::runtime::{BacktestOutput, QuoteRow};
+    use crate::cli::quotes::QuoteRow;
+    use crate::cli::report::BacktestOutput;
     use crate::cli::{Cli, CommandStatus, OrderPreview, VenueStatus};
-    use clap::CommandFactory;
+    use clap::{CommandFactory, Parser};
     use rust_decimal_macros::dec;
     use serde::Serialize;
     use serde_json::Value;
     use std::collections::BTreeSet;
     use stockwise_engine::{
-        CostModel, ReplayConfig, monte_carlo_bootstrap, resolve_strategy, resolve_strategy_spec,
-        run_cpcv, run_replay, run_walk_forward,
+        CostModel, ReplayConfig, benchmark::assess, monte_carlo_bootstrap, resolve_strategy,
+        resolve_strategy_spec, run_cpcv, run_replay, run_walk_forward,
     };
     use stockwise_mcp::ConnectReport;
     use stockwise_types::{Bar, Currency, Fill, InstrumentId, Lot, MarketEvent, Price, Qty, Side};
@@ -248,6 +249,33 @@ mod tests {
         assert_eq!(listed.len(), MACHINE_OUTPUT.len(), "duplicate row");
     }
 
+    #[test]
+    fn every_command_has_a_working_example_in_plain_words() {
+        fn check(cmd: &mut clap::Command, path: &str) {
+            let help = cmd.render_long_help().to_string();
+            for term in ["WASM", "backplane", "Phase"] {
+                assert!(!help.contains(term), "`{path}` help says {term}");
+            }
+            let example = cmd.get_after_help().map(ToString::to_string);
+            let example = example.unwrap_or_default();
+            let line = example.strip_prefix("Example: ").unwrap_or_default();
+            assert!(line.starts_with("stockwise"), "`{path}` has no example");
+            assert!(
+                line.contains(path),
+                "`{path}` example is for another command"
+            );
+            let parsed = Cli::try_parse_from(line.split_whitespace());
+            assert!(parsed.is_ok(), "{line}: {parsed:?}");
+            for sub in cmd.get_subcommands_mut() {
+                if sub.get_name() != "help" {
+                    let child = format!("{path} {}", sub.get_name());
+                    check(sub, child.trim_start());
+                }
+            }
+        }
+        check(&mut Cli::command(), "");
+    }
+
     fn odd_keys(value: &Value, out: &mut BTreeSet<String>) {
         match value {
             Value::Object(map) => {
@@ -297,6 +325,8 @@ mod tests {
             cost_model: CostModel::us_zero(),
             risk_limits: crate::cli::config::WorkspaceConfig::default().risk,
             allow_short: false,
+            fill_timing: stockwise_engine::FillTiming::default(),
+            dividends: Default::default(),
         };
         let qty = Qty::new(dec!(1));
         let strategy = || resolve_strategy("sma-cross", qty).unwrap();
@@ -304,12 +334,15 @@ mod tests {
         let spec = resolve_strategy_spec("sma-cross", qty).unwrap();
         BacktestOutput {
             symbol: "NASDAQ:AAPL".into(),
+            source: None,
+            missing_days: Vec::new(),
             bars: events.len(),
             monte_carlo: monte_carlo_bootstrap(&[0.01, -0.01, 0.02], 10, 42),
             walk_forward: Some(
                 run_walk_forward(&events, 150, 60, 60, &cfg, |_| strategy()).unwrap(),
             ),
             cpcv: Some(run_cpcv(&spec, &events, &cfg).unwrap()),
+            assessment: assess(&result, &events, &cfg, Ok(bars()), 30, Vec::new()).unwrap(),
             result,
         }
     }
@@ -352,12 +385,16 @@ mod tests {
             json(&vec![QuoteRow {
                 symbol: "NASDAQ:AAPL".into(),
                 venue: "yahoo".into(),
-                last: "1".into(),
+                last: Some("1".into()),
                 bid: Some("1".into()),
                 ask: Some("1".into()),
                 spread: Some("0".into()),
-                size: "1".into(),
-                ts_ns: 1,
+                size: Some("1".into()),
+                ts_ns: Some(1),
+                currency: Some("USD".into()),
+                prev_close: Some("1".into()),
+                change_pct: Some("0.00".into()),
+                error: Some("x".into()),
             }]),
             json(&backtest),
             json(&segments),
@@ -383,7 +420,6 @@ mod tests {
             }),
             json(&CommandStatus {
                 command: "venue",
-                phase: "phase-4",
                 status: "ok",
                 mode: "paper".into(),
                 detail: "d".into(),

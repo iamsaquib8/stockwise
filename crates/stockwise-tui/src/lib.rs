@@ -1,11 +1,16 @@
 //! Zero-friction `ratatui` live trading desk and terminal utilities for StockWise.
 
 pub mod app;
+mod feeds;
+mod fit;
 pub mod runner;
+mod status;
+pub mod totals;
 pub mod ui;
 
 pub use app::{DeskCommand, DeskState, DeskTab, OrderTicket, SortOrder, WatchGroupState, WatchRow};
 pub use runner::run_desk;
+pub use totals::{FxRates, Total, Totals};
 pub use ui::draw;
 
 use anyhow::{Context, Result, bail};
@@ -26,6 +31,19 @@ pub fn parse_size(s: &str) -> Result<(u16, u16)> {
     Ok((w, h))
 }
 
+/// Draw one frame into memory and return it as text, for tests and screenshots.
+#[must_use]
+pub fn render_text(state: &DeskState, width: u16, height: u16) -> String {
+    let Ok(mut terminal) =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height));
+    let Ok(_) = terminal.draw(|frame| draw(frame, state));
+    let buffer = terminal.backend().buffer();
+    let cells = buffer.content().chunks(usize::from(width.max(1)));
+    cells
+        .map(|row| row.iter().map(|c| c.symbol()).collect::<String>() + "\n")
+        .collect()
+}
+
 /// Restores the terminal state when dropped (normal exit, error return, or early `?`).
 pub struct RestoreGuard;
 
@@ -38,27 +56,12 @@ impl Drop for RestoreGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use rust_decimal_macros::dec;
     use stockwise_types::{
         Bar, BookLevel, Currency, Fill, InstrumentId, Money, OrderBookL2, Position, Price, Qty,
         SessionState, Side, Tick,
     };
-
-    fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
-        let buf = terminal.backend().buffer();
-        let area = buf.area;
-        let mut out = String::new();
-        for y in 0..area.height {
-            for x in 0..area.width {
-                out.push_str(buf[(x, y)].symbol());
-            }
-            out.push('\n');
-        }
-        out
-    }
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -69,11 +72,8 @@ mod tests {
         let eth: InstrumentId = "BINANCE:ETHUSDT".parse().unwrap();
         let aapl: InstrumentId = "YAHOO:AAPL".parse().unwrap();
 
-        let mut btc_row = WatchRow::new(
-            btc.clone(),
-            "BINANCE",
-            Price::try_new(dec!(65000.00)).unwrap(),
-        );
+        let mut btc_row = WatchRow::new(btc.clone());
+        btc_row.last = Some(Price::try_new(dec!(65000.00)).unwrap());
         btc_row.bid = Some(Price::try_new(dec!(64999.50)).unwrap());
         btc_row.ask = Some(Price::try_new(dec!(65000.50)).unwrap());
         btc_row.prev_close = Some(Price::try_new(dec!(62500.00)).unwrap());
@@ -81,11 +81,8 @@ mod tests {
         btc_row.avg_cost = Some(Price::try_new(dec!(60000.00)).unwrap());
         btc_row.recompute_metrics();
 
-        let mut eth_row = WatchRow::new(
-            eth.clone(),
-            "BINANCE",
-            Price::try_new(dec!(3200.00)).unwrap(),
-        );
+        let mut eth_row = WatchRow::new(eth.clone());
+        eth_row.last = Some(Price::try_new(dec!(3200.00)).unwrap());
         eth_row.bid = Some(Price::try_new(dec!(3199.00)).unwrap());
         eth_row.ask = Some(Price::try_new(dec!(3201.00)).unwrap());
         eth_row.prev_close = Some(Price::try_new(dec!(3300.00)).unwrap());
@@ -93,8 +90,8 @@ mod tests {
         eth_row.avg_cost = Some(Price::try_new(dec!(3400.00)).unwrap());
         eth_row.recompute_metrics();
 
-        let mut aapl_row =
-            WatchRow::new(aapl.clone(), "YAHOO", Price::try_new(dec!(195.25)).unwrap());
+        let mut aapl_row = WatchRow::new(aapl.clone());
+        aapl_row.last = Some(Price::try_new(dec!(195.25)).unwrap());
         aapl_row.prev_close = Some(Price::try_new(dec!(192.00)).unwrap());
         aapl_row.recompute_metrics();
 
@@ -171,8 +168,6 @@ mod tests {
         pos_short.apply_fill(&fill_eth).unwrap();
 
         DeskState {
-            tab: DeskTab::Watchlist,
-            active_group: 0,
             groups: vec![
                 WatchGroupState {
                     name: "Crypto".into(),
@@ -185,11 +180,6 @@ mod tests {
                     rows: vec![aapl_row],
                 },
             ],
-            selected_row: 0,
-            sort: SortOrder::ChangePct,
-            currency: Currency::USDT,
-            refresh_ms: 5_000,
-            kill_switch_armed: false,
             status_line: "Ready".into(),
             last_updated: Some("12:00:00Z".into()),
             bars,
@@ -197,8 +187,7 @@ mod tests {
             paper_cash: vec![Money::new(dec!(100000.00), Currency::USDT)],
             paper_positions: vec![pos_long, pos_short],
             recent_fills: vec![fill_eth, fill_btc],
-            order_ticket: None,
-            should_quit: false,
+            ..DeskState::new(Vec::new(), Currency::USDT, 5_000)
         }
     }
 
@@ -231,13 +220,11 @@ mod tests {
     fn render_all_tabs_modal_and_kill_switch_at_120x40_and_80x24() {
         for (w, h) in [(120_u16, 40_u16), (80_u16, 24_u16)] {
             let mut state = sample_state();
-            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
 
             for tab in DeskTab::ALL {
                 state.set_tab(tab);
-                terminal.draw(|f| draw(f, &state)).unwrap();
-                let rendered = buffer_text(&terminal);
-                assert!(rendered.contains("StockWise v0.9"));
+                let rendered = render_text(&state, w, h);
+                assert!(rendered.contains("StockWise"));
                 assert!(rendered.contains("PAPER"));
                 match tab {
                     DeskTab::Watchlist => {
@@ -263,46 +250,50 @@ mod tests {
             // Order ticket modal overlay
             state.set_tab(DeskTab::Watchlist);
             state.open_order_ticket();
-            terminal.draw(|f| draw(f, &state)).unwrap();
-            let modal_text = buffer_text(&terminal);
+            let modal_text = render_text(&state, w, h);
             assert!(modal_text.contains("PAPER ORDER TICKET"));
             state.close_order_ticket();
 
             // Kill-switch HALTED banner
             state.toggle_kill_switch();
-            terminal.draw(|f| draw(f, &state)).unwrap();
-            let halted_text = buffer_text(&terminal);
+            let halted_text = render_text(&state, w, h);
             assert!(halted_text.contains("HALTED"));
         }
     }
 
     #[test]
     fn render_empty_desk_state_without_panic() {
-        let empty = DeskState {
-            tab: DeskTab::Watchlist,
-            active_group: 0,
-            groups: Vec::new(),
-            selected_row: 0,
-            sort: SortOrder::ChangePct,
-            currency: Currency::USD,
-            refresh_ms: 5_000,
-            kill_switch_armed: false,
-            status_line: String::new(),
-            last_updated: None,
-            bars: Vec::new(),
-            book: None,
-            paper_cash: Vec::new(),
-            paper_positions: Vec::new(),
-            recent_fills: Vec::new(),
-            order_ticket: None,
-            should_quit: false,
-        };
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let empty = DeskState::new(Vec::new(), Currency::USD, 5_000);
         for tab in DeskTab::ALL {
             let mut s = empty.clone();
             s.set_tab(tab);
-            terminal.draw(|f| draw(f, &s)).unwrap();
+            assert!(!render_text(&s, 80, 24).is_empty());
         }
+    }
+
+    #[test]
+    fn nothing_a_new_user_needs_is_cut_off_at_80_columns() {
+        let ids = ["RELIANCE.NS", "AAPL"].map(|s| s.parse().unwrap()).to_vec();
+        let group = WatchGroupState::new("watch", ids);
+        let mut state = DeskState::new(vec![group], Currency::USD, 1_000);
+        state.last_updated = Some("12:00:00Z".into());
+        let screen = render_text(&state, 80, 24);
+        for text in [
+            "12:00:00Z",
+            "RELIANCE.NS",
+            "loading",
+            "q Quit",
+            "waiting for the first",
+        ] {
+            assert!(screen.contains(text), "{text} is missing:\n{screen}");
+        }
+        state.set_tab(DeskTab::Execution);
+        let screen = render_text(&state, 80, 24);
+        assert!(
+            screen.contains("Press o to place a paper order."),
+            "{screen}"
+        );
+        assert!(screen.contains("No paper fills yet."), "{screen}");
     }
 
     #[test]
@@ -384,8 +375,7 @@ mod tests {
         let eth: InstrumentId = "BINANCE:ETHUSDT".parse().unwrap();
 
         // Long: +0.5 BTC bought @ 60,000.00, mark moves to 65,123.45 -> +2,561.725
-        let mut long_row =
-            WatchRow::new(btc.clone(), "BINANCE", Price::try_new(dec!(60000)).unwrap());
+        let mut long_row = WatchRow::new(btc.clone());
         long_row.qty = dec!(0.5);
         long_row.avg_cost = Some(Price::try_new(dec!(60000)).unwrap());
         long_row.apply_tick(&Tick {
@@ -402,8 +392,7 @@ mod tests {
         assert_eq!(long_row.unrealized_pnl, Some(dec!(2561.725)));
 
         // Short profitable: -2 ETH sold @ 3,400.00, mark drops to 3,200.00 -> +400.00
-        let mut short_row =
-            WatchRow::new(eth.clone(), "BINANCE", Price::try_new(dec!(3400)).unwrap());
+        let mut short_row = WatchRow::new(eth.clone());
         short_row.qty = dec!(-2);
         short_row.avg_cost = Some(Price::try_new(dec!(3400)).unwrap());
         short_row.apply_tick(&Tick {
@@ -430,5 +419,55 @@ mod tests {
         });
         assert_eq!(short_row.market_value, Some(dec!(-7100.50)));
         assert_eq!(short_row.unrealized_pnl, Some(dec!(-300.50)));
+    }
+
+    #[test]
+    fn the_badge_says_that_orders_are_paper_at_every_usual_width() {
+        let mut state = DeskState::new(Vec::new(), Currency::INR, 1_000);
+        state.last_updated = Some("14:23:05Z".into());
+        for width in [80, 100, 160] {
+            let screen = render_text(&state, width, 24);
+            let header = screen.lines().next().unwrap();
+            for part in ["StockWise", "[4] Exec", "PAPER ORDERS", "14:23:05Z"] {
+                assert!(
+                    header.contains(part),
+                    "{width}: {part} missing in {header:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn each_volume_bar_stands_under_its_candle() {
+        let mut state = DeskState::new(Vec::new(), Currency::USD, 1_000);
+        state.tab = DeskTab::Chart;
+        for days in [3_usize, 60, 250] {
+            for day in [0, days / 3, days - 1] {
+                // Only this day reaches the top of the chart, and only this day has volume.
+                state.bars = (0..days)
+                    .map(|i| Bar {
+                        instrument: "AAPL".parse().unwrap(),
+                        open_ts_ns: i as i64,
+                        close_ts_ns: i as i64 + 1,
+                        open: Price::try_new(dec!(100)).unwrap(),
+                        high: Price::try_new(if i == day { dec!(200) } else { dec!(101) }).unwrap(),
+                        low: Price::try_new(dec!(99)).unwrap(),
+                        close: Price::try_new(dec!(100)).unwrap(),
+                        volume: if i == day { dec!(1000) } else { dec!(0) },
+                    })
+                    .collect();
+                for width in [80, 120, 200] {
+                    let screen = render_text(&state, width, 40);
+                    let columns = |wanted: fn(char) -> bool| -> Vec<usize> {
+                        let line = screen.lines().find(|l| l.contains(wanted)).unwrap();
+                        let found = line.chars().enumerate().filter(|(_, c)| wanted(*c));
+                        found.map(|(i, _)| i).collect()
+                    };
+                    let wick = columns(|c| ('\u{2801}'..='\u{28ff}').contains(&c));
+                    let volume = columns(|c| ('\u{2581}'..='\u{2588}').contains(&c));
+                    assert_eq!(wick, volume, "day {day} of {days} at {width} columns");
+                }
+            }
+        }
     }
 }
