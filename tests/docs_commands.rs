@@ -133,6 +133,9 @@ fn pages(root: &Path) -> Vec<PathBuf> {
         docs.map(|e| e.expect("docs entry").path())
             .filter(|p| p.extension().is_some_and(|x| x == "md")),
     );
+    // Read from the list of directories, so a new skill is checked too.
+    let skills = std::fs::read_dir(root.join("skills")).into_iter().flatten();
+    pages.extend(skills.map(|e| e.expect("skills entry").path().join("SKILL.md")));
     pages
 }
 

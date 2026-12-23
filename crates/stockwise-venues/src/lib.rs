@@ -4,7 +4,9 @@ pub mod brokers;
 pub mod feeds;
 pub mod history;
 pub mod http;
+pub mod instruments;
 pub mod secrets;
+pub mod session;
 pub mod traits;
 pub mod waiting;
 
@@ -24,6 +26,7 @@ pub use secrets::{
     MemoryKeyring, OsKeyring, PLACEHOLDER_PREFIX, SERVICE, Secret, SecretBackend, SecretError,
     is_real, venue_account_key,
 };
+pub use session::{Login, LoginState};
 pub use traits::{ExecutionVenue, MarketFeed, ReconnectPolicy, VenueError};
 
 /// Crate identifier used during workspace initialization checks.

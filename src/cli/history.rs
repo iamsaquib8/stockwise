@@ -3,7 +3,7 @@
 
 use crate::cli::error::bail_invalid;
 use crate::cli::{OutputFormat, bhavcopy, runtime, symbols};
-use anyhow::{Context, Result};
+use anyhow::Result;
 #[cfg(test)]
 use rust_decimal_macros::dec;
 use std::io::IsTerminal;
@@ -151,9 +151,7 @@ pub(crate) async fn pull(
     let Some(symbol) = symbol else {
         bail_invalid!("name a symbol, or a whole market with `--market`");
     };
-    let id: InstrumentId = symbols::resolve(symbol)
-        .parse()
-        .with_context(|| format!("invalid symbol `{symbol}`"))?;
+    let id = symbols::parse(symbol)?;
     bhavcopy::refuse_raw(&id)?;
     let kind = bar_kind(resolution)?;
     let (from, to) = date_range(from, to)?;

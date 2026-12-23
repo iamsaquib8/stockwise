@@ -7,7 +7,9 @@ mod orders;
 mod resources;
 pub mod server;
 
-pub use connect::{CLIENT_IDS, Client, ConnectReport, Format, SKILL, clients, register_client};
+pub use connect::{
+    CLIENT_IDS, Client, ConnectReport, Format, SKILL, SKILLS, clients, register_client,
+};
 pub use server::{
     DISCLAIMER, McpContext, StockWiseMcpServer, TOOL_NAMES, all_tools, serve_http, serve_stdio,
 };
