@@ -1,7 +1,7 @@
 # The desk and one backtest, for the top of the README. Run from the repository root:
 #     cargo build --release && vhs assets/demo.tape
 # Uses live prices, a throwaway home folder and the sample holdings in demo.toml.
-# Record while New York is open (19:00 to 01:30 in India in winter), so that prices move.
+# Record while a market is open, so that prices move: from 09:15 to 15:30 in India for the NSE.
 
 Output assets/demo.gif
 

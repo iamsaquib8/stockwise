@@ -8,7 +8,7 @@ StockWise watches, backtests and paper-trades US and Indian shares in your termi
 
 ![The StockWise desk with live US and Indian share prices, a candle chart, then a backtest compared with buy and hold and the S&P 500](assets/demo.gif)
 
-Live prices on 22 December 2026, with made-up holdings. Waiting for downloads is cut.
+Live prices on 23 December 2026, with made-up holdings. Waiting for downloads is cut.
 
 ## Why StockWise
 
