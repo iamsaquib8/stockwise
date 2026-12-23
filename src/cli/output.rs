@@ -342,7 +342,7 @@ mod tests {
                 run_walk_forward(&events, 150, 60, 60, &cfg, |_| strategy()).unwrap(),
             ),
             cpcv: Some(run_cpcv(&spec, &events, &cfg).unwrap()),
-            assessment: assess(&result, &events, &cfg, Ok(bars()), 30).unwrap(),
+            assessment: assess(&result, &events, &cfg, Ok(bars()), 30, Vec::new()).unwrap(),
             result,
         }
     }

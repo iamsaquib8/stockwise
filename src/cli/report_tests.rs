@@ -6,6 +6,7 @@ use stockwise_engine::{
     CostModel, DividendSet, FillTiming, resolve_strategy_spec, run_cpcv, run_replay,
 };
 use stockwise_types::{Dividend, Money, Price, Qty, RiskLimits};
+use stockwise_venues::{BinanceFeed, CoinbaseFeed, KeylessRouter, YahooFeed};
 
 const DAY: i64 = 86_400_000_000_000;
 
@@ -64,7 +65,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
     };
     let spec = resolve_strategy_spec("breakout", Qty::new(dec!(1))).unwrap();
     let result = run_replay(spec.clone().build().unwrap().as_mut(), &events, &config).unwrap();
-    let assessment = assess(&result, &events, &config, Ok(index), 20).unwrap();
+    let assessment = assess(&result, &events, &config, Ok(index), 20, Vec::new()).unwrap();
     let output = BacktestOutput {
         symbol: symbol.into(),
         source: None,
@@ -203,6 +204,24 @@ fn refused_orders_are_shown_in_every_format() {
 
     let html = report_html::render(&output, &run).unwrap();
     assert!(html.contains(why) && html.contains("There were no trades"));
+}
+
+#[test]
+fn strategy_warnings_are_shown_in_every_format() {
+    let (mut output, run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
+    let why = "AUTO:AAPL: a buy signal gave no order";
+    output.assessment.warnings = vec![why.into()];
+
+    let text = human(&output, &run);
+    assert!(text.contains(why), "{text}");
+    assert_eq!(serde_json::to_value(&output).unwrap()["warnings"][0], why);
+    let table = csv(&output);
+    assert!(CSV_HEADER.ends_with(",warnings"));
+    assert!(table.lines().nth(1).unwrap().ends_with(why), "{table}");
+    for line in table.lines() {
+        assert_eq!(line.split(',').count(), CSV_HEADER.split(',').count());
+    }
+    assert!(report_html::render(&output, &run).unwrap().contains(why));
 }
 
 #[test]
@@ -348,4 +367,76 @@ fn exchange_files_are_named_and_repeated() {
     assert!(page.contains("bars from NSE daily files"));
     assert!(page.contains("no ACME.NS prices for 2026-12-14"));
     assert!(!page.contains("free data from Yahoo Finance"));
+}
+
+#[tokio::test]
+async fn the_ai_server_gives_the_same_index_numbers_as_the_cli() {
+    let dir = std::env::temp_dir().join(format!("sw-parity-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let vault = Vault::open(&dir.join("vault")).unwrap();
+    let kind = SegmentKind::Bars1d;
+    let stock = bars("AAPL", 120, wave);
+    // The index moves on its first day, so leaving that day out changes its return.
+    let mut index = bars("^GSPC", 120, |i| 4000 + i);
+    index[0].close = Price::try_new(dec!(4400)).unwrap();
+    index[0].high = index[0].close;
+    for series in [&stock, &index] {
+        vault
+            .write_bars(&series[0].instrument, kind, series)
+            .unwrap();
+    }
+    let limits = RiskLimits {
+        max_order_notional: dec!(100_000),
+        max_position_weight_pct: dec!(25),
+        max_daily_loss: dec!(5000),
+        kill_switch_armed: false,
+    };
+    let server = stockwise_mcp::StockWiseMcpServer::new(stockwise_mcp::McpContext {
+        vault_dir: dir.join("vault"),
+        paper_db_path: dir.join("paper.db"),
+        default_currency: Currency::USD,
+        risk_limits: limits,
+        allow_short: false,
+        router: None,
+    });
+    let args = serde_json::json!({ "strategy": "breakout", "symbol": "AAPL", "dividends": "off" });
+    let served = server
+        .dispatch_tool("run_backtest", args.as_object().unwrap())
+        .await
+        .unwrap();
+
+    let events: Vec<MarketEvent> = stock.into_iter().map(MarketEvent::Bar).collect();
+    let id: InstrumentId = "AAPL".parse().unwrap();
+    // No network: both sides read the same saved bars.
+    let offline = "http://127.0.0.1:1";
+    let router = KeylessRouter::from_feeds(
+        BinanceFeed::with_base_url(offline).unwrap(),
+        CoinbaseFeed::with_base_url(offline).unwrap(),
+        YahooFeed::with_base_url(offline).unwrap(),
+    );
+    let index = index_bars(
+        &router,
+        &vault,
+        std::slice::from_ref(&id),
+        kind,
+        &events,
+        false,
+    )
+    .await;
+    let config = ReplayConfig {
+        initial_cash: Money::new(dec!(100_000), Currency::USD),
+        cost_model: CostModel::for_instrument(&id),
+        risk_limits: limits,
+        allow_short: false,
+        fill_timing: FillTiming::default(),
+        dividends: DividendSet::new(false),
+    };
+    let spec = resolve_strategy_spec("breakout", Qty::new(dec!(1))).unwrap();
+    let result = run_replay(spec.clone().build().unwrap().as_mut(), &events, &config).unwrap();
+    let cli = assess(&result, &events, &config, index, 20, Vec::new()).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(cli.index.is_some(), "{:?}", cli.index_note);
+    assert_eq!(served["index"], serde_json::to_value(&cli.index).unwrap());
+    assert_eq!(served["verdict"], cli.verdict);
 }

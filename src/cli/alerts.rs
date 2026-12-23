@@ -20,6 +20,12 @@ const MAX_AGE_NS: i64 = 20 * 60 * 1_000_000_000;
 /// A previous close is used only for ticks this near the quote it came with, so one
 /// left over from the session before is not.
 const SAME_SESSION_NS: i64 = 2 * 3600 * 1_000_000_000;
+
+/// `prev`, a close and the time of the quote it came with, if it belongs to `tick`'s session.
+pub(super) fn close_for(tick: &Tick, prev: Option<(Price, i64)>) -> Option<Price> {
+    prev.filter(|p| (tick.ts_ns - p.1).abs() <= SAME_SESSION_NS)
+        .map(|p| p.0)
+}
 /// A silence this long is a new session, which arms a percent alert again.
 const NEW_SESSION_NS: i64 = 6 * 3600 * 1_000_000_000;
 /// How far back past the level (0.1% of it) a price must go before the alert is armed again.
@@ -176,9 +182,7 @@ impl Alert {
             }
             Rule::Change(percent) => {
                 let usable = !old && tick.session == SessionState::Regular;
-                let Some((prev, _)) =
-                    prev.filter(|p| usable && (tick.ts_ns - p.1).abs() <= SAME_SESSION_NS)
-                else {
+                let Some(prev) = close_for(tick, prev).filter(|_| usable) else {
                     // Watching has begun: what comes true later is news, not "already true".
                     if !self.track.seen {
                         self.track.seen = true;
