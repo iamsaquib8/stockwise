@@ -327,6 +327,7 @@ mod tests {
             },
             allow_short: false,
             fill_timing: crate::sim::FillTiming::default(),
+            dividends: Default::default(),
         }
     }
 

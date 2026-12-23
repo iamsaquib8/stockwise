@@ -5,7 +5,8 @@ use crate::secrets::SecretError;
 use async_trait::async_trait;
 use std::time::Duration;
 use stockwise_types::{
-    Bar, ExecutionEvent, InstrumentId, Money, OrderBookL2, OrderIntent, Position, Price, Tick,
+    Bar, Dividend, ExecutionEvent, InstrumentId, Money, OrderBookL2, OrderIntent, Position, Price,
+    Tick,
 };
 use thiserror::Error;
 
@@ -215,6 +216,27 @@ pub trait MarketFeed: Send + Sync {
             "historical ranges not supported by {}",
             self.id()
         )))
+    }
+
+    /// Whether [`Self::fetch_history_between`] knows the dividends of `instrument`.
+    fn has_dividends(&self, instrument: &InstrumentId) -> bool {
+        let _ = instrument;
+        false
+    }
+
+    /// [`Self::fetch_bars_between`] plus the dividends whose ex-date is in the range. Their amounts
+    /// are in the units of the bars: the same currency, adjusted for the same splits.
+    async fn fetch_history_between(
+        &self,
+        instrument: &InstrumentId,
+        resolution: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<(Vec<Bar>, Vec<Dividend>), VenueError> {
+        let bars = self
+            .fetch_bars_between(instrument, resolution, from_ns, to_ns)
+            .await?;
+        Ok((bars, Vec::new()))
     }
 
     /// Fetch a Level-2 order book snapshot up to `depth` levels per side.
