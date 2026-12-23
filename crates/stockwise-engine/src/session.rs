@@ -145,6 +145,7 @@ pub fn warm_up(
         clock.advance_to(event.ts_ns())?;
         step(strategy, &mut broker, event, &clock, &mut seq)?;
     }
+    strategy.clear_warnings();
     Ok(())
 }
 

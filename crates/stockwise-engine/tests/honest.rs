@@ -6,16 +6,16 @@ use serde_json::Value;
 use std::path::Path;
 use stockwise_bus::EventEnvelope;
 use stockwise_engine::{
-    CostModel, FillTiming, PaperBackplane, PaperBroker, ReplayConfig, ReplayResult, SizeRule,
-    SizedStrategy, Strategy, StrategyContext, TomlStrategySpec,
+    CostModel, DividendSet, FillTiming, PaperBackplane, PaperBroker, ReplayConfig, ReplayResult,
+    SizeRule, SizedStrategy, Strategy, StrategyContext, TomlStrategySpec,
     benchmark::{assess, timing_confidence},
-    period_count, resolve_strategy_spec, run_replay, run_walk_forward,
+    cold_symbols, period_count, resolve_strategy_spec, run_replay, run_walk_forward,
     session::Broker,
     split_warmup,
 };
 use stockwise_types::{
-    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price,
-    Qty, RiskLimits, SessionState, Side, Tick, TimeInForce,
+    Bar, Currency, Dividend, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent,
+    OrderType, Price, Qty, RiskLimits, SessionState, Side, Tick, TimeInForce,
 };
 
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
@@ -326,9 +326,7 @@ fn paper_buys_need_cash_in_the_currency_of_the_share() {
         match Broker::submit(&mut paper, &order, DAY_NS).unwrap().last() {
             Some(ExecutionEvent::Filled(_)) => assert!(filled, "{symbol} x {qty}"),
             Some(ExecutionEvent::Rejected { reason, .. }) => {
-                // Without a rupee in the account, the limit on one share's part of it refuses first.
-                let known = reason == NO_CASH || symbol == "NSE:TCS";
-                assert!(!filled && known, "{symbol} x {qty}: {reason}");
+                assert!(!filled && reason == NO_CASH, "{symbol} x {qty}: {reason}");
             }
             other => panic!("{symbol} x {qty}: {other:?}"),
         }
@@ -434,7 +432,7 @@ fn opposite_moves_on_one_day_are_no_drawdown() {
     assert_eq!(r.fills.len(), 2);
     assert_eq!(r.equity_curve.len(), 3);
     assert_eq!(r.max_drawdown_pct, 0.0);
-    let held = assess(&r, &events, &cfg, Err("none".into()), 0)
+    let held = assess(&r, &events, &cfg, Err("none".into()), 0, 0)
         .unwrap()
         .buy_and_hold;
     assert_eq!(held.equity_curve.len(), 3);
@@ -472,7 +470,7 @@ fn random_prices_rarely_look_like_skill() {
     for seed in 1..=200 {
         let events = random_prices(seed);
         let r = run_replay(spec.clone().build().unwrap().as_mut(), &events, &cfg).unwrap();
-        let a = assess(&r, &events, &cfg, Err("none".into()), 0).unwrap();
+        let a = assess(&r, &events, &cfg, Err("none".into()), 0, 0).unwrap();
         by_psr += usize::from(r.psr.unwrap() >= 0.95);
         by_timing += usize::from(a.timing_confidence.unwrap() >= 0.95);
     }
@@ -482,16 +480,87 @@ fn random_prices_rarely_look_like_skill() {
 
 #[test]
 fn a_planted_edge_is_found() {
+    // Moves of many sizes without a trend. The strategy holds on the good days only.
     let held: Vec<f64> = (0..500)
-        .map(|d| if d % 2 == 0 { 0.01 } else { -0.009 } + f64::from(d % 5) * 1e-4)
+        .map(|d| 0.02 * f64::from(d * d % 97 - 48) / 48.0)
         .collect();
     let own: Vec<f64> = held.iter().map(|r| r.max(0.0)).collect();
-    assert!(timing_confidence(&own, &held, 0.5).unwrap() > 0.99);
+    assert!(timing_confidence(&own, &held).unwrap() > 0.99);
 }
 
 #[test]
 fn no_trades_and_plain_holding_give_no_figure() {
     let held = [0.01, -0.02, 0.03, 0.01];
-    assert_eq!(timing_confidence(&[0.0; 4], &held, 0.0), None);
-    assert_eq!(timing_confidence(&held, &held, 1.0), None);
+    assert_eq!(timing_confidence(&[0.0; 4], &held), None);
+    assert_eq!(timing_confidence(&held, &held), None);
+    assert_eq!(timing_confidence(&held.map(|r| r * 0.17), &held), None);
+}
+
+/// Holding a few shares next to a lot of cash is not timing, however fast the market rises.
+#[test]
+fn a_strategy_that_only_holds_is_not_called_better_than_holding() {
+    let mut cfg = config(CostModel::us_zero());
+    cfg.initial_cash = Money::new(Decimal::from(5_900_000), Currency::INR);
+    cfg.risk_limits.max_order_notional = Decimal::from(10_000_000);
+    let mut skilled = 0;
+    for seed in 1..=200 {
+        let events = random_prices(seed);
+        let mut one_share = Script(vec![(0, "NSE:RANDOM", Side::Buy, 1, TimeInForce::Ioc)]);
+        let r = run_replay(&mut one_share, &events, &cfg).unwrap();
+        assert_eq!(r.fills.len(), 1);
+        let a = assess(&r, &events, &cfg, Err("none".into()), 0, 0).unwrap();
+        skilled += usize::from(a.timing_confidence.is_some_and(|c| c >= 0.95));
+    }
+    assert!(skilled <= 10, "{skilled} of 200 looked skilled");
+}
+
+#[test]
+fn a_share_with_too_little_history_is_named() {
+    let events = in_order([rising("NSE:A", 100), rising("NSE:B", 100).split_off(60)].concat());
+    let (earlier, tested) = split_warmup(events, Some(80 * DAY_NS), 50);
+    let cold = cold_symbols(&earlier, &tested, 50);
+    assert_eq!(cold, [("NSE:B".parse().unwrap(), 20)]);
+}
+
+#[test]
+fn warnings_about_the_days_before_the_test_are_dropped() {
+    let toml = "name = \"r\"\nkind = \"rules\"\nrisk_per_trade = \"1%\"\natr_stop_mult = 3.0\n\
+                entry = [\"close > sma(5)\"]\nexit = [\"close < sma(5)\"]\n";
+    let spec: TomlStrategySpec = toml::from_str(toml).unwrap();
+    let cash = config(CostModel::none()).initial_cash;
+    let events = rising("NSE:A", 40);
+    let ready = spec.build_warm(&events, cash).unwrap();
+    assert!(ready.warnings().is_empty(), "{:?}", ready.warnings());
+    // The same days give a warning when they are the test.
+    let mut cold = spec.build().unwrap();
+    run_replay(cold.as_mut(), &events, &config(CostModel::none())).unwrap();
+    assert!(!cold.warnings().is_empty());
+}
+
+/// Dividends of the day are booked share by share too, so they wait like sales do.
+#[test]
+fn same_day_dividends_do_not_pay_for_buys_whatever_the_names() {
+    for (payer, bought) in [("NSE:A", "NSE:Z"), ("NSE:Z", "NSE:A")] {
+        let days = [(100, 100); 4];
+        let events = in_order([bars(payer, &days), bars(bought, &days)].concat());
+        let mut cfg = config(CostModel::none());
+        cfg.dividends = DividendSet::new(true);
+        let paid = Dividend {
+            instrument: payer.parse().unwrap(),
+            ex_ns: 2 * DAY_NS,
+            amount: Decimal::ONE,
+        };
+        cfg.dividends
+            .add(&paid.instrument.clone(), vec![paid], true);
+        let mut buys = Script(vec![
+            (0, payer, Side::Buy, 1000, TimeInForce::Ioc),
+            (1, bought, Side::Buy, 5, TimeInForce::Ioc),
+            (2, bought, Side::Buy, 5, TimeInForce::Ioc),
+        ]);
+        let r = run_replay(&mut buys, &events, &cfg).unwrap();
+        assert_eq!(r.dividend_payments.len(), 1);
+        assert_eq!(r.reject_reasons[NO_CASH], 1, "{payer} pays for {bought}");
+        let days: Vec<_> = r.fills.iter().map(|f| f.ts_ns / DAY_NS).collect();
+        assert_eq!(days, [1, 3], "{payer} pays for {bought}");
+    }
 }

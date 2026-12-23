@@ -1076,6 +1076,13 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
     if events.is_empty() {
         return Err(format!("no bars of {instrument} in the asked dates"));
     }
+    if earlier.len() < warmup {
+        notes.push(format!(
+            "the strategy needs {warmup} bars before its first signal and {instrument} has {} from \
+             before the test, so its signals can start late",
+            earlier.len()
+        ));
+    }
     let currency = instrument.infer_currency(ctx.default_currency);
     let cfg = ReplayConfig {
         initial_cash: Money::new(initial_cash, currency),
@@ -1152,14 +1159,8 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
         }
     };
     drop(strategy);
-    let assessment = assess(
-        &result,
-        &events,
-        &cfg,
-        index,
-        warmup.saturating_sub(earlier.len()),
-    )
-    .map_err(|e| format!("comparison failed: {e}"))?;
+    let assessment = assess(&result, &events, &cfg, index, warmup, earlier.len())
+        .map_err(|e| format!("comparison failed: {e}"))?;
 
     let cpcv_report = cpcv
         .then(|| crate::cpcv::report(strategy_spec, order_qty, &events, &cfg))

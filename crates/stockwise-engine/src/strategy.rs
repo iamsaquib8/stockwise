@@ -81,4 +81,7 @@ pub trait Strategy: Send {
     fn warnings(&self) -> Vec<String> {
         Vec::new()
     }
+
+    /// Forget the warnings so far, such as those about bars before the first day.
+    fn clear_warnings(&mut self) {}
 }

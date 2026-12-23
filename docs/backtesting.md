@@ -58,7 +58,7 @@ Set one of these in a strategy file.
 
 `--size 25%` or `--size 10` replaces the file's size for one run. `size` and `risk_per_trade` round
 down to whole shares (8 decimals for crypto) and keep 5% of free cash back, because the order fills
-at the next open. A gap up of more than about 5% can still overdraw the account.
+at the next open. After a larger gap up, the part that the cash does not pay for is refused.
 
 ### Rules
 
@@ -131,11 +131,12 @@ basket needs at least four symbols.
   strategy without trading. Without `--from`, the first saved bars do this and the test starts after
   them. A crossover still waits for the next cross. If there is too little history, a note says so.
 - An order decided on a bar fills at the next bar's open. `--fill close` fills at the signal bar's
-  close, which gives the numbers of earlier versions.
+  close, the price earlier versions used.
 - Backtest and paper trading share one fill model.
 - Starting cash is 100,000 in the instrument's currency.
-- A buy gets what the free cash pays for, charges included. The rest is refused and counted. Money from
-  a sale counts from the next bar.
+- A buy gets what the free cash pays for, charges included. The rest is refused and counted. With
+  `--fill close`, and on paper against a live price, such a buy is refused whole. Money from a sale or
+  a dividend counts from the next bar.
 - The [cost model](methodology.md#costs) follows the instrument.
 - The [risk limits](paper.md#risk-limits) apply. Refused orders are counted, with the setting to change.
 - Symbols in one run share one currency and cost model.

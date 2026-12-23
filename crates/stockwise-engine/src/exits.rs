@@ -152,6 +152,10 @@ impl Strategy for TrailingStopStrategy {
     fn warnings(&self) -> Vec<String> {
         self.inner.warnings()
     }
+
+    fn clear_warnings(&mut self) {
+        self.inner.clear_warnings();
+    }
 }
 
 #[cfg(test)]

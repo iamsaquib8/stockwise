@@ -11,7 +11,7 @@ use stockwise_bus::{Clock, SimulatedClock, TzRule};
 use stockwise_types::{Bar, Fill, InstrumentId, MarketEvent, Position, Price, SessionState, Tick};
 
 const NS_PER_HOUR: i64 = 3_600 * 1_000_000_000;
-const NS_PER_UTC_DAY: i64 = 24 * NS_PER_HOUR;
+pub(crate) const NS_PER_UTC_DAY: i64 = 24 * NS_PER_HOUR;
 
 /// Some feeds end a bar one millisecond before the next one starts, others one nanosecond.
 pub(crate) const BAR_END_SLACK_NS: i64 = 1_000_000;

@@ -318,21 +318,35 @@ fn exposure(result: &ReplayResult) -> Exposure {
 /// How sure it is that the timing of `own` was worth something, from 0 to 1.
 ///
 /// In a rising market almost any strategy makes money, so `own` is compared with holding the same
-/// average amount all the time: `avg_invested` (1 is everything) of `held`. What is left over is
-/// the timing, and this is the probability that its Sharpe ratio is above zero. Of strategies
-/// without skill, about 5 in 100 reach 0.95. It knows about one try only.
+/// average amount of `held` all the time. That amount is the slope of `own` on `held`, so it does
+/// not matter how much cash either account keeps. What is left over is the timing, and this is the
+/// probability that its Sharpe ratio is above zero. Of strategies without skill, about 5 in 100
+/// reach 0.95. It knows about one try only.
 ///
-/// `None` when nothing was invested, or when the strategy did the same as holding.
+/// `None` when either never moved, or when the strategy did nearly the same as holding.
 #[must_use]
-pub fn timing_confidence(own: &[f64], held: &[f64], avg_invested: f64) -> Option<f64> {
-    if own.len() != held.len() || avg_invested <= 0.0 {
+pub fn timing_confidence(own: &[f64], held: &[f64]) -> Option<f64> {
+    /// Below this share of the strategy's own variance, what is left is rounding, not timing.
+    const SAME_AS_HOLDING: f64 = 1e-3;
+    if own.len() != held.len() || own.is_empty() {
         return None;
     }
-    let timing: Vec<f64> = own
-        .iter()
-        .zip(held)
-        .map(|(own, held)| own - avg_invested * held)
-        .collect();
+    let n = own.len() as f64;
+    let (own_mean, held_mean) = (own.iter().sum::<f64>() / n, held.iter().sum::<f64>() / n);
+    let (mut own_var, mut held_var, mut both) = (0.0, 0.0, 0.0);
+    for (o, h) in own.iter().zip(held) {
+        own_var += (o - own_mean).powi(2);
+        held_var += (h - held_mean).powi(2);
+        both += (o - own_mean) * (h - held_mean);
+    }
+    if own_var <= 0.0 || held_var <= 0.0 {
+        return None;
+    }
+    let amount = both / held_var;
+    if own_var - amount * both < SAME_AS_HOLDING * own_var {
+        return None;
+    }
+    let timing: Vec<f64> = own.iter().zip(held).map(|(o, h)| o - amount * h).collect();
     let m = return_moments(&timing)?;
     probabilistic_sharpe(m.sharpe, 0.0, timing.len(), m.skew, m.kurt)
 }
@@ -420,6 +434,7 @@ fn no_trades_reason(
     refused: &[RefusedOrders],
     events: &[MarketEvent],
     warmup: usize,
+    ready: usize,
 ) -> Option<String> {
     if !result.fills.is_empty() {
         return None;
@@ -445,9 +460,10 @@ fn no_trades_reason(
             "no order was filled; {} still waited for a price when the data ended",
             result.open_orders.len()
         )
-    } else if most <= warmup {
+    } else if ready + most <= warmup {
         format!(
-            "too few bars: the strategy needs {warmup} before its first signal and there were {most}"
+            "too few bars: the strategy needs {warmup} before its first signal and there were {}",
+            ready + most
         )
     } else {
         "the strategy's rules gave no buy signal in this period".into()
@@ -486,13 +502,15 @@ fn verdict(result: &ReplayResult, held: &Benchmark, index: Option<&Benchmark>) -
 /// Put `result`, a replay of `events` with `cfg`, in context.
 ///
 /// `index` holds the bars of the market index, or says why there are none. `warmup` is the number
-/// of bars the strategy needs before its first signal.
+/// of bars the strategy needs before its first signal, and `ready` how many of them it got before
+/// `events`.
 pub fn assess(
     result: &ReplayResult,
     events: &[MarketEvent],
     cfg: &ReplayConfig,
     index: Result<Vec<Bar>, String>,
     warmup: usize,
+    ready: usize,
 ) -> Result<Assessment, EngineError> {
     let cost_model = &cfg.cost_model;
     let cash = result.initial_cash.amount;
@@ -537,11 +555,9 @@ pub fn assess(
         Ok(index) => (Some(index), None),
         Err(note) => (None, Some(note)),
     };
-    let exposure = exposure(result);
     let timing_confidence = timing_confidence(
         &result.period_returns(),
         &period_returns(cash, &buy_and_hold.equity_curve),
-        exposure.avg_cash_used_pct / 100.0,
     );
     let refused = refused(result);
     let dividends = (!is_crypto(cost_model)).then(|| {
@@ -555,9 +571,9 @@ pub fn assess(
     Ok(Assessment {
         dividends,
         verdict: verdict(result, &buy_and_hold, index.as_ref()),
-        exposure,
+        exposure: exposure(result),
         timing_confidence,
-        no_trades_reason: no_trades_reason(result, &refused, events, warmup),
+        no_trades_reason: no_trades_reason(result, &refused, events, warmup, ready),
         buy_and_hold,
         index,
         index_note,
@@ -758,6 +774,7 @@ mod tests {
             &config(dec!(1000), limits()),
             Err("no".into()),
             1,
+            0,
         )
         .unwrap();
         assert_eq!(a.buy_and_hold.not_bought, [id("BRK.A")]);
@@ -784,7 +801,7 @@ mod tests {
                 (dec!(9999), dec!(9999)),
             ],
         );
-        let a = assess(&result, &ev, &config(dec!(1000), limits()), Ok(index), 1).unwrap();
+        let a = assess(&result, &ev, &config(dec!(1000), limits()), Ok(index), 1, 0).unwrap();
         assert_eq!(a.buy_and_hold.final_equity, dec!(1500));
         assert_eq!(a.index.as_ref().unwrap().final_equity, dec!(1100));
         assert_eq!(
@@ -804,7 +821,7 @@ mod tests {
         let result = replay(&ev, dec!(1000), "1", 1, limits());
         for (from, len) in [(0, 10), (15, 15), (100, 5)] {
             let index = bars("^GSPC", from, &vec![(dec!(1), dec!(1)); len]);
-            let a = assess(&result, &ev, &config(dec!(1000), limits()), Ok(index), 1).unwrap();
+            let a = assess(&result, &ev, &config(dec!(1000), limits()), Ok(index), 1, 0).unwrap();
             assert!(a.index.is_none() && a.index_note.is_some(), "{from}+{len}");
         }
     }
@@ -821,6 +838,7 @@ mod tests {
                 &config(dec!(1000), risk),
                 Err(String::new()),
                 lookback,
+                0,
             )
             .unwrap()
             .no_trades_reason

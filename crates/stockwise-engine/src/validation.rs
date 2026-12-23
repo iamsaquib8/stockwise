@@ -138,6 +138,27 @@ pub fn period_count(events: &[MarketEvent]) -> usize {
     period_starts(events).len()
 }
 
+/// Symbols of `tested` with fewer than `warmup` bars in `earlier`, and how many they have. Their
+/// first signals can come late.
+#[must_use]
+pub fn cold_symbols(
+    earlier: &[MarketEvent],
+    tested: &[MarketEvent],
+    warmup: usize,
+) -> Vec<(InstrumentId, usize)> {
+    let mut bars: BTreeMap<&InstrumentId, usize> =
+        tested.iter().map(|e| (e.instrument(), 0)).collect();
+    for event in earlier {
+        if let Some(count) = bars.get_mut(event.instrument()) {
+            *count += 1;
+        }
+    }
+    bars.into_iter()
+        .filter(|(_, count)| *count < warmup)
+        .map(|(id, count)| (id.clone(), count))
+        .collect()
+}
+
 /// Execute walk-forward validation across `events` after the first `warmup_events`.
 ///
 /// Lengths count timestamps, so the bars of one day stay together. `make_strategy` gets all events

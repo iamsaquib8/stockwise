@@ -15,7 +15,7 @@ use std::io::{IsTerminal, Read};
 use std::time::Duration;
 use stockwise_engine::{
     CostModel, DEFAULT_ORDER_QTY, DividendSet, EngineError, LiveOrderRouter, ReplayConfig,
-    benchmark::assess, benchmark::is_crypto, monte_carlo_bootstrap, period_count,
+    benchmark::assess, benchmark::is_crypto, cold_symbols, monte_carlo_bootstrap, period_count,
     resolve_strategy_spec, run_cpcv, run_replay, run_walk_forward, split_warmup,
 };
 use stockwise_types::{
@@ -412,14 +412,14 @@ pub async fn run_backtest(
     events.sort_by_key(|e| (e.ts_ns(), e.instrument().to_string()));
     let all_events = events;
     let (earlier, events) = split_warmup(all_events.clone(), from_ns, warmup);
-    let cold_bars = warmup.saturating_sub(period_count(&earlier));
-    if cold_bars > 0 {
+    let cold = cold_symbols(&earlier, &events, warmup);
+    for (id, bars) in &cold {
         eprintln!(
-            "note: the strategy needs {warmup} bars before its first signal and only {} came before \
-             the test, so it can start late",
-            period_count(&earlier)
+            "note: the strategy needs {warmup} bars before its first signal and {id} has {bars} from \
+             before the test, so its signals can start late"
         );
     }
+    let ready = period_count(&earlier);
     let replay_cfg = ReplayConfig {
         initial_cash: Money::new(paper::DEFAULT_PAPER_CASH, base_currency),
         cost_model: base_cost_model,
@@ -479,7 +479,7 @@ pub async fn run_backtest(
         replay_cfg.dividends.is_total_return(),
     )
     .await;
-    let mut assessment = assess(&result, &events, &replay_cfg, index, cold_bars)?;
+    let mut assessment = assess(&result, &events, &replay_cfg, index, warmup, ready)?;
     if let Some(source) = query.source {
         report::explain_no_dividends(&mut assessment, source);
     }

@@ -18,7 +18,8 @@ use stockwise_types::{
 pub const DEFAULT_ORDER_QTY: Decimal = Decimal::ONE;
 
 /// Percent of free cash a sized buy never spends at the signal's close. The order fills at the next
-/// open, so this pays for a gap up of about 5%, and for charges. A larger gap still overdraws.
+/// open, so this pays for a gap up of about 5%, and for charges. After a larger gap the cash does not
+/// pay for all of it, and the rest is refused.
 pub const CASH_RESERVE_PCT: Decimal = dec!(5);
 
 /// How [`SizedStrategy`] works out the quantity of a buy.
@@ -280,6 +281,11 @@ impl Strategy for SizedStrategy {
         let mut all = self.inner.warnings();
         all.extend(self.warnings.values().cloned());
         all
+    }
+
+    fn clear_warnings(&mut self) {
+        self.inner.clear_warnings();
+        self.warnings.clear();
     }
 }
 

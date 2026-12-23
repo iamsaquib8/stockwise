@@ -64,7 +64,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
     };
     let spec = resolve_strategy_spec("breakout", Qty::new(dec!(1))).unwrap();
     let result = run_replay(spec.clone().build().unwrap().as_mut(), &events, &config).unwrap();
-    let assessment = assess(&result, &events, &config, Ok(index), 20).unwrap();
+    let assessment = assess(&result, &events, &config, Ok(index), 20, 0).unwrap();
     let output = BacktestOutput {
         symbol: symbol.into(),
         source: None,

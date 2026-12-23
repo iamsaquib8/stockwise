@@ -13,7 +13,9 @@ use crate::risk_gate::{
 };
 use crate::session::Broker;
 use crate::sizing::quantity_step;
-use crate::today::{BAR_END_SLACK_NS, TradingDay, event_day, order_day, utc_day_index};
+use crate::today::{
+    BAR_END_SLACK_NS, NS_PER_UTC_DAY, TradingDay, event_day, order_day, utc_day_index,
+};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
@@ -31,8 +33,8 @@ const LONGEST_CLOSURE_DAYS: i64 = 10;
 #[serde(rename_all = "kebab-case")]
 pub enum FillTiming {
     /// Market, `Ioc` and `Fok` orders fill at the close that produced the signal, a price that
-    /// could no longer be traded. Limits and stops wait for the next event. Kept so that results
-    /// from before the next open became the default can be reproduced.
+    /// could no longer be traded. Limits and stops wait for the next event. Kept to show what the
+    /// old fill price did. Cash, warm-up and drawdown follow today's rules.
     SameClose,
     /// Every order waits for the next price: the next bar's open, or the next quote.
     #[default]
@@ -481,20 +483,27 @@ impl SimBroker {
         }
     }
 
-    /// Cash that a buy at `at_ns` may spend. Sales at the same moment do not count yet: the bars of
-    /// one day arrive in the order of their names, so the answer would depend on the names.
+    /// Cash that a buy at `at_ns` may spend. Sales and dividends of the same moment do not count yet:
+    /// the bars of one day arrive in the order of their names, so the answer would depend on them.
     fn free_cash(&self, currency: Currency, at_ns: i64) -> Option<Decimal> {
-        let same_moment = self.ledger.fills.iter().rev();
-        same_moment
-            .take_while(|f| f.ts_ns >= at_ns)
-            .filter(|f| f.side == Side::Sell && f.fee.currency == currency)
+        // Fills are in the order they were made. An order that filled at a bar's open can follow one
+        // that filled at an earlier close, so look a day further back than needed.
+        let recent = |ts_ns: i64| ts_ns >= at_ns.saturating_sub(NS_PER_UTC_DAY);
+        let fills = self.ledger.fills.iter().rev();
+        let cash = fills
+            .take_while(|f| recent(f.ts_ns))
+            .filter(|f| f.ts_ns >= at_ns && f.side == Side::Sell && f.fee.currency == currency)
             .try_fold(self.ledger.cash_balance(currency).amount, |cash, f| {
                 let sold = f
                     .fill_price
                     .as_decimal()
                     .checked_mul(f.fill_qty.as_decimal())?;
                 cash.checked_sub(sold.checked_sub(f.fee.amount)?)
-            })
+            })?;
+        let paid = self.dividend_payments.iter().rev();
+        paid.take_while(|p| p.ts_ns >= at_ns)
+            .filter(|p| p.cash > Decimal::ZERO)
+            .try_fold(cash, |cash, p| cash.checked_sub(p.cash))
     }
 
     /// How much of `qty` may trade: all of a sale, and of a buy what closes a short position or what
@@ -644,6 +653,16 @@ impl SimBroker {
         let (currency, cost_model) = self.terms.of(&order.instrument);
         if let Some(unpriced) = self.unpriced_holding(currency) {
             return Err(EngineError::MissingReferencePrice(unpriced));
+        }
+        // Without anything in this currency every limit is a share of nothing. Say what is missing.
+        let has_cash = self.ledger.cash_balance(currency).amount > Decimal::ZERO;
+        let mut positions = self.ledger.positions.values();
+        if order.side == Side::Buy
+            && !has_cash
+            && !positions.any(|p| p.currency == currency && !p.net_qty().is_zero())
+        {
+            self.reject(&id, NO_CASH, out);
+            return Ok(());
         }
         let reference = self.last_prices.get(&order.instrument).copied();
         let working = self.working_qty(&order.instrument, order.side, None)?;
