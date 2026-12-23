@@ -346,7 +346,8 @@ impl InstrumentList {
     async fn load(&self, day: NaiveDate) -> Result<Vec<Listing>, VenueError> {
         let _guard = self.loading.lock().await;
         let broker = self.broker.id();
-        let path = self.dir.join(format!("{broker}-{day}.json"));
+        // `v2` lists keep the rows without an id; older files had dropped them.
+        let path = self.dir.join(format!("{broker}-v2-{day}.json"));
         let kept = std::fs::read(&path)
             .ok()
             .and_then(|raw| serde_json::from_slice::<Vec<Listing>>(&raw).ok());
@@ -453,7 +454,9 @@ impl InstrumentList {
 
 /// A cut-off or wrong file must not be mistaken for a list in which a share is missing.
 fn is_complete(listings: &[Listing]) -> bool {
-    [Exchange::Nse, Exchange::Bse]
-        .iter()
-        .all(|e| listings.iter().any(|l| l.exchange == *e))
+    [Exchange::Nse, Exchange::Bse].iter().all(|e| {
+        listings
+            .iter()
+            .any(|l| l.exchange == *e && !l.id.is_empty())
+    })
 }

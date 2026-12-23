@@ -56,8 +56,8 @@ stockwise order status
   it, it is compared with the 1-minute bars since it was placed (daily bars
   where minutes no longer reach) and the current quote. If reached, it still has
   to pass the risk checks before it fills, and an order that adds risk goes on
-  waiting while another holding has no price. Nothing fills while no tool or
-  command is checking.
+  waiting while another holding in the order's currency has no price. Nothing
+  fills while no tool or command is checking.
 - `intraday` (`--intraday`) uses intraday charges, for NSE and BSE orders that
   fill at once.
 - Each currency has its own paper cash, created on first use.

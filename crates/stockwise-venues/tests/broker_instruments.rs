@@ -349,6 +349,50 @@ async fn a_list_the_broker_has_not_renewed_is_refused() {
 }
 
 #[tokio::test]
+async fn an_exchange_without_any_id_is_not_kept_as_the_days_list() {
+    let no_nse_ids = DHAN
+        .lines()
+        .map(|line| match line.strip_prefix("NSE,E,") {
+            Some(rest) => format!("NSE,E,,{}\n", rest.split_once(',').unwrap().1),
+            None => format!("{line}\n"),
+        })
+        .collect::<String>();
+    let (broken, _) = serve(vec![("/list", no_nse_ids.into())]).await;
+    let (repaired, _) = serve(vec![("/list", DHAN.into())]).await;
+    let dir = TempDir::new("no-ids");
+    let from = |base: &str| {
+        let urls = vec![format!("{base}/list")];
+        InstrumentList::with_source(ListBroker::Dhan, urls, dir.0.clone()).unwrap()
+    };
+    let err = from(&broken).resolve(&order("SBIN.NS"), at(NOON)).await;
+    assert!(matches!(err, Err(VenueError::Parse(_))), "{err:?}");
+    assert!(dir.files().is_empty());
+    let found = from(&repaired).resolve(&order("SBIN.NS"), at(NOON)).await;
+    assert_eq!(found.unwrap().id, "3045");
+}
+
+#[tokio::test]
+async fn a_list_saved_by_an_older_version_is_not_used() {
+    let (base, seen) = serve(all_files()).await;
+    let dir = TempDir::new("older");
+    let list = list(ListBroker::Dhan, &base, &dir.0);
+    assert!(list.resolve(&order("SBIN.NS"), at(NOON)).await.is_ok());
+    let saved = dir.files().remove(0);
+    // The older version had dropped the share without an id, which hides that HALF is unclear.
+    let old = std::fs::read_to_string(dir.0.join(&saved)).unwrap();
+    let mut rows: Vec<serde_json::Value> = serde_json::from_str(&old).unwrap();
+    rows.retain(|row| row["id"] != "");
+    std::fs::remove_file(dir.0.join(&saved)).unwrap();
+    let old_name = saved.replace("-v2", "");
+    std::fs::write(dir.0.join(&old_name), serde_json::to_vec(&rows).unwrap()).unwrap();
+
+    let err = list.resolve(&order("HALF.NS"), at(NOON)).await.unwrap_err();
+    assert!(err.to_string().contains("more than one share"), "{err}");
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert_eq!(dir.files(), [saved], "the older file is removed");
+}
+
+#[tokio::test]
 async fn a_list_that_cannot_be_saved_is_still_used() {
     let (base, seen) = serve(all_files()).await;
     let dir = TempDir::new("unsaved");
@@ -381,7 +425,7 @@ async fn a_cut_off_or_changed_list_is_an_error() {
     let list = InstrumentList::with_source(ListBroker::Dhan, urls, dir.0.clone()).unwrap();
     // Another process has already saved a later day's list; an earlier refresh must keep it.
     std::fs::create_dir_all(&dir.0).unwrap();
-    std::fs::write(dir.0.join("dhan-2999-01-01.json"), "[]").unwrap();
+    std::fs::write(dir.0.join("dhan-v2-2999-01-01.json"), "[]").unwrap();
     assert!(list.resolve(&order("SBIN.NS"), at(NOON)).await.is_ok());
     assert_eq!(dir.files().len(), 2, "{:?}", dir.files());
 

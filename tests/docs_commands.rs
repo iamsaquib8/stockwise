@@ -1,6 +1,6 @@
 //! Every `stockwise <subcommand>` and long flag written in the docs must exist in the binary.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -86,8 +86,8 @@ fn needs_a_value(command: &[&str]) -> bool {
         .any(|l| l.starts_with("Usage:") && l.contains(" <") && !l.contains("<COMMAND>"))
 }
 
-/// Long flags that `stockwise <command> --help` lists as options.
-fn flags(command: &[&str]) -> BTreeSet<String> {
+/// Flags that `stockwise <command> --help` lists as options, and whether each takes a value.
+fn flags(command: &[&str]) -> BTreeMap<String, bool> {
     let out = Command::new(env!("CARGO_BIN_EXE_stockwise"))
         .args(command)
         .arg("--help")
@@ -100,13 +100,32 @@ fn flags(command: &[&str]) -> BTreeSet<String> {
         .lines()
         // Descriptions mention other flags, so only lines that define one count.
         .filter(|l| l.trim_start().starts_with('-'))
-        .filter_map(|l| l.split_whitespace().find(|t| t.starts_with("--")))
-        .map(String::from)
+        .flat_map(|l| {
+            let tokens = l.split_whitespace();
+            let names = tokens.clone().take_while(|t| t.starts_with('-'));
+            let value = tokens.clone().nth(names.clone().count());
+            let takes_value = value.is_some_and(|t| t.starts_with('<'));
+            names.map(move |n| (n.trim_end_matches(',').to_string(), takes_value))
+        })
         .collect()
 }
 
+/// Whether `tokens`, everything after the command, only hold options and their values.
+fn only_options(tokens: &[&str], known: &BTreeMap<String, bool>) -> bool {
+    let mut tokens = tokens.iter().map(|t| t.trim_start_matches('['));
+    while let Some(token) = tokens.next() {
+        if !token.starts_with('-') {
+            return false;
+        }
+        if known.get(token) == Some(&true) {
+            tokens.next();
+        }
+    }
+    true
+}
+
 fn unknown_flags(text: &str, top: &BTreeSet<String>) -> Vec<String> {
-    let mut cache = std::collections::BTreeMap::new();
+    let mut cache = BTreeMap::new();
     let mut bad = Vec::new();
     for snippet in code(text) {
         let snippet = snippet.split('#').next().unwrap_or_default();
@@ -126,18 +145,21 @@ fn unknown_flags(text: &str, top: &BTreeSet<String>) -> Vec<String> {
         let (known, needs_a_value) = cache
             .entry(name.clone())
             .or_insert_with(|| (flags(&command), needs_a_value(&command)));
+        let tokens: Vec<&str> = tokens
+            .take_while(|t| !["|", ";", "&&"].contains(t))
+            .collect();
         // Shown with an option but without its value, the example would fail.
         if *needs_a_value
-            && tokens
-                .peek()
-                .is_some_and(|t| t.starts_with("--") && *t != "--help")
+            && !tokens.is_empty()
+            && !tokens.contains(&"--help")
+            && only_options(&tokens, known)
         {
             bad.push(format!("stockwise {name} without its value"));
         }
-        for token in tokens.take_while(|t| !["|", ";", "&&"].contains(t)) {
+        for token in tokens {
             let flag = token.trim_start_matches('[').trim_end_matches([']', ',']);
             let flag = flag.split('=').next().unwrap_or_default();
-            if flag.starts_with("--") && flag.len() > 2 && !known.contains(flag) {
+            if flag.starts_with("--") && flag.len() > 2 && !known.contains_key(flag) {
                 bad.push(format!("stockwise {name} {flag}"));
             }
         }
@@ -181,6 +203,9 @@ fn docs_name_only_real_commands() {
         ),
         ["stockwise backtest without its value"]
     );
+    let options_first = "`stockwise backtest --json sma-cross --symbols AAPL` \
+                         `stockwise backtest --fill close sma-cross`";
+    assert!(unknown_flags(options_first, &top).is_empty());
 
     let mut bad = Vec::new();
     // The published package leaves most pages out.
