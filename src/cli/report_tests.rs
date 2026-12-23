@@ -339,3 +339,38 @@ fn exchange_files_are_named_and_repeated() {
     assert!(page.contains("bars from NSE daily files"));
     assert!(!page.contains("free data from Yahoo Finance"));
 }
+
+#[test]
+fn a_finished_backtest_is_kept_for_the_dashboard() {
+    use crate::cli::last_test::{read, save};
+    let (output, run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
+    let folder = std::env::temp_dir().join(format!("sw-kept-{}", std::process::id()));
+    let path = folder.join("last-backtest.json");
+    save(&path, &output, &run, 5);
+    let kept = read(&path).unwrap();
+    assert_eq!(kept.symbols, ["AAPL"]);
+    assert_eq!(kept.tested_at, 5);
+    assert_eq!(kept.return_pct, output.result.total_return_pct);
+    assert_eq!(
+        kept.hold_pct,
+        Some(output.assessment.buy_and_hold.total_return_pct)
+    );
+    assert_eq!(kept.command, run.command());
+    assert_eq!(kept.pbo.is_some(), output.cpcv.is_some());
+    let names: Vec<&str> = kept.curves.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names[..2], ["This strategy", "Buy and hold"]);
+    let end = kept.curves[0].points.last().unwrap().1;
+    assert!((end - kept.return_pct).abs() < 0.01, "{end}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{mode:o}");
+    }
+    // A folder in the way: the backtest goes on, and nothing half-written is left.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    save(&path, &output, &run, 6);
+    assert_eq!(read(&path), None);
+    let _ = std::fs::remove_dir_all(&folder);
+}

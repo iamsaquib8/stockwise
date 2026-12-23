@@ -1,10 +1,11 @@
 //! The dashboard as finished HTML, so that every sentence and every escape is in one tested place.
 
-use super::facts::{Market, Next, State, View};
+use super::facts::{Market, Next, State, Tested, View};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::fmt::Write as _;
-use stockwise_engine::insights::{Bar, Group, Insight, Kind, money};
+use stockwise_engine::insights::{Bar, Curve, Group, Insight, Kind, money};
 
 /// Lines of the attention list shown before "and 2 more".
 const SHOWN: usize = 3;
@@ -50,6 +51,9 @@ pub(super) fn content(view: &View) -> String {
     out += "</div></div></div>";
     if view.state != State::FirstRun {
         out += &attention(view);
+    }
+    if let Some(tested) = &view.test {
+        out += &strategy(tested);
     }
     out += &next(view.state, &view.next);
     out
@@ -199,6 +203,132 @@ fn insight(insight: &Insight) -> String {
         esc(&insight.age),
         esc(&insight.detail)
     )
+}
+
+fn strategy(tested: &Tested) -> String {
+    let verdict = &tested.verdict;
+    let mut out = format!(
+        "<section class=\"wrap strategy\"><h2>Is my strategy better than holding?</h2>\
+         <div><div><p class=\"answer\">{}</p><p>{}</p>",
+        esc(&verdict.answer),
+        esc(&verdict.compare)
+    );
+    if !verdict.luck.is_empty() {
+        let _ = write!(out, "<p>{}</p>", esc(&verdict.luck));
+    }
+    let _ = write!(
+        out,
+        "<p class=\"small\">Tested {} with past prices, not real trades. A backtest has limits: \
+         see \u{201c}Current limits\u{201d} in the backtesting guide.</p></div>",
+        esc(&tested.when)
+    );
+    out += &chart(&tested.fact.curves);
+    out + "</div></section>"
+}
+
+/// The strategy, holding and the index on one scale. The numbers are also in the text beside it.
+fn chart(curves: &[Curve]) -> String {
+    const LEFT: f64 = 64.0;
+    const RIGHT: f64 = 590.0;
+    const TOP: f64 = 12.0;
+    const BOTTOM: f64 = 232.0;
+    let curves: Vec<&Curve> = curves
+        .iter()
+        .filter(|c| c.points.len() > 1 && c.points.iter().all(|(_, p)| p.is_finite()))
+        .take(3)
+        .collect();
+    let all = || curves.iter().flat_map(|c| c.points.iter());
+    let (Some(first), Some(last)) = (all().map(|p| p.0).min(), all().map(|p| p.0).max()) else {
+        return String::new();
+    };
+    let high = all().map(|p| p.1).fold(0.0, f64::max);
+    let low = all().map(|p| p.1).fold(0.0, f64::min);
+    let step = nice_step(high - low);
+    let (low, high) = ((low / step).floor() * step, (high / step).ceil() * step);
+    if first >= last || high <= low {
+        return String::new();
+    }
+    let x = |t: i64| LEFT + (t - first) as f64 / (last - first) as f64 * (RIGHT - LEFT);
+    let y = |p: f64| BOTTOM - (p - low) / (high - low) * (BOTTOM - TOP);
+    let mut out = String::from(
+        "<figure><svg viewBox=\"0 0 600 262\" role=\"img\" aria-label=\"Return over time\">",
+    );
+    let lines = ((high - low) / step).round() as i32;
+    for i in 0..=lines {
+        let level = low + f64::from(i) * step;
+        let _ = write!(
+            out,
+            "<path class=\"grid\" d=\"M{LEFT} {0:.1}H{RIGHT}\"/><text class=\"end\" x=\"56\" y=\"{1:.1}\">{2}</text>",
+            y(level),
+            y(level) + 5.0,
+            percent(level)
+        );
+    }
+    for year in years(first, last) {
+        let _ = write!(
+            out,
+            "<text class=\"mid\" x=\"{:.1}\" y=\"254\">{}</text>",
+            x(year.1),
+            year.0
+        );
+    }
+    // The strategy is drawn last, on top.
+    for (i, curve) in curves.iter().enumerate().rev() {
+        let points: Vec<String> = curve
+            .points
+            .iter()
+            .map(|(t, p)| format!("{:.1},{:.1}", x(*t), y(*p)))
+            .collect();
+        let _ = write!(
+            out,
+            "<polyline class=\"line s{i}\" points=\"{}\"/>",
+            points.join(" ")
+        );
+    }
+    out += "</svg><figcaption>";
+    for (i, curve) in curves.iter().enumerate() {
+        let end = curve.points.last().map_or(0.0, |p| p.1);
+        let _ = write!(
+            out,
+            "<span><svg viewBox=\"0 0 24 4\" aria-hidden=\"true\"><path class=\"line s{i}\" d=\"M0 2H24\"/></svg>{} {}</span>",
+            esc(&curve.name),
+            percent(end)
+        );
+    }
+    out + "</figcaption></figure>"
+}
+
+fn percent(value: f64) -> String {
+    match value.round() {
+        0.0 => "0%".into(),
+        v if v < 0.0 => format!("−{:.0}%", v.abs()),
+        v => format!("+{v:.0}%"),
+    }
+}
+
+/// A round step that gives three to six lines.
+fn nice_step(span: f64) -> f64 {
+    let rough = (span / 5.0).max(0.2);
+    let unit = 10_f64.powf(rough.log10().floor());
+    let step = [1.0, 2.0, 5.0, 10.0]
+        .into_iter()
+        .find(|m| rough <= m * unit)
+        .unwrap_or(10.0);
+    (step * unit).max(1.0)
+}
+
+/// The first day of each year in the range, at most six of them.
+fn years(first: i64, last: i64) -> Vec<(i32, i64)> {
+    let year = |t| DateTime::from_timestamp(t, 0).map_or(1970, |d| d.year());
+    let starts: Vec<(i32, i64)> = (year(first)..=year(last))
+        .filter_map(|y| {
+            let day = NaiveDate::from_ymd_opt(y, 1, 1)?;
+            Some((y, day.and_time(NaiveTime::MIN).and_utc().timestamp()))
+        })
+        .filter(|(_, t)| (first..=last).contains(t))
+        .collect();
+    let every = starts.len().div_ceil(6).max(1);
+    starts.into_iter().step_by(every).collect()
 }
 
 fn next(state: State, steps: &[Next]) -> String {

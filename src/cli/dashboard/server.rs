@@ -116,7 +116,8 @@ async fn answer(app: &App, key: &str, port: u16, request: &Parts) -> Response {
     let Some(rest) = after_key(request.uri.path(), key) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if !from_the_page_itself(headers) && !(rest == "/" && opens_a_tab(headers)) {
+    let welcome = from_the_page_itself(headers) || (rest == "/" && opens_a_tab(headers));
+    if !welcome {
         return StatusCode::FORBIDDEN.into_response();
     }
     let typed =

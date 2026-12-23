@@ -5,7 +5,7 @@
 
 use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use stockwise_types::{Currency, fmt_age};
 
@@ -922,6 +922,142 @@ fn group_digits(number: &str, indian: bool) -> String {
         out.push(c);
     }
     out + fraction
+}
+
+/// Below this share of the account invested, a return says more about size than about the rules.
+const TOO_SMALL_PCT: f64 = 10.0;
+/// Probability of overfitting from which a good result is called luck.
+const LUCK_PBO: f64 = 0.5;
+
+/// A finished backtest, as much of it as it takes to judge it again later.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TestFact {
+    pub strategy: String,
+    pub symbols: Vec<String>,
+    /// First and last day of prices, as `YYYY-MM-DD`.
+    pub from: String,
+    pub to: String,
+    /// Unix seconds.
+    pub tested_at: i64,
+    pub return_pct: f64,
+    /// Buying the same symbols at the start and keeping them.
+    pub hold_pct: Option<f64>,
+    /// Name and return of the market index.
+    pub index: Option<(String, f64)>,
+    /// Average share of the account in positions.
+    pub invested_pct: f64,
+    /// Largest falls of the strategy and of holding; for one symbol only.
+    pub falls_pct: Option<(f64, f64)>,
+    /// Probability of overfitting, when it was checked.
+    pub pbo: Option<f64>,
+    /// Why nothing was traded, when nothing was.
+    pub no_trades: Option<String>,
+    /// How to run it again.
+    pub command: String,
+    pub curves: Vec<Curve>,
+}
+
+/// Return since the start, in percent, over time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Curve {
+    pub name: String,
+    /// Unix seconds and percent.
+    pub points: Vec<(i64, f64)>,
+}
+
+/// Whether a strategy did better than holding, and how far to trust that.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Verdict {
+    pub answer: String,
+    pub compare: String,
+    pub luck: String,
+    /// The test invested too little to say anything about the rules.
+    pub too_small: bool,
+}
+
+#[must_use]
+pub fn judge(test: &TestFact) -> Verdict {
+    let name = format!("{} on {}", test.strategy, test.symbols.join(", "));
+    let pct = |p: f64| signed_pct(Decimal::from_f64_retain(p).unwrap_or_default());
+    let lucky = test.pbo.is_some_and(|pbo| pbo >= LUCK_PBO);
+    if let Some(reason) = &test.no_trades {
+        return Verdict {
+            answer: format!("Nothing to compare: {name} made no trades."),
+            compare: reason.clone(),
+            luck: String::new(),
+            too_small: false,
+        };
+    }
+    let too_small = test.invested_pct < TOO_SMALL_PCT;
+    let answer = match test.hold_pct.map(|hold| test.return_pct - hold) {
+        _ if too_small => format!(
+            "Too small to compare: {name} invested {:.1}% of the account.",
+            test.invested_pct
+        ),
+        None => format!("There is nothing to compare {name} with."),
+        Some(ahead) if ahead.abs() < 0.05 => {
+            format!("No difference: {name} did as well as holding.")
+        }
+        Some(ahead) if ahead < 0.0 => {
+            format!("No. {name} is {} points behind holding.", points(ahead))
+        }
+        Some(ahead) if lucky => format!(
+            "{name} is {} points ahead of holding, but that is probably luck.",
+            points(ahead)
+        ),
+        Some(ahead) => format!("Yes. {name} is {} points ahead of holding.", points(ahead)),
+    };
+    let mut against = Vec::new();
+    against.extend(test.hold_pct.map(|p| format!("{} for holding", pct(p))));
+    let index = test.index.as_ref();
+    against.extend(index.map(|(name, p)| format!("{} for the {name}", pct(*p))));
+    let mut compare = pct(test.return_pct);
+    if !against.is_empty() {
+        compare += &format!(" against {}", against.join(" and "));
+    }
+    compare += &format!(", from {} to {}.", test.from, test.to);
+    if !too_small {
+        compare += &format!(
+            " It had {:.0}% of the account invested on average.",
+            test.invested_pct
+        );
+    }
+    if let Some((own, hold)) = test.falls_pct {
+        compare += &format!(
+            " Its largest fall was {:.0}%, against {:.0}% for holding.",
+            own.abs(),
+            hold.abs()
+        );
+    }
+    let luck = match test.pbo {
+        None => "Not checked for luck.".into(),
+        Some(pbo) => format!(
+            "{} {:.0}% of the checks, the settings that looked best did no better than average on prices they had not seen.",
+            match (lucky, test.hold_pct) {
+                (false, _) => "In",
+                (true, Some(hold)) if test.return_pct < hold => {
+                    "Even its best settings were probably luck: in"
+                }
+                (true, _) => "Probably luck: in",
+            },
+            pbo * 100.0
+        ),
+    };
+    Verdict {
+        answer,
+        compare,
+        luck,
+        too_small,
+    }
+}
+
+fn points(ahead: f64) -> String {
+    let ahead = ahead.abs();
+    if ahead < 10.0 {
+        format!("{ahead:.1}")
+    } else {
+        format!("{ahead:.0}")
+    }
 }
 
 #[cfg(test)]

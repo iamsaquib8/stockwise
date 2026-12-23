@@ -123,3 +123,54 @@ fn tags_are_balanced_in_every_state() {
         }
     }
 }
+
+fn with_curves(curves: Vec<Curve>) -> String {
+    chart(&curves)
+}
+
+#[test]
+fn the_chart_fits_its_frame_whatever_the_numbers() {
+    let day = 86_400;
+    let line = |values: &[f64]| Curve {
+        name: "A <b>".into(),
+        points: (0_i64..)
+            .map(|i| i * 200 * day)
+            .zip(values.iter().copied())
+            .collect(),
+    };
+    for values in [
+        vec![0.0, 26.0, -14.0],
+        vec![0.0, 0.01, 0.02],
+        vec![0.0, 94_000.0, 3.0],
+        vec![0.0, -99.0, -99.9],
+        vec![0.0, 0.0, 0.0],
+    ] {
+        let html = with_curves(vec![line(&values), line(&[0.0, 5.0, 9.0])]);
+        assert!(
+            html.contains("A &lt;b&gt;") && !html.contains("NaN"),
+            "{values:?}"
+        );
+        let lines = html.matches("class=\"grid\"").count();
+        assert!((2..=8).contains(&lines), "{values:?}: {lines} lines");
+        for points in html.split(" points=\"").skip(1) {
+            for pair in points.split('"').next().unwrap().split(' ') {
+                let (x, y) = pair.split_once(',').unwrap();
+                let (x, y): (f64, f64) = (x.parse().unwrap(), y.parse().unwrap());
+                assert!(
+                    (63.9..=590.1).contains(&x) && (11.9..=232.1).contains(&y),
+                    "{pair}"
+                );
+            }
+        }
+    }
+    assert_eq!(with_curves(vec![]), "");
+    assert_eq!(with_curves(vec![line(&[1.0])]), "");
+    assert_eq!(with_curves(vec![line(&[0.0, f64::NAN])]), "");
+}
+
+#[test]
+fn a_return_of_nothing_has_no_sign() {
+    assert_eq!(percent(-0.3), "0%");
+    assert_eq!(percent(-14.0), "−14%");
+    assert_eq!(percent(97.1), "+97%");
+}

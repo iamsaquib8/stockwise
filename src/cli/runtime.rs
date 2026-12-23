@@ -4,6 +4,7 @@
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
 use crate::cli::history;
+use crate::cli::last_test;
 use crate::cli::quotes::{self, emit_quotes};
 use crate::cli::record;
 use crate::cli::report::{self, BacktestOutput};
@@ -495,7 +496,10 @@ pub async fn run_backtest(
         assessment,
     };
     let run = report::Run::new(args, ids, spec, replay_cfg, kind, &events);
-    report::emit(&output, &run, format)
+    report::emit(&output, &run, format)?;
+    let now = chrono::Utc::now().timestamp();
+    last_test::save(&last_test::path(), &output, &run, now);
+    Ok(())
 }
 
 /// Execute `stockwise venue login <VENUE>` reading credential JSON from stdin (never argv).

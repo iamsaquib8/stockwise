@@ -7,7 +7,7 @@ mod server;
 use super::config::WorkspaceConfig;
 use super::error::bail_invalid;
 use super::statusbar::{self, Row};
-use super::{OutputFormat, load_config, paper};
+use super::{OutputFormat, last_test, load_config, paper};
 use anyhow::{Context, Result};
 use facts::{Sources, View, view, wanted};
 use std::path::{Path, PathBuf};
@@ -30,6 +30,8 @@ struct App {
     config: Option<PathBuf>,
     fetch: Fetch,
     saved: Saved,
+    /// Where `backtest` keeps its latest result.
+    last_test: PathBuf,
     now: fn() -> i64,
     last: Mutex<Last>,
 }
@@ -55,6 +57,7 @@ impl App {
                 })
             }),
             saved: Arc::new(|ids| statusbar::saved(&statusbar::cache_path(ids))),
+            last_test: last_test::path(),
             now: || chrono::Utc::now().timestamp(),
             last: Mutex::new(Last {
                 cfg,
@@ -115,6 +118,7 @@ impl App {
             cfg: &last.cfg,
             config_error: last.config_error.clone(),
             rows: &last.rows,
+            test: last_test::read(&self.last_test),
             loading,
             now: (self.now)(),
         })

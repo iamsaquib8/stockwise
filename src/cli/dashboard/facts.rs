@@ -3,6 +3,7 @@
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::exchange_time::local_date;
 use crate::cli::portfolio::{self, MAX_SILENCE_SECS};
+use crate::cli::report::shell_quote;
 use crate::cli::statusbar::{Row, change_pct};
 use chrono::{DateTime, Local, NaiveDate};
 use rust_decimal::Decimal;
@@ -10,8 +11,8 @@ use rust_decimal_macros::dec;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use stockwise_engine::insights::{
-    self, Changes, Day, HoldingFact, IndexMove, Insight, PaperFact, PriceFact, Rate, Trouble,
-    Unpriced, movement,
+    self, Changes, Day, HoldingFact, IndexMove, Insight, PaperFact, PriceFact, Rate, TestFact,
+    Trouble, Unpriced, Verdict, movement,
 };
 use stockwise_types::{Currency, FxRates, InstrumentId, Position, fmt_age};
 
@@ -59,7 +60,17 @@ pub(super) struct View {
     pub changes: Changes,
     pub attention: Vec<Insight>,
     pub paper: Option<PaperFact>,
+    pub test: Option<Tested>,
     pub next: Vec<Next>,
+}
+
+/// The last backtest and what to think of it.
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct Tested {
+    pub fact: TestFact,
+    pub verdict: Verdict,
+    /// When it ran, such as `22 Dec 21:32`.
+    pub when: String,
 }
 
 /// What the page is made from.
@@ -68,6 +79,7 @@ pub(super) struct Sources<'a> {
     /// Why the settings file could not be read; `cfg` is then the last good one.
     pub config_error: Option<String>,
     pub rows: &'a [Row],
+    pub test: Option<TestFact>,
     pub loading: bool,
     /// Unix seconds.
     pub now: i64,
@@ -200,14 +212,26 @@ pub(super) fn view(from: &Sources<'_>) -> View {
         }
         _ => {}
     }
+    let test = from.test.clone().map(|fact| Tested {
+        verdict: insights::judge(&fact),
+        when: DateTime::from_timestamp(fact.tested_at, 0)
+            .map(|t| {
+                t.with_timezone(&Local)
+                    .format("%-d %b %Y, %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_default(),
+        fact,
+    });
     View {
         state,
         prices_at,
         markets: markets(rows, from.now),
-        next: next(state, &facts),
+        next: next(state, &facts, test.as_ref()),
         changes,
         attention,
         paper: None,
+        test,
     }
 }
 
@@ -338,15 +362,15 @@ fn markets(rows: &[Row], now: i64) -> Vec<Market> {
         .collect()
 }
 
-fn next(state: State, facts: &[HoldingFact]) -> Vec<Next> {
+fn next(state: State, facts: &[HoldingFact], test: Option<&Tested>) -> Vec<Next> {
     let step = |title: &str, copy: String| Next {
         title: title.into(),
         copy,
     };
-    let test = |symbol: &str| {
+    let try_on = |symbol: &str| {
         format!(
             "stockwise backtest sma-cross --symbols {} --size 25% --cpcv",
-            word(symbol)
+            shell_quote(symbol)
         )
     };
     if state == State::FirstRun {
@@ -355,7 +379,7 @@ fn next(state: State, facts: &[HoldingFact]) -> Vec<Next> {
                 "Add a holding to stockwise.toml",
                 "[[lots]]\nsymbol = \"TCS.NS\"\nqty = \"20\"\nunit_cost = \"3900\"".into(),
             ),
-            step("Test a strategy against holding", test("AAPL")),
+            step("Test a strategy against holding", try_on("AAPL")),
             step(
                 "Practise with paper money",
                 "stockwise order buy AAPL 5 --dry-run".into(),
@@ -375,31 +399,40 @@ fn next(state: State, facts: &[HoldingFact]) -> Vec<Next> {
         out.push(step(
             &format!("Get told if {} falls another 5%", fact.symbol),
             format!(
-                "stockwise watch {} --stream --alert \"{} < {level}\"",
-                word(&fact.symbol),
-                fact.symbol
+                "stockwise watch {} --stream --alert {}",
+                shell_quote(&fact.symbol),
+                shell_quote(&format!("{} < {level}", fact.symbol))
             ),
         ));
-        out.push(step(
-            &format!("Test a strategy on {}", fact.symbol),
-            test(&fact.symbol),
-        ));
+        if test.is_none() {
+            out.push(step(
+                &format!("Test a strategy on {}", fact.symbol),
+                try_on(&fact.symbol),
+            ));
+        }
+    }
+    if let Some(Tested { fact, verdict, .. }) = test {
+        if verdict.too_small {
+            let symbols = shell_quote(&fact.symbols.join(","));
+            out.push(step(
+                "Repeat the last test with a larger size",
+                format!(
+                    "stockwise backtest {} --symbols {symbols} --size 25% --cpcv",
+                    shell_quote(&fact.strategy)
+                ),
+            ));
+        } else if fact.pbo.is_none() && fact.no_trades.is_none() {
+            out.push(step(
+                "Check the last test for luck",
+                format!("{} --cpcv", fact.command),
+            ));
+        }
     }
     out.push(step(
         "See the same numbers in the terminal",
         "stockwise watch --portfolio".into(),
     ));
     out
-}
-
-/// `symbol` as one word of a command, quoted when a shell could read more into it (`^NSEI`).
-fn word(symbol: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || ".-:_".contains(c);
-    if symbol.chars().all(plain) {
-        symbol.to_string()
-    } else {
-        format!("'{symbol}'")
-    }
 }
 
 #[cfg(test)]

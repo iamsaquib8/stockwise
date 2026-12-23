@@ -59,6 +59,7 @@ pub(crate) fn see(cfg: &WorkspaceConfig, rows: &[Row]) -> View {
         cfg,
         config_error: None,
         rows,
+        test: None,
         loading: false,
         now: NOW,
     })
@@ -89,7 +90,7 @@ fn an_ordinary_evening() {
     let moving: Vec<_> = v.markets.iter().map(|m| (m.name, m.moving)).collect();
     assert_eq!(moving, [("NSE", false), ("New York", true)]);
     assert!(
-        v.next[0].copy.contains("--alert \"NVDA < 129\""),
+        v.next[0].copy.contains("--alert 'NVDA < 129'"),
         "{:?}",
         v.next
     );
@@ -141,6 +142,7 @@ fn loading_names_the_holdings_before_any_price() {
         cfg: &config(),
         config_error: None,
         rows: &[],
+        test: None,
         loading: true,
         now: NOW,
     });
@@ -161,6 +163,7 @@ fn offline_keeps_the_last_numbers_and_says_when() {
         cfg: &cfg,
         config_error: None,
         rows: &rows,
+        test: None,
         loading: false,
         now: NOW + 3 * 3_600,
     });
@@ -264,6 +267,7 @@ fn an_indian_morning_does_not_call_last_nights_prices_today() {
         cfg: &cfg,
         config_error: None,
         rows: &rows,
+        test: None,
         loading: false,
         now: morning,
     });
@@ -282,6 +286,7 @@ fn an_indian_morning_does_not_call_last_nights_prices_today() {
         cfg: &cfg,
         config_error: None,
         rows: &rows,
+        test: None,
         loading: false,
         now: later,
     });
@@ -305,6 +310,7 @@ fn a_weekend_names_the_last_trading_day() {
         cfg: &config(),
         config_error: None,
         rows: &rows,
+        test: None,
         loading: false,
         now: saturday,
     });
@@ -322,6 +328,7 @@ fn unreadable_settings_are_the_first_thing_to_fix() {
         cfg: &config(),
         config_error: Some("line 3: expected a string".into()),
         rows: &rows(),
+        test: None,
         loading: false,
         now: NOW,
     });
@@ -331,8 +338,84 @@ fn unreadable_settings_are_the_first_thing_to_fix() {
 }
 
 #[test]
-fn a_command_to_copy_is_quoted_when_a_shell_could_misread_it() {
-    assert_eq!(word("RELIANCE.NS"), "RELIANCE.NS");
-    assert_eq!(word("^NSEI"), "'^NSEI'");
-    assert_eq!(word("USDINR=X"), "'USDINR=X'");
+fn a_command_to_copy_cannot_run_what_a_symbol_says() {
+    let mut fact = HoldingFact {
+        symbol: "A$(id)`id`'".into(),
+        currency: Some(Currency::USD),
+        qty: dec!(1),
+        cost: dec!(1),
+        price: Err(Unpriced::NoPrice),
+        index: None,
+    };
+    fact.price = Ok(PriceFact {
+        last: dec!(100),
+        prev: Some(dec!(110)),
+        age_secs: 1,
+        day: Day::Today,
+        over_24h: false,
+    });
+    for step in &next(State::Ready, &[fact], None)[..2] {
+        assert!(
+            step.copy.contains(&shell_quote("A$(id)`id`'")),
+            "{}",
+            step.copy
+        );
+        assert!(!step.copy.contains("\""), "{}", step.copy);
+    }
+}
+
+#[test]
+fn the_last_test_decides_the_next_step() {
+    let fact = TestFact {
+        strategy: "sma-cross".into(),
+        symbols: vec!["AAPL".into()],
+        from: "2021-12-23".into(),
+        to: "2026-12-21".into(),
+        tested_at: NOW,
+        return_pct: 0.06,
+        hold_pct: Some(94.33),
+        index: None,
+        invested_pct: 0.1,
+        falls_pct: None,
+        pbo: None,
+        no_trades: None,
+        command: "stockwise backtest sma-cross --symbols AAPL".into(),
+        curves: Vec::new(),
+    };
+    let steps = |fact: TestFact| {
+        let v = view(&Sources {
+            cfg: &config(),
+            config_error: None,
+            rows: &rows(),
+            test: Some(fact),
+            loading: false,
+            now: NOW,
+        });
+        v.next
+            .into_iter()
+            .map(|n| (n.title, n.copy))
+            .collect::<Vec<_>>()
+    };
+    let small = steps(fact.clone());
+    assert!(
+        small
+            .iter()
+            .any(|(title, copy)| title.contains("larger size")
+                && copy == "stockwise backtest sma-cross --symbols AAPL --size 25% --cpcv")
+    );
+    let unchecked = steps(TestFact {
+        invested_pct: 50.0,
+        ..fact.clone()
+    });
+    assert!(
+        unchecked
+            .iter()
+            .any(|(_, copy)| copy == "stockwise backtest sma-cross --symbols AAPL --cpcv")
+    );
+    let done = steps(TestFact {
+        invested_pct: 50.0,
+        pbo: Some(0.2),
+        ..fact
+    });
+    assert!(done.iter().all(|(_, copy)| !copy.contains("backtest")));
 }

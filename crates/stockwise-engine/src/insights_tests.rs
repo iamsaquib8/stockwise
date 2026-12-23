@@ -499,3 +499,90 @@ fn no_sentence_tells_anyone_to_trade() {
         );
     }
 }
+
+/// `sma-cross` on AAPL with 95% of the account, run on 22 December 2026.
+pub(crate) fn tested() -> TestFact {
+    TestFact {
+        strategy: "sma-cross".into(),
+        symbols: vec!["AAPL".into()],
+        from: "2021-12-23".into(),
+        to: "2026-12-21".into(),
+        tested_at: 0,
+        return_pct: 26.07,
+        hold_pct: Some(94.33),
+        index: Some(("S&P 500".into(), 56.23)),
+        invested_pct: 54.4,
+        falls_pct: Some((27.19, 33.42)),
+        pbo: Some(0.9),
+        no_trades: None,
+        command: String::new(),
+        curves: Vec::new(),
+    }
+}
+
+#[test]
+fn a_strategy_behind_holding_gets_a_plain_no() {
+    let v = judge(&tested());
+    assert_eq!(
+        v.answer,
+        "No. sma-cross on AAPL is 68 points behind holding."
+    );
+    assert_eq!(
+        v.compare,
+        "+26.07% against +94.33% for holding and +56.23% for the S&P 500, from 2021-12-23 to 2026-12-21. It had 54% of the account invested on average. Its largest fall was 27%, against 33% for holding."
+    );
+    assert!(
+        v.luck
+            .starts_with("Even its best settings were probably luck: in 90% of the checks")
+    );
+}
+
+#[test]
+fn a_tiny_test_is_called_too_small_to_compare() {
+    let with = |invested_pct| {
+        judge(&TestFact {
+            invested_pct,
+            ..tested()
+        })
+    };
+    let v = with(0.1);
+    assert_eq!(
+        v.answer,
+        "Too small to compare: sma-cross on AAPL invested 0.1% of the account."
+    );
+    assert!(v.too_small && with(9.99).too_small && !with(10.0).too_small);
+}
+
+#[test]
+fn being_ahead_is_a_yes_only_when_luck_does_not_explain_it() {
+    let ahead = |pbo| {
+        judge(&TestFact {
+            return_pct: 99.0,
+            pbo,
+            ..tested()
+        })
+    };
+    assert_eq!(
+        ahead(Some(0.49)).answer,
+        "Yes. sma-cross on AAPL is 4.7 points ahead of holding."
+    );
+    assert!(ahead(Some(0.49)).luck.starts_with("In 49% of the checks"));
+    assert_eq!(
+        ahead(Some(0.5)).answer,
+        "sma-cross on AAPL is 4.7 points ahead of holding, but that is probably luck."
+    );
+    assert_eq!(ahead(None).luck, "Not checked for luck.");
+}
+
+#[test]
+fn a_test_without_trades_gives_the_reason() {
+    let v = judge(&TestFact {
+        no_trades: Some("The rule never fired.".into()),
+        ..tested()
+    });
+    assert_eq!(
+        v.answer,
+        "Nothing to compare: sma-cross on AAPL made no trades."
+    );
+    assert_eq!(v.compare, "The rule never fired.");
+}

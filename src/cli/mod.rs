@@ -7,6 +7,7 @@ mod dashboard;
 pub mod error;
 mod exchange_time;
 pub mod history;
+mod last_test;
 mod orders;
 mod output;
 mod paper;

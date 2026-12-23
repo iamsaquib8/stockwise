@@ -27,6 +27,7 @@ fn app(settings: PathBuf, asked: Arc<AtomicUsize>) -> App {
     App {
         fetch,
         saved: Arc::new(|_| Vec::new()),
+        last_test: PathBuf::from("/nonexistent/last-backtest.json"),
         now: || NOW,
         ..App::new(Some(settings), config())
     }
