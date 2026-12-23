@@ -1,46 +1,59 @@
-# StockWise hero demo.
-# Build first so the binary exists, then record:
+# The desk and one backtest, for the top of the README. Run from the repository root:
 #     cargo build --release && vhs assets/demo.tape
-# The hidden step below puts the freshly-built binary on PATH, so the demo
-# works without a global `cargo install`. Read-only commands only — never
-# records live `trade`/`daemon` flows.
+# Uses live prices, a throwaway home folder and the sample holdings in demo.toml.
+# Record while New York is open (19:00 to 01:30 in India in winter), so that prices move.
 
 Output assets/demo.gif
 
 Set Shell "bash"
-Set FontSize 13
-Set Width 1180
-Set Height 820
-Set Padding 18
+Set FontSize 17
+Set Width 1200
+Set Height 700
+Set Padding 16
 Set Theme "Dracula"
+Set Framerate 12
 Set TypingSpeed 45ms
 
-# Hidden setup: make `stockwise` resolve to the locally built binary.
 Hide
-Type "export PATH=$PWD/target/release:$PWD/target/debug:$PATH"
+Type `export PATH="$PWD/target/release:$PATH" HOME="$(mktemp -d)" PS1='$ '; cp assets/demo.toml "$HOME/stockwise.toml"; cd "$HOME"`
 Enter
+# The first backtest downloads five years of prices; do it off camera.
+Type "stockwise backtest sma-cross --symbols AAPL --size 25% > /dev/null 2>&1; clear; echo saved"
+Enter
+Wait+Screen@90s /\nsaved|^saved/
 Type "clear"
 Enter
+Sleep 500ms
 Show
 
-Type "# Live quotes — US + Indian markets in one CLI"
+# Waiting for prices and downloads is cut from the recording.
+Type "stockwise"
+Sleep 400ms
 Enter
-Type "stockwise quote AAPL MSFT NVDA -m us"
+Hide
+Wait+Screen@60s /USDINR=X/
+Wait+Screen@60s /live/
+Show
+Sleep 4500ms
+Hide
 Enter
-Sleep 4s
-
+Wait+Screen@60s /Bars: [1-9]/
+Show
+Sleep 3500ms
+Type "1"
+Sleep 1500ms
+Hide
+Type "q"
+Sleep 500ms
 Type "clear"
 Enter
-Type "# Major indices at a glance"
-Enter
-Type "stockwise markets"
-Enter
-Sleep 4s
+Sleep 300ms
+Show
 
-Type "clear"
+Type "stockwise backtest sma-cross --symbols AAPL --size 25%"
+Sleep 400ms
 Enter
-Type "# Price history with a braille chart + volume bars"
-Enter
-Type "stockwise history AAPL -m us"
-Enter
-Sleep 5s
+Hide
+Wait+Screen@90s /DISCLAIMER/
+Show
+Sleep 7s
