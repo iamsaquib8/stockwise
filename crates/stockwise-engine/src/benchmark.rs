@@ -2,14 +2,15 @@
 //! and why orders were refused or never placed.
 
 use crate::costs::CostModel;
+use crate::dividends::{self, DividendBook, DividendSummary, cash_from};
 use crate::error::EngineError;
-use crate::replay::ReplayResult;
+use crate::replay::{ReplayConfig, ReplayResult};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
-use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, Price, Qty, Side};
+use stockwise_types::{Bar, Currency, Dividend, InstrumentId, MarketEvent, Price, Qty, Side};
 
 const MINUTE_NS: i64 = 60 * 1_000_000_000;
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
@@ -27,6 +28,10 @@ pub struct Benchmark {
     pub max_drawdown_pct: f64,
     /// Fees paid to buy.
     pub total_fees: Decimal,
+    /// Dividends received. They stay in cash and are not reinvested.
+    pub dividends_received: Decimal,
+    /// Whether the return counts dividends: as cash for a holding, reinvested for an index.
+    pub includes_dividends: bool,
     /// Symbols whose share of the cash did not buy one share.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_bought: Vec<InstrumentId>,
@@ -68,6 +73,9 @@ pub struct Assessment {
     pub index_note: Option<String>,
     /// Time and money invested.
     pub exposure: Exposure,
+    /// What dividends added. `None` for crypto, which pays none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dividends: Option<DividendSummary>,
     /// One sentence that compares the returns.
     pub verdict: String,
     /// Refused orders, most frequent reason first.
@@ -95,17 +103,36 @@ pub fn market_index(ids: &[InstrumentId]) -> Option<&'static str> {
         .then_some(first)
 }
 
-/// Everyday name of an index from [`market_index`].
+/// The version of an index from [`market_index`] that counts dividends as reinvested, where a
+/// free one exists. There is none for the Nifty 50.
+#[must_use]
+pub fn total_return_index(symbol: &str) -> Option<&'static str> {
+    (symbol == "^GSPC").then_some(TOTAL_RETURN_SP500)
+}
+
+const TOTAL_RETURN_SP500: &str = "^SP500TR";
+
+/// Everyday name of an index from [`market_index`] or [`total_return_index`], which says whether
+/// dividends are in it.
 #[must_use]
 pub fn index_name(symbol: &str) -> &str {
     match symbol.rsplit(':').next() {
-        Some("^GSPC") => "S&P 500",
-        Some("^NSEI") => "Nifty 50",
+        Some(TOTAL_RETURN_SP500) => "S&P 500 with dividends",
+        Some("^GSPC") => "S&P 500 without dividends",
+        Some("^NSEI") => "Nifty 50 without dividends",
         _ => symbol,
     }
 }
 
-fn is_crypto(cost_model: &CostModel) -> bool {
+/// Whether `index` has bars for all of the dates of `events`.
+#[must_use]
+pub fn covers_window(index: &[Bar], events: &[MarketEvent]) -> bool {
+    same_window(index.to_vec(), events).is_ok()
+}
+
+/// Whether `cost_model` is the one for coins, which pay no dividends.
+#[must_use]
+pub fn is_crypto(cost_model: &CostModel) -> bool {
     cost_model.name == "crypto-bps"
 }
 
@@ -159,10 +186,12 @@ fn affordable(
 }
 
 /// Split `cash` equally over the instruments in `events`, buy each at its first price with the
-/// costs of `cost_model`, and hold. What does not buy a whole `step` stays in cash.
+/// costs of `cost_model`, and hold. What does not buy a whole `step` stays in cash, and so do the
+/// `dividends`.
 fn hold(
     symbol: String,
     events: &[MarketEvent],
+    dividends: &[Dividend],
     cash: Decimal,
     currency: Currency,
     cost_model: &CostModel,
@@ -175,6 +204,8 @@ fn hold(
         .ok_or_else(overflow)?;
     let mut left = cash;
     let mut total_fees = Decimal::ZERO;
+    let mut dividends_received = Decimal::ZERO;
+    let mut book = DividendBook::new(dividends);
     let mut held: BTreeMap<&InstrumentId, (Qty, Price)> = BTreeMap::new();
     let mut equity_curve = Vec::with_capacity(events.len());
     for event in events {
@@ -189,7 +220,11 @@ fn hold(
                 }
             }
         };
+        let due = book.take_due(event);
         if let Some(entry) = held.get_mut(id) {
+            let cash = cash_from(&due, entry.0.as_decimal())?;
+            left = dividends::add(left, cash)?;
+            dividends_received = dividends::add(dividends_received, cash)?;
             entry.1 = last;
         } else {
             let price = cost_model
@@ -215,6 +250,8 @@ fn hold(
             .iter()
             .fold(0.0, |worst, (_, d)| worst.max(-d)),
         total_fees,
+        dividends_received,
+        includes_dividends: false,
         not_bought: held
             .into_iter()
             .filter(|(_, (qty, _))| qty.is_zero())
@@ -263,6 +300,7 @@ fn exposure(result: &ReplayResult) -> Exposure {
     let mut cash = result.initial_cash.amount;
     let mut held: BTreeMap<&InstrumentId, Decimal> = BTreeMap::new();
     let mut fills = result.fills.iter().peekable();
+    let mut paid = result.dividend_payments.iter().peekable();
     let (mut points, mut invested, mut used) = (0_usize, 0_usize, 0.0_f64);
     // The curve has a point per event; the last one at each time has every symbol in it.
     for (ts, equity) in result
@@ -274,6 +312,9 @@ fn exposure(result: &ReplayResult) -> Exposure {
             let signed = fill.side.sign() * fill.fill_qty.as_decimal();
             cash -= signed * fill.fill_price.as_decimal() + fill.fee.amount;
             *held.entry(&fill.instrument).or_default() += signed;
+        }
+        while let Some(payment) = paid.next_if(|p| p.ts_ns <= *ts) {
+            cash += payment.cash;
         }
         points += 1;
         if held.values().any(|q| !q.is_zero()) {
@@ -417,17 +458,18 @@ fn verdict(result: &ReplayResult, held: &Benchmark, index: Option<&Benchmark>) -
     )
 }
 
-/// Put `result`, a replay of `events` with `cost_model`, in context.
+/// Put `result`, a replay of `events` with `cfg`, in context.
 ///
 /// `index` holds the bars of the market index, or says why there are none. `warmup` is the number
 /// of bars the strategy needs before its first signal.
 pub fn assess(
     result: &ReplayResult,
     events: &[MarketEvent],
-    cost_model: &CostModel,
+    cfg: &ReplayConfig,
     index: Result<Vec<Bar>, String>,
     warmup: usize,
 ) -> Result<Assessment, EngineError> {
+    let cost_model = &cfg.cost_model;
     let cash = result.initial_cash.amount;
     let currency = result.initial_cash.currency;
     let symbols: BTreeSet<String> = events.iter().map(|e| e.instrument().to_string()).collect();
@@ -437,14 +479,16 @@ pub fn assess(
     } else {
         Decimal::ONE
     };
-    let buy_and_hold = hold(
+    let mut buy_and_hold = hold(
         Vec::from_iter(symbols).join(","),
         events,
+        cfg.dividends.payable(),
         cash,
         currency,
         cost_model,
         step,
     )?;
+    buy_and_hold.includes_dividends = cfg.dividends.is_total_return() && !is_crypto(cost_model);
     let index = index
         .and_then(|bars| same_window(bars, events))
         .and_then(|bars| {
@@ -452,11 +496,16 @@ pub fn assess(
             hold(
                 symbol,
                 &bars,
+                &[],
                 cash,
                 currency,
                 &CostModel::none(),
                 dec!(0.00000001),
             )
+            .map(|b| Benchmark {
+                includes_dividends: b.symbol.ends_with(TOTAL_RETURN_SP500),
+                ..b
+            })
             .map_err(|e| e.to_string())
         });
     let (index, index_note) = match index {
@@ -464,7 +513,16 @@ pub fn assess(
         Err(note) => (None, Some(note)),
     };
     let refused = refused(result);
+    let dividends = (!is_crypto(cost_model)).then(|| {
+        dividends::summarize(
+            &cfg.dividends,
+            result.total_dividends,
+            buy_and_hold.dividends_received,
+            result.initial_cash,
+        )
+    });
     Ok(Assessment {
+        dividends,
         verdict: verdict(result, &buy_and_hold, index.as_ref()),
         exposure: exposure(result),
         no_trades_reason: no_trades_reason(result, &refused, events, warmup),
@@ -554,6 +612,17 @@ mod tests {
         }
     }
 
+    fn config(cash: Decimal, risk_limits: RiskLimits) -> ReplayConfig {
+        ReplayConfig {
+            initial_cash: Money::new(cash, Currency::USD),
+            cost_model: CostModel::none(),
+            risk_limits,
+            allow_short: false,
+            fill_timing: FillTiming::SameClose,
+            dividends: Default::default(),
+        }
+    }
+
     fn replay(
         events: &[MarketEvent],
         cash: Decimal,
@@ -561,13 +630,7 @@ mod tests {
         lookback: usize,
         risk_limits: RiskLimits,
     ) -> ReplayResult {
-        let cfg = ReplayConfig {
-            initial_cash: Money::new(cash, Currency::USD),
-            cost_model: CostModel::none(),
-            risk_limits,
-            allow_short: false,
-            fill_timing: FillTiming::SameClose,
-        };
+        let cfg = config(cash, risk_limits);
         let toml = format!(
             "name = \"b\"\nkind = \"breakout\"\norder_qty = \"{qty}\"\nlookback = {lookback}"
         );
@@ -588,7 +651,16 @@ mod tests {
             ],
         ));
         let cost = CostModel::us_zero();
-        let b = hold("x".into(), &ev, dec!(10000), Currency::USD, &cost, dec!(1)).unwrap();
+        let b = hold(
+            "x".into(),
+            &ev,
+            &[],
+            dec!(10000),
+            Currency::USD,
+            &cost,
+            dec!(1),
+        )
+        .unwrap();
         // 95.05 cash + 99 x 110
         assert_eq!(b.final_equity, dec!(10985.05));
         assert!((b.total_return_pct - 9.8505).abs() < 1e-9);
@@ -604,7 +676,16 @@ mod tests {
         let ev = events(flat("RELIANCE.NS", &[dec!(1000), dec!(1100)]));
         let mut cost = CostModel::in_delivery();
         cost.slippage_bps = Decimal::ZERO;
-        let b = hold("x".into(), &ev, dec!(10000), Currency::INR, &cost, dec!(1)).unwrap();
+        let b = hold(
+            "x".into(),
+            &ev,
+            &[],
+            dec!(10000),
+            Currency::INR,
+            &cost,
+            dec!(1),
+        )
+        .unwrap();
         // Ten shares need the whole 10000, so fees leave nine. On 9000: brokerage 9, STT 9,
         // exchange 0.2673, SEBI 0.009, stamp 1.35, GST 18% of 9.2763 = 1.669734. Sum 21.30.
         assert_eq!(b.total_fees, dec!(21.30));
@@ -624,6 +705,7 @@ mod tests {
         let b = hold(
             "x".into(),
             &events(all),
+            &[],
             dec!(1000),
             Currency::USD,
             &none,
@@ -641,7 +723,14 @@ mod tests {
     fn a_share_dearer_than_the_cash_is_named_and_not_compared() {
         let ev = events(flat("BRK.A", &[dec!(700000), dec!(800000)]));
         let result = replay(&ev, dec!(1000), "1", 1, limits());
-        let a = assess(&result, &ev, &CostModel::none(), Err("no".into()), 1).unwrap();
+        let a = assess(
+            &result,
+            &ev,
+            &config(dec!(1000), limits()),
+            Err("no".into()),
+            1,
+        )
+        .unwrap();
         assert_eq!(a.buy_and_hold.not_bought, [id("BRK.A")]);
         assert_eq!(a.verdict, "Nothing to compare with.");
         assert_eq!(a.index_note.as_deref(), Some("no"));
@@ -666,12 +755,12 @@ mod tests {
                 (dec!(9999), dec!(9999)),
             ],
         );
-        let a = assess(&result, &ev, &CostModel::none(), Ok(index), 1).unwrap();
+        let a = assess(&result, &ev, &config(dec!(1000), limits()), Ok(index), 1).unwrap();
         assert_eq!(a.buy_and_hold.final_equity, dec!(1500));
         assert_eq!(a.index.as_ref().unwrap().final_equity, dec!(1100));
         assert_eq!(
             a.verdict,
-            "Behind buy and hold by 46.0 points, behind the S&P 500 by 6.0 points."
+            "Behind buy and hold by 46.0 points, behind the S&P 500 without dividends by 6.0 points."
         );
         assert!((a.exposure.time_in_market_pct - 75.0).abs() < 1e-9);
         let used = (110.0 / 1000.0 + 120.0 / 1010.0 + 150.0 / 1040.0) / 4.0 * 100.0;
@@ -686,7 +775,7 @@ mod tests {
         let result = replay(&ev, dec!(1000), "1", 1, limits());
         for (from, len) in [(0, 10), (15, 15), (100, 5)] {
             let index = bars("^GSPC", from, &vec![(dec!(1), dec!(1)); len]);
-            let a = assess(&result, &ev, &CostModel::none(), Ok(index), 1).unwrap();
+            let a = assess(&result, &ev, &config(dec!(1000), limits()), Ok(index), 1).unwrap();
             assert!(a.index.is_none() && a.index_note.is_some(), "{from}+{len}");
         }
     }
@@ -700,7 +789,7 @@ mod tests {
             assess(
                 &result,
                 ev,
-                &CostModel::none(),
+                &config(dec!(1000), risk),
                 Err(String::new()),
                 lookback,
             )

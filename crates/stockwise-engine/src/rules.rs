@@ -1023,6 +1023,7 @@ mod tests {
             allow_short: false,
             // Fills on the bar that gave the signal, so fill times are signal times.
             fill_timing: FillTiming::SameClose,
+            dividends: Default::default(),
         }
     }
 

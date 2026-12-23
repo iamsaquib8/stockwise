@@ -27,8 +27,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{
-    CostModel, PaperBackplane, ReplayConfig,
-    benchmark::{assess, market_index},
+    CostModel, DividendSet, PaperBackplane, ReplayConfig,
+    benchmark::{assess, covers_window, is_crypto, market_index, total_return_index},
     monte_carlo_bootstrap, resolve_strategy, resolve_strategy_spec, run_replay, run_walk_forward,
 };
 use stockwise_types::{
@@ -403,7 +403,7 @@ pub fn all_tools() -> Vec<Tool> {
         .with_annotations(read_only_local()),
         Tool::new(
             "run_backtest",
-            "Changes local data: first downloads missing or stale bars into the local vault, then replays a strategy over them. Orders fill at the next bar's open and dividends are not included. Compares with buy and hold and the market index (^GSPC or ^NSEI) and says why orders were refused or never placed. Historical samples only, not forecasts or advice.",
+            "Changes local data: first downloads missing or stale bars into the local vault, then replays a strategy over them. Orders fill at the next bar's open. Dividends are paid as cash on the ex-date to the shares held, before tax and not reinvested; `dividends` in the result says how much of the return they are, or that none were available. Compares with buy and hold and the market index (^SP500TR, which counts dividends, else ^GSPC or ^NSEI, which do not; see `index.includes_dividends`) and says why orders were refused or never placed. Historical samples only, not forecasts or advice.",
             schema_obj(
                 json!({
                     "strategy": { "type": "string", "description": "Built-in strategy (sma-cross, rsi-reversion, breakout) or TOML v2 file path." },
@@ -414,6 +414,7 @@ pub fn all_tools() -> Vec<Tool> {
                     "from": { "type": "string", "description": "First day, YYYY-MM-DD. Default: what is already saved, else 5 years (1d) or 7 days (1m)." },
                     "to": { "type": "string", "description": "Last day, YYYY-MM-DD. Default: today." },
                     "walkforward": { "type": "boolean", "description": "Include walk-forward split validation report. Default: false." },
+                    "dividends": { "type": "string", "enum": ["on", "off"], "description": "Count dividends of shares. Off gives the price return alone. Default: on." },
                     "cpcv": { "type": "boolean", "description": "Cross-validate nearby parameter sets (CPCV) and report the probability of overfitting and deflated Sharpe. Needs a long history; use an earlier `from`. Default: false." },
                     "monte_carlo": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Optional deterministic bootstrap Monte Carlo iteration count." }
                 }),
@@ -1025,6 +1026,11 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
         })
         .transpose()?;
     let cpcv = crate::cpcv::requested(args)?;
+    let count_dividends = match args.get("dividends").map(|v| v.as_str()) {
+        None | Some(Some("on")) => true,
+        Some(Some("off")) => false,
+        Some(_) => return Err("parameter `dividends` must be \"on\" or \"off\"".into()),
+    };
 
     let initial_cash = parse_positive_decimal(initial_cash_raw, "initial_cash")?;
     let order_qty = Qty::new(parse_positive_decimal(qty_raw, "qty")?);
@@ -1052,17 +1058,24 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
         ));
     }
 
+    let cost_model = CostModel::for_instrument(&instrument);
+    let mut dividends = DividendSet::new(count_dividends && !is_crypto(&cost_model));
+    if dividends.counted {
+        let (known, complete) = history::saved_dividends(&vault, &instrument, kind, &bars)
+            .map_err(|e| format!("failed to read the dividends of {instrument}: {e:#}"))?;
+        dividends.add(&instrument, known, complete);
+    }
     let events: Vec<MarketEvent> = bars.into_iter().map(MarketEvent::Bar).collect();
     let mut strategy = resolve_strategy(strategy_spec, order_qty)
         .map_err(|e| format!("failed to resolve strategy `{strategy_spec}`: {e}"))?;
     let currency = instrument.infer_currency(ctx.default_currency);
-    let cost_model = CostModel::for_instrument(&instrument);
     let cfg = ReplayConfig {
         initial_cash: Money::new(initial_cash, currency),
         cost_model,
         risk_limits: ctx.risk_limits,
         allow_short: ctx.allow_short,
         fill_timing: stockwise_engine::FillTiming::default(),
+        dividends,
     };
 
     let result =
@@ -1103,9 +1116,23 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
     let index = match market_index(std::slice::from_ref(&instrument)).filter(|_| known) {
         None => Err("there is no index to compare this symbol with".to_string()),
         Some(symbol) => {
-            let id = parse_instrument(symbol)?;
             let range = (events.first().map(MarketEvent::ts_ns), range.1);
-            match backtest_bars(ctx, &vault, &id, kind, range, &notes).await {
+            let mut total = None;
+            if let Some(better) =
+                total_return_index(symbol).filter(|_| cfg.dividends.is_total_return())
+            {
+                let id = parse_instrument(better)?;
+                total = backtest_bars(ctx, &vault, &id, kind, range, &notes)
+                    .await
+                    .ok()
+                    .filter(|bars| covers_window(bars, &events));
+            }
+            let id = parse_instrument(symbol)?;
+            let bars = match total {
+                Some(bars) => Ok(bars),
+                None => backtest_bars(ctx, &vault, &id, kind, range, &notes).await,
+            };
+            match bars {
                 Ok(bars) if bars.is_empty() => Err(format!(
                     "run `vault_pull` for {symbol} to compare with the index"
                 )),
@@ -1118,7 +1145,7 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
         .map_err(|e| format!("failed to resolve strategy `{strategy_spec}`: {e}"))?
         .warmup_bars();
     drop(strategy);
-    let assessment = assess(&result, &events, &cfg.cost_model, index, warmup)
+    let assessment = assess(&result, &events, &cfg, index, warmup)
         .map_err(|e| format!("comparison failed: {e}"))?;
 
     let cpcv_report = cpcv
@@ -1144,6 +1171,8 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
         "win_rate": result.win_rate,
         "profit_factor": result.profit_factor,
         "total_fees": result.total_fees.to_string(),
+        "total_dividends": result.total_dividends.to_string(),
+        "dividend_payments": result.dividend_payments,
         "fill_count": result.fills.len(),
         "fills": result.fills,
         "rejected_orders": result.rejected_orders,
@@ -1829,6 +1858,51 @@ mod tests {
         let err = server.dispatch_tool("run_backtest", &params).await;
         let err = format!("{:?}", err.unwrap_err());
         assert!(err.contains("--symbols ACME.NS --source nse"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn run_backtest_says_what_dividends_added() {
+        let dir = TempDir::new("backtest-dividends");
+        let ctx = test_ctx(&dir);
+        seed_bars(&ctx, "AAPL", 60);
+        for index in ["^GSPC", "^SP500TR"] {
+            seed_bars(&ctx, index, 60);
+        }
+        let run = |extra: Value| {
+            let mut params = args(json!({ "strategy": "breakout", "symbol": "AAPL" }));
+            params.extend(args(extra));
+            let server = StockWiseMcpServer::new(ctx.clone());
+            async move { server.dispatch_tool("run_backtest", &params).await }
+        };
+        let none = run(json!({})).await.unwrap();
+        assert_eq!(none["dividends"]["missing"][0], "AUTO:AAPL");
+        assert_eq!(none["index"]["symbol"], "AUTO:^GSPC");
+
+        let aapl: InstrumentId = "AAPL".parse().unwrap();
+        let kind = SegmentKind::Bars1d;
+        let vault = Vault::open(&ctx.vault_dir).unwrap();
+        let bars = vault.read_bars(&aapl, kind, i64::MIN, i64::MAX).unwrap();
+        let all = (bars[0].open_ts_ns, bars[59].close_ts_ns);
+        let paid = stockwise_types::Dividend {
+            instrument: aapl.clone(),
+            ex_ns: bars[30].open_ts_ns,
+            amount: dec!(0.5),
+        };
+        vault
+            .replace_dividends(&aapl, kind, all, &[paid], all)
+            .unwrap();
+        drop(vault);
+        let on = run(json!({})).await.unwrap();
+        // 1030 shares, as without dividends.
+        assert_eq!(on["buy_and_hold"]["final_equity"], "132395.0450");
+        assert_eq!(on["dividends"]["buy_and_hold_received"], "515.0");
+        assert_eq!(on["index"]["symbol"], "AUTO:^SP500TR");
+        assert_eq!(on["index"]["includes_dividends"], true);
+
+        let off = run(json!({ "dividends": "off" })).await.unwrap();
+        assert_eq!(off["buy_and_hold"]["final_equity"], "131880.0450");
+        assert_eq!(off["index"]["symbol"], "AUTO:^GSPC");
+        assert!(run(json!({ "dividends": "maybe" })).await.is_err());
     }
 
     #[tokio::test]
