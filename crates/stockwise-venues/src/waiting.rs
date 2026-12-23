@@ -7,8 +7,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 use stockwise_engine::{EngineError, OpenOrder, PaperBackplane, QuoteDate};
 use stockwise_types::{
-    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Position, Price, RiskLimits, Side,
-    Tick,
+    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Position, Price, RiskLimits, Tick,
 };
 
 const MINUTE_NS: i64 = 60 * 1_000_000_000;
@@ -236,14 +235,27 @@ pub fn show_missed(
     }
     let mut marks = missed.quotes.prices;
     let mut out = Vec::new();
-    for event in &missed.events {
-        let (acted_ns, last) = match event {
-            MarketEvent::Bar(bar) => (bar.close_ts_ns, bar.close),
-            MarketEvent::Tick(tick) => (now_ns, tick.last),
-            MarketEvent::BookSnapshot(_) => continue,
-        };
-        out.extend(on_price(paper, event, limits, &marks, acted_ns)?);
-        marks.insert(event.instrument().clone(), last);
+    // Bars that end together are shown to the orders before any of their closes counts.
+    for together in missed.events.chunk_by(|a, b| a.ts_ns() == b.ts_ns()) {
+        marks.extend(together.iter().filter_map(|event| match event {
+            MarketEvent::Bar(bar) => Some((bar.instrument.clone(), bar.open)),
+            _ => None,
+        }));
+        for event in together {
+            let acted_ns = match event {
+                MarketEvent::Bar(bar) => bar.close_ts_ns,
+                _ => now_ns,
+            };
+            out.extend(on_price(paper, event, limits, &marks, acted_ns)?);
+        }
+        marks.extend(together.iter().filter_map(|event| {
+            let last = match event {
+                MarketEvent::Bar(bar) => bar.close,
+                MarketEvent::Tick(tick) => tick.last,
+                MarketEvent::BookSnapshot(_) => return None,
+            };
+            Some((event.instrument().clone(), last))
+        }));
     }
     Ok(out)
 }
@@ -261,8 +273,8 @@ pub async fn catch_up(
     show_missed(paper, missed, limits, now_ns)
 }
 
-/// [`PaperBackplane::on_market`], where an order of `run` never opens a short, as in a backtest,
-/// and one placed by hand may.
+/// Show one price to the waiting orders. Whether one of them may open a short was settled when it
+/// was placed: an order of `run` never does, as in a backtest, and one placed by hand may.
 pub fn on_price(
     paper: &mut PaperBackplane,
     event: &MarketEvent,
@@ -270,15 +282,7 @@ pub fn on_price(
     marks: &BTreeMap<InstrumentId, Price>,
     now_ns: i64,
 ) -> Result<Vec<ExecutionEvent>, EngineError> {
-    let by_hand = paper.open_orders()?.iter().any(|o| {
-        o.side == Side::Sell
-            && o.instrument == *event.instrument()
-            && strategy_order_id(&o.client_order_id).is_none()
-    });
-    paper.set_allow_short(by_hand);
-    let events = paper.on_market(event, limits, marks, now_ns);
-    paper.set_allow_short(true);
-    events
+    paper.on_market(event, limits, marks, now_ns)
 }
 
 /// The id a strategy gave an order that `run` stored as `run-<time>-<id>`; `None` for others.
@@ -292,7 +296,9 @@ mod tests {
     use super::*;
     use rust_decimal_macros::dec;
     use stockwise_engine::{CostModel, StartPrice};
-    use stockwise_types::{Fill, Money, OrderIntent, OrderType, Qty, SessionState, TimeInForce};
+    use stockwise_types::{
+        Fill, Money, OrderIntent, OrderType, Qty, SessionState, Side, TimeInForce,
+    };
 
     const LIMITS: RiskLimits = RiskLimits {
         max_order_notional: dec!(100000),
@@ -399,6 +405,73 @@ mod tests {
             .today_pnl(Currency::USD, |_| Some(px(69)))
             .unwrap();
         assert_eq!((today, unsure), (dec!(-10), Vec::new()));
+    }
+
+    #[test]
+    fn a_missed_open_is_judged_without_the_closes_of_its_minute() {
+        // AAPL opens a minute at 100 and loses 500 by its end; MSFT was due at that open.
+        let mut paper = old_holding(now());
+        let limits = RiskLimits {
+            max_daily_loss: dec!(400),
+            ..LIMITS
+        };
+        let open_ts_ns = (now() / MINUTE_NS - 5) * MINUTE_NS;
+        let bar = |symbol: &str, open, close| {
+            MarketEvent::Bar(Bar {
+                instrument: symbol.parse().unwrap(),
+                open_ts_ns,
+                close_ts_ns: open_ts_ns + MINUTE_NS - 1,
+                open: px(open),
+                high: px(open.max(close)),
+                low: px(open.min(close)),
+                close: px(close),
+                volume: dec!(1),
+            })
+        };
+        let marks = BTreeMap::from([("AAPL".parse().unwrap(), px(100))]);
+        let free = CostModel::none();
+        let (order, usd) = (buy("MSFT", 1), Currency::USD);
+        paper
+            .submit_for_next_price(&order, px(10), usd, &free, &limits, &marks, open_ts_ns)
+            .unwrap();
+        let mut missed = Missed {
+            events: vec![bar("AAPL", 100, 50), bar("MSFT", 10, 10)],
+            ..Missed::default()
+        };
+        missed.quotes.prices = marks;
+        let out = show_missed(&mut paper, missed, &limits, now()).unwrap();
+        assert!(matches!(out[..], [ExecutionEvent::Filled(_)]), "{out:?}");
+    }
+
+    fn sell(id: &str, qty: i64, order_type: OrderType) -> OrderIntent {
+        OrderIntent::Submit {
+            client_order_id: id.into(),
+            instrument: "AAPL".parse().unwrap(),
+            side: Side::Sell,
+            qty: Qty::new(qty.into()),
+            order_type,
+            tif: TimeInForce::Gtc,
+        }
+    }
+
+    #[test]
+    fn an_order_of_run_does_not_go_short_beside_a_sell_placed_by_hand() {
+        let mut paper = old_holding(now());
+        let (none, free, usd) = (BTreeMap::new(), CostModel::none(), Currency::USD);
+        let by_hand = sell("cli-1", 10, OrderType::Limit { price: px(120) });
+        paper
+            .execute_order(&by_hand, px(100), usd, &free, &LIMITS)
+            .unwrap();
+        let later = now() + 1_000_000_000;
+        paper.set_allow_short(false);
+        let exit = sell("run-1-s", 10, OrderType::Market);
+        paper
+            .submit_for_next_price(&exit, px(100), usd, &free, &LIMITS, &none, later)
+            .unwrap();
+        paper.set_allow_short(true);
+        let event = MarketEvent::Tick(tick("AAPL", 121, later));
+        let out = on_price(&mut paper, &event, &LIMITS, &none, later).unwrap();
+        assert!(paper.positions().unwrap().is_empty(), "{out:?}");
     }
 
     #[test]

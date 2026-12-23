@@ -118,6 +118,7 @@ min_trade = "0.5%"                # default
 | `min_trade` | Leave out orders below this share of the account |
 
 Sells fill at the next open. Buys are sized at the close of that day and fill at the open after it.
+A buy that is refused is tried again the next day.
 All symbols share one currency. Only whole shares are bought, never short. Stops and `--size` cannot
 be used. A target above `max_position_weight_pct` (25% by default) is refused, so an equal-weight
 basket needs at least four symbols.
@@ -132,6 +133,8 @@ basket needs at least four symbols.
   them. A crossover still waits for the next cross. If there is too little history, a note says so.
 - An order decided on a bar fills at the next bar's open. `--fill close` fills at the signal bar's
   close, the price earlier versions used.
+- With several symbols, all of a day's opens and fills come before the first close. Signals of the same
+  day are handled in the order of `--symbols`, which matters when the cash is not enough for all.
 - Backtest and paper trading share one fill model.
 - Starting cash is 100,000 in the instrument's currency.
 - A buy gets what the free cash pays for, charges included. The rest is refused and counted. With
@@ -181,6 +184,13 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **The daily loss limit starts again at midnight UTC**, not when the exchange opens. It counts only
   [today's loss](methodology.md#todays-loss), dividends included. Paper trading counts the loss since
   purchase where it does not know a day's starting price, so it can refuse an order that a backtest fills.
+- **Paper orders fill at the last price while the market is closed**, however old it is.
+- **With markets that open at different hours in one backtest**, a fill can be checked against an older
+  price of another symbol, never against a later one.
+- **A backtest does not say when Yahoo has no closing price for a day.** `run` does, and so do the
+  exchange files.
+- **A damaged or deleted file in the vault blocks its symbol**, and no command repairs it yet. Move the
+  whole `vault` folder away; prices are then downloaded again.
 - **Some Yahoo bars for Indian shares are on days without trading**, and orders can fill on them.
 - **Without `--from`, the period depends on what is already saved.** Give the dates to repeat a test.
 - **A split while you hold a paper position is not handled.**

@@ -432,7 +432,7 @@ fn opposite_moves_on_one_day_are_no_drawdown() {
     assert_eq!(r.fills.len(), 2);
     assert_eq!(r.equity_curve.len(), 3);
     assert_eq!(r.max_drawdown_pct, 0.0);
-    let held = assess(&r, &events, &cfg, Err("none".into()), 0, 0)
+    let held = assess(&r, &events, &cfg, Err("none".into()), 0, 0, Vec::new())
         .unwrap()
         .buy_and_hold;
     assert_eq!(held.equity_curve.len(), 3);
@@ -470,7 +470,7 @@ fn random_prices_rarely_look_like_skill() {
     for seed in 1..=200 {
         let events = random_prices(seed);
         let r = run_replay(spec.clone().build().unwrap().as_mut(), &events, &cfg).unwrap();
-        let a = assess(&r, &events, &cfg, Err("none".into()), 0, 0).unwrap();
+        let a = assess(&r, &events, &cfg, Err("none".into()), 0, 0, Vec::new()).unwrap();
         by_psr += usize::from(r.psr.unwrap() >= 0.95);
         by_timing += usize::from(a.timing_confidence.unwrap() >= 0.95);
     }
@@ -508,7 +508,7 @@ fn a_strategy_that_only_holds_is_not_called_better_than_holding() {
         let mut one_share = Script(vec![(0, "NSE:RANDOM", Side::Buy, 1, TimeInForce::Ioc)]);
         let r = run_replay(&mut one_share, &events, &cfg).unwrap();
         assert_eq!(r.fills.len(), 1);
-        let a = assess(&r, &events, &cfg, Err("none".into()), 0, 0).unwrap();
+        let a = assess(&r, &events, &cfg, Err("none".into()), 0, 0, Vec::new()).unwrap();
         skilled += usize::from(a.timing_confidence.is_some_and(|c| c >= 0.95));
     }
     assert!(skilled <= 10, "{skilled} of 200 looked skilled");

@@ -313,7 +313,7 @@ fn buy_and_hold_gets_the_same_dividends_and_the_result_says_so() {
     let mut cfg = cfg(vec![on_day("KO", 2, dec!(2))]);
     let orders = [(0, "KO", Side::Buy, 50)];
     let r = run(&events, &orders, &cfg);
-    let a = assess(&r, &events, &cfg, Err("none".into()), 0, 0).unwrap();
+    let a = assess(&r, &events, &cfg, Err("none".into()), 0, 0, Vec::new()).unwrap();
     // 100 shares from day 0 lose 200 and get 200, kept as cash.
     assert_eq!(a.buy_and_hold.dividends_received, dec!(200));
     assert_eq!(a.buy_and_hold.final_equity, dec!(10000));
@@ -333,13 +333,13 @@ fn buy_and_hold_gets_the_same_dividends_and_the_result_says_so() {
     cfg.dividends = DividendSet::new(true);
     cfg.dividends.add(&id("KO"), Vec::new(), false);
     let r = run(&events, &orders, &cfg);
-    let a = assess(&r, &events, &cfg, Err("none".into()), 0, 0).unwrap();
+    let a = assess(&r, &events, &cfg, Err("none".into()), 0, 0, Vec::new()).unwrap();
     assert!(!a.buy_and_hold.includes_dividends);
     let note = a.dividends.unwrap().note;
     assert!(note.contains("Dividends of KO are not available"), "{note}");
 
     cfg.dividends = DividendSet::new(false);
-    let a = assess(&r, &events, &cfg, Err("none".into()), 0, 0).unwrap();
+    let a = assess(&r, &events, &cfg, Err("none".into()), 0, 0, Vec::new()).unwrap();
     assert!(a.dividends.unwrap().note.starts_with("Not counted"));
 }
 

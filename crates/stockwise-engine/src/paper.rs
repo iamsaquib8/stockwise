@@ -8,7 +8,7 @@ use crate::session::Broker;
 use crate::sim::{FillTiming, OpenOrder, OrderTerms, SimBroker, WaitingOrder};
 use crate::today::{
     CLOCK_SKEW_NS, DayStart, PriceDate, QuoteDate, SeenPrice, StartPrice, TradingDay, event_day,
-    order_day, utc_day_index, within_day,
+    order_day, session_day, utc_day_index, within_day,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rust_decimal::Decimal;
@@ -59,10 +59,13 @@ CREATE TABLE IF NOT EXISTS fills (
 "#;
 
 /// Stored in the file as `PRAGMA user_version`. Files from before it was used have 0.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// `booked_ns` is the time a fill counts at for the daily loss limit. A fill from a bar is dated at
 /// the bar's open. Until version 3 it was booked at the close, which can be the next day.
+///
+/// Unfilled `Day` orders end here. The program that stored them never ended or filled one, so their
+/// day can be long over.
 ///
 /// The other columns are what a waiting order needs to fill later. They are empty for orders that have ended and
 /// for those stored by an older version, which may still be running on the same file.
@@ -73,7 +76,7 @@ ALTER TABLE orders ADD COLUMN eligible_ns INTEGER;
 ALTER TABLE orders ADD COLUMN first_day INTEGER;
 ALTER TABLE fills ADD COLUMN booked_ns INTEGER;
 UPDATE orders SET status = 'cancelled'
-WHERE status IN ('open', 'accepted') AND tif IN ('"Ioc"', '"Fok"');
+WHERE status IN ('open', 'accepted') AND tif IN ('"Ioc"', '"Fok"', '"Day"');
 PRAGMA user_version = 1;
 "#;
 
@@ -116,6 +119,16 @@ CREATE TABLE IF NOT EXISTS last_prices (
 PRAGMA user_version = 3;
 "#;
 
+/// See `WaitingOrder::closes_only`. Until version 4 a waiting sell that had not been checked against
+/// the limits was an exit, and `run` sent no others. It is empty, which means no, for older orders.
+const MIGRATE_TO_V4_SQL: &str = r#"
+ALTER TABLE orders ADD COLUMN closes_only INTEGER;
+UPDATE orders SET closes_only = 1
+WHERE status IN ('open', 'accepted') AND side = 'SELL'
+  AND (limits_checked = 0 OR client_order_id LIKE 'run-%');
+PRAGMA user_version = 4;
+"#;
+
 fn schema_version(conn: &Connection) -> Result<i64, EngineError> {
     let found = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if found > SCHEMA_VERSION {
@@ -138,6 +151,7 @@ fn prepare_schema(conn: &mut Connection) -> Result<(), EngineError> {
             (1, MIGRATE_TO_V1_SQL),
             (2, MIGRATE_TO_V2_SQL),
             (3, MIGRATE_TO_V3_SQL),
+            (4, MIGRATE_TO_V4_SQL),
         ] {
             if found < version {
                 tx.execute_batch(sql)?;
@@ -538,7 +552,7 @@ fn load_waiting_from_conn(
 ) -> Result<Vec<(WaitingOrder, bool)>, EngineError> {
     let mut stmt = conn.prepare(
         "SELECT client_order_id, venue_order_id, instrument, side, qty, order_type, tif, ts_ns,
-                currency, cost_model, eligible_ns, first_day, limits_checked
+                currency, cost_model, eligible_ns, first_day, limits_checked, closes_only
          FROM orders
          WHERE status IN ('open', 'accepted')
          ORDER BY rowid ASC",
@@ -568,10 +582,15 @@ fn row_to_waiting(
             }),
         },
     };
+    let placed_ns = row.get(7)?;
     let cost_model = match cost_model {
         Some(raw) => serde_json::from_str(&raw)?,
         None => CostModel::for_instrument(&instrument),
     };
+    // An older program on the same file never ends its `Day` orders: they count from their placing.
+    let first_day = row
+        .get::<_, Option<i64>>(11)?
+        .or_else(|| incomplete.then(|| session_day(&instrument, placed_ns)));
     let waiting = WaitingOrder {
         order: OpenOrder {
             client_order_id: text(0)?,
@@ -579,7 +598,7 @@ fn row_to_waiting(
             qty: Qty::new(decode_decimal(&text(4)?, "orders.qty")?),
             order_type: serde_json::from_str(&text(5)?)?,
             tif: serde_json::from_str(&text(6)?)?,
-            placed_ns: row.get(7)?,
+            placed_ns,
             instrument,
         },
         venue_order_id: text(1)?,
@@ -587,8 +606,9 @@ fn row_to_waiting(
         cost_model,
         // The real time, not that of the event being handled: a past price must not fill it.
         eligible_ns: eligible_ns.unwrap_or_else(|| WallClock::new().now_ns()),
-        first_day: row.get(11)?,
+        first_day,
         limits_checked: row.get::<_, Option<bool>>(12)?.unwrap_or(false),
+        closes_only: row.get::<_, Option<bool>>(13)?.unwrap_or(false),
     };
     Ok((waiting, incomplete))
 }
@@ -621,7 +641,7 @@ fn insert_order(
 fn update_waiting(conn: &Connection, waiting: &WaitingOrder) -> Result<(), EngineError> {
     conn.execute(
         "UPDATE orders SET qty = ?2, order_type = ?3, currency = ?4, cost_model = ?5,
-                eligible_ns = ?6, first_day = ?7, limits_checked = ?8
+                eligible_ns = ?6, first_day = ?7, limits_checked = ?8, closes_only = ?9
          WHERE client_order_id = ?1",
         params![
             waiting.order.client_order_id,
@@ -632,6 +652,7 @@ fn update_waiting(conn: &Connection, waiting: &WaitingOrder) -> Result<(), Engin
             waiting.eligible_ns,
             waiting.first_day,
             waiting.limits_checked,
+            waiting.closes_only,
         ],
     )?;
     Ok(())

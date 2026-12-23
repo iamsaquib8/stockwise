@@ -86,6 +86,8 @@ pub struct Assessment {
     pub refused: Vec<RefusedOrders>,
     /// Why nothing was bought, when nothing was.
     pub no_trades_reason: Option<String>,
+    /// What the strategy says it could not do, such as a signal too small for one share.
+    pub warnings: Vec<String>,
 }
 
 /// The index to compare `ids` with, or `None` for crypto, other countries, mixed markets and
@@ -435,6 +437,7 @@ fn no_trades_reason(
     events: &[MarketEvent],
     warmup: usize,
     ready: usize,
+    warnings: &[String],
 ) -> Option<String> {
     if !result.fills.is_empty() {
         return None;
@@ -465,6 +468,8 @@ fn no_trades_reason(
             "too few bars: the strategy needs {warmup} before its first signal and there were {}",
             ready + most
         )
+    } else if let Some(first) = warnings.first() {
+        first.clone()
     } else {
         "the strategy's rules gave no buy signal in this period".into()
     })
@@ -502,8 +507,8 @@ fn verdict(result: &ReplayResult, held: &Benchmark, index: Option<&Benchmark>) -
 /// Put `result`, a replay of `events` with `cfg`, in context.
 ///
 /// `index` holds the bars of the market index, or says why there are none. `warmup` is the number
-/// of bars the strategy needs before its first signal, and `ready` how many of them it got before
-/// `events`.
+/// of bars the strategy needs before its first signal, `ready` how many of them it got before
+/// `events`, and `warnings` what the strategy reported after the replay.
 pub fn assess(
     result: &ReplayResult,
     events: &[MarketEvent],
@@ -511,6 +516,7 @@ pub fn assess(
     index: Result<Vec<Bar>, String>,
     warmup: usize,
     ready: usize,
+    warnings: Vec<String>,
 ) -> Result<Assessment, EngineError> {
     let cost_model = &cfg.cost_model;
     let cash = result.initial_cash.amount;
@@ -573,7 +579,8 @@ pub fn assess(
         verdict: verdict(result, &buy_and_hold, index.as_ref()),
         exposure: exposure(result),
         timing_confidence,
-        no_trades_reason: no_trades_reason(result, &refused, events, warmup, ready),
+        no_trades_reason: no_trades_reason(result, &refused, events, warmup, ready, &warnings),
+        warnings,
         buy_and_hold,
         index,
         index_note,
@@ -775,6 +782,7 @@ mod tests {
             Err("no".into()),
             1,
             0,
+            Vec::new(),
         )
         .unwrap();
         assert_eq!(a.buy_and_hold.not_bought, [id("BRK.A")]);
@@ -801,7 +809,16 @@ mod tests {
                 (dec!(9999), dec!(9999)),
             ],
         );
-        let a = assess(&result, &ev, &config(dec!(1000), limits()), Ok(index), 1, 0).unwrap();
+        let a = assess(
+            &result,
+            &ev,
+            &config(dec!(1000), limits()),
+            Ok(index),
+            1,
+            0,
+            Vec::new(),
+        )
+        .unwrap();
         assert_eq!(a.buy_and_hold.final_equity, dec!(1500));
         assert_eq!(a.index.as_ref().unwrap().final_equity, dec!(1100));
         assert_eq!(
@@ -821,7 +838,16 @@ mod tests {
         let result = replay(&ev, dec!(1000), "1", 1, limits());
         for (from, len) in [(0, 10), (15, 15), (100, 5)] {
             let index = bars("^GSPC", from, &vec![(dec!(1), dec!(1)); len]);
-            let a = assess(&result, &ev, &config(dec!(1000), limits()), Ok(index), 1, 0).unwrap();
+            let a = assess(
+                &result,
+                &ev,
+                &config(dec!(1000), limits()),
+                Ok(index),
+                1,
+                0,
+                Vec::new(),
+            )
+            .unwrap();
             assert!(a.index.is_none() && a.index_note.is_some(), "{from}+{len}");
         }
     }
@@ -839,6 +865,7 @@ mod tests {
                 Err(String::new()),
                 lookback,
                 0,
+                Vec::new(),
             )
             .unwrap()
             .no_trades_reason

@@ -374,6 +374,9 @@ pub struct RebalanceStrategy {
     targets: BTreeMap<InstrumentId, Decimal>,
     /// Sells went out, and the buys that they pay for did not.
     owes_buys: bool,
+    /// Symbols whose last buy was refused or cancelled. They alone are tried again on the next
+    /// finished day: the others keep to the schedule.
+    refused: BTreeSet<InstrumentId>,
     pending: BTreeMap<InstrumentId, Pending>,
     warnings: BTreeMap<InstrumentId, String>,
 }
@@ -397,6 +400,7 @@ impl RebalanceStrategy {
             period: None,
             targets: BTreeMap::new(),
             owes_buys: false,
+            refused: BTreeSet::new(),
             pending: BTreeMap::new(),
             warnings: BTreeMap::new(),
         })
@@ -466,14 +470,14 @@ impl RebalanceStrategy {
             self.targets = self.choose();
             self.period = period;
         } else if self.owes_buys {
-            return self.buys(ctx, currency, equity);
+            return self.buys(ctx, currency, equity, false);
         } else if !self.drifted(ctx, equity) {
-            return Vec::new();
+            return self.buys(ctx, currency, equity, true);
         }
 
         let sells = self.sells(ctx, equity);
         if sells.is_empty() {
-            return self.buys(ctx, currency, equity);
+            return self.buys(ctx, currency, equity, false);
         }
         self.owes_buys = true;
         sells
@@ -500,14 +504,15 @@ impl RebalanceStrategy {
     }
 
     /// Whether a holding is too far from the whole shares that fit its target. Against the target
-    /// itself, a share that costs more than its weight would trigger every day.
+    /// itself, a share that costs more than its weight would trigger every day, as would one whose
+    /// buy is refused every day.
     fn drifted(&self, ctx: &StrategyContext<'_>, equity: Decimal) -> bool {
         let Some(limit) = self.plan.drift else {
             return false;
         };
         self.tradable(ctx).iter().any(|(i, close, held, target)| {
             let off = (held - goal(i, *close, *target, equity)).abs();
-            off * close / equity * Decimal::ONE_HUNDRED > limit
+            !self.refused.contains(i) && off * close / equity * Decimal::ONE_HUNDRED > limit
         })
     }
 
@@ -527,17 +532,21 @@ impl RebalanceStrategy {
         out
     }
 
-    /// Buy up to the targets with the cash that is there. When it is not enough for all, every buy
-    /// shrinks by the same factor.
+    /// Buy up to the targets with the cash that is there, or only what was refused before. When it
+    /// is not enough for all, every buy shrinks by the same factor.
     fn buys(
         &mut self,
         ctx: &StrategyContext<'_>,
         currency: Currency,
         equity: Decimal,
+        only_refused: bool,
     ) -> Vec<OrderIntent> {
         self.owes_buys = false;
         let mut wanted = Vec::new();
         for (instrument, close, held, target) in self.tradable(ctx) {
+            if !self.refused.remove(&instrument) && only_refused {
+                continue;
+            }
             let goal = goal(&instrument, close, target, equity);
             if goal.is_zero() && target > Decimal::ZERO {
                 self.warnings.entry(instrument.clone()).or_insert_with(|| {
@@ -632,8 +641,16 @@ impl Strategy for RebalanceStrategy {
                 client_order_id, ..
             } => client_order_id,
         };
-        self.pending
-            .retain(|_, order| order.client_order_id != *answered);
+        let filled = matches!(env.payload, ExecutionEvent::Filled(_));
+        let refused = &mut self.refused;
+        self.pending.retain(|instrument, order| {
+            let done = order.client_order_id == *answered;
+            // Sells cost nothing.
+            if done && !filled && !order.cost.is_zero() {
+                refused.insert(instrument.clone());
+            }
+            !done
+        });
     }
 
     fn clear_warnings(&mut self) {

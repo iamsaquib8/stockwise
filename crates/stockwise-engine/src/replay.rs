@@ -13,7 +13,7 @@ use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use stockwise_bus::{BusEvent, ReplayQueue, SimulatedClock};
-use stockwise_types::{Currency, Fill, MarketEvent, Money, RiskLimits};
+use stockwise_types::{Bar, Currency, Fill, InstrumentId, MarketEvent, Money, RiskLimits};
 
 pub(crate) const TRADING_DAYS_PER_YEAR: f64 = 252.0;
 
@@ -74,7 +74,7 @@ pub struct ReplayResult {
     /// Orders still waiting for a price when the data ended.
     #[serde(default)]
     pub open_orders: Vec<OpenOrder>,
-    /// How many orders, cancels and amends were refused.
+    /// How many orders, cancels and amends were refused, at once or when an order was due to fill.
     #[serde(default)]
     pub rejected_orders: usize,
     /// How often each rule refused one. The counts add up to `rejected_orders`.
@@ -132,7 +132,32 @@ pub(crate) fn push_value(curve: &mut Vec<(i64, Decimal)>, ts_ns: i64, value: Dec
     }
 }
 
+/// The bars of `events` by the time their open counts. A bar does not open before the event of its
+/// own instrument that precedes it, so one instrument alone is replayed bar by bar.
+fn bar_opens(events: &[MarketEvent]) -> Vec<(i64, &Bar)> {
+    let mut sorted: Vec<_> = events.iter().collect();
+    sorted.sort_by_key(|event| event.ts_ns());
+    let mut before: BTreeMap<&InstrumentId, i64> = BTreeMap::new();
+    let mut opens = Vec::new();
+    for event in sorted {
+        let before = before.insert(event.instrument(), event.ts_ns());
+        if let MarketEvent::Bar(bar) = event {
+            let from = before.map_or(bar.open_ts_ns, |ts_ns| ts_ns.max(bar.open_ts_ns));
+            if from < bar.close_ts_ns {
+                opens.push((from, bar));
+            }
+        }
+    }
+    opens.sort_by_key(|(from, _)| *from);
+    opens
+}
+
 /// Run a deterministic event-driven historical replay over `events`.
+///
+/// Orders fill at a bar's open, so bars open and close in the order of time: one that opens with
+/// others is matched before any of them closes, and bars that close together all do so before the
+/// strategy sees the first. Among bars with the same times the strategy sees them, and its orders
+/// are placed, in the order of `events`. [`FillTiming::SameClose`] takes one bar after the other.
 ///
 /// Orders are accepted, checked, matched and booked by [`SimBroker`], and each event goes through
 /// [`step`], as in paper trading.
@@ -161,12 +186,24 @@ pub fn run_replay(
     for event in events {
         queue.try_push(event.ts_ns(), BusEvent::Market(event.clone()))?;
     }
+    let opens = match cfg.fill_timing {
+        FillTiming::NextOpen => bar_opens(events),
+        FillTiming::SameClose => Vec::new(),
+    };
+    let mut opens = &opens[..];
     let mut equity_curve: Vec<(i64, Decimal)> = Vec::with_capacity(events.len());
     let mut seq = 0;
     while let Some(env) = queue.pop_next(&clock) {
         let BusEvent::Market(event) = env.payload else {
             continue;
         };
+        while let Some(&(now, _)) = opens.first()
+            && now < env.ts_ns
+        {
+            let (together, later) = opens.split_at(opens.partition_point(|(from, _)| *from <= now));
+            broker.begin_bars(together.iter().map(|(_, bar)| *bar))?;
+            opens = later;
+        }
         step(strategy, &mut broker, &event, &clock, &mut seq)?;
         let equity = broker.ledger.equity(currency, &broker.last_prices)?;
         push_value(&mut equity_curve, env.ts_ns, equity);

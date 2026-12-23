@@ -64,7 +64,8 @@ The values above are the defaults. A refused order says why, and `order` exits w
   when it fills.
 - An order that only reduces a position passes the kill switch, the daily loss limit and
   `max_order_notional`.
-- A waiting exit that would now open a position closes what you hold and cancels the rest.
+- A waiting order that was no larger than your holding when you placed it is an exit. If you hold less
+  by the time it fills, it closes what is left and the rest is refused. It never opens a position.
 - The daily loss limit counts [today's result](methodology.md#todays-loss) only. A share that fell last
   month does not block a new order, and an old gain does not hide today's loss. Where paper trading
   does not know what a holding was worth when the day began, the loss since you bought counts.

@@ -397,7 +397,7 @@ pub fn all_tools() -> Vec<Tool> {
         .with_annotations(read_only_local()),
         Tool::new(
             "list_strategies",
-            "Only reads: lists the built-in strategies (sma-cross, rsi-reversion, breakout) and the TOML v2 strategy schema.",
+            "Only reads: lists the built-in strategies (sma-cross, rsi-reversion, breakout) and the TOML v2 strategy schema, with rules, baskets, position sizes and stops.",
             schema_obj(json!({}), &[]),
         )
         .with_annotations(read_only_local()),
@@ -406,7 +406,7 @@ pub fn all_tools() -> Vec<Tool> {
             "Changes local data: first downloads missing or stale bars into the local vault, then replays a strategy over them. Orders fill at the next bar's open. Dividends are paid as cash on the ex-date to the shares held, before tax and not reinvested; `dividends` in the result says how much of the return they are, or that none were available. Compares with buy and hold and the market index (^SP500TR, which counts dividends, else ^GSPC or ^NSEI, which do not; see `index.includes_dividends`) and says why orders were refused or never placed. Historical samples only, not forecasts or advice.",
             schema_obj(
                 json!({
-                    "strategy": { "type": "string", "description": "Built-in strategy (sma-cross, rsi-reversion, breakout) or TOML v2 file path." },
+                    "strategy": { "type": "string", "description": "Built-in strategy (sma-cross, rsi-reversion, breakout) or TOML v2 file path; see list_strategies. Only one symbol, so no rebalance baskets." },
                     "symbol": { "type": "string", "description": "Instrument identifier present in the local vault." },
                     "initial_cash": { "type": "string", "description": "Exact decimal starting cash. Default: 100000." },
                     "qty": { "type": "string", "description": "Exact decimal per-trade quantity. Default: 1." },
@@ -957,8 +957,8 @@ fn tool_list_strategies() -> Value {
             "deny_unknown_fields": true,
             "required": {
                 "name": "string (non-empty strategy name)",
-                "kind": "sma_cross | rsi_reversion | breakout",
-                "order_qty": "string (exact positive Decimal quantity)"
+                "kind": "sma_cross | rsi_reversion | breakout | rules | rebalance",
+                "size_field": "exactly one of order_qty, size or risk_per_trade; none of them for rebalance"
             },
             "optional": {
                 "fast": "usize (sma_cross, 0 < fast < slow)",
@@ -966,9 +966,24 @@ fn tool_list_strategies() -> Value {
                 "period": "usize (rsi_reversion, > 0)",
                 "oversold": "f64 (rsi_reversion, 0 < oversold < overbought < 100)",
                 "overbought": "f64 (rsi_reversion)",
-                "lookback": "usize (breakout, > 0)"
+                "lookback": "usize (breakout, > 0)",
+                "order_qty": "string, a fixed quantity such as \"10\"",
+                "size": "string, share of account equity per buy, such as \"20%\"",
+                "risk_per_trade": "string, share of equity lost if the first stop is hit, such as \"1%\"; needs trailing_stop_pct or atr_stop_mult",
+                "trailing_stop_pct": "string, sell this many percent below the highest close since entry",
+                "atr_stop_mult": "f64, sell this many ATRs below the highest close since entry",
+                "atr_period": "usize (atr_stop_mult, default 14)",
+                "entry, exit, filter": "lists of conditions such as \"close > sma(200)\" or \"rsi(14) < 30\" (rules)",
+                "every, drift": "when to rebalance: \"month\", \"quarter\" or \"year\", or points off target such as \"5%\"",
+                "weights, hold_if, top, rank_by, min_trade": "rebalance: target weights and which symbols to hold"
             },
-            "example": "name = \"fast-sma\"\nkind = \"sma_cross\"\norder_qty = \"1.0\"\nfast = 5\nslow = 15\n"
+            "examples": {
+                "sma_cross": "name = \"fast-sma\"\nkind = \"sma_cross\"\norder_qty = \"10\"\nfast = 5\nslow = 15\n",
+                "rules": "name = \"dip\"\nkind = \"rules\"\nsize = \"20%\"\nentry = [\"rsi(14) < 30\", \"close > sma(200)\"]\nexit = [\"rsi(14) > 55\"]\n",
+                "sized_by_risk": "name = \"trend\"\nkind = \"breakout\"\nrisk_per_trade = \"1%\"\ntrailing_stop_pct = \"8\"\n",
+                "rebalance": "name = \"basket\"\nkind = \"rebalance\"\nevery = \"month\"\n"
+            },
+            "baskets": "run_backtest takes one symbol; run a rebalance file with `stockwise backtest FILE --symbols AAPL,MSFT,NVDA,AMZN`"
         },
         "disclaimer": DISCLAIMER,
     })
@@ -1133,7 +1148,12 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
     let index = match market_index(std::slice::from_ref(&instrument)).filter(|_| known) {
         None => Err("there is no index to compare this symbol with".to_string()),
         Some(symbol) => {
-            let range = (events.first().map(MarketEvent::ts_ns), range.1);
+            // From the first bar's open, as the CLI does: the index's first day counts too.
+            let opens = events.iter().filter_map(|e| match e {
+                MarketEvent::Bar(bar) => Some(bar.open_ts_ns),
+                _ => None,
+            });
+            let range = (opens.min(), events.iter().map(MarketEvent::ts_ns).max());
             let mut total = None;
             if let Some(better) =
                 total_return_index(symbol).filter(|_| cfg.dividends.is_total_return())
@@ -1158,8 +1178,10 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
             }
         }
     };
+    let warnings = strategy.warnings();
     drop(strategy);
-    let assessment = assess(&result, &events, &cfg, index, warmup, earlier.len())
+    let ready = earlier.len();
+    let assessment = assess(&result, &events, &cfg, index, warmup, ready, warnings)
         .map_err(|e| format!("comparison failed: {e}"))?;
 
     let cpcv_report = cpcv
