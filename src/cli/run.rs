@@ -781,8 +781,8 @@ impl Runner<'_> {
         self.catch_up().await?;
         self.refresh_sessions().await;
         let now_ns = self.clock.now_ns();
-        if self.broker.paper.clock_went_back() {
-            self.note(format!("warning: {}", waiting::CLOCK_WENT_BACK));
+        if self.broker.paper.clock_in_doubt() {
+            self.note(format!("warning: {}", waiting::CLOCK_IN_DOUBT));
         }
         let mut dates = BTreeMap::new();
         for id in paper::priced_instruments(&self.broker.paper)? {

@@ -25,6 +25,13 @@ pub struct PortfolioLedger {
     /// What was lost today on positions that were closed and then opened again in another currency.
     #[serde(default)]
     pub(crate) lost_before_switch: BTreeMap<Currency, Decimal>,
+    /// The part of [`Self::daily_realized_pnl`] that is losses, without the gains beside them.
+    #[serde(default)]
+    pub(crate) realized_losses: BTreeMap<Currency, Decimal>,
+    /// The computer's clock was wrong at some time that matters for this day, so it is not sure what
+    /// happened today. The loss since purchase then counts too, if it is worse.
+    #[serde(default)]
+    pub(crate) doubtful: bool,
 }
 
 impl PortfolioLedger {
@@ -193,9 +200,16 @@ impl PortfolioLedger {
         };
         today.book(fill, cash_delta, late)?;
         let realized_delta = next_position.apply_fill(fill)?;
-        let next_daily = prev_daily
-            .checked_add(realized_delta)
-            .ok_or(EngineError::Overflow("daily realized pnl"))?;
+        let add = |sum: Decimal, delta: Decimal| {
+            sum.checked_add(delta)
+                .ok_or(EngineError::Overflow("daily realized pnl"))
+        };
+        let next_daily = add(prev_daily, realized_delta)?;
+        let losses = self.realized_losses.get(&currency).copied();
+        let next_losses = add(
+            losses.unwrap_or(Decimal::ZERO),
+            realized_delta.min(Decimal::ZERO),
+        )?;
 
         // Commit validated state updates together.
         self.positions
@@ -203,6 +217,7 @@ impl PortfolioLedger {
         self.today.insert(fill.instrument.clone(), today);
         self.lost_before_switch.extend(lost_before);
         self.daily_realized_pnl.insert(currency, next_daily);
+        self.realized_losses.insert(currency, next_losses);
         self.fills.push(fill.clone());
         Ok(realized_delta)
     }
@@ -266,6 +281,8 @@ impl PortfolioLedger {
     pub(crate) fn start_day(&mut self, price_of: impl Fn(&InstrumentId) -> Option<(Price, bool)>) {
         self.daily_realized_pnl.clear();
         self.lost_before_switch.clear();
+        self.realized_losses.clear();
+        self.doubtful = false;
         let held = self.positions.values().filter(|p| !p.net_qty().is_zero());
         self.today = held
             .map(|p| {
@@ -337,6 +354,9 @@ impl PortfolioLedger {
     ///
     /// The instruments returned with it had no known value at the start of the day. They count
     /// from their last known price or their cost, and only if that is a loss.
+    ///
+    /// When the clock was wrong it is no better than the losses realized today plus the whole
+    /// unrealized result since purchase.
     pub fn today_pnl(
         &self,
         currency: Currency,
@@ -368,7 +388,27 @@ impl PortfolioLedger {
                 add(instrument, None)?;
             }
         }
+        if self.doubtful {
+            total = total.min(self.since_purchase(currency, price_of)?);
+        }
         Ok((total, unsure))
+    }
+
+    fn since_purchase(
+        &self,
+        currency: Currency,
+        price_of: impl Fn(&InstrumentId) -> Option<Price>,
+    ) -> Result<Decimal, EngineError> {
+        let losses = self.realized_losses.get(&currency).copied();
+        let mut total = losses.unwrap_or(Decimal::ZERO);
+        for held in self.positions.values().filter(|p| p.currency == currency) {
+            if let Some(price) = price_of(&held.instrument) {
+                total = total
+                    .checked_add(held.checked_unrealized_pnl(price)?)
+                    .ok_or(EngineError::Overflow("result since purchase"))?;
+            }
+        }
+        Ok(total)
     }
 }
 

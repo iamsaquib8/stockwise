@@ -234,8 +234,8 @@ pub async fn run_desk(
     let mut paper = PaperBackplane::open(&paper_db_path)?;
     sync_paper_state(&mut state, &paper)?;
 
-    if paper.clock_went_back() {
-        state.status_line = waiting::CLOCK_WENT_BACK.into();
+    if paper.clock_in_doubt() {
+        state.status_line = waiting::CLOCK_IN_DOUBT.into();
     }
 
     let armed = state.kill_switch_armed || risk_limits.kill_switch_armed;

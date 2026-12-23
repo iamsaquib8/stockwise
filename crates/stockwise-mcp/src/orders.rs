@@ -247,8 +247,8 @@ pub(crate) async fn submit(
             )
             .map_err(|e| e.to_string())
     };
-    if paper.clock_went_back() {
-        notes.push(waiting::CLOCK_WENT_BACK.into());
+    if paper.clock_in_doubt() {
+        notes.push(waiting::CLOCK_IN_DOUBT.into());
     }
     Ok(Outcome {
         reference_price,

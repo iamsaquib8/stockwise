@@ -52,9 +52,12 @@ the order's currency. Fees count. Deposits do not.
   orders always count holdings from before today this way, because a broker's balances do not say
   what a holding was worth at midnight.
 
-- If the clock shows an earlier day than before, one of the two was wrong. Until the later day comes,
-  paper orders count both days from the cost and take the worse result, and `order` warns. Live
-  orders may then only reduce a position.
+- **Wrong clock.** When the account shows that the computer's clock is or was wrong, for example
+  because it now shows an earlier day than before, it is not sure what happened today. Paper orders
+  then take the worse of today's result and the older rule: the losses realised today plus the whole
+  loss since purchase, gains left out. This lasts until a day after the clock is right, and `order`,
+  `run`, the desk and the AI server warn. Live orders may only reduce a position while the clock is
+  behind an earlier order. An order that only reduces a position always passes.
 
 - In a backtest a dividend counts on its ex-date, together with the price drop it explains.
 

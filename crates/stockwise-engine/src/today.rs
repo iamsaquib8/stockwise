@@ -168,8 +168,8 @@ pub struct DayStart {
     /// had been booked in time. The worse of the two results counts, so what such a fill gained
     /// before today does not hide a loss made today, and what it lost still counts.
     pub(crate) in_time: Option<(Position, Decimal)>,
-    /// The clock went back on this day, so what counts as today is not sure. Treated as a start
-    /// that is not known, whatever `known` says.
+    /// The clock was wrong, so what counts as today is not sure. Treated as a start that is not
+    /// known, whatever `known` says.
     pub(crate) doubtful: bool,
     /// The same instrument counted from the later day the clock showed before. The worse of the
     /// two results counts, because either day can be the right one.

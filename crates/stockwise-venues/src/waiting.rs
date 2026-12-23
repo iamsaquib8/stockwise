@@ -17,9 +17,9 @@ const DAY_NS: i64 = 86_400 * 1_000_000_000;
 /// Longest a caller waits for the prices its waiting orders missed.
 const TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Warning for when [`PaperBackplane::clock_went_back`].
-pub const CLOCK_WENT_BACK: &str = "this computer's clock showed a later day before, so the daily \
-     loss limit counts from what your holdings cost until it gets there again";
+/// Warning for when [`PaperBackplane::clock_in_doubt`].
+pub const CLOCK_IN_DOUBT: &str = "this computer's clock is or was wrong, so the daily loss limit \
+     also counts the whole loss since you bought, until a day after the clock is right";
 
 /// Prices for the risk checks. A holding carried at cost has no date.
 #[derive(Debug, Default)]

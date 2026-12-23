@@ -231,8 +231,8 @@ pub async fn order(
         &cfg.risk,
         &quotes.prices,
     )?;
-    if paper.clock_went_back() {
-        warn(&[waiting::CLOCK_WENT_BACK.into()]);
+    if paper.clock_in_doubt() {
+        warn(&[waiting::CLOCK_IN_DOUBT.into()]);
     }
     emit_execution_event(format, &event, true)?;
     let when = match event {

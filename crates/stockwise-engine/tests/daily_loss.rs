@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{
     Broker, CostModel, EngineError, FillTiming, OrderTerms, PaperBackplane, PaperBroker,
-    PortfolioLedger, RiskGate, RiskRejectReason, SimBroker, StartPrice,
+    PortfolioLedger, QuoteDate, RiskGate, RiskRejectReason, SimBroker, StartPrice,
 };
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
@@ -1205,4 +1205,99 @@ fn a_loss_stays_when_the_holding_is_opened_again_in_another_currency() {
     };
     assert_eq!(figure(Currency::USD), dec!(-600));
     assert_eq!(figure(Currency::INR), dec!(-100));
+}
+
+/// One run of a program: a quote made at `made`, the clock at `clock`, and an order at that price.
+fn program(
+    db: &TempDb,
+    symbol: &str,
+    (made, clock): (i64, i64),
+    (price, prev_close): (i64, Option<i64>),
+    (side, qty): (Side, i64),
+) -> String {
+    let mut paper = db.open();
+    let tick = Tick {
+        instrument: inst(symbol),
+        ts_ns: made,
+        last: px(price.into()),
+        size: Qty::new(dec!(1)),
+        bid: None,
+        ask: None,
+        session: SessionState::Regular,
+    };
+    let date = QuoteDate::of(&tick, prev_close.map(|p| px(p.into())), clock);
+    paper.set_quote_dates(&BTreeMap::from([(inst(symbol), date)]));
+    let mut b = PaperBroker::new(&mut paper, limits(), Currency::USD);
+    b.on_market(&MarketEvent::Tick(tick), clock).unwrap();
+    let id = format!("{made}-{clock}-{side:?}");
+    let order = limit_order(&id, symbol, side, qty, price);
+    match b.submit(&order, clock).unwrap().pop().unwrap() {
+        ExecutionEvent::Rejected { reason, .. } => reason.split(" (").next().unwrap().into(),
+        ExecutionEvent::Filled(_) => "filled".into(),
+        other => format!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_fill_from_a_day_the_clock_was_ahead_does_not_drop_a_holding() {
+    // Day 5 is a Tuesday.
+    let db = TempDb::new("order_of_fills");
+    let (tue, wed, thu) = (at(5, 15), at(6, 15), at(7, 16));
+    let sent = [
+        program(
+            &db,
+            AAPL,
+            (tue, tue + 48 * HOUR),
+            (500, Some(500)),
+            (Buy, 10),
+        ),
+        program(
+            &db,
+            AAPL,
+            (tue + HOUR, tue + HOUR),
+            (1000, Some(500)),
+            (Buy, 10),
+        ),
+        program(&db, AAPL, (wed, wed), (600, Some(600)), (Sell, 10)),
+    ];
+    assert_eq!(sent, ["filled", "filled", "filled"]);
+    // Down 3000 today and 4000 since the purchase.
+    for (minute, prev) in [(0, Some(900)), (1, None)] {
+        let now = thu + minute * HOUR / 60;
+        let answer = program(&db, AAPL, (now, now), (600, prev), (Buy, 1));
+        assert_eq!(Some(answer), loss(4000));
+    }
+    // An exit always passes.
+    let out = program(&db, AAPL, (thu, thu), (600, Some(900)), (Sell, 1));
+    assert_eq!(out, "filled");
+}
+
+#[test]
+fn a_ledger_with_fills_out_of_order_opens() {
+    let db = TempDb::new("reordered");
+    let today = WallClock::new().now_ns().div_euclid(24 * HOUR);
+    // Bought with the clock a day ahead, then sold and bought again in another currency.
+    for (n, (side, currency, day)) in [
+        ("BUY", "USD:2", today),
+        ("SELL", "USD:2", today - 1),
+        ("BUY", "INR:2", today - 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        db.sql(&format!(
+            "INSERT INTO fills (client_order_id, venue_order_id, instrument, side, fill_price,
+                fill_qty, fee_amount, fee_currency, ts_ns, booked_ns)
+             VALUES ('x{n}', 'x{n}', 'ALPACA:AAPL', '{side}', '100', '10', '0', '{currency}',
+                {ts}, {ts})",
+            ts = at(day, 15)
+        ));
+    }
+    let paper = PaperBackplane::open(&db.0.join("paper.db")).unwrap();
+    let held = paper.positions().unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(
+        (held[0].currency, held[0].net_qty()),
+        (Currency::INR, dec!(10))
+    );
 }
