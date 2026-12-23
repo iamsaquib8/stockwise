@@ -59,6 +59,7 @@ async fn only_strategy_files_are_read_and_their_text_is_not_shown() {
     std::fs::create_dir(dir.0.join("sub.toml")).unwrap();
     let folder = dir.0.join("sub.toml").to_str().unwrap().to_string();
     let around = format!("{folder}/../.env");
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut refused = vec![env.clone(), around, folder];
     #[cfg(unix)]
     {
