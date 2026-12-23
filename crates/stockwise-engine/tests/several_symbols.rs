@@ -6,7 +6,7 @@ use stockwise_engine::{
     CostModel, DividendSet, FillTiming, ReplayConfig, ReplayResult, TomlStrategySpec, run_replay,
 };
 use stockwise_types::{
-    Bar, Currency, Dividend, InstrumentId, MarketEvent, Money, Price, RiskLimits,
+    Bar, Currency, Dividend, InstrumentId, MarketEvent, Money, Price, RiskLimits, Side,
 };
 
 const DAY: i64 = 86_400 * 1_000_000_000;
@@ -169,6 +169,40 @@ fn a_basket_tries_its_refused_buys_again() {
         .sum();
     let cash = dec!(100_000) - spent;
     assert!(cash < result.final_equity / dec!(10), "{cash} is not spent");
+}
+
+/// AAA's 40% is above the position limit of 25%, so its buy is refused whenever it is tried. The
+/// others move by `bbb` and `ccc` a day, for 60 days of one quarter.
+fn with_a_refused_share(drift: &str, bbb: i64, ccc: i64) -> ReplayResult {
+    let text = format!(
+        "name='b'\nkind='rebalance'\nevery='quarter'\n{drift}\n[weights]\nAAA='40%'\nBBB='15%'\nCCC='15%'"
+    );
+    let mut events = Vec::new();
+    // 20179 is 2025-04-01.
+    for (id, start, step) in [("AAA", 100, 0), ("BBB", 200, bbb), ("CCC", 100, ccc)] {
+        let close = |n: i64| start + step * n.max(0);
+        let prices: Vec<_> = (0..60).map(|n| (close(n - 1), close(n))).collect();
+        events.extend(days(id, 20_178 * DAY + OPEN, &prices));
+    }
+    let mut cfg = cfg(dec!(100_000));
+    cfg.risk_limits.max_position_weight_pct = dec!(25);
+    run(&text, &["AAA", "BBB", "CCC"], &events, &cfg)
+}
+
+#[test]
+fn a_refused_share_does_not_make_the_rest_of_the_basket_trade_every_day() {
+    let result = with_a_refused_share("", -2, 0);
+    assert_eq!(result.fills.len(), 2, "one buy of BBB and one of CCC");
+    // Also not when a refused share is always off its target.
+    let result = with_a_refused_share("drift='5%'", -2, 0);
+    assert!(result.fills.len() < 8, "{} fills", result.fills.len());
+}
+
+#[test]
+fn a_refused_share_does_not_stop_the_drift_rule() {
+    let result = with_a_refused_share("drift='5%'", 0, 3);
+    let sold = |f: &stockwise_types::Fill| f.side == Side::Sell && f.instrument.symbol() == "CCC";
+    assert!(result.fills.iter().any(sold), "CCC grew far past its 15%");
 }
 
 struct Rng(u64);
