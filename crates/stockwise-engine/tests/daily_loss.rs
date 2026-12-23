@@ -797,3 +797,19 @@ fn a_clock_that_was_behind_does_not_lose_todays_loss() {
         db.process(|b| assert_eq!(refused_at(b, at(13, 17), 1140), None));
     }
 }
+
+#[test]
+fn fills_booked_after_the_stored_day_count_for_the_first_order_of_the_new_day() {
+    let db = TempDb::new("booked_after");
+    db.process(|b| {
+        trade(b, MSFT, Buy, 10, at(12, 14), 1000);
+        trade(b, MSFT, Sell, 10, at(12, 15), 940);
+    });
+    db.sql("UPDATE trading_day SET day = 11; DELETE FROM day_start;");
+    for hour in [16, 17] {
+        let mut paper = db.open();
+        let mut b = PaperBroker::new(&mut paper, limits(), Currency::USD);
+        b.mark(inst(AAPL), px(dec!(100)));
+        assert_eq!(refused(&mut b, at(12, hour)), loss(600));
+    }
+}

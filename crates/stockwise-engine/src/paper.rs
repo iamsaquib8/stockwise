@@ -380,7 +380,7 @@ fn load_ledger_from_conn(
         today.doubt_after(now_ns);
         clock_day
     } else {
-        stored_day.unwrap_or(day)
+        stored_day.map_or(day, |stored| stored.max(day))
     };
     today.day = Some(day);
 
@@ -1038,9 +1038,6 @@ impl PaperBackplane {
         sim.venue_prefix = "paper";
         sim.venue_seq = fill_seq;
         sim.today = today;
-        if !went_back {
-            sim.today.start(&mut sim.ledger, operation.day);
-        }
         let day = sim.today.day.unwrap_or(operation.day);
         for (instrument, start) in &self.starts {
             if start.day == day {
@@ -1296,9 +1293,8 @@ impl PaperBackplane {
         let day = utc_day_index(now_ns);
         // Cash and fills have to come from one snapshot, or a trade in between shows in only one.
         let tx = self.conn.transaction()?;
-        let mut loaded = load_ledger_from_conn(&tx, day, true, now_ns)?;
+        let loaded = load_ledger_from_conn(&tx, day, true, now_ns)?;
         tx.commit()?;
-        loaded.today.start(&mut loaded.ledger, day);
         self.take(loaded);
         Ok(())
     }
