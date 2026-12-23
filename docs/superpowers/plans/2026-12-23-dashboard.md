@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 1.97, `rust_decimal`, `axum` and `getrandom` (both already in `Cargo.lock`), plain HTML, CSS and JavaScript.
 
-**Spec:** `docs/superpowers/specs/2026-12-22-dashboard-design.md`. Approved look: `dashboard-mockups.html` in the shared notes, "Web page".
+**Spec:** `docs/superpowers/specs/2026-12-22-dashboard-design.md`.
 
 ## Global Constraints
 
@@ -18,7 +18,7 @@
 - Only `GET`. Bind `127.0.0.1` only. Default port 8788.
 - Thresholds: 80% of a limit, 40% of the total, 3% in a day, 20% below cost, 10% invested, PBO 50%.
 - Tests run offline. No ticket numbers in code comments; comments only where intent is not obvious.
-- Tests: `slotcargo.py +nightly test`. Lint and format: `+stable`, clippy with `--ignore-rust-version -D warnings`.
+- Tests: `cargo +nightly test`. Lint and format: `+stable`, clippy with `--ignore-rust-version -D warnings`.
 - Each task ends with a local commit and a `changelog.d/` entry if a user can notice it. Nothing is pushed.
 
 ## Review Focus
@@ -137,7 +137,7 @@ Uses `portfolio::{declared_positions, report}` and `statusbar::{load, cache_path
 
 **Files:** create `src/cli/dashboard/server.rs`; modify `Cargo.toml` (`axum`, `getrandom`).
 
-**Produces:** `fn router(key: String, port: u16, state: Shared) -> axum::Router`; routes `GET /k/{key}/`, `/k/{key}/content`, `/k/{key}/app.css`, `/k/{key}/app.js`; everything else 404. `fn load_key(path: &Path) -> Result<String>` (32 random bytes as hex, owner-only file).
+**Produces:** `fn router(key: String, port: u16, state: Shared) -> axum::Router`; routes `GET /k/{key}/`, `/k/{key}/content`, `/k/{key}/app.css`, `/k/{key}/app.js`; everything else 404. `fn load_key(path: &Path) -> Result<String>` (32 random bytes as hex; the review replaced the file with a new key at each start).
 
 - Refuse with 403: a `Host` other than `127.0.0.1:{port}` or `localhost:{port}`; `Sec-Fetch-Site: cross-site`, unless it is `Sec-Fetch-Mode: navigate` to the page itself.
 - Headers on every answer: `Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `Cross-Origin-Resource-Policy: same-origin`.
@@ -175,12 +175,12 @@ Uses `portfolio::{declared_positions, report}` and `statusbar::{load, cache_path
 **Produces:** `PaperBackplane::open_read_only(path: &Path) -> Result<Option<Self>, EngineError>` with SQLite's read-only flag: `None` if there is no file, an error naming the format if it is not the current one. `pub fn position_weight_pct(notional: Decimal, equity: Decimal) -> Option<Decimal>`, taken out of `check_order` and used by both.
 
 - [ ] Tests: `a_visit_leaves_the_paper_file_unchanged` (bytes and folder listing), `no_paper_file_stays_no_paper_file`, `an_old_format_is_named_not_migrated`, `the_panel_and_the_risk_check_agree_at_the_limit`, a position without a price says it is waiting, waiting orders stay waiting.
-- [ ] Fail, implement, pass. Commit: `feat(cli): show paper limits on the dashboard`. Tell session `local_570255f9`.
+- [ ] Fail, implement, pass. Commit: `feat(cli): show paper limits on the dashboard`.
 
 ### Task 9: Finish
 
 - [ ] Time the first page in a release build with an empty network: under 200 ms. Record the number.
 - [ ] Delete `web/`. Check with `git grep` that nothing names it.
 - [ ] Docs: `docs/commands.md`, a short `docs/dashboard.md`, changelog.
-- [ ] `ci-local.sh`, then one independent review of the whole branch.
+- [ ] All checks, then one independent review of the whole branch.
 - [ ] Record the dashboard GIF for the README from the real page with sample holdings.
