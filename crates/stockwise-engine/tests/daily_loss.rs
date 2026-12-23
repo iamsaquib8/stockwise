@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{
     Broker, CostModel, EngineError, FillTiming, OrderTerms, PaperBackplane, PaperBroker,
-    PortfolioLedger, RiskGate, RiskRejectReason, SimBroker,
+    PortfolioLedger, RiskGate, RiskRejectReason, SimBroker, StartPrice,
 };
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price,
@@ -878,4 +878,266 @@ fn a_refused_order_still_saves_the_day_and_the_price() {
             "1"
         );
     }
+}
+
+#[test]
+fn what_an_unknown_start_may_not_do() {
+    let db = TempDb::new("unsure_gain");
+    db.process(|b| {
+        trade(b, AAPL, Buy, 10, at(4, 15), 1000);
+        trade(b, MSFT, Buy, 10, at(4, 15), 1000);
+        quote(b, MSFT, at(8, 22), 1000);
+    });
+    db.process(|b| {
+        // Up 5000 since the first price of the day, which may only make up for an earlier fall.
+        quote(b, AAPL, at(11, 14), 2000);
+        quote(b, AAPL, at(11, 15), 2500);
+        quote(b, MSFT, at(11, 15), 940);
+        let reason = refused(b, at(11, 15)).unwrap();
+        assert!(reason.starts_with("today's loss of 600 "), "{reason}");
+    });
+
+    // A price made yesterday is not the first of today, however late it is seen.
+    let db = TempDb::new("first");
+    db.process(|b| trade(b, AAPL, Buy, 10, at(4, 15), 1000));
+    db.process(|b| {
+        quote(b, AAPL, at(5, 14), 1000);
+        quote_late(b, AAPL, at(4, 16), at(5, 15), 2000);
+        assert_eq!(refused_at(b, at(5, 16), 1000), None);
+    });
+}
+
+#[test]
+fn a_holding_without_a_price_now_never_shows_a_gain() {
+    everywhere(|b| {
+        trade(b, AAPL, Buy, 10, at(4, 15), 1000);
+        trade(b, AAPL, Sell, 5, at(5, 15), 1100);
+        let figure = |price: Option<i64>| {
+            let price_of = |_: &InstrumentId| price.map(|p| px(p.into()));
+            b.ledger().today_pnl(Currency::USD, price_of).unwrap().0
+        };
+        assert_eq!(figure(Some(1100)), dec!(1000));
+        assert_eq!(figure(None), dec!(0));
+    });
+}
+
+#[test]
+fn an_older_price_does_not_replace_a_newer_one() {
+    let db = TempDb::new("older");
+    db.process(|b| {
+        trade(b, AAPL, Buy, 10, at(4, 15), 500);
+        quote(b, AAPL, at(5, 22), 1000);
+        quote_late(b, AAPL, at(5, 16), at(5, 23), 900);
+    });
+    db.process(|b| assert_eq!(refused_at(b, at(6, 15), 940), loss(600)));
+}
+
+#[test]
+fn a_mark_is_kept_and_counts_once() {
+    let db = TempDb::new("mark");
+    let stored = |sql: &str| -> i64 {
+        let raw = Connection::open(db.0.join("paper.db")).unwrap();
+        raw.query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+    db.process(|b| trade(b, MSFT, Buy, 10, at(4, 15), 1000));
+    let mut paper = db.open();
+    let mut b = PaperBroker::new(&mut paper, limits(), Currency::USD);
+    b.mark(inst(MSFT), px(dec!(990)));
+    // Saved beside the event of another symbol, and still there for the orders after it.
+    let msft = "SELECT CAST(price AS INTEGER) FROM last_prices WHERE instrument = 'ALPACA:MSFT'";
+    quote(&mut b, AAPL, at(5, 15), 100);
+    assert_eq!(stored(msft), 990);
+    for day in 5..9 {
+        quote(&mut b, AAPL, at(day, 16), 100);
+        assert_eq!(refused(&mut b, at(day, 16)), None);
+    }
+    // It was not seen again on the days after.
+    let day = "SELECT day FROM last_prices WHERE instrument = 'ALPACA:MSFT'";
+    assert_eq!(stored(day), 5);
+    // Only the last two days are kept.
+    assert_eq!(stored("SELECT COUNT(DISTINCT day) FROM day_start"), 2);
+}
+
+#[test]
+fn a_known_start_can_be_given() {
+    let db = TempDb::new("given");
+    db.process(|b| trade(b, AAPL, Buy, 10, at(4, 15), 1000));
+    let mut paper = db.open();
+    let mut b = PaperBroker::new(&mut paper, limits(), Currency::USD);
+    assert_eq!(refused_at(&mut b, at(25, 14), 700), loss(3000));
+    let price = px(dec!(710));
+    b.set_start(inst(AAPL), StartPrice { price, day: 24 });
+    assert_eq!(refused_at(&mut b, at(25, 15), 700), loss(3000));
+    b.set_start(inst(AAPL), StartPrice { price, day: 25 });
+    assert_eq!(refused_at(&mut b, at(25, 16), 700), None);
+    assert_eq!(refused_at(&mut b, at(25, 17), 660), loss(500));
+}
+
+#[test]
+fn a_venues_previous_close_is_the_start_only_where_that_is_sure() {
+    let start = |symbol: &str, made: i64, now: i64| {
+        let tick = Tick {
+            instrument: inst(symbol),
+            ts_ns: made,
+            last: px(dec!(20)),
+            size: Qty::new(dec!(1)),
+            bid: None,
+            ask: None,
+            session: SessionState::Regular,
+        };
+        let start = StartPrice::from_quote(&tick, Some(px(dec!(10))), now)?;
+        assert_eq!(start.day, now.div_euclid(24 * HOUR));
+        Some(start.price.as_decimal())
+    };
+    // From today's session: its previous close. Day 11 is a Monday.
+    assert_eq!(start(AAPL, at(11, 15), at(11, 15)), Some(dec!(10)));
+    assert_eq!(start(INFY, at(11, 5), at(11, 15)), Some(dec!(10)));
+    // Before the market opens the quote itself is the last close.
+    assert_eq!(start(AAPL, at(8, 21), at(11, 10)), Some(dec!(20)));
+    assert_eq!(start(INFY, at(8, 10), at(11, 1)), Some(dec!(20)));
+    // Made before Friday's close, or on Thursday.
+    assert_eq!(start(AAPL, at(8, 20), at(11, 10)), None);
+    assert_eq!(start(AAPL, at(7, 21), at(11, 10)), None);
+    // In summer New York closes an hour earlier. Day 200 of 1970 was a Monday in July.
+    assert_eq!(start(AAPL, at(197, 20), at(200, 10)), Some(dec!(20)));
+    assert_eq!(start(AAPL, at(197, 19), at(200, 10)), None);
+    // Open around the clock or through midnight UTC.
+    assert_eq!(start("BINANCE:BTCUSDT", at(11, 15), at(11, 15)), None);
+    assert_eq!(start("ASX:BHP", at(11, 1), at(11, 1)), None);
+}
+
+/// Paper trading that misses prices, restarts, has a wrong clock and gets old bars late.
+///
+/// Every holding is in its own currency, so each figure is that of one holding.
+#[test]
+fn random_paper_trading_is_never_looser_than_before_when_the_start_is_not_known() {
+    const COIN: &str = "BINANCE:BTCUSDT";
+    let markets = [
+        (AAPL, Currency::USD, 14..21),
+        (INFY, Currency::INR, 4..10),
+        (COIN, Currency::USDT, 0..24),
+    ];
+    let loose = RiskLimits {
+        max_order_notional: dec!(100000000),
+        max_position_weight_pct: dec!(1000000),
+        max_daily_loss: dec!(100000000),
+        kill_switch_armed: false,
+    };
+    let (mut exact, mut unsure_refused, mut jumps, mut late) = (0, 0, 0, 0);
+    for seed in 0..48_u64 {
+        let mut state = seed * 104_729 + 5;
+        let mut below = move |n: i64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as i64 % n
+        };
+        // Half of the runs have a right clock and no old bars, so the exact figure is known.
+        let calm = seed % 2 == 0;
+        let db = TempDb::new(&format!("random{seed}"));
+        db.open()
+            .deposit(Money::new(dec!(100000), Currency::USDT))
+            .unwrap();
+        let mut paper = db.open();
+        let mut prices = [1000_i64, 1000, 1000];
+        let (mut now, mut began) = (at(4, 0), [dec!(100000); 3]);
+        for step in 0..70 {
+            let marks: BTreeMap<_, _> = (0..3)
+                .map(|i| (inst(markets[i].0), px(prices[i].into())))
+                .collect();
+            let most = if below(9) == 0 { 90 } else { 7 };
+            let next = now + (1 + below(most)) * HOUR;
+            if next.div_euclid(24 * HOUR) > now.div_euclid(24 * HOUR) {
+                began = [0, 1, 2].map(|i| paper.ledger().equity(markets[i].1, &marks).unwrap());
+            }
+            now = next;
+            let hour = now.div_euclid(HOUR).rem_euclid(24);
+            let weekend = (now.div_euclid(24 * HOUR) + 3).rem_euclid(7) > 4;
+            for (price, (symbol, _, open)) in prices.iter_mut().zip(&markets) {
+                if open.contains(&hour) && (!weekend || *symbol == COIN) {
+                    *price = (*price * (90 + below(21)) / 100).clamp(50, 20000);
+                }
+            }
+            let mut clock = now;
+            if !calm && below(8) == 0 {
+                clock += (below(7) - 3) * 24 * HOUR;
+                jumps += 1;
+            }
+            if below(3) == 0 {
+                paper = db.open();
+            }
+            let i = below(3) as usize;
+            let symbol = markets[i].0;
+            let id = format!("o{step}");
+            let mut b = PaperBroker::new(&mut paper, loose, Currency::USD);
+            if !calm && below(6) == 0 {
+                // An order from yesterday, filled by a bar from then that comes only now.
+                let then = clock - 24 * HOUR;
+                let limit = (prices[i] * (80 + below(41)) / 100).max(1);
+                let side = if below(2) == 0 { Buy } else { Sell };
+                b.mark(inst(symbol), px(prices[i].into()));
+                b.submit(
+                    &limit_order(&id, symbol, side, 1 + below(9), limit),
+                    then - HOUR,
+                )
+                .unwrap();
+                quote(&mut b, markets[(i + 1) % 3].0, clock, prices[(i + 1) % 3]);
+                let n = b.ledger().fills.len();
+                bar(&mut b, symbol, then, then + HOUR, limit, prices[i]);
+                late += b.ledger().fills.len() - n;
+            } else {
+                quote(&mut b, symbol, clock, prices[i]);
+                if below(3) > 0 {
+                    let side = if below(2) == 0 { Buy } else { Sell };
+                    let order = limit_order(&id, symbol, side, 1 + below(9), prices[i]);
+                    b.submit(&order, clock).unwrap();
+                }
+            }
+
+            let marks: BTreeMap<_, _> = (0..3)
+                .map(|i| (inst(markets[i].0), px(prices[i].into())))
+                .collect();
+            let ledger = b.ledger();
+            for (i, (symbol, currency, _)) in markets.iter().enumerate() {
+                let price_of = |i: &InstrumentId| marks.get(i).copied();
+                let (figure, unsure) = ledger.today_pnl(*currency, price_of).unwrap();
+                let context = format!("seed {seed} step {step} {symbol}");
+                if unsure.is_empty() {
+                    if calm {
+                        let equity = ledger.equity(*currency, &marks).unwrap();
+                        assert_eq!(figure, equity - began[i], "{context}");
+                        exact += 1;
+                    }
+                    continue;
+                }
+                let held = ledger.position(&inst(symbol));
+                let open = held.map_or(dec!(0), |p| {
+                    p.checked_unrealized_pnl(marks[&inst(symbol)]).unwrap()
+                });
+                let before = ledger.daily_pnl(*currency) + open;
+                assert!(figure <= before, "{context}: {figure} above {before}");
+                if before <= dec!(-500) && open != dec!(0) {
+                    // An order that adds to the holding.
+                    let side = if held.unwrap().net_qty() > dec!(0) {
+                        Buy
+                    } else {
+                        Sell
+                    };
+                    let last = marks.get(&inst(symbol)).copied();
+                    let order = limit_order("x", symbol, side, 1, prices[i]);
+                    let one = Decimal::ONE;
+                    let refused = RiskGate::new(limits())
+                        .check_order(&order, last, one, *currency, ledger, &marks, clock)
+                        .unwrap_err();
+                    assert!(
+                        matches!(refused, RiskRejectReason::DailyLossExceeded { .. }),
+                        "{context}: {refused}"
+                    );
+                    unsure_refused += 1;
+                }
+            }
+        }
+    }
+    println!("exact {exact}, refused while unsure {unsure_refused}, jumps {jumps}, late {late}");
+    assert!(exact > 300 && unsure_refused > 300 && jumps > 50 && late > 50);
 }

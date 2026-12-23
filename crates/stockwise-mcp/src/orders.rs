@@ -422,3 +422,31 @@ pub(crate) async fn preview(
     }
     submit(&copy, order, notes).await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stockwise_types::Fill;
+
+    #[test]
+    fn a_holding_that_cannot_be_priced_is_carried_at_the_cost_of_all_its_lots() {
+        let id: InstrumentId = "AAPL".parse().unwrap();
+        let mut held = Position::new(id.clone(), Currency::USD, Decimal::ONE);
+        for (n, price) in [dec!(1000), dec!(500)].into_iter().enumerate() {
+            held.apply_fill(&Fill {
+                client_order_id: n.to_string(),
+                venue_order_id: n.to_string(),
+                instrument: id.clone(),
+                side: Side::Buy,
+                fill_price: Price::try_new(price).unwrap(),
+                fill_qty: Qty::new(dec!(10)),
+                fee: Money::zero(Currency::USD),
+                ts_ns: 0,
+            })
+            .unwrap();
+        }
+        let cost = average_cost(&held).unwrap();
+        assert_eq!(cost.as_decimal(), dec!(750));
+        assert_eq!(held.checked_unrealized_pnl(cost).unwrap(), dec!(0));
+    }
+}

@@ -1211,9 +1211,15 @@ mod tests {
         let cost = paper.positions().unwrap()[0].lots[0].unit_cost;
 
         let router = KeylessRouter::new().unwrap();
-        let marks = fetch_open_position_marks(&router, &paper, Currency::USD, &BTreeMap::new())
-            .await
-            .unwrap();
+        let marks = fetch_open_position_marks(
+            &router,
+            &paper,
+            Currency::USD,
+            &BTreeMap::new(),
+            &mut BTreeMap::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(marks[&id], cost);
     }
 
