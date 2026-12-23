@@ -560,9 +560,6 @@ impl SimBroker {
         if !self.allow_short && order.side == Side::Sell && after < Decimal::ZERO {
             return Err(Blocked::NoShorts);
         }
-        if waiting.closes_only {
-            return Err(Blocked::ClosesOnly);
-        }
         if self.unpriced_holding(waiting.currency).is_some() {
             return Err(Blocked::NoPrice);
         }
@@ -570,8 +567,14 @@ impl SimBroker {
         self.gate
             .check_halted(&order.instrument, waiting.currency, ledger, marks)
             .map_err(Blocked::Halted)?;
+        // Asked last, because a limit that is exceeded says more.
+        let closes_only = if waiting.closes_only {
+            Err(Blocked::ClosesOnly)
+        } else {
+            Ok(())
+        };
         if waiting.limits_checked {
-            return Ok(());
+            return closes_only;
         }
         // The other waiting orders do not count here: each was checked with this one when placed.
         self.gate
@@ -586,7 +589,8 @@ impl SimBroker {
                 Decimal::ZERO,
                 0,
             )
-            .map_err(Blocked::Limit)
+            .map_err(Blocked::Limit)?;
+        closes_only
     }
 
     /// Report an order that may not add to a position. Returns whether it goes on waiting.

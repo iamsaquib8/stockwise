@@ -121,14 +121,16 @@ fn an_order_stopped_by_the_daily_loss_at_its_fill_is_counted() {
 #[test]
 fn a_coin_in_euros_is_sized_like_one_in_dollars() {
     let text = "name='r'\nkind='rules'\nsize='25%'\nentry=['close > 1']\nexit=['close < 1']";
-    let bought = |symbol: &str| {
+    let bought = |symbol: &str, currency| {
         let events = days(symbol, 0, &[(90_000, 90_000); 3]);
-        fills(&run(text, &[], &events, &cfg(dec!(5_000))))
+        let mut cfg = cfg(dec!(5_000));
+        cfg.initial_cash.currency = currency;
+        fills(&run(text, &[], &events, &cfg))
     };
-    let dollars = bought("BTC-USD");
+    let dollars = bought("BTC-USD", Currency::USD);
     assert_eq!(dollars[0].1, dec!(0.27777777));
-    assert_eq!(bought("BTC-EUR"), dollars);
-    assert_eq!(bought("BTC-INR"), dollars);
+    assert_eq!(bought("BTC-EUR", Currency::EUR), dollars);
+    assert_eq!(bought("BTC-INR", Currency::INR), dollars);
 }
 
 /// The top four change on April 1. The sells fill on April 2, when the other two holdings fall so
