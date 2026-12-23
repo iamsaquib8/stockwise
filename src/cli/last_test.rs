@@ -66,7 +66,7 @@ fn fact(output: &BacktestOutput, run: &Run, now: i64) -> TestFact {
             .filter(|_| symbols.len() == 1)
             .map(|l| (result.max_drawdown_pct, l.drawdown_pct)),
         pbo: output.cpcv.as_ref().map(|c| c.pbo.pbo),
-        no_trades: assessment.no_trades_reason.clone(),
+        no_trades: assessment.no_trades_reason.as_deref().map(plain),
         note: note(output),
         command: again.command(),
         larger: larger.command(),
@@ -84,16 +84,23 @@ fn fact(output: &BacktestOutput, run: &Run, now: i64) -> TestFact {
 /// What the numbers do not show, for the page's few lines.
 fn note(output: &BacktestOutput) -> Option<String> {
     let missing = output.missing_days.iter();
+    let why = output.assessment.no_trades_reason.as_ref();
     let warnings = output.assessment.warnings.iter();
+    let warnings = warnings.filter(|w| Some(*w) != why);
     let notes: Vec<String> = [
         report::not_bought_note(output),
         first_of(missing.map(|m| format!("This test has {}.", m.text()))),
-        first_of(warnings.map(|w| format!("Warning: {w}."))),
+        first_of(warnings.map(|w| format!("Warning: {}.", plain(w)))),
     ]
     .into_iter()
     .flatten()
     .collect();
     (!notes.is_empty()).then(|| notes.join(" "))
+}
+
+/// Engine texts name symbols in full.
+fn plain(text: &str) -> String {
+    text.replace("AUTO:", "")
 }
 
 /// The first of `texts`, and how many others the backtest itself lists.

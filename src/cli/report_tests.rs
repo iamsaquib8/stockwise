@@ -475,16 +475,22 @@ fn a_finished_backtest_is_kept_for_the_dashboard() {
     };
     let mut warned = output.clone();
     warned.missing_days = vec![missing("TCS"), missing("INFY")];
-    warned.assessment.warnings = vec!["signals were too small for one share".into()];
+    warned.assessment.warnings = vec![
+        "AUTO:TCS.NS: nothing bought".into(),
+        "AUTO:INFY.NS: too small for one share".into(),
+    ];
+    warned.assessment.no_trades_reason = Some("AUTO:TCS.NS: nothing bought".into());
     save(&path, &warned, &run, 5);
-    let note = read(&path).unwrap().note.unwrap();
+    let kept = read(&path).unwrap();
+    assert_eq!(kept.no_trades.as_deref(), Some("TCS.NS: nothing bought"));
+    let note = kept.note.unwrap();
     assert!(
         note.starts_with("This test has no TCS prices for 2026-12-14"),
         "{note}"
     );
-    assert!(!note.contains("INFY"), "{note}");
+    assert!(!note.contains("no INFY prices"), "{note}");
     assert!(
-        note.ends_with("lists 1 more like this. Warning: signals were too small for one share."),
+        note.ends_with("lists 1 more like this. Warning: INFY.NS: too small for one share."),
         "{note}"
     );
     // A folder in the way: the backtest goes on, and nothing half-written is left.
