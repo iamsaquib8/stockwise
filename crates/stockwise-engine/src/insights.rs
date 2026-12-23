@@ -855,7 +855,7 @@ fn limits(paper: &PaperFact) -> Vec<Insight> {
     {
         out.push(limit(
             "size",
-            format!("{symbol} is {:.1}% of the paper account.", round(*pct, 1)),
+            format!("{symbol} is {} of the paper account.", share_text(*pct, 1)),
             format!("The limit is {}%.", paper.weight_limit.normalize()),
             "An order that takes a position over the limit is refused.",
         ));
@@ -945,6 +945,13 @@ fn digits(amount: Decimal, currency: Currency) -> u32 {
 
 fn shown(amount: Decimal, currency: Currency) -> Decimal {
     round(amount, digits(amount, currency))
+}
+
+/// A share rounded to be read, such as `20.5%`. A `Decimal` printed with fewer digits is cut off
+/// instead, so the same share could read differently in two places.
+#[must_use]
+pub fn share_text(pct: Decimal, digits: u32) -> String {
+    format!("{:.*}%", digits as usize, round(pct, digits))
 }
 
 /// An amount without its sign, rounded to be read: `₹7,75,931`, `$6,486`, `$61.25`.

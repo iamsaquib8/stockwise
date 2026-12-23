@@ -10,7 +10,7 @@ use crate::today::{
     CLOCK_SKEW_NS, DayStart, PriceDate, QuoteDate, SeenPrice, StartPrice, TradingDay, event_day,
     order_day, utc_day_index, within_day,
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -698,6 +698,27 @@ pub struct PaperBackplane {
     clock_in_doubt: bool,
 }
 
+/// Tell `ledger` and `today` what the holdings are worth now and what the day began with.
+fn note_prices<'a>(
+    (ledger, today): (&mut PortfolioLedger, &mut TradingDay),
+    prices: impl Iterator<Item = (&'a InstrumentId, Price)>,
+    times: &BTreeMap<InstrumentId, i64>,
+    starts: &BTreeMap<InstrumentId, StartPrice>,
+    (day, now_ns): (i64, i64),
+) {
+    for (instrument, start) in starts {
+        if start.day == day {
+            ledger.set_start_price(instrument, start.price, true);
+        }
+    }
+    for (instrument, price) in prices {
+        let date = times.get(instrument).map_or(PriceDate::unknown(day), |ts| {
+            PriceDate::seen_at(*ts, now_ns)
+        });
+        today.see(ledger, instrument, price, date);
+    }
+}
+
 /// What a [`SimBroker`] is given besides the stored state, for one operation.
 struct Operation<'a> {
     limits: &'a RiskLimits,
@@ -756,6 +777,85 @@ impl PaperBackplane {
             starts: BTreeMap::new(),
             clock_in_doubt: false,
         })
+    }
+
+    /// Open the account at `path` to look at it only: nothing is created, migrated or changed, and
+    /// every operation that would is refused by SQLite. `None` when there is no account yet.
+    pub fn open_read_only(path: &Path) -> Result<Option<Self>, EngineError> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        // Reading a WAL file normally creates its helper files, so while nobody writes it is read
+        // as a plain file. A program that starts writing meanwhile is noticed by its `-wal`.
+        let conn = if Path::new(&wal).exists() {
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
+        } else {
+            let plain = path.to_string_lossy();
+            let plain = plain
+                .replace('%', "%25")
+                .replace('?', "%3f")
+                .replace('#', "%23");
+            #[cfg(windows)]
+            let plain = format!("/{}", plain.replace('\\', "/"));
+            Connection::open_with_flags(
+                format!("file:{plain}?immutable=1"),
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+            )?
+        };
+        conn.busy_timeout(Duration::from_secs(1))?;
+        let found = schema_version(&conn)?;
+        if found != SCHEMA_VERSION {
+            return Err(EngineError::OlderPaperLedger {
+                found,
+                current: SCHEMA_VERSION,
+            });
+        }
+        let mut look = Self {
+            conn,
+            ledger: PortfolioLedger::new(),
+            fill_seq: 0,
+            allow_short: true,
+            not_current: BTreeSet::new(),
+            quote_times: BTreeMap::new(),
+            starts: BTreeMap::new(),
+            clock_in_doubt: false,
+        };
+        look.reload_ledger()?;
+        Ok(Some(look))
+    }
+
+    /// Bring the account in memory to now, as an order does before its checks, and save nothing.
+    /// `prices` are current; see [`Self::set_quote_dates`] and [`Self::set_not_current`].
+    pub fn look_at(&mut self, prices: &BTreeMap<InstrumentId, Price>) -> Result<(), EngineError> {
+        self.look_at_time(prices, WallClock::new().now_ns())
+    }
+
+    fn look_at_time(
+        &mut self,
+        prices: &BTreeMap<InstrumentId, Price>,
+        now_ns: i64,
+    ) -> Result<(), EngineError> {
+        let times: Vec<_> = self.quote_times.iter().map(|(i, ts)| (i, *ts)).collect();
+        let day = utc_day_index(now_ns);
+        let mut loaded = {
+            let tx = self.conn.transaction()?;
+            load_ledger_from_conn(&tx, day, true, now_ns, &times)?
+        };
+        let current = prices
+            .iter()
+            .filter(|(i, _)| !self.not_current.contains(*i));
+        let at = (loaded.today.day.unwrap_or(day), loaded.now_ns);
+        note_prices(
+            (&mut loaded.ledger, &mut loaded.today),
+            current.map(|(i, price)| (i, *price)),
+            &self.quote_times,
+            &self.starts,
+            at,
+        );
+        self.take(loaded);
+        Ok(())
     }
 
     /// Read-only reference to the in-memory synchronized [`PortfolioLedger`].
@@ -1129,20 +1229,14 @@ impl PaperBackplane {
         sim.venue_seq = fill_seq;
         sim.today = today;
         let day = sim.today.day.unwrap_or(operation.day);
-        for (instrument, start) in &self.starts {
-            if start.day == day {
-                sim.ledger.set_start_price(instrument, start.price, true);
-            }
-        }
-        for instrument in &operation.quoted {
-            if let Some(price) = operation.last_prices.get(instrument) {
-                let time = self.quote_times.get(instrument);
-                let date = time.map_or(PriceDate::unknown(day), |ts| {
-                    PriceDate::seen_at(*ts, now_ns)
-                });
-                sim.today.see(&mut sim.ledger, instrument, *price, date);
-            }
-        }
+        let quoted = operation.quoted.iter();
+        note_prices(
+            (&mut sim.ledger, &mut sim.today),
+            quoted.filter_map(|i| Some((i, *operation.last_prices.get(i)?))),
+            &self.quote_times,
+            &self.starts,
+            (day, now_ns),
+        );
         sim.last_prices = operation.last_prices;
         sim.current = operation.current;
         sim.waiting = before.iter().map(|(w, _)| w.clone()).collect();

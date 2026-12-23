@@ -1,5 +1,6 @@
 //! From the settings and the saved prices to what the dashboard says.
 
+use super::limits::Account;
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::exchange_time::local_date;
 use crate::cli::portfolio::{self, MAX_SILENCE_SECS};
@@ -11,8 +12,8 @@ use rust_decimal_macros::dec;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use stockwise_engine::insights::{
-    self, Changes, Day, HoldingFact, IndexMove, Insight, PaperFact, PriceFact, Rate, RateGap,
-    TestFact, Trouble, Unpriced, Verdict, movement,
+    self, Changes, Day, HoldingFact, IndexMove, Insight, PriceFact, Rate, RateGap, TestFact,
+    Trouble, Unpriced, Verdict, movement,
 };
 use stockwise_types::{Currency, FxRates, InstrumentId, Lot, Position, fmt_age};
 
@@ -63,7 +64,7 @@ pub(super) struct View {
     pub markets: Vec<Market>,
     pub changes: Changes,
     pub attention: Vec<Insight>,
-    pub paper: Option<PaperFact>,
+    pub paper: Account,
     pub test: Option<Tested>,
     pub next: Vec<Next>,
 }
@@ -84,14 +85,15 @@ pub(super) struct Sources<'a> {
     pub config_error: Option<String>,
     pub rows: &'a [Row],
     pub test: Option<TestFact>,
+    pub paper: Account,
     /// No prices have been asked for yet; `rows` are the ones saved last time.
     pub loading: bool,
     /// Unix seconds.
     pub now: i64,
 }
 
-/// Prices the page needs: every holding, the exchange rates and the two indices.
-pub(super) fn wanted(cfg: &WorkspaceConfig) -> Vec<InstrumentId> {
+/// Prices the page needs: every holding, the exchange rates, the two indices and the `paper` positions.
+pub(super) fn wanted(cfg: &WorkspaceConfig, paper: Vec<InstrumentId>) -> Vec<InstrumentId> {
     let mut ids: Vec<InstrumentId> = portfolio::declared_positions(cfg)
         .into_iter()
         .map(|p| p.instrument)
@@ -104,6 +106,7 @@ pub(super) fn wanted(cfg: &WorkspaceConfig) -> Vec<InstrumentId> {
             .iter()
             .filter_map(|(symbol, ..)| symbol.parse().ok()),
     );
+    ids.extend(paper);
     let mut seen = BTreeSet::new();
     ids.retain(|id| seen.insert(id.clone()));
     ids
@@ -199,7 +202,11 @@ pub(super) fn view(from: &Sources<'_>) -> View {
         () => State::Ready,
     };
     let mut changes = insights::changes(&facts, cfg.currency, &rates, as_of.as_deref());
-    let mut attention = insights::attention(&facts, cfg.currency, &rates, &troubles, None);
+    let paper = match &from.paper {
+        Account::Open(paper) => Some(&paper.fact),
+        _ => None,
+    };
+    let mut attention = insights::attention(&facts, cfg.currency, &rates, &troubles, paper);
     match state {
         State::FirstRun => changes = first_run(&moves, cfg.currency),
         State::Loading => {
@@ -237,7 +244,7 @@ pub(super) fn view(from: &Sources<'_>) -> View {
         next: next(state, &facts, test.as_ref()),
         changes,
         attention,
-        paper: None,
+        paper: from.paper.clone(),
         test,
     }
 }

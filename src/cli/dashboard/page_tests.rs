@@ -186,3 +186,60 @@ fn broken_settings_are_named_before_there_is_a_holding() {
         html.contains("stockwise.toml cannot be read.") && html.contains("Three ways to start")
     );
 }
+
+fn sample_paper() -> Paper {
+    Paper {
+        answer: "Yes. Nothing is close to a limit.".into(),
+        fact: stockwise_engine::insights::PaperFact {
+            currency: stockwise_types::Currency::USD,
+            lost_today: Some(Decimal::from(8336)),
+            loss_limit: Decimal::from(10000),
+            // 20.47: cut off it would read 20.4.
+            largest: Some(("NVDA".into(), Decimal::new(2047, 2))),
+            weight_limit: Decimal::from(25),
+            stopped: false,
+        },
+        since: "05:30".into(),
+        cash: vec!["$43,224".into(), "₹1,00,000".into()],
+        positions: vec![super::super::limits::Held {
+            name: "NVDA, 20".into(),
+            value: Some("$2,200".into()),
+            gain: Some((Decimal::from(-200), "$200.00".into())),
+        }],
+        waiting: vec!["Buy 5 <b>".into()],
+        notes: vec!["Attention: <b>".into()],
+    }
+}
+
+#[test]
+fn paper_money_is_marked_and_kept_apart() {
+    let mut view = ordinary();
+    let before = view.changes.clone();
+    view.paper = Account::Open(Box::new(sample_paper()));
+    let html = content(&view);
+    assert!(html.contains("<em>Paper money</em>"));
+    assert!(html.contains("$8,336 of $10,000") && html.contains("20.5% of 25%"));
+    assert!(html.contains("class=\"near\" width=\"834\""), "{html}");
+    assert!(html.contains("<i class=\"down\">▼</i> −$200.00"));
+    assert!(html.contains("Buy 5 &lt;b&gt;") && html.contains("Attention: &lt;b&gt;"));
+    assert!(html.contains("never added to your holdings"));
+    assert_eq!(view.changes, before);
+}
+
+#[test]
+fn a_paper_account_that_waits_or_is_missing_never_says_yes() {
+    let mut view = ordinary();
+    let mut paper = sample_paper();
+    paper.answer = "Checking. Your open position needs a current price first.".into();
+    paper.fact.lost_today = None;
+    paper.fact.largest = None;
+    paper.positions[0].value = None;
+    paper.positions[0].gain = None;
+    view.paper = Account::Open(Box::new(paper));
+    let html = content(&view);
+    assert!(html.contains("waiting, limit $10,000") && html.contains("waiting, limit 25%"));
+    view.paper = Account::Unreadable("format 2".into());
+    assert!(content(&view).contains("Not known: format 2."));
+    view.paper = Account::None;
+    assert!(content(&view).contains("You have no paper account yet."));
+}

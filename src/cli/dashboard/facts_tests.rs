@@ -60,6 +60,7 @@ pub(crate) fn see(cfg: &WorkspaceConfig, rows: &[Row]) -> View {
         config_error: None,
         rows,
         test: None,
+        paper: Account::None,
         loading: false,
         now: NOW,
     })
@@ -99,7 +100,7 @@ fn an_ordinary_evening() {
 
 #[test]
 fn every_price_the_page_needs_is_asked_for_once() {
-    let ids: Vec<String> = wanted(&config())
+    let ids: Vec<String> = wanted(&config(), Vec::new())
         .iter()
         .map(|id| id.symbol().to_string())
         .collect();
@@ -144,6 +145,7 @@ fn loading_names_the_holdings_before_any_price() {
         config_error: None,
         rows: &[],
         test: None,
+        paper: Account::None,
         loading: true,
         now: NOW,
     });
@@ -165,6 +167,7 @@ fn offline_keeps_the_last_numbers_and_says_when() {
         config_error: None,
         rows: &rows,
         test: None,
+        paper: Account::None,
         loading: false,
         now: NOW + 2 * 3_600,
     });
@@ -269,6 +272,7 @@ fn an_indian_morning_does_not_call_last_nights_prices_today() {
         config_error: None,
         rows: &rows,
         test: None,
+        paper: Account::None,
         loading: false,
         now: morning,
     });
@@ -288,6 +292,7 @@ fn an_indian_morning_does_not_call_last_nights_prices_today() {
         config_error: None,
         rows: &rows,
         test: None,
+        paper: Account::None,
         loading: false,
         now: later,
     });
@@ -312,6 +317,7 @@ fn a_weekend_names_the_last_trading_day() {
         config_error: None,
         rows: &rows,
         test: None,
+        paper: Account::None,
         loading: false,
         now: saturday,
     });
@@ -330,6 +336,7 @@ fn unreadable_settings_are_the_first_thing_to_fix() {
         config_error: Some("line 3: expected a string".into()),
         rows: &rows(),
         test: None,
+        paper: Account::None,
         loading: false,
         now: NOW,
     });
@@ -392,6 +399,7 @@ fn the_last_test_decides_the_next_step() {
             config_error: None,
             rows: &rows(),
             test: Some(fact),
+            paper: Account::None,
             loading: false,
             now: NOW,
         });
@@ -432,6 +440,7 @@ fn prices_saved_hours_ago_say_so_before_new_ones_arrive() {
             config_error: None,
             rows: &saved,
             test: None,
+            paper: Account::None,
             loading: true,
             now,
         })
@@ -466,6 +475,7 @@ fn offline_over_a_weekend_keeps_the_real_day() {
         config_error: None,
         rows: &rows,
         test: None,
+        paper: Account::None,
         loading: false,
         now: sunday,
     });

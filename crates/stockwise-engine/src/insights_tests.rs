@@ -760,3 +760,14 @@ fn a_comparison_that_is_not_fair_says_why() {
     });
     assert!(v.compare.ends_with(" Buy and hold could not buy BRK.A."));
 }
+
+#[test]
+fn shares_are_rounded_and_not_cut_off() {
+    assert_eq!(share_text(dec!(20.47), 1), "20.5%");
+    assert_eq!(share_text(dec!(81.97), 0), "82%");
+    let near = PaperFact {
+        largest: Some(("AAPL".into(), dec!(20.47))),
+        ..paper()
+    };
+    assert_eq!(limit_facts(&near), ["AAPL is 20.5% of the paper account."]);
+}

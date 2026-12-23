@@ -1,6 +1,7 @@
 //! `stockwise dashboard`: a private, read-only page about the holdings in `stockwise.toml`.
 
 mod facts;
+mod limits;
 mod page;
 mod server;
 
@@ -32,6 +33,7 @@ struct App {
     saved: Saved,
     /// Where `backtest` keeps its latest result.
     last_test: PathBuf,
+    paper: PathBuf,
     now: fn() -> i64,
     /// Never held while the network is asked.
     last: Mutex<Last>,
@@ -61,6 +63,7 @@ impl App {
             }),
             saved: Arc::new(|ids| statusbar::saved(&statusbar::cache_path(ids))),
             last_test: last_test::path(),
+            paper: paper::db_path(),
             now: || chrono::Utc::now().timestamp(),
             last: Mutex::new(Last {
                 cfg,
@@ -127,7 +130,7 @@ impl App {
             }
             Err(err) => last.config_error = Some(format!("{err:#}")),
         }
-        let ids = wanted(&last.cfg);
+        let ids = wanted(&last.cfg, limits::wanted(&self.paper));
         if ids != last.ids {
             let mut known = std::mem::take(&mut last.rows);
             known.extend((self.saved)(&ids));
@@ -150,6 +153,7 @@ impl App {
             config_error: last.config_error.clone(),
             rows: &last.rows,
             test: last_test::read(&self.last_test),
+            paper: limits::account(&self.paper, &last.cfg, &last.rows, (self.now)()),
             loading,
             now: (self.now)(),
         })

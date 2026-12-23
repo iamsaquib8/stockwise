@@ -1,11 +1,12 @@
 //! The dashboard as finished HTML, so that every sentence and every escape is in one tested place.
 
 use super::facts::{Market, Next, State, Tested, View};
+use super::limits::{Account, Paper};
 use chrono::{DateTime, Datelike, NaiveDate, NaiveTime};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::fmt::Write as _;
-use stockwise_engine::insights::{Bar, Curve, Group, Insight, Kind, money};
+use stockwise_engine::insights::{Bar, Curve, Group, Insight, Kind, money, share_text};
 
 /// Lines of the attention list shown before "and 2 more".
 const SHOWN: usize = 3;
@@ -55,6 +56,7 @@ pub(super) fn content(view: &View) -> String {
     if view.state != State::FirstRun || !view.attention.is_empty() {
         out += &attention(view);
     }
+    out += &paper(&view.paper, view.state);
     if let Some(tested) = &view.test {
         out += &strategy(tested);
     }
@@ -203,6 +205,97 @@ fn insight(insight: &Insight) -> String {
         esc(&insight.compare),
         esc(&insight.age),
         esc(&insight.detail)
+    )
+}
+
+fn paper(account: &Account, state: State) -> String {
+    let open = "<section class=\"paper\"><div class=\"wrap\"><h2>Am I within my limits? \
+                <em>Paper money</em></h2>";
+    match account {
+        // The first run already offers to practise.
+        Account::None if state == State::FirstRun => String::new(),
+        Account::None => format!(
+            "{open}<p>You have no paper account yet. <code>stockwise order buy AAPL 5 --dry-run</code> \
+             shows what an order would cost.</p></div></section>"
+        ),
+        Account::Unreadable(why) => {
+            format!(
+                "{open}<p class=\"answer\">Not known: {}.</p></div></section>",
+                esc(why)
+            )
+        }
+        Account::Open(paper) => format!("{open}{}</div></section>", paper_open(paper)),
+    }
+}
+
+fn paper_open(paper: &Paper) -> String {
+    let fact = &paper.fact;
+    let limit = money(fact.loss_limit, fact.currency);
+    let mut out = format!("<div><div><p class=\"answer\">{}</p>", esc(&paper.answer));
+    out += &meter(
+        &format!("Lost today, since {}", paper.since),
+        fact.lost_today,
+        fact.loss_limit,
+        &match fact.lost_today {
+            Some(lost) => format!("{} of {limit}", money(lost, fact.currency)),
+            None => format!("waiting, limit {limit}"),
+        },
+    );
+    let most = fact.weight_limit.normalize();
+    let (name, share) = match &fact.largest {
+        Some((symbol, share)) => (format!("Largest position, {symbol}"), Some(*share)),
+        None => ("Largest position".into(), None),
+    };
+    out += &meter(
+        &name,
+        share,
+        fact.weight_limit,
+        &match (share, fact.lost_today) {
+            (Some(share), _) => format!("{} of {most}%", share_text(share, 1)),
+            (None, Some(_)) => format!("none of {most}%"),
+            (None, None) => format!("waiting, limit {most}%"),
+        },
+    );
+    for note in &paper.notes {
+        let _ = write!(out, "<p class=\"small\">{}</p>", esc(note));
+    }
+    out += "</div><table><thead><tr><th>Open on paper</th><th>Value</th><th>Gain</th></tr></thead><tbody>";
+    for held in &paper.positions {
+        let gain = held.gain.as_ref();
+        let _ = write!(
+            out,
+            "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+            esc(&held.name),
+            held.value.as_deref().map_or_else(|| "waiting".into(), esc),
+            gain.map_or_else(String::new, |(amount, text)| signed(*amount, &esc(text)))
+        );
+    }
+    let _ = write!(
+        out,
+        "<tr><td>Cash</td><td colspan=\"2\">{}</td></tr>",
+        esc(&paper.cash.join(" and "))
+    );
+    if !paper.waiting.is_empty() {
+        let _ = write!(
+            out,
+            "<tr><td>Waiting orders</td><td colspan=\"2\">{}</td></tr>",
+            esc(&paper.waiting.join(", "))
+        );
+    }
+    out + "</tbody></table></div><p class=\"small\">Paper money is never added to your holdings. \
+           The limits are in [risk] in stockwise.toml, and hold for each currency.</p>"
+}
+
+fn meter(name: &str, amount: Option<Decimal>, limit: Decimal, text: &str) -> String {
+    let share = amount.and_then(|a| a.checked_div(limit)?.to_f64());
+    let share = share.unwrap_or(0.0).clamp(0.0, 1.0) * 1000.0;
+    let class = if share >= 800.0 { "near" } else { "fill" };
+    format!(
+        "<div class=\"meter\"><p><span>{}</span><b>{}</b></p><svg viewBox=\"0 0 1000 10\" \
+         preserveAspectRatio=\"none\" aria-hidden=\"true\"><rect class=\"{class}\" width=\"{share:.0}\" \
+         height=\"10\"/></svg></div>",
+        esc(name),
+        esc(text)
     )
 }
 
