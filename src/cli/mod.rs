@@ -8,6 +8,7 @@ mod dashboard;
 pub mod error;
 mod exchange_time;
 pub mod history;
+mod kite_order;
 mod last_test;
 mod orders;
 mod output;
@@ -534,6 +535,11 @@ pub enum OrderCommand {
     /// Show your paper cash and holdings.
     #[command(after_help = "Example: stockwise order positions")]
     Positions,
+    /// Check an order from Zerodha's Kite CLI before you send it. Sends nothing.
+    ///
+    /// Pipe the order in without `--confirm`: `kite --json orders place ... | stockwise order check`.
+    #[command(after_help = "Example: stockwise order check")]
+    Check,
 }
 
 /// Venue subcommands.
@@ -951,6 +957,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 paper::status(&cfg, order_id.as_deref(), format).await
             }
             OrderCommand::Positions => paper::positions(&cfg, format).await,
+            OrderCommand::Check => kite_order::run(&cfg, format).await,
         },
         Some(Command::Venue { action }) => match action {
             VenueCommand::Ls | VenueCommand::Status { .. } => {

@@ -168,7 +168,7 @@ trade yet. `--headless` is accepted and has no effect.
 
 ## order
 
-Paper orders only. See [Paper trading and risk limits](paper.md).
+Paper orders, plus `order check` for an order from Kite CLI. No command sends a real order. See [Paper trading and risk limits](paper.md).
 
 | Command | Options |
 |---|---|
@@ -177,6 +177,28 @@ Paper orders only. See [Paper trading and risk limits](paper.md).
 | `stockwise order cancel <ORDER_ID>` | |
 | `stockwise order status` | `--order-id <ID>`. Lists recent fills and waiting orders |
 | `stockwise order positions` | Cash and open positions |
+| `stockwise order check` | Reads an order preview from Zerodha's Kite CLI. See below |
+
+### Check a Kite order before you send it
+
+```bash
+kite --json orders place --exchange NSE --tradingsymbol INFY --transaction-type BUY \
+  --order-type LIMIT --quantity 10 --product CNC --price 1106 | stockwise order check
+```
+
+Without `--confirm`, `kite` only prints the order. `order check` reads that and shows Zerodha's
+[charges](methodology.md#costs), the breakeven price, how far your limit is from the last price, and
+whether the order keeps to `max_order_notional` and the kill switch in your `[risk]` settings.
+
+- It sends nothing and needs no Zerodha login. It cannot stop an order: that is up to you.
+- It covers new market and limit orders for shares on NSE and BSE, delivery (CNC) or intraday (MIS).
+- It exits with code 1 when the order breaks a limit, or when a market order has no price to size it.
+  A price more than 5 days old does not count. A delivery sell is taken as an exit and never failed for
+  a limit. An intraday sell can be, because it may open a short.
+- It warns when a limit is more than 5% on the costly side of the last price.
+- It does not check your funds, today's loss or your other holdings. The last price is from the free
+  feed and can be late. Funds (ETFs) and bonds are charged as shares, which can be wrong,
+  and BSE charges more for some share groups.
 
 ## venue
 

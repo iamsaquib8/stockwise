@@ -218,6 +218,7 @@ mod tests {
         ("order cancel", "json, csv"),
         ("order status", "json, csv"),
         ("order positions", "json, csv"),
+        ("order check", "json, csv"),
         ("venue ls", "json, csv"),
         (
             "venue login",
