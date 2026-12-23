@@ -32,7 +32,7 @@ BSE,D,1161548,OPTSTK,0,SBIN-Dec2026-1100-CE,500.0,SBIN 31 DEC 1100 CALL,2026-12-
 NSE,E,3045,EQUITY,0,SBIN,1.0,State Bank of India,,,,5.0000,NA,ES,EQ,STATE BANK OF INDIA
 NSE,E,20959,EQUITY,0,719JK29,100.0,SDL JK 7.19% 2029,,,,1.0000,NA,DBT,SG,SDL JK 7.19% 2029
 NSE,E,501,EQUITY,0,TWICE,1.0,Twice,,,,5.0000,NA,ES,EQ,TWICE
-NSE,E,502,EQUITY,0,TWICE,1.0,Twice,,,,5.0000,NA,ES,BE,TWICE
+NSE,E,502,EQUITY,0,TWICE,1.0,\"Twice, again\",,,,5.0000,NA,ES,BE,TWICE
 BSE,E,500112,EQUITY,0,SBIN,1.0,State Bank of India,,,,5.0000,NA,ES,A,STATE BANK OF INDIA
 ";
 
@@ -111,7 +111,9 @@ async fn serve_published(
                 reply.len()
             );
             let _ = sock.write_all(top.as_bytes()).await;
-            let _ = sock.write_all(&reply).await;
+            // `/cut` loses its end on the way, inside the last cell.
+            let sent = reply.len() - if path == "/cut" { 8 } else { 0 };
+            let _ = sock.write_all(&reply[..sent]).await;
         }
     });
     (base, seen)
@@ -334,6 +336,16 @@ async fn a_list_the_broker_has_not_renewed_is_refused() {
             .is_err()
     );
     assert!(list.resolve(&order, at(NOON)).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_download_that_stops_early_is_an_error() {
+    let (base, _) = serve(vec![("/cut", DHAN.into())]).await;
+    let dir = TempDir::new("cut");
+    let urls = vec![format!("{base}/cut")];
+    let list = InstrumentList::with_source(ListBroker::Dhan, urls, dir.0.clone()).unwrap();
+    assert!(list.resolve(&order("SBIN.NS"), at(NOON)).await.is_err());
+    assert!(dir.files().is_empty());
 }
 
 #[tokio::test]

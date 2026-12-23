@@ -171,6 +171,17 @@ fn parse_upstox(body: &[u8]) -> Result<Vec<Listing>, VenueError> {
     Ok(rows.into_iter().filter_map(listing).collect())
 }
 
+/// The cells of one CSV line. A comma inside double quotes does not end a cell.
+fn csv_cells(line: &str) -> Vec<&str> {
+    let mut quoted = false;
+    line.split(|c| {
+        quoted ^= c == '"';
+        c == ',' && !quoted
+    })
+    .map(|cell| cell.trim_matches('"'))
+    .collect()
+}
+
 fn parse_dhan(body: &[u8]) -> Result<Vec<Listing>, VenueError> {
     let text = std::str::from_utf8(body).map_err(|e| bad_list("dhan", e))?;
     let mut lines = text.lines();
@@ -188,12 +199,11 @@ fn parse_dhan(body: &[u8]) -> Result<Vec<Listing>, VenueError> {
     let series = column("SEM_SERIES")?;
     // A list that ends inside a row is not whole; the shares after it would look unlisted.
     let last = text.trim_end().lines().last().unwrap_or_default();
-    if last.split(',').count() < header.len() {
+    if csv_cells(last).len() < header.len() {
         return Err(bad_list("dhan", "it ends in the middle of a row"));
     }
     let listing = |line: &str| {
-        let cells: Vec<&str> = line.split(',').collect();
-        // A quoted comma would shift the columns, so such a row is left out.
+        let cells = csv_cells(line);
         if cells.len() != header.len() || cells[segment] != "E" || cells[instrument] != "EQUITY" {
             return None;
         }
