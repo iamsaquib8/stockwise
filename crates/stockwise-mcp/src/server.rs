@@ -1116,7 +1116,12 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
     let index = match market_index(std::slice::from_ref(&instrument)).filter(|_| known) {
         None => Err("there is no index to compare this symbol with".to_string()),
         Some(symbol) => {
-            let range = (events.first().map(MarketEvent::ts_ns), range.1);
+            // From the first bar's open, as the CLI does: the index's first day counts too.
+            let opens = events.iter().filter_map(|e| match e {
+                MarketEvent::Bar(bar) => Some(bar.open_ts_ns),
+                _ => None,
+            });
+            let range = (opens.min(), events.iter().map(MarketEvent::ts_ns).max());
             let mut total = None;
             if let Some(better) =
                 total_return_index(symbol).filter(|_| cfg.dividends.is_total_return())
