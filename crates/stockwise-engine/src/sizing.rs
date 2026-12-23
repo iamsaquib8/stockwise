@@ -74,6 +74,15 @@ pub(crate) fn is_crypto(instrument: &InstrumentId) -> bool {
         || symbol.ends_with("-USD")
 }
 
+/// The smallest quantity a buy is rounded to: a whole share, or 0.00000001 of a coin.
+pub(crate) fn quantity_step(instrument: &InstrumentId) -> Decimal {
+    if is_crypto(instrument) {
+        dec!(0.00000001)
+    } else {
+        Decimal::ONE
+    }
+}
+
 /// Round down to what can be traded: whole shares, or 8 decimals of a coin.
 pub(crate) fn round_down(instrument: &InstrumentId, qty: Decimal) -> Decimal {
     qty.trunc_with_scale(if is_crypto(instrument) { 8 } else { 0 })

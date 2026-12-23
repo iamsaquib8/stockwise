@@ -345,6 +345,34 @@ impl CostModel {
         Some(Money::new(rounded, currency))
     }
 
+    /// The most that `budget` buys at `price`, fees included, in steps of `step`.
+    pub(crate) fn affordable(
+        &self,
+        budget: Decimal,
+        price: Price,
+        step: Decimal,
+        currency: Currency,
+    ) -> Option<Qty> {
+        // Fees grow with the order, so the largest order that fits can be searched for.
+        let unit = price.as_decimal().checked_mul(step)?;
+        let (mut low, mut high) = (Decimal::ZERO, budget.checked_div(unit)?.floor());
+        while low < high {
+            let mid = ((low + high) / Decimal::TWO).ceil();
+            let qty = mid.checked_mul(step)?;
+            let fee = self.checked_fees(Side::Buy, price, Qty::new(qty), Decimal::ONE, currency)?;
+            if qty
+                .checked_mul(price.as_decimal())?
+                .checked_add(fee.amount)?
+                <= budget
+            {
+                low = mid;
+            } else {
+                high = mid - Decimal::ONE;
+            }
+        }
+        Some(Qty::new(low.checked_mul(step)?))
+    }
+
     /// Estimate the full cost of an order before it is sent. Slippage applies to market orders
     /// only. Returns `None` when `qty` is not positive or the arithmetic overflows.
     #[must_use]

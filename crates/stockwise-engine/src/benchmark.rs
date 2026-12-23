@@ -5,6 +5,7 @@ use crate::costs::CostModel;
 use crate::dividends::{self, DividendBook, DividendSummary, cash_from};
 use crate::error::EngineError;
 use crate::replay::{ReplayConfig, ReplayResult};
+use crate::sim::NO_CASH;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
@@ -157,34 +158,6 @@ pub fn drawdowns(start: Decimal, curve: &[(i64, Decimal)]) -> Vec<(i64, f64)> {
         .collect()
 }
 
-/// The most that `budget` buys at `price`, fees included, in steps of `step`.
-fn affordable(
-    budget: Decimal,
-    price: Price,
-    step: Decimal,
-    currency: Currency,
-    cost_model: &CostModel,
-) -> Option<Qty> {
-    // Fees grow with the order, so the largest order that fits can be searched for.
-    let unit = price.as_decimal().checked_mul(step)?;
-    let (mut low, mut high) = (Decimal::ZERO, budget.checked_div(unit)?.floor());
-    while low < high {
-        let mid = ((low + high) / Decimal::TWO).ceil();
-        let qty = mid.checked_mul(step)?;
-        let fee = cost_model.compute_fees(Side::Buy, price, Qty::new(qty), Decimal::ONE, currency);
-        if qty
-            .checked_mul(price.as_decimal())?
-            .checked_add(fee.amount)?
-            <= budget
-        {
-            low = mid;
-        } else {
-            high = mid - Decimal::ONE;
-        }
-    }
-    Some(Qty::new(low.checked_mul(step)?))
-}
-
 /// Split `cash` equally over the instruments in `events`, buy each at its first price with the
 /// costs of `cost_model`, and hold. What does not buy a whole `step` stays in cash, and so do the
 /// `dividends`.
@@ -230,7 +203,9 @@ fn hold(
             let price = cost_model
                 .try_fill_price(Side::Buy, first)
                 .ok_or_else(overflow)?;
-            let qty = affordable(budget, price, step, currency, cost_model).ok_or_else(overflow)?;
+            let qty = cost_model
+                .affordable(budget, price, step, currency)
+                .ok_or_else(overflow)?;
             let fee = cost_model.compute_fees(Side::Buy, price, qty, Decimal::ONE, currency);
             left -= price.as_decimal() * qty.as_decimal() + fee.amount;
             total_fees += fee.amount;
@@ -363,6 +338,11 @@ fn explain(rule: &str) -> (String, Option<&'static str>) {
         )
     } else if rule == "kill switch is armed" {
         ("the kill switch was on".into(), Some("kill_switch_armed"))
+    } else if rule == NO_CASH {
+        (
+            "the account did not have the cash; use a smaller size or fewer symbols".into(),
+            None,
+        )
     } else if rule == "short selling disabled" {
         (
             "it would have sold more than was held, and short selling is off".into(),

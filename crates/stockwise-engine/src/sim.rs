@@ -12,6 +12,7 @@ use crate::risk_gate::{
     RiskGate, effective_amend_order_type, expected_price, is_strictly_reducing, only_reduces,
 };
 use crate::session::Broker;
+use crate::sizing::quantity_step;
 use crate::today::{BAR_END_SLACK_NS, TradingDay, event_day, order_day, utc_day_index};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -88,7 +89,11 @@ enum Blocked {
     /// Kill switch or daily loss limit.
     Halted,
     Limit(RiskRejectReason),
+    NoCash,
 }
+
+/// The rule behind an order that the free cash does not pay for.
+pub(crate) const NO_CASH: &str = "not enough cash";
 
 /// Currency and costs of an order, looked up by the order's own instrument.
 #[derive(Debug, Clone)]
@@ -441,6 +446,26 @@ impl SimBroker {
             MarketEvent::Bar(bar) => bar.open_ts_ns,
             _ => now_ns,
         };
+        let payable = match self.payable_qty(order, price, fill_qty, filled_ns) {
+            Ok(payable) => payable,
+            Err(e) => {
+                self.reject(&order.order.client_order_id, &e.to_string(), out);
+                return false;
+            }
+        };
+        if payable < fill_qty {
+            left = seen.clone();
+            match match_waiting(order_type, side, payable, tif, &mut left, &order.cost_model) {
+                Ok(Match::Fill { price: p, qty })
+                    if !payable.as_decimal().is_zero() && tif != TimeInForce::Fok =>
+                {
+                    (price, fill_qty) = (p, qty);
+                }
+                _ => return self.stop_adding(order, &Blocked::NoCash, out),
+            }
+            order.order.qty = payable;
+            blocked = Some(Blocked::NoCash);
+        }
         match self.settle(order, price, fill_qty, filled_ns, out) {
             Ok(keep) => {
                 *seen = left;
@@ -454,6 +479,57 @@ impl SimBroker {
                 false
             }
         }
+    }
+
+    /// Cash that a buy at `at_ns` may spend. Sales at the same moment do not count yet: the bars of
+    /// one day arrive in the order of their names, so the answer would depend on the names.
+    fn free_cash(&self, currency: Currency, at_ns: i64) -> Option<Decimal> {
+        let same_moment = self.ledger.fills.iter().rev();
+        same_moment
+            .take_while(|f| f.ts_ns >= at_ns)
+            .filter(|f| f.side == Side::Sell && f.fee.currency == currency)
+            .try_fold(self.ledger.cash_balance(currency).amount, |cash, f| {
+                let sold = f
+                    .fill_price
+                    .as_decimal()
+                    .checked_mul(f.fill_qty.as_decimal())?;
+                cash.checked_sub(sold.checked_sub(f.fee.amount)?)
+            })
+    }
+
+    /// How much of `qty` may trade: all of a sale, and of a buy what closes a short position or what
+    /// the free cash pays for, charges included.
+    fn payable_qty(
+        &self,
+        waiting: &WaitingOrder,
+        price: Price,
+        qty: Qty,
+        at_ns: i64,
+    ) -> Result<Qty, EngineError> {
+        let order = &waiting.order;
+        let overflow = || EngineError::Overflow("order cost");
+        let closes = (-self.held(&order.instrument)).max(Decimal::ZERO);
+        if order.side == Side::Sell || qty.as_decimal() <= closes {
+            return Ok(qty);
+        }
+        let (model, currency) = (&waiting.cost_model, waiting.currency);
+        let free = self.free_cash(currency, at_ns).ok_or_else(overflow)?;
+        let fee = model
+            .checked_fees(Side::Buy, price, qty, Decimal::ONE, currency)
+            .ok_or_else(overflow)?;
+        let cost = price
+            .as_decimal()
+            .checked_mul(qty.as_decimal())
+            .and_then(|c| c.checked_add(fee.amount))
+            .ok_or_else(overflow)?;
+        if cost <= free {
+            return Ok(qty);
+        }
+        let step = quantity_step(&order.instrument);
+        let fits = model
+            .affordable(free.max(Decimal::ZERO), price, step, currency)
+            .ok_or_else(overflow)?;
+        Ok(Qty::new(fits.as_decimal().max(closes)))
     }
 
     /// Whether a fill at `price` that takes the position to `after` may add to it.
@@ -509,6 +585,7 @@ impl SimBroker {
             }),
             Blocked::NoShorts => self.reject(id, "short selling disabled", out),
             Blocked::Limit(reason) => self.refuse(id, reason, out),
+            Blocked::NoCash => self.reject(id, NO_CASH, out),
         }
         false
     }
@@ -656,6 +733,10 @@ impl SimBroker {
                             self.check_executable(&waiting, price, qty, working, now_ns)
                         {
                             self.refuse_new(&waiting.order, working, None, &reason, out);
+                            return Ok(());
+                        }
+                        if self.payable_qty(&waiting, price, qty, now_ns)? < qty {
+                            self.reject(&id, NO_CASH, out);
                             return Ok(());
                         }
                         waiting.order.order_type = once_triggered(order_type);

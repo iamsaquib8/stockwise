@@ -1,14 +1,18 @@
-//! What a backtest must never get wrong: the arithmetic, and knowing the future.
+//! What a backtest must never get wrong: the arithmetic, knowing the future, and spending money that
+//! is not there.
 
 use rust_decimal::Decimal;
 use serde_json::Value;
 use std::path::Path;
+use stockwise_bus::EventEnvelope;
 use stockwise_engine::{
-    CostModel, FillTiming, ReplayConfig, ReplayResult, TomlStrategySpec, resolve_strategy_spec,
-    run_replay,
+    CostModel, FillTiming, PaperBackplane, PaperBroker, ReplayConfig, ReplayResult, SizeRule,
+    SizedStrategy, Strategy, StrategyContext, TomlStrategySpec, resolve_strategy_spec, run_replay,
+    session::Broker,
 };
 use stockwise_types::{
-    Bar, Currency, InstrumentId, MarketEvent, Money, Price, Qty, RiskLimits, Side,
+    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price,
+    Qty, RiskLimits, SessionState, Side, Tick, TimeInForce,
 };
 
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
@@ -37,10 +41,10 @@ fn prices(symbol: &str, skip: usize) -> Vec<MarketEvent> {
         .collect()
 }
 
-fn replay(spec: &TomlStrategySpec, events: &[MarketEvent]) -> ReplayResult {
-    let cfg = ReplayConfig {
+fn config(cost_model: CostModel) -> ReplayConfig {
+    ReplayConfig {
         initial_cash: Money::new(Decimal::from(100_000), Currency::INR),
-        cost_model: CostModel::in_delivery(),
+        cost_model,
         risk_limits: RiskLimits {
             max_order_notional: Decimal::from(1_000_000),
             max_position_weight_pct: Decimal::from(100),
@@ -49,7 +53,12 @@ fn replay(spec: &TomlStrategySpec, events: &[MarketEvent]) -> ReplayResult {
         },
         allow_short: false,
         fill_timing: FillTiming::NextOpen,
-    };
+        dividends: Default::default(),
+    }
+}
+
+fn replay(spec: &TomlStrategySpec, events: &[MarketEvent]) -> ReplayResult {
+    let cfg = config(CostModel::in_delivery());
     run_replay(spec.clone().build().unwrap().as_mut(), events, &cfg).unwrap()
 }
 
@@ -126,4 +135,199 @@ fn later_prices_never_change_earlier_trades() {
         traded >= 5,
         "only {traded} strategies traded before the cut"
     );
+}
+
+/// One bar per `(open, close)`, all on consecutive days.
+fn bars(symbol: &str, days: &[(i64, i64)]) -> Vec<MarketEvent> {
+    let price = |p: i64| Price::try_new(Decimal::from(p)).unwrap();
+    days.iter()
+        .enumerate()
+        .map(|(day, &(open, close))| {
+            MarketEvent::Bar(Bar {
+                instrument: symbol.parse().unwrap(),
+                open_ts_ns: day as i64 * DAY_NS,
+                close_ts_ns: day as i64 * DAY_NS + 6 * HOUR_NS,
+                open: price(open),
+                high: price(open.max(close)),
+                low: price(open.min(close)),
+                close: price(close),
+                volume: Decimal::ONE_THOUSAND,
+            })
+        })
+        .collect()
+}
+
+fn in_order(mut events: Vec<MarketEvent>) -> Vec<MarketEvent> {
+    events.sort_by_key(|e| (e.ts_ns(), e.instrument().to_string()));
+    events
+}
+
+/// Sends fixed market orders: `(day, symbol, side, quantity, time in force)`.
+struct Script(Vec<(i64, &'static str, Side, i64, TimeInForce)>);
+
+impl Strategy for Script {
+    fn name(&self) -> &str {
+        "script"
+    }
+
+    fn on_event(
+        &mut self,
+        env: &EventEnvelope<MarketEvent>,
+        _: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        let day = env.payload.ts_ns().div_euclid(DAY_NS);
+        let instrument = env.payload.instrument();
+        let due = |o: &&(i64, &str, Side, i64, TimeInForce)| {
+            o.0 == day && o.1.parse::<InstrumentId>().unwrap() == *instrument
+        };
+        let orders = self.0.iter().filter(due);
+        orders
+            .map(|&(day, symbol, side, qty, tif)| OrderIntent::Submit {
+                client_order_id: format!("{symbol}-{day}-{side:?}"),
+                instrument: instrument.clone(),
+                side,
+                qty: Qty::new(Decimal::from(qty)),
+                order_type: OrderType::Market,
+                tif,
+            })
+            .collect()
+    }
+}
+
+fn cash(result: &ReplayResult) -> Decimal {
+    result
+        .fills
+        .iter()
+        .fold(result.initial_cash.amount, |c, f| {
+            c - f.side.sign() * f.fill_qty.as_decimal() * f.fill_price.as_decimal() - f.fee.amount
+        })
+}
+
+const NO_CASH: &str = "not enough cash";
+
+#[test]
+fn ten_buys_cannot_spend_the_cash_twice() {
+    let names = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"].map(|s| format!("NSE:{s}"));
+    let days = [(100, 100), (100, 100), (110, 110)];
+    let events = in_order(names.iter().flat_map(|s| bars(s, &days)).collect());
+    let orders = names.map(|s| (0, &*s.leak(), Side::Buy, 200, TimeInForce::Ioc));
+    let r = run_replay(
+        &mut Script(orders.into()),
+        &events,
+        &config(CostModel::none()),
+    )
+    .unwrap();
+    assert_eq!(r.fills.len(), 5);
+    assert_eq!(r.reject_reasons[NO_CASH], 5);
+    assert_eq!(cash(&r), Decimal::ZERO);
+    assert!((r.total_return_pct - 10.0).abs() < 1e-9);
+}
+
+#[test]
+fn a_gap_up_buys_only_what_the_cash_pays_for() {
+    let events = bars("NSE:A", &[(100, 100), (130, 130)]);
+    let buy = Script(vec![(0, "NSE:A", Side::Buy, 1, TimeInForce::Ioc)]);
+    let mut sized = SizedStrategy::new(Box::new(buy), SizeRule::Equity(Decimal::ONE_HUNDRED));
+    let r = run_replay(&mut sized, &events, &config(CostModel::none())).unwrap();
+    assert_eq!(r.fills[0].fill_qty.as_decimal(), Decimal::from(769));
+    assert_eq!(cash(&r), Decimal::from(30));
+    assert_eq!(r.reject_reasons[NO_CASH], 1);
+}
+
+#[test]
+fn charges_must_be_affordable_too() {
+    let events = bars("NSE:A", &[(100, 100), (100, 100)]);
+    let mut buy = Script(vec![(0, "NSE:A", Side::Buy, 1000, TimeInForce::Ioc)]);
+    let r = run_replay(&mut buy, &events, &config(CostModel::in_delivery())).unwrap();
+    assert!(r.fills[0].fill_qty.as_decimal() < Decimal::ONE_THOUSAND);
+    assert!(cash(&r) >= Decimal::ZERO && cash(&r) < Decimal::from(101));
+}
+
+/// Bars of one day arrive by name, so a sale may not pay for a buy at the same open.
+#[test]
+fn same_open_sales_do_not_pay_for_buys_whatever_the_names() {
+    for (sold, bought) in [("NSE:A", "NSE:Z"), ("NSE:Z", "NSE:A")] {
+        let days = [(100, 100); 4];
+        let events = in_order([bars(sold, &days), bars(bought, &days)].concat());
+        let mut swap = Script(vec![
+            (0, sold, Side::Buy, 1000, TimeInForce::Ioc),
+            (1, sold, Side::Sell, 1000, TimeInForce::Ioc),
+            (1, bought, Side::Buy, 1000, TimeInForce::Ioc),
+            (2, bought, Side::Buy, 1000, TimeInForce::Ioc),
+        ]);
+        let r = run_replay(&mut swap, &events, &config(CostModel::none())).unwrap();
+        assert_eq!(r.reject_reasons[NO_CASH], 1, "{sold} -> {bought}");
+        let days: Vec<_> = r.fills.iter().map(|f| f.ts_ns / DAY_NS).collect();
+        assert_eq!(days, [1, 2, 3], "{sold} -> {bought}");
+    }
+}
+
+#[test]
+fn a_fill_or_kill_buy_is_all_or_nothing() {
+    let events = bars("NSE:A", &[(100, 100), (130, 130)]);
+    let mut buy = Script(vec![(0, "NSE:A", Side::Buy, 950, TimeInForce::Fok)]);
+    let r = run_replay(&mut buy, &events, &config(CostModel::none())).unwrap();
+    assert!(r.fills.is_empty());
+    assert_eq!(r.reject_reasons[NO_CASH], 1);
+}
+
+#[test]
+fn a_buy_that_closes_a_short_is_never_blocked() {
+    let events = bars("NSE:A", &[(100, 100), (100, 100), (400, 400)]);
+    let mut cfg = config(CostModel::none());
+    cfg.allow_short = true;
+    cfg.risk_limits.max_position_weight_pct = Decimal::ONE_THOUSAND;
+    // The loss is larger than the account, so closing needs money that is not there.
+    let mut short = Script(vec![
+        (0, "NSE:A", Side::Sell, 900, TimeInForce::Ioc),
+        (1, "NSE:A", Side::Buy, 900, TimeInForce::Ioc),
+    ]);
+    let r = run_replay(&mut short, &events, &cfg).unwrap();
+    assert_eq!(r.fills.len(), 2);
+    assert!(cash(&r) < Decimal::ZERO);
+}
+
+/// On paper a person typed the order, so it is refused whole and not cut to size.
+#[test]
+fn paper_buys_need_cash_in_the_currency_of_the_share() {
+    let mut account = PaperBackplane::open_in_memory().unwrap();
+    let dollars = Money::new(Decimal::from(100_000), Currency::USD);
+    account.deposit(dollars).unwrap();
+    let mut limits = config(CostModel::none()).risk_limits;
+    limits.max_position_weight_pct = Decimal::ONE_THOUSAND;
+    let mut paper = PaperBroker::new(&mut account, limits, Currency::USD);
+    for (symbol, qty, filled) in [
+        ("NASDAQ:AAPL", 1_001, false),
+        ("NASDAQ:AAPL", 500, true),
+        ("NSE:TCS", 1, false),
+    ] {
+        let instrument: InstrumentId = symbol.parse().unwrap();
+        let quote = MarketEvent::Tick(Tick {
+            instrument: instrument.clone(),
+            ts_ns: DAY_NS,
+            last: Price::try_new(Decimal::ONE_HUNDRED).unwrap(),
+            size: Qty::new(Decimal::ZERO),
+            bid: None,
+            ask: None,
+            session: SessionState::Regular,
+        });
+        Broker::on_market(&mut paper, &quote, DAY_NS).unwrap();
+        let order = OrderIntent::Submit {
+            client_order_id: format!("{symbol}-{qty}"),
+            instrument,
+            side: Side::Buy,
+            qty: Qty::new(Decimal::from(qty)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Day,
+        };
+        match Broker::submit(&mut paper, &order, DAY_NS).unwrap().last() {
+            Some(ExecutionEvent::Filled(_)) => assert!(filled, "{symbol} x {qty}"),
+            Some(ExecutionEvent::Rejected { reason, .. }) => {
+                // Without a rupee in the account, the limit on one share's part of it refuses first.
+                let known = reason == NO_CASH || symbol == "NSE:TCS";
+                assert!(!filled && known, "{symbol} x {qty}: {reason}");
+            }
+            other => panic!("{symbol} x {qty}: {other:?}"),
+        }
+    }
 }

@@ -250,7 +250,9 @@ fn same_result_today(sim: &SimBroker, paper: &PaperBroker<'_>) {
 fn run(seed: u64) -> Seen {
     let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let allow_short = random.below(3) > 0;
-    let cash = Money::new(dec!(60000), Currency::USD);
+    // Half of the accounts are small enough to run out of cash.
+    let cash = [dec!(15000), dec!(60000)][random.below(2) as usize];
+    let cash = Money::new(cash, Currency::USD);
     let limits = RiskLimits {
         max_order_notional: LIMIT,
         max_position_weight_pct: dec!(50),
@@ -366,6 +368,9 @@ fn run(seed: u64) -> Seen {
         }
     }
     assert_eq!(paper.ledger().cash, sim.ledger().cash);
+    // Only buying back a short may cost more than there is.
+    let left = sim.ledger().cash_balance(Currency::USD).amount;
+    assert!(allow_short || left >= Decimal::ZERO, "cash is {left}");
     for symbol in &symbols {
         let net = |ledger: &PortfolioLedger| {
             ledger

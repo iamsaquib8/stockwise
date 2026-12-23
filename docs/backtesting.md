@@ -131,6 +131,8 @@ basket needs at least four symbols.
   close, which gives the numbers of earlier versions.
 - Backtest and paper trading share one fill model.
 - Starting cash is 100,000 in the instrument's currency.
+- A buy gets what the free cash pays for, charges included. The rest is refused and counted. Money from
+  a sale counts from the next bar.
 - The [cost model](methodology.md#costs) follows the instrument.
 - The [risk limits](paper.md#risk-limits) apply. Refused orders are counted, with the setting to change.
 - Symbols in one run share one currency and cost model.
@@ -171,9 +173,6 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **The daily loss limit starts again at midnight UTC**, not when the exchange opens. It counts only
   [today's loss](methodology.md#todays-loss), dividends included. Paper trading counts the loss since
   purchase where it does not know a day's starting price, so it can refuse an order that a backtest fills.
-- **An account can spend more cash than it has.** Fixed quantities are not checked against cash, in
-  backtests or on paper, so a result can include borrowed money and the report does not say so. A
-  size in percent keeps 5% back, which a larger gap can still exceed.
 - **Averages start cold.** With `--from`, and in each `--walkforward` fold, a long average has no
   earlier bars, so the first signals are missing. Start earlier than the period you care about.
 - **The largest fall can be too large with several symbols**, because it is measured after each
