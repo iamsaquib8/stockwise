@@ -322,6 +322,8 @@ struct Session1 {
     down: Option<(i64, i64)>,
     sleep: Option<(i64, i64)>,
     basket: bool,
+    /// How long the history took to load.
+    loading_ns: i64,
     /// Reads the settings file; without it the limits never change.
     risk: Option<ReadLimits>,
 }
@@ -337,6 +339,7 @@ impl Session1 {
             down: None,
             sleep: None,
             basket: false,
+            loading_ns: 0,
             risk: None,
         }
     }
@@ -373,7 +376,7 @@ impl Session1 {
                 }),
                 ..offline()
             },
-            started_ns: from_ns,
+            started_ns: from_ns - self.loading_ns,
             basket: self.basket,
         };
         let history = self
@@ -722,6 +725,35 @@ async fn an_order_never_fills_on_the_day_it_was_decided_on() {
         let said = session.run(&db, sma(), after(&bars, 4), to).await;
         assert_eq!(trades(&db.fills(), &bars), want[..1], "{said:#?}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_close_while_the_history_loads_is_still_decided_on() {
+    let bars = us_days(25);
+    let want = backtest(sma(), &bars);
+    let fill_bar = bars.iter().position(|b| b.open_ts_ns == want[0].0).unwrap();
+    let mut session = Session1::daily(&bars);
+    session.loading_ns = MINUTE_NS;
+    let db = Db::new("close-while-loading");
+    let from = bars[fill_bar - 1].close_ts_ns + 20 * SECOND_NS;
+    let said = session
+        .run(&db, sma(), from, bars[fill_bar].close_ts_ns)
+        .await;
+    assert_eq!(trades(&db.fills(), &bars), want[..1], "{said:#?}");
+}
+
+#[test]
+fn a_last_price_that_can_still_move_is_not_loaded_at_the_start() {
+    let bars = us_days(3);
+    let last = bars[2].clone();
+    let load = |unofficial: Option<Bar>, after_ns| {
+        let mut loaded = bars.clone();
+        let used = drop_unsettled(&mut loaded, unofficial, last.close_ts_ns + after_ns);
+        (loaded.len(), used.is_some())
+    };
+    assert_eq!(load(Some(last.clone()), 2 * MINUTE_NS), (2, false));
+    assert_eq!(load(Some(last.clone()), LAST_PRICE_SETTLED_NS), (3, true));
+    assert_eq!(load(None, 2 * MINUTE_NS), (3, false), "an official close");
 }
 
 #[tokio::test(start_paused = true)]

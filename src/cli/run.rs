@@ -108,7 +108,12 @@ pub(super) async fn paper(
     let vault = Vault::open(&Vault::default_dir())?;
     let mut history = Vec::new();
     for id in &ids {
-        history.extend(history::load_bars(&*feed, &vault, id, kind, None, None).await?);
+        let (mut bars, unofficial) =
+            history::load_from(None, &*feed, &vault, id, kind, None, None).await?;
+        if let Some(bar) = drop_unsettled(&mut bars, unofficial, clock.now_ns()) {
+            eprintln!("note: {}", unofficial_text(&bar));
+        }
+        history.extend(bars);
     }
     drop(vault);
 
@@ -779,6 +784,17 @@ async fn next_quote(quotes: &mut Option<Quotes>) -> MarketEvent {
     std::future::pending().await
 }
 
+/// Take a venue's last price out of `bars` while the closing auction can still move it. The loop asks
+/// for that day again. Returns the bar when it stays.
+fn drop_unsettled(bars: &mut Vec<Bar>, unofficial: Option<Bar>, now_ns: i64) -> Option<Bar> {
+    let bar = unofficial?;
+    if now_ns - bar.close_ts_ns >= LAST_PRICE_SETTLED_NS {
+        return Some(bar);
+    }
+    bars.retain(|b| *b != bar);
+    None
+}
+
 /// Bars in the order of time, those that run side by side in one group and in the order of their
 /// symbols. Around a half day the bars of one day can end hours apart, and an order that fills at
 /// the open of one must not know the close of another.
@@ -958,7 +974,8 @@ impl Runner<'_> {
 
     /// Show the strategy every bar up to now without placing an order.
     fn warm_up(&mut self, mut history: Vec<Bar>, now_ns: i64) -> Result<()> {
-        history.retain(|b| b.close_ts_ns <= now_ns);
+        // A bar that ended while the history was loading is still to be decided on.
+        history.retain(|b| b.close_ts_ns <= self.settings.started_ns);
         history.sort_by_key(|b| (b.close_ts_ns, b.instrument.canonical()));
         let mut broker = WarmUp::default();
         // A basket only fills its indicators here. Without money its first rebalance stays due.
