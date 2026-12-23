@@ -332,6 +332,9 @@ fn unofficial_bar(result: &Value, instrument: &InstrumentId) -> Option<Bar> {
     Some(bar)
 }
 
+/// A full session in New York, 09:30 to 16:00.
+const US_SESSION_NS: i64 = 23_400 * 1_000_000_000;
+
 /// Bars and dividends of one history page. A daily bar closes one session length after it opens, so
 /// that the session in `currentTradingPeriod` counts as finished only once it has ended.
 /// That bar is also stamped with the session open: Yahoo stamps a live bar with the last
@@ -379,10 +382,21 @@ fn parse_history_page(
     {
         let day = DAY_SECS * 1_000_000_000;
         let length = end.saturating_sub(start).clamp(1, day);
+        // On a half day in New York, the days before it were longer. Only the newest bar keeps the
+        // short length, because `run` reads the hours of the session that starts from it.
+        let usual = if instrument.is_us_listing() {
+            length.max(US_SESSION_NS)
+        } else {
+            length
+        };
+        let newest = bars.last().map(|b| b.open_ts_ns);
         for bar in bars.iter_mut().chain(&mut unofficial) {
+            let older = newest.is_some_and(|n| bar.open_ts_ns < n)
+                || bar.open_ts_ns < start.saturating_sub(7 * day);
             if bar.open_ts_ns >= start && bar.open_ts_ns < end.saturating_add(day / 2) {
                 bar.open_ts_ns = start;
             }
+            let length = if older { usual } else { length };
             bar.close_ts_ns = bar.open_ts_ns.saturating_add(length - 1);
         }
         // Once Yahoo describes the next session, that length can be wrong for this one: only one of
@@ -817,6 +831,29 @@ mod tests {
         let low = unofficial(&late("340.72", CLOSE, next)).unwrap();
         assert_eq!(low.close, low.low);
         assert!(unofficial(&late("345.6", CLOSE, next)).is_some());
+    }
+
+    #[test]
+    fn a_download_on_a_half_day_does_not_shorten_the_days_before() {
+        let hours = |symbol: &str, session_secs: i64, days_later: i64| {
+            let opens: Vec<i64> = (0..4).map(|day| OPEN + day * DAY_SECS).collect();
+            let start = OPEN + (3 + days_later) * DAY_SECS;
+            let body = format!(
+                r#"{{"chart":{{"result":[{{"meta":{{"currentTradingPeriod":{{"regular":{{"start":{start},"end":{}}}}}}},
+                "timestamp":{opens:?},"indicators":{{"quote":[{{"open":[1,1,1,1],"high":[1,1,1,1],"low":[1,1,1,1],
+                "close":[1,1,1,1],"volume":[1,1,1,1]}}]}}}}]}}}}"#,
+                start + session_secs
+            );
+            let page = parse_history_page(&body, &symbol.parse().unwrap(), "1d").unwrap();
+            let secs = |b: &Bar| (b.close_ts_ns + 1 - b.open_ts_ns) / 1_000_000_000;
+            page.bars.iter().map(secs).collect::<Vec<_>>()
+        };
+        // `run` reads the hours of the half day from the bar before it.
+        assert_eq!(hours("AAPL", 12_600, 1), [23_400, 23_400, 23_400, 12_600]);
+        assert_eq!(hours("AAPL", 23_400, 1), [23_400; 4]);
+        // An older page of a long history.
+        assert_eq!(hours("AAPL", 12_600, 300), [23_400; 4]);
+        assert_eq!(hours("RELIANCE.NS", 12_600, 1), [12_600; 4]);
     }
 
     #[test]
