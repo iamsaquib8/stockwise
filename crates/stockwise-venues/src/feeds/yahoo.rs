@@ -141,6 +141,34 @@ pub fn map_interval_and_range(
     }
 }
 
+/// Shares, funds and indices from a `/v1/finance/search` reply.
+fn parse_search_json(body: &str) -> Result<Vec<(String, String)>, VenueError> {
+    let root: Value =
+        serde_json::from_str(body).map_err(|e| VenueError::Parse(format!("yahoo search: {e}")))?;
+    let text = |quote: &Value, key: &str| {
+        let raw = quote.get(key)?.as_str()?;
+        Some(raw.chars().filter(|c| !c.is_control()).collect::<String>())
+    };
+    Ok(root["quotes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|quote| {
+            matches!(
+                quote["quoteType"].as_str(),
+                Some("EQUITY" | "ETF" | "INDEX" | "MUTUALFUND")
+            )
+        })
+        .filter_map(|quote| {
+            let symbol = text(quote, "symbol")?;
+            let name = text(quote, "shortname")
+                .or_else(|| text(quote, "longname"))
+                .unwrap_or_else(|| symbol.clone());
+            Some((symbol, name))
+        })
+        .collect())
+}
+
 fn chart_result(body: &str) -> Result<Value, VenueError> {
     let root: Value =
         serde_json::from_str(body).map_err(|e| VenueError::Parse(format!("yahoo chart: {e}")))?;
@@ -357,6 +385,20 @@ impl YahooFeed {
     #[must_use]
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    /// `(symbol, name)` of the listed instruments matching `query`, best first.
+    /// Gives up after three seconds.
+    pub async fn search(&self, query: &str) -> Result<Vec<(String, String)>, VenueError> {
+        let resp = self
+            .client
+            .get(format!("{}/v1/finance/search", self.base_url))
+            .query(&[("q", query), ("quotesCount", "8"), ("newsCount", "0")])
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .map_err(|e| map_reqwest_error(self.id(), e))?;
+        parse_search_json(&read_checked_body(self.id(), resp).await?)
     }
 }
 

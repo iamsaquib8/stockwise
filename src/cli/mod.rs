@@ -969,9 +969,7 @@ fn load_config(explicit_path: Option<&Path>) -> Result<WorkspaceConfig> {
 fn parse_symbol_list(raw: &[String]) -> Result<Vec<String>> {
     let mut out = Vec::with_capacity(raw.len());
     for item in raw {
-        let id = symbols::resolve(item)
-            .parse::<InstrumentId>()
-            .with_context(|| format!("invalid symbol `{item}`"))?;
+        let id = symbols::parse(item)?;
         out.push(id.to_string());
     }
     Ok(out)
