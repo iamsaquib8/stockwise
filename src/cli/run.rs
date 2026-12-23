@@ -429,6 +429,13 @@ impl RunBroker {
             let events = waiting::on_price(&mut self.paper, &event, limits, &marks, now_ns)?;
             self.record(&bar.instrument, events);
         }
+        // Until it ends, a bar counts at its open, unless a newer quote is known.
+        for bar in bars {
+            let quoted = self.quotes.get(&bar.instrument);
+            if quoted.is_none_or(|q| q.ts_ns < bar.open_ts_ns) {
+                self.prices.insert(bar.instrument.clone(), bar.open);
+            }
+        }
         Ok(())
     }
 
