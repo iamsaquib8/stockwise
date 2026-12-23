@@ -1078,13 +1078,6 @@ async fn pull_with(
         symbol: source.name().to_uppercase(),
         days: dates(&missing_days(vault, source, wanted.as_ref(), from, to)?),
     };
-    if !missing.days.is_empty() {
-        if format == OutputFormat::Human {
-            summary.push_str(&format!("\nmissing: {}", missing.text()));
-        } else {
-            eprintln!("warning: {}", missing.text());
-        }
-    }
     let (range_from, range_to) = (day_ns(from), day_ns(to) + DAY_NS - 1);
     if let (Some(id), Some(wanted)) = (&id, &wanted) {
         let Adjusted {
@@ -1142,6 +1135,13 @@ async fn pull_with(
             source.name().to_uppercase()
         ));
         segments.clear();
+    }
+    if !missing.days.is_empty() {
+        if format == OutputFormat::Human {
+            summary.push_str(&format!("\nmissing: {}", missing.text()));
+        } else {
+            eprintln!("warning: {}", missing.text());
+        }
     }
     if format == OutputFormat::Json && !missing.days.is_empty() {
         println!("{}", with_missing_days(&segments, &missing)?);

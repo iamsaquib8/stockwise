@@ -300,8 +300,7 @@ async fn an_empty_action_list_is_replaced_by_the_one_before() {
 fn both_lists_around_an_ex_date_count_and_each_action_once() {
     // Actions applied and doubts, when the share goes from 100 to `open` on the 3rd.
     let found = |open: Decimal, before: &[(&str, &str)], own: &[(&str, &str)]| {
-        let days: [(u32, Decimal, &[(&str, &str)]); 3] =
-            [(1, dec!(100), &[]), (2, dec!(100), before), (3, open, own)];
+        let days: [Listing; 3] = [(1, dec!(100), &[]), (2, dec!(100), before), (3, open, own)];
         let vault = listed("lists", &days);
         let raw = "NSE-RAW:ACME.NS".parse().unwrap();
         let bars = vault.1.read_bars(&raw, KIND, 0, i64::MAX).unwrap();
@@ -529,8 +528,11 @@ fn stored_days(vault: &Vault, symbol: &str) -> Vec<NaiveDate> {
     bars.iter().map(|b| date_of(b.open_ts_ns)).collect()
 }
 
-/// A vault with ACME at `(day of March 2023, price, rows of that day's action list)`.
-fn listed(name: &str, days: &[(u32, Decimal, &[(&str, &str)])]) -> TempVault {
+/// A day of March 2023, the price, and `(ex-day, purpose)` rows of that day's action list.
+type Listing<'a> = (u32, Decimal, &'a [(&'a str, &'a str)]);
+
+/// A vault with ACME on `days`.
+fn listed(name: &str, days: &[Listing]) -> TempVault {
     let vault = TempVault::new(name);
     let store = Store::new(&vault.1);
     let raw: InstrumentId = "NSE-RAW:ACME.NS".parse().unwrap();
