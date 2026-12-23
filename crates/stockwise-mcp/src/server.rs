@@ -1531,6 +1531,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_wrong_clock_is_pointed_out() {
+        let dir = TempDir::new("clock");
+        let (ctx, _venue) = quoted(test_ctx(&dir), &[("AAPL", "100")]).await;
+        let db = ctx.paper_db_path.clone();
+        let server = StockWiseMcpServer::new(ctx);
+        let buy = json!({ "side": "buy", "symbol": "AAPL", "qty": "1" });
+        let warning = "clock is or was wrong";
+        let placed = call(&server, "place_paper_order", buy.clone()).await;
+        assert!(!placed.to_string().contains(warning), "{placed}");
+        // As if that order had been sent with the clock three days ahead.
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .execute("UPDATE trading_day SET day = day + 3", [])
+            .unwrap();
+        let placed = call(&server, "place_paper_order", buy).await;
+        assert!(placed.to_string().contains(warning), "{placed}");
+    }
+
+    #[tokio::test]
     async fn a_minute_bar_since_the_order_fills_it() {
         let dir = TempDir::new("minute");
         let (ctx, venue) = quoted(test_ctx(&dir), &[("AAPL", "100")]).await;

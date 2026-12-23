@@ -291,7 +291,115 @@ pub fn strategy_order_id(stored: &str) -> Option<&str> {
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
-    use stockwise_types::{Fill, Money, Qty};
+    use stockwise_engine::{CostModel, StartPrice};
+    use stockwise_types::{Fill, Money, OrderIntent, OrderType, Qty, SessionState, TimeInForce};
+
+    const LIMITS: RiskLimits = RiskLimits {
+        max_order_notional: dec!(100000),
+        max_position_weight_pct: dec!(100),
+        max_daily_loss: dec!(100000),
+        kill_switch_armed: false,
+    };
+
+    fn px(price: i64) -> Price {
+        Price::try_new(price.into()).unwrap()
+    }
+
+    fn tick(symbol: &str, price: i64, ts_ns: i64) -> Tick {
+        Tick {
+            instrument: symbol.parse().unwrap(),
+            ts_ns,
+            last: px(price),
+            size: Qty::new(dec!(1)),
+            bid: None,
+            ask: None,
+            session: SessionState::Regular,
+        }
+    }
+
+    fn buy(symbol: &str, qty: i64) -> OrderIntent {
+        OrderIntent::Submit {
+            client_order_id: format!("buy-{symbol}"),
+            instrument: symbol.parse().unwrap(),
+            side: Side::Buy,
+            qty: Qty::new(qty.into()),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Gtc,
+        }
+    }
+
+    /// An account that bought 10 AAPL at 100 three weeks ago.
+    fn old_holding(now_ns: i64) -> PaperBackplane {
+        let mut paper = PaperBackplane::open_in_memory().unwrap();
+        paper
+            .deposit(Money::new(dec!(100000), Currency::USD))
+            .unwrap();
+        let (then, none, free) = (now_ns - 21 * DAY_NS, BTreeMap::new(), CostModel::none());
+        let (order, usd) = (buy("AAPL", 10), Currency::USD);
+        paper
+            .submit_for_next_price(&order, px(100), usd, &free, &LIMITS, &none, then)
+            .unwrap();
+        let event = MarketEvent::Tick(tick("AAPL", 100, then));
+        paper.on_market(&event, &LIMITS, &none, then).unwrap();
+        assert_eq!(paper.positions().unwrap().len(), 1);
+        paper
+    }
+
+    fn now() -> i64 {
+        use stockwise_bus::Clock;
+        stockwise_bus::WallClock::new().now_ns()
+    }
+
+    #[test]
+    fn a_holding_carried_at_cost_has_no_market_price() {
+        let mut paper = old_holding(now());
+        let mut quotes = Quotes::default();
+        quotes.prices.insert("AAPL".parse().unwrap(), px(150));
+        let msft = tick("MSFT", 10, now());
+        quotes.insert(&msft, QuoteDate::of(&msft, None, now()));
+        quotes.date_in(&mut paper);
+        let (order, free) = (buy("MSFT", 1), CostModel::none());
+        paper
+            .execute_order_with_marks(
+                &order,
+                px(10),
+                Currency::USD,
+                &free,
+                &LIMITS,
+                &quotes.prices,
+            )
+            .unwrap();
+        // Had 150 been a price of today, 100 would be a loss of 500.
+        let result = paper.ledger().today_pnl(Currency::USD, |i| {
+            Some(px(if i.symbol() == "AAPL" { 100 } else { 10 }))
+        });
+        assert_eq!(result.unwrap().0, dec!(0));
+    }
+
+    #[test]
+    fn missed_prices_come_with_the_start_of_the_day() {
+        let mut paper = old_holding(now());
+        let (msft, now_ns) = (tick("MSFT", 10, now()), now());
+        let mut missed = Missed {
+            events: vec![MarketEvent::Tick(msft)],
+            ..Missed::default()
+        };
+        let start = StartPrice {
+            price: px(70),
+            day: now_ns.div_euclid(DAY_NS),
+        };
+        let date = QuoteDate {
+            ts_ns: Some(now_ns),
+            start: Some(start),
+        };
+        missed.quotes.insert(&tick("AAPL", 69, now_ns), date);
+        show_missed(&mut paper, missed, &LIMITS, now_ns).unwrap();
+        let (today, unsure) = paper
+            .ledger()
+            .today_pnl(Currency::USD, |_| Some(px(69)))
+            .unwrap();
+        assert_eq!((today, unsure), (dec!(-10), Vec::new()));
+    }
 
     #[test]
     fn a_holding_that_cannot_be_priced_is_carried_at_the_cost_of_all_its_lots() {

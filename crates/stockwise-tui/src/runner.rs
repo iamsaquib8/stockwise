@@ -679,4 +679,107 @@ mod tests {
         assert!(state.waiting_orders.is_empty());
         assert_eq!(state.paper_positions[0].avg_unit_cost(), Some(dec!(89)));
     }
+
+    /// Desk with prices for AAPL and NVDA, on an account that bought 10 AAPL at 100 weeks ago.
+    fn old_holding() -> (DeskState, PaperBackplane) {
+        let usd = stockwise_types::Currency::USD;
+        let [aapl, nvda]: [InstrumentId; 2] = ["AAPL", "NVDA"].map(|s| s.parse().unwrap());
+        let group = crate::WatchGroupState::new("us", vec![aapl.clone(), nvda]);
+        let mut state = DeskState::new(vec![group], usd, 1_000);
+        state.now_ns = now_ns();
+        for row in &mut state.groups[0].rows {
+            row.last = Some(Price::try_new(dec!(70)).unwrap());
+            row.price_ts_ns = state.now_ns;
+            row.status = stockwise_venues::SymbolStatus::Polling;
+        }
+        let mut paper = PaperBackplane::open_in_memory().unwrap();
+        paper
+            .deposit(stockwise_types::Money::new(dec!(100000), usd))
+            .unwrap();
+        let buy = OrderIntent::Submit {
+            client_order_id: "old".into(),
+            instrument: aapl.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(10)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Gtc,
+        };
+        let then = state.now_ns - 21 * 86_400_000_000_000;
+        let (price, free) = (Price::try_new(dec!(100)).unwrap(), CostModel::none());
+        let none = std::collections::BTreeMap::new();
+        paper
+            .submit_for_next_price(&buy, price, usd, &free, &LIMITS, &none, then)
+            .unwrap();
+        let tick = stockwise_engine::fill::price_quote(aapl, price, then);
+        paper.on_market(&tick, &LIMITS, &none, then).unwrap();
+        (state, paper)
+    }
+
+    /// Today's result with everything at `price`, and whether every start is known.
+    fn today(
+        paper: &PaperBackplane,
+        price: rust_decimal::Decimal,
+    ) -> (rust_decimal::Decimal, bool) {
+        let price = Price::try_new(price).unwrap();
+        let usd = stockwise_types::Currency::USD;
+        let (today, unsure) = paper.ledger().today_pnl(usd, |_| Some(price)).unwrap();
+        (today, unsure.is_empty())
+    }
+
+    #[test]
+    fn a_stale_price_is_not_a_price_of_today() {
+        for stale in [true, false] {
+            let (mut state, mut paper) = old_holding();
+            state.groups[0].rows[0].stale = stale;
+            state.groups[0].rows[0].last = Some(Price::try_new(dec!(150)).unwrap());
+            market(&mut state, &mut paper, "NVDA", Side::Buy);
+            assert_eq!(
+                paper.recent_fills(9).unwrap().len(),
+                2,
+                "{}",
+                state.status_line
+            );
+            // From the cost of 100, or from the 150 seen today. NVDA was bought at 70 and slippage.
+            let expected = if stale { dec!(0) } else { dec!(-500) };
+            assert_eq!((today(&paper, dec!(100)).0 - dec!(300)).trunc(), expected);
+        }
+    }
+
+    #[test]
+    fn the_desk_passes_on_where_the_day_began() {
+        let start = Some(stockwise_engine::StartPrice {
+            price: Price::try_new(dec!(71)).unwrap(),
+            day: now_ns().div_euclid(86_400_000_000_000),
+        });
+        for by_order in [true, false] {
+            let (mut state, mut paper) = old_holding();
+            state.groups[0].rows[0].start = start;
+            if by_order {
+                market(&mut state, &mut paper, "NVDA", Side::Buy);
+            } else {
+                let tick = Tick {
+                    instrument: "NVDA".parse().unwrap(),
+                    ts_ns: state.now_ns,
+                    last: Price::try_new(dec!(70)).unwrap(),
+                    size: Qty::ZERO,
+                    bid: None,
+                    ask: None,
+                    session: stockwise_types::SessionState::Regular,
+                };
+                show_tick(&mut state, &mut paper, &LIMITS, tick);
+            }
+            let (result, known) = today(&paper, dec!(70));
+            assert!(known);
+            assert!(result <= dec!(-10) && result > dec!(-20), "{result}");
+        }
+    }
+
+    #[test]
+    fn a_price_after_hours_goes_without_a_date() {
+        let (mut state, _) = old_holding();
+        state.groups[0].rows[0].session = stockwise_types::SessionState::PostMarket;
+        let dates = state.quote_dates();
+        let ts = |symbol: &str| dates[&symbol.parse::<InstrumentId>().unwrap()].ts_ns;
+        assert_eq!((ts("AAPL"), ts("NVDA")), (None, Some(state.now_ns)));
+    }
 }
