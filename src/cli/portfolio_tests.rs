@@ -187,3 +187,21 @@ fn the_example_for_a_missing_lot_is_valid() {
     let example = &NO_LOTS[NO_LOTS.find("[[lots]]").unwrap()..];
     assert_eq!(config(example).lots.len(), 1);
 }
+
+#[test]
+fn a_holding_carries_the_time_the_market_made_its_price() {
+    let (positions, mut rows) = holdings();
+    rows[0].ts_ns = Some((NOW - 900) * NS_PER_SEC);
+    rows[1].last = None;
+    let report = report(&positions, &rows, Currency::USD, NOW);
+    let [apple, reliance] = report.holdings.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(apple.price_ts_ns, Some((NOW - 900) * NS_PER_SEC));
+    assert_eq!(
+        apple.as_of,
+        Some(NOW),
+        "fetched just now, made 15 minutes ago"
+    );
+    assert_eq!(reliance.price_ts_ns, None);
+}

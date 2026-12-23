@@ -1,0 +1,338 @@
+use super::*;
+
+/// Tuesday 22 December 2026, 21:30 in India: the NSE is closed, New York is open.
+pub(crate) const NOW: i64 = 1_797_955_200;
+const NSE_CLOSE: i64 = NOW - 6 * 3_600;
+
+const LOTS: &str = r#"currency = "INR"
+[[lots]]
+symbol = "RELIANCE.NS"
+qty = "100"
+unit_cost = "1200"
+[[lots]]
+symbol = "TCS.NS"
+qty = "20"
+unit_cost = "3900"
+[[lots]]
+symbol = "NVDA"
+qty = "10"
+unit_cost = "120"
+[[lots]]
+symbol = "AAPL"
+qty = "15"
+unit_cost = "210"
+"#;
+
+pub(crate) fn config() -> WorkspaceConfig {
+    WorkspaceConfig::load_from_str(LOTS).unwrap()
+}
+
+fn row(symbol: &str, last: Decimal, prev: Decimal, made: i64) -> Row {
+    let id: InstrumentId = symbol.parse().unwrap();
+    Row {
+        id: id.to_string(),
+        symbol: id.symbol().into(),
+        venue: "yahoo".into(),
+        last: Some(last),
+        prev: Some(prev),
+        ts_ns: Some(made * NS_PER_SEC),
+        fetched_at: NOW - 2,
+        ..Row::default()
+    }
+}
+
+/// Real prices of that evening.
+pub(crate) fn rows() -> Vec<Row> {
+    vec![
+        row("RELIANCE.NS", dec!(1235), dec!(1235.5), NSE_CLOSE),
+        row("TCS.NS", dec!(2533), dec!(2513.7), NSE_CLOSE),
+        row("NVDA", dec!(135.315), dec!(141.44), NOW - 2),
+        row("AAPL", dec!(342.19), dec!(342.01), NOW - 2),
+        row("USDINR=X", dec!(92.78), dec!(92.70), NOW - 3_600),
+        row("^NSEI", dec!(25465.2), dec!(25727.6), NSE_CLOSE),
+        row("^GSPC", dec!(7307.58), dec!(7349.47), NOW - 2),
+    ]
+}
+
+pub(crate) fn see(cfg: &WorkspaceConfig, rows: &[Row]) -> View {
+    view(&Sources {
+        cfg,
+        config_error: None,
+        rows,
+        loading: false,
+        now: NOW,
+    })
+}
+
+fn facts_of(view: &View) -> Vec<&str> {
+    view.attention.iter().map(|i| i.fact.as_str()).collect()
+}
+
+#[test]
+fn an_ordinary_evening() {
+    let v = see(&config(), &rows());
+    assert_eq!(v.state, State::Ready);
+    assert_eq!(
+        v.changes.headline,
+        "Down ₹5,096 today. NVDA took off ₹5,683; everything else added ₹587."
+    );
+    assert_eq!(
+        facts_of(&v),
+        [
+            "AAPL is 61% of your holdings.",
+            "TCS.NS is 35% below what you paid.",
+            "NVDA is down 4.33%.",
+        ]
+    );
+    assert_eq!(v.attention[2].compare, "The S&P 500 is down 0.57%.");
+    assert_eq!(v.attention[1].age, "6h old");
+    let moving: Vec<_> = v.markets.iter().map(|m| (m.name, m.moving)).collect();
+    assert_eq!(moving, [("NSE", false), ("New York", true)]);
+    assert!(
+        v.next[0].copy.contains("--alert \"NVDA < 129\""),
+        "{:?}",
+        v.next
+    );
+}
+
+#[test]
+fn every_price_the_page_needs_is_asked_for_once() {
+    let ids: Vec<String> = wanted(&config())
+        .iter()
+        .map(|id| id.symbol().to_string())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "RELIANCE.NS",
+            "TCS.NS",
+            "NVDA",
+            "AAPL",
+            "USDINR=X",
+            "^NSEI",
+            "^GSPC"
+        ]
+    );
+}
+
+#[test]
+fn the_first_run_shows_the_markets_and_three_ways_to_start() {
+    let v = see(&WorkspaceConfig::default(), &rows()[5..]);
+    assert_eq!(v.state, State::FirstRun);
+    assert_eq!(
+        v.changes.headline,
+        "The Nifty 50 is down 1.02%. The S&P 500 is down 0.57%."
+    );
+    assert_eq!(v.next.len(), 3);
+    assert!(v.attention.is_empty());
+    // The lines to paste are valid settings.
+    assert_eq!(
+        WorkspaceConfig::load_from_str(&v.next[0].copy)
+            .unwrap()
+            .lots
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn loading_names_the_holdings_before_any_price() {
+    let v = view(&Sources {
+        cfg: &config(),
+        config_error: None,
+        rows: &[],
+        loading: true,
+        now: NOW,
+    });
+    assert_eq!(v.state, State::Loading);
+    assert_eq!(v.changes.headline, "Getting prices for your 4 holdings.");
+    assert_eq!(v.changes.groups[0].bars.len(), 4);
+    assert!(v.attention.is_empty(), "{:?}", v.attention);
+}
+
+#[test]
+fn offline_keeps_the_last_numbers_and_says_when() {
+    let mut rows = rows();
+    for row in &mut rows {
+        row.stale = true;
+    }
+    let cfg = config();
+    let v = view(&Sources {
+        cfg: &cfg,
+        config_error: None,
+        rows: &rows,
+        loading: false,
+        now: NOW + 3 * 3_600,
+    });
+    assert_eq!(v.state, State::Offline);
+    assert!(
+        v.changes.headline.starts_with("Down ₹5,096 at "),
+        "{}",
+        v.changes.headline
+    );
+    assert!(!v.changes.headline.contains("today"));
+    assert_eq!(facts_of(&v)[0], "StockWise cannot reach its price source.");
+    assert_eq!(v.attention[0].compare, "Prices are 3h old.");
+}
+
+#[test]
+fn offline_without_any_saved_price_says_so() {
+    let v = see(&config(), &[]);
+    assert_eq!(v.state, State::Offline);
+    assert_eq!(
+        v.changes.headline,
+        "No prices: the price source does not answer."
+    );
+}
+
+#[test]
+fn a_price_that_stopped_is_left_out_and_named() {
+    let mut rows = rows();
+    rows[2].stale = true;
+    rows[2].fetched_at = NOW - 26 * 60;
+    let v = see(&config(), &rows);
+    assert_eq!(v.state, State::Ready);
+    assert!(
+        v.changes.detail.contains("without NVDA"),
+        "{}",
+        v.changes.detail
+    );
+    assert_eq!(facts_of(&v)[0], "NVDA has had no new price for 26m.");
+
+    // One failed request is not worth a word.
+    rows[2].fetched_at = NOW - 60;
+    let v = see(&config(), &rows);
+    assert!(
+        !v.changes.detail.contains("without"),
+        "{}",
+        v.changes.detail
+    );
+}
+
+#[test]
+fn a_symbol_that_was_not_found_is_named() {
+    let mut rows = rows();
+    rows[1] = Row {
+        id: rows[1].id.clone(),
+        not_found: true,
+        ..Row::default()
+    };
+    let v = see(&config(), &rows);
+    assert_eq!(facts_of(&v)[0], "TCS.NS was not found.");
+    assert!(v.changes.detail.contains("without TCS.NS"));
+}
+
+#[test]
+fn an_old_exchange_rate_splits_the_currencies() {
+    let mut rows = rows();
+    rows[4].ts_ns = Some((NOW - 4 * 86_400) * NS_PER_SEC);
+    let v = see(&config(), &rows);
+    assert_eq!(v.changes.groups.len(), 2);
+    assert!(
+        v.changes
+            .headline
+            .starts_with("US shares are down $58.55 today.")
+    );
+    assert_eq!(
+        facts_of(&v)[0],
+        "There is no current exchange rate for USD."
+    );
+    assert_eq!(v.attention[0].compare, "The last one is 4d old.");
+}
+
+#[test]
+fn the_age_of_a_price_is_counted_from_the_market() {
+    let mut rows = rows();
+    rows[2].ts_ns = Some((NOW - 900) * NS_PER_SEC);
+    let v = see(&config(), &rows);
+    let nvda = v.attention.iter().find(|i| i.fact.starts_with("NVDA"));
+    assert_eq!(nvda.unwrap().age, "15m old");
+}
+
+#[test]
+fn an_indian_morning_does_not_call_last_nights_prices_today() {
+    let morning = NOW + 12 * 3_600;
+    let mut rows = rows();
+    for row in &mut rows {
+        row.fetched_at = morning;
+        if row.id.ends_with(".NS") || row.id.ends_with("^NSEI") {
+            row.ts_ns = Some(morning * NS_PER_SEC);
+        }
+    }
+    let cfg = config();
+    let v = view(&Sources {
+        cfg: &cfg,
+        config_error: None,
+        rows: &rows,
+        loading: false,
+        now: morning,
+    });
+    // 09:30 on Wednesday in India is still Tuesday evening in New York, after its close.
+    assert!(
+        v.changes.headline.contains("today"),
+        "{}",
+        v.changes.headline
+    );
+
+    let later = NOW + 40 * 3_600;
+    for row in &mut rows {
+        row.fetched_at = later;
+    }
+    let v = view(&Sources {
+        cfg: &cfg,
+        config_error: None,
+        rows: &rows,
+        loading: false,
+        now: later,
+    });
+    assert!(
+        !v.changes.headline.contains("today"),
+        "{}",
+        v.changes.headline
+    );
+}
+
+#[test]
+fn a_weekend_names_the_last_trading_day() {
+    // From Tuesday to Saturday, with Tuesday's prices.
+    let saturday = NOW + 4 * 86_400;
+    let mut rows = rows();
+    for row in &mut rows {
+        row.fetched_at = saturday;
+    }
+    rows[4].ts_ns = Some((saturday - 3_600) * NS_PER_SEC);
+    let v = view(&Sources {
+        cfg: &config(),
+        config_error: None,
+        rows: &rows,
+        loading: false,
+        now: saturday,
+    });
+    assert!(
+        v.changes.headline.starts_with("Down ₹5,096 on Tuesday."),
+        "{}",
+        v.changes.headline
+    );
+    assert!(v.markets.iter().all(|m| !m.moving));
+}
+
+#[test]
+fn unreadable_settings_are_the_first_thing_to_fix() {
+    let v = view(&Sources {
+        cfg: &config(),
+        config_error: Some("line 3: expected a string".into()),
+        rows: &rows(),
+        loading: false,
+        now: NOW,
+    });
+    assert_eq!(facts_of(&v)[0], "stockwise.toml cannot be read.");
+    assert_eq!(v.attention[0].detail, "line 3: expected a string");
+    assert!(v.changes.headline.starts_with("Down ₹5,096 today."));
+}
+
+#[test]
+fn a_command_to_copy_is_quoted_when_a_shell_could_misread_it() {
+    assert_eq!(word("RELIANCE.NS"), "RELIANCE.NS");
+    assert_eq!(word("^NSEI"), "'^NSEI'");
+    assert_eq!(word("USDINR=X"), "'USDINR=X'");
+}

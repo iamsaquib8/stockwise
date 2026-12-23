@@ -1,0 +1,185 @@
+//! Serves the page to this computer only.
+//!
+//! The holdings files are private to their owner, so the page is too: the address carries a key,
+//! other websites are refused, and nothing here can change anything.
+
+use super::{App, page};
+use crate::cli::error::bail_invalid;
+use anyhow::{Context, Result};
+use axum::Router;
+use axum::extract::Request;
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use std::io::ErrorKind;
+use std::path::Path;
+use std::sync::Arc;
+use stockwise_types::private_fs;
+use tokio::net::TcpListener;
+
+const CSS: &str = include_str!("app.css");
+const JS: &str = include_str!("app.js");
+const POLICY: &str = "default-src 'none'; style-src 'self'; script-src 'self'; \
+     connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; \
+     frame-ancestors 'none'";
+const KEY_BYTES: usize = 32;
+
+/// The key kept in `path`, made on first use so that bookmarks keep working.
+pub(super) fn load_key(path: &Path) -> Result<String> {
+    if let Ok(key) = std::fs::read_to_string(path)
+        && key.len() == KEY_BYTES * 2
+        && key.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        private_fs::tighten(path);
+        return Ok(key);
+    }
+    let mut bytes = [0_u8; KEY_BYTES];
+    getrandom::fill(&mut bytes)
+        .map_err(|err| anyhow::anyhow!("no random numbers from the system: {err}"))?;
+    let key: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    private_fs::write(path, key.as_bytes())
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(key)
+}
+
+pub(super) async fn listen(port: u16) -> Result<TcpListener> {
+    match TcpListener::bind(("127.0.0.1", port)).await {
+        Ok(listener) => Ok(listener),
+        Err(err) if err.kind() == ErrorKind::AddrInUse => {
+            bail_invalid!(
+                "port {port} is in use, perhaps by another dashboard; choose one with `--port`"
+            )
+        }
+        Err(err) => Err(err).with_context(|| format!("failed to listen on 127.0.0.1:{port}")),
+    }
+}
+
+/// Opens the page through a private file, because other users can see the arguments of programs.
+pub(super) fn open_browser(door: &Path, url: &str) -> Result<()> {
+    let html = format!(
+        "<!DOCTYPE html><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\">\
+         <meta http-equiv=\"refresh\" content=\"0;url={url}\"><title>StockWise</title>"
+    );
+    private_fs::write(door, html.as_bytes())?;
+    let mut command = browser_command(door);
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    command.spawn()?;
+    Ok(())
+}
+
+fn browser_command(door: &Path) -> std::process::Command {
+    let mut command;
+    if cfg!(target_os = "macos") {
+        command = std::process::Command::new("open");
+    } else if cfg!(windows) {
+        command = std::process::Command::new("explorer");
+    } else {
+        command = std::process::Command::new("xdg-open");
+    }
+    command.arg(door);
+    command
+}
+
+pub(super) async fn serve(
+    listener: TcpListener,
+    app: Arc<App>,
+    key: String,
+    port: u16,
+) -> Result<()> {
+    axum::serve(listener, router(app, key, port))
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+        .context("the dashboard server stopped with an error")
+}
+
+pub(super) fn router(app: Arc<App>, key: String, port: u16) -> Router {
+    Router::new().fallback(move |request: Request| {
+        let (app, key) = (Arc::clone(&app), key.clone());
+        let head = request.into_parts().0;
+        async move { protect(answer(&app, &key, port, &head).await) }
+    })
+}
+
+async fn answer(app: &App, key: &str, port: u16, request: &Parts) -> Response {
+    if request.method != Method::GET {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let headers = &request.headers;
+    if !names_this_computer(headers, port) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(rest) = after_key(request.uri.path(), key) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !from_the_page_itself(headers) && !(rest == "/" && opens_a_tab(headers)) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let typed =
+        |kind: &'static str, body: String| ([(header::CONTENT_TYPE, kind)], body).into_response();
+    match rest {
+        "/" => typed("text/html; charset=utf-8", page::page(&app.at_once().await)),
+        "/content" => typed(
+            "text/html; charset=utf-8",
+            page::content(&app.current().await),
+        ),
+        "/app.css" => typed("text/css; charset=utf-8", CSS.into()),
+        "/app.js" => typed("text/javascript; charset=utf-8", JS.into()),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// A website can point its own name at 127.0.0.1, but the browser still sends that name.
+fn names_this_computer(headers: &HeaderMap, port: u16) -> bool {
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    host.is_some_and(|h| h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}"))
+}
+
+/// What follows `/k/<key>`. Every byte is compared, so the time taken says nothing about the key.
+fn after_key<'a>(path: &'a str, key: &str) -> Option<&'a str> {
+    let path = path.strip_prefix("/k/")?;
+    let (given, rest) = path.split_at_checked(key.len())?;
+    let differs = given
+        .bytes()
+        .zip(key.bytes())
+        .fold(0, |d, (a, b)| d | (a ^ b));
+    (differs == 0).then_some(rest)
+}
+
+fn sent(headers: &HeaderMap, name: &str) -> Option<String> {
+    Some(headers.get(name)?.to_str().ok()?.to_ascii_lowercase())
+}
+
+/// Browsers say where a request comes from. Tools such as `curl` do not, and need the key anyway.
+fn from_the_page_itself(headers: &HeaderMap) -> bool {
+    sent(headers, "sec-fetch-site").is_none_or(|site| site == "same-origin" || site == "none")
+}
+
+fn opens_a_tab(headers: &HeaderMap) -> bool {
+    sent(headers, "sec-fetch-mode").as_deref() == Some("navigate")
+        && sent(headers, "sec-fetch-dest").as_deref() == Some("document")
+}
+
+fn protect(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    for (name, value) in [
+        ("content-security-policy", POLICY),
+        ("cache-control", "no-store"),
+        ("referrer-policy", "no-referrer"),
+        ("x-content-type-options", "nosniff"),
+        ("cross-origin-resource-policy", "same-origin"),
+        ("cross-origin-opener-policy", "same-origin"),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    response
+}
+
+#[cfg(test)]
+pub(super) fn command_line(door: &Path) -> String {
+    format!("{:?}", browser_command(door))
+}

@@ -1,0 +1,929 @@
+//! Plain sentences about someone's holdings, each with its number.
+//!
+//! Facts in, sentences out: no files, no network and no clock, so that every screen says the same.
+//! "Why" is which holding moved the total. Nothing here guesses at causes or gives advice.
+
+use rust_decimal::{Decimal, RoundingStrategy};
+use rust_decimal_macros::dec;
+use serde::Serialize;
+use std::cmp::Reverse;
+use stockwise_types::{Currency, fmt_age};
+
+const NS_PER_SEC: i64 = 1_000_000_000;
+
+/// The day a price was made, by the date at its own exchange.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum Day {
+    Today,
+    /// As it reads in a sentence, such as `on Friday`.
+    Earlier(String),
+}
+
+/// Why a holding cannot be counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Unpriced {
+    NotFound,
+    NoPrice,
+    /// The price source has not answered for this long.
+    Silent {
+        secs: i64,
+    },
+    UnknownCurrency,
+}
+
+impl Unpriced {
+    fn text(self) -> String {
+        match self {
+            Self::NotFound => "not found".into(),
+            Self::NoPrice => "no price yet".into(),
+            Self::Silent { secs } => format!("no answer for {}", age(secs)),
+            Self::UnknownCurrency => "currency not known".into(),
+        }
+    }
+}
+
+/// How the market index of a holding moved, in percent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IndexMove {
+    pub name: String,
+    pub pct: Decimal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PriceFact {
+    pub last: Decimal,
+    /// Previous close, or the price 24 hours ago when `over_24h`.
+    pub prev: Option<Decimal>,
+    /// Since the market made the price.
+    pub age_secs: i64,
+    pub day: Day,
+    pub over_24h: bool,
+}
+
+/// One holding, in its own currency.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HoldingFact {
+    pub symbol: String,
+    pub currency: Option<Currency>,
+    pub qty: Decimal,
+    /// Average price paid.
+    pub cost: Decimal,
+    pub price: Result<PriceFact, Unpriced>,
+    pub index: Option<IndexMove>,
+}
+
+/// A current exchange rate: one `from` is worth `rate` in the base currency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Rate {
+    pub from: Currency,
+    pub rate: Decimal,
+    pub age_secs: i64,
+}
+
+/// What changed, and which holdings did it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Changes {
+    pub headline: String,
+    pub detail: String,
+    /// One group in the base currency, or one for each currency when a rate is missing.
+    pub groups: Vec<Group>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Group {
+    pub title: String,
+    pub currency: Currency,
+    pub bars: Vec<Bar>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Bar {
+    pub symbol: String,
+    /// Signed and exact, in the group's currency; `None` when it is not in the total.
+    pub amount: Option<Decimal>,
+    pub why: String,
+}
+
+/// A holding with a price, in its own currency.
+struct Counted<'a> {
+    fact: &'a HoldingFact,
+    price: &'a PriceFact,
+    currency: Currency,
+    value: Decimal,
+    change: Option<Decimal>,
+}
+
+/// What changed in `holdings`. Currencies are added only when `rates` has every rate needed.
+#[must_use]
+pub fn changes(holdings: &[HoldingFact], base: Currency, rates: &[Rate]) -> Changes {
+    let mut counted = Vec::new();
+    let mut left_out = Vec::new();
+    for fact in holdings {
+        match count(fact) {
+            Ok(c) => counted.push(c),
+            Err(why) => left_out.push((fact, why)),
+        }
+    }
+    let mut currencies: Vec<Currency> = counted.iter().map(|c| c.currency).collect();
+    currencies.sort_unstable();
+    currencies.dedup();
+    let rate = |from: Currency| {
+        if from == base {
+            return Some(Decimal::ONE);
+        }
+        rates.iter().find(|r| r.from == from).map(|r| r.rate)
+    };
+    let together = currencies.iter().all(|c| rate(*c).is_some());
+
+    let mut groups = Vec::new();
+    if together {
+        groups.push(group(&counted, base, rate));
+    } else {
+        // The base currency last: what is foreign is what the missing rate is about.
+        currencies.sort_by_key(|c| *c == base);
+        for currency in currencies {
+            let own = counted.iter().filter(|c| c.currency == currency);
+            groups.push(group(own, currency, |_| Some(Decimal::ONE)));
+        }
+    }
+    let days: Vec<String> = groups.iter().map(|g| g.day.clone()).collect();
+    let same_day = days.windows(2).all(|d| d[0] == d[1]);
+
+    let headline = if counted.is_empty() {
+        "No prices yet.".into()
+    } else if together {
+        groups[0].headline()
+    } else {
+        let sentences = groups.iter().enumerate().map(|(i, g)| {
+            let day = if i == 0 || !same_day {
+                g.day.as_str()
+            } else {
+                ""
+            };
+            g.sentence(day)
+        });
+        sentences.collect::<Vec<_>>().join(" ")
+    };
+    let detail = detail(&groups, together, base, rates, &counted, &left_out);
+
+    let shown_day = |g: &Sum| {
+        if together {
+            format!("What moved the total {}", g.day)
+        } else {
+            format!("{}, in {}", market(g.currency), g.currency.code())
+        }
+    };
+    let mut groups: Vec<Group> = groups
+        .iter()
+        .map(|g| Group {
+            title: shown_day(g),
+            currency: g.currency,
+            bars: g.bars.clone(),
+        })
+        .collect();
+    let missing = left_out.iter().map(|(fact, why)| Bar {
+        symbol: fact.symbol.clone(),
+        amount: None,
+        why: format!(
+            "{} are left out of every total: {}.",
+            units(fact.qty, false),
+            why
+        ),
+    });
+    match groups.last_mut() {
+        Some(last) => last.bars.extend(missing),
+        None => groups.push(Group {
+            title: "Your holdings".into(),
+            currency: base,
+            bars: missing.collect(),
+        }),
+    }
+    Changes {
+        headline,
+        detail,
+        groups,
+    }
+}
+
+fn count(fact: &HoldingFact) -> Result<Counted<'_>, String> {
+    let price = fact.price.as_ref().map_err(|why| why.text())?;
+    let currency = fact
+        .currency
+        .ok_or_else(|| Unpriced::UnknownCurrency.text())?;
+    let value = price
+        .last
+        .checked_mul(fact.qty)
+        .ok_or_else(|| "number too large".to_string())?;
+    let change = price
+        .prev
+        .and_then(|prev| price.last.checked_sub(prev)?.checked_mul(fact.qty));
+    Ok(Counted {
+        fact,
+        price,
+        currency,
+        value,
+        change,
+    })
+}
+
+/// Holdings added up in one currency.
+struct Sum {
+    currency: Currency,
+    day: String,
+    value: Decimal,
+    change: Decimal,
+    /// Value at the previous close of the holdings in `change`.
+    before: Decimal,
+    bars: Vec<Bar>,
+}
+
+fn group<'a>(
+    counted: impl IntoIterator<Item = &'a Counted<'a>>,
+    currency: Currency,
+    rate: impl Fn(Currency) -> Option<Decimal>,
+) -> Sum {
+    let mut sum = Sum {
+        currency,
+        day: String::new(),
+        value: Decimal::ZERO,
+        change: Decimal::ZERO,
+        before: Decimal::ZERO,
+        bars: Vec::new(),
+    };
+    let mut days: Vec<&Day> = Vec::new();
+    for c in counted {
+        let rate = rate(c.currency).unwrap_or(Decimal::ONE);
+        let value = c.value * rate;
+        sum.value += value;
+        let amount = c.change.map(|change| change * rate);
+        if let Some(amount) = amount {
+            sum.change += amount;
+            sum.before += value - amount;
+            days.push(&c.price.day);
+        }
+        sum.bars.push(Bar {
+            symbol: c.fact.symbol.clone(),
+            amount,
+            why: why(c, amount.filter(|_| c.currency != currency), currency, rate),
+        });
+    }
+    sum.day = match days.first() {
+        Some(first) if days.iter().any(|d| d != first) => "in the latest sessions".into(),
+        Some(Day::Earlier(day)) => day.clone(),
+        _ => "today".into(),
+    };
+    sum.bars.sort_by_key(|b| {
+        (
+            b.amount.is_none(),
+            Reverse(b.amount.unwrap_or_default().abs()),
+        )
+    });
+    sum
+}
+
+impl Sum {
+    fn headline(&self) -> String {
+        let total = shown(self.change, self.currency);
+        if total.is_zero() {
+            return format!("No change {}.", self.day);
+        }
+        let mut same_way = self.bars.iter().filter_map(|b| Some((b, b.amount?)));
+        let lead = same_way.find(|(_, a)| a.is_sign_negative() == total.is_sign_negative());
+        let word = if total.is_sign_negative() {
+            "Down"
+        } else {
+            "Up"
+        };
+        let start = format!("{word} {} {}", money(total, self.currency), self.day);
+        let Some((bar, amount)) = lead else {
+            return start + ".";
+        };
+        // From the rounded figures, so that the sentence adds up as it is read.
+        let amount = shown(amount, self.currency);
+        let rest = total - amount;
+        if rest.is_zero() {
+            return format!("{start}, all from {}.", bar.symbol);
+        }
+        let did = |a: Decimal| {
+            let verb = if a.is_sign_negative() {
+                "took off"
+            } else {
+                "added"
+            };
+            format!("{verb} {}", money(a, self.currency))
+        };
+        format!(
+            "{start}. {} {}; everything else {}.",
+            bar.symbol,
+            did(amount),
+            did(rest)
+        )
+    }
+
+    /// `US shares are down $58.55 today.`, when currencies cannot be added.
+    fn sentence(&self, day: &str) -> String {
+        let total = shown(self.change, self.currency);
+        let now = self.day == "today";
+        let verb = match (total.is_zero(), total.is_sign_negative(), now) {
+            (true, _, true) => "have not changed".to_string(),
+            (true, _, false) => "did not change".to_string(),
+            (_, down, _) => {
+                let word = match (down, now) {
+                    (true, true) => "are down",
+                    (false, true) => "are up",
+                    (true, false) => "fell",
+                    (false, false) => "rose",
+                };
+                format!("{word} {}", money(total, self.currency))
+            }
+        };
+        let day = if day.is_empty() {
+            String::new()
+        } else {
+            format!(" {day}")
+        };
+        format!("{} {verb}{day}.", market(self.currency))
+    }
+}
+
+fn detail(
+    groups: &[Sum],
+    together: bool,
+    base: Currency,
+    rates: &[Rate],
+    counted: &[Counted<'_>],
+    left_out: &[(&HoldingFact, String)],
+) -> String {
+    let mut out = Vec::new();
+    let names: Vec<&str> = left_out.iter().map(|(f, _)| f.symbol.as_str()).collect();
+    let without = if names.is_empty() {
+        String::new()
+    } else {
+        format!(" without {}", names.join(" and "))
+    };
+    if counted.is_empty() {
+        return without
+            .strip_prefix(" without ")
+            .map_or_else(String::new, |names| format!("Left out: {names}."));
+    }
+    if together {
+        let sum = &groups[0];
+        let pct = percent(sum.change, sum.before).map(|p| format!("{}, to ", signed_pct(p)));
+        out.push(format!(
+            "{}{}{without}.",
+            pct.unwrap_or_default(),
+            money(sum.value, base)
+        ));
+        for rate in rates.iter().filter(|r| r.from != base) {
+            let own = counted.iter().filter(|c| c.currency == rate.from);
+            let value: Decimal = own.map(|c| c.value).sum();
+            if !value.is_zero() {
+                out.push(format!(
+                    "{} of it is in {}, counted at {} (rate {} old).",
+                    money(value, rate.from),
+                    in_market(rate.from),
+                    rate_text(rate.from, base, rate.rate),
+                    age(rate.age_secs)
+                ));
+            }
+        }
+    } else {
+        let values: Vec<String> = groups.iter().map(|g| money(g.value, g.currency)).collect();
+        out.push(format!(
+            "{}{without}. Not added up, because there is no current exchange rate.",
+            values.join(" and ")
+        ));
+    }
+    let no_change: Vec<&str> = counted
+        .iter()
+        .filter(|c| c.change.is_none())
+        .map(|c| c.fact.symbol.as_str())
+        .collect();
+    if !no_change.is_empty() {
+        out.push(format!(
+            "The change leaves out {}, which has no previous close.",
+            no_change.join(" and ")
+        ));
+    }
+    out.join(" ")
+}
+
+fn why(c: &Counted<'_>, converted: Option<Decimal>, base: Currency, rate: Decimal) -> String {
+    let units = units(c.fact.qty, c.price.over_24h);
+    let Some((prev, change)) = c.price.prev.zip(c.change) else {
+        return format!(
+            "{units} at {}. There is no previous close to compare with.",
+            price(c.price.last, c.currency)
+        );
+    };
+    let each = c.price.last - prev;
+    let mut out = format!(
+        "{units} × {} = {}",
+        signed(each, &price(each, c.currency)),
+        signed(change, &price(change, c.currency))
+    );
+    if let Some(converted) = converted {
+        out += &format!(
+            ", or {} at {}",
+            signed(converted, &money(converted, base)),
+            rate_text(c.currency, base, rate)
+        );
+    }
+    out.push('.');
+    if let Some(pct) = percent(each, prev) {
+        let since = if c.price.over_24h {
+            "over 24 hours"
+        } else {
+            "since the previous close"
+        };
+        out += &format!(" {} {since}", signed_pct(pct));
+        match &c.price.day {
+            Day::Earlier(day) => out += &format!(", {day}."),
+            Day::Today => out.push('.'),
+        }
+    }
+    out
+}
+
+/// Share of a limit from which it is worth a mention, in percent.
+const NEAR_LIMIT_PCT: Decimal = dec!(80);
+/// Share of all holdings from which one is worth a mention, in percent.
+const CONCENTRATED_PCT: Decimal = dec!(40);
+/// Move in a day, either way, in percent.
+const MOVED_PCT: Decimal = dec!(3);
+/// How far below its cost a holding is, in percent.
+const BELOW_COST_PCT: Decimal = dec!(20);
+
+/// How urgent an [`Insight`] is, most urgent first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub enum Kind {
+    /// A number is missing or old until something is put right.
+    Fix,
+    /// The paper account is near one of its limits.
+    Limit,
+    /// Worth knowing.
+    Look,
+}
+
+/// One thing that needs attention.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Insight {
+    pub kind: Kind,
+    pub fact: String,
+    /// What to compare the fact with; can be empty.
+    pub compare: String,
+    /// How old the number is; empty when it has no age.
+    pub age: String,
+    pub detail: String,
+}
+
+/// Something wrong that no single holding explains.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum Trouble {
+    Config {
+        message: String,
+    },
+    Offline {
+        since_secs: i64,
+    },
+    NoRate {
+        currency: Currency,
+        age_secs: Option<i64>,
+    },
+}
+
+/// The paper account in the currency that is closest to a limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PaperFact {
+    pub currency: Currency,
+    /// Positive for a loss; `None` while a position has no price.
+    pub lost_today: Option<Decimal>,
+    pub loss_limit: Decimal,
+    /// Symbol and share of the account, in percent.
+    pub largest: Option<(String, Decimal)>,
+    pub weight_limit: Decimal,
+    pub stopped: bool,
+}
+
+/// What needs attention, most urgent first and then by the money involved.
+#[must_use]
+pub fn attention(
+    holdings: &[HoldingFact],
+    base: Currency,
+    rates: &[Rate],
+    troubles: &[Trouble],
+    paper: Option<&PaperFact>,
+) -> Vec<Insight> {
+    let offline = troubles
+        .iter()
+        .any(|t| matches!(t, Trouble::Offline { .. }));
+    // Without a rate the size is unknown, which sorts last but still shows.
+    let in_base = |amount: Decimal, currency: Option<Currency>| {
+        let rate = match currency {
+            Some(c) if c == base => Some(Decimal::ONE),
+            Some(c) => rates.iter().find(|r| r.from == c).map(|r| r.rate),
+            None => None,
+        };
+        rate.and_then(|r| amount.checked_mul(r)).map(|a| a.abs())
+    };
+    let mut found: Vec<(Option<Decimal>, Insight)> = Vec::new();
+    // Ahead of any single holding.
+    found.extend(troubles.iter().map(|t| (Some(Decimal::MAX), trouble(t))));
+    for fact in holdings {
+        let paid = fact.cost.checked_mul(fact.qty);
+        let paid = paid.and_then(|paid| in_base(paid, fact.currency));
+        match &fact.price {
+            Err(Unpriced::Silent { .. } | Unpriced::NoPrice) if offline => {}
+            Err(why) => found.push((paid, unpriced(fact, *why))),
+            Ok(price) => {
+                let gain = |from: Decimal| price.last.checked_sub(from)?.checked_mul(fact.qty);
+                if let Some(insight) = moved(fact, price) {
+                    let change = price.prev.and_then(gain);
+                    found.push((change.and_then(|c| in_base(c, fact.currency)), insight));
+                }
+                if let Some(insight) = below_cost(fact, price) {
+                    found.push((
+                        gain(fact.cost).and_then(|g| in_base(g, fact.currency)),
+                        insight,
+                    ));
+                }
+            }
+        }
+    }
+    found.extend(concentrated(holdings, &in_base));
+    found.extend(paper.into_iter().flat_map(limits).map(|i| (None, i)));
+    found.sort_by_key(|(size, insight)| (insight.kind, Reverse(*size)));
+    found.into_iter().map(|(_, insight)| insight).collect()
+}
+
+fn trouble(trouble: &Trouble) -> Insight {
+    let (fact, compare, age, detail) = match trouble {
+        Trouble::Config { message } => (
+            "stockwise.toml cannot be read.".into(),
+            "This shows the last version that could.".into(),
+            String::new(),
+            message.clone(),
+        ),
+        Trouble::Offline { since_secs } => (
+            "StockWise cannot reach its price source.".into(),
+            format!("Prices are {} old.", age(*since_secs)),
+            old(*since_secs),
+            "Your holdings, paper account and last test are files on this computer, so they still work."
+                .into(),
+        ),
+        Trouble::NoRate { currency, age_secs } => (
+            format!("There is no current exchange rate for {}.", currency.code()),
+            age_secs.map_or_else(String::new, |s| format!("The last one is {} old.", age(s))),
+            age_secs.map_or_else(String::new, old),
+            "A rate older than 3 days is not used to add two currencies. Each keeps its own total."
+                .into(),
+        ),
+    };
+    Insight {
+        kind: Kind::Fix,
+        fact,
+        compare,
+        age,
+        detail,
+    }
+}
+
+fn unpriced(fact: &HoldingFact, why: Unpriced) -> Insight {
+    let symbol = &fact.symbol;
+    let (text, detail) = match why {
+        Unpriced::NotFound => (
+            format!("{symbol} was not found."),
+            "Check the ticker in stockwise.toml. Indian shares end in .NS or .BO.",
+        ),
+        Unpriced::NoPrice => (
+            format!("{symbol} has no price yet."),
+            "The price source knows this symbol but gave no price.",
+        ),
+        Unpriced::Silent { secs } => (
+            format!("{symbol} has had no new price for {}.", age(secs)),
+            "Other symbols still answer, so the problem is with this one at the price source.",
+        ),
+        Unpriced::UnknownCurrency => (
+            format!("The currency of {symbol} is not known."),
+            "Its price cannot be added to a total without one.",
+        ),
+    };
+    Insight {
+        kind: Kind::Fix,
+        fact: text,
+        compare: format!("{} are left out of the total.", units(fact.qty, false)),
+        age: match why {
+            Unpriced::Silent { secs } => old(secs),
+            _ => String::new(),
+        },
+        detail: detail.into(),
+    }
+}
+
+/// `NVDA is down 4.33%.`, or `NVDA fell 4.33% on Friday.`
+#[must_use]
+pub fn movement(name: &str, pct: Decimal, day: &Day) -> String {
+    let pct = round(pct, 2);
+    let size = format!("{:.2}%", pct.abs());
+    match (day, pct.is_zero(), pct.is_sign_negative()) {
+        (Day::Today, true, _) => format!("{name} has not changed."),
+        (Day::Earlier(day), true, _) => format!("{name} did not change {day}."),
+        (Day::Today, _, true) => format!("{name} is down {size}."),
+        (Day::Today, _, false) => format!("{name} is up {size}."),
+        (Day::Earlier(day), _, true) => format!("{name} fell {size} {day}."),
+        (Day::Earlier(day), _, false) => format!("{name} rose {size} {day}."),
+    }
+}
+
+fn moved(fact: &HoldingFact, price_fact: &PriceFact) -> Option<Insight> {
+    let prev = price_fact.prev?;
+    let pct = percent(price_fact.last.checked_sub(prev)?, prev)?;
+    if pct.abs() < MOVED_PCT {
+        return None;
+    }
+    let say = |name: &str, pct: Decimal| movement(name, pct, &price_fact.day);
+    let currency = fact.currency?;
+    let since = if price_fact.over_24h {
+        "24 hours ago"
+    } else {
+        "at the previous close"
+    };
+    Some(Insight {
+        kind: Kind::Look,
+        fact: say(&fact.symbol, pct),
+        compare: fact
+            .index
+            .as_ref()
+            .map_or_else(String::new, |i| say(&format!("The {}", i.name), i.pct)),
+        age: old(price_fact.age_secs),
+        detail: format!(
+            "{} against {} {since}. StockWise compares prices. It reads no news, so it cannot say what caused the move.",
+            price(price_fact.last, currency),
+            price(prev, currency)
+        ),
+    })
+}
+
+fn below_cost(fact: &HoldingFact, price_fact: &PriceFact) -> Option<Insight> {
+    if fact.qty <= Decimal::ZERO {
+        return None;
+    }
+    let currency = fact.currency?;
+    let fall = fact.cost.checked_sub(price_fact.last)?;
+    let pct = percent(fall, fact.cost)?;
+    if pct < BELOW_COST_PCT {
+        return None;
+    }
+    Some(Insight {
+        kind: Kind::Look,
+        fact: format!("{} is {}% below what you paid.", fact.symbol, round(pct, 0)),
+        compare: format!(
+            "{} against {}.",
+            price(price_fact.last, currency),
+            price(fact.cost, currency)
+        ),
+        age: old(price_fact.age_secs),
+        detail: format!(
+            "A loss of {} on {} since you got them, before charges.",
+            money(fall.checked_mul(fact.qty)?, currency),
+            units(fact.qty, price_fact.over_24h)
+        ),
+    })
+}
+
+/// The largest holding, when it is a large part of everything that could be added up.
+fn concentrated(
+    holdings: &[HoldingFact],
+    in_base: &impl Fn(Decimal, Option<Currency>) -> Option<Decimal>,
+) -> Option<(Option<Decimal>, Insight)> {
+    let mut values = Vec::new();
+    for fact in holdings {
+        let Ok(price) = &fact.price else { continue };
+        if fact.qty <= Decimal::ZERO {
+            return None;
+        }
+        let value = price.last.checked_mul(fact.qty)?;
+        values.push((in_base(value, fact.currency)?, fact, price.age_secs));
+    }
+    values.sort_by_key(|(value, ..)| Reverse(*value));
+    let total: Decimal = values.iter().map(|(value, ..)| *value).sum();
+    let [(value, fact, age_secs), (next, runner_up, _), ..] = values.as_slice() else {
+        return None;
+    };
+    let share = |value: Decimal| percent(value, total);
+    if share(*value)? < CONCENTRATED_PCT {
+        return None;
+    }
+    let all: Vec<String> = values
+        .iter()
+        .filter_map(|(v, f, _)| Some(format!("{} {:.1}%", f.symbol, round(share(*v)?, 1))))
+        .collect();
+    let insight = Insight {
+        kind: Kind::Look,
+        fact: format!(
+            "{} is {}% of your holdings.",
+            fact.symbol,
+            round(share(*value)?, 0)
+        ),
+        compare: format!(
+            "The next largest, {}, is {}%.",
+            runner_up.symbol,
+            round(share(*next)?, 0)
+        ),
+        age: old(*age_secs),
+        detail: format!(
+            "{}. The limits in [risk] are for paper orders, not for these holdings.",
+            all.join(", ")
+        ),
+    };
+    Some((Some(*value), insight))
+}
+
+fn limits(paper: &PaperFact) -> Vec<Insight> {
+    let near = |amount: Decimal, limit: Decimal| {
+        percent(amount, limit).is_some_and(|pct| pct >= NEAR_LIMIT_PCT)
+    };
+    let limit = |fact: String, compare: String, detail: &str| Insight {
+        kind: Kind::Limit,
+        fact,
+        compare,
+        age: String::new(),
+        detail: detail.into(),
+    };
+    let mut out = Vec::new();
+    if paper.stopped {
+        out.push(limit(
+            "The stop switch for paper orders is on.".into(),
+            "Orders that add risk are refused.".into(),
+            "Orders that only reduce a position still work.",
+        ));
+    }
+    let lost = paper.lost_today.unwrap_or_default();
+    if near(lost, paper.loss_limit) {
+        let allowed = money(paper.loss_limit, paper.currency);
+        out.push(limit(
+            format!(
+                "The paper account has lost {} today.",
+                money(lost, paper.currency)
+            ),
+            if lost >= paper.loss_limit {
+                format!("The limit is {allowed}, so orders that add risk are refused.")
+            } else {
+                format!("Orders that add risk stop at {allowed}.")
+            },
+            "Orders that only reduce a position still work. The count starts again at 00:00 UTC.",
+        ));
+    }
+    if let Some((symbol, pct)) = &paper.largest
+        && near(*pct, paper.weight_limit)
+    {
+        out.push(limit(
+            format!("{symbol} is {:.1}% of the paper account.", round(*pct, 1)),
+            format!("The limit is {}%.", paper.weight_limit.normalize()),
+            "An order that takes a position over the limit is refused.",
+        ));
+    }
+    out
+}
+
+fn old(secs: i64) -> String {
+    format!("{} old", age(secs))
+}
+
+fn units(qty: Decimal, coin: bool) -> String {
+    let qty = group_digits(&qty.normalize().to_string(), false);
+    match (coin, qty.as_str()) {
+        (true, _) => format!("{qty} units"),
+        (false, "1") => "1 share".into(),
+        (false, _) => format!("{qty} shares"),
+    }
+}
+
+/// The start of a sentence about everything held in `currency`.
+fn market(currency: Currency) -> String {
+    match currency.code() {
+        "USD" => "US shares".into(),
+        "INR" => "Indian shares".into(),
+        code => format!("Holdings in {code}"),
+    }
+}
+
+fn in_market(currency: Currency) -> String {
+    match currency.code() {
+        "USD" => "US shares".into(),
+        "INR" => "Indian shares".into(),
+        code => code.to_string(),
+    }
+}
+
+/// `₹92.78 to the dollar`, whichever way round it is needed.
+fn rate_text(from: Currency, base: Currency, rate: Decimal) -> String {
+    let (one, other, rate) = match Decimal::ONE.checked_div(rate) {
+        Some(inverse) if rate < Decimal::ONE => (base, from, inverse),
+        _ => (from, base, rate),
+    };
+    let rate = price(rate, other);
+    match one.code() {
+        "USD" => format!("{rate} to the dollar"),
+        "INR" => format!("{rate} to the rupee"),
+        code => format!("{rate} per {code}"),
+    }
+}
+
+fn percent(change: Decimal, before: Decimal) -> Option<Decimal> {
+    if before <= Decimal::ZERO {
+        return None;
+    }
+    change
+        .checked_mul(Decimal::ONE_HUNDRED)?
+        .checked_div(before)
+}
+
+fn signed_pct(pct: Decimal) -> String {
+    let pct = round(pct, 2);
+    signed(pct, &format!("{:.2}%", pct.abs()))
+}
+
+/// `text`, which has no sign, with the sign of `amount`. Zero gets none.
+fn signed(amount: Decimal, text: &str) -> String {
+    let zero = text.chars().all(|c| !c.is_ascii_digit() || c == '0');
+    match (zero, amount.is_sign_negative()) {
+        (true, _) => text.to_string(),
+        (_, true) => format!("−{text}"),
+        (_, false) => format!("+{text}"),
+    }
+}
+
+fn age(secs: i64) -> String {
+    fmt_age(secs.saturating_mul(NS_PER_SEC))
+}
+
+fn round(amount: Decimal, digits: u32) -> Decimal {
+    amount.round_dp_with_strategy(digits, RoundingStrategy::MidpointAwayFromZero)
+}
+
+/// Decimals that [`money`] shows: none for rupees and for thousands of anything else.
+fn digits(amount: Decimal, currency: Currency) -> u32 {
+    let whole = if currency == Currency::INR {
+        Decimal::ONE
+    } else {
+        Decimal::ONE_THOUSAND
+    };
+    if amount.abs() >= whole || amount.is_zero() {
+        0
+    } else {
+        2
+    }
+}
+
+fn shown(amount: Decimal, currency: Currency) -> Decimal {
+    round(amount, digits(amount, currency))
+}
+
+/// An amount without its sign, rounded to be read: `₹7,75,931`, `$6,486`, `$61.25`.
+#[must_use]
+pub fn money(amount: Decimal, currency: Currency) -> String {
+    write(amount, currency, digits(amount, currency))
+}
+
+/// A price without its sign, with cents: `₹1,235.00`.
+fn price(amount: Decimal, currency: Currency) -> String {
+    write(amount, currency, 2)
+}
+
+fn write(amount: Decimal, currency: Currency, digits: u32) -> String {
+    let number = format!("{:.*}", digits as usize, round(amount, digits).abs());
+    let number = group_digits(&number, currency == Currency::INR);
+    match currency.code() {
+        "INR" => format!("₹{number}"),
+        "USD" => format!("${number}"),
+        "EUR" => format!("€{number}"),
+        "GBP" => format!("£{number}"),
+        code => format!("{code} {number}"),
+    }
+}
+
+/// Commas after each three digits, or the Indian way: three, then twos.
+fn group_digits(number: &str, indian: bool) -> String {
+    let (whole, fraction) = number
+        .find('.')
+        .map_or((number, ""), |dot| number.split_at(dot));
+    let mut out = String::new();
+    for (i, c) in whole.chars().enumerate() {
+        let left = whole.len() - i;
+        let comma = if indian && left > 3 {
+            (left - 3).is_multiple_of(2)
+        } else {
+            left.is_multiple_of(3)
+        };
+        if comma && out.ends_with(|c: char| c.is_ascii_digit()) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out + fraction
+}
+
+#[cfg(test)]
+#[path = "insights_tests.rs"]
+mod tests;

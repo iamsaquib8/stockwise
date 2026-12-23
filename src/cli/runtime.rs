@@ -1,5 +1,5 @@
 //! End-to-end runtime handlers wiring `stockwise-vault`, `stockwise-venues`, and
-//! `stockwise-engine` into the 9-command StockWise CLI.
+//! `stockwise-engine` into the StockWise CLI.
 
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;

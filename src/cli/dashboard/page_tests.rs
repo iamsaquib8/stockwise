@@ -1,0 +1,125 @@
+use super::*;
+use crate::cli::config::WorkspaceConfig;
+use crate::cli::dashboard::facts::tests::{config, rows, see};
+
+fn ordinary() -> View {
+    see(&config(), &rows())
+}
+
+#[test]
+fn the_answer_comes_first() {
+    let html = page(&ordinary());
+    let at = |text: &str| html.find(text).unwrap_or_else(|| panic!("{text} missing"));
+    assert!(at("Down ₹5,096 today.") < at("What needs my attention?"));
+    assert!(at("What needs my attention?") < at("What can I do next?"));
+    assert_eq!(html.matches("<h1>").count(), 1);
+    assert_eq!(html.matches("data-id=\"bar ").count(), 4);
+}
+
+#[test]
+fn every_change_has_a_sign_and_an_arrow() {
+    let html = content(&ordinary());
+    assert!(html.contains("<i class=\"down\">▼</i> −₹5,683"), "{html}");
+    assert!(html.contains("<i class=\"up\">▲</i> +₹386"), "{html}");
+}
+
+#[test]
+fn bars_share_one_zero_line() {
+    let html = content(&ordinary());
+    let zeros: Vec<&str> = html
+        .split("class=\"zero\" x=\"")
+        .skip(1)
+        .map(|rest| rest.split('"').next().unwrap())
+        .collect();
+    assert_eq!(zeros.len(), 4);
+    assert!(zeros.iter().all(|z| *z == zeros[0]), "{zeros:?}");
+    assert!(!html.contains("NaN") && !html.contains("inf\""));
+}
+
+#[test]
+fn text_from_outside_is_escaped() {
+    let mut view = ordinary();
+    let evil = "<img src=x onerror=alert(1)>\"'&";
+    view.changes.headline = evil.into();
+    view.changes.detail = evil.into();
+    view.changes.groups[0].title = evil.into();
+    view.changes.groups[0].bars[0].symbol = evil.into();
+    view.changes.groups[0].bars[0].why = evil.into();
+    view.attention[0].fact = evil.into();
+    view.attention[0].compare = evil.into();
+    view.attention[0].age = evil.into();
+    view.attention[0].detail = evil.into();
+    view.next[0].title = evil.into();
+    view.next[0].copy = evil.into();
+    let html = page(&view);
+    assert!(!html.contains("<img"), "{html}");
+    assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;&quot;&#39;&amp;"));
+}
+
+#[test]
+fn the_page_names_no_outside_address_and_needs_no_inline_code() {
+    let html = page(&ordinary());
+    for text in ["http:", "https:", "//", " style=", " onclick", "<style"] {
+        assert!(!html.contains(text), "{text}");
+    }
+    assert_eq!(html.matches("<script").count(), 1);
+    let assets = concat!(include_str!("app.css"), include_str!("app.js"));
+    assert!(!assets.contains("http") && !assets.contains("@import"));
+}
+
+#[test]
+fn the_page_says_what_it_is_not() {
+    let html = page(&ordinary());
+    for text in [
+        "cannot place orders",
+        "as typed in stockwise.toml",
+        "not financial advice",
+        "Reload the page for new prices",
+    ] {
+        assert!(html.contains(text), "{text}");
+    }
+}
+
+#[test]
+fn a_calm_day_says_that_nothing_is_needed() {
+    let mut view = ordinary();
+    view.attention.clear();
+    assert!(content(&view).contains("Nothing needs you right now."));
+}
+
+#[test]
+fn three_lines_show_and_the_rest_are_one_step_away() {
+    let mut view = ordinary();
+    let again = view.attention.clone();
+    view.attention.extend(again);
+    let html = content(&view);
+    let more = html.find("and 3 more").unwrap();
+    assert_eq!(html[..more].matches("class=\"kind").count(), 3);
+    assert_eq!(html.matches("class=\"kind").count(), 6);
+}
+
+#[test]
+fn the_first_run_has_no_empty_sections() {
+    let html = content(&see(&WorkspaceConfig::default(), &rows()[5..]));
+    assert!(html.contains("Three ways to start"));
+    assert!(!html.contains("What needs my attention?"));
+    assert!(!html.contains("<ul></ul>") && !html.contains("<h2></h2>"));
+}
+
+#[test]
+fn tags_are_balanced_in_every_state() {
+    for view in [
+        ordinary(),
+        see(&config(), &[]),
+        see(&WorkspaceConfig::default(), &[]),
+    ] {
+        let html = page(&view);
+        for tag in [
+            "div", "section", "ul", "li", "details", "summary", "svg", "p", "h2", "span",
+        ] {
+            let open = html.matches(&format!("<{tag}>")).count()
+                + html.matches(&format!("<{tag} ")).count();
+            assert_eq!(open, html.matches(&format!("</{tag}>")).count(), "{tag}");
+        }
+    }
+}

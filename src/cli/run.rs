@@ -5,6 +5,7 @@
 
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_rejected;
+use crate::cli::exchange_time::time_zone;
 use crate::cli::runtime::{VenueRouterAdapter, default_backtest_symbols_or_fallback, parse_ids};
 use crate::cli::{OutputFormat, history, orders, paper};
 use anyhow::{Context, Result, bail};
@@ -21,7 +22,7 @@ use stockwise_engine::{
 };
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, Price, Qty,
-    RiskLimits, Side, Tick, exchange_suffix,
+    RiskLimits, Side, Tick,
 };
 use stockwise_vault::{SegmentKind, Vault, series_key};
 use stockwise_venues::{
@@ -179,23 +180,6 @@ struct Session {
     open_ns: i64,
     len_ns: i64,
     weekends: bool,
-}
-
-/// Where the clocks change. Everywhere else the UTC time of the open stays the same.
-fn time_zone(id: &InstrumentId) -> TzRule {
-    let suffix = exchange_suffix(id.venue()).or_else(|| Some(id.symbol().rsplit_once('.')?.1));
-    match suffix {
-        _ if id.is_us_listing() => TzRule::UsEastern,
-        Some("TO" | "V") => TzRule::UsEastern,
-        Some(
-            "L" | "DE" | "F" | "PA" | "AS" | "BR" | "MI" | "MC" | "SW" | "ST" | "CO" | "HE" | "OL"
-            | "VI",
-        ) => TzRule::Eu(0),
-        Some("AX") => TzRule::AuEastern,
-        // New Zealand opens at 22:00 or 21:00 UTC the day before.
-        Some("NZ") => TzRule::FixedMinutes(720),
-        _ => TzRule::UTC,
-    }
 }
 
 impl Session {
