@@ -890,3 +890,38 @@ fn a_waiting_exit_from_format_3_never_goes_short() {
     price(&mut paper, &tick("AAPL", soon(), dec!(89)));
     assert_eq!(held(&paper), dec!(7));
 }
+
+#[test]
+fn a_day_order_lasts_for_a_session_that_runs_through_midnight_utc() {
+    const HOUR_NS: i64 = DAY_NS / 24;
+    // January 14, 2026: Sydney trades from 23:00 to 05:00 UTC, Auckland from 21:00 to 03:45.
+    for (symbol, opens_at) in [("BHP.AX", 23), ("ASX:BHP", 23), ("AIR.NZ", 21)] {
+        let open = 20_467 * DAY_NS + opens_at * HOUR_NS;
+        for (hours_later, fills) in [(4, true), (24, false)] {
+            let mut paper = PaperBackplane::open_in_memory().unwrap();
+            funded(&mut paper);
+            let buy = order(symbol, "day", Buy, dec!(10), limit(dec!(40)), Day);
+            let (free, marks) = (CostModel::none(), BTreeMap::new());
+            paper
+                .submit_for_next_price(
+                    &buy,
+                    px(dec!(42)),
+                    Currency::USD,
+                    &free,
+                    &risk(),
+                    &marks,
+                    open,
+                )
+                .unwrap();
+            assert_eq!(price(&mut paper, &tick(symbol, open, dec!(42))), []);
+            // The other markets go on with the new UTC day meanwhile.
+            let midnight = 20_468 * DAY_NS;
+            assert_eq!(price(&mut paper, &tick("AAPL", midnight, dec!(1))), []);
+            let later = open + hours_later * HOUR_NS;
+            let events = price(&mut paper, &tick(symbol, later, dec!(39)));
+            let filled = matches!(events[..], [ExecutionEvent::Filled(_)]);
+            assert_eq!(filled, fills, "{symbol} {hours_later}: {events:?}");
+            assert_eq!(events.len(), 1);
+        }
+    }
+}

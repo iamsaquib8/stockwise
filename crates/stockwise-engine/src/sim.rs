@@ -12,7 +12,9 @@ use crate::risk_gate::{
     RiskGate, effective_amend_order_type, expected_price, is_strictly_reducing, only_reduces,
 };
 use crate::session::Broker;
-use crate::today::{BAR_END_SLACK_NS, PriceDate, TradingDay, event_day, order_day, utc_day_index};
+use crate::today::{
+    BAR_END_SLACK_NS, PriceDate, TradingDay, event_day, order_day, session_day, utc_day_index,
+};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
@@ -66,7 +68,7 @@ pub(crate) struct WaitingOrder {
     pub(crate) cost_model: CostModel,
     /// Only a price from this time on may fill it: when it was placed or last amended.
     pub(crate) eligible_ns: i64,
-    /// UTC day of the first price that could have filled it. A `Day` order ends with that day.
+    /// [`session_day`] of the first price that could have filled it. A `Day` order ends with it.
     pub(crate) first_day: Option<i64>,
     /// Whether the order size and position limits were applied when it was accepted. They are not
     /// for an order that only reduces a position, so if it no longer does, its fill is checked. The
@@ -289,8 +291,7 @@ impl SimBroker {
         for s in &mut *shown {
             let day = event_day(&s.event, s.now_ns);
             self.today.start(&mut self.ledger, day);
-            let first_day = utc_day_index(first_price_ts_ns(&s.event));
-            self.expire_day_orders(None, first_day, &mut s.executions);
+            self.expire_day_orders(None, first_price_ts_ns(&s.event), &mut s.executions);
             let [date, _] = self.today.dates(&s.event, s.now_ns);
             let [price, _] = first_and_last(&s.event);
             self.note_price(s.event.instrument(), price, date);
@@ -310,7 +311,8 @@ impl SimBroker {
             };
             let first_ts_ns = first_price_ts_ns(&s.event);
             if first_ts_ns >= order.eligible_ns {
-                order.first_day.get_or_insert(utc_day_index(first_ts_ns));
+                let day = session_day(&order.order.instrument, first_ts_ns);
+                order.first_day.get_or_insert(day);
                 waits[n] = self.meet(order, &mut s.seen, s.now_ns, &mut s.executions);
             }
         }
@@ -326,8 +328,8 @@ impl SimBroker {
         let [_, price] = first_and_last(event);
         self.note_price(event.instrument(), price, date);
         if let MarketEvent::Bar(bar) = event {
-            let next_day = utc_day_index(bar.close_ts_ns.saturating_add(BAR_END_SLACK_NS));
-            self.expire_day_orders(Some(&bar.instrument), next_day, &mut shown.executions);
+            let next_ns = bar.close_ts_ns.saturating_add(BAR_END_SLACK_NS);
+            self.expire_day_orders(Some(&bar.instrument), next_ns, &mut shown.executions);
         }
     }
 
@@ -422,16 +424,17 @@ impl SimBroker {
         Ok(out)
     }
 
-    /// Cancel the `Day` orders whose day is before `today`, for one instrument or for all.
+    /// Cancel the `Day` orders whose day is over at `now_ns`, for one instrument or for all.
     fn expire_day_orders(
         &mut self,
         only: Option<&InstrumentId>,
-        today: i64,
+        now_ns: i64,
         out: &mut Vec<ExecutionEvent>,
     ) {
         self.waiting.retain(|w| {
             let ended = w.order.tif == TimeInForce::Day
-                && w.first_day.is_some_and(|day| day < today)
+                && w.first_day
+                    .is_some_and(|day| day < session_day(&w.order.instrument, now_ns))
                 && only.is_none_or(|instrument| w.order.instrument == *instrument);
             if ended {
                 out.push(ExecutionEvent::Cancelled {
@@ -734,8 +737,9 @@ impl SimBroker {
             Some(mut seen) => {
                 // This quote is a price the order could have had, so its day counts, unless the
                 // quote is left over from an earlier day.
-                let quoted = utc_day_index(first_price_ts_ns(&seen));
-                first_day = (quoted == utc_day_index(now_ns)).then_some(quoted);
+                let quoted = session_day(&order.instrument, first_price_ts_ns(&seen));
+                let today = session_day(&order.instrument, now_ns);
+                first_day = (quoted == today).then_some(quoted);
                 let (order_type, side) = (order.order_type, order.side);
                 let matched = match_now(
                     order_type,

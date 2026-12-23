@@ -8,7 +8,7 @@ use crate::session::Broker;
 use crate::sim::{FillTiming, OpenOrder, OrderTerms, SimBroker, WaitingOrder};
 use crate::today::{
     CLOCK_SKEW_NS, DayStart, PriceDate, QuoteDate, SeenPrice, StartPrice, TradingDay, event_day,
-    order_day, utc_day_index, within_day,
+    order_day, session_day, utc_day_index, within_day,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rust_decimal::Decimal;
@@ -587,6 +587,10 @@ fn row_to_waiting(
         Some(raw) => serde_json::from_str(&raw)?,
         None => CostModel::for_instrument(&instrument),
     };
+    // An older program on the same file never ends its `Day` orders: they count from their placing.
+    let first_day = row
+        .get::<_, Option<i64>>(11)?
+        .or_else(|| incomplete.then(|| session_day(&instrument, placed_ns)));
     let waiting = WaitingOrder {
         order: OpenOrder {
             client_order_id: text(0)?,
@@ -602,10 +606,7 @@ fn row_to_waiting(
         cost_model,
         // The real time, not that of the event being handled: a past price must not fill it.
         eligible_ns: eligible_ns.unwrap_or_else(|| WallClock::new().now_ns()),
-        // An older program on the same file never ends its `Day` orders: they count from their placing.
-        first_day: row
-            .get::<_, Option<i64>>(11)?
-            .or_else(|| incomplete.then(|| utc_day_index(placed_ns))),
+        first_day,
         limits_checked: row.get::<_, Option<bool>>(12)?.unwrap_or(false),
         closes_only: row.get::<_, Option<bool>>(13)?.unwrap_or(false),
     };
