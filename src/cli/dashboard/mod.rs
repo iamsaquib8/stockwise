@@ -1,0 +1,204 @@
+//! `stockwise dashboard`: a private, read-only page about the holdings in `stockwise.toml`.
+
+mod facts;
+mod limits;
+mod page;
+mod server;
+
+use super::config::WorkspaceConfig;
+use super::error::bail_invalid;
+use super::statusbar::{self, Row};
+use super::{OutputFormat, last_test, load_config, paper};
+use anyhow::{Context, Result};
+use facts::{Sources, View, view, wanted};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use stockwise_types::InstrumentId;
+use stockwise_venues::KeylessRouter;
+use tokio::sync::Mutex;
+
+pub(super) const DEFAULT_PORT: u16 = 8788;
+/// Prices younger than this are not asked for again, whoever asks.
+const FRESH_SECS: i64 = 5;
+
+type Fetched = Pin<Box<dyn Future<Output = Result<Vec<Row>>> + Send>>;
+type Fetch = Arc<dyn Fn(Vec<InstrumentId>, i64) -> Fetched + Send + Sync>;
+type Saved = Arc<dyn Fn(&[InstrumentId]) -> Vec<Row> + Send + Sync>;
+
+/// Everything behind the page. It holds the last settings that could be read.
+struct App {
+    config: Option<PathBuf>,
+    fetch: Fetch,
+    saved: Saved,
+    /// Where `backtest` keeps its latest result.
+    last_test: PathBuf,
+    paper: PathBuf,
+    now: fn() -> i64,
+    /// Never held while the network is asked.
+    last: Mutex<Last>,
+    /// Held while the network is asked, so that many tabs ask once.
+    asking: Mutex<()>,
+}
+
+struct Last {
+    cfg: WorkspaceConfig,
+    config_error: Option<String>,
+    ids: Vec<InstrumentId>,
+    rows: Vec<Row>,
+    asked_at: Option<i64>,
+}
+
+impl App {
+    fn new(config: Option<PathBuf>, cfg: WorkspaceConfig) -> Self {
+        Self {
+            config,
+            fetch: Arc::new(|ids, now| {
+                Box::pin(async move {
+                    let router =
+                        || KeylessRouter::new().context("failed to initialize keyless feed router");
+                    let path = statusbar::cache_path(&ids);
+                    Ok(statusbar::load_quietly(router, &ids, &path, now).await?.0)
+                })
+            }),
+            saved: Arc::new(|ids| statusbar::saved(&statusbar::cache_path(ids))),
+            last_test: last_test::path(),
+            paper: paper::db_path(),
+            now: || chrono::Utc::now().timestamp(),
+            last: Mutex::new(Last {
+                cfg,
+                config_error: None,
+                ids: Vec::new(),
+                rows: Vec::new(),
+                asked_at: None,
+            }),
+            asking: Mutex::new(()),
+        }
+    }
+
+    /// From what is known already, so that the first page never waits for the network. Prices are
+    /// asked for behind it: the script fetches them next, and without one a reload shows them.
+    async fn at_once(self: Arc<Self>) -> View {
+        let view = {
+            let mut last = self.last.lock().await;
+            self.reload(&mut last);
+            self.view(&last, last.asked_at.is_none())
+        };
+        tokio::spawn(async move { self.refresh().await });
+        view
+    }
+
+    /// With current prices.
+    async fn current(&self) -> View {
+        self.refresh().await;
+        let last = self.last.lock().await;
+        self.view(&last, false)
+    }
+
+    async fn refresh(&self) {
+        let _asking = self.asking.lock().await;
+        let now = (self.now)();
+        let ids = {
+            let mut last = self.last.lock().await;
+            self.reload(&mut last);
+            let fresh = |t| (0..FRESH_SECS).contains(&(now - t));
+            if last.asked_at.is_some_and(fresh) {
+                return;
+            }
+            last.ids.clone()
+        };
+        let answer = (self.fetch)(ids.clone(), now).await;
+        let mut last = self.last.lock().await;
+        // The settings changed meanwhile: these prices are for the old holdings.
+        if last.ids != ids {
+            return;
+        }
+        match answer {
+            Ok(rows) => last.rows = rows,
+            // Nothing answered: the numbers stay, marked as old.
+            Err(_) => last.rows.iter_mut().for_each(|r| r.stale = true),
+        }
+        last.asked_at = Some(now);
+    }
+
+    /// Read the settings again. Holdings start from the newest price known for them.
+    fn reload(&self, last: &mut Last) {
+        match load_config(self.config.as_deref()) {
+            Ok(cfg) => {
+                last.cfg = cfg;
+                last.config_error = None;
+            }
+            Err(err) => last.config_error = Some(format!("{err:#}")),
+        }
+        let ids = wanted(&last.cfg, limits::wanted(&self.paper));
+        if ids != last.ids {
+            let mut known = std::mem::take(&mut last.rows);
+            known.extend((self.saved)(&ids));
+            last.rows = ids
+                .iter()
+                .filter_map(|id| {
+                    let id = id.to_string();
+                    let own = known.iter().filter(|r| r.id == id && r.last.is_some());
+                    own.max_by_key(|r| r.fetched_at).cloned()
+                })
+                .collect();
+            last.ids = ids;
+            last.asked_at = None;
+        }
+    }
+
+    fn view(&self, last: &Last, loading: bool) -> View {
+        view(&Sources {
+            cfg: &last.cfg,
+            config_error: last.config_error.clone(),
+            rows: &last.rows,
+            test: last_test::read(&self.last_test),
+            paper: limits::account(&self.paper, &last.cfg, &last.rows, (self.now)()),
+            loading,
+            now: (self.now)(),
+        })
+    }
+}
+
+pub(super) async fn run(
+    config: Option<&Path>,
+    cfg: WorkspaceConfig,
+    port: u16,
+    open: bool,
+    format: OutputFormat,
+) -> Result<()> {
+    let app = App::new(config.map(Path::to_path_buf), cfg);
+    match format {
+        OutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(&app.current().await)?);
+            return Ok(());
+        }
+        OutputFormat::Csv => bail_invalid!("`dashboard` has no CSV output; use `--json`"),
+        OutputFormat::Human => {}
+    }
+    let listener = server::listen(port).await?;
+    // `--port 0` lets the system choose.
+    let port = listener.local_addr()?.port();
+    let key = server::new_key()?;
+    let url = format!("http://127.0.0.1:{port}/k/{key}/");
+    println!("Dashboard: {url}");
+    println!("It only reads, and only this computer can open it. Press Ctrl+C to stop.");
+    let door = paper::db_path().with_file_name(format!("dashboard-open-{port}.html"));
+    if open {
+        match server::open_browser(&door, &url) {
+            Ok(()) if cfg!(target_os = "linux") => {
+                println!("If the browser shows an error, open the address above.");
+            }
+            Ok(()) => {}
+            Err(err) => {
+                eprintln!("warning: could not open the browser ({err:#}). Open the address above.");
+            }
+        }
+    }
+    let served = server::serve(listener, Arc::new(app), key, port).await;
+    let _ = std::fs::remove_file(&door);
+    served
+}
+
+#[cfg(test)]
+mod tests;

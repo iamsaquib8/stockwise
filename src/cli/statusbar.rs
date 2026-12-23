@@ -54,6 +54,9 @@ pub struct Row {
     /// Unix seconds of the fetch that produced the quote.
     pub fetched_at: i64,
     pub stale: bool,
+    /// The venue has no such instrument.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_found: bool,
 }
 
 impl Row {
@@ -120,7 +123,12 @@ fn is_fresh(cache: &Cache, now: i64) -> bool {
 
 /// Fetch every symbol at once. Failed symbols keep their cached quote, marked
 /// stale. Errors only when there is no quote at all to show.
-async fn refresh<F>(feed: Arc<F>, ids: &[InstrumentId], path: &Path, now: i64) -> Result<Vec<Row>>
+async fn refresh<F>(
+    feed: Arc<F>,
+    ids: &[InstrumentId],
+    path: &Path,
+    now: i64,
+) -> Result<(Vec<Row>, Vec<String>)>
 where
     F: MarketFeed + 'static,
 {
@@ -160,19 +168,23 @@ where
                 prev: prev.map(|p| p.as_decimal()),
                 fetched_at: now,
                 stale: false,
+                not_found: false,
             },
             Err(err) => {
+                let not_found = matches!(err, VenueError::NotFound(_));
                 errors.push(format!("{id}: {err}"));
                 first_error.get_or_insert(err);
                 match old.iter().find(|r| r.id == key && r.last.is_some()) {
                     Some(row) => Row {
                         stale: true,
+                        not_found,
                         ..row.clone()
                     },
                     None => Row {
                         id: key,
                         symbol: id.symbol().to_string(),
                         venue: route_venue(id).to_string(),
+                        not_found,
                         ..Row::default()
                     },
                 }
@@ -184,9 +196,6 @@ where
     {
         return Err(err).with_context(|| format!("all quotes failed: {}", errors.join("; ")));
     }
-    for error in &errors {
-        eprintln!("warning: {error}");
-    }
     write_cache(
         path,
         &Cache {
@@ -194,10 +203,11 @@ where
             rows: rows.clone(),
         },
     );
-    Ok(rows)
+    Ok((rows, errors))
 }
 
 /// The cached rows while they are fresh, without building a feed; else a [`refresh`].
+/// Symbols that failed are named on stderr.
 pub(super) async fn load<F>(
     feed: impl FnOnce() -> Result<F>,
     ids: &[InstrumentId],
@@ -207,10 +217,32 @@ pub(super) async fn load<F>(
 where
     F: MarketFeed + 'static,
 {
+    let (rows, errors) = load_quietly(feed, ids, path, now).await?;
+    for error in &errors {
+        eprintln!("warning: {error}");
+    }
+    Ok(rows)
+}
+
+/// [`load`] for a caller that shows failures itself.
+pub(super) async fn load_quietly<F>(
+    feed: impl FnOnce() -> Result<F>,
+    ids: &[InstrumentId],
+    path: &Path,
+    now: i64,
+) -> Result<(Vec<Row>, Vec<String>)>
+where
+    F: MarketFeed + 'static,
+{
     match read_cache(path).filter(|c| is_fresh(c, now)) {
-        Some(cache) => Ok(cache.rows),
+        Some(cache) => Ok((cache.rows, Vec::new())),
         None => refresh(Arc::new(feed()?), ids, path, now).await,
     }
+}
+
+/// The last saved rows, however old.
+pub(super) fn saved(path: &Path) -> Vec<Row> {
+    read_cache(path).unwrap_or_default().rows
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -747,7 +779,10 @@ mod tests {
         }
 
         async fn fetch_quote(&self, instrument: &InstrumentId) -> Result<Tick, VenueError> {
-            // `BAD` always fails; everything fails while `down`.
+            // `BAD` always fails; everything fails while `down`; `GONE` does not exist.
+            if instrument.symbol() == "GONE" && !self.down.load(Ordering::SeqCst) {
+                return Err(VenueError::NotFound("GONE".into()));
+            }
             if self.down.load(Ordering::SeqCst) || instrument.symbol() == "BAD" {
                 return Err(VenueError::Disconnected("offline".into()));
             }
@@ -878,11 +913,17 @@ mod tests {
         let path = temp_path("stale");
         let list = ids(&["AAPL", "BAD"]);
 
-        let rows = refresh(Arc::clone(&feed), &list, &path, NOW).await.unwrap();
+        let (rows, errors) = refresh(Arc::clone(&feed), &list, &path, NOW).await.unwrap();
         assert_eq!(show(&rows, None, false), "AAPL 101 | BAD n/a");
+        assert_eq!(errors.len(), 1);
+        assert!(
+            !rows[1].not_found,
+            "a broken connection is not a missing symbol"
+        );
+        assert_eq!(saved(&path), rows);
 
         feed.down.store(true, Ordering::SeqCst);
-        let rows = refresh(Arc::clone(&feed), &list, &path, NOW + 60)
+        let (rows, _) = refresh(Arc::clone(&feed), &list, &path, NOW + 60)
             .await
             .unwrap();
         assert_eq!(
@@ -898,6 +939,18 @@ mod tests {
         assert_eq!(cache.rows, rows);
         assert_eq!(cache.rows[0].last, Some(dec!(101)));
         assert_eq!(cache.rows[0].fetched_at, NOW);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn a_symbol_that_does_not_exist_is_remembered_as_such() {
+        let path = temp_path("gone");
+        let feed = || Ok(FakeFeed::default());
+        let (rows, _) = load_quietly(feed, &ids(&["AAPL", "GONE"]), &path, NOW)
+            .await
+            .unwrap();
+        assert!(rows[1].not_found && !rows[0].not_found);
+        assert!(saved(&path)[1].not_found);
         let _ = std::fs::remove_file(&path);
     }
 
