@@ -20,6 +20,8 @@ struct Venue {
     dividends_from: Option<i64>,
     /// Today's session is over; otherwise it is still running.
     session_over: bool,
+    /// A day listed without its close.
+    no_close: Option<i64>,
 }
 
 fn today() -> i64 {
@@ -76,6 +78,14 @@ fn answer(venue: &mut Venue, path: &str) -> (&'static str, String) {
         v.join(",")
     };
     let prices = list(&price);
+    let closes: Vec<String> = days
+        .iter()
+        .map(|&d| match venue.no_close {
+            Some(day) if day == d => "null".to_string(),
+            _ => price(d).to_string(),
+        })
+        .collect();
+    let closes = closes.join(",");
     let start = today() * DAY;
     let now = now_ns() / 1_000_000_000;
     let end = if venue.session_over {
@@ -97,7 +107,7 @@ fn answer(venue: &mut Venue, path: &str) -> (&'static str, String) {
         .collect();
     let events = events.join(",");
     let body = format!(
-        r#"{{"chart":{{"result":[{{"meta":{{"currentTradingPeriod":{{"regular":{{"start":{start},"end":{end}}}}}}},"events":{{"dividends":{{{events}}}}},"timestamp":[{}],"indicators":{{"quote":[{{"open":[{prices}],"high":[{prices}],"low":[{prices}],"close":[{prices}],"volume":[{}]}}]}}}}]}}}}"#,
+        r#"{{"chart":{{"result":[{{"meta":{{"currentTradingPeriod":{{"regular":{{"start":{start},"end":{end}}}}}}},"events":{{"dividends":{{{events}}}}},"timestamp":[{}],"indicators":{{"quote":[{{"open":[{prices}],"high":[{prices}],"low":[{prices}],"close":[{closes}],"volume":[{}]}}]}}}}]}}}}"#,
         list(&stamp),
         list(&|_| 1),
     );
@@ -277,6 +287,31 @@ async fn todays_session_is_saved_once_it_ends_under_its_open_time() {
             .unwrap();
     assert_eq!(bars.len(), 11);
     assert_eq!(bars[10].open_ts_ns, today() * DAY_NS);
+}
+
+#[tokio::test]
+async fn a_day_listed_without_its_close_is_asked_for_again() {
+    let (venue, router) = stub().await;
+    let v = TempVault::new("no-close");
+    let ko: InstrumentId = "KO".parse().unwrap();
+    let weekday = |d: &i64| (d + 3) % 7 < 5;
+    let day = (today() - 6..=today() - 2).rev().find(weekday).unwrap();
+    venue.lock().unwrap().no_close = Some(day);
+    // The next day's close is there both times, this one's is not.
+    for _ in 0..2 {
+        run(&router, &v.1, &ko, 30).await.unwrap();
+        let bars =
+            v.1.read_bars(&ko, SegmentKind::Bars1d, i64::MIN, i64::MAX)
+                .unwrap();
+        assert_eq!(bars.len(), 29);
+        assert!(bars.iter().all(|b| b.open_ts_ns / DAY_NS != day));
+    }
+    venue.lock().unwrap().no_close = None;
+    // Also when the range ends on that day, as with `backtest --to`, though a later day is saved.
+    let to = (day + 1) * DAY_NS - 1;
+    let synced = sync(&router, &v.1, &ko, SegmentKind::Bars1d, days_ago(30), to).await;
+    assert_eq!(synced.unwrap().new_bars, 1);
+    assert_days(&v.1, &ko, 30);
 }
 
 #[tokio::test]
