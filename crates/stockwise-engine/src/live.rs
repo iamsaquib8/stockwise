@@ -4,7 +4,7 @@
 use crate::error::{EngineError, RiskRejectReason};
 use crate::ledger::PortfolioLedger;
 use crate::risk_gate::RiskGate;
-use crate::today::{TradingDay, utc_day_index};
+use crate::today::{PriceDate, TradingDay, utc_day_index};
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 use std::collections::BTreeMap;
@@ -126,8 +126,9 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
     /// route to the live venue, and reconcile the resulting [`ExecutionEvent`] into [`PortfolioLedger`].
     ///
     /// The daily loss limit counts from the start of the UTC day at `now_ns`. The venue does not say
-    /// what a holding was worth then. Unless this backplane saw a price of it in the previous
-    /// session, the holding counts from its cost, and only if that is a loss.
+    /// what a holding was worth then, and the prices given here have no date, so a holding from
+    /// before today counts from its cost, or from an older price if that is worse, and only if that
+    /// is a loss.
     pub async fn submit_order(
         &mut self,
         intent: &OrderIntent,
@@ -145,7 +146,7 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
         let own = reference_price.map(|price| (intent.instrument(), price));
         for (instrument, price) in marks.iter().map(|(i, p)| (i, *p)).chain(own) {
             self.today
-                .see(&mut self.ledger, instrument, price, day, now_ns);
+                .see(&mut self.ledger, instrument, price, PriceDate::unknown(day));
         }
         let working = |instrument: &InstrumentId, only: Option<Side>| {
             let mut sum = Decimal::ZERO;
@@ -1002,7 +1003,7 @@ mod tests {
     }
 
     #[test]
-    fn live_counts_from_the_cost_until_it_has_seen_yesterdays_price() {
+    fn live_counts_from_the_cost_because_its_prices_have_no_date() {
         const DAY: i64 = 86_400 * 1_000_000_000;
         let conf = LiveConfirmation {
             live: true,
@@ -1071,13 +1072,13 @@ mod tests {
         };
         assert_eq!(buy(&mut live, "a", 4, 940), Some((dec!(-600), 1)));
         assert_eq!(buy(&mut live, "b", 4, 970), None);
-        // Now measured from Monday's 970, not from the cost.
-        assert_eq!(buy(&mut live, "c", 5, 930), None);
-        assert_eq!(buy(&mut live, "d", 5, 920), Some((dec!(-500), 0)));
+        // Monday's 970 may not have been its close.
+        assert_eq!(buy(&mut live, "c", 5, 960), None);
+        assert_eq!(buy(&mut live, "d", 5, 920), Some((dec!(-800), 1)));
         // Sold elsewhere: the loss made until then stays, as far as it was seen.
         block_on_simple(live.reconcile_positions()).unwrap();
         assert!(live.ledger().positions.is_empty());
-        assert_eq!(buy(&mut live, "e", 5, 1000), Some((dec!(-500), 0)));
+        assert_eq!(buy(&mut live, "e", 5, 1000), Some((dec!(-800), 0)));
         assert_eq!(buy(&mut live, "f", 6, 1000), None);
         // A price from last week is no start either: the whole loss counts, as it always did.
         live.ledger.set_positions(&[held], |_| None).unwrap();

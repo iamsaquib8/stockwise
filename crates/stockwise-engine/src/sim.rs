@@ -208,10 +208,11 @@ impl SimBroker {
                 (mid, mid)
             }
         };
+        let [first_date, last_date] = self.today.dates(event, now_ns);
         if let Some(price) = first {
             self.last_prices.insert(instrument.clone(), price);
             self.today
-                .see(&mut self.ledger, instrument, price, day, now_ns);
+                .see(&mut self.ledger, instrument, price, first_date);
         }
         let mut seen = event.clone();
         for mut order in std::mem::take(&mut self.waiting) {
@@ -227,7 +228,7 @@ impl SimBroker {
         if let Some(price) = last {
             self.last_prices.insert(instrument.clone(), price);
             self.today
-                .see(&mut self.ledger, instrument, price, day, now_ns);
+                .see(&mut self.ledger, instrument, price, last_date);
         }
         if let MarketEvent::Bar(bar) = event {
             let next_day = utc_day_index(bar.close_ts_ns.saturating_add(BAR_END_SLACK_NS));

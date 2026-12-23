@@ -1,14 +1,17 @@
 //! What each holding was worth when the UTC day began, for the daily loss limit.
 
 use crate::error::EngineError;
+use crate::fill::first_price_ts_ns;
 use crate::ledger::PortfolioLedger;
 use crate::sizing::is_crypto;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use stockwise_types::{Bar, InstrumentId, MarketEvent, Position, Price};
+use stockwise_bus::{Clock, SimulatedClock, TzRule};
+use stockwise_types::{Bar, InstrumentId, MarketEvent, Position, Price, Tick};
 
-const NS_PER_UTC_DAY: i64 = 86_400 * 1_000_000_000;
+const NS_PER_HOUR: i64 = 3_600 * 1_000_000_000;
+const NS_PER_UTC_DAY: i64 = 24 * NS_PER_HOUR;
 
 /// Some feeds end a bar one millisecond before the next one starts, others one nanosecond.
 pub(crate) const BAR_END_SLACK_NS: i64 = 1_000_000;
@@ -18,9 +21,13 @@ pub(crate) const fn utc_day_index(ts_ns: i64) -> i64 {
     ts_ns.div_euclid(NS_PER_UTC_DAY)
 }
 
+pub(crate) const fn day_start_ns(day: i64) -> i64 {
+    day.saturating_mul(NS_PER_UTC_DAY)
+}
+
 /// `ts_ns`, moved into `day` if it lies outside it.
 pub(crate) fn within_day(ts_ns: i64, day: i64) -> i64 {
-    let start = day.saturating_mul(NS_PER_UTC_DAY);
+    let start = day_start_ns(day);
     ts_ns.clamp(start, start.saturating_add(NS_PER_UTC_DAY - 1))
 }
 
@@ -67,6 +74,80 @@ fn previous_session(instrument: &InstrumentId, today: i64) -> i64 {
     }
 }
 
+/// When trading in `instrument` was over before UTC day `today` began, holidays and early closes not
+/// considered. The last price from then until midnight is what `today` began with.
+///
+/// `None` where the hours are not known here. Some of those markets trade through midnight UTC.
+fn last_close(instrument: &InstrumentId, today: i64) -> Option<i64> {
+    if is_crypto(instrument) {
+        // It never closes, so only a bar that ends at midnight will do.
+        return Some(day_start_ns(today).saturating_sub(BAR_END_SLACK_NS));
+    }
+    let day = day_start_ns(previous_session(instrument, today));
+    let after = |ns: i64| Some(day.saturating_add(ns));
+    if instrument.is_indian_market() {
+        after(10 * NS_PER_HOUR)
+    } else if instrument.is_us_listing() {
+        let noon = SimulatedClock::new(day.saturating_add(12 * NS_PER_HOUR)).now_utc();
+        let east_secs = TzRule::UsEastern.offset_at(noon).local_minus_utc();
+        after(16 * NS_PER_HOUR - i64::from(east_secs) * 1_000_000_000)
+    } else {
+        None
+    }
+}
+
+/// What one unit was worth when UTC day `day` began, as told by a venue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartPrice {
+    pub price: Price,
+    /// Days since 1970, UTC.
+    pub day: i64,
+}
+
+impl StartPrice {
+    /// Read it from a quote fetched at `now_ns` and the previous close that came with it.
+    ///
+    /// The previous close is the close before the session the quote is from. If that session is
+    /// today's, the day began at the previous close; if it ended before midnight, at the quote.
+    /// `None` when neither is sure, and always for crypto, whose "previous close" is the price 24
+    /// hours ago.
+    #[must_use]
+    pub fn from_quote(tick: &Tick, prev_close: Option<Price>, now_ns: i64) -> Option<Self> {
+        let instrument = &tick.instrument;
+        if is_crypto(instrument) {
+            return None;
+        }
+        let day = utc_day_index(now_ns);
+        let close = last_close(instrument, day)?;
+        let price = if utc_day_index(tick.ts_ns) == day {
+            prev_close?
+        } else if (close..day_start_ns(day)).contains(&tick.ts_ns) {
+            tick.last
+        } else {
+            return None;
+        };
+        Some(Self { price, day })
+    }
+}
+
+/// When a quote was made, and what its day began at if that is sure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuoteDate {
+    pub ts_ns: i64,
+    pub start: Option<StartPrice>,
+}
+
+impl QuoteDate {
+    /// See [`StartPrice::from_quote`].
+    #[must_use]
+    pub fn of(tick: &Tick, prev_close: Option<Price>, now_ns: i64) -> Self {
+        Self {
+            ts_ns: tick.ts_ns,
+            start: StartPrice::from_quote(tick, prev_close, now_ns),
+        }
+    }
+}
+
 /// One instrument's holding when the day began, and the cash its fills have moved since.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DayStart {
@@ -74,7 +155,7 @@ pub struct DayStart {
     pub(crate) held: Position,
     /// Last price before the day began, if any was seen.
     pub(crate) price: Option<Price>,
-    /// Whether `price` is recent enough to stand for the start of the day.
+    /// Whether `price` is sure to be the last one before the day began.
     pub(crate) known: bool,
     /// First price seen during the day. Only kept when the start is not known.
     pub(crate) first: Option<Price>,
@@ -169,13 +250,42 @@ pub(crate) fn result_today(
     }
 }
 
-/// A price and when it was seen.
+/// A price and when it was made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SeenPrice {
     pub(crate) price: Price,
-    /// UTC day it counts for, see [`event_day`].
+    pub(crate) date: PriceDate,
+}
+
+/// When a price was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PriceDate {
+    /// UTC day it counts for. Not always that of `ts_ns`, see [`bar_day`].
     pub(crate) day: i64,
     pub(crate) ts_ns: i64,
+}
+
+impl PriceDate {
+    pub(crate) const fn at(ts_ns: i64) -> Self {
+        Self {
+            day: utc_day_index(ts_ns),
+            ts_ns,
+        }
+    }
+
+    /// For a price first seen on `day` that may be older. At midnight it cannot be taken for one
+    /// from after that day's close.
+    pub(crate) const fn unknown(day: i64) -> Self {
+        Self {
+            day,
+            ts_ns: day_start_ns(day),
+        }
+    }
+}
+
+/// Whether a price made at `date` is sure to be what `day` began with.
+fn begins(instrument: &InstrumentId, date: PriceDate, day: i64) -> bool {
+    date.day < day && last_close(instrument, day).is_some_and(|close| date.ts_ns >= close)
 }
 
 /// Notices when a new UTC day begins and values the holdings at the last prices before it.
@@ -185,7 +295,7 @@ pub(crate) struct TradingDay {
     pub(crate) day: Option<i64>,
     pub(crate) seen: BTreeMap<InstrumentId, SeenPrice>,
     /// Every price there is has been given, as in a backtest, so the last one is always right.
-    /// Otherwise one from before the previous session may have missed a move.
+    /// Otherwise one from before the last close may have missed a move.
     pub(crate) complete: bool,
 }
 
@@ -193,30 +303,51 @@ impl TradingDay {
     /// Begin `day` if it is later than the current one. Call it before the day's first price.
     pub(crate) fn start(&mut self, ledger: &mut PortfolioLedger, day: i64) {
         if self.day.is_some_and(|current| day > current) {
-            ledger.start_day(|instrument| {
-                let seen = self.seen.get(instrument)?;
-                let known = self.complete || seen.day >= previous_session(instrument, day);
-                Some((seen.price, known))
-            });
+            ledger.start_day(|instrument| self.price_before(instrument, day));
         }
         self.day = self.day.max(Some(day));
     }
 
-    /// Note a market price that counts for `day`.
+    /// The last price from before `day`, and whether it is sure to be what the day began with.
+    fn price_before(&self, instrument: &InstrumentId, day: i64) -> Option<(Price, bool)> {
+        let seen = self.seen.get(instrument)?;
+        let known = self.complete || begins(instrument, seen.date, day);
+        Some((seen.price, known))
+    }
+
+    /// When the first and the last price of `event` were made, by its own time.
+    pub(crate) fn dates(&self, event: &MarketEvent, now_ns: i64) -> [PriceDate; 2] {
+        let day = event_day(event, now_ns);
+        if self.complete {
+            return [PriceDate { day, ts_ns: now_ns }; 2];
+        }
+        match event {
+            MarketEvent::Bar(bar) => [bar.open_ts_ns, bar.close_ts_ns].map(|ts_ns| PriceDate {
+                day,
+                ts_ns: ts_ns.min(now_ns),
+            }),
+            _ => [PriceDate::at(first_price_ts_ns(event).min(now_ns)); 2],
+        }
+    }
+
+    /// Note a market price made at `date`.
     pub(crate) fn see(
         &mut self,
         ledger: &mut PortfolioLedger,
         instrument: &InstrumentId,
         price: Price,
-        day: i64,
-        ts_ns: i64,
+        date: PriceDate,
     ) {
-        if self.day == Some(day) {
-            ledger.see_first_price(instrument, price);
+        match self.day {
+            Some(today) if date.day == today => ledger.see_first_price(instrument, price),
+            Some(today) if !self.complete && begins(instrument, date, today) => {
+                ledger.set_start_price(instrument, price, false);
+            }
+            _ => {}
         }
-        let new = SeenPrice { price, day, ts_ns };
+        let new = SeenPrice { price, date };
         match self.seen.get_mut(instrument) {
-            Some(old) if (old.day, old.ts_ns) > (day, ts_ns) => {}
+            Some(old) if old.date > date => {}
             Some(old) => *old = new,
             None => {
                 self.seen.insert(instrument.clone(), new);

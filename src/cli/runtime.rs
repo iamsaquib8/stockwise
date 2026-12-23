@@ -22,19 +22,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use stockwise_bus::{Clock, EventEnvelope, EventPriority, MonotonicSeq, WallClock};
 use stockwise_engine::{
     CostModel, DEFAULT_ORDER_QTY, EngineError, LiveBackplane, LiveConfirmation, LiveOrderRouter,
-    PaperBackplane, ReplayConfig, StrategyContext, StrategyKind, benchmark::assess,
+    PaperBackplane, QuoteDate, ReplayConfig, StrategyContext, StrategyKind, benchmark::assess,
     check_order_pricing, monte_carlo_bootstrap, resolve_strategy, resolve_strategy_spec, run_cpcv,
     run_replay, run_walk_forward,
 };
 use stockwise_types::{
     Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Position,
-    Price, Qty, Side, TimeInForce,
+    Price, Qty, Side, Tick, TimeInForce,
 };
 use stockwise_vault::{SegmentKind, SegmentMeta, Vault, VerifyResult};
 use stockwise_venues::{
-    ExecutionVenue, KeylessRouter, MarketFeed, OsKeyring, SecretBackend, build_venue_catalog,
-    ensure_bookable, ensure_supported, open_execution_venue, quote_currency_known,
-    venue_account_key,
+    ExecutionVenue, KeylessRouter, MarketFeed, OsKeyring, SecretBackend, VenueError,
+    build_venue_catalog, ensure_bookable, ensure_supported, open_execution_venue,
+    quote_currency_known, venue_account_key,
 };
 
 const DEFAULT_PAPER_CASH: Decimal = dec!(100_000);
@@ -117,11 +117,27 @@ fn default_backtest_symbols_or_fallback(symbols: &[String]) -> Vec<String> {
     }
 }
 
+/// A quote with its date and what its day began at. Costs no more than [`MarketFeed::fetch_quote`].
+async fn fetch_dated_quote(
+    router: &KeylessRouter,
+    id: &InstrumentId,
+) -> Result<(Tick, QuoteDate), VenueError> {
+    let (tick, prev) = if id.is_crypto_pair() {
+        (router.fetch_quote(id).await?, None)
+    } else {
+        router.fetch_quote_with_prev_close(id).await?
+    };
+    let date = QuoteDate::of(&tick, prev, WallClock::new().now_ns());
+    Ok((tick, date))
+}
+
+/// Prices of the holdings in `currency` that `existing` lacks. Their dates are added to `dates`.
 async fn fetch_open_position_marks(
     router: &KeylessRouter,
     paper: &PaperBackplane,
     currency: Currency,
     existing: &BTreeMap<InstrumentId, Price>,
+    dates: &mut BTreeMap<InstrumentId, QuoteDate>,
 ) -> Result<BTreeMap<InstrumentId, Price>> {
     let mut marks = existing.clone();
     for pos in paper.positions()? {
@@ -142,17 +158,16 @@ async fn fetch_open_position_marks(
             marks.insert(pos.instrument, lot.unit_cost);
             continue;
         }
-        let px = router
-            .fetch_quote(&pos.instrument)
+        let (tick, date) = fetch_dated_quote(router, &pos.instrument)
             .await
             .with_context(|| {
                 format!(
                     "failed to fetch live mark price for open position {}",
                     pos.instrument
                 )
-            })?
-            .last;
-        marks.insert(pos.instrument, px);
+            })?;
+        dates.insert(pos.instrument.clone(), date);
+        marks.insert(pos.instrument, tick.last);
     }
     Ok(marks)
 }
@@ -670,11 +685,11 @@ pub async fn run_paper_order(
     // Always use a live market quote as reference_price for paper execution so an unmarketable
     // limit order cannot masquerade as market data and self-fill at its own limit price.
     let router = KeylessRouter::new()?;
-    let ref_price = router
-        .fetch_quote(&id)
+    let (tick, date) = fetch_dated_quote(&router, &id)
         .await
-        .with_context(|| format!("failed to fetch live reference price for {id}"))?
-        .last;
+        .with_context(|| format!("failed to fetch live reference price for {id}"))?;
+    let ref_price = tick.last;
+    let mut dates = BTreeMap::from([(id.clone(), date)]);
 
     let intent = OrderIntent::Submit {
         client_order_id: make_client_order_id("cli"),
@@ -690,9 +705,11 @@ pub async fn run_paper_order(
     paper.ensure_currency_cash(Money::new(DEFAULT_PAPER_CASH, currency))?;
     let mut initial_marks = BTreeMap::new();
     initial_marks.insert(id.clone(), ref_price);
-    let marks = fetch_open_position_marks(&router, &paper, currency, &initial_marks).await?;
+    let marks =
+        fetch_open_position_marks(&router, &paper, currency, &initial_marks, &mut dates).await?;
     let held = held_qty(&id)?;
     paper.set_not_current(carried_at_cost(&marks));
+    paper.set_quote_dates(&dates);
     let event = paper.execute_order_with_marks(
         &intent,
         ref_price,
@@ -901,6 +918,7 @@ pub async fn run_live_or_paper(
     let mut seq = 0u64;
     let mut first_csv_exec = true;
     let mut last_prices = BTreeMap::new();
+    let mut dates = BTreeMap::new();
     let mut failed = BTreeSet::new();
     eprintln!(
         "running strategy `{}` in PAPER mode on {} (Ctrl+C to stop)...",
@@ -909,8 +927,9 @@ pub async fn run_live_or_paper(
     );
     loop {
         for id in &ids {
-            if let Ok(tick) = router.fetch_quote(id).await {
+            if let Ok((tick, date)) = fetch_dated_quote(&router, id).await {
                 last_prices.insert(id.clone(), tick.last);
+                dates.insert(id.clone(), date);
                 failed.remove(id);
                 let ts_ns = tick.ts_ns;
                 let evt = MarketEvent::Tick(tick);
@@ -947,17 +966,23 @@ pub async fn run_live_or_paper(
                         eprintln!("paper cash init error: {e}");
                         continue;
                     }
-                    let marks =
-                        match fetch_open_position_marks(&router, &paper, order_ccy, &last_prices)
-                            .await
-                        {
-                            Ok(m) => m,
-                            Err(e) => {
-                                eprintln!("paper mark fetch error: {e}");
-                                continue;
-                            }
-                        };
+                    let marks = match fetch_open_position_marks(
+                        &router,
+                        &paper,
+                        order_ccy,
+                        &last_prices,
+                        &mut dates,
+                    )
+                    .await
+                    {
+                        Ok(m) => m,
+                        Err(e) => {
+                            eprintln!("paper mark fetch error: {e}");
+                            continue;
+                        }
+                    };
                     paper.set_not_current(&carried_at_cost(&marks) | &failed);
+                    paper.set_quote_dates(&dates);
                     match paper.execute_order_with_marks(
                         &namespaced,
                         ref_px,

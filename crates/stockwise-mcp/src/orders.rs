@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use stockwise_bus::{Clock, WallClock};
-use stockwise_engine::{CostModel, OpenOrder, PaperBackplane};
+use stockwise_engine::{CostModel, OpenOrder, PaperBackplane, QuoteDate};
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
     Position, Price, Qty, Side, Tick, TimeInForce, private_fs,
@@ -70,6 +70,7 @@ fn open(ctx: &McpContext) -> Result<PaperBackplane, String> {
 /// What is needed from the venues before the ledger can be touched.
 struct Market {
     quotes: BTreeMap<InstrumentId, Tick>,
+    dates: BTreeMap<InstrumentId, QuoteDate>,
     failures: BTreeMap<InstrumentId, String>,
     /// Finished 1-minute bars since the waiting orders were placed, oldest first.
     bars: Vec<Bar>,
@@ -100,6 +101,7 @@ async fn gather(
 
     let mut market = Market {
         quotes: BTreeMap::new(),
+        dates: BTreeMap::new(),
         failures: BTreeMap::new(),
         bars: Vec::new(),
         waiting: waiting.iter().map(|o| o.instrument.clone()).collect(),
@@ -108,10 +110,20 @@ async fn gather(
         let quote = match (&ctx.router, ensure_supported(&id)) {
             (_, Err(e)) => Err(e.to_string()),
             (None, _) => Err("live quotes are not enabled (offline mode)".to_string()),
-            (Some(router), _) => router.fetch_quote(&id).await.map_err(|e| e.to_string()),
+            // Crypto venues have no previous close, and some need a second request to say so.
+            (Some(router), _) if id.is_crypto_pair() => {
+                let quote = router.fetch_quote(&id).await;
+                quote.map(|tick| (tick, None)).map_err(|e| e.to_string())
+            }
+            (Some(router), _) => {
+                let quote = router.fetch_quote_with_prev_close(&id).await;
+                quote.map_err(|e| e.to_string())
+            }
         };
         match quote {
-            Ok(tick) => {
+            Ok((tick, prev)) => {
+                let date = QuoteDate::of(&tick, prev, WallClock::new().now_ns());
+                market.dates.insert(id.clone(), date);
                 market.quotes.insert(id, tick);
             }
             Err(e) => {
@@ -175,6 +187,7 @@ impl Market {
         paper: &mut PaperBackplane,
         notes: &Notes,
     ) -> Vec<ExecutionEvent> {
+        paper.set_quote_dates(&self.dates);
         let marks = self.marks();
         let now = WallClock::new().now_ns();
         let bars = self

@@ -1330,6 +1330,7 @@ mod tests {
         prices: BTreeMap<String, String>,
         /// `(open time in seconds, low)` of the 1-minute bars of every symbol.
         minutes: Vec<(i64, i64)>,
+        prev_close: Option<i64>,
         requests: Vec<String>,
     }
 
@@ -1353,8 +1354,12 @@ mod tests {
                 .join(",")
         };
         let (ts, low, high) = (list(&|b| b.0), list(&|b| b.1), list(&|_| 100));
+        let prev = venue
+            .prev_close
+            .map(|p| format!(r#","chartPreviousClose":{p}"#));
+        let prev = prev.unwrap_or_default();
         let body = format!(
-            r#"{{"chart":{{"result":[{{"meta":{{"regularMarketPrice":{price}}},"timestamp":[{ts}],"indicators":{{"quote":[{{"open":[{high}],"high":[{high}],"low":[{low}],"close":[{high}],"volume":[{high}]}}]}}}}]}}}}"#
+            r#"{{"chart":{{"result":[{{"meta":{{"regularMarketPrice":{price}{prev}}},"timestamp":[{ts}],"indicators":{{"quote":[{{"open":[{high}],"high":[{high}],"low":[{low}],"close":[{high}],"volume":[{high}]}}]}}}}]}}}}"#
         );
         ("200 OK", body)
     }
@@ -1430,6 +1435,58 @@ mod tests {
         let now = call(&server, "get_paper_positions", json!({})).await;
         assert_eq!(now["open_orders"], json!([]), "{now}");
         assert_eq!(now["positions"].as_array().unwrap().len(), 2, "{now}");
+    }
+
+    #[tokio::test]
+    async fn an_old_loss_blocks_only_until_the_venue_says_where_today_began() {
+        const DAY: i64 = 86_400 * 1_000_000_000;
+        let dir = TempDir::new("start");
+        let (mut ctx, venue) = quoted(test_ctx(&dir), &[("AAPL", "70"), ("MSFT", "10")]).await;
+        ctx.risk_limits.max_daily_loss = dec!(500);
+        let paper = PaperBackplane::open(&ctx.paper_db_path).unwrap();
+        let mut paper = paper;
+        paper
+            .deposit(Money::new(dec!(100000), Currency::USD))
+            .unwrap();
+        // Bought weeks ago at 100 and never looked at since.
+        let old = WallClock::new().now_ns() - 21 * DAY;
+        let aapl: InstrumentId = "AAPL".parse().unwrap();
+        let wait = OrderIntent::Submit {
+            client_order_id: "old".into(),
+            instrument: aapl.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(20)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Gtc,
+        };
+        let px = |v| Price::try_new(v).unwrap();
+        let (free, none) = (CostModel::none(), BTreeMap::new());
+        let limits = ctx.risk_limits;
+        paper
+            .submit_for_next_price(
+                &wait,
+                px(dec!(100)),
+                Currency::USD,
+                &free,
+                &limits,
+                &none,
+                old,
+            )
+            .unwrap();
+        let tick = stockwise_engine::fill::price_quote(aapl, px(dec!(100)), old);
+        paper.on_market(&tick, &limits, &none, old).unwrap();
+        drop(paper);
+
+        let server = StockWiseMcpServer::new(ctx);
+        let buy = json!({ "side": "buy", "symbol": "MSFT", "qty": "1" });
+        let unsure = call(&server, "preview_order", buy.clone()).await;
+        assert!(
+            unsure.to_string().contains("today's loss of 600 "),
+            "{unsure}"
+        );
+        venue.lock().unwrap().prev_close = Some(71);
+        let preview = call(&server, "preview_order", buy).await;
+        assert_eq!(preview["allowed"], true, "{preview}");
     }
 
     #[tokio::test]

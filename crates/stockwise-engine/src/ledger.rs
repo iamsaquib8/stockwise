@@ -199,8 +199,8 @@ impl PortfolioLedger {
 
     /// Begin a new day: today's result starts from zero.
     ///
-    /// `price_of` gives the last price before the day began, and whether it is recent enough to
-    /// stand for the start of the day.
+    /// `price_of` gives the last price before the day began, and whether it is sure to be what
+    /// the day began with.
     pub(crate) fn start_day(&mut self, price_of: impl Fn(&InstrumentId) -> Option<(Price, bool)>) {
         self.daily_realized_pnl.clear();
         let held = self.positions.values().filter(|p| !p.net_qty().is_zero());
@@ -225,6 +225,15 @@ impl PortfolioLedger {
             && start.unsure()
         {
             start.first.get_or_insert(price);
+        }
+    }
+
+    /// Set what the day began at. What a caller has `given` replaces a price seen here.
+    pub(crate) fn set_start_price(&mut self, instrument: &InstrumentId, price: Price, given: bool) {
+        if let Some(start) = self.today.get_mut(instrument)
+            && (given || !start.known)
+        {
+            (start.price, start.known) = (Some(price), true);
         }
     }
 

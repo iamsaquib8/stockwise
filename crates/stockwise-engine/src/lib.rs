@@ -45,6 +45,7 @@ pub use sizing::{DEFAULT_ORDER_QTY, SizeRule, SizedStrategy};
 pub use stats::{deflated_sharpe, expected_max_sharpe, norm_cdf, norm_ppf, probabilistic_sharpe};
 pub use strategies::{BreakoutStrategy, RsiReversionStrategy, SmaCrossStrategy, event_price_f64};
 pub use strategy::{Strategy, StrategyContext};
+pub use today::{QuoteDate, StartPrice};
 pub use toml_strategy::{
     StrategyKind, TomlStrategySpec, load_toml_strategy, parse_toml_strategy, resolve_strategy,
     resolve_strategy_spec,

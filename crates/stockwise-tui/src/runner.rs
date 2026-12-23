@@ -300,6 +300,7 @@ fn handle_submit_order(
     };
 
     paper.set_not_current(state.stale_marks());
+    paper.set_quote_dates(&state.quote_dates());
     match paper.execute_order_with_marks(
         &intent,
         reference_price,

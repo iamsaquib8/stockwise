@@ -172,8 +172,25 @@ impl Broker for SeesCloses<'_> {
                     .on_market(&MarketEvent::Tick(tick.clone()), close)?;
             }
         }
-        if let MarketEvent::Tick(tick) = event {
-            self.last.insert(tick.instrument.clone(), tick.clone());
+        let last = match event {
+            MarketEvent::Tick(tick) => Some((tick.last, tick.ts_ns)),
+            // A daily bar already ends after the close.
+            MarketEvent::Bar(bar) if bar.close_ts_ns - bar.open_ts_ns < 6 * HOUR => {
+                Some((bar.close, bar.close_ts_ns - 1))
+            }
+            _ => None,
+        };
+        if let Some((price, ts_ns)) = last {
+            let tick = Tick {
+                instrument: event.instrument().clone(),
+                ts_ns,
+                last: price,
+                size: Qty::new(dec!(1)),
+                bid: None,
+                ask: None,
+                session: SessionState::Regular,
+            };
+            self.last.insert(tick.instrument.clone(), tick);
         }
         self.paper.on_market(event, now_ns)
     }
@@ -689,6 +706,20 @@ fn only_the_daily_loss_rule_differs_from_the_gate_before() {
     assert!(both > 100 && only_new > 100 && only_old > 100 && other > 100);
 }
 
+/// Give `b` a price made at `ts_ns` that it only gets to see at `now_ns`.
+fn quote_late(b: &mut dyn Broker, symbol: &str, ts_ns: i64, now_ns: i64, price: i64) {
+    let event = MarketEvent::Tick(Tick {
+        instrument: inst(symbol),
+        ts_ns,
+        last: px(price.into()),
+        size: Qty::new(dec!(1)),
+        bid: None,
+        ask: None,
+        session: SessionState::Regular,
+    });
+    b.on_market(&event, now_ns).unwrap();
+}
+
 /// Quote `price` and tell what a small buy is refused for, without the note on unknown starts.
 fn refused_at(b: &mut dyn Broker, ts_ns: i64, price: i64) -> Option<String> {
     quote(b, AAPL, ts_ns, price);
@@ -704,4 +735,31 @@ fn an_unknown_start_counts_from_the_cost_when_the_older_price_is_lower() {
     });
     // Three weeks later. Nobody knows when it fell, so the loss since the purchase counts.
     db.process(|b| assert_eq!(refused_at(b, at(25, 15), 700), loss(3000)));
+}
+
+#[test]
+fn a_price_from_before_the_close_is_not_the_start_of_the_next_day() {
+    let db = TempDb::new("midday");
+    db.process(|b| {
+        trade(b, AAPL, Buy, 10, at(4, 15), 1200);
+        quote(b, AAPL, at(4, 16), 1000);
+    });
+    // It may have closed at 1200 or more on Monday.
+    db.process(|b| assert_eq!(refused_at(b, at(5, 15), 1000), loss(2000)));
+    // Seen after Tuesday's close, it is good for Wednesday.
+    db.process(|b| quote(b, AAPL, at(5, 22), 1000));
+    db.process(|b| assert_eq!(refused_at(b, at(6, 15), 990), None));
+}
+
+#[test]
+fn yesterdays_close_seen_after_midnight_is_not_a_price_of_today() {
+    let db = TempDb::new("after_midnight");
+    db.process(|b| trade(b, AAPL, Buy, 10, at(4, 15), 1200));
+    db.process(|b| {
+        quote_late(b, AAPL, at(4, 21), at(5, 1), 1000);
+        // Monday's close is what Tuesday began with.
+        assert_eq!(refused(b, at(5, 1)), None);
+    });
+    // Tuesday's own prices were never seen.
+    db.process(|b| assert_eq!(refused_at(b, at(6, 15), 1000), loss(2000)));
 }

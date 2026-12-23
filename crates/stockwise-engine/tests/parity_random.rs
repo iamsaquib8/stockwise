@@ -8,6 +8,7 @@ use rust_decimal_macros::dec;
 use std::collections::BTreeMap;
 use stockwise_engine::{
     Broker, FillTiming, OrderTerms, PaperBackplane, PaperBroker, PortfolioLedger, SimBroker,
+    StartPrice,
 };
 use stockwise_types::{
     Bar, BookLevel, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderBookL2,
@@ -235,7 +236,7 @@ fn blank(mut events: Vec<ExecutionEvent>) -> Vec<ExecutionEvent> {
     events
 }
 
-/// Today's result is the same, and paper trading had a recent price for every holding.
+/// Today's result is the same, and paper trading knew the start of the day for every holding.
 fn same_result_today(sim: &SimBroker, paper: &PaperBroker<'_>) {
     let prices = sim.last_prices();
     let [exact, stored] = [sim.ledger(), paper.ledger()].map(|ledger| {
@@ -270,13 +271,20 @@ fn run(seed: u64) -> Seen {
     let symbols: [InstrumentId; 2] = ["ALPACA:AAPL", "ALPACA:MSFT"].map(|s| s.parse().unwrap());
     let mut prices = [100_i64, 100];
     let mut judge = Judge::default();
-    // From Friday to Monday, so that every price from before a day is from its previous session.
-    let (mut ts_ns, mut now_ns, mut sent) = (24 * HOUR, 0, 0);
+    let (mut ts_ns, mut now_ns, mut sent) = (24 * HOUR, 0_i64, 0);
     for _ in 0..14 {
         let i = random.below(2) as usize;
         // Sometimes the other symbol's bar of the same hour, which nothing may fill any more.
         if random.below(4) > 0 {
             ts_ns += HOUR * (1 + random.below(6));
+        }
+        // The backtest sees every price. Paper trading has to be told where a day began.
+        let day = ts_ns.div_euclid(24 * HOUR);
+        for (symbol, price) in sim.last_prices() {
+            if day > now_ns.div_euclid(24 * HOUR) {
+                let price = *price;
+                paper.set_start(symbol.clone(), StartPrice { price, day });
+            }
         }
         prices[i] = random.near(prices[i], 12);
         let event = random.event(symbols[i].clone(), ts_ns, prices[i]);

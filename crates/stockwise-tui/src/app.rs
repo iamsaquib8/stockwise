@@ -7,6 +7,7 @@ use rust_decimal_macros::dec;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
+use stockwise_engine::{QuoteDate, StartPrice};
 use stockwise_types::{
     Bar, Currency, Fill, InstrumentId, Money, OrderBookL2, Position, Price, SessionState, Side,
     Tick,
@@ -116,6 +117,8 @@ pub struct WatchRow {
     pub spread: Option<Decimal>,
     /// Previous session close price for change % calculation.
     pub prev_close: Option<Price>,
+    /// What the day began at, when the venue was last asked for the previous close.
+    pub start: Option<StartPrice>,
     /// Percentage change versus `prev_close` (`((last - prev_close) / prev_close) * 100`).
     pub change_pct: Option<Decimal>,
     /// Whether anything is held, even when long and short lots cancel out.
@@ -160,6 +163,7 @@ impl WatchRow {
             ask: None,
             spread: None,
             prev_close: None,
+            start: None,
             change_pct: None,
             held: false,
             qty: Decimal::ZERO,
@@ -605,10 +609,12 @@ impl DeskState {
         }
     }
 
-    /// Set the price that `instrument`'s change is measured from.
-    pub fn apply_prev_close(&mut self, instrument: &InstrumentId, close: Price) {
-        for row in self.rows_mut().filter(|r| r.instrument == *instrument) {
-            row.prev_close = Some(close);
+    /// Set the price that a symbol's change is measured from, which came with `tick`.
+    pub(crate) fn apply_prev_close(&mut self, tick: &Tick, close: Option<Price>, now_ns: i64) {
+        let start = StartPrice::from_quote(tick, close, now_ns);
+        for row in self.rows_mut().filter(|r| r.instrument == tick.instrument) {
+            row.start = start;
+            row.prev_close = close.or(row.prev_close);
             row.recompute_change();
         }
     }
@@ -728,6 +734,17 @@ impl DeskState {
             }
         }
         marks
+    }
+
+    /// When the prices in [`Self::marks_map`] were made, and what their day began at.
+    pub fn quote_dates(&self) -> BTreeMap<InstrumentId, QuoteDate> {
+        let date = |row: &WatchRow| QuoteDate {
+            ts_ns: row.price_ts_ns,
+            start: row.start,
+        };
+        self.rows()
+            .map(|row| (row.instrument.clone(), date(row)))
+            .collect()
     }
 
     /// Instruments whose price in [`Self::marks_map`] is left over from an earlier update.

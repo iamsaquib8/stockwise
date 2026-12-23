@@ -7,7 +7,8 @@ use crate::ledger::PortfolioLedger;
 use crate::session::Broker;
 use crate::sim::{FillTiming, OpenOrder, OrderTerms, SimBroker, WaitingOrder};
 use crate::today::{
-    DayStart, SeenPrice, TradingDay, event_day, order_day, utc_day_index, within_day,
+    DayStart, PriceDate, QuoteDate, SeenPrice, StartPrice, TradingDay, event_day, order_day,
+    utc_day_index, within_day,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rust_decimal::Decimal;
@@ -83,9 +84,9 @@ PRAGMA user_version = 2;
 "#;
 
 /// `trading_day` is the UTC day the daily loss limit is counting, for every process on the file.
-/// `day_start` has the price of each holding when that day began, whether it is recent enough to
-/// rely on, and the first price of the day if it is not. `last_prices` has the last market price
-/// of every instrument, from which the next day's `day_start` is made.
+/// `day_start` has the price of each holding when that day began, whether that is sure, and the
+/// first price of the day if it is not. `last_prices` has the last market price of every
+/// instrument and when it was made, from which the next day's `day_start` is made.
 const MIGRATE_TO_V3_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS trading_day (
     id  INTEGER PRIMARY KEY CHECK (id = 1),
@@ -248,8 +249,10 @@ fn load_trading_day(conn: &Connection) -> Result<TradingDay, EngineError> {
     while let Some(row) = rows.next()? {
         let seen = SeenPrice {
             price: decode_price(&row.get::<_, String>(1)?)?,
-            day: row.get(2)?,
-            ts_ns: row.get(3)?,
+            date: PriceDate {
+                day: row.get(2)?,
+                ts_ns: row.get(3)?,
+            },
         };
         today.seen.insert(row.get::<_, String>(0)?.parse()?, seen);
     }
@@ -316,8 +319,8 @@ fn save_trading_day(
             params![
                 instrument.to_string(),
                 text(Some(seen.price)),
-                seen.day,
-                seen.ts_ns,
+                seen.date.day,
+                seen.date.ts_ns,
             ],
         )?;
     }
@@ -548,6 +551,8 @@ pub struct PaperBackplane {
     fill_seq: u64,
     allow_short: bool,
     not_current: BTreeSet<InstrumentId>,
+    quote_times: BTreeMap<InstrumentId, i64>,
+    starts: BTreeMap<InstrumentId, StartPrice>,
 }
 
 /// What a [`SimBroker`] is given besides the stored state, for one operation.
@@ -584,6 +589,8 @@ impl PaperBackplane {
             fill_seq: 0,
             allow_short: true,
             not_current: BTreeSet::new(),
+            quote_times: BTreeMap::new(),
+            starts: BTreeMap::new(),
         };
         backplane.reload_ledger()?;
         Ok(backplane)
@@ -599,6 +606,8 @@ impl PaperBackplane {
             fill_seq: 0,
             allow_short: true,
             not_current: BTreeSet::new(),
+            quote_times: BTreeMap::new(),
+            starts: BTreeMap::new(),
         })
     }
 
@@ -618,6 +627,20 @@ impl PaperBackplane {
     /// from which the next day's loss is counted.
     pub fn set_not_current(&mut self, instruments: BTreeSet<InstrumentId>) {
         self.not_current = instruments;
+    }
+
+    /// Say when the prices given with the next orders were made, and what their holdings were worth
+    /// when the day began. It replaces what an earlier call said.
+    ///
+    /// Without this a price may be from any time before the order. Then it does not tell what the
+    /// next day began with, and the daily loss limit counts from the cost or an older price.
+    pub fn set_quote_dates(&mut self, dates: &BTreeMap<InstrumentId, QuoteDate>) {
+        let times = dates.iter().map(|(i, d)| (i.clone(), d.ts_ns));
+        self.quote_times = times.collect();
+        let starts = dates
+            .iter()
+            .filter_map(|(i, d)| Some((i.clone(), d.start?)));
+        self.starts = starts.collect();
     }
 
     /// Deposit exact `money` into the persistent paper cash ledger.
@@ -924,10 +947,18 @@ impl PaperBackplane {
         sim.venue_seq = fill_seq;
         sim.today = day_before.clone();
         sim.today.start(&mut sim.ledger, operation.day);
+        let day = sim.today.day.unwrap_or(operation.day);
+        for (instrument, start) in &self.starts {
+            if start.day == day {
+                sim.ledger.set_start_price(instrument, start.price, true);
+            }
+        }
         for instrument in &operation.quoted {
             if let Some(price) = operation.last_prices.get(instrument) {
-                sim.today
-                    .see(&mut sim.ledger, instrument, *price, operation.day, now_ns);
+                let time = self.quote_times.get(instrument);
+                let date =
+                    time.map_or(PriceDate::unknown(day), |ts| PriceDate::at(now_ns.min(*ts)));
+                sim.today.see(&mut sim.ledger, instrument, *price, date);
             }
         }
         sim.last_prices = operation.last_prices;
@@ -1218,10 +1249,17 @@ impl<'a> PaperBroker<'a> {
     }
 
     /// Set the price of a holding the run gets no events for. Orders that add risk need one for
-    /// every holding in their currency. It counts as seen at the next price or order.
+    /// every holding in their currency. It counts as seen at the next price or order, and may be
+    /// from any time before.
     pub fn mark(&mut self, instrument: InstrumentId, price: Price) {
         self.marked.insert(instrument.clone());
         self.last_prices.insert(instrument, price);
+    }
+
+    /// Say what a holding was worth when a day began, for the daily loss limit. Needed when the run
+    /// did not see its last price before that day.
+    pub fn set_start(&mut self, instrument: InstrumentId, start: StartPrice) {
+        self.paper.starts.insert(instrument, start);
     }
 
     fn operate(
