@@ -171,6 +171,18 @@ pub enum EngineError {
         supported: i64,
     },
 
+    /// The paper ledger was written by an older version. Only commands that write it update it.
+    #[error(
+        "the paper ledger has format {found}, and this version reads {current}; \
+         `stockwise order positions` updates it"
+    )]
+    OlderPaperLedger {
+        /// Format found in the file.
+        found: i64,
+        /// Format this version writes.
+        current: i64,
+    },
+
     /// JSON serialization/deserialization failure.
     #[error("JSON serialization error: {0}")]
     Serialization(#[from] serde_json::Error),

@@ -226,6 +226,7 @@ mod tests {
         ),
         ("venue status", "json, csv"),
         ("venue test", "json, csv"),
+        ("dashboard", "json (once, then it exits); csv is refused"),
         ("mcp", "none: stdout carries the MCP protocol"),
         ("connect", "json, csv"),
     ];

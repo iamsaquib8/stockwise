@@ -39,6 +39,12 @@ pub(crate) fn only_reduces(
     reduces(held) && held.checked_add(same_side_signed_qty).is_some_and(reduces)
 }
 
+/// Share of an account worth `equity` that a position of `notional` takes, in percent.
+#[must_use]
+pub fn weight_pct(notional: Decimal, equity: Decimal) -> Option<Decimal> {
+    notional.checked_mul(dec!(100))?.checked_div(equity)
+}
+
 /// Refuse when today's loss in `currency` has reached `limit`.
 fn check_daily_loss(
     limit: Decimal,
@@ -428,9 +434,7 @@ impl RiskGate {
                             limit_pct: self.limits.max_position_weight_pct,
                         });
                     }
-                    let projected_weight_pct = worst_projected_notional
-                        .checked_mul(dec!(100))
-                        .and_then(|v| v.checked_div(equity))
+                    let projected_weight_pct = weight_pct(worst_projected_notional, equity)
                         .ok_or_else(|| {
                             RiskRejectReason::InvalidOrder("weight calculation overflow".into())
                         })?;

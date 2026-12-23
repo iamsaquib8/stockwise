@@ -216,7 +216,7 @@ impl Run {
     }
 }
 
-fn shell_quote(word: &str) -> String {
+pub(super) fn shell_quote(word: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "-_./,:%".contains(c);
     if !word.is_empty() && word.chars().all(plain) {
         word.to_string()
@@ -494,6 +494,8 @@ fn row(label: &str, text: &str) -> String {
     out
 }
 
+pub(super) const BUY_AND_HOLD: &str = "Buy and hold";
+
 /// What the report compares, in order: name, percent return, largest drawdown, value, curve.
 pub(super) struct Line<'a> {
     pub(super) name: String,
@@ -524,7 +526,7 @@ pub(super) fn lines(output: &BacktestOutput) -> Vec<Line<'_>> {
     }];
     let held = &output.assessment.buy_and_hold;
     if held.symbol.split(',').count() > held.not_bought.len() {
-        out.push(of("Buy and hold".into(), held));
+        out.push(of(BUY_AND_HOLD.into(), held));
     }
     if let Some(index) = &output.assessment.index {
         out.push(of(index_name(&index.symbol).into(), index));

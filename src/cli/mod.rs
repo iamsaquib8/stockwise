@@ -1,12 +1,15 @@
-//! 9-command `clap` CLI definitions, output formatters, and Phase 1 handlers.
+//! `clap` CLI definitions, output formatters, and Phase 1 handlers.
 
 mod alerts;
 pub mod bhavcopy;
 pub mod complete;
 pub mod config;
+mod dashboard;
 pub mod error;
+mod exchange_time;
 pub mod history;
 mod kite_order;
+mod last_test;
 mod orders;
 mod output;
 mod paper;
@@ -239,7 +242,7 @@ pub enum Switch {
     Off,
 }
 
-/// 9-command CLI tree (`Tui`, `Watch`, `Statusbar`, `Vault`, `Backtest`, `Run`, `Order`, `Venue`, `Mcp`, plus `Connect`).
+/// CLI tree (`Tui`, `Watch`, `Dashboard`, `Statusbar`, `Vault`, `Backtest`, `Run`, `Order`, `Venue`, `Mcp`, plus `Connect`).
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
     /// Open the live full-screen desk (the default command).
@@ -272,6 +275,18 @@ pub enum Command {
         /// With `--portfolio`: the paper account instead of your `[[lots]]`.
         #[arg(long, requires = "portfolio")]
         paper: bool,
+    },
+    /// Open a private page in your browser: what changed today, why, and what needs attention.
+    ///
+    /// Only this computer can open the page, and it only reads. `--json` prints the same once.
+    #[command(after_help = "Example: stockwise dashboard")]
+    Dashboard {
+        /// Port on this computer.
+        #[arg(long, default_value_t = dashboard::DEFAULT_PORT)]
+        port: u16,
+        /// Print the address without opening the browser.
+        #[arg(long)]
+        no_open: bool,
     },
     /// Print one short line of prices for a terminal status bar.
     #[command(after_help = "Example: stockwise statusbar --format tmux")]
@@ -957,6 +972,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 runtime::run_venue_test(venue, format).await
             }
         },
+        Some(Command::Dashboard { port, no_open }) => {
+            dashboard::run(cli.config.as_deref(), cfg, *port, !no_open, format).await
+        }
         Some(Command::Mcp { transport, port }) => {
             let transport_norm = transport.trim().to_ascii_lowercase();
             if !matches!(transport_norm.as_str(), "stdio" | "http") {

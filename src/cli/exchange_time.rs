@@ -1,0 +1,68 @@
+//! Which clock an instrument's exchange keeps.
+
+use chrono::{DateTime, NaiveDate};
+use stockwise_bus::TzRule;
+use stockwise_types::{Currency, InstrumentId, exchange_suffix};
+
+/// Where the clocks change. Everywhere else the UTC time of the open stays the same.
+pub(super) fn time_zone(id: &InstrumentId) -> TzRule {
+    let suffix = exchange_suffix(id.venue()).or_else(|| Some(id.symbol().rsplit_once('.')?.1));
+    match suffix {
+        _ if id.is_us_listing() => TzRule::UsEastern,
+        Some("TO" | "V") => TzRule::UsEastern,
+        Some(
+            "L" | "DE" | "F" | "PA" | "AS" | "BR" | "MI" | "MC" | "SW" | "ST" | "CO" | "HE" | "OL"
+            | "VI",
+        ) => TzRule::Eu(0),
+        Some("AX") => TzRule::AuEastern,
+        // New Zealand opens at 22:00 or 21:00 UTC the day before.
+        Some("NZ") => TzRule::FixedMinutes(720),
+        _ => TzRule::UTC,
+    }
+}
+
+/// The date at the instrument's exchange, for "today" and "on Friday". Asian exchanges need their
+/// own offset here: after midnight there, UTC is still on the day before.
+pub(super) fn local_date(id: &InstrumentId, ts_ns: i64) -> NaiveDate {
+    let suffix = exchange_suffix(id.venue()).or_else(|| Some(id.symbol().rsplit_once('.')?.1));
+    let zone = match suffix {
+        _ if id.is_us_listing() => TzRule::UsEastern,
+        // By currency, because an index such as `^NSEI` names no exchange.
+        _ if id.quote_currency().ok() == Some(Currency::INR) => TzRule::FixedMinutes(330),
+        Some("HK" | "SI" | "SS" | "SZ" | "TW") => TzRule::FixedMinutes(480),
+        Some("T" | "KS" | "KQ") => TzRule::FixedMinutes(540),
+        _ => time_zone(id),
+    };
+    zone.local_at(DateTime::from_timestamp_nanos(ts_ns))
+        .date_naive()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn date(symbol: &str, at: &str) -> String {
+        let ts = DateTime::parse_from_rfc3339(at).unwrap();
+        let ts = ts.timestamp_nanos_opt().unwrap();
+        local_date(&symbol.parse().unwrap(), ts).to_string()
+    }
+
+    #[test]
+    fn an_indian_price_is_yesterdays_after_midnight_in_india() {
+        let one_in_the_morning = "2026-12-22T19:30:00Z";
+        for symbol in ["RELIANCE.NS", "NSE:RELIANCE", "500325.BO", "^NSEI"] {
+            assert_eq!(date(symbol, one_in_the_morning), "2026-12-23", "{symbol}");
+            assert_eq!(date(symbol, "2026-12-22T10:00:00Z"), "2026-12-22");
+        }
+        // New York is still trading on the 22nd.
+        assert_eq!(date("AAPL", one_in_the_morning), "2026-12-22");
+        assert_eq!(date("AAPL", "2026-12-23T00:55:00Z"), "2026-12-22");
+        assert_eq!(date("^GSPC", "2026-12-23T00:55:00Z"), "2026-12-22");
+        assert_eq!(date("BTC-USD", one_in_the_morning), "2026-12-22");
+    }
+
+    #[test]
+    fn tokyo_opens_on_its_own_date() {
+        assert_eq!(date("7203.T", "2026-12-22T23:59:00Z"), "2026-12-23");
+    }
+}

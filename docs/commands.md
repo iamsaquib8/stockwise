@@ -1,7 +1,7 @@
 # Commands
 
-Nine commands: `tui`, `watch`, `statusbar`, `vault`, `backtest`, `run`, `order`, `venue` and
-`mcp`, plus `connect`, which registers `mcp` with AI hosts. `stockwise <command> --help` is the
+Ten commands: `tui`, `watch`, `dashboard`, `statusbar`, `vault`, `backtest`, `run`, `order`,
+`venue` and `mcp`, plus `connect`, which registers `mcp` with AI hosts. `stockwise <command> --help` is the
 full reference.
 
 ## Options for every command
@@ -84,6 +84,33 @@ stockwise watch AAPL --stream --alert "AAPL > 350" --notify desktop
 alerts fire only in regular hours. An alert fires once, and again only after the price is back past
 the level by 0.1%. Alerts work only while the command runs. `--notify` takes `desktop` (macOS and
 Linux) and `webhook`; set `alert_webhook` in the config or `STOCKWISE_ALERT_WEBHOOK`.
+
+## dashboard
+
+```bash
+stockwise dashboard
+stockwise dashboard --port 9000 --no-open
+```
+
+Opens a page in your browser: how your `[[lots]]` did today, which of them did it, and what needs
+attention. It refreshes every 5 seconds while its tab is visible. `--json` prints the same once.
+
+| Option | Meaning |
+|---|---|
+| `--port <N>` | Port on this computer. Default 8788 |
+| `--no-open` | Print the address without opening the browser |
+
+- **"Why" is which holding moved the total.** StockWise reads no news and gives no advice.
+- **"Today" is today at the holding's own exchange.** Older prices are named by their day.
+- **Two currencies are added only through a current exchange rate.** Without one, each gets its own
+  sentence.
+- **Something needs attention when** a price, symbol or exchange rate is missing, one holding is 40%
+  or more of the total, a holding moved 3% or more, or it is 20% or more below what you paid.
+- **Paper limits come from the risk checks themselves.** The page only looks at the paper account: it
+  changes nothing in it, fills no order, and never adds paper money to your holdings.
+- **The page is private.** Only this computer can open it, and only with the key in its address. Each
+  start makes a new key, so a bookmark does not work: run the command again. The page cannot place
+  orders or change anything, and it loads nothing from outside.
 
 ## statusbar
 
