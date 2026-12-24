@@ -791,7 +791,7 @@ pub(crate) fn list_venues_with_backend(backend: &dyn SecretBackend) -> Value {
         "backend": backend.name(),
         "count": venues.len(),
         "venues": venues,
-        "note": "Credential values are never returned over MCP. Live execution requires the explicit CLI flags `--live --yes-live`.",
+        "note": "Credential values are never returned over MCP. No command sends a real order in this version.",
     })
 }
 
@@ -1012,7 +1012,7 @@ fn tool_list_strategies() -> Value {
                 "atr_stop_mult": "f64, sell this many ATRs below the highest close since entry",
                 "atr_period": "usize (atr_stop_mult, default 14)",
                 "entry, exit, filter": "lists of conditions such as \"close > sma(200)\" or \"rsi(14) < 30\" (rules)",
-                "every, drift": "when to rebalance: \"month\", \"quarter\" or \"year\", or points off target such as \"5%\"",
+                "every, drift": "when to rebalance: \"week\", \"month\", \"quarter\" or \"year\", or points off target such as \"5%\"",
                 "weights, hold_if, top, rank_by, min_trade": "rebalance: target weights and which symbols to hold"
             },
             "examples": {

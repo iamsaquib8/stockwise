@@ -191,7 +191,7 @@ pub(crate) async fn pull(
         return bhavcopy::pull(vault, source, symbol, from, to, format).await;
     }
     let Some(symbol) = symbol else {
-        bail_invalid!("name a symbol, or a whole market with `--market`");
+        bail_invalid!("name a symbol, for example `stockwise vault pull AAPL`");
     };
     let id = symbols::parse(symbol)?;
     bhavcopy::refuse_raw(&id)?;

@@ -628,7 +628,7 @@ jobs:
         run: gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" dist/*.mcpb --clobber
 
   # Publishes server.json to the official MCP registry. Off unless the
-  # repository variable MCP_REGISTRY_PUBLISH is "true". The registry checks
+  # repository variables MCP_REGISTRY_PUBLISH and CRATES_PUBLISH are "true". It checks
   # ownership against the published crate's README and the image's label.
   mcp-registry:
     name: publish to the MCP registry

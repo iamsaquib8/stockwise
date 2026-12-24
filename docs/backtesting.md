@@ -175,7 +175,7 @@ None of these proves a strategy will make money.
 
 ## Current limits
 
-This is the one list of known gaps. The [roadmap](roadmap.md) says what is planned.
+This is the one list of known gaps. The [roadmap](../ROADMAP.md) says what is planned.
 
 - **Dividends are simplified.** A backtest pays them as cash on the ex-date for the shares held over
   the close before, before tax and not reinvested. `--dividends off` leaves them out. US shares are

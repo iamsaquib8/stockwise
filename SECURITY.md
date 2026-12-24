@@ -1,7 +1,7 @@
 # Security Policy
 
-StockWise can hold broker credentials and place real-money trades, so security
-reports are taken seriously.
+StockWise can hold broker credentials. This version sends no real orders, but
+security reports are taken seriously.
 
 ## Reporting a vulnerability
 

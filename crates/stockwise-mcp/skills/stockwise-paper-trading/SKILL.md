@@ -40,8 +40,8 @@ stockwise order status
 - Also `stockwise order sell` and `stockwise order cancel <ORDER_ID>`.
   `order status`, `order positions` and `order cancel` first check waiting
   orders, so they can change the ledger.
-- `--dry-run` writes nothing, but it checks less than a real order: a dry run
-  that passes can still be refused for position weight or daily loss.
+- `--dry-run` writes nothing and runs the checks of the real order. The price can
+  still move before you place it.
 - `stockwise run sma-cross --symbols AAPL` runs a strategy on live prices with
   paper money until stopped. Start it only when the user asks.
 

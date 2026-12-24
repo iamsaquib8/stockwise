@@ -66,7 +66,7 @@ pub(super) fn live(cfg: &WorkspaceConfig, strategy_spec: &str, yes_live: bool) -
         cfg.risk,
     )?;
     bail!(
-        "live execution adapter validated for {} (confirmation + RiskGate armed); streaming order loop activates once broker session health check passes",
+        "live trading is not available in this version, so `{}` was not started and no order was sent",
         strategy_spec
     );
 }

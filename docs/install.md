@@ -36,8 +36,8 @@ cargo install --path . --locked
 StockWise 0.9 is a different program. The portfolio, tax, mutual fund and IPO features of 0.8 are gone.
 
 - To keep them, stay on [0.8.2](https://github.com/iamsaquib8/stockwise/releases/tag/v0.8.2) and do not
-  run its `update` command: it installs 0.9. To go back, run the install script with
-  `STOCKWISE_VERSION=v0.8.2`.
+  run its `update` command: it installs 0.9. To go back:
+  `curl -fsSL https://raw.githubusercontent.com/iamsaquib8/stockwise/main/install.sh | STOCKWISE_VERSION=v0.8.2 sh`
 - Back up first, while 0.8.2 is still installed, with its `backup export` command. Only 0.8 can read that file.
 - 0.9 leaves your 0.8 files where they are, but cannot read them. Most commands stop until you move
   the old [`config.toml`](troubleshooting.md#the-config-file-is-refused) away.
@@ -53,8 +53,8 @@ gh attestation verify stockwise-aarch64-apple-darwin.tar.gz --repo iamsaquib8/st
 gh attestation verify oci://ghcr.io/iamsaquib8/stockwise:0.9.0 --repo iamsaquib8/stockwise
 ```
 
-The first form also works for `.zip`, `.deb`, `.rpm` and `.mcpb` files. Each file's `.sha256` catches
-a corrupted download. Each platform lists its bundled crates in `stockwise-<target>.cdx.json`, and
+The first form also works for `.zip`, `.deb`, `.rpm` and `.mcpb` files. Archives, `.deb` and `.rpm` files also have
+a `.sha256` that catches a corrupted download. Each platform lists its bundled crates in `stockwise-<target>.cdx.json`, and
 their licences are in `THIRD-PARTY-LICENSES.txt` inside the download.
 
 ## Next

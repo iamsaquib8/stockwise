@@ -49,4 +49,4 @@ stockwise connect cursor
 
 See [MCP and AI hosts](ai.md).
 
-StockWise is educational software, not financial advice. See the [disclaimer](disclaimer.md).
+StockWise is educational software, not financial advice. See the [disclaimer](../DISCLAIMER.md).

@@ -14,7 +14,7 @@ Live prices on 23 December 2026, with made-up holdings. Waiting for downloads is
 
 - **It tells you when you lose to holding.** A backtest is set against buy and hold, and US or Indian shares also against the S&P 500 or the Nifty 50. Dividends count for all of them except the Nifty 50. The example above lost to both, and says so.
 - **It checks for luck.** Walk-forward, Monte Carlo and cross-validation help you see whether a good result came from the strategy or from trying many settings.
-- **It counts what you really pay.** Indian orders include brokerage, STT, stamp duty, GST and depository charges, and show the price you need to break even.
+- **It counts the charges.** Indian orders include typical brokerage, STT, stamp duty, GST and depository charges, and show the price you need to break even.
 - **It never adds rupees to dollars without a rate.** Each currency has its own total. The combined one shows the exchange rate and its age.
 - **Your data stays with you.** Prices, holdings and paper trades are files on your computer. There is no telemetry.
 
