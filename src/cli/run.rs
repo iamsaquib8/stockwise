@@ -27,9 +27,9 @@ use stockwise_types::{
 use stockwise_vault::{SegmentKind, Vault, series_key};
 use stockwise_venues::risk::{ForWaiting, LiveRisk};
 use stockwise_venues::{
-    KeylessRouter, LiveConfig, LiveFeed, MarketFeed, OsKeyring, VenueError, ensure_bookable,
-    ensure_supported, history::days_between, history::unofficial_text, open_execution_venue,
-    waiting,
+    History, KeylessRouter, LiveConfig, LiveFeed, MarketFeed, OsKeyring, VenueError,
+    ensure_bookable, ensure_supported, history::days_between, history::unofficial_text,
+    open_execution_venue, waiting,
 };
 use tokio::sync::mpsc::Receiver;
 
@@ -183,8 +183,8 @@ struct Settings {
     basket: bool,
 }
 
-/// Regular trading hours of one instrument, taken from its latest daily bar and carried over to
-/// other days in the exchange's own time.
+/// Regular trading hours of one instrument, taken from the session the venue names, else from its
+/// latest daily bar, and carried over to other days in the exchange's own time.
 #[derive(Debug, Clone, Copy)]
 struct Session {
     tz: TzRule,
@@ -202,13 +202,15 @@ impl Session {
         weekends: true,
     };
 
-    fn from_daily(id: &InstrumentId, bar: &Bar) -> Self {
-        Self {
+    fn from_daily(id: &InstrumentId, daily: &History) -> Option<Self> {
+        let last = || daily.bars.last().map(|b| (b.open_ts_ns, b.close_ts_ns + 1));
+        let (open_ns, end_ns) = daily.hours.or_else(last)?;
+        Some(Self {
             tz: time_zone(id),
-            open_ns: bar.open_ts_ns,
-            len_ns: bar.close_ts_ns - bar.open_ts_ns + 1,
+            open_ns,
+            len_ns: end_ns - open_ns,
             weekends: false,
-        }
+        })
     }
 
     fn local(&self, ts_ns: i64) -> i64 {
@@ -429,12 +431,12 @@ impl RunBroker {
             let events = waiting::on_price(&mut self.paper, &event, limits, &marks, now_ns)?;
             self.record(&bar.instrument, events);
         }
-        // Until it ends, a bar counts at its open, unless a newer quote is known.
+        // Until it ends, a bar counts at its open, or at a newer quote.
         for bar in bars {
             let quoted = self.quotes.get(&bar.instrument);
-            if quoted.is_none_or(|q| q.ts_ns < bar.open_ts_ns) {
-                self.prices.insert(bar.instrument.clone(), bar.open);
-            }
+            let newer = quoted.filter(|q| q.ts_ns >= bar.open_ts_ns);
+            let price = newer.map_or(bar.open, |q| q.last);
+            self.prices.insert(bar.instrument.clone(), price);
         }
         Ok(())
     }
@@ -1124,11 +1126,10 @@ impl Runner<'_> {
                 continue;
             }
             let from = now_ns - 10 * DAY_NS;
-            let daily = self.feed.fetch_bars_between(&id, "1d", from, now_ns).await;
+            let daily = self.feed.fetch_history(&id, "1d", from, now_ns).await;
             let known = self.broker.sessions.contains_key(&id);
-            let due = match daily.as_deref() {
-                Ok([.., bar]) => {
-                    let session = Session::from_daily(&id, bar);
+            let due = match daily.ok().and_then(|d| Session::from_daily(&id, &d)) {
+                Some(session) => {
                     self.broker.sessions.insert(id.clone(), session);
                     let running_or_next = session.next(now_ns);
                     let opens = running_or_next.and_then(|(open, end)| {
@@ -1139,7 +1140,7 @@ impl Runner<'_> {
                     });
                     opens.unwrap_or(now_ns + DAY_NS)
                 }
-                _ => {
+                None => {
                     if !known {
                         self.note(format!(
                             "warning: the trading hours of {id} are not known yet, so it is asked for prices all the time"

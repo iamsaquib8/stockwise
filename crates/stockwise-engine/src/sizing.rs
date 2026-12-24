@@ -85,12 +85,13 @@ struct InFlight {
 impl InFlight {
     /// Whether the account already holds what was bought. The strategy may hear of a fill only with
     /// the next bar of that instrument, which can end later than the one it decides on.
-    fn is_filled(&self, ledger: &PortfolioLedger) -> bool {
+    fn is_filled(&self, instrument: &InstrumentId, ledger: &PortfolioLedger) -> bool {
         let since = ledger.fills.get(self.fills_before..).unwrap_or_default();
         since.iter().any(|fill| {
             // `run` stores the order as `run-<time>-<id>`.
             let before = fill.client_order_id.strip_suffix(&self.client_order_id);
-            before.is_some_and(|b| b.is_empty() || b.ends_with('-'))
+            fill.instrument == *instrument
+                && before.is_some_and(|b| b.is_empty() || b.ends_with('-'))
         })
     }
 }
@@ -169,9 +170,9 @@ impl SizedStrategy {
 
         let promised: Decimal = self
             .in_flight
-            .values()
-            .filter(|b| b.currency == currency && !b.is_filled(ctx.ledger))
-            .map(|b| b.notional)
+            .iter()
+            .filter(|(id, b)| b.currency == currency && !b.is_filled(id, ctx.ledger))
+            .map(|(_, b)| b.notional)
             .sum();
         let spendable = (ctx.ledger.cash_balance(currency).amount - promised)
             * (Decimal::ONE - CASH_RESERVE_PCT / Decimal::ONE_HUNDRED);
@@ -428,6 +429,34 @@ mod tests {
             &account,
         );
         assert_eq!(quantities(&r), [dec!(50), dec!(50), dec!(66)]);
+    }
+
+    #[test]
+    fn only_the_fill_of_the_same_order_frees_its_cash() {
+        let buy = InFlight {
+            client_order_id: "sma-1".into(),
+            currency: Currency::USD,
+            notional: dec!(100),
+            fills_before: 1,
+        };
+        let mut ledger = PortfolioLedger::default();
+        let mut fill = |id: &str, symbol: &str| {
+            ledger.fills.push(stockwise_types::Fill {
+                client_order_id: id.into(),
+                venue_order_id: String::new(),
+                instrument: symbol.parse().unwrap(),
+                side: Side::Buy,
+                fill_price: Price::try_new(dec!(1)).unwrap(),
+                fill_qty: Qty::new(dec!(1)),
+                fee: Money::new(dec!(0), Currency::USD),
+                ts_ns: 0,
+            });
+            buy.is_filled(&"AAPL".parse().unwrap(), &ledger)
+        };
+        assert!(!fill("run-5-sma-1", "AAPL"), "from before the buy");
+        assert!(!fill("run-7-sma-1", "MSFT"), "another run's order");
+        assert!(!fill("run-7-xsma-1", "AAPL"));
+        assert!(fill("run-7-sma-1", "AAPL"));
     }
 
     /// `MSFT` fills on day 1. `AAPL` signals at the end of that day, which can come before the end of

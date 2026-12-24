@@ -51,6 +51,8 @@ struct Venue {
     unofficial: Option<Bar>,
     /// Nothing answers between these times.
     down: Option<(i64, i64)>,
+    /// The session from the first value to the second is what the venue says is running or next.
+    hours: Option<(i64, i64)>,
 }
 
 impl Venue {
@@ -154,6 +156,7 @@ impl MarketFeed for Venue {
         Ok(History {
             bars,
             unofficial,
+            hours: self.hours,
             ..History::default()
         })
     }
@@ -320,6 +323,7 @@ struct Session1 {
     late: Option<(i64, i64)>,
     unofficial: Option<Bar>,
     down: Option<(i64, i64)>,
+    hours: Option<(i64, i64)>,
     sleep: Option<(i64, i64)>,
     basket: bool,
     /// How long the history took to load.
@@ -337,6 +341,7 @@ impl Session1 {
             late: None,
             unofficial: None,
             down: None,
+            hours: None,
             sleep: None,
             basket: false,
             loading_ns: 0,
@@ -359,6 +364,7 @@ impl Session1 {
             late: self.late,
             unofficial: self.unofficial.clone(),
             down: self.down,
+            hours: self.hours,
         };
         let mut symbols: Vec<_> = self.bars.iter().map(|b| b.instrument.clone()).collect();
         symbols.sort();
@@ -726,6 +732,61 @@ async fn an_order_never_fills_on_the_day_it_was_decided_on() {
         let said = session.run(&db, sma(), from, to).await;
         assert_eq!(trades(&db.fills(), &bars), want[..1], "{said:#?}");
     }
+}
+
+/// Whatever the last bar's length is, the half day is over at 13:00.
+#[tokio::test(start_paused = true)]
+async fn a_half_day_is_decided_when_it_ends() {
+    let mut bars = us_days(25);
+    let want = backtest(sma(), &bars);
+    let fill_bar = bars.iter().position(|b| b.open_ts_ns == want[0].0).unwrap();
+    let half = &mut bars[fill_bar - 1];
+    half.close_ts_ns -= 3 * HOUR_NS;
+    let (open, end) = (half.open_ts_ns, half.close_ts_ns + 1);
+    let mut session = Session1::daily(&bars);
+    session.hours = Some((open, end));
+    // Started before the first trade, after it, and the day before.
+    for (n, from) in [open - HOUR_NS, open + HOUR_NS, after(&bars, fill_bar - 2)]
+        .into_iter()
+        .enumerate()
+    {
+        let db = Db::new(&format!("half-day-ends-{n}"));
+        session.run(&db, sma(), from, end + 5 * MINUTE_NS).await;
+        assert_eq!(db.open().open_orders().unwrap().len(), 1, "start {n}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_an_outage_a_holding_does_not_count_at_an_old_close() {
+    let days = us_days(12);
+    let mut long = vec![(100, 100); 12];
+    let mut short = long.clone();
+    // The first share is bought on day 6 and opens at 200 on day 8, when the other gives its signal.
+    (long[5], short[8]) = ((99, 100), (99, 100));
+    long[8..].fill((200, 200));
+    let mut bars = priced(AAPL, &days, &long, 0);
+    bars.extend(priced("MSFT", &days, &short, 3 * HOUR_NS));
+    let mut session = Session1::daily(&bars);
+    // Days 7 and 8 come together, and with them a quote from day 9.
+    let (from, to) = (
+        days[7].close_ts_ns - 4 * HOUR_NS,
+        days[9].open_ts_ns + HOUR_NS,
+    );
+    session.down = Some((from, to));
+    let db = Db::new("outage-old-close");
+    let cash = Money::new(dec!(30000), Currency::USD);
+    db.open().ensure_currency_cash(cash).unwrap();
+    let said = session
+        .run(
+            &db,
+            buy_after_a_rise("15%"),
+            after(&days, 4),
+            days[11].close_ts_ns,
+        )
+        .await;
+    // 15% of 30,000, and then of 34,500.
+    let bought: Vec<_> = db.fills().iter().map(|f| f.fill_qty.as_decimal()).collect();
+    assert_eq!(bought, [dec!(45), dec!(51)], "{said:#?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1200,7 +1261,11 @@ fn sessions_follow_the_clocks_of_their_exchange() {
         let mut bar = us_days(1).remove(0);
         bar.open_ts_ns = at(open);
         bar.close_ts_ns = bar.open_ts_ns + minutes * MINUTE_NS - 1;
-        Session::from_daily(&inst(id), &bar)
+        let daily = History {
+            bars: vec![bar],
+            ..History::default()
+        };
+        Session::from_daily(&inst(id), &daily).unwrap()
     };
     let us = daily("AAPL", "2026-03-06T14:30:00Z", 390);
     assert!(us.contains(at("2026-03-06T20:59:59Z")));

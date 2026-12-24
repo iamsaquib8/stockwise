@@ -182,6 +182,9 @@ pub struct History {
     /// The newest daily bar, when its session is over but the venue has not published the official
     /// close: it closes at the venue's last price of that session. Not to be saved.
     pub unofficial: Option<Bar>,
+    /// Start and end of the regular session that is running, or of the last or next one, for daily
+    /// bars of venues that say so. The bars may have other hours: this can be a half day.
+    pub hours: Option<(i64, i64)>,
 }
 
 /// Normalized market-data feed producing exact-`Decimal` ticks, bars, and L2 books.
@@ -265,6 +268,7 @@ pub trait MarketFeed: Send + Sync {
             bars,
             dividends,
             unofficial: None,
+            hours: None,
         })
     }
 

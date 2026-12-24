@@ -514,10 +514,15 @@ fn settings_section(output: &BacktestOutput, run: &Run) -> String {
         (
             "Bars",
             format!(
-                "{} {} bars from {}, saved in the local vault",
+                "{} {} bars from {}, saved in the local vault{}",
                 group_thousands(&output.bars.to_string()),
                 if run.is_daily() { "daily" } else { "1-minute" },
-                source(run)
+                source(run),
+                if output.unofficial_closes.is_empty() {
+                    ""
+                } else {
+                    " except the last, which has no official close yet"
+                }
             ),
         ),
         (

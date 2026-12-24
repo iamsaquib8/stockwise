@@ -346,10 +346,21 @@ fn parse_history_page(
 ) -> Result<History, VenueError> {
     let result = chart_result(body)?;
     let dividends = parse_dividends(&result, instrument)?;
+    let session = |key: &str| {
+        result
+            .pointer(&format!("/meta/currentTradingPeriod/regular/{key}"))
+            .and_then(Value::as_i64)
+            .map(|secs| secs.saturating_mul(1_000_000_000))
+    };
+    let hours = (interval == "1d")
+        .then(|| session("start").zip(session("end")))
+        .flatten()
+        .filter(|(start, end)| start < end);
     // A range with no trading has no timestamps at all.
     if result.get("timestamp").is_none() {
         return Ok(History {
             dividends,
+            hours,
             ..History::default()
         });
     }
@@ -371,39 +382,30 @@ fn parse_history_page(
     let mut unofficial = (interval == "1d")
         .then(|| unofficial_bar(&result, instrument))
         .flatten();
-    let session = |key: &str| {
-        result
-            .pointer(&format!("/meta/currentTradingPeriod/regular/{key}"))
-            .and_then(Value::as_i64)
-            .map(|secs| secs.saturating_mul(1_000_000_000))
-    };
-    if interval == "1d"
-        && let (Some(start), Some(end)) = (session("start"), session("end"))
-    {
+    if let Some((start, end)) = hours {
         let day = DAY_SECS * 1_000_000_000;
         let length = end.saturating_sub(start).clamp(1, day);
-        // On a half day in New York, the days before it were longer. Only the newest bar keeps the
-        // short length, because `run` reads the hours of the session that starts from it.
+        // On a half day in New York, the days before it were longer.
         let usual = if instrument.is_us_listing() {
             length.max(US_SESSION_NS)
         } else {
             length
         };
-        let newest = bars.last().map(|b| b.open_ts_ns);
         for bar in bars.iter_mut().chain(&mut unofficial) {
-            let older = newest.is_some_and(|n| bar.open_ts_ns < n)
-                || bar.open_ts_ns < start.saturating_sub(7 * day);
+            let length = if bar.open_ts_ns < start {
+                usual
+            } else {
+                length
+            };
             if bar.open_ts_ns >= start && bar.open_ts_ns < end.saturating_add(day / 2) {
                 bar.open_ts_ns = start;
             }
-            let length = if older { usual } else { length };
             bar.close_ts_ns = bar.open_ts_ns.saturating_add(length - 1);
         }
         // Once Yahoo describes the next session, that length can be wrong for this one: only one of
         // the two may be a half day. Sessions end on the half hour, just before Yahoo's last price.
         // A last trade can fall there as well, so a day only gets shorter for the one early close New
         // York has, at 13:00.
-        // The final bars keep the length, because `run` reads the hours of the next session from it.
         let meta = |key: &str| result.pointer(key).and_then(Value::as_i64);
         let priced = meta("/meta/regularMarketTime")
             .filter(|secs| secs.rem_euclid(1_800) < 60)
@@ -429,6 +431,7 @@ fn parse_history_page(
         bars,
         dividends,
         unofficial,
+        hours,
     })
 }
 
@@ -634,7 +637,8 @@ impl MarketFeed for YahooFeed {
         let now = now_ts_ns() / 1_000_000_000;
         let end = (to_ns.div_euclid(1_000_000_000) + 1).min(now + 1);
         let mut start = from_ns.div_euclid(1_000_000_000);
-        let (mut bars, mut dividends, mut unofficial) = (Vec::new(), Vec::new(), None);
+        let (mut bars, mut dividends) = (Vec::new(), Vec::new());
+        let (mut unofficial, mut hours) = (None, None);
         let page = if interval == "1m" {
             let oldest = now - MINUTE_HISTORY_SECS;
             // Minute bars saved earlier can be older than Yahoo's; dividends still go back that far.
@@ -655,6 +659,7 @@ impl MarketFeed for YahooFeed {
             bars.extend(page.bars);
             dividends.extend(page.dividends);
             unofficial = page.unofficial;
+            hours = page.hours;
             start = stop;
         }
         dividends.retain(|d| (from_ns..=to_ns).contains(&d.ex_ns));
@@ -665,6 +670,7 @@ impl MarketFeed for YahooFeed {
             bars: finished_in_range(bars, from_ns, to_ns),
             dividends,
             unofficial: finished_in_range(unofficial.into_iter().collect(), from_ns, to_ns).pop(),
+            hours,
         })
     }
 }
@@ -834,6 +840,39 @@ mod tests {
     }
 
     #[test]
+    fn the_hours_of_a_half_day_are_known_before_during_and_after_it() {
+        let noon = OPEN + 12_600;
+        for (last, close) in [(None, ""), (Some(OPEN + 60), "101"), (Some(noon), "102")] {
+            let stamps = last.map_or(String::new(), |ts| format!(",{ts}"));
+            let more = if close.is_empty() { "" } else { ",101" };
+            let price = if close.is_empty() {
+                String::new()
+            } else {
+                format!(",{close}")
+            };
+            let body = format!(
+                r#"{{"chart":{{"result":[{{"meta":{{"currentTradingPeriod":{{"regular":{{"start":{OPEN},"end":{noon}}}}}}},
+                "timestamp":[{}{stamps}],"indicators":{{"quote":[{{"open":[100{more}],"high":[110{more}],"low":[90{more}],
+                "close":[100{price}],"volume":[1{more}]}}]}}}}]}}}}"#,
+                OPEN - DAY_SECS
+            );
+            let body = body.replace("\"high\":[110,101]", "\"high\":[110,110]");
+            let page = parse_history_page(&body, &"AAPL".parse().unwrap(), "1d").unwrap();
+            assert_eq!(
+                page.hours,
+                Some((OPEN * 1_000_000_000, noon * 1_000_000_000))
+            );
+            let secs: Vec<_> = page
+                .bars
+                .iter()
+                .map(|b| (b.close_ts_ns + 1 - b.open_ts_ns) / 1_000_000_000)
+                .collect();
+            assert_eq!(secs[0], 23_400, "the day before");
+            assert_eq!(secs.get(1).copied(), last.map(|_| 12_600));
+        }
+    }
+
+    #[test]
     fn a_download_on_a_half_day_does_not_shorten_the_days_before() {
         let hours = |symbol: &str, session_secs: i64, days_later: i64| {
             let opens: Vec<i64> = (0..4).map(|day| OPEN + day * DAY_SECS).collect();
@@ -845,11 +884,15 @@ mod tests {
                 start + session_secs
             );
             let page = parse_history_page(&body, &symbol.parse().unwrap(), "1d").unwrap();
+            let end = start + session_secs;
+            let said = page
+                .hours
+                .map(|(a, b)| (a / 1_000_000_000, b / 1_000_000_000));
+            assert_eq!(said, Some((start, end)));
             let secs = |b: &Bar| (b.close_ts_ns + 1 - b.open_ts_ns) / 1_000_000_000;
             page.bars.iter().map(secs).collect::<Vec<_>>()
         };
-        // `run` reads the hours of the half day from the bar before it.
-        assert_eq!(hours("AAPL", 12_600, 1), [23_400, 23_400, 23_400, 12_600]);
+        assert_eq!(hours("AAPL", 12_600, 1), [23_400; 4]);
         assert_eq!(hours("AAPL", 23_400, 1), [23_400; 4]);
         // An older page of a long history.
         assert_eq!(hours("AAPL", 12_600, 300), [23_400; 4]);
