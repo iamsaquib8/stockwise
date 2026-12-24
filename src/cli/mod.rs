@@ -936,7 +936,8 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             if *port == Some(0) {
                 bail_invalid!("`--port` must be in 1..=65535");
             }
-            runtime::run_mcp(&cfg, cli.config.as_deref(), &transport_norm, *port).await
+            let watch = resolve_symbols(&cfg, cli.watch.as_deref())?;
+            runtime::run_mcp(&cfg, cli.config.as_deref(), &watch, &transport_norm, *port).await
         }
         Some(Command::Connect { .. }) => unreachable!("handled before loading config"),
     }

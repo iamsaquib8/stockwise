@@ -38,6 +38,8 @@ Effort: S under a day, M a few days, L a week or more.
 - ✅ `run`: forward-test on the same finished bars as the backtest; it survives a restart. Why: Asked for in [freqtrade](https://github.com/freqtrade/freqtrade/issues/7190)
 - ✅ Paper trading behind risk limits, with waiting limit orders and the cost before you order
 - ✅ An MCP server with 15 tools for AI apps: paper orders only
+- ✅ Live prices, order books, running strategies and risk limits that an AI app can subscribe to
+  ([#485](https://github.com/iamsaquib8/stockwise/issues/485))
 - ✅ `--json` and `--csv` on the commands, with coded errors
 
 What does not work yet is on one page:
