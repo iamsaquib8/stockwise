@@ -189,7 +189,9 @@ fn ensure_same_currency(id: &InstrumentId, bars: &[Bar]) -> Result<()> {
         && saved.currency() != now.currency()
     {
         bail_rejected!(
-            "the saved prices of {id} are in {saved}, and the price feed now quotes it in {now}, so `run` cannot use them"
+            "the saved prices of {id} are in {saved}, and the price feed now quotes it in {now}, so `run` cannot use them. If the change is right, `stockwise order currency {} {}` sets them aside",
+            id.to_string().trim_start_matches("AUTO:"),
+            now.code()
         );
     }
     Ok(())

@@ -427,6 +427,21 @@ impl Catalog {
         Ok(())
     }
 
+    /// Forget everything about a listing, also what it is quoted in, all or nothing.
+    pub(crate) fn forget_listing(&self, instrument: &InstrumentId) -> Result<(), VaultError> {
+        let mut conn = self.lock_conn()?;
+        let fail = |err| sqlite_err("forget a listing".to_string(), err);
+        let tx = conn.transaction().map_err(fail)?;
+        for table in ["coverage", "dividends", "segments", "listings"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE venue = ?1 AND symbol = ?2"),
+                params![instrument.venue(), instrument.symbol()],
+            )
+            .map_err(fail)?;
+        }
+        tx.commit().map_err(fail)
+    }
+
     /// Series saved under a name that is not the listing's canonical one, longest first, which
     /// [`Self::set_merged`] has not been called for.
     pub(crate) fn unmerged_names(&self) -> Result<Vec<(InstrumentId, SegmentKind)>, VaultError> {

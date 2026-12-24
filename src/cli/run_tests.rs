@@ -457,7 +457,8 @@ fn saved_prices_in_another_currency_do_not_warm_a_strategy_up() {
     }
     assert!(ensure_same_currency(&named("USD"), &bars).is_ok());
     let why = ensure_same_currency(&named("GBP"), &bars).unwrap_err();
-    assert!(why.to_string().contains("saved prices"), "{why}");
+    let command = "`stockwise order currency CSPX.L GBP`";
+    assert!(why.to_string().contains(command), "{why}");
     assert!(ensure_same_currency(&inst(AAPL), &us_days(3)).is_ok());
 }
 

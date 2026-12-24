@@ -216,7 +216,8 @@ pub enum VaultError {
     /// The price feed names another currency than the saved prices are in.
     #[error(
         "{instrument} was saved in {saved}, and the price feed now quotes it in {now}; \
-         the new prices were not added to the saved ones"
+         the new prices were not added to the saved ones. If the change is right, \
+         `stockwise order currency` with the symbol and the new code sets the saved ones aside and starts again"
     )]
     CurrencyChanged {
         /// The listing.

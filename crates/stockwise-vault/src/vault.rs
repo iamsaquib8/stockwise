@@ -20,7 +20,7 @@ use stockwise_types::{Bar, Dividend, InstrumentId, Tick, TypesError, private_fs}
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 
 /// Held while writing; both locks are released on drop.
-struct WriterLock<'a> {
+pub(crate) struct WriterLock<'a> {
     _file: fs::File,
     _thread: std::sync::MutexGuard<'a, ()>,
 }
@@ -607,7 +607,7 @@ impl Vault {
 
     /// Writes read, merge and replace whole month files, so only one writer may run at
     /// a time, in this process (the mutex) or any other (the lock on `writer.lock`).
-    fn lock_writer(&self) -> Result<WriterLock<'_>, VaultError> {
+    pub(crate) fn lock_writer(&self) -> Result<WriterLock<'_>, VaultError> {
         let thread = self.write_lock.lock().map_err(|_| VaultError::Io {
             context: "lock vault writer".to_string(),
             message: "mutex poisoned".to_string(),
@@ -1147,7 +1147,7 @@ fn utc_period(ts_ns: i64) -> Result<String, VaultError> {
     Ok(format!("{:04}-{:02}", dt.year(), dt.month()))
 }
 
-fn now_unix_ns() -> i64 {
+pub(crate) fn now_unix_ns() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()

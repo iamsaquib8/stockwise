@@ -110,6 +110,9 @@ pub(crate) fn save(conn: &Connection, instrument: &InstrumentId) -> Result<(), E
 }
 
 /// Refuse a price that was typed in pence for a share whose prices are in pounds here.
+///
+/// Only for new orders. Nothing lets a user amend one yet: check the prices of an `Amend` here too,
+/// before a command does.
 pub(crate) fn check_typed_prices(intent: &OrderIntent, market: Price) -> Result<(), EngineError> {
     let OrderIntent::Submit {
         instrument,

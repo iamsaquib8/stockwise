@@ -6,6 +6,7 @@ use crate::cli::{OutputFormat, paper};
 use anyhow::{Context, Result};
 use stockwise_engine::{PaperBackplane, QuoteDate};
 use stockwise_types::{Currency, InstrumentId, OrderType, Tick};
+use stockwise_vault::Vault;
 use stockwise_venues::{KeylessRouter, MarketFeed, VenueError, ensure_supported, with_currency};
 
 /// `id` with what the feed quotes it in. For an exit (`reduces`) from a share that is gone, with
@@ -81,11 +82,21 @@ pub(super) async fn accept(
     if code.trim() != unit.code() {
         bail_invalid!("the price feed quotes {id} in {unit}, not in `{code}`; nothing was changed");
     }
+    // The account first: it refuses while something is held.
     paper::open_account(currency)?.accept_unit(&known)?;
-    let detail = format!(
+    let mut detail = format!(
         "{id} is booked in {} from now on; the price feed quotes it in {unit}",
         unit.currency()
     );
+    let vault_dir = Vault::default_dir();
+    if vault_dir.exists()
+        && let Some(aside) = Vault::open(&vault_dir)?.set_aside_changed(&known)?
+    {
+        detail.push_str(&format!(
+            ". Its saved prices are in {} now, and new ones are downloaded when they are needed",
+            aside.display()
+        ));
+    }
     crate::cli::emit_status(
         format,
         &crate::cli::CommandStatus {

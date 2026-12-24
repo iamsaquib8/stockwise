@@ -6,10 +6,12 @@
 //! ones they build on are private to this crate.
 
 use crate::catalog::sqlite_err;
+use crate::vault::{now_unix_ns, sanitize_path_component};
 use crate::{SegmentKind, SegmentMeta, Vault, VaultError};
 use rusqlite::{OptionalExtension, params};
 use rust_decimal::Decimal;
-use stockwise_types::{Bar, Dividend, InstrumentId, Price, QuoteUnit, Tick};
+use std::path::PathBuf;
+use stockwise_types::{Bar, Dividend, InstrumentId, Price, QuoteUnit, Tick, private_fs};
 
 type Convert = fn(QuoteUnit, Decimal) -> Option<Decimal>;
 
@@ -97,6 +99,42 @@ impl Vault {
                 Ok(Some(now))
             }
         }
+    }
+
+    /// Move what is saved of `said` out of the way when the feed quotes it in another unit now, so that
+    /// it is downloaded again. Returns the folder the files are in from then on; nothing is deleted
+    /// but the index, and the dividends, which come again with the prices.
+    pub fn set_aside_changed(&self, said: &InstrumentId) -> Result<Option<PathBuf>, VaultError> {
+        let _writer = self.lock_writer()?;
+        let (Some(saved), Some(now)) = (self.unit(said)?, said.unit()) else {
+            return Ok(None);
+        };
+        if saved == now {
+            return Ok(None);
+        }
+        let id = said.canonical();
+        let (venue, symbol) = (
+            sanitize_path_component(id.venue())?,
+            sanitize_path_component(id.symbol())?,
+        );
+        let io = |context: String| {
+            move |err: std::io::Error| VaultError::Io {
+                context,
+                message: err.to_string(),
+            }
+        };
+        let from = self.root().join("segments").join(venue).join(&symbol);
+        let aside = self.root().join("set-aside");
+        let to = aside.join(format!("{symbol}-{}-{}", saved.code(), now_unix_ns()));
+        // The files first: when this is interrupted, the unit is still the old one and it can run again.
+        let moved = from.exists();
+        if moved {
+            private_fs::create_dir_all(&aside)
+                .map_err(io(format!("create {}", aside.display())))?;
+            std::fs::rename(&from, &to).map_err(io(format!("move {}", from.display())))?;
+        }
+        self.catalog().forget_listing(&id)?;
+        Ok(moved.then_some(to))
     }
 
     /// Unit to read `instrument` in, or `None` when what is saved needs no conversion.
@@ -262,7 +300,6 @@ fn unknown(instrument: &InstrumentId) -> VaultError {
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
-    use std::path::PathBuf;
     use stockwise_types::{Currency, Qty, SessionState};
 
     const DAY_NS: i64 = 86_400 * 1_000_000_000;
@@ -449,5 +486,56 @@ mod tests {
             .write_bars(&sap, D1, &[bar_of(&sap, 1, dec!(200))])
             .unwrap();
         assert_eq!(vault.unit(&sap).unwrap(), None);
+    }
+    #[test]
+    fn a_changed_share_is_set_aside_whole_and_starts_again() {
+        let dir = TempDir::new("aside");
+        let vault = old_vault(&dir);
+        let pence = quoted("VOD.L", "GBp");
+        vault.learn_unit(&pence).unwrap();
+        let sap = id("SAP.DE");
+        vault
+            .write_bars(&sap, D1, &[bar_of(&sap, 1, dec!(200))])
+            .unwrap();
+        vault.add_coverage(&pence, D1, ALL.0, ALL.1).unwrap();
+        // Nothing has changed, or nothing needs a unit.
+        for same in [&pence, &sap, &id("VOD.L"), &quoted("MC.PA", "EUR")] {
+            assert_eq!(vault.set_aside_changed(same).unwrap(), None);
+        }
+        let old: Vec<_> = vault.list_segments(Some(&pence)).unwrap();
+        assert_eq!(old.len(), 3, "two months of bars and one of ticks");
+
+        let euros = quoted("LON:VOD", "EUR");
+        let aside = vault.set_aside_changed(&euros).unwrap().unwrap();
+        let name = aside.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("VOD.L-GBp-"), "{name}");
+        // Every file is there as it was, in pence.
+        for meta in &old {
+            let tail = meta.rel_path.split('/').skip(3).collect::<PathBuf>();
+            let (header, len) = crate::verify_segment_file(&aside.join(tail)).unwrap();
+            assert_eq!((header.crc32, len), (meta.crc32, meta.byte_len));
+        }
+        assert!(vault.list_segments(Some(&euros)).unwrap().is_empty());
+        assert!(vault.coverage(&euros, D1).unwrap().is_empty());
+        assert!(vault.dividend_coverage(&euros, D1).unwrap().is_empty());
+        assert!(
+            vault
+                .dividends(&euros, D1, ALL.0, ALL.1)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(vault.unit(&euros).unwrap(), None);
+        assert_eq!(vault.read_bars(&sap, D1, ALL.0, ALL.1).unwrap().len(), 1);
+
+        vault
+            .write_bars(&euros, D1, &[bar_of(&euros, 1, dec!(1.5))])
+            .unwrap();
+        drop(vault);
+        let vault = Vault::open(&dir.0).unwrap();
+        let bars = vault.read_bars(&id("VOD.L"), D1, ALL.0, ALL.1).unwrap();
+        assert_eq!(bars.len(), 1, "none of the old ones came back");
+        assert_eq!(bars[0].instrument.quote_currency(), Ok(Currency::EUR));
+        assert!(vault.find_orphan_segments().unwrap().is_empty());
+        assert!(vault.verify_all(None).unwrap().iter().all(|r| r.ok));
     }
 }

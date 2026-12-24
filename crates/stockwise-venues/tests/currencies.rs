@@ -318,6 +318,21 @@ async fn a_changed_currency_is_reported_and_the_saved_prices_stay() {
         "{said}"
     );
 
+    // Accepted by the user: the old prices are set aside, and the new ones are downloaded.
+    let copy = TempDir::new("accepted");
+    let accepted = Vault::open(&copy.0).unwrap();
+    accepted
+        .write_bars(&first[0].instrument, D1, &first)
+        .unwrap();
+    let dollars = with_currency(&feed, &jd).await.unwrap();
+    let aside = accepted.set_aside_changed(&dollars).unwrap().unwrap();
+    assert!(aside.join("bars_1d").exists());
+    let fresh = load_bars(&feed, &accepted, &jd, D1, from, to, &Notes::default())
+        .await
+        .unwrap();
+    assert_eq!(closes(&fresh), quoted);
+    assert_eq!(code(&fresh[0].instrument).as_deref(), Some("USD"));
+
     // The same numbers as before, now called pounds: 100 times too much, and no split.
     notes.0.lock().unwrap().clear();
     answers.lock().unwrap()[0].1["chart"]["result"][0]["meta"]["currency"] = json!("GBP");
