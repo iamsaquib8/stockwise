@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use stockwise_types::{Bar, InstrumentId, MarketEvent, Price};
 use stockwise_vault::{SegmentKind, Vault};
-use stockwise_venues::history::{Note, Reporter, load_bars, sync};
+use stockwise_venues::history::{Note, Reporter, load_bars, load_with_lead, sync};
 use stockwise_venues::{
     BinanceFeed, CoinbaseFeed, KeylessRouter, LiveConfig, LiveFeed, MarketFeed, YahooFeed,
     with_currency,
@@ -355,4 +355,105 @@ async fn a_changed_currency_is_reported_and_the_saved_prices_stay() {
     // Without anything saved there is no currency, and no backtest.
     let none = load_bars(&feed, &vault, &id("VOD.L"), D1, from, to, &notes).await;
     assert!(format!("{:#}", none.unwrap_err()).contains("currency of AUTO:VOD.L is not known"));
+}
+
+/// The recorded answer has no close for 23 December: Yahoo had not published it that night.
+#[tokio::test]
+async fn a_day_without_an_official_close_and_the_days_before_a_test_are_in_pounds() {
+    let feed = yahoo(&["VOD.L"]).await;
+    let vod = id("LON:VOD");
+    let all = (0, 1_900_000_000 * SECOND_NS);
+    let page = feed.fetch_history(&vod, "1d", all.0, all.1).await.unwrap();
+    let last = page.unofficial.expect("a day without a close");
+    assert_eq!(last.close.as_decimal(), dec!(1.267));
+    assert!(last.high.as_decimal() < dec!(1.3) && last.low.as_decimal() > dec!(1.2));
+    assert_eq!(code(&last.instrument).as_deref(), Some("GBP"));
+    assert!(page.hours.is_some());
+
+    let dir = TempDir::new("lead");
+    let vault = Vault::open(&dir.0).unwrap();
+    // The test starts on the third day; the two before it get a strategy ready.
+    let from = page.bars[2].open_ts_ns;
+    let range = (Some(from), Some(last.close_ts_ns));
+    let bars = load_with_lead(
+        &feed,
+        &vault,
+        &vod,
+        D1,
+        range,
+        10 * DAY_NS,
+        &Notes::default(),
+    )
+    .await
+    .unwrap();
+    // The recorded closes as JSON reads them, in pounds, and then the last price of the day.
+    let answer = recorded("VOD.L");
+    let quoted = answer["chart"]["result"][0]["indicators"]["quote"][0]["close"].as_array();
+    let read = quoted.unwrap().iter().filter(|close| close.is_number());
+    let mut want: Vec<Decimal> = read
+        .map(|close| close.to_string().parse::<Decimal>().unwrap() / dec!(100))
+        .collect();
+    want.push(dec!(1.267));
+    assert_eq!(want.len(), 5);
+    assert_eq!(closes(&bars), want);
+    assert!(
+        bars.iter()
+            .all(|b| code(&b.instrument).as_deref() == Some("GBP"))
+    );
+    // The last one is not saved.
+    assert_eq!(vault.read_bars(&vod, D1, all.0, all.1).unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn a_day_without_an_official_close_never_joins_prices_in_another_unit() {
+    // An answer with nothing but that day.
+    let only_last = |currency: &str| {
+        let mut answer = recorded("VOD.L");
+        let result = &mut answer["chart"]["result"][0];
+        result["meta"]["currency"] = json!(currency);
+        let days = result["timestamp"].as_array().unwrap().len();
+        for column in ["open", "high", "low", "close", "volume"] {
+            for day in 0..days - 1 {
+                result["indicators"]["quote"][0][column][day] = Value::Null;
+            }
+        }
+        answer
+    };
+    for (now, reported) in [
+        ("GBp", None),
+        ("GBP", None),
+        ("USD", Some("now quotes it in USD")),
+    ] {
+        let dir = TempDir::new(&format!("late-{now}"));
+        let vault = Vault::open(&dir.0).unwrap();
+        let first = yahoo(&["VOD.L"]).await;
+        let range = (Some(1_790_000_000 * SECOND_NS), None);
+        let vod = id("VOD.L");
+        sync(
+            &first,
+            &vault,
+            &vod,
+            D1,
+            1_797_600_000 * SECOND_NS,
+            1_797_900_000 * SECOND_NS,
+            &Notes::default(),
+        )
+        .await
+        .unwrap();
+        let answers = vec![("VOD.L".to_string(), only_last(now))];
+        let feed = router(Arc::new(Mutex::new(answers))).await;
+        let notes = Notes::default();
+        let bars = load_bars(&feed, &vault, &vod, D1, range.0, range.1, &notes)
+            .await
+            .unwrap();
+        assert!(!bars.is_empty());
+        assert!(
+            closes(&bars).iter().all(|c| *c < dec!(1.3)),
+            "{now}: {bars:?}"
+        );
+        let joined = bars.last().unwrap().close.as_decimal() == dec!(1.267);
+        assert_eq!(joined, now == "GBp", "{now}");
+        let said = notes.0.lock().unwrap().join("\n");
+        assert!(reported.is_none_or(|text| said.contains(text)), "{said}");
+    }
 }

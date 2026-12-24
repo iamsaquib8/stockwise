@@ -52,7 +52,8 @@ so and refuses orders in that share. Nothing already booked changes, and waiting
 2. If the change is right, accept it with `order currency VOD.L GBP`. The refused order names the code.
    The saved prices of that share move to `vault/set-aside/`, and `run` and `backtest` download new
    ones. Nothing there is used or deleted; remove the folder yourself when you no longer want it.
-   Minute prices older than 29 days and recorded ticks cannot be downloaded again.
+   Minute prices older than 29 days and recorded ticks cannot be downloaded again. If the command is
+   interrupted, run it again.
 
 `run` works with all of these except Tel Aviv, whose trading days and clock changes it does not know.
 

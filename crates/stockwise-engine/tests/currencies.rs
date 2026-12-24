@@ -384,3 +384,55 @@ fn an_account_from_before_keeps_its_holdings_and_books_no_loss_of_99_percent() {
         .unwrap();
     assert_eq!(shares.net_qty(), dec!(5));
 }
+
+#[test]
+fn a_buy_in_pence_is_cut_to_the_pounds_there_are() {
+    let wide = RiskLimits {
+        max_order_notional: dec!(1000000),
+        max_position_weight_pct: dec!(1000),
+        max_daily_loss: dec!(100000),
+        kill_switch_armed: false,
+    };
+    let mut paper = account();
+    // Dollars do not pay for a share in pounds.
+    let dollars = Money::new(dec!(500000), Currency::USD);
+    paper.deposit(dollars).unwrap();
+    let (vod, none) = (share("VOD.L", "GBp"), BTreeMap::new());
+    let intent = OrderIntent::Submit {
+        client_order_id: "all".into(),
+        instrument: vod.clone(),
+        side: Side::Buy,
+        qty: Qty::new(dec!(90000)),
+        order_type: OrderType::Market,
+        tif: TimeInForce::Gtc,
+    };
+    let costs = CostModel::for_instrument(&vod);
+    let decided_ns = WallClock::new().now_ns() - 1_000_000_000;
+    // 90,000 at 100 pence would fit. The next price is 126.7 pence.
+    let sent = paper.submit_for_next_price(
+        &intent,
+        px(dec!(1)),
+        Currency::GBP,
+        &costs,
+        &wide,
+        &none,
+        decided_ns,
+    );
+    assert!(
+        matches!(sent, Ok(ExecutionEvent::Accepted { .. })),
+        "{sent:?}"
+    );
+    let now_ns = WallClock::new().now_ns();
+    let events = paper
+        .on_market(&tick(&vod, dec!(1.267)), &wide, &none, now_ns)
+        .unwrap();
+    let [ExecutionEvent::Filled(fill), rest @ ..] = &events[..] else {
+        panic!("{events:?}");
+    };
+    assert!(!rest.is_empty(), "the rest of the order is refused");
+    // One more share, with 0.1% slippage and 0.25% charges, would cost more than 100,000 pounds.
+    assert_eq!(fill.fill_qty.as_decimal(), dec!(78651));
+    let ledger = paper.ledger();
+    assert_eq!(ledger.cash_balance(Currency::GBP).amount, dec!(0.152183));
+    assert_eq!(ledger.cash_balance(Currency::USD), dollars);
+}

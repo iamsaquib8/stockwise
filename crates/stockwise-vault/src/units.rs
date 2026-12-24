@@ -6,7 +6,7 @@
 //! ones they build on are private to this crate.
 
 use crate::catalog::sqlite_err;
-use crate::vault::{now_unix_ns, sanitize_path_component};
+use crate::vault::{now_unix_ns, resolve_segment_path, sanitize_path_component};
 use crate::{SegmentKind, SegmentMeta, Vault, VaultError};
 use rusqlite::{OptionalExtension, params};
 use rust_decimal::Decimal;
@@ -109,10 +109,16 @@ impl Vault {
         let (Some(saved), Some(now)) = (self.unit(said)?, said.unit()) else {
             return Ok(None);
         };
-        if saved == now {
+        let id = said.canonical();
+        // Interrupted between the two steps below, and the feed is back at the old unit.
+        let mut files = Vec::new();
+        for meta in self.catalog().list_segments(Some(&id))? {
+            files.push(resolve_segment_path(self.root(), &meta.rel_path)?);
+        }
+        let moved_before = !files.is_empty() && files.iter().all(|file| !file.exists());
+        if saved == now && !moved_before {
             return Ok(None);
         }
-        let id = said.canonical();
         let (venue, symbol) = (
             sanitize_path_component(id.venue())?,
             sanitize_path_component(id.symbol())?,
@@ -527,6 +533,20 @@ mod tests {
         assert_eq!(vault.unit(&euros).unwrap(), None);
         assert_eq!(vault.read_bars(&sap, D1, ALL.0, ALL.1).unwrap().len(), 1);
 
+        vault
+            .write_bars(&euros, D1, &[bar_of(&euros, 1, dec!(1.5))])
+            .unwrap();
+        // Stopped after the files were moved, and then the feed took its change back.
+        let folder = dir.0.join("segments/AUTO/VOD.L");
+        std::fs::rename(&folder, dir.0.join("set-aside/by-hand")).unwrap();
+        assert!(vault.read_bars(&euros, D1, ALL.0, ALL.1).is_err());
+        assert_eq!(vault.set_aside_changed(&euros).unwrap(), None);
+        assert!(
+            vault
+                .read_bars(&euros, D1, ALL.0, ALL.1)
+                .unwrap()
+                .is_empty()
+        );
         vault
             .write_bars(&euros, D1, &[bar_of(&euros, 1, dec!(1.5))])
             .unwrap();
