@@ -49,7 +49,7 @@ There is no live order tool. `run_backtest` takes one symbol at a time.
 
 | Resource | Shows | Updates |
 |---|---|---|
-| `stockwise://streams/quotes` | Last prices of your watch list, or of others with `?symbols=AAPL,INFY.NS` | Yes |
+| `stockwise://streams/quotes` | Last prices of the first 25 symbols of your watch list, or of up to 25 others with `?symbols=AAPL,INFY.NS` | Yes |
 | `stockwise://streams/orderbook/{symbol}` | The 10 best bids and asks of a coin on Binance or Coinbase | Yes |
 | `stockwise://engine/runs` | Strategies that `stockwise run` trades on paper now, with their last decision, order and warning | Yes |
 | `stockwise://risk/state` | Risk limits and kill switch | Yes |
@@ -60,9 +60,10 @@ app reads the resource again. An app that cannot subscribe reads them as before.
 
 - One resource sends at most one update a second. The server follows at most 50 symbols, 5 order books
   and 32 subscriptions at a time, for all apps together.
-- Prices are only fetched while an app is subscribed. A subscription ends when the app unsubscribes or
-  goes away. Updates also pause when the app has read none of many for 10 minutes; reading the resource
-  again brings them back.
+- Prices are fetched again and again only while an app is subscribed. Reading without a subscription asks
+  for them once. A subscription ends when the app unsubscribes or goes away.
+- Updates also pause when the app has read none of many for 10 minutes. Reading the resource again brings
+  them back, unless other apps have taken all the places meanwhile.
 - `late` is true when a price is more than two minutes old in an open market, or when its feed does not
   answer. `late_note` says why. Free NSE and BSE prices are about 15 minutes late.
 - Shares have no order book here, because the free price feed has none. The answer says so.

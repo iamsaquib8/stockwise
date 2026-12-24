@@ -241,6 +241,8 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
   for the whole day. Bars that end together have no such gap.
 - **BSE prices are as traded**, so a split in them also looks like a large move, and larger orders cost too much for
   20 days after it. Yahoo and NSE prices and volumes are both restated.
+- **A basket sell that waits on a rebalance date because nothing traded keeps its old quantity** until it
+  fills. The next rebalance corrects the rest.
 - **Buy and hold ignores volume too**: it buys whole on the first day, at the fixed slippage.
 - **The volume of coins from Yahoo is in money, not in coins**, so the volume limit is wrong for them. It is
   right for Binance and Coinbase.
