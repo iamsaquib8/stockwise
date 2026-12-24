@@ -41,16 +41,20 @@ pub fn dir_beside(paper_db: &Path) -> PathBuf {
 
 struct Inner {
     path: PathBuf,
-    status: Mutex<Status>,
+    /// `None` once the run has stopped, so that a beat in progress cannot write the file again.
+    status: Mutex<Option<Status>>,
 }
 
 impl Inner {
     fn change(&self, change: impl FnOnce(&mut Status)) {
         let mut status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
-        change(&mut status);
+        let Some(status) = status.as_mut() else {
+            return;
+        };
+        change(status);
         status.alive_ns = now_ns();
         // The run matters more than its file: a full disk must not stop it.
-        let _ = save(&self.path, &status);
+        let _ = save(&self.path, status);
     }
 }
 
@@ -95,7 +99,7 @@ impl RunFile {
         save(&path, &status)?;
         let inner = Arc::new(Inner {
             path,
-            status: Mutex::new(status),
+            status: Mutex::new(Some(status)),
         });
         let beating = Arc::clone(&inner);
         let beat = tokio::spawn(async move {
@@ -126,8 +130,8 @@ impl RunFile {
 impl Drop for RunFile {
     fn drop(&mut self) {
         self.beat.abort();
-        // Held so that a beat in progress cannot write the file again.
-        let _status = self.inner.status.lock();
+        let status = &self.inner.status;
+        *status.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let _ = std::fs::remove_file(&self.inner.path);
     }
 }
@@ -228,6 +232,19 @@ mod tests {
         run.warning("back");
         assert_eq!(list(&dir)["count"], 1);
         drop(run);
+        assert_eq!(list(&dir)["count"], 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_sign_of_life_in_progress_does_not_bring_a_stopped_run_back() {
+        let dir = std::env::temp_dir().join(format!("stockwise-stopped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let run = RunFile::start(&dir, "sma-cross", vec!["AUTO:AAPL".into()], "1d").unwrap();
+        // The beat has woken up on another thread, and the run stops before it writes.
+        let beating = Arc::clone(&run.inner);
+        drop(run);
+        beating.change(|_| {});
         assert_eq!(list(&dir)["count"], 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
