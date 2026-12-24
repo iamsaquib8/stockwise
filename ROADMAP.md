@@ -46,11 +46,13 @@ Effort: S under a day, M a few days, L a week or more.
   ([#480](https://github.com/iamsaquib8/stockwise/issues/480)). Why: Three fixed strategies are too few. Baskets: Top request of [backtesting.py](https://github.com/kernc/backtesting.py/issues/20) since 2019; 0.8.2 could do it
 - ✅ `run`: forward-test on the same finished bars as the backtest; it survives a restart. Why: Asked for in [freqtrade](https://github.com/freqtrade/freqtrade/issues/7190)
 - ✅ Paper trading behind risk limits, with waiting limit orders and the cost before you order. For shares,
-  the daily loss limit counts only what you lost today
+  the daily loss limit counts only what you lost today, or since you bought where the day's starting price
+  is not known
 - ✅ Paper orders and backtests in London and other listings whose currency only the price feed knows,
   with pence booked as pounds ([#388](https://github.com/iamsaquib8/stockwise/issues/388))
 - ✅ Common share names in `watch`, `backtest`, `run` and `vault`; `order` never guesses and says what to type
-- ✅ `order check`: Zerodha's charges and your limits for an order from Kite CLI, before you send it
+- ✅ `order check`: Zerodha's charges for an order from Kite CLI before you send it, and whether it keeps to
+  your order size limit and kill switch
 - ✅ Your day in one page: `dashboard` says which holdings moved the total and what needs attention. Only
   your computer can open it
 - ✅ An MCP server with 15 tools for AI apps: paper orders only
