@@ -1,7 +1,7 @@
 # Signals: design
 
 - **Date:** 24 December 2026
-- **Status:** proposed, waiting for the owner's approval
+- **Status:** approved by the owner on 24 December 2026
 - **Decided by the owner:** buy, hold and sell come from tested rules with a permanent record, not from
   StockWise's own opinion.
 - **Based on:** [competitor research](../research/2026-12-24-competitors.md), points 1, 2 and 5.
