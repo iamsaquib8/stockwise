@@ -46,7 +46,7 @@ pub use replay::{ReplayConfig, ReplayResult, run_replay, run_replay_after};
 pub use risk_gate::RiskGate;
 pub use rules::{RuleCondition, RulesStrategy, Watched};
 pub use session::{Broker, step, warm_up};
-pub use signal::{Answer, LastDay, read_answer};
+pub use signal::{Answer, LastDay, MIN_TRADES, ShareSignal, account_for, read_answer, test_share};
 pub use sim::{FillTiming, OpenOrder, OrderTerms, SimBroker};
 pub use sizing::{DEFAULT_ORDER_QTY, SizeRule, SizedStrategy};
 pub use stats::{deflated_sharpe, expected_max_sharpe, norm_cdf, norm_ppf, probabilistic_sharpe};

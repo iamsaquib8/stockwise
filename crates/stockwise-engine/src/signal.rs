@@ -1,12 +1,30 @@
 //! What a rule says about one share today, read from the end of a replay.
 
-use crate::replay::ReplayResult;
+use crate::benchmark::{Assessment, assess};
+use crate::costs::CostModel;
+use crate::dividends::DividendSet;
+use crate::replay::{ReplayConfig, ReplayResult, run_replay_after};
+use crate::sim::FillTiming;
 use crate::strategy::{Strategy, StrategyContext};
+use crate::toml_strategy::TomlStrategySpec;
+use crate::validation::{cold_symbols, period_count, split_warmup};
+use crate::volume::FillModel;
 use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
 use serde::Serialize;
 use std::collections::BTreeSet;
 use stockwise_bus::EventEnvelope;
-use stockwise_types::{Bar, ExecutionEvent, MarketEvent, OrderIntent, Side};
+use stockwise_types::{
+    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, RiskLimits, Side,
+};
+
+/// Fewer closed trades than this are too few to judge a rule by.
+pub const MIN_TRADES: usize = 20;
+/// Bars a share needs beyond the warm-up to be tested at all.
+const MIN_BARS_AFTER_WARMUP: usize = 20;
+/// A share whose first bar opens this soon after the start has the whole period. Markets close for
+/// weekends and holidays.
+const START_SLACK_NS: i64 = 10 * 86_400 * 1_000_000_000;
 
 /// What the rule says about one share after its last finished day.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -104,6 +122,9 @@ impl Strategy for LastDay {
 /// from: `last_bar` for ENTER and EXIT, the bar of the first buy of the open position for HOLD, and of
 /// the last sale for OUT. The open names the trading day, as a daily bar can close on the next UTC
 /// day. `None` when the rule never traded, and for NO ANSWER.
+///
+/// Only for replays with [`FillTiming::NextOpen`](crate::sim::FillTiming::NextOpen): with fills at
+/// the same close no order is ever left waiting.
 #[must_use]
 pub fn read_answer(
     last_day: &LastDay,
@@ -137,12 +158,151 @@ pub fn read_answer(
     }
 }
 
+/// What a rule says about one share, and how it did on it.
+#[derive(Debug, Clone)]
+pub struct ShareSignal {
+    /// The share, with what the price feed quotes it in.
+    pub instrument: InstrumentId,
+    /// What the rule says after `last_bar`.
+    pub answer: Answer,
+    /// Open of the bar the answer dates from, as [`read_answer`] gives it.
+    pub since_ns: Option<i64>,
+    /// The last finished day.
+    pub last_bar: Bar,
+    /// Open time of the first tested bar.
+    pub first_ns: i64,
+    /// Whether the whole period asked for was there.
+    pub full_period: bool,
+    /// The replay of the rule on this share alone.
+    pub result: ReplayResult,
+    /// The replay compared with holding the share.
+    pub assessment: Assessment,
+}
+
+impl ShareSignal {
+    /// Points ahead of holding the share. `None` when the rule never traded.
+    #[must_use]
+    pub fn ahead_of_holding(&self) -> Option<f64> {
+        let ahead = self.result.total_return_pct - self.assessment.buy_and_hold.total_return_pct;
+        (!self.result.fills.is_empty()).then_some(ahead)
+    }
+}
+
+/// Cash to test a share with: 100,000, or 100 times its highest price if that is more, so that
+/// whole shares of an expensive one can be bought.
+#[must_use]
+pub fn account_for(tested: &[Bar]) -> Decimal {
+    let high = tested.iter().map(|bar| bar.high.as_decimal()).max();
+    high.map_or(Decimal::ZERO, |high| high.saturating_mul(dec!(100)))
+        .max(dec!(100_000))
+}
+
+/// Limits that never bind: a signal follows the rule alone, not `[risk]`.
+fn no_limits() -> RiskLimits {
+    RiskLimits {
+        max_order_notional: dec!(1_000_000_000_000_000),
+        max_position_weight_pct: dec!(1_000),
+        max_daily_loss: dec!(1_000_000_000_000_000),
+        kill_switch_armed: false,
+    }
+}
+
+/// Replay `spec` on the daily `bars` of one share, sorted by time, with the whole account. The test
+/// starts at `from_ns`, and the bars before it only warm the rule up. `index` holds the bars of the
+/// market index, or says why there are none.
+///
+/// `Err` holds the reason for NO ANSWER, such as too little history.
+pub fn test_share(
+    spec: &TomlStrategySpec,
+    id: &InstrumentId,
+    bars: Vec<Bar>,
+    from_ns: i64,
+    dividends: DividendSet,
+    index: Result<Vec<Bar>, String>,
+) -> Result<ShareSignal, String> {
+    // Sized before the warm-up is counted, so that the size in the file changes nothing.
+    let spec = spec.clone().with_size("100%").map_err(|e| e.to_string())?;
+    let warmup = spec.warmup_bars();
+    let needed = warmup.saturating_add(MIN_BARS_AFTER_WARMUP);
+    let Some(first) = bars.first().filter(|_| bars.len() >= needed) else {
+        return Err(format!(
+            "too little history: {} days, needs {needed}",
+            bars.len()
+        ));
+    };
+    // The bars can name the unit of the price, which a typed id lacks.
+    let instrument = first
+        .instrument
+        .unit()
+        .map_or_else(|| id.clone(), |unit| id.clone().with_unit(unit));
+    let full_period = first.open_ts_ns <= from_ns.saturating_add(START_SLACK_NS);
+    let events = bars.into_iter().map(MarketEvent::Bar).collect();
+    // A young share warms up on its own first bars.
+    let (earlier, events) = split_warmup(events, full_period.then_some(from_ns), warmup);
+    let tested: Vec<Bar> = events
+        .iter()
+        .filter_map(|event| match event {
+            MarketEvent::Bar(bar) => Some(bar.clone()),
+            _ => None,
+        })
+        .collect();
+    let (Some(first), Some(last_bar)) = (tested.first(), tested.last()) else {
+        return Err("no prices in the tested period".into());
+    };
+
+    let config = ReplayConfig {
+        initial_cash: Money::new(
+            account_for(&tested),
+            instrument.infer_currency(Currency::USD),
+        ),
+        cost_model: CostModel::for_instrument(&instrument),
+        risk_limits: no_limits(),
+        allow_short: false,
+        fill_timing: FillTiming::NextOpen,
+        fill_model: FillModel::default(),
+        dividends,
+    };
+    let strategy = spec
+        .build_warm(&earlier, config.initial_cash)
+        .map_err(|e| e.to_string())?;
+    let mut last_day = LastDay::new(strategy);
+    let result =
+        run_replay_after(&mut last_day, &earlier, &events, &config).map_err(|e| e.to_string())?;
+    let mut assessment = assess(
+        &result,
+        &events,
+        &config,
+        index,
+        warmup,
+        period_count(&earlier),
+        last_day.warnings(),
+    )
+    .map_err(|e| e.to_string())?;
+    let cold = cold_symbols(&earlier, &events, warmup);
+    assessment.warnings.extend(cold.iter().map(|(id, bars)| {
+        format!(
+            "the strategy needs {warmup} bars before its first signal and {id} has {bars} from before \
+             the test, so its averages start cold and its signals can come late"
+        )
+    }));
+    let (answer, since_ns) = read_answer(&last_day, &result, last_bar);
+    Ok(ShareSignal {
+        instrument,
+        answer,
+        since_ns,
+        last_bar: last_bar.clone(),
+        first_ns: first.open_ts_ns,
+        full_period,
+        result,
+        assessment,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::costs::CostModel;
     use crate::exits::TrailingStopStrategy;
-    use crate::replay::{ReplayConfig, ReplayResult, run_replay};
+    use crate::replay::run_replay;
     use crate::strategies::SmaCrossStrategy;
     use crate::strategy::{Strategy, StrategyContext};
     use rust_decimal::Decimal;
@@ -369,5 +529,151 @@ mod tests {
             exits += u32::from(answer == Answer::Exit);
         }
         assert!(enters > 2 && exits > 2, "{enters} {exits}");
+    }
+
+    fn spec(body: &str) -> TomlStrategySpec {
+        toml::from_str(&format!("name = 't'\norder_qty = '1'\n{body}")).unwrap()
+    }
+
+    fn quick_cross() -> TomlStrategySpec {
+        spec("kind = 'sma_cross'\nfast = 2\nslow = 3")
+    }
+
+    fn share(spec: &TomlStrategySpec, bars: Vec<Bar>, from_ns: i64) -> Result<ShareSignal, String> {
+        let id = bars[0].instrument.clone();
+        let index = Err("no index".to_string());
+        test_share(spec, &id, bars, from_ns, DividendSet::default(), index)
+    }
+
+    /// 40 days of waves around 100, which a quick cross trades several times.
+    fn waves(days: u32) -> Vec<Bar> {
+        let closes: Vec<_> = (0..days)
+            .map(|n| {
+                let close = 100.0 + 10.0 * (f64::from(n) / 3.0).sin();
+                Decimal::from_f64(close).unwrap().round_dp(2)
+            })
+            .collect();
+        daily(&closes)
+    }
+
+    #[test]
+    fn the_account_grows_with_the_price() {
+        assert_eq!(account_for(&daily(&[dec!(900), dec!(800)])), dec!(100000));
+        assert_eq!(
+            account_for(&daily(&[dec!(900), dec!(150000)])),
+            dec!(15000000)
+        );
+    }
+
+    #[test]
+    fn an_expensive_share_is_bought() {
+        let mut closes = [
+            150_000, 149_000, 148_000, 147_000, 165_000, 166_000, 120_000,
+        ]
+        .map(Decimal::from)
+        .to_vec();
+        closes.resize(30, dec!(119000));
+        let signal = share(&quick_cross(), daily(&closes), 0).unwrap();
+        assert!(signal.result.trades >= 1, "{:?}", signal.assessment);
+        assert_eq!(signal.result.initial_cash.amount, dec!(16600000));
+    }
+
+    #[test]
+    fn the_record_is_the_replay() {
+        let bars = waves(60);
+        let from_ns = bars[10].open_ts_ns;
+        let spec = quick_cross();
+        let signal = share(&spec, bars.clone(), from_ns).unwrap();
+
+        let events: Vec<_> = bars.iter().cloned().map(MarketEvent::Bar).collect();
+        let (earlier, tested) = split_warmup(events, Some(from_ns), 3);
+        let config = ReplayConfig {
+            initial_cash: Money::new(dec!(100000), Currency::USD),
+            cost_model: CostModel::us_zero(),
+            risk_limits: RiskLimits {
+                max_order_notional: dec!(1000000000000000),
+                max_position_weight_pct: dec!(1000),
+                max_daily_loss: dec!(1000000000000000),
+                kill_switch_armed: false,
+            },
+            allow_short: false,
+            fill_timing: FillTiming::NextOpen,
+            fill_model: FillModel::default(),
+            dividends: DividendSet::default(),
+        };
+        let sized = spec.with_size("100%").unwrap();
+        let mut strategy = sized.build_warm(&earlier, config.initial_cash).unwrap();
+        let replay = run_replay_after(strategy.as_mut(), &earlier, &tested, &config).unwrap();
+
+        assert!(replay.trades > 1);
+        assert_eq!(signal.result.total_return_pct, replay.total_return_pct);
+        assert_eq!(signal.result.trades, replay.trades);
+        assert_eq!(signal.result.fills, replay.fills);
+        assert_eq!(signal.first_ns, from_ns);
+        assert!(signal.full_period);
+        assert_eq!(signal.last_bar, *bars.last().unwrap());
+        assert_eq!(
+            signal.ahead_of_holding(),
+            Some(replay.total_return_pct - signal.assessment.buy_and_hold.total_return_pct)
+        );
+    }
+
+    #[test]
+    fn a_rule_that_never_traded_is_not_ahead() {
+        let closes: Vec<_> = (0..40).map(|n| Decimal::from(200 - n)).collect();
+        let signal = share(&quick_cross(), daily(&closes), 0).unwrap();
+        assert_eq!(signal.answer, Answer::Out);
+        assert_eq!(signal.since_ns, None);
+        assert_eq!(signal.ahead_of_holding(), None);
+        assert!(signal.assessment.no_trades_reason.is_some());
+    }
+
+    #[test]
+    fn a_young_share_is_marked() {
+        let bars = waves(200);
+        let from_ns = bars[0].open_ts_ns - 400 * DAY_NS;
+        let spec = spec("kind = 'sma_cross'");
+        let signal = share(&spec, bars.clone(), from_ns).unwrap();
+        assert!(!signal.full_period);
+        // It warms up on its own first bars.
+        assert_eq!(signal.first_ns, bars[30].open_ts_ns);
+    }
+
+    #[test]
+    fn a_period_that_starts_within_ten_days_is_whole() {
+        let bars = waves(40);
+        let first = bars[0].open_ts_ns;
+        for (days, whole) in [(10, true), (11, false)] {
+            let from_ns = first - days * DAY_NS;
+            let signal = share(&quick_cross(), bars.clone(), from_ns).unwrap();
+            assert_eq!(signal.full_period, whole, "{days}");
+        }
+    }
+
+    #[test]
+    fn too_little_history_is_a_reason() {
+        let err = share(&spec("kind = 'sma_cross'\nslow = 30"), waves(25), 0).unwrap_err();
+        assert_eq!(err, "too little history: 25 days, needs 50");
+    }
+
+    #[test]
+    fn no_prices_in_the_period_is_a_reason() {
+        let err = share(&quick_cross(), waves(40), 100 * DAY_NS).unwrap_err();
+        assert_eq!(err, "no prices in the tested period");
+    }
+
+    #[test]
+    fn the_size_in_the_file_does_not_change_the_test() {
+        // A size from the risk would wait for the ATR, but the test buys with the whole account.
+        let body = "name = 't'\nkind = 'sma_cross'\nfast = 2\nslow = 3\natr_stop_mult = 3.0\n\
+                    atr_period = 100\nrisk_per_trade = '1%'";
+        let bars = waves(40);
+        let by_risk = share(&toml::from_str(body).unwrap(), bars.clone(), 0).unwrap();
+        let by_qty =
+            spec("kind = 'sma_cross'\nfast = 2\nslow = 3\natr_stop_mult = 3.0\natr_period = 100");
+        assert_eq!(
+            by_risk.result.fills,
+            share(&by_qty, bars, 0).unwrap().result.fills
+        );
     }
 }
