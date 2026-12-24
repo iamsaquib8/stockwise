@@ -42,22 +42,23 @@ impl<'a> StrategyContext<'a> {
         self.ledger.equity(currency, self.last_prices)
     }
 
-    /// Currency `inst` trades in: its position knows; otherwise go by the listing, then by the
-    /// account's only currency.
+    /// Currency `inst` trades in: what is held of it knows; otherwise go by the listing, then by what
+    /// it was last held in, then by the account's only currency.
     #[must_use]
     pub fn currency_of(&self, inst: &InstrumentId) -> Currency {
-        self.ledger.position(inst).map_or_else(
-            || {
-                // The name of a price says what the feed quotes it in, one typed by a user does not.
-                let priced = self.last_prices.get_key_value(inst);
-                let inst = priced.map_or(inst, |(priced, _)| priced);
-                inst.infer_currency(match self.ledger.cash.keys().collect::<Vec<_>>()[..] {
-                    [only] => *only,
-                    _ => Currency::USD,
-                })
-            },
-            |position| position.currency,
-        )
+        let position = self.ledger.position(inst);
+        if let Some(held) = position.filter(|p| !p.net_qty().is_zero()) {
+            return held.currency;
+        }
+        // The name of a price says what the feed quotes it in, one typed by a user does not.
+        let priced = self.last_prices.get_key_value(inst);
+        let inst = priced.map_or(inst, |(priced, _)| priced);
+        let cash = self.ledger.cash.keys().collect::<Vec<_>>();
+        inst.infer_currency(match (position, &cash[..]) {
+            (Some(before), _) => before.currency,
+            (None, [only]) => **only,
+            _ => Currency::USD,
+        })
     }
 }
 

@@ -252,3 +252,20 @@ fn pounds_and_pence_are_one_sum_and_a_cost_in_pence_is_left_out() {
     let sums = report(&positions, &rows, Currency::GBP, NOW);
     assert_eq!(missing(&sums)[0], ("VOD.L", "currency unknown"));
 }
+
+#[test]
+fn a_cost_too_large_to_multiply_is_no_crash() {
+    let huge = lot("ABC", "40000000000000000000000000000", "2", "0");
+    let positions = declared_positions(&config(&huge));
+    // What it cost is out of range; its value is not.
+    let sums = report(&positions, &[row("ABC", dec!(1), None)], Currency::USD, NOW);
+    let value = dec!(40000000000000000000000000000);
+    assert_eq!(sums.by_currency[0].value, value);
+}
+
+#[test]
+fn the_rate_of_a_counter_in_yuan_is_asked_for() {
+    let positions = declared_positions(&config(&lot("80700.HK", "100", "400", "0")));
+    let asked = quote_ids(&positions, Currency::USD);
+    assert!(asked.contains(&"USDCNY=X".parse().unwrap()), "{asked:?}");
+}

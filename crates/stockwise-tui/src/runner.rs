@@ -255,6 +255,17 @@ fn show_tick(
     report_waiting(state, paper, shown)
 }
 
+/// Find the holdings whose newest price is in another unit than the account booked them in, say why, and
+/// value them no more. Returns whether that changed anything.
+fn note_changed_units(state: &mut DeskState, paper: &PaperBackplane) -> bool {
+    let conflict = |id: InstrumentId| {
+        let why = paper.currency_conflict(&id).ok()??;
+        Some((id, why))
+    };
+    let changed = state.priced_holdings().into_iter().filter_map(conflict);
+    state.set_changed_units(changed.collect())
+}
+
 /// Say what became of waiting orders. Returns whether anything did.
 fn report_waiting(
     state: &mut DeskState,
@@ -344,6 +355,7 @@ pub async fn run_desk(
         // The first frame is drawn before anything is asked of the network.
         if last_draw.is_some() {
             if feeds.pump(&mut state) {
+                note_changed_units(&mut state, &paper);
                 state.last_updated = Some(ui::fmt_utc_hms(state.now_ns));
                 dirty = true;
             }
@@ -499,7 +511,12 @@ fn handle_submit_order(
     };
 
     let cash = Money::new(DEFAULT_PAPER_CASH, currency);
-    match paper.ensure_currency_cash(cash) {
+    // An order that is refused for its currency must not leave cash in it behind.
+    let seeded = paper.currency_conflict(&inst).and_then(|why| match why {
+        Some(_) => Ok(false),
+        None => paper.ensure_currency_cash(cash),
+    });
+    match seeded {
         Ok(false) => {}
         Ok(true) => {
             let _ = sync_paper_state(state, paper);
@@ -756,6 +773,54 @@ mod tests {
         market(&mut state, &mut paper, "VOD.L", Side::Sell);
         assert_eq!(paper.recent_fills(9).unwrap().len(), 1);
         assert!(state.status_line.contains("now quotes it in USD"));
+    }
+
+    #[test]
+    fn a_price_in_another_unit_is_in_no_total_until_the_feed_is_back() {
+        let (mut state, mut paper) = quoted("VOD.L", &["GBP"]);
+        let tick = |code, price| stockwise_types::Tick {
+            instrument: "VOD.L"
+                .parse::<InstrumentId>()
+                .unwrap()
+                .with_unit(stockwise_types::QuoteUnit::from_feed(code).unwrap()),
+            ts_ns: now_ns(),
+            last: Price::try_new(price).unwrap(),
+            size: Qty::ZERO,
+            bid: None,
+            ask: None,
+            session: stockwise_types::SessionState::Regular,
+        };
+        state.apply_quote(&tick("GBp", dec!(1.267)));
+        market(&mut state, &mut paper, "VOD.L", Side::Buy);
+        for (code, price) in [("USD", dec!(1.7)), ("GBP", dec!(126.7))] {
+            state.apply_quote(&tick(code, price));
+            assert!(note_changed_units(&mut state, &paper));
+            let row = &state.groups[0].rows[0];
+            assert_eq!((row.market_value, row.unrealized_pnl), (None, None));
+            let totals = state.totals();
+            assert!(totals.by_currency.is_empty(), "{totals:?}");
+            assert_eq!(totals.left_out, 1);
+            assert!(
+                state
+                    .status_line
+                    .contains(&format!("now quotes it in {code}"))
+            );
+            // Said once, and it stays out with every further price.
+            state.status_line.clear();
+            state.apply_quote(&tick(code, price));
+            assert!(!note_changed_units(&mut state, &paper));
+            assert_eq!(state.groups[0].rows[0].market_value, None);
+        }
+        state.apply_quote(&tick("GBp", dec!(1.267)));
+        assert!(note_changed_units(&mut state, &paper));
+        assert_eq!(state.totals().by_currency[0].value, dec!(12.67));
+
+        // Sold, an order in the new currency is refused and brings no cash in it.
+        market(&mut state, &mut paper, "VOD.L", Side::Sell);
+        state.apply_quote(&tick("USD", dec!(1.7)));
+        market(&mut state, &mut paper, "VOD.L", Side::Buy);
+        assert!(state.status_line.contains("now quotes it in USD"));
+        assert_eq!(paper.cash_balances().unwrap().len(), 1);
     }
 
     #[test]

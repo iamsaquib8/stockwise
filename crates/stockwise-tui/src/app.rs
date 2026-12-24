@@ -274,6 +274,12 @@ impl WatchRow {
             .filter(|(_, mark)| !self.avg_cost.is_some_and(|cost| typed_small(cost, *mark)))
             .and_then(|(pos, mark)| pos.checked_unrealized_pnl(mark).ok());
     }
+
+    /// Show no value and no P&L: the last price is in another unit than the holding.
+    fn leave_unvalued(&mut self) {
+        self.market_value = None;
+        self.unrealized_pnl = None;
+    }
 }
 
 /// Named watchlist group holding ordered target instruments and their live rows.
@@ -443,6 +449,9 @@ pub struct DeskState {
     pub last_updated: Option<String>,
     /// Rows for paper positions in symbols that no group lists, so that they are priced too.
     pub(crate) unlisted: Vec<WatchRow>,
+    /// Paper holdings whose newest price is in another unit than they were booked in, and why that
+    /// price does not value them.
+    pub(crate) changed_units: BTreeMap<InstrumentId, String>,
     /// Why there are no bars to draw.
     pub bars_note: String,
     /// Why there is no order book to draw.
@@ -493,6 +502,7 @@ impl DeskState {
             status_line: String::new(),
             last_updated: None,
             unlisted: Vec::new(),
+            changed_units: BTreeMap::new(),
             bars_note: String::new(),
             book_note: String::new(),
             bars: Vec::new(),
@@ -684,12 +694,47 @@ impl DeskState {
     pub fn apply_quote(&mut self, tick: &Tick) {
         self.fx.record(tick, self.now_ns);
         let held = self.holding(&tick.instrument);
+        let unusable = self.unusable().contains(&tick.instrument);
         for row in self.rows_mut() {
             if row.instrument == tick.instrument {
                 row.apply_tick(tick);
                 row.apply_position(held.as_ref());
+                if unusable {
+                    row.leave_unvalued();
+                }
             }
         }
+    }
+
+    /// Holdings on screen that their newest price does not value.
+    fn unusable(&self) -> BTreeSet<InstrumentId> {
+        match self.account() {
+            Account::Paper => self.changed_units.keys().cloned().collect(),
+            Account::Holdings => BTreeSet::new(),
+        }
+    }
+
+    /// Paper holdings as their newest price names them.
+    pub(crate) fn priced_holdings(&self) -> BTreeSet<InstrumentId> {
+        let held = self.rows().filter(|row| self.is_open(&row.instrument));
+        held.map(|row| row.instrument.clone()).collect()
+    }
+
+    /// Set the paper holdings whose price is in another unit now, each with the reason to show.
+    /// Returns whether they are others than before.
+    pub(crate) fn set_changed_units(&mut self, changed: BTreeMap<InstrumentId, String>) -> bool {
+        if changed == self.changed_units {
+            return false;
+        }
+        let new = changed
+            .iter()
+            .find(|(id, why)| self.changed_units.get(*id) != Some(*why));
+        if let Some((_, why)) = new {
+            self.status_line.clone_from(why);
+        }
+        self.changed_units = changed;
+        self.sync_positions();
+        true
     }
 
     /// Set the price that a symbol's change is measured from, which came with `tick`.
@@ -823,8 +868,12 @@ impl DeskState {
             .rows()
             .filter_map(|row| Some((row.instrument.clone(), self.holding(&row.instrument)?)))
             .collect();
+        let unusable = self.unusable();
         for row in self.rows_mut() {
             row.apply_position(held.get(&row.instrument));
+            if unusable.contains(&row.instrument) {
+                row.leave_unvalued();
+            }
         }
         self.select(selected.as_ref());
     }

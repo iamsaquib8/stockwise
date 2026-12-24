@@ -172,18 +172,17 @@ impl PaperBackplane {
         let Some(unit) = instrument.unit() else {
             return Ok(());
         };
-        let held = self.ledger().position(instrument);
-        if held.is_some_and(|p| !p.net_qty().is_zero()) || waits(self.connection(), instrument)? {
-            return match conflict(self.connection(), self.ledger(), instrument)? {
-                Some(why) => Err(why),
-                None => Ok(()),
-            };
-        }
-        self.connection().execute(
-            "INSERT INTO listings (instrument, unit) VALUES (?1, ?2)
-             ON CONFLICT(instrument) DO UPDATE SET unit = excluded.unit",
-            params![instrument.canonical().to_string(), unit.code()],
-        )?;
-        Ok(())
+        self.with_current(|conn, ledger| {
+            let held = ledger.position(instrument);
+            if held.is_some_and(|p| !p.net_qty().is_zero()) || waits(conn, instrument)? {
+                return conflict(conn, ledger, instrument)?.map_or(Ok(()), Err);
+            }
+            conn.execute(
+                "INSERT INTO listings (instrument, unit) VALUES (?1, ?2)
+                 ON CONFLICT(instrument) DO UPDATE SET unit = excluded.unit",
+                params![instrument.canonical().to_string(), unit.code()],
+            )?;
+            Ok(())
+        })
     }
 }
