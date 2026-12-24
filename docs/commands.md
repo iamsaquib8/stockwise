@@ -92,7 +92,7 @@ stockwise watch COINBASE:BTC-USD --stream --alert "COINBASE:BTC-USD imbalance > 
 |---|---|
 | `AAPL > 350`, `AAPL < 300`, `AAPL crosses 320` | The price is past the level |
 | `AAPL +5%`, `AAPL -5%` | The price moved that far since the previous close, in regular hours |
-| `AAPL spread > 0.5%` | The gap between bid and ask is that wide (crypto feeds) |
+| `COINBASE:BTC-USD spread > 0.05%` | The gap between bid and ask is that wide (crypto feeds) |
 | `COINBASE:BTC-USD imbalance > 0.6` | The top 10 levels of the order book (Binance, Coinbase) lean that far, from -1 (all offers) to 1 (all bids) |
 | `AAPL rsi(14) > 70`, `AAPL 1m close crosses above sma(20)` | An indicator of the [strategy rules](backtesting.md#rules) holds on a finished daily or minute bar |
 
@@ -101,7 +101,7 @@ and ask, or no order book, StockWise says so.
 
 ### What StockWise tells you by itself
 
-Set `notify` in `stockwise.toml` to hear about these from any command:
+Set `notify` in `stockwise.toml` to hear about these:
 
 ```toml
 notify = ["desktop", "slack"]
@@ -109,8 +109,8 @@ notify = ["desktop", "slack"]
 
 - a paper order filled, partly filled, refused or cancelled
 - an order blocked by a risk limit, and the daily loss limit reached
-- the kill switch turned on
-- a price feed lost, and back
+- the kill switch turned on, while `run` or the desk is open
+- a price feed lost, and back, while prices stream (`watch --stream`, `vault record`, `run`, the desk)
 
 A `--dry-run` sends nothing.
 
@@ -139,6 +139,7 @@ on your own computer.
 
 - Messages carry no account number and no balance.
 - A target that is slow or down never delays trading or prices. StockWise warns about it once.
+  A one-off command such as `order` prints its result first, then may take up to 6 seconds to exit.
 - The same thing is told at most once a minute, and no more than 30 messages go out in a minute.
   The next message says how many were left out.
 
