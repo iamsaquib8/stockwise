@@ -1,32 +1,45 @@
 # Install
 
-StockWise 0.9 is the trading engine described in these docs. It is built from source for now.
+On macOS and Linux:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/iamsaquib8/stockwise/main/install.sh | sh
+stockwise --version
+```
+
+The script installs the [latest release](https://github.com/iamsaquib8/stockwise/releases/latest) to
+`~/.local/bin` (`$PREFIX/bin` on Termux). `STOCKWISE_INSTALL` changes the directory and
+`STOCKWISE_VERSION` pins a version, such as `v0.9.0`. It checks the download against its `.sha256`
+file and stops if it cannot; `STOCKWISE_SKIP_CHECKSUM=1` overrides that. With the GitHub CLI
+signed in, it also checks build provenance.
+
+## Other ways
+
+| System | How |
+|---|---|
+| Windows | The `.zip` from the [latest release](https://github.com/iamsaquib8/stockwise/releases/latest), or `scoop install https://github.com/iamsaquib8/stockwise/releases/latest/download/stockwise.json` |
+| Debian, Ubuntu | `stockwise_amd64.deb` or `stockwise_arm64.deb` from the latest release |
+| Fedora, RHEL | `stockwise-x86_64.rpm` or `stockwise-aarch64.rpm` from the latest release |
+| Docker | `docker run --rm -it -v stockwise-data:/data ghcr.io/iamsaquib8/stockwise watch AAPL` |
+| Nix | `nix profile install github:iamsaquib8/stockwise` builds the development version |
+
+From source, with Rust 1.97 or newer:
 
 ```bash
 git clone https://github.com/iamsaquib8/stockwise
 cd stockwise
 cargo install --path . --locked
-stockwise --version
 ```
 
-You need Rust 1.97 or newer.
+## Coming from 0.8
 
-## Released packages
+StockWise 0.9 is a different program. The portfolio, tax, mutual fund and IPO features of 0.8 are gone.
 
-The [latest release](https://github.com/iamsaquib8/stockwise/releases/latest) may still be
-0.8.2. That is the older finance and tax app, not this one. Check the version before you follow
-these docs.
-
-The install script, `.deb`, `.rpm`, Scoop, Nix and Docker all install a released build:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/iamsaquib8/stockwise/main/install.sh | sh
-```
-
-The script installs to `~/.local/bin` (`$PREFIX/bin` on Termux). `STOCKWISE_INSTALL` changes the
-directory and `STOCKWISE_VERSION` pins a version. It checks the download against its `.sha256`
-file and stops if it cannot; `STOCKWISE_SKIP_CHECKSUM=1` overrides that. With the GitHub CLI
-signed in, it also checks build provenance where the release has it.
+- To keep them, stay on [0.8.2](https://github.com/iamsaquib8/stockwise/releases/tag/v0.8.2) and do not
+  run its `update` command: it installs 0.9. To go back, run the install script with
+  `STOCKWISE_VERSION=v0.8.2`.
+- 0.9 leaves your 0.8 files where they are, but cannot read them. Most commands stop until you move
+  the old [`config.toml`](troubleshooting.md#the-config-file-is-refused) away.
 
 ## Verify a download
 

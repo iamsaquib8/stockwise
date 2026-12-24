@@ -34,15 +34,15 @@ Only your computer can open the page, and it can only read. "Why" means which ho
 
 ## Install
 
-Build from source with Rust 1.97 or newer:
+On macOS and Linux:
 
 ```bash
-git clone https://github.com/iamsaquib8/stockwise
-cd stockwise
-cargo install --path . --locked
+curl -fsSL https://raw.githubusercontent.com/iamsaquib8/stockwise/main/install.sh | sh
 ```
 
-The packages and the install script still give 0.8.2, the older finance app. One-line install comes with 0.9.
+Windows, packages, Docker and building from source are in the [install guide](docs/install.md).
+
+Coming from 0.8? This is a different program, without the finance and tax features. [Read this first](docs/install.md#coming-from-08).
 
 ## Try it
 
@@ -74,7 +74,7 @@ stockwise watch AAPL --stream --alert "AAPL > 350"
 | Write your own rules | a TOML file | [Rules](docs/backtesting.md#rules) |
 | Test a basket | a `rebalance` file | [Baskets](docs/backtesting.md#baskets) |
 | Forward-test on paper | `stockwise run` | [Paper trading](docs/paper.md#run) |
-| Use Indian exchange files | `stockwise vault pull --source nse` | [Data](docs/data.md#official-indian-prices) |
+| Use Indian exchange files | `stockwise vault pull RELIANCE.NS --source nse` | [Data](docs/data.md#official-indian-prices) |
 | Ask your AI app | `stockwise connect` | [AI apps](docs/ai.md) |
 
 ## What it does not do yet

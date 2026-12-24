@@ -60,7 +60,7 @@ What does not work yet is on one page:
 
 | | You could now ... | Why we think so | Effort |
 |---|---|---|---|
-| 🔑 | **Install it in one line.** Binaries, `install.sh`, Homebrew and crates.io give you this product. Today every channel still gives 0.8.2, the removed finance app. | The first complaint in our audit; every tool with thousands of stars has it ([#169](https://github.com/iamsaquib8/stockwise/issues/169), [#233](https://github.com/iamsaquib8/stockwise/issues/233)) | M |
+| 🔑 | **Install it in one line.** Binaries, `install.sh`, Homebrew and crates.io give you this product. The install script and the downloads do since 0.9.0; crates.io still gives 0.8.2, and Homebrew has no StockWise yet. | The first complaint in our audit; every tool with thousands of stars has it ([#169](https://github.com/iamsaquib8/stockwise/issues/169), [#233](https://github.com/iamsaquib8/stockwise/issues/233)) | M |
 | 📋 | **See it before installing.** A short recording of the desk and one backtest report. The README has text screenshots only. | `ticker` and `tickrs` open with one ([#23](https://github.com/iamsaquib8/stockwise/issues/23)) | S |
 
 Done when: a clean machine goes from install to a shared report in five minutes using only the
