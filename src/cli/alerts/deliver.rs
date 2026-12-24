@@ -181,6 +181,15 @@ fn discord_text(text: &str) -> String {
     out
 }
 
+/// What makes a blocked order the same as an earlier one. The kill switch and the daily loss stop
+/// every symbol alike.
+pub(super) fn blocked(notice: &Notice) -> String {
+    match notice.field("rule").unwrap_or_default() {
+        rule @ ("kill switch" | "today's loss") => format!("blocked-{rule}"),
+        rule => format!("blocked-{}-{rule}", clean(&notice.subject)),
+    }
+}
+
 /// The parts of `notice` as an object.
 fn details(notice: &Notice) -> serde_json::Map<String, Value> {
     let mut out = serde_json::Map::new();
@@ -241,6 +250,8 @@ pub(crate) fn body(address: &Address, notice: &Notice, id: &str) -> Value {
                         notice.field("day").unwrap_or_default()
                     ),
                 ),
+                // A strategy that keeps trying adds to one incident.
+                Kind::OrderBlocked => ("trigger", format!("stockwise-{}", blocked(notice))),
                 _ => ("trigger", format!("stockwise-{id}")),
             };
             let severity = match notice.kind {

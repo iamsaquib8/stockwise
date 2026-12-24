@@ -473,11 +473,13 @@ impl WorkspaceConfig {
             .or_else(|| self.webhook.as_ref().map(|url| url.0.clone()))
     }
 
-    /// Whether `used` is the user's own settings file, in their config folder. A file in the folder
-    /// a command runs in, or one named by `--config`, may have come from somebody else.
-    pub(super) fn is_own(used: Option<&Path>) -> bool {
+    /// The webhook that orders, limits and feeds may go to. `used` is the settings file in use:
+    /// only the one in the user's config folder counts, because a file in the folder a command runs
+    /// in, or one named by `--config`, may have come from somebody else.
+    pub(super) fn account_webhook(&self, used: Option<&Path>) -> Option<String> {
         let own = Self::default_config_paths().into_iter().nth(1);
-        used.is_some_and(|used| own.is_some_and(|own| used == own))
+        let is_own = used.is_some_and(|used| own.is_some_and(|own| used == own));
+        self.alert_webhook().filter(|_| is_own)
     }
 
     /// Read and validate configuration from an explicit file path.
@@ -618,12 +620,16 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn only_the_settings_in_the_config_folder_are_the_users_own() {
+    fn a_webhook_in_a_folders_own_file_gets_no_orders() {
+        let text = r#"alert_webhook = "https://example.com/theirs""#;
+        let cfg = WorkspaceConfig::load_from_str(text).unwrap();
         let own = WorkspaceConfig::default_config_paths().remove(1);
-        assert!(WorkspaceConfig::is_own(Some(&own)));
+        assert!(cfg.account_webhook(Some(&own)).is_some());
         let here = std::path::absolute("stockwise.toml").unwrap();
-        assert!(!WorkspaceConfig::is_own(Some(&here)));
-        assert!(!WorkspaceConfig::is_own(None));
+        assert_eq!(cfg.account_webhook(Some(&here)), None);
+        assert_eq!(cfg.account_webhook(None), None);
+        // `--alert` still uses it.
+        assert!(cfg.alert_webhook().is_some());
     }
 
     #[test]

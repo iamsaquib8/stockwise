@@ -172,6 +172,8 @@ impl Entry {
 
 /// Polls in a row that must fail before a symbol counts as without prices.
 const LOST_AFTER: u32 = 2;
+/// One symbol takes more, so that a feed that is down is told first and its symbols are not.
+const SYMBOL_LOST_AFTER: u32 = 4;
 
 /// The venues and symbols the user was last told are without prices. It outlives a feed, so that
 /// one restarted during an outage still says when it is over.
@@ -195,7 +197,9 @@ impl Hub {
     fn tell_lost(&self, entries: &BTreeMap<InstrumentId, Entry>, instrument: &InstrumentId) {
         let venue = route_venue(instrument);
         let of_venue = || entries.iter().filter(|(id, _)| route_venue(id) == venue);
-        let since = entries.get(instrument).and_then(|e| e.failing_since);
+        let Some(this) = entries.get(instrument) else {
+            return;
+        };
         let (kind, subject, message) = if of_venue().all(|(_, e)| e.unanswered >= LOST_AFTER) {
             let more = match of_venue().count() - 1 {
                 0 => String::new(),
@@ -203,7 +207,9 @@ impl Hub {
             };
             let message = format!("price feed {venue} lost: no answer for {instrument}{more}");
             (Kind::ConnectionLost, venue.to_string(), message)
-        } else if of_venue().any(|(_, e)| e.answered_at > since) {
+        } else if this.unanswered >= SYMBOL_LOST_AFTER
+            && of_venue().any(|(_, e)| e.answered_at > this.failing_since)
+        {
             let message = format!("no prices for {instrument}: {venue} does not answer for it");
             (Kind::SymbolLost, instrument.to_string(), message)
         } else {
@@ -219,14 +225,16 @@ impl Hub {
         }
     }
 
-    /// Tell that what was lost answers again: any answer ends the outage of a venue.
-    fn tell_back(&self, instrument: &InstrumentId) {
+    /// Tell that what was lost answers again: any answer ends the outage of a venue. Returns
+    /// whether it was the venue's.
+    fn tell_back(&self, instrument: &InstrumentId) -> bool {
         let mut lost = self.lost.lock().unwrap_or_else(PoisonError::into_inner);
         if lost.is_empty() {
-            return;
+            return false;
         }
         let venue = route_venue(instrument);
-        if lost.remove(venue) {
+        let venue_back = lost.remove(venue);
+        if venue_back {
             let message = format!("price feed {venue} is back");
             notice::send(Notice::new(Kind::ConnectionBack, venue, message));
         }
@@ -235,6 +243,7 @@ impl Hub {
             let message = format!("prices for {symbol} are back");
             notice::send(Notice::new(Kind::SymbolBack, symbol, message));
         }
+        venue_back
     }
 
     fn on_stream(&self, event: StreamEvent) {
@@ -268,12 +277,22 @@ impl Hub {
     /// the poll that returned it began; `None` means it was streamed.
     fn deliver(&self, mut tick: Tick, venue_time: Option<String>, polled_at: Option<Instant>) {
         let mut entries = self.lock();
-        let Some(entry) = entries.get_mut(&tick.instrument) else {
-            return;
-        };
         if self.stopped.load(Ordering::Relaxed) {
             return;
         }
+        if entries.contains_key(&tick.instrument) && self.tell_back(&tick.instrument) {
+            // Its other symbols start afresh: polls made during the outage are still coming in.
+            let venue = route_venue(&tick.instrument);
+            for (_, e) in entries
+                .iter_mut()
+                .filter(|(id, _)| route_venue(id) == venue)
+            {
+                e.unanswered = 0;
+            }
+        }
+        let Some(entry) = entries.get_mut(&tick.instrument) else {
+            return;
+        };
         let now = Instant::now();
         // Yahoo stamps quotes with market time, and its two sources disagree: outside regular
         // hours a poll returns the last close, and some streamed indices run minutes late.
@@ -293,7 +312,6 @@ impl Hub {
         }
         entry.answered_at = Some(now);
         entry.recovered();
-        self.tell_back(&tick.instrument);
         if outdated {
             return;
         }
@@ -892,8 +910,8 @@ mod tests {
             TOLD.with_borrow_mut(|t| t.push((n.kind, n.subject)));
         }));
         static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-        let ids: [InstrumentId; 2] = ["AAPL", "MSFT"].map(|s| s.parse().unwrap());
-        let [aapl, msft] = &ids;
+        let ids: [InstrumentId; 3] = ["AAPL", "MSFT", "TSLA"].map(|s| s.parse().unwrap());
+        let [aapl, msft, tsla] = &ids;
         let start = || Hub {
             events: mpsc::channel(8).0,
             stopped: AtomicBool::new(false),
@@ -905,27 +923,45 @@ mod tests {
         };
         let answer = |hub: &Hub, id| hub.deliver(tick(id, 1, 1), None, Some(Instant::now()));
 
-        // One symbol fails while the other answers.
+        // One symbol fails while another answers.
         let hub = start();
         fail(&hub, aapl);
         answer(&hub, msft);
+        fail(&hub, aapl);
+        fail(&hub, aapl);
+        assert_eq!(TOLD.take(), []);
         fail(&hub, aapl);
         fail(&hub, aapl);
         assert_eq!(TOLD.take(), [(Kind::SymbolLost, aapl.to_string())]);
         answer(&hub, aapl);
         assert_eq!(TOLD.take(), [(Kind::SymbolBack, aapl.to_string())]);
 
-        // Both fail: one message, about the feed.
+        // An outage, with one answer still arriving as it starts: one message, about the feed.
         let hub = start();
-        for id in [aapl, msft, aapl, msft, aapl] {
-            fail(&hub, id);
+        ids.iter().for_each(|id| answer(&hub, id));
+        fail(&hub, aapl);
+        answer(&hub, msft);
+        for _ in 0..5 {
+            ids.iter().for_each(|id| fail(&hub, id));
         }
         assert_eq!(TOLD.take(), [(Kind::ConnectionLost, "yahoo".to_string())]);
 
+        // It ends, with polls made during it still failing: one message again.
+        answer(&hub, msft);
+        fail(&hub, aapl);
+        fail(&hub, tsla);
+        answer(&hub, aapl);
+        answer(&hub, tsla);
+        assert_eq!(TOLD.take(), [(Kind::ConnectionBack, "yahoo".to_string())]);
+
         // Restarted while lost: the new feed still says it is back.
+        for _ in 0..2 {
+            ids.iter().for_each(|id| fail(&hub, id));
+        }
         let hub = start();
         answer(&hub, msft);
-        assert_eq!(TOLD.take(), [(Kind::ConnectionBack, "yahoo".to_string())]);
+        let kinds: Vec<Kind> = TOLD.take().into_iter().map(|(kind, _)| kind).collect();
+        assert_eq!(kinds, [Kind::ConnectionLost, Kind::ConnectionBack]);
 
         // A symbol the venue turns down is not a lost feed.
         for _ in 0..3 {

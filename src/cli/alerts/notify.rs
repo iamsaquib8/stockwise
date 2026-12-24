@@ -74,7 +74,7 @@ fn key(notice: &Notice) -> String {
         Kind::ConnectionLost | Kind::ConnectionBack | Kind::SymbolLost | Kind::SymbolBack => {
             format!("connection:{subject}")
         }
-        Kind::OrderBlocked => format!("blocked:{subject}:{}", field("rule")),
+        Kind::OrderBlocked => deliver::blocked(notice),
         Kind::DailyLoss => format!("daily:{subject}:{}", field("day")),
         Kind::KillSwitch => "kill".into(),
         Kind::Alert => format!("alert:{subject}:{}", field("condition")),
@@ -297,8 +297,8 @@ impl Drop for Notifier {
 
 type Delivery = (Notice, String);
 
-/// The two queues of one target. Neither is bounded: the limiter bounds what goes in, and what
-/// was handed over is not dropped. The urgent one is emptied first.
+/// The two queues of one target. Neither is bounded: what was handed over is not dropped. The
+/// urgent one is emptied first.
 struct Lanes {
     urgent: mpsc::UnboundedSender<Delivery>,
     routine: mpsc::UnboundedSender<Delivery>,

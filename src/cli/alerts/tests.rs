@@ -531,6 +531,22 @@ fn pagerduty_keeps_one_incident_a_day_and_is_not_woken_for_one_symbol() {
 }
 
 #[test]
+fn a_switch_that_stops_every_symbol_is_said_once() {
+    let mut limiter = notify::Limiter::default();
+    let now = Instant::now();
+    let mut told = |symbol: &str, rule: &str| {
+        let (notice, targets) = message(Kind::OrderBlocked, symbol, "blocked");
+        limiter
+            .admit((notice.with("rule", rule), targets), now)
+            .is_some()
+    };
+    assert!(told("AAPL", "kill switch"));
+    assert!(!told("MSFT", "kill switch"));
+    assert!(told("AAPL", "order notional"));
+    assert!(told("MSFT", "order notional"));
+}
+
+#[test]
 fn a_target_that_never_answers_does_not_hold_up_the_sender() {
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/sekrit", silent.local_addr().unwrap());
