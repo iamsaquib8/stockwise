@@ -1,1 +1,0 @@
-- The AI server's `list_strategies` now describes rules, baskets, position sizes and stops, with an example of each kind that works.

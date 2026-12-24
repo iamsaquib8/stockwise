@@ -1,1 +1,0 @@
-- The AI server fills waiting orders that reduce a position also while the settings file cannot be read ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).

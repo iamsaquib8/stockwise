@@ -1,1 +1,0 @@
-- `get_quote` of the AI server gives the currency (`GBp` is pence, for London shares), the time and age of the price, and whether the market is open ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).

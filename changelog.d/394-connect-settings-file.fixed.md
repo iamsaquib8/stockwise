@@ -1,1 +1,0 @@
-- `connect` registers the AI server with the settings file in use, so the server keeps to its kill switch and risk limits wherever the AI app starts it ([#394](https://github.com/iamsaquib8/stockwise/issues/394)).
