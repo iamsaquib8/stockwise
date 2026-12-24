@@ -7,16 +7,16 @@
 //! targets.
 
 use crate::orders::{self, Notes, Order};
-use crate::streams::{Hub, Reads, StreamSettings, Topic};
+use crate::streams::{Hub, Reads, StreamSettings, Subscription, Topic};
 use anyhow::{Context, Result};
 use rmcp::model::{
     CallToolRequestMethod, CallToolRequestParams, CallToolResponse, CallToolResult, Implementation,
     JsonObject, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
-    PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
-    ResourceUpdatedNotificationParam, ServerCapabilities, ServerConfig, SubscribeRequestParams,
-    SubscriptionFilter, Tool, ToolAnnotations, UnsubscribeRequestParams,
+    PaginatedRequestParams, PingRequest, ReadResourceRequestParams, ReadResourceResponse,
+    ResourceUpdatedNotificationParam, ServerCapabilities, ServerConfig, ServerRequest,
+    SubscribeRequestParams, SubscriptionFilter, Tool, ToolAnnotations, UnsubscribeRequestParams,
 };
-use rmcp::service::{Peer, RequestContext, RoleServer, SubscriptionContext};
+use rmcp::service::{Peer, PeerRequestOptions, RequestContext, RoleServer, SubscriptionContext};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, ServerHandler};
@@ -27,8 +27,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{
     CostModel, DividendSet, FillModel, FillTiming, PaperBackplane, ReplayConfig, StrategyKind,
@@ -74,6 +74,9 @@ pub const TOOL_NAMES: &[&str] = &[
 
 static ORDER_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// This many unanswered pings in a row, and an app over HTTP counts as gone.
+const MISSED_PINGS: u32 = 3;
+
 /// Gives the risk limits as they are now, or why they cannot be read.
 pub type RiskSource = Arc<dyn Fn() -> Result<RiskLimits, String> + Send + Sync>;
 
@@ -118,6 +121,12 @@ pub struct StockWiseMcpServer {
 struct Session {
     following: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     reads: Reads,
+    /// Subscriptions that a newer app was promised, until [`ServerHandler::listen`] takes them.
+    promised: Mutex<Vec<(String, Subscription)>>,
+    /// Over HTTP, the time without traffic after which this session ends.
+    idle: Option<Duration>,
+    /// Asks the app for a sign of life while it follows something.
+    asking: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Drop for Session {
@@ -126,6 +135,27 @@ impl Drop for Session {
         for task in following.unwrap_or_else(PoisonError::into_inner).values() {
             task.abort();
         }
+        let asking = self.asking.get_mut();
+        if let Some(task) = asking.unwrap_or_else(PoisonError::into_inner) {
+            task.abort();
+        }
+    }
+}
+
+/// Ping the app so that its quiet session does not end, until it leaves [`MISSED_PINGS`] unanswered.
+/// Then nobody may be there any more, and the session is left to end.
+async fn ask_for_life(peer: Peer<RoleServer>, idle: Duration) {
+    let pause = idle / 3;
+    let mut missed = 0;
+    while missed < MISSED_PINGS {
+        tokio::time::sleep(pause).await;
+        let ping = ServerRequest::PingRequest(PingRequest::default());
+        let options = PeerRequestOptions::with_timeout(pause);
+        let answered = match peer.send_request_with_option(ping, options).await {
+            Ok(asked) => asked.await_response().await.is_ok(),
+            Err(_) => false,
+        };
+        missed = if answered { 0 } else { missed + 1 };
     }
 }
 
@@ -154,10 +184,12 @@ impl StockWiseMcpServer {
         self
     }
 
-    /// The same server for another connection: shared feeds, its own subscriptions.
+    /// The same server for another HTTP connection: shared feeds, its own subscriptions.
     fn for_new_connection(&self) -> Self {
+        let mut session = Session::default();
+        session.idle = Some(self.hub.settings.idle);
         Self {
-            session: Arc::default(),
+            session: Arc::new(session),
             ..self.clone()
         }
     }
@@ -168,10 +200,12 @@ impl StockWiseMcpServer {
         let following = &self.session.following;
         let mut following = following.lock().unwrap_or_else(PoisonError::into_inner);
         if following.get(&uri).is_some_and(|task| !task.is_finished()) {
+            self.keep_open(&peer);
             return Ok(());
         }
         let subscription = self.hub.subscribe(topic);
         let subscription = subscription.map_err(|e| ErrorData::invalid_params(e, None))?;
+        self.keep_open(&peer);
         let name = uri.clone();
         let send = move || {
             let update = ResourceUpdatedNotificationParam::new(name.clone());
@@ -186,6 +220,23 @@ impl StockWiseMcpServer {
         let task = tokio::spawn(subscription.forward(Some(reads), send));
         following.insert(uri, task);
         Ok(())
+    }
+
+    fn promised(&self) -> MutexGuard<'_, Vec<(String, Subscription)>> {
+        let promised = &self.session.promised;
+        promised.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keep the HTTP session of this connection open while the app answers.
+    fn keep_open(&self, peer: &Peer<RoleServer>) {
+        let Some(idle) = self.session.idle else {
+            return;
+        };
+        let asking = &self.session.asking;
+        let mut asking = asking.lock().unwrap_or_else(PoisonError::into_inner);
+        if asking.as_ref().is_none_or(|task| task.is_finished()) {
+            *asking = Some(tokio::spawn(ask_for_life(peer.clone(), idle)));
+        }
     }
 
     fn topic(&self, uri: &str) -> Result<Topic, ErrorData> {
@@ -357,6 +408,13 @@ impl ServerHandler for StockWiseMcpServer {
         if let Some(task) = following.remove(&request.uri) {
             task.abort();
         }
+        if following.is_empty() {
+            let asking = &self.session.asking;
+            let mut asking = asking.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(task) = asking.take() {
+                task.abort();
+            }
+        }
         let reads = &self.session.reads;
         reads
             .lock()
@@ -366,28 +424,26 @@ impl ServerHandler for StockWiseMcpServer {
     }
 
     /// Newer apps ask for updates with `subscriptions/listen`. What is left out of the answer is not
-    /// followed; reading that resource says why.
+    /// followed; reading that resource says why. The answer goes out before [`Self::listen`] is called,
+    /// so the places are taken here: another app could fill them in between.
     fn accepted_subscription_filter(
         &self,
         requested: &SubscriptionFilter,
     ) -> Option<SubscriptionFilter> {
-        let mut asked: Vec<(&String, Topic)> = Vec::new();
+        let mut accepted = Vec::new();
         for uri in requested.resource_subscriptions.iter().flatten() {
-            if asked.iter().all(|(known, _)| *known != uri)
+            if accepted.iter().all(|(known, _)| known != uri)
                 && let Ok(topic) = self.topic(uri)
+                && let Ok(subscription) = self.hub.subscribe(topic)
             {
-                asked.push((uri, topic));
+                accepted.push((uri.clone(), subscription));
             }
         }
-        let accepted = self
-            .hub
-            .accepts(asked.iter().map(|(_, topic)| topic.clone()).collect());
-        let uris = asked.iter().zip(accepted).filter(|(_, accepted)| *accepted);
-        Some(
-            SubscriptionFilter::builder()
-                .resource_subscriptions(uris.map(|((uri, _), _)| uri.as_str()))
-                .build(),
-        )
+        let filter = SubscriptionFilter::builder()
+            .resource_subscriptions(accepted.iter().map(|(uri, _)| uri.as_str()))
+            .build();
+        self.promised().append(&mut accepted);
+        Some(filter)
     }
 
     async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
@@ -395,8 +451,14 @@ impl ServerHandler for StockWiseMcpServer {
         let uris = context.accepted().resource_subscriptions.clone();
         let uris: BTreeSet<String> = uris.into_iter().flatten().collect();
         for uri in uris {
-            let subscription = self.hub.subscribe(self.topic(&uri)?);
-            let subscription = subscription.map_err(|e| ErrorData::invalid_params(e, None))?;
+            let promised = {
+                let mut promised = self.promised();
+                let place = promised.iter().position(|(known, _)| *known == uri);
+                place.map(|n| promised.swap_remove(n).1)
+            };
+            let subscription = promised.ok_or_else(|| {
+                ErrorData::internal_error(format!("`{uri}` was not set aside"), None)
+            })?;
             let sink = context.sink().clone();
             let send = move || {
                 let (sink, uri) = (sink.clone(), uri.clone());
@@ -451,9 +513,11 @@ pub async fn serve_http(server: StockWiseMcpServer, port: u16) -> Result<()> {
         format!("127.0.0.1:{port}"),
         format!("[::1]:{port}"),
     ]);
+    let mut sessions = LocalSessionManager::default();
+    sessions.session_config.keep_alive = Some(server.hub.settings.idle);
     let mcp_service = StreamableHttpService::new(
         move || Ok(server.for_new_connection()),
-        Arc::new(LocalSessionManager::default()),
+        Arc::new(sessions),
         config,
     );
     let app = axum::Router::new().nest_service("/mcp", mcp_service);
