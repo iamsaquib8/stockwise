@@ -7,8 +7,8 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::collections::BTreeMap;
 use stockwise_engine::{
-    Broker, FillTiming, OrderTerms, PaperBackplane, PaperBroker, PortfolioLedger, SimBroker,
-    StartPrice,
+    Broker, FillTiming, OrderTerms, PaperBackplane, PaperBroker, PortfolioLedger, PriceList,
+    SimBroker, StartPrice,
 };
 use stockwise_types::{
     Bar, BookLevel, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderBookL2,
@@ -263,6 +263,7 @@ fn run(seed: u64) -> Seen {
     ledger.deposit(cash).unwrap();
     let terms = OrderTerms::PerInstrument {
         fallback: Currency::USD,
+        prices: PriceList::Standard,
     };
     let mut sim = SimBroker::new(ledger, limits, terms, FillTiming::NextOpen, allow_short).unwrap();
     let mut account = PaperBackplane::open_in_memory().unwrap();

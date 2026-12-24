@@ -250,6 +250,7 @@ error, so a 0.8.2 config file is refused.
 refresh_ms = 1000
 currency = "USD"
 default_mode = "paper"        # "live" is refused
+# broker = "zerodha"          # whose charges to use; the default ones when left out
 # alert_webhook = "https://..."
 sort = "change_pct"           # change_pct, alpha, value, custom
 
@@ -280,5 +281,9 @@ max_position_weight_pct = "25"
 max_daily_loss = "5000"
 kill_switch_armed = false
 ```
+
+`broker` is a price list for NSE and BSE shares, not a login: it sends nothing to a broker. `zerodha`
+is the only name so far, and any other is an error. See [Costs](methodology.md#costs). The desk, `run`
+and the MCP server read it when they start, so restart them after a change. It counts for new orders only: a waiting paper order keeps its charges.
 
 Write money and quantities as strings or whole numbers, not decimals such as `1.5`.

@@ -4,7 +4,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use stockwise_bus::SimulatedClock;
 use stockwise_engine::{
-    CostModel, FillTiming, PaperBackplane, PaperBroker, ReplayConfig, ReplayResult,
+    CostModel, FillTiming, PaperBackplane, PaperBroker, PriceList, ReplayConfig, ReplayResult,
     TomlStrategySpec, resolve_strategy_spec, run_cpcv, run_replay, step,
 };
 use stockwise_types::{
@@ -369,7 +369,7 @@ fn baskets_never_overdraw_and_trade_the_same_in_paper_and_in_any_symbol_order() 
     let events = market(700);
     for body in BASKETS {
         let spec = spec(&SYMBOLS, body);
-        let cost_model = CostModel::for_instrument(&id("AAA"));
+        let cost_model = CostModel::for_instrument(&id("AAA"), PriceList::Standard);
         let replayed = run(&spec, &events, &cfg(dec!(100000), cost_model));
         assert!(replayed.fills.len() > 20, "{body}");
         let cash = cash_path(dec!(100000), &replayed.fills);

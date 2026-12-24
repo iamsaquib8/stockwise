@@ -4,8 +4,8 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use stockwise_bus::{EventEnvelope, SimulatedClock};
 use stockwise_engine::{
-    CostModel, FillTiming, OpenOrder, PaperBackplane, PaperBroker, ReplayConfig, SmaCrossStrategy,
-    Strategy, StrategyContext, TrailingStopStrategy, run_replay, step,
+    CostModel, FillTiming, OpenOrder, PaperBackplane, PaperBroker, PriceList, ReplayConfig,
+    SmaCrossStrategy, Strategy, StrategyContext, TrailingStopStrategy, run_replay, step,
 };
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
@@ -145,7 +145,7 @@ impl Outcome {
 fn backtest(strategy: impl Strategy, events: &[MarketEvent]) -> Outcome {
     let cfg = ReplayConfig {
         initial_cash: Money::new(dec!(100000), Currency::USD),
-        cost_model: CostModel::for_instrument(events[0].instrument()),
+        cost_model: CostModel::for_instrument(events[0].instrument(), PriceList::Standard),
         risk_limits: limits(),
         allow_short: false,
         fill_timing: FillTiming::NextOpen,

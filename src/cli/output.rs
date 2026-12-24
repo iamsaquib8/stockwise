@@ -339,6 +339,7 @@ mod tests {
             source: None,
             missing_days: Vec::new(),
             bars: events.len(),
+            cost_model: cfg.cost_model.name.clone(),
             unofficial_closes: Vec::new(),
             monte_carlo: monte_carlo_bootstrap(&[0.01, -0.01, 0.02], 10, 42),
             walk_forward: Some(

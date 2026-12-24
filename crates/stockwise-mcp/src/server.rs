@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{
-    CostModel, DividendSet, PaperBackplane, ReplayConfig,
+    CostModel, DividendSet, PaperBackplane, PriceList, ReplayConfig,
     benchmark::{assess, covers_window, is_crypto, market_index, total_return_index},
     lead_bars, monte_carlo_bootstrap, resolve_strategy_spec, run_replay, run_walk_forward,
     split_warmup,
@@ -83,6 +83,8 @@ pub struct McpContext {
     pub default_currency: Currency,
     /// Risk limits at the start. The tools use [`Self::limits`].
     pub risk_limits: RiskLimits,
+    /// Whose charges Indian shares pay, in paper orders and backtests.
+    pub prices: PriceList,
     /// Reads the limits again for each paper order and backtest (`None` keeps `risk_limits`).
     pub risk_source: Option<RiskSource>,
     /// Whether short selling is permitted in backtest replays.
@@ -590,6 +592,7 @@ fn parse_export_kind(raw: &str) -> Result<SegmentKind, String> {
 fn order_cost_model(
     args: &Map<String, Value>,
     instrument: &InstrumentId,
+    prices: PriceList,
 ) -> Result<CostModel, String> {
     let intraday = match args.get("intraday") {
         None | Some(Value::Null) => false,
@@ -597,7 +600,7 @@ fn order_cost_model(
             .as_bool()
             .ok_or_else(|| "parameter `intraday` must be true or false".to_string())?,
     };
-    CostModel::for_order(instrument, intraday).ok_or_else(|| {
+    CostModel::for_order(instrument, intraday, prices).ok_or_else(|| {
         format!("`intraday` applies only to Indian (NSE/BSE) symbols, got {instrument}")
     })
 }
@@ -1121,7 +1124,7 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
         ));
     }
 
-    let cost_model = CostModel::for_instrument(&instrument);
+    let cost_model = CostModel::for_instrument(&instrument, ctx.prices);
     let all_events: Vec<MarketEvent> = bars.iter().cloned().map(MarketEvent::Bar).collect();
     let (earlier, events) = split_warmup(all_events, range.0, warmup);
     if events.is_empty() {
@@ -1256,6 +1259,7 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
         "winning_trades": result.winning_trades,
         "win_rate": result.win_rate,
         "profit_factor": result.profit_factor,
+        "cost_model": cfg.cost_model.name,
         "total_fees": result.total_fees.to_string(),
         "total_dividends": result.total_dividends.to_string(),
         "dividend_payments": result.dividend_payments,
@@ -1336,7 +1340,11 @@ fn tool_get_paper_fills(ctx: &McpContext, args: &Map<String, Value>) -> Result<V
     }))
 }
 
-fn parse_order(args: &Map<String, Value>, client_order_id: String) -> Result<Order, String> {
+fn parse_order(
+    ctx: &McpContext,
+    args: &Map<String, Value>,
+    client_order_id: String,
+) -> Result<Order, String> {
     let side = parse_side(required_str(args, "side")?)?;
     let instrument = parse_instrument(required_str(args, "symbol")?)?;
     let qty = Qty::new(parse_positive_decimal(required_str(args, "qty")?, "qty")?);
@@ -1346,7 +1354,7 @@ fn parse_order(args: &Map<String, Value>, client_order_id: String) -> Result<Ord
             Price::try_new(d).map_err(|e| format!("invalid limit price: {e}"))
         })
         .transpose()?;
-    let cost_model = order_cost_model(args, &instrument)?;
+    let cost_model = order_cost_model(args, &instrument, ctx.prices)?;
     Ok(Order {
         client_order_id,
         instrument,
@@ -1358,7 +1366,7 @@ fn parse_order(args: &Map<String, Value>, client_order_id: String) -> Result<Ord
 }
 
 async fn tool_preview_order(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, String> {
-    let order = parse_order(args, next_order_id())?;
+    let order = parse_order(ctx, args, next_order_id())?;
     let notes = Notes::default();
     let outcome = orders::preview(ctx, &order, &notes).await?;
     let (qty, currency) = (order.qty.as_decimal(), outcome.currency);
@@ -1405,7 +1413,7 @@ async fn tool_place_paper_order(
     let client_order_id = optional_str(args, "client_order_id")
         .map(ToString::to_string)
         .unwrap_or_else(next_order_id);
-    let order = parse_order(args, client_order_id)?;
+    let order = parse_order(ctx, args, client_order_id)?;
     let notes = Notes::default();
     let outcome = orders::submit(ctx, &order, &notes).await?;
     let event = outcome
@@ -1795,6 +1803,7 @@ mod tests {
                 max_daily_loss: dec!(10000),
                 kill_switch_armed: false,
             },
+            prices: PriceList::Standard,
             risk_source: None,
             allow_short: false,
             router: None,
@@ -2263,24 +2272,36 @@ mod tests {
     #[tokio::test]
     async fn intraday_argument_prices_preview_and_fill_alike() {
         let dir = TempDir::new("intraday");
-        let (ctx, _venue) = quoted(test_ctx(&dir), &[("RELIANCE.NS", "100")]).await;
+        let (mut ctx, _venue) = quoted(test_ctx(&dir), &[("RELIANCE.NS", "100")]).await;
         PaperBackplane::open(&ctx.paper_db_path)
             .unwrap()
             .deposit(Money::new(dec!(100000), Currency::INR))
             .unwrap();
-        let server = StockWiseMcpServer::new(ctx);
-        let call = async |tool: &str, extra: Value| {
+        let standard = StockWiseMcpServer::new(ctx.clone());
+        ctx.prices = PriceList::Zerodha;
+        let zerodha = StockWiseMcpServer::new(ctx);
+        let call_on = async |server: &StockWiseMcpServer, tool: &str, extra: Value| {
             let mut a = args(json!({ "side": "buy", "symbol": "NSE:RELIANCE", "qty": "10" }));
             a.extend(args(extra));
             server.dispatch_tool(tool, &a).await
         };
 
-        for (extra, model) in [
-            (json!({}), "in-delivery"),
-            (json!({ "intraday": true }), "in-intraday"),
+        let intraday = json!({ "intraday": true });
+        // Ten at 100.05 with slippage. Zerodha delivery: STT 1.0005, stamp 0.150075, exchange
+        // 0.03071535, SEBI 0.0010005 and GST 0.0057088. Intraday: brokerage 0.30015, stamp
+        // 0.030015, the same exchange and SEBI, GST 0.0597358.
+        for (server, extra, model, fees) in [
+            (&standard, json!({}), "in-delivery", None),
+            (&standard, intraday.clone(), "in-intraday", None),
+            (&zerodha, json!({}), "zerodha-delivery", Some("1.19")),
+            (&zerodha, intraday, "zerodha-intraday", Some("0.42")),
         ] {
-            let preview = call("preview_order", extra.clone()).await.unwrap();
-            let placed = call("place_paper_order", extra).await.unwrap();
+            let preview = call_on(server, "preview_order", extra.clone()).await;
+            let placed = call_on(server, "place_paper_order", extra).await;
+            let (preview, placed) = (preview.unwrap(), placed.unwrap());
+            if let Some(fees) = fees {
+                assert_eq!(preview["costs"]["fees"], fees);
+            }
             assert_eq!(preview["allowed"], true);
             assert_eq!(preview["costs"]["model"], model);
             assert_eq!(
@@ -2290,11 +2311,15 @@ mod tests {
         }
 
         // A limit that would wait is refused by both tools.
-        let waiting = json!({ "intraday": true, "limit": "1.00" });
-        let preview = call("preview_order", waiting.clone()).await.unwrap();
-        assert_eq!(preview["allowed"], false);
-        assert!(call("place_paper_order", waiting).await.is_err());
+        for server in [&standard, &zerodha] {
+            let waiting = json!({ "intraday": true, "limit": "1.00" });
+            let preview = call_on(server, "preview_order", waiting.clone()).await;
+            assert_eq!(preview.unwrap()["allowed"], false);
+            let placed = call_on(server, "place_paper_order", waiting).await;
+            assert!(placed.is_err());
+        }
 
+        let call = async |tool: &str, extra: Value| call_on(&standard, tool, extra).await;
         for bad in [
             json!({ "intraday": true, "symbol": "AAPL" }),
             json!({ "intraday": "true" }),

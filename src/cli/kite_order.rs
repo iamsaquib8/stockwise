@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::io::{IsTerminal, Read};
 use stockwise_engine::benchmark::group_thousands;
-use stockwise_engine::{Charges, CostModel};
+use stockwise_engine::{Charges, CostModel, PriceList};
 use stockwise_types::{Currency, InstrumentId, Price, Qty, RiskLimits, Side, Tick};
 use stockwise_venues::{KeylessRouter, MarketFeed};
 
@@ -204,7 +204,8 @@ async fn check(
 ) -> Result<Report> {
     let order = parse(input)?;
     limits.validate().context("risk configuration is invalid")?;
-    let Some(model) = CostModel::zerodha(&order.instrument, order.intraday) else {
+    let Some(model) = CostModel::for_order(&order.instrument, order.intraday, PriceList::Zerodha)
+    else {
         bail_invalid!("no Zerodha charges for {}", order.instrument);
     };
 

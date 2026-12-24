@@ -27,7 +27,7 @@ pub mod today;
 pub mod toml_strategy;
 pub mod validation;
 
-pub use costs::{Brokerage, Charges, CostEstimate, CostModel};
+pub use costs::{Brokerage, Charges, CostEstimate, CostModel, PriceList};
 pub use dividends::{DividendPayment, DividendSet, DividendSummary, closed_results};
 pub use error::{EngineError, RiskRejectReason};
 pub use exits::TrailingStopStrategy;

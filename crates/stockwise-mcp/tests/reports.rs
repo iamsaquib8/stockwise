@@ -36,6 +36,7 @@ fn server(dir: &TempDir) -> StockWiseMcpServer {
             max_daily_loss: dec!(5000),
             kill_switch_armed: false,
         },
+        prices: stockwise_engine::PriceList::Standard,
         risk_source: None,
         allow_short: false,
         router: None,

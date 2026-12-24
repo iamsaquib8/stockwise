@@ -145,7 +145,8 @@ basket needs at least four symbols.
   works. Charges on a small sale can be more than it brings, so cash can end slightly below zero.
 - The [cost model](methodology.md#costs) follows the instrument.
 - The [risk limits](paper.md#risk-limits) apply. Refused orders are counted, with the setting to change.
-- Symbols in one run share one currency and cost model.
+- Symbols in one run share one currency and cost model. NSE and BSE shares can mix, and each pays its
+  own exchange's charge.
 
 ## The report
 

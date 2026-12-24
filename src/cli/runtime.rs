@@ -118,10 +118,6 @@ pub(super) fn parse_ids(symbols: &[String]) -> Result<Vec<InstrumentId>> {
         .collect()
 }
 
-fn cost_model_for(instrument: &InstrumentId) -> CostModel {
-    CostModel::for_instrument(instrument)
-}
-
 /// Execute `stockwise watch [SYMBOLS...] [--stream]`.
 pub async fn run_watch(
     cfg: &WorkspaceConfig,
@@ -365,9 +361,9 @@ pub async fn run_backtest(
         .filter(|id| seen.insert(id.clone()))
         .collect();
     let base_currency = ids[0].infer_currency(cfg.currency);
-    let base_cost_model = cost_model_for(&ids[0]);
+    let base_cost_model = CostModel::for_instrument(&ids[0], cfg.prices);
     for id in &ids[1..] {
-        let model = cost_model_for(id);
+        let model = CostModel::for_instrument(id, cfg.prices);
         let ccy = id.infer_currency(cfg.currency);
         if model.name != base_cost_model.name || ccy != base_currency {
             bail_invalid!(
@@ -543,6 +539,7 @@ pub async fn run_backtest(
         missing_days,
         unofficial_closes,
         bars: events.len(),
+        cost_model: replay_cfg.cost_model.name.clone(),
         result,
         walk_forward: wf,
         monte_carlo: mc,
@@ -697,6 +694,7 @@ fn desk_state(cfg: &WorkspaceConfig, symbols: &[String]) -> Result<stockwise_tui
 
     let mut state = stockwise_tui::DeskState::new(groups, cfg.currency, cfg.refresh_ms);
     state.risk_limits = Some(cfg.risk);
+    state.prices = cfg.prices;
     state.declared_positions = declared;
     state.holdings_group = holdings_group;
     Ok(state)
@@ -719,6 +717,7 @@ pub async fn run_mcp(
         default_currency: cfg.currency,
         risk_limits: cfg.risk,
         risk_source: Some(std::sync::Arc::new(move || risk.current())),
+        prices: cfg.prices,
         allow_short: false,
         router,
     };
@@ -733,6 +732,7 @@ pub async fn run_mcp(
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+    use stockwise_engine::PriceList;
     use stockwise_types::Price;
 
     #[test]
@@ -785,6 +785,10 @@ mod tests {
         // 10 shares bought at 1200 with a fee of 5: 10 * 35 - 5.
         let row = line(&state);
         assert!(row.contains("1235.00") && row.contains("+345"), "{row}");
+
+        assert_eq!(state.prices, PriceList::Standard);
+        let named = WorkspaceConfig::load_from_str("broker = \"zerodha\"").unwrap();
+        assert_eq!(desk_state(&named, &[]).unwrap().prices, PriceList::Zerodha);
 
         let typed = desk_state(&cfg, &["TCS.NS".to_string()]).unwrap();
         assert_eq!(typed.groups[0].symbols[0].symbol(), "TCS.NS");

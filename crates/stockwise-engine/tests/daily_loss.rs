@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{
     Broker, CostModel, EngineError, FillTiming, OrderTerms, PaperBackplane, PaperBroker,
-    PortfolioLedger, QuoteDate, RiskGate, RiskRejectReason, SimBroker, StartPrice,
+    PortfolioLedger, PriceList, QuoteDate, RiskGate, RiskRejectReason, SimBroker, StartPrice,
 };
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
@@ -135,6 +135,7 @@ fn backtest_broker() -> SimBroker {
     }
     let terms = OrderTerms::PerInstrument {
         fallback: Currency::USD,
+        prices: PriceList::Standard,
     };
     SimBroker::new(ledger, limits(), terms, FillTiming::NextOpen, true).unwrap()
 }

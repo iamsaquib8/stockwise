@@ -3,7 +3,8 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use stockwise_engine::benchmark::assess;
 use stockwise_engine::{
-    CostModel, DividendSet, FillTiming, resolve_strategy_spec, run_cpcv, run_replay, split_warmup,
+    CostModel, DividendSet, FillTiming, PriceList, resolve_strategy_spec, run_cpcv, run_replay,
+    split_warmup,
 };
 use stockwise_types::{Dividend, Money, Price, Qty, RiskLimits};
 use stockwise_venues::{BinanceFeed, CoinbaseFeed, KeylessRouter, YahooFeed};
@@ -71,6 +72,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
         source: None,
         missing_days: Vec::new(),
         bars: events.len(),
+        cost_model: config.cost_model.name.clone(),
         unofficial_closes: Vec::new(),
         cpcv: run_cpcv(&spec, &[], &events, &config).ok(),
         result,
@@ -194,7 +196,7 @@ fn timing_is_shown_in_every_format_and_psr_only_in_json() {
             .lines()
             .next()
             .unwrap()
-            .ends_with(",timing_confidence")
+            .contains(",timing_confidence,")
     );
 
     output.assessment.timing_confidence = None;
@@ -295,6 +297,29 @@ fn csv_keeps_the_old_columns_first_and_every_row_as_wide() {
     for line in table.lines() {
         assert_eq!(line.split(',').count(), columns, "{line}");
     }
+}
+
+#[test]
+fn a_report_names_the_broker_and_the_charges_of_each_exchange() {
+    let (mut output, mut run) = backtest("AUTO:AAPL", bars("AAPL", 60, wave), dec!(100_000));
+    let ids: Vec<InstrumentId> = ["INFY.NS", "500209.BO"].map(|s| s.parse().unwrap()).into();
+    run.config.cost_model = CostModel::for_instrument(&ids[0], PriceList::Zerodha);
+    output.cost_model = run.config.cost_model.name.clone();
+    run.ids = ids;
+    let html = report_html::render(&output, &run).unwrap();
+    assert!(
+        html.contains("zerodha-delivery: slippage 0.05%, no commission"),
+        "{html}"
+    );
+    assert!(html.contains("exchange charge 0.00307% or 0.00375%"));
+    output.assessment.no_trades_reason = None;
+    let text = human(&output, &run);
+    assert!(text.contains(" (zerodha-delivery)"), "{text}");
+    let table = csv(&output);
+    let row = table.lines().nth(1).unwrap();
+    assert!(row.ends_with(",zerodha-delivery"), "{row}");
+    let json = serde_json::to_value(&output).unwrap();
+    assert_eq!(json["cost_model"], "zerodha-delivery");
 }
 
 #[test]
@@ -465,6 +490,7 @@ async fn the_ai_server_gives_the_same_index_numbers_as_the_cli() {
         paper_db_path: dir.join("paper.db"),
         default_currency: Currency::USD,
         risk_limits: limits,
+        prices: PriceList::Standard,
         risk_source: None,
         allow_short: false,
         router: None,
@@ -497,7 +523,7 @@ async fn the_ai_server_gives_the_same_index_numbers_as_the_cli() {
     .await;
     let config = ReplayConfig {
         initial_cash: Money::new(dec!(100_000), Currency::USD),
-        cost_model: CostModel::for_instrument(&id),
+        cost_model: CostModel::for_instrument(&id, PriceList::Standard),
         risk_limits: limits,
         allow_short: false,
         fill_timing: FillTiming::default(),

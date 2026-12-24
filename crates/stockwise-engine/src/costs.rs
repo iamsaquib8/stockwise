@@ -5,6 +5,44 @@ use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use stockwise_types::{Currency, InstrumentId, Money, Price, Qty, Side};
 
+/// Whose charges to use for Indian shares. It is a price list only: it names no exchange and no
+/// login.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PriceList {
+    /// No broker named: brokerage as many brokers charge it.
+    #[default]
+    Standard,
+    /// <https://zerodha.com/charges>, read on 23 December 2026.
+    Zerodha,
+}
+
+impl PriceList {
+    /// Names [`Self::of_broker`] knows.
+    pub const BROKERS: &'static [&'static str] = &["zerodha"];
+
+    /// The price list of the broker called `name`.
+    #[must_use]
+    pub fn of_broker(name: &str) -> Option<Self> {
+        name.trim()
+            .eq_ignore_ascii_case("zerodha")
+            .then_some(Self::Zerodha)
+    }
+
+    /// Exchange transaction charge in percent. BSE takes 375 rupees per crore since 1 December
+    /// 2022, but more in some share groups, which the symbol does not tell. Source: Zerodha's
+    /// price list, as above.
+    fn exchange_pct(self, instrument: &InstrumentId) -> Decimal {
+        // By the ticker its quotes come from, so that every name of a listing pays the same.
+        let on_bse = instrument.yahoo_ticker().ends_with(".BO");
+        match self {
+            _ if on_bse => dec!(0.00375),
+            Self::Standard => dec!(0.00297),
+            Self::Zerodha => dec!(0.00307),
+        }
+    }
+}
+
 fn percent_of(amount: Decimal, rate: Decimal) -> Option<Decimal> {
     amount.checked_mul(rate)?.checked_div(Decimal::ONE_HUNDRED)
 }
@@ -110,7 +148,7 @@ pub struct CostEstimate {
 /// turnover (e.g. `0.025` means `0.025%`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CostModel {
-    /// Preset identifier (e.g. `"none"`, `"in-intraday"`, `"in-delivery"`, `"us-zero"`, `"crypto-bps"`).
+    /// Preset identifier (e.g. `"none"`, `"in-intraday"`, `"in-delivery"`, `"zerodha-delivery"`, `"us-zero"`, `"crypto-bps"`).
     pub name: String,
     /// Brokerage commission schedule.
     pub brokerage: Brokerage,
@@ -187,32 +225,42 @@ impl CostModel {
         }
     }
 
-    /// Zerodha's charges for a share on NSE or BSE, or `None` for any other listing. Rates from
-    /// <https://zerodha.com/charges>, read on 23 December 2026: no brokerage on delivery, `₹20`
-    /// or `0.03%` intraday, and `₹15.34` (GST included) for a delivery sell. BSE charges more in
-    /// some share groups, which the symbol does not tell.
-    #[must_use]
-    pub fn zerodha(instrument: &InstrumentId, intraday: bool) -> Option<Self> {
-        let exchange_pct = match instrument.venue() {
-            "NSE" => dec!(0.00307),
-            "BSE" => dec!(0.00375),
-            _ => return None,
-        };
-        Some(if intraday {
-            Self {
-                name: "zerodha-intraday".into(),
-                exchange_pct,
-                ..Self::in_intraday()
-            }
-        } else {
-            Self {
+    /// Charges for an Indian share. Zerodha takes no brokerage on delivery, and `₹15.34` (GST
+    /// included) for a delivery sell.
+    fn indian(instrument: &InstrumentId, intraday: bool, prices: PriceList) -> Self {
+        let model = match (prices, intraday) {
+            (PriceList::Standard, false) => Self::in_delivery(),
+            (PriceList::Standard, true) => Self::in_intraday(),
+            (PriceList::Zerodha, false) => Self {
                 name: "zerodha-delivery".into(),
                 brokerage: Brokerage::default(),
-                exchange_pct,
                 dp_per_sell: dec!(15.34),
                 ..Self::in_delivery()
-            }
-        })
+            },
+            (PriceList::Zerodha, true) => Self {
+                name: "zerodha-intraday".into(),
+                ..Self::in_intraday()
+            },
+        };
+        Self {
+            exchange_pct: prices.exchange_pct(instrument),
+            ..model
+        }
+    }
+
+    /// The same charges at the exchange that lists `instrument`, for a test of several shares. Only
+    /// the Indian models differ by exchange.
+    #[must_use]
+    pub fn for_listing(&self, instrument: &InstrumentId) -> Self {
+        let prices = match self.name.as_str() {
+            "in-delivery" | "in-intraday" => PriceList::Standard,
+            "zerodha-delivery" | "zerodha-intraday" => PriceList::Zerodha,
+            _ => return self.clone(),
+        };
+        Self {
+            exchange_pct: prices.exchange_pct(instrument),
+            ..self.clone()
+        }
     }
 
     /// Commission-free US equities preset with `5 bps` default slippage.
@@ -235,17 +283,17 @@ impl CostModel {
         }
     }
 
-    /// Select the default cost model for `instrument`:
+    /// Select the cost model for `instrument`. `prices` matters for Indian ones only:
     /// - Crypto pairs (`BINANCE:*`, `COINBASE:*`, `*USDT`, `*-USD`, `BTC-EUR`) -> `crypto_bps(10)`
-    /// - Indian equities/indices (`NSE:*`, `BSE:*`, `*.NS`, `*.BO`, `^NSEI`, `^BSESN`, ...) -> `in_delivery()`
+    /// - Indian equities/indices (`NSE:*`, `BSE:*`, `*.NS`, `*.BO`, `^NSEI`, `^BSESN`, ...) -> delivery, by `prices`
     /// - US equities, ETFs and indices -> `us_zero()`
     /// - Everything else -> `generic_bps()`
     #[must_use]
-    pub fn for_instrument(instrument: &InstrumentId) -> Self {
+    pub fn for_instrument(instrument: &InstrumentId, prices: PriceList) -> Self {
         if instrument.is_crypto_pair() {
             Self::crypto_bps(dec!(10))
         } else if instrument.is_indian_market() {
-            Self::in_delivery()
+            Self::indian(instrument, false, prices)
         } else if instrument.is_us_listing() {
             Self::us_zero()
         } else {
@@ -253,21 +301,21 @@ impl CostModel {
         }
     }
 
-    /// Cost model for one order: [`Self::for_instrument`], or the intraday preset when `intraday`
+    /// Cost model for one order: [`Self::for_instrument`], or the intraday one when `intraday`
     /// is set. Returns `None` for `intraday` on an instrument that is not an Indian one.
     #[must_use]
-    pub fn for_order(instrument: &InstrumentId, intraday: bool) -> Option<Self> {
-        let default = Self::for_instrument(instrument);
+    pub fn for_order(instrument: &InstrumentId, intraday: bool, prices: PriceList) -> Option<Self> {
         if !intraday {
-            return Some(default);
+            return Some(Self::for_instrument(instrument, prices));
         }
-        (default == Self::in_delivery()).then(Self::in_intraday)
+        (instrument.is_indian_market() && !instrument.is_crypto_pair())
+            .then(|| Self::indian(instrument, true, prices))
     }
 
-    /// Whether this is the Indian intraday preset.
+    /// Whether these are Indian intraday charges, of any broker.
     #[must_use]
     pub fn is_intraday(&self) -> bool {
-        self.name == "in-intraday"
+        matches!(self.name.as_str(), "in-intraday" | "zerodha-intraday")
     }
 
     /// Flat basis-point taker/maker fee model for crypto venues (`10 bps` = `0.1%`).
@@ -830,23 +878,24 @@ mod tests {
     #[test]
     fn cost_model_for_instrument_selects_market_preset() {
         assert_eq!(
-            CostModel::for_instrument(&"NSE:RELIANCE".parse().unwrap()).name,
+            CostModel::for_instrument(&"NSE:RELIANCE".parse().unwrap(), PriceList::Standard).name,
             "in-delivery"
         );
         assert_eq!(
-            CostModel::for_instrument(&"TCS.NS".parse().unwrap()).name,
+            CostModel::for_instrument(&"TCS.NS".parse().unwrap(), PriceList::Standard).name,
             "in-delivery"
         );
         assert_eq!(
-            CostModel::for_instrument(&"500325.BO".parse().unwrap()).name,
+            CostModel::for_instrument(&"500325.BO".parse().unwrap(), PriceList::Standard).name,
             "in-delivery"
         );
         assert_eq!(
-            CostModel::for_instrument(&"BINANCE:BTCUSDT".parse().unwrap()).name,
+            CostModel::for_instrument(&"BINANCE:BTCUSDT".parse().unwrap(), PriceList::Standard)
+                .name,
             "crypto-bps"
         );
         assert_eq!(
-            CostModel::for_instrument(&"AAPL".parse().unwrap()).name,
+            CostModel::for_instrument(&"AAPL".parse().unwrap(), PriceList::Standard).name,
             "us-zero"
         );
     }
@@ -854,7 +903,7 @@ mod tests {
     #[test]
     fn zerodha_charges_match_its_price_list() {
         let total = |symbol: &str, intraday, side| {
-            CostModel::zerodha(&symbol.parse().unwrap(), intraday)
+            CostModel::for_order(&symbol.parse().unwrap(), intraday, PriceList::Zerodha)
                 .unwrap()
                 .charges(side, dec!(100_000))
                 .total()
@@ -867,13 +916,77 @@ mod tests {
         // Intraday: brokerage 20, STT 25 on the sell, stamp 3 on the buy.
         assert_eq!(total("NSE:INFY", true, Side::Buy), dec!(30.3406));
         assert_eq!(total("NSE:INFY", true, Side::Sell), dec!(52.3406));
-        assert!(CostModel::zerodha(&"AAPL".parse().unwrap(), false).is_none());
+        // Every way to write a listing.
+        for (names, buy) in [
+            (
+                ["NSE:INFY", "NSE_EQ:INFY", "INFY.NS", "BSE:INFY.NS"],
+                dec!(118.7406),
+            ),
+            (
+                ["BSE:INFY", "BSE_EQ:INFY", "500209.BO", "NSE:INFY.BO"],
+                dec!(119.543),
+            ),
+        ] {
+            for name in names {
+                assert_eq!(total(name, false, Side::Buy), buy, "{name}");
+            }
+        }
+        // The order in the plan: 10 INFY at 1,106.
+        let infy = "INFY.NS".parse().unwrap();
+        let fee = |prices| {
+            let model = CostModel::for_instrument(&infy, prices);
+            let price = Price::try_new(dec!(1106)).unwrap();
+            let qty = Qty::new(dec!(10));
+            model
+                .compute_fees(Side::Buy, price, qty, dec!(1), Currency::INR)
+                .amount
+        };
+        assert_eq!(fee(PriceList::Zerodha), dec!(13.13));
+        assert_eq!(fee(PriceList::Standard), dec!(26.17));
+    }
+
+    #[test]
+    fn a_broker_changes_only_the_charges_of_indian_shares() {
+        assert_eq!(PriceList::of_broker(" Zerodha "), Some(PriceList::Zerodha));
+        assert!(PriceList::of_broker("zerodah").is_none() && PriceList::of_broker("").is_none());
+        for name in PriceList::BROKERS {
+            assert!(PriceList::of_broker(name).is_some(), "{name}");
+        }
+        for sym in ["AAPL", "BINANCE:BTCUSDT", "SAP.DE", "^GSPC"] {
+            let id = sym.parse().unwrap();
+            let [standard, zerodha] = [PriceList::Standard, PriceList::Zerodha]
+                .map(|prices| CostModel::for_instrument(&id, prices));
+            assert_eq!(standard, zerodha, "{sym}");
+            assert!(CostModel::for_order(&id, true, PriceList::Zerodha).is_none());
+        }
+    }
+
+    #[test]
+    fn bse_has_its_own_exchange_charge() {
+        for prices in [PriceList::Standard, PriceList::Zerodha] {
+            for intraday in [false, true] {
+                let of = |sym: &str| {
+                    CostModel::for_order(&sym.parse().unwrap(), intraday, prices).unwrap()
+                };
+                let (nse, bse) = (of("INFY.NS"), of("500209.BO"));
+                assert_eq!(bse.exchange_pct, dec!(0.00375));
+                assert_eq!(bse.is_intraday(), intraday);
+                // In a test of several shares each pays its own exchange, whichever comes first.
+                assert_eq!(nse.for_listing(&"BSE:INFY".parse().unwrap()), bse);
+                assert_eq!(bse.for_listing(&"NSE:INFY".parse().unwrap()), nse);
+            }
+        }
+        let nse = CostModel::for_instrument(&"NSE:INFY".parse().unwrap(), PriceList::Standard);
+        assert_eq!(nse, CostModel::in_delivery());
+        let us = CostModel::us_zero();
+        assert_eq!(us.for_listing(&"500209.BO".parse().unwrap()), us);
     }
 
     #[test]
     fn for_order_offers_intraday_only_for_indian_instruments() {
         let name = |sym: &str, intraday| {
-            CostModel::for_order(&sym.parse().unwrap(), intraday).map(|m| m.name)
+            CostModel::for_order(&sym.parse().unwrap(), intraday, PriceList::Standard)
+                .map(|m| m.name)
         };
         for sym in ["NSE:RELIANCE", "TCS.NS", "500325.BO"] {
             assert_eq!(name(sym, true).as_deref(), Some("in-intraday"));
@@ -886,7 +999,8 @@ mod tests {
     }
     #[test]
     fn other_exchanges_are_not_priced_as_free() {
-        let model = |sym: &str| CostModel::for_instrument(&sym.parse().unwrap());
+        let model =
+            |sym: &str| CostModel::for_instrument(&sym.parse().unwrap(), PriceList::Standard);
         for sym in [
             "SAP.DE",
             "HKEX:700",
@@ -906,6 +1020,8 @@ mod tests {
         for sym in ["BRK.B", "^GSPC"] {
             assert_eq!(model(sym).name, "us-zero", "{sym}");
         }
-        assert!(CostModel::for_order(&"SAP.DE".parse().unwrap(), true).is_none());
+        assert!(
+            CostModel::for_order(&"SAP.DE".parse().unwrap(), true, PriceList::Standard).is_none()
+        );
     }
 }

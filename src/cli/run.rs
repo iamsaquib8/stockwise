@@ -18,7 +18,8 @@ use std::time::Duration;
 use stockwise_bus::{Clock, SimulatedClock, TzRule, WallClock};
 use stockwise_engine::{
     Broker, CostModel, DEFAULT_ORDER_QTY, EngineError, LiveBackplane, LiveConfirmation,
-    PaperBackplane, PortfolioLedger, Strategy, StrategyKind, resolve_strategy_spec, step,
+    PaperBackplane, PortfolioLedger, PriceList, Strategy, StrategyKind, resolve_strategy_spec,
+    step,
 };
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, Price, Qty,
@@ -121,6 +122,7 @@ pub(super) async fn paper(
         symbols: ids,
         kind,
         fallback: cfg.currency,
+        price_list: cfg.prices,
         live: LiveConfig {
             poll_interval: Duration::from_millis(cfg.refresh_ms.max(500)),
             ..LiveConfig::default()
@@ -175,6 +177,8 @@ struct Settings {
     /// Daily or 1-minute bars.
     kind: SegmentKind,
     fallback: Currency,
+    /// Whose charges Indian shares pay.
+    price_list: PriceList,
     /// How quotes are fetched while a market is open.
     live: LiveConfig,
     /// Bars that ended before this only warm the strategy up.
@@ -276,6 +280,7 @@ struct RunBroker {
     /// Waiting orders missed a price because the limits were not known.
     held: bool,
     fallback: Currency,
+    price_list: PriceList,
     /// Put before each of the strategy's order ids.
     prefix: String,
     prices: BTreeMap<InstrumentId, Price>,
@@ -340,6 +345,7 @@ impl RunBroker {
         paper: PaperBackplane,
         risk: LiveRisk,
         fallback: Currency,
+        price_list: PriceList,
         prefix: String,
         basket: bool,
     ) -> Self {
@@ -349,6 +355,7 @@ impl RunBroker {
             risk_notes: Vec::new(),
             held: false,
             fallback,
+            price_list,
             prefix,
             prices: BTreeMap::new(),
             quotes: BTreeMap::new(),
@@ -529,7 +536,7 @@ impl RunBroker {
             &intent,
             reference,
             currency,
-            &CostModel::for_instrument(instrument),
+            &CostModel::for_instrument(instrument, self.price_list),
             &self.risk.gate(),
             &marks,
             self.tradable_from(instrument, decided_ns),
@@ -738,7 +745,14 @@ async fn run(
         .collect();
     let prefix = format!("run-{}", settings.started_ns);
     strategy.set_order_prefix(&prefix);
-    let broker = RunBroker::new(account, risk, settings.fallback, prefix, settings.basket);
+    let broker = RunBroker::new(
+        account,
+        risk,
+        settings.fallback,
+        settings.price_list,
+        prefix,
+        settings.basket,
+    );
     let mut runner = Runner {
         settings,
         strategy,

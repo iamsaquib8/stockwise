@@ -590,6 +590,7 @@ fn holding(shares: &[(&str, i64)], cash: i64) -> SimBroker {
     ledger.set_cash(Money::new(Decimal::from(cash), Currency::USD));
     let terms = OrderTerms::PerInstrument {
         fallback: Currency::USD,
+        prices: stockwise_engine::PriceList::Standard,
     };
     let mut limits = config(CostModel::none()).risk_limits;
     limits.max_position_weight_pct = Decimal::ONE_THOUSAND;

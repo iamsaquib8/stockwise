@@ -22,14 +22,20 @@ The model follows the instrument. Percentages are of the order value.
 | `us-zero` | US stocks, ETFs and indices | none | 5 basis points |
 | `generic-bps` | Other exchanges (an assumption, not a broker's tariff) | 0.25% each way, no local taxes | 10 basis points |
 | `crypto-bps` | Crypto | 10 basis points | 10 basis points |
-| `in-delivery` | NSE/BSE | Brokerage (lower of 20 or 0.1%), STT 0.1% each side, exchange, SEBI, stamp duty, GST 18%, DP charge 15.93 per sell | 5 basis points |
-| `in-intraday` | NSE/BSE with `--intraday` | Brokerage (lower of 20 or 0.03%), STT 0.025% on sells, exchange, SEBI, stamp duty, GST | 5 basis points |
-| `zerodha-delivery` | `order check`, CNC | No brokerage, STT 0.1% each side, exchange 0.00307% (NSE) or 0.00375% (BSE), SEBI, stamp duty, GST 18%, depository 15.34 on every sell | 5 basis points |
-| `zerodha-intraday` | `order check`, MIS | Brokerage (lower of 20 or 0.03%), STT 0.025% on sells, the same exchange rates, SEBI, stamp duty, GST | 5 basis points |
+| `in-delivery` | NSE/BSE | Brokerage (lower of 20 or 0.1%), STT 0.1% each side, exchange 0.00297% (NSE) or 0.00375% (BSE), SEBI, stamp duty, GST 18%, DP charge 15.93 per sell | 5 basis points |
+| `in-intraday` | NSE/BSE with `--intraday` | Brokerage (lower of 20 or 0.03%), STT 0.025% on sells, the same exchange rates, SEBI, stamp duty, GST | 5 basis points |
+| `zerodha-delivery` | NSE/BSE with `broker = "zerodha"`, and `order check` (CNC) | No brokerage, STT 0.1% each side, exchange 0.00307% (NSE) or 0.00375% (BSE), SEBI, stamp duty, GST 18%, depository 15.34 on every sell | 5 basis points |
+| `zerodha-intraday` | The same with `--intraday`, and `order check` (MIS) | Brokerage (lower of 20 or 0.03%), STT 0.025% on sells, the same exchange rates, SEBI, stamp duty, GST | 5 basis points |
 
-The Zerodha rates are from [its price list](https://zerodha.com/charges), read on 23 December 2026.
-BSE charges 0.1% for groups X, XT, Z and ZP and 1% for SS and ST; `order check` cannot see the group and
-says so. Only `order check` uses these rates; backtests and paper orders keep the `in-` models.
+The Zerodha rates and the BSE exchange rate are from
+[Zerodha's price list](https://zerodha.com/charges), read on 23 December 2026. It dates the BSE rate
+from 1 December 2022. BSE charges 0.1% for groups X, XT, Z and ZP and 1% for SS and ST. A symbol does
+not show its group, so StockWise uses the ordinary rate for every share.
+
+[`broker`](commands.md#configuration) picks whose charges Indian shares pay. Backtests, paper orders,
+`run`, the desk and the MCP server then use the same ones. In a test with shares of both exchanges,
+each pays its own exchange's rate. A waiting paper order keeps the charges it was placed with,
+so a changed `broker` counts for new orders only.
 
 `order --dry-run` prints each charge. Real charges depend on your broker and can change.
 

@@ -1,5 +1,6 @@
 use super::*;
 use async_trait::async_trait;
+use stockwise_engine::PriceList;
 use stockwise_types::{Bar, MarketEvent};
 use stockwise_venues::waiting::{Quotes, fetch_marks, strategy_order_id};
 
@@ -125,7 +126,7 @@ fn wait_for(paper: &mut PaperBackplane, id: &str, limit: Decimal, placed_ns: i64
             &intent,
             px(dec!(100)),
             Currency::USD,
-            &CostModel::for_instrument(&aapl()),
+            &CostModel::for_instrument(&aapl(), PriceList::Standard),
             &limits(),
             &BTreeMap::new(),
             placed_ns,
@@ -479,14 +480,16 @@ async fn a_symbol_with_a_market_price_never_fills_at_the_users_price() {
     assert!(notes.is_empty(), "{notes:?}");
 }
 
-/// A dry run gives the answer of the real order and leaves the account as it was.
-#[tokio::test]
-async fn a_dry_run_refuses_what_the_real_order_refuses() {
+/// Yahoo at `price` for every share but `TATAMOTORS`, which it does not know.
+async fn yahoo_at(price: u32) -> KeylessRouter {
     use stockwise_venues::{BinanceFeed, CoinbaseFeed, YahooFeed};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    let found = format!(
+        r#"{{"chart":{{"error":null,"result":[{{"meta":{{"regularMarketPrice":{price},"chartPreviousClose":{price}}}}}]}}}}"#
+    );
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
             let mut request = [0_u8; 4096];
@@ -498,10 +501,7 @@ async fn a_dry_run_refuses_what_the_real_order_refuses() {
                     r#"{"chart":{"result":null,"error":{"code":"Not Found"}}}"#,
                 )
             } else {
-                (
-                    "200 OK",
-                    r#"{"chart":{"error":null,"result":[{"meta":{"regularMarketPrice":1300,"chartPreviousClose":1300}}]}}"#,
-                )
+                ("200 OK", found.as_str())
             };
             let reply = format!(
                 "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -510,6 +510,148 @@ async fn a_dry_run_refuses_what_the_real_order_refuses() {
             let _ = socket.write_all(reply.as_bytes()).await;
         }
     });
+    KeylessRouter::from_feeds(
+        BinanceFeed::with_base_url(&url).unwrap(),
+        CoinbaseFeed::with_base_url(&url).unwrap(),
+        YahooFeed::with_base_url(&url).unwrap(),
+    )
+}
+
+/// The same trade as in the tests of `run`, the desk and the MCP server: 10 shares at market with
+/// the last price at 100, so at 100.05 with slippage.
+#[tokio::test]
+async fn an_order_its_dry_run_the_ai_server_and_a_backtest_charge_the_same() {
+    use stockwise_engine::{ReplayConfig, run_replay};
+    let inr = Currency::INR;
+    for (i, (prices, symbol, fee)) in [
+        (PriceList::Standard, "INFY.NS", dec!(2.37)),
+        (PriceList::Standard, "INFY.BO", dec!(2.38)),
+        (PriceList::Zerodha, "INFY.NS", dec!(1.19)),
+        (PriceList::Zerodha, "INFY.BO", dec!(1.20)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id: InstrumentId = symbol.parse().unwrap();
+        let cost_model = CostModel::for_order(&id, false, prices).unwrap();
+        let dir = std::env::temp_dir().join(format!("sw-same-{}-{i}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = McpContext {
+            vault_dir: dir.join("vault"),
+            paper_db_path: dir.join("paper.db"),
+            default_currency: inr,
+            risk_limits: limits(),
+            risk_source: None,
+            prices,
+            allow_short: false,
+            router: Some(yahoo_at(100).await),
+        };
+        let order = Order {
+            client_order_id: "same".into(),
+            instrument: id.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(10)),
+            limit: None,
+            cost_model: cost_model.clone(),
+        };
+        let dry = preview(&ctx, &order).await.unwrap().costs.unwrap();
+        assert_eq!(dry.fees, fee, "dry run, {prices:?} {symbol}");
+
+        let mut paper = PaperBackplane::open_in_memory().unwrap();
+        let now_ns = WallClock::new().now_ns();
+        let feed = Feed {
+            quotes: vec![quote(&id, dec!(100), now_ns)],
+            ..Feed::default()
+        };
+        let (mut notes, market) = (Vec::new(), OrderType::Market);
+        let seen = market_price(&feed, &id, market, false, now_ns, &mut notes).await;
+        let intent = OrderIntent::Submit {
+            client_order_id: "same".into(),
+            instrument: id.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(10)),
+            order_type: market,
+            tif: TimeInForce::Day,
+        };
+        let cfg = WorkspaceConfig {
+            risk: limits(),
+            ..WorkspaceConfig::default()
+        };
+        let seen = seen.unwrap();
+        let sent = submit(
+            &feed,
+            &mut paper,
+            &cfg,
+            &intent,
+            &cost_model,
+            seen,
+            &mut notes,
+        )
+        .await;
+        let Ok(ExecutionEvent::Filled(fill)) = sent else {
+            panic!("{sent:?}");
+        };
+        assert_eq!(fill.fee.amount, fee, "order, {prices:?} {symbol}");
+
+        PaperBackplane::open(&ctx.paper_db_path)
+            .unwrap()
+            .deposit(Money::new(dec!(100000), inr))
+            .unwrap();
+        let args = serde_json::json!({ "side": "buy", "symbol": symbol, "qty": "10" });
+        let placed = stockwise_mcp::StockWiseMcpServer::new(ctx)
+            .dispatch_tool("place_paper_order", args.as_object().unwrap())
+            .await
+            .unwrap();
+        let served = &placed["event"]["Filled"]["fee"]["amount"];
+        assert_eq!(*served, fee.to_string(), "MCP, {prices:?} {symbol}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let bars = [0, 1].map(|day| {
+            MarketEvent::Bar(Bar {
+                instrument: id.clone(),
+                open_ts_ns: DAY0 + day * DAY_NS,
+                close_ts_ns: DAY0 + (day + 1) * DAY_NS - 1,
+                open: px(dec!(100)),
+                high: px(dec!(100)),
+                low: px(dec!(100)),
+                close: px(dec!(100)),
+                volume: dec!(1000),
+            })
+        });
+        let config = ReplayConfig {
+            initial_cash: Money::new(dec!(100000), inr),
+            cost_model,
+            risk_limits: limits(),
+            allow_short: false,
+            fill_timing: Default::default(),
+            dividends: Default::default(),
+        };
+        let tested = run_replay(&mut Once(Some(intent)), &bars, &config).unwrap();
+        assert_eq!(tested.total_fees, fee, "backtest, {prices:?} {symbol}");
+    }
+}
+
+/// Sends one order at the first price.
+struct Once(Option<OrderIntent>);
+
+impl stockwise_engine::Strategy for Once {
+    fn name(&self) -> &str {
+        "once"
+    }
+
+    fn on_event(
+        &mut self,
+        _: &stockwise_bus::EventEnvelope<MarketEvent>,
+        _: &stockwise_engine::StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        self.0.take().into_iter().collect()
+    }
+}
+
+/// A dry run gives the answer of the real order and leaves the account as it was.
+#[tokio::test]
+async fn a_dry_run_refuses_what_the_real_order_refuses() {
     let dir = std::env::temp_dir().join(format!("stockwise-dry-run-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -524,12 +666,9 @@ async fn a_dry_run_refuses_what_the_real_order_refuses() {
             kill_switch_armed: false,
         },
         risk_source: None,
+        prices: PriceList::Standard,
         allow_short: false,
-        router: Some(KeylessRouter::from_feeds(
-            BinanceFeed::with_base_url(&url).unwrap(),
-            CoinbaseFeed::with_base_url(&url).unwrap(),
-            YahooFeed::with_base_url(&url).unwrap(),
-        )),
+        router: Some(yahoo_at(1300).await),
     };
     let id: InstrumentId = "RELIANCE.NS".parse().unwrap();
     let order = |side, qty, limit: Option<Decimal>| Order {
@@ -538,7 +677,7 @@ async fn a_dry_run_refuses_what_the_real_order_refuses() {
         side,
         qty: Qty::new(qty),
         limit: limit.map(|p| Price::try_new(p).unwrap()),
-        cost_model: CostModel::for_instrument(&id),
+        cost_model: CostModel::for_instrument(&id, PriceList::Standard),
     };
     // 40 at 1300 is 52% of the account.
     for limit in [None, Some(dec!(1300))] {

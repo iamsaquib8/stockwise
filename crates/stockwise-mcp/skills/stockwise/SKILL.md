@@ -44,6 +44,9 @@ Canonical ids are uppercase `VENUE:SYMBOL`; a bare symbol becomes `AUTO:SYMBOL`.
 | US shares and ETFs | `AAPL`, `NVDA`, `NASDAQ:MSFT` | Yahoo Finance (keyless) | `USD`, `us-zero` (5 bps default slippage) |
 | Crypto | `BINANCE:BTCUSDT`, `COINBASE:ETH-USD`, `BTC-USD`, `ETHUSDT` | Binance or Coinbase (keyless) | `USDT` or `USD`, `crypto-bps` (10 bps) |
 
+With `broker = "zerodha"` in the config, Indian symbols use `zerodha-delivery`
+instead of `in-delivery`, and `zerodha-intraday` for intraday orders.
+
 Currency and cost model follow the instrument. One backtest cannot mix them, so
 test each market separately.
 

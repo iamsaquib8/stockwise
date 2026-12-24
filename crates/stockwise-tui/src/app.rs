@@ -426,6 +426,8 @@ pub struct DeskState {
     pub settings_halt: Option<&'static str>,
     /// The limits the risk gate holds orders to, to be shown.
     pub risk_limits: Option<RiskLimits>,
+    /// Whose charges orders for Indian shares pay.
+    pub prices: stockwise_engine::PriceList,
     /// Short status/feedback message displayed in the header and execution panel.
     pub status_line: String,
     /// Last successful refresh timestamp label (e.g. `"14:23:05Z"`).
@@ -479,6 +481,7 @@ impl DeskState {
             kill_switch_armed: false,
             settings_halt: None,
             risk_limits: None,
+            prices: stockwise_engine::PriceList::Standard,
             status_line: String::new(),
             last_updated: None,
             unlisted: Vec::new(),

@@ -205,6 +205,7 @@ fn hold(
             dividends_received = dividends::add(dividends_received, cash)?;
             entry.1 = last;
         } else {
+            let cost_model = cost_model.for_listing(id);
             let price = cost_model
                 .try_fill_price(Side::Buy, first)
                 .ok_or_else(overflow)?;
@@ -731,6 +732,22 @@ mod tests {
         assert!((b.max_drawdown_pct - want).abs() < 1e-9);
         assert_eq!(b.equity_curve.len(), 4);
         assert!(b.not_bought.is_empty());
+    }
+
+    #[test]
+    fn holding_pays_the_charges_of_each_shares_exchange() {
+        for symbols in [["INFY.NS", "INFY.BO"], ["INFY.BO", "INFY.NS"]] {
+            let mut ev = events(symbols.map(|s| flat(s, &[dec!(1000)])).concat());
+            ev.sort_by_key(MarketEvent::ts_ns);
+            let first = symbols[0].parse().unwrap();
+            let mut cost = CostModel::for_instrument(&first, crate::costs::PriceList::Zerodha);
+            cost.slippage_bps = Decimal::ZERO;
+            let (inr, whole) = (Currency::INR, dec!(1));
+            let b = hold("x".into(), &ev, &[], dec!(10000), inr, &cost, whole).unwrap();
+            // Four shares each, 4000: STT 4, stamp 0.60, SEBI 0.004, then exchange 0.1228 and GST
+            // 0.022824 on NSE (4.75), or 0.15 and 0.02772 on BSE (4.78).
+            assert_eq!(b.total_fees, dec!(9.53), "{symbols:?}");
+        }
     }
 
     #[test]

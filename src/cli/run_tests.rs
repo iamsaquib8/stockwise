@@ -264,7 +264,7 @@ fn backtest(mut strategy: Box<dyn Strategy>, bars: &[Bar]) -> Vec<Trade> {
     let id = &bars[0].instrument;
     let cfg = ReplayConfig {
         initial_cash: Money::new(dec!(100000), id.infer_currency(Currency::USD)),
-        cost_model: CostModel::for_instrument(id),
+        cost_model: CostModel::for_instrument(id, PriceList::Standard),
         risk_limits: limits(),
         allow_short: false,
         fill_timing: FillTiming::NextOpen,
@@ -373,6 +373,7 @@ impl Session1 {
             symbols,
             kind: self.kind,
             fallback: Currency::USD,
+            price_list: PriceList::Standard,
             live: LiveConfig {
                 // Not in step with the loop, so that a quote can be what wakes it.
                 poll_interval: Duration::from_secs(if self.kind == SegmentKind::Bars1d {
@@ -643,7 +644,7 @@ async fn a_late_bar_fills_at_a_later_price_never_at_one_already_gone() {
         .await;
     let fills = db.fills();
     assert!(fills[0].ts_ns >= appears, "{fills:?}");
-    let costs = CostModel::for_instrument(&signal.instrument);
+    let costs = CostModel::for_instrument(&signal.instrument, PriceList::Standard);
     let base = price_between(&bars[fill_bar]);
     assert_eq!(
         Some(fills[0].fill_price),
@@ -885,6 +886,50 @@ async fn after_a_long_outage_only_the_newest_bar_trades() {
     );
 }
 
+/// The same trade as in the tests of `order`, the desk and the MCP server.
+#[test]
+fn run_charges_what_an_order_and_a_backtest_do() {
+    for (prices, symbol, fee) in [
+        (PriceList::Standard, "INFY.NS", dec!(2.37)),
+        (PriceList::Standard, "INFY.BO", dec!(2.38)),
+        (PriceList::Zerodha, "INFY.NS", dec!(1.19)),
+        (PriceList::Zerodha, "INFY.BO", dec!(1.20)),
+    ] {
+        let mut paper = PaperBackplane::open_in_memory().unwrap();
+        let cash = Money::new(dec!(100000), Currency::INR);
+        paper.deposit(cash).unwrap();
+        let risk = fixed(limits());
+        let mut broker = RunBroker::new(paper, risk, Currency::USD, prices, "run-1".into(), false);
+        broker.trading = true;
+        let price = Price::try_new(dec!(100)).unwrap();
+        for day in [20_000, 20_001] {
+            let bar = Bar {
+                instrument: inst(symbol),
+                open_ts_ns: day * DAY_NS,
+                close_ts_ns: (day + 1) * DAY_NS - 1,
+                open: price,
+                high: price,
+                low: price,
+                close: price,
+                volume: dec!(1000),
+            };
+            let now_ns = bar.close_ts_ns;
+            broker.show_together(&[&bar]).unwrap();
+            Broker::on_market(&mut broker, &MarketEvent::Bar(bar), now_ns).unwrap();
+            if day == 20_000 {
+                let mut buy = order("same", Side::Buy, 10, None);
+                if let OrderIntent::Submit { instrument, .. } = &mut buy {
+                    *instrument = inst(symbol);
+                }
+                Broker::submit(&mut broker, &buy, now_ns).unwrap();
+            }
+        }
+        let fills = broker.paper.recent_fills(9).unwrap();
+        assert_eq!(fills.len(), 1, "{prices:?} {symbol}");
+        assert_eq!(fills[0].fee.amount, fee, "{prices:?} {symbol}");
+    }
+}
+
 #[test]
 fn bars_of_one_day_stay_together_when_they_end_hours_apart() {
     let mut due: Vec<(usize, bool, Bar)> = Vec::new();
@@ -994,7 +1039,14 @@ fn orders_due_at_one_open_do_not_know_the_closes_of_that_bar() {
     paper
         .deposit(Money::new(dec!(100000), Currency::USD))
         .unwrap();
-    let mut broker = RunBroker::new(paper, fixed(limits()), Currency::USD, "run-1".into(), false);
+    let mut broker = RunBroker::new(
+        paper,
+        fixed(limits()),
+        Currency::USD,
+        PriceList::Standard,
+        "run-1".into(),
+        false,
+    );
     broker.trading = true;
     let bars = |day: i64, prices: [(i64, i64); 2]| -> Vec<Bar> {
         let bars = [AAPL, "MSFT"].into_iter().zip(prices);
@@ -1372,7 +1424,7 @@ async fn both_ways(
     let cash = Money::new(cash, Currency::USD);
     let cfg = ReplayConfig {
         initial_cash: cash,
-        cost_model: CostModel::for_instrument(&inst(AAPL)),
+        cost_model: CostModel::for_instrument(&inst(AAPL), PriceList::Standard),
         risk_limits: limits(),
         allow_short: false,
         fill_timing: FillTiming::NextOpen,

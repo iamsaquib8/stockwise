@@ -515,7 +515,7 @@ fn handle_submit_order(
         &intent,
         reference_price,
         currency,
-        &CostModel::for_instrument(&inst),
+        &CostModel::for_instrument(&inst, state.prices),
         risk_limits,
         &marks,
     ) {
@@ -705,6 +705,25 @@ mod tests {
         assert_eq!(fee.currency.code(), "EUR");
         assert!(fee.amount > dec!(0), "not a free US trade");
         assert_eq!(state.paper_positions[0].currency.code(), "EUR");
+    }
+
+    /// The same trade as in the tests of `order`, `run` and the MCP server.
+    #[test]
+    fn the_desk_charges_what_an_order_and_a_backtest_do() {
+        use stockwise_engine::PriceList;
+        for (prices, symbol, fee) in [
+            (PriceList::Standard, "INFY.NS", dec!(2.37)),
+            (PriceList::Standard, "INFY.BO", dec!(2.38)),
+            (PriceList::Zerodha, "INFY.NS", dec!(1.19)),
+            (PriceList::Zerodha, "INFY.BO", dec!(1.20)),
+        ] {
+            let (mut state, mut paper) = quoted(symbol, &["INR"]);
+            state.prices = prices;
+            market(&mut state, &mut paper, symbol, Side::Buy);
+            let fills = paper.recent_fills(1).unwrap();
+            let fill = fills.first().expect(&state.status_line);
+            assert_eq!(fill.fee.amount, fee, "{prices:?} {symbol}");
+        }
     }
 
     #[test]

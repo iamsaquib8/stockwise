@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use stockwise_engine::PriceList;
 use stockwise_types::{Currency, InstrumentId, Lot, Price, Qty, RiskLimits, TypesError};
 use thiserror::Error;
 
@@ -135,6 +136,10 @@ pub enum ConfigError {
     #[error("invalid default_mode {0:?}: expected \"paper\"")]
     InvalidMode(String),
 
+    /// A `broker` without a price list here.
+    #[error("unknown broker {0:?}: expected {known}, or leave `broker` out", known = PriceList::BROKERS.join(", "))]
+    UnknownBroker(String),
+
     /// Unknown `sort` mode value.
     #[error("invalid sort mode {0:?}: expected change_pct, alpha, value, or custom")]
     InvalidSortMode(String),
@@ -236,6 +241,8 @@ pub struct WorkspaceConfig {
     pub currency: Currency,
     /// Default execution mode (always [`ExecutionMode::Paper`]).
     pub default_mode: ExecutionMode,
+    /// Whose charges Indian shares pay, from `broker`.
+    pub prices: PriceList,
     /// Default watchlist sort ordering.
     pub sort: SortMode,
     /// Terminal display section toggles.
@@ -282,6 +289,7 @@ impl Default for WorkspaceConfig {
             refresh_ms: DEFAULT_REFRESH_MS,
             currency: Currency::USD,
             default_mode: ExecutionMode::Paper,
+            prices: PriceList::Standard,
             sort: SortMode::ChangePct,
             display: DisplayConfig::default(),
             groups: Vec::new(),
@@ -339,6 +347,11 @@ impl WorkspaceConfig {
                         source,
                     })?
             }
+        };
+
+        let prices = match raw.broker {
+            None => defaults.prices,
+            Some(name) => PriceList::of_broker(&name).ok_or(ConfigError::UnknownBroker(name))?,
         };
 
         let sort = match raw.sort {
@@ -451,6 +464,7 @@ impl WorkspaceConfig {
             refresh_ms,
             currency,
             default_mode,
+            prices,
             sort,
             display,
             groups,
@@ -551,6 +565,7 @@ struct RawWorkspaceConfig {
     refresh_ms: Option<u64>,
     currency: Option<String>,
     default_mode: Option<String>,
+    broker: Option<String>,
     sort: Option<String>,
     display: Option<RawDisplayConfig>,
     #[serde(default)]
@@ -673,6 +688,21 @@ mod tests {
                 ),
                 "expected ImplicitLiveForbidden for {raw:?}"
             );
+        }
+    }
+
+    #[test]
+    fn broker_picks_a_price_list_and_an_unknown_name_is_an_error() {
+        let prices = |toml: &str| WorkspaceConfig::load_from_str(toml).map(|c| c.prices);
+        assert_eq!(prices("").unwrap(), PriceList::Standard);
+        for name in ["zerodha", "Zerodha"] {
+            let toml = format!("broker = {name:?}");
+            assert_eq!(prices(&toml).unwrap(), PriceList::Zerodha);
+        }
+        for name in ["", "standard", "NSE", "zerodah"] {
+            let err = prices(&format!("broker = {name:?}")).unwrap_err();
+            assert!(matches!(&err, ConfigError::UnknownBroker(n) if n == name));
+            assert!(err.to_string().contains("expected zerodha"), "{err}");
         }
     }
 

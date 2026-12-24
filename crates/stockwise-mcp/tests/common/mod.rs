@@ -43,6 +43,7 @@ pub fn offline(dir: &TempDir) -> McpContext {
             kill_switch_armed: false,
         },
         risk_source: None,
+        prices: stockwise_engine::PriceList::Standard,
         allow_short: false,
         router: None,
     }

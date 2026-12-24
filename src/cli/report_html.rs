@@ -5,7 +5,7 @@ use anyhow::Result;
 use chrono::{DateTime, Datelike, NaiveDate};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use stockwise_engine::benchmark::{display_money, drawdowns, group_thousands, timing_sentence};
 use stockwise_engine::{FillTiming, closed_results};
@@ -473,7 +473,6 @@ fn costs_text(run: &Run) -> String {
     for (name, pct) in [
         ("STT on buys", c.stt_buy_pct),
         ("STT on sells", c.stt_sell_pct),
-        ("exchange charge", c.exchange_pct),
         ("SEBI fee", c.sebi_pct),
         ("stamp duty on buys", c.stamp_buy_pct),
         ("GST on brokerage and charges", c.gst_pct),
@@ -481,6 +480,17 @@ fn costs_text(run: &Run) -> String {
         if !pct.is_zero() {
             parts.push(format!("{name} {pct}%"));
         }
+    }
+    // NSE and BSE differ, and a test can hold shares of both.
+    let exchange: BTreeSet<Decimal> = run
+        .ids
+        .iter()
+        .map(|id| c.for_listing(id).exchange_pct)
+        .filter(|pct| !pct.is_zero())
+        .collect();
+    if !exchange.is_empty() {
+        let rates: Vec<String> = exchange.iter().map(|pct| format!("{pct}%")).collect();
+        parts.push(format!("exchange charge {}", rates.join(" or ")));
     }
     if !c.dp_per_sell.is_zero() {
         parts.push(format!("depository charge {} a sale", c.dp_per_sell));

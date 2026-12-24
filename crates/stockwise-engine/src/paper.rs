@@ -1,6 +1,6 @@
 //! SQLite WAL-backed `PaperBackplane` persisting cash balances, orders, and fills.
 
-use crate::costs::CostModel;
+use crate::costs::{CostModel, PriceList};
 use crate::error::EngineError;
 use crate::fill::{Match, match_price, price_quote};
 use crate::ledger::PortfolioLedger;
@@ -713,7 +713,7 @@ fn row_to_waiting(
     let placed_ns = row.get(7)?;
     let cost_model = match cost_model {
         Some(raw) => serde_json::from_str(&raw)?,
-        None => CostModel::for_instrument(&instrument),
+        None => CostModel::for_instrument(&instrument, PriceList::Standard),
     };
     // An older program on the same file never ends its `Day` orders: they count from their placing.
     let first_day = row
@@ -1362,6 +1362,7 @@ impl PaperBackplane {
             // Waiting orders carry their own terms.
             terms: OrderTerms::PerInstrument {
                 fallback: Currency::USD,
+                prices: PriceList::Standard,
             },
             last_prices: marks.clone(),
             current: Some(event.clone()),
@@ -1757,12 +1758,14 @@ impl PaperBackplane {
 
 /// Paper account as a [`Broker`], so that [`crate::step`] can run a strategy on it.
 ///
-/// Each order is booked in its own instrument's currency with that instrument's default costs, and
+/// Each order is booked in its own instrument's currency with that instrument's costs, and
 /// the account must already hold cash in it, see [`PaperBackplane::ensure_currency_cash`].
 /// Order ids are stored for good, so a new run needs ids no earlier run has used.
 pub struct PaperBroker<'a> {
     /// Checked on every price and order. Change it to arm the kill switch during a run.
     pub limits: RiskLimits,
+    /// Whose charges new orders for Indian shares pay.
+    pub prices: PriceList,
     paper: &'a mut PaperBackplane,
     fallback: Currency,
     last_prices: BTreeMap<InstrumentId, Price>,
@@ -1781,6 +1784,7 @@ impl<'a> PaperBroker<'a> {
     ) -> Self {
         Self {
             limits,
+            prices: PriceList::Standard,
             paper,
             fallback,
             last_prices: BTreeMap::new(),
@@ -1814,6 +1818,7 @@ impl<'a> PaperBroker<'a> {
             limits: &self.limits,
             terms: OrderTerms::PerInstrument {
                 fallback: self.fallback,
+                prices: self.prices,
             },
             last_prices: self.last_prices.clone(),
             current: self.current.clone(),
@@ -2070,7 +2075,7 @@ mod tests {
                     .execute_order(&seed, px, Currency::INR, &CostModel::none(), &test_risk())
                     .unwrap();
             }
-            let model = CostModel::for_order(&inst, intraday).unwrap();
+            let model = CostModel::for_order(&inst, intraday, PriceList::Standard).unwrap();
             let preview = model
                 .estimate_order(side, px, Qty::new(dec!(10)), Currency::INR, true)
                 .unwrap();

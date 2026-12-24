@@ -41,6 +41,7 @@ fn ctx(dir: &TempDir) -> McpContext {
             max_daily_loss: dec!(10000),
             kill_switch_armed: false,
         },
+        prices: stockwise_engine::PriceList::Standard,
         risk_source: None,
         allow_short: false,
         router: None,
@@ -101,7 +102,10 @@ async fn run_backtest_cpcv_returns_the_engine_report_or_refuses() {
         tested,
         &ReplayConfig {
             initial_cash: Money::new(dec!(100000), Currency::USD),
-            cost_model: CostModel::for_instrument(&"AAPL".parse().unwrap()),
+            cost_model: CostModel::for_instrument(
+                &"AAPL".parse().unwrap(),
+                stockwise_engine::PriceList::Standard,
+            ),
             risk_limits: ctx.risk_limits,
             allow_short: false,
             fill_timing: stockwise_engine::FillTiming::default(),

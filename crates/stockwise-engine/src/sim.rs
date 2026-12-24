@@ -3,7 +3,7 @@
 //! Backtests own one. Paper trading loads one from its database for each operation, so both
 //! accept, refuse, fill and expire orders by the same rules.
 
-use crate::costs::CostModel;
+use crate::costs::{CostModel, PriceList};
 use crate::dividends::{DividendBook, DividendPayment, pay};
 use crate::error::{EngineError, RiskRejectReason};
 use crate::fill::{Match, first_price_ts_ns, is_one_shot, match_now, match_waiting, price_quote};
@@ -131,13 +131,15 @@ pub enum OrderTerms {
     Fixed {
         /// Settlement currency.
         currency: Currency,
-        /// Fees and slippage.
+        /// Fees and slippage. An Indian share pays the rate of its own exchange.
         cost_model: CostModel,
     },
-    /// The instrument's own currency and default cost model.
+    /// The instrument's own currency and cost model.
     PerInstrument {
         /// Currency of instruments whose own currency is not known.
         fallback: Currency,
+        /// Whose charges Indian shares pay.
+        prices: PriceList,
     },
 }
 
@@ -147,10 +149,10 @@ impl OrderTerms {
             Self::Fixed {
                 currency,
                 cost_model,
-            } => (*currency, cost_model.clone()),
-            Self::PerInstrument { fallback } => (
+            } => (*currency, cost_model.for_listing(instrument)),
+            Self::PerInstrument { fallback, prices } => (
                 instrument.infer_currency(*fallback),
-                CostModel::for_instrument(instrument),
+                CostModel::for_instrument(instrument, *prices),
             ),
         }
     }

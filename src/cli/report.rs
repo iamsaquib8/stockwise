@@ -64,6 +64,8 @@ pub struct BacktestOutput {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing_days: Vec<MissingDays>,
     pub bars: usize,
+    /// Name of the charges used, which says whose they are.
+    pub cost_model: String,
     /// Last bars that close at the venue's last price, because the official close is not out yet.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unofficial_closes: Vec<Bar>,
@@ -392,7 +394,7 @@ pub fn emit(output: &BacktestOutput, run: &Run, format: OutputFormat) -> Result<
     Ok(())
 }
 
-const CSV_HEADER: &str = "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr,trial_params,trial_return_pct,trial_sharpe,trial_fills,rejected_orders,top_reject_reason,open_orders,no_trades_reason,buy_hold_final_equity,buy_hold_return_pct,index_symbol,index_return_pct,time_in_market_pct,avg_cash_used_pct,dividends_counted,dividends_received,dividend_return_pct,buy_hold_dividends_received,index_includes_dividends,warnings,timing_confidence";
+const CSV_HEADER: &str = "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr,trial_params,trial_return_pct,trial_sharpe,trial_fills,rejected_orders,top_reject_reason,open_orders,no_trades_reason,buy_hold_final_equity,buy_hold_return_pct,index_symbol,index_return_pct,time_in_market_pct,avg_cash_used_pct,dividends_counted,dividends_received,dividend_return_pct,buy_hold_dividends_received,index_includes_dividends,warnings,timing_confidence,cost_model";
 
 /// One summary row, then one row per cross-validated parameter set. New columns go at the end.
 fn csv(report: &BacktestOutput) -> String {
@@ -460,6 +462,7 @@ fn csv(report: &BacktestOutput) -> String {
             .unwrap_or_default(),
         csv_escape(&a.warnings.join("; ")),
         ratio(a.timing_confidence),
+        csv_escape(&report.cost_model),
     ];
     let mut out = format!("{CSV_HEADER}\n{}\n", cells.join(","));
     for trial in cv.iter().flat_map(|c| &c.trials) {
@@ -481,7 +484,7 @@ fn trial_csv_row(report: &BacktestOutput, trial: &CpcvTrial) -> String {
         trial.sharpe,
         trial.fills,
         // From `rejected_orders` on.
-        ",".repeat(17),
+        ",".repeat(18),
     )
 }
 
@@ -651,7 +654,12 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
         Some(why) => out.push_str(&row("Trades", &format!("none: {why}"))),
         None => out.push_str(&row(
             "Trades",
-            &format!("{}; fees {}", trades_text(report), money(r.total_fees)),
+            &format!(
+                "{}; fees {} ({})",
+                trades_text(report),
+                money(r.total_fees),
+                report.cost_model
+            ),
         )),
     }
     if let Some(dividends) = &a.dividends {

@@ -336,7 +336,7 @@ pub async fn order(
         .parse()
         .with_context(|| format!("invalid symbol `{symbol_raw}`"))?;
     ensure_supported(&id)?;
-    let Some(cost_model) = CostModel::for_order(&id, intraday) else {
+    let Some(cost_model) = CostModel::for_order(&id, intraday, cfg.prices) else {
         bail_invalid!("--intraday applies only to Indian (NSE/BSE) symbols, got {id}");
     };
     let qty_dec = Decimal::from_str(qty_raw.trim())
@@ -376,6 +376,7 @@ pub async fn order(
             default_currency: cfg.currency,
             risk_limits: cfg.risk,
             risk_source: None,
+            prices: cfg.prices,
             allow_short: false,
             router: Some(feed),
         };

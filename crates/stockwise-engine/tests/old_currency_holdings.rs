@@ -1,7 +1,7 @@
 //! Holdings booked in the configured currency before their real one was known.
 
 use rust_decimal_macros::dec;
-use stockwise_engine::{CostModel, PaperBackplane};
+use stockwise_engine::{CostModel, PaperBackplane, PriceList};
 use stockwise_types::{
     Currency, ExecutionEvent, InstrumentId, Money, OrderIntent, OrderType, Price, Qty, RiskLimits,
     Side, TimeInForce,
@@ -31,7 +31,7 @@ fn a_us_share_booked_in_rupees_can_be_sold_and_bought_again() {
             order_type: OrderType::Market,
             tif: TimeInForce::Day,
         };
-        let costs = CostModel::for_instrument(&aapl);
+        let costs = CostModel::for_instrument(&aapl, PriceList::Standard);
         let event = paper.execute_order(&intent, price, currency, &costs, &risk);
         (event, paper.positions().unwrap())
     };
