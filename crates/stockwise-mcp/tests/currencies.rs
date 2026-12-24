@@ -177,6 +177,14 @@ async fn an_order_is_refused_when_the_feed_names_no_currency_or_another_one() {
     currency(json!("GBp"));
     let sold = place("sell").await.unwrap();
     assert!(sold["event"]["Filled"].is_object(), "{sold}");
+
+    // No longer held. A refused order does not open an account in the new currency.
+    currency(json!("USD"));
+    let refused = place("buy").await.unwrap_err();
+    assert!(refused.contains("now quotes it in USD"), "{refused}");
+    let state = call(&server, "get_paper_positions", json!({})).await;
+    let state = state.unwrap().to_string();
+    assert!(state.contains("GBP") && !state.contains("USD"), "{state}");
 }
 
 #[tokio::test]

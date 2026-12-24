@@ -6,7 +6,10 @@ use rust_decimal_macros::dec;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use stockwise_bus::{Clock, WallClock};
-use stockwise_engine::{CostModel, EngineError, PaperBackplane};
+use stockwise_engine::{
+    Broker, CostModel, EngineError, FillTiming, OrderTerms, PaperBackplane, PaperBroker,
+    PortfolioLedger, SimBroker, StrategyContext,
+};
 use stockwise_types::{
     Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price, Qty,
     QuoteUnit, RiskLimits, SessionState, Side, Tick, TimeInForce,
@@ -267,8 +270,9 @@ fn a_feed_that_names_another_unit_blocks_the_share_and_changes_no_booking() {
 struct OldAccount(PathBuf);
 
 impl OldAccount {
-    fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("stockwise-format5-{}", std::process::id()));
+    fn new(tag: &str) -> Self {
+        let name = format!("stockwise-format5-{tag}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Connection::open(dir.join("paper.db"))
@@ -291,7 +295,7 @@ impl Drop for OldAccount {
 
 #[test]
 fn an_account_from_before_keeps_its_holdings_and_books_no_loss_of_99_percent() {
-    let old = OldAccount::new();
+    let old = OldAccount::new("keeps");
     let path = old.0.join("paper.db");
     let format = || -> i64 {
         let db = Connection::open(&path).unwrap();
@@ -435,4 +439,109 @@ fn a_buy_in_pence_is_cut_to_the_pounds_there_are() {
     let ledger = paper.ledger();
     assert_eq!(ledger.cash_balance(Currency::GBP).amount, dec!(0.152183));
     assert_eq!(ledger.cash_balance(Currency::USD), dollars);
+}
+
+#[test]
+fn another_unit_is_not_accepted_for_a_share_that_another_program_just_bought() {
+    let old = OldAccount::new("accept");
+    let (pence, pounds) = (share("BP.L", "GBp"), share("BP.L", "GBP"));
+    let none = BTreeMap::new();
+    let open = || PaperBackplane::open(&old.0.join("new.db")).unwrap();
+    let (mut here, mut there) = (open(), open());
+    there
+        .deposit(Money::new(dec!(100000), Currency::GBP))
+        .unwrap();
+    filled(send(
+        &mut there,
+        ("theirs", Side::Buy, 100),
+        &pence,
+        OrderType::Market,
+        dec!(5.6),
+        &none,
+    ));
+    // `here` was opened before that and does not know of it yet.
+    let accepted = here.accept_unit(&pounds);
+    assert!(
+        matches!(accepted, Err(EngineError::CurrencyChanged(_))),
+        "{accepted:?}"
+    );
+    assert_eq!(here.saved_unit(&pence).unwrap(), pence.unit());
+    // Sold again, it is accepted, however old the state in memory is.
+    filled(send(
+        &mut there,
+        ("sold", Side::Sell, 100),
+        &pence,
+        OrderType::Market,
+        dec!(5.6),
+        &none,
+    ));
+    here.accept_unit(&pounds).unwrap();
+    assert_eq!(there.saved_unit(&pence).unwrap(), pounds.unit());
+}
+
+#[test]
+fn a_strategy_broker_shows_no_order_a_price_in_another_unit() {
+    let old = OldAccount::new("broker");
+    let mut paper = old.open();
+    let held = paper.positions().unwrap();
+    // 100 are held at 126.7, and an order to buy at 120 waits.
+    let mut broker = PaperBroker::new(&mut paper, LIMITS, Currency::USD);
+    let now_ns = WallClock::new().now_ns();
+    let event = tick(&share("VOD.L", "GBp"), dec!(1.267));
+    assert_eq!(broker.on_market(&event, now_ns).unwrap(), []);
+    assert!(broker.last_prices().is_empty(), "nor does it value them");
+    assert_eq!(paper.positions().unwrap(), held);
+    assert_eq!(paper.open_orders().unwrap().len(), 1);
+}
+
+#[test]
+fn a_share_that_is_no_longer_held_is_sized_in_what_it_is_quoted_in_now() {
+    let mut paper = account();
+    let (pounds, dollars) = (share("CSPX.L", "GBP"), share("CSPX.L", "USD"));
+    let none = BTreeMap::new();
+    let typed: InstrumentId = "CSPX.L".parse().unwrap();
+    let clock = WallClock::new();
+    let currency_of = |paper: &PaperBackplane, prices: &BTreeMap<_, _>| {
+        StrategyContext::new(&clock, paper.ledger(), prices).currency_of(&typed)
+    };
+    let market = OrderType::Market;
+    let buy = ("a", Side::Buy, 10);
+    filled(send(&mut paper, buy, &pounds, market, dec!(600), &none));
+    let prices = BTreeMap::from([(dollars.clone(), px(dec!(790)))]);
+    assert_eq!(currency_of(&paper, &prices), Currency::GBP, "still held");
+    let sell = ("b", Side::Sell, 10);
+    filled(send(&mut paper, sell, &pounds, market, dec!(600), &none));
+    paper.accept_unit(&dollars).unwrap();
+    assert_eq!(currency_of(&paper, &prices), Currency::USD);
+    // Without a price that names one, what it was booked in is the best guess.
+    let more = Money::new(dec!(1), Currency::USD);
+    paper.deposit(more).unwrap();
+    assert_eq!(currency_of(&paper, &none), Currency::GBP);
+}
+
+#[test]
+fn the_newest_price_says_what_a_share_is_quoted_in() {
+    let terms = OrderTerms::PerInstrument {
+        fallback: Currency::USD,
+    };
+    let ledger = PortfolioLedger::new();
+    let mut sim = SimBroker::new(ledger, LIMITS, terms, FillTiming::NextOpen, false).unwrap();
+    let clock = WallClock::new();
+    for (code, currency) in [("GBP", Currency::GBP), ("USD", Currency::USD)] {
+        let event = tick(&share("CSPX.L", code), dec!(700));
+        sim.on_market(&event, clock.now_ns());
+        let ctx = StrategyContext::new(&clock, Broker::ledger(&sim), sim.last_prices());
+        assert_eq!(ctx.currency_of(&"CSPX.L".parse().unwrap()), currency);
+    }
+}
+
+/// `currency = "GBX"` was once taken for a currency of its own.
+#[test]
+fn an_account_with_cash_in_pence_from_before_still_opens() {
+    let old = OldAccount::new("gbx");
+    let db = Connection::open(old.0.join("paper.db")).unwrap();
+    db.execute("INSERT INTO cash VALUES ('GBX:2', '100000')", [])
+        .unwrap();
+    drop(db);
+    assert_eq!(old.open().cash_balances().unwrap().len(), 3);
 }

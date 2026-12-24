@@ -294,7 +294,16 @@ fn encode_currency(ccy: Currency) -> String {
 }
 
 fn decode_currency(raw: &str) -> Result<Currency, EngineError> {
-    Currency::from_str(raw).map_err(EngineError::from)
+    // Not `Currency::from_str`: it refuses `GBX:2`, which an old account can hold cash in, and then
+    // the account would not open.
+    let stored = raw
+        .split_once(':')
+        .and_then(|(code, scale)| Some((code, scale.parse().ok()?)));
+    let currency = stored.map_or_else(
+        || Currency::from_str(raw),
+        |(code, scale)| Currency::try_new(code, scale),
+    );
+    currency.map_err(EngineError::from)
 }
 
 fn decode_decimal(raw: &str, name: &'static str) -> Result<Decimal, EngineError> {
@@ -1487,10 +1496,6 @@ impl PaperBackplane {
         now_ns: i64,
         show: impl FnOnce(&mut SimBroker, i64) -> Vec<ExecutionEvent>,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
-        // See `Self::currency_conflict`, which callers show to the user.
-        if self.currency_conflict(event.instrument())?.is_some() {
-            return Ok(Vec::new());
-        }
         let operation = Operation {
             limits,
             // Waiting orders carry their own terms.
@@ -1609,6 +1614,14 @@ impl PaperBackplane {
             }
         }
         operation.last_prices = usable;
+        // Nor do orders meet such a price. See `Self::currency_conflict`, which callers show to the user.
+        let mut unusable = false;
+        if let Some(event) = &operation.current
+            && paper_units::conflict(&tx, &ledger, event.instrument())?.is_some()
+        {
+            operation.current = None;
+            unusable = submitted.is_none();
+        }
         let seen_before = today.seen.clone();
         let before = load_waiting_from_conn(&tx, &ledger)?;
         let (fills_before, cash_before) = (ledger.fills.len(), ledger.cash.clone());
@@ -1643,7 +1656,9 @@ impl PaperBackplane {
             _ => false,
         };
         let began = (sim.today.clone(), sim.ledger.today.clone());
-        let acted = if duplicate {
+        let acted = if unusable {
+            Ok(Vec::new())
+        } else if duplicate {
             let client_order_id = submitted.map_or("", OrderIntent::client_order_id).into();
             Ok(vec![ExecutionEvent::Rejected {
                 client_order_id,
@@ -1936,6 +1951,23 @@ impl PaperBackplane {
         // Cash and fills have to come from one snapshot, or a trade in between shows in only one.
         let tx = self.conn.transaction()?;
         let loaded = load_ledger_from_conn(&tx, day, true, now_ns, &[])?;
+        tx.commit()?;
+        self.take(loaded);
+        Ok(())
+    }
+
+    /// Do `work` on the account as it is now, in one write transaction, so that no other program trades
+    /// meanwhile. Nothing is saved when it fails.
+    pub(crate) fn with_current(
+        &mut self,
+        work: impl FnOnce(&Connection, &PortfolioLedger) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        let now_ns = WallClock::new().now_ns();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let loaded = load_ledger_from_conn(&tx, utc_day_index(now_ns), true, now_ns, &[])?;
+        work(&tx, &loaded.ledger)?;
         tx.commit()?;
         self.take(loaded);
         Ok(())

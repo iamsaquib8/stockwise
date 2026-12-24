@@ -382,6 +382,8 @@ impl SimBroker {
 
     fn note_price(&mut self, instrument: &InstrumentId, price: Option<Price>, date: PriceDate) {
         if let Some(price) = price {
+            // Under its newest name, which says what the feed quotes it in now.
+            self.last_prices.remove(instrument);
             self.last_prices.insert(instrument.clone(), price);
             self.today.see(&mut self.ledger, instrument, price, date);
         }

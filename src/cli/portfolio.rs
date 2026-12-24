@@ -35,7 +35,8 @@ pub(super) fn cost_looks_small(
     id: &InstrumentId,
     mark: Option<Price>,
 ) -> bool {
-    let typed = id.unit().zip(position.avg_unit_cost()).zip(mark);
+    let cost = position.checked_avg_unit_cost().ok().flatten();
+    let typed = id.unit().zip(cost).zip(mark);
     typed.is_some_and(|((unit, cost), mark)| unit.looks_small(cost, mark))
 }
 

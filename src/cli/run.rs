@@ -458,12 +458,25 @@ impl RunBroker {
         }
     }
 
-    /// Tell the user once when `instrument`, as a price names it, cannot be booked at that price.
-    fn check_currency(&mut self, instrument: &InstrumentId) -> Result<(), EngineError> {
-        if let Some(why) = self.paper.currency_conflict(instrument)?
-            && self.changed.insert(why.clone())
-        {
+    /// Whether a price of `instrument`, which it names, is in the unit the share is booked in. If not,
+    /// the user is told once.
+    fn check_currency(&mut self, instrument: &InstrumentId) -> Result<bool, EngineError> {
+        let Some(why) = self.paper.currency_conflict(instrument)? else {
+            return Ok(true);
+        };
+        if self.changed.insert(why.clone()) {
             self.risk_notes.push(format!("warning: {why}"));
+        }
+        Ok(false)
+    }
+
+    /// Take in the newest price of `instrument`. One in another unit than the share is booked in
+    /// counts as none: it would value the whole account wrong.
+    fn take_price(&mut self, instrument: InstrumentId, price: Price) -> Result<(), EngineError> {
+        if self.check_currency(&instrument)? {
+            set_price(&mut self.prices, instrument, price);
+        } else {
+            self.prices.remove(&instrument);
         }
         Ok(())
     }
@@ -488,7 +501,6 @@ impl RunBroker {
     /// Show a price to the waiting orders.
     fn price(&mut self, event: &MarketEvent, now_ns: i64) -> Result<(), EngineError> {
         let instrument = event.instrument().clone();
-        self.check_currency(&instrument)?;
         let events = match self.waiting_limits() {
             Some(limits) => {
                 waiting::on_price(&mut self.paper, event, limits, &self.prices, now_ns)?
@@ -502,7 +514,7 @@ impl RunBroker {
         };
         self.record(&instrument, events);
         if let Some(last) = last {
-            set_price(&mut self.prices, instrument, last);
+            self.take_price(instrument, last)?;
         }
         Ok(())
     }
@@ -514,7 +526,6 @@ impl RunBroker {
             set_price(&mut marks, bar.instrument.clone(), bar.open);
         }
         for bar in bars {
-            self.check_currency(&bar.instrument)?;
             let event = MarketEvent::Bar((*bar).clone());
             let now_ns = bar.close_ts_ns;
             let Some(limits) = self.waiting_limits() else {
@@ -529,18 +540,20 @@ impl RunBroker {
             let newer = quoted.filter(|q| q.ts_ns >= bar.open_ts_ns);
             let (id, price) =
                 newer.map_or((&bar.instrument, bar.open), |q| (&q.instrument, q.last));
-            set_price(&mut self.prices, id.clone(), price);
+            let id = id.clone();
+            self.take_price(id, price)?;
         }
         Ok(())
     }
 
     /// Take in the closes of bars that end together, so that what the strategy sees does not depend
     /// on their order.
-    fn show_closes(&mut self, bars: &[&Bar]) {
+    fn show_closes(&mut self, bars: &[&Bar]) -> Result<(), EngineError> {
         for bar in bars {
-            set_price(&mut self.prices, bar.instrument.clone(), bar.close);
+            self.take_price(bar.instrument.clone(), bar.close)?;
         }
         self.closed = bars.iter().map(|b| b.instrument.clone()).collect();
+        Ok(())
     }
 
     /// The stored id of the strategy's order `id`, which an earlier run may have placed.
@@ -592,6 +605,10 @@ impl RunBroker {
                 qty,
                 ..
             } => {
+                // Before anything is saved for the order, such as cash in the new currency.
+                if let Some(why) = self.paper.currency_conflict(instrument)? {
+                    bail!(why);
+                }
                 ensure_bookable(instrument, *side, *qty, &positions)?;
                 currency = instrument.booking_currency(*side, *qty, &positions, self.fallback);
                 if paper::only_reduces(&self.paper, instrument, *side, *qty)? {
@@ -1019,8 +1036,7 @@ impl Runner<'_> {
             match waiting::fetch_dated_quote(&*self.feed, &id, now_ns).await {
                 Ok((tick, date)) => {
                     dates.insert(id, date);
-                    self.broker.check_currency(&tick.instrument)?;
-                    set_price(&mut self.broker.prices, tick.instrument, tick.last);
+                    self.broker.take_price(tick.instrument, tick.last)?;
                 }
                 Err(e) => {
                     let held = self.broker.paper.ledger().position(&id);
@@ -1375,7 +1391,10 @@ impl Runner<'_> {
                     ended_ns = bar.close_ts_ns;
                     let bars = group.iter().map(|(_, _, b)| b);
                     let ended: Vec<_> = bars.filter(|b| b.close_ts_ns == ended_ns).collect();
-                    self.broker.show_closes(&ended);
+                    if let Err(e) = self.broker.show_closes(&ended) {
+                        self.note(format!("warning: the paper account is not available: {e}"));
+                        break 'all;
+                    }
                 }
                 let open_ns = bar.open_ts_ns;
                 if daily {
@@ -1395,6 +1414,12 @@ impl Runner<'_> {
     }
 
     fn on_bar(&mut self, bar: Bar, trade: bool) -> Result<(), EngineError> {
+        // A basket weighs its symbols against each other, so a close in another unit would make it trade
+        // the others. Without that close it waits for a day on which all of them have one.
+        if self.settings.basket && !self.broker.check_currency(&bar.instrument)? {
+            self.report_executions();
+            return Ok(());
+        }
         let kind = self.settings.kind;
         let head = format!(
             "{} {} close {}",

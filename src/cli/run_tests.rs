@@ -1123,7 +1123,7 @@ fn orders_due_at_one_open_do_not_know_the_closes_of_that_bar() {
         let bars = bars(day, prices);
         let together: Vec<_> = bars.iter().collect();
         broker.show_opens(&together).unwrap();
-        broker.show_closes(&together);
+        broker.show_closes(&together).unwrap();
         for bar in bars {
             let now_ns = bar.close_ts_ns;
             Broker::on_market(broker, &MarketEvent::Bar(bar), now_ns).unwrap();
@@ -1707,4 +1707,104 @@ async fn a_strategy_warning_is_shown_once() {
     let warned = said.iter().filter(|s| s.contains("gave no order"));
     assert_eq!(warned.count(), 1, "{said:#?}");
     assert!(db.fills().is_empty());
+}
+
+/// `CSPX.L`, quoted in `code`.
+fn fund(code: &str) -> InstrumentId {
+    inst("CSPX.L").with_unit(stockwise_types::QuoteUnit::from_feed(code).unwrap())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_basket_does_not_trade_on_a_close_in_another_unit() {
+    let days = us_days(20);
+    let mut calm = vec![(100, 100); 20];
+    let mut bars = priced("MSFT", &days, &calm, 0);
+    // From day 14 on the feed gives another currency, at a tenth of the number.
+    calm[14..].fill((10, 10));
+    for (n, mut bar) in priced("CSPX.L", &days, &calm, 0).into_iter().enumerate() {
+        bar.instrument = fund(if n < 14 { "USD" } else { "EUR" });
+        bars.push(bar);
+    }
+    let text = "name = \"basket\"\nkind = \"rebalance\"\ndrift = \"1%\"\n\
+                [weights]\n\"CSPX.L\" = \"15%\"\nMSFT = \"15%\"\n";
+    let spec: stockwise_engine::TomlStrategySpec = toml::from_str(text).unwrap();
+    let strategy = spec.with_symbols(&[inst("CSPX.L"), inst("MSFT")]);
+    let db = Db::new("basket-changed");
+    let mut session = Session1::daily(&bars);
+    session.basket = true;
+    let said = session
+        .run(
+            &db,
+            strategy.build().unwrap(),
+            after(&days, 9),
+            after(&days, 18),
+        )
+        .await;
+    let fills = db.fills();
+    assert_eq!(fills.len(), 2, "MSFT has not moved: {said:#?}");
+    assert!(fills.iter().all(|f| f.side == Side::Buy));
+    let told = said.iter().filter(|s| s.contains("now quotes it in EUR"));
+    assert_eq!(told.count(), 1, "{said:#?}");
+}
+
+#[test]
+fn a_price_in_another_unit_values_nothing_and_its_order_leaves_no_cash_behind() {
+    let db = Db::new("unusable");
+    let mut account = db.open();
+    let dollars = Money::new(dec!(100000), Currency::USD);
+    account.ensure_currency_cash(dollars).unwrap();
+    let mut broker = RunBroker::new(
+        account,
+        fixed(limits()),
+        Currency::USD,
+        "run-1".into(),
+        false,
+    );
+    broker.trading = true;
+    let mut now_ns = WallClock::new().now_ns();
+    let mut show = |broker: &mut RunBroker, code, price| {
+        now_ns += SECOND_NS;
+        let tick = Tick {
+            instrument: fund(code),
+            ts_ns: now_ns,
+            last: px(price),
+            size: Qty::new(dec!(1)),
+            bid: None,
+            ask: None,
+            session: SessionState::Regular,
+        };
+        broker.price(&MarketEvent::Tick(tick), now_ns).unwrap();
+        now_ns
+    };
+    let send = |broker: &mut RunBroker, code, id: &str, side, at| {
+        let mut intent = order(id, side, 10, None);
+        if let OrderIntent::Submit { instrument, .. } = &mut intent {
+            *instrument = fund(code);
+        }
+        let answer = Broker::submit(broker, &intent, at).unwrap();
+        format!("{answer:?}")
+    };
+    let at = show(&mut broker, "USD", dec!(100));
+    send(&mut broker, "USD", "in", Side::Buy, at);
+    let at = show(&mut broker, "USD", dec!(100));
+    assert_eq!(db.fills().len(), 1);
+
+    show(&mut broker, "EUR", dec!(10));
+    let equity = |broker: &RunBroker| {
+        let prices = Broker::last_prices(broker);
+        broker.paper.ledger().equity(Currency::USD, prices)
+    };
+    assert!(equity(&broker).is_err(), "{:?}", equity(&broker));
+    let refused = send(&mut broker, "EUR", "no", Side::Sell, at);
+    assert!(refused.contains("now quotes it in EUR"), "{refused}");
+
+    let at = show(&mut broker, "USD", dec!(100));
+    send(&mut broker, "USD", "out", Side::Sell, at);
+    show(&mut broker, "USD", dec!(100));
+    assert!(broker.paper.positions().unwrap().is_empty());
+    let at = show(&mut broker, "EUR", dec!(90));
+    let refused = send(&mut broker, "EUR", "again", Side::Buy, at);
+    assert!(refused.contains("now quotes it in EUR"), "{refused}");
+    let cash = db.open().cash_balances().unwrap();
+    assert_eq!(cash.len(), 1, "{cash:?}");
 }
