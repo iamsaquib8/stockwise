@@ -10,6 +10,8 @@ mod exchange_time;
 pub mod history;
 mod kite_order;
 mod last_test;
+mod listed;
+mod openalgo;
 mod orders;
 mod output;
 mod paper;
@@ -34,7 +36,7 @@ use rust_decimal::Decimal;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use stockwise_engine::{CostEstimate, FillTiming};
+use stockwise_engine::{CostEstimate, FillModel, FillTiming};
 use stockwise_mcp::{ConnectReport, clients, register_client};
 use stockwise_tui::parse_size;
 use stockwise_venues::{Login, LoginState, OsKeyring, SecretBackend, is_real, session};
@@ -51,7 +53,7 @@ pub struct VenueDescriptor {
 }
 
 /// Planned open retail venues reported by `stockwise venue ls`.
-/// Includes 9 authenticated exchange/broker venues plus `keyless_quotes`.
+/// Includes 10 authenticated exchange/broker venues plus `keyless_quotes`.
 pub const PLANNED_VENUES: &[VenueDescriptor] = &[
     VenueDescriptor {
         id: "binance",
@@ -100,6 +102,11 @@ pub const PLANNED_VENUES: &[VenueDescriptor] = &[
     },
     VenueDescriptor {
         id: "fyers",
+        market: "in",
+        auth_required: true,
+    },
+    VenueDescriptor {
+        id: "openalgo",
         market: "in",
         auth_required: true,
     },
@@ -266,9 +273,10 @@ pub enum Command {
         /// "NVDA -5%" or "^NSEI crosses 26000". Repeatable.
         #[arg(long = "alert", value_name = "CONDITION", requires = "stream")]
         alerts: Vec<String>,
-        /// Also send `--alert` conditions to the desktop or the webhook.
-        #[arg(long, value_name = "desktop|webhook", requires = "alerts",
-              value_parser = ["desktop", "webhook"], value_delimiter = ',')]
+        /// Also send `--alert` conditions to these targets: desktop, webhook, slack, discord,
+        /// telegram or pagerduty.
+        #[arg(long, value_name = "TARGET", requires = "alerts",
+              value_parser = alerts::Target::NAMES, value_delimiter = ',')]
         notify: Vec<String>,
         /// Show what your `[[lots]]` are worth and what they did today.
         #[arg(long, conflicts_with_all = ["symbols", "stream"])]
@@ -331,6 +339,12 @@ pub enum Command {
         /// Price at which orders fill: the next bar's open (default), or the close of the bar that gave the signal.
         #[arg(long, value_enum)]
         fill: Option<FillPrice>,
+        /// What slippage does as orders grow: `square-root` (default) costs more, `fixed` never does and fills every order whole.
+        #[arg(long, value_name = "MODEL", value_parser = ["square-root", "fixed"])]
+        slippage: Option<String>,
+        /// Largest share of a bar's volume that orders may fill. Default: `10%`.
+        #[arg(long, value_name = "PERCENT")]
+        max_volume: Option<String>,
         /// Pay dividends in cash on their ex-dates to the shares held, before tax. Off gives the price return alone.
         #[arg(long, value_enum, default_value = "on")]
         dividends: Switch,
@@ -394,6 +408,13 @@ pub enum Command {
         /// Order action.
         #[command(subcommand)]
         action: OrderCommand,
+    },
+    /// Set up and test where alerts are sent.
+    #[command(after_help = "Example: stockwise alert test slack")]
+    Alert {
+        /// Alert operation.
+        #[command(subcommand)]
+        action: alerts::commands::AlertCommand,
     },
     /// Manage broker and exchange connections.
     #[command(after_help = "Example: stockwise venue ls")]
@@ -536,6 +557,14 @@ pub enum OrderCommand {
     /// Show your paper cash and holdings.
     #[command(after_help = "Example: stockwise order positions")]
     Positions,
+    /// Accept that a share you traded before is quoted in another currency now.
+    #[command(after_help = "Example: stockwise order currency VOD.L GBp")]
+    Currency {
+        /// Symbol of the share.
+        symbol: String,
+        /// What the price feed quotes it in now, as the refused order said, such as `GBp` for pence.
+        code: String,
+    },
     /// Check an order from Zerodha's Kite CLI before you send it. Sends nothing.
     ///
     /// Pipe the order in without `--confirm`: `kite --json orders place ... | stockwise order check`.
@@ -721,7 +750,14 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
         _ => {}
     }
 
-    let cfg = load_config(cli.config.as_deref())?;
+    let (cfg, used) = load_config_from(cli.config.as_deref())?;
+    // Orders and limits go only where the user said themselves.
+    let used = used.and_then(|path| std::path::absolute(path).ok());
+    let own_webhook = cfg.account_webhook(used.as_deref());
+    if let Some(Command::Alert { action }) = &cli.command {
+        return alerts::commands::run(action, own_webhook).await;
+    }
+    let _notifications = alerts::listen(&cfg.notify, own_webhook);
 
     match &cli.command {
         None | Some(Command::Tui { .. }) => {
@@ -793,6 +829,8 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             cpcv,
             monte_carlo,
             fill,
+            slippage,
+            max_volume,
             dividends,
             size,
             symbols,
@@ -807,6 +845,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 Some(list) => parse_symbol_list(list)?,
                 None => resolve_symbols(&cfg, cli.watch.as_deref())?,
             };
+            let fill_timing = fill.map_or_else(FillTiming::default, FillTiming::from);
             runtime::run_backtest(
                 &cfg,
                 &report::BacktestArgs {
@@ -814,7 +853,12 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                     walkforward: *walkforward,
                     cpcv: *cpcv,
                     monte_carlo: *monte_carlo,
-                    fill_timing: fill.map_or_else(FillTiming::default, FillTiming::from),
+                    fill_timing,
+                    fill_model: FillModel::from_options(
+                        slippage.as_deref(),
+                        max_volume.as_deref(),
+                        fill_timing,
+                    )?,
                     dividends: *dividends == Switch::On,
                     size: size.clone(),
                     query: history::BarQuery {
@@ -907,6 +951,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 paper::status(&cfg, order_id.as_deref(), format).await
             }
             OrderCommand::Positions => paper::positions(&cfg, format).await,
+            OrderCommand::Currency { symbol, code } => {
+                listed::accept(cfg.currency, symbol, code, format).await
+            }
             OrderCommand::Check => kite_order::run(&cfg, format).await,
             OrderCommand::Confirm { id } => {
                 practice_order::run(&cfg, cli.config.as_deref(), id.as_deref(), format).await
@@ -918,11 +965,11 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             }
             VenueCommand::Login { venue } => {
                 ensure_known_venue(venue)?;
-                runtime::run_venue_login(venue, format)
+                runtime::run_venue_login(venue, cli.config.as_deref(), format)
             }
             VenueCommand::Test { venue } => {
                 ensure_known_venue(venue)?;
-                runtime::run_venue_test(venue, format).await
+                runtime::run_venue_test(venue, cli.config.as_deref(), format).await
             }
         },
         Some(Command::Dashboard { port, no_open }) => {
@@ -945,23 +992,35 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             runtime::run_mcp(&cfg, cli.config.as_deref(), &watch, &transport_norm, *port).await
         }
         Some(Command::Connect { .. }) => unreachable!("handled before loading config"),
+        Some(Command::Alert { .. }) => unreachable!("handled after loading config"),
     }
 }
 
 fn load_config(explicit_path: Option<&Path>) -> Result<WorkspaceConfig> {
+    Ok(load_config_from(explicit_path)?.0)
+}
+
+/// The settings, and the file they were read from, so that nobody has to look for it again.
+fn load_config_from(
+    explicit_path: Option<&Path>,
+) -> Result<(WorkspaceConfig, Option<std::path::PathBuf>)> {
     match explicit_path {
-        Some(path) => WorkspaceConfig::load_from_path(path)
-            .with_context(|| format!("failed to load config {}", path.display())),
+        Some(path) => {
+            let cfg = WorkspaceConfig::load_from_path(path)
+                .with_context(|| format!("failed to load config {}", path.display()))?;
+            Ok((cfg, Some(path.to_path_buf())))
+        }
         None => {
             for path in WorkspaceConfig::default_config_paths() {
                 match std::fs::symlink_metadata(&path) {
                     Ok(_) => {
-                        return WorkspaceConfig::load_from_path(&path).with_context(|| {
+                        let cfg = WorkspaceConfig::load_from_path(&path).with_context(|| {
                             format!(
                                 "failed to load config {} (legacy v0.8.2 configs are incompatible with v0.9.0; back up/move it or pass `--config <file>`)",
                                 path.display()
                             )
-                        });
+                        })?;
+                        return Ok((cfg, Some(path)));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(e) => {
@@ -972,7 +1031,7 @@ fn load_config(explicit_path: Option<&Path>) -> Result<WorkspaceConfig> {
                 }
             }
             let _ = WorkspaceConfig::load_default_with_path;
-            Ok(WorkspaceConfig::default())
+            Ok((WorkspaceConfig::default(), None))
         }
     }
 }
@@ -1373,6 +1432,7 @@ mod tests {
                 "upstox",
                 "dhan",
                 "fyers",
+                "openalgo",
             ]
         );
         let binance = statuses.iter().find(|v| v.id == "binance").unwrap();

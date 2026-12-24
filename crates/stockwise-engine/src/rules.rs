@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::ops::Range;
 use stockwise_bus::EventEnvelope;
-use stockwise_types::{InstrumentId, MarketEvent, OrderIntent, Qty, Side};
+use stockwise_types::{Bar, InstrumentId, MarketEvent, OrderIntent, Qty, Side};
 
 /// Longest condition, in characters.
 const MAX_CONDITION_CHARS: usize = 200;
@@ -878,6 +878,48 @@ impl RuleState {
     }
 }
 
+/// One condition of the rule language, such as `rsi(14) crosses above 70`, judged on the finished
+/// bars of one instrument. Alerts use it.
+#[derive(Debug, Clone)]
+pub struct Watched {
+    rules: Rules,
+}
+
+impl Watched {
+    pub fn new(text: &str) -> Result<Self, EngineError> {
+        let (condition, found) =
+            parse_condition(text).map_err(|e| invalid_text("condition", text, &e))?;
+        let mut rules = Rules::default();
+        rules.add(condition, found.into_iter().map(|(_, i)| i));
+        Ok(Self { rules })
+    }
+
+    /// Bars needed before it can hold.
+    #[must_use]
+    pub fn warmup(&self) -> usize {
+        let longest = self.rules.indicators.iter().map(Indicator::warmup).max();
+        // A cross also needs the bar before.
+        let cross = matches!(
+            self.rules.conditions[0].compare,
+            Compare::CrossAbove | Compare::CrossBelow
+        );
+        longest.unwrap_or(1) + usize::from(cross)
+    }
+
+    /// Whether it holds at each of `bars`, oldest first. `None` where too few bars came before to
+    /// know.
+    #[must_use]
+    pub fn at_each(&self, bars: &[Bar]) -> Vec<Option<bool>> {
+        let mut state = RuleState::new(&self.rules);
+        let judge = |(n, bar): (usize, &Bar)| {
+            let sample = Sample::of(&MarketEvent::Bar(bar.clone()))?;
+            let holds = state.update(&self.rules, &sample).contains(&true);
+            (n + 1 >= self.warmup()).then_some(holds)
+        };
+        bars.iter().enumerate().map(judge).collect()
+    }
+}
+
 /// `hold_if` and `rank_by` of a basket, judged for each symbol on its own bars.
 pub(crate) struct Screen {
     rules: Rules,
@@ -1006,7 +1048,7 @@ mod tests {
     use crate::toml_strategy::{TomlStrategySpec, load_toml_strategy, resolve_strategy_spec};
     use crate::validation::run_cpcv;
     use rust_decimal_macros::dec;
-    use stockwise_types::{Bar, Currency, Money, Price, RiskLimits};
+    use stockwise_types::{Currency, Money, Price, RiskLimits};
 
     const DAY: i64 = 86_400_000_000_000;
 
@@ -1023,6 +1065,7 @@ mod tests {
             allow_short: false,
             // Fills on the bar that gave the signal, so fill times are signal times.
             fill_timing: FillTiming::SameClose,
+            fill_model: crate::FillModel::Fixed,
             dividends: Default::default(),
         }
     }

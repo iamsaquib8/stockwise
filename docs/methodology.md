@@ -33,6 +33,47 @@ says so. Only `order check` uses these rates; backtests and paper orders keep th
 
 `order --dry-run` prints each charge. Real charges depend on your broker and can change.
 
+## Large orders in a backtest
+
+A large order moves the price against itself, and it cannot get more than the market trades. A backtest
+counts both, unless you choose `--slippage fixed`.
+
+**Price.** A market or stop order pays the slippage in the table above and, on top of it:
+
+```text
+usual move of a bar x square root of (order size / usual volume of a bar)
+```
+
+- An order for 1% of the usual volume pays a tenth of the usual move. Four times the size pays twice as
+  much per share.
+- Example: a share trades 1,000,000 a day and moves 2% a day. Buying 10,000 costs 0.2% more, and buying
+  100 costs 0.02% more.
+- This is the square-root law of market impact. It was measured on real trades by Tóth and others:
+  [Anomalous price impact and the critical nature of liquidity in financial
+  markets](https://arxiv.org/abs/1105.1694), Physical Review X 1, 021006 (2011). The law has a
+  constant in front; setting it to 1 is our assumption, not a figure from the paper.
+- The usual volume is the average, and the usual move the root mean square of the change from close to
+  close, of the last 20 bars with trading. At the start of the data there can be fewer. Daily and minute
+  bars use the same formula.
+- The size never costs more than half of the price. A limit order pays its limit or better, as before.
+
+**Quantity.** All orders on a bar together get at most 10% of its volume, in whole shares.
+`--max-volume 5%` changes the share. [What happens to the rest](backtesting.md#large-orders) depends on
+the order.
+
+**Nothing from the future.** The price uses only bars that ended before the fill, never the volume, high,
+low or close of the bar that fills the order. The quantity does use that bar's volume: nobody can trade
+more than the market did, whatever they knew. The strategy hears of its fill only when that bar is over.
+
+**No volume.** What a volume of zero means depends on the bars:
+
+- Earlier bars had volume and the price stood still: nothing traded. No order fills, and it waits for the
+  next bar.
+- Earlier bars had volume and the price moved: the volume is missing, which happens with indices. The usual
+  volume takes its place, and the report counts these fills.
+- No bar so far had any, as for currencies: the volume is not known. Orders fill whole at the fixed
+  slippage, and the report names the symbols.
+
 ## Today's loss
 
 `max_daily_loss` is compared with the account's value now less its value when the UTC day began, in
@@ -93,7 +134,8 @@ as on any other day:
 - **Timing**: the same probability for what is left after taking away holding. A strategy that moved
   with the shares as if 30% of the account was invested is compared with 30% held all the time. On random
   prices about 4 in 100 reach 0.95, with or without that rise. It counts one try; trying many settings still finds lucky ones.
-  There is no score when nothing traded after the first buy: buying once and holding is no timing.
+  There is no score when nothing traded after the first buy: buying once and holding is no timing,
+  also when the [volume](#large-orders-in-a-backtest) spreads that buy over several days.
 - **PBO**: from `--cpcv`. The history is cut into 8 groups, giving 70 train and test splits, with
   purge and embargo gaps. PBO is the share of splits where the best in-sample settings ranked at or
   below the median out of sample. On random prices it is below 50% almost half of the time.

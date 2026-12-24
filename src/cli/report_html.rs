@@ -343,20 +343,24 @@ fn trades_table(output: &BacktestOutput, run: &Run) -> Result<String> {
     if r.fills.len() > MAX_ROWS {
         let _ = write!(
             out,
-            "<p class=\"soft\">The first {MAX_ROWS} of {} orders. `--json` lists them all.</p>",
+            "<p class=\"soft\">The first {MAX_ROWS} of {} fills. `--json` lists them all.</p>",
             r.fills.len()
         );
     }
     Ok(out)
 }
 
-fn refused_section(output: &BacktestOutput) -> String {
+fn refused_section(output: &BacktestOutput, run: &Run) -> String {
     let r = &output.result;
     let a = &output.assessment;
-    if r.rejected_orders == 0 && r.open_orders.is_empty() {
+    let volume = report::volume_notes(output, run);
+    if r.rejected_orders == 0 && r.open_orders.is_empty() && volume.is_empty() {
         return String::new();
     }
-    let mut out = String::from("<section><h2>Refused and waiting orders</h2>");
+    let mut out = String::from("<section><h2>Refused, cut and waiting orders</h2>");
+    for note in volume {
+        let _ = write!(out, "<p>{}</p>", esc(&note));
+    }
     if r.rejected_orders > 0 {
         let _ = write!(
             out,
@@ -381,7 +385,7 @@ fn refused_section(output: &BacktestOutput) -> String {
     if !r.open_orders.is_empty() {
         let _ = write!(
             out,
-            "<p>{} still waited for a price when the data ended.</p>",
+            "<p>{} not finished when the data ended.</p>",
             r.open_orders.len()
         );
     }
@@ -458,10 +462,7 @@ fn source(run: &Run) -> &'static str {
 
 fn costs_text(run: &Run) -> String {
     let c = &run.config.cost_model;
-    let mut parts = vec![format!(
-        "slippage {}%",
-        c.slippage_bps / Decimal::ONE_HUNDRED
-    )];
+    let mut parts = Vec::new();
     match (c.brokerage.flat, c.brokerage.pct) {
         (Some(flat), Some(pct)) => {
             parts.push(format!("brokerage {pct}%, at most {flat} an order"));
@@ -534,6 +535,7 @@ fn settings_section(output: &BacktestOutput, run: &Run) -> String {
             ),
         ),
         ("Costs", costs_text(run)),
+        ("Slippage", report::slippage_text(output, run)),
         ("Fills", fill_text(run.config.fill_timing).into()),
         (
             "Dividends",
@@ -695,6 +697,8 @@ pub(super) fn render(output: &BacktestOutput, run: &Run) -> Result<String> {
         );
     }
     out.push_str("</table></div>");
+    let slippage = report::slippage_text(output, run);
+    let _ = write!(out, "<p>Slippage: {}.</p>", esc(&slippage));
     if let Some(dividends) = &a.dividends {
         let _ = write!(out, "<p>Dividends: {}</p>", esc(&dividends.note));
     }
@@ -751,7 +755,7 @@ pub(super) fn render(output: &BacktestOutput, run: &Run) -> Result<String> {
         out,
         "<section><h2>Trades</h2>{}</section>\n{}\n{}\n{}\n{}\n",
         trades_table(output, run)?,
-        refused_section(output),
+        refused_section(output, run),
         checks_section(output),
         limits_section(output, run),
         settings_section(output, run)

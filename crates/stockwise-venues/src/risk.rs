@@ -3,6 +3,7 @@
 
 use rust_decimal::Decimal;
 use std::sync::Arc;
+use stockwise_bus::{Kind, Notice, notice};
 use stockwise_engine::{EngineError, PaperBackplane};
 use stockwise_types::{InstrumentId, Qty, RiskLimits, Side};
 
@@ -69,6 +70,11 @@ impl LiveRisk {
                 ));
             }
             self.known = *limits;
+            if limits.kill_switch_armed && !was_halted {
+                let message = "kill switch turned on in the settings file: paper orders that add \
+                               risk are refused";
+                notice::send(Notice::new(Kind::KillSwitch, "settings", message));
+            }
         }
         match (&self.now, &now) {
             (Ok(_), Err(why)) => notes.push(format!("warning: {}", unknown(why))),

@@ -4,7 +4,8 @@
 //! same fill model as a backtest.
 
 use crate::cli::config::WorkspaceConfig;
-use crate::cli::exchange_time::{next_local_day, time_zone};
+use crate::cli::error::{bail_invalid, bail_rejected};
+use crate::cli::exchange_time::{hours_known, next_local_day, time_zone};
 use crate::cli::runtime::{default_backtest_symbols_or_fallback, parse_ids};
 use crate::cli::{OutputFormat, history, orders, paper};
 use anyhow::{Context, Result, bail};
@@ -28,7 +29,7 @@ use stockwise_vault::{SegmentKind, Vault, series_key};
 use stockwise_venues::risk::{ForWaiting, LiveRisk};
 use stockwise_venues::{
     History, KeylessRouter, LiveConfig, LiveFeed, MarketFeed, VenueError, ensure_bookable,
-    ensure_supported, history::days_between, history::unofficial_text, waiting,
+    ensure_supported, history::days_between, history::unofficial_text, waiting, with_currency,
 };
 use tokio::sync::mpsc::Receiver;
 
@@ -60,7 +61,20 @@ pub(super) async fn paper(
     format: OutputFormat,
 ) -> Result<()> {
     let ids = parse_ids(&default_backtest_symbols_or_fallback(symbols))?;
-    let ids = InstrumentId::one_per_listing(ids);
+    let feed = Arc::new(KeylessRouter::new()?);
+    let mut listed = Vec::new();
+    for id in InstrumentId::one_per_listing(ids) {
+        if !hours_known(&id) {
+            bail_invalid!(
+                "`run` does not know the trading days and hours of {id}'s exchange, so it cannot tell when a bar is finished; `order` and `backtest` work with it"
+            );
+        }
+        ensure_supported(&id)?;
+        listed.push(with_currency(&*feed, &id).await.with_context(|| {
+            format!("the currency of {id} is not known, so it cannot be traded")
+        })?);
+    }
+    let ids = listed;
     let kind = history::bar_kind(resolution)?;
     let one = Qty::new(DEFAULT_ORDER_QTY);
     let mut spec = resolve_strategy_spec(strategy_spec, one)
@@ -80,14 +94,21 @@ pub(super) async fn paper(
     for id in &ids {
         ensure_bookable(id, Side::Buy, one, &[])?;
     }
+    let currencies: BTreeSet<_> = ids
+        .iter()
+        .filter_map(|id| id.quote_currency().ok())
+        .collect();
+    if basket && currencies.len() > 1 {
+        bail_invalid!("all symbols of a basket must trade in the same currency");
+    }
     let clock = WallClock::new();
     let started_ns = clock.now_ns();
-    let feed = Arc::new(KeylessRouter::new()?);
     let vault = Vault::open(&Vault::default_dir())?;
     let mut history = Vec::new();
     for id in &ids {
         let (mut bars, unofficial) =
             history::load_from(None, &*feed, &vault, id, kind, None, None, 0).await?;
+        ensure_same_currency(id, &bars)?;
         if let Some(bar) = drop_unsettled(&mut bars, unofficial, clock.now_ns()) {
             eprintln!("note: {}", unofficial_text(&bar));
         }
@@ -107,6 +128,11 @@ pub(super) async fn paper(
         basket,
     };
     let account = paper::open_account(cfg.currency)?;
+    for id in &settings.symbols {
+        if let Some(why) = account.currency_conflict(id)? {
+            bail_rejected!("{why}");
+        }
+    }
     let mut csv_header = true;
     let mut show = |message: Report<'_>| match message {
         Report::Note(text) => eprintln!("{text}"),
@@ -151,6 +177,22 @@ pub(super) async fn paper(
         &mut report,
     )
     .await
+}
+
+/// Refuse saved prices in another currency than the feed quotes `id` in now: the strategy would see a
+/// jump that never was.
+fn ensure_same_currency(id: &InstrumentId, bars: &[Bar]) -> Result<()> {
+    let saved = bars.first().and_then(|b| b.instrument.unit());
+    if let (Some(saved), Some(now)) = (saved, id.unit())
+        && saved.currency() != now.currency()
+    {
+        bail_rejected!(
+            "the saved prices of {id} are in {saved}, and the price feed now quotes it in {now}, so `run` cannot use them. If the change is right, `stockwise order currency {} {}` sets them aside",
+            id.to_string().trim_start_matches("AUTO:"),
+            now.code()
+        );
+    }
+    Ok(())
 }
 
 /// What the loop tells its user.
@@ -286,6 +328,8 @@ struct RunBroker {
     risk_notes: Vec<String>,
     /// Waiting orders missed a price because the limits were not known.
     held: bool,
+    /// What the user knows of prices in another unit than their share was booked in.
+    changed: BTreeSet<String>,
     fallback: Currency,
     /// Put before each of the strategy's order ids.
     prefix: String,
@@ -359,6 +403,7 @@ impl RunBroker {
             risk,
             risk_notes: Vec::new(),
             held: false,
+            changed: BTreeSet::new(),
             fallback,
             prefix,
             prices: BTreeMap::new(),
@@ -391,6 +436,16 @@ impl RunBroker {
         }
     }
 
+    /// Tell the user once when `instrument`, as a price names it, cannot be booked at that price.
+    fn check_currency(&mut self, instrument: &InstrumentId) -> Result<(), EngineError> {
+        if let Some(why) = self.paper.currency_conflict(instrument)?
+            && self.changed.insert(why.clone())
+        {
+            self.risk_notes.push(format!("warning: {why}"));
+        }
+        Ok(())
+    }
+
     /// Read the limits again.
     fn read_limits(&mut self) {
         self.risk_notes.extend(self.risk.refresh());
@@ -411,6 +466,7 @@ impl RunBroker {
     /// Show a price to the waiting orders.
     fn price(&mut self, event: &MarketEvent, now_ns: i64) -> Result<(), EngineError> {
         let instrument = event.instrument().clone();
+        self.check_currency(&instrument)?;
         let events = match self.waiting_limits() {
             Some(limits) => {
                 waiting::on_price(&mut self.paper, event, limits, &self.prices, now_ns)?
@@ -424,7 +480,7 @@ impl RunBroker {
         };
         self.record(&instrument, events);
         if let Some(last) = last {
-            self.prices.insert(instrument, last);
+            set_price(&mut self.prices, instrument, last);
         }
         Ok(())
     }
@@ -432,8 +488,11 @@ impl RunBroker {
     /// Fill waiting orders from bars that run side by side, before the close of any counts.
     fn show_opens(&mut self, bars: &[&Bar]) -> Result<(), EngineError> {
         let mut marks = self.prices.clone();
-        marks.extend(bars.iter().map(|b| (b.instrument.clone(), b.open)));
         for bar in bars {
+            set_price(&mut marks, bar.instrument.clone(), bar.open);
+        }
+        for bar in bars {
+            self.check_currency(&bar.instrument)?;
             let event = MarketEvent::Bar((*bar).clone());
             let now_ns = bar.close_ts_ns;
             let Some(limits) = self.waiting_limits() else {
@@ -446,8 +505,9 @@ impl RunBroker {
         for bar in bars {
             let quoted = self.quotes.get(&bar.instrument);
             let newer = quoted.filter(|q| q.ts_ns >= bar.open_ts_ns);
-            let price = newer.map_or(bar.open, |q| q.last);
-            self.prices.insert(bar.instrument.clone(), price);
+            let (id, price) =
+                newer.map_or((&bar.instrument, bar.open), |q| (&q.instrument, q.last));
+            set_price(&mut self.prices, id.clone(), price);
         }
         Ok(())
     }
@@ -455,8 +515,9 @@ impl RunBroker {
     /// Take in the closes of bars that end together, so that what the strategy sees does not depend
     /// on their order.
     fn show_closes(&mut self, bars: &[&Bar]) {
-        let closes = bars.iter().map(|b| (b.instrument.clone(), b.close));
-        self.prices.extend(closes);
+        for bar in bars {
+            set_price(&mut self.prices, bar.instrument.clone(), bar.close);
+        }
         self.closed = bars.iter().map(|b| b.instrument.clone()).collect();
     }
 
@@ -494,7 +555,9 @@ impl RunBroker {
     }
 
     fn place(&mut self, intent: &OrderIntent, decided_ns: i64) -> Result<ExecutionEvent> {
-        let instrument = intent.instrument();
+        // A strategy may name a share as its file does. The name of its price says what it is quoted in.
+        let priced = self.prices.get_key_value(intent.instrument());
+        let instrument = &priced.map_or_else(|| intent.instrument().clone(), |(id, _)| id.clone());
         self.read_limits();
         let unknown = self.risk.unknown();
         let positions = self.paper.positions()?;
@@ -517,7 +580,11 @@ impl RunBroker {
                     self.paper
                         .ensure_currency_cash(Money::new(paper::DEFAULT_PAPER_CASH, currency))?;
                 }
-                renamed(intent, format!("{}-{client_order_id}", self.prefix))
+                let mut intent = renamed(intent, format!("{}-{client_order_id}", self.prefix));
+                if let OrderIntent::Submit { instrument: id, .. } = &mut intent {
+                    *id = instrument.clone();
+                }
+                intent
             }
             OrderIntent::Cancel {
                 client_order_id, ..
@@ -599,6 +666,12 @@ impl Broker for RunBroker {
     fn last_prices(&self) -> &BTreeMap<InstrumentId, Price> {
         &self.prices
     }
+}
+
+/// Set a price under the name it came with, which says what the feed quotes the share in now.
+fn set_price(prices: &mut BTreeMap<InstrumentId, Price>, id: InstrumentId, price: Price) {
+    prices.remove(&id);
+    prices.insert(id, price);
 }
 
 /// Answer to an order that is not sent, so the strategy does not wait for it.
@@ -923,8 +996,9 @@ impl Runner<'_> {
             // Without a price the engine refuses orders that add risk in that currency.
             match waiting::fetch_dated_quote(&*self.feed, &id, now_ns).await {
                 Ok((tick, date)) => {
-                    dates.insert(id.clone(), date);
-                    self.broker.prices.insert(id, tick.last);
+                    dates.insert(id, date);
+                    self.broker.check_currency(&tick.instrument)?;
+                    set_price(&mut self.broker.prices, tick.instrument, tick.last);
                 }
                 Err(e) => {
                     let held = self.broker.paper.ledger().position(&id);

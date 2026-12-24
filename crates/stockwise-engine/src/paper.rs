@@ -1,9 +1,10 @@
 //! SQLite WAL-backed `PaperBackplane` persisting cash balances, orders, and fills.
 
 use crate::costs::CostModel;
-use crate::error::EngineError;
+use crate::error::{EngineError, RiskRejectReason};
 use crate::fill::{Match, match_price, price_quote};
 use crate::ledger::PortfolioLedger;
+use crate::paper_units;
 use crate::session::Broker;
 use crate::sim::{FillTiming, OpenOrder, OrderTerms, SimBroker, WaitingOrder};
 use crate::today::{
@@ -16,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
-use stockwise_bus::{Clock, WallClock};
+use stockwise_bus::{Clock, Kind, Notice, WallClock, notice};
 use stockwise_types::{
     Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
     Position, Price, Qty, RiskLimits, Side, private_fs,
@@ -59,7 +60,7 @@ CREATE TABLE IF NOT EXISTS fills (
 "#;
 
 /// Stored in the file as `PRAGMA user_version`. Files from before it was used have 0.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 /// `booked_ns` is the time a fill counts at for the daily loss limit. A fill from a bar is dated at
 /// the bar's open. Until version 3 it was booked at the close, which can be the next day.
@@ -275,6 +276,9 @@ fn prepare_schema(conn: &mut Connection) -> Result<(), EngineError> {
         if found < 5 {
             merge_names(&tx)?;
             tx.execute_batch("PRAGMA user_version = 5;")?;
+        }
+        if found < 6 {
+            tx.execute_batch(paper_units::MIGRATE_TO_V6_SQL)?;
         }
         tx.commit()?;
     } else if has_old_names(conn)? {
@@ -835,6 +839,122 @@ fn final_status(events: &[ExecutionEvent], client_order_id: &str) -> &'static st
     }
 }
 
+fn short_name(instrument: &str) -> &str {
+    instrument.strip_prefix("AUTO:").unwrap_or(instrument)
+}
+
+/// Tell the alert targets what became of the orders, once it is saved.
+fn announce_orders(
+    events: &[ExecutionEvent],
+    before: &[(WaitingOrder, bool)],
+    submitted: Option<&OrderIntent>,
+    waiting: &[WaitingOrder],
+) {
+    for (n, event) in events.iter().enumerate() {
+        let id = event.client_order_id();
+        let known = before
+            .iter()
+            .map(|(w, _)| &w.order)
+            .find(|o| o.client_order_id == id)
+            .map(|o| (o.side, o.qty, o.instrument.to_string()))
+            .or_else(|| match submitted {
+                Some(OrderIntent::Submit {
+                    client_order_id,
+                    instrument,
+                    side,
+                    qty,
+                    ..
+                }) if client_order_id == id => Some((*side, *qty, instrument.to_string())),
+                _ => None,
+            });
+        let (symbol, order) = match &known {
+            Some((side, qty, instrument)) => {
+                let side = format!("{side:?}").to_ascii_lowercase();
+                let symbol = short_name(instrument).to_string();
+                let order = format!("{side} {} {symbol}", qty.as_decimal().normalize());
+                (symbol, order)
+            }
+            None => (id.to_string(), format!("order {id}")),
+        };
+        let notice = match event {
+            ExecutionEvent::Accepted { .. } => continue,
+            ExecutionEvent::Filled(fill) => {
+                let later = events[n + 1..].iter().any(|e| {
+                    e.client_order_id() == id && !matches!(e, ExecutionEvent::Accepted { .. })
+                });
+                let partly = later || waiting.iter().any(|w| w.order.client_order_id == id);
+                let (kind, how) = if partly {
+                    (Kind::OrderPartlyFilled, "partly filled")
+                } else {
+                    (Kind::OrderFilled, "filled")
+                };
+                let done = match fill.side {
+                    Side::Buy => "bought",
+                    Side::Sell => "sold",
+                };
+                let symbol = short_name(&fill.instrument.to_string()).to_string();
+                let qty = fill.fill_qty.as_decimal().normalize();
+                let price = fill.fill_price.as_decimal().normalize();
+                let message = format!("paper order {how}: {done} {qty} {symbol} at {price}");
+                let mut notice = Notice::new(kind, symbol, message)
+                    .with("qty", qty.to_string())
+                    .with("price", price.to_string());
+                // A fill from a bar is dated at its open, well before the bar is known.
+                let since = u64::try_from(fill.ts_ns).unwrap_or_default();
+                notice.at = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(since);
+                notice
+            }
+            ExecutionEvent::Cancelled { .. } => Notice::new(
+                Kind::OrderCancelled,
+                symbol,
+                format!("paper order cancelled: {order}"),
+            ),
+            ExecutionEvent::Rejected { reason, .. } => {
+                // The cash that is left is nobody else's business.
+                let reason = match reason.split_once(" cash: ") {
+                    Some((what, _)) => format!("{what} cash"),
+                    None => reason.clone(),
+                };
+                if RiskRejectReason::is_limit(&reason) {
+                    let rule: Vec<_> = reason.split(' ').take(2).collect();
+                    let message = format!("paper order blocked by a risk limit: {order}: {reason}");
+                    Notice::new(Kind::OrderBlocked, symbol, message).with("rule", rule.join(" "))
+                } else {
+                    let message = format!("paper order refused: {order}: {reason}");
+                    Notice::new(Kind::OrderRefused, symbol, message)
+                }
+            }
+        };
+        notice::send(notice.with("account", "paper").with("order_id", id));
+    }
+}
+
+/// Tell the alert targets that today's loss is at the daily loss limit.
+fn announce_daily_loss(sim: &SimBroker, limit: Decimal, day: i64) {
+    let ledger = &sim.ledger;
+    for &currency in ledger.cash.keys() {
+        let priced = ledger
+            .positions
+            .values()
+            .filter(|p| p.currency == currency && !p.net_qty().is_zero())
+            .all(|p| sim.last_prices.contains_key(&p.instrument));
+        if !priced {
+            continue;
+        }
+        let price_of = |i: &InstrumentId| sim.last_prices.get(i).copied();
+        if let Ok((result, _)) = ledger.today_pnl(currency, price_of)
+            && result <= -limit
+        {
+            let message = format!(
+                "paper account: today's loss has reached the daily loss limit of {limit} {currency}: \
+                 orders that add risk are refused"
+            );
+            let notice = Notice::new(Kind::DailyLoss, currency.to_string(), message);
+            notice::send(notice.with("account", "paper").with("day", day.to_string()));
+        }
+    }
+}
+
 /// Persistent SQLite WAL paper-trading execution backplane.
 pub struct PaperBackplane {
     conn: Connection,
@@ -847,6 +967,8 @@ pub struct PaperBackplane {
     clock_in_doubt: bool,
     /// Set when the file is read without locks: where it is and its state before.
     plain_file: Option<(std::path::PathBuf, Option<FileState>)>,
+    /// Whether this is the account whose orders the alert targets hear about.
+    told: bool,
 }
 
 /// What changes when a database file is written: its change counter, size and time.
@@ -929,6 +1051,7 @@ impl PaperBackplane {
             starts: BTreeMap::new(),
             clock_in_doubt: false,
             plain_file: None,
+            told: notice::is_watched(path),
         };
         backplane.reload_ledger()?;
         Ok(backplane)
@@ -948,6 +1071,7 @@ impl PaperBackplane {
             starts: BTreeMap::new(),
             clock_in_doubt: false,
             plain_file: None,
+            told: false,
         })
     }
 
@@ -1003,6 +1127,7 @@ impl PaperBackplane {
             starts: BTreeMap::new(),
             clock_in_doubt: false,
             plain_file,
+            told: false,
         };
         look.reload_ledger()?;
         Ok(Some(look))
@@ -1047,6 +1172,10 @@ impl PaperBackplane {
         );
         self.take(loaded);
         Ok(())
+    }
+
+    pub(crate) const fn connection(&self) -> &Connection {
+        &self.conn
     }
 
     /// Read-only reference to the in-memory synchronized [`PortfolioLedger`].
@@ -1278,6 +1407,7 @@ impl PaperBackplane {
             }
             OrderIntent::Submit { .. } => {}
         }
+        paper_units::check_typed_prices(intent, reference_price)?;
         let mut last_prices = marks.clone();
         last_prices.insert(intent.instrument().clone(), reference_price);
         // A finished bar can have opened the day before it closed, and so can the next to arrive.
@@ -1357,6 +1487,10 @@ impl PaperBackplane {
         now_ns: i64,
         show: impl FnOnce(&mut SimBroker, i64) -> Vec<ExecutionEvent>,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
+        // See `Self::currency_conflict`, which callers show to the user.
+        if self.currency_conflict(event.instrument())?.is_some() {
+            return Ok(Vec::new());
+        }
         let operation = Operation {
             limits,
             // Waiting orders carry their own terms.
@@ -1431,7 +1565,7 @@ impl PaperBackplane {
     // hold enough fills for that to show.
     fn operate(
         &mut self,
-        operation: Operation<'_>,
+        mut operation: Operation<'_>,
         submitted: Option<&OrderIntent>,
         action: impl FnOnce(&mut SimBroker, i64) -> Result<Vec<ExecutionEvent>, EngineError>,
     ) -> Result<(Vec<ExecutionEvent>, SimBroker), EngineError> {
@@ -1457,6 +1591,24 @@ impl PaperBackplane {
             fill_seq,
             now_ns,
         } = loaded;
+        if let Some(OrderIntent::Submit { instrument, .. }) = submitted
+            && let Some(changed) = paper_units::conflict(&tx, &ledger, instrument)?
+        {
+            return Err(changed);
+        }
+        // A holding whose price is in another unit now counts as one without a price.
+        let (mut usable, mut changed) = (BTreeMap::new(), BTreeMap::new());
+        for (instrument, price) in std::mem::take(&mut operation.last_prices) {
+            match paper_units::conflict(&tx, &ledger, &instrument)? {
+                None => {
+                    usable.insert(instrument, price);
+                }
+                Some(why) => {
+                    changed.insert(instrument, why);
+                }
+            }
+        }
+        operation.last_prices = usable;
         let seen_before = today.seen.clone();
         let before = load_waiting_from_conn(&tx, &ledger)?;
         let (fills_before, cash_before) = (ledger.fills.len(), ledger.cash.clone());
@@ -1506,6 +1658,14 @@ impl PaperBackplane {
                 // The day has begun and its prices were seen, whatever became of the order.
                 save_trading_day(&tx, stored_day, &seen_before, &began.0, &began.1, doubt)?;
                 tx.commit()?;
+                if let EngineError::UnpricedHolding { instrument, .. } = &e
+                    && let Some(why) = changed.get(instrument)
+                {
+                    return Err(EngineError::CurrencyChanged(format!(
+                        "{instrument} is held without a usable price, so orders that add risk in its currency are \
+                         refused: {why}"
+                    )));
+                }
                 return Err(e);
             }
         };
@@ -1558,6 +1718,11 @@ impl PaperBackplane {
             };
             insert_order(&tx, &order, &format!("paper-{}", sim.venue_seq), status)?;
         }
+        if let Some(OrderIntent::Submit { instrument, .. }) = submitted
+            && !matches!(events[..], [ExecutionEvent::Rejected { .. }])
+        {
+            paper_units::save(&tx, instrument)?;
+        }
         for fill in &sim.ledger.fills[fills_before..] {
             let day = sim.today.day.unwrap_or(operation.day);
             insert_fill(&tx, fill, within_day(now_ns, day))?;
@@ -1580,6 +1745,20 @@ impl PaperBackplane {
             }
         }
         tx.commit()?;
+        if self.told {
+            // A day order that ran out leaves without an event of its own.
+            let ended = before.iter().map(|(w, _)| &w.order.client_order_id);
+            let ended = ended.filter(|id| {
+                !events.iter().any(|e| e.client_order_id() == *id)
+                    && !sim.waiting.iter().any(|w| w.order.client_order_id == **id)
+            });
+            let ended = ended.map(|id| ExecutionEvent::Cancelled {
+                client_order_id: id.clone(),
+            });
+            let told: Vec<_> = ended.chain(events.iter().cloned()).collect();
+            announce_orders(&told, &before, submitted, &sim.waiting);
+            announce_daily_loss(&sim, operation.limits.max_daily_loss, day);
+        }
         self.fill_seq = sim.venue_seq;
         self.clock_in_doubt = doubt != Doubt::None;
         self.ledger = std::mem::take(&mut sim.ledger);
@@ -1677,7 +1856,21 @@ impl PaperBackplane {
                     "UPDATE orders SET status = 'cancelled' WHERE client_order_id = ?1",
                     params![client_order_id],
                 )?;
+                let order: (String, String, String) = tx.query_row(
+                    "SELECT side, qty, instrument FROM orders WHERE client_order_id = ?1",
+                    params![client_order_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
                 tx.commit()?;
+                if self.told {
+                    let (side, qty, instrument) = order;
+                    let side = side.to_ascii_lowercase();
+                    let symbol = short_name(&instrument);
+                    let message = format!("paper order cancelled: {side} {qty} {symbol}");
+                    let notice = Notice::new(Kind::OrderCancelled, symbol, message);
+                    let notice = notice.with("account", "paper");
+                    notice::send(notice.with("order_id", client_order_id));
+                }
                 Ok(ExecutionEvent::Cancelled {
                     client_order_id: client_order_id.to_string(),
                 })
@@ -2678,5 +2871,59 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(ev, ExecutionEvent::Accepted { .. }));
+    }
+
+    #[test]
+    fn only_the_watched_account_tells_of_its_orders() {
+        crate::heard::start();
+        let dir = std::env::temp_dir().join(format!("stockwise-notices-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("paper.db");
+        let risk = RiskLimits {
+            max_order_notional: dec!(20000),
+            max_daily_loss: dec!(400),
+            ..test_risk()
+        };
+        let send = |paper: &mut PaperBackplane, id: &str, price, order_type| {
+            let order = submit(id, Side::Buy, order_type);
+            let price = Price::try_new(price).unwrap();
+            paper
+                .execute_order(&order, price, Currency::INR, &CostModel::none(), &risk)
+                .unwrap()
+        };
+        let kinds = || {
+            let told = crate::heard::take();
+            told.into_iter().map(|n| n.kind).collect::<Vec<_>>()
+        };
+        {
+            let mut unwatched = PaperBackplane::open(&path).unwrap();
+            unwatched
+                .deposit(Money::new(dec!(100000), Currency::INR))
+                .unwrap();
+            send(&mut unwatched, "quiet", dec!(100), OrderType::Market);
+        }
+        assert_eq!(kinds(), []);
+
+        stockwise_bus::notice::watch_account(&path);
+        let mut paper = PaperBackplane::open(&path).unwrap();
+        send(&mut paper, "a", dec!(100), OrderType::Market);
+        let told = crate::heard::take();
+        assert_eq!(told[0].kind, Kind::OrderFilled);
+        assert_eq!(told[0].field("account"), Some("paper"));
+        assert!(told[0].message.starts_with("paper order filled: bought 10"));
+        let resting = OrderType::Limit {
+            price: Price::try_new(dec!(90)).unwrap(),
+        };
+        send(&mut paper, "b", dec!(100), resting);
+        assert_eq!(kinds(), []);
+        paper.cancel_order("b").unwrap();
+        assert_eq!(kinds(), [Kind::OrderCancelled]);
+        send(&mut paper, "c", dec!(3000), OrderType::Market);
+        assert_eq!(kinds(), [Kind::OrderBlocked]);
+        // The holdings bought at 100 are now worth half.
+        send(&mut paper, "d", dec!(50), OrderType::Market);
+        assert_eq!(kinds(), [Kind::OrderBlocked, Kind::DailyLoss]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

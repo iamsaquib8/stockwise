@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::str::FromStr;
 use stockwise_bus::EventEnvelope;
 use stockwise_types::{
-    Currency, ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, Qty, Side,
+    Currency, ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, Qty, Side, TimeInForce,
 };
 
 /// Shares or units a built-in strategy buys when no size is given.
@@ -97,23 +97,41 @@ pub(crate) fn round_down(instrument: &InstrumentId, qty: Decimal) -> Decimal {
 struct InFlight {
     client_order_id: String,
     currency: Currency,
+    qty: Decimal,
     notional: Decimal,
     /// How many fills the account had when the buy was sent.
     fills_before: usize,
+    /// Whether nothing of it is left after its first fill, because the rest is cancelled or refused.
+    one_fill: bool,
 }
 
 impl InFlight {
-    /// Whether the account already holds what was bought. The strategy may hear of a fill only with
-    /// the next bar of that instrument, which can end later than the one it decides on.
+    /// How much of the buy can still fill. The strategy may hear of an answer only with the next bar of
+    /// that instrument, which can end later than the one it decides on.
     ///
     /// Another run on the same account can have an order with the same id, but not the same `prefix`.
-    fn is_filled(&self, prefix: &str, instrument: &InstrumentId, ledger: &PortfolioLedger) -> bool {
+    fn left(&self, prefix: &str, instrument: &InstrumentId, ledger: &PortfolioLedger) -> Decimal {
         let since = ledger.fills.get(self.fills_before..).unwrap_or_default();
-        since.iter().any(|fill| {
+        let own = since.iter().filter(|fill| {
             fill.client_order_id.strip_prefix(prefix) == Some(self.client_order_id.as_str())
                 && fill.instrument == *instrument
                 && fill.side == Side::Buy
-        })
+        });
+        let filled: Decimal = own.map(|fill| fill.fill_qty.as_decimal()).sum();
+        if self.one_fill && filled > Decimal::ZERO {
+            return Decimal::ZERO;
+        }
+        (self.qty - filled).max(Decimal::ZERO)
+    }
+
+    /// What the rest of the buy is expected to cost.
+    fn reserved(
+        &self,
+        prefix: &str,
+        instrument: &InstrumentId,
+        ledger: &PortfolioLedger,
+    ) -> Decimal {
+        self.notional * (self.left(prefix, instrument, ledger) / self.qty)
     }
 }
 
@@ -195,10 +213,8 @@ impl SizedStrategy {
         let promised: Decimal = self
             .in_flight
             .iter()
-            .filter(|(id, b)| {
-                b.currency == currency && !b.is_filled(&self.order_prefix, id, ctx.ledger)
-            })
-            .map(|(_, b)| b.notional)
+            .filter(|(_, b)| b.currency == currency)
+            .map(|(id, b)| b.reserved(&self.order_prefix, id, ctx.ledger))
             .sum();
         let spendable = (ctx.ledger.cash_balance(currency).amount - promised)
             * (Decimal::ONE - CASH_RESERVE_PCT / Decimal::ONE_HUNDRED);
@@ -225,8 +241,10 @@ impl SizedStrategy {
         let buy = InFlight {
             client_order_id: String::new(),
             currency,
+            qty,
             notional,
             fills_before: ctx.ledger.fills.len(),
+            one_fill: false,
         };
         Ok((qty, buy))
     }
@@ -243,8 +261,17 @@ impl Strategy for SizedStrategy {
         ctx: &StrategyContext<'_>,
     ) -> Vec<OrderIntent> {
         let instrument = env.payload.instrument();
-        // Market orders are answered by the next price of their own instrument at the latest.
-        self.in_flight.remove(instrument);
+        // Market orders are answered by the next price of their own instrument at the latest, unless
+        // nothing traded or the volume let only a part through.
+        let nothing_traded = matches!(&env.payload, MarketEvent::Bar(bar)
+            if bar.volume.is_zero() && bar.high == bar.low);
+        let still_open = self.in_flight.get(instrument).is_some_and(|buy| {
+            let left = buy.left(&self.order_prefix, instrument, ctx.ledger);
+            left > Decimal::ZERO && (nothing_traded || left < buy.qty)
+        });
+        if !still_open {
+            self.in_flight.remove(instrument);
+        }
         if let SizeRule::Risk {
             atr: Some((_, period)),
             ..
@@ -265,13 +292,21 @@ impl Strategy for SizedStrategy {
                 instrument,
                 side: Side::Buy,
                 qty,
+                tif,
                 ..
             } = &mut intent
             {
+                if still_open && instrument == env.payload.instrument() {
+                    continue;
+                }
                 match self.quantity(instrument, ctx) {
                     Ok((sized, mut buy)) => {
                         *qty = Qty::new(sized);
                         buy.client_order_id.clone_from(client_order_id);
+                        // One that closes a short position goes on until it is closed.
+                        let own = ctx.ledger.position(instrument);
+                        buy.one_fill = matches!(tif, TimeInForce::Ioc | TimeInForce::Fok)
+                            && own.is_none_or(|p| p.net_qty() >= Decimal::ZERO);
                         self.in_flight.insert(instrument.clone(), buy);
                     }
                     Err((kind, why)) => {
@@ -327,7 +362,7 @@ mod tests {
     use crate::replay::{ReplayConfig, ReplayResult, run_replay};
     use crate::sim::FillTiming;
     use crate::toml_strategy::{TomlStrategySpec, resolve_strategy_spec};
-    use stockwise_types::{Bar, Money, OrderType, Price, RiskLimits, TimeInForce};
+    use stockwise_types::{Bar, Money, OrderType, Price, RiskLimits};
 
     fn limits(weight: Decimal) -> RiskLimits {
         RiskLimits {
@@ -345,6 +380,7 @@ mod tests {
             risk_limits: limits(dec!(100)),
             allow_short: false,
             fill_timing: FillTiming::NextOpen,
+            fill_model: crate::FillModel::Fixed,
             dividends: Default::default(),
         }
     }
@@ -467,12 +503,14 @@ mod tests {
     }
 
     #[test]
-    fn only_the_fill_of_the_same_order_frees_its_cash() {
-        let buy = InFlight {
+    fn only_what_the_same_order_bought_frees_its_cash() {
+        let mut buy = InFlight {
             client_order_id: "sma-1".into(),
             currency: Currency::USD,
+            qty: dec!(4),
             notional: dec!(100),
             fills_before: 1,
+            one_fill: false,
         };
         let mut ledger = PortfolioLedger::default();
         let mut fill = |id: &str, symbol: &str, side: Side| {
@@ -486,15 +524,24 @@ mod tests {
                 fee: Money::new(dec!(0), Currency::USD),
                 ts_ns: 0,
             });
-            buy.is_filled("run-7-", &"AAPL".parse().unwrap(), &ledger)
+            buy.reserved("run-7-", &"AAPL".parse().unwrap(), &ledger)
         };
-        assert!(!fill("run-7-sma-1", "AAPL", Side::Buy), "before the buy");
-        assert!(!fill("run-6-sma-1", "AAPL", Side::Buy), "another run's");
-        assert!(!fill("sma-1", "AAPL", Side::Buy), "placed by hand");
-        assert!(!fill("run-7-sma-1", "MSFT", Side::Buy), "another share");
-        assert!(!fill("run-7-sma-1", "AAPL", Side::Sell), "a sale");
-        assert!(!fill("run-7-xsma-1", "AAPL", Side::Buy), "another id");
-        assert!(fill("run-7-sma-1", "AAPL", Side::Buy));
+        let all = dec!(100);
+        assert_eq!(fill("run-7-sma-1", "AAPL", Side::Buy), all, "before");
+        assert_eq!(fill("run-6-sma-1", "AAPL", Side::Buy), all, "another run's");
+        assert_eq!(fill("sma-1", "AAPL", Side::Buy), all, "placed by hand");
+        assert_eq!(fill("run-7-sma-1", "MSFT", Side::Buy), all, "another share");
+        assert_eq!(fill("run-7-sma-1", "AAPL", Side::Sell), all, "a sale");
+        assert_eq!(fill("run-7-xsma-1", "AAPL", Side::Buy), all, "another id");
+        // One of the four, and later two more.
+        assert_eq!(fill("run-7-sma-1", "AAPL", Side::Buy), dec!(75));
+        fill("run-7-sma-1", "AAPL", Side::Buy);
+        assert_eq!(fill("run-7-sma-1", "AAPL", Side::Buy), dec!(25));
+        buy.one_fill = true;
+        assert_eq!(
+            buy.reserved("run-7-", &"AAPL".parse().unwrap(), &ledger),
+            dec!(0)
+        );
     }
 
     /// `MSFT` fills on day 1. `AAPL` signals at the end of that day, which can come before the end of

@@ -563,7 +563,7 @@ fn broker_payload_response_parsing_and_secret_redaction() {
 }
 
 #[test]
-fn venue_catalog_has_all_10_and_open_execution_venue_requires_keyring_auth() {
+fn venue_catalog_has_all_11_and_open_execution_venue_requires_keyring_auth() {
     let catalog = build_venue_catalog();
     let ids: Vec<&str> = catalog.iter().map(|v| v.id).collect();
     assert_eq!(
@@ -579,6 +579,7 @@ fn venue_catalog_has_all_10_and_open_execution_venue_requires_keyring_auth() {
             "upstox",
             "dhan",
             "fyers",
+            "openalgo",
         ]
     );
 
@@ -592,7 +593,7 @@ fn venue_catalog_has_all_10_and_open_execution_venue_requires_keyring_auth() {
             "expected AuthMissing({id}), got {err:?}"
         );
     }
-    for id in ["zerodha", "angel", "upstox", "dhan", "fyers"] {
+    for id in ["zerodha", "angel", "upstox", "dhan", "fyers", "openalgo"] {
         let err = open_execution_venue(id, &kr, false)
             .err()
             .unwrap_or_else(|| panic!("expected AuthMissing({id}), got Ok"));

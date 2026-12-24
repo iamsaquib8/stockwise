@@ -216,3 +216,39 @@ fn a_holding_carries_the_time_the_market_made_its_price() {
     );
     assert_eq!(reliance.price_ts_ns, None);
 }
+
+#[test]
+fn pounds_and_pence_are_one_sum_and_a_cost_in_pence_is_left_out() {
+    let unit = |code| Some(stockwise_types::QuoteUnit::from_feed(code).unwrap());
+    let quoted = |symbol, last, code| Row {
+        unit: unit(code),
+        ..row(symbol, last, Some(last))
+    };
+    let lots = format!(
+        "{}{}{}",
+        lot("VOD.L", "1000", "1.20", "0"),
+        lot("LON:VWRL", "10", "130", "0"),
+        lot("BP.L", "100", "560", "0"),
+    );
+    let positions = declared_positions(&config(&lots));
+    // Before the first price the rates of every currency they may be in are asked for.
+    let asked = quote_ids(&positions, Currency::GBP);
+    for rate in ["USDGBP=X", "USDEUR=X"] {
+        assert!(asked.contains(&rate.parse().unwrap()), "{asked:?}");
+    }
+    let mut rows = vec![
+        quoted("VOD.L", dec!(1.267), "GBp"),
+        quoted("LON:VWRL", dec!(137.35), "GBP"),
+        quoted("BP.L", dec!(5.641), "GBp"),
+    ];
+    let sums = report(&positions, &rows, Currency::GBP, NOW);
+    assert_eq!(sums.by_currency.len(), 1);
+    assert_eq!(sums.by_currency[0].currency, Currency::GBP);
+    assert_eq!(sums.by_currency[0].value, dec!(2640.5));
+    assert_eq!(sums.by_currency[0].gain, dec!(140.5));
+    assert_eq!(missing(&sums), [("BP.L", COST_IN_PENCE)]);
+    // Without the feed's word nothing is assumed.
+    rows[0].unit = None;
+    let sums = report(&positions, &rows, Currency::GBP, NOW);
+    assert_eq!(missing(&sums)[0], ("VOD.L", "currency unknown"));
+}

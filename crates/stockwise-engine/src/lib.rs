@@ -13,6 +13,7 @@ pub mod insights;
 pub mod ledger;
 pub mod live;
 pub mod paper;
+mod paper_units;
 pub mod rebalance;
 pub mod replay;
 pub mod risk_gate;
@@ -26,6 +27,7 @@ pub mod strategy;
 pub mod today;
 pub mod toml_strategy;
 pub mod validation;
+pub mod volume;
 
 pub use costs::{Brokerage, Charges, CostEstimate, CostModel};
 pub use dividends::{DividendPayment, DividendSet, DividendSummary, closed_results};
@@ -39,9 +41,9 @@ pub use ledger::PortfolioLedger;
 pub use live::{LiveBackplane, LiveConfirmation, LiveOrderRouter};
 pub use paper::{PaperBackplane, PaperBroker, check_order_pricing};
 pub use rebalance::{Every, RebalanceStrategy, Weights};
-pub use replay::{ReplayConfig, ReplayResult, run_replay};
+pub use replay::{ReplayConfig, ReplayResult, run_replay, run_replay_after};
 pub use risk_gate::RiskGate;
-pub use rules::{RuleCondition, RulesStrategy};
+pub use rules::{RuleCondition, RulesStrategy, Watched};
 pub use session::{Broker, step, warm_up};
 pub use sim::{FillTiming, OpenOrder, OrderTerms, SimBroker};
 pub use sizing::{DEFAULT_ORDER_QTY, SizeRule, SizedStrategy};
@@ -59,6 +61,7 @@ pub use validation::{
     monte_carlo_bootstrap, period_count, run_cpcv, run_walk_forward, split_warmup,
     walk_forward_splits,
 };
+pub use volume::{CutOrder, DEFAULT_MAX_VOLUME_PCT, FillModel, VolumeEffects};
 
 /// Crate identifier used during workspace initialization checks.
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
@@ -72,5 +75,23 @@ mod tests {
         assert_eq!(CRATE_NAME, "stockwise-engine");
         assert_eq!(stockwise_types::CRATE_NAME, "stockwise-types");
         assert_eq!(stockwise_bus::CRATE_NAME, "stockwise-bus");
+    }
+}
+
+/// What the code under test told the alert targets, on this thread.
+#[cfg(test)]
+pub(crate) mod heard {
+    use std::cell::RefCell;
+    use stockwise_bus::{Notice, notice};
+
+    thread_local!(static SEEN: RefCell<Vec<Notice>> = const { RefCell::new(Vec::new()) });
+
+    pub(crate) fn start() {
+        notice::listen(Box::new(|one| SEEN.with_borrow_mut(|seen| seen.push(one))));
+        SEEN.take();
+    }
+
+    pub(crate) fn take() -> Vec<Notice> {
+        SEEN.take()
     }
 }

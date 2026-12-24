@@ -20,7 +20,8 @@ trade in it. There is no reset command; remove the file to start again.
 ## Orders and fills
 
 - Without `--limit`, the order is a market order. It fills from a live quote, with slippage and
-  charges from the [cost model](methodology.md#costs).
+  charges from the [cost model](methodology.md#costs). It fills whole, whatever its size: only a
+  [backtest](backtesting.md#large-orders) limits large orders and makes them cost more.
 - With `--limit`, it fills at once only if the live price allows it. Otherwise it waits.
 - A waiting order fills while `run` or the desk is open, or the next time you use an `order`
   command; it is then checked against the prices since. `order status` lists it.
@@ -33,8 +34,30 @@ trade in it. There is no reset command; remove the file to start again.
 ## Currencies
 
 Each currency has its own cash. Orders work for US, NSE and BSE, crypto, Xetra, Milan, Madrid,
-Toronto, Sydney, Hong Kong, Tokyo and more, each in its own currency. London, Paris, Amsterdam,
-Stockholm, Swiss and Singapore listings can be quoted but not ordered.
+Toronto, Sydney, Hong Kong, Tokyo and more, each in its own currency.
+
+London, Paris, Amsterdam, Brussels, Stockholm, Swiss, Singapore, Johannesburg and Tel Aviv list
+shares and funds in several currencies under similar tickers. For those the currency comes from the
+price feed and is saved with the share. An order is refused while the feed does not name one.
+
+**Prices are always in the main currency.** London quotes most shares in pence: Vodafone at 126.7
+pence is 1.267 GBP here, in quotes, orders, charges, dividends, limits, alerts, reports and `--json`.
+So type `--limit 1.25`, not `--limit 125`. A limit that is clearly in pence is refused. South African
+cents and Israeli agorot work the same way.
+
+**If the feed later names another currency for a share**, or pence instead of pounds, StockWise says
+so and refuses orders in that share. Nothing already booked changes, and waiting orders do not fill.
+
+1. Close what you hold at a price of your own: `order sell VOD.L 100 --limit 1.25`. Type it in the
+   currency it was booked in.
+2. If the change is right, accept it with the code that the refused order names, such as
+   `order currency VOD.L GBp`: `GBp` is pence and `GBP` is pounds. Cancel waiting orders in that share first.
+   The saved prices of that share move to `vault/set-aside/`, and `run` and `backtest` download new
+   ones. Nothing there is used or deleted; remove the folder yourself when you no longer want it.
+   Minute prices older than 29 days and recorded ticks cannot be downloaded again. If the command is
+   interrupted, run it again.
+
+`run` works with all of these except Tel Aviv, whose trading days and clock changes it does not know.
 
 ## Run
 

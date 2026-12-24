@@ -9,7 +9,7 @@ use ratatui::crossterm::event::{self, Event};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use stockwise_bus::{Clock, WallClock};
+use stockwise_bus::{Clock, Kind, Notice, WallClock, notice};
 use stockwise_engine::{CostModel, EngineError, PaperBackplane};
 use stockwise_types::{
     Bar, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderBookL2, OrderIntent, OrderType,
@@ -176,7 +176,8 @@ impl WaitingOrders {
                 }
             }
         }
-        if let Some(Ok((missed, notes))) = self.task.try_join_next() {
+        if let Some(Ok((missed, mut notes))) = self.task.try_join_next() {
+            notes.extend(missed.currency_conflicts(paper).unwrap_or_default());
             if let Some(note) = notes.first() {
                 state.status_line.clone_from(note);
                 changed = true;
@@ -243,6 +244,11 @@ fn show_tick(
     tick: Tick,
 ) -> bool {
     let now_ns = state.now_ns;
+    if let Ok(Some(why)) = paper.currency_conflict(&tick.instrument) {
+        let changed = state.status_line != why;
+        state.status_line = why;
+        return changed;
+    }
     let marks = state.marks_map();
     paper.set_quote_dates(&state.quote_dates());
     let shown = waiting::on_price(paper, &MarketEvent::Tick(tick), limits, &marks, now_ns);
@@ -303,6 +309,8 @@ pub async fn run_desk(
 
     // `ratatui::init` would panic without a terminal.
     let _guard = RestoreGuard;
+    // Printing would break the screen, so warnings go to the status line.
+    notice::hold_warnings(true);
     let mut terminal = ratatui::try_init()
         .context("the desk needs an interactive terminal; `stockwise watch` prints quotes")?;
 
@@ -347,6 +355,11 @@ pub async fn run_desk(
             dirty |= read_limits(&mut state, &mut risk);
             limits_read = Instant::now();
         }
+        let warnings = notice::take_warnings();
+        if !warnings.is_empty() {
+            state.status_line = warnings.join(" · ");
+            dirty = true;
+        }
         if dirty || last_draw.is_none_or(|at| at.elapsed() >= IDLE_REDRAW) {
             terminal.draw(|frame| ui::draw(frame, &state))?;
             last_draw = Some(Instant::now());
@@ -377,8 +390,12 @@ pub async fn run_desk(
                     feeds.restart();
                     detail.shown = None;
                 }
+                Some(DeskCommand::KillSwitchToggled(true)) => {
+                    let message = "kill switch turned on at the desk: paper orders are refused";
+                    notice::send(Notice::new(Kind::KillSwitch, "desk", message));
+                }
                 // `Detail::pump` follows the selection by itself.
-                Some(DeskCommand::SelectInstrument(_) | DeskCommand::KillSwitchToggled(_))
+                Some(DeskCommand::SelectInstrument(_) | DeskCommand::KillSwitchToggled(false))
                 | None => {}
             }
             if state.should_quit {
@@ -439,7 +456,7 @@ fn handle_submit_order(
     order_seq: u64,
 ) {
     let inst: InstrumentId = match symbol.parse() {
-        Ok(id) => id,
+        Ok(id) => state.identified(id),
         Err(e) => {
             set_ticket_error(state, format!("Invalid instrument: {e}"));
             return;
@@ -705,6 +722,40 @@ mod tests {
         assert_eq!(fee.currency.code(), "EUR");
         assert!(fee.amount > dec!(0), "not a free US trade");
         assert_eq!(state.paper_positions[0].currency.code(), "EUR");
+    }
+
+    #[test]
+    fn a_london_share_is_booked_in_pounds_once_its_price_says_so() {
+        let (mut state, mut paper) = quoted("LON:VOD", &["USD", "GBP"]);
+        market(&mut state, &mut paper, "VOD.L", Side::Buy);
+        assert!(paper.recent_fills(1).unwrap().is_empty());
+        assert!(state.status_line.contains("quote currency"));
+        let tick = |code, price| stockwise_types::Tick {
+            instrument: "VOD.L"
+                .parse::<InstrumentId>()
+                .unwrap()
+                .with_unit(stockwise_types::QuoteUnit::from_feed(code).unwrap()),
+            ts_ns: now_ns(),
+            last: Price::try_new(price).unwrap(),
+            size: Qty::ZERO,
+            bid: None,
+            ask: None,
+            session: stockwise_types::SessionState::Regular,
+        };
+        state.apply_quote(&tick("GBp", dec!(1.267)));
+        market(&mut state, &mut paper, "VOD.L", Side::Buy);
+        let fills = paper.recent_fills(1).unwrap();
+        let fill = fills.first().expect(&state.status_line);
+        assert_eq!(fill.fee.currency.code(), "GBP");
+        assert!(fill.fill_price.as_decimal() < dec!(1.3));
+        let total = state.groups[0].rows[0].market_value;
+        assert_eq!(total, Some(dec!(12.67)), "10 shares, in pounds");
+
+        // The feed names another currency: the desk says so and books nothing.
+        state.apply_quote(&tick("USD", dec!(1.7)));
+        market(&mut state, &mut paper, "VOD.L", Side::Sell);
+        assert_eq!(paper.recent_fills(9).unwrap().len(), 1);
+        assert!(state.status_line.contains("now quotes it in USD"));
     }
 
     #[test]

@@ -137,7 +137,8 @@ basket needs at least four symbols.
   close, the price earlier versions used.
 - With several symbols, all of a day's opens and fills come before the first close. Signals of the same
   day are handled in the order of `--symbols`, which matters when the cash is not enough for all.
-- Backtest and paper trading share one fill model.
+- [Large orders](#large-orders) cost more, and a bar fills only a part of its volume.
+- Backtest and paper trading share one set of rules for orders. Only the backtest looks at volume.
 - Starting cash is 100,000 in the instrument's currency.
 - A buy gets what the free cash pays for, charges included. The rest is refused and counted. An
   order that fills the moment it is placed, as with `--fill close` or `order buy` at a live price, is
@@ -146,6 +147,33 @@ basket needs at least four symbols.
 - The [cost model](methodology.md#costs) follows the instrument.
 - The [risk limits](paper.md#risk-limits) apply. Refused orders are counted, with the setting to change.
 - Symbols in one run share one currency and cost model.
+
+### Large orders
+
+An order gets at most 10% of a bar's volume, and [costs more the larger it
+is](methodology.md#large-orders-in-a-backtest). For 100 shares of a large company this hardly changes
+anything.
+
+```bash
+stockwise backtest sma-cross --symbols AAPL --size 25% --max-volume 5%
+stockwise backtest sma-cross --symbols AAPL --size 25% --slippage fixed
+```
+
+`--slippage fixed` is the older model: one slippage for every size, and every order fills whole.
+`--fill close` always uses it.
+
+- **A buy** keeps what it got on its bar. The rest is cancelled, because a later price is a new decision.
+- **A sell** goes on at the next opens until everything is sold, also when the signal has gone. Until then
+  new buy signals are not acted on.
+- **A trailing stop** is such a sell.
+- **A basket** tries the rest of a buy again the next day. It spends the money from a long sell as it
+  comes. A new rebalance replaces a sell that is only partly done.
+- **Statistics** count all parts of an order as one trade. Each part pays its own charges. With minute bars
+  that is too much, because a broker charges some of them once a day.
+
+`Slippage` in the report names the model. `Volume` says how many orders wanted more than they got, how much
+of that was cancelled or is still open, and which symbols have no known volume. A basket orders the rest
+again, so there the same shares can count more than once. `volume` in the JSON lists the orders.
 
 ## The report
 
@@ -206,12 +234,22 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
   Move the `vault` folder away and download again on a full trading day.
 - **A damaged or deleted file in the vault blocks its symbol**, and no command repairs it yet. Move the
   whole `vault` folder away; prices are then downloaded again.
-- **Some Yahoo bars for Indian shares are on days without trading**, and orders can fill on them.
+- **Paper orders and `run` do not look at volume.** The day's volume is not known while it trades, so they
+  fill whole at the fixed slippage. A large order does better there than in a backtest.
+- **When the bars of one day end at different times**, an order decided when the first one ends can already
+  know how much of another share was bought that morning. That quantity depends on the other share's volume
+  for the whole day. Bars that end together have no such gap.
+- **BSE prices are as traded**, so a split in them also looks like a large move, and larger orders cost too much for
+  20 days after it. Yahoo and NSE prices and volumes are both restated.
+- **Buy and hold ignores volume too**: it buys whole on the first day, at the fixed slippage.
+- **The volume of coins from Yahoo is in money, not in coins**, so the volume limit is wrong for them. It is
+  right for Binance and Coinbase.
 - **Without `--from`, the period depends on what is already saved.** Give the dates to repeat a test.
 - **A split while you hold a paper position is not handled.**
 - **Strategies do not sell short** and are long only. `order sell` can.
-- **No paper orders for London, Paris, Amsterdam, Stockholm, Swiss or Singapore listings.** They can
-  be quoted.
+- **`run` does not trade Tel Aviv listings.** Its trading days and clock changes are not known here.
+  `order` and `backtest` work.
+- **Local taxes outside India are not charged**, such as the UK stamp duty of 0.5% on buying shares.
 - **The AI server backtests one symbol at a time.**
 - **`run --live` does not trade**, and the [broker connectors](brokers.md) are unverified.
 - **WASM strategies do not load.**

@@ -107,6 +107,7 @@ fn cfg(fill_timing: FillTiming) -> ReplayConfig {
         risk_limits: limits(),
         allow_short: false,
         fill_timing,
+        fill_model: stockwise_engine::FillModel::Fixed,
         dividends: Default::default(),
     }
 }

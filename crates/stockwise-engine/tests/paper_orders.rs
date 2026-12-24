@@ -188,7 +188,7 @@ fn an_old_ledger_migrates_and_its_orders_fill_only_on_later_prices() {
     drop(old);
 
     let mut paper = db.open();
-    assert_eq!(user_version(&db.path()), 5);
+    assert_eq!(user_version(&db.path()), 6);
     // In the order they were placed. Unfilled Ioc and Day orders should not have been
     // left open.
     assert_eq!(open_ids(&paper), ["z-first", "a-second"]);
@@ -251,7 +251,7 @@ fn a_ledger_from_a_newer_version_is_refused_and_left_alone() {
     let db = TempDb::new("newer");
     drop(db.open());
     let raw = Connection::open(db.path()).unwrap();
-    raw.execute_batch("PRAGMA user_version = 6; DROP TABLE cash;")
+    raw.execute_batch("PRAGMA user_version = 7; DROP TABLE cash;")
         .unwrap();
     let Err(err) = PaperBackplane::open(&db.path()) else {
         panic!("a newer ledger was opened");
@@ -259,8 +259,8 @@ fn a_ledger_from_a_newer_version_is_refused_and_left_alone() {
     assert!(matches!(
         err,
         EngineError::NewerPaperLedger {
-            found: 6,
-            supported: 5
+            found: 7,
+            supported: 6
         }
     ));
     assert!(err.to_string().contains("update stockwise"), "{err}");
@@ -285,7 +285,7 @@ fn processes_opening_an_old_ledger_together_migrate_it_once() {
             s.spawn(|| db.open());
         }
     });
-    assert_eq!(user_version(&db.path()), 5);
+    assert_eq!(user_version(&db.path()), 6);
 }
 
 #[test]
@@ -639,7 +639,15 @@ fn a_missing_price_ends_one_shot_orders_and_keeps_a_stop_limit_triggered() {
 
 #[test]
 fn a_day_order_that_is_over_does_not_block_a_real_exit() {
+    use stockwise_bus::{Kind, notice};
+    thread_local!(static CANCELLED: std::cell::RefCell<Vec<String>> = Default::default());
+    notice::listen(Box::new(|told| {
+        if told.kind == Kind::OrderCancelled {
+            CANCELLED.with_borrow_mut(|all| all.push(told.message));
+        }
+    }));
     let db = TempDb::new("stale_day");
+    notice::watch_account(&db.path());
     let mut paper = db.open();
     funded(&mut paper);
     let aapl = "ALPACA:AAPL";
@@ -682,8 +690,13 @@ fn a_day_order_that_is_over_does_not_block_a_real_exit() {
             other => panic!("unexpected {other:?}"),
         }
         assert_eq!(open_ids(&paper).is_empty(), over, "{id}");
-        if !over {
+        let told = CANCELLED.take();
+        if over {
+            assert_eq!(told, ["paper order cancelled: sell 10 AAPL"], "{id}");
+        } else {
+            assert!(told.is_empty(), "{id}: {told:?}");
             paper.cancel_order(id).unwrap();
+            CANCELLED.take();
         }
     }
     // Two of the four exits sold. The next waiting order has to fit what is left.
@@ -800,7 +813,7 @@ fn a_waiting_exit_from_format_1_is_checked_when_it_fills() {
         .unwrap();
 
     let mut paper = db.open();
-    assert_eq!(user_version(&db.path()), 5);
+    assert_eq!(user_version(&db.path()), 6);
     let event = tick(aapl, soon(), dec!(120));
     let events = paper
         .on_market(&event, &small, &BTreeMap::new(), event.ts_ns())
@@ -882,7 +895,7 @@ fn a_waiting_exit_from_format_3_never_goes_short() {
         .unwrap();
 
     let mut paper = db.open();
-    assert_eq!(user_version(&db.path()), 5);
+    assert_eq!(user_version(&db.path()), 6);
     let sell = order("AAPL", "by-hand", Sell, dec!(100), OrderType::Market, Gtc);
     send(&mut paper, &sell, dec!(100));
     price(&mut paper, &tick("AAPL", soon(), dec!(111)));

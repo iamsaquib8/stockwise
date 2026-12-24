@@ -219,6 +219,13 @@ mod tests {
         ("order status", "json, csv"),
         ("order positions", "json, csv"),
         ("order check", "json, csv"),
+        (
+            "alert set",
+            "none: reads the address from stdin, prints text",
+        ),
+        ("alert forget", "none: prints text"),
+        ("alert test", "none: prints text"),
+        ("order currency", "json, csv"),
         ("order confirm", "refused: it is for a person at a terminal"),
         ("venue ls", "json, csv"),
         (
@@ -329,6 +336,7 @@ mod tests {
             risk_limits: crate::cli::config::WorkspaceConfig::default().risk,
             allow_short: false,
             fill_timing: stockwise_engine::FillTiming::default(),
+            fill_model: stockwise_engine::FillModel::Fixed,
             dividends: Default::default(),
         };
         let qty = Qty::new(dec!(1));

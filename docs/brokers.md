@@ -16,6 +16,7 @@ experimental.
 | `upstox` | India | Orders, positions, balances | `access_token` |
 | `dhan` | India | Orders, positions, balances | `client_id`, `access_token` |
 | `fyers` | India | Orders, positions, balances | `app_id`, `access_token` |
+| `openalgo` | India | Read only: balances, holdings, positions, order book, quotes; see [OpenAlgo](#openalgo) | `api_key` |
 
 `binance` and `coinbase` provide quotes and bars only. `venue ls` marks them as needing
 credentials, but market data works without any.
@@ -37,6 +38,34 @@ them.
 `venue status` shows whether a saved Zerodha, Angel One, Upstox, Dhan or Fyers login is active, about
 to expire, expired or unknown. It reads what you saved and does not ask the broker, which can end a
 session earlier.
+
+## OpenAlgo
+
+[OpenAlgo](https://docs.openalgo.in) is a server you run yourself that connects to many Indian
+brokers. **StockWise reads from your OpenAlgo server and sends it no orders.** The `openalgo`
+connector was written from that documentation and tested against made-up answers in the same shape.
+**It has not been tested against a real OpenAlgo server or broker.**
+
+Name your server in `stockwise.toml`:
+
+```toml
+[brokers.openalgo]
+url = "http://127.0.0.1:5000"
+```
+
+```bash
+stockwise venue login openalgo    # paste {"api_key": "..."}, then Ctrl+D
+stockwise venue test openalgo
+```
+
+- The address must be `https://`, or `http://` to this computer (`localhost`, `127.0.0.1`, `[::1]`),
+  so that the key never travels unprotected.
+- The key is saved with the address and sent nowhere else. If you change `url`, log in again.
+- `venue test` reads the broker name, analyzer mode, funds, holdings, positions, the order book and
+  a quote of `NSE:RELIANCE`, and prints how many it found.
+- Money is read as rupees, so use it with an Indian broker.
+- The connector is read only: an order, a cancel or a change is refused before anything is sent.
+- An older StockWise refuses a settings file that has `[brokers.openalgo]`.
 
 ## Your Alpaca practice account
 

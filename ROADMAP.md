@@ -24,19 +24,24 @@ Effort: S under a day, M a few days, L a week or more.
   and never adds rupees to dollars ([#383](https://github.com/iamsaquib8/stockwise/issues/383)). Why: share prices used to be polled only
 - ✅ Your holdings' value and day's gain on the desk, in `watch --portfolio` and `statusbar`, in one
   currency ([#408](https://github.com/iamsaquib8/stockwise/issues/408)). Why: [ticker #180](https://github.com/achannarasappa/ticker/issues/180), [#9](https://github.com/achannarasappa/ticker/issues/9)
-- ✅ Price and percent alerts while a command runs, by desktop notification or webhook
+- ✅ Alerts while a command runs: prices, spread, order book, indicators, paper orders, risk limits and lost
+  feeds, by desktop, webhook, Slack, Discord, Telegram or PagerDuty
   ([#482](https://github.com/iamsaquib8/stockwise/issues/482)). Why: [cointop #75](https://github.com/cointop-sh/cointop/issues/75), [openalgo #272](https://github.com/marketcalls/openalgo/issues/272)
 - ✅ A local store of daily and one-minute bars and recorded ticks, with checksums. A range downloads
   once and only new bars are fetched
 - ✅ Official NSE daily prices, adjusted for splits and bonuses, and BSE daily prices as traded. Why: Libraries for this break often ([jugaad-data #81](https://github.com/jugaad-py/jugaad-data/issues/81))
 - ✅ Backtests with next-open fills, exact decimals, costs, refused orders explained, and walk-forward,
   Monte Carlo and CPCV ([#394](https://github.com/iamsaquib8/stockwise/issues/394)). Why: Look-ahead and short history are the top trust questions
+- ✅ Large orders cost more in a backtest and fill only a part of the volume, and the report says what did
+  not fill ([#383](https://github.com/iamsaquib8/stockwise/issues/383)). Why: Fixed slippage flatters small shares and large accounts
 - ✅ A comparison with buy and hold and the S&P 500 or Nifty 50, and a one-page report. Why: Asked for in [NautilusTrader](https://github.com/nautechsystems/nautilus_trader/issues/4229) and [TradingAgents](https://github.com/TauricResearch/TradingAgents/issues/628). The report: Reporting is the top request in [bt](https://github.com/pmorissette/bt/issues/235)
 - ✅ Dividends in backtests, as cash on the ex-date ([#394](https://github.com/iamsaquib8/stockwise/issues/394)). Why: [vectorbt #243](https://github.com/polakowo/vectorbt/issues/243), [Lean #10284](https://github.com/QuantConnect/Lean/issues/10284)
 - ✅ Your own rules in one file, position sizes, and baskets with rebalancing
   ([#480](https://github.com/iamsaquib8/stockwise/issues/480)). Why: Three fixed strategies are too few. Baskets: Top request of [backtesting.py](https://github.com/kernc/backtesting.py/issues/20) since 2019; 0.8.2 could do it
 - ✅ `run`: forward-test on the same finished bars as the backtest; it survives a restart. Why: Asked for in [freqtrade](https://github.com/freqtrade/freqtrade/issues/7190)
 - ✅ Paper trading behind risk limits, with waiting limit orders and the cost before you order
+- ✅ Paper orders and backtests in London and other listings whose currency only the price feed knows,
+  with pence booked as pounds ([#388](https://github.com/iamsaquib8/stockwise/issues/388))
 - ✅ An MCP server with 15 tools for AI apps: paper orders only
 - ✅ Live prices, order books, running strategies and risk limits that an AI app can subscribe to
   ([#485](https://github.com/iamsaquib8/stockwise/issues/485))
@@ -56,7 +61,6 @@ What does not work yet is on one page:
 | 📋 | **Count the daily loss from the day's start**, not from the purchase price. | S |
 | 📋 | **Backtest baskets from the AI server.** It takes one symbol at a time. | S |
 | 📋 | **Adjust BSE prices and follow renamed shares.** | M |
-| 📋 | **Order on London and mixed exchanges**, booked in the currency the price feed reports. | M |
 
 ## 0.9: install it, trust it, show it
 
@@ -78,7 +82,6 @@ README.
 
 | | You could now ... | Why we think so | Effort |
 |---|---|---|---|
-| 📋 | **Get told when an indicator crosses a level.** Price and percent alerts work today. | [cointop #75](https://github.com/cointop-sh/cointop/issues/75), [openalgo #272](https://github.com/marketcalls/openalgo/issues/272) ([#482](https://github.com/iamsaquib8/stockwise/issues/482)) | S |
 | 📋 | **Keep working when Yahoo breaks.** A second source, the last good price with its age, and the source named on every number. | The loudest complaint every year: [yfinance #1407](https://github.com/ranaroussi/yfinance/issues/1407), [ticker #247](https://github.com/achannarasappa/ticker/issues/247) ([#338](https://github.com/iamsaquib8/stockwise/issues/338)) | M |
 | 📋 | **Type a name, get the right share.** `watch` knows `TCS` and `NIFTY` and notes what `BTC` means. Orders and other commands should resolve or ask too. | Our audit: `watch BTC` shows a US fund ([#388](https://github.com/iamsaquib8/stockwise/issues/388), [#54](https://github.com/iamsaquib8/stockwise/issues/54)) | S |
 
@@ -131,7 +134,8 @@ data or misprices an order.
 
 - 💡 NSE option chain, read-only. One tool for it has 681 stars, but it breaks often.
 - 💡 Quotes from your own broker login ([#253](https://github.com/iamsaquib8/stockwise/issues/253)),
-  more Indian brokers through OpenAlgo ([#270](https://github.com/iamsaquib8/stockwise/issues/270))
+  also from your own OpenAlgo server, which only `venue test openalgo` reads so far
+  ([#270](https://github.com/iamsaquib8/stockwise/issues/270))
 - 💡 Company fundamentals in rules and on the desk
 - 💡 Charts inside AI apps ([#483](https://github.com/iamsaquib8/stockwise/issues/483)) and an agent
   loop that ends in paper trading, never live money

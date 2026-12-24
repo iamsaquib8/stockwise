@@ -15,7 +15,7 @@ struct Venue {
     serve: Option<usize>,
     /// Answer 429 this many times first.
     throttle: usize,
-    /// Every price is divided by this, as after a split.
+    /// Every price is divided by this and every volume multiplied, as after a split.
     split: i64,
     /// The oldest day of a dividend; it pays 8 every 100 days, adjusted for the split.
     dividends_from: Option<i64>,
@@ -120,7 +120,7 @@ fn answer(venue: &mut Venue, path: &str) -> (&'static str, String) {
     let body = format!(
         r#"{{"chart":{{"result":[{{"meta":{{{last}"currentTradingPeriod":{{"regular":{{"start":{start},"end":{end}}}}}}},"events":{{"dividends":{{{events}}}}},"timestamp":[{}],"indicators":{{"quote":[{{"open":[{prices}],"high":[{highs}],"low":[{lows}],"close":[{closes}],"volume":[{}]}}]}}}}]}}}}"#,
         list(&stamp),
-        list(&|_| 1),
+        list(&|_| venue.split.max(1)),
     );
     ("200 OK", body)
 }
@@ -279,6 +279,7 @@ async fn a_running_session_is_not_saved_and_a_split_replaces_the_series() {
             new.close.as_decimal(),
             "every bar is rescaled, not only the tail"
         );
+        assert_eq!(old.volume * dec!(4), new.volume, "and so is its volume");
     }
 }
 

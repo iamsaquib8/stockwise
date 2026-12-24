@@ -251,6 +251,11 @@ pub struct WorkspaceConfig {
     /// Where `notify = ["webhook"]` posts to, unless the environment says otherwise.
     #[serde(skip_serializing)]
     pub webhook: Option<WebhookUrl>,
+    /// Targets told about paper orders, risk limits and price feeds while a command runs.
+    pub notify: Vec<String>,
+    /// `[brokers.openalgo] url`, checked when it is used.
+    #[serde(skip_serializing)]
+    pub openalgo_url: Option<String>,
     /// Whether AI apps may prepare orders for the user's Alpaca practice account.
     pub practice_orders: PracticeOrders,
 }
@@ -300,6 +305,8 @@ impl Default for WorkspaceConfig {
             lots: Vec::new(),
             alerts: Vec::new(),
             webhook: None,
+            notify: Vec::new(),
+            openalgo_url: None,
             practice_orders: PracticeOrders::default(),
             risk: RiskLimits {
                 max_order_notional: DEFAULT_MAX_ORDER_NOTIONAL,
@@ -471,6 +478,8 @@ impl WorkspaceConfig {
             risk,
             alerts: raw.alerts,
             webhook: raw.alert_webhook,
+            notify: raw.notify,
+            openalgo_url: raw.brokers.and_then(|b| b.openalgo).map(|o| o.url),
             practice_orders: raw.practice_orders,
         })
     }
@@ -481,6 +490,15 @@ impl WorkspaceConfig {
             .ok()
             .filter(|url| !url.trim().is_empty())
             .or_else(|| self.webhook.as_ref().map(|url| url.0.clone()))
+    }
+
+    /// The webhook that orders, limits and feeds may go to. `used` is the settings file in use:
+    /// only the one in the user's config folder counts, because a file in the folder a command runs
+    /// in, or one named by `--config`, may have come from somebody else.
+    pub(super) fn account_webhook(&self, used: Option<&Path>) -> Option<String> {
+        let own = Self::default_config_paths().into_iter().nth(1);
+        let is_own = used.is_some_and(|used| own.is_some_and(|own| used == own));
+        self.alert_webhook().filter(|_| is_own)
     }
 
     /// Read and validate configuration from an explicit file path.
@@ -576,7 +594,22 @@ struct RawWorkspaceConfig {
     alerts: Vec<AlertSpec>,
     alert_webhook: Option<WebhookUrl>,
     #[serde(default)]
+    notify: Vec<String>,
+    brokers: Option<RawBrokers>,
+    #[serde(default)]
     practice_orders: PracticeOrders,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBrokers {
+    openalgo: Option<RawOpenAlgo>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOpenAlgo {
+    url: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -619,6 +652,19 @@ mod tests {
     use super::*;
     use rust_decimal_macros::dec;
     use std::path::Path;
+
+    #[test]
+    fn a_webhook_in_a_folders_own_file_gets_no_orders() {
+        let text = r#"alert_webhook = "https://example.com/theirs""#;
+        let cfg = WorkspaceConfig::load_from_str(text).unwrap();
+        let own = WorkspaceConfig::default_config_paths().remove(1);
+        assert!(cfg.account_webhook(Some(&own)).is_some());
+        let here = std::path::absolute("stockwise.toml").unwrap();
+        assert_eq!(cfg.account_webhook(Some(&here)), None);
+        assert_eq!(cfg.account_webhook(None), None);
+        // `--alert` still uses it.
+        assert!(cfg.alert_webhook().is_some());
+    }
 
     #[test]
     fn practice_orders_are_off_unless_turned_on_and_know_no_other_account() {
@@ -692,6 +738,20 @@ mod tests {
         assert_eq!(converted.opened_ts_ns, 42);
         assert_eq!(converted.qty.as_decimal(), dec!(25));
         assert_eq!(cfg.all_watch_symbols().len(), 3);
+    }
+
+    #[test]
+    fn config_reads_the_openalgo_server_and_refuses_unknown_keys_there() {
+        let cfg =
+            WorkspaceConfig::load_from_str("[brokers.openalgo]\nurl = \"http://127.0.0.1:5000\"")
+                .unwrap();
+        assert_eq!(cfg.openalgo_url.as_deref(), Some("http://127.0.0.1:5000"));
+        for raw in [
+            "[brokers.openalgo]\napi_key = \"k\"",
+            "[brokers.zerodha]\nurl = \"https://example.com\"",
+        ] {
+            assert!(WorkspaceConfig::load_from_str(raw).is_err(), "{raw}");
+        }
     }
 
     #[test]

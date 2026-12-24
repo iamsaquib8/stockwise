@@ -69,7 +69,7 @@ stockwise watch AAPL --stream --alert "AAPL > 350"
 | Watch prices | `stockwise watch`, the desk, `stockwise statusbar` | [Commands](docs/commands.md) |
 | See your portfolio's value | `stockwise watch --portfolio` | [Commands](docs/commands.md#watch) |
 | See your day in one page | `stockwise dashboard` | [Commands](docs/commands.md#dashboard) |
-| Get price alerts | `stockwise watch --stream --alert` | [Commands](docs/commands.md#alerts) |
+| Get alerts | `stockwise watch --stream --alert`, `stockwise alert` | [Commands](docs/commands.md#alerts) |
 | Backtest a strategy | `stockwise backtest` | [Backtesting](docs/backtesting.md) |
 | Write your own rules | a TOML file | [Rules](docs/backtesting.md#rules) |
 | Test a basket | a `rebalance` file | [Baskets](docs/backtesting.md#baskets) |
@@ -83,7 +83,6 @@ stockwise watch AAPL --stream --alert "AAPL > 350"
 - It does not trade with real money. The only orders it can send to a broker go to an Alpaca practice account, and you confirm each one in a terminal.
 - The broker connectors are unverified. That includes the one for the Alpaca practice account.
 - Backtests do not sell short.
-- Paper orders cannot be placed for London, Paris, Amsterdam, Stockholm, Swiss or Singapore listings.
 - The free price feeds can be late, wrong or unavailable.
 - The full list is under [current limits](docs/backtesting.md#current-limits). Plans are in the [roadmap](ROADMAP.md).
 

@@ -1,5 +1,6 @@
 //! Yahoo Finance v8 chart market-data feed (US & Indian equities, keyless).
 
+use crate::feeds::unit;
 use crate::http::{
     DEFAULT_TIMEOUT_SECS, build_http_client, map_reqwest_error, now_ts_ns, parse_decimal_value,
     parse_optional_price, parse_price_value, read_checked_body,
@@ -102,21 +103,25 @@ fn parse_search_json(body: &str) -> Result<Vec<(String, String)>, VenueError> {
         .collect())
 }
 
+/// The first result of a chart answer, its prices in the main currency of the listing.
 fn chart_result(body: &str) -> Result<Value, VenueError> {
     let root: Value =
         serde_json::from_str(body).map_err(|e| VenueError::Parse(format!("yahoo chart: {e}")))?;
     if let Some(err) = root.pointer("/chart/error").filter(|v| !v.is_null()) {
         return Err(VenueError::Parse(format!("yahoo chart error: {err}")));
     }
-    root.pointer("/chart/result/0")
+    let result = root
+        .pointer("/chart/result/0")
         .cloned()
-        .ok_or_else(|| VenueError::Parse("yahoo chart missing result[0]".to_string()))
+        .ok_or_else(|| VenueError::Parse("yahoo chart missing result[0]".to_string()))?;
+    unit::to_main(result)
 }
 
 /// Parse a Yahoo `/v8/finance/chart/{sym}` JSON payload into a top-of-book [`Tick`],
 /// converting JSON numbers through `serde_json::Number::to_string()` -> `Decimal` (no `f64`).
 pub fn parse_chart_quote_json(body: &str, instrument: &InstrumentId) -> Result<Tick, VenueError> {
     let result = chart_result(body)?;
+    let instrument = &unit::with_unit(&result, instrument)?;
     let meta = result
         .get("meta")
         .ok_or_else(|| VenueError::Parse("yahoo chart missing meta".to_string()))?;
@@ -171,6 +176,7 @@ pub fn parse_chart_bars_json(
     interval_secs: i64,
 ) -> Result<Vec<Bar>, VenueError> {
     let result = chart_result(body)?;
+    let instrument = &unit::with_unit(&result, instrument)?;
     let timestamps = result
         .get("timestamp")
         .and_then(Value::as_array)
@@ -223,14 +229,23 @@ pub fn parse_chart_bars_json(
             .transpose()?
             .unwrap_or(Decimal::ZERO);
 
+        let (open, close) = (
+            parse_price_value(open_v, "open")?,
+            parse_price_value(close_v, "close")?,
+        );
+        let (low, high) = unit::range_with(
+            (open, close),
+            parse_price_value(low_v, "low")?,
+            parse_price_value(high_v, "high")?,
+        );
         let bar = Bar {
             instrument: instrument.clone(),
             open_ts_ns,
             close_ts_ns,
-            open: parse_price_value(open_v, "open")?,
-            high: parse_price_value(high_v, "high")?,
-            low: parse_price_value(low_v, "low")?,
-            close: parse_price_value(close_v, "close")?,
+            open,
+            high,
+            low,
+            close,
             volume,
         };
         bar.validate()
@@ -243,7 +258,8 @@ pub fn parse_chart_bars_json(
 /// Dividends of a chart payload requested with `events=div`.
 ///
 /// Yahoo stamps one with the open of its ex-date and gives the amount in the units of its closes:
-/// adjusted for every split and bonus since, and in pence for a London share quoted in pence.
+/// adjusted for every split and bonus since. For a London share quoted in pence both are in pence,
+/// whatever currency the company declared, and both are in pounds here.
 /// Closes from before a demerger are scaled down for it too, but most amounts are not, so those
 /// dividends count a few percent too high. No event tells of a demerger, so it stays that way.
 fn parse_dividends(result: &Value, instrument: &InstrumentId) -> Result<Vec<Dividend>, VenueError> {
@@ -345,6 +361,7 @@ fn parse_history_page(
     interval: &str,
 ) -> Result<History, VenueError> {
     let result = chart_result(body)?;
+    let instrument = &unit::with_unit(&result, instrument)?;
     let dividends = parse_dividends(&result, instrument)?;
     let session = |key: &str| {
         result

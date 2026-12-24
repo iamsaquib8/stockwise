@@ -4,7 +4,7 @@
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{bail_invalid, bail_rejected};
 use crate::cli::orders::{When, open_order_lines, short_note};
-use crate::cli::{OrderPreview, OutputFormat, csv_escape, output, symbols};
+use crate::cli::{OrderPreview, OutputFormat, csv_escape, listed, output, symbols};
 use anyhow::{Context, Result};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -245,6 +245,9 @@ async fn preview_own_price(
         .map_or(OrderType::Market, |price| OrderType::Limit { price });
     let (now_ns, mut notes) = (WallClock::new().now_ns(), Vec::new());
     let quote = market_price(feed, id, order_type, true, now_ns, &mut notes).await?;
+    let (id, quote) =
+        listed::after_change(&paper, id.clone(), quote, order_type, true, &mut notes)?;
+    let id = &id;
     let (None, Some(reference_price)) = (quote, order.limit) else {
         return Ok(None);
     };
@@ -347,16 +350,21 @@ pub async fn order(
     let qty = Qty::new(qty_dec);
     // Read the ledger only if there is one: a dry run must not create it.
     let path = db_path();
-    let (held, reduces, selling) = if path.exists() {
-        let paper = PaperBackplane::open(&path)?;
-        (
+    let account = path
+        .exists()
+        .then(|| PaperBackplane::open(&path))
+        .transpose()?;
+    let (held, reduces, selling) = match &account {
+        Some(paper) => (
             paper.positions()?,
-            only_reduces(&paper, &id, side, qty)?,
+            only_reduces(paper, &id, side, qty)?,
             waiting_sells(&paper.open_orders()?, &id),
-        )
-    } else {
-        (Vec::new(), false, Decimal::ZERO)
+        ),
+        None => (Vec::new(), false, Decimal::ZERO),
     };
+    let feed = KeylessRouter::new()?;
+    let id = listed::identify(&feed, &id, account.as_ref(), reduces).await?;
+    drop(account);
     ensure_bookable(&id, side, qty, &held)?;
     let limit = match limit_raw {
         Some(raw) => {
@@ -367,7 +375,6 @@ pub async fn order(
         None => None,
     };
     let order_type = limit.map_or(OrderType::Market, |price| OrderType::Limit { price });
-    let feed = KeylessRouter::new()?;
     let now_ns = WallClock::new().now_ns();
     if dry_run {
         let ctx = McpContext {
@@ -401,8 +408,12 @@ pub async fn order(
     warn(&notes);
     let quote = quote?;
     let mut paper = open_account(cfg.currency)?;
+    let mut notes = Vec::new();
+    let (id, quote) = listed::after_change(&paper, id, quote, order_type, reduces, &mut notes)?;
+    warn(&notes);
     refresh(&feed, &mut paper, &cfg.risk).await?;
     let held = paper.positions()?;
+    ensure_bookable(&id, side, qty, &held)?;
     let selling = waiting_sells(&paper.open_orders()?, &id);
     let intent = OrderIntent::Submit {
         client_order_id: new_order_id("cli"),

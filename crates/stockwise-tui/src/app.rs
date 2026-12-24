@@ -242,6 +242,10 @@ impl WatchRow {
 
     /// Apply a live L1 quote [`Tick`] and refresh derived exact `Decimal` metrics.
     pub fn apply_tick(&mut self, tick: &Tick) {
+        if let Some(unit) = tick.instrument.unit() {
+            self.instrument = self.instrument.clone().with_unit(unit);
+            self.currency = self.instrument.quote_currency().ok();
+        }
         self.last = Some(tick.last);
         self.bid = tick.bid;
         self.ask = tick.ask;
@@ -261,7 +265,14 @@ impl WatchRow {
             .and_then(|avg| Price::try_new(avg).ok());
         let marked = held.zip(self.last);
         self.market_value = marked.and_then(|(pos, mark)| pos.checked_market_value(mark).ok());
-        self.unrealized_pnl = marked.and_then(|(pos, mark)| pos.checked_unrealized_pnl(mark).ok());
+        // A cost typed in pence would show a loss of 99%.
+        let typed_small = |cost: Price, mark| {
+            let unit = self.instrument.unit();
+            unit.is_some_and(|unit| unit.looks_small(cost.as_decimal(), mark))
+        };
+        self.unrealized_pnl = marked
+            .filter(|(_, mark)| !self.avg_cost.is_some_and(|cost| typed_small(cost, *mark)))
+            .and_then(|(pos, mark)| pos.checked_unrealized_pnl(mark).ok());
     }
 }
 
@@ -736,6 +747,15 @@ impl DeskState {
                 let name = instrument.symbol();
                 format!("No order placed: no current price for {name}. Try again shortly.")
             })
+    }
+
+    /// `instrument` with what the feed quotes it in, once a price has said so.
+    pub(crate) fn identified(&self, instrument: InstrumentId) -> InstrumentId {
+        let row = self.rows().find(|row| row.instrument == instrument);
+        match row.and_then(|row| row.instrument.unit()) {
+            Some(unit) => instrument.with_unit(unit),
+            None => instrument,
+        }
     }
 
     fn rows(&self) -> impl Iterator<Item = &WatchRow> {

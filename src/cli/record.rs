@@ -260,6 +260,7 @@ pub(super) async fn watch_stream(
         events.close();
     }
     alerts.announce();
+    alerts.follow(&router, interval);
     let (send, mut closes) = watch::channel(BTreeMap::new());
     tokio::spawn(prev_closes(router, ids.to_vec(), send));
     let mut stop = pin!(interrupted());

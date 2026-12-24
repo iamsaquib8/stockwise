@@ -76,14 +76,93 @@ without a price or a current exchange rate is named and left out of the total. I
 
 ## Alerts
 
+StockWise can tell you about prices, paper orders, risk limits and lost price feeds. It does so only while
+a command runs.
+
+### Triggers you write
+
 ```bash
 stockwise watch AAPL --stream --alert "AAPL > 350" --notify desktop
+stockwise watch COINBASE:BTC-USD --stream --alert "COINBASE:BTC-USD imbalance > 0.6"
 ```
 
-`--alert` (repeatable) takes `>`, `<`, `crosses`, or a percent move such as `+5%` or `-5%`. Percent
-alerts fire only in regular hours. An alert fires once, and again only after the price is back past
-the level by 0.1%. Alerts work only while the command runs. `--notify` takes `desktop` (macOS and
-Linux) and `webhook`; set `alert_webhook` in the config or `STOCKWISE_ALERT_WEBHOOK`.
+`--alert` is repeatable, and `[[alerts]]` in `stockwise.toml` holds the ones you keep.
+
+| Condition | Fires when |
+|---|---|
+| `AAPL > 350`, `AAPL < 300`, `AAPL crosses 320` | The price is past the level. `crosses` waits until the price changes sides |
+| `AAPL +5%`, `AAPL -5%` | The price moved that far since the previous close, in regular hours |
+| `COINBASE:BTC-USD spread > 0.05%` | The gap between bid and ask is that wide (crypto feeds) |
+| `COINBASE:BTC-USD imbalance > 0.6` | The top 10 levels of the order book (Binance, Coinbase) lean that far, from -1 (all offers) to 1 (all bids) |
+| `AAPL rsi(14) > 70`, `AAPL 1m close crosses above sma(20)` | An indicator of the [strategy rules](backtesting.md#rules) holds on a finished daily or minute bar |
+
+An alert fires once, and again only after the condition was clearly false. When a feed has no bid
+and ask, or no order book, StockWise says so.
+
+### What StockWise tells you by itself
+
+Set `notify` in `stockwise.toml` to hear about these:
+
+```toml
+notify = ["desktop", "slack"]
+```
+
+- a paper order filled, partly filled, refused or cancelled
+- an order blocked by a risk limit, and the daily loss limit reached
+- the kill switch turned on, while `run` or the desk is open
+- a price feed lost, and back, while prices stream (`watch --stream`, `vault record`, `run`, the
+  desk). A feed is lost when it answers for none of the symbols you follow. One symbol that keeps
+  failing while others have prices is told by its name, and not to PagerDuty
+
+A `--dry-run` sends nothing.
+
+### Targets
+
+`desktop` needs nothing (macOS and Linux). Save the address of any other target once, in the OS
+keyring. `alert set` reads it from stdin, so it stays out of your shell history.
+
+```bash
+stockwise alert set slack
+stockwise alert test slack
+stockwise alert forget slack
+```
+
+| Target | What to save |
+|---|---|
+| `webhook` | Any URL. It gets JSON with `event`, `subject`, `message`, `time` (when it happened) and `id` |
+| `slack` | An incoming webhook: `https://hooks.slack.com/services/…` |
+| `discord` | A channel webhook: `https://discord.com/api/webhooks/…` |
+| `telegram` | `https://api.telegram.org/bot<token>/sendMessage?chat_id=<chat>` |
+| `pagerduty` | The routing key of an Events API v2 integration. Fills and cancellations are not sent; a feed that comes back resolves its incident |
+
+Instead of the keyring you can set `STOCKWISE_ALERT_SLACK` (and `_DISCORD`, `_TELEGRAM`, …). For
+the webhook, `alert_webhook` in the config also works. Addresses must be `https://`, or `http://`
+on your own computer.
+
+A `./stockwise.toml` may come with a folder from somebody else, so its `alert_webhook` is used for
+your `--alert` and `[[alerts]]` conditions only. Orders, risk limits and price feeds go to an address
+you saved with `alert set`, set in `STOCKWISE_ALERT_…`, or wrote in the `config.toml` in your OS
+config directory. A `notify` in any file only chooses among those. A file named with `--config`
+counts like `./stockwise.toml`, unless it is that `config.toml`.
+
+- Messages carry no account number and no balance.
+- A target that is slow or down never delays trading or prices. StockWise warns about it once.
+  A one-off command such as `order` prints its result first, then may take about 6 seconds to exit,
+  also when your keyring is still asking you.
+- The same thing is told at most once a minute (orders stopped by the kill switch or the daily loss
+  count as one thing, whatever the symbol), the daily loss once a day, and no more than 30
+  messages go out in a minute. The next message says how many were left out. A daily loss, the kill
+  switch, a blocked order and a lost or returned feed are never left out for that limit.
+- A chat message sent more than a minute late says when it happened. A paper fill has the time the
+  account records: for a fill from a price bar, the bar's open.
+- A target that falls behind, as after hours of being down, keeps the newest 64 other messages
+  waiting, and the next one says how many older ones were left out. A daily loss, the kill switch,
+  blocked orders and lost or returned feeds are all kept while the command runs.
+- A target that could not be reached, or says to wait up to 5 seconds, is tried once more. After other server errors
+  only `webhook` and `pagerduty` are, because they can tell a repeated message by its id.
+- A daily loss, the kill switch, a blocked order and a lost or returned feed are tried again, at most
+  a minute apart, until the target takes them or the command ends. A chat may then show one twice.
+  If the target refuses one for good, or the command ends first, StockWise shows it on screen.
 
 ## dashboard
 
@@ -151,6 +230,8 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 | `--resolution` | `1d` (default) or `1m` |
 | `--size` | `25%` of the account, or a quantity |
 | `--fill` | `next-open` (default) or `close` |
+| `--slippage` | `square-root` (default): [large orders](backtesting.md#large-orders) cost more. `fixed`: one cost for every size, and every order fills whole |
+| `--max-volume` | The largest share of a bar's volume that orders fill, `10%` by default |
 | `--report <FILE>`, `--force` | Save one HTML page; replace a file StockWise did not write |
 | `--source` | `nse` or `bse`: the exchange's own files, without dividends |
 | `--dividends` | `on` (default) or `off`. See [current limits](backtesting.md#current-limits) |
@@ -178,6 +259,7 @@ Alpaca practice account. No command trades with real money. See [Paper trading a
 | `stockwise order cancel <ORDER_ID>` | |
 | `stockwise order status` | `--order-id <ID>`. Lists recent fills and waiting orders |
 | `stockwise order positions` | Cash and open positions |
+| `stockwise order currency <SYMBOL> <CODE>` | Accepts that a share is quoted in another currency now, and sets its saved prices aside. See [Currencies](paper.md#currencies) |
 | `stockwise order check` | Reads an order preview from Zerodha's Kite CLI. See below |
 | `stockwise order confirm [ID]` | Shows an order that an AI app prepared and sends it to your [Alpaca practice account](brokers.md#your-alpaca-practice-account) after you type a code. Without an ID it lists the waiting ones |
 
@@ -212,6 +294,9 @@ Broker credentials in your OS keyring. See [Brokers](brokers.md).
 | `stockwise venue status [VENUE]` | The same, for one venue |
 | `stockwise venue login <VENUE>` | Read credential JSON from stdin and store it |
 | `stockwise venue test <VENUE>` | Fetch a quote, or ask the broker for balances |
+
+For `openalgo`, `login` and `test` need the server's address in the settings file, and `test` reads
+more than the balances. See [OpenAlgo](brokers.md#openalgo).
 
 ## mcp
 
@@ -253,6 +338,7 @@ refresh_ms = 1000
 currency = "USD"
 default_mode = "paper"        # "live" is refused
 # alert_webhook = "https://..."
+# notify = ["desktop"]        # paper orders, risk limits and price feeds
 sort = "change_pct"           # change_pct, alpha, value, custom
 
 [display]
@@ -268,7 +354,7 @@ watch = ["AAPL", "BTC-USD", "RELIANCE.NS"]
 [[lots]]                      # holdings to show profit and loss for
 symbol = "NVDA"
 qty = "25"
-unit_cost = "118.40"
+unit_cost = "118.40"           # in the main currency: 1.25 for a London share at 125 pence
 fee = "1.00"
 
 [[alerts]]
@@ -281,6 +367,9 @@ max_order_notional = "100000"
 max_position_weight_pct = "25"
 max_daily_loss = "5000"
 kill_switch_armed = false
+
+# [brokers.openalgo]          # your own OpenAlgo server; the API key goes in the keyring
+# url = "http://127.0.0.1:5000"
 
 [practice_orders]             # off unless you add it
 alpaca = true                 # AI apps may prepare orders for your Alpaca practice account

@@ -23,7 +23,7 @@ pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 5;
 /// redirects disabled (preventing custom broker credential headers from leaking
 /// across origins), and the `stockwise/0.9` user agent.
 pub fn build_http_client(timeout_secs: u64) -> Result<Client, VenueError> {
-    finish(client_builder(timeout_secs))
+    finish(http_client_builder(timeout_secs))
 }
 
 /// [`build_http_client`] for requests that move an order: it ignores the proxy settings of the
@@ -31,7 +31,7 @@ pub fn build_http_client(timeout_secs: u64) -> Result<Client, VenueError> {
 /// an old connection had closed.
 pub(crate) fn build_order_client(timeout_secs: u64) -> Result<Client, VenueError> {
     finish(
-        client_builder(timeout_secs)
+        http_client_builder(timeout_secs)
             .no_proxy()
             .pool_max_idle_per_host(0),
     )
@@ -43,7 +43,7 @@ fn finish(builder: reqwest::ClientBuilder) -> Result<Client, VenueError> {
         .map_err(|e| VenueError::Http(format!("failed to build HTTP client: {e}")))
 }
 
-fn client_builder(timeout_secs: u64) -> reqwest::ClientBuilder {
+pub(crate) fn http_client_builder(timeout_secs: u64) -> reqwest::ClientBuilder {
     let request_secs = timeout_secs.max(1);
     let connect_secs = DEFAULT_CONNECT_TIMEOUT_SECS.min(request_secs);
     Client::builder()
