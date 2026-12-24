@@ -105,6 +105,7 @@ async fn run_backtest_cpcv_returns_the_engine_report_or_refuses() {
             risk_limits: ctx.risk_limits,
             allow_short: false,
             fill_timing: stockwise_engine::FillTiming::default(),
+            fill_model: stockwise_engine::FillModel::default(),
             dividends: Default::default(),
         },
     )
@@ -178,7 +179,10 @@ async fn resources_are_read_only_and_never_create_the_ledger() {
     ];
 
     let out = rpc(ctx.clone(), &requests).await;
-    assert_eq!(out[0]["result"]["capabilities"]["resources"], json!({}));
+    assert_eq!(
+        out[0]["result"]["capabilities"]["resources"],
+        json!({ "subscribe": true })
+    );
     let uris: Vec<&str> = out[1]["result"]["resources"]
         .as_array()
         .unwrap()
@@ -187,7 +191,12 @@ async fn resources_are_read_only_and_never_create_the_ledger() {
         .collect();
     assert_eq!(
         uris,
-        ["stockwise://risk/state", "stockwise://paper/positions"]
+        [
+            "stockwise://risk/state",
+            "stockwise://paper/positions",
+            "stockwise://streams/quotes",
+            "stockwise://engine/runs",
+        ]
     );
     let risk = body(&out[2]);
     assert_eq!(risk["limits"]["kill_switch_armed"], false);

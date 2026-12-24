@@ -226,7 +226,7 @@ fn bad_list(broker: &str, why: impl std::fmt::Display) -> VenueError {
 
 /// Split an instrument into its exchange and bare ticker. The exchange must be stated, by
 /// `NSE:`/`BSE:` or by `.NS`/`.BO`, and the two must agree.
-fn exchange_and_ticker<'a>(
+pub(crate) fn exchange_and_ticker<'a>(
     broker: &str,
     instrument: &'a InstrumentId,
 ) -> Result<(Exchange, &'a str), VenueError> {

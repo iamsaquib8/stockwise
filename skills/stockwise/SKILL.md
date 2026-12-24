@@ -25,6 +25,10 @@ arithmetic. Quotes for US and Indian shares and crypto need no key.
    `stockwise mcp` (`--transport stdio`, or loopback `--transport http --port 8787`).
    `stockwise connect [CLIENT]` registers it with an AI app (`--list` shows the
    supported ones) and installs these skills where the app reads skills.
+   Resources to read or subscribe to: `stockwise://streams/quotes?symbols=...`,
+   `stockwise://streams/orderbook/{symbol}` (coins only),
+   `stockwise://engine/runs` and `stockwise://risk/state`. When a quote or book
+   has `late: true`, say so with the price.
 2. **CLI:** `stockwise <command>` with `--json` or `--csv` for structured output.
    `stockwise <command> --help` lists every option. If the program is missing,
    ask the user to install it rather than installing it yourself.

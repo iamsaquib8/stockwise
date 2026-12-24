@@ -54,6 +54,7 @@ fn cfg(max_daily_loss: Decimal) -> ReplayConfig {
         },
         allow_short: false,
         fill_timing: FillTiming::NextOpen,
+        fill_model: stockwise_engine::FillModel::Fixed,
         dividends: DividendSet::default(),
     }
 }

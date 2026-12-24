@@ -26,7 +26,12 @@ pub(crate) async fn quote(
     Ok((tick, about))
 }
 
-fn describe(id: &InstrumentId, tick: &Tick, listing: &Listing, now: i64) -> Map<String, Value> {
+pub(crate) fn describe(
+    id: &InstrumentId,
+    tick: &Tick,
+    listing: &Listing,
+    now: i64,
+) -> Map<String, Value> {
     let is_index = id.symbol().starts_with('^');
     // A listing on an exchange that is not known here is still in what the feed says.
     let unit = tick.instrument.unit();

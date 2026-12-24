@@ -151,6 +151,8 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 | `--resolution` | `1d` (default) or `1m` |
 | `--size` | `25%` of the account, or a quantity |
 | `--fill` | `next-open` (default) or `close` |
+| `--slippage` | `square-root` (default): [large orders](backtesting.md#large-orders) cost more. `fixed`: one cost for every size, and every order fills whole |
+| `--max-volume` | The largest share of a bar's volume that orders fill, `10%` by default |
 | `--report <FILE>`, `--force` | Save one HTML page; replace a file StockWise did not write |
 | `--source` | `nse` or `bse`: the exchange's own files, without dividends |
 | `--dividends` | `on` (default) or `off`. See [current limits](backtesting.md#current-limits) |
@@ -211,6 +213,9 @@ Broker credentials in your OS keyring. See [Brokers](brokers.md).
 | `stockwise venue status [VENUE]` | The same, for one venue |
 | `stockwise venue login <VENUE>` | Read credential JSON from stdin and store it |
 | `stockwise venue test <VENUE>` | Fetch a quote, or ask the broker for balances |
+
+For `openalgo`, `login` and `test` need the server's address in the settings file, and `test` reads
+more than the balances. See [OpenAlgo](brokers.md#openalgo).
 
 ## mcp
 
@@ -280,6 +285,9 @@ max_order_notional = "100000"
 max_position_weight_pct = "25"
 max_daily_loss = "5000"
 kill_switch_armed = false
+
+# [brokers.openalgo]          # your own OpenAlgo server; the API key goes in the keyring
+# url = "http://127.0.0.1:5000"
 ```
 
 Write money and quantities as strings or whole numbers, not decimals such as `1.5`.

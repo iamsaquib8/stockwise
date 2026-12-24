@@ -699,6 +699,76 @@ fn a_ratio_that_the_price_did_not_follow_is_reported() {
     assert_eq!(jumps(&bars, &[bonus]), ["2024-01-02 (100 to 110)"]);
 }
 
+#[test]
+fn a_split_changes_neither_the_volume_limit_nor_the_price_of_size() {
+    use stockwise_engine::{
+        CostModel, DividendSet, FillModel, FillTiming, ReplayConfig, TomlStrategySpec,
+        run_replay_after,
+    };
+    use stockwise_types::{Currency, MarketEvent, Money, RiskLimits};
+    // As traded: 1,000 shares a day at 200, and after a split of 2 to 1 2,000 a day at 100.
+    let first = day("2024-01-01");
+    let raw: Vec<Bar> = (0..10)
+        .map(|n| {
+            let (price, volume) = if n < 5 { (200, 1_000) } else { (100, 2_000) };
+            let mut bar = flat_bar(&acme(), first + Days::new(n), Decimal::from(price));
+            bar.volume = Decimal::from(volume);
+            bar
+        })
+        .collect();
+    let split = CorporateAction {
+        symbol: "ACME".into(),
+        ex_date: first + Days::new(5),
+        kind: "split",
+        effect: ActionEffect::Factor {
+            num: dec!(1),
+            den: dec!(2),
+        },
+    };
+    let mut adjusted = raw.clone();
+    adjust(&mut adjusted, &[split]).unwrap();
+
+    // Asks for 1,000 shares on the first day after `before`, and gets them on the next.
+    let bought = |bars: &[Bar], before: usize| {
+        let spec: TomlStrategySpec = toml::from_str(
+            "name = 'b'\nkind = 'rules'\norder_qty = '1000'\nentry = ['close > 1']\nexit = ['close < 1']",
+        )
+        .unwrap();
+        let events: Vec<_> = bars.iter().cloned().map(MarketEvent::Bar).collect();
+        let config = ReplayConfig {
+            initial_cash: Money::new(dec!(1_000_000), Currency::INR),
+            cost_model: CostModel::none(),
+            risk_limits: RiskLimits {
+                max_order_notional: dec!(1_000_000),
+                max_position_weight_pct: dec!(100),
+                max_daily_loss: dec!(1_000_000),
+                kill_switch_armed: false,
+            },
+            allow_short: false,
+            fill_timing: FillTiming::NextOpen,
+            fill_model: FillModel::default(),
+            dividends: DividendSet::default(),
+        };
+        let (earlier, tested) = events.split_at(before);
+        let mut strategy = spec.build().unwrap();
+        let result = run_replay_after(strategy.as_mut(), earlier, tested, &config).unwrap();
+        let fill = &result.fills[0];
+        (fill.fill_qty.as_decimal(), fill.fill_price.as_decimal())
+    };
+    // Both sides of the split: a tenth of 2,000 of today's shares, and no move to pay for.
+    for before in [2, 6] {
+        assert_eq!(
+            bought(&adjusted, before),
+            (dec!(200), dec!(100)),
+            "{before}"
+        );
+    }
+    // Prices as traded, as from the BSE files, show a fall that never was, so size costs more.
+    let (qty, price) = bought(&raw, 6);
+    assert_eq!(qty, dec!(200));
+    assert!(price > dec!(101), "{price}");
+}
+
 #[tokio::test]
 async fn an_undated_split_of_another_share_does_not_hold_back_prices() {
     let vault = TempVault::new("undated");

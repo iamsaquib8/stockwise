@@ -17,7 +17,7 @@ use std::time::Duration;
 use stockwise_engine::{
     CostModel, DEFAULT_ORDER_QTY, DividendSet, EngineError, FillTiming, LiveOrderRouter,
     ReplayConfig, benchmark::assess, benchmark::is_crypto, cold_symbols, lead_bars,
-    monte_carlo_bootstrap, period_count, resolve_strategy_spec, run_cpcv, run_replay,
+    monte_carlo_bootstrap, period_count, resolve_strategy_spec, run_cpcv, run_replay_after,
     run_walk_forward, split_warmup,
 };
 use stockwise_types::{
@@ -479,12 +479,13 @@ pub async fn run_backtest(
         risk_limits: cfg.risk,
         allow_short: false,
         fill_timing: args.fill_timing,
+        fill_model: args.fill_model,
         dividends,
     };
     let mut strat = spec
         .build_warm(&earlier, replay_cfg.initial_cash)
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
-    let result = run_replay(strat.as_mut(), &events, &replay_cfg)
+    let result = run_replay_after(strat.as_mut(), &earlier, &events, &replay_cfg)
         .with_context(|| format!("backtest replay failed for `{strategy_spec}`"))?;
     for warning in strat.warnings() {
         eprintln!("warning: {warning}");
@@ -573,7 +574,11 @@ pub async fn run_backtest(
 }
 
 /// Execute `stockwise venue login <VENUE>` reading credential JSON from stdin (never argv).
-pub fn run_venue_login(venue_id: &str, format: OutputFormat) -> Result<()> {
+pub fn run_venue_login(
+    venue_id: &str,
+    config: Option<&std::path::Path>,
+    format: OutputFormat,
+) -> Result<()> {
     let id = venue_id.trim().to_ascii_lowercase();
     let catalog = build_venue_catalog();
     let meta = catalog
@@ -584,6 +589,10 @@ pub fn run_venue_login(venue_id: &str, format: OutputFormat) -> Result<()> {
         println!("venue `{id}` is keyless and requires no login credentials.");
         return Ok(());
     }
+    let openalgo_url = match id.as_str() {
+        "openalgo" => Some(super::openalgo::announce_url(config, format)?),
+        _ => None,
+    };
     // With `--json`, stderr carries only the error object.
     if format != OutputFormat::Json {
         eprintln!("Paste JSON credentials for `{id}` then press Ctrl+D (stored in OS keyring):");
@@ -597,8 +606,16 @@ pub fn run_venue_login(venue_id: &str, format: OutputFormat) -> Result<()> {
         bail_invalid!("no credentials provided on stdin");
     }
     serde_json::from_str::<serde_json::Value>(trimmed).context("credentials must be valid JSON")?;
+    let pinned;
+    let trimmed = match &openalgo_url {
+        Some(url) => {
+            pinned = super::openalgo::pin_url(url, trimmed)?;
+            pinned.as_str()
+        }
+        None => trimmed,
+    };
     // Validate venue-specific credential schema offline before overwriting OS keyring.
-    if meta.supports_execution {
+    if meta.supports_execution || openalgo_url.is_some() {
         let mem = stockwise_venues::MemoryKeyring::new();
         mem.set(&venue_account_key(&id), trimmed)?;
         open_execution_venue(&id, &mem, meta.supports_paper)
@@ -613,7 +630,11 @@ pub fn run_venue_login(venue_id: &str, format: OutputFormat) -> Result<()> {
 }
 
 /// Execute `stockwise venue test <VENUE>` probing real feed/keyring connectivity.
-pub async fn run_venue_test(venue_id: &str, format: OutputFormat) -> Result<()> {
+pub async fn run_venue_test(
+    venue_id: &str,
+    config: Option<&std::path::Path>,
+    format: OutputFormat,
+) -> Result<()> {
     let id = venue_id.trim().to_ascii_lowercase();
     let (ok, detail) = match id.as_str() {
         "keyless_quotes" | "binance" => {
@@ -624,6 +645,7 @@ pub async fn run_venue_test(venue_id: &str, format: OutputFormat) -> Result<()> 
                 Err(e) => (false, format!("probe failed: {e}")),
             }
         }
+        "openalgo" => return super::openalgo::test(config, format).await,
         "coinbase" => {
             let sym: InstrumentId = "COINBASE:BTC-USD".parse()?;
             let router = KeylessRouter::new()?;
@@ -724,6 +746,7 @@ fn desk_state(cfg: &WorkspaceConfig, symbols: &[String]) -> Result<stockwise_tui
 pub async fn run_mcp(
     cfg: &WorkspaceConfig,
     config: Option<&std::path::Path>,
+    watch: &[String],
     transport: &str,
     port: Option<u16>,
 ) -> Result<()> {
@@ -738,9 +761,14 @@ pub async fn run_mcp(
         allow_short: false,
         router,
     };
+    let server =
+        stockwise_mcp::StockWiseMcpServer::new(ctx).streaming(stockwise_mcp::StreamSettings {
+            watch: parse_ids(&default_symbols_or_fallback(watch))?,
+            ..Default::default()
+        });
     match transport {
-        "stdio" => stockwise_mcp::serve_stdio(ctx).await,
-        "http" => stockwise_mcp::serve_http(ctx, port.unwrap_or(8787)).await,
+        "stdio" => stockwise_mcp::serve_stdio(server).await,
+        "http" => stockwise_mcp::serve_http(server, port.unwrap_or(8787)).await,
         other => bail_invalid!("unsupported MCP transport `{other}`: expected `stdio` or `http`"),
     }
 }

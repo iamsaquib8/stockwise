@@ -31,6 +31,8 @@ Effort: S under a day, M a few days, L a week or more.
 - ✅ Official NSE daily prices, adjusted for splits and bonuses, and BSE daily prices as traded. Why: Libraries for this break often ([jugaad-data #81](https://github.com/jugaad-py/jugaad-data/issues/81))
 - ✅ Backtests with next-open fills, exact decimals, costs, refused orders explained, and walk-forward,
   Monte Carlo and CPCV ([#394](https://github.com/iamsaquib8/stockwise/issues/394)). Why: Look-ahead and short history are the top trust questions
+- ✅ Large orders cost more in a backtest and fill only a part of the volume, and the report says what did
+  not fill ([#383](https://github.com/iamsaquib8/stockwise/issues/383)). Why: Fixed slippage flatters small shares and large accounts
 - ✅ A comparison with buy and hold and the S&P 500 or Nifty 50, and a one-page report. Why: Asked for in [NautilusTrader](https://github.com/nautechsystems/nautilus_trader/issues/4229) and [TradingAgents](https://github.com/TauricResearch/TradingAgents/issues/628). The report: Reporting is the top request in [bt](https://github.com/pmorissette/bt/issues/235)
 - ✅ Dividends in backtests, as cash on the ex-date ([#394](https://github.com/iamsaquib8/stockwise/issues/394)). Why: [vectorbt #243](https://github.com/polakowo/vectorbt/issues/243), [Lean #10284](https://github.com/QuantConnect/Lean/issues/10284)
 - ✅ Your own rules in one file, position sizes, and baskets with rebalancing
@@ -40,6 +42,8 @@ Effort: S under a day, M a few days, L a week or more.
 - ✅ Paper orders and backtests in London and other listings whose currency only the price feed knows,
   with pence booked as pounds ([#388](https://github.com/iamsaquib8/stockwise/issues/388))
 - ✅ An MCP server with 15 tools for AI apps: paper orders only
+- ✅ Live prices, order books, running strategies and risk limits that an AI app can subscribe to
+  ([#485](https://github.com/iamsaquib8/stockwise/issues/485))
 - ✅ `--json` and `--csv` on the commands, with coded errors
 
 What does not work yet is on one page:
@@ -128,7 +132,8 @@ data or misprices an order.
 
 - 💡 NSE option chain, read-only. One tool for it has 681 stars, but it breaks often.
 - 💡 Quotes from your own broker login ([#253](https://github.com/iamsaquib8/stockwise/issues/253)),
-  more Indian brokers through OpenAlgo ([#270](https://github.com/iamsaquib8/stockwise/issues/270))
+  also from your own OpenAlgo server, which only `venue test openalgo` reads so far
+  ([#270](https://github.com/iamsaquib8/stockwise/issues/270))
 - 💡 Company fundamentals in rules and on the desk
 - 💡 Charts inside AI apps ([#483](https://github.com/iamsaquib8/stockwise/issues/483)) and an agent
   loop that ends in paper trading, never live money

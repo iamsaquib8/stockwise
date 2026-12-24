@@ -21,7 +21,7 @@ with you.
 ## Scope — please pay special attention to
 
 - **Venue credentials** for Alpaca, Interactive Brokers, Zerodha, Angel One,
-  Upstox, Dhan and Fyers. `stockwise venue login <VENUE>` reads them from
+  Upstox, Dhan, Fyers and OpenAlgo. `stockwise venue login <VENUE>` reads them from
   standard input and stores them only in the OS keyring. Report any way they
   reach a file, a log, an error message, a URL or an MCP reply.
 - **The live-order boundary.** `order`, `tui`, `mcp` and `run` use the paper
@@ -29,8 +29,8 @@ with you.
   is off and Alpaca credentials in the keyring; in this version it then stops
   without sending an order. Report anything that makes a command send an order
   to a broker, or that gets a paper order past the risk limits.
-- **Local data.** `paper.db` (cash, orders and fills) and the market vault
-  (`catalog.db` and `.swv` files) are in the `stockwise` folder of your user data
+- **Local data.** `paper.db` (cash, orders and fills), `runs` (what each running
+  strategy did last) and the market vault (`catalog.db` and `.swv` files) are in the `stockwise` folder of your user data
   directory; `statusbar` keeps a small quote cache in your user cache directory.
   On Linux and macOS, StockWise creates these folders owner-only (0700) and these
   files owner-only (0600), and tightens a readable file when it next opens it. It

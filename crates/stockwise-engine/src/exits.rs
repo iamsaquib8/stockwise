@@ -124,8 +124,9 @@ impl Strategy for TrailingStopStrategy {
 
         intents
             .retain(|i| !matches!(i, OrderIntent::Submit { instrument, .. } if instrument == inst));
-        // ponytail: assumes the fill reaches the ledger before the next event, as in replay and
-        // paper. A venue that fills later needs in-flight tracking here, or this sells twice.
+        // ponytail: assumes the fill reaches the ledger before the next event, as in paper, or that
+        // the broker drops an order that repeats an unfinished one, as in a backtest. A venue that
+        // does neither needs in-flight tracking here, or this sells twice.
         self.seq = self.seq.saturating_add(1);
         intents.push(OrderIntent::Submit {
             client_order_id: format!("{}-stop-{}", self.inner.name(), self.seq),
@@ -335,6 +336,7 @@ mod tests {
             },
             allow_short: false,
             fill_timing: crate::sim::FillTiming::default(),
+            fill_model: crate::FillModel::Fixed,
             dividends: Default::default(),
         }
     }

@@ -8,8 +8,10 @@ pub mod evals;
 mod orders;
 mod quote;
 mod resources;
+pub mod runs;
 pub mod server;
 mod strategy_file;
+mod streams;
 
 pub use connect::{
     CLIENT_IDS, Client, ConnectReport, Format, SKILL, SKILLS, clients, register_client,
@@ -19,6 +21,7 @@ pub use server::{
     DISCLAIMER, McpContext, RiskSource, StockWiseMcpServer, TOOL_NAMES, all_tools, serve_http,
     serve_stdio,
 };
+pub use streams::StreamSettings;
 
 /// Crate identifier used during workspace initialization checks.
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");

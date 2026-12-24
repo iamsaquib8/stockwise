@@ -20,6 +20,7 @@ use stockwise_engine::{
     Broker, CostModel, DEFAULT_ORDER_QTY, EngineError, LiveBackplane, LiveConfirmation,
     PaperBackplane, PortfolioLedger, Strategy, StrategyKind, resolve_strategy_spec, step,
 };
+use stockwise_mcp::runs::RunFile;
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, Price, Qty,
     Side, Tick,
@@ -155,7 +156,7 @@ pub(super) async fn paper(
         }
     }
     let mut csv_header = true;
-    let mut report = |message: Report<'_>| match message {
+    let mut show = |message: Report<'_>| match message {
         Report::Note(text) => eprintln!("{text}"),
         // Machine formats keep stdout to one record per execution event.
         Report::Decision(line) if format == OutputFormat::Human => println!("{line}"),
@@ -168,6 +169,18 @@ pub(super) async fn paper(
                 csv_header = false;
             }
         }
+    };
+    let names = settings.symbols.iter().map(ToString::to_string).collect();
+    let runs = stockwise_mcp::runs::dir_beside(&paper::db_path());
+    let status = RunFile::start(&runs, strategy.name(), names, resolution);
+    let status = status.inspect_err(|e| {
+        eprintln!("warning: AI apps cannot see this run, its status file failed: {e}");
+    });
+    let mut report = |message: Report<'_>| {
+        if let Ok(status) = &status {
+            message.save(status);
+        }
+        show(message);
     };
     let stop = async {
         if tokio::signal::ctrl_c().await.is_err() {
@@ -209,6 +222,27 @@ enum Report<'a> {
     Note(String),
     Decision(String),
     Execution(&'a ExecutionEvent),
+}
+
+impl Report<'_> {
+    fn save(&self, status: &RunFile) {
+        match self {
+            Self::Note(text) if text.starts_with("warning:") => status.warning(text),
+            Self::Note(_) => {}
+            Self::Decision(line) => status.decision(line),
+            Self::Execution(event) => status.order(&match event {
+                ExecutionEvent::Filled(f) => format!(
+                    "{:?} {} {} filled at {}",
+                    f.side, f.fill_qty, f.instrument, f.fill_price
+                ),
+                ExecutionEvent::Accepted { .. } => "an order waits for its price".into(),
+                ExecutionEvent::Cancelled { .. } => "an order was cancelled".into(),
+                ExecutionEvent::Rejected { reason, .. } => {
+                    format!("an order was refused: {reason}")
+                }
+            }),
+        }
+    }
 }
 
 struct Settings {
