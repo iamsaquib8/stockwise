@@ -153,7 +153,8 @@ counts like `./stockwise.toml`, unless it is that `config.toml`.
   count as one thing, whatever the symbol), the daily loss once a day, and no more than 30
   messages go out in a minute. The next message says how many were left out. A daily loss, the kill
   switch, a blocked order and a lost or returned feed are never left out for that limit.
-- A chat message sent more than a minute late says when it happened.
+- A chat message sent more than a minute late says when it happened. A paper fill has the time the
+  account records: for a fill from a price bar, the bar's open.
 - A target that falls behind, as after hours of being down, keeps the newest 64 other messages
   waiting, and the next one says how many older ones were left out. A daily loss, the kill switch,
   blocked orders and lost or returned feeds are all kept while the command runs.

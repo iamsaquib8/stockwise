@@ -892,9 +892,13 @@ fn announce_orders(
                 let qty = fill.fill_qty.as_decimal().normalize();
                 let price = fill.fill_price.as_decimal().normalize();
                 let message = format!("paper order {how}: {done} {qty} {symbol} at {price}");
-                Notice::new(kind, symbol, message)
+                let mut notice = Notice::new(kind, symbol, message)
                     .with("qty", qty.to_string())
-                    .with("price", price.to_string())
+                    .with("price", price.to_string());
+                // A fill from a bar is dated at its open, well before the bar is known.
+                let since = u64::try_from(fill.ts_ns).unwrap_or_default();
+                notice.at = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(since);
+                notice
             }
             ExecutionEvent::Cancelled { .. } => Notice::new(
                 Kind::OrderCancelled,
