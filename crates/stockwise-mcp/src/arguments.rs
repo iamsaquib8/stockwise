@@ -1,12 +1,12 @@
 //! Checks the arguments of a tool call against the tool's own schema. The protocol library does
 //! not, and an argument dropped in silence can turn a limit order into a market order.
 
-use crate::server::all_tools;
+use rmcp::model::Tool;
 use serde_json::{Map, Value};
 
 /// Refuse unknown arguments and wrong types. Ranges and formats are left to the tool.
-pub(crate) fn check(tool: &str, args: &Map<String, Value>) -> Result<(), String> {
-    let Some(tool) = all_tools().into_iter().find(|t| t.name == tool) else {
+pub(crate) fn check(tools: &[Tool], tool: &str, args: &Map<String, Value>) -> Result<(), String> {
+    let Some(tool) = tools.iter().find(|t| t.name == tool) else {
         return Ok(());
     };
     let known = tool

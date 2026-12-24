@@ -1,8 +1,12 @@
-//! Alpaca Markets REST execution connector (paper and live trading).
+//! Alpaca REST connector, for the practice account only (Alpaca calls it paper trading).
+//!
+//! [`PAPER_BASE_URL`] is the only address in here, and no setting, argument or answer changes it.
+//! There is on purpose no way to reach an account with real money.
 
+use crate::brokers::alpaca_account::{self, AccountState, MAX_ORDERS};
 use crate::http::{
-    DEFAULT_TIMEOUT_SECS, build_http_client, map_reqwest_error, now_ts_ns, parse_decimal_value,
-    parse_price_value, read_checked_body,
+    DEFAULT_TIMEOUT_SECS, build_order_client, map_reqwest_error, now_ts_ns, parse_decimal_value,
+    parse_price_value, read_checked_body, truncate_snippet,
 };
 use crate::secrets::Secret;
 use crate::traits::{ExecutionVenue, VenueError};
@@ -17,11 +21,8 @@ use stockwise_types::{
     Qty, Side, TimeInForce,
 };
 
-/// Alpaca paper-trading REST base URL.
+/// Address of Alpaca's practice accounts.
 pub const PAPER_BASE_URL: &str = "https://paper-api.alpaca.markets";
-
-/// Alpaca live-trading REST base URL.
-pub const LIVE_BASE_URL: &str = "https://api.alpaca.markets";
 
 /// Alpaca API credentials loaded from the keyring.
 #[derive(Clone, Deserialize)]
@@ -37,6 +38,13 @@ impl AlpacaCredentials {
     pub fn validate(&self) -> Result<(), VenueError> {
         if !self.api_key.is_real() || !self.api_secret.is_real() {
             return Err(VenueError::AuthMissing("alpaca".to_string()));
+        }
+        // Alpaca starts the key ids of real-money accounts with AK and those of practice ones with PK.
+        if self.api_key.expose().trim().starts_with("AK") {
+            return Err(VenueError::Unsupported(
+                "this is the key of an Alpaca account with real money. StockWise only uses an Alpaca practice account; save the keys of that one"
+                    .to_string(),
+            ));
         }
         Ok(())
     }
@@ -209,6 +217,22 @@ pub fn parse_order_response(
     })
 }
 
+/// Refuse an answer that is not about the order in `sent`.
+fn answers_this_order(body: &str, sent: &Value) -> Result<(), VenueError> {
+    let answer: Value =
+        serde_json::from_str(body).map_err(|e| VenueError::Parse(format!("alpaca order: {e}")))?;
+    let same = ["client_order_id", "symbol", "side"]
+        .iter()
+        .all(|key| answer[key].is_string() && answer[key] == sent[key]);
+    let number = |order: &Value| parse_decimal_value(&order["qty"], "qty").ok();
+    if same && number(&answer).is_some() && number(&answer) == number(sent) {
+        return Ok(());
+    }
+    Err(VenueError::Parse(
+        "alpaca answered about another order than the one it was sent".to_string(),
+    ))
+}
+
 /// Parse Alpaca `GET /v2/positions` JSON array into normalized [`Position`]s.
 pub fn parse_positions_response(body: &str) -> Result<Vec<Position>, VenueError> {
     let rows: Vec<Value> = serde_json::from_str(body)
@@ -272,10 +296,10 @@ pub fn parse_account_balances_response(body: &str) -> Result<Vec<Money>, VenueEr
     Ok(vec![Money::new(amount, currency)])
 }
 
-/// Alpaca Markets execution venue (supports paper and live endpoints).
+/// An Alpaca practice account.
 pub struct AlpacaVenue {
+    /// Always [`PAPER_BASE_URL`], except in the tests of this file.
     base_url: String,
-    paper: bool,
     creds: AlpacaCredentials,
     client: Client,
 }
@@ -284,45 +308,58 @@ impl fmt::Debug for AlpacaVenue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AlpacaVenue")
             .field("base_url", &self.base_url)
-            .field("paper", &self.paper)
             .field("creds", &self.creds)
             .finish()
     }
 }
 
 impl AlpacaVenue {
-    /// Construct a paper or live Alpaca venue from validated credentials.
-    pub fn new(creds: AlpacaCredentials, paper: bool) -> Result<Self, VenueError> {
-        let base_url = if paper { PAPER_BASE_URL } else { LIVE_BASE_URL };
-        Self::with_base_url(creds, base_url, paper)
-    }
-
-    /// Construct an Alpaca venue targeting a custom base URL (for testing/proxies).
-    pub fn with_base_url(
-        creds: AlpacaCredentials,
-        base_url: impl Into<String>,
-        paper: bool,
-    ) -> Result<Self, VenueError> {
+    /// The practice account that `creds` belong to.
+    pub fn new(creds: AlpacaCredentials) -> Result<Self, VenueError> {
         creds.validate()?;
-        let client = build_http_client(DEFAULT_TIMEOUT_SECS)?;
         Ok(Self {
-            base_url: base_url.into().trim_end_matches('/').to_string(),
-            paper,
+            base_url: PAPER_BASE_URL.to_string(),
             creds,
-            client,
+            client: build_order_client(DEFAULT_TIMEOUT_SECS)?,
         })
     }
 
-    /// Whether this venue targets Alpaca paper trading.
-    #[must_use]
-    pub const fn is_paper(&self) -> bool {
-        self.paper
-    }
-
-    /// Configured REST base URL.
+    /// Address that every request goes to.
     #[must_use]
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    async fn get(&self, path: &str) -> Result<String, VenueError> {
+        let request = self.client.get(format!("{}{path}", self.base_url));
+        let answer = self.auth_headers(request).send().await;
+        let answer = answer.map_err(|e| map_reqwest_error(self.id(), e))?;
+        read_checked_body(self.id(), answer).await
+    }
+
+    /// Everything the risk limits need. The orders are read before and after the rest, and must be
+    /// the same: an order that fills in between would be missing or counted twice.
+    pub async fn account(&self) -> Result<AccountState, VenueError> {
+        let orders = format!("/v2/orders?status=open&nested=false&limit={MAX_ORDERS}");
+        for _ in 0..3 {
+            let before = alpaca_account::parse_open_orders(&self.get(&orders).await?)?;
+            let holdings = alpaca_account::parse_holdings(&self.get("/v2/positions").await?)?;
+            let account = self.get("/v2/account").await?;
+            let (cash, equity, last_equity) = alpaca_account::parse_money(&account)?;
+            let open_orders = alpaca_account::parse_open_orders(&self.get(&orders).await?)?;
+            if before == open_orders {
+                return Ok(AccountState {
+                    cash,
+                    equity,
+                    last_equity,
+                    holdings,
+                    open_orders,
+                });
+            }
+        }
+        Err(VenueError::Disconnected(
+            "the Alpaca practice account kept changing while it was read; try again".into(),
+        ))
     }
 
     fn auth_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -337,6 +374,8 @@ impl ExecutionVenue for AlpacaVenue {
         "alpaca"
     }
 
+    /// [`VenueError::Rejected`] means that Alpaca refused the order. After any other error nobody
+    /// knows whether it has it.
     async fn submit(&self, intent: &OrderIntent) -> Result<ExecutionEvent, VenueError> {
         let payload = build_submit_body(intent)?;
         let resp = self
@@ -345,7 +384,32 @@ impl ExecutionVenue for AlpacaVenue {
             .send()
             .await
             .map_err(|e| map_reqwest_error(self.id(), e))?;
-        let body = read_checked_body(self.id(), resp).await?;
+        let status = resp.status().as_u16();
+        if status == 403 {
+            let why = resp.text().await;
+            let why = why.map_err(|e| map_reqwest_error(self.id(), e))?;
+            return Err(VenueError::Rejected {
+                venue: self.id().to_string(),
+                reason: format!(
+                    "HTTP 403 {} (it can mean too little buying power, a blocked trade or wrong keys)",
+                    truncate_snippet(&why, 200)
+                ),
+            });
+        }
+        let body = match read_checked_body(self.id(), resp).await {
+            // An order with this id exists already, so it is not refused but there.
+            Err(VenueError::Http(why)) if why.contains("client_order_id") => {
+                return Err(VenueError::Http(why));
+            }
+            Err(VenueError::Http(reason)) if matches!(status, 400 | 422) => {
+                return Err(VenueError::Rejected {
+                    venue: self.id().to_string(),
+                    reason,
+                });
+            }
+            body => body?,
+        };
+        answers_this_order(&body, &payload)?;
         parse_order_response(&body, intent.client_order_id())
     }
 
@@ -401,3 +465,7 @@ impl ExecutionVenue for AlpacaVenue {
         parse_account_balances_response(&body)
     }
 }
+
+#[cfg(test)]
+#[path = "alpaca_tests.rs"]
+mod tests;

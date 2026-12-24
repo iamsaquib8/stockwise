@@ -23,12 +23,10 @@ financial, investment, trading, legal, or tax advice.**
 - **AI assistants are not advisers.** An assistant connected over MCP reads
   StockWise's output and can place paper orders. If it states a price level or a
   recommendation that StockWise did not compute, ignore it.
-- **Live trading uses real money.** `stockwise order` and the MCP tools trade on
-  paper only. Live execution is opt-in (`stockwise run --live --yes-live`) and
-  uses your broker or exchange credentials. You are solely responsible for every
-  order placed with a broker, for the configuration of risk limits, and for any
-  financial loss. Test on paper first (`stockwise order ... --dry-run`, or
-  `stockwise run` without `--live`).
+- **No real money.** StockWise trades on paper on your computer. It can also send
+  orders that you confirm to an Alpaca practice account, which has no real money
+  either. You are solely responsible for every order you place with a broker, for
+  the configuration of risk limits, and for any financial loss.
 - Backtests and simulations describe the past or a hypothetical. **Past
   performance does not guarantee future results.** Simulated results have
   inherent limitations and do not represent actual trading.

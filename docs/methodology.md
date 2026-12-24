@@ -64,12 +64,16 @@ the order's currency. Fees count. Deposits do not.
   then take the worse of today's result and the older rule: the losses realised today plus the whole
   loss since purchase, gains left out. This lasts until a day after the latest day that the clock or a
   share quote has shown. If that day is far away, only a [new paper account](paper.md) ends it sooner.
-  `order`, `run`, the desk and the AI server warn. Live orders may only reduce a position while the clock is
-  behind an earlier order. An order that only reduces a position always passes.
+  `order`, `run`, the desk and the AI server warn. An order that only reduces a position always passes.
 
 - In a backtest a dividend counts on its ex-date, together with the price drop it explains.
 
-Three gaps remain. In each nothing tells the program that something is missing, so it judges the order
+- **Alpaca practice account.** `order confirm` takes the worse of two results: what the account gained or
+  lost since the last market close, as Alpaca says, and what its holdings lost since they were bought.
+  Orders that are still open there count for the order size, the position size and the cash. Money moved in
+  or out of the account today looks like a profit or a loss, because Alpaca does not say how much it was.
+
+Two gaps remain. In each nothing tells the program that something is missing, so it judges the order
 as on any other day:
 
 - **Clock ahead.** An order sent while the computer's clock shows a later day is judged for that day, so
@@ -78,10 +82,6 @@ as on any other day:
 - **Clock behind, and nothing shows it.** A sale made while the clock shows yesterday is booked on
   yesterday. If no share quote is dated later than the clock, for example while the market is closed or
   with crypto only, nobody can know the real day, and the loss is missing from today.
-- **Live restart.** Live orders only count what was realised since the program started. After a restart,
-  losses already taken that day are forgotten; those on open positions still count. This has to be
-  solved, by storing the day's result, before live orders are enabled. Today they cannot be sent.
-
 ## Statistics
 
 - **Sharpe, Sortino**: from one return per timestamp, annualised as 252 periods a year for every

@@ -7,6 +7,7 @@
 //! targets.
 
 use crate::orders::{self, Notes, Order};
+use crate::staged::Store;
 use crate::streams::{Hub, Reads, StreamSettings, Topic};
 use anyhow::{Context, Result};
 use rmcp::model::{
@@ -110,6 +111,8 @@ pub struct StockWiseMcpServer {
     ctx: Arc<McpContext>,
     hub: Arc<Hub>,
     session: Arc<Session>,
+    /// Where orders for the Alpaca practice account wait; `None` unless the user turned that on.
+    staged: Option<Store>,
 }
 
 /// The subscriptions of one connection, by URI. They end with it.
@@ -143,7 +146,25 @@ impl StockWiseMcpServer {
             ctx,
             hub,
             session: Arc::default(),
+            staged: None,
         }
+    }
+
+    /// Offer the tools that prepare an order for the Alpaca practice account, which a person has to
+    /// send. Only for a connection that no
+    /// other user or program can use.
+    #[must_use]
+    pub fn staging(mut self) -> Self {
+        self.staged = Some(Store::beside(&self.ctx.paper_db_path));
+        self
+    }
+
+    fn tools(&self) -> Vec<Tool> {
+        let mut tools = all_tools();
+        if self.staged.is_some() {
+            tools.extend(crate::staged::tools());
+        }
+        tools
     }
 
     /// Feed the live resources with `settings`.
@@ -153,10 +174,12 @@ impl StockWiseMcpServer {
         self
     }
 
-    /// The same server for another connection: shared feeds, its own subscriptions.
+    /// The same server for another HTTP connection: shared feeds, its own subscriptions. Every
+    /// program on this computer can connect, so it never offers the tools of [`Self::staging`].
     fn for_new_connection(&self) -> Self {
         Self {
             session: Arc::default(),
+            staged: None,
             ..self.clone()
         }
     }
@@ -204,7 +227,13 @@ impl StockWiseMcpServer {
         name: &str,
         args: &Map<String, Value>,
     ) -> Result<Value, DispatchError> {
-        crate::arguments::check(name, args).map_err(DispatchError::Tool)?;
+        crate::arguments::check(&self.tools(), name, args).map_err(DispatchError::Tool)?;
+        if let Some(store) = &self.staged
+            && crate::staged::TOOL_NAMES.contains(&name)
+        {
+            let answer = crate::staged::call(&self.ctx, store, name, args).await;
+            return answer.map_err(DispatchError::Tool);
+        }
         match name {
             "get_quote" => tool_get_quote(&self.ctx, args)
                 .await
@@ -257,6 +286,13 @@ pub enum DispatchError {
 #[allow(deprecated)]
 impl ServerHandler for StockWiseMcpServer {
     fn get_info(&self) -> ServerConfig {
+        let broker = if self.staged.is_some() {
+            "You can prepare an order for the user's Alpaca practice account (no real money) with \
+             stage_practice_order, but only the user can send it, in their own terminal. Never run \
+             `stockwise order confirm` or type its code yourself."
+        } else {
+            "No tool sends an order to a broker."
+        };
         ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
@@ -265,16 +301,16 @@ impl ServerHandler for StockWiseMcpServer {
                 .build(),
         )
         .with_server_info(Implementation::new("stockwise", env!("CARGO_PKG_VERSION")))
-        .with_instructions(
+        .with_instructions(format!(
             "StockWise local algorithmic trading MCP server. All outputs are deterministic \
                  market data, historical backtest simulations, or paper-account operations for \
                  educational and research use only — never buy/sell recommendations or price \
-                 targets. Live broker order execution is intentionally not exposed over MCP.",
-        )
+                 targets. {broker}"
+        ))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        all_tools().into_iter().find(|t| t.name.as_ref() == name)
+        self.tools().into_iter().find(|t| t.name.as_ref() == name)
     }
 
     async fn list_tools(
@@ -282,7 +318,7 @@ impl ServerHandler for StockWiseMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(all_tools()))
+        Ok(ListToolsResult::with_all_items(self.tools()))
     }
 
     async fn list_resources(
@@ -470,7 +506,7 @@ pub async fn serve_http(server: StockWiseMcpServer, port: u16) -> Result<()> {
 // Tool definitions & JSON Schemas (constructed without external schemars dep)
 // ---------------------------------------------------------------------------
 
-fn schema_obj(properties: Value, required: &[&str]) -> Arc<JsonObject> {
+pub(crate) fn schema_obj(properties: Value, required: &[&str]) -> Arc<JsonObject> {
     let mut map = Map::new();
     map.insert("type".into(), json!("object"));
     map.insert("properties".into(), properties);
@@ -982,7 +1018,7 @@ pub(crate) fn list_venues_with_backend(backend: &dyn SecretBackend) -> Value {
         "backend": backend.name(),
         "count": venues.len(),
         "venues": venues,
-        "note": "Credential values are never returned over MCP. Live execution requires the explicit CLI flags `--live --yes-live`.",
+        "note": "Credential values are never returned over MCP. No tool sends an order to a broker.",
     })
 }
 
@@ -1502,7 +1538,10 @@ fn tool_get_paper_fills(ctx: &McpContext, args: &Map<String, Value>) -> Result<V
     }))
 }
 
-fn parse_order(args: &Map<String, Value>, client_order_id: String) -> Result<Order, String> {
+pub(crate) fn parse_order(
+    args: &Map<String, Value>,
+    client_order_id: String,
+) -> Result<Order, String> {
     let side = parse_side(required_str(args, "side")?)?;
     let instrument = parse_instrument(required_str(args, "symbol")?)?;
     let qty = Qty::new(parse_positive_decimal(required_str(args, "qty")?, "qty")?);

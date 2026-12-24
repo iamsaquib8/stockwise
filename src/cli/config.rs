@@ -251,6 +251,18 @@ pub struct WorkspaceConfig {
     /// Where `notify = ["webhook"]` posts to, unless the environment says otherwise.
     #[serde(skip_serializing)]
     pub webhook: Option<WebhookUrl>,
+    /// Whether AI apps may prepare orders for the user's Alpaca practice account.
+    pub practice_orders: PracticeOrders,
+}
+
+/// `[practice_orders]`: practice accounts that a person can send a prepared order to. None has real
+/// money, and there is on purpose no setting for one that does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PracticeOrders {
+    /// The Alpaca practice account.
+    #[serde(default)]
+    pub alpaca: bool,
 }
 
 /// One `[[alerts]]` entry; the condition is read when watching starts.
@@ -288,6 +300,7 @@ impl Default for WorkspaceConfig {
             lots: Vec::new(),
             alerts: Vec::new(),
             webhook: None,
+            practice_orders: PracticeOrders::default(),
             risk: RiskLimits {
                 max_order_notional: DEFAULT_MAX_ORDER_NOTIONAL,
                 max_position_weight_pct: DEFAULT_MAX_POSITION_WEIGHT_PCT,
@@ -458,6 +471,7 @@ impl WorkspaceConfig {
             risk,
             alerts: raw.alerts,
             webhook: raw.alert_webhook,
+            practice_orders: raw.practice_orders,
         })
     }
 
@@ -561,6 +575,8 @@ struct RawWorkspaceConfig {
     #[serde(default)]
     alerts: Vec<AlertSpec>,
     alert_webhook: Option<WebhookUrl>,
+    #[serde(default)]
+    practice_orders: PracticeOrders,
 }
 
 #[derive(Debug, Deserialize)]
@@ -603,6 +619,25 @@ mod tests {
     use super::*;
     use rust_decimal_macros::dec;
     use std::path::Path;
+
+    #[test]
+    fn practice_orders_are_off_unless_turned_on_and_know_no_other_account() {
+        let on =
+            |text: &str| WorkspaceConfig::load_from_str(text).map(|c| c.practice_orders.alpaca);
+        assert!(!WorkspaceConfig::default().practice_orders.alpaca);
+        assert!(!on("refresh_ms = 5").unwrap());
+        assert!(!on("[practice_orders]").unwrap());
+        assert!(!on("[practice_orders]\nalpaca = false").unwrap());
+        assert!(on("[practice_orders]\nalpaca = true").unwrap());
+        for bad in [
+            "[practice_orders]\nalpaca = \"live\"",
+            "[practice_orders]\nzerodha = true",
+            "[practice_orders]\nalpaca = true\nurl = \"https://example.com\"",
+            "[live_orders]\nalpaca = true",
+        ] {
+            assert!(on(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn config_parses_groups_long_and_short_lots_and_risk_limits() {
