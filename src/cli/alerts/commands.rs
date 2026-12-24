@@ -65,7 +65,7 @@ pub(super) fn save(target: Target, address: &str, store: &dyn SecretBackend) -> 
     Ok(())
 }
 
-/// Execute `stockwise alert …`. `webhook` is the webhook set in the environment or the settings.
+/// Execute `stockwise alert …`. `webhook` is the one of the user's own settings.
 pub(crate) async fn run(action: &AlertCommand, webhook: Option<String>) -> Result<()> {
     match action {
         AlertCommand::Set { target } => {

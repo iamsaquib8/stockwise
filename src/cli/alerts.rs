@@ -511,7 +511,7 @@ impl Alerts {
             });
         }
         let notifier = (!addresses.is_empty()).then(|| {
-            let resolve: Resolve = Box::new(move |target| {
+            let resolve: Resolve = Arc::new(move |target| {
                 let found = addresses.get(&target).cloned();
                 found.ok_or_else(|| format!("no address for {}", target.name()))
             });
@@ -696,7 +696,7 @@ pub(super) fn listen(names: &[String], webhook: Option<String>) -> Option<Notifi
     if targets.is_empty() {
         return None;
     }
-    let notifier = Notifier::start(Box::new(move |target| resolve(target, webhook.as_deref())));
+    let notifier = Notifier::start(Arc::new(move |target| resolve(target, webhook.as_deref())));
     let sender = notifier.sender();
     notice::watch_account(&crate::cli::paper::db_path());
     notice::listen(Box::new(move |told| sender.send(told, targets.clone())));

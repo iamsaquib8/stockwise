@@ -55,11 +55,16 @@ impl Target {
         })
     }
 
-    /// PagerDuty wakes people, so fills and cancellations do not go there.
+    /// PagerDuty wakes people, so fills, cancellations and one symbol without prices do not go
+    /// there.
     pub(crate) fn wants(self, kind: Kind) -> bool {
         let routine = matches!(
             kind,
-            Kind::OrderFilled | Kind::OrderPartlyFilled | Kind::OrderCancelled
+            Kind::OrderFilled
+                | Kind::OrderPartlyFilled
+                | Kind::OrderCancelled
+                | Kind::SymbolLost
+                | Kind::SymbolBack
         );
         !(self == Self::PagerDuty && routine)
     }
@@ -227,6 +232,15 @@ pub(crate) fn body(address: &Address, notice: &Notice, id: &str) -> Value {
                     },
                     format!("stockwise-connection-{}", clean(&notice.subject)),
                 ),
+                // Every command that finds the day's loss reached adds to one incident.
+                Kind::DailyLoss => (
+                    "trigger",
+                    format!(
+                        "stockwise-daily-{}-{}",
+                        clean(&notice.subject),
+                        notice.field("day").unwrap_or_default()
+                    ),
+                ),
                 _ => ("trigger", format!("stockwise-{id}")),
             };
             let severity = match notice.kind {
@@ -291,32 +305,41 @@ async fn notify_desktop(body: String) -> Result<(), String> {
     }
 }
 
-/// POST with no redirects and a 5 s limit. It is tried again only when the first try cannot have
-/// been taken, so that one message does not arrive twice.
-pub(super) async fn post(url: &str, body: &Value) -> Result<(), String> {
+/// The wait before a second try when the target names none.
+const PAUSE: Duration = Duration::from_secs(1);
+/// A target that asks for a longer wait than this is not tried again.
+const LONGEST_WAIT: Duration = Duration::from_secs(5);
+
+/// POST with no redirects and a 5 s limit, tried once more after a wait when it cannot have been
+/// taken, or when `tells_repeats`: the receiver sees from the id that it is the same message.
+pub(super) async fn post(url: &str, body: &Value, tells_repeats: bool) -> Result<(), String> {
     let client = stockwise_venues::build_http_client(5).map_err(|_| "no HTTP client")?;
-    let mut failure = String::new();
-    for _ in 0..2 {
-        match client.post(url).json(body).send().await {
+    let mut again = true;
+    loop {
+        let (failure, wait) = match client.post(url).json(body).send().await {
             Ok(response) if response.status().is_success() => return Ok(()),
             Ok(response) => {
-                let status = response.status();
-                failure = format!("the server answered {}", status.as_u16());
-                if !status.is_server_error() && status.as_u16() != 429 {
-                    break;
-                }
+                let status = response.status().as_u16();
+                let asked = response.headers().get(reqwest::header::RETRY_AFTER);
+                let asked = asked.and_then(|v| v.to_str().ok()?.trim().parse().ok());
+                // 429 and 503 say "not now"; after another 5xx it may have been taken.
+                let safe = matches!(status, 429 | 503) || tells_repeats && status >= 500;
+                let wait = asked.map_or(PAUSE, Duration::from_secs);
+                (
+                    format!("the server answered {status}"),
+                    safe.then_some(wait),
+                )
             }
-            Err(err) if err.is_connect() => failure = "could not connect".into(),
-            Err(err) => {
-                return Err(if err.is_timeout() {
-                    "no answer within 5 s".into()
-                } else {
-                    "the request failed".into()
-                });
-            }
+            Err(err) if err.is_connect() => ("could not connect".into(), Some(PAUSE)),
+            Err(err) if err.is_timeout() => ("no answer within 5 s".into(), None),
+            Err(_) => ("the request failed".into(), None),
+        };
+        match wait.filter(|wait| again && *wait <= LONGEST_WAIT) {
+            Some(wait) => tokio::time::sleep(wait).await,
+            None => return Err(failure),
         }
+        again = false;
     }
-    Err(failure)
 }
 
 pub(crate) async fn deliver(address: &Address, notice: &Notice, id: &str) -> Result<(), String> {
@@ -325,5 +348,6 @@ pub(crate) async fn deliver(address: &Address, notice: &Notice, id: &str) -> Res
         Address::Webhook(url) | Address::Slack(url) | Address::Discord(url) => url,
         Address::Telegram { url, .. } | Address::PagerDuty { url, .. } => url,
     };
-    post(url.expose(), &body(address, notice, id)).await
+    let tells_repeats = matches!(address, Address::Webhook(_) | Address::PagerDuty { .. });
+    post(url.expose(), &body(address, notice, id), tells_repeats).await
 }

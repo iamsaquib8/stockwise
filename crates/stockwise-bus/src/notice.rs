@@ -18,6 +18,9 @@ pub enum Kind {
     KillSwitch,
     ConnectionLost,
     ConnectionBack,
+    /// One symbol has no prices while its feed answers for others.
+    SymbolLost,
+    SymbolBack,
     /// A price or a trigger the user asked for.
     Alert,
     /// `alert test`.
@@ -38,6 +41,8 @@ impl Kind {
             Self::KillSwitch => "kill_switch",
             Self::ConnectionLost => "connection_lost",
             Self::ConnectionBack => "connection_back",
+            Self::SymbolLost => "price_lost",
+            Self::SymbolBack => "price_back",
             Self::Alert => "alert",
             Self::Test => "test",
         }

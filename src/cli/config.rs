@@ -473,6 +473,13 @@ impl WorkspaceConfig {
             .or_else(|| self.webhook.as_ref().map(|url| url.0.clone()))
     }
 
+    /// Whether `used` is the user's own settings file, in their config folder. A file in the folder
+    /// a command runs in, or one named by `--config`, may have come from somebody else.
+    pub(super) fn is_own(used: Option<&Path>) -> bool {
+        let own = Self::default_config_paths().into_iter().nth(1);
+        used.is_some_and(|used| own.is_some_and(|own| used == own))
+    }
+
     /// Read and validate configuration from an explicit file path.
     pub fn load_from_path(path: &Path) -> Result<Self, ConfigError> {
         let content = std::fs::read_to_string(path)?;
@@ -609,6 +616,15 @@ mod tests {
     use super::*;
     use rust_decimal_macros::dec;
     use std::path::Path;
+
+    #[test]
+    fn only_the_settings_in_the_config_folder_are_the_users_own() {
+        let own = WorkspaceConfig::default_config_paths().remove(1);
+        assert!(WorkspaceConfig::is_own(Some(&own)));
+        let here = std::path::absolute("stockwise.toml").unwrap();
+        assert!(!WorkspaceConfig::is_own(Some(&here)));
+        assert!(!WorkspaceConfig::is_own(None));
+    }
 
     #[test]
     fn config_parses_groups_long_and_short_lots_and_risk_limits() {

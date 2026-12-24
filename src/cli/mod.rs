@@ -720,10 +720,15 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
     }
 
     let cfg = load_config(cli.config.as_deref())?;
+    // Orders and limits go only where the user said themselves. A `./stockwise.toml` may have come
+    // with a folder from somebody else, so its webhook is for `--alert` alone.
+    let used = config::WorkspaceConfig::path_in_use(cli.config.as_deref()).ok();
+    let own = config::WorkspaceConfig::is_own(used.flatten().as_deref());
+    let own_webhook = cfg.alert_webhook().filter(|_| own);
     if let Some(Command::Alert { action }) = &cli.command {
-        return alerts::commands::run(action, cfg.alert_webhook()).await;
+        return alerts::commands::run(action, own_webhook).await;
     }
-    let _notifications = alerts::listen(&cfg.notify, cfg.alert_webhook());
+    let _notifications = alerts::listen(&cfg.notify, own_webhook);
 
     match &cli.command {
         None | Some(Command::Tui { .. }) => {

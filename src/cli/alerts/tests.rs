@@ -438,10 +438,103 @@ fn a_burst_is_cut_and_counted_and_the_daily_loss_is_said_once() {
 }
 
 #[test]
+fn risk_messages_get_through_a_busy_minute_and_only_what_goes_out_counts_as_told() {
+    let mut limiter = notify::Limiter::default();
+    let start = Instant::now();
+    let at = |seconds| start + Duration::from_secs(seconds);
+    let fill = |n: u32| message(Kind::OrderFilled, &format!("S{n}"), "filled");
+    for n in 0..30 {
+        assert!(limiter.admit(fill(n), at(0)).is_some());
+    }
+    let loss = || message(Kind::DailyLoss, "USD", "loss");
+    for urgent in [
+        loss(),
+        message(Kind::KillSwitch, "settings", "kill switch on"),
+        message(Kind::OrderBlocked, "AAPL", "blocked"),
+        message(Kind::ConnectionLost, "yahoo", "lost"),
+    ] {
+        assert!(limiter.admit(urgent, at(5)).is_some());
+    }
+    let back = message(Kind::ConnectionBack, "yahoo", "back");
+    assert!(limiter.admit(back, at(6)).is_none());
+    assert!(limiter.admit(loss(), at(3_600)).is_none());
+    // There was no room for this one, so it is not taken as told.
+    let refused = || message(Kind::OrderRefused, "MSFT", "refused");
+    assert!(limiter.admit(refused(), at(10)).is_none());
+    assert!(limiter.admit(refused(), at(61)).is_some());
+    let due = limiter.due(at(70), false);
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].0.kind, Kind::ConnectionBack);
+}
+
+#[test]
+fn a_held_message_waits_for_room() {
+    let mut limiter = notify::Limiter::default();
+    let start = Instant::now();
+    let at = |seconds| start + Duration::from_secs(seconds);
+    let above = || message(Kind::Alert, "AAPL", "above");
+    let fill = |n: u32| message(Kind::OrderFilled, &format!("S{n}"), "filled");
+    assert!(limiter.admit(above(), at(0)).is_some());
+    assert!(limiter.admit(above(), at(1)).is_none());
+    for n in 0..29 {
+        assert!(limiter.admit(fill(n), at(30)).is_some());
+    }
+    assert!(limiter.admit(fill(29), at(60)).is_some());
+    assert!(limiter.due(at(60), false).is_empty());
+    assert_eq!(limiter.next_due(), Some(at(90)));
+    assert_eq!(limiter.due(at(90), false).len(), 1);
+}
+
+#[tokio::test]
+async fn the_daily_loss_reaches_the_target_after_a_busy_minute() {
+    let (url, mut seen) = server(reply("200 OK", "")).await;
+    let notifier = notify::Notifier::start(Arc::new(move |target| deliver::address(target, &url)));
+    let sender = notifier.sender();
+    for n in 0..40 {
+        let filled = Notice::new(Kind::OrderFilled, format!("S{n}"), "filled");
+        sender.send(filled, vec![Target::Webhook]);
+    }
+    let loss = Notice::new(Kind::DailyLoss, "USD", "loss").with("day", "20446");
+    sender.send(loss, vec![Target::Webhook]);
+    tokio::task::spawn_blocking(move || drop(notifier))
+        .await
+        .unwrap();
+    let got: Vec<String> = std::iter::from_fn(|| seen.try_recv().ok()).collect();
+    assert_eq!(got.len(), 31);
+    assert!(
+        got.iter()
+            .any(|r| r.contains(r#""event":"daily_loss_limit""#))
+    );
+}
+
+#[test]
+fn a_keyring_that_keeps_asking_does_not_hold_the_command_open() {
+    let notifier = notify::Notifier::start(Arc::new(|_| {
+        std::thread::sleep(Duration::from_secs(60));
+        Err("never answered".into())
+    }));
+    let one = Notice::new(Kind::OrderFilled, "AAPL", "filled");
+    notifier.sender().send(one, vec![Target::Slack]);
+    let began = Instant::now();
+    drop(notifier);
+    assert!(began.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn pagerduty_keeps_one_incident_a_day_and_is_not_woken_for_one_symbol() {
+    let pagerduty = deliver::address(Target::PagerDuty, "abc123").unwrap();
+    let loss = Notice::new(Kind::DailyLoss, "USD", "loss").with("day", "20446");
+    let body = deliver::body(&pagerduty, &loss, "1-2-3");
+    assert_eq!(body["dedup_key"], "stockwise-daily-USD-20446");
+    assert!(!Target::PagerDuty.wants(Kind::SymbolLost));
+    assert!(!Target::PagerDuty.wants(Kind::SymbolBack));
+}
+
+#[test]
 fn a_target_that_never_answers_does_not_hold_up_the_sender() {
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/sekrit", silent.local_addr().unwrap());
-    let notifier = notify::Notifier::start(Box::new(move |target| deliver::address(target, &url)));
+    let notifier = notify::Notifier::start(Arc::new(move |target| deliver::address(target, &url)));
     let sender = notifier.sender();
     let began = Instant::now();
     for n in 0..1000 {
@@ -579,29 +672,48 @@ fn reply(status: &str, extra: &str) -> String {
     format!("HTTP/1.1 {status}\r\n{extra}content-length: 0\r\nconnection: close\r\n\r\n")
 }
 
+/// How often a target that answers so is asked for one message.
+async fn tries(status: &str, extra: &str, tells_repeats: bool) -> usize {
+    let (url, mut seen) = server(reply(status, extra)).await;
+    let body = serde_json::json!({"text": "hi"});
+    deliver::post(&url, &body, tells_repeats).await.unwrap_err();
+    let asked: Vec<String> = std::iter::from_fn(|| seen.try_recv().ok()).collect();
+    // The second try is the same message.
+    let bodies: Vec<&str> = asked
+        .iter()
+        .filter_map(|r| r.split("\r\n\r\n").nth(1))
+        .collect();
+    assert_eq!(bodies, vec![r#"{"text":"hi"}"#; asked.len()]);
+    asked.len()
+}
+
 #[tokio::test]
-async fn webhook_posts_json_retries_once_and_refuses_redirects() {
+async fn a_message_is_tried_again_only_when_it_cannot_arrive_twice_unnoticed() {
+    assert_eq!(tries("500 Oops", "", true).await, 2);
+    assert_eq!(tries("500 Oops", "", false).await, 1);
+    assert_eq!(tries("503 Busy", "", false).await, 2);
+    assert_eq!(tries("429 Slow", "retry-after: 1\r\n", false).await, 2);
+    assert_eq!(tries("429 Slow", "retry-after: 60\r\n", false).await, 1);
+    assert_eq!(tries("404 Gone", "", true).await, 1);
+}
+
+#[tokio::test]
+async fn webhook_posts_json_and_refuses_redirects() {
     let body = serde_json::json!({"text": "hi", "content": "hi"});
     let (url, mut seen) = server(reply("200 OK", "")).await;
-    deliver::post(&url, &body).await.unwrap();
+    deliver::post(&url, &body, false).await.unwrap();
     let request = seen.recv().await.unwrap();
     assert!(request.starts_with("POST /sekrit "), "{request}");
     assert!(request.ends_with(r#"{"text":"hi","content":"hi"}"#));
 
-    let (url, mut seen) = server(reply("500 Oops", "")).await;
-    let err = deliver::post(&url, &body).await.unwrap_err();
-    assert_eq!(err, "the server answered 500");
-    assert!(seen.recv().await.is_some() && seen.recv().await.is_some());
-    assert!(seen.try_recv().is_err());
-
     let (target, mut target_seen) = server(reply("200 OK", "")).await;
     let location = format!("location: {target}\r\n");
     let (url, _seen) = server(reply("302 Found", &location)).await;
-    let err = deliver::post(&url, &body).await.unwrap_err();
+    let err = deliver::post(&url, &body, true).await.unwrap_err();
     assert_eq!(err, "the server answered 302");
     assert!(target_seen.try_recv().is_err());
 
-    let err = deliver::post("http://127.0.0.1:1/sekrit", &body)
+    let err = deliver::post("http://127.0.0.1:1/sekrit", &body, false)
         .await
         .unwrap_err();
     assert!(!err.contains("sekrit"), "{err}");

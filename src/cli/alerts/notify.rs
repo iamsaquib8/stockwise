@@ -4,7 +4,6 @@
 use super::deliver::{self, Address, Target};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use stockwise_bus::{Kind, Notice, notice};
 use stockwise_venues::{SecretBackend, is_real};
@@ -15,7 +14,7 @@ use tokio::task::JoinSet;
 const WINDOW: Duration = Duration::from_secs(60);
 /// Once a day is enough to hear that the day's loss limit is reached.
 const DAY: Duration = Duration::from_secs(86_400);
-/// No more than this many messages in a [`WINDOW`], whatever they are about.
+/// No more than this many messages in a [`WINDOW`]; the [`urgent`] ones do not count.
 const BURST: usize = 30;
 /// How long a command that ends waits for deliveries already started.
 const FINISH: Duration = Duration::from_secs(6);
@@ -25,7 +24,7 @@ type Message = (Notice, Vec<Target>);
 
 /// Where the saved address of a target is looked up. Runs off the trading path: a keychain may
 /// ask the user first.
-pub(crate) type Resolve = Box<dyn FnMut(Target) -> Result<Address, String> + Send>;
+pub(crate) type Resolve = Arc<dyn Fn(Target) -> Result<Address, String> + Send + Sync>;
 
 /// The keyring entry of `target`.
 pub(crate) fn account(target: Target) -> String {
@@ -54,8 +53,13 @@ pub(crate) fn lookup(
             .map_err(|e| format!("cannot read the {name} address: {e}"))?,
     };
     let Some(saved) = saved else {
+        let local = if target == Target::Webhook {
+            "; `alert_webhook` in ./stockwise.toml is used for `--alert` only"
+        } else {
+            ""
+        };
         return Err(format!(
-            "no {name} address is saved; run `stockwise alert set {name}` or set {}",
+            "no {name} address is saved; run `stockwise alert set {name}` or set {}{local}",
             variable(target)
         ));
     };
@@ -67,7 +71,9 @@ fn key(notice: &Notice) -> String {
     let subject = &notice.subject;
     let field = |name| notice.field(name).unwrap_or_default();
     match notice.kind {
-        Kind::ConnectionLost | Kind::ConnectionBack => format!("connection:{subject}"),
+        Kind::ConnectionLost | Kind::ConnectionBack | Kind::SymbolLost | Kind::SymbolBack => {
+            format!("connection:{subject}")
+        }
         Kind::OrderBlocked => format!("blocked:{subject}:{}", field("rule")),
         Kind::DailyLoss => format!("daily:{subject}:{}", field("day")),
         Kind::KillSwitch => "kill".into(),
@@ -85,6 +91,18 @@ fn key(notice: &Notice) -> String {
     }
 }
 
+/// What must not be lost in a busy minute: risk limits, and a price feed lost or back.
+fn urgent(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::DailyLoss
+            | Kind::KillSwitch
+            | Kind::OrderBlocked
+            | Kind::ConnectionLost
+            | Kind::ConnectionBack
+    )
+}
+
 #[derive(Default)]
 struct Slot {
     until: Option<Instant>,
@@ -93,7 +111,7 @@ struct Slot {
 }
 
 /// Which messages go out now. A repeat within its window waits for the end of it, so the last
-/// word is always the current one.
+/// word is always the current one. A message counts as told only when it is handed out here.
 #[derive(Default)]
 pub(crate) struct Limiter {
     slots: BTreeMap<String, Slot>,
@@ -113,42 +131,56 @@ fn note(mut message: Message, left_out: usize) -> Message {
 }
 
 impl Limiter {
-    fn burst(&mut self, message: Message, now: Instant) -> Option<Message> {
+    /// Whether a message of `kind` may go out now; if so it counts from here.
+    fn room(&mut self, kind: Kind, now: Instant) -> bool {
         while self.sent.front().is_some_and(|at| now - *at >= WINDOW) {
             self.sent.pop_front();
         }
-        if self.sent.len() >= BURST {
-            self.over += 1;
-            return None;
+        if urgent(kind) {
+            return true;
         }
-        self.sent.push_back(now);
-        let mut message = message;
+        let room = self.sent.len() < BURST;
+        if room {
+            self.sent.push_back(now);
+        }
+        room
+    }
+
+    /// `message`, saying how many others there was no room for.
+    fn stamp(&mut self, mut message: Message) -> Message {
         let over = std::mem::take(&mut self.over);
         if over > 0 {
             message.0.message.push_str(&format!(
                 " ({over} other alerts left out: too many at once)"
             ));
         }
-        Some(message)
+        message
     }
 
     pub(crate) fn admit(&mut self, message: Message, now: Instant) -> Option<Message> {
-        let window = if message.0.kind == Kind::DailyLoss {
-            DAY
-        } else {
-            WINDOW
-        };
-        let slot = self.slots.entry(key(&message.0)).or_default();
-        if slot.until.is_some_and(|until| now < until) {
+        let kind = message.0.kind;
+        let key = key(&message.0);
+        if let Some(slot) = self.slots.get_mut(&key)
+            && slot.until.is_some_and(|until| now < until)
+        {
             // The same day's loss again says nothing new.
-            if message.0.kind != Kind::DailyLoss {
+            if kind != Kind::DailyLoss {
                 slot.repeats += 1;
                 slot.held = Some(message);
             }
             return None;
         }
+        if !self.room(kind, now) {
+            self.over += 1;
+            return None;
+        }
+        let window = if kind == Kind::DailyLoss { DAY } else { WINDOW };
+        let slot = self.slots.entry(key).or_default();
         slot.until = Some(now + window);
-        self.burst(message, now)
+        // This one is newer than any still held.
+        slot.held = None;
+        let message = note(message, std::mem::take(&mut slot.repeats));
+        Some(self.stamp(message))
     }
 
     /// When a held message is next due.
@@ -160,8 +192,22 @@ impl Limiter {
     /// The held messages whose window is over, or all of them when the program ends.
     pub(crate) fn due(&mut self, now: Instant, ending: bool) -> Vec<Message> {
         let mut out = Vec::new();
-        for slot in self.slots.values_mut() {
+        let mut slots = std::mem::take(&mut self.slots);
+        for slot in slots.values_mut() {
             if !ending && slot.until.is_some_and(|until| now < until) {
+                continue;
+            }
+            let Some(kind) = slot.held.as_ref().map(|m| m.0.kind) else {
+                continue;
+            };
+            if !self.room(kind, now) {
+                if ending {
+                    self.over += slot.repeats;
+                    slot.held = None;
+                } else {
+                    // It stays held until the oldest message of the minute has aged out.
+                    slot.until = self.sent.front().map(|at| *at + WINDOW);
+                }
                 continue;
             }
             let Some(message) = slot.held.take() else {
@@ -169,14 +215,12 @@ impl Limiter {
             };
             slot.until = Some(now + WINDOW);
             // The one being sent was not left out.
-            out.push(note(
-                message,
-                std::mem::take(&mut slot.repeats).saturating_sub(1),
-            ));
+            let message = note(message, std::mem::take(&mut slot.repeats).saturating_sub(1));
+            out.push(self.stamp(message));
         }
-        self.slots
-            .retain(|_, s| s.held.is_some() || s.until.is_some_and(|until| now < until));
-        out.into_iter().filter_map(|m| self.burst(m, now)).collect()
+        slots.retain(|_, s| s.held.is_some() || s.until.is_some_and(|until| now < until));
+        self.slots = slots;
+        out
     }
 
     /// How many are still untold.
@@ -188,15 +232,13 @@ impl Limiter {
 /// Puts messages into the queue of a [`Notifier`] without ever waiting.
 #[derive(Clone)]
 pub(crate) struct Sender {
-    queue: mpsc::Sender<Message>,
-    full: Arc<AtomicUsize>,
+    queue: mpsc::UnboundedSender<Message>,
 }
 
 impl Sender {
     pub(crate) fn send(&self, notice: Notice, targets: Vec<Target>) {
-        if self.queue.try_send((notice, targets)).is_err() {
-            self.full.fetch_add(1, Ordering::Relaxed);
-        }
+        // Fails only when the alerts thread could not start, which was said then.
+        let _ = self.queue.send((notice, targets));
     }
 }
 
@@ -210,10 +252,8 @@ pub(crate) struct Notifier {
 
 impl Notifier {
     pub(crate) fn start(resolve: Resolve) -> Self {
-        let (queue, incoming) = mpsc::channel(256);
+        let (queue, incoming) = mpsc::unbounded_channel();
         let (close, closed) = oneshot::channel();
-        let full = Arc::new(AtomicUsize::new(0));
-        let dropped = Arc::clone(&full);
         let thread = std::thread::Builder::new()
             .name("alerts".into())
             .spawn(move || {
@@ -221,7 +261,11 @@ impl Notifier {
                     .enable_all()
                     .build();
                 match runtime {
-                    Ok(runtime) => runtime.block_on(dispatch(incoming, closed, resolve, &dropped)),
+                    Ok(runtime) => {
+                        runtime.block_on(dispatch(incoming, closed, resolve));
+                        // A keyring still asking the user must not hold the command open.
+                        runtime.shutdown_background();
+                    }
                     Err(e) => notice::warn(format!("warning: alerts cannot be delivered: {e}")),
                 }
             });
@@ -229,7 +273,7 @@ impl Notifier {
             .map_err(|e| notice::warn(format!("warning: alerts cannot be delivered: {e}")))
             .ok();
         Self {
-            sender: Sender { queue, full },
+            sender: Sender { queue },
             close: Some(close),
             thread,
         }
@@ -251,44 +295,71 @@ impl Drop for Notifier {
     }
 }
 
-/// One queue per target, so messages to it keep their order and a slow one delays only itself.
-#[derive(Default)]
+type Delivery = (Notice, String);
+
+/// The two queues of one target. Neither is bounded: the limiter bounds what goes in, and what
+/// was handed over is not dropped. The urgent one is emptied first.
+struct Lanes {
+    urgent: mpsc::UnboundedSender<Delivery>,
+    routine: mpsc::UnboundedSender<Delivery>,
+}
+
+/// One worker per target, so messages to it keep their order and a slow one delays only itself.
 struct Targets {
-    queues: HashMap<Target, Option<mpsc::Sender<(Notice, String)>>>,
+    lanes: HashMap<Target, Lanes>,
     workers: JoinSet<()>,
+    /// With the process and a count, tells events apart even when a process id comes round again.
+    started: i64,
     sent: u64,
 }
 
 impl Targets {
-    fn route(&mut self, (message, targets): Message, resolve: &mut Resolve, full: &AtomicUsize) {
+    fn route(&mut self, (message, targets): Message, resolve: &Resolve) {
         self.sent += 1;
-        let id = format!("{}-{}", std::process::id(), self.sent);
+        let id = format!("{}-{}-{}", std::process::id(), self.started, self.sent);
         let mut seen = HashSet::new();
         for target in targets {
             if !seen.insert(target) || !target.wants(message.kind) {
                 continue;
             }
             let workers = &mut self.workers;
-            let queue = self.queues.entry(target).or_insert_with(|| {
-                let address = resolve(target)
-                    .map_err(|why| notice::warn(format!("warning: {why}")))
-                    .ok()?;
-                let (queue, incoming) = mpsc::channel(64);
-                workers.spawn(worker(target, address, incoming));
-                Some(queue)
+            let lanes = self.lanes.entry(target).or_insert_with(|| {
+                let (urgent, first) = mpsc::unbounded_channel();
+                let (routine, then) = mpsc::unbounded_channel();
+                workers.spawn(worker(target, Arc::clone(resolve), first, then));
+                Lanes { urgent, routine }
             });
-            if let Some(queue) = queue
-                && queue.try_send((message.clone(), id.clone())).is_err()
-            {
-                full.fetch_add(1, Ordering::Relaxed);
-            }
+            let lane = if urgent(message.kind) {
+                &lanes.urgent
+            } else {
+                &lanes.routine
+            };
+            // Fails only for a target without an address, which its worker has said.
+            let _ = lane.send((message.clone(), id.clone()));
         }
     }
 }
 
-async fn worker(target: Target, address: Address, mut incoming: mpsc::Receiver<(Notice, String)>) {
+async fn worker(
+    target: Target,
+    resolve: Resolve,
+    mut urgent: mpsc::UnboundedReceiver<Delivery>,
+    mut routine: mpsc::UnboundedReceiver<Delivery>,
+) {
+    // A keyring may block while it asks the user.
+    let address = match tokio::task::spawn_blocking(move || resolve(target)).await {
+        Ok(Ok(address)) => address,
+        Ok(Err(why)) => return notice::warn(format!("warning: {why}")),
+        Err(_) => return,
+    };
     let mut warned = false;
-    while let Some((message, id)) = incoming.recv().await {
+    loop {
+        let (message, id) = tokio::select! {
+            biased;
+            Some(next) = urgent.recv() => next,
+            Some(next) = routine.recv() => next,
+            else => break,
+        };
         if let Err(why) = deliver::deliver(&address, &message, &id).await
             && !std::mem::replace(&mut warned, true)
         {
@@ -301,13 +372,17 @@ async fn worker(target: Target, address: Address, mut incoming: mpsc::Receiver<(
 }
 
 async fn dispatch(
-    mut incoming: mpsc::Receiver<Message>,
+    mut incoming: mpsc::UnboundedReceiver<Message>,
     mut closed: oneshot::Receiver<()>,
-    mut resolve: Resolve,
-    full: &AtomicUsize,
+    resolve: Resolve,
 ) {
     let mut limiter = Limiter::default();
-    let mut targets = Targets::default();
+    let mut targets = Targets {
+        lanes: HashMap::new(),
+        workers: JoinSet::new(),
+        started: chrono::Utc::now().timestamp(),
+        sent: 0,
+    };
     loop {
         let due = limiter.next_due();
         let wait = async {
@@ -320,12 +395,12 @@ async fn dispatch(
             biased;
             Some(message) = incoming.recv() => {
                 if let Some(message) = limiter.admit(message, Instant::now()) {
-                    targets.route(message, &mut resolve, full);
+                    targets.route(message, &resolve);
                 }
             }
             () = wait => {
                 for message in limiter.due(Instant::now(), false) {
-                    targets.route(message, &mut resolve, full);
+                    targets.route(message, &resolve);
                 }
             }
             _ = &mut closed => break,
@@ -333,24 +408,22 @@ async fn dispatch(
     }
     while let Ok(message) = incoming.try_recv() {
         if let Some(message) = limiter.admit(message, Instant::now()) {
-            targets.route(message, &mut resolve, full);
+            targets.route(message, &resolve);
         }
     }
     for message in limiter.due(Instant::now(), true) {
-        targets.route(message, &mut resolve, full);
+        targets.route(message, &resolve);
     }
-    let untold = limiter.left_out() + full.load(Ordering::Relaxed);
+    let untold = limiter.left_out();
     if untold > 0 {
         notice::warn(format!(
             "warning: {untold} alerts were left out: too many at once"
         ));
     }
     let Targets {
-        queues,
-        mut workers,
-        ..
+        lanes, mut workers, ..
     } = targets;
-    drop(queues);
+    drop(lanes);
     let all = async { while workers.join_next().await.is_some() {} };
     if tokio::time::timeout(FINISH, all).await.is_err() {
         notice::warn("warning: some alerts were not delivered before the program ended".into());

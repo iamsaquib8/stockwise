@@ -110,7 +110,9 @@ notify = ["desktop", "slack"]
 - a paper order filled, partly filled, refused or cancelled
 - an order blocked by a risk limit, and the daily loss limit reached
 - the kill switch turned on, while `run` or the desk is open
-- a price feed lost, and back, while prices stream (`watch --stream`, `vault record`, `run`, the desk)
+- a price feed lost, and back, while prices stream (`watch --stream`, `vault record`, `run`, the
+  desk). A feed is lost when it answers for none of the symbols you follow. One symbol without prices
+  while others have them is told by its name, and not to PagerDuty
 
 A `--dry-run` sends nothing.
 
@@ -137,11 +139,21 @@ Instead of the keyring you can set `STOCKWISE_ALERT_SLACK` (and `_DISCORD`, `_TE
 the webhook, `alert_webhook` in the config also works. Addresses must be `https://`, or `http://`
 on your own computer.
 
+A `./stockwise.toml` may come with a folder from somebody else, so its `alert_webhook` is used for
+your `--alert` and `[[alerts]]` conditions only. Orders, risk limits and price feeds go to an address
+you saved with `alert set`, set in `STOCKWISE_ALERT_…`, or wrote in the `config.toml` in your OS
+config directory. A `notify` in any file only chooses among those. A file named with `--config`
+counts like `./stockwise.toml`, unless it is that `config.toml`.
+
 - Messages carry no account number and no balance.
 - A target that is slow or down never delays trading or prices. StockWise warns about it once.
-  A one-off command such as `order` prints its result first, then may take up to 6 seconds to exit.
-- The same thing is told at most once a minute, and no more than 30 messages go out in a minute.
-  The next message says how many were left out.
+  A one-off command such as `order` prints its result first, then may take about 6 seconds to exit,
+  also when your keyring is still asking you.
+- The same thing is told at most once a minute, the daily loss once a day, and no more than 30
+  messages go out in a minute. The next message says how many were left out. A daily loss, the kill
+  switch, a blocked order and a lost or returned feed are never left out for that limit.
+- A target that could not be reached, or says to wait, is tried once more. After other server errors
+  only `webhook` and `pagerduty` are, because they can tell a repeated message by its id.
 
 ## dashboard
 
