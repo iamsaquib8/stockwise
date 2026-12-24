@@ -153,6 +153,7 @@ impl Vault {
     /// [`Self::write_bars`] with prices as the files keep them.
     pub(crate) fn write_bars_stored(
         &self,
+        _writer: &WriterLock<'_>,
         instrument: &InstrumentId,
         kind: SegmentKind,
         bars: &[Bar],
@@ -161,7 +162,6 @@ impl Vault {
         if partitions.is_empty() {
             return Ok(Vec::new());
         }
-        let _writer = self.lock_writer()?;
         let mut written = Vec::with_capacity(partitions.len());
         for (period, incoming) in partitions {
             let file = self.write_period(instrument, kind, period, incoming)?;
@@ -333,6 +333,7 @@ impl Vault {
     /// [`Self::write_ticks`] with prices as the files keep them.
     pub(crate) fn write_ticks_stored(
         &self,
+        _writer: &WriterLock<'_>,
         instrument: &InstrumentId,
         ticks: &[Tick],
     ) -> Result<Vec<SegmentMeta>, VaultError> {
@@ -353,7 +354,6 @@ impl Vault {
             partitions.entry(period).or_default().push(tick.clone());
         }
 
-        let _writer = self.lock_writer()?;
         let instrument = &instrument.canonical();
         let mut written = Vec::with_capacity(partitions.len());
         let updated_at_ns = now_unix_ns();
@@ -484,13 +484,13 @@ impl Vault {
     /// [`Self::replace_dividends`] with amounts as the catalog keeps them.
     pub(crate) fn replace_dividends_stored(
         &self,
+        _writer: &WriterLock<'_>,
         instrument: &InstrumentId,
         kind: SegmentKind,
         asked: (i64, i64),
         dividends: &[Dividend],
         known: (i64, i64),
     ) -> Result<(), VaultError> {
-        let _writer = self.lock_writer()?;
         self.catalog
             .replace_dividends(&instrument.canonical(), kind, asked, dividends, known)
     }

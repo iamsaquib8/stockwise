@@ -229,9 +229,13 @@ pub(crate) async fn submit(
     let held: Vec<Position> = paper.ledger().positions.values().cloned().collect();
     ensure_bookable(id, order.side, order.qty, &held).map_err(|e| e.to_string())?;
     let currency = id.booking_currency(order.side, order.qty, &held, ctx.default_currency);
-    paper
-        .ensure_currency_cash(Money::new(DEFAULT_PAPER_CASH, currency))
-        .map_err(|e| format!("failed to seed paper cash: {e}"))?;
+    // An order that is refused for its currency must not leave cash in it behind.
+    let changed = paper.currency_conflict(id).map_err(|e| e.to_string())?;
+    if changed.is_none() {
+        paper
+            .ensure_currency_cash(Money::new(DEFAULT_PAPER_CASH, currency))
+            .map_err(|e| format!("failed to seed paper cash: {e}"))?;
+    }
 
     let mut quotes = waiting::Quotes::default();
     quotes.insert(&tick, date);

@@ -701,6 +701,24 @@ async fn a_share_in_another_currency_now_is_closed_only_at_the_users_own_price()
         let why = refused.unwrap_err().to_string();
         assert!(why.contains("--limit PRICE"), "{why}");
     }
+    // The feed knows the share when asked for its currency, and not a moment later.
+    let gone = Feed {
+        gone: vec![vod.clone()],
+        ..Feed::default()
+    };
+    let found = market_price(&gone, &now_known, limit, true, now_ns, &mut Vec::new()).await;
+    let (id, found) = listed::after_change(
+        &paper,
+        now_known.clone(),
+        found.unwrap(),
+        limit,
+        true,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert!(found.is_none());
+    assert_eq!(id.unit(), Some(unit("GBp")));
+
     let found = market_price(&feed, &now_known, limit, true, now_ns, &mut notes).await;
     let (id, found) =
         listed::after_change(&paper, now_known, found.unwrap(), limit, true, &mut notes).unwrap();

@@ -6,7 +6,7 @@
 //! ones they build on are private to this crate.
 
 use crate::catalog::sqlite_err;
-use crate::vault::{now_unix_ns, resolve_segment_path, sanitize_path_component};
+use crate::vault::{WriterLock, now_unix_ns, resolve_segment_path, sanitize_path_component};
 use crate::{SegmentKind, SegmentMeta, Vault, VaultError};
 use rusqlite::{OptionalExtension, params};
 use rust_decimal::Decimal;
@@ -96,7 +96,8 @@ impl Vault {
                         params![id.venue(), id.symbol(), now.code()],
                     )
                     .map_err(|err| sqlite_err("save the currency of a listing".to_string(), err))?;
-                Ok(Some(now))
+                // Another program can have saved another unit first, which then counts.
+                self.learn_unit(said)
             }
         }
     }
@@ -143,24 +144,57 @@ impl Vault {
         Ok(moved.then_some(to))
     }
 
-    /// Unit to read `instrument` in, or `None` when what is saved needs no conversion.
-    fn reading(&self, instrument: &InstrumentId) -> Result<Option<QuoteUnit>, VaultError> {
-        if !instrument.currency_from_feed() {
-            return Ok(None);
-        }
-        self.unit(instrument)?
-            .or(instrument.unit())
-            .map(Some)
-            .ok_or_else(|| unknown(instrument))
-    }
-
-    /// Unit to write `instrument` in, from what the first of the new records says.
-    fn writing(
+    /// What `read` finds of `instrument`, and the unit it is in, or `None` when it needs no
+    /// conversion. Another program can set the listing aside and save it in another unit between
+    /// the two, so it is read again until the unit is the same before and after.
+    fn reading<T>(
         &self,
         instrument: &InstrumentId,
-        first: Option<&InstrumentId>,
+        read: impl Fn() -> Result<Vec<T>, VaultError>,
+    ) -> Result<(Vec<T>, Option<QuoteUnit>), VaultError> {
+        if !instrument.currency_from_feed() {
+            return Ok((read()?, None));
+        }
+        let mut before = self.unit(instrument)?;
+        loop {
+            let found = read();
+            let after = self.unit(instrument)?;
+            if after != before {
+                before = after;
+                continue;
+            }
+            let found = found?;
+            if found.is_empty() {
+                return Ok((found, None));
+            }
+            let unit = before.or(instrument.unit());
+            return Ok((found, Some(unit.ok_or_else(|| unknown(instrument))?)));
+        }
+    }
+
+    /// Unit to write `instrument` in, from what the new `records` say, which must all be in one
+    /// currency. It holds while the caller has the writer lock.
+    fn writing<'a>(
+        &self,
+        _writer: &WriterLock<'_>,
+        instrument: &InstrumentId,
+        records: impl Iterator<Item = &'a InstrumentId>,
     ) -> Result<Option<QuoteUnit>, VaultError> {
-        self.learn_unit(first.filter(|id| id.unit().is_some()).unwrap_or(instrument))
+        let mut said: Option<(&InstrumentId, QuoteUnit)> = None;
+        for id in records.filter(|id| id.currency_from_feed()) {
+            match (said, id.unit()) {
+                (None, Some(unit)) => said = Some((id, unit)),
+                (Some((_, first)), Some(now)) if first.currency() != now.currency() => {
+                    return Err(VaultError::CurrencyChanged {
+                        instrument: id.to_string(),
+                        saved: first.to_string(),
+                        now: now.to_string(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        self.learn_unit(said.map_or(instrument, |(id, _)| id))
     }
 
     /// Partition `bars` by UTC `YYYY-MM`, merge with existing segments on disk, write `.swv`
@@ -175,14 +209,16 @@ impl Vault {
         if bars.is_empty() {
             return Ok(Vec::new());
         }
-        let Some(unit) = self.writing(instrument, bars.first().map(|b| &b.instrument))? else {
-            return self.write_bars_stored(instrument, kind, bars);
+        let writer = &self.lock_writer()?;
+        let ids = bars.iter().map(|b| &b.instrument);
+        let Some(unit) = self.writing(writer, instrument, ids)? else {
+            return self.write_bars_stored(writer, instrument, kind, bars);
         };
         let stored: Result<Vec<Bar>, _> = bars
             .iter()
             .map(|b| bar(b.clone(), unit, QuoteUnit::to_quoted))
             .collect();
-        self.write_bars_stored(instrument, kind, &stored?)
+        self.write_bars_stored(writer, instrument, kind, &stored?)
     }
 
     /// Read sorted, deduplicated bars for `instrument` and `kind` with `open_ts_ns` in
@@ -195,11 +231,10 @@ impl Vault {
         to_ts_ns: i64,
     ) -> Result<Vec<Bar>, VaultError> {
         let stored = &instrument.canonical();
-        let bars = self.read_bars_stored_as(stored, instrument, kind, from_ts_ns, to_ts_ns)?;
-        if bars.is_empty() {
-            return Ok(bars);
-        }
-        let Some(unit) = self.reading(instrument)? else {
+        let (bars, unit) = self.reading(instrument, || {
+            self.read_bars_stored_as(stored, instrument, kind, from_ts_ns, to_ts_ns)
+        })?;
+        let Some(unit) = unit else {
             return Ok(bars);
         };
         bars.into_iter()
@@ -216,14 +251,16 @@ impl Vault {
         if ticks.is_empty() {
             return Ok(Vec::new());
         }
-        let Some(unit) = self.writing(instrument, ticks.first().map(|t| &t.instrument))? else {
-            return self.write_ticks_stored(instrument, ticks);
+        let writer = &self.lock_writer()?;
+        let ids = ticks.iter().map(|t| &t.instrument);
+        let Some(unit) = self.writing(writer, instrument, ids)? else {
+            return self.write_ticks_stored(writer, instrument, ticks);
         };
         let stored: Result<Vec<Tick>, _> = ticks
             .iter()
             .map(|t| tick(t.clone(), unit, QuoteUnit::to_quoted))
             .collect();
-        self.write_ticks_stored(instrument, &stored?)
+        self.write_ticks_stored(writer, instrument, &stored?)
     }
 
     /// Read sorted ticks for `instrument` with `ts_ns` in `[from_ts_ns, to_ts_ns]`, in the main
@@ -235,11 +272,10 @@ impl Vault {
         to_ts_ns: i64,
     ) -> Result<Vec<Tick>, VaultError> {
         let stored = &instrument.canonical();
-        let ticks = self.read_ticks_stored_as(stored, instrument, from_ts_ns, to_ts_ns)?;
-        if ticks.is_empty() {
-            return Ok(ticks);
-        }
-        let Some(unit) = self.reading(instrument)? else {
+        let (ticks, unit) = self.reading(instrument, || {
+            self.read_ticks_stored_as(stored, instrument, from_ts_ns, to_ts_ns)
+        })?;
+        let Some(unit) = unit else {
             return Ok(ticks);
         };
         ticks
@@ -258,18 +294,22 @@ impl Vault {
         known: (i64, i64),
     ) -> Result<(), VaultError> {
         // Without one there is nothing to convert, and nothing that could name the currency.
-        let unit = match dividends.first() {
-            Some(first) => self.writing(instrument, Some(&first.instrument))?,
-            None => None,
+        let writer = &self.lock_writer()?;
+        let unit = if dividends.is_empty() {
+            None
+        } else {
+            let ids = dividends.iter().map(|d| &d.instrument);
+            self.writing(writer, instrument, ids)?
         };
         let Some(unit) = unit else {
-            return self.replace_dividends_stored(instrument, kind, asked, dividends, known);
+            return self
+                .replace_dividends_stored(writer, instrument, kind, asked, dividends, known);
         };
         let stored: Result<Vec<Dividend>, _> = dividends
             .iter()
             .map(|d| dividend(d.clone(), unit, QuoteUnit::to_quoted))
             .collect();
-        self.replace_dividends_stored(instrument, kind, asked, &stored?, known)
+        self.replace_dividends_stored(writer, instrument, kind, asked, &stored?, known)
     }
 
     /// Saved dividends with an ex-date in `[from_ns, to_ns]`, oldest first, in the main currency of
@@ -281,13 +321,11 @@ impl Vault {
         from_ns: i64,
         to_ns: i64,
     ) -> Result<Vec<Dividend>, VaultError> {
-        let paid = self
-            .catalog()
-            .dividends(&instrument.canonical(), kind, from_ns, to_ns)?;
-        if paid.is_empty() {
-            return Ok(paid);
-        }
-        let Some(unit) = self.reading(instrument)? else {
+        let stored = &instrument.canonical();
+        let (paid, unit) = self.reading(instrument, || {
+            self.catalog().dividends(stored, kind, from_ns, to_ns)
+        })?;
+        let Some(unit) = unit else {
             return Ok(paid);
         };
         paid.into_iter()
@@ -383,12 +421,25 @@ mod tests {
             bar_of(&vod, 1, dec!(126.7)),
             bar_of(&vod, 40, dec!(125.8499984741211)),
         ];
-        vault.write_bars_stored(&vod, D1, &bars).unwrap();
         vault
-            .write_ticks_stored(&vod, &[tick_of(&vod, dec!(126.7))])
+            .write_bars_stored(&vault.lock_writer().unwrap(), &vod, D1, &bars)
             .unwrap();
         vault
-            .replace_dividends_stored(&vod, D1, ALL, &[paid(&vod, dec!(2.11))], ALL)
+            .write_ticks_stored(
+                &vault.lock_writer().unwrap(),
+                &vod,
+                &[tick_of(&vod, dec!(126.7))],
+            )
+            .unwrap();
+        vault
+            .replace_dividends_stored(
+                &vault.lock_writer().unwrap(),
+                &vod,
+                D1,
+                ALL,
+                &[paid(&vod, dec!(2.11))],
+                ALL,
+            )
             .unwrap();
         vault
             .catalog()
@@ -557,5 +608,135 @@ mod tests {
         assert_eq!(bars[0].instrument.quote_currency(), Ok(Currency::EUR));
         assert!(vault.find_orphan_segments().unwrap().is_empty());
         assert!(vault.verify_all(None).unwrap().iter().all(|r| r.ok));
+    }
+
+    #[test]
+    fn two_programs_that_learn_a_unit_at_once_agree_on_it() {
+        let dir = TempDir::new("learn");
+        let vaults = [Vault::open(&dir.0).unwrap(), Vault::open(&dir.0).unwrap()];
+        for n in 0..200 {
+            let name = format!("V{n}.L");
+            let start = std::sync::Barrier::new(2);
+            let learned: Vec<_> = std::thread::scope(|scope| {
+                let said = [(&vaults[0], "GBp"), (&vaults[1], "GBP")];
+                let both = said.map(|(vault, code)| {
+                    let (start, said) = (&start, quoted(&name, code));
+                    scope.spawn(move || {
+                        start.wait();
+                        vault.learn_unit(&said).unwrap()
+                    })
+                });
+                both.map(|one| one.join().unwrap()).into()
+            });
+            let saved = vaults[0].unit(&id(&name)).unwrap();
+            assert_eq!(learned, [saved, saved], "{name}");
+        }
+    }
+
+    #[test]
+    fn records_in_two_currencies_are_refused_together() {
+        let dir = TempDir::new("mixed");
+        let vault = Vault::open(&dir.0).unwrap();
+        let (pounds, dollars) = (quoted("CSPX.L", "GBP"), quoted("CSPX.L", "USD"));
+        let two = [&pounds, &dollars];
+        let bars = two.map(|id| bar_of(id, 1, dec!(700)));
+        let ticks = two.map(|id| tick_of(id, dec!(700)));
+        let dividends = two.map(|id| paid(id, dec!(1)));
+        let refused = [
+            vault.write_bars(&pounds, D1, &bars).err(),
+            vault.write_ticks(&pounds, &ticks).err(),
+            vault
+                .replace_dividends(&pounds, D1, ALL, &dividends, ALL)
+                .err(),
+        ];
+        for err in refused {
+            assert!(
+                matches!(err, Some(VaultError::CurrencyChanged { .. })),
+                "{err:?}"
+            );
+        }
+        assert_eq!(vault.unit(&pounds).unwrap(), None, "nothing was learned");
+        assert!(vault.list_segments(None).unwrap().is_empty());
+        // Pence and pounds are one currency.
+        let pence = quoted("CSPX.L", "GBp");
+        let bars = [bar_of(&pence, 1, dec!(1.2)), bar_of(&pounds, 2, dec!(1.3))];
+        vault.write_bars(&pence, D1, &bars).unwrap();
+        let read = vault.read_bars(&pounds, D1, ALL.0, ALL.1).unwrap();
+        assert_eq!(read[1].close, px(dec!(1.3)));
+    }
+
+    /// While one program sets a share aside and saves it in euros, `other` works on it in pence.
+    fn while_it_changes(tag: &str, other: impl Fn(&Vault, &InstrumentId) + Sync) {
+        let dir = TempDir::new(tag);
+        let vaults = [Vault::open(&dir.0).unwrap(), Vault::open(&dir.0).unwrap()];
+        for n in 0..40 {
+            let name = format!("V{n}.L");
+            let (pence, euros) = (quoted(&name, "GBp"), quoted(&name, "EUR"));
+            vaults[0]
+                .write_bars(&pence, D1, &[bar_of(&pence, 1, dec!(1.267))])
+                .unwrap();
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    vaults[0].set_aside_changed(&euros).unwrap();
+                    // Refused when the other one was first to save the share again.
+                    let _ = vaults[0].write_bars(&euros, D1, &[bar_of(&euros, 1, dec!(1.5))]);
+                });
+                start.wait();
+                other(&vaults[1], &pence);
+            });
+            one_price_in_its_own_currency(&vaults[1], &id(&name));
+        }
+    }
+
+    fn one_price_in_its_own_currency(vault: &Vault, id: &InstrumentId) {
+        // Between the two steps of setting a share aside its files are missing, which is an error.
+        let Ok(bars) = vault.read_bars(id, D1, ALL.0, ALL.1) else {
+            return;
+        };
+        for bar in bars {
+            let currency = bar.instrument.quote_currency().unwrap();
+            let price = bar.close.as_decimal();
+            assert!(
+                [(dec!(1.267), Currency::GBP), (dec!(1.5), Currency::EUR)]
+                    .contains(&(price, currency)),
+                "{price} {currency}"
+            );
+        }
+    }
+
+    #[test]
+    fn prices_read_while_the_currency_changes_come_with_the_unit_they_are_in() {
+        let dir = TempDir::new("read");
+        let vault = Vault::open(&dir.0).unwrap();
+        let (pence, euros) = (quoted("VOD.L", "GBp"), quoted("VOD.L", "EUR"));
+        vault
+            .write_bars(&pence, D1, &[bar_of(&pence, 1, dec!(1.267))])
+            .unwrap();
+        let reads = std::cell::Cell::new(0);
+        let (bars, unit) = vault
+            .reading(&pence, || {
+                let bars = vault.read_bars_stored_as(&pence, &pence, D1, ALL.0, ALL.1);
+                // Just after the files were read, another program accepts the change.
+                if reads.replace(reads.get() + 1) == 0 {
+                    vault.set_aside_changed(&euros).unwrap();
+                    let new = bar_of(&euros, 1, dec!(1.5));
+                    vault.write_bars(&euros, D1, &[new]).unwrap();
+                }
+                bars
+            })
+            .unwrap();
+        assert_eq!((bars[0].close, unit), (px(dec!(1.5)), euros.unit()));
+        assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn prices_saved_while_the_currency_changes_are_in_the_old_or_the_new_one() {
+        while_it_changes("write", |vault, id| {
+            for _ in 0..4 {
+                let _ = vault.write_bars(id, D1, &[bar_of(id, 2, dec!(1.267))]);
+            }
+        });
     }
 }

@@ -47,6 +47,11 @@ pub(super) fn after_change(
     notes: &mut Vec<String>,
 ) -> Result<(InstrumentId, Option<(Tick, QuoteDate)>)> {
     let Some((tick, _)) = &quote else {
+        // Gone since [`identify`] asked, and what the feed said then need not be what it is booked in.
+        let id = match account.currency_conflict(&id)? {
+            Some(_) => booked_as(Some(account), &id)?,
+            None => id,
+        };
         return Ok((id, quote));
     };
     // Also where the symbol names a currency: the feed may say another one.

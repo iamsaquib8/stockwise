@@ -7,12 +7,12 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use stockwise_types::{Bar, InstrumentId, MarketEvent, Price};
+use stockwise_types::{Bar, InstrumentId, MarketEvent, Price, QuoteUnit, Tick};
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::{Note, Reporter, load_bars, load_with_lead, sync};
 use stockwise_venues::{
-    BinanceFeed, CoinbaseFeed, KeylessRouter, LiveConfig, LiveFeed, MarketFeed, YahooFeed,
-    with_currency,
+    BinanceFeed, CoinbaseFeed, KeylessRouter, LiveConfig, LiveFeed, MarketFeed, VenueError,
+    YahooFeed, with_currency,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -455,5 +455,117 @@ async fn a_day_without_an_official_close_never_joins_prices_in_another_unit() {
         assert_eq!(joined, now == "GBp", "{now}");
         let said = notes.0.lock().unwrap().join("\n");
         assert!(reported.is_none_or(|text| said.contains(text)), "{said}");
+    }
+}
+
+/// A feed that answers each request for history with the next of its pages, and then with the last.
+struct Pages(Mutex<Vec<Vec<Bar>>>);
+
+#[async_trait::async_trait]
+impl MarketFeed for Pages {
+    fn id(&self) -> &str {
+        "pages"
+    }
+
+    async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
+        Err(VenueError::NotFound(id.to_string()))
+    }
+
+    async fn fetch_bars(
+        &self,
+        id: &InstrumentId,
+        _: &str,
+        _: usize,
+    ) -> Result<Vec<Bar>, VenueError> {
+        Err(VenueError::NotFound(id.to_string()))
+    }
+
+    async fn fetch_bars_between(
+        &self,
+        _: &InstrumentId,
+        _: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<Vec<Bar>, VenueError> {
+        let mut pages = self.0.lock().unwrap();
+        let mut page = if pages.len() > 1 {
+            pages.remove(0)
+        } else {
+            pages[0].clone()
+        };
+        page.retain(|b| (from_ns..=to_ns).contains(&b.open_ts_ns));
+        Ok(page)
+    }
+}
+
+/// Daily bars of `VOD.L` from `first` on, in the main currency of `unit`.
+fn vod_days(unit: &str, first: i64, closes: &[Decimal]) -> Vec<Bar> {
+    let vod = id("VOD.L").with_unit(QuoteUnit::from_feed(unit).unwrap());
+    let days = (first..).zip(closes);
+    days.map(|(day, close)| {
+        let price = Price::try_new(*close).unwrap();
+        Bar {
+            instrument: vod.clone(),
+            open_ts_ns: day * DAY_NS,
+            close_ts_ns: day * DAY_NS + DAY_NS / 3,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            volume: dec!(1),
+        }
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn a_new_label_on_the_same_numbers_is_noticed_next_to_a_single_saved_bar() {
+    // 126.7 pence, then the feed calls the same numbers pounds, and then it really gives pounds.
+    for (tag, scale, saved) in [("same", dec!(100), 1), ("pounds", dec!(1), 6)] {
+        let dir = TempDir::new(&format!("one-{tag}"));
+        let vault = Vault::open(&dir.0).unwrap();
+        let old = vod_days("GBp", 20_000, &[dec!(1.267)]);
+        vault.write_bars(&old[0].instrument, D1, &old).unwrap();
+        vault
+            .add_coverage(&id("VOD.L"), D1, 20_000 * DAY_NS, 20_001 * DAY_NS)
+            .unwrap();
+        let new = [
+            dec!(1.267),
+            dec!(1.27),
+            dec!(1.28),
+            dec!(1.26),
+            dec!(1.25),
+            dec!(1.29),
+        ];
+        let page = vod_days("GBP", 20_000, &new.map(|close| close * scale));
+        let feed = Pages(Mutex::new(vec![page]));
+        let (from, to) = (20_000 * DAY_NS, 20_010 * DAY_NS);
+        let synced = sync(&feed, &vault, &id("VOD.L"), D1, from, to, &Notes::default()).await;
+        assert_eq!(synced.is_ok(), saved > 1, "{tag}: {:?}", synced.err());
+        let bars = vault.read_bars(&id("VOD.L"), D1, 0, i64::MAX).unwrap();
+        assert_eq!(closes(&bars), new[..saved], "{tag}");
+    }
+}
+
+#[tokio::test]
+async fn a_label_that_changes_while_a_split_is_downloaded_replaces_nothing() {
+    let old = [dec!(2), dec!(2.02), dec!(2.04), dec!(2.06), dec!(2.08)];
+    let halved = old.map(|close| close / dec!(2));
+    let split = vod_days("GBp", 20_000, &halved);
+    let same_numbers = vod_days("GBP", 20_000, &halved.map(|close| close * dec!(100)));
+    let mut mixed = split.clone();
+    mixed.splice(3.., vod_days("USD", 20_003, &halved[3..]));
+    for (tag, again) in [("pounds", same_numbers), ("mixed", mixed)] {
+        let dir = TempDir::new(&format!("split-{tag}"));
+        let vault = Vault::open(&dir.0).unwrap();
+        let saved = vod_days("GBp", 20_000, &old);
+        vault.write_bars(&saved[0].instrument, D1, &saved).unwrap();
+        // The first page shows the split, and the download of everything that follows is relabelled.
+        let feed = Pages(Mutex::new(vec![split.clone(), again]));
+        let (from, to) = (20_000 * DAY_NS, 20_010 * DAY_NS);
+        let synced = sync(&feed, &vault, &id("VOD.L"), D1, from, to, &Notes::default()).await;
+        assert!(synced.is_err(), "{tag}");
+        let bars = vault.read_bars(&id("VOD.L"), D1, 0, i64::MAX).unwrap();
+        assert_eq!(closes(&bars), old, "{tag}");
     }
 }

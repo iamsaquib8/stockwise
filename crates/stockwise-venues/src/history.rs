@@ -256,6 +256,24 @@ fn rescaled(saved: &BTreeMap<i64, Decimal>, kind: SegmentKind, fetched: &[Bar]) 
     (ratio - Decimal::ONE).abs() > least && ratios.iter().filter(alike).count() * 2 > ratios.len()
 }
 
+/// Whether `fetched` is most likely in another unit than `saved`: the two closes nearest in time are
+/// ten times apart or more, and pence and pounds are a hundred times. Unlike [`rescaled`] this needs
+/// no common day, and the newest saved bar counts as well.
+fn far_apart(saved: &[Bar], fetched: &[Bar]) -> bool {
+    let nearest = fetched
+        .iter()
+        .flat_map(|new| {
+            let next = saved.partition_point(|old| old.open_ts_ns < new.open_ts_ns);
+            let around = &saved[next.saturating_sub(1)..saved.len().min(next + 1)];
+            around.iter().map(move |old| (new, old))
+        })
+        .min_by_key(|(new, old)| new.open_ts_ns.abs_diff(old.open_ts_ns));
+    nearest.is_some_and(|(new, old)| {
+        let ratio = new.close.as_decimal() / old.close.as_decimal();
+        ratio >= dec!(10) || ratio <= dec!(0.1)
+    })
+}
+
 /// Whether saved minute bars are in the units of the venue's `daily` bars. Minutes too old to
 /// download again can only be checked this way. A close must be within its day's range, with
 /// some room for the auction; one odd day is a venue correction. Minutes without a daily bar
@@ -446,12 +464,13 @@ pub async fn sync(
                 page.unofficial = None;
             }
             let bars = &page.bars;
-            if rescaled(&saved, kind, bars) {
-                // Not a split: pence taken for pounds, or the other way round.
-                anyhow::ensure!(
-                    same_unit,
-                    "the price feed names another unit for {id} than before, and its prices no longer match the saved ones, which were kept"
-                );
+            let split = rescaled(&saved, kind, bars);
+            // Not a split: pence taken for pounds, or the other way round.
+            anyhow::ensure!(
+                same_unit || !(split || far_apart(&saved_bars, bars)),
+                "the price feed names another unit for {id} than before, and its prices no longer match the saved ones, which were kept"
+            );
+            if split {
                 let first = saved_bars.first().map_or(from, |b| b.open_ts_ns);
                 return redownload(feed, vault, id, kind, first.min(from), report).await;
             }
@@ -501,7 +520,10 @@ async fn redownload(
         anyhow::bail!("{id}: the venue returned no bars, so the saved ones were kept");
     };
     // Before anything is removed.
-    keeps_unit(vault, id, &all)?;
+    anyhow::ensure!(
+        keeps_unit(vault, id, &all)?,
+        "the price feed names another unit for {id} than before, so the saved prices were kept"
+    );
     if first.open_ts_ns > old_first.open_ts_ns + 7 * DAY_NS {
         report.note(Note::Truncated {
             id,
