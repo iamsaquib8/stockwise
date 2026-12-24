@@ -557,7 +557,11 @@ pub async fn run_backtest(
 }
 
 /// Execute `stockwise venue login <VENUE>` reading credential JSON from stdin (never argv).
-pub fn run_venue_login(venue_id: &str, format: OutputFormat) -> Result<()> {
+pub fn run_venue_login(
+    venue_id: &str,
+    config: Option<&std::path::Path>,
+    format: OutputFormat,
+) -> Result<()> {
     let id = venue_id.trim().to_ascii_lowercase();
     let catalog = build_venue_catalog();
     let meta = catalog
@@ -568,6 +572,10 @@ pub fn run_venue_login(venue_id: &str, format: OutputFormat) -> Result<()> {
         println!("venue `{id}` is keyless and requires no login credentials.");
         return Ok(());
     }
+    let openalgo_url = match id.as_str() {
+        "openalgo" => Some(super::openalgo::announce_url(config, format)?),
+        _ => None,
+    };
     // With `--json`, stderr carries only the error object.
     if format != OutputFormat::Json {
         eprintln!("Paste JSON credentials for `{id}` then press Ctrl+D (stored in OS keyring):");
@@ -581,8 +589,16 @@ pub fn run_venue_login(venue_id: &str, format: OutputFormat) -> Result<()> {
         bail_invalid!("no credentials provided on stdin");
     }
     serde_json::from_str::<serde_json::Value>(trimmed).context("credentials must be valid JSON")?;
+    let pinned;
+    let trimmed = match &openalgo_url {
+        Some(url) => {
+            pinned = super::openalgo::pin_url(url, trimmed)?;
+            pinned.as_str()
+        }
+        None => trimmed,
+    };
     // Validate venue-specific credential schema offline before overwriting OS keyring.
-    if meta.supports_execution {
+    if meta.supports_execution || openalgo_url.is_some() {
         let mem = stockwise_venues::MemoryKeyring::new();
         mem.set(&venue_account_key(&id), trimmed)?;
         open_execution_venue(&id, &mem, meta.supports_paper)
@@ -597,7 +613,11 @@ pub fn run_venue_login(venue_id: &str, format: OutputFormat) -> Result<()> {
 }
 
 /// Execute `stockwise venue test <VENUE>` probing real feed/keyring connectivity.
-pub async fn run_venue_test(venue_id: &str, format: OutputFormat) -> Result<()> {
+pub async fn run_venue_test(
+    venue_id: &str,
+    config: Option<&std::path::Path>,
+    format: OutputFormat,
+) -> Result<()> {
     let id = venue_id.trim().to_ascii_lowercase();
     let (ok, detail) = match id.as_str() {
         "keyless_quotes" | "binance" => {
@@ -608,6 +628,7 @@ pub async fn run_venue_test(venue_id: &str, format: OutputFormat) -> Result<()> 
                 Err(e) => (false, format!("probe failed: {e}")),
             }
         }
+        "openalgo" => return super::openalgo::test(config, format).await,
         "coinbase" => {
             let sym: InstrumentId = "COINBASE:BTC-USD".parse()?;
             let router = KeylessRouter::new()?;

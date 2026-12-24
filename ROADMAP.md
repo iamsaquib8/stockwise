@@ -127,7 +127,8 @@ data or misprices an order.
 
 - 💡 NSE option chain, read-only. One tool for it has 681 stars, but it breaks often.
 - 💡 Quotes from your own broker login ([#253](https://github.com/iamsaquib8/stockwise/issues/253)),
-  more Indian brokers through OpenAlgo ([#270](https://github.com/iamsaquib8/stockwise/issues/270))
+  also from your own OpenAlgo server, which only `venue test openalgo` reads so far
+  ([#270](https://github.com/iamsaquib8/stockwise/issues/270))
 - 💡 Company fundamentals in rules and on the desk
 - 💡 Charts inside AI apps ([#483](https://github.com/iamsaquib8/stockwise/issues/483)) and an agent
   loop that ends in paper trading, never live money
