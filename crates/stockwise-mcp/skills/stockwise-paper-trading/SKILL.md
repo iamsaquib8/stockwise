@@ -50,13 +50,19 @@ stockwise order status
 - A paper order needs a current quote: a limit price or a saved close is not one.
   While the market is closed that quote is the last price, however old. Say so
   when you report such a fill.
-- Orders are not checked against the paper cash, so it can go below zero.
+- A buy must be covered by the paper cash in the share's currency, charges
+  included, or it is refused as "not enough cash". A waiting buy that no longer
+  fits is cut to what the cash pays for. An order that only reduces a position
+  needs no cash; other rules, such as those for its price, still apply.
 - A limit the market has not reached waits. When a tool or command next checks
   it, it is compared with the 1-minute bars since it was placed (daily bars
   where minutes no longer reach) and the current quote. If reached, it still has
-  to pass the risk checks before it fills, and an order that adds risk goes on
-  waiting while another holding in the order's currency has no price. Nothing
-  fills while no tool or command is checking.
+  to pass the risk checks before it fills. Nothing fills while no tool or command
+  is checking.
+- While a holding has no price, a waiting order that adds risk in its currency
+  goes on waiting, and a new one is refused. A waiting sell larger than the
+  holding can then fill in two parts: the part that closes the position fills,
+  and only the rest goes on waiting.
 - `intraday` (`--intraday`) uses intraday charges, for NSE and BSE orders that
   fill at once.
 - Each currency has its own paper cash, created on first use.

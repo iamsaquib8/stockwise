@@ -2,15 +2,17 @@
 //! and deterministic bootstrap Monte Carlo stress testing.
 
 use crate::error::EngineError;
+use crate::fill::first_price_ts_ns;
 use crate::replay::{
-    ReplayConfig, ReplayResult, TRADING_DAYS_PER_YEAR, return_moments, run_replay,
+    ReplayConfig, ReplayResult, TRADING_DAYS_PER_YEAR, return_moments, run_replay, same_period,
 };
 use crate::stats::deflated_sharpe;
 use crate::strategy::Strategy;
 use crate::toml_strategy::TomlStrategySpec;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::ops::Range;
-use stockwise_types::MarketEvent;
+use stockwise_types::{InstrumentId, MarketEvent};
 
 /// Maximum number of CPCV splits evaluated in a single call to bound combinatorial runtime.
 pub const MAX_CPCV_SPLITS: usize = 1_000;
@@ -20,6 +22,12 @@ const CPCV_GROUPS: usize = 8;
 
 /// Fewest periods per group for [`run_cpcv`]; shorter groups give meaningless Sharpe ratios.
 const MIN_CPCV_GROUP_PERIODS: usize = 10;
+
+/// Fewest bars before the first day for a strategy that needs any.
+const MIN_LEAD_BARS: usize = 250;
+
+/// Fewer days than this are not worth a test of their own.
+const MIN_TESTED_PERIODS: usize = 5;
 
 /// Single rolling train/test index split for walk-forward evaluation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,9 +100,116 @@ pub fn walk_forward_splits(
     splits
 }
 
-/// Execute walk-forward validation across `events`, instantiating a fresh strategy per window.
+/// Bars to show a strategy before its first day when it needs `warmup` for a first signal. RSI and ATR
+/// settle over several times their period, so it is more than that.
+#[must_use]
+pub fn lead_bars(warmup: usize) -> usize {
+    if warmup == 0 {
+        0
+    } else {
+        warmup.saturating_mul(4).max(MIN_LEAD_BARS)
+    }
+}
+
+/// Divide `events`, sorted by time, into those that only warm a strategy up and those that are tested.
+///
+/// The test starts at the first price from `from_ns` on. Without it, the first [`lead_bars`] of the
+/// symbol that has them soonest warm the strategy up, or just `warmup` when that would take half of the
+/// history, or none when hardly anything would be left. At most [`lead_bars`] days are used either way,
+/// so naming the first tested day repeats a test.
+#[must_use]
+pub fn split_warmup(
+    mut events: Vec<MarketEvent>,
+    from_ns: Option<i64>,
+    warmup: usize,
+) -> (Vec<MarketEvent>, Vec<MarketEvent>) {
+    let lead = lead_bars(warmup);
+    let start = from_ns.or_else(|| {
+        let first = if period_count(&events) > lead.saturating_mul(2) {
+            lead
+        } else {
+            warmup
+        };
+        let mut seen: BTreeMap<&InstrumentId, usize> = BTreeMap::new();
+        let first_ready = events.iter().position(|event| {
+            let bars = seen.entry(event.instrument()).or_default();
+            *bars += 1;
+            *bars > first
+        })?;
+        let left = period_count(&events[first_ready..]);
+        (left >= MIN_TESTED_PERIODS).then(|| first_price_ts_ns(&events[first_ready]))
+    });
+    let Some(start) = start else {
+        return (Vec::new(), events);
+    };
+    // A bar that is still open when the test starts would tell the strategy a price from the future, so
+    // it belongs to neither side. The events are sorted by their end, which says nothing about openings.
+    let opens = |event: &MarketEvent| first_price_ts_ns(event);
+    let start = events.iter().map(opens).filter(|&ns| ns >= start).min();
+    let start = start.unwrap_or(i64::MAX);
+    let tested = events
+        .iter()
+        .filter(|e| opens(e) >= start)
+        .cloned()
+        .collect();
+    events.retain(|e| opens(e) < start && e.ts_ns() <= start);
+    let days = period_starts(&events);
+    if let Some(&unused) = days.len().checked_sub(lead).and_then(|n| days.get(n)) {
+        events.drain(..unused);
+    } else if lead == 0 {
+        events.clear();
+    }
+    (events, tested)
+}
+
+/// Where each new period begins. The bars of one day share one.
+fn period_starts(events: &[MarketEvent]) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut end_ns = None;
+    for (i, event) in events.iter().enumerate() {
+        if end_ns.is_none_or(|end_ns| !same_period(event, end_ns)) {
+            starts.push(i);
+        }
+        end_ns = end_ns.max(Some(event.ts_ns()));
+    }
+    starts
+}
+
+/// How many periods `events` have: days for daily bars, whatever the number of symbols.
+#[must_use]
+pub fn period_count(events: &[MarketEvent]) -> usize {
+    period_starts(events).len()
+}
+
+/// Symbols of `tested` with fewer than `warmup` bars in `earlier`, and how many they have. Their
+/// first signals can come late.
+#[must_use]
+pub fn cold_symbols(
+    earlier: &[MarketEvent],
+    tested: &[MarketEvent],
+    warmup: usize,
+) -> Vec<(InstrumentId, usize)> {
+    let mut bars: BTreeMap<&InstrumentId, usize> =
+        tested.iter().map(|e| (e.instrument(), 0)).collect();
+    for event in earlier {
+        if let Some(count) = bars.get_mut(event.instrument()) {
+            *count += 1;
+        }
+    }
+    bars.into_iter()
+        .filter(|(_, count)| *count < warmup)
+        .map(|(id, count)| (id.clone(), count))
+        .collect()
+}
+
+/// Execute walk-forward validation across `events` after the first `warmup_events`.
+///
+/// Lengths count timestamps, so the bars of one day stay together. `make_strategy` gets all events
+/// before a window and returns a strategy that is ready to trade on its first day. The ranges in the
+/// report count the tested events only.
 pub fn run_walk_forward<F>(
     events: &[MarketEvent],
+    warmup_events: usize,
     train_len: usize,
     test_len: usize,
     step: usize,
@@ -102,9 +217,13 @@ pub fn run_walk_forward<F>(
     mut make_strategy: F,
 ) -> Result<WalkForwardReport, EngineError>
 where
-    F: FnMut(usize) -> Box<dyn Strategy>,
+    F: FnMut(&[MarketEvent]) -> Result<Box<dyn Strategy>, EngineError>,
 {
-    let splits = walk_forward_splits(events.len(), train_len, test_len, step);
+    let tested = &events[warmup_events..];
+    let mut starts = period_starts(tested);
+    let splits = walk_forward_splits(starts.len(), train_len, test_len, step);
+    starts.push(tested.len());
+    let in_events = |r: Range<usize>| starts[r.start]..starts[r.end];
     let mut folds = Vec::with_capacity(splits.len());
     let mut is_returns = Vec::with_capacity(splits.len());
     let mut oos_returns = Vec::with_capacity(splits.len());
@@ -112,10 +231,16 @@ where
     let mut oos_sharpes = Vec::new();
 
     for (idx, split) in splits.into_iter().enumerate() {
-        let mut is_strat = make_strategy(idx);
-        let in_sample = run_replay(is_strat.as_mut(), &events[split.train.clone()], cfg)?;
-        let mut oos_strat = make_strategy(idx);
-        let out_of_sample = run_replay(oos_strat.as_mut(), &events[split.test.clone()], cfg)?;
+        let split = SplitRange {
+            train: in_events(split.train),
+            test: in_events(split.test),
+        };
+        let mut replay = |window: &Range<usize>| {
+            let mut strategy = make_strategy(&events[..warmup_events + window.start])?;
+            run_replay(strategy.as_mut(), &tested[window.clone()], cfg)
+        };
+        let in_sample = replay(&split.train)?;
+        let out_of_sample = replay(&split.test)?;
 
         is_returns.push(in_sample.total_return_pct);
         oos_returns.push(out_of_sample.total_return_pct);
@@ -382,7 +507,7 @@ pub fn cpcv_pbo_purged(
 pub struct CpcvTrial {
     /// Effective parameters, e.g. `"fast=10 slow=30"`.
     pub params: String,
-    /// Total return over the whole replay, warm-up included (percent).
+    /// Total return over the whole replay (percent).
     pub total_return_pct: f64,
     /// Annualised Sharpe ratio after the shared warm-up (`0.0` when the set never traded).
     pub sharpe: f64,
@@ -409,12 +534,15 @@ pub struct CpcvReport {
     pub pbo: PboResult,
 }
 
-/// Replay every parameter set around `spec` and cross-validate picking the best one.
+/// Replay every parameter set around `spec` over `events` and cross-validate picking the best one. The
+/// `earlier` events only get the indicators ready, as for the run itself; what they are too few for is
+/// left out of the comparison.
 ///
 /// Fails when there is too little history, or when fewer than two parameter sets have distinct
 /// returns after the warm-up: all trials would tie, and tied ranks read as certain overfitting.
 pub fn run_cpcv(
     spec: &TomlStrategySpec,
+    earlier: &[MarketEvent],
     events: &[MarketEvent],
     cfg: &ReplayConfig,
 ) -> Result<CpcvReport, EngineError> {
@@ -423,14 +551,19 @@ pub fn run_cpcv(
         .iter()
         .map(TomlStrategySpec::warmup_bars)
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .saturating_sub(period_count(earlier));
 
     let mut trials = Vec::with_capacity(specs.len());
     let mut moments = Vec::with_capacity(specs.len());
     let mut returns = Vec::with_capacity(specs.len());
     for variant in specs {
         let params = variant.params_label();
-        let result = run_replay(variant.build()?.as_mut(), events, cfg)?;
+        let result = run_replay(
+            variant.build_warm(earlier, cfg.initial_cash)?.as_mut(),
+            events,
+            cfg,
+        )?;
         let all = result.period_returns();
         let needed = warmup + CPCV_GROUPS * MIN_CPCV_GROUP_PERIODS;
         if all.len() < needed {
@@ -666,8 +799,9 @@ mod tests {
             fill_timing: crate::sim::FillTiming::default(),
             dividends: Default::default(),
         };
-        let report = run_walk_forward(&events, 10, 5, 5, &cfg, |_| {
-            Box::new(SmaCrossStrategy::new("wf-sma", 2, 4, Qty::new(dec!(5))))
+        let report = run_walk_forward(&events, 0, 10, 5, 5, &cfg, |_| {
+            let strategy = SmaCrossStrategy::new("wf-sma", 2, 4, Qty::new(dec!(5)));
+            Ok(Box::new(strategy))
         })
         .unwrap();
         assert_eq!(report.folds.len(), 3);
@@ -756,7 +890,7 @@ mod tests {
     #[test]
     fn run_cpcv_reports_every_trial_and_counts_periods_not_events() {
         let spec = resolve_strategy_spec("sma-cross", Qty::new(dec!(5))).unwrap();
-        let one = run_cpcv(&spec, &wavy_events(&["AAPL"], 300), &cpcv_cfg()).unwrap();
+        let one = run_cpcv(&spec, &[], &wavy_events(&["AAPL"], 300), &cpcv_cfg()).unwrap();
         assert_eq!(one.trials.len(), spec.parameter_neighbourhood().len());
         assert_eq!(one.trials[0].params, "fast=10 slow=30");
         assert_eq!(one.pbo.n_splits, 70);
@@ -770,7 +904,13 @@ mod tests {
         assert_eq!(best.unwrap().sharpe, top);
 
         // Two symbols share timestamps, so the number of periods must not double.
-        let two = run_cpcv(&spec, &wavy_events(&["AAPL", "MSFT"], 300), &cpcv_cfg()).unwrap();
+        let two = run_cpcv(
+            &spec,
+            &[],
+            &wavy_events(&["AAPL", "MSFT"], 300),
+            &cpcv_cfg(),
+        )
+        .unwrap();
         assert_eq!(two.periods, 255);
     }
 
@@ -779,7 +919,7 @@ mod tests {
         let spec = resolve_strategy_spec("sma-cross", Qty::new(dec!(5))).unwrap();
         let events = wavy_events(&["AAPL", "MSFT"], 300);
         let r = run_replay(spec.build().unwrap().as_mut(), &events, &cpcv_cfg()).unwrap();
-        assert_eq!(r.equity_curve.len(), 600);
+        assert_eq!(r.equity_curve.len(), 300);
         let returns = r.period_returns();
         assert_eq!(returns.len(), 300);
         let want = return_moments(&returns).unwrap().sharpe * TRADING_DAYS_PER_YEAR.sqrt();
@@ -816,7 +956,7 @@ mod tests {
                 11_000 + (i % 2) * 100 + (i - 60) * 10
             }
         });
-        let err = run_cpcv(&spec, &same, &cpcv_cfg()).unwrap_err();
+        let err = run_cpcv(&spec, &[], &same, &cpcv_cfg()).unwrap_err();
         assert!(err.to_string().contains("only 1 of"), "{err}");
 
         // Lower peaks every 20 bars: short lookbacks buy each rally and lose, long ones never buy.
@@ -824,7 +964,7 @@ mod tests {
             let phase = i % 20;
             20_000 - i * 5 + if phase < 10 { phase } else { 20 - phase } * 90
         });
-        let report = run_cpcv(&spec, &falling, &cpcv_cfg()).unwrap();
+        let report = run_cpcv(&spec, &[], &falling, &cpcv_cfg()).unwrap();
         assert!(report.trials.iter().any(|t| t.fills == 0));
         assert!(report.trials.iter().all(|t| t.fills == 0 || t.sharpe < 0.0));
         let best = report
@@ -839,7 +979,7 @@ mod tests {
     fn run_cpcv_deflates_the_best_sharpe_for_the_number_of_trials() {
         let spec = resolve_strategy_spec("sma-cross", Qty::new(dec!(5))).unwrap();
         let events = wavy_events(&["AAPL"], 300);
-        let report = run_cpcv(&spec, &events, &cpcv_cfg()).unwrap();
+        let report = run_cpcv(&spec, &[], &events, &cpcv_cfg()).unwrap();
         let best = spec
             .parameter_neighbourhood()
             .into_iter()
@@ -856,7 +996,7 @@ mod tests {
     #[test]
     fn run_cpcv_refuses_short_history_and_trials_that_never_trade() {
         let spec = resolve_strategy_spec("sma-cross", Qty::new(dec!(5))).unwrap();
-        let short = run_cpcv(&spec, &wavy_events(&["AAPL"], 124), &cpcv_cfg());
+        let short = run_cpcv(&spec, &[], &wavy_events(&["AAPL"], 124), &cpcv_cfg());
         assert!(matches!(
             short,
             Err(EngineError::InvalidParameter { name: "cpcv", .. })
@@ -865,7 +1005,7 @@ mod tests {
         // Every order breaks the notional cap: all trials tie, which would read as PBO = 1.0.
         let mut blocked = cpcv_cfg();
         blocked.risk_limits.max_order_notional = dec!(1);
-        let err = run_cpcv(&spec, &wavy_events(&["AAPL"], 300), &blocked).unwrap_err();
+        let err = run_cpcv(&spec, &[], &wavy_events(&["AAPL"], 300), &blocked).unwrap_err();
         assert!(err.to_string().contains("only 0 of"), "{err}");
 
         // One price step inside the warm-up: some sets buy, but nothing moves afterwards.
@@ -874,7 +1014,7 @@ mod tests {
         let bought = run_replay(breakout.build().unwrap().as_mut(), &step, &cpcv_cfg()).unwrap();
         assert_eq!(bought.fills.len(), 1);
         let spec = resolve_strategy_spec("breakout", Qty::new(dec!(5))).unwrap();
-        let err = run_cpcv(&spec, &step, &cpcv_cfg()).unwrap_err();
+        let err = run_cpcv(&spec, &[], &step, &cpcv_cfg()).unwrap_err();
         assert!(err.to_string().contains("only 0 of"), "{err}");
     }
 

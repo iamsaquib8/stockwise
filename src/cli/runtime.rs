@@ -14,13 +14,13 @@ use anyhow::{Context, Result, bail};
 use std::io::{IsTerminal, Read};
 use std::time::Duration;
 use stockwise_engine::{
-    CostModel, DEFAULT_ORDER_QTY, DividendSet, FillTiming, ReplayConfig, StrategyKind,
-    benchmark::assess, benchmark::is_crypto, monte_carlo_bootstrap, resolve_strategy_spec,
-    run_cpcv, run_replay, run_walk_forward,
+    CostModel, DEFAULT_ORDER_QTY, DividendSet, FillTiming, ReplayConfig, benchmark::assess,
+    benchmark::is_crypto, cold_symbols, lead_bars, monte_carlo_bootstrap, period_count,
+    resolve_strategy_spec, run_cpcv, run_replay, run_walk_forward, split_warmup,
 };
-use stockwise_types::{InstrumentId, MarketEvent, Money, Qty};
+use stockwise_types::{Bar, InstrumentId, MarketEvent, Money, Qty};
 use stockwise_vault::{SegmentKind, SegmentMeta, Vault, VerifyResult};
-use stockwise_venues::history::saved_dividends;
+use stockwise_venues::history::{saved_dividends, unofficial_text};
 use stockwise_venues::{
     KeylessRouter, MarketFeed, OsKeyring, SecretBackend, YahooFeed, build_venue_catalog,
     ensure_supported, open_execution_venue, session, venue_account_key,
@@ -282,6 +282,15 @@ fn emit_verify(format: OutputFormat, results: &[VerifyResult]) -> Result<()> {
     Ok(())
 }
 
+/// The bars of `id` in `events`.
+fn bars_of(id: &InstrumentId, events: &[MarketEvent]) -> Vec<Bar> {
+    let bar = |event: &MarketEvent| match event {
+        MarketEvent::Bar(bar) if bar.instrument == *id => Some(bar.clone()),
+        _ => None,
+    };
+    events.iter().filter_map(bar).collect()
+}
+
 /// Execute `stockwise backtest <STRATEGY> [--symbols ...] [--walkforward] [--cpcv] [--monte-carlo N]`.
 pub async fn run_backtest(
     cfg: &WorkspaceConfig,
@@ -325,45 +334,6 @@ pub async fn run_backtest(
     if kind != SegmentKind::Bars1d {
         eprintln!("warning: annualised ratios (Sharpe, Sortino) assume daily bars, not 1m");
     }
-    let router = KeylessRouter::new()?;
-    let mut events = Vec::new();
-    let mut total_bars = 0usize;
-    let mut missing_days = Vec::new();
-    // Yahoo's dividends are in the units of Yahoo's prices, so they do not fit exchange files.
-    let mut dividends =
-        DividendSet::new(args.dividends && query.source.is_none() && !is_crypto(&base_cost_model));
-    for id in &ids {
-        let bars =
-            history::load_from(query.source, &router, &vault, id, kind, from_ns, to_ns).await?;
-        if bars.len() < 5 {
-            bail!("insufficient bars for backtest on {id}: got {}", bars.len());
-        }
-        total_bars += bars.len();
-        if let Some(source) = query.source {
-            missing_days.extend(super::bhavcopy::missing_for(
-                source, &vault, id, from_ns, to_ns,
-            )?);
-        }
-        if dividends.counted {
-            let (known, complete) = saved_dividends(&vault, id, kind, &bars)?;
-            dividends.add(id, known, complete);
-        }
-        events.extend(bars.into_iter().map(MarketEvent::Bar));
-    }
-    // Bars that end together keep the order in which the symbols were given, so that the result does
-    // not depend on their names. Results with `--fill close` are kept as they were, by name.
-    events.sort_by_key(|e| {
-        let by_name = args.fill_timing == FillTiming::SameClose;
-        (e.ts_ns(), by_name.then(|| e.instrument().to_string()))
-    });
-    let replay_cfg = ReplayConfig {
-        initial_cash: Money::new(paper::DEFAULT_PAPER_CASH, base_currency),
-        cost_model: base_cost_model,
-        risk_limits: cfg.risk,
-        allow_short: false,
-        fill_timing: args.fill_timing,
-        dividends,
-    };
     // Read a strategy file once, so every part of the report describes the same settings.
     let mut spec = resolve_strategy_spec(strategy_spec, Qty::new(DEFAULT_ORDER_QTY))
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
@@ -375,9 +345,74 @@ pub async fn run_backtest(
     spec = spec.with_symbols(&ids);
     spec.check_limits(&cfg.risk)
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
+    // Earlier bars get the indicators ready, so that the first day asked for can already trade.
+    let warmup = spec.warmup_bars();
+    let lead_ns = history::warmup_lead_ns(lead_bars(warmup), kind);
+    let router = KeylessRouter::new()?;
+    let mut events = Vec::new();
+    let mut missing_days = Vec::new();
+    let mut unofficial_closes = Vec::new();
+    // Yahoo's dividends are in the units of Yahoo's prices, so they do not fit exchange files.
+    let mut dividends =
+        DividendSet::new(args.dividends && query.source.is_none() && !is_crypto(&base_cost_model));
+    for id in &ids {
+        let (bars, unofficial) = history::load_from(
+            query.source,
+            &router,
+            &vault,
+            id,
+            kind,
+            from_ns,
+            to_ns,
+            lead_ns,
+        )
+        .await?;
+        unofficial_closes.extend(unofficial);
+        let asked = bars
+            .iter()
+            .filter(|b| from_ns.is_none_or(|from| b.open_ts_ns >= from))
+            .count();
+        if asked < 5 {
+            bail!("insufficient bars for backtest on {id}: got {asked}");
+        }
+        if let Some(source) = query.source {
+            missing_days.extend(super::bhavcopy::missing_for(
+                source, &vault, id, from_ns, to_ns,
+            )?);
+        }
+        events.extend(bars.into_iter().map(MarketEvent::Bar));
+    }
+    // Bars that end together keep the order in which the symbols were given, so that the result does
+    // not depend on their names. Results with `--fill close` are kept as they were, by name.
+    events.sort_by_key(|e| {
+        let by_name = args.fill_timing == FillTiming::SameClose;
+        (e.ts_ns(), by_name.then(|| e.instrument().to_string()))
+    });
+    let (earlier, events) = split_warmup(events, from_ns, warmup);
+    if dividends.counted {
+        for id in &ids {
+            let (known, complete) = saved_dividends(&vault, id, kind, &bars_of(id, &events))?;
+            dividends.add(id, known, complete);
+        }
+    }
+    let cold = cold_symbols(&earlier, &events, warmup);
+    let cold = cold.iter().map(|(id, bars)| {
+        format!(
+            "the strategy needs {warmup} bars before its first signal and {id} has {bars} from before \
+             the test, so its averages start cold and its signals can come late"
+        )
+    });
+    let ready = period_count(&earlier);
+    let replay_cfg = ReplayConfig {
+        initial_cash: Money::new(paper::DEFAULT_PAPER_CASH, base_currency),
+        cost_model: base_cost_model,
+        risk_limits: cfg.risk,
+        allow_short: false,
+        fill_timing: args.fill_timing,
+        dividends,
+    };
     let mut strat = spec
-        .clone()
-        .build()
+        .build_warm(&earlier, replay_cfg.initial_cash)
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
     let result = run_replay(strat.as_mut(), &events, &replay_cfg)
         .with_context(|| format!("backtest replay failed for `{strategy_spec}`"))?;
@@ -386,34 +421,19 @@ pub async fn run_backtest(
     }
 
     let wf = if args.walkforward {
-        if events.len() < 40 {
-            bail!(
-                "`--walkforward` requires at least 40 bars across selected symbols; got {}",
-                events.len()
-            );
+        let days = period_count(&events);
+        if days < 40 {
+            bail_invalid!("`--walkforward` requires at least 40 bars per symbol; got {days}");
         }
-        let train = (events.len() / 2).max(20);
-        let test = (events.len() / 5).max(10);
-        // Every fold starts without history, so a basket that is still warming up never trades.
-        let warmup = spec.warmup_bars();
-        if spec.kind == StrategyKind::Rebalance && warmup * ids.len() >= test {
-            bail_invalid!(
-                "`--walkforward` would test this basket on {} bars per symbol, but its indicators \
-                 need {warmup} bars first; use more history or shorter windows",
-                test / ids.len()
-            );
-        }
+        let test = (days / 5).max(10);
         Some(run_walk_forward(
-            &events,
-            train,
+            &[&earlier[..], &events[..]].concat(),
+            earlier.len(),
+            (days / 2).max(20),
             test,
             test,
             &replay_cfg,
-            |_| {
-                spec.clone()
-                    .build()
-                    .expect("strategy validated before walk-forward")
-            },
+            |before| spec.build_warm(before, replay_cfg.initial_cash),
         )?)
     } else {
         None
@@ -426,7 +446,7 @@ pub async fn run_backtest(
 
     let cv = if args.cpcv {
         Some(
-            run_cpcv(&spec, &events, &replay_cfg)
+            run_cpcv(&spec, &earlier, &events, &replay_cfg)
                 .with_context(|| format!("cross-validation failed for `{strategy_spec}`"))?,
         )
     } else {
@@ -440,16 +460,25 @@ pub async fn run_backtest(
         kind,
         &events,
         replay_cfg.dividends.is_total_return(),
+        &mut unofficial_closes,
     )
     .await;
+    // The other formats have them in the result.
+    if format == OutputFormat::Csv {
+        for bar in &unofficial_closes {
+            eprintln!("note: {}", unofficial_text(bar));
+        }
+    }
     let mut assessment = assess(
         &result,
         &events,
         &replay_cfg,
         index,
-        spec.warmup_bars(),
+        warmup,
+        ready,
         strat.warnings(),
     )?;
+    assessment.warnings.extend(cold);
     if let Some(source) = query.source {
         report::explain_no_dividends(&mut assessment, source);
     }
@@ -458,7 +487,8 @@ pub async fn run_backtest(
         symbol: symbols.join(","),
         source: query.source.map(super::bhavcopy::Source::name),
         missing_days,
-        bars: total_bars,
+        unofficial_closes,
+        bars: events.len(),
         result,
         walk_forward: wf,
         monte_carlo: mc,

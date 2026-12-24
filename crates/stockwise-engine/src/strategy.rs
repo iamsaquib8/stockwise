@@ -76,9 +76,16 @@ pub trait Strategy: Send {
     /// React to a sequenced execution event (ack, fill, cancel, reject).
     fn on_execution(&mut self, _env: &EventEnvelope<ExecutionEvent>, _ctx: &StrategyContext<'_>) {}
 
+    /// Called before the first event when the account's ledger keeps this strategy's orders as
+    /// `<prefix>-<id>`, because others may use the same ids. A wrapper has to pass it on.
+    fn set_order_prefix(&mut self, _prefix: &str) {}
+
     /// What the user should know after a run, such as signals that gave no order. Each problem is
     /// listed once.
     fn warnings(&self) -> Vec<String> {
         Vec::new()
     }
+
+    /// Forget the warnings so far, such as those about bars before the first day.
+    fn clear_warnings(&mut self) {}
 }

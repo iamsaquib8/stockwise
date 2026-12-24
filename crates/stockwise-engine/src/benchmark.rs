@@ -4,7 +4,9 @@
 use crate::costs::CostModel;
 use crate::dividends::{self, DividendBook, DividendSummary, cash_from};
 use crate::error::EngineError;
-use crate::replay::{ReplayConfig, ReplayResult};
+use crate::replay::{ReplayConfig, ReplayResult, period_returns, push_value, return_moments};
+use crate::sim::NO_CASH;
+use crate::stats::probabilistic_sharpe;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
@@ -35,7 +37,7 @@ pub struct Benchmark {
     /// Symbols whose share of the cash did not buy one share.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_bought: Vec<InstrumentId>,
-    /// Value after each event `(ts_ns, equity)`.
+    /// Value at each time `(ts_ns, equity)`.
     #[serde(skip)]
     pub equity_curve: Vec<(i64, Decimal)>,
 }
@@ -76,6 +78,8 @@ pub struct Assessment {
     /// What dividends added. `None` for crypto, which pays none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dividends: Option<DividendSummary>,
+    /// [`timing_confidence`] against `buy_and_hold`. `None` when nothing traded after the first buy.
+    pub timing_confidence: Option<f64>,
     /// One sentence that compares the returns.
     pub verdict: String,
     /// Refused orders, most frequent reason first.
@@ -159,34 +163,6 @@ pub fn drawdowns(start: Decimal, curve: &[(i64, Decimal)]) -> Vec<(i64, f64)> {
         .collect()
 }
 
-/// The most that `budget` buys at `price`, fees included, in steps of `step`.
-fn affordable(
-    budget: Decimal,
-    price: Price,
-    step: Decimal,
-    currency: Currency,
-    cost_model: &CostModel,
-) -> Option<Qty> {
-    // Fees grow with the order, so the largest order that fits can be searched for.
-    let unit = price.as_decimal().checked_mul(step)?;
-    let (mut low, mut high) = (Decimal::ZERO, budget.checked_div(unit)?.floor());
-    while low < high {
-        let mid = ((low + high) / Decimal::TWO).ceil();
-        let qty = mid.checked_mul(step)?;
-        let fee = cost_model.compute_fees(Side::Buy, price, Qty::new(qty), Decimal::ONE, currency);
-        if qty
-            .checked_mul(price.as_decimal())?
-            .checked_add(fee.amount)?
-            <= budget
-        {
-            low = mid;
-        } else {
-            high = mid - Decimal::ONE;
-        }
-    }
-    Some(Qty::new(low.checked_mul(step)?))
-}
-
 /// Split `cash` equally over the instruments in `events`, buy each at its first price with the
 /// costs of `cost_model`, and hold. What does not buy a whole `step` stays in cash, and so do the
 /// `dividends`.
@@ -232,7 +208,9 @@ fn hold(
             let price = cost_model
                 .try_fill_price(Side::Buy, first)
                 .ok_or_else(overflow)?;
-            let qty = affordable(budget, price, step, currency, cost_model).ok_or_else(overflow)?;
+            let qty = cost_model
+                .affordable(budget, price, step, currency)
+                .ok_or_else(overflow)?;
             let fee = cost_model.compute_fees(Side::Buy, price, qty, Decimal::ONE, currency);
             left -= price.as_decimal() * qty.as_decimal() + fee.amount;
             total_fees += fee.amount;
@@ -241,7 +219,7 @@ fn hold(
         let value = held.values().try_fold(left, |sum, (qty, price)| {
             sum.checked_add(qty.as_decimal().checked_mul(price.as_decimal())?)
         });
-        equity_curve.push((event.ts_ns(), value.ok_or_else(overflow)?));
+        push_value(&mut equity_curve, event, value.ok_or_else(overflow)?);
     }
     let final_equity = equity_curve.last().map_or(cash, |p| p.1);
     Ok(Benchmark {
@@ -304,12 +282,7 @@ fn exposure(result: &ReplayResult) -> Exposure {
     let mut fills = result.fills.iter().peekable();
     let mut paid = result.dividend_payments.iter().peekable();
     let (mut points, mut invested, mut used) = (0_usize, 0_usize, 0.0_f64);
-    // The curve has a point per event; the last one at each time has every symbol in it.
-    for (ts, equity) in result
-        .equity_curve
-        .chunk_by(|a, b| a.0 == b.0)
-        .filter_map(<[_]>::last)
-    {
+    for (ts, equity) in &result.equity_curve {
         while let Some(fill) = fills.next_if(|f| f.ts_ns <= *ts) {
             let signed = fill.side.sign() * fill.fill_qty.as_decimal();
             cash -= signed * fill.fill_price.as_decimal() + fill.fee.amount;
@@ -340,6 +313,65 @@ fn exposure(result: &ReplayResult) -> Exposure {
     }
 }
 
+/// How sure it is that the timing of `own` was worth something, from 0 to 1.
+///
+/// In a rising market almost any strategy makes money, so `own` is compared with holding the same
+/// average amount of `held` all the time. That amount is the slope of `own` on `held`, so it does
+/// not matter how much cash either account keeps. What is left over is the timing, and this is the
+/// probability that its Sharpe ratio is above zero. Of strategies without skill, about 4 in 100
+/// reached 0.95 when we measured it (docs/methodology.md). It knows about one try only.
+///
+/// `None` when either never moved, or when the strategy did nearly the same as holding. It cannot tell
+/// a decision from idle cash that shrinks beside a share that keeps rising, so ask only about a
+/// strategy that decided something after its first buy.
+#[must_use]
+pub fn timing_confidence(own: &[f64], held: &[f64]) -> Option<f64> {
+    /// Below this share of the strategy's own variance, what is left is rounding, not timing.
+    const SAME_AS_HOLDING: f64 = 1e-3;
+    if own.len() != held.len() || own.is_empty() {
+        return None;
+    }
+    let n = own.len() as f64;
+    let (own_mean, held_mean) = (own.iter().sum::<f64>() / n, held.iter().sum::<f64>() / n);
+    let (mut own_var, mut held_var, mut both) = (0.0, 0.0, 0.0);
+    for (o, h) in own.iter().zip(held) {
+        own_var += (o - own_mean).powi(2);
+        held_var += (h - held_mean).powi(2);
+        both += (o - own_mean) * (h - held_mean);
+    }
+    if own_var <= 0.0 || held_var <= 0.0 {
+        return None;
+    }
+    let amount = both / held_var;
+    if own_var - amount * both < SAME_AS_HOLDING * own_var {
+        return None;
+    }
+    let timing: Vec<f64> = own.iter().zip(held).map(|(o, h)| o - amount * h).collect();
+    let m = return_moments(&timing)?;
+    probabilistic_sharpe(m.sharpe, 0.0, timing.len(), m.skew, m.kurt)
+}
+
+/// What [`timing_confidence`] means, in one sentence.
+#[must_use]
+pub fn timing_sentence(confidence: f64) -> String {
+    let chance = (1.0 - confidence) * 100.0;
+    if confidence < 0.95 {
+        return format!(
+            "no proof that it beats holding the same average amount (score {:.0}, needs 95)",
+            (confidence * 100.0).floor()
+        );
+    }
+    let how_many = if chance < 1.0 {
+        "fewer than 1".to_string()
+    } else {
+        format!("about {chance:.0}")
+    };
+    format!(
+        "better than holding the same average amount; {how_many} in 100 strategies without skill \
+         score this well (one try)"
+    )
+}
+
 /// Plain words for a key of [`ReplayResult::reject_reasons`], and the setting behind it.
 fn explain(rule: &str) -> (String, Option<&'static str>) {
     if let Some(limit) = rule.strip_prefix("order notional exceeds limit ") {
@@ -365,6 +397,11 @@ fn explain(rule: &str) -> (String, Option<&'static str>) {
         )
     } else if rule == "kill switch is armed" {
         ("the kill switch was on".into(), Some("kill_switch_armed"))
+    } else if rule == NO_CASH {
+        (
+            "the account did not have the cash; use a smaller size or fewer symbols".into(),
+            None,
+        )
     } else if rule == "short selling disabled" {
         (
             "it would have sold more than was held, and short selling is off".into(),
@@ -397,6 +434,7 @@ fn no_trades_reason(
     refused: &[RefusedOrders],
     events: &[MarketEvent],
     warmup: usize,
+    ready: usize,
     warnings: &[String],
 ) -> Option<String> {
     if !result.fills.is_empty() {
@@ -423,9 +461,10 @@ fn no_trades_reason(
             "no order was filled; {} still waited for a price when the data ended",
             result.open_orders.len()
         )
-    } else if most <= warmup {
+    } else if ready + most <= warmup {
         format!(
-            "too few bars: the strategy needs {warmup} before its first signal and there were {most}"
+            "too few bars: the strategy needs {warmup} before its first signal and there were {}",
+            ready + most
         )
     } else if let Some(first) = warnings.first() {
         first.clone()
@@ -466,14 +505,15 @@ fn verdict(result: &ReplayResult, held: &Benchmark, index: Option<&Benchmark>) -
 /// Put `result`, a replay of `events` with `cfg`, in context.
 ///
 /// `index` holds the bars of the market index, or says why there are none. `warmup` is the number
-/// of bars the strategy needs before its first signal, and `warnings` what the strategy reported
-/// after the replay.
+/// of bars the strategy needs before its first signal, `ready` how many of them it got before
+/// `events`, and `warnings` what the strategy reported after the replay.
 pub fn assess(
     result: &ReplayResult,
     events: &[MarketEvent],
     cfg: &ReplayConfig,
     index: Result<Vec<Bar>, String>,
     warmup: usize,
+    ready: usize,
     warnings: Vec<String>,
 ) -> Result<Assessment, EngineError> {
     let cost_model = &cfg.cost_model;
@@ -519,6 +559,19 @@ pub fn assess(
         Ok(index) => (Some(index), None),
         Err(note) => (None, Some(note)),
     };
+    // Buying once and holding is no timing.
+    let decided = result
+        .fills
+        .iter()
+        .any(|f| f.ts_ns != result.fills[0].ts_ns);
+    let timing_confidence = decided
+        .then(|| {
+            timing_confidence(
+                &result.period_returns(),
+                &period_returns(cash, &buy_and_hold.equity_curve),
+            )
+        })
+        .flatten();
     let refused = refused(result);
     let dividends = (!is_crypto(cost_model)).then(|| {
         dividends::summarize(
@@ -532,7 +585,8 @@ pub fn assess(
         dividends,
         verdict: verdict(result, &buy_and_hold, index.as_ref()),
         exposure: exposure(result),
-        no_trades_reason: no_trades_reason(result, &refused, events, warmup, &warnings),
+        timing_confidence,
+        no_trades_reason: no_trades_reason(result, &refused, events, warmup, ready, &warnings),
         warnings,
         buy_and_hold,
         index,
@@ -721,10 +775,7 @@ mod tests {
         )
         .unwrap();
         let curve: Vec<Decimal> = b.equity_curve.iter().map(|p| p.1).collect();
-        assert_eq!(
-            curve,
-            [dec!(1000), dec!(1000), dec!(1000), dec!(1500), dec!(1250)]
-        );
+        assert_eq!(curve, [dec!(1000), dec!(1000), dec!(1250)]);
     }
 
     #[test]
@@ -737,6 +788,7 @@ mod tests {
             &config(dec!(1000), limits()),
             Err("no".into()),
             1,
+            0,
             Vec::new(),
         )
         .unwrap();
@@ -770,6 +822,7 @@ mod tests {
             &config(dec!(1000), limits()),
             Ok(index),
             1,
+            0,
             Vec::new(),
         )
         .unwrap();
@@ -798,6 +851,7 @@ mod tests {
                 &config(dec!(1000), limits()),
                 Ok(index),
                 1,
+                0,
                 Vec::new(),
             )
             .unwrap();
@@ -817,6 +871,7 @@ mod tests {
                 &config(dec!(1000), risk),
                 Err(String::new()),
                 lookback,
+                0,
                 Vec::new(),
             )
             .unwrap()

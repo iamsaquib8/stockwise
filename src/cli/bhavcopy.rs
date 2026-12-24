@@ -26,6 +26,7 @@ use stockwise_venues::feeds::bhavcopy::{
     ActionEffect, BhavcopyClient, CorporateAction, DayFile, DayRow, ParsedDay, UNDATED,
     parse_actions, parse_day,
 };
+use stockwise_venues::history::without_hole;
 
 const KIND: SegmentKind = SegmentKind::Bars1d;
 /// 09:15 and 15:30 in India, in UTC nanoseconds of the day: the stamps other venues use.
@@ -924,7 +925,8 @@ fn read_adjusted(
 }
 
 /// Bars for a backtest from an exchange's files, topped up when only the last weeks are
-/// missing.
+/// missing. Saved bars of up to `lead_ns` before `from` come with them, as far back as
+/// they are without a hole: they only get a strategy ready, so nothing is downloaded for them.
 pub async fn load_bars(
     source: Source,
     vault: &Vault,
@@ -932,6 +934,7 @@ pub async fn load_bars(
     kind: SegmentKind,
     from: Option<i64>,
     to: Option<i64>,
+    lead_ns: i64,
 ) -> Result<Vec<Bar>> {
     if kind != KIND {
         bail_invalid!("exchange files have daily bars only; use `--resolution 1d`");
@@ -966,7 +969,12 @@ pub async fn load_bars(
     let client = BhavcopyClient::new()?;
     let synced = sync(&client, vault, source, Some(&wanted), start, end).await;
     let range = (day_ns(start), day_ns(end) + DAY_NS - 1);
-    let Adjusted { bars, warnings, .. } = read_adjusted(vault, &wanted, id, range.0, range.1)?;
+    let lead_ns = if from.is_some() { lead_ns } else { 0 };
+    let earliest = range.0.saturating_sub(lead_ns);
+    let Adjusted {
+        mut bars, warnings, ..
+    } = read_adjusted(vault, &wanted, id, earliest, range.1)?;
+    bars.drain(..without_hole(&bars, range.0, KIND));
     for warning in &warnings {
         eprintln!("warning: {warning}");
     }

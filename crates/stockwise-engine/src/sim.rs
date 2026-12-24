@@ -12,8 +12,10 @@ use crate::risk_gate::{
     RiskGate, effective_amend_order_type, expected_price, is_strictly_reducing, only_reduces,
 };
 use crate::session::Broker;
+use crate::sizing::quantity_step;
 use crate::today::{
-    BAR_END_SLACK_NS, PriceDate, TradingDay, event_day, order_day, session_day, utc_day_index,
+    BAR_END_SLACK_NS, NS_PER_UTC_DAY, PriceDate, TradingDay, event_day, order_day, session_day,
+    utc_day_index,
 };
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -32,8 +34,8 @@ const LONGEST_CLOSURE_DAYS: i64 = 10;
 #[serde(rename_all = "kebab-case")]
 pub enum FillTiming {
     /// Market, `Ioc` and `Fok` orders fill at the close that produced the signal, a price that
-    /// could no longer be traded. Limits and stops wait for the next event. Kept so that results
-    /// from before the next open became the default can be reproduced.
+    /// could no longer be traded. Limits and stops wait for the next event. Kept to show what the
+    /// old fill price did. Cash, warm-up and drawdown follow today's rules.
     SameClose,
     /// Every order waits for the next price: the next bar's open, or the next quote.
     #[default]
@@ -116,7 +118,11 @@ enum Blocked {
     /// Kill switch or daily loss limit.
     Halted(RiskRejectReason),
     Limit(RiskRejectReason),
+    NoCash,
 }
+
+/// The rule behind an order that the free cash does not pay for.
+pub(crate) const NO_CASH: &str = "not enough cash";
 
 /// Currency and costs of an order, looked up by the order's own instrument.
 #[derive(Debug, Clone)]
@@ -533,6 +539,26 @@ impl SimBroker {
             MarketEvent::Bar(bar) => bar.open_ts_ns,
             _ => now_ns,
         };
+        let payable = match self.payable_qty(order, price, fill_qty, filled_ns) {
+            Ok(payable) => payable,
+            Err(e) => {
+                self.reject(&order.order.client_order_id, &e.to_string(), out);
+                return false;
+            }
+        };
+        if payable < fill_qty {
+            left = seen.clone();
+            match match_waiting(order_type, side, payable, tif, &mut left, &order.cost_model) {
+                Ok(Match::Fill { price: p, qty })
+                    if !payable.as_decimal().is_zero() && tif != TimeInForce::Fok =>
+                {
+                    (price, fill_qty) = (p, qty);
+                }
+                _ => return self.stop_adding(order, &Blocked::NoCash, out),
+            }
+            order.order.qty = payable;
+            blocked = Some(Blocked::NoCash);
+        }
         match self.settle(order, price, fill_qty, filled_ns, out) {
             Ok(keep) => {
                 *seen = left;
@@ -546,6 +572,70 @@ impl SimBroker {
                 false
             }
         }
+    }
+
+    /// Cash that a buy at `at_ns` may spend. Sales and dividends of the same moment do not count yet:
+    /// the orders of one open fill one after the other, so the answer would depend on their order.
+    fn free_cash(&self, currency: Currency, at_ns: i64) -> Option<Decimal> {
+        // Fills are in the order they were made. An order that filled at a bar's open can follow one
+        // that filled at an earlier close, so look a day further back than needed.
+        let recent = |ts_ns: i64| ts_ns >= at_ns.saturating_sub(NS_PER_UTC_DAY);
+        let fills = self.ledger.fills.iter().rev();
+        let cash = fills
+            .take_while(|f| recent(f.ts_ns))
+            .filter(|f| f.ts_ns >= at_ns && f.side == Side::Sell && f.fee.currency == currency)
+            .try_fold(self.ledger.cash_balance(currency).amount, |cash, f| {
+                let sold = f
+                    .fill_price
+                    .as_decimal()
+                    .checked_mul(f.fill_qty.as_decimal())?;
+                // Charges can be more than a small sale brings. Those are gone already.
+                cash.checked_sub(sold.checked_sub(f.fee.amount)?.max(Decimal::ZERO))
+            })?;
+        let paid = self.dividend_payments.iter().rev();
+        paid.take_while(|p| p.ts_ns >= at_ns)
+            .filter(|p| p.cash > Decimal::ZERO)
+            .filter(|p| {
+                self.ledger
+                    .position(&p.instrument)
+                    .is_none_or(|own| own.currency == currency)
+            })
+            .try_fold(cash, |cash, p| cash.checked_sub(p.cash))
+    }
+
+    /// How much of `qty` may trade: all of a sale, and of a buy what closes a short position or what
+    /// the free cash pays for, charges included.
+    fn payable_qty(
+        &self,
+        waiting: &WaitingOrder,
+        price: Price,
+        qty: Qty,
+        at_ns: i64,
+    ) -> Result<Qty, EngineError> {
+        let order = &waiting.order;
+        let overflow = || EngineError::Overflow("order cost");
+        let closes = (-self.held(&order.instrument)).max(Decimal::ZERO);
+        if order.side == Side::Sell || qty.as_decimal() <= closes {
+            return Ok(qty);
+        }
+        let (model, currency) = (&waiting.cost_model, waiting.currency);
+        let free = self.free_cash(currency, at_ns).ok_or_else(overflow)?;
+        let fee = model
+            .checked_fees(Side::Buy, price, qty, Decimal::ONE, currency)
+            .ok_or_else(overflow)?;
+        let cost = price
+            .as_decimal()
+            .checked_mul(qty.as_decimal())
+            .and_then(|c| c.checked_add(fee.amount))
+            .ok_or_else(overflow)?;
+        if cost <= free {
+            return Ok(qty);
+        }
+        let step = quantity_step(&order.instrument);
+        let fits = model
+            .affordable(free.max(Decimal::ZERO), price, step, currency)
+            .ok_or_else(overflow)?;
+        Ok(Qty::new(fits.as_decimal().max(closes)))
     }
 
     /// Whether a fill at `price` that takes the position to `after` may add to it.
@@ -618,6 +708,7 @@ impl SimBroker {
                 out,
             ),
             Blocked::Limit(reason) => self.refuse(id, reason, out),
+            Blocked::NoCash => self.reject(id, NO_CASH, out),
         }
         false
     }
@@ -679,10 +770,23 @@ impl SimBroker {
         // An exit is not measured against the account's value, so no other holding holds it back.
         let sign = order.side.sign();
         let (signed, same_side) = (sign * order.qty.as_decimal(), sign * working);
-        if !only_reduces(&self.ledger, &order.instrument, signed, same_side)
-            && let Some(unpriced) = self.unpriced_holding(currency)
-        {
-            return Err(unpriced);
+        if !only_reduces(&self.ledger, &order.instrument, signed, same_side) {
+            if let Some(unpriced) = self.unpriced_holding(currency) {
+                return Err(unpriced);
+            }
+            // When everything in this currency is worth nothing or less, no limit can be a share of
+            // it. Say what is missing.
+            let worth = self.ledger.equity(currency, &self.last_prices);
+            // A buy that only repeats a waiting exit is refused below, with the order to cancel.
+            let exits = only_reduces(&self.ledger, &order.instrument, signed, Decimal::ZERO);
+            if order.side == Side::Buy
+                && !exits
+                && self.ledger.cash_balance(currency).amount <= Decimal::ZERO
+                && worth.is_ok_and(|worth| worth <= Decimal::ZERO)
+            {
+                self.reject(&id, NO_CASH, out);
+                return Ok(());
+            }
         }
         if let Err(reason) = self
             .gate
@@ -772,6 +876,10 @@ impl SimBroker {
                             self.check_executable(&waiting, price, qty, working, now_ns)
                         {
                             self.refuse_new(&waiting.order, working, None, &reason, out);
+                            return Ok(());
+                        }
+                        if self.payable_qty(&waiting, price, qty, now_ns)? < qty {
+                            self.reject(&id, NO_CASH, out);
                             return Ok(());
                         }
                         waiting.order.order_type = once_triggered(order_type);
@@ -880,10 +988,14 @@ impl SimBroker {
             self.reject(&id, &reason, out);
             return Ok(());
         }
-        if let Some(unpriced) = self.unpriced_holding(currency) {
+        let working = self.working_qty(instrument, amended.side, Some(index))?;
+        let sign = amended.side.sign();
+        let signed = sign * new_qty.unwrap_or(amended.qty).as_decimal();
+        if !only_reduces(&self.ledger, instrument, signed, sign * working)
+            && let Some(unpriced) = self.unpriced_holding(currency)
+        {
             return Err(unpriced);
         }
-        let working = self.working_qty(instrument, amended.side, Some(index))?;
         let checked = self.gate.check_amend(
             intent,
             amended.side,

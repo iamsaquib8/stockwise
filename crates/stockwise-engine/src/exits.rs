@@ -149,8 +149,16 @@ impl Strategy for TrailingStopStrategy {
         self.inner.on_execution(env, ctx);
     }
 
+    fn set_order_prefix(&mut self, prefix: &str) {
+        self.inner.set_order_prefix(prefix);
+    }
+
     fn warnings(&self) -> Vec<String> {
         self.inner.warnings()
+    }
+
+    fn clear_warnings(&mut self) {
+        self.inner.clear_warnings();
     }
 }
 

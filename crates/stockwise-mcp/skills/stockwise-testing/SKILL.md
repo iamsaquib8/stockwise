@@ -28,8 +28,12 @@ stockwise backtest rsi-reversion --symbols AAPL --from 2022-01-01 --size 25% --r
 - `--from` and `--to` (`YYYY-MM-DD`) pick the range; bars the vault lacks are
   downloaded first. `--resolution` is `1d` or `1m`.
 - `--report FILE` also writes an HTML report. `--size` sets the size of each buy.
-- Orders are not checked against cash, so a result can include borrowed money and
-  the report does not say so. A size in percent makes that less likely.
+- A buy gets what the free cash pays for, charges included; the rest is refused as
+  "not enough cash". If that happened often, say so: the test traded less than
+  the rules asked for.
+- Earlier bars get the indicators ready, so a slow average can trade on the first
+  day. Without `--from`, the first saved bars are used for that and the test
+  starts after them. Report the dates the result gives.
 - The user's `[risk]` limits apply. If orders were refused, report why.
 - Do not mix currencies or cost models in one run: test each market separately.
 
@@ -89,6 +93,11 @@ than the plain backtest alone. Use an earlier `from` for more history.
   does not replace `--cpcv`.
 
 ## Reporting Results
+
+`timing_confidence` (0 to 1) says how sure it is that buying and selling did better
+than holding the same average amount. Below 0.95 there is no proof, however good
+the return looks: in a rising market almost any strategy makes money. It counts one
+try only. It is `null` when nothing traded after the first buy. Prefer it to `psr`, which only asks whether money was made.
 
 Metrics (Sharpe, Sortino, PSR, DSR, Monte Carlo percentiles) describe historical
 samples only and are not forecasts or guarantees. Explain them exactly as
