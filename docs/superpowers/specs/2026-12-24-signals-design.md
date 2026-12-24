@@ -159,7 +159,8 @@ sma-cross fast=10 slow=30, checked on 240 days for 40 shares      (made-up numbe
   the same days.
 - **The control group is every finished check that was not ENTER.** A rule is useful only if ENTER days did better.
 - **The verdict** takes the two "against the index" averages. Their difference has to be more than the cost of buying
-  and selling, with the account size from above. It says "that can still be luck" when it is.
+  and selling, with the account size from above. When ENTER passes, the line
+  adds "this can still be luck".
 - Under 30 finished ENTER signals, the verdict is "too few to judge". Signals close together overlap; the docs say that
   this makes the count look stronger than it is.
 - Prices for both ends come from today's adjusted history, so a later split does not break a score. The saved close is
@@ -170,7 +171,7 @@ sma-cross fast=10 slow=30, checked on 240 days for 40 shares      (made-up numbe
 
 | | What it is | For | Against |
 |---|---|---|---|
-| **A. Replay each share (chosen)** | The backtest engine, then read its last state | Same answer as `backtest`, stops included; gives signal and record at once | Slower than a formula |
+| **A. Replay each share (chosen)** | The backtest engine, then read its last state | The rules and fills of `backtest`, stops included; signal and record at once | Slower than a formula |
 | B. Test the conditions on the last day only | Uses the indicator code from alerts | Very fast | Does not know whether the rule already bought, nor its stops. Can contradict `backtest` |
 | C. Let `run` write signals | Add output to the forward test | Signals are made on time | Must be on at every close; no record for each share |
 
