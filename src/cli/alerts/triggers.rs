@@ -116,7 +116,7 @@ pub(super) fn imbalance(book: &OrderBookL2) -> Option<(Decimal, Decimal, Decimal
     };
     let (bids, asks) = (size(&book.bids)?, size(&book.asks)?);
     let ratio = (bids - asks).checked_div(bids.checked_add(asks)?)?;
-    Some((ratio.round_dp(2).normalize(), bids, asks))
+    Some((ratio, bids, asks))
 }
 
 /// The gap between bid and ask, in percent of their middle. `None` without both.
@@ -124,10 +124,5 @@ pub(super) fn spread_pct(tick: &Tick) -> Option<Decimal> {
     let (bid, ask) = (tick.bid?.as_decimal(), tick.ask?.as_decimal());
     let mid = bid.checked_add(ask)?.checked_div(dec!(2))?;
     let gap = ask.checked_sub(bid).filter(|g| !g.is_sign_negative())?;
-    Some(
-        gap.checked_mul(dec!(100))?
-            .checked_div(mid)?
-            .round_dp(6)
-            .normalize(),
-    )
+    gap.checked_mul(dec!(100))?.checked_div(mid)
 }

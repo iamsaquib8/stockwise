@@ -389,6 +389,8 @@ impl Hub {
         };
         if unanswered {
             entry.unanswered = entry.unanswered.saturating_add(1);
+        } else {
+            entry.unanswered = 0;
         }
         let lost = entry.unanswered >= LOST_AFTER;
         entry.error = Some(Arc::new(error));
@@ -971,6 +973,16 @@ mod tests {
         for _ in 0..3 {
             let refused = VenueError::Http("yahoo: HTTP 400 no such symbol".into());
             hub.fail(aapl, refused, Instant::now());
+        }
+        assert_eq!(TOLD.take(), []);
+
+        // Nor is one that answers between two failures.
+        let hub = start();
+        for id in &ids {
+            fail(&hub, id);
+            let refused = VenueError::Http("yahoo: HTTP 400 no such symbol".into());
+            hub.fail(id, refused, Instant::now());
+            fail(&hub, id);
         }
         assert_eq!(TOLD.take(), []);
 

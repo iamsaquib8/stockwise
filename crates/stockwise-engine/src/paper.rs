@@ -1746,7 +1746,17 @@ impl PaperBackplane {
         }
         tx.commit()?;
         if self.told {
-            announce_orders(&events, &before, submitted, &sim.waiting);
+            // A day order that ran out leaves without an event of its own.
+            let ended = before.iter().map(|(w, _)| &w.order.client_order_id);
+            let ended = ended.filter(|id| {
+                !events.iter().any(|e| e.client_order_id() == *id)
+                    && !sim.waiting.iter().any(|w| w.order.client_order_id == **id)
+            });
+            let ended = ended.map(|id| ExecutionEvent::Cancelled {
+                client_order_id: id.clone(),
+            });
+            let told: Vec<_> = ended.chain(events.iter().cloned()).collect();
+            announce_orders(&told, &before, submitted, &sim.waiting);
             announce_daily_loss(&sim, operation.limits.max_daily_loss, day);
         }
         self.fill_seq = sim.venue_seq;

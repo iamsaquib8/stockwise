@@ -90,7 +90,7 @@ stockwise watch COINBASE:BTC-USD --stream --alert "COINBASE:BTC-USD imbalance > 
 
 | Condition | Fires when |
 |---|---|
-| `AAPL > 350`, `AAPL < 300`, `AAPL crosses 320` | The price is past the level |
+| `AAPL > 350`, `AAPL < 300`, `AAPL crosses 320` | The price is past the level. `crosses` waits until the price changes sides |
 | `AAPL +5%`, `AAPL -5%` | The price moved that far since the previous close, in regular hours |
 | `COINBASE:BTC-USD spread > 0.05%` | The gap between bid and ask is that wide (crypto feeds) |
 | `COINBASE:BTC-USD imbalance > 0.6` | The top 10 levels of the order book (Binance, Coinbase) lean that far, from -1 (all offers) to 1 (all bids) |
@@ -158,7 +158,7 @@ counts like `./stockwise.toml`, unless it is that `config.toml`.
 - A target that falls behind, as after hours of being down, keeps the newest 64 other messages
   waiting, and the next one says how many older ones were left out. A daily loss, the kill switch,
   blocked orders and lost or returned feeds are all kept while the command runs.
-- A target that could not be reached, or says to wait, is tried once more. After other server errors
+- A target that could not be reached, or says to wait up to 5 seconds, is tried once more. After other server errors
   only `webhook` and `pagerduty` are, because they can tell a repeated message by its id.
 - A daily loss, the kill switch, a blocked order and a lost or returned feed are tried again, at most
   a minute apart, until the target takes them or the command ends. A chat may then show one twice.

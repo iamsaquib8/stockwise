@@ -355,8 +355,9 @@ pub async fn run_desk(
             dirty |= read_limits(&mut state, &mut risk);
             limits_read = Instant::now();
         }
-        if let Some(warning) = notice::take_warnings().pop() {
-            state.status_line = warning;
+        let warnings = notice::take_warnings();
+        if !warnings.is_empty() {
+            state.status_line = warnings.join(" · ");
             dirty = true;
         }
         if dirty || last_draw.is_none_or(|at| at.elapsed() >= IDLE_REDRAW) {

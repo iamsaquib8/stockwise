@@ -328,7 +328,8 @@ impl Alert {
                 if last.open_ts_ns <= self.last_ts {
                     return None;
                 }
-                let Some(holds) = indicator.watched.holds(bars) else {
+                let judged = indicator.watched.at_each(bars);
+                if !matches!(judged[..], [.., Some(_)]) {
                     let why = format!(
                         "it needs {} bars and {} has {}",
                         indicator.watched.warmup(),
@@ -337,7 +338,21 @@ impl Alert {
                     );
                     self.cannot(&why);
                     return None;
-                };
+                }
+                // Several bars can finish between two fetches. At the start only the last counts.
+                let first = self.last_ts == i64::MIN;
+                let unseen = bars.partition_point(|bar| bar.open_ts_ns <= self.last_ts);
+                self.last_ts = last.open_ts_ns;
+                let since = if first { bars.len() - 1 } else { unseen };
+                let mut fired = None;
+                for (bar, holds) in bars.iter().zip(judged).skip(since) {
+                    let Some(holds) = holds else { continue };
+                    if let Some(now) = self.track.threshold(holds, !holds) {
+                        fired = Some((now, bar));
+                    }
+                }
+                let (fired, last) = fired?;
+                let indicator = self.indicator.as_ref()?;
                 let day = utc(last.open_ts_ns).format(if indicator.minute {
                     "%Y-%m-%d %H:%M UTC"
                 } else {
@@ -351,8 +366,6 @@ impl Alert {
                 );
                 let price = last.close.as_decimal();
                 let ts_ns = last.close_ts_ns;
-                self.last_ts = last.open_ts_ns;
-                let fired = self.track.threshold(holds, !holds)?;
                 Some(self.finish(fired, &what, price, ts_ns))
             }
             Data::Book(book) => {
@@ -360,20 +373,26 @@ impl Alert {
                     return None;
                 };
                 let (ratio, bids, asks) = triggers::imbalance(book)?;
+                // A book of offers only has no bid.
+                let best = book.bids.first().or(book.asks.first())?;
+                let best = best.price.as_decimal();
+                // Near -1 and 1 the whole gap would be out of reach.
                 let (met, reset) = if above {
-                    (ratio > level, ratio <= level - IMBALANCE_GAP)
+                    let gap = IMBALANCE_GAP.min((level + Decimal::ONE) / dec!(2));
+                    (ratio > level, ratio <= level - gap)
                 } else {
-                    (ratio < level, ratio >= level + IMBALANCE_GAP)
+                    let gap = IMBALANCE_GAP.min((Decimal::ONE - level) / dec!(2));
+                    (ratio < level, ratio >= level + gap)
                 };
                 let fired = self.track.threshold(met, reset)?;
                 let side = if above { "above" } else { "below" };
                 let what = format!(
-                    "order book imbalance is {side} {level} ({ratio}: {} bid, {} offered, at {})",
+                    "order book imbalance is {side} {level} ({}: {} bid, {} offered, at {})",
+                    ratio.round_dp(4).normalize(),
                     bids.normalize(),
                     asks.normalize(),
                     utc(book.ts_ns).format("%H:%M UTC")
                 );
-                let best = book.bids.first()?.price.as_decimal();
                 Some(self.finish(fired, &what, best, book.ts_ns))
             }
         }
@@ -403,7 +422,7 @@ impl Alert {
         };
         let change = change.map_or_else(String::new, |c| {
             if matches!(self.rule, Rule::Spread(..)) {
-                return format!("spread {c}%, ");
+                return format!("spread {}%, ", c.round_dp(6).normalize());
             }
             let sign = if c > Decimal::ZERO { "+" } else { "" };
             format!("{sign}{c}%, ")

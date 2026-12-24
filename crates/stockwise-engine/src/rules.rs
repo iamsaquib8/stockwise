@@ -906,19 +906,17 @@ impl Watched {
         longest.unwrap_or(1) + usize::from(cross)
     }
 
-    /// Whether it holds at the last of `bars`, oldest first. `None` with too few bars to know.
+    /// Whether it holds at each of `bars`, oldest first. `None` where too few bars came before to
+    /// know.
     #[must_use]
-    pub fn holds(&self, bars: &[Bar]) -> Option<bool> {
-        if bars.len() < self.warmup() {
-            return None;
-        }
+    pub fn at_each(&self, bars: &[Bar]) -> Vec<Option<bool>> {
         let mut state = RuleState::new(&self.rules);
-        let mut holds = false;
-        for bar in bars {
+        let judge = |(n, bar): (usize, &Bar)| {
             let sample = Sample::of(&MarketEvent::Bar(bar.clone()))?;
-            holds = state.update(&self.rules, &sample).contains(&true);
-        }
-        Some(holds)
+            let holds = state.update(&self.rules, &sample).contains(&true);
+            (n + 1 >= self.warmup()).then_some(holds)
+        };
+        bars.iter().enumerate().map(judge).collect()
     }
 }
 

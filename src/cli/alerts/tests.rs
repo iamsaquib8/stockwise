@@ -676,6 +676,28 @@ fn spread_fires_when_wide_and_says_when_a_feed_has_none() {
     assert_eq!(a.evaluate(&tight, &none, NOW).len(), 1);
 }
 
+#[test]
+fn a_book_is_judged_on_exact_sizes_also_without_bids_and_near_the_edge() {
+    let book = |bid: Option<&str>, ask: &str| {
+        Data::Book(OrderBookL2 {
+            instrument: "COINBASE:BTC-USD".parse().unwrap(),
+            ts_ns: NOW,
+            bids: bid.map(|size| level("100", size)).into_iter().collect(),
+            asks: vec![level("101", ask)],
+        })
+    };
+    // 0.604, which is 0.6 only when rounded.
+    let mut a = alert("COINBASE:BTC-USD imbalance > 0.6");
+    assert!(a.list[0].check_data(&book(Some("4.01"), "0.99")).is_some());
+    let mut a = alert("COINBASE:BTC-USD imbalance < -0.6");
+    assert!(a.list[0].check_data(&book(None, "1")).is_some());
+    // Armed again just inside -1.
+    let mut a = alert("COINBASE:BTC-USD imbalance > -0.98");
+    assert!(a.list[0].check_data(&book(Some("1"), "1")).is_some());
+    assert!(a.list[0].check_data(&book(None, "1")).is_none());
+    assert!(a.list[0].check_data(&book(Some("1"), "1")).is_some());
+}
+
 fn level(price: &str, qty: &str) -> BookLevel {
     BookLevel {
         price: px(price),
@@ -737,6 +759,15 @@ fn an_indicator_fires_on_a_finished_bar() {
         "{}",
         event.message
     );
+    // Two bars finished since: it crossed on the first and stayed above on the second.
+    let mut a = alert("AAPL close crosses above sma(3)");
+    assert!(
+        a.list[0]
+            .check_data(&bars(&["10", "9", "8", "8"]))
+            .is_none()
+    );
+    let event = a.list[0].check_data(&bars(&["10", "9", "8", "8", "12", "12"]));
+    assert!(event.unwrap().message.contains("(close 12)"));
     assert!(parse("AAPL rsi(14)>70").is_ok());
     assert!(Alerts::new(&[spec("AAPL 1m rsi(14) > 70")], None).is_ok());
     assert!(Alerts::new(&[spec("AAPL nonsense(3) > 1")], None).is_err());

@@ -740,10 +740,10 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
         _ => {}
     }
 
-    let cfg = load_config(cli.config.as_deref())?;
+    let (cfg, used) = load_config_from(cli.config.as_deref())?;
     // Orders and limits go only where the user said themselves.
-    let used = config::WorkspaceConfig::path_in_use(cli.config.as_deref());
-    let own_webhook = cfg.account_webhook(used.ok().flatten().as_deref());
+    let used = used.and_then(|path| std::path::absolute(path).ok());
+    let own_webhook = cfg.account_webhook(used.as_deref());
     if let Some(Command::Alert { action }) = &cli.command {
         return alerts::commands::run(action, own_webhook).await;
     }
@@ -992,19 +992,30 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
 }
 
 fn load_config(explicit_path: Option<&Path>) -> Result<WorkspaceConfig> {
+    Ok(load_config_from(explicit_path)?.0)
+}
+
+/// The settings, and the file they were read from, so that nobody has to look for it again.
+fn load_config_from(
+    explicit_path: Option<&Path>,
+) -> Result<(WorkspaceConfig, Option<std::path::PathBuf>)> {
     match explicit_path {
-        Some(path) => WorkspaceConfig::load_from_path(path)
-            .with_context(|| format!("failed to load config {}", path.display())),
+        Some(path) => {
+            let cfg = WorkspaceConfig::load_from_path(path)
+                .with_context(|| format!("failed to load config {}", path.display()))?;
+            Ok((cfg, Some(path.to_path_buf())))
+        }
         None => {
             for path in WorkspaceConfig::default_config_paths() {
                 match std::fs::symlink_metadata(&path) {
                     Ok(_) => {
-                        return WorkspaceConfig::load_from_path(&path).with_context(|| {
+                        let cfg = WorkspaceConfig::load_from_path(&path).with_context(|| {
                             format!(
                                 "failed to load config {} (legacy v0.8.2 configs are incompatible with v0.9.0; back up/move it or pass `--config <file>`)",
                                 path.display()
                             )
-                        });
+                        })?;
+                        return Ok((cfg, Some(path)));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(e) => {
@@ -1015,7 +1026,7 @@ fn load_config(explicit_path: Option<&Path>) -> Result<WorkspaceConfig> {
                 }
             }
             let _ = WorkspaceConfig::load_default_with_path;
-            Ok(WorkspaceConfig::default())
+            Ok((WorkspaceConfig::default(), None))
         }
     }
 }
