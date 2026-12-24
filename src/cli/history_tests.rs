@@ -423,6 +423,36 @@ async fn a_failed_download_before_the_test_does_not_stop_it() {
     assert!(bars.len() >= 20, "{}", bars.len());
 }
 
+/// The bars that get a strategy ready come in pages, oldest first, and a later page can fail.
+#[tokio::test]
+async fn a_strategy_does_not_get_ready_on_bars_that_stop_long_before_the_test() {
+    // The first answer has the days asked for, the next two the bars before them.
+    for (answers, ready) in [(1, 0), (2, 0), (3, 250)] {
+        let (venue, router) = stub().await;
+        let v = TempVault::new(&format!("lead-hole-{answers}"));
+        let ko: InstrumentId = "KO".parse().unwrap();
+        let from = days_ago(20);
+        let kind = SegmentKind::Bars1d;
+        let lead = history::warmup_lead_ns(stockwise_engine::lead_bars(30), kind);
+        venue.lock().unwrap().serve = Some(answers);
+        // The second time, what was downloaded before the failure is saved.
+        for _ in 0..2 {
+            let loaded = load_from(None, &router, &v.1, &ko, kind, Some(from), None, lead).await;
+            let events: Vec<_> = loaded
+                .unwrap()
+                .0
+                .into_iter()
+                .map(MarketEvent::Bar)
+                .collect();
+            let (earlier, tested) = split_warmup(events, Some(from), 30);
+            assert_eq!(earlier.len(), ready, "{answers} answers");
+            assert_eq!(tested[0].ts_ns() / DAY_NS, from / DAY_NS);
+            let cold = stockwise_engine::cold_symbols(&earlier, &tested, 30);
+            assert_eq!(cold.is_empty(), ready > 0, "{answers} answers");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_day_without_an_official_close_is_kept_when_a_page_ends_on_it() {
     let (venue, router) = stub().await;

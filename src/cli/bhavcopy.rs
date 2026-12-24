@@ -26,6 +26,7 @@ use stockwise_venues::feeds::bhavcopy::{
     ActionEffect, BhavcopyClient, CorporateAction, DayFile, DayRow, ParsedDay, UNDATED,
     parse_actions, parse_day,
 };
+use stockwise_venues::history::without_hole;
 
 const KIND: SegmentKind = SegmentKind::Bars1d;
 /// 09:15 and 15:30 in India, in UTC nanoseconds of the day: the stamps other venues use.
@@ -923,22 +924,6 @@ fn read_adjusted(
     })
 }
 
-/// The first of the bars before `from` that lead up to it without a hole.
-fn without_hole(bars: &[Bar], from: i64) -> usize {
-    /// No Indian market stays closed for longer.
-    const LONGEST_CLOSURE_NS: i64 = 10 * DAY_NS;
-    let first = bars.partition_point(|b| b.open_ts_ns < from);
-    let next = |i: usize| bars.get(i).map_or(from, |b| b.open_ts_ns.max(from));
-    let mut after = next(first);
-    for i in (0..first).rev() {
-        if after - bars[i].open_ts_ns > LONGEST_CLOSURE_NS {
-            return i + 1;
-        }
-        after = bars[i].open_ts_ns;
-    }
-    0
-}
-
 /// Bars for a backtest from an exchange's files, topped up when only the last weeks are
 /// missing. Saved bars of up to `lead_ns` before `from` come with them, as far back as
 /// they are without a hole: they only get a strategy ready, so nothing is downloaded for them.
@@ -989,7 +974,7 @@ pub async fn load_bars(
     let Adjusted {
         mut bars, warnings, ..
     } = read_adjusted(vault, &wanted, id, earliest, range.1)?;
-    bars.drain(..without_hole(&bars, range.0));
+    bars.drain(..without_hole(&bars, range.0, KIND));
     for warning in &warnings {
         eprintln!("warning: {warning}");
     }

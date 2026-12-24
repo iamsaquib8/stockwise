@@ -408,10 +408,10 @@ fn bars_before_a_hole_do_not_get_a_strategy_ready() {
         days.iter().map(bar).collect()
     };
     let from = 100 * DAY_NS;
-    assert_eq!(without_hole(&at(&[60, 95, 99, 100, 101]), from), 1);
-    assert_eq!(without_hole(&at(&[60, 70, 100]), from), 2);
-    assert_eq!(without_hole(&at(&[91, 95, 100]), from), 0);
-    assert_eq!(without_hole(&at(&[100, 130]), from), 0);
+    assert_eq!(without_hole(&at(&[60, 95, 99, 100, 101]), from, KIND), 1);
+    assert_eq!(without_hole(&at(&[60, 70, 100]), from, KIND), 2);
+    assert_eq!(without_hole(&at(&[91, 95, 100]), from, KIND), 0);
+    assert_eq!(without_hole(&at(&[100, 130]), from, KIND), 0);
 }
 
 #[tokio::test]

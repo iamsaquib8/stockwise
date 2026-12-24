@@ -506,8 +506,28 @@ async fn redownload(
     })
 }
 
+/// The first of the bars before `from` that lead up to it without a hole. Weekends, holidays and a few
+/// days without trading are none.
+#[must_use]
+pub fn without_hole(bars: &[Bar], from: i64, kind: SegmentKind) -> usize {
+    // No stock market stays closed for ten days. Minutes come a few days at a time, so a missing page
+    // is shorter, but still longer than a long weekend.
+    let longest_ns = if kind == SegmentKind::Bars1m { 5 } else { 10 } * DAY_NS;
+    let first = bars.partition_point(|b| b.open_ts_ns < from);
+    let mut after = bars.get(first).map_or(from, |b| b.open_ts_ns);
+    for i in (0..first).rev() {
+        if after - bars[i].open_ts_ns > longest_ns {
+            return i + 1;
+        }
+        after = bars[i].open_ts_ns;
+    }
+    0
+}
+
 /// [`load_bars`] of `[from, to]`, and before them the bars of up to `lead_ns` that get a strategy ready.
-/// The days asked for come first: without the earlier ones the test still runs, and a note says so.
+/// The days asked for come first: without the earlier ones the test still runs, and a note says so. After
+/// a failure only those earlier bars count that reach up to `from`: older ones would give averages of
+/// another time.
 pub async fn load_with_lead(
     feed: &dyn MarketFeed,
     vault: &Vault,
@@ -524,6 +544,7 @@ pub async fn load_with_lead(
     let (start, end) = (from_ns.saturating_sub(lead_ns), from_ns - 1);
     let synced = sync(feed, vault, id, kind, start, end, report).await;
     report.note(Note::Finished);
+    let failed = synced.is_err();
     match synced {
         Err(error) => report.note(Note::NoLead {
             id,
@@ -538,6 +559,9 @@ pub async fn load_with_lead(
     }
     let mut all = vault.read_bars(id, kind, start, end)?;
     all.extend(bars);
+    if failed {
+        all.drain(..without_hole(&all, from_ns, kind));
+    }
     Ok(all)
 }
 

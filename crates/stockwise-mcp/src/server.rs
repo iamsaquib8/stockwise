@@ -1053,6 +1053,9 @@ async fn backtest_bars(
         .map_err(|e| format!("failed to read vault bars for {instrument}: {e}"))?;
     let now = stockwise_venues::http::now_ts_ns();
     bars.retain(|b| b.close_ts_ns <= now);
+    if let Some(from) = from {
+        bars.drain(..history::without_hole(&bars, from, kind));
+    }
     Ok(bars)
 }
 
