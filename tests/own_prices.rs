@@ -1,0 +1,296 @@
+//! Prices from the user's own CSV file: loaded, kept apart and tested on. Offline.
+#![cfg(unix)]
+
+use rust_decimal::Decimal;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use stockwise_types::{Bar, InstrumentId, Price};
+use stockwise_vault::{SegmentKind, Vault};
+
+const DAY_NS: i64 = 86_400 * 1_000_000_000;
+/// 2023-01-01.
+const FIRST_DAY: i64 = 19_358;
+
+struct Home(PathBuf);
+
+impl Home {
+    fn new(tag: &str) -> Self {
+        let name = format!("stockwise-own-{tag}-{}", std::process::id());
+        let home = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        Self(home)
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        std::fs::write(self.0.join(name), text).unwrap();
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_stockwise"))
+            .args(args)
+            .current_dir(&self.0)
+            .env("HOME", &self.0)
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            // Nothing may be downloaded.
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {err}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn fails(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert!(!out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    }
+
+    fn vault(&self) -> PathBuf {
+        let data = if cfg!(target_os = "macos") {
+            "Library/Application Support"
+        } else {
+            ".local/share"
+        };
+        self.0.join(data).join("stockwise/vault")
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Up and down over 60 days, so that averages cross. The first 30 bars get them ready.
+fn close(day: i64) -> i64 {
+    100 + (day % 60 - 30).abs()
+}
+
+fn date(day: i64) -> String {
+    let secs = (FIRST_DAY + day) * 86_400;
+    let date = chrono::DateTime::from_timestamp(secs, 0).unwrap();
+    date.format("%Y-%m-%d").to_string()
+}
+
+fn csv(days: std::ops::Range<i64>) -> String {
+    let mut text = String::from("Date,Open,High,Low,Close,Volume\n");
+    for day in days {
+        let c = close(day);
+        text.push_str(&format!("{},{c},{},{},{c},5000\n", date(day), c + 1, c - 1));
+    }
+    text
+}
+
+/// Save `days` as if they had been downloaded, at ten times the price.
+fn save_downloaded(vault: &Path, symbol: &str, days: i64) {
+    let vault = Vault::open(vault).unwrap();
+    let id: InstrumentId = symbol.parse().unwrap();
+    let price = |v: i64| Price::try_new(Decimal::from(v)).unwrap();
+    let bars: Vec<Bar> = (0..days)
+        .map(|day| Bar {
+            instrument: id.clone(),
+            open_ts_ns: (FIRST_DAY + day) * DAY_NS + DAY_NS / 2,
+            close_ts_ns: (FIRST_DAY + day) * DAY_NS + DAY_NS / 4 * 3 - 1,
+            open: price(10 * close(day)),
+            high: price(10 * close(day) + 5),
+            low: price(10 * close(day) - 5),
+            close: price(10 * close(day)),
+            volume: Decimal::ONE_THOUSAND,
+        })
+        .collect();
+    vault.write_bars(&id, SegmentKind::Bars1d, &bars).unwrap();
+}
+
+const TEST: &[&str] = &["backtest", "sma-cross", "--own-prices", "--symbols"];
+
+#[test]
+fn own_prices_are_loaded_apart_and_the_backtest_names_them() {
+    let home = Home::new("apart");
+    save_downloaded(&home.vault(), "AAPL", 300);
+    let downloaded = home.ok(&["vault", "export", "AAPL"]);
+    home.write("mine.csv", &csv(0..200));
+
+    // Nothing is loaded yet, and downloaded prices do not stand in.
+    let test = [TEST, &["AAPL"]].concat();
+    let err = home.fails(&test);
+    assert!(err.contains("vault import"), "{err}");
+    // The answer about splits is not guessed.
+    let err = home.fails(&["vault", "import", "AAPL", "mine.csv"]);
+    assert!(err.contains("--split-adjusted"), "{err}");
+
+    let import = ["vault", "import", "AAPL", "mine.csv", "--split-adjusted"];
+    let said = home.ok(&[&import[..], &["yes"]].concat());
+    assert!(said.contains("200 daily bars"), "{said}");
+    assert!(
+        said.contains("USD") && said.contains("--own-prices"),
+        "{said}"
+    );
+    assert_eq!(home.ok(&["vault", "export", "AAPL"]), downloaded);
+    assert!(!home.ok(&["vault", "ls"]).contains("/own/"));
+
+    let text = home.ok(&test);
+    assert!(text.contains("(170 bars)"), "{text}");
+    assert!(text.contains("Prices       : your own file"), "{text}");
+    let json: Value = serde_json::from_str(&home.ok(&[&["--json"], &test[..]].concat())).unwrap();
+    assert_eq!(
+        (&json["source"], &json["bars"]),
+        (&"own".into(), &170.into())
+    );
+    let fills = json["result"]["fills"].as_array().unwrap();
+    assert!(!fills.is_empty());
+    let price: f64 = fills[0]["fill_price"].as_str().unwrap().parse().unwrap();
+    assert!(
+        price < 140.0,
+        "the file's prices, not the downloaded ones: {price}"
+    );
+    assert!(!json.to_string().contains("not adjusted for splits"));
+
+    // Loading again asks first, and then replaces instead of mixing.
+    home.write("mine.csv", &csv(100..200));
+    let err = home.fails(&[&import[..], &["no"]].concat());
+    assert!(err.contains("--replace"), "{err}");
+    assert_eq!(home.ok(&test), text);
+    home.ok(&[&import[..], &["no", "--replace"]].concat());
+    let text = home.ok(&test);
+    assert!(text.contains("(70 bars)"), "{text}");
+    let json = home.ok(&[&["--json"], &test[..]].concat());
+    assert!(json.contains("not adjusted for splits"), "{json}");
+    assert_eq!(home.ok(&["vault", "export", "AAPL"]), downloaded);
+}
+
+#[test]
+fn an_exported_file_loads_without_changes() {
+    let home = Home::new("export");
+    save_downloaded(&home.vault(), "INFY.NS", 100);
+    home.ok(&["vault", "export", "INFY.NS", "--out", "infy.csv"]);
+    let import = [
+        "vault",
+        "import",
+        "INFY.NS",
+        "infy.csv",
+        "--split-adjusted",
+        "yes",
+    ];
+    home.ok(&import);
+    let own = Vault::open(&home.vault().join("own")).unwrap();
+    let id: InstrumentId = "INFY.NS".parse().unwrap();
+    let exported = own.export_bars_csv(&id, SegmentKind::Bars1d, 0, i64::MAX);
+    let file = std::fs::read_to_string(home.0.join("infy.csv")).unwrap();
+    assert_eq!(exported.unwrap(), file);
+    // It is the file of one share only.
+    let err = home.fails(&[
+        "vault",
+        "import",
+        "TCS.NS",
+        "infy.csv",
+        "--split-adjusted",
+        "yes",
+    ]);
+    assert!(err.contains("line 2") && err.contains("INFY.NS"), "{err}");
+}
+
+#[test]
+fn a_file_with_bad_rows_is_refused_whole_with_their_line_numbers() {
+    let home = Home::new("bad");
+    let good = csv(0..10);
+    let mut lines: Vec<String> = good.lines().map(String::from).collect();
+    lines[3] = format!("{},130,131,129,,5000", date(2));
+    lines[5] = format!("{},130,120,129,130,5000", date(4));
+    lines[7] = lines[6].clone();
+    home.write("bad.csv", &(lines.join("\n") + "\n"));
+    let import = [
+        "vault",
+        "import",
+        "AAPL",
+        "bad.csv",
+        "--split-adjusted",
+        "yes",
+    ];
+    let err = home.fails(&import);
+    for (line, why) in [
+        ("line 4", "close"),
+        ("line 6", "below"),
+        ("line 8", "twice"),
+    ] {
+        let said = err.lines().find(|l| l.contains(line));
+        assert!(said.is_some_and(|l| l.contains(why)), "{line}: {err}");
+    }
+    let json = home.fails(&[&["--json"], &import[..]].concat());
+    assert!(json.contains("invalid_input"), "{json}");
+    assert!(
+        home.fails(&[TEST, &["AAPL"]].concat())
+            .contains("vault import")
+    );
+}
+
+#[test]
+fn a_share_quoted_in_pence_needs_its_unit() {
+    let home = Home::new("pence");
+    home.write("vod.csv", &csv(0..200));
+    let import = [
+        "vault",
+        "import",
+        "VOD.L",
+        "vod.csv",
+        "--split-adjusted",
+        "yes",
+    ];
+    let err = home.fails(&import);
+    assert!(err.contains("--currency"), "{err}");
+    home.ok(&[&import[..], &["--currency", "GBp"]].concat());
+    let json: Value =
+        serde_json::from_str(&home.ok(&[&["--json"], TEST, &["VOD.L"]].concat())).unwrap();
+    let fill = &json["result"]["fills"][0];
+    let price: f64 = fill["fill_price"].as_str().unwrap().parse().unwrap();
+    assert!((1.0..1.5).contains(&price), "pounds: {price}");
+    // The symbol settles the currency of this one.
+    let err = home.fails(&[
+        "vault",
+        "import",
+        "AAPL",
+        "vod.csv",
+        "--split-adjusted",
+        "yes",
+        "--currency",
+        "EUR",
+    ]);
+    assert!(err.contains("USD"), "{err}");
+}
+
+#[test]
+fn minute_bars_need_a_time_zone() {
+    let home = Home::new("minutes");
+    let row = |zone: &str, minute: i64| {
+        let c = close(minute);
+        format!("2026-01-05 09:{minute:02}:00{zone},{c},{c},{c},{c},10\n")
+    };
+    let file = |zone: &str| {
+        let rows: String = (0..60).map(|m| row(zone, m)).collect();
+        format!("time,open,high,low,close,volume\n{rows}")
+    };
+    home.write("naive.csv", &file(""));
+    home.write("zoned.csv", &file("-05:00"));
+    let import = |name| {
+        let head = ["vault", "import", "AAPL", name, "--resolution", "1m"];
+        [&head[..], &["--split-adjusted", "yes"]].concat()
+    };
+    let err = home.fails(&import("naive.csv"));
+    assert!(err.contains("line 2") && err.contains("time zone"), "{err}");
+    let said = home.ok(&import("zoned.csv"));
+    assert!(said.contains("60 minute bars"), "{said}");
+    let test = [TEST, &["AAPL", "--resolution", "1m"]].concat();
+    assert!(home.ok(&test).contains("(30 bars)"));
+    // Daily bars of the same share are another matter.
+    assert!(
+        home.fails(&[TEST, &["AAPL"]].concat())
+            .contains("vault import")
+    );
+}
