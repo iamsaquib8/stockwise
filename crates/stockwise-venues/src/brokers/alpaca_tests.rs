@@ -88,14 +88,14 @@ fn money() -> Value {
     json!({
         "currency": "USD", "status": "ACTIVE", "cash": "5000", "equity": "6900",
         "last_equity": "7000.50", "trading_blocked": false, "account_blocked": false,
-        "trade_suspended_by_user": false,
+        "trade_suspended_by_user": false, "intraday_adjustments": "0",
     })
 }
 
 fn holding() -> Value {
     json!({
         "symbol": "AAPL", "asset_class": "us_equity", "qty": "10", "side": "long",
-        "avg_entry_price": "180", "current_price": "190",
+        "avg_entry_price": "180", "current_price": "190", "qty_available": "8",
     })
 }
 
@@ -129,6 +129,8 @@ async fn the_whole_account_is_read() {
     assert_eq!(held.position.instrument, "AAPL".parse().unwrap());
     assert_eq!(held.position.net_qty(), dec!(10));
     assert_eq!(held.price, Price::try_new(dec!(190)).unwrap());
+    assert_eq!(held.available, Some(dec!(8)));
+    assert_eq!(state.moved, Some(dec!(0)));
     let open = &state.open_orders[0];
     assert_eq!((open.side, open.remaining), (Side::Buy, dec!(3)));
     assert_eq!(open.price, Some(Price::try_new(dec!(400)).unwrap()));
@@ -137,7 +139,7 @@ async fn the_whole_account_is_read() {
 #[tokio::test]
 async fn an_account_that_is_not_fully_known_is_an_error() {
     type Change = fn(&mut Value, &mut Value, &mut Value);
-    let spoiled: [(&str, Change); 20] = [
+    let spoiled: [(&str, Change); 25] = [
         ("no cash", |m, _, _| m["cash"] = Value::Null),
         ("no value", |m, _, _| m["equity"] = json!("lots")),
         ("no last value", |m, _, _| m["last_equity"] = Value::Null),
@@ -147,6 +149,15 @@ async fn an_account_that_is_not_fully_known_is_an_error() {
         ("blocked", |m, _, _| m["trading_blocked"] = json!(true)),
         ("not said", |m, _, _| m["account_blocked"] = Value::Null),
         ("inactive", |m, _, _| m["status"] = json!("ONBOARDING")),
+        ("odd money", |m, _, _| {
+            m["intraday_adjustments"] = json!("some");
+        }),
+        ("no side", |_, h, _| h[0]["side"] = Value::Null),
+        ("odd side", |_, h, _| h[0]["side"] = json!("both")),
+        ("sold short", |_, h, _| h[0]["side"] = json!("short")),
+        ("odd number free", |_, h, _| {
+            h[0]["qty_available"] = json!("few")
+        }),
         ("no list", |_, h, _| *h = json!({ "message": "busy" })),
         ("no price", |_, h, _| h[0]["current_price"] = Value::Null),
         ("an option", |_, h, _| {
@@ -231,7 +242,8 @@ fn buy() -> OrderIntent {
 fn accepted() -> Value {
     json!({
         "id": "b1", "client_order_id": "stockwise-abc", "symbol": "AAPL", "side": "buy",
-        "qty": "10", "status": "accepted",
+        "qty": "10", "type": "limit", "limit_price": "191.50", "time_in_force": "day",
+        "status": "accepted",
     })
 }
 
@@ -258,6 +270,12 @@ async fn an_order_is_sent_once_and_the_answer_must_be_about_it() {
         ("side", json!("sell")),
         ("qty", json!("100")),
         ("qty", Value::Null),
+        ("limit_price", json!("192")),
+        ("limit_price", Value::Null),
+        ("type", json!("market")),
+        ("type", Value::Null),
+        ("time_in_force", json!("gtc")),
+        ("stop_price", json!("150")),
     ] {
         let mut other = accepted();
         other[key] = value;
@@ -273,11 +291,15 @@ async fn an_order_is_sent_once_and_the_answer_must_be_about_it() {
 #[tokio::test]
 async fn only_a_clear_no_counts_as_refused() {
     let cases = [
-        (400, "bad", true),
-        (401, "", true),
+        (400, "bad", false),
+        (401, "", false),
         (403, "insufficient buying power", true),
         (422, "qty must be > 0", true),
         (422, "client_order_id must be unique", false),
+        (422, "Duplicate order", false),
+        (403, "this order already exists", false),
+        (409, "client_order_id must be unique", false),
+        (409, "", false),
         (404, "", false),
         (408, "", false),
         (429, "", false),
@@ -365,4 +387,23 @@ fn no_address_of_an_account_with_real_money_is_in_the_program() {
         assert_eq!(sets, usize::from(inside), "{}", file.display());
     }
     assert_eq!(addresses, 1, "the constant and nothing else");
+}
+
+#[test]
+fn a_deposit_does_not_hide_a_loss() {
+    let today = |change: Decimal, moved: Option<Decimal>| {
+        let state = AccountState {
+            cash: dec!(0),
+            equity: dec!(1000) + change,
+            last_equity: dec!(1000),
+            moved,
+            holdings: Vec::new(),
+            open_orders: Vec::new(),
+        };
+        state.today()
+    };
+    assert_eq!(today(dec!(50), Some(dec!(600))), dec!(-550));
+    assert_eq!(today(dec!(-600), Some(dec!(-600))), dec!(-600));
+    assert_eq!(today(dec!(-10), Some(dec!(0))), dec!(-10));
+    assert_eq!(today(dec!(-10), None), dec!(-10));
 }

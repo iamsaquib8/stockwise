@@ -19,8 +19,10 @@ pub struct AccountState {
     pub cash: Decimal,
     /// Cash and holdings together.
     pub equity: Decimal,
-    /// The same at the last market close.
+    /// The same at 16:00 in New York on the trading day before.
     pub last_equity: Decimal,
+    /// Money moved in or out since then, when Alpaca says it.
+    pub moved: Option<Decimal>,
     /// Shares held.
     pub holdings: Vec<Holding>,
     /// Orders that can still trade.
@@ -34,6 +36,8 @@ pub struct Holding {
     pub position: Position,
     /// The price now.
     pub price: Price,
+    /// Shares that no open order has locked, when Alpaca says it.
+    pub available: Option<Decimal>,
 }
 
 /// An order that can still trade.
@@ -52,11 +56,12 @@ pub struct AccountOrder {
 }
 
 impl AccountState {
-    /// Profit or loss since the last market close. Money moved in or out today counts as well: the
-    /// broker does not say how much that was.
+    /// Profit or loss since [`Self::last_equity`], as the worse of two readings: with the money moved
+    /// in or out, and without it. A deposit then cannot hide a loss.
     #[must_use]
     pub fn today(&self) -> Decimal {
-        self.equity - self.last_equity
+        let change = self.equity - self.last_equity;
+        change.min(change - self.moved.unwrap_or_default())
     }
 }
 
@@ -90,8 +95,8 @@ fn only_shares(row: &Value) -> Result<(), VenueError> {
     }
 }
 
-/// Cash, value now and value at the last close.
-pub(super) fn parse_money(body: &str) -> Result<(Decimal, Decimal, Decimal), VenueError> {
+/// The account without its holdings and orders.
+pub(super) fn parse_money(body: &str) -> Result<AccountState, VenueError> {
     let account = json(body)?;
     if text(&account, "currency")? != "USD" {
         return Err(unclear("it is not in US dollars"));
@@ -118,14 +123,19 @@ pub(super) fn parse_money(body: &str) -> Result<(Decimal, Decimal, Decimal), Ven
     let last_equity = number(&account, "last_equity")?;
     if last_equity <= Decimal::ZERO {
         return Err(unclear(
-            "it has no value at the last market close yet, so today's result is not known. Try again after the next trading day",
+            "it has no value of an earlier trading day yet, so today's result is not known. Try again after the next trading day",
         ));
     }
-    Ok((
-        number(&account, "cash")?,
-        number(&account, "equity")?,
+    let moved = &account["intraday_adjustments"];
+    let moved = (!moved.is_null()).then(|| number(&account, "intraday_adjustments"));
+    Ok(AccountState {
+        cash: number(&account, "cash")?,
+        equity: number(&account, "equity")?,
         last_equity,
-    ))
+        moved: moved.transpose()?,
+        holdings: Vec::new(),
+        open_orders: Vec::new(),
+    })
 }
 
 pub(super) fn parse_holdings(body: &str) -> Result<Vec<Holding>, VenueError> {
@@ -136,8 +146,21 @@ pub(super) fn parse_holdings(body: &str) -> Result<Vec<Holding>, VenueError> {
     let positions = parse_positions_response(body)?;
     let holdings = rows.iter().zip(positions).map(|(row, position)| {
         only_shares(row)?;
+        if position.net_qty() < Decimal::ZERO {
+            return Err(VenueError::Unsupported(format!(
+                "the Alpaca practice account has sold {} short. Its cash then holds money that has to be paid back, \
+                 which is not counted here; buy those shares back at Alpaca first",
+                position.instrument.symbol()
+            )));
+        }
         let price = parse_price_value(&row["current_price"], "current_price")?;
-        Ok(Holding { position, price })
+        let available = &row["qty_available"];
+        let available = (!available.is_null()).then(|| number(row, "qty_available"));
+        Ok(Holding {
+            position,
+            price,
+            available: available.transpose()?,
+        })
     });
     holdings.collect()
 }

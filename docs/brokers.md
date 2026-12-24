@@ -72,13 +72,28 @@ To try it:
 What is possible:
 
 - US shares with a plain ticker, whole numbers, and a limit at most 5% worse than the last price. An order is
-  good for the day. You can sell only what the account holds and buy only with its cash.
+  good for one trading day: today, or the next one if the market has closed. You can sell only what the account
+  holds and buy only with its cash. An account that has sold shares short is refused.
 - Your `[risk]` limits and the kill switch count, together with the holdings, the open orders and today's
   result in the practice account. All of it is read before you see the order, and again after you typed the
   code. If something cannot be read, is not a share, or changed meanwhile, nothing is sent.
 - An order is sent once. If no clear answer comes, StockWise says so and never sends it again: look in Alpaca's
   dashboard.
 - Trades there do not show up in StockWise's own paper account. Cancel an order in Alpaca's dashboard.
+
+What nobody has tried yet, and what StockWise does about it:
+
+- Whether keys of an account with real money always begin with `AK`. The address is that of the practice accounts
+  whatever the key is.
+- Which answers mean that Alpaca refused an order. Only the two in its definition (403 and 422) count as a
+  refusal, and not when they sound as if the order is there already. After any other answer StockWise tells you to
+  look at Alpaca.
+- What Alpaca answers when it gets the same order twice. It counts as not clear.
+- Whether its list of open orders has the waiting parts of an order with several legs. A sale must therefore
+  also fit the number of shares that Alpaca calls free to sell.
+- What Alpaca says about a new account, before its first full trading day. Without a value of the day before,
+  nothing is sent.
+- Whether a practice account says how much money was moved in or out. If not, the screen says so.
 
 An AI app cannot confirm an order over MCP. **An AI that can also run programs on your computer can:** it can open
 a terminal, read the code and type it, or change your settings. That is why orders only go to a practice

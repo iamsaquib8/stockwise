@@ -68,10 +68,11 @@ the order's currency. Fees count. Deposits do not.
 
 - In a backtest a dividend counts on its ex-date, together with the price drop it explains.
 
-- **Alpaca practice account.** `order confirm` takes the worse of two results: what the account gained or
-  lost since the last market close, as Alpaca says, and what its holdings lost since they were bought.
-  Orders that are still open there count for the order size, the position size and the cash. Money moved in
-  or out of the account today looks like a profit or a loss, because Alpaca does not say how much it was.
+- **Alpaca practice account.** `order confirm` takes the worst of three results: what the account gained or
+  lost since 16:00 in New York on the trading day before, the same without the money that Alpaca says was
+  moved in or out since then, and what the holdings lost since they were bought. If Alpaca does not say how
+  much was moved, the screen says so. Orders that are still open there count for the order size, the position
+  size and the cash.
 
 Two gaps remain. In each nothing tells the program that something is missing, so it judges the order
 as on any other day:

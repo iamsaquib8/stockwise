@@ -217,20 +217,38 @@ pub fn parse_order_response(
     })
 }
 
-/// Refuse an answer that is not about the order in `sent`.
+/// Refuse an answer that does not repeat every term of the order in `sent`.
 fn answers_this_order(body: &str, sent: &Value) -> Result<(), VenueError> {
     let answer: Value =
         serde_json::from_str(body).map_err(|e| VenueError::Parse(format!("alpaca order: {e}")))?;
-    let same = ["client_order_id", "symbol", "side"]
-        .iter()
-        .all(|key| answer[key].is_string() && answer[key] == sent[key]);
-    let number = |order: &Value| parse_decimal_value(&order["qty"], "qty").ok();
-    if same && number(&answer).is_some() && number(&answer) == number(sent) {
+    let words = ["client_order_id", "symbol", "side", "type", "time_in_force"];
+    let numbers = ["qty", "limit_price", "stop_price"];
+    let number = |order: &Value, key: &str| parse_decimal_value(&order[key], key).ok();
+    let same = |key: &&str| {
+        if numbers.contains(key) {
+            number(&answer, key) == number(sent, key)
+        } else {
+            answer[*key].is_string() && answer[*key] == sent[*key]
+        }
+    };
+    let terms = words.iter().chain(&numbers);
+    let other: Vec<&str> = terms.copied().filter(|key| !same(key)).collect();
+    if other.is_empty() {
         return Ok(());
     }
-    Err(VenueError::Parse(
-        "alpaca answered about another order than the one it was sent".to_string(),
-    ))
+    Err(VenueError::Parse(format!(
+        "alpaca has an order that differs from the one it was sent, in {}",
+        other.join(", ")
+    )))
+}
+
+/// Whether a refusal may only say that this order is there already. How Alpaca words that is not
+/// known, so anything like it counts.
+fn may_be_a_repeat(answer: &str) -> bool {
+    let answer = answer.to_lowercase();
+    ["client", "unique", "duplicate", "already", "exist"]
+        .iter()
+        .any(|word| answer.contains(word))
 }
 
 /// Parse Alpaca `GET /v2/positions` JSON array into normalized [`Position`]s.
@@ -251,7 +269,11 @@ pub fn parse_positions_response(body: &str) -> Result<Vec<Position>, VenueError>
                 .ok_or_else(|| VenueError::Parse("alpaca position missing qty".to_string()))?,
             "qty",
         )?;
-        let side = row.get("side").and_then(Value::as_str).unwrap_or("long");
+        let side = row
+            .get("side")
+            .and_then(Value::as_str)
+            .filter(|side| matches!(*side, "long" | "short"))
+            .ok_or_else(|| VenueError::Parse("alpaca position missing side".to_string()))?;
         let signed_qty = if side.eq_ignore_ascii_case("short") && qty > Decimal::ZERO {
             -qty
         } else {
@@ -344,16 +366,13 @@ impl AlpacaVenue {
         for _ in 0..3 {
             let before = alpaca_account::parse_open_orders(&self.get(&orders).await?)?;
             let holdings = alpaca_account::parse_holdings(&self.get("/v2/positions").await?)?;
-            let account = self.get("/v2/account").await?;
-            let (cash, equity, last_equity) = alpaca_account::parse_money(&account)?;
+            let money = alpaca_account::parse_money(&self.get("/v2/account").await?)?;
             let open_orders = alpaca_account::parse_open_orders(&self.get(&orders).await?)?;
             if before == open_orders {
                 return Ok(AccountState {
-                    cash,
-                    equity,
-                    last_equity,
                     holdings,
                     open_orders,
+                    ..money
                 });
             }
         }
@@ -384,31 +403,22 @@ impl ExecutionVenue for AlpacaVenue {
             .send()
             .await
             .map_err(|e| map_reqwest_error(self.id(), e))?;
-        let status = resp.status().as_u16();
-        if status == 403 {
-            let why = resp.text().await;
-            let why = why.map_err(|e| map_reqwest_error(self.id(), e))?;
-            return Err(VenueError::Rejected {
-                venue: self.id().to_string(),
-                reason: format!(
-                    "HTTP 403 {} (it can mean too little buying power, a blocked trade or wrong keys)",
-                    truncate_snippet(&why, 200)
-                ),
+        let status = resp.status();
+        let body = resp.text().await;
+        let body = body.map_err(|e| map_reqwest_error(self.id(), e))?;
+        if !status.is_success() {
+            let status = status.as_u16();
+            let why = format!("HTTP {status} {}", truncate_snippet(&body, 200));
+            // The only refusals of an order in Alpaca's definition.
+            return Err(if matches!(status, 403 | 422) && !may_be_a_repeat(&body) {
+                VenueError::Rejected {
+                    venue: self.id().to_string(),
+                    reason: why,
+                }
+            } else {
+                VenueError::Http(format!("alpaca: {why}"))
             });
         }
-        let body = match read_checked_body(self.id(), resp).await {
-            // An order with this id exists already, so it is not refused but there.
-            Err(VenueError::Http(why)) if why.contains("client_order_id") => {
-                return Err(VenueError::Http(why));
-            }
-            Err(VenueError::Http(reason)) if matches!(status, 400 | 422) => {
-                return Err(VenueError::Rejected {
-                    venue: self.id().to_string(),
-                    reason,
-                });
-            }
-            body => body?,
-        };
         answers_this_order(&body, &payload)?;
         parse_order_response(&body, intent.client_order_id())
     }

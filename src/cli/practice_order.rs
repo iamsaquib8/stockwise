@@ -249,6 +249,17 @@ impl<'a> Desk<'a> {
         let held = gate.ledger().position(id);
         let closable = held.map_or(Decimal::ZERO, |p| p.closable_qty(order.side));
         let reduces = order.qty + same_side <= closable;
+        // Some parts of an order with several legs may not be in the list of open orders. Alpaca counts
+        // them here.
+        let holding = state.holdings.iter().find(|h| h.position.instrument == *id);
+        let available = holding.and_then(|h| h.available);
+        if order.side == Side::Sell && reduces && available.is_none_or(|free| order.qty > free) {
+            bail_rejected!(
+                "this sells {} {id}, but Alpaca says that {} are free to sell. Nothing was sent",
+                order.qty,
+                available.map_or("an unknown number".into(), |free| free.to_string())
+            );
+        }
         if order.side == Side::Sell && !reduces {
             bail_rejected!(
                 "this sells {} {id}, but your Alpaca practice account has {closable} to sell, and {same_side} of those \
@@ -315,7 +326,7 @@ impl<'a> Desk<'a> {
         };
         let costs = order.costs().map_err(refused)?;
         let mut out = format!(
-            "ORDER FOR YOUR ALPACA PRACTICE ACCOUNT  (no real money)\n\n  {} {} {id}, limit {} USD, good for today",
+            "ORDER FOR YOUR ALPACA PRACTICE ACCOUNT  (no real money)\n\n  {} {} {id}, limit {} USD\n  Good for one trading day: today, or the next one if the market has closed",
             if buying { "BUY" } else { "SELL" },
             group_thousands(&order.qty.to_string()),
             order.limit,
@@ -362,7 +373,7 @@ impl<'a> Desk<'a> {
         line(
             "Practice account",
             format!(
-                "{} USD in cash, {} USD in all, {} USD since the last market close",
+                "{} USD in cash, {} USD in all, {} USD since 16:00 in New York on the trading day before",
                 money(state.cash),
                 money(state.equity),
                 money(state.today()),
@@ -399,10 +410,21 @@ impl<'a> Desk<'a> {
                 time(order.expires_ns())
             ),
         );
-        line(
-            "Not known",
-            "money you moved in or out of the practice account today, which counts as profit or loss".into(),
-        );
+        match state.moved {
+            None => line(
+                "Not known",
+                "whether you moved money in or out of the practice account today; it would count as profit or loss"
+                    .into(),
+            ),
+            Some(moved) if !moved.is_zero() => line(
+                "Moved today",
+                format!(
+                    "{} USD in or out, as Alpaca says; the worse result with or without it counts",
+                    money(moved)
+                ),
+            ),
+            Some(_) => {}
+        }
         Ok(out)
     }
 
@@ -481,8 +503,8 @@ impl<'a> Desk<'a> {
                     reason: "no clear answer came from Alpaca".into(),
                 },
                 Err(anyhow!(
-                    "NOBODY KNOWS whether your Alpaca practice account has this order: {e}. Look there for the order \
-                     {}. StockWise will not send it again",
+                    "IT IS NOT CLEAR what your Alpaca practice account has: {e}. Look there now for the order {}, and \
+                     cancel it there if it is not what you confirmed. StockWise will not send it again",
                     order.client_order_id()
                 )),
             ),

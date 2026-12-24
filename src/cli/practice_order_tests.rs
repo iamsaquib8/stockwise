@@ -62,6 +62,7 @@ fn holding(symbol: &str, qty: Decimal, cost: Decimal, price: Decimal) -> Holding
     Holding {
         position,
         price: px(price),
+        available: Some(qty),
     }
 }
 
@@ -81,6 +82,7 @@ fn state() -> AccountState {
         cash: dec!(9000),
         equity: dec!(10000),
         last_equity: dec!(10000),
+        moved: Some(Decimal::ZERO),
         holdings: vec![holding("AAPL", dec!(10), dec!(95), dec!(100))],
         open_orders: Vec::new(),
     }
@@ -264,11 +266,11 @@ async fn a_person_sees_the_whole_order_and_sends_it_once() {
     assert!(done.contains("Alpaca practice account"), "{done}");
     for text in [
         "ORDER FOR YOUR ALPACA PRACTICE ACCOUNT  (no real money)",
-        "BUY 10 AAPL, limit 101 USD",
+        "BUY 10 AAPL, limit 101 USD\n  Good for one trading day: today, or the next one if the market has closed",
         "Costs at most    1,010.00 USD",
         "the limit is 1% above it",
         "You hold         10 AAPL, and 20 afterwards",
-        "9,000.00 USD in cash, 10,000.00 USD in all, -50.00 USD since",
+        "9,000.00 USD in cash, 10,000.00 USD in all, -50.00 USD since 16:00 in New York on",
         "Buy 2 MSFT at 400",
         "one order 5,000.00 USD",
         "/home/me/stockwise.toml",
@@ -307,6 +309,7 @@ async fn a_person_sees_the_whole_order_and_sends_it_once() {
         }
     );
     assert!(matches!(bench.fate(), Fate::Sent { .. }));
+    assert!(!person.screen.contains("Not known") && !person.screen.contains("Moved today"));
 
     // The same order again, also when its file is put back.
     assert!(
@@ -479,7 +482,7 @@ async fn an_order_whose_end_is_not_known_is_never_sent_again() {
         .await
         .unwrap_err();
     let unclear = unclear.to_string();
-    assert!(unclear.contains("NOBODY KNOWS") && unclear.contains("stockwise-order1"));
+    assert!(unclear.contains("IT IS NOT CLEAR") && unclear.contains("stockwise-order1"));
     assert!(matches!(bench.fate(), Fate::Unknown { .. }));
     assert!(
         bench
@@ -511,7 +514,7 @@ async fn the_account_and_its_open_orders_count_for_the_limits() {
     type Change = fn(&mut AccountState);
     let buy = |qty| (Side::Buy, qty, dec!(100));
     let sell = |qty| (Side::Sell, qty, dec!(99));
-    let cases: [(&str, (Side, Decimal, Decimal), Change); 12] = [
+    let cases: [(&str, (Side, Decimal, Decimal), Change); 16] = [
         ("", buy(dec!(40)), |_| {}),
         // Split into two orders it is still too large.
         ("max_order_notional", buy(dec!(40)), |s| {
@@ -532,6 +535,22 @@ async fn the_account_and_its_open_orders_count_for_the_limits() {
         }),
         ("", sell(dec!(10)), |_| {}),
         ("", sell(dec!(10)), |s| s.last_equity = dec!(99999)),
+        ("daily loss limit", buy(dec!(1)), |s| {
+            // A deposit of 600 does not hide a loss of 550, nor does taking out 600 look like none.
+            s.last_equity = dec!(9950);
+            s.moved = Some(dec!(600));
+        }),
+        ("daily loss limit", buy(dec!(1)), |s| {
+            s.last_equity = dec!(10600);
+            s.moved = Some(dec!(-600));
+        }),
+        // Shares locked by an order that is not in the list.
+        ("free to sell", sell(dec!(10)), |s| {
+            s.holdings[0].available = Some(dec!(9));
+        }),
+        ("free to sell", sell(dec!(1)), |s| {
+            s.holdings[0].available = None
+        }),
         ("Selling more than you hold", sell(dec!(11)), |_| {}),
         ("Selling more than you hold", sell(dec!(10)), |s| {
             s.open_orders = vec![open("AAPL", Side::Sell, dec!(1), Some(dec!(120)))];
@@ -634,5 +653,20 @@ fn nothing_else_in_the_program_sends_an_order_to_a_broker() {
         if text.contains("open_execution_venue") || text.contains("ExecutionVenue") {
             assert!(!text.contains(".submit("), "{} submits", file.display());
         }
+    }
+}
+
+#[tokio::test]
+async fn the_screen_says_what_is_known_about_money_moved_today() {
+    for (moved, text) in [
+        (None, "Not known        whether you moved money"),
+        (Some(dec!(250)), "Moved today      250.00 USD in or out"),
+    ] {
+        let bench = Bench::new(Broker::Takes);
+        bench.change(|s| s.moved = moved);
+        bench.buy();
+        let mut person = Typist::honest();
+        bench.confirm("order1", &mut person).await.unwrap();
+        assert!(person.screen.contains(text), "{}", person.screen);
     }
 }
