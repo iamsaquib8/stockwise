@@ -67,6 +67,13 @@ CREATE TABLE IF NOT EXISTS dividends (
     amount TEXT NOT NULL,
     PRIMARY KEY (venue, symbol, kind, ex_ns)
 );
+
+CREATE TABLE IF NOT EXISTS listings (
+    venue TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    unit TEXT NOT NULL,
+    PRIMARY KEY (venue, symbol)
+);
 ";
 
 /// Catalog metadata describing a single `.swv` segment file.
@@ -263,7 +270,7 @@ impl Catalog {
         Ok(())
     }
 
-    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, VaultError> {
+    pub(crate) fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, VaultError> {
         self.conn.lock().map_err(|_| VaultError::Sqlite {
             context: "lock catalog connection".to_string(),
             message: "mutex poisoned".to_string(),
@@ -888,7 +895,7 @@ fn read_segment_header_scales(
     Some((header.price_scale, header.qty_scale))
 }
 
-fn sqlite_err(context: String, err: rusqlite::Error) -> VaultError {
+pub(crate) fn sqlite_err(context: String, err: rusqlite::Error) -> VaultError {
     VaultError::Sqlite {
         context,
         message: err.to_string(),

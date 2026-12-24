@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use stockwise_types::{Currency, InstrumentId, private_fs};
+use stockwise_types::{Currency, InstrumentId, QuoteUnit, private_fs};
 use stockwise_venues::{KeylessRouter, MarketFeed, VenueError, route_venue};
 
 const FRESH_SECS: i64 = 5;
@@ -57,9 +57,21 @@ pub struct Row {
     /// The venue has no such instrument.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub not_found: bool,
+    /// What the feed quotes the listing in. The prices here are in its main currency all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<QuoteUnit>,
 }
 
 impl Row {
+    /// The instrument, with its unit when the feed has named one.
+    pub(super) fn instrument(&self) -> Option<InstrumentId> {
+        let id: InstrumentId = self.id.parse().ok()?;
+        Some(match self.unit {
+            Some(unit) => id.with_unit(unit),
+            None => id,
+        })
+    }
+
     fn is_24h(&self) -> bool {
         matches!(self.venue.as_str(), "binance" | "coinbase")
     }
@@ -99,7 +111,17 @@ pub(super) fn cache_path(ids: &[InstrumentId]) -> PathBuf {
 }
 
 fn read_cache(path: &Path) -> Option<Cache> {
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    let mut cache: Cache = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    // Saved by a version that did not say so when prices were in pence.
+    let unclear = |row: &Row| {
+        let id = row.instrument();
+        row.last.is_some() && id.is_some_and(|id| id.currency_from_feed() && id.unit().is_none())
+    };
+    if cache.rows.iter().any(unclear) {
+        cache.attempted_at = 0;
+        cache.rows.retain(|row| !unclear(row));
+    }
+    Some(cache)
 }
 
 /// Best effort: a bar must still print when the cache cannot be written.
@@ -169,6 +191,7 @@ where
                 fetched_at: now,
                 stale: false,
                 not_found: false,
+                unit: tick.instrument.unit(),
             },
             Err(err) => {
                 let not_found = matches!(err, VenueError::NotFound(_));
@@ -843,6 +866,30 @@ mod tests {
 
     fn show(rows: &[Row], format: Option<StatusbarFormat>, pct_only: bool) -> String {
         render(rows, format, pct_only, &Utc)
+    }
+
+    #[test]
+    fn a_saved_price_that_may_be_in_pence_is_not_used() {
+        let path = temp_path("pence");
+        let old = r#"{"attempted_at":1700000000,"rows":[
+            {"id":"AUTO:VOD.L","symbol":"VOD.L","venue":"yahoo","last":"126.7","bid":null,"ask":null,"size":null,"ts_ns":1,"prev":"120","fetched_at":1700000000,"stale":false},
+            {"id":"AUTO:AAPL","symbol":"AAPL","venue":"yahoo","last":"200","bid":null,"ask":null,"size":null,"ts_ns":1,"prev":"198","fetched_at":1700000000,"stale":false}]}"#;
+        std::fs::write(&path, old).unwrap();
+        let cache = read_cache(&path).unwrap();
+        assert_eq!(cache.rows.len(), 1, "AAPL only");
+        assert!(!is_fresh(&cache, 1_700_000_001), "asked for again");
+        let row = Row {
+            unit: Some(QuoteUnit::from_feed("GBp").unwrap()),
+            ..row("VOD.L", "yahoo", dec!(1.267), None)
+        };
+        let rows = vec![row];
+        let cache = Cache {
+            attempted_at: NOW,
+            rows: rows.clone(),
+        };
+        write_cache(&path, &cache);
+        assert_eq!(read_cache(&path).unwrap().rows, rows);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

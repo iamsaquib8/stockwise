@@ -1,6 +1,7 @@
 //! Downloading bar history into the vault and loading it, shared by the commands and the MCP
 //! server. Callers word the messages themselves through a [`Reporter`].
 
+use crate::currency::{keeps_unit, learn_unit};
 use crate::{MarketFeed, VenueError};
 use anyhow::Result;
 use chrono::{DateTime, Datelike, NaiveDate, Weekday};
@@ -97,13 +98,16 @@ pub fn now_ns() -> i64 {
 }
 
 /// The start to use: the one asked for, else what is already saved, else a default.
-pub fn start_of(
+pub async fn start_of(
+    feed: &dyn MarketFeed,
     vault: &Vault,
     id: &InstrumentId,
     kind: SegmentKind,
     from: Option<i64>,
     end: i64,
+    report: &dyn Reporter,
 ) -> Result<i64> {
+    learn_unit(feed, vault, id, report).await?;
     if let Some(from) = from {
         return Ok(from);
     }
@@ -334,6 +338,7 @@ pub async fn sync(
     report: &dyn Reporter,
 ) -> Result<Synced> {
     let mut synced = Synced::default();
+    learn_unit(feed, vault, id, report).await?;
     let saved_bars = vault.read_bars(id, kind, i64::MIN, i64::MAX)?;
     // The newest saved bar may have been saved while still forming, so it proves nothing.
     let saved: BTreeMap<i64, Decimal> = saved_bars
@@ -376,7 +381,13 @@ pub async fn sync(
                 continue;
             }
             let (bars, dividends) = fetch_page(feed, id, kind, start, stop, report).await?;
+            let same_unit = keeps_unit(vault, id, &bars)?;
             if rescaled(&saved, kind, &bars) {
+                // Not a split: pence taken for pounds, or the other way round.
+                anyhow::ensure!(
+                    same_unit,
+                    "the price feed names another unit for {id} than before, and its prices no longer match the saved ones, which were kept"
+                );
                 let first = saved_bars.first().map_or(from, |b| b.open_ts_ns);
                 return redownload(feed, vault, id, kind, first.min(from), report).await;
             }
@@ -422,6 +433,8 @@ async fn redownload(
     let (Some(first), Some(old_first)) = (bars.first(), old.first()) else {
         anyhow::bail!("{id}: the venue returned no bars, so the saved ones were kept");
     };
+    // Before anything is removed.
+    keeps_unit(vault, id, &bars)?;
     if first.open_ts_ns > old_first.open_ts_ns + 7 * DAY_NS {
         report.note(Note::Truncated {
             id,
@@ -454,7 +467,7 @@ pub async fn load_bars(
     report: &dyn Reporter,
 ) -> Result<Vec<Bar>> {
     let end = to.unwrap_or_else(now_ns);
-    let start = start_of(vault, id, kind, from, end)?;
+    let start = start_of(feed, vault, id, kind, from, end, report).await?;
     let synced = sync(feed, vault, id, kind, start, end.min(now_ns()), report).await;
     report.note(Note::Finished);
     let mut bars = vault.read_bars(id, kind, start, end)?;

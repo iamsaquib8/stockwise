@@ -10,6 +10,7 @@ mod exchange_time;
 pub mod history;
 mod kite_order;
 mod last_test;
+mod listed;
 mod orders;
 mod output;
 mod paper;
@@ -535,6 +536,14 @@ pub enum OrderCommand {
     /// Show your paper cash and holdings.
     #[command(after_help = "Example: stockwise order positions")]
     Positions,
+    /// Accept that a share you traded before is quoted in another currency now.
+    #[command(after_help = "Example: stockwise order currency VOD.L GBp")]
+    Currency {
+        /// Symbol of the share.
+        symbol: String,
+        /// What the price feed quotes it in now, as the refused order said, such as `GBp` for pence.
+        code: String,
+    },
     /// Check an order from Zerodha's Kite CLI before you send it. Sends nothing.
     ///
     /// Pipe the order in without `--confirm`: `kite --json orders place ... | stockwise order check`.
@@ -905,6 +914,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 paper::status(&cfg, order_id.as_deref(), format).await
             }
             OrderCommand::Positions => paper::positions(&cfg, format).await,
+            OrderCommand::Currency { symbol, code } => {
+                listed::accept(cfg.currency, symbol, code, format).await
+            }
             OrderCommand::Check => kite_order::run(&cfg, format).await,
         },
         Some(Command::Venue { action }) => match action {

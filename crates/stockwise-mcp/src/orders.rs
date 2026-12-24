@@ -15,7 +15,7 @@ use stockwise_types::{
 };
 use stockwise_venues::history::{Note, Reporter, day_of};
 use stockwise_venues::risk::ForWaiting;
-use stockwise_venues::{ensure_bookable, ensure_supported, waiting};
+use stockwise_venues::{ensure_bookable, ensure_supported, waiting, with_currency};
 
 const OFFLINE: &str = "live quotes are not enabled (offline mode)";
 
@@ -199,6 +199,13 @@ pub(crate) async fn submit(
     } else {
         Vec::new()
     };
+    let known = match &ctx.router {
+        Some(router) => with_currency(router, id).await.map_err(|e| {
+            format!("the currency of {id} is not known, so it cannot be ordered: {e}")
+        })?,
+        None => id.clone(),
+    };
+    let id = &known;
     ensure_bookable(id, order.side, order.qty, &saved).map_err(|e| e.to_string())?;
     let now_ns = WallClock::new().now_ns();
     let quote = match &ctx.router {
@@ -213,6 +220,8 @@ pub(crate) async fn submit(
         )
     })?;
     let reference_price = tick.last;
+    // What the feed says of the currency counts, also where the symbol names one.
+    let id = &tick.instrument;
     let mut paper = open(ctx)?;
     let settled = settle(ctx, &mut paper, notes).await?;
     let held: Vec<Position> = paper.ledger().positions.values().cloned().collect();

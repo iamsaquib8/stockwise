@@ -13,6 +13,7 @@ pub mod insights;
 pub mod ledger;
 pub mod live;
 pub mod paper;
+mod paper_units;
 pub mod rebalance;
 pub mod replay;
 pub mod risk_gate;

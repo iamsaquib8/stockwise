@@ -20,7 +20,7 @@ use stockwise_engine::{
     resolve_strategy_spec, run_cpcv, run_replay, run_walk_forward,
 };
 use stockwise_types::{
-    ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, Position, Qty,
+    Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, Position, Qty,
 };
 use stockwise_vault::{SegmentKind, SegmentMeta, Vault, VerifyResult};
 use stockwise_venues::history::saved_dividends;
@@ -335,6 +335,31 @@ fn emit_verify(format: OutputFormat, results: &[VerifyResult]) -> Result<()> {
     Ok(())
 }
 
+/// The one currency of `ids`. Those whose currency only the price feed knows are left out until it
+/// has named it.
+fn one_market(ids: &[InstrumentId], fallback: Currency) -> Result<Currency> {
+    let known: Vec<(&InstrumentId, CostModel, Currency)> = ids
+        .iter()
+        .filter(|id| !id.currency_from_feed() || id.unit().is_some())
+        .map(|id| (id, cost_model_for(id), id.infer_currency(fallback)))
+        .collect();
+    let Some((first, model, currency)) = known.first() else {
+        return Ok(fallback);
+    };
+    for (id, other, ccy) in &known {
+        if other.name != model.name || ccy != currency {
+            bail_invalid!(
+                "cannot mix instruments with different currencies or cost models in one replay (`{first}` uses `{}`/{}, `{id}` uses `{}`/{}); run separate backtests per market",
+                model.name,
+                currency.code(),
+                other.name,
+                ccy.code(),
+            );
+        }
+    }
+    Ok(*currency)
+}
+
 /// Execute `stockwise backtest <STRATEGY> [--symbols ...] [--walkforward] [--cpcv] [--monte-carlo N]`.
 pub async fn run_backtest(
     cfg: &WorkspaceConfig,
@@ -350,27 +375,12 @@ pub async fn run_backtest(
     let raw_ids = parse_ids(&list)?;
     // Deduplicate instruments while preserving first-seen order.
     let mut seen = std::collections::BTreeSet::new();
-    let ids: Vec<InstrumentId> = raw_ids
+    let mut ids: Vec<InstrumentId> = raw_ids
         .into_iter()
         .filter(|id| seen.insert(id.clone()))
         .collect();
-    let base_currency = ids[0].infer_currency(cfg.currency);
+    one_market(&ids, cfg.currency)?;
     let base_cost_model = cost_model_for(&ids[0]);
-    for id in &ids[1..] {
-        let model = cost_model_for(id);
-        let ccy = id.infer_currency(cfg.currency);
-        if model.name != base_cost_model.name || ccy != base_currency {
-            bail_invalid!(
-                "cannot mix instruments with different currencies or cost models in one replay (`{}` uses `{}`/{}, `{}` uses `{}`/{}); run separate backtests per market",
-                ids[0],
-                base_cost_model.name,
-                base_currency.code(),
-                id,
-                model.name,
-                ccy.code(),
-            );
-        }
-    }
 
     let vault = Vault::open(&Vault::default_dir())?;
     let kind = history::bar_kind(&query.resolution)?;
@@ -385,11 +395,14 @@ pub async fn run_backtest(
     // Yahoo's dividends are in the units of Yahoo's prices, so they do not fit exchange files.
     let mut dividends =
         DividendSet::new(args.dividends && query.source.is_none() && !is_crypto(&base_cost_model));
-    for id in &ids {
+    for id in &mut ids {
         let bars =
             history::load_from(query.source, &router, &vault, id, kind, from_ns, to_ns).await?;
         if bars.len() < 5 {
             bail!("insufficient bars for backtest on {id}: got {}", bars.len());
+        }
+        if let Some(unit) = bars[0].instrument.unit() {
+            *id = id.clone().with_unit(unit);
         }
         total_bars += bars.len();
         if let Some(source) = query.source {
@@ -403,6 +416,8 @@ pub async fn run_backtest(
         }
         events.extend(bars.into_iter().map(MarketEvent::Bar));
     }
+    // Again, now that the price feed has named the currencies the symbols leave open.
+    let base_currency = one_market(&ids, cfg.currency)?;
     // Bars that end together keep the order in which the symbols were given, so that the result does
     // not depend on their names. Results with `--fill close` are kept as they were, by name.
     events.sort_by_key(|e| {

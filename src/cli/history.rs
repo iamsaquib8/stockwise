@@ -156,8 +156,8 @@ pub(crate) async fn pull(
     let kind = bar_kind(resolution)?;
     let (from, to) = date_range(from, to)?;
     let end = to.unwrap_or_else(now_ns);
-    let start = start_of(vault, &id, kind, from, end)?;
     let router = KeylessRouter::new()?;
+    let start = start_of(&router, vault, &id, kind, from, end, &Terminal).await?;
     let synced = sync(&router, vault, &id, kind, start, end.min(now_ns())).await;
     let synced = synced?;
 

@@ -233,6 +233,8 @@ impl QuoteStream {
                 .iter()
                 // `KRAKEN:BTC-USD` routes by its symbol, so refuse unknown prefixes here too.
                 .filter(|id| ensure_supported(id).is_ok() && route_venue(id) == venue.id())
+                // Streamed prices do not name their unit, which could be pence. Polled ones do.
+                .filter(|id| !id.currency_from_feed())
                 .map(|id| (venue.wire_symbol(id), id.clone()))
                 .collect();
             if !targets.is_empty() {

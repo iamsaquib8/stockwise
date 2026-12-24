@@ -219,6 +219,7 @@ mod tests {
         ("order status", "json, csv"),
         ("order positions", "json, csv"),
         ("order check", "json, csv"),
+        ("order currency", "json, csv"),
         ("venue ls", "json, csv"),
         (
             "venue login",

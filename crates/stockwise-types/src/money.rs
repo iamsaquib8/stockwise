@@ -1,6 +1,7 @@
 //! Exact `Decimal` and minor-unit financial primitives (`Currency`, `Money`, `Price`, `Qty`, `Side`).
 
 use crate::error::TypesError;
+use crate::quote_unit::QuoteUnit;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
@@ -33,6 +34,8 @@ impl Currency {
         if trimmed.is_empty()
             || trimmed.len() > 8
             || minor_scale > 28
+            // Upper case would turn pence into pounds.
+            || (trimmed.ends_with(|c: char| c.is_ascii_lowercase()) && QuoteUnit::is_small(trimmed))
             || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric())
         {
             return Err(TypesError::InvalidCurrency(format!("{code}:{minor_scale}")));
@@ -106,6 +109,10 @@ impl FromStr for Currency {
             Self::try_new(code_part, scale).map_err(|_| TypesError::InvalidCurrency(s.to_string()))
         } else {
             let upper = trimmed.to_ascii_uppercase();
+            // Hundredths of a currency are no currency, see `QuoteUnit`.
+            if QuoteUnit::is_small(trimmed) || matches!(upper.as_str(), "GBX" | "ZAC" | "ILA") {
+                return Err(TypesError::InvalidCurrency(s.to_string()));
+            }
             let scale = Self::default_minor_scale(&upper);
             Self::try_new(&upper, scale).map_err(|_| TypesError::InvalidCurrency(s.to_string()))
         }

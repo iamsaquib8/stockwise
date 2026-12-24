@@ -28,18 +28,22 @@ pub(crate) async fn quote(
 
 fn describe(id: &InstrumentId, tick: &Tick, listing: &Listing, now: i64) -> Map<String, Value> {
     let is_index = id.symbol().starts_with('^');
-    let currency = listing
-        .currency
-        .clone()
-        .or_else(|| Some(id.quote_currency().ok()?.code().to_string()))
-        .filter(|_| !is_index);
-    let currency_note = match currency.as_deref() {
-        Some("GBp") => Some("GBp is pence: 100 GBp = 1 GBP, so divide by 100 for pounds"),
-        Some("ZAc") => Some("ZAc is South African cents: 100 ZAc = 1 ZAR"),
-        Some("ILA") => Some("ILA is Israeli agorot: 100 ILA = 1 ILS"),
-        Some(_) => None,
-        None if is_index => Some("an index is quoted in points, not in a currency"),
-        None => Some("the currency is not known; do not assume one"),
+    // A listing on an exchange that is not known here is still in what the feed says.
+    let unit = tick.instrument.unit();
+    let currency = tick.instrument.quote_currency().ok();
+    let currency = currency
+        .or_else(|| unit.map(|unit| unit.currency()))
+        .filter(|_| !is_index)
+        .map(|currency| currency.code().to_string());
+    let small = unit.and_then(|unit| Some((unit, unit.small_name()?)));
+    let currency_note = match (small, &currency) {
+        (Some((unit, name)), Some(currency)) => Some(format!(
+            "the exchange quotes this share in {name} ({}); the price here is already in {currency}, so do not divide it",
+            unit.code()
+        )),
+        (_, Some(_)) => None,
+        _ if is_index => Some("an index is quoted in points, not in a currency".to_string()),
+        _ => Some("the currency is not known; do not assume one".to_string()),
     };
 
     let (market_open, market_note) = if id.is_crypto_pair() {

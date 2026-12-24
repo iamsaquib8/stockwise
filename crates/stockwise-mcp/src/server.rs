@@ -321,7 +321,7 @@ pub fn all_tools() -> Vec<Tool> {
     vec![
         Tool::new(
             "get_quote",
-            "Only reads: fetches the last price and any bid/ask spread. Say the price with its `currency` (GBp is pence, not pounds) and, when `market_open` is not true, with its `price_time`. Market data only, not financial advice.",
+            "Only reads: fetches the last price and any bid/ask spread. Say the price with its `currency` (a London share quoted in pence is already in pounds) and, when `market_open` is not true, with its `price_time`. Market data only, not financial advice.",
             schema_obj(
                 json!({
                     "symbol": { "type": "string", "description": "Instrument identifier (e.g. AAPL, BTCUSDT, BINANCE:BTCUSDT, RELIANCE.NS)." }
@@ -463,7 +463,7 @@ pub fn all_tools() -> Vec<Tool> {
                     "side": { "type": "string", "enum": ["buy", "sell"], "description": "Order side." },
                     "symbol": { "type": "string", "description": "Instrument identifier." },
                     "qty": { "type": "string", "description": "Exact positive decimal order quantity." },
-                    "limit": { "type": "string", "description": "Optional exact positive decimal limit price." },
+                    "limit": { "type": "string", "description": "Optional exact positive decimal limit price, in the currency of the quote (pounds, not pence)." },
                     "intraday": { "type": "boolean", "description": "Use intraday instead of delivery charges. Indian symbols only, and only for orders that fill at once. Default: false." }
                 }),
                 &["side", "symbol", "qty"],
@@ -478,7 +478,7 @@ pub fn all_tools() -> Vec<Tool> {
                     "side": { "type": "string", "enum": ["buy", "sell"], "description": "Order side." },
                     "symbol": { "type": "string", "description": "Instrument identifier." },
                     "qty": { "type": "string", "description": "Exact positive decimal order quantity." },
-                    "limit": { "type": "string", "description": "Optional exact positive decimal limit price (resting order if not marketable)." },
+                    "limit": { "type": "string", "description": "Optional exact positive decimal limit price, in the currency of the quote (pounds, not pence); a resting order if not marketable." },
                     "client_order_id": { "type": "string", "description": "Optional unique client order identifier." },
                     "intraday": { "type": "boolean", "description": "Use intraday instead of delivery charges. Indian symbols only, and only for orders that fill at once. Default: false." }
                 }),
@@ -671,6 +671,7 @@ async fn tool_get_bars(ctx: &McpContext, args: &Map<String, Value>) -> Result<Va
             "symbol": instrument.to_string(),
             "resolution": resolution,
             "source": source,
+            "currency": bars.first().and_then(|b| Some(b.instrument.quote_currency().ok()?.code().to_string())),
             "count": bars.len(),
             "first_day": bars.first().map(|b| history::day_of(b.open_ts_ns)),
             "last_day": bars.last().map(|b| history::day_of(b.open_ts_ns)),
@@ -826,9 +827,10 @@ async fn tool_vault_pull(ctx: &McpContext, args: &Map<String, Value>) -> Result<
     let vault = Vault::open(&ctx.vault_dir).map_err(|e| format!("failed to open vault: {e}"))?;
     let now = stockwise_venues::http::now_ts_ns();
     let end = to.unwrap_or(now);
-    let start =
-        history::start_of(&vault, &instrument, kind, from, end).map_err(|e| e.to_string())?;
     let notes = Notes::default();
+    let start = history::start_of(router, &vault, &instrument, kind, from, end, &notes)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
     let synced = history::sync(
         router,
         &vault,
@@ -1110,6 +1112,11 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
         ));
     }
 
+    // The bars say what the price feed quotes a listing in when its symbol does not.
+    let instrument = match bars[0].instrument.unit() {
+        Some(unit) => instrument.with_unit(unit),
+        None => instrument,
+    };
     let cost_model = CostModel::for_instrument(&instrument);
     let mut dividends = DividendSet::new(count_dividends && !is_crypto(&cost_model));
     if dividends.counted {

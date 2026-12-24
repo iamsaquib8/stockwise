@@ -286,7 +286,8 @@ impl TomlStrategySpec {
         }
         let currencies: BTreeSet<Currency> = weights
             .keys()
-            .map(|i| i.infer_currency(Currency::USD))
+            // One that is not known yet is compared by the command, once the price feed has named it.
+            .filter_map(|i| i.quote_currency().ok())
             .collect();
         if currencies.len() > 1 {
             return invalid("all symbols of a basket must trade in the same currency".into());

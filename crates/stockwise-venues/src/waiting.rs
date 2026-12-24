@@ -73,6 +73,17 @@ pub struct Missed {
     quotes: Quotes,
 }
 
+impl Missed {
+    /// Shares that the feed quotes in another unit than they were booked in, for the user. Their
+    /// orders go on waiting and their holdings count as unpriced.
+    pub fn currency_conflicts(&self, paper: &PaperBackplane) -> Result<Vec<String>, EngineError> {
+        let quoted = self.quotes.prices.keys();
+        quoted
+            .filter_map(|id| paper.currency_conflict(id).transpose())
+            .collect()
+    }
+}
+
 /// Current prices of the holdings in `currency` that `quotes` lacks, which an order that adds risk
 /// is judged by.
 pub async fn fetch_marks(
@@ -283,6 +294,7 @@ pub async fn catch_up(
 ) -> Result<Vec<ExecutionEvent>, EngineError> {
     let (orders, positions) = (paper.open_orders()?, paper.positions()?);
     let missed = missed_prices(feed, &orders, &positions, now_ns, notes).await;
+    notes.extend(missed.currency_conflicts(paper)?);
     let limits = limits(notes);
     show_missed(paper, missed, limits, now_ns)
 }

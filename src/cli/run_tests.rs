@@ -89,7 +89,7 @@ impl MarketFeed for Venue {
             (bar.open, bar.open_ts_ns)
         };
         Ok(Tick {
-            instrument: id.clone(),
+            instrument: bar.instrument.clone(),
             ts_ns,
             last,
             size: Qty::new(dec!(1)),
@@ -412,6 +412,79 @@ async fn daily_bars_trade_as_in_the_backtest() {
                 .any(|s| s.contains("BUY 3 at market, waits for the next price"))
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_share_quoted_in_pence_trades_in_pounds_through_a_change_of_clocks() {
+    // London, 08:00 to 16:30, with summer time from Sunday 29 March 2026.
+    let opens = (0..)
+        .map(|d| at("2026-03-16T00:00:00Z") + d * DAY_NS)
+        .filter(|day| (*day / DAY_NS + 3) % 7 < 5)
+        .map(|day| {
+            let summer = day > at("2026-03-29T00:00:00Z");
+            day + if summer { 7 } else { 8 } * HOUR_NS
+        })
+        .take(30);
+    let mut bars = walk("VOD.L", 7, opens, 17 * HOUR_NS / 2);
+    let pence = stockwise_types::QuoteUnit::from_feed("GBp").unwrap();
+    for bar in &mut bars {
+        bar.instrument = inst("LON:VOD").with_unit(pence);
+        for price in [&mut bar.open, &mut bar.high, &mut bar.low, &mut bar.close] {
+            *price = px(pence.to_main(price.as_decimal()).unwrap());
+        }
+    }
+    let want = backtest(sma(), &bars);
+    assert!(want.len() > 3, "{want:?}");
+    let db = Db::new("london");
+    let said = Session1::daily(&bars)
+        .run(&db, sma(), after(&bars, 4), after(&bars, 29))
+        .await;
+    assert_eq!(trades(&db.fills(), &bars), want, "{said:#?}");
+    assert!(want.iter().all(|t| t.4.currency == Currency::GBP));
+    assert!(!said.iter().any(|s| s.contains("no closing price")));
+    assert_eq!(db.open().saved_unit(&inst("VOD.L")).unwrap(), Some(pence));
+}
+
+#[test]
+fn saved_prices_in_another_currency_do_not_warm_a_strategy_up() {
+    let named = |code| {
+        let unit = stockwise_types::QuoteUnit::from_feed(code).unwrap();
+        inst("CSPX.L").with_unit(unit)
+    };
+    let mut bars = us_days(3);
+    for bar in &mut bars {
+        bar.instrument = named("USD");
+    }
+    assert!(ensure_same_currency(&named("USD"), &bars).is_ok());
+    let why = ensure_same_currency(&named("GBP"), &bars).unwrap_err();
+    assert!(why.to_string().contains("saved prices"), "{why}");
+    assert!(ensure_same_currency(&inst(AAPL), &us_days(3)).is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_feed_that_changes_its_currency_stops_the_share_and_says_so_once() {
+    let mut bars = us_days(20);
+    let unit = |code| stockwise_types::QuoteUnit::from_feed(code).unwrap();
+    for (n, bar) in bars.iter_mut().enumerate() {
+        let code = if n < 14 { "USD" } else { "EUR" };
+        bar.instrument = inst("CSPX.L").with_unit(unit(code));
+    }
+    let db = Db::new("changed");
+    let said = Session1::daily(&bars)
+        .run(&db, sma(), after(&bars, 4), after(&bars, 19))
+        .await;
+    let told = said
+        .iter()
+        .filter(|s| s.starts_with("note warning") && s.contains("now quotes it in EUR"));
+    assert_eq!(told.count(), 1, "{said:#?}");
+    assert!(said.iter().any(|s| s.contains("SELL 3 at market, refused")));
+    let fills = db.fills();
+    assert_eq!(fills.len(), 1);
+    assert!(
+        fills
+            .iter()
+            .all(|f| f.fee.currency == Currency::USD && f.ts_ns < bars[14].open_ts_ns)
+    );
 }
 
 #[tokio::test(start_paused = true)]

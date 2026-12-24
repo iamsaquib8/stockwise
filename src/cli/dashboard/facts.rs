@@ -15,7 +15,7 @@ use stockwise_engine::insights::{
     self, Changes, Day, HoldingFact, IndexMove, Insight, PriceFact, Rate, RateGap, TestFact,
     Trouble, Unpriced, Verdict, movement,
 };
-use stockwise_types::{Currency, FxRates, InstrumentId, Lot, Position, fmt_age};
+use stockwise_types::{Currency, FxRates, InstrumentId, Lot, Position, Price, fmt_age};
 
 const NS_PER_SEC: i64 = 1_000_000_000;
 /// A market whose index moved more recently than this is shown as moving. Free quotes can be
@@ -98,7 +98,7 @@ pub(super) fn wanted(cfg: &WorkspaceConfig, paper: Vec<InstrumentId>) -> Vec<Ins
         .into_iter()
         .map(|p| p.instrument)
         .collect();
-    let held = ids.iter().filter_map(|id| id.quote_currency().ok());
+    let held = ids.iter().flat_map(InstrumentId::possible_currencies);
     let rates = FxRates::needed(held, cfg.currency);
     ids.extend(rates);
     ids.extend(
@@ -171,7 +171,12 @@ pub(super) fn view(from: &Sources<'_>) -> View {
                 symbol: short(&held.id),
                 currency: held.currency,
                 qty: held.qty,
-                cost: average_cost(position),
+                // A cost typed in pence would read as a loss of 99%.
+                cost: average_cost(position).filter(|_| {
+                    let id = row(&position.instrument).and_then(Row::instrument);
+                    let last = held.last.and_then(|p| Price::try_new(p).ok());
+                    !id.is_some_and(|id| portfolio::cost_looks_small(position, &id, last))
+                }),
                 coin: position.instrument.is_crypto_pair(),
                 price,
                 index: index_of(&position.instrument, &moves),

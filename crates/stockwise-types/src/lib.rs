@@ -10,6 +10,7 @@ pub mod money;
 pub mod order;
 pub mod position;
 pub mod private_fs;
+pub mod quote_unit;
 pub mod risk;
 
 pub use dividend::*;
@@ -21,6 +22,7 @@ pub use market::*;
 pub use money::*;
 pub use order::*;
 pub use position::*;
+pub use quote_unit::*;
 pub use risk::*;
 
 /// Crate identifier used during workspace initialization checks.

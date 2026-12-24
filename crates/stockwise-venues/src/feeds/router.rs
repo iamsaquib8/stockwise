@@ -137,7 +137,7 @@ impl KeylessRouter {
         }
     }
 
-    /// Currency and trading hours of a share, fund or index, from Yahoo.
+    /// Trading hours of a share, fund or index, from Yahoo.
     pub async fn fetch_listing(&self, instrument: &InstrumentId) -> Result<Listing, VenueError> {
         ensure_supported(instrument)?;
         listing::fetch(self.yahoo.base_url(), instrument).await

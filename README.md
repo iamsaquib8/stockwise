@@ -82,7 +82,6 @@ stockwise watch AAPL --stream --alert "AAPL > 350"
 - It does not place real orders.
 - The broker connectors are unverified.
 - Backtests do not sell short.
-- Paper orders cannot be placed for London, Paris, Amsterdam, Stockholm, Swiss or Singapore listings.
 - The free price feeds can be late, wrong or unavailable.
 - The full list is under [current limits](docs/backtesting.md#current-limits). Plans are in the [roadmap](ROADMAP.md).
 
