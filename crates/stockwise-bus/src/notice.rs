@@ -4,6 +4,7 @@
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 /// What happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -59,6 +60,8 @@ pub struct Notice {
     pub message: String,
     /// The same in parts. Never an account number or a balance.
     pub fields: Vec<(&'static str, Value)>,
+    /// When it happened, which may be well before it is delivered.
+    pub at: SystemTime,
 }
 
 impl Notice {
@@ -69,6 +72,7 @@ impl Notice {
             subject: subject.into(),
             message: message.into(),
             fields: Vec::new(),
+            at: SystemTime::now(),
         }
     }
 

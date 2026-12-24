@@ -129,7 +129,7 @@ stockwise alert forget slack
 
 | Target | What to save |
 |---|---|
-| `webhook` | Any URL. It gets JSON with `event`, `subject`, `message`, `time` and `id` |
+| `webhook` | Any URL. It gets JSON with `event`, `subject`, `message`, `time` (when it happened) and `id` |
 | `slack` | An incoming webhook: `https://hooks.slack.com/services/…` |
 | `discord` | A channel webhook: `https://discord.com/api/webhooks/…` |
 | `telegram` | `https://api.telegram.org/bot<token>/sendMessage?chat_id=<chat>` |
@@ -153,6 +153,10 @@ counts like `./stockwise.toml`, unless it is that `config.toml`.
   count as one thing, whatever the symbol), the daily loss once a day, and no more than 30
   messages go out in a minute. The next message says how many were left out. A daily loss, the kill
   switch, a blocked order and a lost or returned feed are never left out for that limit.
+- A chat message sent more than a minute late says when it happened.
+- A target that falls behind, as after hours of being down, keeps the newest 64 other messages
+  waiting, and the next one says how many older ones were left out. A daily loss, the kill switch,
+  blocked orders and lost or returned feeds are all kept while the command runs.
 - A target that could not be reached, or says to wait, is tried once more. After other server errors
   only `webhook` and `pagerduty` are, because they can tell a repeated message by its id.
 

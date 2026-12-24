@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use stockwise_bus::{Kind, Notice, notice};
 use stockwise_venues::{SecretBackend, is_real};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
 
 /// Something that repeats is told at most this often.
@@ -297,11 +297,14 @@ impl Drop for Notifier {
 
 type Delivery = (Notice, String);
 
-/// The two queues of one target. Neither is bounded: what was handed over is not dropped. The
-/// urgent one is emptied first.
+/// Routine messages kept for a target that is behind. A power of two, as the channel rounds up.
+pub(super) const KEPT: usize = 64;
+
+/// The two queues of one target. The urgent one is emptied first and drops nothing; the routine
+/// one keeps the newest [`KEPT`].
 struct Lanes {
     urgent: mpsc::UnboundedSender<Delivery>,
-    routine: mpsc::UnboundedSender<Delivery>,
+    routine: broadcast::Sender<Delivery>,
 }
 
 /// One worker per target, so messages to it keep their order and a slow one delays only itself.
@@ -325,26 +328,26 @@ impl Targets {
             let workers = &mut self.workers;
             let lanes = self.lanes.entry(target).or_insert_with(|| {
                 let (urgent, first) = mpsc::unbounded_channel();
-                let (routine, then) = mpsc::unbounded_channel();
+                let (routine, then) = broadcast::channel(KEPT);
                 workers.spawn(worker(target, Arc::clone(resolve), first, then));
                 Lanes { urgent, routine }
             });
-            let lane = if urgent(message.kind) {
-                &lanes.urgent
-            } else {
-                &lanes.routine
-            };
+            let delivery = (message.clone(), id.clone());
             // Fails only for a target without an address, which its worker has said.
-            let _ = lane.send((message.clone(), id.clone()));
+            if urgent(message.kind) {
+                let _ = lanes.urgent.send(delivery);
+            } else {
+                let _ = lanes.routine.send(delivery);
+            }
         }
     }
 }
 
-async fn worker(
+pub(super) async fn worker(
     target: Target,
     resolve: Resolve,
     mut urgent: mpsc::UnboundedReceiver<Delivery>,
-    mut routine: mpsc::UnboundedReceiver<Delivery>,
+    mut routine: broadcast::Receiver<Delivery>,
 ) {
     // A keyring may block while it asks the user.
     let address = match tokio::task::spawn_blocking(move || resolve(target)).await {
@@ -353,20 +356,39 @@ async fn worker(
         Err(_) => return,
     };
     let mut warned = false;
+    // Routine messages left out that no delivered message has told of yet.
+    let mut left_out = 0;
+    let mut open = true;
     loop {
-        let (message, id) = tokio::select! {
+        let (mut message, id) = tokio::select! {
             biased;
             Some(next) = urgent.recv() => next,
-            Some(next) = routine.recv() => next,
+            next = routine.recv(), if open => match next {
+                Ok(next) => next,
+                Err(broadcast::error::RecvError::Lagged(older)) => {
+                    left_out += older;
+                    continue;
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    open = false;
+                    continue;
+                }
+            },
             else => break,
         };
-        if let Err(why) = deliver::deliver(&address, &message, &id).await
-            && !std::mem::replace(&mut warned, true)
-        {
-            notice::warn(format!(
-                "warning: alert {} delivery failed: {why} (said once)",
+        if left_out > 0 {
+            message.message.push_str(&format!(
+                " ({left_out} older alerts left out: {} was behind)",
                 target.name()
             ));
+        }
+        match deliver::deliver(&address, &message, &id).await {
+            Ok(()) => left_out = 0,
+            Err(why) if !std::mem::replace(&mut warned, true) => notice::warn(format!(
+                "warning: alert {} delivery failed: {why} (said once)",
+                target.name()
+            )),
+            Err(_) => {}
         }
     }
 }

@@ -546,6 +546,49 @@ fn a_switch_that_stops_every_symbol_is_said_once() {
     assert!(told("MSFT", "order notional"));
 }
 
+#[tokio::test]
+async fn a_target_that_is_behind_gets_every_urgent_message_and_the_newest_others() {
+    let ok = || reply("200 OK", "");
+    // The second message is turned down, so the count has to wait for one that arrives.
+    let (url, mut seen) = servers(vec![ok(), reply("400 No", ""), ok()]).await;
+    let resolve: notify::Resolve = Arc::new(move |target| deliver::address(target, &url));
+    let (urgent, first) = tokio::sync::mpsc::unbounded_channel();
+    let (routine, then) = tokio::sync::broadcast::channel(notify::KEPT);
+    for n in 0..notify::KEPT + 5 {
+        let filled = Notice::new(Kind::OrderFilled, "AAPL", format!("filled {n};"));
+        routine.send((filled, format!("{n}"))).unwrap();
+    }
+    let kill = Notice::new(Kind::KillSwitch, "settings", "kill switch on");
+    urgent.send((kill, "kill".into())).unwrap();
+    drop((urgent, routine));
+    notify::worker(Target::Webhook, resolve, first, then).await;
+    let got: Vec<String> = std::iter::from_fn(|| seen.try_recv().ok()).collect();
+    assert_eq!(got.len(), notify::KEPT + 1);
+    assert!(got[0].contains("kill switch on"));
+    for (request, n) in [(&got[1], 5), (&got[2], 6)] {
+        let said = format!("filled {n}; (5 older alerts left out: webhook was behind)");
+        assert!(request.contains(&said), "{request}");
+    }
+    assert!(!got[3].contains("left out"), "{}", got[3]);
+}
+
+#[test]
+fn a_late_message_says_when_it_happened() {
+    let mut notice = Notice::new(Kind::OrderFilled, "AAPL", "filled");
+    let slack = deliver::address(Target::Slack, "https://example.com/x").unwrap();
+    let webhook = deliver::address(Target::Webhook, "https://example.com/x").unwrap();
+    assert_eq!(deliver::body(&slack, &notice, "1")["text"], "filled");
+    notice.at = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let said = "filled (happened 2023-11-14 22:13 UTC)";
+    assert_eq!(deliver::body(&slack, &notice, "1")["text"], said);
+    let body = deliver::body(&webhook, &notice, "1");
+    assert_eq!(body["time"], "2023-11-14T22:13:20Z");
+    assert_eq!(
+        (&body["message"], &body["text"]),
+        (&"filled".into(), &said.into())
+    );
+}
+
 #[test]
 fn a_target_that_never_answers_does_not_hold_up_the_sender() {
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -664,6 +707,13 @@ fn an_indicator_fires_on_a_finished_bar() {
 
 /// Answer each connection with `response`; hand back what was asked.
 async fn server(response: String) -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    servers(vec![response]).await
+}
+
+/// Answer the connections with `responses` in turn, then with the last of them.
+async fn servers(
+    mut responses: Vec<String>,
+) -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/sekrit", listener.local_addr().unwrap());
     let (send, seen) = tokio::sync::mpsc::unbounded_channel();
@@ -678,7 +728,10 @@ async fn server(response: String) -> (String, tokio::sync::mpsc::UnboundedReceiv
                 }
             }
             let _ = send.send(String::from_utf8_lossy(&request).into_owned());
-            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.write_all(responses[0].as_bytes()).await;
+            if responses.len() > 1 {
+                responses.remove(0);
+            }
         }
     });
     (url, seen)

@@ -1,7 +1,7 @@
 //! Where a message goes and what it looks like there. Nothing here goes through a shell, and an
 //! address is a secret: it is never printed, and neither is an error that may quote it.
 
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use std::process::Stdio;
 use std::time::Duration;
@@ -190,6 +190,18 @@ pub(super) fn blocked(notice: &Notice) -> String {
     }
 }
 
+/// A chat message sent this long after what it tells says when that was.
+const LATE: Duration = Duration::from_secs(60);
+
+/// The words to add to a late message.
+fn late(notice: &Notice) -> String {
+    if notice.at.elapsed().unwrap_or_default() < LATE {
+        return String::new();
+    }
+    let at = DateTime::<Utc>::from(notice.at);
+    format!(" (happened {} UTC)", at.format("%Y-%m-%d %H:%M"))
+}
+
 /// The parts of `notice` as an object.
 fn details(notice: &Notice) -> serde_json::Map<String, Value> {
     let mut out = serde_json::Map::new();
@@ -207,29 +219,31 @@ fn details(notice: &Notice) -> serde_json::Map<String, Value> {
 /// What is posted to `address`. `id` is the same when a delivery is tried again.
 pub(crate) fn body(address: &Address, notice: &Notice, id: &str) -> Value {
     let message = notice.message.as_str();
+    let late = late(notice);
+    let at = DateTime::<Utc>::from(notice.at).to_rfc3339_opts(SecondsFormat::Secs, true);
     let nobody = json!({ "parse": [] });
     match address {
         Address::Desktop => Value::Null,
         Address::Webhook(_) => {
             let mut body = details(notice);
-            body.entry("time")
-                .or_insert_with(|| Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true).into());
+            // A price alert already has the time of its price.
+            body.entry("time").or_insert_with(|| at.into());
             body.insert("event".into(), notice.kind.name().into());
             body.insert("id".into(), id.into());
             body.insert("message".into(), clean(message).into());
             // Slack reads `text` and Discord `content`, for those who point this at them.
-            body.insert("text".into(), slack_text(message).into());
-            body.insert("content".into(), discord_text(message).into());
+            body.insert("text".into(), (slack_text(message) + &late).into());
+            body.insert("content".into(), (discord_text(message) + &late).into());
             body.insert("allowed_mentions".into(), nobody);
             body.into()
         }
-        Address::Slack(_) => json!({ "text": slack_text(message) }),
+        Address::Slack(_) => json!({ "text": slack_text(message) + &late }),
         Address::Discord(_) => {
-            json!({ "content": discord_text(message), "allowed_mentions": nobody })
+            json!({ "content": discord_text(message) + &late, "allowed_mentions": nobody })
         }
         // No `parse_mode`: the text is shown as it is.
         Address::Telegram { chat, .. } => {
-            json!({ "chat_id": chat.expose(), "text": clean(message) })
+            json!({ "chat_id": chat.expose(), "text": clean(message) + &late })
         }
         Address::PagerDuty { key, .. } => {
             let (action, dedup) = match notice.kind {
@@ -265,6 +279,7 @@ pub(crate) fn body(address: &Address, notice: &Notice, id: &str) -> Value {
                 "dedup_key": dedup,
                 "payload": {
                     "summary": clean(message),
+                    "timestamp": at,
                     "source": "stockwise",
                     "severity": severity,
                     "custom_details": details(notice),
@@ -355,7 +370,7 @@ pub(super) async fn post(url: &str, body: &Value, tells_repeats: bool) -> Result
 
 pub(crate) async fn deliver(address: &Address, notice: &Notice, id: &str) -> Result<(), String> {
     let url = match address {
-        Address::Desktop => return notify_desktop(clean(&notice.message)).await,
+        Address::Desktop => return notify_desktop(clean(&notice.message) + &late(notice)).await,
         Address::Webhook(url) | Address::Slack(url) | Address::Discord(url) => url,
         Address::Telegram { url, .. } | Address::PagerDuty { url, .. } => url,
     };
