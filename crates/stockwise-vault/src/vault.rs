@@ -575,7 +575,7 @@ impl Vault {
             .collect())
     }
 
-    fn verify_one(&self, meta: &SegmentMeta) -> Result<(), VaultError> {
+    pub(crate) fn verify_one(&self, meta: &SegmentMeta) -> Result<(), VaultError> {
         let path = self.resolve_segment_path(&meta.rel_path)?;
         let (header, byte_len) = verify_segment_file(&path)?;
         if header.kind != meta.kind {

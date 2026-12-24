@@ -856,10 +856,13 @@ fn cut_coverage(
 ) -> rusqlite::Result<()> {
     let mut left = Vec::new();
     for (from, to) in query_coverage(conn, instrument, kind)? {
-        left.push((from, to.min(cut_from.saturating_sub(1))));
-        left.push((from.max(cut_to.saturating_add(1)), to));
+        if from < cut_from {
+            left.push((from, to.min(cut_from - 1)));
+        }
+        if to > cut_to {
+            left.push((from.max(cut_to + 1), to));
+        }
     }
-    left.retain(|(from, to)| from <= to);
     store_coverage(conn, instrument, kind, &left)
 }
 

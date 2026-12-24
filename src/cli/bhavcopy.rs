@@ -536,11 +536,7 @@ fn gaps(
     to: NaiveDate,
 ) -> Result<Vec<(NaiveDate, NaiveDate)>> {
     let mut covered = Vec::new();
-    // A whole-market load files BSE shares by ticker, so it says nothing about a number.
-    let by_ticker = wanted.is_none_or(|w| {
-        w.file != DayFile::NseIndices && !w.keys[0].bytes().all(|b| b.is_ascii_digit())
-    });
-    if by_ticker {
+    if wanted.is_none_or(|w| in_market_load(source, &w.raw)) {
         covered.extend(vault.coverage(&source.whole_market()?, KIND)?);
     }
     if let Some(wanted) = wanted {
@@ -636,26 +632,74 @@ pub fn missing_for(
     }))
 }
 
-/// Move damaged files of the stored bars out of the way and count their months as not loaded, so
-/// that [`sync`] builds them again from the daily files. Without `wanted`, those of every share.
-fn set_aside(vault: &Vault, source: Source, wanted: Option<&Wanted>) -> Result<()> {
+/// Whether a load of the whole market has the series saved as `raw`: it reads no indices, and it
+/// files BSE shares by ticker, so it says nothing about a number.
+fn in_market_load(source: Source, raw: &InstrumentId) -> bool {
+    let suffix = source.shares().1;
+    let name = raw.symbol().strip_suffix(suffix).unwrap_or(raw.symbol());
+    !name.starts_with('^') && !name.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Move damaged files of the stored bars in `[from, to]` out of the way and count their months as not
+/// loaded, so that [`sync`] builds them again. Without `wanted`, those of every share. The daily files
+/// they are built from come first: without them nothing is moved. Returns the days to load, which
+/// include the damaged months whole.
+async fn repair(
+    client: &BhavcopyClient,
+    vault: &Vault,
+    source: Source,
+    wanted: Option<&Wanted>,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<(NaiveDate, NaiveDate)> {
     let ids: BTreeSet<InstrumentId> = match wanted {
         Some(wanted) => [wanted.raw.clone()].into(),
         None => {
-            let segments = vault.list_segments(None)?.into_iter();
-            let ids = segments.map(|s| s.instrument);
-            ids.filter(|id| id.venue() == source.raw_venue()).collect()
+            let ids = vault.list_segments(None)?.into_iter().map(|s| s.instrument);
+            ids.filter(|id| id.venue() == source.raw_venue() && in_market_load(source, id))
+                .collect()
         }
     };
+    let asked = (day_ns(from), day_ns(to) + DAY_NS - 1);
+    let mut found = Vec::new();
     for id in &ids {
-        for aside in vault.set_aside_damaged(id, KIND, (i64::MIN, i64::MAX))? {
-            let (from, to) = aside.damaged.range;
-            // A load of the whole market says that this share has the month as well.
-            vault.cut_coverage(&source.whole_market()?, KIND, from, to)?;
+        for damaged in vault.damaged(id, KIND)? {
+            if damaged.touches(asked) {
+                found.push((id, damaged));
+            }
+        }
+    }
+    let file = wanted.map_or(source.shares().0, |w| w.file);
+    let store = Store::new(vault);
+    let mut range = (from, to);
+    for (id, damaged) in &found {
+        let (first, last) = (date_of(damaged.span.0), date_of(damaged.span.1));
+        for day in first.iter_days().take_while(|d| *d <= last) {
+            if !is_weekend(day) && matches!(store.read(file, day)?, Stored::Unknown) {
+                let body = client.fetch(file, day).await.with_context(|| {
+                    format!(
+                        "the saved file of {id} for {} is damaged or gone, and the daily file of {day} to build it again could not be downloaded",
+                        damaged.period
+                    )
+                })?;
+                if let Some(body) = body {
+                    store.write(&store.path(file, day), &body)?;
+                }
+            }
+        }
+        range = (range.0.min(first), range.1.max(last));
+    }
+    for (id, damaged) in &found {
+        // First, so that an interrupted repair does not leave a month that only seems to be loaded.
+        if in_market_load(source, id) {
+            let (first, last) = damaged.range;
+            vault.cut_coverage(&source.whole_market()?, KIND, first, last)?;
+        }
+        for aside in vault.set_aside_damaged(id, KIND, damaged.range)? {
             eprintln!("warning: {}", set_aside_text(id, KIND, &aside));
         }
     }
-    Ok(())
+    Ok(range)
 }
 
 /// Download and store what is missing of `[from, to]`. What was finished before an error
@@ -979,7 +1023,6 @@ pub async fn load_bars(
             pull(end - Days::new(365))
         );
     };
-    set_aside(vault, source, Some(&wanted))?;
     let days: i64 = gaps(vault, source, Some(&wanted), start, end)?
         .iter()
         .map(|(a, b)| (*b - *a).num_days() + 1)
@@ -992,7 +1035,8 @@ pub async fn load_bars(
         );
     }
     let client = BhavcopyClient::new()?;
-    let synced = sync(&client, vault, source, Some(&wanted), start, end).await;
+    let (first, last) = repair(&client, vault, source, Some(&wanted), start, end).await?;
+    let synced = sync(&client, vault, source, Some(&wanted), first, last).await;
     let range = (day_ns(start), day_ns(end) + DAY_NS - 1);
     let lead_ns = if from.is_some() { lead_ns } else { 0 };
     let earliest = range.0.saturating_sub(lead_ns);
@@ -1086,7 +1130,7 @@ async fn pull_with(
             .first()
             .map_or(to - Days::new(365), |r| date_of(r.0)),
     };
-    set_aside(vault, source, wanted.as_ref())?;
+    let (from, to) = repair(client, vault, source, wanted.as_ref(), from, to).await?;
     let days: i64 = gaps(vault, source, wanted.as_ref(), from, to)?
         .iter()
         .map(|(a, b)| (*b - *a).num_days() + 1)

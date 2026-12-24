@@ -908,3 +908,54 @@ async fn a_damaged_month_of_exchange_prices_is_built_again_from_the_saved_files(
         assert_eq!(load(&vault.1, "2024-07-08", "2024-08-09").await, before);
     }
 }
+
+#[tokio::test]
+async fn a_damaged_month_stays_until_its_daily_files_are_there() {
+    let vault = TempVault::new("damaged-offline");
+    let (client, _) = serve(Exchange::default()).await;
+    let raw = Wanted::new(Source::Nse, &acme()).unwrap().raw;
+    let index: InstrumentId = "NSE-RAW:^NSEI".parse().unwrap();
+    let (from, to) = (day("2024-07-08"), day("2024-09-06"));
+    sync(&client, &vault.1, Source::Nse, None, from, to)
+        .await
+        .unwrap();
+    // An index is in another file, which a load of all shares does not read.
+    let mut level = vault.1.read_bars(&raw, KIND, 0, i64::MAX).unwrap()[0].clone();
+    level.instrument = index.clone();
+    vault.1.write_bars(&index, KIND, &[level]).unwrap();
+    let path = |id: &InstrumentId, n: usize| {
+        vault
+            .0
+            .join(&vault.1.list_segments(Some(id)).unwrap()[n].rel_path)
+    };
+    let (july, august, index) = (path(&raw, 0), path(&raw, 1), path(&index, 0));
+    for file in [&july, &august, &index] {
+        std::fs::write(file, b"half a file").unwrap();
+    }
+    std::fs::remove_file(Store::new(&vault.1).path(DayFile::NseShares, day("2024-08-14"))).unwrap();
+
+    let pull = async |client: &BhavcopyClient, symbol, from| {
+        let to = Some("2024-09-06");
+        let format = OutputFormat::Csv;
+        pull_with(client, &vault.1, Source::Nse, symbol, from, to, format).await
+    };
+    let (offline, _) = serve(Exchange {
+        fail_after: Some((0, "503 Service Unavailable")),
+        ..Exchange::default()
+    })
+    .await;
+    let share = Some("ACME.NS");
+    assert!(pull(&offline, share, Some("2024-08-01")).await.is_err());
+    assert!(august.exists() && july.exists());
+
+    // Only the month that was asked for, and all of it.
+    pull(&client, share, Some("2024-08-20")).await.unwrap();
+    assert_eq!(std::fs::read(&july).unwrap(), b"half a file");
+    let first = day_ns(day("2024-08-01"));
+    let bars = vault.1.read_bars(&raw, KIND, first, i64::MAX).unwrap();
+    assert_eq!(date_of(bars[0].open_ts_ns), day("2024-08-01"));
+
+    pull(&client, None, Some("2024-07-08")).await.unwrap();
+    assert_eq!(std::fs::read(&index).unwrap(), b"half a file");
+    assert_eq!(load(&vault.1, "2024-07-08", "2024-09-06").await.len(), 45);
+}

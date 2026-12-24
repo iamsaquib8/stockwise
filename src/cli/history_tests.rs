@@ -805,11 +805,87 @@ async fn a_split_does_not_delete_a_damaged_file() {
     venue.lock().unwrap().split = 4;
     // Only the last days are asked for, and they show the split.
     assert!(run(&router, &v.1, &ko, 3).await.unwrap().redownloaded);
-    let bars = v.1.read_bars(&ko, kind, i64::MIN, i64::MAX).unwrap();
-    assert!(bars.len() >= 200, "{}", bars.len());
+    let bars = assert_days(&v.1, &ko, 200);
     let highest = bars.iter().map(|b| b.close.as_decimal()).max().unwrap();
     assert_eq!(highest, dec!(1750));
     assert_eq!(set_aside(&v), [b"half a file"]);
+}
+
+/// Two damaged months are one hole of two pages, and the second page fails.
+#[tokio::test]
+async fn a_repair_that_stops_half_way_changes_nothing() {
+    let (venue, router) = stub().await;
+    let v = TempVault::new("damaged-half");
+    let ko: InstrumentId = "KO".parse().unwrap();
+    let kind = SegmentKind::Bars1d;
+    run(&router, &v.1, &ko, 700).await.unwrap();
+    // A year of damaged months needs more than one request.
+    let files: Vec<_> = (100..500)
+        .step_by(28)
+        .map(|ago| month_file(&v, &ko, kind, ago))
+        .collect();
+    for file in &files {
+        std::fs::write(file, b"half a file").unwrap();
+    }
+    venue.lock().unwrap().requests.clear();
+    venue.lock().unwrap().serve = Some(1);
+    for _ in 0..2 {
+        let err = load_bars(&router, &v.1, &ko, kind, None, None).await;
+        assert!(format!("{:#}", err.unwrap_err()).contains("damaged"));
+        for file in &files {
+            assert_eq!(std::fs::read(file).unwrap(), b"half a file");
+        }
+    }
+    venue.lock().unwrap().serve = None;
+    load_bars(&router, &v.1, &ko, kind, None, None)
+        .await
+        .unwrap();
+    assert_days(&v.1, &ko, 700);
+}
+
+#[tokio::test]
+async fn a_narrow_request_brings_back_the_whole_damaged_month() {
+    let (_venue, router) = stub().await;
+    let kind = SegmentKind::Bars1d;
+    let ko: InstrumentId = "KO".parse().unwrap();
+    // Within the month, and just after it, where a download reaches back a week.
+    for days_after in [-3, 2] {
+        let v = TempVault::new(&format!("damaged-narrow-{days_after}"));
+        run(&router, &v.1, &ko, 200).await.unwrap();
+        let segments = v.1.list_segments(Some(&ko)).unwrap();
+        let month = &segments[2];
+        std::fs::write(v.0.join(&month.rel_path), b"half a file").unwrap();
+        // The newest days are always asked for again, so this makes a hole after the month.
+        let from = month.max_ts_ns + 1 + days_after * DAY_NS;
+        v.1.cut_coverage(&ko, kind, from.max(month.max_ts_ns + 1), from + 9 * DAY_NS)
+            .unwrap();
+        let (bars, _) = load_from(None, &router, &v.1, &ko, kind, Some(from), None, 0)
+            .await
+            .unwrap();
+        assert_eq!(bars[0].open_ts_ns, from);
+        assert_days(&v.1, &ko, 200);
+    }
+}
+
+#[tokio::test]
+async fn a_wrong_scale_in_the_header_is_damage() {
+    let (_venue, router) = stub().await;
+    let v = TempVault::new("damaged-scale");
+    let ko: InstrumentId = "KO".parse().unwrap();
+    let kind = SegmentKind::Bars1d;
+    run(&router, &v.1, &ko, 200).await.unwrap();
+    let whole = assert_days(&v.1, &ko, 200);
+    let file = month_file(&v, &ko, kind, 100);
+    let mut bytes = std::fs::read(&file).unwrap();
+    // The checksum covers only the bars, and every price is now a tenth.
+    bytes[5] += 1;
+    std::fs::write(&file, &bytes).unwrap();
+    let offline = load_bars(&router_to_nowhere(), &v.1, &ko, kind, None, None).await;
+    assert!(offline.is_err());
+    let bars = load_bars(&router, &v.1, &ko, kind, None, None)
+        .await
+        .unwrap();
+    assert_eq!(bars, whole);
 }
 
 /// How many days ago each bar opened.
@@ -867,4 +943,10 @@ async fn days_without_trading_that_were_saved_before_are_not_tested() {
         .unwrap();
     let want: Vec<i64> = (1..=55).rev().filter(|d| ![40, 20].contains(d)).collect();
     assert_eq!(ago(&bars), want);
+    // Also when the test starts on such a day.
+    let from = Some(days_ago(20));
+    let (bars, _) = load_from(None, &router, &v.1, &infy, kind, from, None, 0)
+        .await
+        .unwrap();
+    assert_eq!(ago(&bars), (1..=19).rev().collect::<Vec<_>>());
 }

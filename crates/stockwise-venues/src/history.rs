@@ -111,12 +111,11 @@ fn set_aside(
     Ok(done)
 }
 
-/// Say which months of `aside` within `asked` did not come back whole.
+/// Say which months of `aside` did not come back whole.
 fn report_lost(
     vault: &Vault,
     id: &InstrumentId,
     kind: SegmentKind,
-    asked: (i64, i64),
     aside: &[SetAside],
     report: &dyn Reporter,
 ) -> Result<()> {
@@ -127,9 +126,6 @@ fn report_lost(
         ..
     } in aside.iter().map(|a| &a.damaged)
     {
-        if range.0 < asked.0 || range.1 > asked.1 {
-            continue;
-        }
         let back = vault.read_bars(id, kind, range.0, range.1)?.len();
         // A venue can leave out a day or a minute it listed before.
         if (back as u64).saturating_mul(10) < records.saturating_mul(9) {
@@ -214,13 +210,13 @@ pub async fn start_of(
     if let Some(from) = from {
         return Ok(from);
     }
-    // From the catalog, which still knows of a damaged first month.
-    let saved = vault.list_segments(Some(id))?;
+    let (saved, damaged) = vault.read_undamaged(id, kind)?;
     let covered = vault.coverage(id, kind)?;
     let first = saved
-        .iter()
-        .filter(|s| s.kind == kind)
-        .map(|s| s.min_ts_ns)
+        .first()
+        .map(|b| b.open_ts_ns)
+        .into_iter()
+        .chain(damaged.first().map(|d| d.span.0))
         .chain(covered.first().map(|r| r.0))
         .min();
     let lookback = if kind == SegmentKind::Bars1m {
@@ -506,11 +502,18 @@ fn settled_bars(kind: SegmentKind, from: i64, to: i64, bars: &[Bar]) -> (i64, i6
     settled
 }
 
+/// What the venue answered for one stretch.
+enum Page {
+    Full(History),
+    /// Too old for minute bars; see [`old_dividends`].
+    Dividends(Option<Vec<Dividend>>),
+}
+
 /// Download what the vault lacks of `[from, to]`, saving page by page so that an
 /// interrupted run carries on where it stopped. Dividends come with the bars; a range saved
 /// without them is asked for again, which also shows whether a split has changed its prices.
-/// A month whose file is damaged or gone counts as missing. The file is moved out of the way once
-/// the venue has answered, so nothing changes while it cannot be reached.
+/// A month whose file is damaged or gone counts as missing, and comes back whole, also when only a
+/// part of it is asked for. The file is moved out of the way once everything for it is there.
 pub async fn sync(
     feed: &dyn MarketFeed,
     vault: &Vault,
@@ -524,6 +527,16 @@ pub async fn sync(
     learn_unit(feed, vault, id, report).await?;
     let (saved_bars, damaged) = vault.read_undamaged(id, kind)?;
     let mut aside = Vec::new();
+    // A download reaches back into the bars before it, and so into their month.
+    let pad = overlap_ns(kind);
+    let reach = (from.saturating_sub(pad), to.saturating_add(pad));
+    let whole = Damaged::widen(&damaged, reach);
+    let from = if whole.0 < reach.0 { whole.0 } else { from };
+    let to = if whole.1 > reach.1 {
+        whole.1.min(now_ns())
+    } else {
+        to
+    };
     // The newest saved bar may have been saved while still forming, so it proves nothing.
     let saved: BTreeMap<i64, Decimal> = saved_bars
         .iter()
@@ -541,7 +554,6 @@ pub async fn sync(
     }
     for (gap_from, gap_to) in missing(&covered, from, to) {
         // Reach into saved bars on either side so the prices can be compared.
-        let pad = overlap_ns(kind);
         let mut start = if saved_bars.first().is_some_and(|b| b.open_ts_ns < gap_from) {
             gap_from - pad
         } else {
@@ -552,56 +564,67 @@ pub async fn sync(
         } else {
             gap_to
         };
+        let repairs = damaged.iter().any(|d| d.touches((start, end)));
+        let mut waiting = Vec::new();
         while start <= end {
             let stop = page_end(feed, id, kind, start).min(end);
+            let range = (start, stop);
+            start = stop + 1;
             if kind == SegmentKind::Bars1m && dividends_known && stop < now_ns() - RECENT_MINUTES_NS
             {
-                let page = (start, stop);
-                let paid = old_dividends(feed, id, &saved_bars, page, report).await?;
-                aside.extend(set_aside(vault, id, kind, page, report)?);
-                if let Some(paid) = paid {
-                    vault.replace_dividends(id, kind, page, &paid, page)?;
+                let paid = old_dividends(feed, id, &saved_bars, range, report).await?;
+                waiting.push((range, Page::Dividends(paid)));
+            } else {
+                let mut page = fetch_page(feed, id, kind, range.0, range.1, report).await?;
+                leave_out_idle(id, kind, &saved_bars, &mut page.bars);
+                let same_unit = keeps_unit(vault, id, &page)?;
+                if !same_unit {
+                    // Nothing saved to compare it with, and it is not saved either: wait for the close.
+                    page.unofficial = None;
                 }
-                vault.add_coverage(id, kind, start, stop)?;
-                start = stop + 1;
+                let split = rescaled(&saved, kind, &page.bars);
+                // Not a split: pence taken for pounds, or the other way round.
+                anyhow::ensure!(
+                    same_unit || !(split || far_apart(&saved_bars, &page.bars)),
+                    "the price feed names another unit for {id} than before, and its prices no longer match the saved ones, which were kept"
+                );
+                if split {
+                    let first = saved_bars.first().map_or(from, |b| b.open_ts_ns);
+                    let first = damaged.first().map_or(first, |d| first.min(d.span.0));
+                    return redownload(feed, vault, id, kind, first.min(from), report).await;
+                }
+                waiting.push((range, Page::Full(page)));
+            }
+            // Half of a damaged month would be a hole that nothing tells of any more.
+            if repairs && start <= end {
                 continue;
             }
-            let mut page = fetch_page(feed, id, kind, start, stop, report).await?;
-            leave_out_idle(id, kind, &saved_bars, &mut page.bars);
-            let same_unit = keeps_unit(vault, id, &page)?;
-            if !same_unit {
-                // Nothing saved to compare it with, and it is not saved either: wait for the close.
-                page.unofficial = None;
+            for (range, page) in waiting.drain(..) {
+                aside.extend(set_aside(vault, id, kind, range, report)?);
+                let page = match page {
+                    Page::Full(page) => page,
+                    Page::Dividends(paid) => {
+                        if let Some(paid) = paid {
+                            vault.replace_dividends(id, kind, range, &paid, range)?;
+                        }
+                        vault.add_coverage(id, kind, range.0, range.1)?;
+                        continue;
+                    }
+                };
+                vault.write_bars(id, kind, &page.bars)?;
+                let new = |b: &&Bar| known.insert(series_key(kind, b.open_ts_ns));
+                synced.new_bars += page.bars.iter().filter(new).count();
+                if dividends_known {
+                    let known = settled_dividends(range.0, range.1, &page);
+                    vault.replace_dividends(id, kind, range, &page.dividends, known)?;
+                }
+                let (a, b) = settled_bars(kind, range.0, range.1, &page.bars);
+                vault.add_coverage(id, kind, a, b)?;
+                synced.unofficial = page.unofficial.or(synced.unofficial);
             }
-            let bars = &page.bars;
-            let split = rescaled(&saved, kind, bars);
-            // Not a split: pence taken for pounds, or the other way round.
-            anyhow::ensure!(
-                same_unit || !(split || far_apart(&saved_bars, bars)),
-                "the price feed names another unit for {id} than before, and its prices no longer match the saved ones, which were kept"
-            );
-            if split {
-                let first = saved_bars.first().map_or(from, |b| b.open_ts_ns);
-                let first = damaged.first().map_or(first, |d| first.min(d.range.0));
-                return redownload(feed, vault, id, kind, first.min(from), report).await;
-            }
-            aside.extend(set_aside(vault, id, kind, (start, stop), report)?);
-            vault.write_bars(id, kind, bars)?;
-            synced.new_bars += bars
-                .iter()
-                .filter(|b| known.insert(series_key(kind, b.open_ts_ns)))
-                .count();
-            if dividends_known {
-                let known = settled_dividends(start, stop, &page);
-                vault.replace_dividends(id, kind, (start, stop), &page.dividends, known)?;
-            }
-            let (a, b) = settled_bars(kind, start, stop, bars);
-            vault.add_coverage(id, kind, a, b)?;
-            synced.unofficial = page.unofficial.or(synced.unofficial);
-            start = stop + 1;
         }
     }
-    report_lost(vault, id, kind, (from, to), &aside, report)?;
+    report_lost(vault, id, kind, &aside, report)?;
     Ok(synced)
 }
 
@@ -654,7 +677,7 @@ async fn redownload(
     }
     let (a, b) = settled_bars(kind, from, to, bars);
     vault.add_coverage(id, kind, a, b)?;
-    report_lost(vault, id, kind, (from, to), &aside, report)?;
+    report_lost(vault, id, kind, &aside, report)?;
     Ok(Synced {
         new_bars: bars.len(),
         redownloaded: true,
@@ -662,13 +685,25 @@ async fn redownload(
     })
 }
 
+/// No stock market stays closed for ten days. Minutes come a few days at a time, so a missing page is
+/// shorter, but still longer than a long weekend.
+fn longest_pause_ns(kind: SegmentKind) -> i64 {
+    let days = if kind == SegmentKind::Bars1m { 5 } else { 10 };
+    days * DAY_NS
+}
+
+/// The opens around the first hole in `bars`, longer than a market stays closed.
+fn hole(bars: &[Bar], kind: SegmentKind) -> Option<(i64, i64)> {
+    bars.windows(2)
+        .map(|w| (w[0].open_ts_ns, w[1].open_ts_ns))
+        .find(|(before, after)| after - before > longest_pause_ns(kind))
+}
+
 /// The first of the bars before `from` that lead up to it without a hole. Weekends, holidays and a few
 /// days without trading are none.
 #[must_use]
 pub fn without_hole(bars: &[Bar], from: i64, kind: SegmentKind) -> usize {
-    // No stock market stays closed for ten days. Minutes come a few days at a time, so a missing page
-    // is shorter, but still longer than a long weekend.
-    let longest_ns = if kind == SegmentKind::Bars1m { 5 } else { 10 } * DAY_NS;
+    let longest_ns = longest_pause_ns(kind);
     let first = bars.partition_point(|b| b.open_ts_ns < from);
     let mut after = bars.get(first).map_or(from, |b| b.open_ts_ns);
     for i in (0..first).rev() {
@@ -742,23 +777,31 @@ pub async fn load_bars(
 ) -> Result<Vec<Bar>> {
     let end = to.unwrap_or_else(now_ns);
     let start = start_of(feed, vault, id, kind, from, end, report).await?;
-    let synced = sync(feed, vault, id, kind, start, end.min(now_ns()), report).await;
+    let mut synced = sync(feed, vault, id, kind, start, end.min(now_ns()), report).await;
     report.note(Note::Finished);
-    let mut bars = match vault.read_bars(id, kind, start, end) {
-        Ok(bars) => bars,
+    if let Err(err) = synced {
         // A test across the hole that a damaged month leaves would mislead.
-        Err(unread) => {
-            return Err(match synced {
-                Err(err) if !vault.damaged(id, kind)?.is_empty() => err.context(format!(
-                    "a saved file of {id} is damaged or gone ({unread}), and its bars could not be downloaded again"
-                )),
-                _ => unread.into(),
-            });
+        let damaged = vault.damaged(id, kind)?;
+        if let Some(month) = damaged.iter().find(|d| d.touches((start, end))) {
+            return Err(err.context(format!(
+                "the saved file of {id} for {} is damaged or gone, and could not be downloaded again",
+                month.period
+            )));
         }
-    };
+        synced = Err(err);
+    }
+    let mut bars = vault.read_bars(id, kind, start, end)?;
     bars.retain(|b| b.close_ts_ns <= now_ns());
-    // Older versions saved them.
-    leave_out_idle(id, kind, &[], &mut bars);
+    // Older versions saved them. The day before the first one can be a week back.
+    let before = vault.read_bars(id, kind, start.saturating_sub(10 * DAY_NS), start - 1);
+    leave_out_idle(id, kind, &before.unwrap_or_default(), &mut bars);
+    if let Some((last, next)) = hole(&bars, kind) {
+        report.warn(&format!(
+            "there are no bars of {id} between {} and {}, and what follows goes on across that gap",
+            day_of(last),
+            day_of(next)
+        ));
+    }
     match synced {
         Err(err) => {
             if bars.is_empty() {
@@ -853,6 +896,21 @@ mod tests {
         assert!(found(&[dec!(50)]), "one bar, and far off");
         assert!(!found(&[dec!(101)]), "one bar, corrected");
         assert!(!found(&[]));
+    }
+
+    #[test]
+    fn a_gap_longer_than_a_market_stays_closed_is_a_hole() {
+        let at = |day: i64| bar(day * DAY_NS, dec!(1), dec!(1), dec!(1));
+        let found = |days: &[i64], kind| {
+            let bars: Vec<Bar> = days.iter().map(|d| at(*d)).collect();
+            hole(&bars, kind).map(|(a, b)| (a / DAY_NS, b / DAY_NS))
+        };
+        let (daily, minutes) = (SegmentKind::Bars1d, SegmentKind::Bars1m);
+        assert_eq!(found(&[1, 11, 12], daily), None);
+        assert_eq!(found(&[1, 2, 13, 40], daily), Some((2, 13)));
+        assert_eq!(found(&[1, 6], minutes), None);
+        assert_eq!(found(&[1, 7], minutes), Some((1, 7)));
+        assert_eq!(found(&[], daily), None);
     }
 
     #[test]

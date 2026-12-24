@@ -1,9 +1,11 @@
 //! Saved files that are damaged or gone. They are moved out of the way, never deleted, and their
 //! month counts as not downloaded, so that the next download brings it back.
 
-use crate::segment::{read_bars_segment, read_book_l2_segment, read_ticks_segment};
+use crate::segment::{
+    read_bars_segment, read_book_l2_segment, read_ticks_segment, verify_segment_file,
+};
 use crate::vault::{now_unix_ns, resolve_segment_path, sanitize_path_component};
-use crate::{SegmentKind, Vault, VaultError};
+use crate::{SegmentKind, SegmentMeta, Vault, VaultError};
 use chrono::{Months, NaiveDate};
 use std::path::{Path, PathBuf};
 use stockwise_types::{InstrumentId, private_fs};
@@ -15,6 +17,9 @@ pub struct Damaged {
     pub period: String,
     /// First and last nanosecond of the month.
     pub range: (i64, i64),
+    /// From the open of its first record to the end of its last, as far as the catalog knows; else
+    /// the whole month.
+    pub span: (i64, i64),
     /// How many records it had, or 0 when the catalog does not list the file.
     pub records: u64,
     /// Where the file is, or was.
@@ -40,8 +45,21 @@ pub(crate) fn month_range(period: &str) -> Option<(i64, i64)> {
     Some((start(first)?, start(next)? - 1))
 }
 
-fn overlap(a: (i64, i64), b: (i64, i64)) -> bool {
-    a.0 <= b.1 && b.0 <= a.1
+impl Damaged {
+    /// Whether the month touches `[from_ns, to_ns]`.
+    #[must_use]
+    pub fn touches(&self, (from_ns, to_ns): (i64, i64)) -> bool {
+        self.range.0 <= to_ns && from_ns <= self.range.1
+    }
+
+    /// `range`, made longer to hold every saved record of the months in `damaged` that it touches.
+    #[must_use]
+    pub fn widen(damaged: &[Self], range: (i64, i64)) -> (i64, i64) {
+        let touched = damaged.iter().filter(|d| d.touches(range));
+        touched.fold(range, |(from, to), d| {
+            (from.min(d.span.0), to.max(d.span.1))
+        })
+    }
 }
 
 /// What is wrong with the file at `path`. An error when it cannot be told, for example because the
@@ -82,7 +100,7 @@ impl Vault {
         for meta in self.catalog().list_segments(Some(id))? {
             if meta.kind == kind {
                 let path = resolve_segment_path(self.root(), &meta.rel_path)?;
-                files.push((meta.period, meta.record_count, path));
+                files.push((meta.period.clone(), Some(meta), path));
             }
         }
         // A file that the catalog does not list blocks its month as well: new bars are merged into it.
@@ -92,20 +110,28 @@ impl Vault {
             .join(sanitize_path_component(id.venue())?)
             .join(sanitize_path_component(id.symbol())?)
             .join(kind.as_str());
-        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-            let path = entry.path();
+        let io = |err: std::io::Error| VaultError::Io {
+            context: format!("list {}", folder.display()),
+            message: err.to_string(),
+        };
+        let entries = match std::fs::read_dir(&folder) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            entries => Some(entries.map_err(io)?),
+        };
+        for entry in entries.into_iter().flatten() {
+            let path = entry.map_err(io)?.path();
             let month = path.file_stem().and_then(|stem| stem.to_str());
             if path.extension().is_some_and(|e| e == "swv")
                 && let Some(month) = month.filter(|m| month_range(m).is_some())
                 && !files.iter().any(|(_, _, listed)| *listed == path)
             {
-                files.push((month.to_string(), 0, path));
+                files.push((month.to_string(), None, path));
             }
         }
         let mut found = Vec::new();
-        for (period, records, path) in files {
+        for (period, meta, path) in files {
             let reason = if exists(&path)? {
-                match check(&path, id, kind)? {
+                match self.check(&path, id, kind, meta.as_ref())? {
                     None => continue,
                     reason => reason,
                 }
@@ -118,7 +144,8 @@ impl Vault {
             found.push(Damaged {
                 period,
                 range,
-                records,
+                span: meta.as_ref().map_or(range, |m| (m.min_ts_ns, m.max_ts_ns)),
+                records: meta.map_or(0, |m| m.record_count),
                 path,
                 reason,
             });
@@ -127,20 +154,20 @@ impl Vault {
         Ok(found)
     }
 
-    /// Move the damaged files of a series whose month touches `[from_ns, to_ns]` into the folder
+    /// Move the damaged files of a series whose month touches `range` into the folder
     /// `set-aside`, and forget that those months were downloaded. Nothing is deleted.
     pub fn set_aside_damaged(
         &self,
         instrument: &InstrumentId,
         kind: SegmentKind,
-        (from_ns, to_ns): (i64, i64),
+        range: (i64, i64),
     ) -> Result<Vec<SetAside>, VaultError> {
         let id = &instrument.canonical();
         // Another program can have repaired it by now, so look again once nobody else writes.
         let _writer = self.lock_writer()?;
         let mut done = Vec::new();
         for damaged in self.damaged(id, kind)? {
-            if !overlap(damaged.range, (from_ns, to_ns)) {
+            if !damaged.touches(range) {
                 continue;
             }
             // The file first: when this is interrupted, the month is found again as gone.
@@ -153,6 +180,27 @@ impl Vault {
             done.push(SetAside { damaged, kept_as });
         }
         Ok(done)
+    }
+
+    /// [`check`], and that the header fits the catalog: the checksum does not cover the header. A file
+    /// with another checksum is newer than its row in the catalog, which is no damage.
+    fn check(
+        &self,
+        path: &Path,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+        listed: Option<&SegmentMeta>,
+    ) -> Result<Option<VaultError>, VaultError> {
+        if let Some(reason) = check(path, instrument, kind)? {
+            return Ok(Some(reason));
+        }
+        let Some(meta) = listed else {
+            return Ok(None);
+        };
+        let (header, _) = verify_segment_file(path)?;
+        Ok((header.crc32 == meta.crc32)
+            .then(|| self.verify_one(meta).err())
+            .flatten())
     }
 
     fn move_aside(
@@ -294,6 +342,10 @@ mod tests {
         assert_eq!(vault.coverage(&ko(), D1).unwrap(), [(0, february.0 - 1)]);
         let left = vault.read_bars(&ko(), D1, i64::MIN, i64::MAX).unwrap();
         assert_eq!(left.len(), 31);
+        // The last nanosecond of all belongs to the cut as well.
+        vault.add_coverage(&ko(), D1, i64::MIN, i64::MAX).unwrap();
+        vault.cut_coverage(&ko(), D1, i64::MIN, i64::MAX).unwrap();
+        assert_eq!(vault.coverage(&ko(), D1).unwrap(), []);
     }
 
     #[test]
