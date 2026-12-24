@@ -452,6 +452,37 @@ async fn daily_bars_trade_as_in_the_backtest() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn each_fill_of_a_run_is_told_once_with_the_time_the_account_gives_it() {
+    use stockwise_bus::{Kind, Notice, notice};
+    thread_local!(static TOLD: std::cell::RefCell<Vec<Notice>> = Default::default());
+    notice::listen(Box::new(|one| TOLD.with_borrow_mut(|told| told.push(one))));
+    let bars = us_days(30);
+    let db = Db::new("alerts");
+    notice::watch_account(&db.0.join("paper.db"));
+    // With a restart in the middle, which must not tell the earlier fills again.
+    for (from, to) in [(4, 15), (15, 29)] {
+        let (from, to) = (after(&bars, from), after(&bars, to));
+        Session1::daily(&bars).run(&db, sma(), from, to).await;
+    }
+    let told: Vec<_> = TOLD
+        .take()
+        .into_iter()
+        .filter(|one| one.kind == Kind::OrderFilled)
+        .map(|one| (one.field("order_id").unwrap().to_string(), one.at))
+        .collect();
+    let filled: Vec<_> = db
+        .fills()
+        .into_iter()
+        .map(|fill| {
+            let since = Duration::from_nanos(fill.ts_ns.try_into().unwrap());
+            (fill.client_order_id, std::time::UNIX_EPOCH + since)
+        })
+        .collect();
+    assert!(filled.len() > 3, "{filled:?}");
+    assert_eq!(told, filled);
+}
+
 /// One share was downloaded on a half day, so its bars end three hours before those of the other.
 #[tokio::test(start_paused = true)]
 async fn shares_that_end_hours_apart_trade_as_in_the_backtest() {

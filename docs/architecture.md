@@ -16,7 +16,7 @@ src/                  the CLI
   cli/record.rs       vault record
   cli/portfolio.rs    watch and statusbar --portfolio
   cli/report*.rs      backtest report, text and HTML
-  cli/alerts*         price alerts
+  cli/alerts*         alerts and their targets
   cli/output.rs       CSV and JSON shapes
   cli/statusbar.rs    status bar formats
   cli/symbols.rs      company-name hints

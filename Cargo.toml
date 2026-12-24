@@ -125,6 +125,7 @@ clap = { workspace = true }
 clap_complete = { workspace = true, features = ["unstable-dynamic"] }
 dirs = { workspace = true }
 getrandom = { workspace = true }
+reqwest = { workspace = true }
 rust_decimal = { workspace = true }
 rust_decimal_macros = { workspace = true }
 serde = { workspace = true }

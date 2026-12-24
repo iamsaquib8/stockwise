@@ -9,7 +9,7 @@ use ratatui::crossterm::event::{self, Event};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use stockwise_bus::{Clock, WallClock};
+use stockwise_bus::{Clock, Kind, Notice, WallClock, notice};
 use stockwise_engine::{CostModel, EngineError, PaperBackplane};
 use stockwise_types::{
     Bar, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderBookL2, OrderIntent, OrderType,
@@ -309,6 +309,8 @@ pub async fn run_desk(
 
     // `ratatui::init` would panic without a terminal.
     let _guard = RestoreGuard;
+    // Printing would break the screen, so warnings go to the status line.
+    notice::hold_warnings(true);
     let mut terminal = ratatui::try_init()
         .context("the desk needs an interactive terminal; `stockwise watch` prints quotes")?;
 
@@ -353,6 +355,11 @@ pub async fn run_desk(
             dirty |= read_limits(&mut state, &mut risk);
             limits_read = Instant::now();
         }
+        let warnings = notice::take_warnings();
+        if !warnings.is_empty() {
+            state.status_line = warnings.join(" · ");
+            dirty = true;
+        }
         if dirty || last_draw.is_none_or(|at| at.elapsed() >= IDLE_REDRAW) {
             terminal.draw(|frame| ui::draw(frame, &state))?;
             last_draw = Some(Instant::now());
@@ -383,8 +390,12 @@ pub async fn run_desk(
                     feeds.restart();
                     detail.shown = None;
                 }
+                Some(DeskCommand::KillSwitchToggled(true)) => {
+                    let message = "kill switch turned on at the desk: paper orders are refused";
+                    notice::send(Notice::new(Kind::KillSwitch, "desk", message));
+                }
                 // `Detail::pump` follows the selection by itself.
-                Some(DeskCommand::SelectInstrument(_) | DeskCommand::KillSwitchToggled(_))
+                Some(DeskCommand::SelectInstrument(_) | DeskCommand::KillSwitchToggled(false))
                 | None => {}
             }
             if state.should_quit {

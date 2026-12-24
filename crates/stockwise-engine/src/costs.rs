@@ -476,7 +476,7 @@ impl CostModel {
             let Ok(close) = Price::try_new(candidate) else {
                 break;
             };
-            let Some(next) = exit_fees_at(close).and_then(&price_covering) else {
+            let Some(next) = exit_fees_at(close).and_then(price_covering) else {
                 break;
             };
             // A short's fee falls with its price, so stop at the lower price, which still covers it.
