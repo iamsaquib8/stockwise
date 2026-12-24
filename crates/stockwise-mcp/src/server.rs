@@ -7,24 +7,28 @@
 //! targets.
 
 use crate::orders::{self, Notes, Order};
+use crate::streams::{Hub, Reads, StreamSettings, Topic};
 use anyhow::{Context, Result};
 use rmcp::model::{
     CallToolRequestMethod, CallToolRequestParams, CallToolResponse, CallToolResult, Implementation,
-    JsonObject, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
-    ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig, Tool,
-    ToolAnnotations,
+    JsonObject, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
+    PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
+    ResourceUpdatedNotificationParam, ServerCapabilities, ServerConfig, SubscribeRequestParams,
+    SubscriptionFilter, Tool, ToolAnnotations, UnsubscribeRequestParams,
 };
-use rmcp::service::{RequestContext, RoleServer};
+use rmcp::service::{Peer, RequestContext, RoleServer, SubscriptionContext};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, ServerHandler};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{
     CostModel, DividendSet, PaperBackplane, ReplayConfig,
@@ -33,7 +37,8 @@ use stockwise_engine::{
     split_warmup,
 };
 use stockwise_types::{
-    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, Price, Qty, RiskLimits, Side,
+    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderBookL2, Price, Qty,
+    RiskLimits, Side,
 };
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history;
@@ -104,19 +109,94 @@ impl McpContext {
 #[derive(Clone)]
 pub struct StockWiseMcpServer {
     ctx: Arc<McpContext>,
+    hub: Arc<Hub>,
+    session: Arc<Session>,
+}
+
+/// The subscriptions of one connection, by URI. They end with it.
+#[derive(Default)]
+struct Session {
+    following: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    reads: Reads,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let following = self.following.get_mut();
+        for task in following.unwrap_or_else(PoisonError::into_inner).values() {
+            task.abort();
+        }
+    }
 }
 
 impl StockWiseMcpServer {
     /// Construct a new MCP server handler from `ctx`.
     #[must_use]
     pub fn new(ctx: McpContext) -> Self {
-        Self { ctx: Arc::new(ctx) }
+        Self::from_arc(Arc::new(ctx))
     }
 
     /// Construct a new MCP server handler sharing an existing `Arc<McpContext>`.
     #[must_use]
     pub fn from_arc(ctx: Arc<McpContext>) -> Self {
-        Self { ctx }
+        let hub = Arc::new(Hub::new(Arc::clone(&ctx), StreamSettings::default()));
+        Self {
+            ctx,
+            hub,
+            session: Arc::default(),
+        }
+    }
+
+    /// Feed the live resources with `settings`.
+    #[must_use]
+    pub fn streaming(mut self, settings: StreamSettings) -> Self {
+        self.hub = Arc::new(Hub::new(Arc::clone(&self.ctx), settings));
+        self
+    }
+
+    /// The same server for another connection: shared feeds, its own subscriptions.
+    fn for_new_connection(&self) -> Self {
+        Self {
+            session: Arc::default(),
+            ..self.clone()
+        }
+    }
+
+    /// Send this connection an update whenever `uri` changes.
+    fn follow(&self, uri: String, peer: Peer<RoleServer>) -> Result<(), ErrorData> {
+        let topic = self.topic(&uri)?;
+        let following = &self.session.following;
+        let mut following = following.lock().unwrap_or_else(PoisonError::into_inner);
+        if following.get(&uri).is_some_and(|task| !task.is_finished()) {
+            return Ok(());
+        }
+        let subscription = self.hub.subscribe(topic);
+        let subscription = subscription.map_err(|e| ErrorData::invalid_params(e, None))?;
+        let name = uri.clone();
+        let send = move || {
+            let update = ResourceUpdatedNotificationParam::new(name.clone());
+            let peer = peer.clone();
+            async move {
+                // Over HTTP an app can be between two streams, which is no reason to stop.
+                let _ = peer.notify_resource_updated(update).await;
+                !peer.is_transport_closed()
+            }
+        };
+        let reads = (Arc::clone(&self.session.reads), uri.clone());
+        let task = tokio::spawn(subscription.forward(Some(reads), send));
+        following.insert(uri, task);
+        Ok(())
+    }
+
+    fn topic(&self, uri: &str) -> Result<Topic, ErrorData> {
+        match crate::streams::parse(uri, &self.hub.settings.watch) {
+            Some(topic) => topic.map_err(|e| ErrorData::invalid_params(e, None)),
+            None if crate::resources::known(uri) => Err(ErrorData::invalid_params(
+                format!("`{uri}` sends no updates; read it when you need it"),
+                None,
+            )),
+            None => Err(crate::resources::unknown(uri)),
+        }
     }
 
     /// Execute a tool directly by name and JSON argument map (used by `call_tool` and tests).
@@ -174,12 +254,15 @@ pub enum DispatchError {
     Tool(String),
 }
 
+// `subscribe` and `unsubscribe` are what apps before the 2026-07-28 protocol use.
+#[allow(deprecated)]
 impl ServerHandler for StockWiseMcpServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
+                .enable_resources_subscribe()
                 .build(),
         )
         .with_server_info(Implementation::new("stockwise", env!("CARGO_PKG_VERSION")))
@@ -214,9 +297,115 @@ impl ServerHandler for StockWiseMcpServer {
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
-        crate::resources::read(&self.ctx, &request.uri).map(Into::into)
+        let followed = {
+            let following = &self.session.following;
+            let following = following.lock().unwrap_or_else(PoisonError::into_inner);
+            following.contains_key(&request.uri)
+        };
+        // The app is back after its unread updates had stopped, and expects the next ones. When
+        // there is no room any more it still gets what it asked for.
+        if followed {
+            let _ = self.follow(request.uri.clone(), context.peer);
+        }
+        let answer = match crate::streams::parse(&request.uri, &self.hub.settings.watch) {
+            Some(topic) => {
+                let topic = topic.map_err(|e| ErrorData::invalid_params(e, None))?;
+                crate::resources::contents(&request.uri, &self.hub.read(&topic).await)
+            }
+            None => crate::resources::read(&self.ctx, &request.uri)?,
+        };
+        // Asked again: the app may have unsubscribed meanwhile, and then nothing would remove it.
+        let following = &self.session.following;
+        let following = following.lock().unwrap_or_else(PoisonError::into_inner);
+        if following.contains_key(&request.uri) {
+            let reads = &self.session.reads;
+            reads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(request.uri, Instant::now());
+        }
+        Ok(answer.into())
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, ErrorData> {
+        Ok(ListResourceTemplatesResult::with_all_items(
+            crate::resources::templates(),
+        ))
+    }
+
+    async fn subscribe(
+        &self,
+        request: SubscribeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.follow(request.uri, context.peer)
+    }
+
+    async fn unsubscribe(
+        &self,
+        request: UnsubscribeRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        let following = &self.session.following;
+        let mut following = following.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(task) = following.remove(&request.uri) {
+            task.abort();
+        }
+        let reads = &self.session.reads;
+        reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&request.uri);
+        Ok(())
+    }
+
+    /// Newer apps ask for updates with `subscriptions/listen`. What is left out of the answer is not
+    /// followed; reading that resource says why.
+    fn accepted_subscription_filter(
+        &self,
+        requested: &SubscriptionFilter,
+    ) -> Option<SubscriptionFilter> {
+        let mut asked: Vec<(&String, Topic)> = Vec::new();
+        for uri in requested.resource_subscriptions.iter().flatten() {
+            if asked.iter().all(|(known, _)| *known != uri)
+                && let Ok(topic) = self.topic(uri)
+            {
+                asked.push((uri, topic));
+            }
+        }
+        let accepted = self
+            .hub
+            .accepts(asked.iter().map(|(_, topic)| topic.clone()).collect());
+        let uris = asked.iter().zip(accepted).filter(|(_, accepted)| *accepted);
+        Some(
+            SubscriptionFilter::builder()
+                .resource_subscriptions(uris.map(|((uri, _), _)| uri.as_str()))
+                .build(),
+        )
+    }
+
+    async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
+        let mut tasks = tokio::task::JoinSet::new();
+        let uris = context.accepted().resource_subscriptions.clone();
+        let uris: BTreeSet<String> = uris.into_iter().flatten().collect();
+        for uri in uris {
+            let subscription = self.hub.subscribe(self.topic(&uri)?);
+            let subscription = subscription.map_err(|e| ErrorData::invalid_params(e, None))?;
+            let sink = context.sink().clone();
+            let send = move || {
+                let (sink, uri) = (sink.clone(), uri.clone());
+                async move { sink.notify_resource_updated(uri).await.is_ok() }
+            };
+            tasks.spawn(subscription.forward(None, send));
+        }
+        context.cancelled().await;
+        Ok(())
     }
 
     async fn call_tool(
@@ -241,8 +430,7 @@ impl ServerHandler for StockWiseMcpServer {
 }
 
 /// Serve the 15-tool StockWise MCP server over stdin/stdout.
-pub async fn serve_stdio(ctx: McpContext) -> Result<()> {
-    let server = StockWiseMcpServer::new(ctx);
+pub async fn serve_stdio(server: StockWiseMcpServer) -> Result<()> {
     let running = rmcp::serve_server(server, rmcp::transport::io::stdio())
         .await
         .map_err(|e| anyhow::anyhow!("MCP stdio initialization failed: {e}"))?;
@@ -254,8 +442,7 @@ pub async fn serve_stdio(ctx: McpContext) -> Result<()> {
 }
 
 /// Serve the 15-tool StockWise MCP server over Streamable HTTP bound strictly to `127.0.0.1:{port}`.
-pub async fn serve_http(ctx: McpContext, port: u16) -> Result<()> {
-    let shared_ctx = Arc::new(ctx);
+pub async fn serve_http(server: StockWiseMcpServer, port: u16) -> Result<()> {
     let config = StreamableHttpServerConfig::default().with_allowed_hosts([
         "localhost".to_string(),
         "127.0.0.1".to_string(),
@@ -265,7 +452,7 @@ pub async fn serve_http(ctx: McpContext, port: u16) -> Result<()> {
         format!("[::1]:{port}"),
     ]);
     let mcp_service = StreamableHttpService::new(
-        move || Ok(StockWiseMcpServer::from_arc(Arc::clone(&shared_ctx))),
+        move || Ok(server.for_new_connection()),
         Arc::new(LocalSessionManager::default()),
         config,
     );
@@ -624,7 +811,7 @@ fn bar_to_json(bar: &stockwise_types::Bar) -> Value {
     })
 }
 
-fn tick_to_json(tick: &stockwise_types::Tick) -> Value {
+pub(crate) fn tick_to_json(tick: &stockwise_types::Tick) -> Value {
     json!({
         "instrument": tick.instrument.to_string(),
         "ts_ns": tick.ts_ns,
@@ -739,6 +926,11 @@ async fn tool_get_orderbook(ctx: &McpContext, args: &Map<String, Value>) -> Resu
         .fetch_book(&instrument, depth)
         .await
         .map_err(|e| format!("failed to fetch order book for {instrument}: {e}"))?;
+    Ok(book_to_json(&book))
+}
+
+pub(crate) fn book_to_json(book: &OrderBookL2) -> Value {
+    let instrument = &book.instrument;
     let bids: Vec<Value> = book
         .bids
         .iter()
@@ -749,7 +941,7 @@ async fn tool_get_orderbook(ctx: &McpContext, args: &Map<String, Value>) -> Resu
         .iter()
         .map(|l| json!({ "price": l.price.as_decimal().to_string(), "qty": l.qty.as_decimal().to_string() }))
         .collect();
-    Ok(json!({
+    json!({
         "symbol": instrument.to_string(),
         "venue": instrument.venue(),
         "ts_ns": book.ts_ns,
@@ -758,7 +950,7 @@ async fn tool_get_orderbook(ctx: &McpContext, args: &Map<String, Value>) -> Resu
         "bids": bids,
         "asks": asks,
         "disclaimer": DISCLAIMER,
-    }))
+    })
 }
 
 /// Inspect every venue against `backend` without ever reading or exposing secret values.
@@ -1867,6 +2059,54 @@ mod tests {
 
     fn args(val: Value) -> Map<String, Value> {
         val.as_object().cloned().unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn unsubscribing_forgets_the_address() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let dir = TempDir::new("reads");
+        let server = StockWiseMcpServer::new(test_ctx(&dir));
+        let session = Arc::clone(&server.session);
+        let (client, end) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            let running = rmcp::serve_server(server, tokio::io::split(end)).await;
+            let _ = running.unwrap().waiting().await;
+        });
+        let (read, mut write) = tokio::io::split(client);
+        let mut lines = BufReader::new(read).lines();
+        let mut ask = async |id: usize, method: &str, params: Value| {
+            let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+            let ready = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+            let sent = if id == 0 {
+                format!("{request}\n{ready}\n")
+            } else {
+                format!("{request}\n")
+            };
+            write.write_all(sent.as_bytes()).await.unwrap();
+            loop {
+                let line = lines.next_line().await.unwrap().unwrap();
+                let answer: Value = serde_json::from_str(&line).unwrap();
+                if answer["id"] == id {
+                    assert!(answer["error"].is_null(), "{answer}");
+                    return;
+                }
+            }
+        };
+        let hello = json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "test", "version": "0" },
+        });
+        ask(0, "initialize", hello).await;
+        let risk = json!({ "uri": crate::streams::RISK_URI });
+        ask(1, "resources/read", risk.clone()).await;
+        assert!(session.reads.lock().unwrap().is_empty(), "not subscribed");
+        ask(2, "resources/subscribe", risk.clone()).await;
+        ask(3, "resources/read", risk.clone()).await;
+        assert_eq!(session.reads.lock().unwrap().len(), 1);
+        ask(4, "resources/unsubscribe", risk.clone()).await;
+        assert!(session.reads.lock().unwrap().is_empty());
+        assert!(session.following.lock().unwrap().is_empty());
     }
 
     #[test]

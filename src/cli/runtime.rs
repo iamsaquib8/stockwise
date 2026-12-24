@@ -729,6 +729,7 @@ fn desk_state(cfg: &WorkspaceConfig, symbols: &[String]) -> Result<stockwise_tui
 pub async fn run_mcp(
     cfg: &WorkspaceConfig,
     config: Option<&std::path::Path>,
+    watch: &[String],
     transport: &str,
     port: Option<u16>,
 ) -> Result<()> {
@@ -743,9 +744,14 @@ pub async fn run_mcp(
         allow_short: false,
         router,
     };
+    let server =
+        stockwise_mcp::StockWiseMcpServer::new(ctx).streaming(stockwise_mcp::StreamSettings {
+            watch: parse_ids(&default_symbols_or_fallback(watch))?,
+            ..Default::default()
+        });
     match transport {
-        "stdio" => stockwise_mcp::serve_stdio(ctx).await,
-        "http" => stockwise_mcp::serve_http(ctx, port.unwrap_or(8787)).await,
+        "stdio" => stockwise_mcp::serve_stdio(server).await,
+        "http" => stockwise_mcp::serve_http(server, port.unwrap_or(8787)).await,
         other => bail_invalid!("unsupported MCP transport `{other}`: expected `stdio` or `http`"),
     }
 }

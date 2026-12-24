@@ -26,7 +26,12 @@ pub(crate) async fn quote(
     Ok((tick, about))
 }
 
-fn describe(id: &InstrumentId, tick: &Tick, listing: &Listing, now: i64) -> Map<String, Value> {
+pub(crate) fn describe(
+    id: &InstrumentId,
+    tick: &Tick,
+    listing: &Listing,
+    now: i64,
+) -> Map<String, Value> {
     let is_index = id.symbol().starts_with('^');
     let currency = listing
         .currency

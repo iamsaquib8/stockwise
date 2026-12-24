@@ -86,14 +86,14 @@ impl RiskSource {
         {
             return Err(format!(
                 "the settings file {} is gone; put it back, or restart this program to go on without it",
-                last.display()
+                name(last)
             ));
         }
         let (text, said, mut limits) = match &found {
             Some(path) => read(path).map_err(|e| {
                 format!(
                     "the settings file {} cannot be used: {}",
-                    path.display(),
+                    name(path),
                     in_short(&e)
                 )
             })?,
@@ -159,6 +159,11 @@ fn settled(path: &Path, text: &str, since: Instant) -> bool {
     quiet() && std::fs::read_to_string(path).is_ok_and(|again| again == text) && quiet()
 }
 
+/// The file's name without its folders, which can name the user: AI apps read these messages.
+fn name(path: &Path) -> std::path::Display<'_> {
+    Path::new(path.file_name().unwrap_or_default()).display()
+}
+
 /// The message without the lines of the file that the parser quotes.
 fn in_short(error: &ConfigError) -> String {
     match error {
@@ -220,8 +225,12 @@ mod tests {
             "{err}"
         );
         assert!(!err.contains("private text"), "{err}");
+        let folder = dir.to_str().unwrap();
+        assert!(!err.contains(folder), "AI apps read this: {err}");
         std::fs::remove_file(&file).unwrap();
-        assert!(source.current().is_err());
+        let err = source.current().unwrap_err();
+        assert!(err.contains("stockwise.toml cannot be used"), "{err}");
+        assert!(!err.contains(folder), "AI apps read this: {err}");
         write("");
         let err = source.current().unwrap_err();
         assert!(err.starts_with("[risk] is gone from"), "{err}");
