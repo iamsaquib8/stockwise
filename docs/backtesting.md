@@ -195,6 +195,10 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **Paper orders fill at the last price while the market is closed**, however old it is.
 - **With markets that open at different hours in one backtest**, a fill can be checked against an older
   price of another symbol, never against a later one.
+- **With several symbols, a decision can already see that a limit order filled later that day**, at a
+  price from after the close it decides on. No built-in strategy uses limit orders.
+- **When a market closes while `run` is loading**, `run` asks for that close again and decides once Yahoo
+  answers.
 - **A backtest does not say when Yahoo has no closing price for a day.** `run` does, and so do the
   exchange files.
 - **A first download on the day of an early close** in London, Paris, Toronto, Sydney or another market

@@ -868,3 +868,57 @@ fn cross_validation_starts_ready_and_needs_no_more_history_than_before() {
     let headline = run_replay(ready.as_mut(), &tested, &cfg).unwrap();
     assert_eq!(report.trials[0].total_return_pct, headline.total_return_pct);
 }
+
+/// What a buy leaves for a later one when it fills whole, is cut to the cash, or is refused, whatever
+/// the names.
+#[test]
+fn a_later_buy_gets_what_a_whole_cut_or_refused_one_left() {
+    // In the second half the first share ends its days three hours after the others. The strategy then
+    // decides before it hears of the refusal, so what it had reserved is still kept back.
+    for (gap, sooner, want) in [
+        (100, 0, 905),
+        (150, 0, 902),
+        (6_000, 0, 950),
+        (100, 3, 905),
+        (150, 3, 902),
+        (6_000, 3, 905),
+    ] {
+        let bought = [("NSE:Y", "NSE:Z"), ("NSE:Z", "NSE:Y")].map(|(missed, later)| {
+            let calm = [(100, 100); 5];
+            let mut events = [
+                bars("NSE:X", &calm),
+                bars(
+                    missed,
+                    &[(100, 100), (100, 100), (gap, gap), (gap, gap), (gap, gap)],
+                ),
+                bars(later, &calm),
+            ]
+            .concat();
+            for event in &mut events {
+                if let MarketEvent::Bar(bar) = event
+                    && bar.instrument.to_string() != missed
+                {
+                    bar.close_ts_ns -= sooner * HOUR_NS;
+                }
+            }
+            let events = in_order(events);
+            let script = Script(vec![
+                (0, "NSE:X", Side::Buy, 1, TimeInForce::Ioc),
+                (1, "NSE:X", Side::Sell, 950, TimeInForce::Ioc),
+                (1, missed, Side::Buy, 1, TimeInForce::Ioc),
+                (2, later, Side::Buy, 1, TimeInForce::Ioc),
+            ]);
+            let mut sized =
+                SizedStrategy::new(Box::new(script), SizeRule::Equity(Decimal::ONE_HUNDRED));
+            let r = run_replay(&mut sized, &events, &config(CostModel::none())).unwrap();
+            let last = r.fills.last().unwrap();
+            assert_eq!(last.instrument.to_string(), later);
+            last.fill_qty.as_decimal()
+        });
+        assert_eq!(
+            bought,
+            [Decimal::from(want); 2],
+            "gap to {gap}, {sooner} hours"
+        );
+    }
+}

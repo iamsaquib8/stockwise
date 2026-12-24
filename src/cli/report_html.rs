@@ -521,7 +521,7 @@ fn settings_section(output: &BacktestOutput, run: &Run) -> String {
                 if output.unofficial_closes.is_empty() {
                     ""
                 } else {
-                    " except the last, which has no official close yet"
+                    " except any that has no official close yet (named under Limits of this test)"
                 }
             ),
         ),
