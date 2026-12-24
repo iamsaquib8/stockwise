@@ -27,9 +27,9 @@ use stockwise_types::{
 use stockwise_vault::{SegmentKind, Vault, series_key};
 use stockwise_venues::risk::{ForWaiting, LiveRisk};
 use stockwise_venues::{
-    KeylessRouter, LiveConfig, LiveFeed, MarketFeed, OsKeyring, VenueError, ensure_bookable,
-    ensure_supported, history::days_between, history::unofficial_text, open_execution_venue,
-    waiting,
+    History, KeylessRouter, LiveConfig, LiveFeed, MarketFeed, OsKeyring, VenueError,
+    ensure_bookable, ensure_supported, history::days_between, history::unofficial_text,
+    open_execution_venue, waiting,
 };
 use tokio::sync::mpsc::Receiver;
 
@@ -108,7 +108,12 @@ pub(super) async fn paper(
     let vault = Vault::open(&Vault::default_dir())?;
     let mut history = Vec::new();
     for id in &ids {
-        history.extend(history::load_bars(&*feed, &vault, id, kind, None, None).await?);
+        let (mut bars, unofficial) =
+            history::load_from(None, &*feed, &vault, id, kind, None, None, 0).await?;
+        if let Some(bar) = drop_unsettled(&mut bars, unofficial, clock.now_ns()) {
+            eprintln!("note: {}", unofficial_text(&bar));
+        }
+        history.extend(bars);
     }
     drop(vault);
 
@@ -178,8 +183,8 @@ struct Settings {
     basket: bool,
 }
 
-/// Regular trading hours of one instrument, taken from its latest daily bar and carried over to
-/// other days in the exchange's own time.
+/// Regular trading hours of one instrument, taken from the session the venue names, else from its
+/// latest daily bar, and carried over to other days in the exchange's own time.
 #[derive(Debug, Clone, Copy)]
 struct Session {
     tz: TzRule,
@@ -197,13 +202,15 @@ impl Session {
         weekends: true,
     };
 
-    fn from_daily(id: &InstrumentId, bar: &Bar) -> Self {
-        Self {
+    fn from_daily(id: &InstrumentId, daily: &History) -> Option<Self> {
+        let last = || daily.bars.last().map(|b| (b.open_ts_ns, b.close_ts_ns + 1));
+        let (open_ns, end_ns) = daily.hours.or_else(last)?;
+        Some(Self {
             tz: time_zone(id),
-            open_ns: bar.open_ts_ns,
-            len_ns: bar.close_ts_ns - bar.open_ts_ns + 1,
+            open_ns,
+            len_ns: end_ns - open_ns,
             weekends: false,
-        }
+        })
     }
 
     fn local(&self, ts_ns: i64) -> i64 {
@@ -411,9 +418,8 @@ impl RunBroker {
         Ok(())
     }
 
-    /// Fill waiting orders from bars that run side by side, before the close of any counts. Then
-    /// take in all the closes, so that what the strategy sees does not depend on their order.
-    fn show_together(&mut self, bars: &[&Bar]) -> Result<(), EngineError> {
+    /// Fill waiting orders from bars that run side by side, before the close of any counts.
+    fn show_opens(&mut self, bars: &[&Bar]) -> Result<(), EngineError> {
         let mut marks = self.prices.clone();
         marks.extend(bars.iter().map(|b| (b.instrument.clone(), b.open)));
         for bar in bars {
@@ -425,10 +431,22 @@ impl RunBroker {
             let events = waiting::on_price(&mut self.paper, &event, limits, &marks, now_ns)?;
             self.record(&bar.instrument, events);
         }
+        // Until it ends, a bar counts at its open, or at a newer quote.
+        for bar in bars {
+            let quoted = self.quotes.get(&bar.instrument);
+            let newer = quoted.filter(|q| q.ts_ns >= bar.open_ts_ns);
+            let price = newer.map_or(bar.open, |q| q.last);
+            self.prices.insert(bar.instrument.clone(), price);
+        }
+        Ok(())
+    }
+
+    /// Take in the closes of bars that end together, so that what the strategy sees does not depend
+    /// on their order.
+    fn show_closes(&mut self, bars: &[&Bar]) {
         let closes = bars.iter().map(|b| (b.instrument.clone(), b.close));
         self.prices.extend(closes);
         self.closed = bars.iter().map(|b| b.instrument.clone()).collect();
-        Ok(())
     }
 
     /// The stored id of the strategy's order `id`, which an earlier run may have placed.
@@ -779,21 +797,29 @@ async fn next_quote(quotes: &mut Option<Quotes>) -> MarketEvent {
     std::future::pending().await
 }
 
-/// Bars in the order of time, those that run side by side in one group and in the order of their
-/// symbols. Around a half day the bars of one day can end hours apart, and an order that fills at
-/// the open of one must not know the close of another.
+/// Take a venue's last price out of `bars` while the closing auction can still move it. The loop asks
+/// for that day again. Returns the bar when it stays.
+fn drop_unsettled(bars: &mut Vec<Bar>, unofficial: Option<Bar>, now_ns: i64) -> Option<Bar> {
+    let bar = unofficial?;
+    if now_ns - bar.close_ts_ns >= LAST_PRICE_SETTLED_NS {
+        return Some(bar);
+    }
+    bars.retain(|b| *b != bar);
+    None
+}
+
+/// Bars in the order of time, those that run side by side in one group. As in a backtest, bars that
+/// end together keep the order of the symbols. Around a half day the bars of one day can end hours
+/// apart, and an order that fills at the open of one must not know the close of another.
 fn side_by_side(mut due: Vec<(usize, bool, Bar)>) -> Vec<Vec<(usize, bool, Bar)>> {
-    due.sort_by_key(|(_, _, b)| b.close_ts_ns);
+    // A basket decides on the last one, so bars that may not trade come first.
+    due.sort_by_key(|(i, trade, b)| (b.close_ts_ns, *trade, *i));
     let mut groups: Vec<Vec<(usize, bool, Bar)>> = Vec::new();
     for one in due {
         match groups.last_mut() {
             Some(group) if one.2.open_ts_ns < group[0].2.close_ts_ns => group.push(one),
             _ => groups.push(vec![one]),
         }
-    }
-    for group in &mut groups {
-        // A basket decides on the last one, so bars that may not trade come first.
-        group.sort_by_key(|(i, trade, _)| (*trade, *i));
     }
     groups
 }
@@ -958,7 +984,8 @@ impl Runner<'_> {
 
     /// Show the strategy every bar up to now without placing an order.
     fn warm_up(&mut self, mut history: Vec<Bar>, now_ns: i64) -> Result<()> {
-        history.retain(|b| b.close_ts_ns <= now_ns);
+        // A bar that ended while the history was loading is still to be decided on.
+        history.retain(|b| b.close_ts_ns <= self.settings.started_ns);
         history.sort_by_key(|b| (b.close_ts_ns, b.instrument.canonical()));
         let mut broker = WarmUp::default();
         // A basket only fills its indicators here. Without money its first rebalance stays due.
@@ -1099,11 +1126,10 @@ impl Runner<'_> {
                 continue;
             }
             let from = now_ns - 10 * DAY_NS;
-            let daily = self.feed.fetch_bars_between(&id, "1d", from, now_ns).await;
+            let daily = self.feed.fetch_history(&id, "1d", from, now_ns).await;
             let known = self.broker.sessions.contains_key(&id);
-            let due = match daily.as_deref() {
-                Ok([.., bar]) => {
-                    let session = Session::from_daily(&id, bar);
+            let due = match daily.ok().and_then(|d| Session::from_daily(&id, &d)) {
+                Some(session) => {
                     self.broker.sessions.insert(id.clone(), session);
                     let running_or_next = session.next(now_ns);
                     let opens = running_or_next.and_then(|(open, end)| {
@@ -1114,7 +1140,7 @@ impl Runner<'_> {
                     });
                     opens.unwrap_or(now_ns + DAY_NS)
                 }
-                _ => {
+                None => {
                     if !known {
                         self.note(format!(
                             "warning: the trading hours of {id} are not known yet, so it is asked for prices all the time"
@@ -1235,11 +1261,19 @@ impl Runner<'_> {
         }
         'all: for group in side_by_side(due) {
             let bars: Vec<_> = group.iter().map(|(_, _, b)| b).collect();
-            if let Err(e) = self.broker.show_together(&bars) {
+            if let Err(e) = self.broker.show_opens(&bars) {
                 self.note(format!("warning: the paper account is not available: {e}"));
                 break;
             }
-            for (i, trade, bar) in group {
+            let mut ended_ns = i64::MIN;
+            for n in 0..group.len() {
+                let (i, trade, bar) = group[n].clone();
+                if bar.close_ts_ns != ended_ns {
+                    ended_ns = bar.close_ts_ns;
+                    let bars = group.iter().map(|(_, _, b)| b);
+                    let ended: Vec<_> = bars.filter(|b| b.close_ts_ns == ended_ns).collect();
+                    self.broker.show_closes(&ended);
+                }
                 let open_ns = bar.open_ts_ns;
                 if daily {
                     let id = bar.instrument.clone();

@@ -196,6 +196,9 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
   price of another symbol, never against a later one.
 - **A backtest does not say when Yahoo has no closing price for a day.** `run` does, and so do the
   exchange files.
+- **A first download on the day of an early close** in London, Paris, Toronto, Sydney or another market
+  outside the US saves every day as if it ended early. This matters only in a test with several symbols.
+  Move the `vault` folder away and download again on a full trading day.
 - **A damaged or deleted file in the vault blocks its symbol**, and no command repairs it yet. Move the
   whole `vault` folder away; prices are then downloaded again.
 - **Some Yahoo bars for Indian shares are on days without trading**, and orders can fill on them.
