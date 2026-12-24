@@ -31,10 +31,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{
-    CostModel, DividendSet, FillModel, FillTiming, PaperBackplane, ReplayConfig,
+    CostModel, DividendSet, FillModel, FillTiming, PaperBackplane, ReplayConfig, StrategyKind,
     benchmark::{assess, covers_window, is_crypto, market_index, total_return_index},
-    lead_bars, monte_carlo_bootstrap, resolve_strategy_spec, run_replay_after, run_walk_forward,
-    split_warmup,
+    cold_symbols, lead_bars, monte_carlo_bootstrap, period_count, resolve_strategy_spec,
+    run_replay_after, run_walk_forward, split_warmup,
 };
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderBookL2, Price, Qty,
@@ -609,11 +609,12 @@ pub fn all_tools() -> Vec<Tool> {
         .with_annotations(read_only_local()),
         Tool::new(
             "run_backtest",
-            "Changes local data: first downloads missing or stale bars into the local vault, then replays a strategy over them. Orders fill at the next bar's open. Large orders cost more and take at most `max_volume` of a bar's volume; `volume` in the result lists the orders that got less than they wanted. Dividends are paid as cash on the ex-date to the shares held, before tax and not reinvested; `dividends` in the result says how much of the return they are, or that none were available. Compares with buy and hold and the market index (^SP500TR, which counts dividends, else ^GSPC or ^NSEI, which do not; see `index.includes_dividends`) and says why orders were refused or never placed. Historical samples only, not forecasts or advice.",
+            "Changes local data: first downloads missing or stale bars into the local vault, then replays a strategy over them, for one `symbol` or for several `symbols` in one account. Orders fill at the next bar's open. Large orders cost more and take at most `max_volume` of a bar's volume; `volume` in the result lists the orders that got less than they wanted. Dividends are paid as cash on the ex-date to the shares held, before tax and not reinvested; `dividends` in the result says how much of the return they are, or that none were available. Compares with buy and hold and the market index (^SP500TR, which counts dividends, else ^GSPC or ^NSEI, which do not; see `index.includes_dividends`) and says why orders were refused or never placed. Historical samples only, not forecasts or advice.",
             schema_obj(
                 json!({
-                    "strategy": { "type": "string", "description": "Built-in strategy (sma-cross, rsi-reversion, breakout) or the path of a .toml strategy file (TOML v2); see list_strategies. Only one symbol, so no rebalance baskets." },
-                    "symbol": { "type": "string", "description": "Instrument identifier present in the local vault." },
+                    "strategy": { "type": "string", "description": "Built-in strategy (sma-cross, rsi-reversion, breakout) or the path of a .toml strategy file (TOML v2); see list_strategies. A rebalance basket needs `symbols`." },
+                    "symbol": { "type": "string", "description": "Instrument identifier. Give either `symbol` or `symbols`." },
+                    "symbols": { "type": "string", "description": "Several instrument identifiers, separated by commas, such as AAPL,MSFT,JNJ,JPM. They share one account and must trade in one currency. An equal-weight basket needs enough of them to keep each below max_position_weight_pct (25% by default)." },
                     "initial_cash": { "type": "string", "description": "Exact decimal starting cash. Default: 100000." },
                     "qty": { "type": "string", "description": "Exact decimal per-trade quantity. Default: 1." },
                     "resolution": { "type": "string", "enum": ["bars_1d", "bars_1m", "1d", "1m"], "description": "Vault bar resolution. Default: bars_1d." },
@@ -626,7 +627,7 @@ pub fn all_tools() -> Vec<Tool> {
                     "cpcv": { "type": "boolean", "description": "Cross-validate nearby parameter sets (CPCV) and report the probability of overfitting and deflated Sharpe. Needs a long history; use an earlier `from`. Default: false." },
                     "monte_carlo": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Optional deterministic bootstrap Monte Carlo iteration count." }
                 }),
-                &["strategy", "symbol"],
+                &["strategy"],
             ),
         )
         .with_annotations(annotations(false, true, true, true)),
@@ -1220,7 +1221,7 @@ fn tool_list_strategies() -> Value {
                 "sized_by_risk": "name = \"trend\"\nkind = \"breakout\"\nrisk_per_trade = \"1%\"\ntrailing_stop_pct = \"8\"\n",
                 "rebalance": "name = \"basket\"\nkind = \"rebalance\"\nevery = \"month\"\n"
             },
-            "baskets": "run_backtest takes one symbol; run a rebalance file with `stockwise backtest FILE --symbols AAPL,MSFT,NVDA,AMZN`"
+            "baskets": "give run_backtest several `symbols`, such as AAPL,MSFT,NVDA,AMZN, or run `stockwise backtest FILE --symbols AAPL,MSFT,NVDA,AMZN`"
         },
         "disclaimer": DISCLAIMER,
     })
@@ -1258,10 +1259,29 @@ async fn backtest_bars(
     Ok(bars)
 }
 
+/// The symbols to test, and whether they were given as `symbols`.
+fn backtest_symbols(args: &Map<String, Value>) -> Result<(Vec<InstrumentId>, bool), String> {
+    let (raw, several) = match (optional_str(args, "symbol"), optional_str(args, "symbols")) {
+        (Some(one), None) => return Ok((vec![parse_instrument(one)?], false)),
+        (None, Some(list)) => (list, true),
+        _ => return Err("give either `symbol` or `symbols`".into()),
+    };
+    let mut ids: Vec<InstrumentId> = Vec::new();
+    for symbol in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let id = parse_instrument(symbol)?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    if ids.is_empty() {
+        return Err("no symbols in `symbols`".into());
+    }
+    Ok((ids, several))
+}
+
 async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, String> {
     let strategy_spec = &crate::strategy_file::checked(required_str(args, "strategy")?)?;
-    let symbol = required_str(args, "symbol")?;
-    let instrument = parse_instrument(symbol)?;
+    let (mut ids, several) = backtest_symbols(args)?;
     let initial_cash_raw = optional_str(args, "initial_cash").unwrap_or("100000");
     let qty_raw = optional_str(args, "qty").unwrap_or("1");
     let resolution = optional_str(args, "resolution").unwrap_or("bars_1d");
@@ -1300,69 +1320,98 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
     let order_qty = Qty::new(parse_positive_decimal(qty_raw, "qty")?);
 
     // Exchange files are stored as traded: a split in them would look like a crash.
-    if instrument.venue().ends_with("-RAW") {
+    if let Some(raw) = ids.iter().find(|id| id.venue().ends_with("-RAW")) {
         return Err(format!(
-            "`{instrument}` holds prices as traded, without splits; run `stockwise backtest {strategy_spec} --symbols {} --source {}` instead",
-            instrument.symbol(),
-            instrument
-                .venue()
-                .trim_end_matches("-RAW")
-                .to_ascii_lowercase()
+            "`{raw}` holds prices as traded, without splits; run `stockwise backtest {strategy_spec} --symbols {} --source {}` instead",
+            raw.symbol(),
+            raw.venue().trim_end_matches("-RAW").to_ascii_lowercase()
         ));
     }
+    // What the symbols alone settle is refused before anything is downloaded.
+    CostModel::for_all(&ids, ctx.default_currency)?;
 
     let vault = Vault::open(&ctx.vault_dir).map_err(|e| format!("failed to open vault: {e}"))?;
     let range = date_args(args)?;
     let notes = Notes::default();
+    let limits = || {
+        ctx.limits().map_err(|why| {
+            format!("the risk limits are not known, so no backtest can use them: {why}")
+        })
+    };
     let spec = resolve_strategy_spec(strategy_spec, order_qty)
-        .map_err(|e| format!("failed to resolve strategy `{strategy_spec}`: {e}"))?;
+        .map_err(|e| format!("failed to resolve strategy `{strategy_spec}`: {e}"))?
+        .with_symbols(&ids);
+    if several || spec.kind == StrategyKind::Rebalance {
+        spec.check_limits(&limits()?)
+            .map_err(|e| format!("failed to resolve strategy `{strategy_spec}`: {e}"))?;
+    }
     // Earlier bars get the indicators ready, so that the first day asked for can already trade.
     let warmup = spec.warmup_bars();
     let lead_ns = history::warmup_lead_ns(lead_bars(warmup), kind);
-    let bars = backtest_bars(ctx, &vault, &instrument, kind, range, lead_ns, &notes).await?;
-    if bars.is_empty() {
-        return Err(format!(
-            "no `{}` bars found in vault for {instrument}; run `vault_pull` first",
-            kind.as_str()
-        ));
+    let mut all_events: Vec<MarketEvent> = Vec::new();
+    for id in &mut ids {
+        let bars = backtest_bars(ctx, &vault, id, kind, range, lead_ns, &notes).await?;
+        if bars.is_empty() {
+            return Err(format!(
+                "no `{}` bars found in vault for {id}; run `vault_pull` first",
+                kind.as_str()
+            ));
+        }
+        let from = range.0.unwrap_or(i64::MIN);
+        let asked = bars.iter().filter(|b| b.open_ts_ns >= from).count();
+        if several && asked < 5 {
+            return Err(format!(
+                "insufficient bars for backtest on {id}: got {asked}"
+            ));
+        }
+        // The bars say what the price feed quotes a listing in when its symbol does not.
+        if let Some(unit) = bars[0].instrument.unit() {
+            *id = id.clone().with_unit(unit);
+        }
+        all_events.extend(bars.into_iter().map(MarketEvent::Bar));
     }
-
-    // The bars say what the price feed quotes a listing in when its symbol does not.
-    let instrument = match bars[0].instrument.unit() {
-        Some(unit) => instrument.with_unit(unit),
-        None => instrument,
+    let symbols: Vec<String> = ids.iter().map(ToString::to_string).collect();
+    let symbols = symbols.join(",");
+    // Again, now that the price feed has named the currencies the symbols leave open.
+    let (cost_model, currency) = match CostModel::for_all(&ids, ctx.default_currency)? {
+        Some(market) => market,
+        None if several => return Err("the currency of the symbols is not known".into()),
+        None => (
+            CostModel::for_instrument(&ids[0]),
+            ids[0].infer_currency(ctx.default_currency),
+        ),
     };
-    let cost_model = CostModel::for_instrument(&instrument);
-    let all_events: Vec<MarketEvent> = bars.iter().cloned().map(MarketEvent::Bar).collect();
+    // Bars that end together keep the order in which the symbols were given, as in the CLI.
+    all_events.sort_by_key(MarketEvent::ts_ns);
     let (earlier, events) = split_warmup(all_events, range.0, warmup);
     if events.is_empty() {
-        return Err(format!("no bars of {instrument} in the asked dates"));
+        return Err(format!("no bars of {symbols} in the asked dates"));
     }
     let mut dividends = DividendSet::new(count_dividends && !is_crypto(&cost_model));
     if dividends.counted {
-        let (known, complete) = history::saved_dividends(
-            &vault,
-            &instrument,
-            kind,
-            &bars[bars.len() - events.len()..],
-        )
-        .map_err(|e| format!("failed to read the dividends of {instrument}: {e:#}"))?;
-        dividends.add(&instrument, known, complete);
+        for id in &ids {
+            let bars: Vec<Bar> = events
+                .iter()
+                .filter_map(|event| match event {
+                    MarketEvent::Bar(bar) if bar.instrument == *id => Some(bar.clone()),
+                    _ => None,
+                })
+                .collect();
+            let (known, complete) = history::saved_dividends(&vault, id, kind, &bars)
+                .map_err(|e| format!("failed to read the dividends of {id}: {e:#}"))?;
+            dividends.add(id, known, complete);
+        }
     }
-    if earlier.len() < warmup {
+    for (id, bars) in cold_symbols(&earlier, &events, warmup) {
         notes.push(format!(
-            "the strategy needs {warmup} bars before its first signal and {instrument} has {} from \
-             before the test, so its signals can start late",
-            earlier.len()
+            "the strategy needs {warmup} bars before its first signal and {id} has {bars} from \
+             before the test, so its signals can start late"
         ));
     }
-    let currency = instrument.infer_currency(ctx.default_currency);
     let cfg = ReplayConfig {
         initial_cash: Money::new(initial_cash, currency),
         cost_model,
-        risk_limits: ctx.limits().map_err(|why| {
-            format!("the risk limits are not known, so no backtest can use them: {why}")
-        })?,
+        risk_limits: limits()?,
         allow_short: ctx.allow_short,
         fill_timing: FillTiming::default(),
         fill_model,
@@ -1376,9 +1425,14 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
         .map_err(|e| format!("replay failed: {e}"))?;
 
     let walkforward_json = if walkforward {
-        if events.len() >= 10 {
-            let train_len = events.len() / 2;
-            let test_len = (events.len() / 4).max(2);
+        let days = period_count(&events);
+        // With `symbols` the windows are those of the CLI.
+        let (least, train_len, test_len) = if several {
+            (40, (days / 2).max(20), (days / 5).max(10))
+        } else {
+            (10, days / 2, (days / 4).max(2))
+        };
+        if days >= least {
             let step = test_len;
             let warm = |before: &[MarketEvent]| spec.build_warm(before, cfg.initial_cash);
             let first = earlier.len();
@@ -1389,8 +1443,8 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
             }
         } else {
             Some(json!({
-                "note": "walk-forward validation requires at least 10 bars",
-                "bar_count": events.len(),
+                "note": format!("walk-forward validation requires at least {least} bars"),
+                "bar_count": days,
             }))
         }
     } else {
@@ -1406,8 +1460,9 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
         None
     };
 
-    let known = quote_currency_known(&instrument);
-    let index = match market_index(std::slice::from_ref(&instrument)).filter(|_| known) {
+    let known = ids.iter().all(quote_currency_known);
+    let index = match market_index(&ids).filter(|_| known) {
+        None if several => Err("there is no index to compare these symbols with".to_string()),
         None => Err("there is no index to compare this symbol with".to_string()),
         Some(symbol) => {
             // From the first bar's open, as the CLI does: the index's first day counts too.
@@ -1442,17 +1497,17 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
     };
     let warnings = strategy.warnings();
     drop(strategy);
-    let ready = earlier.len();
+    let ready = period_count(&earlier);
     let assessment = assess(&result, &events, &cfg, index, warmup, ready, warnings)
         .map_err(|e| format!("comparison failed: {e}"))?;
 
     let cpcv_report = cpcv
-        .then(|| crate::cpcv::report(strategy_spec, order_qty, &earlier, &events, &cfg))
+        .then(|| crate::cpcv::report(strategy_spec, &spec, &earlier, &events, &cfg))
         .transpose()?;
 
     let mut report = json!({
         "strategy": result.strategy,
-        "symbol": instrument.to_string(),
+        "symbol": symbols,
         "resolution": kind.as_str(),
         "bar_count": events.len(),
         "currency": currency.code(),

@@ -43,7 +43,14 @@ There are 15 tools, grouped here by what they change.
 | Changes the paper account | `get_paper_positions` (fills waiting orders first), `cancel_paper_order` |
 | Places a paper order | `place_paper_order` |
 
-There is no live order tool. `run_backtest` takes one symbol at a time.
+There is no live order tool.
+
+`run_backtest` takes one `symbol`, or several `symbols` separated by commas, such as
+`AAPL,MSFT,JNJ,JPM`. Several symbols share one account and must trade in one currency. This is also how
+to test a `rebalance` file ([baskets](backtesting.md#baskets)). The numbers are those of
+`stockwise backtest` for the same symbols, dates and settings. Two differences are left with a single
+`symbol`: `walkforward` uses other windows than `--walkforward`, and a size above your risk limits gives
+refused orders instead of an error.
 
 ## Resources
 
