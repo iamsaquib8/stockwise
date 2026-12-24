@@ -1,5 +1,5 @@
 //! Adapter for a user's own OpenAlgo server, written from its public API documentation
-//! (<https://docs.openalgo.in>). Nothing the server says is taken on trust.
+//! (<https://docs.openalgo.in>). It only reads, and nothing the server says is taken on trust.
 
 use crate::http::{
     DEFAULT_TIMEOUT_SECS, http_client_builder, map_reqwest_error, now_ts_ns, parse_decimal_value,
@@ -15,14 +15,11 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt;
 use stockwise_types::{
-    Currency, ExecutionEvent, InstrumentId, Lot, Money, OrderIntent, OrderType, Position, Price,
-    Qty, SessionState, Side, Tick, TimeInForce,
+    Currency, ExecutionEvent, InstrumentId, Lot, Money, OrderIntent, Position, Price, Qty,
+    SessionState, Side, Tick,
 };
-use tokio::sync::Mutex;
 
 const ID: &str = "openalgo";
-/// OpenAlgo files the orders it gets under this name.
-const STRATEGY: &str = "StockWise";
 const EXCHANGES: &[&str] = &[
     "NSE",
     "BSE",
@@ -280,74 +277,29 @@ fn order(row: &Value) -> Result<OpenAlgoOrder, VenueError> {
     })
 }
 
-/// The body of `POST /api/v1/placeorder`, without the API key.
-fn order_body(intent: &OrderIntent) -> Result<Value, VenueError> {
-    let rejected = |reason: String| VenueError::Rejected {
-        venue: ID.to_string(),
-        reason,
-    };
-    intent.validate().map_err(|e| rejected(e.to_string()))?;
-    let OrderIntent::Submit {
-        instrument,
-        side,
-        qty,
-        order_type,
-        tif,
-        ..
-    } = intent
-    else {
-        return Err(VenueError::Unsupported(
-            "openalgo can only place new orders".to_string(),
-        ));
-    };
-    // OpenAlgo's order has no field for how long it stands.
-    if *tif != TimeInForce::Day {
-        return Err(VenueError::Unsupported(format!(
-            "openalgo time-in-force '{tif:?}' is not supported (expected Day)"
-        )));
+/// Text from the server with the API key taken out. Control codes go first, so that none of them
+/// can keep the key in two pieces.
+fn redact(value: &mut Value, key: &str) {
+    match value {
+        Value::String(text) => {
+            let visible: String = text.chars().filter(|c| !c.is_control()).collect();
+            if visible.contains(key) {
+                *text = visible.replace(key, "[key]");
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| redact(item, key)),
+        Value::Object(fields) => fields.values_mut().for_each(|field| redact(field, key)),
+        _ => {}
     }
-    let (exchange, ticker) = exchange_and_ticker(ID, instrument)?;
-    let (price_type, price, trigger) = match order_type {
-        OrderType::Market => ("MARKET", None, None),
-        OrderType::Limit { price } => ("LIMIT", Some(price), None),
-        OrderType::Stop { trigger } => ("SL-M", None, Some(trigger)),
-        OrderType::StopLimit { trigger, limit } => ("SL", Some(limit), Some(trigger)),
-    };
-    let mut body = json!({
-        "strategy": STRATEGY,
-        "symbol": ticker,
-        "action": match side { Side::Buy => "BUY", Side::Sell => "SELL" },
-        "exchange": exchange.as_str(),
-        "pricetype": price_type,
-        "product": "CNC",
-        "quantity": super::checked_integer_qty(ID, qty)?.to_string(),
-    });
-    if let Some(price) = price {
-        body["price"] = json!(price.as_decimal().to_string());
-    }
-    if let Some(trigger) = trigger {
-        body["trigger_price"] = json!(trigger.as_decimal().to_string());
-    }
-    Ok(body)
 }
 
-/// What happened to a request that changes something at the broker.
-enum Written {
-    Done(Value),
-    Refused(String),
-    /// Queued in OpenAlgo's Action Center until its owner approves it.
-    Queued,
-    NotSent(VenueError),
-    Unclear(String),
+/// Text from the server, fit to print: no control codes, not too long.
+fn shown(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).take(200).collect()
 }
 
-/// What this program has sent since it started.
-#[derive(Default)]
-struct Sent {
-    /// Our order id to the broker's.
-    orders: BTreeMap<String, String>,
-    /// An order that may be at the broker, or may reach it later.
-    unsettled: Option<String>,
+fn read_only() -> VenueError {
+    VenueError::Unsupported("openalgo is read only: StockWise sends it no orders".to_string())
 }
 
 /// A user's own OpenAlgo server.
@@ -355,7 +307,6 @@ pub struct OpenAlgoVenue {
     url: String,
     api_key: Secret,
     client: Client,
-    sent: Mutex<Sent>,
 }
 
 impl fmt::Debug for OpenAlgoVenue {
@@ -385,62 +336,44 @@ impl OpenAlgoVenue {
                 .map_err(|e| VenueError::Http(format!("failed to build HTTP client: {e}")))?,
             url,
             api_key: creds.api_key,
-            sent: Mutex::default(),
         })
     }
 
-    /// Text from the server, made safe to show: no API key, no control codes, not too long.
-    fn shown(&self, text: &str) -> String {
-        text.replace(self.api_key.expose(), "[key]")
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(200)
-            .collect()
-    }
-
-    /// The HTTP status and the JSON of the answer, `Null` if it is not JSON.
-    async fn post(
-        &self,
-        path: &str,
-        mut body: Value,
-    ) -> Result<(StatusCode, Value), reqwest::Error> {
+    /// Every endpoint used here only reads. The key is taken out of the answer before anything
+    /// else looks at it.
+    async fn read(&self, path: &str, mut body: Value) -> Result<Value, VenueError> {
         body["apikey"] = json!(self.api_key.expose());
+        let failed = |e| map_reqwest_error(ID, e);
         let response = self
             .client
             .post(format!("{}/api/v1/{path}", self.url))
             .json(&body)
             .send()
-            .await?;
-        let status = response.status();
-        let text = response.text().await?;
-        Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
-    }
-
-    fn why(&self, status: StatusCode, answer: &Value) -> String {
-        match answer.get("message").and_then(Value::as_str) {
-            Some(message) => format!("HTTP {}: {}", status.as_u16(), self.shown(message)),
-            None => format!("HTTP {}", status.as_u16()),
-        }
-    }
-
-    /// Ask for something that changes nothing.
-    async fn read(&self, path: &str, body: Value) -> Result<Value, VenueError> {
-        let (status, answer) = self
-            .post(path, body)
             .await
-            .map_err(|e| map_reqwest_error(ID, e))?;
+            .map_err(failed)?;
+        let status = response.status();
         if status == StatusCode::TOO_MANY_REQUESTS {
             return Err(VenueError::RateLimited {
                 venue: ID.to_string(),
                 retry_after_ms: None,
             });
         }
+        let text = response.text().await.map_err(failed)?;
+        let mut answer = serde_json::from_str(&text).unwrap_or(Value::Null);
+        redact(&mut answer, self.api_key.expose());
         match answer.get("status").and_then(Value::as_str) {
             Some("success") if status.is_success() => Ok(answer),
-            Some("error") => Err(VenueError::Rejected {
-                venue: ID.to_string(),
-                reason: self.why(status, &answer),
-            }),
+            Some("error") => {
+                let message = answer.get("message").and_then(Value::as_str);
+                Err(VenueError::Rejected {
+                    venue: ID.to_string(),
+                    reason: format!(
+                        "HTTP {}: {}",
+                        status.as_u16(),
+                        shown(message.unwrap_or("no reason given"))
+                    ),
+                })
+            }
             _ => Err(VenueError::Http(format!(
                 "{ID}: {path} gave no usable answer (HTTP {})",
                 status.as_u16()
@@ -448,40 +381,11 @@ impl OpenAlgoVenue {
         }
     }
 
-    /// Send an order or a cancel, once.
-    async fn write(&self, path: &str, body: Value) -> Written {
-        let (status, answer) = match self.post(path, body).await {
-            Ok(reply) => reply,
-            Err(e) if e.is_connect() => return Written::NotSent(map_reqwest_error(ID, e)),
-            Err(e) => return Written::Unclear(map_reqwest_error(ID, e).to_string()),
-        };
-        // These are refusals made before anything reaches the broker.
-        if matches!(status.as_u16(), 400 | 401 | 403 | 404 | 422) {
-            return Written::Refused(self.why(status, &answer));
-        }
-        if !status.is_success() {
-            return Written::Unclear(self.why(status, &answer));
-        }
-        let mode = answer
-            .get("mode")
-            .map(|mode| mode.as_str().unwrap_or("unknown"));
-        match (answer.get("status").and_then(Value::as_str), mode) {
-            (Some("success"), None) => Written::Done(answer),
-            (Some("success"), Some("semi_auto")) => Written::Queued,
-            (Some("success"), Some("analyze")) => Written::Refused(
-                "OpenAlgo is in analyzer mode: this was simulated and nothing reached the broker"
-                    .to_string(),
-            ),
-            (Some("error"), _) => Written::Refused(self.why(status, &answer)),
-            _ => Written::Unclear("an answer that could not be read".to_string()),
-        }
-    }
-
     /// The broker that the server is signed in to.
     pub async fn broker(&self) -> Result<String, VenueError> {
         let answer = self.read("ping", json!({})).await?;
         let data = answer.get("data").unwrap_or(&Value::Null);
-        Ok(self.shown(field(data, "broker")?))
+        Ok(shown(field(data, "broker")?))
     }
 
     /// Whether the server simulates orders instead of sending them to the broker.
@@ -542,106 +446,13 @@ impl ExecutionVenue for OpenAlgoVenue {
         ID
     }
 
-    /// After an order whose fate is not known, no other order is sent by this venue.
-    async fn submit(&self, intent: &OrderIntent) -> Result<ExecutionEvent, VenueError> {
-        let body = order_body(intent)?;
-        let id = intent.client_order_id().to_string();
-        let mut sent = self.sent.lock().await;
-        if let Some(earlier) = &sent.unsettled {
-            return Err(VenueError::Rejected {
-                venue: ID.to_string(),
-                reason: format!(
-                    "not sent: order {earlier} may be at the broker or waiting for approval. \
-                     Check the order book in OpenAlgo, then start StockWise again"
-                ),
-            });
-        }
-        if sent.orders.contains_key(&id) {
-            return Err(VenueError::Rejected {
-                venue: ID.to_string(),
-                reason: format!("not sent: order {id} was already placed"),
-            });
-        }
-        // Set before sending, so that a request dropped half way still counts.
-        sent.unsettled = Some(id.clone());
-        let unclear = |why: String| {
-            VenueError::Http(format!(
-                "{ID}: order {id} may or may not have been placed ({why}). Check the order book \
-                 in OpenAlgo before you send anything again"
-            ))
-        };
-        match self.write("placeorder", body).await {
-            Written::Done(answer) => {
-                let order_id = answer
-                    .get("orderid")
-                    .and_then(Value::as_str)
-                    .filter(|order_id| valid_order_id(order_id))
-                    .ok_or_else(|| unclear("success without a usable order id".to_string()))?;
-                sent.unsettled = None;
-                sent.orders.insert(id.clone(), order_id.to_string());
-                Ok(ExecutionEvent::Accepted {
-                    client_order_id: id,
-                    venue_order_id: order_id.to_string(),
-                })
-            }
-            Written::Refused(reason) => {
-                sent.unsettled = None;
-                Ok(ExecutionEvent::Rejected {
-                    client_order_id: id,
-                    reason,
-                })
-            }
-            Written::NotSent(e) => {
-                sent.unsettled = None;
-                Err(e)
-            }
-            Written::Queued => Err(VenueError::Http(format!(
-                "{ID}: order {id} is waiting for approval in OpenAlgo's Action Center and is not \
-                 at the broker yet. Approve or reject it there; do not send it again"
-            ))),
-            Written::Unclear(why) => Err(unclear(why)),
-        }
+    /// Refused before any request: the connector only reads.
+    async fn submit(&self, _: &OrderIntent) -> Result<ExecutionEvent, VenueError> {
+        Err(read_only())
     }
 
-    /// Only an order placed by this program since it started can be cancelled here.
-    async fn cancel(&self, client_order_id: &str) -> Result<ExecutionEvent, VenueError> {
-        let rejected = |reason: String| VenueError::Rejected {
-            venue: ID.to_string(),
-            reason,
-        };
-        let order_id = self
-            .sent
-            .lock()
-            .await
-            .orders
-            .get(client_order_id)
-            .cloned()
-            .ok_or_else(|| {
-                rejected(format!(
-                    "no OpenAlgo order id is known for {client_order_id}; cancel it in OpenAlgo"
-                ))
-            })?;
-        let unclear = |why: String| {
-            VenueError::Http(format!(
-                "{ID}: order {order_id} may or may not be cancelled ({why}). Check the order \
-                 book in OpenAlgo"
-            ))
-        };
-        let body = json!({ "orderid": order_id, "strategy": STRATEGY });
-        match self.write("cancelorder", body).await {
-            Written::Done(answer)
-                if answer.get("orderid").and_then(Value::as_str) == Some(&order_id) =>
-            {
-                Ok(ExecutionEvent::Cancelled {
-                    client_order_id: client_order_id.to_string(),
-                })
-            }
-            Written::Done(_) => Err(unclear("the answer names another order".to_string())),
-            Written::Refused(reason) => Err(rejected(reason)),
-            Written::NotSent(e) => Err(e),
-            Written::Queued => Err(unclear("it was queued for approval".to_string())),
-            Written::Unclear(why) => Err(unclear(why)),
-        }
+    async fn cancel(&self, _: &str) -> Result<ExecutionEvent, VenueError> {
+        Err(read_only())
     }
 
     /// Open NSE and BSE positions, one for each share. Fails instead of leaving one out or

@@ -178,7 +178,7 @@ pub fn build_venue_catalog() -> Vec<VenueMetadata> {
             name: "OpenAlgo (your own server)",
             market: "india",
             supports_market_data: false,
-            supports_execution: true,
+            supports_execution: false,
             supports_paper: false,
             requires_auth: true,
             default_endpoint: "your server ([brokers.openalgo] url)",

@@ -567,7 +567,7 @@ pub fn run_venue_login(
         None => trimmed,
     };
     // Validate venue-specific credential schema offline before overwriting OS keyring.
-    if meta.supports_execution {
+    if meta.supports_execution || openalgo_url.is_some() {
         let mem = stockwise_venues::MemoryKeyring::new();
         mem.set(&venue_account_key(&id), trimmed)?;
         open_execution_venue(&id, &mem, meta.supports_paper)

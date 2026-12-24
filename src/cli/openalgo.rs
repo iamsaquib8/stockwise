@@ -3,7 +3,7 @@
 
 use super::error::{bail_invalid, bail_rejected};
 use super::{CommandStatus, OutputFormat};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde_json::Value;
 use std::path::Path;
 use stockwise_types::InstrumentId;
@@ -105,29 +105,33 @@ pub(super) async fn test(config: Option<&Path>, format: OutputFormat) -> Result<
         Ok(venue) => probe(&venue).await,
         Err(e) => Err(e),
     };
-    let ok = result.is_ok();
-    let (mode, detail) = match result {
-        Ok(found) => found,
-        Err(e) => ("unknown", format!("{e:#}")),
+    report(result, format)
+}
+
+fn report(result: Result<(&str, String)>, format: OutputFormat) -> Result<()> {
+    let (mode, detail, failure) = match result {
+        Ok((mode, detail)) => (mode, detail, None),
+        Err(e) => ("unknown", format!("{e:#}"), Some(e)),
     };
     let status = CommandStatus {
         command: "venue",
-        status: if ok { "ok" } else { "error" },
+        status: if failure.is_none() { "ok" } else { "error" },
         mode: mode.to_string(),
         detail,
         symbols: vec![],
     };
     super::emit_status(format, &status)?;
-    if !ok {
-        bail!("venue test failed for `openalgo`");
+    match failure {
+        // The cause keeps its type, and so its `--json` error code.
+        Some(e) => Err(e.context("venue test failed for `openalgo`")),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stockwise_venues::{MemoryKeyring, venue_account_key};
+    use stockwise_venues::{MemoryKeyring, VenueError, venue_account_key};
 
     fn settings(name: &str, text: &str) -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -184,5 +188,16 @@ mod tests {
         assert!(saved("https://mine.example", &keyring).is_ok());
         let error = saved("https://theirs.example", &keyring).unwrap_err();
         assert!(error.to_string().contains("was saved for"), "{error}");
+    }
+
+    #[test]
+    fn a_refusal_is_still_rejected_after_the_status_line() {
+        let refused = VenueError::Rejected {
+            venue: "openalgo".into(),
+            reason: "no".into(),
+        };
+        let error = report(Err(refused.into()), OutputFormat::Json).unwrap_err();
+        let json = crate::cli::error::json_error(&error);
+        assert!(json.contains(r#""code":"rejected""#), "{json}");
     }
 }

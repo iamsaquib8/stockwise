@@ -2,16 +2,12 @@
 //! OpenAlgo's public API documentation (<https://docs.openalgo.in>); every value, symbol, id and
 //! text is invented here. No real server or broker is involved.
 
-use async_trait::async_trait;
-use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use stockwise_engine::{EngineError, LiveBackplane, LiveConfirmation, LiveOrderRouter};
 use stockwise_types::{
-    Currency, ExecutionEvent, InstrumentId, Money, OrderIntent, OrderType, Position, Price, Qty,
-    RiskLimits, Side, TimeInForce,
+    Currency, InstrumentId, Money, OrderIntent, OrderType, Qty, Side, TimeInForce,
 };
 use stockwise_venues::{
     ExecutionVenue, OpenAlgoCredentials, OpenAlgoOrderStatus, OpenAlgoVenue, Secret, VenueError,
@@ -27,8 +23,6 @@ const KEY: &str = "test-key-123";
 enum Reply {
     Json(u16, Value),
     Text(u16, &'static str),
-    /// Read the request, then close without an answer.
-    Hang,
 }
 
 fn ok(body: Value) -> Reply {
@@ -106,7 +100,6 @@ impl Server {
                     let (status, body) = match reply {
                         Reply::Json(status, body) => (status, body.to_string()),
                         Reply::Text(status, body) => (status, body.to_string()),
-                        Reply::Hang => return,
                     };
                     let answer = format!(
                         "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
@@ -133,23 +126,6 @@ fn id(raw: &str) -> InstrumentId {
     raw.parse().unwrap()
 }
 
-fn buy(client_order_id: &str, qty: Decimal, price: Decimal) -> OrderIntent {
-    OrderIntent::Submit {
-        client_order_id: client_order_id.to_string(),
-        instrument: id("ACME.NS"),
-        side: Side::Buy,
-        qty: Qty::new(qty),
-        order_type: OrderType::Limit {
-            price: Price::try_new(price).unwrap(),
-        },
-        tif: TimeInForce::Day,
-    }
-}
-
-fn placed() -> Reply {
-    ok(json!({ "orderid": "TEST-NEW-7", "status": "success" }))
-}
-
 fn position_row(symbol: &str, exchange: &str, product: &str, qty: &str, average: &str) -> Value {
     json!({
         "symbol": symbol, "exchange": exchange, "product": product,
@@ -164,10 +140,10 @@ fn position_book(rows: &[Value]) -> Reply {
 #[tokio::test]
 async fn reads_every_answer() {
     let holding = |symbol: &str, quantity: u32| json!({"symbol": symbol, "exchange": "NSE", "product": "CNC", "quantity": quantity});
-    let order = |id: &str, pricetype: &str, price: f64, status: &str| {
+    let order = |id: &str, pricetype: &str, price: &str, status: &str| {
         json!({"action": "BUY", "symbol": "ACME", "exchange": "NSE", "orderid": id,
             "product": "MIS", "quantity": "2", "price": price, "pricetype": pricetype,
-            "order_status": status, "trigger_price": 0.0})
+            "order_status": status, "trigger_price": "0"})
     };
     let server = Server::default();
     server
@@ -192,14 +168,14 @@ async fn reads_every_answer() {
         .on(
             "orderbook",
             ok(json!({"status": "success", "data": {"orders": [
-                order("TEST-1", "MARKET", 41.0, "complete"),
-                order("TEST-2", "LIMIT", 39.5, "cancelled")
+                order("TEST-1", "MARKET", "41", "complete"),
+                order("TEST-2", "LIMIT", "39.5", "cancelled")
             ]}})),
         )
         .on(
             "quotes",
             ok(json!({"status": "success", "data": {
-                "ltp": 41.35, "bid": 41.3, "ask": 41.4, "prev_close": 40.8
+                "ltp": "41.35", "bid": "41.3", "ask": "41.4", "prev_close": "40.8"
             }})),
         );
     let venue = server.start().await;
@@ -288,8 +264,8 @@ async fn positions_leave_nothing_out_and_make_no_cost_up() {
 async fn an_odd_answer_is_an_error_that_never_shows_the_key() {
     let order = |name: &str, value: Value| {
         let mut row = json!({"action": "BUY", "symbol": "ACME", "exchange": "NSE",
-            "orderid": "1", "product": "MIS", "quantity": "1", "price": 39.5,
-            "trigger_price": 0.0, "order_status": "open"});
+            "orderid": "1", "product": "MIS", "quantity": "1", "price": "39.5",
+            "trigger_price": "0", "order_status": "open"});
         row[name] = value;
         ok(json!({"status": "success", "data": {"orders": [row]}}))
     };
@@ -300,7 +276,7 @@ async fn an_odd_answer_is_an_error_that_never_shows_the_key() {
         order("action", json!("HOLD")),
         order("quantity", json!("0.5")),
         order("quantity", json!("-1")),
-        order("price", json!(-39.5)),
+        order("price", json!("-39.5")),
         order("price", json!("lots")),
         ok(json!({"status": "success", "data": {"orders": null}})),
         ok(json!({"data": {"orders": []}})),
@@ -315,19 +291,26 @@ async fn an_odd_answer_is_an_error_that_never_shows_the_key() {
         "orderbook",
         Reply::Json(
             403,
-            json!({"status": "error", "message": format!("bad key {KEY}\u{7}")}),
+            json!({"status": "error", "message": format!("bad key {}\u{7}{}", &KEY[..4], &KEY[4..])}),
         ),
     );
     server.on("orderbook", Reply::Text(429, "slow down"));
     server.on("orderbook", order("order_status", json!("half done")));
-    server.on(
-        "holdings",
-        ok(json!({"status": "success", "data": {"holdings": [
-            {"symbol": "ZEBRA", "exchange": "NSE", "product": "CNC", "quantity": -5}
-        ]}})),
-    );
+    // The key where a symbol belongs, whole and split by a control code.
+    let split = format!("{}\u{7}{}", &KEY[..4], &KEY[4..]);
+    for symbol in ["ZEBRA", KEY, &split] {
+        server.on(
+            "holdings",
+            ok(json!({"status": "success", "data": {"holdings": [
+                {"symbol": symbol, "exchange": "NSE", "product": "CNC", "quantity": -5}
+            ]}})),
+        );
+    }
     let venue = server.start().await;
-    assert!(venue.holdings().await.is_err());
+    for _ in 0..3 {
+        let error = venue.holdings().await.unwrap_err().to_string();
+        assert!(!error.to_ascii_lowercase().contains(KEY), "{error}");
+    }
 
     for n in 0..bad.len() {
         assert!(venue.order_book().await.is_err(), "answer {n}");
@@ -342,257 +325,40 @@ async fn an_odd_answer_is_an_error_that_never_shows_the_key() {
     assert_eq!(orders[0].status, OpenAlgoOrderStatus::Unknown);
 }
 
-/// As `src/cli` bridges a venue to the engine.
-struct Router(OpenAlgoVenue);
-
-#[async_trait]
-impl LiveOrderRouter for Router {
-    fn venue_id(&self) -> &str {
-        self.0.id()
-    }
-
-    async fn submit(&self, intent: &OrderIntent) -> Result<ExecutionEvent, EngineError> {
-        self.0
-            .submit(intent)
-            .await
-            .map_err(|e| EngineError::VenueError(e.to_string()))
-    }
-
-    async fn cancel(&self, id: &str, _: &InstrumentId) -> Result<ExecutionEvent, EngineError> {
-        self.0
-            .cancel(id)
-            .await
-            .map_err(|e| EngineError::VenueError(e.to_string()))
-    }
-
-    async fn positions(&self) -> Result<Vec<Position>, EngineError> {
-        self.0
-            .positions()
-            .await
-            .map_err(|e| EngineError::VenueError(e.to_string()))
-    }
-
-    async fn balances(&self) -> Result<Vec<Money>, EngineError> {
-        self.0
-            .balances()
-            .await
-            .map_err(|e| EngineError::VenueError(e.to_string()))
-    }
-}
-
-async fn send(
-    backplane: &mut LiveBackplane<Router>,
-    intent: &OrderIntent,
-) -> Result<ExecutionEvent, EngineError> {
-    let now = chrono::Utc::now().timestamp_nanos_opt().unwrap();
-    backplane
-        .submit_order(
-            intent,
-            None,
-            Currency::INR,
-            Decimal::ONE,
-            &BTreeMap::new(),
-            now,
-        )
-        .await
-}
-
 #[tokio::test]
-async fn the_live_gate_stands_before_every_order() {
+async fn it_takes_no_order() {
     let server = Server::default();
-    server
-        .on(
-            "funds",
-            ok(json!({"status": "success", "data": {"availablecash": "90000"}})),
-        )
-        .on("placeorder", placed())
-        .on(
-            "cancelorder",
-            ok(json!({"orderid": "TEST-NEW-7", "status": "success"})),
-        );
-    let limits = RiskLimits {
-        max_order_notional: dec!(1000),
-        max_position_weight_pct: dec!(100),
-        max_daily_loss: dec!(1000),
-        kill_switch_armed: false,
-    };
-    let unconfirmed = LiveConfirmation {
-        live: true,
-        yes_live: false,
-    };
-    assert!(LiveBackplane::new(Router(server.start().await), unconfirmed, limits).is_err());
-
-    let confirmed = LiveConfirmation {
-        live: true,
-        yes_live: true,
-    };
-    let mut backplane =
-        LiveBackplane::new(Router(server.start().await), confirmed, limits).unwrap();
-    backplane.reconcile_balances().await.unwrap();
-    // 100 shares at 40 is over the cap of 1000.
-    let too_big = send(&mut backplane, &buy("big", dec!(100), dec!(40))).await;
-    assert!(
-        matches!(too_big, Err(EngineError::RiskRejected { .. })),
-        "{too_big:?}"
-    );
-    backplane.risk_gate_mut().set_kill_switch(true);
-    assert!(
-        send(&mut backplane, &buy("killed", dec!(1), dec!(40)))
-            .await
-            .is_err()
-    );
-    assert!(server.sent("placeorder").is_empty());
-
-    backplane.risk_gate_mut().set_kill_switch(false);
-    let event = send(&mut backplane, &buy("one", dec!(1), dec!(40)))
-        .await
-        .unwrap();
-    assert_eq!(
-        event,
-        ExecutionEvent::Accepted {
-            client_order_id: "one".into(),
-            venue_order_id: "TEST-NEW-7".into(),
-        }
-    );
-    assert_eq!(
-        server.sent("placeorder"),
-        [
-            json!({"apikey": KEY, "strategy": "StockWise", "symbol": "ACME", "action": "BUY",
-            "exchange": "NSE", "pricetype": "LIMIT", "product": "CNC", "quantity": "1",
-            "price": "40"})
-        ]
-    );
-    let again = send(&mut backplane, &buy("one", dec!(1), dec!(40))).await;
-    assert!(again.is_err(), "{again:?}");
-    assert_eq!(server.sent("placeorder").len(), 1);
-
-    let cancelled = backplane.emergency_cancel_all().await.unwrap();
-    assert_eq!(
-        cancelled,
-        [ExecutionEvent::Cancelled {
-            client_order_id: "one".into()
-        }]
-    );
-    assert_eq!(
-        server.sent("cancelorder"),
-        [json!({"apikey": KEY, "strategy": "StockWise", "orderid": "TEST-NEW-7"})]
-    );
-}
-
-#[tokio::test]
-async fn an_unclear_answer_never_leads_to_a_second_order() {
-    let semi_auto = json!({"status": "success", "mode": "semi_auto", "pending_order_id": 7});
-    for (reply, says) in [
-        (Reply::Hang, "may or may not"),
-        (
-            Reply::Json(500, json!({"status": "error", "message": "broker"})),
-            "may or may not",
-        ),
-        (
-            Reply::Json(502, json!({"status": "error", "message": "lost"})),
-            "may or may not",
-        ),
-        (
-            Reply::Json(429, json!({"status": "error", "message": "busy"})),
-            "may or may not",
-        ),
-        (Reply::Text(200, "<html>"), "may or may not"),
-        (ok(json!({"status": "success"})), "may or may not"),
-        (
-            ok(json!({"status": "success", "orderid": "../1"})),
-            "may or may not",
-        ),
-        (
-            ok(json!({"status": "success", "orderid": "1", "mode": "paper"})),
-            "may or may not",
-        ),
-        (ok(semi_auto), "waiting for approval"),
-    ] {
-        let server = Server::default();
-        server.on("placeorder", reply).on("placeorder", placed());
-        let venue = server.start().await;
-        let error = venue
-            .submit(&buy("a", dec!(1), dec!(40)))
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains(says), "{error}");
-        for next in ["a", "b"] {
-            let error = venue
-                .submit(&buy(next, dec!(1), dec!(40)))
-                .await
-                .unwrap_err();
-            assert!(error.to_string().contains("not sent"), "{error}");
-        }
-        assert_eq!(server.sent("placeorder").len(), 1, "{error}");
-    }
-}
-
-#[tokio::test]
-async fn a_clear_refusal_is_a_rejection_and_the_next_order_goes_out() {
-    let refusals = [
-        Reply::Json(400, json!({"status": "error", "message": "bad field"})),
-        Reply::Json(403, json!({"status": "error", "message": "key refused"})),
-        ok(json!({"status": "error", "message": "not enough cash here"})),
-        ok(json!({"status": "success", "orderid": "TEST-SIM-1", "mode": "analyze"})),
+    let venue = server.start().await;
+    let instrument = id("ACME.NS");
+    let intents = [
+        OrderIntent::Submit {
+            client_order_id: "a".into(),
+            instrument: instrument.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(1)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Day,
+        },
+        OrderIntent::Amend {
+            client_order_id: "a".into(),
+            instrument: instrument.clone(),
+            new_qty: Some(Qty::new(dec!(2))),
+            new_limit: None,
+        },
+        OrderIntent::Cancel {
+            client_order_id: "a".into(),
+            instrument,
+        },
     ];
-    let server = Server::default();
-    for reply in &refusals {
-        server.on("placeorder", reply.clone());
+    let mut refusals = vec![venue.cancel("a").await.unwrap_err()];
+    for intent in &intents {
+        refusals.push(venue.submit(intent).await.unwrap_err());
     }
-    server.on("placeorder", placed());
-    let venue = server.start().await;
-    for n in 0..refusals.len() {
-        let event = venue
-            .submit(&buy(&format!("r{n}"), dec!(1), dec!(40)))
-            .await
-            .unwrap();
-        assert!(
-            matches!(event, ExecutionEvent::Rejected { .. }),
-            "{event:?}"
-        );
+    for error in refusals {
+        assert!(matches!(error, VenueError::Unsupported(_)), "{error}");
+        assert!(error.to_string().contains("read only"), "{error}");
     }
-    // Nothing that was refused, a simulated order included, can be cancelled as if it were real.
-    assert!(venue.cancel("r3").await.is_err());
-    let event = venue.submit(&buy("real", dec!(1), dec!(40))).await.unwrap();
-    assert!(
-        matches!(event, ExecutionEvent::Accepted { .. }),
-        "{event:?}"
-    );
-}
-
-#[tokio::test]
-async fn what_cannot_be_sent_as_asked_is_not_sent() {
-    let server = Server::default();
-    let venue = server.start().await;
-    let mut ioc = buy("i", dec!(1), dec!(40));
-    if let OrderIntent::Submit { tif, .. } = &mut ioc {
-        *tif = TimeInForce::Ioc;
-    }
-    let mut abroad = buy("u", dec!(1), dec!(40));
-    if let OrderIntent::Submit { instrument, .. } = &mut abroad {
-        *instrument = id("AAPL");
-    }
-    for intent in [ioc, abroad, buy("f", dec!(0.5), dec!(40))] {
-        assert!(venue.submit(&intent).await.is_err(), "{intent:?}");
-    }
-    assert!(venue.cancel("never-placed").await.is_err());
     assert!(server.0.lock().unwrap().seen.is_empty());
-}
-
-#[tokio::test]
-async fn a_server_that_is_not_there_got_no_order() {
-    // Nothing listens here once the listener is dropped.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
-    let venue = venue(&url);
-    for _ in 0..2 {
-        let error = venue
-            .submit(&buy("a", dec!(1), dec!(40)))
-            .await
-            .unwrap_err();
-        assert!(matches!(error, VenueError::Disconnected(_)), "{error}");
-    }
 }
 
 #[test]

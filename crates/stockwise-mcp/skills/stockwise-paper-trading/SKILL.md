@@ -109,9 +109,8 @@ Broker connectors keep credentials in the OS keyring: `zerodha`, `angel`,
 `upstox`, `dhan`, `fyers`, `openalgo`, `alpaca` and `ibkr`. `stockwise venue`
 manages them; `stockwise venue login` handles secrets, so let the user run it.
 The Indian connectors accept `NSE` and `BSE`, `Day` and `Ioc` orders (not `Gtc`
-or `Fok`; `openalgo` takes `Day` only) and whole shares only. `openalgo` reads
-from the user's own server, named in `[brokers.openalgo] url`, and sends it no
-orders.
+or `Fok`) and whole shares only. `openalgo` is read only: it reads from the
+user's own server, named in `[brokers.openalgo] url`, and takes no orders.
 
 Never invent buy/sell calls, price targets, stop losses or forecasts. This is
 not financial advice.

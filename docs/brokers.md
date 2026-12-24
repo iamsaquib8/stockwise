@@ -63,10 +63,8 @@ stockwise venue test openalgo
 - `venue test` reads the broker name, analyzer mode, funds, holdings, positions, the order book and
   a quote of `NSE:RELIANCE`, and prints how many it found.
 - Money is read as rupees, so use it with an Indian broker.
-- Like the other connectors, its code can place and cancel orders, but no command does. For when
-  one does: NSE and BSE shares only, whole numbers, delivery (`CNC`), for the day. An order is sent
-  once; after an unclear answer, or one that waits in OpenAlgo's Action Center, no other order goes
-  out until StockWise is restarted, and an order simulated in analyzer mode counts as not placed.
+- The connector is read only: an order, a cancel or a change is refused before anything is sent.
+- An older StockWise refuses a settings file that has `[brokers.openalgo]`.
 
 ## Which share an order names
 
