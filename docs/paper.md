@@ -20,7 +20,8 @@ trade in it. There is no reset command; remove the file to start again.
 ## Orders and fills
 
 - Without `--limit`, the order is a market order. It fills from a live quote, with slippage and
-  charges from the [cost model](methodology.md#costs).
+  charges from the [cost model](methodology.md#costs). It fills whole, whatever its size: only a
+  [backtest](backtesting.md#large-orders) limits large orders and makes them cost more.
 - With `--limit`, it fills at once only if the live price allows it. Otherwise it waits.
 - A waiting order fills while `run` or the desk is open, or the next time you use an `order`
   command; it is then checked against the prices since. `order status` lists it.

@@ -151,6 +151,8 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 | `--resolution` | `1d` (default) or `1m` |
 | `--size` | `25%` of the account, or a quantity |
 | `--fill` | `next-open` (default) or `close` |
+| `--slippage` | `square-root` (default): [large orders](backtesting.md#large-orders) cost more. `fixed`: one cost for every size, and every order fills whole |
+| `--max-volume` | The largest share of a bar's volume that orders fill, `10%` by default |
 | `--report <FILE>`, `--force` | Save one HTML page; replace a file StockWise did not write |
 | `--source` | `nse` or `bse`: the exchange's own files, without dividends |
 | `--dividends` | `on` (default) or `off`. See [current limits](backtesting.md#current-limits) |

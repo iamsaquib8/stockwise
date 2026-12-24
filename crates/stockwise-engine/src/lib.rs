@@ -26,6 +26,7 @@ pub mod strategy;
 pub mod today;
 pub mod toml_strategy;
 pub mod validation;
+pub mod volume;
 
 pub use costs::{Brokerage, Charges, CostEstimate, CostModel};
 pub use dividends::{DividendPayment, DividendSet, DividendSummary, closed_results};
@@ -39,7 +40,7 @@ pub use ledger::PortfolioLedger;
 pub use live::{LiveBackplane, LiveConfirmation, LiveOrderRouter};
 pub use paper::{PaperBackplane, PaperBroker, check_order_pricing};
 pub use rebalance::{Every, RebalanceStrategy, Weights};
-pub use replay::{ReplayConfig, ReplayResult, run_replay};
+pub use replay::{ReplayConfig, ReplayResult, run_replay, run_replay_after};
 pub use risk_gate::RiskGate;
 pub use rules::{RuleCondition, RulesStrategy};
 pub use session::{Broker, step, warm_up};
@@ -59,6 +60,7 @@ pub use validation::{
     monte_carlo_bootstrap, period_count, run_cpcv, run_walk_forward, split_warmup,
     walk_forward_splits,
 };
+pub use volume::{CutOrder, DEFAULT_MAX_VOLUME_PCT, FillModel, VolumeEffects};
 
 /// Crate identifier used during workspace initialization checks.
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");

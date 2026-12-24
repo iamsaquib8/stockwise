@@ -17,6 +17,7 @@ use crate::today::{
     BAR_END_SLACK_NS, NS_PER_UTC_DAY, PriceDate, TradingDay, event_day, order_day, session_day,
     utc_day_index,
 };
+use crate::volume::{CutOrder, FillModel, Volume, VolumeEffects};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
@@ -91,9 +92,12 @@ impl WaitingOrder {
 #[derive(Debug, Clone)]
 struct Shown {
     event: MarketEvent,
-    /// `event` less the book levels already taken.
+    /// `event` less the book levels already taken. With a volume limit, the volume of a bar is what
+    /// orders may still take of it.
     seen: MarketEvent,
     now_ns: i64,
+    /// False for a bar on which nothing traded: it reaches no order.
+    traded: bool,
     executions: Vec<ExecutionEvent>,
 }
 
@@ -103,6 +107,7 @@ impl Shown {
             seen: event.clone(),
             event,
             now_ns,
+            traded: true,
             executions: Vec::new(),
         }
     }
@@ -181,6 +186,8 @@ pub struct SimBroker {
     closed: Vec<InstrumentId>,
     /// What the bars in `closed` did to the orders.
     untold: Vec<ExecutionEvent>,
+    /// Limits and prices fills on bars by volume. `None` fills every order whole.
+    volume: Option<Volume>,
 }
 
 impl SimBroker {
@@ -214,7 +221,31 @@ impl SimBroker {
             begun: Vec::new(),
             closed: Vec::new(),
             untold: Vec::new(),
+            volume: None,
         })
+    }
+
+    /// Price and limit fills on bars by `model`. `earlier` bars tell what is usual at the start.
+    #[must_use]
+    pub fn with_fill_model(mut self, model: FillModel, earlier: &[MarketEvent]) -> Self {
+        self.volume = Volume::new(model);
+        if let Some(volume) = &mut self.volume {
+            for event in earlier {
+                if let MarketEvent::Bar(bar) = event {
+                    volume.end(bar);
+                }
+            }
+        }
+        self
+    }
+
+    /// What the volume of the bars did to the orders so far.
+    #[must_use]
+    pub fn volume_effects(&self) -> VolumeEffects {
+        self.volume
+            .as_ref()
+            .map(Volume::effects)
+            .unwrap_or_default()
     }
 
     /// Pay `dividends` on their ex-dates to the positions held then. Only [`Broker::on_market`]
@@ -301,6 +332,9 @@ impl SimBroker {
             let [date, _] = self.today.dates(&s.event, s.now_ns);
             let [price, _] = first_and_last(&s.event);
             self.note_price(s.event.instrument(), price, date);
+            if let (Some(volume), MarketEvent::Bar(bar)) = (&mut self.volume, &mut s.seen) {
+                s.traded = volume.begin(bar);
+            }
         }
         let mut waiting = std::mem::take(&mut self.waiting);
         let mut turns: Vec<usize> = (0..waiting.len()).collect();
@@ -316,7 +350,11 @@ impl SimBroker {
                 continue;
             };
             let first_ts_ns = first_price_ts_ns(&s.event);
-            if first_ts_ns >= order.eligible_ns {
+            if first_ts_ns >= order.eligible_ns && !s.traded {
+                if let (OrderType::Market, Some(v)) = (order.order.order_type, &mut self.volume) {
+                    v.hold_up(&order.venue_order_id, first_ts_ns);
+                }
+            } else if first_ts_ns >= order.eligible_ns {
                 let day = session_day(&order.order.instrument, first_ts_ns);
                 order.first_day.get_or_insert(day);
                 waits[n] = self.meet(order, &mut s.seen, s.now_ns, &mut s.executions);
@@ -336,6 +374,9 @@ impl SimBroker {
         if let MarketEvent::Bar(bar) = event {
             let next_ns = bar.close_ts_ns.saturating_add(BAR_END_SLACK_NS);
             self.expire_day_orders(Some(&bar.instrument), next_ns, &mut shown.executions);
+            if let Some(volume) = &mut self.volume {
+                volume.end(bar);
+            }
         }
     }
 
@@ -489,8 +530,16 @@ impl SimBroker {
             ..
         } = order.order.clone();
         let mut left = seen.clone();
-        let matched = match_waiting(order_type, side, qty, tif, &mut left, &order.cost_model);
-        let (mut price, mut fill_qty) = match matched {
+        let (mut price, mut fill_qty) = match self.match_seen(order, order_type, qty, &mut left) {
+            Ok(Match::Fill { qty, .. }) if qty.as_decimal().is_zero() => {
+                self.note_cut(order, seen);
+                if self.rest_waits(order) {
+                    order.order.order_type = once_reached(order_type);
+                    return true;
+                }
+                out.push(ExecutionEvent::Cancelled { client_order_id });
+                return false;
+            }
             Ok(Match::Fill { price, qty }) => (price, qty),
             Ok(Match::Rest(_)) if order.is_one_shot() => {
                 out.push(ExecutionEvent::Cancelled { client_order_id });
@@ -522,7 +571,7 @@ impl SimBroker {
             let closes = Qty::new(held.abs());
             let opposite = held.is_sign_negative() == (side == Side::Buy);
             left = seen.clone();
-            match match_waiting(order_type, side, closes, tif, &mut left, &order.cost_model) {
+            match self.match_seen(order, order_type, closes, &mut left) {
                 Ok(Match::Fill { price: p, qty }) if opposite && !held.is_zero() => {
                     (price, fill_qty) = (p, qty);
                 }
@@ -548,7 +597,7 @@ impl SimBroker {
         };
         if payable < fill_qty {
             left = seen.clone();
-            match match_waiting(order_type, side, payable, tif, &mut left, &order.cost_model) {
+            match self.match_seen(order, order_type, payable, &mut left) {
                 Ok(Match::Fill { price: p, qty })
                     if !payable.as_decimal().is_zero() && tif != TimeInForce::Fok =>
                 {
@@ -559,9 +608,20 @@ impl SimBroker {
             order.order.qty = payable;
             blocked = Some(Blocked::NoCash);
         }
+        let cut = blocked.is_none() && fill_qty < qty;
+        if cut {
+            self.note_cut(order, seen);
+        }
         match self.settle(order, price, fill_qty, filled_ns, out) {
             Ok(keep) => {
                 *seen = left;
+                if let (Some(volume), MarketEvent::Bar(bar)) = (&mut self.volume, seen) {
+                    bar.volume = (bar.volume - fill_qty.as_decimal()).max(Decimal::ZERO);
+                    volume.note_fill(&order.venue_order_id, &bar.instrument, fill_qty);
+                    if cut {
+                        order.order.order_type = once_reached(order_type);
+                    }
+                }
                 match blocked {
                     Some(why) => self.stop_adding(order, &why, out),
                     None => keep,
@@ -572,6 +632,74 @@ impl SimBroker {
                 false
             }
         }
+    }
+
+    /// Match `qty` of a waiting order against `seen`: no more than the volume lets through, at the
+    /// price for that size. A fill of nothing means that the price was reached, but the volume is
+    /// used up or too small for a `Fok` order.
+    fn match_seen(
+        &self,
+        waiting: &WaitingOrder,
+        order_type: OrderType,
+        mut qty: Qty,
+        seen: &mut MarketEvent,
+    ) -> Result<Match, EngineError> {
+        let (order, costs) = (&waiting.order, &waiting.cost_model);
+        let (side, tif) = (order.side, order.tif);
+        let (Some(volume), MarketEvent::Bar(bar)) = (&self.volume, &*seen) else {
+            return match_waiting(order_type, side, qty, tif, seen, costs);
+        };
+        if volume.is_known(&order.instrument) && bar.volume < qty.as_decimal() {
+            qty = Qty::new(if tif == TimeInForce::Fok {
+                Decimal::ZERO
+            } else {
+                bar.volume
+            });
+        }
+        let costs = volume.costs(&order.instrument, qty, costs);
+        match_waiting(order_type, side, qty, tif, seen, &costs)
+    }
+
+    /// Whether what the volume left of an order goes on waiting. An `Ioc` market order that closes a
+    /// position does too: strategies send their exits that way and may signal them only once.
+    fn rest_waits(&self, waiting: &WaitingOrder) -> bool {
+        let order = &waiting.order;
+        let exit = waiting.closes_only && order.order_type == OrderType::Market;
+        self.volume.is_some()
+            && match order.tif {
+                TimeInForce::Day | TimeInForce::Gtc => true,
+                TimeInForce::Ioc => exit,
+                TimeInForce::Fok => false,
+            }
+    }
+
+    fn note_cut(&mut self, waiting: &WaitingOrder, seen: &MarketEvent) {
+        if let (Some(volume), MarketEvent::Bar(bar)) = (&mut self.volume, seen) {
+            let order = &waiting.order;
+            let cut = CutOrder {
+                client_order_id: order.client_order_id.clone(),
+                venue_order_id: waiting.venue_order_id.clone(),
+                instrument: order.instrument.clone(),
+                side: order.side,
+                qty: order.qty,
+                filled: Qty::new(Decimal::ZERO),
+                price: bar.open,
+            };
+            volume.note_cut(cut, bar.open_ts_ns);
+        }
+    }
+
+    /// Whether `order` repeats a market order that an earlier event left waiting. A strategy sees
+    /// only its holding, so while an exit takes several bars it can ask for the same again.
+    fn repeats_unfinished(&self, order: &OpenOrder) -> bool {
+        self.volume.is_some()
+            && order.order_type == OrderType::Market
+            && self.waiting.iter().any(|w| {
+                w.order.instrument == order.instrument
+                    && w.order.side == order.side
+                    && w.order.order_type == OrderType::Market
+                    && w.order.placed_ns < order.placed_ns
+            })
     }
 
     /// Cash that a buy at `at_ns` may spend. Sales and dividends of the same moment do not count yet:
@@ -722,7 +850,7 @@ impl SimBroker {
         filled_ns: i64,
         out: &mut Vec<ExecutionEvent>,
     ) -> Result<bool, EngineError> {
-        let one_shot = order.is_one_shot();
+        let ends = order.is_one_shot() && !self.rest_waits(order);
         let o = &mut order.order;
         let fee = order
             .cost_model
@@ -746,7 +874,7 @@ impl SimBroker {
         if left <= Decimal::ZERO {
             return Ok(false);
         }
-        if one_shot {
+        if ends {
             out.push(ExecutionEvent::Cancelled {
                 client_order_id: o.client_order_id.clone(),
             });
@@ -764,6 +892,12 @@ impl SimBroker {
         out: &mut Vec<ExecutionEvent>,
     ) -> Result<(), EngineError> {
         let id = order.client_order_id.clone();
+        if self.repeats_unfinished(&order) {
+            out.push(ExecutionEvent::Cancelled {
+                client_order_id: id,
+            });
+            return Ok(());
+        }
         let (currency, cost_model) = self.terms.of(&order.instrument);
         let reference = self.last_prices.get(&order.instrument).copied();
         let working = self.working_qty(&order.instrument, order.side, None)?;
@@ -1221,6 +1355,14 @@ const fn once_triggered(order_type: OrderType) -> OrderType {
     match order_type {
         OrderType::StopLimit { limit, .. } => OrderType::Limit { price: limit },
         other => other,
+    }
+}
+
+/// What an order is for the rest that the volume left, once its price was reached.
+const fn once_reached(order_type: OrderType) -> OrderType {
+    match order_type {
+        OrderType::Stop { .. } => OrderType::Market,
+        other => once_triggered(other),
     }
 }
 

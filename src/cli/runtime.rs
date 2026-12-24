@@ -17,7 +17,7 @@ use std::time::Duration;
 use stockwise_engine::{
     CostModel, DEFAULT_ORDER_QTY, DividendSet, EngineError, FillTiming, LiveOrderRouter,
     ReplayConfig, benchmark::assess, benchmark::is_crypto, cold_symbols, lead_bars,
-    monte_carlo_bootstrap, period_count, resolve_strategy_spec, run_cpcv, run_replay,
+    monte_carlo_bootstrap, period_count, resolve_strategy_spec, run_cpcv, run_replay_after,
     run_walk_forward, split_warmup,
 };
 use stockwise_types::{
@@ -463,12 +463,13 @@ pub async fn run_backtest(
         risk_limits: cfg.risk,
         allow_short: false,
         fill_timing: args.fill_timing,
+        fill_model: args.fill_model,
         dividends,
     };
     let mut strat = spec
         .build_warm(&earlier, replay_cfg.initial_cash)
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
-    let result = run_replay(strat.as_mut(), &events, &replay_cfg)
+    let result = run_replay_after(strat.as_mut(), &earlier, &events, &replay_cfg)
         .with_context(|| format!("backtest replay failed for `{strategy_spec}`"))?;
     for warning in strat.warnings() {
         eprintln!("warning: {warning}");

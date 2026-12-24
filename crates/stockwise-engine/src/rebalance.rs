@@ -6,7 +6,8 @@
 //! rebalance is due on the first finished day of a new period.
 //!
 //! Sells go out first and fill at the next open. Buys follow on the next finished day, sized from
-//! the cash that is there by then.
+//! the cash that is there by then. When the volume lets a sell fill only in part, it goes on at the
+//! next opens, and buys go out each day with the cash it brought. A new period starts afresh.
 
 use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
@@ -348,8 +349,14 @@ pub(crate) fn neighbours(spec: &TomlStrategySpec) -> Vec<TomlStrategySpec> {
 /// An order that has not been answered yet.
 struct Pending {
     client_order_id: String,
-    /// What a buy is expected to cost; zero for a sell.
+    /// Quantity not filled yet.
+    left: Decimal,
+    /// What a buy of `left` is expected to cost; zero for a sell.
     cost: Decimal,
+    /// Whether some of it filled.
+    begun: bool,
+    /// Whether it is a sell that was still open when the buys went out.
+    late: bool,
 }
 
 /// Holds a basket at its target weights.
@@ -374,8 +381,10 @@ pub struct RebalanceStrategy {
     targets: BTreeMap<InstrumentId, Decimal>,
     /// Sells went out, and the buys that they pay for did not.
     owes_buys: bool,
-    /// Symbols whose last buy was refused or cancelled. They alone are tried again on the next
-    /// finished day: the others keep to the schedule.
+    /// A late sell brought cash that no buy has used yet.
+    late_cash: bool,
+    /// Symbols whose last buy was refused or cancelled, whole or in part. They alone are tried again
+    /// on the next finished day: the others keep to the schedule.
     refused: BTreeSet<InstrumentId>,
     pending: BTreeMap<InstrumentId, Pending>,
     warnings: BTreeMap<InstrumentId, String>,
@@ -400,6 +409,7 @@ impl RebalanceStrategy {
             period: None,
             targets: BTreeMap::new(),
             owes_buys: false,
+            late_cash: false,
             refused: BTreeSet::new(),
             pending: BTreeMap::new(),
             warnings: BTreeMap::new(),
@@ -466,21 +476,40 @@ impl RebalanceStrategy {
         };
 
         let period = self.plan.every.map(|every| every.period(day));
+        let mut out = Vec::new();
         if self.targets.is_empty() || period != self.period {
             self.targets = self.choose();
             self.period = period;
+            out = self.cancel_begun();
         } else if self.owes_buys {
             return self.buys(ctx, currency, equity, false);
         } else if !self.drifted(ctx, equity) {
-            return self.buys(ctx, currency, equity, true);
+            return self.buys(ctx, currency, equity, !self.late_cash);
         }
 
         let sells = self.sells(ctx, equity);
         if sells.is_empty() {
-            return self.buys(ctx, currency, equity, false);
+            out.extend(self.buys(ctx, currency, equity, false));
+            return out;
         }
         self.owes_buys = true;
-        sells
+        out.extend(sells);
+        out
+    }
+
+    /// Cancel the orders that are filled in part.
+    fn cancel_begun(&mut self) -> Vec<OrderIntent> {
+        let mut out = Vec::new();
+        self.pending.retain(|instrument, order| {
+            if order.begun {
+                out.push(OrderIntent::Cancel {
+                    client_order_id: order.client_order_id.clone(),
+                    instrument: instrument.clone(),
+                });
+            }
+            !order.begun
+        });
+        out
     }
 
     /// Symbols that can be traded now, with their close, holding and target weight.
@@ -541,7 +570,10 @@ impl RebalanceStrategy {
         equity: Decimal,
         only_refused: bool,
     ) -> Vec<OrderIntent> {
-        self.owes_buys = false;
+        (self.owes_buys, self.late_cash) = (false, false);
+        for (instrument, order) in &mut self.pending {
+            order.late = order.cost.is_zero() && self.live.contains(instrument);
+        }
         let mut wanted = Vec::new();
         for (instrument, close, held, target) in self.tradable(ctx) {
             if !self.refused.remove(&instrument) && only_refused {
@@ -586,7 +618,10 @@ impl RebalanceStrategy {
         let id = next_order_id(&self.name, &mut self.seq);
         let pending = Pending {
             client_order_id: id.clone(),
+            left: qty,
             cost,
+            begun: false,
+            late: false,
         };
         self.pending.insert(instrument.clone(), pending);
         market_submit(id, instrument, side, Qty::new(qty))
@@ -641,15 +676,28 @@ impl Strategy for RebalanceStrategy {
                 client_order_id, ..
             } => client_order_id,
         };
-        let filled = matches!(env.payload, ExecutionEvent::Filled(_));
         let refused = &mut self.refused;
         self.pending.retain(|instrument, order| {
-            let done = order.client_order_id == *answered;
-            // Sells cost nothing.
-            if done && !filled && !order.cost.is_zero() {
+            if order.client_order_id != *answered {
+                return true;
+            }
+            if let ExecutionEvent::Filled(fill) = &env.payload {
+                self.late_cash |= order.late;
+                let left = order.left - fill.fill_qty.as_decimal();
+                if left > Decimal::ZERO {
+                    order.cost = order.cost * left / order.left;
+                    (order.left, order.begun) = (left, true);
+                    return true;
+                }
+                return false;
+            }
+            // What the cash did not pay for is not tried again once a part was bought. Sells cost
+            // nothing.
+            let no_cash = order.begun && matches!(env.payload, ExecutionEvent::Rejected { .. });
+            if !no_cash && !order.cost.is_zero() {
                 refused.insert(instrument.clone());
             }
-            !done
+            false
         });
     }
 

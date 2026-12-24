@@ -57,6 +57,7 @@ fn config(cost_model: CostModel) -> ReplayConfig {
         },
         allow_short: false,
         fill_timing: FillTiming::NextOpen,
+        fill_model: stockwise_engine::FillModel::Fixed,
         dividends: Default::default(),
     }
 }

@@ -34,7 +34,7 @@ use rust_decimal::Decimal;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use stockwise_engine::{CostEstimate, FillTiming};
+use stockwise_engine::{CostEstimate, FillModel, FillTiming};
 use stockwise_mcp::{ConnectReport, clients, register_client};
 use stockwise_tui::parse_size;
 use stockwise_venues::{Login, LoginState, OsKeyring, SecretBackend, is_real, session};
@@ -336,6 +336,12 @@ pub enum Command {
         /// Price at which orders fill: the next bar's open (default), or the close of the bar that gave the signal.
         #[arg(long, value_enum)]
         fill: Option<FillPrice>,
+        /// What slippage does as orders grow: `square-root` (default) costs more, `fixed` never does and fills every order whole.
+        #[arg(long, value_name = "MODEL", value_parser = ["square-root", "fixed"])]
+        slippage: Option<String>,
+        /// Largest share of a bar's volume that orders may fill. Default: `10%`.
+        #[arg(long, value_name = "PERCENT")]
+        max_volume: Option<String>,
         /// Pay dividends in cash on their ex-dates to the shares held, before tax. Off gives the price return alone.
         #[arg(long, value_enum, default_value = "on")]
         dividends: Switch,
@@ -789,6 +795,8 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             cpcv,
             monte_carlo,
             fill,
+            slippage,
+            max_volume,
             dividends,
             size,
             symbols,
@@ -803,6 +811,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 Some(list) => parse_symbol_list(list)?,
                 None => resolve_symbols(&cfg, cli.watch.as_deref())?,
             };
+            let fill_timing = fill.map_or_else(FillTiming::default, FillTiming::from);
             runtime::run_backtest(
                 &cfg,
                 &report::BacktestArgs {
@@ -810,7 +819,12 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                     walkforward: *walkforward,
                     cpcv: *cpcv,
                     monte_carlo: *monte_carlo,
-                    fill_timing: fill.map_or_else(FillTiming::default, FillTiming::from),
+                    fill_timing,
+                    fill_model: FillModel::from_options(
+                        slippage.as_deref(),
+                        max_volume.as_deref(),
+                        fill_timing,
+                    )?,
                     dividends: *dividends == Switch::On,
                     size: size.clone(),
                     query: history::BarQuery {

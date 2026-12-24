@@ -79,6 +79,15 @@ than the plain backtest alone. Use an earlier `from` for more history.
 - A replay shows a strategy one bar at a time and fills its orders at the next
   bar's open, plus slippage. `stockwise backtest sma-cross --symbols AAPL --fill close`
   gives the older, more optimistic fills.
+- Large orders cost more, and all orders on a bar get at most 10% of its volume
+  (`--max-volume 5%`, `max_volume` for `run_backtest`). `fill_model` names the
+  model. `volume.cut` lists the orders that wanted more, with `qty` and `filled`;
+  `volume.unknown` lists symbols without volume, whose orders filled whole. When
+  much did not fill, say so: the order is large for that share, and a smaller
+  size is the honest fix. A basket orders the rest again the next day, so there
+  the same shares can be in the list more than once. `--slippage fixed` fills everything at one
+  cost; do not switch to it to make a result look better. Paper trading does not
+  look at volume.
 - Dividends are paid as cash on the ex-date to the shares held over the close
   before, in full and not reinvested; buy and hold gets the same. `dividends` in
   the JSON says how much they added or that none were available: say which when

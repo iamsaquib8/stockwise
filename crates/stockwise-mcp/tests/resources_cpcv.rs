@@ -105,6 +105,7 @@ async fn run_backtest_cpcv_returns_the_engine_report_or_refuses() {
             risk_limits: ctx.risk_limits,
             allow_short: false,
             fill_timing: stockwise_engine::FillTiming::default(),
+            fill_model: stockwise_engine::FillModel::default(),
             dividends: Default::default(),
         },
     )

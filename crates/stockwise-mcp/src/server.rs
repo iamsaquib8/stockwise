@@ -31,9 +31,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{
-    CostModel, DividendSet, PaperBackplane, ReplayConfig,
+    CostModel, DividendSet, FillModel, FillTiming, PaperBackplane, ReplayConfig,
     benchmark::{assess, covers_window, is_crypto, market_index, total_return_index},
-    lead_bars, monte_carlo_bootstrap, resolve_strategy_spec, run_replay, run_walk_forward,
+    lead_bars, monte_carlo_bootstrap, resolve_strategy_spec, run_replay_after, run_walk_forward,
     split_warmup,
 };
 use stockwise_types::{
@@ -609,7 +609,7 @@ pub fn all_tools() -> Vec<Tool> {
         .with_annotations(read_only_local()),
         Tool::new(
             "run_backtest",
-            "Changes local data: first downloads missing or stale bars into the local vault, then replays a strategy over them. Orders fill at the next bar's open. Dividends are paid as cash on the ex-date to the shares held, before tax and not reinvested; `dividends` in the result says how much of the return they are, or that none were available. Compares with buy and hold and the market index (^SP500TR, which counts dividends, else ^GSPC or ^NSEI, which do not; see `index.includes_dividends`) and says why orders were refused or never placed. Historical samples only, not forecasts or advice.",
+            "Changes local data: first downloads missing or stale bars into the local vault, then replays a strategy over them. Orders fill at the next bar's open. Large orders cost more and take at most `max_volume` of a bar's volume; `volume` in the result lists the orders that got less than they wanted. Dividends are paid as cash on the ex-date to the shares held, before tax and not reinvested; `dividends` in the result says how much of the return they are, or that none were available. Compares with buy and hold and the market index (^SP500TR, which counts dividends, else ^GSPC or ^NSEI, which do not; see `index.includes_dividends`) and says why orders were refused or never placed. Historical samples only, not forecasts or advice.",
             schema_obj(
                 json!({
                     "strategy": { "type": "string", "description": "Built-in strategy (sma-cross, rsi-reversion, breakout) or the path of a .toml strategy file (TOML v2); see list_strategies. Only one symbol, so no rebalance baskets." },
@@ -621,6 +621,8 @@ pub fn all_tools() -> Vec<Tool> {
                     "to": { "type": "string", "description": "Last day, YYYY-MM-DD. Default: today." },
                     "walkforward": { "type": "boolean", "description": "Include walk-forward split validation report. Default: false." },
                     "dividends": { "type": "string", "enum": ["on", "off"], "description": "Count dividends of shares. Off gives the price return alone. Default: on." },
+                    "slippage": { "type": "string", "enum": ["square-root", "fixed"], "description": "square-root costs more for larger orders and limits them to max_volume. fixed costs the same for any size and fills every order whole. Default: square-root." },
+                    "max_volume": { "type": "string", "description": "Largest share of a bar's volume that orders may fill, such as 5%. Not with fixed slippage. Default: 10%." },
                     "cpcv": { "type": "boolean", "description": "Cross-validate nearby parameter sets (CPCV) and report the probability of overfitting and deflated Sharpe. Needs a long history; use an earlier `from`. Default: false." },
                     "monte_carlo": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Optional deterministic bootstrap Monte Carlo iteration count." }
                 }),
@@ -1285,6 +1287,13 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
         Some(_) => return Err("parameter `dividends` must be \"on\" or \"off\"".into()),
     };
 
+    let fill_model = FillModel::from_options(
+        optional_str(args, "slippage"),
+        optional_str(args, "max_volume"),
+        FillTiming::default(),
+    )
+    .map_err(|e| e.to_string())?;
+
     let initial_cash = parse_positive_decimal(initial_cash_raw, "initial_cash")?;
     let order_qty = Qty::new(parse_positive_decimal(qty_raw, "qty")?);
 
@@ -1348,15 +1357,16 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
             format!("the risk limits are not known, so no backtest can use them: {why}")
         })?,
         allow_short: ctx.allow_short,
-        fill_timing: stockwise_engine::FillTiming::default(),
+        fill_timing: FillTiming::default(),
+        fill_model,
         dividends,
     };
 
     let mut strategy = spec
         .build_warm(&earlier, cfg.initial_cash)
         .map_err(|e| format!("failed to resolve strategy `{strategy_spec}`: {e}"))?;
-    let result =
-        run_replay(strategy.as_mut(), &events, &cfg).map_err(|e| format!("replay failed: {e}"))?;
+    let result = run_replay_after(strategy.as_mut(), &earlier, &events, &cfg)
+        .map_err(|e| format!("replay failed: {e}"))?;
 
     let walkforward_json = if walkforward {
         if events.len() >= 10 {
@@ -1458,6 +1468,9 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
         "fills": result.fills,
         "rejected_orders": result.rejected_orders,
         "open_orders": result.open_orders,
+        "fill_model": result.fill_model,
+        "volume": result.volume,
+        "volume_unfilled_pct": result.volume.unfilled_pct().map(|pct| pct.round_dp(4).to_string()),
         "walkforward": walkforward_json,
         "monte_carlo": monte_carlo_json,
         "cpcv": cpcv_report,
@@ -2292,6 +2305,49 @@ mod tests {
         assert_eq!(run["refused"][0]["setting"], "max_order_notional");
         assert_eq!(run["refused"][0]["count"], run["rejected_orders"]);
         assert!(run["no_trades_reason"].is_string());
+    }
+
+    #[tokio::test]
+    async fn run_backtest_limits_large_orders_by_volume() {
+        let dir = TempDir::new("backtest-volume");
+        let mut ctx = test_ctx(&dir);
+        // Volumes from 10,000 up, prices from 100 up.
+        seed_bars(&ctx, "AAPL", 60);
+        ctx.risk_limits.max_order_notional = dec!(100_000_000);
+        ctx.risk_limits.max_position_weight_pct = dec!(100);
+        let server = StockWiseMcpServer::new(ctx);
+        let run = async |extra: Value| {
+            let mut params = json!({
+                "strategy": "breakout", "symbol": "AAPL", "qty": "5000", "initial_cash": "10000000"
+            });
+            let more = extra.as_object().unwrap().clone();
+            params.as_object_mut().unwrap().extend(more);
+            server.dispatch_tool("run_backtest", &args(params)).await
+        };
+        let limited = run(json!({})).await.unwrap();
+        assert_eq!(limited["fill_model"]["name"], "square-root");
+        assert_eq!(limited["volume"]["cut"][0]["qty"], "5000");
+        let unfilled = limited["volume_unfilled_pct"].as_str().unwrap();
+        assert!(unfilled.parse::<Decimal>().unwrap() > dec!(50));
+
+        let half = run(json!({ "max_volume": "5%" })).await.unwrap();
+        let first = |run: &Value| -> Decimal {
+            let qty = run["fills"][0]["fill_qty"].as_str().unwrap();
+            qty.parse().unwrap()
+        };
+        assert_eq!(first(&half), (first(&limited) / dec!(2)).floor());
+
+        let fixed = run(json!({ "slippage": "fixed" })).await.unwrap();
+        assert_eq!(first(&fixed), dec!(5000));
+        assert_eq!(fixed["fill_model"], json!({ "name": "fixed" }));
+        assert!(fixed["volume_unfilled_pct"].is_null());
+
+        for bad in [
+            json!({ "slippage": "fixed", "max_volume": "5%" }),
+            json!({ "max_volume": "0%" }),
+        ] {
+            assert!(run(bad.clone()).await.is_err(), "{bad}");
+        }
     }
 
     #[tokio::test]

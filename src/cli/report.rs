@@ -15,8 +15,8 @@ use stockwise_engine::benchmark::{
     total_return_index,
 };
 use stockwise_engine::{
-    CpcvReport, CpcvTrial, FillTiming, MonteCarloSummary, ReplayConfig, ReplayResult, StrategyKind,
-    TomlStrategySpec, WalkForwardReport,
+    CpcvReport, CpcvTrial, DEFAULT_MAX_VOLUME_PCT, FillModel, FillTiming, MonteCarloSummary,
+    ReplayConfig, ReplayResult, StrategyKind, TomlStrategySpec, WalkForwardReport,
 };
 use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent};
 use stockwise_vault::{SegmentKind, Vault};
@@ -41,6 +41,8 @@ pub struct BacktestArgs {
     pub monte_carlo: Option<u32>,
     /// The price at which orders fill.
     pub fill_timing: FillTiming,
+    /// What the size of an order costs.
+    pub fill_model: FillModel,
     /// Pay dividends to the shares held.
     pub dividends: bool,
     /// Size of each buy, instead of the strategy's own.
@@ -198,6 +200,16 @@ impl Run {
         }
         if self.args.fill_timing == FillTiming::SameClose {
             words.extend(["--fill".into(), "close".into()]);
+        } else {
+            match self.args.fill_model {
+                FillModel::Fixed => words.extend(["--slippage".into(), "fixed".into()]),
+                FillModel::SquareRoot { max_volume_pct }
+                    if max_volume_pct != DEFAULT_MAX_VOLUME_PCT =>
+                {
+                    words.extend(["--max-volume".into(), format!("{max_volume_pct}%")]);
+                }
+                FillModel::SquareRoot { .. } => {}
+            }
         }
         if !self.args.dividends {
             words.extend(["--dividends".into(), "off".into()]);
@@ -392,7 +404,7 @@ pub fn emit(output: &BacktestOutput, run: &Run, format: OutputFormat) -> Result<
     Ok(())
 }
 
-const CSV_HEADER: &str = "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr,trial_params,trial_return_pct,trial_sharpe,trial_fills,rejected_orders,top_reject_reason,open_orders,no_trades_reason,buy_hold_final_equity,buy_hold_return_pct,index_symbol,index_return_pct,time_in_market_pct,avg_cash_used_pct,dividends_counted,dividends_received,dividend_return_pct,buy_hold_dividends_received,index_includes_dividends,warnings,timing_confidence";
+const CSV_HEADER: &str = "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr,trial_params,trial_return_pct,trial_sharpe,trial_fills,rejected_orders,top_reject_reason,open_orders,no_trades_reason,buy_hold_final_equity,buy_hold_return_pct,index_symbol,index_return_pct,time_in_market_pct,avg_cash_used_pct,dividends_counted,dividends_received,dividend_return_pct,buy_hold_dividends_received,index_includes_dividends,warnings,timing_confidence,slippage_model,max_volume_pct,volume_cut_orders,volume_unfilled_pct";
 
 /// One summary row, then one row per cross-validated parameter set. New columns go at the end.
 fn csv(report: &BacktestOutput) -> String {
@@ -460,6 +472,16 @@ fn csv(report: &BacktestOutput) -> String {
             .unwrap_or_default(),
         csv_escape(&a.warnings.join("; ")),
         ratio(a.timing_confidence),
+        r.fill_model.name().to_string(),
+        match r.fill_model {
+            FillModel::Fixed => String::new(),
+            FillModel::SquareRoot { max_volume_pct } => max_volume_pct.to_string(),
+        },
+        r.volume.cut.len().to_string(),
+        r.volume
+            .unfilled_pct()
+            .map(|pct| format!("{pct:.4}"))
+            .unwrap_or_default(),
     ];
     let mut out = format!("{CSV_HEADER}\n{}\n", cells.join(","));
     for trial in cv.iter().flat_map(|c| &c.trials) {
@@ -481,7 +503,7 @@ fn trial_csv_row(report: &BacktestOutput, trial: &CpcvTrial) -> String {
         trial.sharpe,
         trial.fills,
         // From `rejected_orders` on.
-        ",".repeat(17),
+        ",".repeat(21),
     )
 }
 
@@ -570,6 +592,68 @@ pub(super) fn setting_hint(setting: &str) -> String {
     }
 }
 
+/// The slippage model and what it does.
+pub(super) fn slippage_text(output: &BacktestOutput, run: &Run) -> String {
+    let least = run.config.cost_model.slippage_bps / rust_decimal::Decimal::ONE_HUNDRED;
+    match output.result.fill_model {
+        FillModel::Fixed => format!("fixed: {least}% for any size; every order fills whole"),
+        FillModel::SquareRoot { max_volume_pct } => format!(
+            "square-root: {least}% and more for larger orders, which get at most {}% of a bar's volume",
+            max_volume_pct.normalize()
+        ),
+    }
+}
+
+/// What the volume did to the orders, one sentence each.
+pub(super) fn volume_notes(output: &BacktestOutput, run: &Run) -> Vec<String> {
+    let r = &output.result;
+    let mut out = Vec::new();
+    if let (FillModel::SquareRoot { max_volume_pct }, Some(unfilled)) =
+        (r.fill_model, r.volume.unfilled_pct())
+    {
+        let rest = match unfilled {
+            pct if pct.is_zero() => "All of it filled on later bars".to_string(),
+            pct if pct < rust_decimal::Decimal::new(1, 1) => {
+                "Less than 0.1% of their value was cancelled or is still open".into()
+            }
+            pct => format!(
+                "{}% of their value was cancelled or is still open",
+                pct.round_dp(1).normalize()
+            ),
+        };
+        let again = if run.spec.kind == StrategyKind::Rebalance && !unfilled.is_zero() {
+            " A basket orders the rest again the next day, so shares can count more than once."
+        } else {
+            ""
+        };
+        out.push(format!(
+            "{} order(s) wanted more than {}% of a bar's volume. {rest}.{again}",
+            r.volume.cut.len(),
+            max_volume_pct.normalize()
+        ));
+    }
+    if r.volume.held_up > 0 {
+        out.push(format!(
+            "{} order(s) had to wait because nothing traded on a bar.",
+            r.volume.held_up
+        ));
+    }
+    if r.volume.estimated > 0 {
+        out.push(format!(
+            "{} fill(s) were on bars without a volume, so the usual volume was taken.",
+            r.volume.estimated
+        ));
+    }
+    if !r.volume.unknown.is_empty() {
+        let names = r.volume.unknown.iter().map(|id| short(&id.to_string()));
+        out.push(format!(
+            "The volume of {} is not known, so orders filled whole at the fixed slippage.",
+            names.collect::<Vec<_>>().join(", ")
+        ));
+    }
+    out
+}
+
 /// Closed trades and what is still held.
 pub(super) fn trades_text(output: &BacktestOutput) -> String {
     let r = &output.result;
@@ -653,6 +737,10 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
             "Trades",
             &format!("{}; fees {}", trades_text(report), money(r.total_fees)),
         )),
+    }
+    out.push_str(&row("Slippage", &slippage_text(report, run)));
+    for (n, note) in volume_notes(report, run).iter().enumerate() {
+        out.push_str(&row(if n == 0 { "Volume" } else { "" }, note));
     }
     if let Some(dividends) = &a.dividends {
         out.push_str(&row("Dividends", &dividends.note));
