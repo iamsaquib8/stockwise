@@ -1,8 +1,8 @@
 //! Asking the price feed for the currency of a listing whose symbol does not settle it.
 
 use crate::history::Reporter;
-use crate::{MarketFeed, VenueError};
-use stockwise_types::{Bar, InstrumentId};
+use crate::{History, MarketFeed, VenueError};
+use stockwise_types::InstrumentId;
 use stockwise_vault::Vault;
 
 /// `id`, and for a listing such as `VOD.L` or `MC.PA` with what the feed quotes it in. Everything
@@ -43,10 +43,12 @@ pub(crate) async fn learn_unit(
     Ok(())
 }
 
-/// Whether the feed quotes `bars` in the unit the saved prices of `id` are in. An error when it is
+/// Whether the feed quotes `page` in the unit the saved prices of `id` are in. An error when it is
 /// another currency altogether, so that nothing saved is compared with them or replaced.
-pub(crate) fn keeps_unit(vault: &Vault, id: &InstrumentId, bars: &[Bar]) -> anyhow::Result<bool> {
-    let Some(said) = bars.first().map(|b| &b.instrument) else {
+pub(crate) fn keeps_unit(vault: &Vault, id: &InstrumentId, page: &History) -> anyhow::Result<bool> {
+    // A page can have nothing but a day without its official close.
+    let first = page.bars.first().or(page.unofficial.as_ref());
+    let Some(said) = first.map(|b| &b.instrument) else {
         return Ok(true);
     };
     let saved = vault.unit(id)?;

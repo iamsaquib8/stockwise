@@ -654,6 +654,10 @@ impl Strategy for RebalanceStrategy {
         });
     }
 
+    fn clear_warnings(&mut self) {
+        self.warnings.clear();
+    }
+
     fn warnings(&self) -> Vec<String> {
         let mut all: Vec<String> = self.warnings.values().cloned().collect();
         if self.targets.is_empty() {

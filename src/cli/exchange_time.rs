@@ -46,6 +46,14 @@ pub(super) fn local_date(id: &InstrumentId, ts_ns: i64) -> NaiveDate {
         .date_naive()
 }
 
+/// When the date at the instrument's exchange is later than at `ts_ns`, to the hour.
+pub(super) fn next_local_day(id: &InstrumentId, ts_ns: i64) -> i64 {
+    const HOUR_NS: i64 = 3_600 * 1_000_000_000;
+    let today = local_date(id, ts_ns);
+    let hours = (1..=24).find(|h| local_date(id, ts_ns + h * HOUR_NS) > today);
+    ts_ns + hours.unwrap_or(24) * HOUR_NS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

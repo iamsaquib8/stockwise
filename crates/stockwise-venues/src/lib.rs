@@ -30,7 +30,7 @@ pub use secrets::{
     is_real, venue_account_key,
 };
 pub use session::{Login, LoginState};
-pub use traits::{ExecutionVenue, MarketFeed, ReconnectPolicy, VenueError};
+pub use traits::{ExecutionVenue, History, MarketFeed, ReconnectPolicy, VenueError};
 
 /// A previous close is used only for prices this near the quote it came with, so one left over from
 /// the session before is not.

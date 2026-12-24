@@ -274,8 +274,8 @@ fn folds_pay_only_what_they_held_themselves() {
     let events = daily("KO", &[dec!(100); 12]);
     // Ex-dates: inside the first training part, on its last bar, on the first bar of its test.
     let cfg = cfg([2, 5, 6].map(|d| on_day("KO", d, dec!(1))).to_vec());
-    let report = run_walk_forward(&events, 6, 3, 3, &cfg, |_| {
-        Box::new(Script(vec![(0, "KO", Side::Buy, 10)], 0))
+    let report = run_walk_forward(&events, 0, 6, 3, 3, &cfg, |_| {
+        Ok(Box::new(Script(vec![(0, "KO", Side::Buy, 10)], 0)))
     })
     .unwrap();
     let paid: Vec<_> = report
@@ -303,7 +303,7 @@ fn cross_validation_uses_the_same_returns_as_the_backtest() {
         .iter()
         .fold(1.0, |v, r| v * (1.0 + r));
     assert!(((grown - 1.0) * 100.0 - whole.total_return_pct).abs() < 1e-9);
-    let report = run_cpcv(&spec, &events, &cfg).unwrap();
+    let report = run_cpcv(&spec, &[], &events, &cfg).unwrap();
     assert_eq!(report.trials[0].total_return_pct, whole.total_return_pct);
 }
 
@@ -313,7 +313,7 @@ fn buy_and_hold_gets_the_same_dividends_and_the_result_says_so() {
     let mut cfg = cfg(vec![on_day("KO", 2, dec!(2))]);
     let orders = [(0, "KO", Side::Buy, 50)];
     let r = run(&events, &orders, &cfg);
-    let a = assess(&r, &events, &cfg, Err("none".into()), 0, Vec::new()).unwrap();
+    let a = assess(&r, &events, &cfg, Err("none".into()), 0, 0, Vec::new()).unwrap();
     // 100 shares from day 0 lose 200 and get 200, kept as cash.
     assert_eq!(a.buy_and_hold.dividends_received, dec!(200));
     assert_eq!(a.buy_and_hold.final_equity, dec!(10000));
@@ -333,13 +333,13 @@ fn buy_and_hold_gets_the_same_dividends_and_the_result_says_so() {
     cfg.dividends = DividendSet::new(true);
     cfg.dividends.add(&id("KO"), Vec::new(), false);
     let r = run(&events, &orders, &cfg);
-    let a = assess(&r, &events, &cfg, Err("none".into()), 0, Vec::new()).unwrap();
+    let a = assess(&r, &events, &cfg, Err("none".into()), 0, 0, Vec::new()).unwrap();
     assert!(!a.buy_and_hold.includes_dividends);
     let note = a.dividends.unwrap().note;
     assert!(note.contains("Dividends of KO are not available"), "{note}");
 
     cfg.dividends = DividendSet::new(false);
-    let a = assess(&r, &events, &cfg, Err("none".into()), 0, Vec::new()).unwrap();
+    let a = assess(&r, &events, &cfg, Err("none".into()), 0, 0, Vec::new()).unwrap();
     assert!(a.dividends.unwrap().note.starts_with("Not counted"));
 }
 
