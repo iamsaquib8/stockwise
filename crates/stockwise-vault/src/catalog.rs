@@ -67,6 +67,13 @@ CREATE TABLE IF NOT EXISTS dividends (
     amount TEXT NOT NULL,
     PRIMARY KEY (venue, symbol, kind, ex_ns)
 );
+
+CREATE TABLE IF NOT EXISTS listings (
+    venue TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    unit TEXT NOT NULL,
+    PRIMARY KEY (venue, symbol)
+);
 ";
 
 /// Catalog metadata describing a single `.swv` segment file.
@@ -263,7 +270,7 @@ impl Catalog {
         Ok(())
     }
 
-    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, VaultError> {
+    pub(crate) fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, VaultError> {
         self.conn.lock().map_err(|_| VaultError::Sqlite {
             context: "lock catalog connection".to_string(),
             message: "mutex poisoned".to_string(),
@@ -418,6 +425,21 @@ impl Catalog {
             .map_err(|err| sqlite_err("delete series".to_string(), err))?;
         }
         Ok(())
+    }
+
+    /// Forget everything about a listing, also what it is quoted in, all or nothing.
+    pub(crate) fn forget_listing(&self, instrument: &InstrumentId) -> Result<(), VaultError> {
+        let mut conn = self.lock_conn()?;
+        let fail = |err| sqlite_err("forget a listing".to_string(), err);
+        let tx = conn.transaction().map_err(fail)?;
+        for table in ["coverage", "dividends", "segments", "listings"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE venue = ?1 AND symbol = ?2"),
+                params![instrument.venue(), instrument.symbol()],
+            )
+            .map_err(fail)?;
+        }
+        tx.commit().map_err(fail)
     }
 
     /// Series saved under a name that is not the listing's canonical one, longest first, which
@@ -888,7 +910,7 @@ fn read_segment_header_scales(
     Some((header.price_scale, header.qty_scale))
 }
 
-fn sqlite_err(context: String, err: rusqlite::Error) -> VaultError {
+pub(crate) fn sqlite_err(context: String, err: rusqlite::Error) -> VaultError {
     VaultError::Sqlite {
         context,
         message: err.to_string(),

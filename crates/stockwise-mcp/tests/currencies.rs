@@ -1,0 +1,197 @@
+//! Paper orders and backtests in shares whose currency only the price feed knows, against answers
+//! recorded from Yahoo.
+
+mod common;
+
+use common::{TempDir, call, online};
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use stockwise_mcp::StockWiseMcpServer;
+
+const SYMBOLS: [&str; 11] = [
+    "VOD.L",
+    "VWRL.L",
+    "CSPX.L",
+    "MC.PA",
+    "ASML.AS",
+    "KBC.BR",
+    "VOLV-B.ST",
+    "NESN.SW",
+    "D05.SI",
+    "NPN.JO",
+    "TEVA.TA",
+];
+
+fn recorded(symbol: &str) -> Value {
+    let all: Value = serde_json::from_str(include_str!(
+        "../../stockwise-venues/tests/fixtures/yahoo_listings.json"
+    ))
+    .unwrap();
+    all[symbol]["chart"]["result"][0].clone()
+}
+
+fn dec_of(value: &Value) -> Decimal {
+    value.as_str().unwrap().parse().unwrap()
+}
+
+#[tokio::test]
+async fn each_exchange_is_traded_on_paper_in_its_own_currency() {
+    let dir = TempDir::new();
+    let ctx = online(&dir, |path| {
+        let symbol = SYMBOLS.iter().find(|s| path.contains(**s))?;
+        Some(recorded(symbol))
+    })
+    .await;
+    let server = StockWiseMcpServer::new(ctx);
+    for (symbol, currency, last, cost) in [
+        ("LON:VOD", "GBP", dec!(1.267), dec!(12.71)),
+        ("VWRL.L", "GBP", dec!(137.35), dec!(1378.31)),
+        ("CSPX.L", "USD", dec!(792.88), dec!(7956.57)),
+        ("EPA:MC", "EUR", dec!(372.3), dec!(3736.04)),
+        ("ASML.AS", "EUR", dec!(1262.2), dec!(12666.21)),
+        ("KBC.BR", "EUR", dec!(106.4), dec!(1067.72)),
+        ("STO:VOLV-B", "SEK", dec!(353.2), dec!(3544.37)),
+        ("SWX:NESN", "CHF", dec!(86.81), dec!(871.14)),
+        ("SGX:D05", "SGD", dec!(60.84), dec!(610.53)),
+        ("NPN.JO", "ZAR", dec!(734.28), dec!(7368.52)),
+        ("TEVA.TA", "ILS", dec!(136.5), dec!(1369.78)),
+    ] {
+        let order = json!({ "side": "buy", "symbol": symbol, "qty": "10" });
+        let preview = call(&server, "preview_order", order.clone()).await.unwrap();
+        assert_eq!(preview["allowed"], true, "{preview}");
+        let placed = call(&server, "place_paper_order", order).await.unwrap();
+        assert_eq!(placed["currency"], currency, "{placed}");
+        assert_eq!(dec_of(&placed["reference_price"]), last, "{symbol}");
+        let fill = &placed["event"]["Filled"];
+        assert_eq!(fill["fee"]["currency"], currency, "{placed}");
+        // 10 shares with 0.1% slippage, and 0.25% charges.
+        let paid = dec_of(&fill["fill_price"]) * dec!(10) + dec_of(&fill["fee"]["amount"]);
+        assert_eq!(paid.round_dp(2), cost, "{symbol}");
+    }
+    let state = call(&server, "get_paper_positions", json!({})).await;
+    let state = state.unwrap().to_string();
+    for code in ["GBp", "GBX", "ZAc", "ILA"] {
+        assert!(!state.contains(code), "{code} in {state}");
+    }
+}
+
+/// 80 weekdays of a share that swings around 126.7, in `unit`, with a dividend.
+fn swinging(unit: &str) -> Value {
+    let small = matches!(unit, "GBp" | "ZAc");
+    let scale = if small { 1.0 } else { 0.01 };
+    let day = 86_400;
+    let start = 1_767_600_000; // Monday, 5 January 2026, 08:00 UTC.
+    let stamps: Vec<i64> = (0..112)
+        .filter(|d| d % 7 < 5)
+        .map(|d| start + d * day)
+        .collect();
+    let price = |i: usize, shift: f64| -> Value {
+        let wave = (i as f64 / 4.0).sin().mul_add(9.0, 126.7);
+        json!((((wave + shift) * 100.0).round() / 100.0 * scale * 1e6).round() / 1e6)
+    };
+    let column =
+        |shift: f64| -> Vec<Value> { (0..stamps.len()).map(|i| price(i, shift)).collect() };
+    let paid = stamps[40];
+    json!({
+        "meta": {
+            "currency": unit, "symbol": "VOD.L", "instrumentType": "EQUITY",
+            "regularMarketPrice": price(stamps.len() - 1, 0.0), "chartPreviousClose": price(0, 0.0),
+        },
+        "timestamp": stamps,
+        "events": { "dividends": { paid.to_string(): {
+            "date": paid, "amount": (2.11 * scale * 1e6).round() / 1e6 } } },
+        "indicators": { "quote": [{
+            "open": column(0.5), "high": column(1.0), "low": column(-1.0), "close": column(0.0),
+            "volume": vec![1000; stamps.len()],
+        }] },
+    })
+}
+
+#[tokio::test]
+async fn a_backtest_in_pence_gives_the_same_money_as_one_in_pounds() {
+    let mut reports = Vec::new();
+    for unit in ["GBp", "GBP"] {
+        let dir = TempDir::new();
+        let ctx = online(&dir, move |path| {
+            path.contains("VOD.L").then(|| swinging(unit))
+        })
+        .await;
+        let server = StockWiseMcpServer::new(ctx);
+        let args = json!({
+            "strategy": "sma_cross", "symbol": "LON:VOD", "qty": "1000",
+            "from": "2026-01-01", "to": "2026-05-30",
+        });
+        let report = call(&server, "run_backtest", args.clone()).await.unwrap();
+        assert_eq!(report["currency"], "GBP", "{report}");
+        assert!(report["fill_count"].as_u64().unwrap() > 1, "{report}");
+        let first = dec_of(&report["fills"][0]["fill_price"]);
+        assert!(first > dec!(1) && first < dec!(2), "{first}");
+        // From the saved prices alone.
+        let again = call(&server, "run_backtest", args).await.unwrap();
+        assert_eq!(again["final_equity"], report["final_equity"]);
+        reports.push(report);
+    }
+    let (pence, pounds) = (&reports[0], &reports[1]);
+    for key in [
+        "final_equity",
+        "total_fees",
+        "total_dividends",
+        "fills",
+        "total_return_pct",
+    ] {
+        assert_eq!(pence[key], pounds[key], "{key}");
+    }
+    assert_ne!(dec_of(&pence["total_dividends"]), dec!(0));
+}
+
+#[tokio::test]
+async fn an_order_is_refused_when_the_feed_names_no_currency_or_another_one() {
+    let dir = TempDir::new();
+    let answer = Arc::new(Mutex::new(recorded("VOD.L")));
+    let shared = Arc::clone(&answer);
+    let ctx = online(&dir, move |_| Some(shared.lock().unwrap().clone())).await;
+    let server = StockWiseMcpServer::new(ctx);
+    let place = async |side: &str| {
+        let order = json!({ "side": side, "symbol": "VOD.L", "qty": "10" });
+        call(&server, "place_paper_order", order).await
+    };
+    let currency = |code: Value| answer.lock().unwrap()["meta"]["currency"] = code;
+
+    currency(Value::Null);
+    let refused = place("buy").await.unwrap_err();
+    assert!(refused.contains("currency"), "{refused}");
+    currency(json!("GBp"));
+    place("buy").await.unwrap();
+    for now in ["USD", "GBP"] {
+        currency(json!(now));
+        for side in ["buy", "sell"] {
+            let refused = place(side).await.unwrap_err();
+            assert!(
+                refused.contains("GBp") || refused.contains("held in GBP"),
+                "{refused}"
+            );
+        }
+    }
+    currency(json!("GBp"));
+    let sold = place("sell").await.unwrap();
+    assert!(sold["event"]["Filled"].is_object(), "{sold}");
+}
+
+#[tokio::test]
+async fn the_feed_counts_also_where_the_symbol_names_a_currency() {
+    for (code, booked) in [("EUR", true), ("USD", false)] {
+        let dir = TempDir::new();
+        let mut sap = recorded("MC.PA");
+        sap["meta"]["currency"] = json!(code);
+        sap["meta"]["symbol"] = json!("SAP.DE");
+        let server = StockWiseMcpServer::new(online(&dir, move |_| Some(sap.clone())).await);
+        let order = json!({ "side": "buy", "symbol": "XETRA:SAP", "qty": "1" });
+        let placed = call(&server, "place_paper_order", order).await;
+        assert_eq!(placed.is_ok(), booked, "{code}: {placed:?}");
+        if let Err(why) = placed {
+            assert!(why.contains("different currencies"), "{why}");
+        }
+    }
+}

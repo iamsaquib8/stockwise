@@ -50,8 +50,13 @@ async fn a_quote_says_its_currency_time_age_and_whether_the_market_is_open() {
     };
 
     let pence = quote("VOD.L").await;
-    assert_eq!(pence["currency"], "GBp", "{pence}");
-    assert!(pence["currency_note"].as_str().unwrap().contains("pence"));
+    assert_eq!(pence["currency"], "GBP", "{pence}");
+    assert_eq!(pence["last"], "1.26", "{pence}");
+    let note = pence["currency_note"].as_str().unwrap();
+    assert!(
+        note.contains("pence") && note.contains("already in GBP"),
+        "{note}"
+    );
     assert_eq!(pence["market_open"], true, "{pence}");
     assert_eq!(pence["session"], "Regular", "{pence}");
     let age = pence["age_seconds"].as_i64().unwrap();
@@ -61,7 +66,10 @@ async fn a_quote_says_its_currency_time_age_and_whether_the_market_is_open() {
         time.len() == 20 && time.starts_with("20") && time.ends_with('Z'),
         "{time}"
     );
-    assert_eq!(quote("VWRL.L").await["currency"], "GBP");
+    let pounds = quote("VWRL.L").await;
+    assert_eq!(pounds["currency"], "GBP");
+    assert_eq!(pounds["last"], "126");
+    assert_eq!(pounds["currency_note"], Value::Null);
 
     let closed = quote("AAPL").await;
     assert_eq!(closed["currency"], "USD", "{closed}");

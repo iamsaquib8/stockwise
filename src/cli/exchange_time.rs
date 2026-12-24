@@ -15,10 +15,18 @@ pub(super) fn time_zone(id: &InstrumentId) -> TzRule {
             | "VI",
         ) => TzRule::Eu(0),
         Some("AX") => TzRule::AuEastern,
+        // Johannesburg and Singapore never change their clocks.
         // New Zealand opens at 22:00 or 21:00 UTC the day before.
         Some("NZ") => TzRule::FixedMinutes(720),
         _ => TzRule::UTC,
     }
+}
+
+/// Whether the trading days and hours of the instrument's exchange can be carried over from one of
+/// its bars to other days. Tel Aviv changes its clocks on other dates than Europe, has shorter
+/// Fridays and traded on Sundays until 2026.
+pub(super) fn hours_known(id: &InstrumentId) -> bool {
+    !id.symbol().ends_with(".TA")
 }
 
 /// The date at the instrument's exchange, for "today" and "on Friday". Asian exchanges need their
@@ -31,6 +39,7 @@ pub(super) fn local_date(id: &InstrumentId, ts_ns: i64) -> NaiveDate {
         _ if id.quote_currency().ok() == Some(Currency::INR) => TzRule::FixedMinutes(330),
         Some("HK" | "SI" | "SS" | "SZ" | "TW") => TzRule::FixedMinutes(480),
         Some("T" | "KS" | "KQ") => TzRule::FixedMinutes(540),
+        Some("JO" | "TA") => TzRule::FixedMinutes(120),
         _ => time_zone(id),
     };
     zone.local_at(DateTime::from_timestamp_nanos(ts_ns))
@@ -67,6 +76,27 @@ mod tests {
         assert_eq!(date("AAPL", "2026-12-23T00:55:00Z"), "2026-12-22");
         assert_eq!(date("^GSPC", "2026-12-23T00:55:00Z"), "2026-12-22");
         assert_eq!(date("BTC-USD", one_in_the_morning), "2026-12-22");
+    }
+
+    #[test]
+    fn exchanges_whose_currency_the_feed_names_keep_their_own_clocks() {
+        for (symbol, zone) in [
+            ("VOD.L", TzRule::Eu(0)),
+            ("LON:VWRL", TzRule::Eu(0)),
+            ("MC.PA", TzRule::Eu(0)),
+            ("ASML.AS", TzRule::Eu(0)),
+            ("KBC.BR", TzRule::Eu(0)),
+            ("VOLV-B.ST", TzRule::Eu(0)),
+            ("SWX:NESN", TzRule::Eu(0)),
+            ("D05.SI", TzRule::UTC),
+            ("NPN.JO", TzRule::UTC),
+        ] {
+            let id: InstrumentId = symbol.parse().unwrap();
+            assert_eq!(time_zone(&id), zone, "{symbol}");
+            assert!(hours_known(&id), "{symbol}");
+        }
+        assert!(!hours_known(&"TEVA.TA".parse().unwrap()));
+        assert_eq!(date("D05.SI", "2026-12-22T17:00:00Z"), "2026-12-23");
     }
 
     #[test]

@@ -1,52 +1,88 @@
-//! Read-only MCP resources: the server's risk limits and the paper ledger.
+//! The MCP resources: the live ones of [`crate::streams`] and the paper ledger. All are read-only.
 
 use rmcp::ErrorData;
-use rmcp::model::{ReadResourceResult, Resource, ResourceContents};
+use rmcp::model::{ReadResourceResult, Resource, ResourceContents, ResourceTemplate};
 use serde_json::{Value, json};
 
 use crate::server::{DISCLAIMER, McpContext, tool_get_paper_positions};
+use crate::streams::{BOOK_URI, QUOTES_URI, RISK_URI, RUNS_URI};
 
-const RISK_URI: &str = "stockwise://risk/state";
 const POSITIONS_URI: &str = "stockwise://paper/positions";
 const MIME: &str = "application/json";
 
 pub(crate) fn list() -> Vec<Resource> {
+    [
+        (
+            RISK_URI,
+            "risk-state",
+            "Pre-trade risk limits and kill switch this server enforces on paper orders, read from the \
+             settings file now. `error` says why they cannot be read; then only orders that reduce a \
+             position are accepted. Subscribe to hear of changes.",
+        ),
+        (
+            POSITIONS_URI,
+            "paper-positions",
+            "Cash and open positions in the local paper ledger (paper only).",
+        ),
+        (
+            QUOTES_URI,
+            "quotes",
+            "Last prices of the user's watch list. Add `?symbols=AAPL,INFY.NS` for others. When `late` is \
+             true, say so with the price. Subscribe to hear of changes. Market data only, not advice.",
+        ),
+        (
+            RUNS_URI,
+            "running-strategies",
+            "Strategies that `stockwise run` trades on the paper account now, with their last decision, \
+             order and warning. Subscribe to hear of changes.",
+        ),
+    ]
+    .into_iter()
+    .map(|(uri, name, about)| {
+        Resource::new(uri, name)
+            .with_description(about)
+            .with_mime_type(MIME)
+    })
+    .collect()
+}
+
+pub(crate) fn templates() -> Vec<ResourceTemplate> {
     vec![
-        Resource::new(RISK_URI, "risk-state")
+        ResourceTemplate::new(format!("{QUOTES_URI}{{?symbols}}"), "quotes-of")
             .with_description(
-                "Pre-trade risk limits and kill switch this server enforces on paper orders, read \
-                 from the settings file now. `error` says why they cannot be read; then only orders \
-                 that reduce a position are accepted.",
+                "Last prices of up to 25 symbols, separated by commas, such as AAPL,INFY.NS.",
             )
             .with_mime_type(MIME),
-        Resource::new(POSITIONS_URI, "paper-positions")
-            .with_description("Cash and open positions in the local paper ledger (paper only).")
+        ResourceTemplate::new(format!("{BOOK_URI}{{symbol}}"), "order-book")
+            .with_description(
+                "The 10 best bids and asks of a coin on Binance or Coinbase, such as BTCUSDT. Shares \
+                 have no order book here, and the answer says so.",
+            )
             .with_mime_type(MIME),
     ]
 }
 
-pub(crate) fn read(ctx: &McpContext, uri: &str) -> Result<ReadResourceResult, ErrorData> {
-    let value = match uri {
-        RISK_URI => {
-            let limits = ctx.limits();
-            json!({
-                "limits": limits.as_ref().ok(),
-                "error": limits.as_ref().err(),
-                "backtest_allow_short": ctx.allow_short,
-                "disclaimer": DISCLAIMER,
-            })
-        }
-        POSITIONS_URI => positions(ctx).map_err(|e| ErrorData::internal_error(e, None))?,
-        _ => {
-            return Err(ErrorData::resource_not_found(
-                format!("unknown resource `{uri}`"),
-                None,
-            ));
-        }
-    };
-    Ok(ReadResourceResult::new(vec![
+/// Whether `uri` is a resource that can only be read.
+pub(crate) fn known(uri: &str) -> bool {
+    uri == POSITIONS_URI
+}
+
+pub(crate) fn unknown(uri: &str) -> ErrorData {
+    ErrorData::resource_not_found(format!("unknown resource `{uri}`"), None)
+}
+
+pub(crate) fn contents(uri: &str, value: &Value) -> ReadResourceResult {
+    ReadResourceResult::new(vec![
         ResourceContents::text(value.to_string(), uri).with_mime_type(MIME),
-    ]))
+    ])
+}
+
+pub(crate) fn read(ctx: &McpContext, uri: &str) -> Result<ReadResourceResult, ErrorData> {
+    if !known(uri) {
+        return Err(unknown(uri));
+    }
+    let value = positions(ctx).map_err(|e| ErrorData::internal_error(e, None))?;
+    Ok(contents(uri, &value))
 }
 
 fn positions(ctx: &McpContext) -> Result<Value, String> {

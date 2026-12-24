@@ -385,13 +385,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn orders_and_run_refuse_an_unknown_quote_currency() {
+    async fn orders_and_run_refuse_what_no_feed_can_name_a_currency_for() {
         let cfg = crate::cli::config::WorkspaceConfig::default();
         for dry_run in [true, false] {
             let err = crate::cli::paper::order(
                 &cfg,
                 stockwise_types::Side::Buy,
-                "VWRL.L",
+                "^FTSE",
                 "1",
                 Some("100"),
                 dry_run,
@@ -406,7 +406,7 @@ mod tests {
             &cfg,
             None,
             "sma_cross",
-            &["LON:VWRL".to_string()],
+            &["GC=F".to_string()],
             None,
             "1d",
             crate::cli::OutputFormat::Json,
@@ -414,6 +414,18 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("quote currency"), "{err}");
+        let err = crate::cli::run::paper(
+            &cfg,
+            None,
+            "sma_cross",
+            &["TEVA.TA".to_string()],
+            None,
+            "1d",
+            crate::cli::OutputFormat::Json,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("days and hours"), "{err}");
     }
 
     #[test]

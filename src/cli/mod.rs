@@ -10,6 +10,8 @@ mod exchange_time;
 pub mod history;
 mod kite_order;
 mod last_test;
+mod listed;
+mod openalgo;
 mod orders;
 mod output;
 mod paper;
@@ -33,7 +35,7 @@ use rust_decimal::Decimal;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use stockwise_engine::{CostEstimate, FillTiming};
+use stockwise_engine::{CostEstimate, FillModel, FillTiming};
 use stockwise_mcp::{ConnectReport, clients, register_client};
 use stockwise_tui::parse_size;
 use stockwise_venues::{Login, LoginState, OsKeyring, SecretBackend, is_real, session};
@@ -50,7 +52,7 @@ pub struct VenueDescriptor {
 }
 
 /// Planned open retail venues reported by `stockwise venue ls`.
-/// Includes 9 authenticated exchange/broker venues plus `keyless_quotes`.
+/// Includes 10 authenticated exchange/broker venues plus `keyless_quotes`.
 pub const PLANNED_VENUES: &[VenueDescriptor] = &[
     VenueDescriptor {
         id: "binance",
@@ -99,6 +101,11 @@ pub const PLANNED_VENUES: &[VenueDescriptor] = &[
     },
     VenueDescriptor {
         id: "fyers",
+        market: "in",
+        auth_required: true,
+    },
+    VenueDescriptor {
+        id: "openalgo",
         market: "in",
         auth_required: true,
     },
@@ -331,6 +338,12 @@ pub enum Command {
         /// Price at which orders fill: the next bar's open (default), or the close of the bar that gave the signal.
         #[arg(long, value_enum)]
         fill: Option<FillPrice>,
+        /// What slippage does as orders grow: `square-root` (default) costs more, `fixed` never does and fills every order whole.
+        #[arg(long, value_name = "MODEL", value_parser = ["square-root", "fixed"])]
+        slippage: Option<String>,
+        /// Largest share of a bar's volume that orders may fill. Default: `10%`.
+        #[arg(long, value_name = "PERCENT")]
+        max_volume: Option<String>,
         /// Pay dividends in cash on their ex-dates to the shares held, before tax. Off gives the price return alone.
         #[arg(long, value_enum, default_value = "on")]
         dividends: Switch,
@@ -543,6 +556,14 @@ pub enum OrderCommand {
     /// Show your paper cash and holdings.
     #[command(after_help = "Example: stockwise order positions")]
     Positions,
+    /// Accept that a share you traded before is quoted in another currency now.
+    #[command(after_help = "Example: stockwise order currency VOD.L GBp")]
+    Currency {
+        /// Symbol of the share.
+        symbol: String,
+        /// What the price feed quotes it in now, as the refused order said, such as `GBp` for pence.
+        code: String,
+    },
     /// Check an order from Zerodha's Kite CLI before you send it. Sends nothing.
     ///
     /// Pipe the order in without `--confirm`: `kite --json orders place ... | stockwise order check`.
@@ -798,6 +819,8 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             cpcv,
             monte_carlo,
             fill,
+            slippage,
+            max_volume,
             dividends,
             size,
             symbols,
@@ -812,6 +835,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 Some(list) => parse_symbol_list(list)?,
                 None => resolve_symbols(&cfg, cli.watch.as_deref())?,
             };
+            let fill_timing = fill.map_or_else(FillTiming::default, FillTiming::from);
             runtime::run_backtest(
                 &cfg,
                 &report::BacktestArgs {
@@ -819,7 +843,12 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                     walkforward: *walkforward,
                     cpcv: *cpcv,
                     monte_carlo: *monte_carlo,
-                    fill_timing: fill.map_or_else(FillTiming::default, FillTiming::from),
+                    fill_timing,
+                    fill_model: FillModel::from_options(
+                        slippage.as_deref(),
+                        max_volume.as_deref(),
+                        fill_timing,
+                    )?,
                     dividends: *dividends == Switch::On,
                     size: size.clone(),
                     query: history::BarQuery {
@@ -920,6 +949,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 paper::status(&cfg, order_id.as_deref(), format).await
             }
             OrderCommand::Positions => paper::positions(&cfg, format).await,
+            OrderCommand::Currency { symbol, code } => {
+                listed::accept(cfg.currency, symbol, code, format).await
+            }
             OrderCommand::Check => kite_order::run(&cfg, format).await,
         },
         Some(Command::Venue { action }) => match action {
@@ -928,11 +960,11 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             }
             VenueCommand::Login { venue } => {
                 ensure_known_venue(venue)?;
-                runtime::run_venue_login(venue, format)
+                runtime::run_venue_login(venue, cli.config.as_deref(), format)
             }
             VenueCommand::Test { venue } => {
                 ensure_known_venue(venue)?;
-                runtime::run_venue_test(venue, format).await
+                runtime::run_venue_test(venue, cli.config.as_deref(), format).await
             }
         },
         Some(Command::Dashboard { port, no_open }) => {
@@ -951,7 +983,8 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             if *port == Some(0) {
                 bail_invalid!("`--port` must be in 1..=65535");
             }
-            runtime::run_mcp(&cfg, cli.config.as_deref(), &transport_norm, *port).await
+            let watch = resolve_symbols(&cfg, cli.watch.as_deref())?;
+            runtime::run_mcp(&cfg, cli.config.as_deref(), &watch, &transport_norm, *port).await
         }
         Some(Command::Connect { .. }) => unreachable!("handled before loading config"),
         Some(Command::Alert { .. }) => unreachable!("handled after loading config"),
@@ -1383,6 +1416,7 @@ mod tests {
                 "upstox",
                 "dhan",
                 "fyers",
+                "openalgo",
             ]
         );
         let binance = statuses.iter().find(|v| v.id == "binance").unwrap();

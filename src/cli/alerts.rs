@@ -189,6 +189,8 @@ struct Alert {
     cannot_said: bool,
     /// A quote with a bid and an ask has been seen.
     quoted_both: bool,
+    /// The user knows that the level was typed in pence.
+    small_said: bool,
 }
 
 /// What to print and send for one firing.
@@ -216,6 +218,21 @@ impl Alert {
             return None;
         }
         let price = tick.last.as_decimal();
+        if let Rule::Above(level) | Rule::Below(level) | Rule::Crosses(level) = self.rule
+            && let Some(unit) = tick.instrument.unit()
+            && unit.looks_small(level, tick.last)
+        {
+            if !std::mem::replace(&mut self.small_said, true) {
+                eprintln!(
+                    "warning: alert `{}` never fires: prices of {} are in {} here, not in {}, and the last one is {price}",
+                    self.when,
+                    self.id.symbol(),
+                    unit.currency(),
+                    unit.small_name().unwrap_or(unit.code()),
+                );
+            }
+            return None;
+        }
         let mut change = None;
         let mut spread = None;
         let fired = match self.rule {
@@ -508,6 +525,7 @@ impl Alerts {
                 waiting_said: false,
                 cannot_said: false,
                 quoted_both: false,
+                small_said: false,
             });
         }
         let notifier = (!addresses.is_empty()).then(|| {

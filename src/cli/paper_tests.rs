@@ -638,3 +638,125 @@ async fn a_dry_run_refuses_what_the_real_order_refuses() {
     drop(paper);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test]
+async fn a_share_in_another_currency_now_is_closed_only_at_the_users_own_price() {
+    let unit = |code| stockwise_types::QuoteUnit::from_feed(code).unwrap();
+    let vod: InstrumentId = "VOD.L".parse().unwrap();
+    let mut feed = Feed::default();
+    let quote = |code, price| Tick {
+        instrument: vod.clone().with_unit(unit(code)),
+        ts_ns: WallClock::new().now_ns(),
+        last: px(price),
+        size: Qty::ZERO,
+        bid: None,
+        ask: None,
+        session: stockwise_types::SessionState::Regular,
+    };
+    feed.quotes = vec![quote("GBp", dec!(1.267))];
+    let mut paper = PaperBackplane::open_in_memory().unwrap();
+    let known = listed::identify(&feed, &vod, None, false).await.unwrap();
+    assert_eq!(known.quote_currency(), Ok(Currency::GBP));
+    let (cfg, free) = (WorkspaceConfig::default(), CostModel::none());
+    let order = |id: &InstrumentId, tag: &str, side, order_type| OrderIntent::Submit {
+        client_order_id: tag.into(),
+        instrument: id.clone(),
+        side,
+        qty: Qty::new(dec!(100)),
+        order_type,
+        tif: TimeInForce::Day,
+    };
+    let now_ns = WallClock::new().now_ns();
+    let mut notes = Vec::new();
+    let market = OrderType::Market;
+    let found = market_price(&feed, &known, market, false, now_ns, &mut notes).await;
+    let buy = order(&known, "buy", Side::Buy, market);
+    let bought = submit(
+        &feed,
+        &mut paper,
+        &cfg,
+        &buy,
+        &free,
+        found.unwrap(),
+        &mut notes,
+    )
+    .await;
+    assert!(
+        matches!(bought, Ok(ExecutionEvent::Filled(_))),
+        "{bought:?}"
+    );
+
+    feed.quotes = vec![quote("USD", dec!(1.7))];
+    let now_known = listed::identify(&feed, &vod, Some(&paper), true)
+        .await
+        .unwrap();
+    let limit = OrderType::Limit {
+        price: px(dec!(1.25)),
+    };
+    for (order_type, reduces) in [(market, true), (limit, false)] {
+        let found = market_price(&feed, &now_known, order_type, reduces, now_ns, &mut notes).await;
+        let id = now_known.clone();
+        let refused =
+            listed::after_change(&paper, id, found.unwrap(), order_type, reduces, &mut notes);
+        let why = refused.unwrap_err().to_string();
+        assert!(why.contains("--limit PRICE"), "{why}");
+    }
+    let found = market_price(&feed, &now_known, limit, true, now_ns, &mut notes).await;
+    let (id, found) =
+        listed::after_change(&paper, now_known, found.unwrap(), limit, true, &mut notes).unwrap();
+    assert!(
+        found.is_none() && notes[0].contains("no market confirms"),
+        "{notes:?}"
+    );
+    assert_eq!(id.quote_currency(), Ok(Currency::GBP));
+    let sell = order(&id, "sell", Side::Sell, limit);
+    let sold = submit(&feed, &mut paper, &cfg, &sell, &free, found, &mut notes).await;
+    let Ok(ExecutionEvent::Filled(fill)) = sold else {
+        panic!("{sold:?}");
+    };
+    assert_eq!(
+        (fill.fill_price, fill.fee.currency),
+        (px(dec!(1.25)), Currency::GBP)
+    );
+    assert!(paper.positions().unwrap().is_empty());
+    // It is gone from the feed: what it was booked in is still known.
+    feed.gone = vec![vod.clone()];
+    let gone = listed::identify(&feed, &vod, Some(&paper), true)
+        .await
+        .unwrap();
+    assert_eq!(gone.unit(), Some(unit("GBp")));
+    assert!(
+        listed::identify(&feed, &vod, Some(&paper), false)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn the_feed_counts_also_where_the_symbol_names_a_currency() {
+    let sap: InstrumentId = "SAP.DE".parse().unwrap();
+    let unit = |code| stockwise_types::QuoteUnit::from_feed(code).unwrap();
+    let paper = PaperBackplane::open_in_memory().unwrap();
+    let (market, now_ns) = (OrderType::Market, WallClock::new().now_ns());
+    for (code, booked) in [("EUR", true), ("USD", false)] {
+        let feed = Feed {
+            quotes: vec![Tick {
+                instrument: sap.clone().with_unit(unit(code)),
+                ts_ns: now_ns,
+                last: px(dec!(200)),
+                size: Qty::ZERO,
+                bid: None,
+                ask: None,
+                session: stockwise_types::SessionState::Regular,
+            }],
+            ..Feed::default()
+        };
+        let mut notes = Vec::new();
+        let id = listed::identify(&feed, &sap, None, false).await.unwrap();
+        let quote = market_price(&feed, &id, market, false, now_ns, &mut notes).await;
+        let (id, _) =
+            listed::after_change(&paper, id, quote.unwrap(), market, false, &mut notes).unwrap();
+        let checked = ensure_bookable(&id, Side::Buy, Qty::new(dec!(1)), &[]);
+        assert_eq!(checked.is_ok(), booked, "{code}: {checked:?}");
+    }
+}

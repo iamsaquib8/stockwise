@@ -225,6 +225,7 @@ mod tests {
         ),
         ("alert forget", "none: prints text"),
         ("alert test", "none: prints text"),
+        ("order currency", "json, csv"),
         ("venue ls", "json, csv"),
         (
             "venue login",
@@ -334,6 +335,7 @@ mod tests {
             risk_limits: crate::cli::config::WorkspaceConfig::default().risk,
             allow_short: false,
             fill_timing: stockwise_engine::FillTiming::default(),
+            fill_model: stockwise_engine::FillModel::Fixed,
             dividends: Default::default(),
         };
         let qty = Qty::new(dec!(1));

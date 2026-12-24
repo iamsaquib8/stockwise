@@ -7,6 +7,7 @@ use crate::error::EngineError;
 use crate::replay::{ReplayConfig, ReplayResult, period_returns, push_value, return_moments};
 use crate::sim::NO_CASH;
 use crate::stats::probabilistic_sharpe;
+use crate::volume::VolumeEffects;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
@@ -456,6 +457,9 @@ fn no_trades_reason(
             if refused.len() > 1 { ", mostly" } else { "" },
             top.reason
         )
+    } else if !result.volume.cut.is_empty() {
+        "no order was filled: the bars traded too little for the volume limit to let one through"
+            .into()
     } else if !result.open_orders.is_empty() {
         format!(
             "no order was filled; {} still waited for a price when the data ended",
@@ -500,6 +504,24 @@ fn verdict(result: &ReplayResult, held: &Benchmark, index: Option<&Benchmark>) -
         || "Nothing to compare with.".into(),
         |first| format!("{}{}.", first.to_uppercase(), chars.as_str()),
     )
+}
+
+/// Whether anything traded that was decided after the first buy. Buying once and holding is no timing,
+/// also when the volume of the bars delays that buy or spreads it over several days.
+fn decided_after_first_buy(result: &ReplayResult) -> bool {
+    let VolumeEffects { cut, due, .. } = &result.volume;
+    let due = |id: &str, ts_ns: i64| due.get(id).copied().unwrap_or(ts_ns);
+    let orders = result.fills.iter().map(|f| due(&f.venue_order_id, f.ts_ns));
+    let first = orders.clone().min().unwrap_or_default();
+    // A basket orders again what is missing of a cut buy.
+    let unfinished: BTreeSet<&InstrumentId> = cut
+        .iter()
+        .filter(|c| c.side == Side::Buy && c.filled < c.qty)
+        .filter(|c| due(&c.venue_order_id, i64::MAX) == first)
+        .map(|c| &c.instrument)
+        .collect();
+    let mut fills = result.fills.iter().zip(orders);
+    fills.any(|(f, at)| at != first && !(f.side == Side::Buy && unfinished.contains(&f.instrument)))
 }
 
 /// Put `result`, a replay of `events` with `cfg`, in context.
@@ -559,12 +581,7 @@ pub fn assess(
         Ok(index) => (Some(index), None),
         Err(note) => (None, Some(note)),
     };
-    // Buying once and holding is no timing.
-    let decided = result
-        .fills
-        .iter()
-        .any(|f| f.ts_ns != result.fills[0].ts_ns);
-    let timing_confidence = decided
+    let timing_confidence = decided_after_first_buy(result)
         .then(|| {
             timing_confidence(
                 &result.period_returns(),
@@ -681,6 +698,7 @@ mod tests {
             risk_limits,
             allow_short: false,
             fill_timing: FillTiming::SameClose,
+            fill_model: crate::FillModel::Fixed,
             dividends: Default::default(),
         }
     }

@@ -230,6 +230,8 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 | `--resolution` | `1d` (default) or `1m` |
 | `--size` | `25%` of the account, or a quantity |
 | `--fill` | `next-open` (default) or `close` |
+| `--slippage` | `square-root` (default): [large orders](backtesting.md#large-orders) cost more. `fixed`: one cost for every size, and every order fills whole |
+| `--max-volume` | The largest share of a bar's volume that orders fill, `10%` by default |
 | `--report <FILE>`, `--force` | Save one HTML page; replace a file StockWise did not write |
 | `--source` | `nse` or `bse`: the exchange's own files, without dividends |
 | `--dividends` | `on` (default) or `off`. See [current limits](backtesting.md#current-limits) |
@@ -256,6 +258,7 @@ Paper orders, plus `order check` for an order from Kite CLI. No command sends a 
 | `stockwise order cancel <ORDER_ID>` | |
 | `stockwise order status` | `--order-id <ID>`. Lists recent fills and waiting orders |
 | `stockwise order positions` | Cash and open positions |
+| `stockwise order currency <SYMBOL> <CODE>` | Accepts that a share is quoted in another currency now, and sets its saved prices aside. See [Currencies](paper.md#currencies) |
 | `stockwise order check` | Reads an order preview from Zerodha's Kite CLI. See below |
 
 ### Check a Kite order before you send it
@@ -289,6 +292,9 @@ Broker credentials in your OS keyring. See [Brokers](brokers.md).
 | `stockwise venue status [VENUE]` | The same, for one venue |
 | `stockwise venue login <VENUE>` | Read credential JSON from stdin and store it |
 | `stockwise venue test <VENUE>` | Fetch a quote, or ask the broker for balances |
+
+For `openalgo`, `login` and `test` need the server's address in the settings file, and `test` reads
+more than the balances. See [OpenAlgo](brokers.md#openalgo).
 
 ## mcp
 
@@ -346,7 +352,7 @@ watch = ["AAPL", "BTC-USD", "RELIANCE.NS"]
 [[lots]]                      # holdings to show profit and loss for
 symbol = "NVDA"
 qty = "25"
-unit_cost = "118.40"
+unit_cost = "118.40"           # in the main currency: 1.25 for a London share at 125 pence
 fee = "1.00"
 
 [[alerts]]
@@ -359,6 +365,9 @@ max_order_notional = "100000"
 max_position_weight_pct = "25"
 max_daily_loss = "5000"
 kill_switch_armed = false
+
+# [brokers.openalgo]          # your own OpenAlgo server; the API key goes in the keyring
+# url = "http://127.0.0.1:5000"
 ```
 
 Write money and quantities as strings or whole numbers, not decimals such as `1.5`.

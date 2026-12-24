@@ -253,6 +253,9 @@ pub struct WorkspaceConfig {
     pub webhook: Option<WebhookUrl>,
     /// Targets told about paper orders, risk limits and price feeds while a command runs.
     pub notify: Vec<String>,
+    /// `[brokers.openalgo] url`, checked when it is used.
+    #[serde(skip_serializing)]
+    pub openalgo_url: Option<String>,
 }
 
 /// One `[[alerts]]` entry; the condition is read when watching starts.
@@ -291,6 +294,7 @@ impl Default for WorkspaceConfig {
             alerts: Vec::new(),
             webhook: None,
             notify: Vec::new(),
+            openalgo_url: None,
             risk: RiskLimits {
                 max_order_notional: DEFAULT_MAX_ORDER_NOTIONAL,
                 max_position_weight_pct: DEFAULT_MAX_POSITION_WEIGHT_PCT,
@@ -462,6 +466,7 @@ impl WorkspaceConfig {
             alerts: raw.alerts,
             webhook: raw.alert_webhook,
             notify: raw.notify,
+            openalgo_url: raw.brokers.and_then(|b| b.openalgo).map(|o| o.url),
         })
     }
 
@@ -576,6 +581,19 @@ struct RawWorkspaceConfig {
     alert_webhook: Option<WebhookUrl>,
     #[serde(default)]
     notify: Vec<String>,
+    brokers: Option<RawBrokers>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBrokers {
+    openalgo: Option<RawOpenAlgo>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOpenAlgo {
+    url: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -685,6 +703,20 @@ mod tests {
         assert_eq!(converted.opened_ts_ns, 42);
         assert_eq!(converted.qty.as_decimal(), dec!(25));
         assert_eq!(cfg.all_watch_symbols().len(), 3);
+    }
+
+    #[test]
+    fn config_reads_the_openalgo_server_and_refuses_unknown_keys_there() {
+        let cfg =
+            WorkspaceConfig::load_from_str("[brokers.openalgo]\nurl = \"http://127.0.0.1:5000\"")
+                .unwrap();
+        assert_eq!(cfg.openalgo_url.as_deref(), Some("http://127.0.0.1:5000"));
+        for raw in [
+            "[brokers.openalgo]\napi_key = \"k\"",
+            "[brokers.zerodha]\nurl = \"https://example.com\"",
+        ] {
+            assert!(WorkspaceConfig::load_from_str(raw).is_err(), "{raw}");
+        }
     }
 
     #[test]

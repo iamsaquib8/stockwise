@@ -4,7 +4,8 @@
 use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
 use crate::replay::{
-    ReplayConfig, ReplayResult, TRADING_DAYS_PER_YEAR, return_moments, run_replay, same_period,
+    ReplayConfig, ReplayResult, TRADING_DAYS_PER_YEAR, return_moments, run_replay_after,
+    same_period,
 };
 use crate::stats::deflated_sharpe;
 use crate::strategy::Strategy;
@@ -236,8 +237,9 @@ where
             test: in_events(split.test),
         };
         let mut replay = |window: &Range<usize>| {
-            let mut strategy = make_strategy(&events[..warmup_events + window.start])?;
-            run_replay(strategy.as_mut(), &tested[window.clone()], cfg)
+            let earlier = &events[..warmup_events + window.start];
+            let mut strategy = make_strategy(earlier)?;
+            run_replay_after(strategy.as_mut(), earlier, &tested[window.clone()], cfg)
         };
         let in_sample = replay(&split.train)?;
         let out_of_sample = replay(&split.test)?;
@@ -559,8 +561,9 @@ pub fn run_cpcv(
     let mut returns = Vec::with_capacity(specs.len());
     for variant in specs {
         let params = variant.params_label();
-        let result = run_replay(
+        let result = run_replay_after(
             variant.build_warm(earlier, cfg.initial_cash)?.as_mut(),
+            earlier,
             events,
             cfg,
         )?;
@@ -754,6 +757,7 @@ pub fn monte_carlo_bootstrap(
 mod tests {
     use super::*;
     use crate::costs::CostModel;
+    use crate::replay::run_replay;
     use crate::strategies::SmaCrossStrategy;
     use crate::toml_strategy::resolve_strategy_spec;
     use rust_decimal::Decimal;
@@ -797,6 +801,7 @@ mod tests {
             },
             allow_short: false,
             fill_timing: crate::sim::FillTiming::default(),
+            fill_model: crate::FillModel::Fixed,
             dividends: Default::default(),
         };
         let report = run_walk_forward(&events, 0, 10, 5, 5, &cfg, |_| {
@@ -858,6 +863,7 @@ mod tests {
             },
             allow_short: false,
             fill_timing: crate::sim::FillTiming::default(),
+            fill_model: crate::FillModel::Fixed,
             dividends: Default::default(),
         }
     }

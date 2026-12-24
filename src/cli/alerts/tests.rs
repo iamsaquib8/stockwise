@@ -826,3 +826,16 @@ async fn webhook_posts_json_and_refuses_redirects() {
     assert!(!err.why.contains("sekrit"), "{}", err.why);
     assert!(err.passing);
 }
+
+#[test]
+fn a_level_in_pence_never_fires_on_a_price_in_pounds() {
+    let pence = stockwise_types::QuoteUnit::from_feed("GBp").unwrap();
+    for (when, fires) in [("VOD.L < 120", false), ("VOD.L > 1.2", true)] {
+        let mut alerts = alert(when);
+        let mut quote = tick("VOD.L", "1.267", NOW);
+        quote.instrument = quote.instrument.with_unit(pence);
+        let fired = alerts.evaluate(&quote, &BTreeMap::new(), NOW);
+        assert_eq!(!fired.is_empty(), fires, "{when}");
+        assert_eq!(alerts.list[0].small_said, !fires, "{when}");
+    }
+}

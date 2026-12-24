@@ -66,7 +66,11 @@ stockwise order status
   and only the rest goes on waiting.
 - `intraday` (`--intraday`) uses intraday charges, for NSE and BSE orders that
   fill at once.
-- Each currency has its own paper cash, created on first use.
+- Each currency has its own paper cash, created on first use. Pence are pounds: a
+  London share at 126.7 pence costs 1.267 GBP, and its limit price is in GBP.
+- When the price feed names another currency for a share than it was booked in,
+  orders in it are refused. Only the user may accept the change, with
+  `stockwise order currency`.
 
 ## Risk Limits and Kill Switch
 
@@ -112,10 +116,11 @@ orders are sent yet. Never pass `--live` or `--yes-live` yourself. `--headless`
 has no effect yet.
 
 Broker connectors keep credentials in the OS keyring: `zerodha`, `angel`,
-`upstox`, `dhan`, `fyers`, `alpaca` and `ibkr`. `stockwise venue` manages them;
-`stockwise venue login` handles secrets, so let the user run it. The Indian
-connectors accept `NSE` and `BSE`, `Day` and `Ioc` orders (not `Gtc` or `Fok`)
-and whole shares only.
+`upstox`, `dhan`, `fyers`, `openalgo`, `alpaca` and `ibkr`. `stockwise venue`
+manages them; `stockwise venue login` handles secrets, so let the user run it.
+The Indian connectors accept `NSE` and `BSE`, `Day` and `Ioc` orders (not `Gtc`
+or `Fok`) and whole shares only. `openalgo` is read only: it reads from the
+user's own server, named in `[brokers.openalgo] url`, and takes no orders.
 
 Never invent buy/sell calls, price targets, stop losses or forecasts. This is
 not financial advice.

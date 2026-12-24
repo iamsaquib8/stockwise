@@ -4,6 +4,7 @@ use crate::costs::CostModel;
 use crate::error::{EngineError, RiskRejectReason};
 use crate::fill::{Match, match_price, price_quote};
 use crate::ledger::PortfolioLedger;
+use crate::paper_units;
 use crate::session::Broker;
 use crate::sim::{FillTiming, OpenOrder, OrderTerms, SimBroker, WaitingOrder};
 use crate::today::{
@@ -59,7 +60,7 @@ CREATE TABLE IF NOT EXISTS fills (
 "#;
 
 /// Stored in the file as `PRAGMA user_version`. Files from before it was used have 0.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 /// `booked_ns` is the time a fill counts at for the daily loss limit. A fill from a bar is dated at
 /// the bar's open. Until version 3 it was booked at the close, which can be the next day.
@@ -275,6 +276,9 @@ fn prepare_schema(conn: &mut Connection) -> Result<(), EngineError> {
         if found < 5 {
             merge_names(&tx)?;
             tx.execute_batch("PRAGMA user_version = 5;")?;
+        }
+        if found < 6 {
+            tx.execute_batch(paper_units::MIGRATE_TO_V6_SQL)?;
         }
         tx.commit()?;
     } else if has_old_names(conn)? {
@@ -1170,6 +1174,10 @@ impl PaperBackplane {
         Ok(())
     }
 
+    pub(crate) const fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
     /// Read-only reference to the in-memory synchronized [`PortfolioLedger`].
     #[must_use]
     pub const fn ledger(&self) -> &PortfolioLedger {
@@ -1399,6 +1407,7 @@ impl PaperBackplane {
             }
             OrderIntent::Submit { .. } => {}
         }
+        paper_units::check_typed_prices(intent, reference_price)?;
         let mut last_prices = marks.clone();
         last_prices.insert(intent.instrument().clone(), reference_price);
         // A finished bar can have opened the day before it closed, and so can the next to arrive.
@@ -1478,6 +1487,10 @@ impl PaperBackplane {
         now_ns: i64,
         show: impl FnOnce(&mut SimBroker, i64) -> Vec<ExecutionEvent>,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
+        // See `Self::currency_conflict`, which callers show to the user.
+        if self.currency_conflict(event.instrument())?.is_some() {
+            return Ok(Vec::new());
+        }
         let operation = Operation {
             limits,
             // Waiting orders carry their own terms.
@@ -1552,7 +1565,7 @@ impl PaperBackplane {
     // hold enough fills for that to show.
     fn operate(
         &mut self,
-        operation: Operation<'_>,
+        mut operation: Operation<'_>,
         submitted: Option<&OrderIntent>,
         action: impl FnOnce(&mut SimBroker, i64) -> Result<Vec<ExecutionEvent>, EngineError>,
     ) -> Result<(Vec<ExecutionEvent>, SimBroker), EngineError> {
@@ -1578,6 +1591,24 @@ impl PaperBackplane {
             fill_seq,
             now_ns,
         } = loaded;
+        if let Some(OrderIntent::Submit { instrument, .. }) = submitted
+            && let Some(changed) = paper_units::conflict(&tx, &ledger, instrument)?
+        {
+            return Err(changed);
+        }
+        // A holding whose price is in another unit now counts as one without a price.
+        let (mut usable, mut changed) = (BTreeMap::new(), BTreeMap::new());
+        for (instrument, price) in std::mem::take(&mut operation.last_prices) {
+            match paper_units::conflict(&tx, &ledger, &instrument)? {
+                None => {
+                    usable.insert(instrument, price);
+                }
+                Some(why) => {
+                    changed.insert(instrument, why);
+                }
+            }
+        }
+        operation.last_prices = usable;
         let seen_before = today.seen.clone();
         let before = load_waiting_from_conn(&tx, &ledger)?;
         let (fills_before, cash_before) = (ledger.fills.len(), ledger.cash.clone());
@@ -1627,6 +1658,14 @@ impl PaperBackplane {
                 // The day has begun and its prices were seen, whatever became of the order.
                 save_trading_day(&tx, stored_day, &seen_before, &began.0, &began.1, doubt)?;
                 tx.commit()?;
+                if let EngineError::UnpricedHolding { instrument, .. } = &e
+                    && let Some(why) = changed.get(instrument)
+                {
+                    return Err(EngineError::CurrencyChanged(format!(
+                        "{instrument} is held without a usable price, so orders that add risk in its currency are \
+                         refused: {why}"
+                    )));
+                }
                 return Err(e);
             }
         };
@@ -1678,6 +1717,11 @@ impl PaperBackplane {
                 placed_ns: now_ns,
             };
             insert_order(&tx, &order, &format!("paper-{}", sim.venue_seq), status)?;
+        }
+        if let Some(OrderIntent::Submit { instrument, .. }) = submitted
+            && !matches!(events[..], [ExecutionEvent::Rejected { .. }])
+        {
+            paper_units::save(&tx, instrument)?;
         }
         for fill in &sim.ledger.fills[fills_before..] {
             let day = sim.today.day.unwrap_or(operation.day);

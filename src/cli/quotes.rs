@@ -26,7 +26,8 @@ pub struct QuoteRow {
     pub error: Option<String>,
 }
 
-/// `None` for indices, which are points, and for listings whose currency is unknown.
+/// The main currency, also for a share the exchange quotes in pence. `None` for indices, which are
+/// points, and for listings whose currency is unknown.
 fn currency(id: &InstrumentId) -> Option<String> {
     (quote_currency_known(id) && !id.symbol().starts_with('^'))
         .then(|| id.infer_currency(Currency::USD).code().to_string())
@@ -43,7 +44,7 @@ pub(super) fn quote_row(id: &InstrumentId, tick: &Tick, prev: Option<Price>) -> 
         spread: tick.spread().map(|d| d.to_string()),
         size: Some(tick.size.as_decimal().to_string()),
         ts_ns: Some(tick.ts_ns),
-        currency: currency(id),
+        currency: currency(&tick.instrument),
         prev_close: prev.map(|p| p.to_string()),
         change_pct: prev
             .and_then(|p| statusbar::change_pct(tick.last.as_decimal(), p.as_decimal()))

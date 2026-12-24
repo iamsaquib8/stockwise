@@ -9,6 +9,7 @@ use crate::session::step;
 use crate::sim::{FillTiming, OpenOrder, OrderTerms, SimBroker};
 use crate::stats::{deflated_sharpe, probabilistic_sharpe};
 use crate::strategy::Strategy;
+use crate::volume::{FillModel, VolumeEffects};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,10 @@ pub struct ReplayConfig {
     /// When orders decided on a finished bar fill.
     #[serde(default)]
     pub fill_timing: FillTiming,
+    /// What the size of an order costs, and how much of it a bar fills. [`FillTiming::SameClose`]
+    /// always uses [`FillModel::Fixed`].
+    #[serde(default)]
+    pub fill_model: FillModel,
     /// Dividends to pay on the positions held over their ex-dates.
     #[serde(default)]
     pub dividends: DividendSet,
@@ -58,13 +63,13 @@ pub struct ReplayResult {
     pub psr: Option<f64>,
     /// Deflated Sharpe Ratio (`n_trials = 1` for a single replay run).
     pub dsr: Option<f64>,
-    /// Number of position-reducing / closing fills.
+    /// Number of position-reducing / closing orders, however many fills each took.
     pub trades: usize,
-    /// Number of closing fills with strictly positive net realized P&L.
+    /// Number of closing orders with strictly positive net realized P&L.
     pub winning_trades: usize,
     /// Win rate (`winning_trades / trades`), clamped to `[0.0, 1.0]`.
     pub win_rate: Option<f64>,
-    /// Gross profit divided by gross loss across closing fills (`None` if zero losses).
+    /// Gross profit divided by gross loss across closing orders (`None` if zero losses).
     pub profit_factor: Option<f64>,
     /// Cumulative exact `Decimal` fees paid across all fills.
     pub total_fees: Decimal,
@@ -87,6 +92,12 @@ pub struct ReplayResult {
     /// Cash from dividends, less what short positions paid.
     #[serde(default)]
     pub total_dividends: Decimal,
+    /// How orders were priced and limited.
+    #[serde(default)]
+    pub fill_model: FillModel,
+    /// What the volume of the bars did to the orders.
+    #[serde(default)]
+    pub volume: VolumeEffects,
 }
 
 /// Closed trades, worked out from the fills and dividends.
@@ -106,19 +117,24 @@ fn trade_stats(
 ) -> Result<TradeStats, EngineError> {
     let mut stats = TradeStats::default();
     let results = closed_results(fills, payments, currency)?;
+    // An order that needed several bars to close a position is one trade.
+    let mut trades: BTreeMap<&str, Decimal> = BTreeMap::new();
     for (fill, realized) in fills.iter().zip(results) {
         stats.total_fees = stats
             .total_fees
             .checked_add(fill.fee.amount)
             .ok_or(EngineError::Overflow("total fees"))?;
         if let Some(realized) = realized {
-            stats.trades += 1;
-            if realized > Decimal::ZERO {
-                stats.winning_trades += 1;
-                stats.gross_profit += realized;
-            } else {
-                stats.gross_loss -= realized;
-            }
+            *trades.entry(&fill.venue_order_id).or_default() += realized;
+        }
+    }
+    for realized in trades.into_values() {
+        stats.trades += 1;
+        if realized > Decimal::ZERO {
+            stats.winning_trades += 1;
+            stats.gross_profit += realized;
+        } else {
+            stats.gross_loss -= realized;
         }
     }
     Ok(stats)
@@ -173,9 +189,24 @@ pub fn run_replay(
     events: &[MarketEvent],
     cfg: &ReplayConfig,
 ) -> Result<ReplayResult, EngineError> {
+    run_replay_after(strategy, &[], events, cfg)
+}
+
+/// [`run_replay`] that knows the bars before `events`. They are not traded, and only tell what volume
+/// and what moves are usual when the first orders fill.
+pub fn run_replay_after(
+    strategy: &mut dyn Strategy,
+    earlier: &[MarketEvent],
+    events: &[MarketEvent],
+    cfg: &ReplayConfig,
+) -> Result<ReplayResult, EngineError> {
     let currency: Currency = cfg.initial_cash.currency;
     let mut ledger = PortfolioLedger::new();
     ledger.deposit(cfg.initial_cash)?;
+    let fill_model = match cfg.fill_timing {
+        FillTiming::NextOpen => cfg.fill_model,
+        FillTiming::SameClose => FillModel::Fixed,
+    };
     let mut broker = SimBroker::new(
         ledger,
         cfg.risk_limits,
@@ -186,7 +217,8 @@ pub fn run_replay(
         cfg.fill_timing,
         cfg.allow_short,
     )?
-    .with_dividends(cfg.dividends.payable());
+    .with_dividends(cfg.dividends.payable())
+    .with_fill_model(fill_model, earlier);
 
     let clock = SimulatedClock::new(events.iter().map(MarketEvent::ts_ns).min().unwrap_or(0));
     let mut queue = ReplayQueue::new();
@@ -218,6 +250,7 @@ pub fn run_replay(
 
     let open_orders = broker.open_orders();
     let reject_reasons = broker.rejections().clone();
+    let volume = broker.volume_effects();
     let dividend_payments = broker.dividend_payments().to_vec();
     let total_dividends = dividends::total(&dividend_payments)?;
     let fills = broker.ledger.fills;
@@ -279,6 +312,8 @@ pub fn run_replay(
         reject_reasons,
         dividend_payments,
         total_dividends,
+        fill_model,
+        volume,
     })
 }
 
@@ -476,6 +511,7 @@ mod tests {
             },
             allow_short,
             fill_timing: FillTiming::default(),
+            fill_model: FillModel::Fixed,
             dividends: Default::default(),
         }
     }

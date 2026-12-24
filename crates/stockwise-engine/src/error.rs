@@ -211,6 +211,10 @@ pub enum EngineError {
         actual: Currency,
     },
 
+    /// The price feed quotes a share in another unit than it was booked in.
+    #[error("{0}")]
+    CurrencyChanged(String),
+
     /// Insufficient cash balance for a fill or withdrawal.
     #[error("insufficient {currency} cash: available {available}, required {required}")]
     InsufficientCash {
