@@ -43,14 +43,14 @@ impl Vault {
             // Trades as they happened, in no adjusted units.
             SegmentKind::Ticks => {
                 let ticks = self.read_ticks_stored_as(name, &id, all.0, all.1)?;
-                self.write_ticks(&id, &ticks)?;
+                self.write_ticks_stored(&id, &ticks)?;
                 return Ok(());
             }
             SegmentKind::BookL2 => return Ok(()),
             SegmentKind::Bars1m | SegmentKind::Bars1d => {}
         }
         let other = self.read_bars_stored_as(name, &id, kind, all.0, all.1)?;
-        let mut saved = self.read_bars(&id, kind, all.0, all.1)?;
+        let mut saved = self.read_bars_stored_as(&id, &id, kind, all.0, all.1)?;
         if !saved.is_empty() && !same_units(kind, &saved, &other) {
             return Ok(());
         }
@@ -67,13 +67,13 @@ impl Vault {
             .into_iter()
             .filter(|b| !known.contains(&series_key(kind, b.open_ts_ns)))
             .collect();
-        self.write_bars(&id, kind, &new)?;
+        self.write_bars_stored(&id, kind, &new)?;
         for (from, to) in self.catalog().dividend_coverage(name, kind)? {
             let mut paid = self.catalog().dividends(name, kind, from, to)?;
             for dividend in &mut paid {
                 dividend.instrument = id.clone();
             }
-            self.replace_dividends(&id, kind, (from, to), &paid, (from, to))?;
+            self.replace_dividends_stored(&id, kind, (from, to), &paid, (from, to))?;
         }
         // Last, so that an interrupted merge does not claim bars that are not there.
         for (from, to) in self.catalog().coverage(name, kind)? {

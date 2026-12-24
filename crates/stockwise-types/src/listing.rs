@@ -2,7 +2,8 @@
 //!
 //! An exchange is named only when its symbols settle the question. Several list funds in
 //! more than one currency under look-alike tickers, and some quote shares in hundredths of
-//! the currency, so for those the answer is a reason instead of a guess.
+//! the currency, so for those the answer is a reason instead of a guess, until the price feed has
+//! said what it quotes the listing in (see [`crate::QuoteUnit`]).
 
 use crate::instrument::InstrumentId;
 use crate::money::{Currency, Qty, Side};
@@ -14,6 +15,9 @@ const PENCE: &str =
 const MIXED: &str = "this exchange lists funds in several currencies under similar tickers";
 const HUNDREDTHS: &str = "this exchange quotes prices in hundredths of its currency";
 const CLASS: &str = "this kind of listing can be in more than one currency on its exchange";
+const DISAGREE: &str = "its exchange and the price feed name different currencies";
+/// Reasons that the price feed's own answer settles.
+const FEED_KNOWS: &[&str] = &[PENCE, MIXED, HUNDREDTHS, CLASS];
 const UNKNOWN: &str = "the symbol does not say which market it is quoted on";
 
 const US_INDICES: &[&str] = &["^GSPC", "^DJI", "^IXIC", "^NDX", "^RUT", "^VIX"];
@@ -231,10 +235,50 @@ impl InstrumentId {
         sure.then(|| self.yahoo_ticker())
     }
 
-    /// Quote currency of this instrument, following the ticker the keyless feeds request, or
-    /// the reason the symbol cannot settle it, in which case it must not be booked.
+    /// Currency that prices of this instrument are in, following the ticker the keyless feeds
+    /// request, or the reason it is not known, in which case it must not be booked. It is a main
+    /// currency: a London share quoted in pence is in pounds.
     pub fn quote_currency(&self) -> Result<Currency, &'static str> {
-        self.quote_code()?.parse().map_err(|_| UNKNOWN)
+        let by_symbol = self.quote_code();
+        match (self.unit(), by_symbol) {
+            (Some(unit), Err(reason)) if FEED_KNOWS.contains(&reason) => Ok(unit.currency()),
+            (Some(unit), Ok(code)) if unit.currency().code() != code => Err(DISAGREE),
+            _ => by_symbol?.parse().map_err(|_| UNKNOWN),
+        }
+    }
+
+    /// Whether only the price feed can say which currency this listing is in (`VOD.L`, `MC.PA`).
+    #[must_use]
+    pub fn currency_from_feed(&self) -> bool {
+        self.quote_code()
+            .is_err_and(|reason| FEED_KNOWS.contains(&reason))
+    }
+
+    /// Currencies this instrument may turn out to be in, to ask for exchange rates beside its first
+    /// price.
+    #[must_use]
+    pub fn possible_currencies(&self) -> Vec<Currency> {
+        if self.unit().is_some() || !self.currency_from_feed() {
+            return self.quote_currency().into_iter().collect();
+        }
+        let after_dot = || Some(self.symbol().rsplit_once('.')?.1);
+        let home = match exchange_suffix(self.venue()).or_else(after_dot) {
+            Some("L") => "GBP",
+            Some("SW") => "CHF",
+            Some("ST") => "SEK",
+            Some("SI") => "SGD",
+            Some("JO") => "ZAR",
+            Some("TA") => "ILS",
+            Some("TO" | "V") => "CAD",
+            Some("HK") => "HKD",
+            Some("TW" | "TWO") => "TWD",
+            Some("SS" | "SZ") => "CNY",
+            _ => "EUR",
+        };
+        let mut all: Vec<Currency> = home.parse().into_iter().collect();
+        all.extend([Currency::EUR, Currency::USD]);
+        all.dedup();
+        all
     }
 
     fn quote_code(&self) -> Result<&'static str, &'static str> {
@@ -342,6 +386,7 @@ impl Position {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::QuoteUnit;
     use crate::money::Price;
     use crate::position::Lot;
     use rust_decimal_macros::dec;
@@ -404,6 +449,48 @@ mod tests {
         // Scales come from the currency table, so amounts round correctly.
         let yen = id("TYO:7203").quote_currency().unwrap();
         assert_eq!(yen.minor_scale(), 0);
+    }
+
+    #[test]
+    fn the_feed_settles_what_the_symbol_does_not() {
+        let unit = |code| QuoteUnit::from_feed(code).unwrap();
+        for (raw, code, want) in [
+            ("VOD.L", "GBp", Some("GBP")),
+            ("LON:VWRL", "GBP", Some("GBP")),
+            ("CSPX.L", "USD", Some("USD")),
+            ("MC.PA", "EUR", Some("EUR")),
+            ("NESN.SW", "CHF", Some("CHF")),
+            ("D05.SI", "SGD", Some("SGD")),
+            ("NPN.JO", "ZAc", Some("ZAR")),
+            ("TEVA.TA", "ILA", Some("ILS")),
+            ("9834.HK", "USD", Some("USD")),
+            ("SAP.DE", "EUR", Some("EUR")),
+            // Never guess which of two answers is right.
+            ("SAP.DE", "USD", None),
+            ("AAPL", "GBp", None),
+            // Points and contracts stay what they are.
+            ("^FTSE", "GBP", None),
+            ("GC=F", "USD", None),
+            ("FOO.XX", "USD", None),
+        ] {
+            let known = id(raw).with_unit(unit(code));
+            let got = known.quote_currency().ok();
+            assert_eq!(got.as_ref().map(Currency::code), want, "{raw} in {code}");
+            assert_eq!(known, id(raw));
+            assert_eq!(known.canonical().unit(), known.unit());
+        }
+        for (raw, from_feed) in [("VOD.L", true), ("NESN.SW", true), ("SAP.DE", false)] {
+            assert_eq!(id(raw).currency_from_feed(), from_feed, "{raw}");
+        }
+        assert!(!id("^FTSE").currency_from_feed() && !id("FOO.XX").currency_from_feed());
+        let codes = |id: InstrumentId| -> Vec<String> {
+            let all = id.possible_currencies();
+            all.iter().map(|c| c.code().to_string()).collect()
+        };
+        assert_eq!(codes(id("VOD.L")), ["GBP", "EUR", "USD"]);
+        assert_eq!(codes(id("MC.PA")), ["EUR", "USD"]);
+        assert_eq!(codes(id("VOD.L").with_unit(unit("GBp"))), ["GBP"]);
+        assert_eq!(codes(id("AAPL")), ["USD"]);
     }
 
     #[test]

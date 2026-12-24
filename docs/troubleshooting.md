@@ -50,7 +50,11 @@ setting to change under [risk limits](paper.md#risk-limits).
 ## An order is refused
 
 The message names the limit. See [Risk limits](paper.md#risk-limits). If it says the quote
-currency is not known, orders are not supported for that exchange.
+currency is not known, the price feed did not name one or orders are not supported for that exchange.
+
+## A London price looks 100 times too small
+
+Prices are in pounds, not in pence. See [Currencies](paper.md#currencies).
 
 ## `keyring-unavailable`
 

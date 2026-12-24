@@ -20,7 +20,7 @@ use stockwise_types::{Bar, Dividend, InstrumentId, Tick, TypesError, private_fs}
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 
 /// Held while writing; both locks are released on drop.
-struct WriterLock<'a> {
+pub(crate) struct WriterLock<'a> {
     _file: fs::File,
     _thread: std::sync::MutexGuard<'a, ()>,
 }
@@ -150,9 +150,8 @@ impl Vault {
         &self.catalog
     }
 
-    /// Partition `bars` by UTC `YYYY-MM`, merge with existing segments on disk, write `.swv`
-    /// files atomically, and register updated metadata in `catalog.db`.
-    pub fn write_bars(
+    /// [`Self::write_bars`] with prices as the files keep them.
+    pub(crate) fn write_bars_stored(
         &self,
         instrument: &InstrumentId,
         kind: SegmentKind,
@@ -302,20 +301,8 @@ impl Vault {
         })
     }
 
-    /// Read sorted, deduplicated bars for `instrument` and `kind` with
-    /// `open_ts_ns` in `[from_ts_ns, to_ts_ns]`.
-    pub fn read_bars(
-        &self,
-        instrument: &InstrumentId,
-        kind: SegmentKind,
-        from_ts_ns: i64,
-        to_ts_ns: i64,
-    ) -> Result<Vec<Bar>, VaultError> {
-        let stored = &instrument.canonical();
-        self.read_bars_stored_as(stored, instrument, kind, from_ts_ns, to_ts_ns)
-    }
-
-    /// [`Self::read_bars`] of the series saved under exactly the name `stored`.
+    /// [`Self::read_bars`] of the series saved under exactly the name `stored`, with prices as the
+    /// files keep them.
     pub(crate) fn read_bars_stored_as(
         &self,
         stored: &InstrumentId,
@@ -343,9 +330,8 @@ impl Vault {
         Ok(by_open_ts.into_values().collect())
     }
 
-    /// Partition `ticks` by UTC `YYYY-MM`, merge with existing segments on disk, write `.swv`
-    /// files atomically, and register updated metadata in `catalog.db`.
-    pub fn write_ticks(
+    /// [`Self::write_ticks`] with prices as the files keep them.
+    pub(crate) fn write_ticks_stored(
         &self,
         instrument: &InstrumentId,
         ticks: &[Tick],
@@ -426,18 +412,8 @@ impl Vault {
         Ok(written)
     }
 
-    /// Read sorted ticks for `instrument` with `ts_ns` in `[from_ts_ns, to_ts_ns]`.
-    pub fn read_ticks(
-        &self,
-        instrument: &InstrumentId,
-        from_ts_ns: i64,
-        to_ts_ns: i64,
-    ) -> Result<Vec<Tick>, VaultError> {
-        let stored = &instrument.canonical();
-        self.read_ticks_stored_as(stored, instrument, from_ts_ns, to_ts_ns)
-    }
-
-    /// [`Self::read_ticks`] of the series saved under exactly the name `stored`.
+    /// [`Self::read_ticks`] of the series saved under exactly the name `stored`, with prices as the
+    /// files keep them.
     pub(crate) fn read_ticks_stored_as(
         &self,
         stored: &InstrumentId,
@@ -505,8 +481,8 @@ impl Vault {
             .dividend_coverage(&instrument.canonical(), kind)
     }
 
-    /// Save the dividends of a downloaded range; see [`Catalog::replace_dividends`].
-    pub fn replace_dividends(
+    /// [`Self::replace_dividends`] with amounts as the catalog keeps them.
+    pub(crate) fn replace_dividends_stored(
         &self,
         instrument: &InstrumentId,
         kind: SegmentKind,
@@ -517,18 +493,6 @@ impl Vault {
         let _writer = self.lock_writer()?;
         self.catalog
             .replace_dividends(&instrument.canonical(), kind, asked, dividends, known)
-    }
-
-    /// Saved dividends with an ex-date in `[from_ns, to_ns]`, oldest first.
-    pub fn dividends(
-        &self,
-        instrument: &InstrumentId,
-        kind: SegmentKind,
-        from_ns: i64,
-        to_ns: i64,
-    ) -> Result<Vec<Dividend>, VaultError> {
-        self.catalog
-            .dividends(&instrument.canonical(), kind, from_ns, to_ns)
     }
 
     /// Delete every stored bar of one series, with its coverage and dividends.
@@ -643,7 +607,7 @@ impl Vault {
 
     /// Writes read, merge and replace whole month files, so only one writer may run at
     /// a time, in this process (the mutex) or any other (the lock on `writer.lock`).
-    fn lock_writer(&self) -> Result<WriterLock<'_>, VaultError> {
+    pub(crate) fn lock_writer(&self) -> Result<WriterLock<'_>, VaultError> {
         let thread = self.write_lock.lock().map_err(|_| VaultError::Io {
             context: "lock vault writer".to_string(),
             message: "mutex poisoned".to_string(),
@@ -1183,7 +1147,7 @@ fn utc_period(ts_ns: i64) -> Result<String, VaultError> {
     Ok(format!("{:04}-{:02}", dt.year(), dt.month()))
 }
 
-fn now_unix_ns() -> i64 {
+pub(crate) fn now_unix_ns() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()

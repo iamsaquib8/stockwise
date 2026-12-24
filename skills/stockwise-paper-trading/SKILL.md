@@ -66,7 +66,11 @@ stockwise order status
   and only the rest goes on waiting.
 - `intraday` (`--intraday`) uses intraday charges, for NSE and BSE orders that
   fill at once.
-- Each currency has its own paper cash, created on first use.
+- Each currency has its own paper cash, created on first use. Pence are pounds: a
+  London share at 126.7 pence costs 1.267 GBP, and its limit price is in GBP.
+- When the price feed names another currency for a share than it was booked in,
+  orders in it are refused. Only the user may accept the change, with
+  `stockwise order currency`.
 
 ## Risk Limits and Kill Switch
 

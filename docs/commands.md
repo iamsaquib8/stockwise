@@ -179,6 +179,7 @@ Paper orders, plus `order check` for an order from Kite CLI. No command sends a 
 | `stockwise order cancel <ORDER_ID>` | |
 | `stockwise order status` | `--order-id <ID>`. Lists recent fills and waiting orders |
 | `stockwise order positions` | Cash and open positions |
+| `stockwise order currency <SYMBOL> <CODE>` | Accepts that a share is quoted in another currency now, and sets its saved prices aside. See [Currencies](paper.md#currencies) |
 | `stockwise order check` | Reads an order preview from Zerodha's Kite CLI. See below |
 
 ### Check a Kite order before you send it
@@ -271,7 +272,7 @@ watch = ["AAPL", "BTC-USD", "RELIANCE.NS"]
 [[lots]]                      # holdings to show profit and loss for
 symbol = "NVDA"
 qty = "25"
-unit_cost = "118.40"
+unit_cost = "118.40"           # in the main currency: 1.25 for a London share at 125 pence
 fee = "1.00"
 
 [[alerts]]

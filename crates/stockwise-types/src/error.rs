@@ -16,6 +16,10 @@ pub enum TypesError {
     #[error("invalid currency: {0:?}")]
     InvalidCurrency(String),
 
+    /// A price feed quotes in a unit that is not in the table of known ones.
+    #[error("the price feed quotes in `{0}`, which is not a currency StockWise knows")]
+    UnknownQuoteUnit(String),
+
     /// A `Price` was zero or negative.
     #[error("price must be strictly positive, got {0}")]
     NonPositivePrice(Decimal),

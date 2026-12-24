@@ -21,7 +21,7 @@ use stockwise_engine::{
     run_walk_forward, split_warmup,
 };
 use stockwise_types::{
-    Bar, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, Position, Qty,
+    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, Position, Qty,
 };
 use stockwise_vault::{SegmentKind, SegmentMeta, Vault, VerifyResult};
 use stockwise_venues::history::{saved_dividends, unofficial_text};
@@ -336,6 +336,31 @@ fn emit_verify(format: OutputFormat, results: &[VerifyResult]) -> Result<()> {
     Ok(())
 }
 
+/// The one cost model and currency of `ids`. Those whose currency only the price feed knows are left
+/// out until it has named it; `None` when that is all of them.
+fn one_market(ids: &[InstrumentId], fallback: Currency) -> Result<Option<(CostModel, Currency)>> {
+    let known: Vec<(&InstrumentId, CostModel, Currency)> = ids
+        .iter()
+        .filter(|id| !id.currency_from_feed() || id.unit().is_some())
+        .map(|id| (id, cost_model_for(id), id.infer_currency(fallback)))
+        .collect();
+    let Some((first, model, currency)) = known.first() else {
+        return Ok(None);
+    };
+    for (id, other, ccy) in &known {
+        if other.name != model.name || ccy != currency {
+            bail_invalid!(
+                "cannot mix instruments with different currencies or cost models in one replay (`{first}` uses `{}`/{}, `{id}` uses `{}`/{}); run separate backtests per market",
+                model.name,
+                currency.code(),
+                other.name,
+                ccy.code(),
+            );
+        }
+    }
+    Ok(Some((model.clone(), *currency)))
+}
+
 /// The bars of `id` in `events`.
 fn bars_of(id: &InstrumentId, events: &[MarketEvent]) -> Vec<Bar> {
     let bar = |event: &MarketEvent| match event {
@@ -360,27 +385,12 @@ pub async fn run_backtest(
     let raw_ids = parse_ids(&list)?;
     // Deduplicate instruments while preserving first-seen order.
     let mut seen = std::collections::BTreeSet::new();
-    let ids: Vec<InstrumentId> = raw_ids
+    let mut ids: Vec<InstrumentId> = raw_ids
         .into_iter()
         .filter(|id| seen.insert(id.clone()))
         .collect();
-    let base_currency = ids[0].infer_currency(cfg.currency);
-    let base_cost_model = cost_model_for(&ids[0]);
-    for id in &ids[1..] {
-        let model = cost_model_for(id);
-        let ccy = id.infer_currency(cfg.currency);
-        if model.name != base_cost_model.name || ccy != base_currency {
-            bail_invalid!(
-                "cannot mix instruments with different currencies or cost models in one replay (`{}` uses `{}`/{}, `{}` uses `{}`/{}); run separate backtests per market",
-                ids[0],
-                base_cost_model.name,
-                base_currency.code(),
-                id,
-                model.name,
-                ccy.code(),
-            );
-        }
-    }
+    // What the symbols alone settle is refused before anything is downloaded.
+    one_market(&ids, cfg.currency)?;
 
     let vault = Vault::open(&Vault::default_dir())?;
     let kind = history::bar_kind(&query.resolution)?;
@@ -406,10 +416,7 @@ pub async fn run_backtest(
     let mut events = Vec::new();
     let mut missing_days = Vec::new();
     let mut unofficial_closes = Vec::new();
-    // Yahoo's dividends are in the units of Yahoo's prices, so they do not fit exchange files.
-    let mut dividends =
-        DividendSet::new(args.dividends && query.source.is_none() && !is_crypto(&base_cost_model));
-    for id in &ids {
+    for id in &mut ids {
         let (bars, unofficial) = history::load_from(
             query.source,
             &router,
@@ -429,6 +436,9 @@ pub async fn run_backtest(
         if asked < 5 {
             bail!("insufficient bars for backtest on {id}: got {asked}");
         }
+        if let Some(unit) = bars[0].instrument.unit() {
+            *id = id.clone().with_unit(unit);
+        }
         if let Some(source) = query.source {
             missing_days.extend(super::bhavcopy::missing_for(
                 source, &vault, id, from_ns, to_ns,
@@ -436,6 +446,12 @@ pub async fn run_backtest(
         }
         events.extend(bars.into_iter().map(MarketEvent::Bar));
     }
+    // Again, now that the price feed has named the currencies the symbols leave open.
+    let (base_cost_model, base_currency) =
+        one_market(&ids, cfg.currency)?.context("the currency of the symbols is not known")?;
+    // Yahoo's dividends are in the units of Yahoo's prices, so they do not fit exchange files.
+    let mut dividends =
+        DividendSet::new(args.dividends && query.source.is_none() && !is_crypto(&base_cost_model));
     // Bars that end together keep the order in which the symbols were given, so that the result does
     // not depend on their names. Results with `--fill close` are kept as they were, by name.
     events.sort_by_key(|e| {

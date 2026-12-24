@@ -40,6 +40,7 @@ fn engine_code(err: &EngineError) -> &'static str {
         EngineError::RiskRejected { .. }
         | EngineError::InsufficientCash { .. }
         | EngineError::ShortNotAllowed(_)
+        | EngineError::CurrencyChanged(_)
         | EngineError::LiveNotConfirmed => "rejected",
         EngineError::Types(_)
         | EngineError::InvalidParameter { .. }

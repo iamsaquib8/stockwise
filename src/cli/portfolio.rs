@@ -26,6 +26,19 @@ pub(super) const MAX_SILENCE_SECS: i64 = 5 * 60;
 /// In `left_out` for a holding whose value is in the total but whose change is not.
 pub(super) const NO_PREV: &str = "no previous close, not in today's change";
 
+/// In `left_out` for a lot that was typed as the exchange quotes the share.
+const COST_IN_PENCE: &str = "its unit_cost looks like pence or cents; write it in the main currency, such as 1.25 for 125 pence";
+
+/// Whether what `position` cost was typed in pence, while its price is in pounds.
+pub(super) fn cost_looks_small(
+    position: &Position,
+    id: &InstrumentId,
+    mark: Option<Price>,
+) -> bool {
+    let typed = id.unit().zip(position.avg_unit_cost()).zip(mark);
+    typed.is_some_and(|((unit, cost), mark)| unit.looks_small(cost, mark))
+}
+
 /// `Left out: X (why)`, or the line for a holding missing from today's change only.
 pub(super) fn left_out_line(symbol: &str, why: &str) -> String {
     let symbol: String = symbol.chars().filter(|c| !c.is_control()).collect();
@@ -154,7 +167,7 @@ pub(super) struct Report {
 
 fn quote_ids(positions: &[Position], base: Currency) -> Vec<InstrumentId> {
     let mut ids: Vec<InstrumentId> = positions.iter().map(|p| p.instrument.clone()).collect();
-    let currencies = ids.iter().filter_map(|id| id.quote_currency().ok());
+    let currencies = ids.iter().flat_map(InstrumentId::possible_currencies);
     let rates = FxRates::needed(currencies, base);
     ids.extend(rates);
     ids
@@ -177,8 +190,12 @@ pub(super) fn report(positions: &[Position], rows: &[Row], base: Currency, now: 
     let mut left_out = Vec::new();
     let mut stale_since: Option<i64> = None;
     for position in positions.iter().filter(|p| !p.lots.is_empty()) {
-        let id = &position.instrument;
-        let row = quotes.get(id.to_string().as_str()).copied();
+        let row = quotes
+            .get(position.instrument.to_string().as_str())
+            .copied();
+        let id = &row
+            .and_then(Row::instrument)
+            .unwrap_or_else(|| position.instrument.clone());
         let mut h = Holding {
             id: id.to_string(),
             symbol: id.symbol().to_string(),
@@ -205,6 +222,9 @@ pub(super) fn report(positions: &[Position], rows: &[Row], base: Currency, now: 
         let silent = h.stale && h.as_of.is_some_and(|t| now - t > MAX_SILENCE_SECS);
         match (h.currency, h.value, h.gain) {
             (None, ..) => left_out.push((h.symbol.clone(), "currency unknown")),
+            _ if cost_looks_small(position, id, mark) => {
+                left_out.push((h.symbol.clone(), COST_IN_PENCE));
+            }
             _ if silent => left_out.push((h.symbol.clone(), "price is stale")),
             (Some(currency), Some(value), Some(gain)) => {
                 let (sum, members) = sums
@@ -291,6 +311,20 @@ fn paper_account(cfg: &WorkspaceConfig) -> Result<(Vec<Position>, Vec<Money>)> {
     Ok((positions, paper.cash_balances()?))
 }
 
+/// Take the prices out of `rows` that are in another unit than the paper account booked the share in.
+fn drop_changed(cfg: &WorkspaceConfig, rows: &mut [Row]) -> Result<()> {
+    let account = super::paper::open_account(cfg.currency)?;
+    for row in rows {
+        if let Some(id) = row.instrument()
+            && let Some(why) = account.currency_conflict(&id)?
+        {
+            eprintln!("warning: {why}");
+            row.last = None;
+        }
+    }
+    Ok(())
+}
+
 /// Holdings (declared, or the paper account's; never both) and their report.
 pub(super) async fn load_report(
     cfg: &WorkspaceConfig,
@@ -306,12 +340,15 @@ pub(super) async fn load_report(
     }
     let now = chrono::Utc::now().timestamp();
     let ids = quote_ids(&positions, cfg.currency);
-    let rows = if positions.is_empty() {
+    let mut rows = if positions.is_empty() {
         Vec::new()
     } else {
         let router = || KeylessRouter::new().context("failed to initialize keyless feed router");
         statusbar::load(router, &ids, &statusbar::cache_path(&ids), now).await?
     };
+    if paper {
+        drop_changed(cfg, &mut rows)?;
+    }
     let report = report(&positions, &rows, cfg.currency, now);
     Ok((report, cash, now))
 }

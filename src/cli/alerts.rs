@@ -137,6 +137,8 @@ struct Alert {
     track: Track,
     last_ts: i64,
     waiting_said: bool,
+    /// The user knows that the level was typed in pence.
+    small_said: bool,
 }
 
 /// What to print and send for one firing.
@@ -164,6 +166,21 @@ impl Alert {
             return None;
         }
         let price = tick.last.as_decimal();
+        if let Rule::Above(level) | Rule::Below(level) | Rule::Crosses(level) = self.rule
+            && let Some(unit) = tick.instrument.unit()
+            && unit.looks_small(level, tick.last)
+        {
+            if !std::mem::replace(&mut self.small_said, true) {
+                eprintln!(
+                    "warning: alert `{}` never fires: prices of {} are in {} here, not in {}, and the last one is {price}",
+                    self.when,
+                    self.id.symbol(),
+                    unit.currency(),
+                    unit.small_name().unwrap_or(unit.code()),
+                );
+            }
+            return None;
+        }
         let mut change = None;
         let fired = match self.rule {
             Rule::Above(level) => self
@@ -308,6 +325,7 @@ impl Alerts {
                 track: Track::default(),
                 last_ts: i64::MIN,
                 waiting_said: false,
+                small_said: false,
             });
         }
         let wanted = list.iter().any(|a| a.webhook);

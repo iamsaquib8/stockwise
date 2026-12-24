@@ -176,7 +176,8 @@ impl WaitingOrders {
                 }
             }
         }
-        if let Some(Ok((missed, notes))) = self.task.try_join_next() {
+        if let Some(Ok((missed, mut notes))) = self.task.try_join_next() {
+            notes.extend(missed.currency_conflicts(paper).unwrap_or_default());
             if let Some(note) = notes.first() {
                 state.status_line.clone_from(note);
                 changed = true;
@@ -243,6 +244,11 @@ fn show_tick(
     tick: Tick,
 ) -> bool {
     let now_ns = state.now_ns;
+    if let Ok(Some(why)) = paper.currency_conflict(&tick.instrument) {
+        let changed = state.status_line != why;
+        state.status_line = why;
+        return changed;
+    }
     let marks = state.marks_map();
     paper.set_quote_dates(&state.quote_dates());
     let shown = waiting::on_price(paper, &MarketEvent::Tick(tick), limits, &marks, now_ns);
@@ -439,7 +445,7 @@ fn handle_submit_order(
     order_seq: u64,
 ) {
     let inst: InstrumentId = match symbol.parse() {
-        Ok(id) => id,
+        Ok(id) => state.identified(id),
         Err(e) => {
             set_ticket_error(state, format!("Invalid instrument: {e}"));
             return;
@@ -705,6 +711,40 @@ mod tests {
         assert_eq!(fee.currency.code(), "EUR");
         assert!(fee.amount > dec!(0), "not a free US trade");
         assert_eq!(state.paper_positions[0].currency.code(), "EUR");
+    }
+
+    #[test]
+    fn a_london_share_is_booked_in_pounds_once_its_price_says_so() {
+        let (mut state, mut paper) = quoted("LON:VOD", &["USD", "GBP"]);
+        market(&mut state, &mut paper, "VOD.L", Side::Buy);
+        assert!(paper.recent_fills(1).unwrap().is_empty());
+        assert!(state.status_line.contains("quote currency"));
+        let tick = |code, price| stockwise_types::Tick {
+            instrument: "VOD.L"
+                .parse::<InstrumentId>()
+                .unwrap()
+                .with_unit(stockwise_types::QuoteUnit::from_feed(code).unwrap()),
+            ts_ns: now_ns(),
+            last: Price::try_new(price).unwrap(),
+            size: Qty::ZERO,
+            bid: None,
+            ask: None,
+            session: stockwise_types::SessionState::Regular,
+        };
+        state.apply_quote(&tick("GBp", dec!(1.267)));
+        market(&mut state, &mut paper, "VOD.L", Side::Buy);
+        let fills = paper.recent_fills(1).unwrap();
+        let fill = fills.first().expect(&state.status_line);
+        assert_eq!(fill.fee.currency.code(), "GBP");
+        assert!(fill.fill_price.as_decimal() < dec!(1.3));
+        let total = state.groups[0].rows[0].market_value;
+        assert_eq!(total, Some(dec!(12.67)), "10 shares, in pounds");
+
+        // The feed names another currency: the desk says so and books nothing.
+        state.apply_quote(&tick("USD", dec!(1.7)));
+        market(&mut state, &mut paper, "VOD.L", Side::Sell);
+        assert_eq!(paper.recent_fills(9).unwrap().len(), 1);
+        assert!(state.status_line.contains("now quotes it in USD"));
     }
 
     #[test]

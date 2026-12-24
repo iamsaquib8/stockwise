@@ -39,6 +39,8 @@ Effort: S under a day, M a few days, L a week or more.
   ([#480](https://github.com/iamsaquib8/stockwise/issues/480)). Why: Three fixed strategies are too few. Baskets: Top request of [backtesting.py](https://github.com/kernc/backtesting.py/issues/20) since 2019; 0.8.2 could do it
 - ✅ `run`: forward-test on the same finished bars as the backtest; it survives a restart. Why: Asked for in [freqtrade](https://github.com/freqtrade/freqtrade/issues/7190)
 - ✅ Paper trading behind risk limits, with waiting limit orders and the cost before you order
+- ✅ Paper orders and backtests in London and other listings whose currency only the price feed knows,
+  with pence booked as pounds ([#388](https://github.com/iamsaquib8/stockwise/issues/388))
 - ✅ An MCP server with 15 tools for AI apps: paper orders only
 - ✅ Live prices, order books, running strategies and risk limits that an AI app can subscribe to
   ([#485](https://github.com/iamsaquib8/stockwise/issues/485))
@@ -56,7 +58,6 @@ What does not work yet is on one page:
 | 📋 | **Count the daily loss from the day's start**, not from the purchase price. | S |
 | 📋 | **Backtest baskets from the AI server.** It takes one symbol at a time. | S |
 | 📋 | **Adjust BSE prices and follow renamed shares.** | M |
-| 📋 | **Order on London and mixed exchanges**, booked in the currency the price feed reports. | M |
 
 ## 0.9: install it, trust it, show it
 

@@ -247,8 +247,9 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **Without `--from`, the period depends on what is already saved.** Give the dates to repeat a test.
 - **A split while you hold a paper position is not handled.**
 - **Strategies do not sell short** and are long only. `order sell` can.
-- **No paper orders for London, Paris, Amsterdam, Stockholm, Swiss or Singapore listings.** They can
-  be quoted.
+- **`run` does not trade Tel Aviv listings.** Its trading days and clock changes are not known here.
+  `order` and `backtest` work.
+- **Local taxes outside India are not charged**, such as the UK stamp duty of 0.5% on buying shares.
 - **The AI server backtests one symbol at a time.**
 - **`run --live` does not trade**, and the [broker connectors](brokers.md) are unverified.
 - **WASM strategies do not load.**
