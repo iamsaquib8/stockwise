@@ -2,7 +2,7 @@
 
 use crate::feeds::listing::{self, Listing};
 use crate::feeds::{BinanceFeed, CoinbaseFeed, YahooFeed};
-use crate::traits::{MarketFeed, VenueError};
+use crate::traits::{History, MarketFeed, VenueError};
 use async_trait::async_trait;
 use stockwise_types::{
     Bar, Dividend, InstrumentId, OrderBookL2, Position, Price, Qty, Side, Tick, exchange_suffix,
@@ -209,6 +209,18 @@ impl MarketFeed for KeylessRouter {
     ) -> Result<(Vec<Bar>, Vec<Dividend>), VenueError> {
         self.select(instrument)?
             .fetch_history_between(instrument, resolution, from_ns, to_ns)
+            .await
+    }
+
+    async fn fetch_history(
+        &self,
+        instrument: &InstrumentId,
+        resolution: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<History, VenueError> {
+        self.select(instrument)?
+            .fetch_history(instrument, resolution, from_ns, to_ns)
             .await
     }
 

@@ -2,6 +2,7 @@
 
 use crate::exits::AtrStop;
 use crate::indicators::AtrState;
+use crate::ledger::PortfolioLedger;
 use crate::strategies::event_high_low_close;
 use crate::strategy::{Strategy, StrategyContext};
 use rust_decimal::Decimal;
@@ -77,6 +78,22 @@ struct InFlight {
     client_order_id: String,
     currency: Currency,
     notional: Decimal,
+    /// How many fills the account had when the buy was sent.
+    fills_before: usize,
+}
+
+impl InFlight {
+    /// Whether the account already holds what was bought. The strategy may hear of a fill only with
+    /// the next bar of that instrument, which can end later than the one it decides on.
+    fn is_filled(&self, instrument: &InstrumentId, ledger: &PortfolioLedger) -> bool {
+        let since = ledger.fills.get(self.fills_before..).unwrap_or_default();
+        since.iter().any(|fill| {
+            // `run` stores the order as `run-<time>-<id>`.
+            let before = fill.client_order_id.strip_suffix(&self.client_order_id);
+            fill.instrument == *instrument
+                && before.is_some_and(|b| b.is_empty() || b.ends_with('-'))
+        })
+    }
 }
 
 /// Wraps a strategy and sets the quantity of every buy from the account.
@@ -84,7 +101,7 @@ struct InFlight {
 /// - Equity is cash plus open positions at their last prices, in the instrument's currency, when
 ///   the signal comes.
 /// - A buy never costs more than the free cash less [`CASH_RESERVE_PCT`], at the signal's price.
-///   Buys sent for other instruments and not answered yet are not free cash.
+///   Buys sent for other instruments and not filled yet are not free cash.
 /// - Quantities are rounded down. A buy of nothing is dropped, and [`Strategy::warnings`] says why.
 /// - Sells pass through unchanged.
 pub struct SizedStrategy {
@@ -153,9 +170,9 @@ impl SizedStrategy {
 
         let promised: Decimal = self
             .in_flight
-            .values()
-            .filter(|b| b.currency == currency)
-            .map(|b| b.notional)
+            .iter()
+            .filter(|(id, b)| b.currency == currency && !b.is_filled(id, ctx.ledger))
+            .map(|(_, b)| b.notional)
             .sum();
         let spendable = (ctx.ledger.cash_balance(currency).amount - promised)
             * (Decimal::ONE - CASH_RESERVE_PCT / Decimal::ONE_HUNDRED);
@@ -182,6 +199,7 @@ impl SizedStrategy {
             client_order_id: String::new(),
             currency,
             notional,
+            fills_before: ctx.ledger.fills.len(),
         };
         Ok((qty, buy))
     }
@@ -411,6 +429,65 @@ mod tests {
             &account,
         );
         assert_eq!(quantities(&r), [dec!(50), dec!(50), dec!(66)]);
+    }
+
+    #[test]
+    fn only_the_fill_of_the_same_order_frees_its_cash() {
+        let buy = InFlight {
+            client_order_id: "sma-1".into(),
+            currency: Currency::USD,
+            notional: dec!(100),
+            fills_before: 1,
+        };
+        let mut ledger = PortfolioLedger::default();
+        let mut fill = |id: &str, symbol: &str| {
+            ledger.fills.push(stockwise_types::Fill {
+                client_order_id: id.into(),
+                venue_order_id: String::new(),
+                instrument: symbol.parse().unwrap(),
+                side: Side::Buy,
+                fill_price: Price::try_new(dec!(1)).unwrap(),
+                fill_qty: Qty::new(dec!(1)),
+                fee: Money::new(dec!(0), Currency::USD),
+                ts_ns: 0,
+            });
+            buy.is_filled(&"AAPL".parse().unwrap(), &ledger)
+        };
+        assert!(!fill("run-5-sma-1", "AAPL"), "from before the buy");
+        assert!(!fill("run-7-sma-1", "MSFT"), "another run's order");
+        assert!(!fill("run-7-xsma-1", "AAPL"));
+        assert!(fill("run-7-sma-1", "AAPL"));
+    }
+
+    /// `MSFT` fills on day 1. `AAPL` signals at the end of that day, which can come before the end of
+    /// `MSFT`'s bar, as when one of them was downloaded on a half day.
+    #[test]
+    fn a_filled_buy_is_not_paid_for_twice() {
+        const HOUR: i64 = 3_600_000_000_000;
+        let bars = |symbol: &str, opens: [i64; 4], hours: i64| {
+            let bars = (0..).zip(opens).map(move |(day, open)| {
+                let MarketEvent::Bar(mut b) = bar(symbol, day, open.into(), dec!(100)) else {
+                    unreachable!()
+                };
+                b.close_ts_ns = b.open_ts_ns + hours * HOUR;
+                MarketEvent::Bar(b)
+            });
+            bars.collect::<Vec<_>>()
+        };
+        let spec: TomlStrategySpec = toml::from_str(
+            "name = 'r'\nkind = 'rules'\nsize = '40%'\nentry = ['close > open']\nexit = ['close < 1']",
+        )
+        .unwrap();
+        let spec = spec.with_symbols(&["AAPL", "MSFT"].map(|s| s.parse().unwrap()));
+        for hours in [6, 3] {
+            let mut events = bars("AAPL", [100, 99, 100, 100], hours);
+            events.extend(bars("MSFT", [99, 100, 100, 100], 6));
+            events.sort_by_key(MarketEvent::ts_ns);
+            let mut strategy = spec.clone().build().unwrap();
+            let account = cfg(dec!(100_000), Currency::USD);
+            let r = run_replay(strategy.as_mut(), &events, &account).unwrap();
+            assert_eq!(quantities(&r), [dec!(400), dec!(400)], "{hours} hours");
+        }
     }
 
     #[test]

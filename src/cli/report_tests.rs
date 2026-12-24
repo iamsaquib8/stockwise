@@ -71,6 +71,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
         source: None,
         missing_days: Vec::new(),
         bars: events.len(),
+        unofficial_closes: Vec::new(),
         cpcv: run_cpcv(&spec, &events, &config).ok(),
         result,
         walk_forward: None,
@@ -161,6 +162,23 @@ fn dividends_are_shown_in_every_format() {
     assert!(html.contains("dividends of the shares sold") && html.contains("not reinvested"));
     run.args.dividends = false;
     assert!(run.command().contains(" --dividends off"));
+}
+
+#[test]
+fn a_last_close_that_is_not_official_is_named() {
+    let (mut output, run) = backtest("AAPL", bars("AAPL", 400, wave), dec!(20_000));
+    let json = |o: &BacktestOutput| serde_json::to_value(o).unwrap();
+    assert!(json(&output).get("unofficial_closes").is_none());
+    output.unofficial_closes = bars("AAPL", 400, wave).split_off(399);
+    assert_eq!(json(&output)["unofficial_closes"][0]["close"], "158");
+    let text = human(&output, &run);
+    assert!(
+        text.contains("Last close   : the official close of AUTO:AAPL"),
+        "{text}"
+    );
+    let html = report_html::render(&output, &run).unwrap();
+    assert!(html.contains("<li>The official close of AUTO:AAPL"));
+    assert!(html.contains("saved in the local vault except the last"));
 }
 
 #[test]
@@ -332,7 +350,16 @@ async fn no_index_is_loaded_for_crypto_or_foreign_shares() {
     let feed = stockwise_venues::KeylessRouter::new().unwrap();
     for symbol in ["BTC-USD", "VWRL.L"] {
         let ids = [symbol.parse().unwrap()];
-        let got = index_bars(&feed, &vault, &ids, SegmentKind::Bars1d, &[], true).await;
+        let got = index_bars(
+            &feed,
+            &vault,
+            &ids,
+            SegmentKind::Bars1d,
+            &[],
+            true,
+            &mut Vec::new(),
+        )
+        .await;
         assert!(got.unwrap_err().contains("no index"), "{symbol}");
     }
     drop(vault);
@@ -422,6 +449,7 @@ async fn the_ai_server_gives_the_same_index_numbers_as_the_cli() {
         kind,
         &events,
         false,
+        &mut Vec::new(),
     )
     .await;
     let config = ReplayConfig {
