@@ -215,14 +215,18 @@ async fn submit(
         waiting::fetch_marks(feed, &held, currency, now_ns, &mut quotes, notes).await?;
     }
     quotes.date_in(paper);
-    Ok(paper.execute_order_with_marks(
+    let event = paper.execute_order_with_marks(
         intent,
         reference,
         currency,
         cost_model,
         &cfg.risk,
         &quotes.prices,
-    )?)
+    )?;
+    if let (ExecutionEvent::Accepted { .. }, Some((tick, date))) = (&event, &quote) {
+        notes.extend(waiting::closed_note(tick, date, WallClock::new().now_ns()));
+    }
+    Ok(event)
 }
 
 /// [`preview`] for an exit whose symbol is gone, which the AI tools do not close at a price of the

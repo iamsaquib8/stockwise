@@ -778,3 +778,38 @@ async fn the_feed_counts_also_where_the_symbol_names_a_currency() {
         assert_eq!(checked.is_ok(), booked, "{code}: {checked:?}");
     }
 }
+
+#[tokio::test]
+async fn an_order_for_a_closed_market_says_that_it_waits() {
+    let mut paper = account();
+    let now_ns = WallClock::new().now_ns();
+    let old = quote(&aapl(), dec!(100), now_ns - 3 * DAY_NS);
+    let feed = Feed {
+        quotes: vec![old],
+        ..Feed::default()
+    };
+    let mut notes = Vec::new();
+    let market = OrderType::Market;
+    let quote = market_price(&feed, &aapl(), market, false, now_ns, &mut notes).await;
+    let intent = OrderIntent::Submit {
+        client_order_id: "closed".into(),
+        instrument: aapl(),
+        side: Side::Buy,
+        qty: Qty::new(dec!(1)),
+        order_type: market,
+        tif: TimeInForce::Day,
+    };
+    let (cfg, free) = (WorkspaceConfig::default(), CostModel::none());
+    let quote = quote.unwrap();
+    let event = submit(&feed, &mut paper, &cfg, &intent, &free, quote, &mut notes).await;
+    assert!(
+        matches!(event, Ok(ExecutionEvent::Accepted { .. })),
+        "{event:?}"
+    );
+    assert!(
+        notes[0].contains("AAPL") && notes[0].contains("next session"),
+        "{notes:?}"
+    );
+    // The dollar account pays for it only when it fills.
+    assert_eq!(paper.cash_balances().unwrap()[0].amount, DEFAULT_PAPER_CASH);
+}

@@ -216,11 +216,11 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **The daily loss limit starts again at midnight UTC**, not when the exchange opens. It counts only
   [today's loss](methodology.md#todays-loss), dividends included. Paper trading counts the loss since
   purchase where it does not know a day's starting price, so it can refuse an order that a backtest fills.
-- **When the cash is not enough for every order of a day, `run` and a backtest can choose differently.**
-  `run` fills orders as prices arrive, one symbol after the other, and money from a sale can pay for a
-  buy later that day. A backtest fills them in the order they were placed, and counts that money from
-  the next bar.
-- **Paper orders fill at the last price while the market is closed**, however old it is.
+- **When the cash is not enough for every order of a day, `run` and a backtest can still differ in rare
+  cases.** Both fill orders in the order they were placed, and count money from a sale from the next bar.
+  But `run` waits only a minute for a share without a first price. After an interruption it uses the
+  first minute each share traded, and money from a sale a minute earlier counts. While only the desk is
+  open, orders fill as prices arrive.
 - **With markets that open at different hours in one backtest**, a fill can be checked against an older
   price of another symbol, never against a later one.
 - **With several symbols, a decision can already see that a limit order filled later that day**, at a

@@ -23,9 +23,15 @@ trade in it. There is no reset command; remove the file to start again.
   charges from the [cost model](methodology.md#costs). It fills whole, whatever its size: only a
   [backtest](backtesting.md#large-orders) limits large orders and makes them cost more.
 - With `--limit`, it fills at once only if the live price allows it. Otherwise it waits.
+- **While the market is closed, every order waits** for the first price of the next session, and the
+  output says so. A market counts as closed when the last regular price is older than 30 minutes, so a
+  share that hardly trades can wait too. In New York and India the usual closing time counts as well.
+  Elsewhere an order can still fill at the closing price for up to 30 minutes after the close. Crypto
+  never closes.
 - A waiting order fills while `run` or the desk is open, or the next time you use an `order`
   command; it is then checked against the prices since. `order status` lists it.
-- `--intraday` uses intraday charges for NSE and BSE orders that fill at once.
+- `--intraday` uses intraday charges for NSE and BSE orders that fill at once. It is refused while the
+  market is closed.
 - `--dry-run` shows the expected fill, slippage, charges and breakeven price. It writes nothing.
 - Selling more than you hold goes short.
 - A buy that the cash in its currency does not pay for, charges included, is refused, unless it only
@@ -70,6 +76,8 @@ stockwise run sma-cross --symbols AAPL,RELIANCE.NS
 
 - It first shows the strategy its past bars, without placing orders. A strategy that would already
   hold a position starts flat and waits for its next signal.
+- When the cash does not pay for every buy at an open, the buys placed first get it, as in a backtest.
+  For this the first quotes wait up to a minute for each other. Money from a sale counts from the next bar.
 - Positions and open orders carry on after a restart. Missed bars are never traded late.
 - It decides when a bar ends, so a daily run must be on at the market's close.
 
