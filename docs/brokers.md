@@ -1,7 +1,7 @@
 # Brokers
 
-**`run --live` does not trade yet.** It checks `--yes-live`, the kill switch, Alpaca credentials
-and the risk limits, then stops with an error. No StockWise command sends an order to a broker.
+**StockWise does not trade with real money.** One command sends orders to a broker: `order confirm`, to
+your [Alpaca practice account](#your-alpaca-practice-account). `run --live` is refused.
 
 The broker connectors exist in code. They were built from public API documents and tested with
 local mock servers. **None has been checked against a real account.** Treat all of them as
@@ -9,7 +9,7 @@ experimental.
 
 | Venue id | Market | What the connector has | Credential JSON keys |
 |---|---|---|---|
-| `alpaca` | US | Orders, positions, balances; paper and live endpoints | `api_key`, `api_secret` |
+| `alpaca` | US | Orders, open orders, positions, balances; practice account only | `api_key`, `api_secret` |
 | `ibkr` | Global | Connects to TWS or IB Gateway only; orders, positions and balances are not implemented | `host`, `port`, `client_id` |
 | `zerodha` | India | Orders, positions, balances | `api_key`, `access_token`, optional `api_secret` |
 | `angel` | India | Orders, positions, balances | `api_key`, `jwt_token` |
@@ -30,7 +30,8 @@ stockwise venue test alpaca
 ```
 
 Credentials are read from stdin, never from the command line, and stored in your OS keyring.
-`venue test` asks the broker for balances. For `alpaca` and `ibkr` it uses the paper endpoint.
+`venue test` asks the broker for balances. For `alpaca` it uses the practice account, for `ibkr` the paper
+endpoint.
 For the Indian brokers it reads your real account. Daily tokens expire; StockWise does not renew
 them.
 
@@ -65,6 +66,67 @@ stockwise venue test openalgo
 - Money is read as rupees, so use it with an Indian broker.
 - The connector is read only: an order, a cancel or a change is refused before anything is sent.
 - An older StockWise refuses a settings file that has `[brokers.openalgo]`.
+
+## Your Alpaca practice account
+
+Alpaca gives everybody a practice account with invented money (it calls this paper trading). An AI app can
+prepare an order for it, and you send it. **This has only been tested against an imitation of Alpaca on the
+developer's computer, not against Alpaca itself.** Watch your first orders in Alpaca's own dashboard.
+
+To try it:
+
+1. Open an account at Alpaca, switch its dashboard to **Paper**, and create API keys there. Keys of a
+   practice account begin with `PK`. Keys that begin with `AK` belong to an account with real money, and
+   StockWise refuses them.
+2. Save them with `stockwise venue login alpaca`: paste `{"api_key": "PK...", "api_secret": "..."}` and press
+   Ctrl+D. Check them with `stockwise venue test alpaca`.
+3. Add this to your settings file, then restart your AI app:
+
+   ```toml
+   [practice_orders]
+   alpaca = true
+   ```
+
+4. Ask your AI app to prepare an order for your Alpaca practice account, such as 1 share of AAPL with a limit
+   price near the last one. It answers with an ID. Nothing has been sent.
+5. Within 5 minutes, in your own terminal:
+
+   ```bash
+   stockwise order confirm ID
+   ```
+
+   Read what it shows, and type the code to send the order. If the settings file belongs to a project, type
+   this in that project's folder, or add `--config` with the file's path.
+
+What is possible:
+
+- US shares with a plain ticker, whole numbers, and a limit at most 5% worse than the last price. An order is
+  good for one trading day: today, or the next one if the market has closed. You can sell only what the account
+  holds and buy only with its cash. An account that has sold shares short is refused.
+- Your `[risk]` limits and the kill switch count, together with the holdings, the open orders and today's
+  result in the practice account. All of it is read before you see the order, and again after you typed the
+  code. If something cannot be read, is not a share, or changed meanwhile, nothing is sent.
+- An order is sent once. If no clear answer comes, StockWise says so and never sends it again: look in Alpaca's
+  dashboard.
+- Trades there do not show up in StockWise's own paper account. Cancel an order in Alpaca's dashboard.
+
+What nobody has tried yet, and what StockWise does about it:
+
+- Whether keys of an account with real money always begin with `AK`. The address is that of the practice accounts
+  whatever the key is.
+- Which answers mean that Alpaca refused an order. Only the two in its definition (403 and 422) count as a
+  refusal, and not when they sound as if the order is there already. After any other answer StockWise tells you to
+  look at Alpaca.
+- What Alpaca answers when it gets the same order twice. It counts as not clear.
+- Whether its list of open orders has the waiting parts of an order with several legs. A sale must therefore
+  also fit the number of shares that Alpaca calls free to sell.
+- What Alpaca says about a new account, before its first full trading day. Without a value of the day before,
+  nothing is sent.
+- Whether a practice account says how much money was moved in or out. If not, the screen says so.
+
+An AI app cannot confirm an order over MCP. **An AI that can also run programs on your computer can:** it can open
+a terminal, read the code and type it, or change your settings. That is why orders only go to a practice
+account. Do not turn this on if you mind such an AI placing practice orders by itself.
 
 ## Which share an order names
 

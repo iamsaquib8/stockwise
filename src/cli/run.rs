@@ -6,7 +6,7 @@
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{bail_invalid, bail_rejected};
 use crate::cli::exchange_time::{hours_known, next_local_day, time_zone};
-use crate::cli::runtime::{VenueRouterAdapter, default_backtest_symbols_or_fallback, parse_ids};
+use crate::cli::runtime::{default_backtest_symbols_or_fallback, parse_ids};
 use crate::cli::{OutputFormat, history, orders, paper};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Datelike, Weekday};
@@ -17,8 +17,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use stockwise_bus::{Clock, SimulatedClock, TzRule, WallClock};
 use stockwise_engine::{
-    Broker, CostModel, DEFAULT_ORDER_QTY, EngineError, LiveBackplane, LiveConfirmation,
-    PaperBackplane, PortfolioLedger, Strategy, StrategyKind, resolve_strategy_spec, step,
+    Broker, CostModel, DEFAULT_ORDER_QTY, EngineError, PaperBackplane, PortfolioLedger, Strategy,
+    StrategyKind, resolve_strategy_spec, step,
 };
 use stockwise_mcp::runs::RunFile;
 use stockwise_types::{
@@ -28,9 +28,8 @@ use stockwise_types::{
 use stockwise_vault::{SegmentKind, Vault, series_key};
 use stockwise_venues::risk::{ForWaiting, LiveRisk};
 use stockwise_venues::{
-    History, KeylessRouter, LiveConfig, LiveFeed, MarketFeed, OsKeyring, VenueError,
-    ensure_bookable, ensure_supported, history::days_between, history::unofficial_text,
-    open_execution_venue, waiting, with_currency,
+    History, KeylessRouter, LiveConfig, LiveFeed, MarketFeed, VenueError, ensure_bookable,
+    ensure_supported, history::days_between, history::unofficial_text, waiting, with_currency,
 };
 use tokio::sync::mpsc::Receiver;
 
@@ -50,27 +49,6 @@ const MAX_SLEEP_NS: i64 = 30 * SECOND_NS;
 
 /// A pause of the loop longer than this means the computer slept.
 const SLEPT_NS: i64 = 5 * MINUTE_NS;
-
-/// `run --live`: refused until the live order loop exists.
-pub(super) fn live(cfg: &WorkspaceConfig, strategy_spec: &str, yes_live: bool) -> Result<()> {
-    if !yes_live {
-        bail_rejected!("live run blocked: pass `--yes-live` to confirm live execution intent");
-    }
-    let venue = open_execution_venue("alpaca", &OsKeyring, false)
-        .context("live execution requires configured venue credentials in OS keyring")?;
-    let _backplane = LiveBackplane::new(
-        VenueRouterAdapter::new(venue),
-        LiveConfirmation {
-            live: true,
-            yes_live,
-        },
-        cfg.risk,
-    )?;
-    bail!(
-        "live execution adapter validated for {} (confirmation + RiskGate armed); streaming order loop activates once broker session health check passes",
-        strategy_spec
-    );
-}
 
 /// `run` on the paper account, until Ctrl+C.
 pub(super) async fn paper(

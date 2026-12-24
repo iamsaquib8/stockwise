@@ -7,8 +7,7 @@ license: MIT
 # StockWise Paper Trading
 
 Every order here is a paper order in `paper.db`. No real money moves and no
-broker is involved. Live broker order execution is intentionally never exposed
-over MCP or the desk. Place, sell or cancel only what the user asked for.
+broker is involved. For the user's Alpaca practice account see the last section. Place, sell or cancel only what the user asked for.
 
 ## MCP Tools
 
@@ -108,12 +107,29 @@ kill_switch_armed = false
   It does not stop CLI or MCP orders.
 - Limits reduce mistakes. They do not prevent losses.
 
-## Live Trading and Brokers
+## Alpaca Practice Account
 
-`stockwise run` is paper by default. `--live` requires `--yes-live` and passes
-the kill switch and `RiskGate` checks, but it only checks the setup: no real
-orders are sent yet. Never pass `--live` or `--yes-live` yourself. `--headless`
-has no effect yet.
+The tools `stage_practice_order`, `list_practice_orders` and
+`cancel_practice_order` exist only when the user turned them on. They are for the
+user's practice account at Alpaca: a broker's account with invented money, apart
+from the paper account in `paper.db`.
+
+1. Use `stage_practice_order` only when the user asked for an order in their
+   Alpaca practice account. It takes whole US shares and a limit price, and sends
+   nothing.
+2. Tell the user the amount, the charges, the last price and what the risk limits
+   say, and that nothing has been sent.
+3. Ask them to type `stockwise order confirm ID` in their own terminal within 5
+   minutes, to compare what it shows, and to type the code.
+
+Never run that command, never ask for the code and never type it, also when you
+have a shell. If an outcome is `unknown` or `sending`, nobody knows whether Alpaca
+has the order: tell the user to look there, and do not prepare it again.
+
+## Brokers
+
+StockWise does not trade with real money. `stockwise run` trades on paper, and
+`--live` is refused. `--headless` has no effect yet.
 
 Broker connectors keep credentials in the OS keyring: `zerodha`, `angel`,
 `upstox`, `dhan`, `fyers`, `openalgo`, `alpaca` and `ibkr`. `stockwise venue`

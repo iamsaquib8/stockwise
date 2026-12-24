@@ -244,12 +244,13 @@ stockwise run sma-cross --symbols AAPL --resolution 1d
 ```
 
 Runs a strategy on finished bars against the paper account until `Ctrl+C`. See
-[Paper trading](paper.md#run). `--paper` is the default. `--live` needs `--yes-live` and does not
-trade yet. `--headless` is accepted and has no effect.
+[Paper trading](paper.md#run). `--paper` is the default. `--live` is
+refused: StockWise does not trade with real money. `--headless` is accepted and has no effect.
 
 ## order
 
-Paper orders, plus `order check` for an order from Kite CLI. No command sends a real order. See [Paper trading and risk limits](paper.md).
+Paper orders on your computer, `order check` for an order from Kite CLI, and `order confirm` for your
+Alpaca practice account. No command trades with real money. See [Paper trading and risk limits](paper.md).
 
 | Command | Options |
 |---|---|
@@ -260,6 +261,7 @@ Paper orders, plus `order check` for an order from Kite CLI. No command sends a 
 | `stockwise order positions` | Cash and open positions |
 | `stockwise order currency <SYMBOL> <CODE>` | Accepts that a share is quoted in another currency now, and sets its saved prices aside. See [Currencies](paper.md#currencies) |
 | `stockwise order check` | Reads an order preview from Zerodha's Kite CLI. See below |
+| `stockwise order confirm [ID]` | Shows an order that an AI app prepared and sends it to your [Alpaca practice account](brokers.md#your-alpaca-practice-account) after you type a code. Without an ID it lists the waiting ones |
 
 ### Check a Kite order before you send it
 
@@ -368,6 +370,9 @@ kill_switch_armed = false
 
 # [brokers.openalgo]          # your own OpenAlgo server; the API key goes in the keyring
 # url = "http://127.0.0.1:5000"
+
+[practice_orders]             # off unless you add it
+alpaca = true                 # AI apps may prepare orders for your Alpaca practice account
 ```
 
 Write money and quantities as strings or whole numbers, not decimals such as `1.5`.

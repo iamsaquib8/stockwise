@@ -75,8 +75,9 @@ and fix broken links.
   behaviour changes. `tests/docs_commands.rs` fails if a page names a
   `stockwise` subcommand that does not exist.
 - Money uses `rust_decimal::Decimal`.
-- Never add a way for an AI assistant to place a live order, and never weaken the
-  risk checks without the maintainer's agreement.
+- Never add a way to send an order to an account with real money, or for an AI
+  assistant to send an order to a broker by itself, and never weaken the risk checks, without
+  the maintainer's agreement.
 
 ## Good first contributions
 

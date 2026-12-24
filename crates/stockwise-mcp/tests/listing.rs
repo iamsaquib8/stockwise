@@ -74,11 +74,13 @@ fn skills_name_every_tool_under_what_it_does() {
         // Names elsewhere in the text must be real too.
         for span in text.split('`').skip(1).step_by(2) {
             let verbs = [
-                "get_", "list_", "vault_", "run_", "preview_", "place_", "cancel_",
+                "get_", "list_", "vault_", "run_", "preview_", "place_", "cancel_", "stage_",
             ];
             if verbs.iter().any(|v| span.starts_with(v)) {
                 assert!(
-                    reads.contains(span) || changes.contains(span),
+                    reads.contains(span)
+                        || changes.contains(span)
+                        || stockwise_mcp::staged::TOOL_NAMES.contains(&span),
                     "{skill} names a tool the server lacks: {span}"
                 );
             }

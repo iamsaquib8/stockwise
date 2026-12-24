@@ -256,6 +256,18 @@ pub struct WorkspaceConfig {
     /// `[brokers.openalgo] url`, checked when it is used.
     #[serde(skip_serializing)]
     pub openalgo_url: Option<String>,
+    /// Whether AI apps may prepare orders for the user's Alpaca practice account.
+    pub practice_orders: PracticeOrders,
+}
+
+/// `[practice_orders]`: practice accounts that a person can send a prepared order to. None has real
+/// money, and there is on purpose no setting for one that does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PracticeOrders {
+    /// The Alpaca practice account.
+    #[serde(default)]
+    pub alpaca: bool,
 }
 
 /// One `[[alerts]]` entry; the condition is read when watching starts.
@@ -295,6 +307,7 @@ impl Default for WorkspaceConfig {
             webhook: None,
             notify: Vec::new(),
             openalgo_url: None,
+            practice_orders: PracticeOrders::default(),
             risk: RiskLimits {
                 max_order_notional: DEFAULT_MAX_ORDER_NOTIONAL,
                 max_position_weight_pct: DEFAULT_MAX_POSITION_WEIGHT_PCT,
@@ -467,6 +480,7 @@ impl WorkspaceConfig {
             webhook: raw.alert_webhook,
             notify: raw.notify,
             openalgo_url: raw.brokers.and_then(|b| b.openalgo).map(|o| o.url),
+            practice_orders: raw.practice_orders,
         })
     }
 
@@ -582,6 +596,8 @@ struct RawWorkspaceConfig {
     #[serde(default)]
     notify: Vec<String>,
     brokers: Option<RawBrokers>,
+    #[serde(default)]
+    practice_orders: PracticeOrders,
 }
 
 #[derive(Debug, Deserialize)]
@@ -648,6 +664,25 @@ mod tests {
         assert_eq!(cfg.account_webhook(None), None);
         // `--alert` still uses it.
         assert!(cfg.alert_webhook().is_some());
+    }
+
+    #[test]
+    fn practice_orders_are_off_unless_turned_on_and_know_no_other_account() {
+        let on =
+            |text: &str| WorkspaceConfig::load_from_str(text).map(|c| c.practice_orders.alpaca);
+        assert!(!WorkspaceConfig::default().practice_orders.alpaca);
+        assert!(!on("refresh_ms = 5").unwrap());
+        assert!(!on("[practice_orders]").unwrap());
+        assert!(!on("[practice_orders]\nalpaca = false").unwrap());
+        assert!(on("[practice_orders]\nalpaca = true").unwrap());
+        for bad in [
+            "[practice_orders]\nalpaca = \"live\"",
+            "[practice_orders]\nzerodha = true",
+            "[practice_orders]\nalpaca = true\nurl = \"https://example.com\"",
+            "[live_orders]\nalpaca = true",
+        ] {
+            assert!(on(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

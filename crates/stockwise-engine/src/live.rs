@@ -60,6 +60,8 @@ pub struct LiveBackplane<R: LiveOrderRouter> {
     ledger: PortfolioLedger,
     open_orders: BTreeMap<String, (InstrumentId, Side, Decimal)>,
     today: TradingDay,
+    /// Today's result as the venue sees it.
+    venue_result: Option<Money>,
 }
 
 impl<R: LiveOrderRouter> LiveBackplane<R> {
@@ -90,6 +92,7 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
             ledger: PortfolioLedger::new(),
             open_orders: BTreeMap::new(),
             today: TradingDay::default(),
+            venue_result: None,
         })
     }
 
@@ -122,16 +125,27 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
         self.open_orders.len()
     }
 
-    /// Validate `intent` through [`RiskGate`] (with mandatory `reference_price` for market orders),
-    /// route to the live venue, and reconcile the resulting [`ExecutionEvent`] into [`PortfolioLedger`].
-    ///
-    /// The daily loss limit counts from the start of the UTC day at `now_ns`. The venue does not say
-    /// what a holding was worth then, and the prices given here have no date, so a holding from
-    /// before today counts from its cost, or from an older price if that is worse, and only if that
-    /// is a loss.
-    ///
-    /// What was realised today is known only to this backplane. After a restart it starts from zero.
-    pub async fn submit_order(
+    /// Count an order that was already open at the venue. `remaining` is what has not filled yet.
+    pub fn track_open_order(
+        &mut self,
+        client_order_id: String,
+        instrument: InstrumentId,
+        side: Side,
+        remaining: Decimal,
+    ) {
+        self.open_orders
+            .insert(client_order_id, (instrument, side, remaining));
+    }
+
+    /// Hold the daily loss limit to what the venue says about today as well. The worse of this and
+    /// the result worked out here counts, because this backplane does not know what was sold before
+    /// it was made.
+    pub fn set_venue_result(&mut self, today: Money) {
+        self.venue_result = Some(today);
+    }
+
+    /// Whether [`Self::submit_order`] would send `intent` now. Sends nothing.
+    pub fn check_order(
         &mut self,
         intent: &OrderIntent,
         reference_price: Option<Price>,
@@ -139,7 +153,7 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
         multiplier: Decimal,
         marks: &BTreeMap<InstrumentId, Price>,
         now_ns: i64,
-    ) -> Result<ExecutionEvent, EngineError> {
+    ) -> Result<(), EngineError> {
         if !self.confirmation.is_confirmed() {
             return Err(EngineError::LiveNotConfirmed);
         }
@@ -231,13 +245,56 @@ impl<R: LiveOrderRouter> LiveBackplane<R> {
                 ));
             }
         }
-        if let Err(reason) = checked {
-            return Err(EngineError::RiskRejected {
-                client_order_id: intent.client_order_id().to_string(),
-                reason,
+        if let (
+            Ok(()),
+            OrderIntent::Submit {
+                instrument,
+                side,
+                qty,
+                ..
+            },
+            Some(today),
+        ) = (&checked, intent, self.venue_result)
+            && today.currency == currency
+            && today.amount <= -self.risk_gate.limits().max_daily_loss
+            && !only_reduces(
+                &self.ledger,
+                instrument,
+                side.sign() * qty.as_decimal(),
+                same_side_signed_qty,
+            )
+        {
+            checked = Err(RiskRejectReason::DailyLossExceeded {
+                daily_pnl: today.amount,
+                limit: self.risk_gate.limits().max_daily_loss,
+                unsure: Vec::new(),
             });
         }
+        checked.map_err(|reason| EngineError::RiskRejected {
+            client_order_id: intent.client_order_id().to_string(),
+            reason,
+        })
+    }
 
+    /// Validate `intent` through [`RiskGate`] (with mandatory `reference_price` for market orders),
+    /// route to the live venue, and reconcile the resulting [`ExecutionEvent`] into [`PortfolioLedger`].
+    ///
+    /// The daily loss limit counts from the start of the UTC day at `now_ns`. The venue does not say
+    /// what a holding was worth then, and the prices given here have no date, so a holding from
+    /// before today counts from its cost, or from an older price if that is worse, and only if that
+    /// is a loss.
+    ///
+    /// What was realised today is known only to this backplane. After a restart it starts from zero.
+    pub async fn submit_order(
+        &mut self,
+        intent: &OrderIntent,
+        reference_price: Option<Price>,
+        currency: Currency,
+        multiplier: Decimal,
+        marks: &BTreeMap<InstrumentId, Price>,
+        now_ns: i64,
+    ) -> Result<ExecutionEvent, EngineError> {
+        self.check_order(intent, reference_price, currency, multiplier, marks, now_ns)?;
         let exec = self.router.submit(intent).await?;
         match (intent, &exec) {
             (
@@ -1128,5 +1185,67 @@ mod tests {
             let sent = live.submit_order(&order, price, Currency::USD, dec!(1), &marks, 11 * DAY);
             assert_eq!(block_on_simple(sent).is_ok(), allowed);
         }
+    }
+
+    #[test]
+    fn what_the_venue_already_knows_counts() {
+        let aapl: InstrumentId = "AAPL".parse().unwrap();
+        let order = |side, qty| OrderIntent::Submit {
+            client_order_id: "new".into(),
+            instrument: aapl.clone(),
+            side,
+            qty: Qty::new(qty),
+            order_type: OrderType::Limit {
+                price: Price::try_new(dec!(100)).unwrap(),
+            },
+            tif: TimeInForce::Day,
+        };
+        let price = Price::try_new(dec!(100)).unwrap();
+        let marks = BTreeMap::from([(aapl.clone(), price)]);
+        let fresh = || {
+            let confirmed = LiveConfirmation {
+                live: true,
+                yes_live: true,
+            };
+            let mut bp =
+                LiveBackplane::new(MockRouter::default(), confirmed, base_limits()).unwrap();
+            block_on_simple(bp.reconcile_balances()).unwrap();
+            bp
+        };
+        let check = |bp: &mut LiveBackplane<MockRouter>, intent: &OrderIntent| {
+            bp.check_order(intent, Some(price), Currency::USD, Decimal::ONE, &marks, 1)
+        };
+
+        let mut bp = fresh();
+        check(&mut bp, &order(Side::Buy, dec!(90))).unwrap();
+        assert!(
+            bp.router.submitted.lock().unwrap().is_empty(),
+            "only checked"
+        );
+
+        // 170 waiting shares and 90 more are over half of the 50,000 dollars.
+        bp.track_open_order("old".into(), aapl.clone(), Side::Buy, dec!(170));
+        assert_eq!(bp.open_order_count(), 1);
+        let refused = check(&mut bp, &order(Side::Buy, dec!(90))).unwrap_err();
+        assert!(refused.to_string().contains("position weight"), "{refused}");
+
+        let mut bp = fresh();
+        bp.set_venue_result(Money::new(dec!(-2000), Currency::USD));
+        let refused = check(&mut bp, &order(Side::Buy, dec!(1))).unwrap_err();
+        assert!(
+            refused.to_string().contains("daily loss limit"),
+            "{refused}"
+        );
+        let sent = block_on_simple(bp.submit_order(
+            &order(Side::Buy, dec!(1)),
+            Some(price),
+            Currency::USD,
+            Decimal::ONE,
+            &marks,
+            1,
+        ));
+        assert!(sent.is_err() && bp.router.submitted.lock().unwrap().is_empty());
+        bp.set_venue_result(Money::new(dec!(-1999), Currency::USD));
+        check(&mut bp, &order(Side::Buy, dec!(1))).unwrap();
     }
 }

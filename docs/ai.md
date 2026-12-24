@@ -1,8 +1,8 @@
 # MCP and AI hosts
 
 `stockwise mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server. It lets an
-AI assistant read market data, run backtests and place **paper** orders. It has no tool that
-places a live order.
+AI assistant read market data, run backtests and place **paper** orders. It has no tool that sends an
+order to a broker.
 
 ## Connect
 
@@ -43,7 +43,23 @@ There are 15 tools, grouped here by what they change.
 | Changes the paper account | `get_paper_positions` (fills waiting orders first), `cancel_paper_order` |
 | Places a paper order | `place_paper_order` |
 
-There is no live order tool. `run_backtest` takes one symbol at a time.
+No tool sends an order to a broker. `run_backtest` takes one symbol at a time.
+
+### Orders for your Alpaca practice account
+
+These three tools are there only when you add `alpaca = true` under `[practice_orders]` to your settings file,
+and never over HTTP. The account has no real money. See
+[how to set it up](brokers.md#your-alpaca-practice-account).
+
+| Tool | What it does |
+|---|---|
+| `stage_practice_order` | Prepares an order and sends nothing. It answers with the amount, the charges, the last price and what your risk limits say |
+| `list_practice_orders` | Orders that wait for you, and what became of earlier ones |
+| `cancel_practice_order` | Withdraws an order that you have not confirmed |
+
+Only you can send one, by typing a code that `stockwise order confirm` shows in your terminal. The assistant never
+gets that code. An assistant that can also run programs on your computer can start that command itself and read
+the code: nothing in StockWise can prevent that.
 
 ## Resources
 

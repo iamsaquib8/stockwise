@@ -226,6 +226,7 @@ mod tests {
         ("alert forget", "none: prints text"),
         ("alert test", "none: prints text"),
         ("order currency", "json, csv"),
+        ("order confirm", "refused: it is for a person at a terminal"),
         ("venue ls", "json, csv"),
         (
             "venue login",

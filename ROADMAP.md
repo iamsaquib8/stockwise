@@ -45,6 +45,8 @@ Effort: S under a day, M a few days, L a week or more.
 - ✅ An MCP server with 15 tools for AI apps: paper orders only
 - ✅ Live prices, order books, running strategies and risk limits that an AI app can subscribe to
   ([#485](https://github.com/iamsaquib8/stockwise/issues/485))
+- ✅ Orders for an Alpaca practice account that an AI app prepares and you confirm in a terminal
+  ([#485](https://github.com/iamsaquib8/stockwise/issues/485)). Tested against an imitation only 🔑
 - ✅ `--json` and `--csv` on the commands, with coded errors
 
 What does not work yet is on one page:
@@ -110,9 +112,9 @@ rebalanced basket of US or Indian shares with dividends, without writing code.
 [Milestone](https://github.com/iamsaquib8/stockwise/milestone/3). There is no date
 for 1.0 yet: more will be added, and there may be further 0.x releases after 0.10. The list so far:
 
-- 📋 **Live orders, on one broker first**, after the same loop has run against a mock venue and the
-  broker's paper account: it checks itself against the broker, survives a restart and stops on the
-  kill switch. Other brokers stay marked experimental until tested with a real account 🔑
+- 📋 **Orders with real money, on one broker first**, after people have used the Alpaca practice account and
+  the `run` loop has traded there. Today no command trades with real money. The loop has to check itself
+  against the broker, survive a restart and stop on the kill switch. Other brokers stay marked experimental until tested with a real account 🔑
   ([#269](https://github.com/iamsaquib8/stockwise/issues/269))
 - 📋 A [stability policy](docs/stability.md) for commands, files and output
   ([#195](https://github.com/iamsaquib8/stockwise/issues/195)), signed releases
@@ -158,6 +160,6 @@ data or misprices an order.
 - Holding customers' money or broker credentials: keys stay in your own OS keyring
 - Trade tips, price targets or promised returns. Signals come from rules you choose and are
   educational (see [DISCLAIMER.md](DISCLAIMER.md))
-- AI that places live orders by itself
+- AI that sends orders to a broker by itself
 - High-frequency or co-located trading
 - Redistributing licensed market data

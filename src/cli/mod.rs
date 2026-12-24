@@ -16,6 +16,7 @@ mod orders;
 mod output;
 mod paper;
 mod portfolio;
+mod practice_order;
 mod quotes;
 mod record;
 mod report;
@@ -382,7 +383,7 @@ pub enum Command {
         /// Trade with paper money (the default).
         #[arg(long, conflicts_with = "live")]
         paper: bool,
-        /// Check the setup for real trading (needs `--yes-live`); no real orders are sent yet.
+        /// Not available: StockWise does not trade with real money.
         #[arg(long, conflicts_with = "paper")]
         live: bool,
         /// Symbols to trade, such as `AAPL,MSFT`. Default: the ones in stockwise.toml.
@@ -394,7 +395,7 @@ pub enum Command {
         /// Size of each buy, instead of the strategy's own: a share of the account (`25%`) or a quantity (`10`).
         #[arg(long)]
         size: Option<String>,
-        /// Confirm that you mean `--live`.
+        /// Has no effect, because `--live` is not available.
         #[arg(long)]
         yes_live: bool,
         /// Has no effect yet: `run` never opens the desk.
@@ -569,6 +570,15 @@ pub enum OrderCommand {
     /// Pipe the order in without `--confirm`: `kite --json orders place ... | stockwise order check`.
     #[command(after_help = "Example: stockwise order check")]
     Check,
+    /// Send an order that an AI app prepared to your Alpaca practice account (no real money).
+    ///
+    /// Shows the order and your account, then asks you to type a code. Without an ID it lists the
+    /// waiting orders. Needs `alpaca = true` under `[practice_orders]` in the settings file.
+    #[command(after_help = "Example: stockwise order confirm")]
+    Confirm {
+        /// ID that the AI app gave you.
+        id: Option<String>,
+    },
 }
 
 /// Venue subcommands.
@@ -871,24 +881,16 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             resolution,
             size,
             live,
-            yes_live,
             ..
         }) => {
             cfg.risk
                 .validate()
                 .context("risk configuration is invalid")?;
             if *live {
-                if !*yes_live {
-                    bail_rejected!(
-                        "live run blocked: pass `--yes-live` to confirm live execution intent"
-                    );
-                }
-                if cfg.risk.kill_switch_armed {
-                    bail_rejected!("live run blocked: kill switch is armed in risk configuration");
-                }
-            }
-            if *live {
-                return run::live(&cfg, strategy, *yes_live);
+                bail_rejected!(
+                    "`run --live` does not trade: StockWise does not trade with real money. Run it \
+                     without `--live` to use the paper account"
+                );
             }
             let list = match symbols {
                 Some(list) => parse_symbol_list(list)?,
@@ -953,6 +955,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 listed::accept(cfg.currency, symbol, code, format).await
             }
             OrderCommand::Check => kite_order::run(&cfg, format).await,
+            OrderCommand::Confirm { id } => {
+                practice_order::run(&cfg, cli.config.as_deref(), id.as_deref(), format).await
+            }
         },
         Some(Command::Venue { action }) => match action {
             VenueCommand::Ls | VenueCommand::Status { .. } => {

@@ -76,11 +76,12 @@ stockwise watch AAPL --stream --alert "AAPL > 350"
 | Forward-test on paper | `stockwise run` | [Paper trading](docs/paper.md#run) |
 | Use Indian exchange files | `stockwise vault pull --source nse` | [Data](docs/data.md#official-indian-prices) |
 | Ask your AI app | `stockwise connect` | [AI apps](docs/ai.md) |
+| Try orders in an Alpaca practice account | `stockwise order confirm` | [Practice orders](docs/brokers.md#your-alpaca-practice-account) |
 
 ## What it does not do yet
 
-- It does not place real orders.
-- The broker connectors are unverified.
+- It does not trade with real money. The only orders it can send to a broker go to an Alpaca practice account, and you confirm each one in a terminal.
+- The broker connectors are unverified. That includes the one for the Alpaca practice account.
 - Backtests do not sell short.
 - The free price feeds can be late, wrong or unavailable.
 - The full list is under [current limits](docs/backtesting.md#current-limits). Plans are in the [roadmap](ROADMAP.md).

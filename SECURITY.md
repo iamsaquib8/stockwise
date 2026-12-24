@@ -24,13 +24,27 @@ with you.
   Upstox, Dhan, Fyers and OpenAlgo. `stockwise venue login <VENUE>` reads them from
   standard input and stores them only in the OS keyring. Report any way they
   reach a file, a log, an error message, a URL or an MCP reply.
-- **The live-order boundary.** `order`, `tui`, `mcp` and `run` use the paper
-  ledger. `run --live` needs `--yes-live`, valid risk limits, a kill switch that
-  is off and Alpaca credentials in the keyring; in this version it then stops
-  without sending an order. Report anything that makes a command send an order
-  to a broker, or that gets a paper order past the risk limits.
+- **The real-money boundary.** StockWise does not trade with real money, and its
+  code has no address of an Alpaca account that has any. `order buy`, `order sell`, `tui`,
+  `mcp` and `run` use the paper ledger on your computer, and `run --live` is
+  refused. One command sends orders to a broker: `order confirm`, to an Alpaca
+  practice account. It is off by default. (`venue test` reads the balances of
+  your real account at an Indian broker, and orders nothing.) Report anything
+  that makes StockWise send an order to an account with real money, that makes
+  another command send an order to a broker, or that gets an order past the risk limits.
+- **Only a person confirms.** An AI app can prepare a practice order over MCP. It
+  is sent only after somebody types a code that `order confirm` makes up and
+  shows in the terminal. Report any way for an AI app to learn that code, to
+  change an order after it was shown, or to have one sent twice. **What this
+  cannot stop:** an AI that can also run programs as your user, such as a coding
+  agent with a shell. It can open a terminal of its own, read the code and type
+  it, change the settings and the waiting orders, replace `stockwise`, or use
+  the saved keys without it. The commands that such tools start are refused when
+  they can be recognised, which is easy to get around. Because of this, orders
+  only go to a practice account.
 - **Local data.** `paper.db` (cash, orders and fills), `runs` (what each running
-  strategy did last) and the market vault (`catalog.db` and `.swv` files) are in the `stockwise` folder of your user data
+  strategy did last), `staged` (practice orders that wait for you, and what became
+  of earlier ones) and the market vault (`catalog.db` and `.swv` files) are in the `stockwise` folder of your user data
   directory; `statusbar` keeps a small quote cache in your user cache directory.
   On Linux and macOS, StockWise creates these folders owner-only (0700) and these
   files owner-only (0600), and tightens a readable file when it next opens it. It
@@ -39,7 +53,8 @@ with you.
 - **The MCP server.** `stockwise mcp` uses standard input and output.
   `stockwise mcp --transport http` listens on `127.0.0.1` only and checks the
   `Host` header, but uses plain HTTP and has no login: any program or user on the
-  same machine can connect, read paper positions and place paper orders.
+  same machine can connect, read paper positions and place paper orders. It never
+  offers the tools that prepare a practice order.
 - **`stockwise connect <CLIENT>`**, which registers StockWise with an AI app. When
   it edits an existing configuration file, it first copies it to a
   `.stockwise.bak` file beside it. For some apps it runs `claude mcp add`, adds a

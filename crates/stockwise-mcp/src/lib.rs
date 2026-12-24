@@ -10,6 +10,7 @@ mod quote;
 mod resources;
 pub mod runs;
 pub mod server;
+pub mod staged;
 mod strategy_file;
 mod streams;
 

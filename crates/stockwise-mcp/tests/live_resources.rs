@@ -621,10 +621,13 @@ impl HttpApp {
 }
 
 async fn http_server(ctx: McpContext) -> String {
+    serve(StockWiseMcpServer::new(ctx).streaming(settings())).await
+}
+
+async fn serve(server: StockWiseMcpServer) -> String {
     let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = free.local_addr().unwrap().port();
     drop(free);
-    let server = StockWiseMcpServer::new(ctx).streaming(settings());
     tokio::spawn(async move { stockwise_mcp::serve_http(server, port).await.unwrap() });
     for _ in 0..200 {
         if tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -743,4 +746,24 @@ async fn an_app_that_comes_and_goes_does_not_restart_the_feed_each_time() {
     app.subscribe(other).await;
     let row = |v: &Value| v["quotes"][2]["feed"] == "polled";
     app.follow(other, row).await;
+}
+
+#[tokio::test]
+async fn over_http_nobody_can_prepare_a_practice_order() {
+    let dir = TempDir::new();
+    let (venue, ctx) = online(&dir, 100).await;
+    let app = HttpApp::connect(&serve(StockWiseMcpServer::new(ctx).staging()).await).await;
+    let ask = async |method: &str, params: Value| {
+        let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        app.post(request).await.next().await
+    };
+    let tools = ask("tools/list", json!({})).await;
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 15);
+    assert!(!tools.to_string().contains("practice"), "{tools}");
+    let order = json!({ "side": "buy", "symbol": "AAPL", "qty": "1", "limit": "100" });
+    let call = json!({ "name": "stage_practice_order", "arguments": order });
+    let refused = ask("tools/call", call).await;
+    assert!(!refused["error"].is_null(), "{refused}");
+    assert!(!dir.0.join("staged").exists());
+    assert_eq!(venue.requests.load(SeqCst), 0);
 }

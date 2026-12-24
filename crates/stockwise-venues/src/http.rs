@@ -23,7 +23,22 @@ pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 5;
 /// redirects disabled (preventing custom broker credential headers from leaking
 /// across origins), and the `stockwise/0.9` user agent.
 pub fn build_http_client(timeout_secs: u64) -> Result<Client, VenueError> {
-    http_client_builder(timeout_secs)
+    finish(http_client_builder(timeout_secs))
+}
+
+/// [`build_http_client`] for requests that move an order: it ignores the proxy settings of the
+/// environment, and opens a connection for each request, so that none is sent a second time because
+/// an old connection had closed.
+pub(crate) fn build_order_client(timeout_secs: u64) -> Result<Client, VenueError> {
+    finish(
+        http_client_builder(timeout_secs)
+            .no_proxy()
+            .pool_max_idle_per_host(0),
+    )
+}
+
+fn finish(builder: reqwest::ClientBuilder) -> Result<Client, VenueError> {
+    builder
         .build()
         .map_err(|e| VenueError::Http(format!("failed to build HTTP client: {e}")))
 }
@@ -122,7 +137,7 @@ fn says_not_found(body: &str) -> bool {
     yahoo("chart") || yahoo("quoteSummary") || body["message"] == "NotFound"
 }
 
-fn truncate_snippet(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_snippet(s: &str, max_chars: usize) -> String {
     let trimmed = s.trim();
     if trimmed.chars().count() <= max_chars {
         trimmed.to_string()
