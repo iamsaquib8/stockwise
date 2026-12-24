@@ -1,0 +1,280 @@
+//! From a venue's answer about a split to the corrected paper account.
+
+use async_trait::async_trait;
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use stockwise_engine::{CostModel, PaperBackplane, QuoteDate};
+use stockwise_types::{
+    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price,
+    Qty, RiskLimits, SessionState, Side, Split, SplitRatio, Tick, TimeInForce,
+};
+use stockwise_venues::waiting::catch_up;
+use stockwise_venues::{History, MarketFeed, VenueError};
+
+const HOUR_NS: i64 = 3_600 * 1_000_000_000;
+const DAY_NS: i64 = 24 * HOUR_NS;
+/// Friday 18 December 2026, 14:30 UTC: the open of the day on which everything is bought.
+const FRIDAY: i64 = 20_805 * DAY_NS + 29 * HOUR_NS / 2;
+const MONDAY: i64 = FRIDAY + 3 * DAY_NS;
+
+const LIMITS: RiskLimits = RiskLimits {
+    max_order_notional: dec!(1000000),
+    max_position_weight_pct: dec!(100),
+    max_daily_loss: dec!(1000000),
+    kill_switch_armed: false,
+};
+
+/// One share that closed Friday at 1000 and trades at 100 since Monday.
+struct Venue {
+    id: InstrumentId,
+    splits: Vec<Split>,
+    /// Friday's price as the venue gives it now.
+    friday: Decimal,
+    quoted: (Decimal, i64),
+    down: bool,
+    asked: Mutex<usize>,
+}
+
+impl Venue {
+    fn new(symbol: &str, ratio: Option<(i64, i64)>) -> Self {
+        let id: InstrumentId = symbol.parse().unwrap();
+        let split = ratio.map(|(new, old)| Split {
+            instrument: id.clone(),
+            ex_ns: MONDAY,
+            ratio: SplitRatio::try_new(new.into(), old.into()),
+        });
+        Self {
+            id,
+            splits: split.into_iter().collect(),
+            friday: dec!(100),
+            quoted: (dec!(100), MONDAY + 1),
+            down: false,
+            asked: Mutex::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl MarketFeed for Venue {
+    fn id(&self) -> &str {
+        "test"
+    }
+
+    async fn fetch_quote(&self, _: &InstrumentId) -> Result<Tick, VenueError> {
+        if self.down {
+            return Err(VenueError::Disconnected("test".into()));
+        }
+        Ok(tick(&self.id, self.quoted.0, self.quoted.1))
+    }
+
+    async fn fetch_bars(
+        &self,
+        _: &InstrumentId,
+        _: &str,
+        _: usize,
+    ) -> Result<Vec<Bar>, VenueError> {
+        unreachable!()
+    }
+
+    async fn fetch_history(
+        &self,
+        id: &InstrumentId,
+        resolution: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<History, VenueError> {
+        assert_eq!(resolution, "1d");
+        *self.asked.lock().unwrap() += 1;
+        let bars = self.fetch_bars_between(id, "1d", from_ns, to_ns).await?;
+        let mut splits = self.splits.clone();
+        splits.retain(|s| (from_ns..=to_ns).contains(&s.ex_ns));
+        Ok(History {
+            bars,
+            splits,
+            ..History::default()
+        })
+    }
+
+    /// Friday's day or, as minutes, its last one.
+    async fn fetch_bars_between(
+        &self,
+        _: &InstrumentId,
+        resolution: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<Vec<Bar>, VenueError> {
+        if self.down {
+            return Err(VenueError::Disconnected("test".into()));
+        }
+        let price = Price::try_new(self.friday).unwrap();
+        let end = FRIDAY + 13 * HOUR_NS / 2;
+        let open_ts_ns = if resolution == "1d" {
+            FRIDAY
+        } else {
+            end - 60 * 1_000_000_000
+        };
+        let bar = Bar {
+            instrument: self.id.clone(),
+            open_ts_ns,
+            close_ts_ns: end - 1,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            volume: dec!(1),
+        };
+        let wanted = (from_ns..=to_ns).contains(&open_ts_ns);
+        Ok(wanted.then_some(bar).into_iter().collect())
+    }
+}
+
+fn tick(id: &InstrumentId, price: Decimal, ts_ns: i64) -> Tick {
+    Tick {
+        instrument: id.clone(),
+        ts_ns,
+        last: Price::try_new(price).unwrap(),
+        size: Qty::new(dec!(1)),
+        bid: None,
+        ask: None,
+        session: SessionState::Regular,
+    }
+}
+
+/// An account that bought 10 on Friday at 1000, with a buy of 2 waiting at `limit`.
+fn account(id: &InstrumentId, limit: Option<Decimal>) -> PaperBackplane {
+    let currency = id.infer_currency(Currency::USD);
+    let mut paper = PaperBackplane::open_in_memory().unwrap();
+    paper.deposit(Money::new(dec!(100000), currency)).unwrap();
+    let price = Price::try_new(dec!(1000)).unwrap();
+    let marks = BTreeMap::from([(id.clone(), price)]);
+    let market = [("held", dec!(10), OrderType::Market)];
+    let waits = limit.map(|p| {
+        let price = Price::try_new(p).unwrap();
+        ("waits", dec!(2), OrderType::Limit { price })
+    });
+    for (n, (name, qty, order_type)) in market.into_iter().chain(waits).enumerate() {
+        let at_ns = FRIDAY + HOUR_NS + n as i64;
+        let order = OrderIntent::Submit {
+            client_order_id: name.into(),
+            instrument: id.clone(),
+            side: Side::Buy,
+            qty: Qty::new(qty),
+            order_type,
+            tif: TimeInForce::Gtc,
+        };
+        let free = CostModel::none();
+        paper
+            .submit_for_next_price(&order, price, currency, &free, &LIMITS, &marks, at_ns)
+            .unwrap();
+        let seen = tick(id, dec!(1000), at_ns);
+        let date = QuoteDate::of(&seen, None, at_ns);
+        paper.set_quote_dates(&BTreeMap::from([(id.clone(), date)]));
+        let event = MarketEvent::Tick(seen);
+        paper.on_market(&event, &LIMITS, &marks, at_ns).unwrap();
+    }
+    assert_eq!(
+        paper.open_orders().unwrap().len(),
+        usize::from(limit.is_some())
+    );
+    paper
+}
+
+async fn look(
+    venue: &Venue,
+    paper: &mut PaperBackplane,
+    now_ns: i64,
+) -> (Vec<ExecutionEvent>, String) {
+    let mut notes = Vec::new();
+    let limits = |_: &mut Vec<String>| (&LIMITS).into();
+    let events = catch_up(venue, paper, limits, now_ns, &mut notes).await;
+    (events.unwrap(), notes.join("\n"))
+}
+
+fn held(paper: &PaperBackplane) -> (Decimal, Decimal) {
+    let position = &paper.positions().unwrap()[0];
+    (position.net_qty(), position.avg_unit_cost().unwrap())
+}
+
+#[tokio::test]
+async fn a_look_at_the_account_corrects_a_split_a_bonus_and_a_reverse_split_once() {
+    for symbol in ["AAPL", "RELIANCE.NS"] {
+        for (new, old, want) in [
+            (10, 1, (dec!(100), dec!(100))),
+            (2, 1, (dec!(20), dec!(500))),
+            (1, 5, (dec!(2), dec!(5000))),
+        ] {
+            let mut venue = Venue::new(symbol, Some((new, old)));
+            venue.friday = dec!(1000) * Decimal::from(old) / Decimal::from(new);
+            let mut paper = account(&venue.id, None);
+            let (_, said) = look(&venue, &mut paper, MONDAY + 2).await;
+            assert_eq!(held(&paper), want, "{symbol} {said}");
+            let ratio = format!("{new} for {old}");
+            assert!(
+                said.contains(&ratio) && said.contains("same total cost"),
+                "{said}"
+            );
+            // Within the quarter of an hour nobody is asked, and later nothing is booked again.
+            for (later, asked) in [(HOUR_NS / 60, 1), (HOUR_NS, 2)] {
+                let (_, said) = look(&venue, &mut paper, MONDAY + later).await;
+                assert_eq!((held(&paper), said.as_str()), (want, ""));
+                assert_eq!(*venue.asked.lock().unwrap(), asked);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_split_waits_for_the_first_price_of_a_new_share() {
+    let mut venue = Venue::new("AAPL", Some((10, 1)));
+    // The limit of 900 is for an old share. Friday's 100 is restated, and Monday has no trade yet.
+    let mut paper = account(&venue.id, Some(dec!(900)));
+    venue.quoted = (dec!(1000), FRIDAY + 2 * HOUR_NS);
+    let (events, said) = look(&venue, &mut paper, MONDAY + 1).await;
+    assert!(events.is_empty() && said.is_empty(), "{events:?} {said}");
+    assert_eq!(held(&paper), (dec!(10), dec!(1000)));
+
+    venue.quoted = (dec!(95), MONDAY + 1);
+    let (events, said) = look(&venue, &mut paper, MONDAY + 2).await;
+    assert_eq!(events, [], "95 is above the new limit of 90");
+    assert!(
+        said.contains("Waiting order waits (buy 2 at 900) is now to buy 20 at 90"),
+        "{said}"
+    );
+    venue.quoted = (dec!(89), MONDAY + 3);
+    let (events, _) = look(&venue, &mut paper, MONDAY + 4).await;
+    let [ExecutionEvent::Filled(fill)] = &events[..] else {
+        panic!("{events:?}");
+    };
+    assert_eq!(fill.fill_qty.as_decimal(), dec!(20));
+}
+
+#[tokio::test]
+async fn without_a_ratio_the_user_is_told_and_nothing_changes() {
+    // Prices restated without a word of a split, a spin-off, and no connection.
+    let mut silent = Venue::new("AAPL", None);
+    silent.quoted = (dec!(1000), MONDAY + 1);
+    let spin_off = Venue::new("AAPL", Some((1281, 1000)));
+    let mut down = Venue::new("AAPL", Some((10, 1)));
+    down.down = true;
+    for (venue, hint) in [
+        (&silent, "divided by about 10"),
+        (&spin_off, "without a clear ratio"),
+        (&down, "could not look for splits"),
+    ] {
+        let limit = (hint == "divided by about 10").then_some(dec!(900));
+        let mut paper = account(&venue.id, limit);
+        let (events, said) = look(venue, &mut paper, MONDAY + 2).await;
+        assert!(said.contains(hint), "{said}");
+        // The restated 100 of Friday did not reach the buy at 900.
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(held(&paper), (dec!(10), dec!(1000)));
+    }
+    // A price that only fell says nothing.
+    let mut crash = Venue::new("AAPL", None);
+    crash.friday = dec!(1000);
+    let mut paper = account(&crash.id, None);
+    let (_, said) = look(&crash, &mut paper, MONDAY + 2).await;
+    assert_eq!(said, "");
+}

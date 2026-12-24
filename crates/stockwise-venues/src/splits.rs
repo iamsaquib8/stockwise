@@ -1,0 +1,136 @@
+//! Looks for splits of the shares in the paper account.
+
+use crate::waiting::fetch_dated_quote;
+use crate::{MarketFeed, VenueError, ensure_supported};
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use std::collections::BTreeSet;
+use stockwise_engine::{EngineError, PaperBackplane, SplitCheck, SplitOutcome};
+use stockwise_types::{Bar, InstrumentId, Price, Split};
+
+const DAY_NS: i64 = 86_400 * 1_000_000_000;
+
+/// A price this far outside the range of its own day was restated since.
+const RESTATED: Decimal = dec!(1.2);
+
+/// What [`find`] found.
+#[derive(Debug, Default)]
+pub struct Found {
+    /// Splits to book: a price of a new share is known.
+    pub splits: Vec<Split>,
+    /// Shares that need no other look until the next session.
+    pub looked_up: Vec<InstrumentId>,
+    /// Shares whose saved prices may be of new shares while their orders are still for old ones.
+    pub unsure: BTreeSet<InstrumentId>,
+    /// The first failure, for the user.
+    pub failure: Option<String>,
+}
+
+impl Found {
+    /// Correct the account. Returns what the user has to know.
+    pub fn book(self, paper: &mut PaperBackplane, now_ns: i64) -> Result<Vec<String>, EngineError> {
+        let mut notes = Vec::new();
+        for split in &self.splits {
+            match paper.book_split(split, now_ns)? {
+                SplitOutcome::Nothing => {}
+                SplitOutcome::Booked(booked) => notes.push(booked.to_string()),
+                SplitOutcome::Unclear(why) if notes.contains(&why) => {}
+                SplitOutcome::Unclear(why) => notes.push(why),
+            }
+        }
+        for id in &self.looked_up {
+            paper.note_split_check(id, now_ns)?;
+        }
+        Ok(notes)
+    }
+}
+
+/// Ask `feed` for splits of the shares in `checks`. `priced_ns` says when the newest known price of a
+/// share was made; without one the quote is asked for.
+pub async fn find(
+    feed: &dyn MarketFeed,
+    checks: &[SplitCheck],
+    priced_ns: impl Fn(&InstrumentId) -> Option<i64> + Send,
+    now_ns: i64,
+    notes: &mut Vec<String>,
+) -> Found {
+    let mut found = Found::default();
+    for check in checks {
+        let id = &check.instrument;
+        let shown = id.to_string();
+        let shown = shown.trim_start_matches("AUTO:");
+        if ensure_supported(id).is_err() {
+            continue;
+        }
+        let seen_ns = check.seen.map_or(check.since_ns, |(_, ts_ns)| ts_ns);
+        let from = check.since_ns.min(seen_ns).saturating_sub(DAY_NS);
+        let history = match feed.fetch_history(id, "1d", from, now_ns).await {
+            Ok(history) => history,
+            // A share that is gone is spoken of where its price is missed.
+            Err(VenueError::NotFound(_) | VenueError::Unsupported(_)) => {
+                found.looked_up.push(id.clone());
+                continue;
+            }
+            Err(e) => {
+                found
+                    .failure
+                    .get_or_insert_with(|| format!("could not look for splits of {shown}: {e}"));
+                continue;
+            }
+        };
+        let mut splits = history.splits;
+        splits.retain(|s| s.ex_ns > check.since_ns && s.ex_ns <= now_ns);
+        let Some(last) = splits.last() else {
+            if let Some(times) = restated(check.seen, &history.bars) {
+                notes.push(format!(
+                    "the price feed now gives earlier prices of {shown} divided by about {times}, as after a split, but \
+                     names no split. The ratio is not known, so nothing was changed, and its waiting orders were not \
+                     checked. The position may show a profit or loss that never happened"
+                ));
+                found.unsure.insert(id.clone());
+            }
+            found.looked_up.push(id.clone());
+            continue;
+        };
+        // Until the first trade in new shares, the last price is one of an old share.
+        let priced = match priced_ns(id) {
+            Some(ts_ns) => Some(ts_ns),
+            None => {
+                let quote = fetch_dated_quote(feed, id, now_ns).await;
+                quote.ok().map(|(tick, _)| tick.ts_ns)
+            }
+        };
+        if priced.is_some_and(|ts_ns| ts_ns >= last.ex_ns) {
+            found.splits.append(&mut splits);
+            found.looked_up.push(id.clone());
+        } else {
+            found.unsure.insert(id.clone());
+        }
+    }
+    found
+}
+
+/// By how much the price seen on a day differs from what the venue now gives for that day, when no
+/// trade can explain it.
+fn restated(seen: Option<(Price, i64)>, bars: &[Bar]) -> Option<Decimal> {
+    let (price, ts_ns) = seen?;
+    let day = |ts_ns: i64| ts_ns.div_euclid(DAY_NS);
+    // Exactly midnight stands for a price without a time.
+    if ts_ns.rem_euclid(DAY_NS) == 0 {
+        return None;
+    }
+    let bar = bars.iter().find(|b| day(b.open_ts_ns) == day(ts_ns))?;
+    let (price, low, high) = (
+        price.as_decimal(),
+        bar.low.as_decimal(),
+        bar.high.as_decimal(),
+    );
+    let times = if price > high.checked_mul(RESTATED)? {
+        price.checked_div(high)?
+    } else if price.checked_mul(RESTATED)? < low {
+        price.checked_div(low)?
+    } else {
+        return None;
+    };
+    Some(times.round_sf(2)?.normalize())
+}

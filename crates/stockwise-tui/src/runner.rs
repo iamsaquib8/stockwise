@@ -6,11 +6,12 @@ use crate::feeds::DeskFeeds;
 use crate::ui;
 use anyhow::{Context, Result};
 use ratatui::crossterm::event::{self, Event};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use stockwise_bus::{Clock, Kind, Notice, WallClock, notice};
-use stockwise_engine::{CostModel, EngineError, PaperBackplane};
+use stockwise_engine::{CostModel, EngineError, PaperBackplane, SplitCheck};
 use stockwise_types::{
     Bar, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderBookL2, OrderIntent, OrderType,
     Price, Qty, RiskLimits, Side, Tick, TimeInForce,
@@ -35,6 +36,11 @@ const DEFAULT_PAPER_CASH: rust_decimal::Decimal =
     rust_decimal::Decimal::from_parts(100_000, 0, 0, false, 0);
 /// A pause of the loop longer than this means the computer slept.
 const SLEPT_NS: i64 = 5 * 60 * 1_000_000_000;
+/// No session has a break this long.
+const NEW_SESSION_NS: i64 = 4 * 3_600 * 1_000_000_000;
+/// How often, and with which pause, splits are asked for before a session goes on without an answer.
+const SPLIT_TRIES: u32 = 6;
+const SPLIT_RETRY: Duration = Duration::from_secs(10);
 
 enum DetailUpdate {
     Bars(InstrumentId, Result<Vec<Bar>, String>),
@@ -138,24 +144,90 @@ struct WaitingOrders {
     task: JoinSet<(Missed, Vec<String>)>,
     /// Orders missed a price because the risk limits were not known.
     held: bool,
+    /// When the newest price of each held or ordered share was made. After a longer pause the next one
+    /// can be the first of new shares after a split.
+    priced_ns: BTreeMap<InstrumentId, i64>,
+    /// Shares at the start of a session, and how often splits were asked for since.
+    unchecked: BTreeMap<InstrumentId, u32>,
+    asked_at: Option<Instant>,
 }
 
 impl WaitingOrders {
+    fn new(market: Arc<dyn MarketFeed>) -> Self {
+        Self {
+            market,
+            task: JoinSet::new(),
+            held: false,
+            priced_ns: BTreeMap::new(),
+            unchecked: BTreeMap::new(),
+            asked_at: None,
+        }
+    }
+
     fn catch_up(&mut self, paper: &PaperBackplane) -> Result<(), EngineError> {
+        self.catch_up_with(paper, paper.split_checks(now_ns())?)
+    }
+
+    /// [`Self::catch_up`] that also looks for splits of the shares in `checks`.
+    fn catch_up_with(
+        &mut self,
+        paper: &PaperBackplane,
+        checks: Vec<SplitCheck>,
+    ) -> Result<(), EngineError> {
         let (orders, positions) = (paper.open_orders()?, paper.positions()?);
         self.task.abort_all();
         self.task = JoinSet::new();
-        if !orders.is_empty() {
+        if !orders.is_empty() || !checks.is_empty() {
             let market = Arc::clone(&self.market);
             self.task.spawn(async move {
                 let mut notes = Vec::new();
                 let now_ns = now_ns();
-                let missed =
-                    waiting::missed_prices(&*market, &orders, &positions, now_ns, &mut notes).await;
+                let missed = waiting::missed_prices(
+                    &*market, &orders, &positions, &checks, now_ns, &mut notes,
+                )
+                .await;
                 (missed, notes)
             });
         }
         Ok(())
+    }
+
+    /// Look for splits of the held and ordered shares whose first price of a session has come, before the
+    /// orders see it. Returns whether newer prices have to wait for that.
+    fn check_new_sessions(
+        &mut self,
+        state: &DeskState,
+        paper: &PaperBackplane,
+    ) -> Result<bool, EngineError> {
+        let held = state.paper_positions.iter().map(|p| &p.instrument);
+        let ordered = state.waiting_orders.iter().map(|o| &o.instrument);
+        let own: BTreeSet<_> = held.chain(ordered).collect();
+        for (id, date) in state.quote_dates() {
+            let Some(ts_ns) = date
+                .ts_ns
+                .filter(|_| own.contains(&id) && !id.is_crypto_pair())
+            else {
+                continue;
+            };
+            let before = self.priced_ns.insert(id.clone(), ts_ns);
+            if before.is_some_and(|before| ts_ns - before > NEW_SESSION_NS) {
+                self.unchecked.insert(id, 0);
+            }
+        }
+        self.unchecked.retain(|_, tries| *tries < SPLIT_TRIES);
+        if self.unchecked.is_empty() {
+            return Ok(false);
+        }
+        if self.asked_at.is_none_or(|at| at.elapsed() >= SPLIT_RETRY) {
+            self.asked_at = Some(Instant::now());
+            let mut checks = Vec::new();
+            for (id, tries) in &mut self.unchecked {
+                *tries += 1;
+                checks.extend(paper.split_check_of(id)?);
+            }
+            self.catch_up_with(paper, checks)?;
+        }
+        Ok(true)
     }
 
     /// Show the orders what has arrived. Returns whether `state` changed.
@@ -176,7 +248,19 @@ impl WaitingOrders {
                 }
             }
         }
-        if let Some(Ok((missed, mut notes))) = self.task.try_join_next() {
+        if let Some(Ok((mut missed, mut notes))) = self.task.try_join_next() {
+            for id in missed.looked_up() {
+                self.unchecked.remove(id);
+            }
+            match missed.book_splits(paper, state.now_ns) {
+                Ok(found) if found.is_empty() => {}
+                Ok(found) => {
+                    // The most important news of the day.
+                    notes.splice(0..0, found);
+                    let _ = sync_paper_state(state, paper);
+                }
+                Err(e) => return report_waiting(state, paper, Err(e)),
+            }
             notes.extend(missed.currency_conflicts(paper).unwrap_or_default());
             if let Some(note) = notes.first() {
                 state.status_line.clone_from(note);
@@ -189,6 +273,11 @@ impl WaitingOrders {
             changed |= report_waiting(state, paper, shown);
         }
         if self.task.is_empty() {
+            match self.check_new_sessions(state, paper) {
+                Ok(true) => return changed,
+                Ok(false) => {}
+                Err(e) => return report_waiting(state, paper, Err(e)),
+            }
             for tick in feeds.take_ticks() {
                 changed |= read_limits(state, risk);
                 let limits = for_waiting(state, risk);
@@ -333,11 +422,7 @@ pub async fn run_desk(
     };
     let mut feeds = DeskFeeds::new(Arc::clone(&market), config);
     let mut detail = Detail::new(Arc::clone(&market), refresh);
-    let mut waiting_orders = WaitingOrders {
-        market,
-        task: JoinSet::new(),
-        held: false,
-    };
+    let mut waiting_orders = WaitingOrders::new(market);
     waiting_orders.catch_up(&paper)?;
     let mut order_seq: u64 = 0;
     let mut last_draw: Option<Instant> = None;
@@ -948,6 +1033,88 @@ mod tests {
         let tick = stockwise_engine::fill::price_quote(aapl, price, then);
         paper.on_market(&tick, &LIMITS, &none, then).unwrap();
         (state, paper)
+    }
+
+    /// Quotes 10 for every share, which was split 10 for 1 at the given time.
+    struct AfterSplit(i64);
+
+    #[async_trait::async_trait]
+    impl MarketFeed for AfterSplit {
+        fn id(&self) -> &str {
+            "test"
+        }
+
+        async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
+            let price = Price::try_new(dec!(10)).unwrap();
+            let quote = stockwise_engine::fill::price_quote(id.clone(), price, self.0 + 1);
+            let MarketEvent::Tick(tick) = quote else {
+                unreachable!()
+            };
+            Ok(tick)
+        }
+
+        async fn fetch_bars(
+            &self,
+            _: &InstrumentId,
+            _: &str,
+            _: usize,
+        ) -> Result<Vec<Bar>, VenueError> {
+            Ok(Vec::new())
+        }
+
+        async fn fetch_history(
+            &self,
+            id: &InstrumentId,
+            _: &str,
+            _: i64,
+            _: i64,
+        ) -> Result<stockwise_venues::History, VenueError> {
+            let split = stockwise_types::Split {
+                instrument: id.clone(),
+                ex_ns: self.0,
+                ratio: stockwise_types::SplitRatio::try_new(dec!(10), dec!(1)),
+            };
+            Ok(stockwise_venues::History {
+                splits: vec![split],
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_desk_left_open_corrects_a_split_at_the_first_price_of_the_session() {
+        let (mut state, mut paper) = old_holding();
+        sync_paper_state(&mut state, &paper).unwrap();
+        let open_ns = state.now_ns - 60_000_000_000;
+        let market: Arc<dyn MarketFeed> = Arc::new(AfterSplit(open_ns));
+        let mut feeds = DeskFeeds::new(Arc::clone(&market), LiveConfig::default());
+        let mut orders = WaitingOrders::new(market);
+        let mut risk = LiveRisk::new(LIMITS, Arc::new(|| Ok(LIMITS)));
+        // The last price of the evening before asks for nothing.
+        state.groups[0].rows[0].price_ts_ns = open_ns - 17 * 3_600_000_000_000;
+        orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
+        assert!(orders.task.is_empty());
+
+        state.groups[0].rows[0].price_ts_ns = open_ns + 1;
+        for _ in 0..200 {
+            orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            if orders.unchecked.is_empty() {
+                break;
+            }
+        }
+        let held = &state.paper_positions[0];
+        let now = (held.net_qty(), held.avg_unit_cost().unwrap());
+        assert_eq!(now, (dec!(100), dec!(10)), "{}", state.status_line);
+        assert!(
+            state.status_line.contains("10 for 1"),
+            "{}",
+            state.status_line
+        );
+        // Not again with the next price.
+        state.groups[0].rows[0].price_ts_ns = open_ns + 2;
+        orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
+        assert!(orders.task.is_empty() && orders.unchecked.is_empty());
     }
 
     /// Today's result with everything at `price`, and whether every start is known.

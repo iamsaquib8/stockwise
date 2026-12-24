@@ -2,11 +2,12 @@
 //! MCP server and the desk all fill them from here.
 
 use crate::risk::ForWaiting;
+use crate::splits::{self, Found};
 use crate::{MarketFeed, VenueError, ensure_supported, route_venue};
 use anyhow::Context;
 use std::collections::BTreeMap;
 use std::time::Duration;
-use stockwise_engine::{EngineError, NewPrice, OpenOrder, PaperBackplane, QuoteDate};
+use stockwise_engine::{EngineError, NewPrice, OpenOrder, PaperBackplane, QuoteDate, SplitCheck};
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Position, Price, Tick,
 };
@@ -87,9 +88,27 @@ pub struct Missed {
     events: Vec<MarketEvent>,
     /// Current price of each holding and ordered instrument.
     quotes: Quotes,
+    /// Splits to book before anything else.
+    found: Found,
 }
 
 impl Missed {
+    /// Shares whose splits are known now.
+    #[must_use]
+    pub fn looked_up(&self) -> &[InstrumentId] {
+        &self.found.looked_up
+    }
+
+    /// Correct `paper` for the splits. Do this first: `self` has prices of new shares. Returns what the
+    /// user has to know.
+    pub fn book_splits(
+        &mut self,
+        paper: &mut PaperBackplane,
+        now_ns: i64,
+    ) -> Result<Vec<String>, EngineError> {
+        std::mem::take(&mut self.found).book(paper, now_ns)
+    }
+
     /// Shares that the feed quotes in another unit than they were booked in, for the user. Their
     /// orders go on waiting and their holdings count as unpriced.
     pub fn currency_conflicts(&self, paper: &PaperBackplane) -> Result<Vec<String>, EngineError> {
@@ -184,23 +203,40 @@ async fn bars_since(
     Ok(bars)
 }
 
-/// Ask `feed` for the prices that `orders` have missed. Problems end up in `notes`; the orders they
-/// concern go on waiting.
+/// Ask `feed` for the splits of `checks`, from [`PaperBackplane::split_checks`], and for the prices that
+/// `orders` have missed. Problems end up in `notes`; the orders they concern go on waiting.
 pub async fn missed_prices(
     feed: &dyn MarketFeed,
     orders: &[OpenOrder],
     positions: &[Position],
+    checks: &[SplitCheck],
     now_ns: i64,
     notes: &mut Vec<String>,
 ) -> Missed {
-    if orders.is_empty() {
+    if orders.is_empty() && checks.is_empty() {
         return Missed::default();
     }
-    let fetching = fetch_missed(feed, orders, positions, now_ns, notes);
+    let fetching = async {
+        let mut found = splits::find(feed, checks, |_| None, now_ns, notes).await;
+        notes.extend(found.failure.take());
+        if orders.is_empty() {
+            return Missed {
+                found,
+                ..Missed::default()
+            };
+        }
+        // Their prices can be of new shares, and the orders are for old ones.
+        let mut orders = orders.to_vec();
+        orders.retain(|o| !found.unsure.contains(&o.instrument));
+        let missed = fetch_missed(feed, &orders, positions, now_ns, notes).await;
+        Missed { found, ..missed }
+    };
     match tokio::time::timeout(TIMEOUT, fetching).await {
         Ok(missed) => missed,
         Err(_) => {
-            notes.push("the price source is slow; waiting orders were not checked".into());
+            notes.push(
+                "the price source is slow; waiting orders and splits were not checked".into(),
+            );
             Missed::default()
         }
     }
@@ -250,7 +286,11 @@ async fn fetch_missed(
     events.sort_by_key(|e| (e.ts_ns(), e.instrument().canonical()));
     ticks.sort_by_key(|t| t.ts_ns);
     events.extend(ticks.into_iter().map(MarketEvent::Tick));
-    Missed { events, quotes }
+    Missed {
+        events,
+        quotes,
+        found: Found::default(),
+    }
 }
 
 /// Show `missed` to the waiting orders: fill those that a price has reached, and end those whose
@@ -301,7 +341,7 @@ pub fn show_missed(
     Ok(out)
 }
 
-/// [`missed_prices`] and [`show_missed`] in one go. Without a connection this only adds notes.
+/// [`missed_prices`], [`Missed::book_splits`] and [`show_missed`] in one go. Without a connection this only adds notes.
 ///
 /// `limits` is asked after the prices are there, which can take a while: a kill switch armed in the
 /// meantime has to count.
@@ -313,7 +353,9 @@ pub async fn catch_up(
     notes: &mut Vec<String>,
 ) -> Result<Vec<ExecutionEvent>, EngineError> {
     let (orders, positions) = (paper.open_orders()?, paper.positions()?);
-    let missed = missed_prices(feed, &orders, &positions, now_ns, notes).await;
+    let checks = paper.split_checks(now_ns)?;
+    let mut missed = missed_prices(feed, &orders, &positions, &checks, now_ns, notes).await;
+    notes.extend(missed.book_splits(paper, now_ns)?);
     notes.extend(missed.currency_conflicts(paper)?);
     let limits = limits(notes);
     show_missed(paper, missed, limits, now_ns)

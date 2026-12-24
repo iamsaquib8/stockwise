@@ -1,5 +1,5 @@
-//! Paper orders and backtests in shares whose currency only the price feed knows, against answers
-//! recorded from Yahoo.
+//! Paper orders, splits and backtests in shares whose currency only the price feed knows, against
+//! answers recorded from Yahoo.
 
 mod common;
 
@@ -170,6 +170,38 @@ async fn an_order_at_the_price_of_an_earlier_session_waits_and_says_so() {
         assert!(
             answer["notes"].to_string().contains("next session"),
             "{answer}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_positions_are_corrected_for_a_split_and_a_note_says_so() {
+    let dir = TempDir::new();
+    let answer = Arc::new(Mutex::new(recorded("VOD.L")));
+    let shared = Arc::clone(&answer);
+    let ctx = online(&dir, move |_| Some(trading(shared.lock().unwrap().clone()))).await;
+    let server = StockWiseMcpServer::new(ctx);
+    let order = json!({ "side": "buy", "symbol": "VOD.L", "qty": "10" });
+    call(&server, "place_paper_order", order).await.unwrap();
+    // Yahoo dates a split to the second, and this one has to come after the purchase.
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    let since = std::time::SystemTime::UNIX_EPOCH
+        .elapsed()
+        .unwrap()
+        .as_secs();
+    answer.lock().unwrap()["events"] = json!({ "splits": { since.to_string(): {
+        "date": since, "numerator": 1.0, "denominator": 5.0, "splitRatio": "1:5"
+    } } });
+    for note in [true, false] {
+        let state = call(&server, "get_paper_positions", json!({}))
+            .await
+            .unwrap();
+        let lot = &state["positions"][0]["lots"][0];
+        assert_eq!(dec_of(&lot["qty"]), dec!(2), "{state}");
+        assert_eq!(
+            state["notes"].to_string().contains("1 for 5"),
+            note,
+            "{state}"
         );
     }
 }

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use stockwise_engine::{
     FillTiming, ReplayConfig, SmaCrossStrategy, StrategyContext, TrailingStopStrategy, run_replay,
 };
-use stockwise_types::{OrderType, RiskLimits, SessionState, TimeInForce};
+use stockwise_types::{OrderType, RiskLimits, SessionState, Split, SplitRatio, TimeInForce};
 use stockwise_venues::risk::ReadLimits;
 use stockwise_venues::{History, ReconnectPolicy};
 
@@ -55,6 +55,7 @@ struct Venue {
     hours: Option<(i64, i64)>,
     /// The first quotes of this share's bars come so much later than the open.
     slow: Option<(InstrumentId, i64)>,
+    split: Option<Split>,
 }
 
 impl Venue {
@@ -67,6 +68,18 @@ impl Venue {
             _ => Ok(now),
         }
     }
+}
+
+/// `bar`, given in new shares, as a venue shows it at `now_ns`: in old ones until the split.
+fn as_of(bar: &Bar, split: Option<&Split>, now_ns: i64) -> Bar {
+    let mut bar = bar.clone();
+    if let Some(split) = split.filter(|s| now_ns < s.ex_ns && s.instrument == bar.instrument) {
+        let ratio = split.ratio.unwrap();
+        for price in [&mut bar.open, &mut bar.high, &mut bar.low, &mut bar.close] {
+            *price = px(ratio.qty(price.as_decimal()).unwrap());
+        }
+    }
+    bar
 }
 
 fn price_between(bar: &Bar) -> Price {
@@ -88,6 +101,7 @@ impl MarketFeed for Venue {
             .iter()
             .rfind(|b| b.instrument == *id && b.open_ts_ns + first_ns <= now)
             .ok_or_else(|| VenueError::NotFound(id.to_string()))?;
+        let bar = &as_of(bar, self.split.as_ref(), now);
         let half = (bar.close_ts_ns - bar.open_ts_ns + 1) / 2;
         let (last, ts_ns) = if now > bar.close_ts_ns {
             (bar.close, (bar.close_ts_ns + 1 + MINUTE_NS).min(now))
@@ -137,7 +151,7 @@ impl MarketFeed for Venue {
             .iter()
             .filter(|b| b.instrument == *id && (from_ns..=to_ns).contains(&b.open_ts_ns))
             .filter(|b| b.close_ts_ns + late(b) <= now)
-            .cloned()
+            .map(|b| as_of(b, self.split.as_ref(), now))
             .collect())
     }
 
@@ -157,8 +171,11 @@ impl MarketFeed for Venue {
                 && (from_ns..=to_ns).contains(&u.open_ts_ns)
                 && bars.iter().all(|b| b.open_ts_ns < u.open_ts_ns)
         });
+        let split = self.split.iter().cloned();
+        let splits = split.filter(|s| s.ex_ns <= now && (from_ns..=to_ns).contains(&s.ex_ns));
         Ok(History {
             bars,
+            splits: splits.collect(),
             unofficial,
             hours: self.hours,
             ..History::default()
@@ -330,6 +347,7 @@ struct Session1 {
     down: Option<(i64, i64)>,
     hours: Option<(i64, i64)>,
     slow: Option<(InstrumentId, i64)>,
+    split: Option<Split>,
     sleep: Option<(i64, i64)>,
     basket: bool,
     /// How long the history took to load.
@@ -349,6 +367,7 @@ impl Session1 {
             down: None,
             hours: None,
             slow: None,
+            split: None,
             sleep: None,
             basket: false,
             loading_ns: 0,
@@ -373,6 +392,7 @@ impl Session1 {
             down: self.down,
             hours: self.hours,
             slow: self.slow.clone(),
+            split: self.split.clone(),
         };
         let mut symbols: Vec<_> = self.bars.iter().map(|b| b.instrument.clone()).collect();
         symbols.sort();
@@ -397,7 +417,7 @@ impl Session1 {
             .bars
             .iter()
             .filter(|b| b.close_ts_ns < from_ns)
-            .cloned()
+            .map(|b| as_of(b, self.split.as_ref(), from_ns))
             .collect();
         let mut account = db.open();
         account
@@ -412,7 +432,7 @@ impl Session1 {
             });
         };
         let nanos = u64::try_from(to_ns - from_ns).unwrap();
-        run(
+        let ended = run(
             settings,
             self.risk
                 .clone()
@@ -427,6 +447,9 @@ impl Session1 {
         )
         .await
         .unwrap();
+        if ended == Ended::Split {
+            said.push(format!("ended for a split at {}", clock.now_ns()));
+        }
         said
     }
 }
@@ -1915,4 +1938,100 @@ fn a_price_in_another_unit_values_nothing_and_its_order_leaves_no_cash_behind() 
     assert!(refused.contains("now quotes it in EUR"), "{refused}");
     let cash = db.open().cash_balances().unwrap();
     assert_eq!(cash.len(), 1, "{cash:?}");
+}
+
+/// The strategy holds shares when `old` of them become `new`. Its averages would take the new price for a
+/// crash or a jump, and the holding would count at the wrong value.
+async fn trades_through_a_split(tag: &str, (new, old): (i64, i64), asleep: bool) {
+    let bars = us_days(20);
+    let want = backtest(sma(), &bars);
+    // The day after a buy, so that the holding is corrected before it is sold.
+    let bought = want.iter().find(|t| t.1 == Side::Buy).unwrap().0;
+    let day = bars.iter().position(|b| b.open_ts_ns == bought).unwrap() + 1;
+    assert!(
+        want.iter()
+            .any(|t| t.1 == Side::Sell && t.0 > bars[day].open_ts_ns)
+    );
+    let (from, ex_ns) = (after(&bars, 4), bars[day].open_ts_ns);
+    let ratio = SplitRatio::try_new(new.into(), old.into()).unwrap();
+    let mut session = Session1::daily(&bars);
+    session.split = Some(Split {
+        instrument: inst(AAPL),
+        ex_ns,
+        ratio: Some(ratio),
+    });
+    // Asleep over the open, the account is corrected with the prices missed.
+    session.sleep = asleep.then_some((ex_ns - HOUR_NS - from, 2 * HOUR_NS));
+    let db = Db::new(&format!("split-{tag}"));
+    let said = session.run(&db, sma(), from, after(&bars, 19)).await;
+    let last = said.last().unwrap();
+    let ended_ns = last.strip_prefix("ended for a split at ");
+    let ended_ns: i64 = ended_ns
+        .unwrap_or_else(|| panic!("{said:#?}"))
+        .parse()
+        .unwrap();
+    assert!(ended_ns - ex_ns < 2 * HOUR_NS, "{said:#?}");
+    assert!(asleep || ended_ns - ex_ns < 2 * MINUTE_NS, "{said:#?}");
+    let told = |said: &[String]| {
+        said.iter()
+            .filter(|s| s.contains(&ratio.to_string()))
+            .count()
+    };
+    assert_eq!(told(&said), 1, "{said:#?}");
+    let held = db.open().positions().unwrap()[0].net_qty();
+    assert_eq!(Some(held), ratio.qty(dec!(3)));
+
+    // The command starts the strategy again on the new prices.
+    session.sleep = None;
+    let said = session.run(&db, sma(), ended_ns, after(&bars, 19)).await;
+    let when = |trades: &[Trade]| -> Vec<_> { trades.iter().map(|t| (t.0, t.1)).collect() };
+    let ran = trades(&db.fills(), &bars);
+    assert_eq!(when(&ran), when(&want), "{said:#?}");
+    assert_eq!(told(&said), 0, "{said:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_strategy_trades_through_a_split_as_in_the_backtest() {
+    trades_through_a_split("five", (5, 1), false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_strategy_trades_through_a_reverse_split_as_in_the_backtest() {
+    trades_through_a_split("half", (1, 2), false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_strategy_trades_through_a_split_that_came_while_the_computer_slept() {
+    trades_through_a_split("asleep", (5, 1), true).await;
+}
+
+/// An order that waits over the weekend of a split is for the same money afterwards.
+#[tokio::test(start_paused = true)]
+async fn an_order_decided_before_a_split_fills_in_new_shares() {
+    let bars = us_days(30);
+    let want = backtest(sma(), &bars);
+    let bought = want.iter().find(|t| t.1 == Side::Buy).unwrap().0;
+    let mut session = Session1::daily(&bars);
+    session.split = Some(Split {
+        instrument: inst(AAPL),
+        ex_ns: bought,
+        ratio: SplitRatio::try_new(dec!(5), dec!(1)),
+    });
+    let db = Db::new("split-waiting");
+    let day = bars.iter().position(|b| b.open_ts_ns == bought).unwrap();
+    let said = session
+        .run(&db, sma(), after(&bars, 4), after(&bars, day))
+        .await;
+    assert!(
+        said.iter().any(|s| s.contains("now to buy 15")),
+        "{said:#?}"
+    );
+    session
+        .run(&db, sma(), bought + 5 * MINUTE_NS, after(&bars, day))
+        .await;
+    let fills = db.fills();
+    assert_eq!(fills.len(), 1, "{fills:?}");
+    assert_eq!(fills[0].fill_qty.as_decimal(), dec!(15));
+    let first = CostModel::for_instrument(&inst(AAPL)).try_fill_price(Side::Buy, bars[day].open);
+    assert_eq!(Some(fills[0].fill_price), first);
 }

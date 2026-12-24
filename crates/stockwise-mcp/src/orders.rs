@@ -83,7 +83,7 @@ async fn quote_holding(
     fetched.map_err(|e| format!("{e:#}"))
 }
 
-/// Show the waiting orders of `paper` the prices since they were placed.
+/// Correct `paper` for splits, and show its waiting orders the prices since they were placed.
 async fn settle(
     ctx: &McpContext,
     paper: &mut PaperBackplane,
@@ -92,13 +92,13 @@ async fn settle(
     let open = paper
         .open_orders()
         .map_err(|e| format!("failed to read waiting orders: {e}"))?;
-    if open.is_empty() {
-        return Ok(Vec::new());
-    }
     let Some(router) = &ctx.router else {
-        notes.push(
-            "waiting orders were not checked: live quotes are not enabled (offline mode)".into(),
-        );
+        if !open.is_empty() {
+            notes.push(
+                "waiting orders were not checked: live quotes are not enabled (offline mode)"
+                    .into(),
+            );
+        }
         return Ok(Vec::new());
     };
     let limits = |found: &mut Vec<String>| match ctx.limits() {

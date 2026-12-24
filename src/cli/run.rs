@@ -18,7 +18,7 @@ use std::time::Duration;
 use stockwise_bus::{Clock, SimulatedClock, TzRule, WallClock};
 use stockwise_engine::{
     Broker, CostModel, DEFAULT_ORDER_QTY, EngineError, LiveBackplane, LiveConfirmation, NewPrice,
-    PaperBackplane, PortfolioLedger, Strategy, StrategyKind, fill::is_one_shot,
+    PaperBackplane, PortfolioLedger, SplitCheck, Strategy, StrategyKind, fill::is_one_shot,
     resolve_strategy_spec, step,
 };
 use stockwise_mcp::runs::RunFile;
@@ -31,7 +31,7 @@ use stockwise_venues::risk::{ForWaiting, LiveRisk};
 use stockwise_venues::{
     History, KeylessRouter, LiveConfig, LiveFeed, MarketFeed, OsKeyring, VenueError,
     ensure_bookable, ensure_supported, history::days_between, history::unofficial_text,
-    open_execution_venue, waiting, with_currency,
+    open_execution_venue, splits, waiting, with_currency,
 };
 use tokio::sync::mpsc::Receiver;
 
@@ -52,6 +52,13 @@ const MAX_SLEEP_NS: i64 = 30 * SECOND_NS;
 /// How long the first prices of a session wait for that of another share, whose buy was placed first or
 /// next to theirs and is paid from the same cash.
 const TOGETHER_NS: i64 = MINUTE_NS;
+
+/// No session has a break this long, so after it a price can be the first of a new session, and that
+/// the first of new shares after a split.
+const NEW_SESSION_NS: i64 = 4 * HOUR_NS;
+
+/// Pause before splits are asked for again, when there was no answer or the last price is too old.
+const SPLIT_RETRY_NS: i64 = 10 * SECOND_NS;
 
 /// A pause of the loop longer than this means the computer slept.
 const SLEPT_NS: i64 = 5 * MINUTE_NS;
@@ -115,9 +122,11 @@ pub(super) async fn paper(
     spec.check_limits(&cfg.risk)
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
     let basket = spec.kind == StrategyKind::Rebalance;
-    let strategy = spec
-        .build()
-        .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
+    let build = || {
+        let built = spec.clone().build();
+        built.with_context(|| format!("failed to load strategy `{strategy_spec}`"))
+    };
+    let mut strategy = build()?;
     for id in &ids {
         ensure_bookable(id, Side::Buy, one, &[])?;
     }
@@ -129,33 +138,10 @@ pub(super) async fn paper(
         bail_invalid!("all symbols of a basket must trade in the same currency");
     }
     let clock = WallClock::new();
-    let started_ns = clock.now_ns();
-    let vault = Vault::open(&Vault::default_dir())?;
-    let mut history = Vec::new();
+    let mut started_ns = clock.now_ns();
+    let mut history = load_bars(&*feed, &ids, kind, &clock).await?;
+    let mut account = paper::open_account(cfg.currency)?;
     for id in &ids {
-        let (mut bars, unofficial) =
-            history::load_from(None, &*feed, &vault, id, kind, None, None, 0).await?;
-        ensure_same_currency(id, &bars)?;
-        if let Some(bar) = drop_unsettled(&mut bars, unofficial, clock.now_ns()) {
-            eprintln!("note: {}", unofficial_text(&bar));
-        }
-        history.extend(bars);
-    }
-    drop(vault);
-
-    let settings = Settings {
-        symbols: ids,
-        kind,
-        fallback: cfg.currency,
-        live: LiveConfig {
-            poll_interval: Duration::from_millis(cfg.refresh_ms.max(500)),
-            ..LiveConfig::default()
-        },
-        started_ns,
-        basket,
-    };
-    let account = paper::open_account(cfg.currency)?;
-    for id in &settings.symbols {
         if let Some(why) = account.currency_conflict(id)? {
             bail_rejected!("{why}");
         }
@@ -175,7 +161,7 @@ pub(super) async fn paper(
             }
         }
     };
-    let names = settings.symbols.iter().map(ToString::to_string).collect();
+    let names = ids.iter().map(ToString::to_string).collect();
     let runs = stockwise_mcp::runs::dir_beside(&paper::db_path());
     let status = RunFile::start(&runs, strategy.name(), names, resolution);
     let status = status.inspect_err(|e| {
@@ -192,18 +178,63 @@ pub(super) async fn paper(
             std::future::pending::<()>().await;
         }
     };
-    run(
-        settings,
-        super::risk::live(cfg, config),
-        strategy,
-        account,
-        history,
-        feed,
-        &clock,
-        stop,
-        &mut report,
-    )
-    .await
+    let mut stop = pin!(stop);
+    loop {
+        let settings = Settings {
+            symbols: ids.clone(),
+            kind,
+            fallback: cfg.currency,
+            live: LiveConfig {
+                poll_interval: Duration::from_millis(cfg.refresh_ms.max(500)),
+                ..LiveConfig::default()
+            },
+            started_ns,
+            basket,
+        };
+        let ended = run(
+            settings,
+            super::risk::live(cfg, config),
+            strategy,
+            account,
+            history,
+            Arc::clone(&feed) as Arc<dyn MarketFeed>,
+            &clock,
+            &mut stop,
+            &mut report,
+        )
+        .await?;
+        if ended == Ended::Stopped {
+            return Ok(());
+        }
+        // After a split every earlier price is another one, and so are the strategy's averages.
+        started_ns = clock.now_ns();
+        history = tokio::select! {
+            () = &mut stop => return Ok(()),
+            bars = load_bars(&*feed, &ids, kind, &clock) => bars?,
+        };
+        (strategy, account) = (build()?, paper::open_account(cfg.currency)?);
+    }
+}
+
+/// The finished bars of every symbol.
+async fn load_bars(
+    feed: &dyn MarketFeed,
+    ids: &[InstrumentId],
+    kind: SegmentKind,
+    clock: &dyn Clock,
+) -> Result<Vec<Bar>> {
+    let vault = Vault::open(&Vault::default_dir())?;
+    let mut history = Vec::new();
+    for id in ids {
+        let (mut bars, unofficial) =
+            history::load_from(None, feed, &vault, id, kind, None, None, 0).await?;
+        ensure_same_currency(id, &bars)?;
+        if let Some(bar) = drop_unsettled(&mut bars, unofficial, clock.now_ns()) {
+            eprintln!("note: {}", unofficial_text(&bar));
+        }
+        history.extend(bars);
+    }
+    Ok(history)
 }
 
 /// Refuse saved prices in another currency than the feed quotes `id` in now: the strategy would see a
@@ -220,6 +251,14 @@ fn ensure_same_currency(id: &InstrumentId, bars: &[Bar]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Why the loop ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    Stopped,
+    /// A share of the strategy was split, so it has to start again on the new prices.
+    Split,
 }
 
 /// What the loop tells its user.
@@ -564,6 +603,7 @@ impl RunBroker {
     fn held_up(
         &self,
         arrived: &BTreeMap<InstrumentId, Vec<Tick>>,
+        unchecked: &BTreeSet<InstrumentId>,
         now_ns: i64,
     ) -> Result<BTreeSet<InstrumentId>, EngineError> {
         // Of each currency, the instruments with a price and whether another lacks one.
@@ -575,7 +615,8 @@ impl RunBroker {
                 continue;
             }
             let (priced, lacking) = buys.entry(id.infer_currency(self.fallback)).or_default();
-            let mut ticks = arrived.get(&id).into_iter().flatten();
+            let ticks = arrived.get(&id).filter(|_| !unchecked.contains(&id));
+            let mut ticks = ticks.into_iter().flatten();
             let regular = |t: &Tick| t.session == SessionState::Regular;
             if ticks.any(|t| t.ts_ns >= order.placed_ns && regular(t)) {
                 priced.insert(id);
@@ -871,6 +912,9 @@ struct Track {
     told_late: bool,
 }
 
+/// Number of a track, when its bars were asked for, and the answer.
+type Fetched = (usize, i64, Result<Vec<Bar>, VenueError>);
+
 /// Quotes of the markets that are open.
 struct Quotes {
     ids: BTreeSet<InstrumentId>,
@@ -896,6 +940,13 @@ struct Runner<'a> {
     /// Until when some of them wait for the first price of another share.
     together_until_ns: Option<i64>,
     without_quotes: BTreeSet<InstrumentId>,
+    /// When the newest price of each share was made that splits were asked for with, or that came soon
+    /// after such a one.
+    split_priced_ns: BTreeMap<InstrumentId, i64>,
+    /// When to ask again for a share that had no answer, and whether that is the last time.
+    split_retry: BTreeMap<InstrumentId, (i64, bool)>,
+    /// A share of the strategy was split.
+    split: bool,
     /// Strategy warnings already shown.
     warned: BTreeSet<String>,
     report: &'a mut dyn FnMut(Report<'_>),
@@ -914,7 +965,7 @@ async fn run(
     clock: &dyn Clock,
     stop: impl Future<Output = ()>,
     report: &mut dyn FnMut(Report<'_>),
-) -> Result<()> {
+) -> Result<Ended> {
     let tracks = settings
         .symbols
         .iter()
@@ -945,28 +996,35 @@ async fn run(
         unsaved: BTreeMap::new(),
         together_until_ns: None,
         without_quotes: BTreeSet::new(),
+        split_priced_ns: BTreeMap::new(),
+        split_retry: BTreeMap::new(),
+        split: false,
         warned: BTreeSet::new(),
         report,
     };
     let mut stop = pin!(stop);
     tokio::select! {
-        () = &mut stop => return Ok(()),
+        () = &mut stop => return Ok(Ended::Stopped),
         started = runner.start(history) => started?,
     }
     runner.awake_ns = runner.clock.now_ns();
     loop {
         // Bars are only read here, so stopping in the middle loses nothing.
         let fetched = tokio::select! {
-            () = &mut stop => return Ok(()),
+            () = &mut stop => return Ok(Ended::Stopped),
             fetched = runner.fetch_due() => fetched,
         };
         runner.after_sleep().await?;
+        runner.look_for_splits(&fetched).await?;
+        if runner.split {
+            return Ok(Ended::Split);
+        }
         runner.drain_quotes();
         runner.on_bars(fetched);
         runner.follow_quotes()?;
         let wait = Duration::from_nanos(runner.wait_ns().unsigned_abs());
         let quote = tokio::select! {
-            () = &mut stop => return Ok(()),
+            () = &mut stop => return Ok(Ended::Stopped),
             event = next_quote(&mut runner.quotes) => Some(event),
             () = tokio::time::sleep(wait) => None,
         };
@@ -1178,9 +1236,8 @@ impl Runner<'_> {
                 let cash = Money::new(paper::DEFAULT_PAPER_CASH, currency);
                 broker.ledger.set_cash(cash);
             }
-            let mut fills = self.broker.paper.recent_fills(usize::MAX >> 1)?;
-            fills.reverse();
-            for fill in fills {
+            // In the shares that trade now, as the bars are.
+            for fill in self.broker.paper.ledger().fills.iter().cloned() {
                 if self.settings.symbols.contains(&fill.instrument) {
                     let queue = broker.fills.entry(fill.instrument.clone()).or_default();
                     queue.push_back(fill);
@@ -1342,7 +1399,7 @@ impl Runner<'_> {
 
     /// Ask for the bars that should have finished. Venues can be some seconds late with one, and
     /// on a holiday there is none, so the pauses between attempts grow.
-    async fn fetch_due(&mut self) -> Vec<(usize, i64, Result<Vec<Bar>, VenueError>)> {
+    async fn fetch_due(&mut self) -> Vec<Fetched> {
         self.refresh_sessions().await;
         let kind = self.settings.kind;
         let minutes = kind == SegmentKind::Bars1m;
@@ -1402,7 +1459,7 @@ impl Runner<'_> {
         out
     }
 
-    fn on_bars(&mut self, fetched: Vec<(usize, i64, Result<Vec<Bar>, VenueError>)>) {
+    fn on_bars(&mut self, fetched: Vec<Fetched>) {
         let first_pause = if self.settings.kind == SegmentKind::Bars1m {
             5 * SECOND_NS
         } else {
@@ -1552,13 +1609,21 @@ impl Runner<'_> {
 
     fn show_arrived(&mut self) -> Result<(), EngineError> {
         let now_ns = self.clock.now_ns();
-        let mut held_up = self.broker.held_up(&self.unsaved, now_ns)?;
+        // A price that may be of new shares counts as none until splits were asked for.
+        let unchecked = |(id, ticks): &(&InstrumentId, &Vec<Tick>)| {
+            let newest = ticks.iter().map(|t| t.ts_ns).max();
+            newest.is_some_and(|ts_ns| self.may_be_split(id, ts_ns))
+        };
+        let unchecked = self.unsaved.iter().filter(unchecked);
+        let unchecked: BTreeSet<_> = unchecked.map(|(id, _)| id.clone()).collect();
+        let mut held_up = self.broker.held_up(&self.unsaved, &unchecked, now_ns)?;
         if held_up.is_empty() {
             self.together_until_ns = None;
         } else if now_ns >= *self.together_until_ns.get_or_insert(now_ns + TOGETHER_NS) {
             self.together_until_ns = None;
             held_up.clear();
         }
+        held_up.extend(unchecked);
         let minutes = self.settings.kind == SegmentKind::Bars1m;
         // The first of each together, then the second of each, and so on.
         loop {
@@ -1572,6 +1637,7 @@ impl Runner<'_> {
                 if let Some(ticks) = self.unsaved.get_mut(&tick.instrument) {
                     ticks.remove(0);
                 }
+                self.price_checked(&tick.instrument, tick.ts_ns);
                 self.broker.quotes.insert(tick.instrument.clone(), tick);
             }
             self.unsaved.retain(|_, ticks| !ticks.is_empty());
@@ -1583,6 +1649,78 @@ impl Runner<'_> {
         while let Some(event) = self.quotes.as_mut().and_then(|q| q.events.try_recv().ok()) {
             self.on_quote(event);
         }
+    }
+
+    /// Whether a price made at `ts_ns` can be the first of new shares.
+    fn may_be_split(&self, id: &InstrumentId, ts_ns: i64) -> bool {
+        let checked = self.split_priced_ns.get(id);
+        !id.is_crypto_pair() && checked.is_none_or(|before| ts_ns - before > NEW_SESSION_NS)
+    }
+
+    fn price_checked(&mut self, id: &InstrumentId, ts_ns: i64) {
+        let newest = self.split_priced_ns.entry(id.clone()).or_insert(ts_ns);
+        *newest = ts_ns.max(*newest);
+    }
+
+    /// Ask for splits of the shares with the first price of a session, before anything uses that price.
+    async fn look_for_splits(&mut self, fetched: &[Fetched]) -> Result<()> {
+        let mut priced: BTreeMap<InstrumentId, i64> = BTreeMap::new();
+        let ticks = self.unsaved.values().flatten();
+        let ticks = ticks.map(|t| (&t.instrument, t.ts_ns));
+        let bars = fetched.iter().filter_map(|(_, _, bars)| bars.as_ref().ok());
+        let bars = bars.flatten().map(|b| (&b.instrument, b.open_ts_ns));
+        for (id, ts_ns) in ticks.chain(bars) {
+            let newest = priced.entry(id.clone()).or_insert(ts_ns);
+            *newest = ts_ns.max(*newest);
+        }
+        priced.retain(|id, ts_ns| self.may_be_split(id, *ts_ns));
+        let now_ns = self.clock.now_ns();
+        for (id, ts_ns) in priced {
+            let retry = self.split_retry.get(&id).copied();
+            if retry.is_some_and(|(at_ns, _)| now_ns < at_ns) {
+                continue;
+            }
+            let traded = self.settings.symbols.contains(&id);
+            let started_ns = self.settings.started_ns;
+            let mut check = self.broker.paper.split_check_of(&id)?;
+            if traded {
+                // The strategy has to hear of a split that is booked already, too.
+                let check = check.get_or_insert_with(|| SplitCheck {
+                    instrument: id.clone(),
+                    since_ns: started_ns,
+                    seen: None,
+                });
+                check.since_ns = check.since_ns.min(started_ns);
+            }
+            if let Some(check) = check {
+                let mut notes = Vec::new();
+                let newest = |_: &InstrumentId| Some(ts_ns);
+                let mut found =
+                    splits::find(&*self.feed, &[check], newest, now_ns, &mut notes).await;
+                let failure = found.failure.take();
+                if failure.is_some() && !retry.is_some_and(|(_, last)| last) {
+                    let next = (now_ns + SPLIT_RETRY_NS, true);
+                    self.split_retry.insert(id, next);
+                    continue;
+                }
+                notes.extend(failure);
+                self.split |= traded && found.splits.iter().any(|s| s.ex_ns > started_ns);
+                if !found.splits.is_empty() {
+                    // That of an old share.
+                    self.broker.prices.remove(&id);
+                }
+                notes.extend(found.book(&mut self.broker.paper, now_ns)?);
+                for note in notes {
+                    self.note(format!("warning: {note}"));
+                }
+            }
+            self.split_retry.remove(&id);
+            self.price_checked(&id, ts_ns);
+        }
+        if self.split {
+            self.note("the strategy starts again on the prices of the new shares".into());
+        }
+        Ok(())
     }
 
     /// Follow every instrument that is held, ordered or traded while its market is open.
