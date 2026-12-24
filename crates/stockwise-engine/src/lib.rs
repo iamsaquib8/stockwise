@@ -42,7 +42,7 @@ pub use rebalance::{Every, RebalanceStrategy, Weights};
 pub use replay::{ReplayConfig, ReplayResult, run_replay};
 pub use risk_gate::RiskGate;
 pub use rules::{RuleCondition, RulesStrategy};
-pub use session::{Broker, step};
+pub use session::{Broker, step, warm_up};
 pub use sim::{FillTiming, OpenOrder, OrderTerms, SimBroker};
 pub use sizing::{DEFAULT_ORDER_QTY, SizeRule, SizedStrategy};
 pub use stats::{deflated_sharpe, expected_max_sharpe, norm_cdf, norm_ppf, probabilistic_sharpe};
@@ -55,8 +55,9 @@ pub use toml_strategy::{
 };
 pub use validation::{
     CpcvReport, CpcvTrial, MAX_CPCV_SPLITS, MonteCarloSummary, PboResult, SplitRange,
-    WalkForwardFold, WalkForwardReport, cpcv_pbo, cpcv_pbo_purged, monte_carlo_bootstrap, run_cpcv,
-    run_walk_forward, walk_forward_splits,
+    WalkForwardFold, WalkForwardReport, cold_symbols, cpcv_pbo, cpcv_pbo_purged, lead_bars,
+    monte_carlo_bootstrap, period_count, run_cpcv, run_walk_forward, split_warmup,
+    walk_forward_splits,
 };
 
 /// Crate identifier used during workspace initialization checks.

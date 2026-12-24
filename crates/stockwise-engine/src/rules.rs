@@ -1351,7 +1351,7 @@ mod tests {
         )
         .with_size("25%")
         .unwrap();
-        let report = run_cpcv(&spec, &waves(400), &cfg()).unwrap();
+        let report = run_cpcv(&spec, &[], &waves(400), &cfg()).unwrap();
         assert_eq!(report.trials.len(), spec.parameter_neighbourhood().len());
         assert_eq!(report.trials.len(), 11);
         assert_eq!(

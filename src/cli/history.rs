@@ -7,13 +7,14 @@ use anyhow::Result;
 #[cfg(test)]
 use rust_decimal_macros::dec;
 use std::io::IsTerminal;
+use std::sync::Mutex;
 use stockwise_types::{Bar, InstrumentId};
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::{self, Note, Reporter, start_of};
 use stockwise_venues::{KeylessRouter, MarketFeed, VenueError};
 
 pub use history::Synced;
-pub(crate) use history::{DAY_NS, day_of, missing, now_ns};
+pub(crate) use history::{DAY_NS, day_of, missing, now_ns, warmup_lead_ns};
 
 /// Which bars a command asked for, as typed.
 #[derive(Debug, Clone)]
@@ -52,7 +53,27 @@ pub(crate) fn clear_progress() {
     }
 }
 
+/// Words the notes on stderr.
 struct Terminal;
+
+/// [`Terminal`] that keeps a last bar without an official close for the caller to report.
+#[derive(Default)]
+struct ForReport(Mutex<Option<Bar>>);
+
+impl Reporter for ForReport {
+    fn note(&self, note: Note<'_>) {
+        match note {
+            Note::Unofficial { bar } => {
+                *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(bar.clone());
+            }
+            other => Terminal.note(other),
+        }
+    }
+
+    fn hint(&self, id: &InstrumentId, error: &VenueError) -> String {
+        Terminal.hint(id, error)
+    }
+}
 
 impl Reporter for Terminal {
     fn note(&self, note: Note<'_>) {
@@ -81,6 +102,10 @@ impl Reporter for Terminal {
                 "warning: could not refresh {id}, using saved bars up to {}: {error:#}",
                 day_of(last_ns)
             ),
+            Note::NoLead { id, from_ns, error } => {
+                eprintln!("warning: {}", history::no_lead_text(id, from_ns, error));
+            }
+            Note::Unofficial { bar } => eprintln!("note: {}", history::unofficial_text(bar)),
         }
     }
 
@@ -103,7 +128,10 @@ pub async fn sync(
     synced
 }
 
-/// Bars for a backtest from the exchange files or feed that was asked for.
+/// Bars for a backtest from the exchange files or feed that was asked for, starting up to `lead_ns`
+/// before `from`, and the last of them when its official close is not published yet. From exchange
+/// files, the earlier ones are only the saved ones.
+#[allow(clippy::too_many_arguments)]
 pub async fn load_from(
     source: Option<bhavcopy::Source>,
     feed: &dyn MarketFeed,
@@ -112,15 +140,25 @@ pub async fn load_from(
     kind: SegmentKind,
     from: Option<i64>,
     to: Option<i64>,
-) -> Result<Vec<Bar>> {
+    lead_ns: i64,
+) -> Result<(Vec<Bar>, Option<Bar>)> {
     bhavcopy::refuse_raw(id)?;
-    match source {
-        Some(source) => bhavcopy::load_bars(source, vault, id, kind, from, to).await,
-        None => load_bars(feed, vault, id, kind, from, to).await,
-    }
+    let report = ForReport::default();
+    let bars = match source {
+        Some(source) => bhavcopy::load_bars(source, vault, id, kind, from, to, lead_ns).await?,
+        None => {
+            let range = (from, to);
+            history::load_with_lead(feed, vault, id, kind, range, lead_ns, &report).await?
+        }
+    };
+    Ok((
+        bars,
+        report.0.into_inner().unwrap_or_else(|e| e.into_inner()),
+    ))
 }
 
 /// Bars for a backtest: the saved ones, topped up first.
+#[cfg(test)]
 pub async fn load_bars(
     feed: &dyn MarketFeed,
     vault: &Vault,

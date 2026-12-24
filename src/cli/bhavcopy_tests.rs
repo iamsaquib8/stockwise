@@ -201,7 +201,7 @@ async fn sync_acme(client: &BhavcopyClient, vault: &Vault, from: &str, to: &str)
 
 async fn load(vault: &Vault, from: &str, to: &str) -> Vec<Bar> {
     let (from, to) = date_range(Some(from), Some(to)).unwrap();
-    load_bars(Source::Nse, vault, &acme(), KIND, from, to)
+    load_bars(Source::Nse, vault, &acme(), KIND, from, to, 0)
         .await
         .unwrap()
 }
@@ -366,6 +366,52 @@ async fn an_interrupted_run_carries_on_and_never_turns_an_error_into_a_holiday()
     );
     assert_eq!(load(&vault.1, "2024-07-01", "2024-07-31").await.len(), 23);
     assert!(closed(HOLIDAY));
+}
+
+#[tokio::test]
+async fn the_bars_that_get_a_strategy_ready_are_only_the_saved_ones() {
+    let (client, _exchange) = serve(Exchange::default()).await;
+    let vault = TempVault::new("lead");
+    sync_acme(&client, &vault.1, "2024-07-01", "2024-07-31")
+        .await
+        .unwrap();
+    let with_lead = async |from: &str| {
+        let (from, to) = date_range(Some(from), Some("2024-07-31")).unwrap();
+        let lead = 400 * DAY_NS;
+        load_bars(Source::Nse, &vault.1, &acme(), KIND, from, to, lead).await
+    };
+    // Over a year of files is missing before the first saved day, and that is no reason to stop.
+    assert_eq!(with_lead("2024-07-01").await.unwrap().len(), 23);
+    // The saved bars before the test come along, adjusted for the bonus after them.
+    let bars = with_lead("2024-07-22").await.unwrap();
+    assert_eq!(bars.len(), 23);
+    assert_eq!(
+        bars[0].close.as_decimal(),
+        close(day("2024-07-01")) / dec!(2)
+    );
+}
+
+#[test]
+fn bars_before_a_hole_do_not_get_a_strategy_ready() {
+    let at = |days: &[i64]| -> Vec<Bar> {
+        let price = Price::try_new(dec!(100)).unwrap();
+        let bar = |d: &i64| Bar {
+            instrument: acme(),
+            open_ts_ns: d * DAY_NS,
+            close_ts_ns: d * DAY_NS + 1,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            volume: dec!(1),
+        };
+        days.iter().map(bar).collect()
+    };
+    let from = 100 * DAY_NS;
+    assert_eq!(without_hole(&at(&[60, 95, 99, 100, 101]), from, KIND), 1);
+    assert_eq!(without_hole(&at(&[60, 70, 100]), from, KIND), 2);
+    assert_eq!(without_hole(&at(&[91, 95, 100]), from, KIND), 0);
+    assert_eq!(without_hole(&at(&[100, 130]), from, KIND), 0);
 }
 
 #[tokio::test]

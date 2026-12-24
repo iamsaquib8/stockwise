@@ -3,6 +3,7 @@
 use crate::costs::CostModel;
 use crate::dividends::{self, DividendPayment, DividendSet, closed_results};
 use crate::error::EngineError;
+use crate::fill::first_price_ts_ns;
 use crate::ledger::PortfolioLedger;
 use crate::session::step;
 use crate::sim::{FillTiming, OpenOrder, OrderTerms, SimBroker};
@@ -69,7 +70,7 @@ pub struct ReplayResult {
     pub total_fees: Decimal,
     /// Ordered list of executed fills.
     pub fills: Vec<Fill>,
-    /// Mark-to-market equity curve sampled after each market event `(ts_ns, equity)`.
+    /// Account value at each time, once every symbol's price of that time is in `(ts_ns, equity)`.
     pub equity_curve: Vec<(i64, Decimal)>,
     /// Orders still waiting for a price when the data ended.
     #[serde(default)]
@@ -121,6 +122,21 @@ fn trade_stats(
         }
     }
     Ok(stats)
+}
+
+/// Whether `event` belongs to the period that ends at `end_ns`: it ends then too, or began before. The
+/// daily bars of two symbols can end at different times, when one was saved on a day that closed early.
+pub(crate) fn same_period(event: &MarketEvent, end_ns: i64) -> bool {
+    event.ts_ns() == end_ns || first_price_ts_ns(event) < end_ns
+}
+
+/// Add the account's value after `event`, in place of an earlier one of the same period. The bars of
+/// one day arrive one symbol after the other, and only after the last one is every price of that day in.
+pub(crate) fn push_value(curve: &mut Vec<(i64, Decimal)>, event: &MarketEvent, value: Decimal) {
+    match curve.last_mut() {
+        Some(last) if same_period(event, last.0) => *last = (last.0.max(event.ts_ns()), value),
+        _ => curve.push((event.ts_ns(), value)),
+    }
 }
 
 /// The bars of `events` by the time their open counts. A bar does not open before the event of its
@@ -197,7 +213,7 @@ pub fn run_replay(
         }
         step(strategy, &mut broker, &event, &clock, &mut seq)?;
         let equity = broker.ledger.equity(currency, &broker.last_prices)?;
-        equity_curve.push((env.ts_ns, equity));
+        push_value(&mut equity_curve, &event, equity);
     }
 
     let open_orders = broker.open_orders();
@@ -266,13 +282,11 @@ pub fn run_replay(
     })
 }
 
-/// One return per timestamp, starting from `initial_cash`. The equity curve has a point per event,
-/// so a multi-symbol replay repeats timestamps; only the last equity at each one counts.
-fn period_returns(initial_cash: Decimal, equity_curve: &[(i64, Decimal)]) -> Vec<f64> {
+/// One return per point of the equity curve, starting from `initial_cash`.
+pub(crate) fn period_returns(initial_cash: Decimal, equity_curve: &[(i64, Decimal)]) -> Vec<f64> {
     let mut prev = initial_cash;
     equity_curve
-        .chunk_by(|a, b| a.0 == b.0)
-        .filter_map(<[_]>::last)
+        .iter()
         .map(|&(_, equity)| {
             let r = (prev > Decimal::ZERO)
                 .then(|| equity.checked_sub(prev)?.checked_div(prev)?.to_f64())
