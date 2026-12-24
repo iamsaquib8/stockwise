@@ -572,6 +572,43 @@ async fn a_target_that_is_behind_gets_every_urgent_message_and_the_newest_others
     assert!(!got[3].contains("left out"), "{}", got[3]);
 }
 
+#[tokio::test]
+async fn a_risk_message_is_tried_until_the_target_takes_it_and_a_fill_is_not() {
+    // Too long a wait for the second try inside one delivery.
+    let busy = || reply("503 Busy", "retry-after: 60\r\n");
+    let (url, mut seen) = servers(vec![busy(), busy(), reply("200 OK", "")]).await;
+    let resolve: notify::Resolve = Arc::new(move |target| deliver::address(target, &url));
+    let (urgent, first) = tokio::sync::mpsc::unbounded_channel();
+    let (routine, then) = tokio::sync::broadcast::channel(notify::KEPT);
+    let filled = Notice::new(Kind::OrderFilled, "AAPL", "filled");
+    routine.send((filled, "1".into())).unwrap();
+    let worker = tokio::spawn(notify::worker(Target::Slack, resolve, first, then));
+    assert!(seen.recv().await.unwrap().contains("filled"));
+    let loss = Notice::new(Kind::DailyLoss, "paper", "daily loss limit reached");
+    urgent.send((loss, "2".into())).unwrap();
+    for _ in 0..2 {
+        assert!(seen.recv().await.unwrap().contains("daily loss"));
+    }
+    drop((urgent, routine));
+    worker.await.unwrap();
+    assert!(seen.try_recv().is_err(), "sent again after it arrived");
+}
+
+#[tokio::test]
+async fn a_command_that_ends_does_not_wait_for_a_target_that_is_down() {
+    let (url, mut seen) = server(reply("503 Busy", "retry-after: 60\r\n")).await;
+    let resolve: notify::Resolve = Arc::new(move |target| deliver::address(target, &url));
+    let (urgent, first) = tokio::sync::mpsc::unbounded_channel();
+    let (routine, then) = tokio::sync::broadcast::channel(notify::KEPT);
+    let kill = Notice::new(Kind::KillSwitch, "settings", "kill switch on");
+    urgent.send((kill, "1".into())).unwrap();
+    let worker = tokio::spawn(notify::worker(Target::Slack, resolve, first, then));
+    seen.recv().await.unwrap();
+    drop((urgent, routine));
+    let ended = tokio::time::timeout(Duration::from_secs(5), worker).await;
+    ended.expect("the worker went on trying").unwrap();
+}
+
 #[test]
 fn a_late_message_says_when_it_happened() {
     let mut notice = Notice::new(Kind::OrderFilled, "AAPL", "filled");
@@ -779,11 +816,13 @@ async fn webhook_posts_json_and_refuses_redirects() {
     let location = format!("location: {target}\r\n");
     let (url, _seen) = server(reply("302 Found", &location)).await;
     let err = deliver::post(&url, &body, true).await.unwrap_err();
-    assert_eq!(err, "the server answered 302");
+    assert_eq!(err.why, "the server answered 302");
+    assert!(!err.passing);
     assert!(target_seen.try_recv().is_err());
 
     let err = deliver::post("http://127.0.0.1:1/sekrit", &body, false)
         .await
         .unwrap_err();
-    assert!(!err.contains("sekrit"), "{err}");
+    assert!(!err.why.contains("sekrit"), "{}", err.why);
+    assert!(err.passing);
 }

@@ -18,6 +18,10 @@ const DAY: Duration = Duration::from_secs(86_400);
 const BURST: usize = 30;
 /// How long a command that ends waits for deliveries already started.
 const FINISH: Duration = Duration::from_secs(6);
+/// The first wait before an [`urgent`] message is tried again; each further one is twice as long.
+const RETRY: Duration = Duration::from_secs(2);
+/// The longest such wait.
+const LONGEST_RETRY: Duration = Duration::from_secs(60);
 
 /// A message and where it goes.
 type Message = (Notice, Vec<Target>);
@@ -343,6 +347,14 @@ impl Targets {
     }
 }
 
+/// Wait before trying again. Returns early when the command ends, for one last try.
+async fn pause(wait: Duration, urgent: &mpsc::UnboundedReceiver<Delivery>) {
+    let until = Instant::now() + wait;
+    while Instant::now() < until && !urgent.is_closed() {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 pub(super) async fn worker(
     target: Target,
     resolve: Resolve,
@@ -382,13 +394,34 @@ pub(super) async fn worker(
                 target.name()
             ));
         }
-        match deliver::deliver(&address, &message, &id).await {
-            Ok(()) => left_out = 0,
-            Err(why) if !std::mem::replace(&mut warned, true) => notice::warn(format!(
-                "warning: alert {} delivery failed: {why} (said once)",
-                target.name()
-            )),
-            Err(_) => {}
+        let must_arrive = self::urgent(message.kind);
+        let mut wait = RETRY;
+        loop {
+            let ending = urgent.is_closed();
+            let Err(failure) = deliver::deliver(&address, &message, &id).await else {
+                left_out = 0;
+                break;
+            };
+            let why = failure.why;
+            let again = must_arrive && failure.passing && !ending;
+            if must_arrive && !again {
+                notice::warn(format!(
+                    "warning: alert not delivered to {}: {why}: {}",
+                    target.name(),
+                    message.message
+                ));
+                warned = true;
+            } else if !std::mem::replace(&mut warned, true) {
+                notice::warn(format!(
+                    "warning: alert {} delivery failed: {why} (said once)",
+                    target.name()
+                ));
+            }
+            if !again {
+                break;
+            }
+            pause(wait, &urgent).await;
+            wait = (wait * 2).min(LONGEST_RETRY);
         }
     }
 }

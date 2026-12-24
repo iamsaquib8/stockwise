@@ -160,6 +160,9 @@ counts like `./stockwise.toml`, unless it is that `config.toml`.
   blocked orders and lost or returned feeds are all kept while the command runs.
 - A target that could not be reached, or says to wait, is tried once more. After other server errors
   only `webhook` and `pagerduty` are, because they can tell a repeated message by its id.
+- A daily loss, the kill switch, a blocked order and a lost or returned feed are tried again, at most
+  a minute apart, until the target takes them or the command ends. A chat may then show one twice.
+  If the target refuses one for good, or the command ends first, StockWise shows it on screen.
 
 ## dashboard
 

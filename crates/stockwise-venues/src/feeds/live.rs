@@ -378,8 +378,12 @@ impl Hub {
             entry.outages += 1;
         }
         // A 4xx answers the request, as for a symbol the venue does not take: the feed is there.
+        // One that turns this computer away (429, 401 or 403) gives no prices for any symbol.
         let unanswered = match &error {
-            VenueError::Disconnected(_) | VenueError::Timeout(_) => true,
+            VenueError::Disconnected(_)
+            | VenueError::Timeout(_)
+            | VenueError::RateLimited { .. } => true,
+            VenueError::Rejected { reason, .. } => reason.ends_with("(auth rejected)"),
             VenueError::Http(detail) => !detail.contains(": HTTP 4"),
             _ => false,
         };
@@ -969,5 +973,26 @@ mod tests {
             hub.fail(aapl, refused, Instant::now());
         }
         assert_eq!(TOLD.take(), []);
+
+        // One that turns this computer away is.
+        let limited = || VenueError::RateLimited {
+            venue: "yahoo".into(),
+            retry_after_ms: None,
+        };
+        let blocked = || VenueError::Rejected {
+            venue: "yahoo".into(),
+            reason: "HTTP 403 (auth rejected)".into(),
+        };
+        for turned_away in [&limited as &dyn Fn() -> VenueError, &blocked] {
+            let hub = start();
+            for _ in 0..2 {
+                for id in &ids {
+                    hub.fail(id, turned_away(), Instant::now());
+                }
+            }
+            answer(&hub, msft);
+            let kinds: Vec<Kind> = TOLD.take().into_iter().map(|(kind, _)| kind).collect();
+            assert_eq!(kinds, [Kind::ConnectionLost, Kind::ConnectionBack]);
+        }
     }
 }

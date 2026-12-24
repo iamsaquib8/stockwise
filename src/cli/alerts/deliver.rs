@@ -336,13 +336,25 @@ const PAUSE: Duration = Duration::from_secs(1);
 /// A target that asks for a longer wait than this is not tried again.
 const LONGEST_WAIT: Duration = Duration::from_secs(5);
 
+/// Why a message did not arrive.
+#[derive(Debug)]
+pub(crate) struct Failure {
+    /// Fit to print: it never quotes the address.
+    pub(crate) why: String,
+    /// The target may take the same message later: it was out of reach, busy or broken.
+    pub(crate) passing: bool,
+}
+
 /// POST with no redirects and a 5 s limit, tried once more after a wait when it cannot have been
 /// taken, or when `tells_repeats`: the receiver sees from the id that it is the same message.
-pub(super) async fn post(url: &str, body: &Value, tells_repeats: bool) -> Result<(), String> {
-    let client = stockwise_venues::build_http_client(5).map_err(|_| "no HTTP client")?;
+pub(super) async fn post(url: &str, body: &Value, tells_repeats: bool) -> Result<(), Failure> {
+    let client = stockwise_venues::build_http_client(5).map_err(|_| Failure {
+        why: "no HTTP client".into(),
+        passing: false,
+    })?;
     let mut again = true;
     loop {
-        let (failure, wait) = match client.post(url).json(body).send().await {
+        let (why, passing, wait) = match client.post(url).json(body).send().await {
             Ok(response) if response.status().is_success() => return Ok(()),
             Ok(response) => {
                 let status = response.status().as_u16();
@@ -353,24 +365,31 @@ pub(super) async fn post(url: &str, body: &Value, tells_repeats: bool) -> Result
                 let wait = asked.map_or(PAUSE, Duration::from_secs);
                 (
                     format!("the server answered {status}"),
+                    matches!(status, 408 | 429 | 500..),
                     safe.then_some(wait),
                 )
             }
-            Err(err) if err.is_connect() => ("could not connect".into(), Some(PAUSE)),
-            Err(err) if err.is_timeout() => ("no answer within 5 s".into(), None),
-            Err(_) => ("the request failed".into(), None),
+            Err(err) if err.is_connect() => ("could not connect".into(), true, Some(PAUSE)),
+            Err(err) if err.is_timeout() => ("no answer within 5 s".into(), true, None),
+            Err(_) => ("the request failed".into(), true, None),
         };
         match wait.filter(|wait| again && *wait <= LONGEST_WAIT) {
             Some(wait) => tokio::time::sleep(wait).await,
-            None => return Err(failure),
+            None => return Err(Failure { why, passing }),
         }
         again = false;
     }
 }
 
-pub(crate) async fn deliver(address: &Address, notice: &Notice, id: &str) -> Result<(), String> {
+pub(crate) async fn deliver(address: &Address, notice: &Notice, id: &str) -> Result<(), Failure> {
     let url = match address {
-        Address::Desktop => return notify_desktop(clean(&notice.message) + &late(notice)).await,
+        Address::Desktop => {
+            let shown = notify_desktop(clean(&notice.message) + &late(notice)).await;
+            return shown.map_err(|why| Failure {
+                why,
+                passing: false,
+            });
+        }
         Address::Webhook(url) | Address::Slack(url) | Address::Discord(url) => url,
         Address::Telegram { url, .. } | Address::PagerDuty { url, .. } => url,
     };

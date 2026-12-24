@@ -97,8 +97,12 @@ pub(crate) async fn run(action: &AlertCommand, webhook: Option<String>) -> Resul
             let message = "StockWise test message: alerts to this target work";
             let notice = Notice::new(Kind::Test, "test", message);
             let id = format!("test-{}", std::process::id());
-            if let Err(why) = deliver::deliver(&address, &notice, &id).await {
-                bail!("the test message to {} failed: {why}", target.name());
+            if let Err(failure) = deliver::deliver(&address, &notice, &id).await {
+                bail!(
+                    "the test message to {} failed: {}",
+                    target.name(),
+                    failure.why
+                );
             }
             println!("sent a test message to {}", target.name());
         }
