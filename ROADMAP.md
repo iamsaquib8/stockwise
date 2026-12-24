@@ -14,6 +14,12 @@ A release ships when its "done when" list is true; dates are aims. Have an opini
 [Discussion](https://github.com/iamsaquib8/stockwise/discussions) or upvote an
 [issue](https://github.com/iamsaquib8/stockwise/issues).
 
+The larger goals are collected in four issues:
+[install anywhere](https://github.com/iamsaquib8/stockwise/issues/257),
+[AI assistants](https://github.com/iamsaquib8/stockwise/issues/261),
+[a stable 1.0](https://github.com/iamsaquib8/stockwise/issues/262) and
+[the launch](https://github.com/iamsaquib8/stockwise/issues/281).
+
 Legend: ✅ works · 🚧 being built · 📋 planned · 💡 maybe · 🔑 needs the maintainer's accounts.
 Effort: S under a day, M a few days, L a week or more.
 
@@ -21,11 +27,11 @@ Effort: S under a day, M a few days, L a week or more.
 
 - ✅ Quotes without a key for US and Indian shares, ETFs, indices and crypto: `watch`, `statusbar`
 - ✅ A desk that lists every symbol, streams US share and crypto prices, says when a market is closed
-  and never adds rupees to dollars ([#383](https://github.com/iamsaquib8/stockwise/issues/383)). Why: share prices used to be polled only
+  and never adds rupees to dollars. Why: share prices used to be polled only
 - ✅ Your holdings' value and day's gain on the desk, in `watch --portfolio` and `statusbar`, in one
   currency ([#408](https://github.com/iamsaquib8/stockwise/issues/408)). Why: [ticker #180](https://github.com/achannarasappa/ticker/issues/180), [#9](https://github.com/achannarasappa/ticker/issues/9)
-- ✅ Alerts while a command runs: prices, spread, order book, indicators, paper orders, risk limits and lost
-  feeds, by desktop, webhook, Slack, Discord, Telegram or PagerDuty
+- ✅ Alerts while a command runs: prices, spread, order book, indicators, paper orders, risk limits, the
+  kill switch and lost feeds, by desktop, webhook, Slack, Discord, Telegram or PagerDuty
   ([#482](https://github.com/iamsaquib8/stockwise/issues/482)). Why: [cointop #75](https://github.com/cointop-sh/cointop/issues/75), [openalgo #272](https://github.com/marketcalls/openalgo/issues/272)
 - ✅ A local store of daily and one-minute bars and recorded ticks, with checksums. A range downloads
   once and only new bars are fetched
@@ -39,9 +45,16 @@ Effort: S under a day, M a few days, L a week or more.
 - ✅ Your own rules in one file, position sizes, and baskets with rebalancing
   ([#480](https://github.com/iamsaquib8/stockwise/issues/480)). Why: Three fixed strategies are too few. Baskets: Top request of [backtesting.py](https://github.com/kernc/backtesting.py/issues/20) since 2019; 0.8.2 could do it
 - ✅ `run`: forward-test on the same finished bars as the backtest; it survives a restart. Why: Asked for in [freqtrade](https://github.com/freqtrade/freqtrade/issues/7190)
-- ✅ Paper trading behind risk limits, with waiting limit orders and the cost before you order
+- ✅ Paper trading behind risk limits, with waiting limit orders and the cost before you order. For shares,
+  the daily loss limit counts only what you lost today, or since you bought where the day's starting price
+  is not known
 - ✅ Paper orders and backtests in London and other listings whose currency only the price feed knows,
   with pence booked as pounds ([#388](https://github.com/iamsaquib8/stockwise/issues/388))
+- ✅ Common share names in `watch`, `backtest`, `run` and `vault`; `order` never guesses and says what to type
+- ✅ `order check`: Zerodha's charges for an order from Kite CLI before you send it, and whether it keeps to
+  your order size limit and kill switch
+- ✅ Your day in one page: `dashboard` says which holdings moved the total and what needs attention. Only
+  your computer can open it
 - ✅ An MCP server with 15 tools for AI apps: paper orders only
 - ✅ Live prices, order books, running strategies and risk limits that an AI app can subscribe to
   ([#485](https://github.com/iamsaquib8/stockwise/issues/485))
@@ -54,11 +67,12 @@ What does not work yet is on one page:
 
 | | Gap | Effort |
 |---|---|---|
-| 📋 | **Fill the same orders in `run` and in a backtest when the cash is short.** | M |
-| 📋 | **Handle a split while you hold a paper position.** | M |
-| 📋 | **Count the daily loss from the day's start**, not from the purchase price. | S |
-| 📋 | **Backtest baskets from the AI server.** It takes one symbol at a time. | S |
-| 📋 | **Adjust BSE prices and follow renamed shares.** | M |
+| 📋 | **Fill the same orders in `run` and in a backtest when the cash is short**, and not at an old price while the market is closed ([#510](https://github.com/iamsaquib8/stockwise/issues/510)). | M |
+| 📋 | **Handle a split while you hold a paper position** ([#511](https://github.com/iamsaquib8/stockwise/issues/511)). | M |
+| 📋 | **Backtest baskets from the AI server.** It takes one symbol at a time ([#512](https://github.com/iamsaquib8/stockwise/issues/512)). | S |
+| 📋 | **Repair a damaged price file** ([#278](https://github.com/iamsaquib8/stockwise/issues/278)). | M |
+| 📋 | **Adjust BSE prices and follow renamed shares** ([#278](https://github.com/iamsaquib8/stockwise/issues/278)). | M |
+| 📋 | **Fix small faults in the live resources of the AI server** ([#516](https://github.com/iamsaquib8/stockwise/issues/516)). | S |
 
 ## 0.9: install it, trust it, show it
 
@@ -66,8 +80,10 @@ What does not work yet is on one page:
 
 | | You could now ... | Why we think so | Effort |
 |---|---|---|---|
-| 🔑 | **Install it in one line.** Binaries, `install.sh`, Homebrew and crates.io give you this product. Today every channel still gives 0.8.2, the removed finance app. | The first complaint in our audit; every tool with thousands of stars has it ([#169](https://github.com/iamsaquib8/stockwise/issues/169), [#233](https://github.com/iamsaquib8/stockwise/issues/233)) | M |
-| 📋 | **See it before installing.** A short recording of the desk and one backtest report. The README has text screenshots only. | `ticker` and `tickrs` open with one ([#23](https://github.com/iamsaquib8/stockwise/issues/23)) | S |
+| 🔑 | **Install it in one line.** Binaries, `install.sh`, Homebrew and crates.io give you this product. Today the downloads, the script and crates.io still give 0.8.2, the removed finance app, and Homebrew has no StockWise yet. | The first complaint in our audit; every tool with thousands of stars has it ([#169](https://github.com/iamsaquib8/stockwise/issues/169), [#233](https://github.com/iamsaquib8/stockwise/issues/233)) | M |
+| ✅ | **See it before installing.** The README opens with a recording of the desk and a backtest, and shows a report. | `ticker` and `tickrs` open with one ([#23](https://github.com/iamsaquib8/stockwise/issues/23)) | S |
+| 🚧 | **Check what you download.** Each file has a signed build record and lists the software inside it. Built; the next release has to prove it. | The old checksums could not show who built a file ([#174](https://github.com/iamsaquib8/stockwise/issues/174)) | S |
+| 🔑 | **Read about the right product on GitHub.** The description, topics and preview image still sell the removed finance app. | The first thing a visitor sees ([#196](https://github.com/iamsaquib8/stockwise/issues/196)) | S |
 
 Done when: a clean machine goes from install to a shared report in five minutes using only the
 README.
@@ -80,27 +96,29 @@ README.
 
 | | You could now ... | Why we think so | Effort |
 |---|---|---|---|
-| 📋 | **Keep working when Yahoo breaks.** A second source, the last good price with its age, and the source named on every number. | The loudest complaint every year: [yfinance #1407](https://github.com/ranaroussi/yfinance/issues/1407), [ticker #247](https://github.com/achannarasappa/ticker/issues/247) ([#338](https://github.com/iamsaquib8/stockwise/issues/338)) | M |
-| 📋 | **Type a name, get the right share.** `watch` knows `TCS` and `NIFTY` and notes what `BTC` means. Orders and other commands should resolve or ask too. | Our audit: `watch BTC` shows a US fund ([#388](https://github.com/iamsaquib8/stockwise/issues/388), [#54](https://github.com/iamsaquib8/stockwise/issues/54)) | S |
+| 📋 | **Keep working when Yahoo breaks.** A second source for daily US prices, the last good price with its age, and the source and time named with the prices. | The loudest complaint every year: [yfinance #1407](https://github.com/ranaroussi/yfinance/issues/1407), [ticker #247](https://github.com/achannarasappa/ticker/issues/247) ([#338](https://github.com/iamsaquib8/stockwise/issues/338)) | M |
+| 📋 | **Type a name StockWise does not know, and choose from the matches.** Common names work today; only `watch` suggests matches for others. | Our audit: `watch BTC` showed a US fund ([#54](https://github.com/iamsaquib8/stockwise/issues/54)) | S |
 
 **India**
 
 | | You could now ... | Why we think so | Effort |
 |---|---|---|---|
-| 📋 | **See what a trade really costs** with your broker's charges, in backtest, paper and the ticket. | Charges eat small gains, say [bot builders](https://forum.kite.trade/discussion/16330/notes-from-building-a-kite-connect-intraday-bot-daily-login-static-ip-charge-math-paper-mode) ([#382](https://github.com/iamsaquib8/stockwise/issues/382)) | S |
+| 📋 | **See what a trade really costs** with your own broker's charges, the same in backtest, paper, the desk and the AI server. Zerodha first. | Charges eat small gains, say [bot builders](https://forum.kite.trade/discussion/16330/notes-from-building-a-kite-connect-intraday-bot-daily-login-static-ip-charge-math-paper-mode) ([#382](https://github.com/iamsaquib8/stockwise/issues/382)) | S |
 
 **Strategies**
 
 | | You could now ... | Why we think so | Effort |
 |---|---|---|---|
-| 📋 | **See how far `run` has drifted from the backtest.** | Asked for in [freqtrade](https://github.com/freqtrade/freqtrade/issues/7190) | S |
-| 📋 | **Bring your own prices** from a CSV file. | The way out when a source breaks | S |
+| 📋 | **See how far `run` has drifted from the backtest.** | Asked for in [freqtrade](https://github.com/freqtrade/freqtrade/issues/7190) ([#513](https://github.com/iamsaquib8/stockwise/issues/513)) | S |
+| 📋 | **Bring your own prices** from a CSV file. | The way out when a source breaks ([#514](https://github.com/iamsaquib8/stockwise/issues/514)) | S |
+| 📋 | **Compare several strategies at once**, on weekly or hourly bars, with rules that look at the market index. | Still open from the original backtest request ([#394](https://github.com/iamsaquib8/stockwise/issues/394)) | L |
 
 **AI**
 
 | | You could now ... | Why we think so | Effort |
 |---|---|---|---|
-| 📋 | **Ask your AI app "is this strategy overfit?"** and get the computed answer, from a copy-paste setup in the README that lists which tools only read and which place paper orders. | Unlabelled order tools worry users ([alpaca-mcp-server #127](https://github.com/alpacahq/alpaca-mcp-server/issues/127)) ([#255](https://github.com/iamsaquib8/stockwise/issues/255), [#486](https://github.com/iamsaquib8/stockwise/issues/486)) | S |
+| 📋 | **Ask your AI app "is this strategy overfit?"** and get the computed answer, from a copy-paste setup in the README that lists which tools only read and which place paper orders. | Unlabelled order tools worry users ([alpaca-mcp-server #127](https://github.com/alpacahq/alpaca-mcp-server/issues/127)) ([#255](https://github.com/iamsaquib8/stockwise/issues/255)) | S |
+| 🚧 | **Let your AI app prepare an order for a practice account, and send it yourself.** You type a code in your own terminal. No real money, and off by default. Alpaca first. | Unattended live trading was not asked for; safe, labelled order tools were ([#485](https://github.com/iamsaquib8/stockwise/issues/485)) | M |
 
 Done when: a person can follow a portfolio, get an alert, and backtest and forward-test a
 rebalanced basket of US or Indian shares with dividends, without writing code.
@@ -112,13 +130,16 @@ for 1.0 yet: more will be added, and there may be further 0.x releases after 0.1
 
 - 📋 **Live orders, on one broker first**, after the same loop has run against a mock venue and the
   broker's paper account: it checks itself against the broker, survives a restart and stops on the
-  kill switch. Other brokers stay marked experimental until tested with a real account 🔑
+  kill switch ([#515](https://github.com/iamsaquib8/stockwise/issues/515)). Other brokers stay
+  marked experimental until tested with a real account 🔑
   ([#269](https://github.com/iamsaquib8/stockwise/issues/269))
 - 📋 A [stability policy](docs/stability.md) for commands, files and output
-  ([#195](https://github.com/iamsaquib8/stockwise/issues/195)), signed releases
-  ([#174](https://github.com/iamsaquib8/stockwise/issues/174))
+  ([#195](https://github.com/iamsaquib8/stockwise/issues/195)), and a rule for the oldest Rust
+  version that builds StockWise
+  ([#176](https://github.com/iamsaquib8/stockwise/issues/176))
 - 🔑 Launch: Show HN ([#199](https://github.com/iamsaquib8/stockwise/issues/199)), Product Hunt
-  ([#272](https://github.com/iamsaquib8/stockwise/issues/272)), MCP directories
+  ([#272](https://github.com/iamsaquib8/stockwise/issues/272)), the MCP registry
+  ([#194](https://github.com/iamsaquib8/stockwise/issues/194)) and directories
   ([#242](https://github.com/iamsaquib8/stockwise/issues/242)), and a Discussions space
   ([#197](https://github.com/iamsaquib8/stockwise/issues/197)). `ticker` gained 1,246 stars on the
   day of its Hacker News post; other launches got almost none, so the product comes first.
@@ -130,11 +151,14 @@ data or misprices an order.
 
 ## Maybe later
 
-- 💡 NSE option chain, read-only. One tool for it has 681 stars, but it breaks often.
+- 💡 NSE option chain, read-only. One tool for it has 681 stars, but it breaks often
+  ([#517](https://github.com/iamsaquib8/stockwise/issues/517)).
 - 💡 Quotes from your own broker login ([#253](https://github.com/iamsaquib8/stockwise/issues/253)),
   also from your own OpenAlgo server, which only `venue test openalgo` reads so far
   ([#270](https://github.com/iamsaquib8/stockwise/issues/270))
-- 💡 Company fundamentals in rules and on the desk
+- 💡 Company fundamentals in rules and on the desk ([#518](https://github.com/iamsaquib8/stockwise/issues/518))
+- 💡 A search for good settings that counts every try in the luck checks, and building a strategy on the
+  desk ([#480](https://github.com/iamsaquib8/stockwise/issues/480))
 - 💡 Charts inside AI apps ([#483](https://github.com/iamsaquib8/stockwise/issues/483)) and an agent
   loop that ends in paper trading, never live money
   ([#484](https://github.com/iamsaquib8/stockwise/issues/484))
@@ -145,11 +169,10 @@ data or misprices an order.
   futures venues ([#479](https://github.com/iamsaquib8/stockwise/issues/479)): stocks come first.
 - Order-book queue simulation and market making
   ([#481](https://github.com/iamsaquib8/stockwise/issues/481)).
-- WASM strategy plugins: rules in a file come first. The unused option leaves the help text.
-- Local signal models and a bundled language model
-  ([#395](https://github.com/iamsaquib8/stockwise/issues/395),
-  [#401](https://github.com/iamsaquib8/stockwise/issues/401),
-  [#487](https://github.com/iamsaquib8/stockwise/issues/487)): people bring their own AI app.
+- WASM strategy plugins: rules in a file come first.
+- A bundled language model ([#487](https://github.com/iamsaquib8/stockwise/issues/487)): people bring
+  their own AI app. Local signal models ([#395](https://github.com/iamsaquib8/stockwise/issues/395))
+  are not planned.
 - More overfitting statistics: the three checks we have are enough.
 
 ## Non-goals

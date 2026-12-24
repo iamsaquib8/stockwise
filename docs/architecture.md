@@ -40,8 +40,8 @@ packaging/            installers and package recipes
 2. The vault stores bars and recorded quotes.
 3. The engine passes events to a strategy, which returns order intents.
 4. The risk gate accepts or refuses each intent.
-5. A replay, paper or live backplane fills it. Replay and paper share one fill model. Only they
-   trade today.
+5. A replay, paper or live backplane fills it. Replay and paper share one set of
+   rules for orders; only replay also looks at volume. Only they trade today.
 
 ## Rules that hold everywhere
 

@@ -19,8 +19,8 @@ Trust the source, then `README.md`, `ROADMAP.md` and the
 - `crates/stockwise-tui`: the terminal desk.
 - `crates/stockwise-mcp`: MCP server and `connect`.
 
-Commands: `tui`, `watch`, `statusbar`, `vault`, `backtest`, `run`, `order`, `venue`, `mcp`
-(`connect` registers it). Details are in [docs/commands.md](docs/commands.md).
+Commands: `tui`, `watch`, `alert`, `dashboard`, `statusbar`, `vault`, `backtest`, `run`, `order`,
+`venue`, `mcp` (`connect` registers it). Details are in [docs/commands.md](docs/commands.md).
 
 ## Build and test
 

@@ -1,6 +1,6 @@
 # Commands
 
-Ten commands: `tui`, `watch`, `dashboard`, `statusbar`, `vault`, `backtest`, `run`, `order`,
+Eleven commands: `tui`, `watch`, `alert`, `dashboard`, `statusbar`, `vault`, `backtest`, `run`, `order`,
 `venue` and `mcp`, plus `connect`, which registers `mcp` with AI hosts. `stockwise <command> --help` is the
 full reference.
 
