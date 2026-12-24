@@ -315,7 +315,10 @@ impl ServerHandler for StockWiseMcpServer {
             }
             None => crate::resources::read(&self.ctx, &request.uri)?,
         };
-        if followed {
+        // Asked again: the app may have unsubscribed meanwhile, and then nothing would remove it.
+        let following = &self.session.following;
+        let following = following.lock().unwrap_or_else(PoisonError::into_inner);
+        if following.contains_key(&request.uri) {
             let reads = &self.session.reads;
             reads
                 .lock()
@@ -353,6 +356,11 @@ impl ServerHandler for StockWiseMcpServer {
         if let Some(task) = following.remove(&request.uri) {
             task.abort();
         }
+        let reads = &self.session.reads;
+        reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&request.uri);
         Ok(())
     }
 
@@ -2022,6 +2030,54 @@ mod tests {
 
     fn args(val: Value) -> Map<String, Value> {
         val.as_object().cloned().unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn unsubscribing_forgets_the_address() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let dir = TempDir::new("reads");
+        let server = StockWiseMcpServer::new(test_ctx(&dir));
+        let session = Arc::clone(&server.session);
+        let (client, end) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            let running = rmcp::serve_server(server, tokio::io::split(end)).await;
+            let _ = running.unwrap().waiting().await;
+        });
+        let (read, mut write) = tokio::io::split(client);
+        let mut lines = BufReader::new(read).lines();
+        let mut ask = async |id: usize, method: &str, params: Value| {
+            let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+            let ready = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+            let sent = if id == 0 {
+                format!("{request}\n{ready}\n")
+            } else {
+                format!("{request}\n")
+            };
+            write.write_all(sent.as_bytes()).await.unwrap();
+            loop {
+                let line = lines.next_line().await.unwrap().unwrap();
+                let answer: Value = serde_json::from_str(&line).unwrap();
+                if answer["id"] == id {
+                    assert!(answer["error"].is_null(), "{answer}");
+                    return;
+                }
+            }
+        };
+        let hello = json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "test", "version": "0" },
+        });
+        ask(0, "initialize", hello).await;
+        let risk = json!({ "uri": crate::streams::RISK_URI });
+        ask(1, "resources/read", risk.clone()).await;
+        assert!(session.reads.lock().unwrap().is_empty(), "not subscribed");
+        ask(2, "resources/subscribe", risk.clone()).await;
+        ask(3, "resources/read", risk.clone()).await;
+        assert_eq!(session.reads.lock().unwrap().len(), 1);
+        ask(4, "resources/unsubscribe", risk.clone()).await;
+        assert!(session.reads.lock().unwrap().is_empty());
+        assert!(session.following.lock().unwrap().is_empty());
     }
 
     #[test]

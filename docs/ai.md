@@ -75,5 +75,5 @@ position are accepted.
 ## Care
 
 An assistant can be wrong. Check its numbers with the CLI. StockWise gives no advice, and neither
-should an answer built on it. Your paper account and risk limits are sent to the assistant you
-connect.
+should an answer built on it. The assistant you connect can see your paper account, your risk limits,
+your watch list, and the strategies that `run` trades now, with their last decision, order and warning.

@@ -56,6 +56,9 @@ pub struct StreamSettings {
     pub live: LiveConfig,
     /// Shortest time between two updates of one resource to one app.
     pub min_gap: Duration,
+    /// How long changes of what is followed are gathered before the feeds are started again, so that
+    /// an app that comes and goes cannot cause a request for every symbol each time.
+    pub gather: Duration,
     /// How often an order book is fetched.
     pub book_poll: Duration,
     /// A subscription ends when many updates in a row have not been read for this long. An app that
@@ -72,6 +75,7 @@ impl Default for StreamSettings {
                 ..LiveConfig::default()
             },
             min_gap: Duration::from_secs(1),
+            gather: Duration::from_secs(1),
             book_poll: Duration::from_secs(2),
             unread: Duration::from_secs(600),
         }
@@ -430,6 +434,7 @@ impl Hub {
         let mut books: BTreeMap<InstrumentId, Task> = BTreeMap::new();
         let mut risk: Option<Result<RiskLimits, String>> = None;
         let mut running: Option<Value> = None;
+        let mut restart_at: Option<tokio::time::Instant> = None;
         let mut check = tokio::time::interval(CHECK_EVERY.min(self.settings.min_gap));
         check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -453,18 +458,29 @@ impl Hub {
                     state.follows(&Topic::Risk),
                 )
             };
-            if feed.as_ref().map(|f| &f.ids) != Some(&quoted) {
-                // The old sockets close before the new ones open.
-                feed = None;
-                if !quoted.is_empty() {
-                    feed = self.start_feed(quoted);
-                }
-            }
+            // What nobody follows any more stops at once; the rest waits a moment for other changes.
             books.retain(|id, _| booked.contains(id));
-            for id in booked {
-                books
-                    .entry(id.clone())
-                    .or_insert_with(|| Task(tokio::spawn(Arc::clone(&self).poll_book(id))));
+            if quoted.is_empty() {
+                feed = None;
+            }
+            let fed = feed.as_ref().map(|f| f.ids.clone()).unwrap_or_default();
+            if fed == quoted && books.len() == booked.len() {
+                restart_at = None;
+            } else {
+                let now = tokio::time::Instant::now();
+                if *restart_at.get_or_insert(now + self.settings.gather) <= now {
+                    restart_at = None;
+                    if fed != quoted {
+                        // The old sockets close before the new ones open.
+                        drop(feed.take());
+                        feed = self.start_feed(quoted);
+                    }
+                    for id in booked {
+                        books
+                            .entry(id.clone())
+                            .or_insert_with(|| Task(tokio::spawn(Arc::clone(&self).poll_book(id))));
+                    }
+                }
             }
 
             tokio::select! {
@@ -475,6 +491,7 @@ impl Hub {
                     self.publish(BusEvent::Market(event));
                 }
                 () = self.changed.notified() => {}
+                () = wait_until(restart_at) => {}
                 _ = check.tick() => {
                     if let Some(feed) = &feed {
                         self.save_states(feed);
@@ -709,6 +726,13 @@ impl Hub {
             "note": "`late` is true when a price is old or its feed does not answer; `late_note` says why. Say so with the price.",
             "disclaimer": DISCLAIMER,
         })
+    }
+}
+
+async fn wait_until(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
     }
 }
 

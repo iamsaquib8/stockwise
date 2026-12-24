@@ -100,6 +100,7 @@ fn settings() -> StreamSettings {
             ..LiveConfig::default()
         },
         min_gap: Duration::from_millis(20),
+        gather: Duration::from_millis(20),
         book_poll: Duration::from_millis(50),
         ..StreamSettings::default()
     }
@@ -697,4 +698,49 @@ async fn over_http_a_dropped_listen_request_stops_the_feed() {
         venue.is_quiet().await,
         "still polling for an app that is gone"
     );
+}
+
+#[tokio::test]
+async fn an_app_that_comes_and_goes_does_not_restart_the_feed_each_time() {
+    let dir = TempDir::new();
+    let (venue, ctx) = online(&dir, 100).await;
+    let gathering = StreamSettings {
+        gather: Duration::from_millis(400),
+        ..settings()
+    };
+    let server = StockWiseMcpServer::new(ctx).streaming(gathering);
+    let (mut app, _) = App::connect(server).await;
+    let other = "stockwise://streams/quotes?symbols=MSFT,NVDA,TSLA";
+    for _ in 0..20 {
+        for uri in [other, BOOK] {
+            assert!(app.subscribe(uri).await["error"].is_null());
+            app.request("resources/unsubscribe", json!({ "uri": uri }))
+                .await;
+        }
+    }
+    assert!(venue.is_quiet().await);
+    assert_eq!(
+        venue.requests.load(SeqCst),
+        0,
+        "it left before anything was asked"
+    );
+
+    app.subscribe(QUOTES).await;
+    app.follow(QUOTES, |v| v["quotes"][0]["feed"] == "polled")
+        .await;
+    let (before, began) = (venue.requests.load(SeqCst), std::time::Instant::now());
+    for _ in 0..30 {
+        app.subscribe(other).await;
+        app.request("resources/unsubscribe", json!({ "uri": other }))
+            .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let asked = venue.requests.load(SeqCst) - before;
+    // Four symbols, polled every 250 ms at the fastest and started again every 400 ms.
+    let rounds = u64::try_from(began.elapsed().as_millis()).unwrap() * 65 / 10_000 + 3;
+    assert!(asked <= 4 * rounds, "{asked} requests in {rounds} rounds");
+
+    app.subscribe(other).await;
+    let row = |v: &Value| v["quotes"][2]["feed"] == "polled";
+    app.follow(other, row).await;
 }
