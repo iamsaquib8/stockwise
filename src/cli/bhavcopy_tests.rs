@@ -872,3 +872,39 @@ async fn days_without_prices_are_named() {
     assert_eq!(json[0]["missing_days"][0], "2024-07-24");
     assert_eq!(json[0]["period"], "2024-07", "the other keys stay");
 }
+
+#[tokio::test]
+async fn a_damaged_month_of_exchange_prices_is_built_again_from_the_saved_files() {
+    for whole_market in [false, true] {
+        let (client, exchange) = serve(Exchange::default()).await;
+        let vault = TempVault::new("damaged");
+        let wanted = Wanted::new(Source::Nse, &acme()).unwrap();
+        let only = (!whole_market).then_some(&wanted);
+        let (from, to) = (day("2024-07-08"), day("2024-08-09"));
+        sync(&client, &vault.1, Source::Nse, only, from, to)
+            .await
+            .unwrap();
+        let before = load(&vault.1, "2024-07-08", "2024-08-09").await;
+        let segments = vault.1.list_segments(Some(&wanted.raw)).unwrap();
+        std::fs::write(vault.0.join(&segments[0].rel_path), b"half a file").unwrap();
+
+        let asked = exchange.lock().unwrap().requests.len();
+        let after = load(&vault.1, "2024-07-08", "2024-08-09").await;
+        assert_eq!(after, before);
+        assert_eq!(exchange.lock().unwrap().requests.len(), asked);
+        let mut aside = std::fs::read_dir(vault.0.join("set-aside")).unwrap();
+        let kept = aside.next().unwrap().unwrap().path();
+        assert_eq!(std::fs::read(kept).unwrap(), b"half a file");
+
+        // The command that loads the files repairs them as well.
+        std::fs::remove_file(vault.0.join(&segments[1].rel_path)).unwrap();
+        let symbol = (!whole_market).then_some("ACME.NS");
+        let (first, last) = (Some("2024-07-08"), Some("2024-08-09"));
+        let format = OutputFormat::Csv;
+        pull_with(&client, &vault.1, Source::Nse, symbol, first, last, format)
+            .await
+            .unwrap();
+        assert!(vault.1.verify_all(None).unwrap().iter().all(|r| r.ok));
+        assert_eq!(load(&vault.1, "2024-07-08", "2024-08-09").await, before);
+    }
+}

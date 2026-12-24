@@ -1,6 +1,7 @@
 //! High-level partitioned `.swv` market-data vault API.
 
 use crate::catalog::{Catalog, SegmentMeta};
+use crate::damage::{Damaged, month_range};
 use crate::segment::{
     ensure_bar_kind, infer_bars_scales, infer_ticks_scales, read_bars_segment,
     read_book_l2_segment, read_ticks_segment, verify_segment_file, write_bars_segment,
@@ -302,7 +303,7 @@ impl Vault {
     }
 
     /// [`Self::read_bars`] of the series saved under exactly the name `stored`, with prices as the
-    /// files keep them.
+    /// files keep them, without the months in `skip`.
     pub(crate) fn read_bars_stored_as(
         &self,
         stored: &InstrumentId,
@@ -310,6 +311,7 @@ impl Vault {
         kind: SegmentKind,
         from_ts_ns: i64,
         to_ts_ns: i64,
+        skip: &[Damaged],
     ) -> Result<Vec<Bar>, VaultError> {
         ensure_bar_kind(kind)?;
         if from_ts_ns > to_ts_ns {
@@ -320,6 +322,12 @@ impl Vault {
             .find_segments(stored, kind, from_ts_ns, to_ts_ns)?;
         let mut by_open_ts: BTreeMap<i64, Bar> = BTreeMap::new();
         for meta in segments {
+            // A bar belongs to the month it opens in, though it can end in the next one.
+            let elsewhere = month_range(&meta.period)
+                .is_some_and(|(first, last)| last < from_ts_ns || first > to_ts_ns);
+            if elsewhere || skip.iter().any(|d| d.period == meta.period) {
+                continue;
+            }
             let path = self.resolve_segment_path(&meta.rel_path)?;
             for bar in read_bars_segment(&path, instrument)? {
                 if bar.open_ts_ns >= from_ts_ns && bar.open_ts_ns <= to_ts_ns {

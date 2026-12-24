@@ -233,7 +233,10 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             emit_verify(format, &results)?;
             let failed = results.iter().filter(|r| !r.ok).count();
             if failed > 0 {
-                bail!("{failed} vault segment(s) failed integrity verification");
+                bail!(
+                    "{failed} vault segment(s) failed integrity verification; `stockwise vault pull` \
+                     with the symbol downloads damaged bars again"
+                );
             }
             Ok(())
         }

@@ -2,6 +2,7 @@
 
 pub mod catalog;
 pub mod crc32;
+mod damage;
 mod names;
 pub mod segment;
 mod units;
@@ -9,6 +10,7 @@ pub mod vault;
 
 pub use catalog::{Catalog, SegmentMeta};
 pub use crc32::{Crc32, crc32};
+pub use damage::{Damaged, SetAside};
 pub use segment::{
     BAR_RECORD_LEN, BOOK_L2_RECORD_LEN, BookL2Record, MAX_SCALE, TICK_RECORD_LEN,
     decimal_to_mantissa, infer_bars_scales, infer_ticks_scales, mantissa_to_decimal,

@@ -25,6 +25,10 @@ struct Venue {
     no_close: Option<i64>,
     /// Yahoo's last price of today's session.
     session_price: Option<i64>,
+    /// Days on which nothing traded, listed with the price of the day before and no volume.
+    idle: Vec<i64>,
+    /// No day has a volume, as for a fund.
+    no_volume: bool,
 }
 
 /// The day the tests started on, so that midnight in the middle of one changes nothing.
@@ -49,7 +53,11 @@ fn answer(venue: &mut Venue, path: &str) -> (&'static str, String) {
             .parse()
             .unwrap()
     };
-    let price = |day: i64| 1_000 * (1 + day % 7) / venue.split.max(1);
+    let idle = venue.idle.clone();
+    let price = |day: i64| {
+        let day = (0..=day).rev().find(|d| !idle.contains(d)).unwrap();
+        1_000 * (1 + day % 7) / venue.split.max(1)
+    };
     if path.starts_with("/api/v3/klines") {
         let (start, end) = (param("startTime") / 1_000, param("endTime") / 1_000);
         let rows: Vec<String> = (((start + DAY - 1) / DAY)..=(end / DAY).min(today()))
@@ -120,7 +128,10 @@ fn answer(venue: &mut Venue, path: &str) -> (&'static str, String) {
     let body = format!(
         r#"{{"chart":{{"result":[{{"meta":{{{last}"currentTradingPeriod":{{"regular":{{"start":{start},"end":{end}}}}}}},"events":{{"dividends":{{{events}}}}},"timestamp":[{}],"indicators":{{"quote":[{{"open":[{prices}],"high":[{highs}],"low":[{lows}],"close":[{closes}],"volume":[{}]}}]}}}}]}}}}"#,
         list(&stamp),
-        list(&|_| venue.split.max(1)),
+        list(&|d| match idle.contains(&d) || venue.no_volume {
+            true => 0,
+            false => venue.split.max(1),
+        }),
     );
     ("200 OK", body)
 }
@@ -672,4 +683,188 @@ async fn old_minute_bars_get_dividends_only_in_their_own_units() {
 
 fn router_to_nowhere() -> KeylessRouter {
     router("http://127.0.0.1:1")
+}
+
+/// The file of the month `ago` days back.
+fn month_file(v: &TempVault, id: &InstrumentId, kind: SegmentKind, ago: i64) -> std::path::PathBuf {
+    let month = day_of(days_ago(ago))[..7].to_string();
+    let segments = v.1.list_segments(Some(id)).unwrap();
+    let found = segments
+        .iter()
+        .find(|s| s.kind == kind && s.period == month)
+        .unwrap();
+    v.0.join(&found.rel_path)
+}
+
+/// Contents of the files that were moved out of the way.
+fn set_aside(v: &TempVault) -> Vec<Vec<u8>> {
+    let Ok(entries) = std::fs::read_dir(v.0.join("set-aside")) else {
+        return Vec::new();
+    };
+    entries
+        .map(|e| std::fs::read(e.unwrap().path()).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_damaged_or_deleted_month_is_downloaded_again() {
+    for (tag, damage) in [("bits", Some(true)), ("cut", Some(false)), ("gone", None)] {
+        let (venue, router) = stub().await;
+        let v = TempVault::new(&format!("damaged-{tag}"));
+        let ko: InstrumentId = "KO".parse().unwrap();
+        let kind = SegmentKind::Bars1d;
+        run(&router, &v.1, &ko, 200).await.unwrap();
+        let whole = assert_days(&v.1, &ko, 200);
+        let file = month_file(&v, &ko, kind, 100);
+        let mut bytes = std::fs::read(&file).unwrap();
+        match damage {
+            Some(true) => bytes[60] ^= 4,
+            Some(false) => bytes.truncate(50),
+            None => {}
+        }
+        std::fs::write(&file, &bytes).unwrap();
+        if damage.is_none() {
+            std::fs::remove_file(&file).unwrap();
+        }
+
+        // Without the internet nothing is touched, and no test runs across the hole.
+        let nowhere = router_to_nowhere();
+        let err = load_bars(&nowhere, &v.1, &ko, kind, None, None)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("damaged"), "{tag}: {err:#}");
+        assert_eq!(file.exists(), damage.is_some(), "{tag}");
+        // Days that need nothing from that month are not affected.
+        let recent = load_bars(&nowhere, &v.1, &ko, kind, Some(days_ago(20)), None).await;
+        assert_eq!(recent.unwrap().len(), 20, "{tag}");
+
+        venue.lock().unwrap().requests.clear();
+        let bars = load_bars(&router, &v.1, &ko, kind, None, None)
+            .await
+            .unwrap();
+        assert_eq!(bars, whole, "{tag}");
+        // One for the month, one for the newest days.
+        assert_eq!(venue.lock().unwrap().requests.len(), 2, "{tag}");
+        assert!(v.1.verify_all(None).unwrap().iter().all(|r| r.ok), "{tag}");
+        let kept = damage.map(|_| bytes);
+        assert_eq!(set_aside(&v), Vec::from_iter(kept), "{tag}");
+    }
+}
+
+#[tokio::test]
+async fn a_damaged_first_month_does_not_move_the_start() {
+    let (_venue, router) = stub().await;
+    let v = TempVault::new("damaged-first");
+    let ko: InstrumentId = "KO".parse().unwrap();
+    let kind = SegmentKind::Bars1d;
+    run(&router, &v.1, &ko, 200).await.unwrap();
+    std::fs::write(month_file(&v, &ko, kind, 200), b"SWV1").unwrap();
+    let bars = load_bars(&router, &v.1, &ko, kind, None, None)
+        .await
+        .unwrap();
+    assert_eq!(bars.len(), 200);
+    assert_days(&v.1, &ko, 200);
+}
+
+#[tokio::test]
+async fn damaged_minutes_the_venue_no_longer_has_are_kept_aside() {
+    let (_venue, router) = stub().await;
+    let v = TempVault::new("damaged-minutes");
+    let kind = SegmentKind::Bars1m;
+    let ko: InstrumentId = "KO".parse().unwrap();
+    let daily = router
+        .fetch_bars_between(&ko, "1d", days_ago(200), days_ago(100))
+        .await
+        .unwrap();
+    v.1.write_bars(&ko, kind, &daily).unwrap();
+    v.1.add_coverage(&ko, kind, days_ago(200), days_ago(100))
+        .unwrap();
+    let file = month_file(&v, &ko, kind, 150);
+    std::fs::write(&file, b"half a file").unwrap();
+    for _ in 0..2 {
+        sync(&router, &v.1, &ko, kind, days_ago(200), now_ns())
+            .await
+            .unwrap();
+        assert_eq!(set_aside(&v), [b"half a file"]);
+        assert!(!file.exists());
+    }
+    let left = v.1.read_bars(&ko, kind, i64::MIN, days_ago(100)).unwrap();
+    let month = day_of(days_ago(150))[..7].to_string();
+    let lost = |b: &&Bar| day_of(b.open_ts_ns).starts_with(&month);
+    assert_eq!(left.len(), daily.iter().filter(|b| !lost(b)).count());
+}
+
+#[tokio::test]
+async fn a_split_does_not_delete_a_damaged_file() {
+    let (venue, router) = stub().await;
+    let v = TempVault::new("damaged-split");
+    let ko: InstrumentId = "KO".parse().unwrap();
+    let kind = SegmentKind::Bars1d;
+    run(&router, &v.1, &ko, 200).await.unwrap();
+    std::fs::write(month_file(&v, &ko, kind, 200), b"half a file").unwrap();
+    venue.lock().unwrap().split = 4;
+    // Only the last days are asked for, and they show the split.
+    assert!(run(&router, &v.1, &ko, 3).await.unwrap().redownloaded);
+    let bars = v.1.read_bars(&ko, kind, i64::MIN, i64::MAX).unwrap();
+    assert!(bars.len() >= 200, "{}", bars.len());
+    let highest = bars.iter().map(|b| b.close.as_decimal()).max().unwrap();
+    assert_eq!(highest, dec!(1750));
+    assert_eq!(set_aside(&v), [b"half a file"]);
+}
+
+/// How many days ago each bar opened.
+fn ago(bars: &[Bar]) -> Vec<i64> {
+    bars.iter()
+        .map(|b| today() - b.open_ts_ns / DAY_NS)
+        .collect()
+}
+
+#[tokio::test]
+async fn days_without_trading_are_left_out_for_indian_shares() {
+    let kind = SegmentKind::Bars1d;
+    let idle = [40, 20, 19];
+    let traded: Vec<i64> = (1..=60).rev().filter(|d| !idle.contains(d)).collect();
+    let all: Vec<i64> = (1..=60).rev().collect();
+    for (symbol, no_volume, want) in [
+        ("INFY.NS", false, &traded),
+        ("TATASTEEL.BO", false, &traded),
+        // A price that stands still says nothing where no volume is known, as for a fund.
+        ("0P0000XVSO.BO", true, &all),
+        ("KO", false, &all),
+    ] {
+        let (venue, router) = stub().await;
+        venue.lock().unwrap().idle = idle.iter().map(|d| today() - d).collect();
+        venue.lock().unwrap().no_volume = no_volume;
+        let v = TempVault::new(&format!("idle-{symbol}"));
+        let id: InstrumentId = symbol.parse().unwrap();
+        for _ in 0..2 {
+            run(&router, &v.1, &id, 60).await.unwrap();
+            let saved = v.1.read_bars(&id, kind, i64::MIN, i64::MAX).unwrap();
+            assert_eq!(&ago(&saved), want, "{symbol}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn days_without_trading_that_were_saved_before_are_not_tested() {
+    let (venue, router) = stub().await;
+    let v = TempVault::new("idle-saved");
+    let kind = SegmentKind::Bars1d;
+    let infy: InstrumentId = "INFY.NS".parse().unwrap();
+    venue.lock().unwrap().idle = vec![today() - 40, today() - 20];
+    let bars = router
+        .fetch_bars_between(&infy, "1d", days_ago(60), now_ns())
+        .await
+        .unwrap();
+    assert_eq!(bars.len(), 60);
+    v.1.write_bars(&infy, kind, &bars).unwrap();
+    v.1.add_coverage(&infy, kind, days_ago(60), days_ago(1))
+        .unwrap();
+    // One in the days before the test, one in the test.
+    let (from, lead) = (Some(days_ago(30)), 25 * DAY_NS);
+    let (bars, _) = load_from(None, &router, &v.1, &infy, kind, from, None, lead)
+        .await
+        .unwrap();
+    let want: Vec<i64> = (1..=55).rev().filter(|d| ![40, 20].contains(d)).collect();
+    assert_eq!(ago(&bars), want);
 }

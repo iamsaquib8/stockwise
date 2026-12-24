@@ -26,7 +26,7 @@ use stockwise_venues::feeds::bhavcopy::{
     ActionEffect, BhavcopyClient, CorporateAction, DayFile, DayRow, ParsedDay, UNDATED,
     parse_actions, parse_day,
 };
-use stockwise_venues::history::without_hole;
+use stockwise_venues::history::{set_aside_text, without_hole};
 
 const KIND: SegmentKind = SegmentKind::Bars1d;
 /// 09:15 and 15:30 in India, in UTC nanoseconds of the day: the stamps other venues use.
@@ -610,8 +610,10 @@ fn test_range(
     to: Option<i64>,
 ) -> Result<(Option<NaiveDate>, NaiveDate)> {
     let today = today_in_india();
-    let saved = vault.read_bars(&wanted.raw, KIND, i64::MIN, i64::MAX)?;
-    let start = from.or(saved.first().map(|b| b.open_ts_ns)).map(date_of);
+    // From the catalog, which still knows of a damaged first month.
+    let saved = vault.list_segments(Some(&wanted.raw))?;
+    let first = saved.iter().map(|s| s.min_ts_ns).min();
+    let start = from.or(first).map(date_of);
     Ok((start, to.map_or(today, date_of).min(today)))
 }
 
@@ -632,6 +634,28 @@ pub fn missing_for(
         symbol: id.symbol().to_string(),
         days: dates(&days),
     }))
+}
+
+/// Move damaged files of the stored bars out of the way and count their months as not loaded, so
+/// that [`sync`] builds them again from the daily files. Without `wanted`, those of every share.
+fn set_aside(vault: &Vault, source: Source, wanted: Option<&Wanted>) -> Result<()> {
+    let ids: BTreeSet<InstrumentId> = match wanted {
+        Some(wanted) => [wanted.raw.clone()].into(),
+        None => {
+            let segments = vault.list_segments(None)?.into_iter();
+            let ids = segments.map(|s| s.instrument);
+            ids.filter(|id| id.venue() == source.raw_venue()).collect()
+        }
+    };
+    for id in &ids {
+        for aside in vault.set_aside_damaged(id, KIND, (i64::MIN, i64::MAX))? {
+            let (from, to) = aside.damaged.range;
+            // A load of the whole market says that this share has the month as well.
+            vault.cut_coverage(&source.whole_market()?, KIND, from, to)?;
+            eprintln!("warning: {}", set_aside_text(id, KIND, &aside));
+        }
+    }
+    Ok(())
 }
 
 /// Download and store what is missing of `[from, to]`. What was finished before an error
@@ -955,6 +979,7 @@ pub async fn load_bars(
             pull(end - Days::new(365))
         );
     };
+    set_aside(vault, source, Some(&wanted))?;
     let days: i64 = gaps(vault, source, Some(&wanted), start, end)?
         .iter()
         .map(|(a, b)| (*b - *a).num_days() + 1)
@@ -1061,6 +1086,7 @@ async fn pull_with(
             .first()
             .map_or(to - Days::new(365), |r| date_of(r.0)),
     };
+    set_aside(vault, source, wanted.as_ref())?;
     let days: i64 = gaps(vault, source, wanted.as_ref(), from, to)?
         .iter()
         .map(|(a, b)| (*b - *a).num_days() + 1)
