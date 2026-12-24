@@ -2,6 +2,7 @@
 
 use crate::exits::AtrStop;
 use crate::indicators::AtrState;
+use crate::ledger::PortfolioLedger;
 use crate::strategies::event_high_low_close;
 use crate::strategy::{Strategy, StrategyContext};
 use rust_decimal::Decimal;
@@ -18,7 +19,8 @@ use stockwise_types::{
 pub const DEFAULT_ORDER_QTY: Decimal = Decimal::ONE;
 
 /// Percent of free cash a sized buy never spends at the signal's close. The order fills at the next
-/// open, so this pays for a gap up of about 5%, and for charges. A larger gap still overdraws.
+/// open, so this pays for a gap up of about 5%, and for charges. After a larger gap the cash does not
+/// pay for all of it, and the rest is refused.
 pub const CASH_RESERVE_PCT: Decimal = dec!(5);
 
 /// How [`SizedStrategy`] works out the quantity of a buy.
@@ -66,6 +68,25 @@ pub(crate) fn parse_pct(field: &str, raw: &str) -> Result<Decimal, String> {
     Ok(pct)
 }
 
+/// The smallest quantity a buy is rounded to: a whole share, or 0.00000001 of a coin.
+pub(crate) fn quantity_step(instrument: &InstrumentId) -> Decimal {
+    if instrument.is_crypto_pair() {
+        dec!(0.00000001)
+    } else {
+        Decimal::ONE
+    }
+}
+
+/// A price for people: two decimals, or four digits when it is below 1.
+fn readable(price: Decimal) -> Decimal {
+    let rounded = if price < Decimal::ONE {
+        price.round_sf(4).unwrap_or(price)
+    } else {
+        price.round_dp(2)
+    };
+    rounded.normalize()
+}
+
 /// Round down to what can be traded: whole shares, or 8 decimals of a coin.
 pub(crate) fn round_down(instrument: &InstrumentId, qty: Decimal) -> Decimal {
     qty.trunc_with_scale(if instrument.is_crypto_pair() { 8 } else { 0 })
@@ -77,6 +98,23 @@ struct InFlight {
     client_order_id: String,
     currency: Currency,
     notional: Decimal,
+    /// How many fills the account had when the buy was sent.
+    fills_before: usize,
+}
+
+impl InFlight {
+    /// Whether the account already holds what was bought. The strategy may hear of a fill only with
+    /// the next bar of that instrument, which can end later than the one it decides on.
+    ///
+    /// Another run on the same account can have an order with the same id, but not the same `prefix`.
+    fn is_filled(&self, prefix: &str, instrument: &InstrumentId, ledger: &PortfolioLedger) -> bool {
+        let since = ledger.fills.get(self.fills_before..).unwrap_or_default();
+        since.iter().any(|fill| {
+            fill.client_order_id.strip_prefix(prefix) == Some(self.client_order_id.as_str())
+                && fill.instrument == *instrument
+                && fill.side == Side::Buy
+        })
+    }
 }
 
 /// Wraps a strategy and sets the quantity of every buy from the account.
@@ -84,7 +122,7 @@ struct InFlight {
 /// - Equity is cash plus open positions at their last prices, in the instrument's currency, when
 ///   the signal comes.
 /// - A buy never costs more than the free cash less [`CASH_RESERVE_PCT`], at the signal's price.
-///   Buys sent for other instruments and not answered yet are not free cash.
+///   Buys sent for other instruments and not filled yet are not free cash.
 /// - Quantities are rounded down. A buy of nothing is dropped, and [`Strategy::warnings`] says why.
 /// - Sells pass through unchanged.
 pub struct SizedStrategy {
@@ -92,6 +130,8 @@ pub struct SizedStrategy {
     rule: SizeRule,
     atrs: BTreeMap<InstrumentId, AtrState>,
     in_flight: BTreeMap<InstrumentId, InFlight>,
+    /// What the account puts before the order ids, with its dash. Empty in a backtest.
+    order_prefix: String,
     warnings: BTreeMap<(InstrumentId, &'static str), String>,
 }
 
@@ -104,6 +144,7 @@ impl SizedStrategy {
             rule,
             atrs: BTreeMap::new(),
             in_flight: BTreeMap::new(),
+            order_prefix: String::new(),
             warnings: BTreeMap::new(),
         }
     }
@@ -153,9 +194,11 @@ impl SizedStrategy {
 
         let promised: Decimal = self
             .in_flight
-            .values()
-            .filter(|b| b.currency == currency)
-            .map(|b| b.notional)
+            .iter()
+            .filter(|(id, b)| {
+                b.currency == currency && !b.is_filled(&self.order_prefix, id, ctx.ledger)
+            })
+            .map(|(_, b)| b.notional)
             .sum();
         let spendable = (ctx.ledger.cash_balance(currency).amount - promised)
             * (Decimal::ONE - CASH_RESERVE_PCT / Decimal::ONE_HUNDRED);
@@ -170,7 +213,8 @@ impl SizedStrategy {
             return Err((
                 "small",
                 format!(
-                    "the size is too small for {unit} at {price} (equity {} {}, spendable cash {})",
+                    "the size is too small for {unit} at {} (equity {} {}, spendable cash {})",
+                    readable(price),
                     equity.round_dp(2),
                     currency.code(),
                     spendable.max(Decimal::ZERO).round_dp(2)
@@ -182,6 +226,7 @@ impl SizedStrategy {
             client_order_id: String::new(),
             currency,
             notional,
+            fills_before: ctx.ledger.fills.len(),
         };
         Ok((qty, buy))
     }
@@ -245,24 +290,32 @@ impl Strategy for SizedStrategy {
     }
 
     fn on_execution(&mut self, env: &EventEnvelope<ExecutionEvent>, ctx: &StrategyContext<'_>) {
-        let answered = match &env.payload {
-            ExecutionEvent::Accepted { .. } => None,
-            ExecutionEvent::Filled(fill) => Some(&fill.client_order_id),
-            ExecutionEvent::Cancelled { client_order_id }
-            | ExecutionEvent::Rejected {
-                client_order_id, ..
-            } => Some(client_order_id),
-        };
-        if let Some(id) = answered {
-            self.in_flight.retain(|_, buy| buy.client_order_id != *id);
+        // Fills are looked up in the ledger, which also knows whose they are.
+        if let ExecutionEvent::Cancelled { client_order_id }
+        | ExecutionEvent::Rejected {
+            client_order_id, ..
+        } = &env.payload
+        {
+            self.in_flight
+                .retain(|_, buy| buy.client_order_id != *client_order_id);
         }
         self.inner.on_execution(env, ctx);
+    }
+
+    fn set_order_prefix(&mut self, prefix: &str) {
+        self.order_prefix = format!("{prefix}-");
+        self.inner.set_order_prefix(prefix);
     }
 
     fn warnings(&self) -> Vec<String> {
         let mut all = self.inner.warnings();
         all.extend(self.warnings.values().cloned());
         all
+    }
+
+    fn clear_warnings(&mut self) {
+        self.inner.clear_warnings();
+        self.warnings.clear();
     }
 }
 
@@ -414,6 +467,68 @@ mod tests {
     }
 
     #[test]
+    fn only_the_fill_of_the_same_order_frees_its_cash() {
+        let buy = InFlight {
+            client_order_id: "sma-1".into(),
+            currency: Currency::USD,
+            notional: dec!(100),
+            fills_before: 1,
+        };
+        let mut ledger = PortfolioLedger::default();
+        let mut fill = |id: &str, symbol: &str, side: Side| {
+            ledger.fills.push(stockwise_types::Fill {
+                client_order_id: id.into(),
+                venue_order_id: String::new(),
+                instrument: symbol.parse().unwrap(),
+                side,
+                fill_price: Price::try_new(dec!(1)).unwrap(),
+                fill_qty: Qty::new(dec!(1)),
+                fee: Money::new(dec!(0), Currency::USD),
+                ts_ns: 0,
+            });
+            buy.is_filled("run-7-", &"AAPL".parse().unwrap(), &ledger)
+        };
+        assert!(!fill("run-7-sma-1", "AAPL", Side::Buy), "before the buy");
+        assert!(!fill("run-6-sma-1", "AAPL", Side::Buy), "another run's");
+        assert!(!fill("sma-1", "AAPL", Side::Buy), "placed by hand");
+        assert!(!fill("run-7-sma-1", "MSFT", Side::Buy), "another share");
+        assert!(!fill("run-7-sma-1", "AAPL", Side::Sell), "a sale");
+        assert!(!fill("run-7-xsma-1", "AAPL", Side::Buy), "another id");
+        assert!(fill("run-7-sma-1", "AAPL", Side::Buy));
+    }
+
+    /// `MSFT` fills on day 1. `AAPL` signals at the end of that day, which can come before the end of
+    /// `MSFT`'s bar, as when one of them was downloaded on a half day.
+    #[test]
+    fn a_filled_buy_is_not_paid_for_twice() {
+        const HOUR: i64 = 3_600_000_000_000;
+        let bars = |symbol: &str, opens: [i64; 4], hours: i64| {
+            let bars = (0..).zip(opens).map(move |(day, open)| {
+                let MarketEvent::Bar(mut b) = bar(symbol, day, open.into(), dec!(100)) else {
+                    unreachable!()
+                };
+                b.close_ts_ns = b.open_ts_ns + hours * HOUR;
+                MarketEvent::Bar(b)
+            });
+            bars.collect::<Vec<_>>()
+        };
+        let spec: TomlStrategySpec = toml::from_str(
+            "name = 'r'\nkind = 'rules'\nsize = '40%'\nentry = ['close > open']\nexit = ['close < 1']",
+        )
+        .unwrap();
+        let spec = spec.with_symbols(&["AAPL", "MSFT"].map(|s| s.parse().unwrap()));
+        for hours in [6, 3] {
+            let mut events = bars("AAPL", [100, 99, 100, 100], hours);
+            events.extend(bars("MSFT", [99, 100, 100, 100], 6));
+            events.sort_by_key(MarketEvent::ts_ns);
+            let mut strategy = spec.clone().build().unwrap();
+            let account = cfg(dec!(100_000), Currency::USD);
+            let r = run_replay(strategy.as_mut(), &events, &account).unwrap();
+            assert_eq!(quantities(&r), [dec!(400), dec!(400)], "{hours} hours");
+        }
+    }
+
+    #[test]
     fn a_full_size_survives_a_five_percent_gap_up() {
         let account = cfg(dec!(10_000), Currency::USD);
         let events = [
@@ -453,6 +568,18 @@ mod tests {
             warnings[0].contains("too small for one share at 500"),
             "{warnings:?}"
         );
+    }
+
+    #[test]
+    fn prices_in_warnings_are_rounded() {
+        for (price, shown) in [
+            (dec!(1145.3041992187500), "1145.3"),
+            (dec!(99.996), "100"),
+            (dec!(500), "500"),
+            (dec!(0.0000123456), "0.00001235"),
+        ] {
+            assert_eq!(readable(price).to_string(), shown);
+        }
     }
 
     #[test]

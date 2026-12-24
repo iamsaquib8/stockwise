@@ -4,8 +4,8 @@ use crate::error::EngineError;
 use crate::ledger::PortfolioLedger;
 use crate::strategy::{Strategy, StrategyContext};
 use std::collections::BTreeMap;
-use stockwise_bus::{Clock, EventEnvelope, EventPriority, MonotonicSeq};
-use stockwise_types::{ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, Price};
+use stockwise_bus::{Clock, EventEnvelope, EventPriority, MonotonicSeq, SimulatedClock};
+use stockwise_types::{ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, Price};
 
 /// What [`step`] needs from the side that holds the orders and the money.
 ///
@@ -87,6 +87,66 @@ pub fn step(
         tell(strategy, broker, clock, next_seq(), now_ns, exec);
     }
     Ok(executions)
+}
+
+/// Knows prices and trades nothing.
+#[derive(Default)]
+struct NoOrders {
+    ledger: PortfolioLedger,
+    prices: BTreeMap<InstrumentId, Price>,
+}
+
+impl Broker for NoOrders {
+    fn on_market(
+        &mut self,
+        event: &MarketEvent,
+        _now_ns: i64,
+    ) -> Result<Vec<ExecutionEvent>, EngineError> {
+        if let MarketEvent::Bar(bar) = event {
+            self.prices.insert(bar.instrument.clone(), bar.close);
+        }
+        Ok(Vec::new())
+    }
+
+    fn submit(
+        &mut self,
+        intent: &OrderIntent,
+        _now_ns: i64,
+    ) -> Result<Vec<ExecutionEvent>, EngineError> {
+        Ok(vec![ExecutionEvent::Cancelled {
+            client_order_id: intent.client_order_id().to_string(),
+        }])
+    }
+
+    fn ledger(&self) -> &PortfolioLedger {
+        &self.ledger
+    }
+
+    fn last_prices(&self) -> &BTreeMap<InstrumentId, Price> {
+        &self.prices
+    }
+}
+
+/// Show a strategy the `events` before its first day, so that its indicators are ready. Its orders
+/// are cancelled. With `cash` it can size them as usual; a basket gets none, so that its first
+/// rebalance is still due afterwards.
+pub fn warm_up(
+    strategy: &mut dyn Strategy,
+    events: &[MarketEvent],
+    cash: Option<Money>,
+) -> Result<(), EngineError> {
+    let mut broker = NoOrders::default();
+    if let Some(cash) = cash {
+        broker.ledger.deposit(cash)?;
+    }
+    let clock = SimulatedClock::new(events.first().map_or(0, MarketEvent::ts_ns));
+    let mut seq = 0;
+    for event in events {
+        clock.advance_to(event.ts_ns())?;
+        step(strategy, &mut broker, event, &clock, &mut seq)?;
+    }
+    strategy.clear_warnings();
+    Ok(())
 }
 
 fn tell(

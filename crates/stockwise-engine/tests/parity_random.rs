@@ -250,7 +250,9 @@ fn same_result_today(sim: &SimBroker, paper: &PaperBroker<'_>) {
 fn run(seed: u64) -> Seen {
     let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let allow_short = random.below(3) > 0;
-    let cash = Money::new(dec!(60000), Currency::USD);
+    // Half of the accounts are small enough to run out of cash.
+    let cash = [dec!(15000), dec!(60000)][random.below(2) as usize];
+    let cash = Money::new(cash, Currency::USD);
     let limits = RiskLimits {
         max_order_notional: LIMIT,
         max_position_weight_pct: dec!(50),
@@ -291,6 +293,7 @@ fn run(seed: u64) -> Seen {
         now_ns = now_ns.max(event.ts_ns());
         let events = blank(Broker::on_market(&mut sim, &event, now_ns).unwrap());
         assert_eq!(blank(paper.on_market(&event, now_ns).unwrap()), events);
+        cash_is_left(&sim, allow_short);
         judge.fills(&events, false, allow_short);
         same_result_today(&sim, &paper);
 
@@ -335,6 +338,7 @@ fn run(seed: u64) -> Seen {
                 events,
                 "{intent:?}"
             );
+            cash_is_left(&sim, allow_short);
             let last = sim.last_prices().get(intent.instrument()).copied();
             let open = sim.open_orders();
             if let Some(ExecutionEvent::Accepted { .. }) = events.last() {
@@ -366,6 +370,7 @@ fn run(seed: u64) -> Seen {
         }
     }
     assert_eq!(paper.ledger().cash, sim.ledger().cash);
+    cash_is_left(&sim, allow_short);
     for symbol in &symbols {
         let net = |ledger: &PortfolioLedger| {
             ledger
@@ -377,6 +382,12 @@ fn run(seed: u64) -> Seen {
     }
     assert_eq!(account.open_orders().unwrap(), sim.open_orders());
     judge.seen
+}
+
+/// Only buying back a short may cost more than there is.
+fn cash_is_left(sim: &SimBroker, allow_short: bool) {
+    let left = sim.ledger().cash_balance(Currency::USD).amount;
+    assert!(allow_short || left >= Decimal::ZERO, "cash is {left}");
 }
 
 #[test]

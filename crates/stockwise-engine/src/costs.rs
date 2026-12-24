@@ -373,6 +373,44 @@ impl CostModel {
         Some(Money::new(rounded, currency))
     }
 
+    /// The most that `budget` buys at `price`, fees included, in steps of `step`.
+    pub(crate) fn affordable(
+        &self,
+        budget: Decimal,
+        price: Price,
+        step: Decimal,
+        currency: Currency,
+    ) -> Option<Qty> {
+        let fits = |units: Decimal| -> Option<bool> {
+            let qty = units.checked_mul(step)?;
+            let fee = self.checked_fees(Side::Buy, price, Qty::new(qty), Decimal::ONE, currency)?;
+            let cost = qty.checked_mul(price.as_decimal())?;
+            Some(cost.checked_add(fee.amount)? <= budget)
+        };
+        // What cannot be computed does not fit either.
+        let fits = |units: Decimal| fits(units).unwrap_or(false);
+        // The cost grows with the order, so the largest order that fits can be searched for. A rebate
+        // pays for more than the price alone would allow.
+        let unit = price.as_decimal().checked_mul(step)?;
+        let (mut low, mut high) = (Decimal::ZERO, budget.checked_div(unit)?.floor());
+        while high > low && fits(high) {
+            low = high;
+            high = high
+                .checked_mul(Decimal::TWO)
+                .and_then(|units| units.checked_add(Decimal::ONE))
+                .unwrap_or(high);
+        }
+        while low < high {
+            let mid = low.checked_add(((high - low) / Decimal::TWO).ceil())?;
+            if fits(mid) {
+                low = mid;
+            } else {
+                high = mid - Decimal::ONE;
+            }
+        }
+        Some(Qty::new(low.checked_mul(step)?))
+    }
+
     /// Estimate the full cost of an order before it is sent. Slippage applies to market orders
     /// only. Returns `None` when `qty` is not positive or the arithmetic overflows.
     #[must_use]
@@ -486,6 +524,33 @@ impl CostModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_most_a_budget_buys_counts_charges_and_rebates_and_never_panics() {
+        let most = |model: &CostModel, budget: Decimal, price: Decimal, step: Decimal| {
+            let price = Price::try_new(price).unwrap();
+            model.affordable(budget, price, step, Currency::USD)
+        };
+        let whole = |model: &CostModel, budget| {
+            most(model, budget, dec!(1), dec!(1)).map(|qty| qty.as_decimal())
+        };
+        assert_eq!(whole(&CostModel::none(), dec!(100000)), Some(dec!(100000)));
+        assert_eq!(
+            whole(&CostModel::crypto_bps(dec!(10)), dec!(100000)),
+            Some(dec!(99900))
+        );
+        // 100,100 cost 100,100 less a rebate of 100.10.
+        assert_eq!(
+            whole(&CostModel::crypto_bps(dec!(-10)), dec!(100000)),
+            Some(dec!(100100))
+        );
+        for step in [dec!(1), dec!(0.00000001)] {
+            for price in [dec!(0.00000001), dec!(1), Decimal::MAX] {
+                let _ = most(&CostModel::in_delivery(), Decimal::MAX, price, step);
+                let _ = most(&CostModel::crypto_bps(dec!(-10)), Decimal::MAX, price, step);
+            }
+        }
+    }
 
     #[test]
     fn in_intraday_exact_decimal_charges_and_rounding() {
