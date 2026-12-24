@@ -1,7 +1,14 @@
-//! Price alerts for `watch --stream`: a condition is reported once when it becomes true.
+//! Alerts: price conditions and triggers of `watch --stream`, and the messages about paper orders,
+//! risk limits and price feeds that any command sends.
 
+pub(super) mod commands;
 mod deliver;
+mod notify;
+mod triggers;
 
+pub(super) use self::deliver::Target;
+use self::notify::{Notifier, Resolve};
+use self::triggers::{Data, Indicator, Need};
 use crate::cli::config::AlertSpec;
 use crate::cli::error::bail_invalid;
 use crate::cli::{OutputFormat, symbols};
@@ -9,11 +16,15 @@ use anyhow::Result;
 use chrono::{DateTime, SecondsFormat, Utc};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use std::collections::BTreeMap;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+use stockwise_bus::{Kind, Notice, notice};
 use stockwise_types::{InstrumentId, Price, SessionState, Tick};
-use stockwise_venues::LiveFeed;
-use tokio::sync::mpsc::Receiver;
+use stockwise_venues::{KeylessRouter, LiveFeed, OsKeyring, VenueError};
+use tokio::sync::mpsc::{self, Receiver};
 
 /// A price older than this never fires. Wide enough for feeds delayed by 15 minutes.
 const MAX_AGE_NS: i64 = 20 * 60 * 1_000_000_000;
@@ -28,8 +39,12 @@ const NEW_SESSION_NS: i64 = 6 * 3600 * 1_000_000_000;
 /// How far back past the level (0.1% of it) a price must go before the alert is armed again.
 const REARM_GAP: Decimal = dec!(0.001);
 
+/// How far back imbalance must go before its alert is armed again.
+const IMBALANCE_GAP: Decimal = dec!(0.05);
+
 const FORMS: &str = "use `SYMBOL > PRICE`, `SYMBOL < PRICE`, `SYMBOL crosses PRICE`, \
-                     `SYMBOL +N%` or `SYMBOL -N%`";
+                     `SYMBOL +N%`, `SYMBOL -N%`, `SYMBOL spread > 0.5%`, \
+                     `SYMBOL imbalance > 0.6` or an indicator such as `SYMBOL rsi(14) > 70`";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Rule {
@@ -38,6 +53,12 @@ enum Rule {
     Crosses(Decimal),
     /// Percent change since the previous close; never zero.
     Change(Decimal),
+    /// Bid to ask in percent, above or below.
+    Spread(bool, Decimal),
+    /// Order book imbalance from -1 to 1, above or below.
+    Imbalance(bool, Decimal),
+    /// A condition of the rule language; see [`Indicator`].
+    Indicator,
 }
 
 /// The symbol as typed and the rule.
@@ -50,7 +71,33 @@ fn parse(when: &str) -> Result<(String, Rule), String> {
             "`{raw}` is not a price above zero (no commas or currency signs)"
         )),
     };
+    let above = |op: &str| match op {
+        ">" => Ok(true),
+        "<" => Ok(false),
+        _ => Err(format!("`{op}` is not understood; use > or <")),
+    };
     let (symbol, rule) = match words.as_slice() {
+        [symbol, what, op, level] if what.eq_ignore_ascii_case("spread") => {
+            let percent = level
+                .strip_suffix('%')
+                .and_then(|p| Decimal::from_str(p).ok())
+                .filter(|p| *p > Decimal::ZERO)
+                .ok_or_else(|| format!("`{level}` is not a spread such as 0.5%"))?;
+            (symbol, Rule::Spread(above(op)?, percent))
+        }
+        [symbol, what, op, level] if what.eq_ignore_ascii_case("imbalance") => {
+            let level = Decimal::from_str(level)
+                .ok()
+                .filter(|l| l.abs() < Decimal::ONE)
+                .ok_or_else(|| format!("`{level}` is not an imbalance between -1 and 1"))?;
+            (symbol, Rule::Imbalance(above(op)?, level))
+        }
+        [symbol, first, rest @ ..]
+            if (rest.len() >= 2 || first.contains('('))
+                && first.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '(') =>
+        {
+            (symbol, Rule::Indicator)
+        }
         [symbol, op, level] => {
             let rule = match op.to_ascii_lowercase().as_str() {
                 ">" => Rule::Above(price(level)?),
@@ -132,11 +179,16 @@ struct Alert {
     id: InstrumentId,
     rule: Rule,
     note: Option<String>,
-    desktop: bool,
-    webhook: bool,
+    targets: Vec<Target>,
+    indicator: Option<Indicator>,
     track: Track,
+    /// The time of the last price, bar or book judged.
     last_ts: i64,
     waiting_said: bool,
+    /// Said once why this alert cannot fire.
+    cannot_said: bool,
+    /// A quote with a bid and an ask has been seen.
+    quoted_both: bool,
 }
 
 /// What to print and send for one firing.
@@ -144,8 +196,8 @@ struct Alert {
 struct Event {
     message: String,
     json: serde_json::Value,
-    desktop: bool,
-    webhook: bool,
+    notice: Notice,
+    targets: Vec<Target>,
 }
 
 fn utc(ts_ns: i64) -> DateTime<Utc> {
@@ -165,7 +217,30 @@ impl Alert {
         }
         let price = tick.last.as_decimal();
         let mut change = None;
+        let mut spread = None;
         let fired = match self.rule {
+            // Judged on bars and books, which come from [`Alerts::take_data`].
+            Rule::Indicator | Rule::Imbalance(..) => return None,
+            Rule::Spread(above, level) => {
+                let Some(percent) = triggers::spread_pct(tick) else {
+                    if !self.quoted_both {
+                        self.cannot(&format!(
+                            "{} quotes have no bid and ask, so there is no spread to watch",
+                            self.id.symbol()
+                        ));
+                    }
+                    return None;
+                };
+                self.quoted_both = true;
+                spread = Some(percent);
+                let gap = level / dec!(10);
+                let (met, reset) = if above {
+                    (percent > level, percent <= level - gap)
+                } else {
+                    (percent < level, percent >= level + gap)
+                };
+                self.track.threshold(met, reset)
+            }
             Rule::Above(level) => self
                 .track
                 .threshold(price > level, price <= level - level * REARM_GAP),
@@ -203,11 +278,91 @@ impl Alert {
             }
         };
         self.last_ts = tick.ts_ns;
-        Some(self.event(fired?, tick, change, old))
+        Some(self.event(fired?, tick, change.or(spread), old))
+    }
+
+    /// Say once why this alert will not fire.
+    fn cannot(&mut self, why: &str) {
+        if !std::mem::replace(&mut self.cannot_said, true) {
+            notice::warn(format!("warning: alert `{}` cannot fire: {why}", self.when));
+        }
+    }
+
+    /// Judge an indicator on the finished bars or an imbalance on the book.
+    fn check_data(&mut self, data: &Data) -> Option<Event> {
+        match data {
+            Data::Failed(e @ (VenueError::Unsupported(_) | VenueError::NotFound(_))) => {
+                let why = match self.rule {
+                    Rule::Imbalance(..) => format!(
+                        "there is no order book for {}; only Binance and Coinbase symbols such as \
+                         COINBASE:BTC-USD have one",
+                        self.id.symbol()
+                    ),
+                    _ => e.to_string(),
+                };
+                self.cannot(&why);
+                None
+            }
+            // The feed says when a connection is lost; the next fetch may work.
+            Data::Failed(_) => None,
+            Data::Bars(bars) => {
+                let indicator = self.indicator.as_ref()?;
+                let last = bars.last()?;
+                if last.open_ts_ns <= self.last_ts {
+                    return None;
+                }
+                let Some(holds) = indicator.watched.holds(bars) else {
+                    let why = format!(
+                        "it needs {} bars and {} has {}",
+                        indicator.watched.warmup(),
+                        self.id.symbol(),
+                        bars.len()
+                    );
+                    self.cannot(&why);
+                    return None;
+                };
+                let day = utc(last.open_ts_ns).format(if indicator.minute {
+                    "%Y-%m-%d %H:%M UTC"
+                } else {
+                    "%Y-%m-%d"
+                });
+                let kind = if indicator.minute { "minute" } else { "daily" };
+                let what = format!(
+                    "{} on the {kind} bar of {day} (close {})",
+                    indicator.text,
+                    last.close.as_decimal()
+                );
+                let price = last.close.as_decimal();
+                let ts_ns = last.close_ts_ns;
+                self.last_ts = last.open_ts_ns;
+                let fired = self.track.threshold(holds, !holds)?;
+                Some(self.finish(fired, &what, price, ts_ns))
+            }
+            Data::Book(book) => {
+                let Rule::Imbalance(above, level) = self.rule else {
+                    return None;
+                };
+                let (ratio, bids, asks) = triggers::imbalance(book)?;
+                let (met, reset) = if above {
+                    (ratio > level, ratio <= level - IMBALANCE_GAP)
+                } else {
+                    (ratio < level, ratio >= level + IMBALANCE_GAP)
+                };
+                let fired = self.track.threshold(met, reset)?;
+                let side = if above { "above" } else { "below" };
+                let what = format!(
+                    "order book imbalance is {side} {level} ({ratio}: {} bid, {} offered, at {})",
+                    bids.normalize(),
+                    asks.normalize(),
+                    utc(book.ts_ns).format("%H:%M UTC")
+                );
+                let best = book.bids.first()?.price.as_decimal();
+                Some(self.finish(fired, &what, best, book.ts_ns))
+            }
+        }
     }
 
     fn event(&self, fired: Fired, tick: &Tick, change: Option<Decimal>, old: bool) -> Event {
-        let name = self.id.symbol();
         let price = tick.last.as_decimal();
         let what = match self.rule {
             Rule::Above(level) => format!("is above {level}"),
@@ -220,8 +375,19 @@ impl Alert {
                 format!("is up {p}% or more since the previous close")
             }
             Rule::Change(p) => format!("is down {}% or more since the previous close", p.abs()),
+            Rule::Spread(above, level) => {
+                format!(
+                    "spread is {} {level}%",
+                    if above { "above" } else { "below" }
+                )
+            }
+            // These are worded in [`Self::check_data`].
+            Rule::Imbalance(..) | Rule::Indicator => String::new(),
         };
         let change = change.map_or_else(String::new, |c| {
+            if matches!(self.rule, Rule::Spread(..)) {
+                return format!("spread {c}%, ");
+            }
             let sign = if c > Decimal::ZERO { "+" } else { "" };
             format!("{sign}{c}%, ")
         });
@@ -239,13 +405,18 @@ impl Alert {
         } else {
             at.format("%H:%M UTC").to_string()
         };
+        let what = format!("{what} ({change}{price} at {time}{hours})");
+        self.finish(fired, &what, price, tick.ts_ns)
+    }
+
+    fn finish(&self, fired: Fired, what: &str, price: Decimal, ts_ns: i64) -> Event {
+        let at = utc(ts_ns);
         let already = if fired == Fired::AlreadyTrue {
             ", already true when watching began"
         } else {
             ""
         };
-        let mut message =
-            format!("ALERT: {name} {what} ({change}{price} at {time}{hours}){already}");
+        let mut message = format!("ALERT: {} {what}{already}", self.id.symbol());
         if let Some(note) = &self.note {
             message.push_str(&format!(" - {note}"));
         }
@@ -259,11 +430,22 @@ impl Alert {
             "note": self.note,
             "message": message,
         });
+        let mut notice = Notice::new(Kind::Alert, self.id.to_string(), message.clone());
+        for name in [
+            "condition",
+            "symbol",
+            "price",
+            "time",
+            "already_true",
+            "note",
+        ] {
+            notice = notice.with(name, json[name].clone());
+        }
         Event {
             message,
             json,
-            desktop: self.desktop,
-            webhook: self.webhook,
+            notice,
+            targets: self.targets.clone(),
         }
     }
 }
@@ -271,48 +453,111 @@ impl Alert {
 /// The alerts of one `watch --stream` run.
 pub(super) struct Alerts {
     list: Vec<Alert>,
-    delivery: deliver::Delivery,
+    notifier: Option<Notifier>,
+    data: Option<Receiver<(usize, Data)>>,
 }
 
 impl Alerts {
     /// Check every configured and typed alert before the feed starts.
     pub(super) fn new(specs: &[AlertSpec], webhook: Option<&str>) -> Result<Self> {
         let mut list = Vec::with_capacity(specs.len());
+        let mut addresses = HashMap::new();
         for spec in specs {
             let when = spec.when.trim();
             let (symbol, rule) = match parse(when) {
                 Ok(parsed) => parsed,
                 Err(why) => bail_invalid!("alert `{when}`: {why}"),
             };
+            let indicator = if rule == Rule::Indicator {
+                let rest = when.split_once(char::is_whitespace).map_or("", |(_, r)| r);
+                match Indicator::parse(rest) {
+                    Ok(indicator) => Some(indicator),
+                    Err(why) => bail_invalid!("alert `{when}`: {why}; or {FORMS}"),
+                }
+            } else {
+                None
+            };
             let id = match symbols::resolve(&symbol).parse::<InstrumentId>() {
                 Ok(id) => id,
                 Err(err) => bail_invalid!("alert `{when}`: invalid symbol `{symbol}`: {err}"),
             };
-            let (mut desktop, mut webhook) = (false, false);
-            for kind in &spec.notify {
-                match kind.as_str() {
-                    "desktop" => desktop = true,
-                    "webhook" => webhook = true,
-                    other => bail_invalid!(
-                        "alert `{when}`: cannot notify by `{other}`; use desktop or webhook"
-                    ),
+            let mut targets = Vec::new();
+            for name in &spec.notify {
+                let target = match Target::parse(name) {
+                    Ok(target) => target,
+                    Err(why) => bail_invalid!("alert `{when}`: {why}"),
+                };
+                // A missing or wrong address is said now, not when the alert fires.
+                if let Entry::Vacant(slot) = addresses.entry(target) {
+                    match resolve(target, webhook) {
+                        Ok(address) => slot.insert(address),
+                        Err(why) => bail_invalid!("alert `{when}`: {why}"),
+                    };
                 }
+                targets.push(target);
             }
             list.push(Alert {
                 when: when.to_string(),
                 id,
                 rule,
                 note: spec.note.clone(),
-                desktop,
-                webhook,
+                targets,
+                indicator,
                 track: Track::default(),
                 last_ts: i64::MIN,
                 waiting_said: false,
+                cannot_said: false,
+                quoted_both: false,
             });
         }
-        let wanted = list.iter().any(|a| a.webhook);
-        let delivery = deliver::Delivery::new(wanted.then_some(webhook).flatten(), wanted)?;
-        Ok(Self { list, delivery })
+        let notifier = (!addresses.is_empty()).then(|| {
+            let resolve: Resolve = Box::new(move |target| {
+                let found = addresses.get(&target).cloned();
+                found.ok_or_else(|| format!("no address for {}", target.name()))
+            });
+            Notifier::start(resolve)
+        });
+        Ok(Self {
+            list,
+            notifier,
+            data: None,
+        })
+    }
+
+    /// Start fetching the bars and order books the triggers need.
+    pub(super) fn follow(&mut self, router: &Arc<KeylessRouter>, every: Duration) {
+        let (send, data) = mpsc::channel(32);
+        for (index, alert) in self.list.iter().enumerate() {
+            let need = match (&alert.indicator, alert.rule) {
+                (Some(indicator), _) => Need::Bars(Box::new(indicator.clone())),
+                (None, Rule::Imbalance(..)) => Need::Book,
+                _ => continue,
+            };
+            let id = alert.id.clone();
+            let router = Arc::clone(router);
+            tokio::spawn(triggers::follow(
+                router,
+                index,
+                id,
+                need,
+                every,
+                send.clone(),
+            ));
+        }
+        self.data = Some(data);
+    }
+
+    fn take_data(&mut self) -> Vec<Event> {
+        let mut fired = Vec::new();
+        let Some(data) = &mut self.data else {
+            return fired;
+        };
+        while let Ok((index, data)) = data.try_recv() {
+            if let Some(alert) = self.list.get_mut(index) {
+                fired.extend(alert.check_data(&data));
+            }
+        }
+        fired
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -340,17 +585,12 @@ impl Alerts {
         );
         for alert in &self.list {
             let mut how = vec!["screen"];
-            if alert.desktop {
-                how.push(
-                    if deliver::desktop_command(std::env::consts::OS, "").is_some() {
-                        "desktop"
-                    } else {
-                        "desktop (not supported on this system)"
-                    },
-                );
-            }
-            if alert.webhook {
-                how.push("webhook");
+            for target in &alert.targets {
+                let desktop = deliver::desktop_command(std::env::consts::OS, "").is_some();
+                how.push(match target {
+                    Target::Desktop if !desktop => "desktop (not supported on this system)",
+                    other => other.name(),
+                });
             }
             eprintln!("  {} -> {}", alert.when, how.join(", "));
         }
@@ -389,6 +629,7 @@ impl Alerts {
                 fired.extend(self.evaluate(&tick, closes, now));
             }
         }
+        fired.extend(self.take_data());
         let ids = self.with_symbols(&[]);
         for id in ids {
             let Some(state) = feed.state(&id) else {
@@ -400,7 +641,8 @@ impl Alerts {
             let Some(tick) = state.latest else { continue };
             fired.extend(self.evaluate(&tick, closes, now));
             for alert in self.list.iter_mut().filter(|a| a.id == id) {
-                let waiting = !alert.track.seen || alert.track.armed;
+                let waiting = !matches!(alert.rule, Rule::Indicator | Rule::Imbalance(..))
+                    && (!alert.track.seen || alert.track.armed);
                 if waiting && !alert.waiting_said && now - tick.ts_ns > MAX_AGE_NS {
                     alert.waiting_said = true;
                     eprintln!(
@@ -418,15 +660,47 @@ impl Alerts {
                 OutputFormat::Json => eprintln!("{}", event.json),
                 OutputFormat::Csv => eprintln!("{}", event.message),
             }
-            self.delivery.send(&event);
+            if let Some(notifier) = &self.notifier {
+                notifier.sender().send(event.notice, event.targets);
+            }
         }
-        self.delivery.reap();
     }
 
     /// Give deliveries already started a moment to finish.
     pub(super) async fn finish(&mut self) {
-        self.delivery.finish().await;
+        if let Some(notifier) = self.notifier.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(notifier)).await;
+        }
     }
+}
+
+/// The saved address of `target`: the environment, the settings (webhook) or the keyring.
+fn resolve(target: Target, webhook: Option<&str>) -> Result<deliver::Address, String> {
+    let env = std::env::var(notify::variable(target))
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let config = webhook.filter(|_| target == Target::Webhook);
+    notify::lookup(target, env, config.map(str::to_string), &OsKeyring)
+}
+
+/// Send what happens (paper orders, risk limits, price feeds) to the targets of `notify` until the
+/// returned value is dropped. A wrong setting only warns: it must not stop a command that trades.
+pub(super) fn listen(names: &[String], webhook: Option<String>) -> Option<Notifier> {
+    let mut targets = Vec::new();
+    for name in names {
+        match Target::parse(name) {
+            Ok(target) => targets.push(target),
+            Err(why) => notice::warn(format!("warning: `notify` in stockwise.toml: {why}")),
+        }
+    }
+    if targets.is_empty() {
+        return None;
+    }
+    let notifier = Notifier::start(Box::new(move |target| resolve(target, webhook.as_deref())));
+    let sender = notifier.sender();
+    notice::watch_account(&crate::cli::paper::db_path());
+    notice::listen(Box::new(move |told| sender.send(told, targets.clone())));
+    Some(notifier)
 }
 
 #[cfg(test)]

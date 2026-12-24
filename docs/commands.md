@@ -76,14 +76,71 @@ without a price or a current exchange rate is named and left out of the total. I
 
 ## Alerts
 
+StockWise can tell you about prices, paper orders, risk limits and lost price feeds. It does so only while
+a command runs.
+
+### Triggers you write
+
 ```bash
 stockwise watch AAPL --stream --alert "AAPL > 350" --notify desktop
+stockwise watch COINBASE:BTC-USD --stream --alert "COINBASE:BTC-USD imbalance > 0.6"
 ```
 
-`--alert` (repeatable) takes `>`, `<`, `crosses`, or a percent move such as `+5%` or `-5%`. Percent
-alerts fire only in regular hours. An alert fires once, and again only after the price is back past
-the level by 0.1%. Alerts work only while the command runs. `--notify` takes `desktop` (macOS and
-Linux) and `webhook`; set `alert_webhook` in the config or `STOCKWISE_ALERT_WEBHOOK`.
+`--alert` is repeatable, and `[[alerts]]` in `stockwise.toml` holds the ones you keep.
+
+| Condition | Fires when |
+|---|---|
+| `AAPL > 350`, `AAPL < 300`, `AAPL crosses 320` | The price is past the level |
+| `AAPL +5%`, `AAPL -5%` | The price moved that far since the previous close, in regular hours |
+| `AAPL spread > 0.5%` | The gap between bid and ask is that wide (crypto feeds) |
+| `COINBASE:BTC-USD imbalance > 0.6` | The top 10 levels of the order book (Binance, Coinbase) lean that far, from -1 (all offers) to 1 (all bids) |
+| `AAPL rsi(14) > 70`, `AAPL 1m close crosses above sma(20)` | An indicator of the [strategy rules](backtesting.md#rules) holds on a finished daily or minute bar |
+
+An alert fires once, and again only after the condition was clearly false. When a feed has no bid
+and ask, or no order book, StockWise says so.
+
+### What StockWise tells you by itself
+
+Set `notify` in `stockwise.toml` to hear about these from any command:
+
+```toml
+notify = ["desktop", "slack"]
+```
+
+- a paper order filled, partly filled, refused or cancelled
+- an order blocked by a risk limit, and the daily loss limit reached
+- the kill switch turned on
+- a price feed lost, and back
+
+A `--dry-run` sends nothing.
+
+### Targets
+
+`desktop` needs nothing (macOS and Linux). Save the address of any other target once, in the OS
+keyring. `alert set` reads it from stdin, so it stays out of your shell history.
+
+```bash
+stockwise alert set slack
+stockwise alert test slack
+stockwise alert forget slack
+```
+
+| Target | What to save |
+|---|---|
+| `webhook` | Any URL. It gets JSON with `event`, `subject`, `message`, `time` and `id` |
+| `slack` | An incoming webhook: `https://hooks.slack.com/services/…` |
+| `discord` | A channel webhook: `https://discord.com/api/webhooks/…` |
+| `telegram` | `https://api.telegram.org/bot<token>/sendMessage?chat_id=<chat>` |
+| `pagerduty` | The routing key of an Events API v2 integration. Fills and cancellations are not sent; a feed that comes back resolves its incident |
+
+Instead of the keyring you can set `STOCKWISE_ALERT_SLACK` (and `_DISCORD`, `_TELEGRAM`, …). For
+the webhook, `alert_webhook` in the config also works. Addresses must be `https://`, or `http://`
+on your own computer.
+
+- Messages carry no account number and no balance.
+- A target that is slow or down never delays trading or prices. StockWise warns about it once.
+- The same thing is told at most once a minute, and no more than 30 messages go out in a minute.
+  The next message says how many were left out.
 
 ## dashboard
 
@@ -251,6 +308,7 @@ refresh_ms = 1000
 currency = "USD"
 default_mode = "paper"        # "live" is refused
 # alert_webhook = "https://..."
+# notify = ["desktop"]        # paper orders, risk limits and price feeds
 sort = "change_pct"           # change_pct, alpha, value, custom
 
 [display]

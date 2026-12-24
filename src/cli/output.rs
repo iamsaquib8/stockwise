@@ -219,6 +219,12 @@ mod tests {
         ("order status", "json, csv"),
         ("order positions", "json, csv"),
         ("order check", "json, csv"),
+        (
+            "alert set",
+            "none: reads the address from stdin, prints text",
+        ),
+        ("alert forget", "none: prints text"),
+        ("alert test", "none: prints text"),
         ("venue ls", "json, csv"),
         (
             "venue login",

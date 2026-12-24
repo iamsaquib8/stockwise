@@ -251,6 +251,8 @@ pub struct WorkspaceConfig {
     /// Where `notify = ["webhook"]` posts to, unless the environment says otherwise.
     #[serde(skip_serializing)]
     pub webhook: Option<WebhookUrl>,
+    /// Targets told about paper orders, risk limits and price feeds while a command runs.
+    pub notify: Vec<String>,
 }
 
 /// One `[[alerts]]` entry; the condition is read when watching starts.
@@ -288,6 +290,7 @@ impl Default for WorkspaceConfig {
             lots: Vec::new(),
             alerts: Vec::new(),
             webhook: None,
+            notify: Vec::new(),
             risk: RiskLimits {
                 max_order_notional: DEFAULT_MAX_ORDER_NOTIONAL,
                 max_position_weight_pct: DEFAULT_MAX_POSITION_WEIGHT_PCT,
@@ -458,6 +461,7 @@ impl WorkspaceConfig {
             risk,
             alerts: raw.alerts,
             webhook: raw.alert_webhook,
+            notify: raw.notify,
         })
     }
 
@@ -561,6 +565,8 @@ struct RawWorkspaceConfig {
     #[serde(default)]
     alerts: Vec<AlertSpec>,
     alert_webhook: Option<WebhookUrl>,
+    #[serde(default)]
+    notify: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]

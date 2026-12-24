@@ -1,14 +1,253 @@
-//! Desktop and webhook delivery. Nothing here goes through a shell, and the webhook
-//! URL is a secret: it is never printed, and neither is an error that may quote it.
+//! Where a message goes and what it looks like there. Nothing here goes through a shell, and an
+//! address is a secret: it is never printed, and neither is an error that may quote it.
 
-use super::Event;
-use crate::cli::error::bail_invalid;
-use anyhow::Result;
+use chrono::{SecondsFormat, Utc};
+use serde_json::{Value, json};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::task::JoinSet;
+use stockwise_bus::{Kind, Notice};
+use stockwise_venues::Secret;
 
 const TITLE: &str = "StockWise alert";
+const PAGERDUTY: &str = "https://events.pagerduty.com/v2/enqueue";
+/// No message is longer than this, however long the text from outside was.
+const MAX_CHARS: usize = 600;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Target {
+    Desktop,
+    Webhook,
+    Slack,
+    Discord,
+    Telegram,
+    PagerDuty,
+}
+
+impl Target {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Desktop,
+        Self::Webhook,
+        Self::Slack,
+        Self::Discord,
+        Self::Telegram,
+        Self::PagerDuty,
+    ];
+    pub(crate) const NAMES: [&str; 6] = [
+        "desktop",
+        "webhook",
+        "slack",
+        "discord",
+        "telegram",
+        "pagerduty",
+    ];
+
+    pub(crate) fn name(self) -> &'static str {
+        Self::NAMES[self as usize]
+    }
+
+    pub(crate) fn parse(name: &str) -> Result<Self, String> {
+        let found = Self::ALL.into_iter().find(|t| t.name() == name);
+        found.ok_or_else(|| {
+            format!(
+                "cannot notify by `{name}`; use one of {}",
+                Self::NAMES.join(", ")
+            )
+        })
+    }
+
+    /// PagerDuty wakes people, so fills and cancellations do not go there.
+    pub(crate) fn wants(self, kind: Kind) -> bool {
+        let routine = matches!(
+            kind,
+            Kind::OrderFilled | Kind::OrderPartlyFilled | Kind::OrderCancelled
+        );
+        !(self == Self::PagerDuty && routine)
+    }
+}
+
+/// A target that is ready to be sent to.
+#[derive(Debug, Clone)]
+pub(crate) enum Address {
+    Desktop,
+    Webhook(Secret),
+    Slack(Secret),
+    Discord(Secret),
+    Telegram { url: Secret, chat: Secret },
+    PagerDuty { url: Secret, key: Secret },
+}
+
+/// `https`, or `http` to this computer only.
+fn allowed_url(url: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(url.trim()).ok()?;
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    (url.scheme() == "https" || url.scheme() == "http" && local).then_some(url)
+}
+
+/// What was saved for `target`, checked. The error never quotes it.
+pub(crate) fn address(target: Target, saved: &str) -> Result<Address, String> {
+    let name = target.name();
+    let not_a_url =
+        || format!("the {name} address must be an https:// URL (http:// only for localhost)");
+    let url = || allowed_url(saved).ok_or_else(not_a_url);
+    let secret = |url: &reqwest::Url| Secret::new(url.as_str());
+    let query = |url: &reqwest::Url, key: &str| {
+        let found = url.query_pairs().find(|(k, _)| k == key);
+        found.map(|(_, v)| v.into_owned()).filter(|v| !v.is_empty())
+    };
+    Ok(match target {
+        Target::Desktop => Address::Desktop,
+        Target::Webhook => Address::Webhook(secret(&url()?)),
+        Target::Slack => Address::Slack(secret(&url()?)),
+        Target::Discord => Address::Discord(secret(&url()?)),
+        Target::Telegram => {
+            let mut url = url()?;
+            let chat = query(&url, "chat_id").ok_or(
+                "the telegram address must end in ?chat_id=…: \
+                 https://api.telegram.org/bot<token>/sendMessage?chat_id=<chat>",
+            )?;
+            url.set_query(None);
+            Address::Telegram {
+                url: secret(&url),
+                chat: Secret::new(chat),
+            }
+        }
+        Target::PagerDuty => {
+            let saved = saved.trim();
+            let (url, key) = if saved.contains("://") {
+                let mut url = url()?;
+                let key = query(&url, "routing_key")
+                    .ok_or("a pagerduty address needs ?routing_key=…, or save only the key")?;
+                url.set_query(None);
+                (secret(&url), key)
+            } else if !saved.is_empty() && saved.chars().all(|c| c.is_ascii_alphanumeric()) {
+                (Secret::new(PAGERDUTY), saved.to_string())
+            } else {
+                return Err("the pagerduty routing key is letters and digits only".into());
+            };
+            Address::PagerDuty {
+                url,
+                key: Secret::new(key),
+            }
+        }
+    })
+}
+
+/// One line, of a bounded length, that mentions nobody: symbols and errors come from outside.
+pub(crate) fn clean(text: &str) -> String {
+    let mut out = String::new();
+    for (n, c) in text.chars().enumerate() {
+        if n == MAX_CHARS {
+            out.push('…');
+            break;
+        }
+        match c {
+            '@' => out.push_str("@\u{200b}"),
+            // Also the characters that reorder or hide text.
+            c if c.is_control()
+                || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
+            {
+                out.push(' ');
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Slack reads `<…>` as links and mentions.
+fn slack_text(text: &str) -> String {
+    clean(text)
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn discord_text(text: &str) -> String {
+    let mut out = String::new();
+    for c in clean(text).chars() {
+        if matches!(
+            c,
+            '\\' | '*' | '_' | '~' | '`' | '|' | '>' | '[' | ']' | '<'
+        ) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The parts of `notice` as an object.
+fn details(notice: &Notice) -> serde_json::Map<String, Value> {
+    let mut out = serde_json::Map::new();
+    out.insert("subject".into(), clean(&notice.subject).into());
+    for (name, value) in &notice.fields {
+        let value = match value {
+            Value::String(text) => clean(text).into(),
+            other => other.clone(),
+        };
+        out.insert((*name).into(), value);
+    }
+    out
+}
+
+/// What is posted to `address`. `id` is the same when a delivery is tried again.
+pub(crate) fn body(address: &Address, notice: &Notice, id: &str) -> Value {
+    let message = notice.message.as_str();
+    let nobody = json!({ "parse": [] });
+    match address {
+        Address::Desktop => Value::Null,
+        Address::Webhook(_) => {
+            let mut body = details(notice);
+            body.entry("time")
+                .or_insert_with(|| Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true).into());
+            body.insert("event".into(), notice.kind.name().into());
+            body.insert("id".into(), id.into());
+            body.insert("message".into(), clean(message).into());
+            // Slack reads `text` and Discord `content`, for those who point this at them.
+            body.insert("text".into(), slack_text(message).into());
+            body.insert("content".into(), discord_text(message).into());
+            body.insert("allowed_mentions".into(), nobody);
+            body.into()
+        }
+        Address::Slack(_) => json!({ "text": slack_text(message) }),
+        Address::Discord(_) => {
+            json!({ "content": discord_text(message), "allowed_mentions": nobody })
+        }
+        // No `parse_mode`: the text is shown as it is.
+        Address::Telegram { chat, .. } => {
+            json!({ "chat_id": chat.expose(), "text": clean(message) })
+        }
+        Address::PagerDuty { key, .. } => {
+            let (action, dedup) = match notice.kind {
+                Kind::ConnectionLost | Kind::ConnectionBack => (
+                    if notice.kind == Kind::ConnectionBack {
+                        "resolve"
+                    } else {
+                        "trigger"
+                    },
+                    format!("stockwise-connection-{}", clean(&notice.subject)),
+                ),
+                _ => ("trigger", format!("stockwise-{id}")),
+            };
+            let severity = match notice.kind {
+                Kind::DailyLoss | Kind::KillSwitch => "critical",
+                Kind::Test | Kind::Alert => "info",
+                _ => "warning",
+            };
+            json!({
+                "routing_key": key.expose(),
+                "event_action": action,
+                "dedup_key": dedup,
+                "payload": {
+                    "summary": clean(message),
+                    "source": "stockwise",
+                    "severity": severity,
+                    "custom_details": details(notice),
+                },
+            })
+        }
+    }
+}
 
 /// The system's own notifier, with the text as separate arguments.
 pub(super) fn desktop_command(os: &str, body: &str) -> Option<(&'static str, Vec<String>)> {
@@ -44,7 +283,7 @@ async fn notify_desktop(body: String) -> Result<(), String> {
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .status();
-    match tokio::time::timeout(Duration::from_secs(10), run).await {
+    match tokio::time::timeout(Duration::from_secs(5), run).await {
         Ok(Ok(status)) if status.success() => Ok(()),
         Ok(Ok(status)) => Err(format!("{program} failed ({status})")),
         Ok(Err(err)) => Err(format!("could not run {program}: {}", err.kind())),
@@ -52,24 +291,9 @@ async fn notify_desktop(body: String) -> Result<(), String> {
     }
 }
 
-/// `https`, or `http` to this computer only.
-fn url_is_allowed(url: &str) -> bool {
-    let Ok(client) = stockwise_venues::build_http_client(5) else {
-        return false;
-    };
-    let Ok(request) = client.post(url).build() else {
-        return false;
-    };
-    let url = request.url();
-    match url.scheme() {
-        "https" => true,
-        "http" => matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
-        _ => false,
-    }
-}
-
-/// POST with no redirects and a 5 s limit, trying once more if that could help.
-pub(super) async fn post(url: &str, body: &serde_json::Value) -> Result<(), String> {
+/// POST with no redirects and a 5 s limit. It is tried again only when the first try cannot have
+/// been taken, so that one message does not arrive twice.
+pub(super) async fn post(url: &str, body: &Value) -> Result<(), String> {
     let client = stockwise_venues::build_http_client(5).map_err(|_| "no HTTP client")?;
     let mut failure = String::new();
     for _ in 0..2 {
@@ -82,97 +306,24 @@ pub(super) async fn post(url: &str, body: &serde_json::Value) -> Result<(), Stri
                     break;
                 }
             }
-            Err(err) if err.is_timeout() => failure = "no answer within 5 s".into(),
             Err(err) if err.is_connect() => failure = "could not connect".into(),
-            Err(_) => failure = "the request failed".into(),
+            Err(err) => {
+                return Err(if err.is_timeout() {
+                    "no answer within 5 s".into()
+                } else {
+                    "the request failed".into()
+                });
+            }
         }
     }
     Err(failure)
 }
 
-/// Discord reads `content`, Slack reads `text`.
-fn body(event: &Event) -> serde_json::Value {
-    let mut body = event.json.clone();
-    body["text"] = event.message.clone().into();
-    body["content"] = event.message.clone().into();
-    body
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Kind {
-    Desktop,
-    Webhook,
-}
-
-pub(super) struct Delivery {
-    webhook: Option<String>,
-    running: JoinSet<(Kind, Result<(), String>)>,
-    warned: [bool; 2],
-}
-
-impl Delivery {
-    pub(super) fn new(webhook: Option<&str>, wanted: bool) -> Result<Self> {
-        if wanted {
-            let Some(url) = webhook else {
-                bail_invalid!(
-                    "an alert asks for a webhook but none is set; set STOCKWISE_ALERT_WEBHOOK \
-                     or `alert_webhook` in stockwise.toml"
-                );
-            };
-            if !url_is_allowed(url) {
-                bail_invalid!(
-                    "the alert webhook must be an https:// URL (http:// only for localhost)"
-                );
-            }
-        }
-        Ok(Self {
-            webhook: webhook.map(str::to_string),
-            running: JoinSet::new(),
-            warned: [false; 2],
-        })
-    }
-
-    /// Start the deliveries without holding up the stream.
-    pub(super) fn send(&mut self, event: &Event) {
-        if event.desktop {
-            let message = event.message.clone();
-            self.running
-                .spawn(async { (Kind::Desktop, notify_desktop(message).await) });
-        }
-        if let (true, Some(url)) = (event.webhook, self.webhook.clone()) {
-            let body = body(event);
-            self.running
-                .spawn(async move { (Kind::Webhook, post(&url, &body).await) });
-        }
-    }
-
-    fn warn(&mut self, kind: Kind, why: &str) {
-        if !std::mem::replace(&mut self.warned[kind as usize], true) {
-            let name = match kind {
-                Kind::Desktop => "desktop",
-                Kind::Webhook => "webhook",
-            };
-            eprintln!("warning: alert {name} delivery failed: {why} (said once)");
-        }
-    }
-
-    pub(super) fn reap(&mut self) {
-        while let Some(done) = self.running.try_join_next() {
-            if let Ok((kind, Err(why))) = done {
-                self.warn(kind, &why);
-            }
-        }
-    }
-
-    pub(super) async fn finish(&mut self) {
-        let wait = async {
-            while let Some(done) = self.running.join_next().await {
-                if let Ok((kind, Err(why))) = done {
-                    self.warn(kind, &why);
-                }
-            }
-        };
-        // Two 5 s attempts and a little room.
-        let _ = tokio::time::timeout(Duration::from_secs(11), wait).await;
-    }
+pub(crate) async fn deliver(address: &Address, notice: &Notice, id: &str) -> Result<(), String> {
+    let url = match address {
+        Address::Desktop => return notify_desktop(clean(&notice.message)).await,
+        Address::Webhook(url) | Address::Slack(url) | Address::Discord(url) => url,
+        Address::Telegram { url, .. } | Address::PagerDuty { url, .. } => url,
+    };
+    post(url.expose(), &body(address, notice, id)).await
 }

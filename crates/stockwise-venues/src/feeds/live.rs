@@ -31,10 +31,11 @@ use crate::feeds::stream::{
 };
 use crate::traits::{MarketFeed, ReconnectPolicy, VenueError};
 use rust_decimal::Decimal;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+use stockwise_bus::{Kind, Notice, notice};
 use stockwise_types::{InstrumentId, MarketEvent, Price, Qty, Tick};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -145,6 +146,8 @@ struct Entry {
     answered_at: Option<Instant>,
     streamed_at: Option<Instant>,
     failing_since: Option<Instant>,
+    /// Polls in a row that got no usable answer from the venue.
+    unanswered: u32,
     error: Option<Arc<VenueError>>,
     streamed: u64,
     polled: u64,
@@ -163,18 +166,48 @@ impl Entry {
             self.outage += since.elapsed();
         }
         self.error = None;
+        self.unanswered = 0;
     }
 }
+
+/// Polls in a row that must fail before the feed of a venue counts as lost.
+const LOST_AFTER: u32 = 2;
 
 struct Hub {
     events: mpsc::Sender<MarketEvent>,
     stopped: AtomicBool,
     entries: Mutex<BTreeMap<InstrumentId, Entry>>,
+    /// The symbols each venue is not answering for. Locked after `entries`.
+    lost: Mutex<BTreeMap<&'static str, BTreeSet<InstrumentId>>>,
 }
 
 impl Hub {
     fn lock(&self) -> MutexGuard<'_, BTreeMap<InstrumentId, Entry>> {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Tell the alert targets when a venue stops answering, and when it answers for every
+    /// symbol again.
+    fn heard(&self, instrument: &InstrumentId, answered: bool) {
+        let venue = route_venue(instrument);
+        let mut lost = self.lost.lock().unwrap_or_else(PoisonError::into_inner);
+        let failing = lost.entry(venue).or_default();
+        let (kind, message) = if answered {
+            if !failing.remove(instrument) || !failing.is_empty() {
+                return;
+            }
+            let message = format!("price feed {venue} is back");
+            (Kind::ConnectionBack, message)
+        } else {
+            let first = failing.is_empty();
+            failing.insert(instrument.clone());
+            if !first {
+                return;
+            }
+            let message = format!("price feed {venue} lost: no answer for {instrument}");
+            (Kind::ConnectionLost, message)
+        };
+        notice::send(Notice::new(kind, venue, message));
     }
 
     fn on_stream(&self, event: StreamEvent) {
@@ -233,6 +266,7 @@ impl Hub {
         }
         entry.answered_at = Some(now);
         entry.recovered();
+        self.heard(&tick.instrument, true);
         if outdated {
             return;
         }
@@ -297,6 +331,15 @@ impl Hub {
         if entry.failing_since.is_none() {
             entry.failing_since = Some(Instant::now());
             entry.outages += 1;
+        }
+        if matches!(
+            error,
+            VenueError::Disconnected(_) | VenueError::Timeout(_) | VenueError::Http(_)
+        ) {
+            entry.unanswered = entry.unanswered.saturating_add(1);
+            if entry.unanswered >= LOST_AFTER {
+                self.heard(instrument, false);
+            }
         }
         entry.error = Some(Arc::new(error));
     }
@@ -365,6 +408,7 @@ impl LiveFeed {
         let hub = Arc::new(Hub {
             events,
             stopped: AtomicBool::new(false),
+            lost: Mutex::default(),
             entries: Mutex::new(
                 unique
                     .iter()
@@ -808,5 +852,26 @@ mod tests {
         until(|| feed.state(&id).unwrap().error.is_some()).await;
         let calls = polled.calls.load(Ordering::SeqCst);
         until(|| polled.calls.load(Ordering::SeqCst) >= calls + 2).await;
+    }
+
+    #[test]
+    fn a_venue_is_lost_once_and_back_when_every_symbol_answers() {
+        thread_local!(static TOLD: std::cell::RefCell<Vec<Kind>> = Default::default());
+        notice::listen(Box::new(|n| TOLD.with_borrow_mut(|t| t.push(n.kind))));
+        let hub = Hub {
+            events: mpsc::channel(1).0,
+            stopped: AtomicBool::new(false),
+            entries: Mutex::default(),
+            lost: Mutex::default(),
+        };
+        let heard = |symbol: &str, answered| hub.heard(&symbol.parse().unwrap(), answered);
+        heard("AAPL", false);
+        heard("MSFT", false);
+        heard("AAPL", false);
+        heard("AAPL", true);
+        assert_eq!(TOLD.take(), [Kind::ConnectionLost]);
+        heard("MSFT", true);
+        heard("MSFT", true);
+        assert_eq!(TOLD.take(), [Kind::ConnectionBack]);
     }
 }

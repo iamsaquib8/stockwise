@@ -3,11 +3,13 @@
 pub mod clock;
 pub mod envelope;
 pub mod live;
+pub mod notice;
 pub mod replay;
 
 pub use clock::{Clock, SimulatedClock, TzRule, WallClock};
 pub use envelope::{BusEvent, EventEnvelope, EventPriority, MonotonicSeq};
 pub use live::LiveBus;
+pub use notice::{Kind, Notice};
 pub use replay::ReplayQueue;
 
 /// Crate identifier used during workspace initialization checks.

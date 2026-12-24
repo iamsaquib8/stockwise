@@ -1,6 +1,8 @@
 use super::*;
 use crate::cli::config::WorkspaceConfig;
-use stockwise_types::Qty;
+use std::time::Instant;
+use stockwise_types::{Bar, BookLevel, OrderBookL2, Qty};
+use stockwise_venues::MemoryKeyring;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -279,7 +281,7 @@ fn notification_text_is_one_argument_and_never_a_script() {
 
 #[test]
 fn only_https_or_this_computer() {
-    let new = |url| deliver::Delivery::new(Some(url), true);
+    let new = |url| deliver::address(Target::Webhook, url);
     for good in [
         "https://discord.com/api/webhooks/1/x",
         "http://127.0.0.1:8000/h",
@@ -298,10 +300,257 @@ fn only_https_or_this_computer() {
         let Err(err) = new(bad) else {
             panic!("accepted {bad}");
         };
-        assert!(!format!("{err:?}").contains("sekrit"), "{err:?}");
+        assert!(!err.contains("sekrit"), "{err}");
     }
-    assert!(deliver::Delivery::new(None, true).is_err());
-    assert!(deliver::Delivery::new(None, false).is_ok());
+}
+
+#[test]
+fn addresses_are_saved_checked_and_never_quoted() {
+    let store = MemoryKeyring::default();
+    let missing = notify::lookup(Target::Slack, None, None, &store).unwrap_err();
+    assert!(missing.contains("stockwise alert set slack"), "{missing}");
+    assert!(missing.contains("STOCKWISE_ALERT_SLACK"), "{missing}");
+    for (target, bad) in [
+        (Target::Slack, "http://example.com/sekrit"),
+        (
+            Target::Telegram,
+            "https://api.telegram.org/botsekrit/sendMessage",
+        ),
+        (Target::PagerDuty, "sek rit"),
+        (Target::PagerDuty, "https://events.pagerduty.com/sekrit"),
+    ] {
+        let err = commands::save(target, bad, &store).unwrap_err().to_string();
+        assert!(!err.contains("sek"), "{err}");
+    }
+    commands::save(Target::Slack, "https://hooks.slack.com/sekrit\n", &store).unwrap();
+    let found = notify::lookup(Target::Slack, None, None, &store).unwrap();
+    assert!(matches!(found, deliver::Address::Slack(_)));
+    assert!(!format!("{found:?}").contains("sekrit"), "{found:?}");
+}
+
+#[test]
+fn each_target_gets_its_own_shape() {
+    let lost = Notice::new(Kind::ConnectionLost, "yahoo", "price feed yahoo lost");
+    let back = Notice::new(Kind::ConnectionBack, "yahoo", "price feed yahoo is back");
+    let body = |target, saved, notice: &Notice| {
+        deliver::body(&deliver::address(target, saved).unwrap(), notice, "7")
+    };
+    let slack = body(Target::Slack, "https://hooks.slack.com/x", &lost);
+    assert_eq!(
+        slack,
+        serde_json::json!({ "text": "price feed yahoo lost" })
+    );
+    let discord = body(Target::Discord, "https://discord.com/x", &lost);
+    assert_eq!(discord["content"], "price feed yahoo lost");
+    let telegram = "https://api.telegram.org/botT/sendMessage?chat_id=-42";
+    let telegram = body(Target::Telegram, telegram, &lost);
+    assert_eq!(
+        telegram,
+        serde_json::json!({ "chat_id": "-42", "text": "price feed yahoo lost" })
+    );
+    let down = body(Target::PagerDuty, "abc123", &lost);
+    let up = body(Target::PagerDuty, "abc123", &back);
+    assert_eq!(down["routing_key"], "abc123");
+    assert_eq!(down["event_action"], "trigger");
+    assert_eq!(up["event_action"], "resolve");
+    assert_eq!(down["dedup_key"], up["dedup_key"]);
+    let webhook = body(Target::Webhook, "https://example.com/x", &lost);
+    assert_eq!(webhook["event"], "connection_lost");
+    assert_eq!(webhook["subject"], "yahoo");
+    assert_eq!(webhook["id"], "7");
+    assert!(!Target::PagerDuty.wants(Kind::OrderFilled));
+    assert!(Target::PagerDuty.wants(Kind::OrderRefused));
+}
+
+#[test]
+fn text_from_outside_cannot_break_a_message_or_mention_anyone() {
+    let hostile = "<!channel> @everyone **x** `y`\nsecond\u{202e}line & <@U1>";
+    let notice = Notice::new(Kind::OrderRefused, hostile, hostile.repeat(40))
+        .with("order_id", hostile.to_string());
+    let telegram = "https://api.telegram.org/botT/sendMessage?chat_id=1";
+    for (target, saved) in [
+        (Target::Webhook, "https://example.com/x"),
+        (Target::Slack, "https://example.com/x"),
+        (Target::Discord, "https://example.com/x"),
+        (Target::Telegram, telegram),
+        (Target::PagerDuty, "abc123"),
+    ] {
+        let address = deliver::address(target, saved).unwrap();
+        let body = deliver::body(&address, &notice, "1");
+        let sent = body.to_string();
+        assert!(!sent.contains("@everyone"), "{target:?}: {sent}");
+        assert!(!sent.contains("\\n"), "{target:?}: {sent}");
+        assert!(!sent.contains('\u{202e}'), "{target:?}");
+        assert!(sent.len() < 8000, "{target:?}: {}", sent.len());
+        match target {
+            Target::Slack => assert!(!sent.contains('<') && !sent.contains('>'), "{sent}"),
+            Target::Discord => {
+                let content = body["content"].as_str().unwrap();
+                assert!(content.contains(r"\*\*x\*\*"), "{content}");
+                assert_eq!(body["allowed_mentions"]["parse"], serde_json::json!([]));
+            }
+            Target::Telegram => assert!(body.get("parse_mode").is_none()),
+            _ => {}
+        }
+    }
+}
+
+fn message(kind: Kind, subject: &str, text: &str) -> (Notice, Vec<Target>) {
+    (Notice::new(kind, subject, text), vec![Target::Slack])
+}
+
+#[test]
+fn a_flapping_connection_ends_with_its_state_and_a_count() {
+    let mut limiter = notify::Limiter::default();
+    let start = Instant::now();
+    let at = |seconds| start + Duration::from_secs(seconds);
+    let lost = || message(Kind::ConnectionLost, "yahoo", "lost");
+    let back = || message(Kind::ConnectionBack, "yahoo", "back");
+    assert!(limiter.admit(lost(), at(0)).is_some());
+    for n in 1..4 {
+        assert!(limiter.admit(back(), at(n)).is_none());
+        assert!(limiter.admit(lost(), at(n)).is_none());
+    }
+    assert!(limiter.admit(back(), at(5)).is_none());
+    assert!(limiter.due(at(30), false).is_empty());
+    let due = limiter.due(at(60), false);
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].0.message, "back (6 more like this left out)");
+}
+
+#[test]
+fn a_burst_is_cut_and_counted_and_the_daily_loss_is_said_once() {
+    let mut limiter = notify::Limiter::default();
+    let now = Instant::now();
+    let passed = (0..40)
+        .filter(|n| {
+            let one = message(Kind::OrderRefused, "AAPL", &format!("refused {n}"));
+            limiter.admit(one, now).is_some()
+        })
+        .count();
+    assert_eq!((passed, limiter.left_out()), (30, 10));
+    let mut limiter = notify::Limiter::default();
+    let loss = || message(Kind::DailyLoss, "USD", "loss");
+    assert!(limiter.admit(loss(), now).is_some());
+    let later = now + Duration::from_secs(3600);
+    assert!(limiter.admit(loss(), later).is_none());
+    assert!(limiter.due(later, true).is_empty());
+}
+
+#[test]
+fn a_target_that_never_answers_does_not_hold_up_the_sender() {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/sekrit", silent.local_addr().unwrap());
+    let notifier = notify::Notifier::start(Box::new(move |target| deliver::address(target, &url)));
+    let sender = notifier.sender();
+    let began = Instant::now();
+    for n in 0..1000 {
+        let one = Notice::new(Kind::OrderRefused, "AAPL", format!("refused {n}"));
+        sender.send(one, vec![Target::Webhook]);
+    }
+    assert!(began.elapsed() < Duration::from_secs(1));
+    let began = Instant::now();
+    drop(notifier);
+    assert!(began.elapsed() < Duration::from_secs(10));
+}
+
+fn quoted(bid: &str, ask: &str, ts_ns: i64) -> Tick {
+    Tick {
+        bid: Some(px(bid)),
+        ask: Some(px(ask)),
+        ..tick("AAPL", bid, ts_ns)
+    }
+}
+
+#[test]
+fn spread_fires_when_wide_and_says_when_a_feed_has_none() {
+    let none = BTreeMap::new();
+    let mut a = alert("AAPL spread > 0.5%");
+    assert!(
+        a.evaluate(&quoted("100", "100.1", NOW), &none, NOW)
+            .is_empty()
+    );
+    let events = a.evaluate(&quoted("100", "101", NOW + 1), &none, NOW + 1);
+    assert!(
+        events[0]
+            .message
+            .starts_with("ALERT: AAPL spread is above 0.5%"),
+        "{}",
+        events[0].message
+    );
+    let mut a = alert("AAPL spread > 0.5%");
+    assert!(a.evaluate(&tick("AAPL", "100", NOW), &none, NOW).is_empty());
+    assert!(a.list[0].cannot_said);
+    // One cent on a large price is still a spread.
+    let mut a = alert("AAPL spread > 0.00001%");
+    let tight = quoted("47135.06", "47135.07", NOW);
+    assert_eq!(a.evaluate(&tight, &none, NOW).len(), 1);
+}
+
+fn level(price: &str, qty: &str) -> BookLevel {
+    BookLevel {
+        price: px(price),
+        qty: Qty::new(Decimal::from_str(qty).unwrap()),
+    }
+}
+
+#[test]
+fn imbalance_fires_on_the_book_and_says_when_there_is_none() {
+    let mut a = alert("COINBASE:BTC-USD imbalance > 0.6");
+    let book = |bid_size| {
+        Data::Book(OrderBookL2 {
+            instrument: "COINBASE:BTC-USD".parse().unwrap(),
+            ts_ns: NOW,
+            bids: vec![level("100", bid_size)],
+            asks: vec![level("101", "1")],
+        })
+    };
+    assert!(a.list[0].check_data(&book("1")).is_none());
+    let event = a.list[0].check_data(&book("9")).unwrap();
+    assert!(
+        event
+            .message
+            .contains("imbalance is above 0.6 (0.8: 9 bid, 1 offered"),
+        "{}",
+        event.message
+    );
+    let mut a = alert("AAPL imbalance > 0.6");
+    let unsupported = Data::Failed(VenueError::Unsupported("no book".into()));
+    assert!(a.list[0].check_data(&unsupported).is_none());
+    assert!(a.list[0].cannot_said);
+}
+
+#[test]
+fn an_indicator_fires_on_a_finished_bar() {
+    let mut a = alert("AAPL close crosses above sma(3)");
+    assert_eq!(a.list[0].rule, Rule::Indicator);
+    let bars = |closes: &[&str]| {
+        let bar = |(n, close): (i64, &&str)| Bar {
+            instrument: "AAPL".parse().unwrap(),
+            open_ts_ns: NOW + n * MINUTE,
+            close_ts_ns: NOW + (n + 1) * MINUTE,
+            open: px(close),
+            high: px(close),
+            low: px(close),
+            close: px(close),
+            volume: Decimal::ZERO,
+        };
+        Data::Bars((0..).zip(closes).map(bar).collect())
+    };
+    assert!(a.list[0].check_data(&bars(&["10", "9", "8"])).is_none());
+    let event = a.list[0]
+        .check_data(&bars(&["10", "9", "8", "12"]))
+        .unwrap();
+    assert!(
+        event
+            .message
+            .contains("crosses above sma(3) on the daily bar"),
+        "{}",
+        event.message
+    );
+    assert!(parse("AAPL rsi(14)>70").is_ok());
+    assert!(Alerts::new(&[spec("AAPL 1m rsi(14) > 70")], None).is_ok());
+    assert!(Alerts::new(&[spec("AAPL nonsense(3) > 1")], None).is_err());
 }
 
 /// Answer each connection with `response`; hand back what was asked.

@@ -81,6 +81,21 @@ fn start_unknown(unsure: &[InstrumentId]) -> String {
 }
 
 impl RiskRejectReason {
+    /// Whether `text`, the reason of a refused order, says that a risk limit blocked it.
+    #[must_use]
+    pub fn is_limit(text: &str) -> bool {
+        [
+            "kill switch is armed",
+            "symbol ",
+            "order notional ",
+            "projected position weight ",
+            "today's loss of ",
+            "order throttled ",
+        ]
+        .iter()
+        .any(|start| text.starts_with(start))
+    }
+
     /// The rule that refused the order, without the numbers of the one order, so that equal causes
     /// can be counted together.
     #[must_use]
@@ -273,6 +288,45 @@ impl EngineError {
             },
             qty: qty.abs().normalize(),
             instrument,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_risk_limit_is_told_apart_from_a_refusal() {
+        use RiskRejectReason as R;
+        let id: InstrumentId = "AAPL".parse().unwrap();
+        let limits = [
+            R::KillSwitchArmed,
+            R::SymbolNotAllowed(id.clone()),
+            R::OrderNotionalExceeded {
+                notional: Decimal::TWO,
+                limit: Decimal::ONE,
+            },
+            R::PositionWeightExceeded {
+                projected_weight_pct: Decimal::TWO,
+                limit_pct: Decimal::ONE,
+            },
+            R::DailyLossExceeded {
+                daily_pnl: -Decimal::TWO,
+                limit: Decimal::ONE,
+                unsure: Vec::new(),
+            },
+            R::Throttled {
+                instrument: id.clone(),
+                min_interval_ns: 2,
+                elapsed_ns: 1,
+            },
+        ];
+        for reason in limits {
+            assert!(R::is_limit(&reason.to_string()), "{reason}");
+        }
+        for other in [R::InvalidOrder("x".into()), R::MissingReferencePrice(id)] {
+            assert!(!R::is_limit(&other.to_string()), "{other}");
         }
     }
 }

@@ -265,9 +265,10 @@ pub enum Command {
         /// "NVDA -5%" or "^NSEI crosses 26000". Repeatable.
         #[arg(long = "alert", value_name = "CONDITION", requires = "stream")]
         alerts: Vec<String>,
-        /// Also send `--alert` conditions to the desktop or the webhook.
-        #[arg(long, value_name = "desktop|webhook", requires = "alerts",
-              value_parser = ["desktop", "webhook"], value_delimiter = ',')]
+        /// Also send `--alert` conditions to these targets: desktop, webhook, slack, discord,
+        /// telegram or pagerduty.
+        #[arg(long, value_name = "TARGET", requires = "alerts",
+              value_parser = alerts::Target::NAMES, value_delimiter = ',')]
         notify: Vec<String>,
         /// Show what your `[[lots]]` are worth and what they did today.
         #[arg(long, conflicts_with_all = ["symbols", "stream"])]
@@ -393,6 +394,13 @@ pub enum Command {
         /// Order action.
         #[command(subcommand)]
         action: OrderCommand,
+    },
+    /// Set up and test where alerts are sent.
+    #[command(after_help = "Example: stockwise alert test slack")]
+    Alert {
+        /// Alert operation.
+        #[command(subcommand)]
+        action: alerts::commands::AlertCommand,
     },
     /// Manage broker and exchange connections.
     #[command(after_help = "Example: stockwise venue ls")]
@@ -712,6 +720,10 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
     }
 
     let cfg = load_config(cli.config.as_deref())?;
+    if let Some(Command::Alert { action }) = &cli.command {
+        return alerts::commands::run(action, cfg.alert_webhook()).await;
+    }
+    let _notifications = alerts::listen(&cfg.notify, cfg.alert_webhook());
 
     match &cli.command {
         None | Some(Command::Tui { .. }) => {
@@ -939,6 +951,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             runtime::run_mcp(&cfg, cli.config.as_deref(), &transport_norm, *port).await
         }
         Some(Command::Connect { .. }) => unreachable!("handled before loading config"),
+        Some(Command::Alert { .. }) => unreachable!("handled after loading config"),
     }
 }
 
