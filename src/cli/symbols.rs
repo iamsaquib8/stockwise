@@ -4,9 +4,14 @@
 
 use anyhow::Context;
 use stockwise_types::InstrumentId;
-use stockwise_venues::{VenueError, YahooFeed, route_venue};
+use stockwise_venues::{MarketFeed, VenueError, YahooFeed, route_venue};
 
-use super::error::bail_invalid;
+use super::OutputFormat;
+use super::error::{CliError, bail_invalid};
+use crate::terminal::{strip_controls, write_stderr};
+use std::fmt;
+use std::io::{BufRead, IsTerminal, Write};
+use std::time::Duration;
 
 /// Names that are no US ticker and have one obvious instrument: Indian large caps
 /// (the Nifty 50), index names and a few company names.
@@ -199,22 +204,31 @@ pub fn refuse_for_order(raw: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// ` (did you mean ...?)` for a symbol the venue does not have, else empty.
-pub fn not_found_hint(id: &InstrumentId, err: &VenueError) -> String {
-    if !matches!(err, VenueError::NotFound(_)) {
-        return String::new();
-    }
-    let symbol = id.symbol();
-    let name = symbol
-        .strip_suffix(".NS")
-        .or_else(|| symbol.strip_suffix(".BO"))
-        .unwrap_or(symbol);
+/// What the tables know under the name of `id`, unless that is `id` itself.
+fn table_hint(id: &InstrumentId) -> Option<&'static str> {
     [ALIASES, AMBIGUOUS, LISTED]
         .into_iter()
-        .find_map(|table| find(table, name))
+        .find_map(|table| find(table, name_of(id)))
         .filter(|tickers| tickers.parse::<InstrumentId>().ok().as_ref() != Some(id))
-        .map(|tickers| format!(" (did you mean {tickers}?)"))
-        .unwrap_or_default()
+}
+
+/// The symbol without the ending of an Indian exchange.
+fn name_of(id: &InstrumentId) -> &str {
+    let symbol = id.symbol();
+    symbol
+        .strip_suffix(".NS")
+        .or_else(|| symbol.strip_suffix(".BO"))
+        .unwrap_or(symbol)
+}
+
+/// ` (did you mean ...?)` for a symbol the venue does not have, else empty.
+fn not_found_hint(id: &InstrumentId, err: &VenueError) -> String {
+    match table_hint(id) {
+        Some(tickers) if matches!(err, VenueError::NotFound(_)) => {
+            format!(" (did you mean {tickers}?)")
+        }
+        _ => String::new(),
+    }
 }
 
 /// Why `id` has no quote, in one plain sentence. The venue's raw reply stays in the
@@ -224,85 +238,337 @@ pub fn plain_error(id: &InstrumentId, err: &VenueError) -> String {
     if !matches!(err, VenueError::NotFound(_)) {
         return format!("{id}: {err}");
     }
-    let symbol = id.symbol();
-    let advice = if hint.is_empty() {
-        ". Check the ticker; Indian shares end in .NS or .BO, such as INFY.NS"
-    } else {
-        ""
-    };
-    format!("no instrument called `{symbol}` was found{hint}{advice}")
+    let advice = if hint.is_empty() { ADVICE } else { "" };
+    format!("{}{hint}{advice}", not_found(id))
 }
 
-/// [`plain_error`], but for a symbol that the venue does not have and the tables do
-/// not know, one short search offers up to three matches or says that it failed.
-pub async fn searched_error(feed: &YahooFeed, id: &InstrumentId, err: &VenueError) -> String {
-    let plain = plain_error(id, err);
-    if !worth_a_search(id, err) {
-        return plain;
-    }
-    let symbol = id.symbol();
-    let query = symbol
-        .strip_suffix(".NS")
-        .or_else(|| symbol.strip_suffix(".BO"))
-        .unwrap_or(symbol);
-    match search_matches(feed, query, Some(id)).await {
-        Ok(Some(matches)) => {
-            format!("no instrument called `{symbol}` was found (did you mean {matches}?)")
-        }
-        Ok(None) => plain,
-        Err(_) => format!("{plain}. {SEARCH_FAILED}"),
-    }
+fn not_found(id: &InstrumentId) -> String {
+    format!("no instrument called `{}` was found", id.symbol())
 }
 
-/// Whether Yahoo lacks `id` and the tables have no hint for it.
-pub fn worth_a_search(id: &InstrumentId, err: &VenueError) -> bool {
-    matches!(err, VenueError::NotFound(_))
-        && not_found_hint(id, err).is_empty()
-        && route_venue(id) == "yahoo"
-}
-
+const ADVICE: &str = ". Check the ticker; Indian shares end in .NS or .BO, such as INFY.NS";
 const SEARCH_FAILED: &str = "The search for similar names got no usable answer; try again";
+/// The first error waits for a search no longer than this.
+const SEARCH_LIMIT: Duration = Duration::from_secs(4);
+const MOST_MATCHES: usize = 3;
 
-/// Up to three `SYMBOL (name)` matches for `query`, leaving out `typed` under any of its names;
-/// `None` when there are no others.
-async fn search_matches(
+/// One listing that a typed name may mean.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Match {
+    symbol: String,
+    /// Empty when only the symbol is known.
+    name: String,
+}
+
+impl fmt::Display for Match {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.name.as_str() {
+            "" => f.write_str(&self.symbol),
+            name => write!(f, "{} ({name})", self.symbol),
+        }
+    }
+}
+
+fn did_you_mean(matches: &[Match]) -> String {
+    let matches: Vec<String> = matches.iter().map(ToString::to_string).collect();
+    format!("(did you mean {}?)", matches.join(", "))
+}
+
+/// The entries of a table value such as `TMPV.NS (passenger) or TMCV.NS (commercial)`.
+fn choices(tickers: &str) -> Vec<Match> {
+    tickers
+        .split(", ")
+        .flat_map(|part| part.split(" or "))
+        .map(|one| {
+            let (symbol, name) = one.split_once(" (").unwrap_or((one, ""));
+            Match {
+                symbol: symbol.to_string(),
+                name: name.trim_end_matches(')').to_string(),
+            }
+        })
+        .collect()
+}
+
+/// Listings that match `query`, best first, without `typed` under any of its names.
+async fn search(
     feed: &YahooFeed,
     query: &str,
     typed: Option<&InstrumentId>,
-) -> Result<Option<String>, VenueError> {
-    let matches: Vec<String> = feed
-        .search(query)
-        .await?
+) -> Result<Vec<Match>, VenueError> {
+    let found = tokio::time::timeout(SEARCH_LIMIT, feed.search(query))
+        .await
+        .map_err(|_| VenueError::Timeout("search".into()))??;
+    Ok(found
         .into_iter()
-        .filter(|(found, _)| {
-            let found = found.parse::<InstrumentId>();
+        .filter(|(symbol, _)| {
+            let found = symbol.parse::<InstrumentId>();
             found.is_ok_and(|found| Some(&found) != typed)
         })
-        .take(3)
-        .map(|(found, name)| format!("{found} ({name})"))
-        .collect();
-    Ok((!matches.is_empty()).then(|| matches.join(", ")))
+        .map(|(symbol, name)| Match { symbol, name })
+        .collect())
 }
 
-/// The first name with spaces that the tables do not know. It can never be quoted.
-pub fn unknown_name(typed: &[String]) -> Option<&str> {
-    typed.iter().map(|name| name.trim()).find(|name| {
-        name.contains(char::is_whitespace)
-            && !name.contains(':')
-            && find(ALIASES, name)
-                .or_else(|| find(AMBIGUOUS, name))
-                .is_none()
+/// The outermost context of an error about a symbol that nobody knows.
+#[derive(Debug)]
+struct Unknown {
+    id: InstrumentId,
+    /// What is wrong, without the matches.
+    headline: String,
+    matches: Vec<Match>,
+}
+
+impl fmt::Display for Unknown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.headline, did_you_mean(&self.matches))
+    }
+}
+
+/// `result`, its error with up to three matches when `id` is a symbol that is not known. Not for
+/// an order that closes a holding: its symbol was right once.
+pub async fn suggest<T, E: Into<anyhow::Error>>(
+    id: &InstrumentId,
+    result: Result<T, E>,
+) -> anyhow::Result<T> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(err) => Err(explained(id, err.into()).await),
+    }
+}
+
+/// [`suggest`] for an error in hand.
+pub async fn explained(id: &InstrumentId, err: anyhow::Error) -> anyhow::Error {
+    match YahooFeed::new() {
+        Ok(feed) => explain(&feed, id, err).await,
+        Err(_) => err,
+    }
+}
+
+/// Whether `err` says that Yahoo, which can be searched, does not have `id`.
+pub fn is_unknown(id: &InstrumentId, err: &VenueError) -> bool {
+    matches!(err, VenueError::NotFound(_)) && route_venue(id) == "yahoo"
+}
+
+/// `id`, or what a person picks when `feed` does not have it. For a command that would otherwise
+/// go on without its price.
+pub async fn ask_if_unknown(
+    feed: &dyn MarketFeed,
+    id: &InstrumentId,
+    choose: Choose<'_>,
+) -> InstrumentId {
+    let mut id = id.clone();
+    while let Err(err) = feed.fetch_quote(&id).await {
+        if !is_unknown(&id, &err) {
+            break;
+        }
+        let err = explained(&id, err.into()).await;
+        let Some(picked) = choose_instead(&err, choose) else {
+            break;
+        };
+        id = picked;
+    }
+    id
+}
+
+/// [`suggest`] for exchange files, whose error names the share.
+pub async fn suggest_from_files<T>(result: anyhow::Result<T>) -> anyhow::Result<T> {
+    let missing = match &result {
+        Err(err) => match err.downcast_ref() {
+            Some(CliError::NotInFiles { id, .. }) => id.clone(),
+            _ => return result,
+        },
+        Ok(_) => return result,
+    };
+    suggest(&missing, result).await
+}
+
+/// `err`, under a sentence with matches if it says that `id` is not known. One short search at most.
+async fn explain(feed: &YahooFeed, id: &InstrumentId, err: anyhow::Error) -> anyhow::Error {
+    if route_venue(id) != "yahoo" {
+        return err;
+    }
+    let symbol = id.symbol();
+    let mut suffix = "";
+    let mut advice = None;
+    let headline = if let Some(CliError::NotInFiles { suffix: end, .. }) = err.downcast_ref() {
+        suffix = end;
+        format!("`{symbol}` is not in the files of that exchange")
+    } else if let Some(VenueError::NotFound(_)) = err.downcast_ref() {
+        advice = Some(ADVICE);
+        not_found(id)
+    } else {
+        // Commands refuse a name such as SUZLON for its currency before anything is fetched.
+        let refused = matches!(err.downcast_ref(), Some(VenueError::Unsupported(_)))
+            || matches!(err.downcast_ref(), Some(CliError::InvalidInput(_)));
+        if !refused || !names_no_market(id) {
+            return err;
+        }
+        format!("StockWise does not know which market `{symbol}` is on")
+    };
+    let fits = |found: &Match| found.symbol.ends_with(suffix);
+    let mut matches = table_hint(id).map(choices).unwrap_or_default();
+    matches.retain(fits);
+    if matches.is_empty() {
+        matches = match search(feed, name_of(id), Some(id)).await {
+            Ok(found) => found,
+            Err(_) => {
+                let advice = advice.unwrap_or_default();
+                return err.context(format!("{headline}{advice}. {SEARCH_FAILED}"));
+            }
+        };
+        matches.retain(fits);
+        matches.truncate(MOST_MATCHES);
+    }
+    if matches.is_empty() {
+        return match advice {
+            Some(advice) => err.context(format!("{headline}{advice}")),
+            None => err,
+        };
+    }
+    err.context(Unknown {
+        id: id.clone(),
+        headline,
+        matches,
     })
 }
 
-/// For `watch` only: refuse an [`unknown_name`] with matches from one search. If there are none,
-/// [`parse`] refuses it.
-pub async fn offer_matches(feed: &YahooFeed, name: &str) -> anyhow::Result<()> {
-    match search_matches(feed, name, None).await {
-        Ok(Some(matches)) => bail_invalid!("`{name}` is not a ticker (did you mean {matches}?)"),
-        Ok(None) => Ok(()),
-        Err(_) => bail_invalid!("`{name}` is not a ticker. {SEARCH_FAILED}, or type the ticker"),
+/// Whether `id` is a word such as `SUZLON` that fits no US ticker. Not `^FTSE`, `GC=F`, `VOD.L` or
+/// `NSE:INFY`.
+pub fn names_no_market(id: &InstrumentId) -> bool {
+    let plain = |c: char| c.is_alphanumeric() || matches!(c, '&' | '-');
+    let word = id.venue() == "AUTO" && id.symbol().chars().all(plain);
+    word && id.quote_currency().is_err()
+}
+
+/// Asks a person which of the matches was meant, under a title. `None` where nobody can answer.
+pub type Choose<'a> = Option<&'a dyn Fn(&str, &[Match]) -> Option<String>>;
+
+/// For commands that only read prices. Orders and `run` never offer a choice.
+pub fn chooser(format: OutputFormat) -> Choose<'static> {
+    let terminals = [
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+        std::io::stderr().is_terminal(),
+    ];
+    may_ask(format, terminals).then_some(&|title, matches| {
+        crate::cli::history::clear_progress();
+        let (mut input, mut output) = (std::io::stdin().lock(), std::io::stderr());
+        pick(title, matches, &mut input, &mut output)
+    })
+}
+
+/// `terminals`: whether stdin, stdout and stderr are one. Scripts and pipes must never wait.
+fn may_ask(format: OutputFormat, terminals: [bool; 3]) -> bool {
+    format == OutputFormat::Human && terminals == [true; 3]
+}
+
+/// The symbol whose number is typed. An empty line or the end of the input picks nothing.
+fn pick(
+    title: &str,
+    matches: &[Match],
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Option<String> {
+    let mut show = |text: &str| write_stderr(output, &strip_controls(text));
+    let width = matches.iter().map(|m| m.symbol.chars().count()).max()?;
+    show(&format!("{title}. Did you mean one of these?\n"));
+    for (number, found) in (1..).zip(matches) {
+        let line = format!("  {number}  {:<width$}  {}", found.symbol, found.name);
+        show(&format!("{}\n", line.trim_end()));
     }
+    let numbers = match matches.len() {
+        1 => "1".to_string(),
+        most => format!("a number from 1 to {most}"),
+    };
+    loop {
+        show(&format!("Type {numbers}, or press Enter for none: "));
+        let mut line = String::new();
+        if input.read_line(&mut line).ok()? == 0 {
+            show("\n");
+            return None;
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            return None;
+        }
+        let number = line.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+        if let Some(found) = number.and_then(|n| matches.get(n)) {
+            show(&format!("note: using {}\n", found.symbol));
+            return Some(found.symbol.clone());
+        }
+    }
+}
+
+/// What a person picks instead of the symbol that `err` is about.
+pub fn choose_instead(err: &anyhow::Error, choose: Choose<'_>) -> Option<InstrumentId> {
+    let unknown = err.downcast_ref::<Unknown>()?;
+    choose?(&unknown.headline, &unknown.matches)?.parse().ok()
+}
+
+/// Put what a person picks into `symbols`, in place of the one that `err` is about. `false` when
+/// nothing was picked.
+pub fn replace_unknown(symbols: &mut [String], err: &anyhow::Error, choose: Choose<'_>) -> bool {
+    let Some(unknown) = err.downcast_ref::<Unknown>() else {
+        return false;
+    };
+    let same = |s: &&mut String| s.parse::<InstrumentId>().is_ok_and(|id| id == unknown.id);
+    let Some(place) = symbols.iter_mut().find(same) else {
+        return false;
+    };
+    let Some(picked) = choose_instead(err, choose) else {
+        return false;
+    };
+    *place = picked.to_string();
+    true
+}
+
+/// Whether `name` has spaces and the tables do not know it. It can never be quoted.
+fn is_unknown_name(name: &str) -> bool {
+    name.contains(char::is_whitespace)
+        && !name.contains(':')
+        && find(ALIASES, name)
+            .or_else(|| find(AMBIGUOUS, name))
+            .is_none()
+}
+
+/// The names as typed, with what a person picks in place of the unclear ones. A name with spaces
+/// that nobody knows is refused with matches from one search; [`parse`] refuses it if there are none.
+pub async fn settle(typed: &[String], choose: Choose<'_>) -> anyhow::Result<Vec<String>> {
+    settle_with(&YahooFeed::new()?, typed, choose).await
+}
+
+async fn settle_with(
+    feed: &YahooFeed,
+    typed: &[String],
+    choose: Choose<'_>,
+) -> anyhow::Result<Vec<String>> {
+    let mut settled = Vec::with_capacity(typed.len());
+    for raw in typed {
+        let name = raw.trim();
+        let picked = if is_unknown_name(name) {
+            let title = format!("`{name}` is not a ticker");
+            match search(feed, name, None).await {
+                Ok(found) if found.is_empty() => None,
+                Ok(mut found) => {
+                    found.truncate(MOST_MATCHES);
+                    let Some(picked) = choose.and_then(|ask| ask(&title, &found)) else {
+                        bail_invalid!("{title} {}", did_you_mean(&found));
+                    };
+                    Some(picked)
+                }
+                Err(_) => bail_invalid!("{title}. {SEARCH_FAILED}, or type the ticker"),
+            }
+        } else if let (Some(ask), Some(tickers)) = (choose, find(AMBIGUOUS, name)) {
+            let title = format!("`{name}` could be more than one listing");
+            let Some(picked) = ask(&title, &choices(tickers)) else {
+                bail_invalid!("`{name}` could be {tickers}; type the one you mean");
+            };
+            Some(picked)
+        } else {
+            None
+        };
+        settled.push(picked.unwrap_or_else(|| raw.clone()));
+    }
+    Ok(settled)
 }
 
 #[cfg(test)]
@@ -472,8 +738,16 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let feed =
             YahooFeed::with_base_url(format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        listener.set_nonblocking(true).unwrap();
         let thread = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            // Without a deadline, a test in which nothing searches would hang.
+            let (mut stream, _) = (0..500)
+                .find_map(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    listener.accept().ok()
+                })
+                .expect("a search within five seconds");
+            stream.set_nonblocking(false).unwrap();
             let _ = stream.read(&mut [0; 4096]).unwrap();
             write!(
                 stream,
@@ -486,111 +760,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unknown_symbol_offers_three_search_matches() {
-        let (feed, thread) = server(
-            r#"{"quotes":[
-                {"symbol":"SUZLON.NS","shortname":"Suzlon Energy","quoteType":"EQUITY"},
-                {"symbol":"SUZLON","shortname":"typed","quoteType":"EQUITY"},
-                {"symbol":"SUZLON.BO","shortname":"Suzlon Energy","quoteType":"EQUITY"},
-                {"symbol":"A.NS","shortname":"A","quoteType":"EQUITY"},
-                {"symbol":"B.NS","shortname":"B","quoteType":"EQUITY"}]}"#,
-        );
-        let missing = VenueError::NotFound("404".into());
-        let text = searched_error(&feed, &"SUZLON".parse().unwrap(), &missing).await;
-        thread.join().unwrap();
-        assert!(
-            text.ends_with(
-                "(did you mean SUZLON.NS (Suzlon Energy), SUZLON.BO (Suzlon Energy), A.NS (A)?)"
-            ),
-            "{text}"
-        );
-    }
-
-    #[tokio::test]
     async fn a_search_does_not_offer_another_name_of_what_was_typed() {
         let (feed, thread) = server(
             r#"{"quotes":[
                 {"symbol":"SUZLON.NS","shortname":"typed","quoteType":"EQUITY"},
                 {"symbol":"SUZLON.BO","shortname":"Suzlon Energy","quoteType":"EQUITY"}]}"#,
         );
-        let missing = VenueError::NotFound("404".into());
-        let text = searched_error(&feed, &"NSE:SUZLON".parse().unwrap(), &missing).await;
+        let text = explain(&feed, &id("NSE:SUZLON"), gone()).await.to_string();
         thread.join().unwrap();
         assert!(
             text.ends_with("(did you mean SUZLON.BO (Suzlon Energy)?)"),
             "{text}"
         );
-    }
-
-    #[tokio::test]
-    async fn search_runs_only_for_unknown_symbols_and_may_fail() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let feed =
-            YahooFeed::with_base_url(format!("http://{}", listener.local_addr().unwrap())).unwrap();
-        let id = |s: &str| s.parse::<InstrumentId>().unwrap();
-        let missing = VenueError::NotFound("404".into());
-        assert!(worth_a_search(&id("ZZZZ"), &missing));
-        assert!(!worth_a_search(&id("APPLE.NS"), &missing));
-        for (typed, err) in [
-            ("ZZZZ", VenueError::Timeout("yahoo".into())),
-            ("NSE:HDFC", VenueError::NotFound("404".into())),
-        ] {
-            assert_eq!(
-                searched_error(&feed, &id(typed), &err).await,
-                plain_error(&id(typed), &err)
-            );
-        }
-        assert!(listener.accept().is_err(), "nothing was searched");
-
-        let (broken, thread) = server("not json");
-        assert_eq!(
-            searched_error(&broken, &id("ZZZZ"), &missing).await,
-            format!("{}. {SEARCH_FAILED}", plain_error(&id("ZZZZ"), &missing))
-        );
-        thread.join().unwrap();
-
-        let (empty, thread) = server(r#"{"quotes":[]}"#);
-        assert_eq!(
-            searched_error(&empty, &id("ZZZZ"), &missing).await,
-            plain_error(&id("ZZZZ"), &missing)
-        );
-        thread.join().unwrap();
-    }
-
-    #[tokio::test]
-    async fn an_unknown_name_with_spaces_is_refused_with_matches() {
-        let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let typed = names(&["AAPL", "Zee Entertainment"]);
-        let name = unknown_name(&typed).unwrap();
-        assert_eq!(name, "Zee Entertainment");
-        let known = names(&["State Bank of India", "Tata Motors", "SUZLON"]);
-        assert_eq!(unknown_name(&known), None);
-
-        let (feed, thread) = server(
-            r#"{"quotes":[{"symbol":"ZEEL.NS","shortname":"Zee Entertainment","quoteType":"EQUITY"}]}"#,
-        );
-        let err = offer_matches(&feed, name).await.unwrap_err();
-        thread.join().unwrap();
-        assert!(
-            err.to_string()
-                .contains("(did you mean ZEEL.NS (Zee Entertainment)?)"),
-            "{err}"
-        );
-        assert!(
-            crate::cli::error::json_error(&err)
-                .to_string()
-                .contains("invalid_input")
-        );
-
-        let (broken, thread) = server("not json");
-        let err = offer_matches(&broken, name).await.unwrap_err().to_string();
-        assert!(err.contains(SEARCH_FAILED), "{err}");
-        thread.join().unwrap();
-
-        let (empty, thread) = server(r#"{"quotes":[]}"#);
-        assert!(offer_matches(&empty, name).await.is_ok());
-        thread.join().unwrap();
     }
 
     #[test]
@@ -607,5 +788,284 @@ mod tests {
             not_found_hint(&id("HDFC"), &VenueError::Timeout("yahoo".into())),
             ""
         );
+    }
+
+    fn id(symbol: &str) -> InstrumentId {
+        symbol.parse().unwrap()
+    }
+
+    fn gone() -> anyhow::Error {
+        anyhow::Error::new(VenueError::NotFound("404".into())).context("failed to fetch 1d bars")
+    }
+
+    fn typed(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    const SUZLON: &str = r#"{"quotes":[
+        {"symbol":"SUZLON.NS","shortname":"Suzlon Energy\u001b[2J","quoteType":"EQUITY"},
+        {"symbol":"SUZLON","shortname":"typed","quoteType":"EQUITY"},
+        {"symbol":"SUZLON.BO","shortname":"Suzlon Energy","quoteType":"EQUITY"},
+        {"symbol":"A.NS","shortname":"A","quoteType":"EQUITY"},
+        {"symbol":"B.NS","shortname":"B","quoteType":"EQUITY"}]}"#;
+
+    /// A feed on a port where nobody may call.
+    fn silent() -> (YahooFeed, std::net::TcpListener) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        (YahooFeed::with_base_url(url).unwrap(), listener)
+    }
+
+    #[tokio::test]
+    async fn a_symbol_the_feed_lacks_gets_three_matches_and_keeps_the_first_error() {
+        let (feed, thread) = server(SUZLON);
+        let err = explain(&feed, &id("SUZLON"), gone()).await;
+        thread.join().unwrap();
+        assert_eq!(
+            err.to_string(),
+            "no instrument called `SUZLON` was found (did you mean SUZLON.NS (Suzlon Energy[2J), SUZLON.BO (Suzlon Energy), A.NS (A)?)"
+        );
+        let json = crate::cli::error::json_error(&err);
+        assert!(json.contains("\"not_found\""), "{json}");
+        assert!(json.contains("failed to fetch 1d bars"), "{json}");
+    }
+
+    #[tokio::test]
+    async fn a_name_without_a_known_market_gets_matches_for_orders_and_runs() {
+        let refused = || {
+            let one = stockwise_types::Qty::new(rust_decimal::Decimal::ONE);
+            let side = stockwise_types::Side::Buy;
+            anyhow::Error::new(
+                stockwise_venues::ensure_bookable(&id("SUZLON"), side, one, &[]).unwrap_err(),
+            )
+        };
+        let (feed, thread) = server(SUZLON);
+        let err = explain(&feed, &id("SUZLON"), refused()).await;
+        thread.join().unwrap();
+        let text = format!("{err:#}");
+        assert!(text.contains("did you mean SUZLON.NS (Suzlon"), "{text}");
+        assert!(text.contains("quote currency"), "{text}");
+
+        // Nothing similar: the reason stays as it was.
+        let (feed, thread) = server(r#"{"quotes":[]}"#);
+        let err = explain(&feed, &id("SUZLON"), refused()).await;
+        thread.join().unwrap();
+        assert_eq!(err.to_string(), refused().to_string());
+    }
+
+    #[tokio::test]
+    async fn a_name_missing_from_exchange_files_gets_matches_of_that_exchange() {
+        let missing = CliError::NotInFiles {
+            id: id("SUZLON"),
+            suffix: ".BO",
+            message: "`AUTO:SUZLON` is not in the BSE files".into(),
+        };
+        let (feed, thread) = server(SUZLON);
+        let err = explain(&feed, &id("SUZLON"), missing.into()).await;
+        thread.join().unwrap();
+        let text = err.to_string();
+        assert!(
+            text.ends_with("(did you mean SUZLON.BO (Suzlon Energy)?)"),
+            "{text}"
+        );
+        assert!(crate::cli::error::json_error(&err).contains("invalid_input"));
+    }
+
+    #[tokio::test]
+    async fn known_names_are_explained_without_a_search() {
+        let (feed, listener) = silent();
+        let err = explain(&feed, &id("NSE:HDFC"), gone()).await.to_string();
+        assert!(
+            err.ends_with("(did you mean HDFCBANK.NS, HDFCLIFE.NS, HDFCAMC.NS?)"),
+            "{err}"
+        );
+        for (symbol, other) in [
+            (
+                "ZZZZ",
+                anyhow::Error::new(VenueError::Timeout("yahoo".into())),
+            ),
+            (
+                "SUZLON",
+                anyhow::Error::new(VenueError::Timeout("yahoo".into())),
+            ),
+            (
+                "^FTSE",
+                anyhow::Error::new(VenueError::Unsupported("quote currency".into())),
+            ),
+            (
+                "FOO-USD",
+                anyhow::Error::new(VenueError::NotFound("coinbase".into())),
+            ),
+            ("ZZZZ", anyhow::anyhow!("insufficient bars")),
+        ] {
+            let before = format!("{other:#}");
+            let after = explain(&feed, &id(symbol), other).await;
+            assert_eq!(format!("{after:#}"), before, "{symbol}");
+        }
+        assert!(listener.accept().is_err(), "nothing was searched");
+    }
+
+    #[tokio::test]
+    async fn a_search_that_fails_or_finds_nothing_keeps_the_first_error() {
+        let (broken, thread) = server("not json");
+        let err = explain(&broken, &id("ZZZZ"), gone()).await;
+        thread.join().unwrap();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains(SEARCH_FAILED) && text.contains("404"),
+            "{text}"
+        );
+        assert!(
+            text.contains("no instrument called `ZZZZ` was found"),
+            "{text}"
+        );
+
+        let (empty, thread) = server(r#"{"quotes":[]}"#);
+        let err = explain(&empty, &id("ZZZZ"), gone()).await;
+        thread.join().unwrap();
+        assert!(err.to_string().ends_with("such as INFY.NS"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_search_that_hangs_delays_the_first_error_by_four_seconds_at_most() {
+        // Accepts connections and never answers.
+        let (feed, _listener) = silent();
+        let began = std::time::Instant::now();
+        let err = explain(&feed, &id("ZZZZ"), gone()).await;
+        let took = began.elapsed();
+        assert!(format!("{err:#}").contains(SEARCH_FAILED), "{err:#}");
+        assert!(took < std::time::Duration::from_millis(4_900), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn a_person_picks_instead_of_the_unknown_symbol() {
+        let (feed, thread) = server(SUZLON);
+        let err = explain(&feed, &id("SUZLON"), gone()).await.context("outer");
+        thread.join().unwrap();
+        let second = |title: &str, matches: &[Match]| {
+            assert_eq!(title, "no instrument called `SUZLON` was found");
+            Some(matches[1].symbol.clone())
+        };
+        assert_eq!(choose_instead(&err, Some(&second)), Some(id("SUZLON.BO")));
+        assert_eq!(choose_instead(&err, Some(&|_, _| None)), None);
+        assert_eq!(choose_instead(&err, None), None);
+        assert_eq!(choose_instead(&gone(), Some(&second)), None);
+
+        let mut symbols = typed(&["AAPL", "AUTO:SUZLON", "MSFT"]);
+        assert!(!replace_unknown(&mut symbols, &err, None));
+        assert!(!replace_unknown(&mut symbols, &gone(), Some(&second)));
+        assert_eq!(symbols, ["AAPL", "AUTO:SUZLON", "MSFT"]);
+        assert!(replace_unknown(&mut symbols, &err, Some(&second)));
+        assert_eq!(symbols, ["AAPL", "AUTO:SUZLON.BO", "MSFT"]);
+    }
+
+    #[tokio::test]
+    async fn unclear_names_are_asked_about_only_when_a_person_is_there() {
+        let (feed, listener) = silent();
+        let first = |_: &str, matches: &[Match]| Some(matches[0].symbol.clone());
+        let names = typed(&["AAPL", "hdfc", "Tata Motors", "State Bank of India"]);
+        assert_eq!(
+            settle_with(&feed, &names, Some(&first)).await.unwrap(),
+            ["AAPL", "HDFCBANK.NS", "TMPV.NS", "State Bank of India"]
+        );
+        assert_eq!(settle_with(&feed, &names, None).await.unwrap(), names);
+        let err = settle_with(&feed, &names, Some(&|_, _| None))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("HDFCLIFE.NS"), "{err}");
+        assert!(listener.accept().is_err(), "nothing was searched");
+
+        const ZEE: &str = r#"{"quotes":[{"symbol":"ZEEL.NS","shortname":"Zee Entertainment","quoteType":"EQUITY"}]}"#;
+        let names = typed(&["Zee Entertainment"]);
+        let (feed, thread) = server(ZEE);
+        let picked = settle_with(&feed, &names, Some(&first)).await.unwrap();
+        thread.join().unwrap();
+        assert_eq!(picked, ["ZEEL.NS"]);
+        let (feed, thread) = server(ZEE);
+        let err = settle_with(&feed, &names, None).await.unwrap_err();
+        thread.join().unwrap();
+        assert_eq!(
+            err.to_string(),
+            "`Zee Entertainment` is not a ticker (did you mean ZEEL.NS (Zee Entertainment)?)"
+        );
+        assert!(crate::cli::error::json_error(&err).contains("invalid_input"));
+
+        let (broken, thread) = server("not json");
+        let err = settle_with(&broken, &names, None).await.unwrap_err();
+        thread.join().unwrap();
+        assert!(err.to_string().contains(SEARCH_FAILED), "{err}");
+        // [`parse`] refuses a name that the search does not know either.
+        let (empty, thread) = server(r#"{"quotes":[]}"#);
+        assert_eq!(settle_with(&empty, &names, None).await.unwrap(), names);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn every_unclear_name_in_the_table_is_a_list_of_symbols() {
+        for (name, tickers) in AMBIGUOUS.iter().chain(LISTED) {
+            let found = choices(tickers);
+            assert!(!found.is_empty(), "{name}");
+            for one in found {
+                assert!(!one.symbol.contains([' ', '(', ',']), "{one:?}");
+                assert!(one.symbol.parse::<InstrumentId>().is_ok(), "{one:?}");
+            }
+        }
+        assert_eq!(
+            choices("TMPV.NS (passenger) or TMCV.NS (commercial)")[1],
+            Match {
+                symbol: "TMCV.NS".into(),
+                name: "commercial".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_number_picks_and_anything_else_never_does() {
+        let matches = choices("HDFCBANK.NS, HDFCLIFE.NS or HDFCAMC.NS");
+        let answer = |input: &str| {
+            let mut shown = Vec::new();
+            let picked = pick(
+                "`HDFC` is unclear",
+                &matches,
+                &mut input.as_bytes(),
+                &mut shown,
+            );
+            (picked, String::from_utf8(shown).unwrap())
+        };
+        let (picked, shown) = answer(" 2 \n");
+        assert_eq!(picked.as_deref(), Some("HDFCLIFE.NS"));
+        assert!(shown.contains("`HDFC` is unclear"), "{shown}");
+        assert!(shown.contains("  2  HDFCLIFE.NS"), "{shown}");
+        for none in ["\n", "", "0\n4\n", "-1\n", "HDFC\n"] {
+            assert_eq!(answer(none).0, None, "{none:?}");
+        }
+        assert_eq!(answer("9\nx\n3\n").0.as_deref(), Some("HDFCAMC.NS"));
+
+        let hostile = [Match {
+            symbol: "A".into(),
+            name: "\u{1b}[2J\u{7}A".into(),
+        }];
+        let mut shown = Vec::new();
+        pick("\u{1b}]0;x", &hostile, &mut "1\n".as_bytes(), &mut shown);
+        let shown = String::from_utf8(shown).unwrap();
+        assert!(
+            shown.chars().all(|c| !c.is_control() || c == '\n'),
+            "{shown:?}"
+        );
+    }
+
+    #[test]
+    fn only_a_person_at_a_terminal_is_asked() {
+        let all = [true; 3];
+        assert!(may_ask(OutputFormat::Human, all));
+        for format in [OutputFormat::Json, OutputFormat::Csv] {
+            assert!(!may_ask(format, all));
+        }
+        for piped in 0..3 {
+            let mut terminals = all;
+            terminals[piped] = false;
+            assert!(!may_ask(OutputFormat::Human, terminals), "{piped}");
+        }
     }
 }

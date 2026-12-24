@@ -67,8 +67,8 @@ stockwise watch --portfolio
 One-shot quotes. `--stream` keeps updating until `Ctrl+C`. Without symbols it uses `-w`, then the
 config groups, then a built-in list.
 
-Well-known company names work: `"State Bank of India"` is `SBIN.NS`. For a symbol or name it does not
-know, `watch` searches Yahoo once and suggests up to three matches. `order` takes exact symbols only.
+Well-known company names work: `"State Bank of India"` is `SBIN.NS`. For other names see
+[Symbols](#names-stockwise-does-not-know).
 
 `--portfolio` shows what your `[[lots]]` are worth, today's change and total gain, per currency and
 converted to your configured `currency`. With `--paper` it shows the paper account instead. A holding
@@ -323,7 +323,26 @@ Registers the MCP server with an AI host. Without a host, or with `--list`, it c
 | Crypto | `BTC-USD`, `COINBASE:ETH-USD`, `BINANCE:BTCUSDT`, `ETHUSDT` |
 | Other exchanges | `LON:VWRL`, `HKEX:700`, or a Yahoo ticker such as `VOD.L` |
 
-`watch` accepts names such as `TCS`, `NIFTY`, `BANKNIFTY`, `SENSEX` and `SPX`. `order` needs the exact ticker. Unknown `VENUE:` prefixes are refused.
+`watch`, `backtest`, `run` and `vault` accept names such as `TCS`, `NIFTY`, `BANKNIFTY`, `SENSEX` and
+`SPX`. `order` needs the exact ticker. Unknown `VENUE:` prefixes are refused.
+
+### Names StockWise does not know
+
+`watch`, `backtest`, `run`, `vault pull` and `order` search Yahoo and suggest up to three matches. The
+search takes four seconds at most.
+
+In a terminal, `watch`, `backtest` and `vault` show the matches as a numbered list:
+
+```text
+no instrument called `SUZLON` was found. Did you mean one of these?
+  1  SUZLON.NS  SUZLON ENERGY LIMITED
+  2  SUZLON.BO  SUZLON ENERGY LTD.
+Type a number from 1 to 2, or press Enter for none:
+```
+
+They ask only about symbols you type, not about those in `stockwise.toml`. With `--json` or `--csv`, or
+when input or output is not a terminal, nothing waits for an answer: the matches are in the error.
+`order` and `run` place paper orders, so they never offer a list. They stop and name the symbols to type.
 
 ## Configuration
 

@@ -7,7 +7,7 @@
 //! price, the stored prices can be checked against the exchange's file, and ratios such as
 //! 2:3 lose nothing to rounding. Dividends are not adjusted for.
 
-use crate::cli::error::bail_invalid;
+use crate::cli::error::{CliError, bail_invalid};
 use crate::cli::history::{DAY_NS, clear_progress, date_range, day_of, missing, now_ns};
 use crate::cli::{OutputFormat, runtime, symbols};
 use anyhow::{Context, Result, bail};
@@ -88,6 +88,19 @@ impl Source {
         }
     }
 
+    /// The refusal of a share that the files do not have.
+    fn lacks(self, id: &InstrumentId, more: &str) -> anyhow::Error {
+        CliError::NotInFiles {
+            id: id.clone(),
+            suffix: self.shares().1,
+            message: format!(
+                "`{id}` is not in the {} files{more}",
+                self.name().to_uppercase()
+            ),
+        }
+        .into()
+    }
+
     /// Stands for every share when coverage is recorded.
     fn whole_market(self) -> Result<InstrumentId> {
         Ok(InstrumentId::try_new(self.raw_venue(), "*")?)
@@ -132,15 +145,15 @@ impl Wanted {
         let ticker = match id.symbol().strip_suffix(suffix) {
             Some(ticker) if matches!(id.venue(), "AUTO" | "NSE" | "BSE" | "YAHOO") => ticker,
             None if id.venue().eq_ignore_ascii_case(source.name()) => id.symbol(),
-            _ => bail_invalid!(
-                "`{id}` is not in the {} files; type a share such as RELIANCE{suffix}{}",
-                source.name().to_uppercase(),
-                if source == Source::Nse {
+            _ => {
+                let more = if source == Source::Nse {
                     " or an index: ^NSEI, ^NSEBANK, ^CNXIT, ^INDIAVIX"
                 } else {
                     " or 500325.BO"
-                }
-            ),
+                };
+                let advice = format!("; type a share such as RELIANCE{suffix}{more}");
+                return Err(source.lacks(id, &advice));
+            }
         };
         if ticker.is_empty() || ticker.starts_with('^') {
             bail_invalid!(
@@ -980,10 +993,7 @@ pub async fn load_bars(
     }
     let Some(last) = bars.last() else {
         synced?;
-        bail_invalid!(
-            "{id} is not in the {} files of that range",
-            source.name().to_uppercase()
-        );
+        return Err(source.lacks(id, " of that range"));
     };
     if let Err(err) = synced {
         eprintln!(
@@ -1097,10 +1107,8 @@ async fn pull_with(
             eprintln!("warning: {warning}");
         }
         let (Some(first), Some(last)) = (bars.first(), bars.last()) else {
-            bail_invalid!(
-                "{id} is not in the {} files from {from} to {to}; check the symbol",
-                source.name().to_uppercase()
-            );
+            let range = format!(" from {from} to {to}; check the symbol");
+            return Err(source.lacks(id, &range));
         };
         summary.push_str(&format!(
             "; vault has {} for {} from {} to {}, as traded",

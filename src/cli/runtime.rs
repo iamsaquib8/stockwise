@@ -26,7 +26,7 @@ use stockwise_types::{
 use stockwise_vault::{SegmentKind, SegmentMeta, Vault, VerifyResult};
 use stockwise_venues::history::{saved_dividends, unofficial_text};
 use stockwise_venues::{
-    ExecutionVenue, KeylessRouter, MarketFeed, OsKeyring, SecretBackend, YahooFeed,
+    ExecutionVenue, KeylessRouter, MarketFeed, OsKeyring, SecretBackend, VenueError,
     build_venue_catalog, ensure_supported, open_execution_venue, session, venue_account_key,
 };
 
@@ -128,11 +128,17 @@ pub async fn run_watch(
     symbols: &[String],
     stream: bool,
     format: OutputFormat,
+    choose: symbols::Choose<'_>,
 ) -> Result<()> {
     let list = default_symbols_or_fallback(symbols);
-    let ids = parse_ids(&list)?;
+    let mut ids = parse_ids(&list)?;
     let router = KeylessRouter::new().context("failed to initialize keyless feed router")?;
     if stream {
+        if choose.is_some() {
+            for id in &mut ids {
+                *id = symbols::ask_if_unknown(&router, id, choose).await;
+            }
+        }
         let interval = Duration::from_millis(cfg.refresh_ms.max(250));
         let alerts = crate::cli::alerts::Alerts::new(&cfg.alerts, cfg.alert_webhook().as_deref())?;
         return record::watch_stream(router, &ids, interval, format, alerts).await;
@@ -143,19 +149,32 @@ pub async fn run_watch(
     let mut first_error = None;
     let mut searches = 3;
     for id in &ids {
-        match router.fetch_quote_with_prev_close(id).await {
-            Ok((tick, prev)) => rows.push(quotes::quote_row(id, &tick, prev)),
-            Err(err) => {
-                let mut row = quotes::failed_row(id, &err);
-                if searches > 0 && symbols::worth_a_search(id, &err) {
-                    searches -= 1;
-                    let feed = YahooFeed::new().context("failed to initialize search")?;
-                    row.error = Some(symbols::searched_error(&feed, id, &err).await);
+        let mut id = id.clone();
+        loop {
+            let err = match router.fetch_quote_with_prev_close(&id).await {
+                Ok((tick, prev)) => {
+                    rows.push(quotes::quote_row(&id, &tick, prev));
+                    break;
                 }
-                errors.extend(row.error.clone());
-                rows.push(row);
-                first_error.get_or_insert(err);
+                Err(err) => err,
+            };
+            let mut row = quotes::failed_row(&id, &err);
+            let unknown = symbols::is_unknown(&id, &err);
+            let mut err = anyhow::Error::new(err);
+            if unknown && searches > 0 {
+                searches -= 1;
+                err = symbols::explained(&id, err).await;
+                if let Some(picked) = symbols::choose_instead(&err, choose) {
+                    id = picked;
+                    continue;
+                }
+                row.error = Some(err.to_string());
             }
+            errors.extend(row.error.clone());
+            rows.push(row);
+            // Its own sentence is among the reasons already.
+            first_error.get_or_insert(err.downcast::<VenueError>()?);
+            break;
         }
     }
     // When everything failed, the returned error carries the reasons.
@@ -178,11 +197,17 @@ pub async fn run_watch(
     }
 }
 
+async fn settle_one(typed: &str, choose: symbols::Choose<'_>) -> Result<String> {
+    let mut settled = symbols::settle(&[typed.to_string()], choose).await?;
+    settled.pop().context("one name in, one name out")
+}
+
 /// Execute `stockwise vault <pull|record|ls|verify|export>`.
 pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()> {
     let vault_dir = Vault::default_dir();
     let vault = Vault::open(&vault_dir)
         .with_context(|| format!("failed to open vault at {}", vault_dir.display()))?;
+    let choose = symbols::chooser(format);
 
     match action {
         VaultCommand::Pull {
@@ -193,16 +218,30 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             from,
             to,
         } => {
-            history::pull(
-                &vault,
-                symbol.as_deref(),
-                source.or(*market),
-                resolution,
-                from.as_deref(),
-                to.as_deref(),
-                format,
-            )
-            .await
+            let mut symbol = match symbol {
+                Some(typed) => Some(settle_one(typed, choose).await?),
+                None => None,
+            };
+            loop {
+                let pulled = history::pull(
+                    &vault,
+                    symbol.as_deref(),
+                    source.or(*market),
+                    resolution,
+                    from.as_deref(),
+                    to.as_deref(),
+                    format,
+                )
+                .await;
+                let picked = pulled
+                    .as_ref()
+                    .err()
+                    .and_then(|err| symbols::choose_instead(err, choose));
+                match picked {
+                    Some(id) => symbol = Some(id.to_string()),
+                    None => return pulled,
+                }
+            }
         }
         VaultCommand::Record {
             symbols,
@@ -224,7 +263,11 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             )
         }
         VaultCommand::Verify { symbol } => {
-            let filter = symbol
+            let filter = match symbol {
+                Some(typed) => Some(settle_one(typed, choose).await?),
+                None => None,
+            };
+            let filter = filter
                 .as_deref()
                 .map(symbols::parse)
                 .transpose()
@@ -243,7 +286,7 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             out,
         } => {
             let fmt_norm = output::export_format(format, export_fmt.as_deref())?;
-            let id = symbols::parse(symbol)?;
+            let id = symbols::parse(&settle_one(symbol, choose).await?)?;
             let content = if fmt_norm == "json" {
                 vault.export_bars_json(&id, SegmentKind::Bars1d, i64::MIN, i64::MAX)?
             } else {
@@ -390,7 +433,12 @@ pub async fn run_backtest(
         .filter(|id| seen.insert(id.clone()))
         .collect();
     // What the symbols alone settle is refused before anything is downloaded.
-    one_market(&ids, cfg.currency)?;
+    let market = one_market(&ids, cfg.currency);
+    // A name that is no symbol looks like a share in another currency.
+    match ids.iter().find(|id| symbols::names_no_market(id)) {
+        Some(id) => symbols::suggest(id, market).await?,
+        None => market?,
+    };
 
     let vault = Vault::open(&Vault::default_dir())?;
     let kind = history::bar_kind(&query.resolution)?;
@@ -417,7 +465,7 @@ pub async fn run_backtest(
     let mut missing_days = Vec::new();
     let mut unofficial_closes = Vec::new();
     for id in &mut ids {
-        let (bars, unofficial) = history::load_from(
+        let loaded = history::load_from(
             query.source,
             &router,
             &vault,
@@ -427,7 +475,8 @@ pub async fn run_backtest(
             to_ns,
             lead_ns,
         )
-        .await?;
+        .await;
+        let (bars, unofficial) = symbols::suggest(id, loaded).await?;
         unofficial_closes.extend(unofficial);
         let asked = bars
             .iter()

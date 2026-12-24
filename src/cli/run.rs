@@ -7,7 +7,7 @@ use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{bail_invalid, bail_rejected};
 use crate::cli::exchange_time::{hours_known, next_local_day, time_zone};
 use crate::cli::runtime::{VenueRouterAdapter, default_backtest_symbols_or_fallback, parse_ids};
-use crate::cli::{OutputFormat, history, orders, paper};
+use crate::cli::{OutputFormat, history, orders, paper, symbols};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Datelike, Weekday};
 use rust_decimal::Decimal;
@@ -92,9 +92,10 @@ pub(super) async fn paper(
             );
         }
         ensure_supported(&id)?;
-        listed.push(with_currency(&*feed, &id).await.with_context(|| {
-            format!("the currency of {id} is not known, so it cannot be traded")
-        })?);
+        let known = with_currency(&*feed, &id)
+            .await
+            .with_context(|| format!("the currency of {id} is not known, so it cannot be traded"));
+        listed.push(symbols::suggest(&id, known).await?);
     }
     let ids = listed;
     let kind = history::bar_kind(resolution)?;
@@ -114,7 +115,7 @@ pub(super) async fn paper(
         .build()
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
     for id in &ids {
-        ensure_bookable(id, Side::Buy, one, &[])?;
+        symbols::suggest(id, ensure_bookable(id, Side::Buy, one, &[])).await?;
     }
     let currencies: BTreeSet<_> = ids
         .iter()
@@ -128,8 +129,8 @@ pub(super) async fn paper(
     let vault = Vault::open(&Vault::default_dir())?;
     let mut history = Vec::new();
     for id in &ids {
-        let (mut bars, unofficial) =
-            history::load_from(None, &*feed, &vault, id, kind, None, None, 0).await?;
+        let loaded = history::load_from(None, &*feed, &vault, id, kind, None, None, 0).await;
+        let (mut bars, unofficial) = symbols::suggest(id, loaded).await?;
         ensure_same_currency(id, &bars)?;
         if let Some(bar) = drop_unsettled(&mut bars, unofficial, clock.now_ns()) {
             eprintln!("note: {}", unofficial_text(&bar));

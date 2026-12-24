@@ -755,7 +755,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             if format == OutputFormat::Human {
                 runtime::run_tui(&cfg, cli.config.as_deref(), &effective_symbols).await
             } else {
-                runtime::run_watch(&cfg, &effective_symbols, false, format).await
+                runtime::run_watch(&cfg, &effective_symbols, false, format, None).await
             }
         }
         Some(Command::Watch {
@@ -794,15 +794,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             } else {
                 symbols
             };
-            if let Some(name) = symbols::unknown_name(typed) {
-                symbols::offer_matches(&stockwise_venues::YahooFeed::new()?, name).await?;
-            }
-            let watch_list = if symbols.is_empty() {
-                resolve_symbols(&cfg, cli.watch.as_deref())?
-            } else {
-                parse_symbol_list(symbols)?
-            };
-            runtime::run_watch(&cfg, &watch_list, *stream, format).await
+            let choose = symbols::chooser(format);
+            let (watch_list, choose) = typed_symbols(&cfg, typed, choose).await?;
+            runtime::run_watch(&cfg, &watch_list, *stream, format, choose).await
         }
         Some(Command::Statusbar {
             format: bar,
@@ -831,39 +825,41 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             force,
             source,
         }) => {
-            let watch_list = match symbols {
-                Some(list) => parse_symbol_list(list)?,
-                None => resolve_symbols(&cfg, cli.watch.as_deref())?,
-            };
+            let typed = symbols.as_deref().or(cli.watch.as_deref());
+            let choose = symbols::chooser(format);
+            let (watch_list, choose) =
+                typed_symbols(&cfg, typed.unwrap_or_default(), choose).await?;
             let fill_timing = fill.map_or_else(FillTiming::default, FillTiming::from);
-            runtime::run_backtest(
-                &cfg,
-                &report::BacktestArgs {
-                    strategy: strategy.clone(),
-                    walkforward: *walkforward,
-                    cpcv: *cpcv,
-                    monte_carlo: *monte_carlo,
+            let mut args = report::BacktestArgs {
+                strategy: strategy.clone(),
+                walkforward: *walkforward,
+                cpcv: *cpcv,
+                monte_carlo: *monte_carlo,
+                fill_timing,
+                fill_model: FillModel::from_options(
+                    slippage.as_deref(),
+                    max_volume.as_deref(),
                     fill_timing,
-                    fill_model: FillModel::from_options(
-                        slippage.as_deref(),
-                        max_volume.as_deref(),
-                        fill_timing,
-                    )?,
-                    dividends: *dividends == Switch::On,
-                    size: size.clone(),
-                    query: history::BarQuery {
-                        symbols: watch_list,
-                        from: from.clone(),
-                        to: to.clone(),
-                        resolution: resolution.clone(),
-                        source: *source,
-                    },
-                    report: report.clone(),
-                    force: *force,
+                )?,
+                dividends: *dividends == Switch::On,
+                size: size.clone(),
+                query: history::BarQuery {
+                    symbols: watch_list,
+                    from: from.clone(),
+                    to: to.clone(),
+                    resolution: resolution.clone(),
+                    source: *source,
                 },
-                format,
-            )
-            .await
+                report: report.clone(),
+                force: *force,
+            };
+            loop {
+                let tested = runtime::run_backtest(&cfg, &args, format).await;
+                let Err(err) = &tested else { return tested };
+                if !symbols::replace_unknown(&mut args.query.symbols, err, choose) {
+                    return tested;
+                }
+            }
         }
         Some(Command::Run {
             strategy,
@@ -890,10 +886,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             if *live {
                 return run::live(&cfg, strategy, *yes_live);
             }
-            let list = match symbols {
-                Some(list) => parse_symbol_list(list)?,
-                None => resolve_symbols(&cfg, cli.watch.as_deref())?,
-            };
+            // It places paper orders, so it suggests and never offers a choice.
+            let typed = symbols.as_deref().or(cli.watch.as_deref());
+            let (list, _) = typed_symbols(&cfg, typed.unwrap_or_default(), None).await?;
             run::paper(
                 &cfg,
                 cli.config.as_deref(),
@@ -1038,6 +1033,20 @@ fn parse_symbol_list(raw: &[String]) -> Result<Vec<String>> {
         out.push(id.to_string());
     }
     Ok(out)
+}
+
+/// The symbols typed for a command, or those of the settings file. Only about typed ones is a person
+/// asked: the settings would bring the same question every time.
+async fn typed_symbols<'a>(
+    cfg: &WorkspaceConfig,
+    typed: &[String],
+    choose: symbols::Choose<'a>,
+) -> Result<(Vec<String>, symbols::Choose<'a>)> {
+    if typed.is_empty() {
+        return Ok((resolve_symbols(cfg, None)?, None));
+    }
+    let settled = symbols::settle(typed, choose).await?;
+    Ok((parse_symbol_list(&settled)?, choose))
 }
 
 fn resolve_symbols(cfg: &WorkspaceConfig, watch_flag: Option<&[String]>) -> Result<Vec<String>> {
