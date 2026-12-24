@@ -2905,6 +2905,7 @@ dependencies = [
  "clap_complete",
  "dirs",
  "getrandom 0.4.3",
+ "reqwest",
  "rusqlite",
  "rust_decimal",
  "rust_decimal_macros",
@@ -2928,6 +2929,7 @@ version = "0.9.0"
 dependencies = [
  "chrono",
  "serde",
+ "serde_json",
  "stockwise-types",
  "thiserror",
  "tokio",

@@ -50,6 +50,7 @@ pub struct RestoreGuard;
 impl Drop for RestoreGuard {
     fn drop(&mut self) {
         ratatui::restore();
+        stockwise_bus::notice::hold_warnings(false);
     }
 }
 

@@ -639,7 +639,15 @@ fn a_missing_price_ends_one_shot_orders_and_keeps_a_stop_limit_triggered() {
 
 #[test]
 fn a_day_order_that_is_over_does_not_block_a_real_exit() {
+    use stockwise_bus::{Kind, notice};
+    thread_local!(static CANCELLED: std::cell::RefCell<Vec<String>> = Default::default());
+    notice::listen(Box::new(|told| {
+        if told.kind == Kind::OrderCancelled {
+            CANCELLED.with_borrow_mut(|all| all.push(told.message));
+        }
+    }));
     let db = TempDb::new("stale_day");
+    notice::watch_account(&db.path());
     let mut paper = db.open();
     funded(&mut paper);
     let aapl = "ALPACA:AAPL";
@@ -682,8 +690,13 @@ fn a_day_order_that_is_over_does_not_block_a_real_exit() {
             other => panic!("unexpected {other:?}"),
         }
         assert_eq!(open_ids(&paper).is_empty(), over, "{id}");
-        if !over {
+        let told = CANCELLED.take();
+        if over {
+            assert_eq!(told, ["paper order cancelled: sell 10 AAPL"], "{id}");
+        } else {
+            assert!(told.is_empty(), "{id}: {told:?}");
             paper.cancel_order(id).unwrap();
+            CANCELLED.take();
         }
     }
     // Two of the four exits sold. The next waiting order has to fit what is left.

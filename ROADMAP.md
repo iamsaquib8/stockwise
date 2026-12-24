@@ -30,7 +30,8 @@ Effort: S under a day, M a few days, L a week or more.
   and never adds rupees to dollars. Why: share prices used to be polled only
 - ✅ Your holdings' value and day's gain on the desk, in `watch --portfolio` and `statusbar`, in one
   currency ([#408](https://github.com/iamsaquib8/stockwise/issues/408)). Why: [ticker #180](https://github.com/achannarasappa/ticker/issues/180), [#9](https://github.com/achannarasappa/ticker/issues/9)
-- ✅ Price and percent alerts while a command runs, by desktop notification or webhook
+- ✅ Alerts while a command runs: prices, spread, order book, indicators, paper orders, risk limits, the
+  kill switch and lost feeds, by desktop, webhook, Slack, Discord, Telegram or PagerDuty
   ([#482](https://github.com/iamsaquib8/stockwise/issues/482)). Why: [cointop #75](https://github.com/cointop-sh/cointop/issues/75), [openalgo #272](https://github.com/marketcalls/openalgo/issues/272)
 - ✅ A local store of daily and one-minute bars and recorded ticks, with checksums. A range downloads
   once and only new bars are fetched
@@ -93,7 +94,6 @@ README.
 
 | | You could now ... | Why we think so | Effort |
 |---|---|---|---|
-| 📋 | **Get told when an indicator crosses a level.** Price and percent alerts work today. | [cointop #75](https://github.com/cointop-sh/cointop/issues/75), [openalgo #272](https://github.com/marketcalls/openalgo/issues/272) ([#482](https://github.com/iamsaquib8/stockwise/issues/482)) | S |
 | 📋 | **Keep working when Yahoo breaks.** A second source for daily US prices, the last good price with its age, and the source and time named with the prices. | The loudest complaint every year: [yfinance #1407](https://github.com/ranaroussi/yfinance/issues/1407), [ticker #247](https://github.com/achannarasappa/ticker/issues/247) ([#338](https://github.com/iamsaquib8/stockwise/issues/338)) | M |
 | 📋 | **Type a name StockWise does not know, and choose from the matches.** Common names work today; only `watch` suggests matches for others. | Our audit: `watch BTC` showed a US fund ([#54](https://github.com/iamsaquib8/stockwise/issues/54)) | S |
 

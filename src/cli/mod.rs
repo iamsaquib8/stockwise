@@ -272,9 +272,10 @@ pub enum Command {
         /// "NVDA -5%" or "^NSEI crosses 26000". Repeatable.
         #[arg(long = "alert", value_name = "CONDITION", requires = "stream")]
         alerts: Vec<String>,
-        /// Also send `--alert` conditions to the desktop or the webhook.
-        #[arg(long, value_name = "desktop|webhook", requires = "alerts",
-              value_parser = ["desktop", "webhook"], value_delimiter = ',')]
+        /// Also send `--alert` conditions to these targets: desktop, webhook, slack, discord,
+        /// telegram or pagerduty.
+        #[arg(long, value_name = "TARGET", requires = "alerts",
+              value_parser = alerts::Target::NAMES, value_delimiter = ',')]
         notify: Vec<String>,
         /// Show what your `[[lots]]` are worth and what they did today.
         #[arg(long, conflicts_with_all = ["symbols", "stream"])]
@@ -406,6 +407,13 @@ pub enum Command {
         /// Order action.
         #[command(subcommand)]
         action: OrderCommand,
+    },
+    /// Set up and test where alerts are sent.
+    #[command(after_help = "Example: stockwise alert test slack")]
+    Alert {
+        /// Alert operation.
+        #[command(subcommand)]
+        action: alerts::commands::AlertCommand,
     },
     /// Manage broker and exchange connections.
     #[command(after_help = "Example: stockwise venue ls")]
@@ -732,7 +740,14 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
         _ => {}
     }
 
-    let cfg = load_config(cli.config.as_deref())?;
+    let (cfg, used) = load_config_from(cli.config.as_deref())?;
+    // Orders and limits go only where the user said themselves.
+    let used = used.and_then(|path| std::path::absolute(path).ok());
+    let own_webhook = cfg.account_webhook(used.as_deref());
+    if let Some(Command::Alert { action }) = &cli.command {
+        return alerts::commands::run(action, own_webhook).await;
+    }
+    let _notifications = alerts::listen(&cfg.notify, own_webhook);
 
     match &cli.command {
         None | Some(Command::Tui { .. }) => {
@@ -972,23 +987,35 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             runtime::run_mcp(&cfg, cli.config.as_deref(), &watch, &transport_norm, *port).await
         }
         Some(Command::Connect { .. }) => unreachable!("handled before loading config"),
+        Some(Command::Alert { .. }) => unreachable!("handled after loading config"),
     }
 }
 
 fn load_config(explicit_path: Option<&Path>) -> Result<WorkspaceConfig> {
+    Ok(load_config_from(explicit_path)?.0)
+}
+
+/// The settings, and the file they were read from, so that nobody has to look for it again.
+fn load_config_from(
+    explicit_path: Option<&Path>,
+) -> Result<(WorkspaceConfig, Option<std::path::PathBuf>)> {
     match explicit_path {
-        Some(path) => WorkspaceConfig::load_from_path(path)
-            .with_context(|| format!("failed to load config {}", path.display())),
+        Some(path) => {
+            let cfg = WorkspaceConfig::load_from_path(path)
+                .with_context(|| format!("failed to load config {}", path.display()))?;
+            Ok((cfg, Some(path.to_path_buf())))
+        }
         None => {
             for path in WorkspaceConfig::default_config_paths() {
                 match std::fs::symlink_metadata(&path) {
                     Ok(_) => {
-                        return WorkspaceConfig::load_from_path(&path).with_context(|| {
+                        let cfg = WorkspaceConfig::load_from_path(&path).with_context(|| {
                             format!(
                                 "failed to load config {} (legacy v0.8.2 configs are incompatible with v0.9.0; back up/move it or pass `--config <file>`)",
                                 path.display()
                             )
-                        });
+                        })?;
+                        return Ok((cfg, Some(path)));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(e) => {
@@ -999,7 +1026,7 @@ fn load_config(explicit_path: Option<&Path>) -> Result<WorkspaceConfig> {
                 }
             }
             let _ = WorkspaceConfig::load_default_with_path;
-            Ok(WorkspaceConfig::default())
+            Ok((WorkspaceConfig::default(), None))
         }
     }
 }

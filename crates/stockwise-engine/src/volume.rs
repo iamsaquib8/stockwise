@@ -164,7 +164,7 @@ struct Traded {
 impl Traded {
     fn usual_volume(&self) -> Option<f64> {
         let sum: f64 = self.bars.iter().map(|(volume, _)| volume).sum();
-        (!self.bars.is_empty()).then(|| sum / self.bars.len() as f64)
+        (!self.bars.is_empty()).then_some(sum / self.bars.len() as f64)
     }
 
     fn usual_move(&self) -> Option<f64> {
