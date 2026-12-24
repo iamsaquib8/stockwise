@@ -408,7 +408,7 @@ fn cross_validation_tries_other_periods_and_windows() {
     let events = market(700);
     let cfg = cfg(dec!(100000), CostModel::us_zero());
     let labels = |body: &str| -> Vec<String> {
-        let report = run_cpcv(&spec(&SYMBOLS, body), &events, &cfg).unwrap();
+        let report = run_cpcv(&spec(&SYMBOLS, body), &[], &events, &cfg).unwrap();
         report.trials.into_iter().map(|t| t.params).collect()
     };
     assert_eq!(

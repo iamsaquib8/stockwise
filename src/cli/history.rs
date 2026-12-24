@@ -102,6 +102,9 @@ impl Reporter for Terminal {
                 "warning: could not refresh {id}, using saved bars up to {}: {error:#}",
                 day_of(last_ns)
             ),
+            Note::NoLead { id, from_ns, error } => {
+                eprintln!("warning: {}", history::no_lead_text(id, from_ns, error));
+            }
             Note::Unofficial { bar } => eprintln!("note: {}", history::unofficial_text(bar)),
         }
     }
@@ -144,8 +147,8 @@ pub async fn load_from(
     let bars = match source {
         Some(source) => bhavcopy::load_bars(source, vault, id, kind, from, to, lead_ns).await?,
         None => {
-            let from = from.map(|from| from.saturating_sub(lead_ns));
-            history::load_bars(feed, vault, id, kind, from, to, &report).await?
+            let range = (from, to);
+            history::load_with_lead(feed, vault, id, kind, range, lead_ns, &report).await?
         }
     };
     Ok((

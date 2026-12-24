@@ -78,7 +78,7 @@ pub struct Assessment {
     /// What dividends added. `None` for crypto, which pays none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dividends: Option<DividendSummary>,
-    /// [`timing_confidence`] against `buy_and_hold`.
+    /// [`timing_confidence`] against `buy_and_hold`. `None` when nothing traded after the first buy.
     pub timing_confidence: Option<f64>,
     /// One sentence that compares the returns.
     pub verdict: String,
@@ -321,7 +321,9 @@ fn exposure(result: &ReplayResult) -> Exposure {
 /// probability that its Sharpe ratio is above zero. Of strategies without skill, about 4 in 100
 /// reached 0.95 when we measured it (docs/methodology.md). It knows about one try only.
 ///
-/// `None` when either never moved, or when the strategy did nearly the same as holding.
+/// `None` when either never moved, or when the strategy did nearly the same as holding. It cannot tell
+/// a decision from idle cash that shrinks beside a share that keeps rising, so ask only about a
+/// strategy that decided something after its first buy.
 #[must_use]
 pub fn timing_confidence(own: &[f64], held: &[f64]) -> Option<f64> {
     /// Below this share of the strategy's own variance, what is left is rounding, not timing.
@@ -557,10 +559,19 @@ pub fn assess(
         Ok(index) => (Some(index), None),
         Err(note) => (None, Some(note)),
     };
-    let timing_confidence = timing_confidence(
-        &result.period_returns(),
-        &period_returns(cash, &buy_and_hold.equity_curve),
-    );
+    // Buying once and holding is no timing.
+    let decided = result
+        .fills
+        .iter()
+        .any(|f| f.ts_ns != result.fills[0].ts_ns);
+    let timing_confidence = decided
+        .then(|| {
+            timing_confidence(
+                &result.period_returns(),
+                &period_returns(cash, &buy_and_hold.equity_curve),
+            )
+        })
+        .flatten();
     let refused = refused(result);
     let dividends = (!is_crypto(cost_model)).then(|| {
         dividends::summarize(

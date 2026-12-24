@@ -97,7 +97,7 @@ than the plain backtest alone. Use an earlier `from` for more history.
 `timing_confidence` (0 to 1) says how sure it is that buying and selling did better
 than holding the same average amount. Below 0.95 there is no proof, however good
 the return looks: in a rising market almost any strategy makes money. It counts one
-try only. Prefer it to `psr`, which only asks whether money was made.
+try only. It is `null` when nothing traded after the first buy. Prefer it to `psr`, which only asks whether money was made.
 
 Metrics (Sharpe, Sortino, PSR, DSR, Monte Carlo percentiles) describe historical
 samples only and are not forecasts or guarantees. Explain them exactly as

@@ -303,7 +303,7 @@ fn cross_validation_uses_the_same_returns_as_the_backtest() {
         .iter()
         .fold(1.0, |v, r| v * (1.0 + r));
     assert!(((grown - 1.0) * 100.0 - whole.total_return_pct).abs() < 1e-9);
-    let report = run_cpcv(&spec, &events, &cfg).unwrap();
+    let report = run_cpcv(&spec, &[], &events, &cfg).unwrap();
     assert_eq!(report.trials[0].total_return_pct, whole.total_return_pct);
 }
 

@@ -92,14 +92,13 @@ async fn run_backtest_cpcv_returns_the_engine_report_or_refuses() {
     };
 
     let out = run(json!({ "cpcv": true })).await.unwrap();
+    let events: Vec<_> = bars.into_iter().map(MarketEvent::Bar).collect();
+    // The first 30 bars get the slow average ready.
+    let (earlier, tested) = events.split_at(30);
     let expected = run_cpcv(
         &resolve_strategy_spec("sma-cross", Qty::new(dec!(5))).unwrap(),
-        // The first 30 bars get the slow average ready.
-        &bars
-            .into_iter()
-            .skip(30)
-            .map(MarketEvent::Bar)
-            .collect::<Vec<_>>(),
+        earlier,
+        tested,
         &ReplayConfig {
             initial_cash: Money::new(dec!(100000), Currency::USD),
             cost_model: CostModel::for_instrument(&"AAPL".parse().unwrap()),

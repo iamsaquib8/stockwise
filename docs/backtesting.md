@@ -154,7 +154,8 @@ buy and hold and the S&P 500 (the Nifty 50 for Indian shares). A line says what 
 
 **Timing** says whether the strategy did better than [holding the same average
 amount](methodology.md#statistics). In a rising market almost any strategy makes money; this line asks
-whether its buying and selling added anything. A score below 95 is no proof.
+whether its buying and selling added anything. A score below 95 is no proof. A strategy that
+buys once and holds gets no score.
 
 ```bash
 stockwise backtest sma-cross --symbols AAPL --report aapl.html

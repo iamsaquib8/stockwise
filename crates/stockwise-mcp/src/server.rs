@@ -1034,10 +1034,12 @@ async fn backtest_bars(
     instrument: &InstrumentId,
     kind: SegmentKind,
     (from, to): (Option<i64>, Option<i64>),
+    lead_ns: i64,
     notes: &Notes,
 ) -> Result<Vec<Bar>, String> {
     if let Some(router) = &ctx.router {
-        return history::load_bars(router, vault, instrument, kind, from, to, notes)
+        let range = (from, to);
+        return history::load_with_lead(router, vault, instrument, kind, range, lead_ns, notes)
             .await
             .map_err(|e| format!("{e:#}"));
     }
@@ -1045,7 +1047,7 @@ async fn backtest_bars(
         .read_bars(
             instrument,
             kind,
-            from.unwrap_or(i64::MIN),
+            from.map_or(i64::MIN, |from| from.saturating_sub(lead_ns)),
             to.unwrap_or(i64::MAX),
         )
         .map_err(|e| format!("failed to read vault bars for {instrument}: {e}"))?;
@@ -1108,8 +1110,7 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
     // Earlier bars get the indicators ready, so that the first day asked for can already trade.
     let warmup = spec.warmup_bars();
     let lead_ns = history::warmup_lead_ns(lead_bars(warmup), kind);
-    let load_range = (range.0.map(|from| from.saturating_sub(lead_ns)), range.1);
-    let bars = backtest_bars(ctx, &vault, &instrument, kind, load_range, &notes).await?;
+    let bars = backtest_bars(ctx, &vault, &instrument, kind, range, lead_ns, &notes).await?;
     if bars.is_empty() {
         return Err(format!(
             "no `{}` bars found in vault for {instrument}; run `vault_pull` first",
@@ -1205,7 +1206,7 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
                 total_return_index(symbol).filter(|_| cfg.dividends.is_total_return())
             {
                 let id = parse_instrument(better)?;
-                total = backtest_bars(ctx, &vault, &id, kind, range, &notes)
+                total = backtest_bars(ctx, &vault, &id, kind, range, 0, &notes)
                     .await
                     .ok()
                     .filter(|bars| covers_window(bars, &events));
@@ -1213,7 +1214,7 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
             let id = parse_instrument(symbol)?;
             let bars = match total {
                 Some(bars) => Ok(bars),
-                None => backtest_bars(ctx, &vault, &id, kind, range, &notes).await,
+                None => backtest_bars(ctx, &vault, &id, kind, range, 0, &notes).await,
             };
             match bars {
                 Ok(bars) if bars.is_empty() => Err(format!(
@@ -1231,7 +1232,7 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
         .map_err(|e| format!("comparison failed: {e}"))?;
 
     let cpcv_report = cpcv
-        .then(|| crate::cpcv::report(strategy_spec, order_qty, &events, &cfg))
+        .then(|| crate::cpcv::report(strategy_spec, order_qty, &earlier, &events, &cfg))
         .transpose()?;
 
     let mut report = json!({

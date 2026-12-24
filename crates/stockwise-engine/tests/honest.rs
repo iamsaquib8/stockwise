@@ -504,20 +504,18 @@ fn no_trades_and_plain_holding_give_no_figure() {
 
 /// Holding a few shares next to a lot of cash is not timing, however fast the market rises.
 #[test]
-fn a_strategy_that_only_holds_is_not_called_better_than_holding() {
+fn a_strategy_that_only_holds_gets_no_timing_score() {
     let mut cfg = config(CostModel::us_zero());
     cfg.initial_cash = Money::new(Decimal::from(5_900_000), Currency::INR);
     cfg.risk_limits.max_order_notional = Decimal::from(10_000_000);
-    let mut skilled = 0;
-    for seed in 1..=200 {
-        let events = random_prices(seed);
+    let steady = (0..10).map(|_| rising("NSE:RANDOM", 500)).take(1);
+    for events in steady.chain((1..=20).map(random_prices)) {
         let mut one_share = Script(vec![(0, "NSE:RANDOM", Side::Buy, 1, TimeInForce::Ioc)]);
         let r = run_replay(&mut one_share, &events, &cfg).unwrap();
         assert_eq!(r.fills.len(), 1);
         let a = assess(&r, &events, &cfg, Err("none".into()), 0, 0, Vec::new()).unwrap();
-        skilled += usize::from(a.timing_confidence.is_some_and(|c| c >= 0.95));
+        assert_eq!(a.timing_confidence, None);
     }
-    assert!(skilled <= 10, "{skilled} of 200 looked skilled");
 }
 
 #[test]
@@ -741,6 +739,14 @@ fn naming_the_first_tested_day_repeats_the_test() {
     assert_eq!(split_warmup(prices, Some(first), 14), (earlier, tested));
 }
 
+fn returns(curve: &[(i64, Decimal)]) -> Vec<f64> {
+    let value = |point: &(i64, Decimal)| f64::try_from(point.1).unwrap();
+    curve
+        .windows(2)
+        .map(|two| value(&two[1]) / value(&two[0]) - 1.0)
+        .collect()
+}
+
 /// Where the figures in docs/methodology.md and in the reports come from. Run it with
 /// `cargo test -p stockwise-engine --test honest -- --ignored --nocapture random_prices_look`.
 #[test]
@@ -764,7 +770,7 @@ fn how_often_random_prices_look_good() {
                 good[0] += u32::from(r.psr.is_some_and(|p| p >= 0.95));
                 good[1] += u32::from(a.timing_confidence.is_some_and(|c| c >= 0.95));
                 if seed <= 300 {
-                    good[2] += u32::from(run_cpcv(&spec, &events, cfg).unwrap().pbo.pbo < 0.5);
+                    good[2] += u32::from(run_cpcv(&spec, &[], &events, cfg).unwrap().pbo.pbo < 0.5);
                 }
             }
             println!(
@@ -778,6 +784,24 @@ fn how_often_random_prices_look_good() {
                 .map(|name| threads.spawn(move || count(name)))
                 .map(|thread| thread.join().unwrap())
         });
+        // What the Timing line leaves out: buying once, with a tenth, a fifth or half of the account.
+        for part in [100, 200, 500] {
+            let mut good = 0;
+            for seed in 1..=1_000 {
+                let events = random_prices_rising(seed, daily);
+                let orders = vec![(0, "NSE:RANDOM", Side::Buy, part, TimeInForce::Ioc)];
+                let r = run_replay(&mut Script(orders), &events, cfg).unwrap();
+                let a = assess(&r, &events, cfg, Err("none".into()), 0, 0, Vec::new()).unwrap();
+                assert_eq!((r.fills.len(), a.timing_confidence), (1, None));
+                let held = returns(&a.buy_and_hold.equity_curve);
+                let own = returns(&r.equity_curve);
+                good += u32::from(timing_confidence(&own, &held).is_some_and(|c| c >= 0.95));
+            }
+            println!(
+                "{trend}, bought once with {}%: Timing {good} of 1000",
+                part / 10
+            );
+        }
         let percent = |i: usize, runs: f64| {
             f64::from(all.iter().map(|good| good[i]).sum::<u32>()) / runs * 100.0
         };
@@ -787,4 +811,60 @@ fn how_often_random_prices_look_good() {
         assert!((3.0..5.0).contains(&timing) && (40.0..50.0).contains(&pbo));
         assert!(daily == 0.0 || (35.0..45.0).contains(&psr));
     }
+}
+
+/// Bars are sorted by their end. One that is open for longer comes later, though it opened earlier.
+#[test]
+fn a_bar_that_is_open_when_the_test_starts_is_on_neither_side() {
+    let mut long = bars("NSE:B", &[(100, 100); 6]);
+    for event in &mut long {
+        if let MarketEvent::Bar(bar) = event {
+            bar.open_ts_ns += 3 * HOUR_NS;
+            bar.close_ts_ns = bar.open_ts_ns + 23 * HOUR_NS;
+        }
+    }
+    let events = in_order([bars("NSE:A", &[(100, 100); 6]), long].concat());
+    let (earlier, tested) = split_warmup(events, Some(3 * DAY_NS), 2);
+    let opens = |events: &[MarketEvent]| -> Vec<(String, i64)> {
+        let bar = |e: &MarketEvent| match e {
+            MarketEvent::Bar(bar) => (bar.instrument.symbol().to_string(), bar.open_ts_ns / DAY_NS),
+            _ => unreachable!(),
+        };
+        let mut all: Vec<_> = events.iter().map(bar).collect();
+        all.sort();
+        all
+    };
+    let own = |a: &[i64], b: &[i64]| -> Vec<(String, i64)> {
+        let a = a.iter().map(|d| ("A".to_string(), *d));
+        a.chain(b.iter().map(|d| ("B".to_string(), *d))).collect()
+    };
+    // B's bar of day 2 ends on day 3, after the test has started.
+    assert_eq!(opens(&earlier), own(&[0, 1, 2], &[0, 1]));
+    assert_eq!(opens(&tested), own(&[3, 4, 5], &[3, 4, 5]));
+}
+
+#[test]
+fn cross_validation_starts_ready_and_needs_no_more_history_than_before() {
+    let spec = built_in("sma-cross");
+    let mut cfg = config(CostModel::us_zero());
+    let plenty = Decimal::from(1_000_000_000);
+    cfg.initial_cash = Money::new(plenty, Currency::INR);
+    cfg.risk_limits.max_order_notional = plenty;
+    cfg.risk_limits.max_daily_loss = plenty;
+    // The slowest neighbour needs 45 bars, and 8 groups of 10 are compared.
+    let prices: Vec<_> = random_prices(3).into_iter().take(125).collect();
+    assert_eq!(run_cpcv(&spec, &[], &prices, &cfg).unwrap().periods, 80);
+    let (earlier, tested) = split_warmup(prices, None, spec.warmup_bars());
+    assert_eq!(earlier.len(), 30);
+    assert_eq!(
+        run_cpcv(&spec, &earlier, &tested, &cfg).unwrap().periods,
+        80
+    );
+    // With enough before the test, every tested day counts.
+    let (earlier, tested) = split_warmup(random_prices(3), None, spec.warmup_bars());
+    let report = run_cpcv(&spec, &earlier, &tested, &cfg).unwrap();
+    assert_eq!(report.periods, tested.len());
+    let mut ready = spec.build_warm(&earlier, cfg.initial_cash).unwrap();
+    let headline = run_replay(ready.as_mut(), &tested, &cfg).unwrap();
+    assert_eq!(report.trials[0].total_return_pct, headline.total_return_pct);
 }

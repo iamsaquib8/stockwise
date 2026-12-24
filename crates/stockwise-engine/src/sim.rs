@@ -595,6 +595,11 @@ impl SimBroker {
         let paid = self.dividend_payments.iter().rev();
         paid.take_while(|p| p.ts_ns >= at_ns)
             .filter(|p| p.cash > Decimal::ZERO)
+            .filter(|p| {
+                self.ledger
+                    .position(&p.instrument)
+                    .is_none_or(|own| own.currency == currency)
+            })
             .try_fold(cash, |cash, p| cash.checked_sub(p.cash))
     }
 

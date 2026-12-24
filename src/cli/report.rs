@@ -764,7 +764,7 @@ fn validation(report: &BacktestOutput) -> String {
             c.best_dsr
                 .map(|v| {
                     format!(
-                        " (better than doing nothing: probability {v:.2}, for these {} tries)",
+                        " (deflated Sharpe {v:.2}: the chance that it is better than the luckiest of {} tries without skill)",
                         c.trials.len()
                     )
                 })
@@ -781,7 +781,7 @@ fn validation(report: &BacktestOutput) -> String {
             ));
         }
         out.push_str(
-            "    * Leaves out the indicators' warm-up, so it can differ from the Sharpe above\n",
+            "    * Leaves out days on which some settings were still getting ready, so it can differ from the Sharpe above\n",
         );
     }
     out

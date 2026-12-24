@@ -450,12 +450,12 @@ pub async fn run_backtest(
         }
     }
     let cold = cold_symbols(&earlier, &events, warmup);
-    for (id, bars) in &cold {
-        eprintln!(
-            "note: the strategy needs {warmup} bars before its first signal and {id} has {bars} from \
-             before the test, so its signals can start late"
-        );
-    }
+    let cold = cold.iter().map(|(id, bars)| {
+        format!(
+            "the strategy needs {warmup} bars before its first signal and {id} has {bars} from before \
+             the test, so its averages start cold and its signals can come late"
+        )
+    });
     let ready = period_count(&earlier);
     let replay_cfg = ReplayConfig {
         initial_cash: Money::new(paper::DEFAULT_PAPER_CASH, base_currency),
@@ -477,7 +477,7 @@ pub async fn run_backtest(
     let wf = if args.walkforward {
         let days = period_count(&events);
         if days < 40 {
-            bail!("`--walkforward` requires at least 40 bars per symbol; got {days}");
+            bail_invalid!("`--walkforward` requires at least 40 bars per symbol; got {days}");
         }
         let test = (days / 5).max(10);
         Some(run_walk_forward(
@@ -500,7 +500,7 @@ pub async fn run_backtest(
 
     let cv = if args.cpcv {
         Some(
-            run_cpcv(&spec, &events, &replay_cfg)
+            run_cpcv(&spec, &earlier, &events, &replay_cfg)
                 .with_context(|| format!("cross-validation failed for `{strategy_spec}`"))?,
         )
     } else {
@@ -532,6 +532,7 @@ pub async fn run_backtest(
         ready,
         strat.warnings(),
     )?;
+    assessment.warnings.extend(cold);
     if let Some(source) = query.source {
         report::explain_no_dividends(&mut assessment, source);
     }

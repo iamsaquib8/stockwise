@@ -72,7 +72,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
         missing_days: Vec::new(),
         bars: events.len(),
         unofficial_closes: Vec::new(),
-        cpcv: run_cpcv(&spec, &events, &config).ok(),
+        cpcv: run_cpcv(&spec, &[], &events, &config).ok(),
         result,
         walk_forward: None,
         monte_carlo: None,

@@ -27,8 +27,10 @@ struct Venue {
     session_price: Option<i64>,
 }
 
+/// The day the tests started on, so that midnight in the middle of one changes nothing.
 fn today() -> i64 {
-    now_ns() / DAY_NS
+    static TODAY: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *TODAY.get_or_init(|| now_ns() / DAY_NS)
 }
 
 fn answer(venue: &mut Venue, path: &str) -> (&'static str, String) {
@@ -402,6 +404,23 @@ async fn a_close_that_is_not_official_is_tested_once_and_never_warms_up() {
         assert!(!earlier.contains(&last));
         assert_days(&v.1, &ko, 30);
     }
+}
+
+#[tokio::test]
+async fn a_failed_download_before_the_test_does_not_stop_it() {
+    let (venue, router) = stub().await;
+    let v = TempVault::new("no-lead");
+    let ko: InstrumentId = "KO".parse().unwrap();
+    let from = days_ago(20);
+    // The days asked for are one request. Everything after it fails.
+    venue.lock().unwrap().serve = Some(1);
+    let kind = SegmentKind::Bars1d;
+    let lead = 300 * DAY_NS;
+    let (bars, _) = load_from(None, &router, &v.1, &ko, kind, Some(from), None, lead)
+        .await
+        .unwrap();
+    assert_eq!(bars.first().unwrap().open_ts_ns / DAY_NS, from / DAY_NS);
+    assert!(bars.len() >= 20, "{}", bars.len());
 }
 
 #[tokio::test]

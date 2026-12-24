@@ -403,7 +403,7 @@ fn checks_section(output: &BacktestOutput) -> String {
             c.pbo.median_oos_sharpe,
             esc(&c.best_params),
             c.best_dsr
-                .map(|v| format!(", better than doing nothing with probability {v:.2}"))
+                .map(|v| format!(", deflated Sharpe {v:.2} (the chance that it is better than the luckiest of these tries without skill)"))
                 .unwrap_or_default()
         );
         for t in &c.trials {
