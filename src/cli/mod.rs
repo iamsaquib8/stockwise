@@ -10,6 +10,7 @@ mod exchange_time;
 pub mod history;
 mod kite_order;
 mod last_test;
+mod openalgo;
 mod orders;
 mod output;
 mod paper;
@@ -50,7 +51,7 @@ pub struct VenueDescriptor {
 }
 
 /// Planned open retail venues reported by `stockwise venue ls`.
-/// Includes 9 authenticated exchange/broker venues plus `keyless_quotes`.
+/// Includes 10 authenticated exchange/broker venues plus `keyless_quotes`.
 pub const PLANNED_VENUES: &[VenueDescriptor] = &[
     VenueDescriptor {
         id: "binance",
@@ -99,6 +100,11 @@ pub const PLANNED_VENUES: &[VenueDescriptor] = &[
     },
     VenueDescriptor {
         id: "fyers",
+        market: "in",
+        auth_required: true,
+    },
+    VenueDescriptor {
+        id: "openalgo",
         market: "in",
         auth_required: true,
     },
@@ -913,11 +919,11 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             }
             VenueCommand::Login { venue } => {
                 ensure_known_venue(venue)?;
-                runtime::run_venue_login(venue, format)
+                runtime::run_venue_login(venue, cli.config.as_deref(), format)
             }
             VenueCommand::Test { venue } => {
                 ensure_known_venue(venue)?;
-                runtime::run_venue_test(venue, format).await
+                runtime::run_venue_test(venue, cli.config.as_deref(), format).await
             }
         },
         Some(Command::Dashboard { port, no_open }) => {
@@ -1367,6 +1373,7 @@ mod tests {
                 "upstox",
                 "dhan",
                 "fyers",
+                "openalgo",
             ]
         );
         let binance = statuses.iter().find(|v| v.id == "binance").unwrap();

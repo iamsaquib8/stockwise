@@ -211,6 +211,9 @@ Broker credentials in your OS keyring. See [Brokers](brokers.md).
 | `stockwise venue login <VENUE>` | Read credential JSON from stdin and store it |
 | `stockwise venue test <VENUE>` | Fetch a quote, or ask the broker for balances |
 
+For `openalgo`, `login` and `test` need the server's address in the settings file, and `test` reads
+more than the balances. See [OpenAlgo](brokers.md#openalgo).
+
 ## mcp
 
 ```bash
@@ -279,6 +282,9 @@ max_order_notional = "100000"
 max_position_weight_pct = "25"
 max_daily_loss = "5000"
 kill_switch_armed = false
+
+# [brokers.openalgo]          # your own OpenAlgo server; the API key goes in the keyring
+# url = "http://127.0.0.1:5000"
 ```
 
 Write money and quantities as strings or whole numbers, not decimals such as `1.5`.

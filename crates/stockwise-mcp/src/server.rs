@@ -357,7 +357,10 @@ pub fn all_tools() -> Vec<Tool> {
         .with_annotations(read_only_remote()),
         Tool::new(
             "list_venues",
-            "Only reads: lists all 10 supported venues and whether credentials are in the OS keyring. Never exposes secret values.",
+            format!(
+                "Only reads: lists all {} supported venues and whether credentials are in the OS keyring. Never exposes secret values.",
+                build_venue_catalog().len()
+            ),
             schema_obj(json!({}), &[]),
         )
         .with_annotations(read_only_local()),
@@ -757,7 +760,7 @@ async fn tool_get_orderbook(ctx: &McpContext, args: &Map<String, Value>) -> Resu
     }))
 }
 
-/// Inspect all 10 venues against `backend` without ever reading or exposing secret values.
+/// Inspect every venue against `backend` without ever reading or exposing secret values.
 pub(crate) fn list_venues_with_backend(backend: &dyn SecretBackend) -> Value {
     let venues: Vec<Value> = build_venue_catalog()
         .into_iter()
@@ -1882,7 +1885,7 @@ mod tests {
 
         let venues_val = list_venues_with_backend(&keyring);
         let serialized = venues_val.to_string();
-        assert_eq!(venues_val["count"], 10);
+        assert_eq!(venues_val["count"], 11);
         assert!(!serialized.contains(secret_token));
         assert!(!serialized.contains("TOP_SECRET_VALUE"));
         let alpaca = venues_val["venues"]

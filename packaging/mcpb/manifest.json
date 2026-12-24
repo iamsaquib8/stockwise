@@ -41,7 +41,7 @@
     },
     {
       "name": "list_venues",
-      "description": "Only reads: lists all 10 supported venues and whether credentials are in the OS keyring. Never exposes secret values."
+      "description": "Only reads: lists all 11 supported venues and whether credentials are in the OS keyring. Never exposes secret values."
     },
     {
       "name": "vault_list",

@@ -21,7 +21,7 @@ with you.
 ## Scope — please pay special attention to
 
 - **Venue credentials** for Alpaca, Interactive Brokers, Zerodha, Angel One,
-  Upstox, Dhan and Fyers. `stockwise venue login <VENUE>` reads them from
+  Upstox, Dhan, Fyers and OpenAlgo. `stockwise venue login <VENUE>` reads them from
   standard input and stores them only in the OS keyring. Report any way they
   reach a file, a log, an error message, a URL or an MCP reply.
 - **The live-order boundary.** `order`, `tui`, `mcp` and `run` use the paper
