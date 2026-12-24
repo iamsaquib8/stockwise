@@ -68,7 +68,8 @@ class PackagingTest(unittest.TestCase):
         msrv = re.search(r'^rust-version = "(.*)"$', (ROOT / "Cargo.toml").read_text(), re.M)[1]
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
         self.assertNotRegex(ci, r'toolchain: "?\d|cargo \+\d')
-        for name in ["CONTRIBUTING.md", "docs/install.md"]:
+        for name in ["CONTRIBUTING.md", "docs/install.md", "README.md", "AGENTS.md",
+                     "docs/architecture.md"]:
             self.assertRegex((ROOT / name).read_text(), rf"Rust \**{re.escape(msrv)}", name)
 
     @unittest.skipIf(sys.platform == "win32", "build.sh needs a Unix shell")

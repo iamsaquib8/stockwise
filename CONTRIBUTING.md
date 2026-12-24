@@ -27,7 +27,8 @@ cargo build
 cargo test --workspace
 ```
 
-Requires Rust **1.97+** (edition 2024). No database, server or API key is needed.
+Requires Rust **1.89+** (edition 2024); see
+[Oldest supported Rust version](#oldest-supported-rust-version). No database, server or API key is needed.
 
 Try your build without touching your real vault and paper account by giving it a
 scratch home directory:
@@ -90,6 +91,21 @@ Feeds and broker connectors live in `crates/stockwise-venues`, behind the
 `MarketFeed` and `ExecutionVenue` traits. Keep credentials in the redacted
 `Secret` type, stored in the OS keyring. Test against a local mock server, and
 call anything not yet run against a real account experimental.
+
+## Oldest supported Rust version
+
+Many people build StockWise with the Rust of their Linux distribution, which can be a year old or
+more. So `rust-version` in `Cargo.toml` is the oldest Rust that builds the code, not the newest
+one we have. Raise it only when all of these hold:
+
+- Our code or a dependency needs it, and the way around it is not small and clear. Say in the pull
+  request what needs it.
+- That Rust release is at least six months old.
+- The change ships in a minor release (0.10.0, not 0.9.1), with a `changed` changelog fragment.
+
+Today it is 1.89: `File::lock`, which guards the vault, and `rusqlite` both need it. The `msrv` job
+in CI builds the code with exactly this version, and clippy warns about a standard library function
+that is newer.
 
 ## Changelog entries
 
