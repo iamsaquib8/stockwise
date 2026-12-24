@@ -185,6 +185,13 @@ fn an_exported_file_loads_without_changes() {
     let exported = own.export_bars_csv(&id, SegmentKind::Bars1d, 0, i64::MAX);
     let file = std::fs::read_to_string(home.0.join("infy.csv")).unwrap();
     assert_eq!(exported.unwrap(), file);
+    // A damaged file is found, and the way to repair it is named.
+    home.ok(&["vault", "verify", "--own"]);
+    let saved = &own.list_segments(None).unwrap()[0].rel_path;
+    std::fs::write(own.root().join(saved), "junk").unwrap();
+    home.ok(&["vault", "verify"]);
+    let err = home.fails(&["vault", "verify", "--own"]);
+    assert!(err.contains("--replace"), "{err}");
     // It is the file of one share only.
     let err = home.fails(&[
         "vault",

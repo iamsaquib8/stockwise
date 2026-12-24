@@ -254,6 +254,11 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             let results = vault.verify_all(filter.as_ref())?;
             emit_verify(format, &results)?;
             let failed = results.iter().filter(|r| !r.ok).count();
+            if *own && failed > 0 {
+                bail!(
+                    "{failed} file(s) with your own prices are damaged; load them again with `stockwise vault import` and `--replace`"
+                );
+            }
             if failed > 0 {
                 bail!("{failed} vault segment(s) failed integrity verification");
             }
