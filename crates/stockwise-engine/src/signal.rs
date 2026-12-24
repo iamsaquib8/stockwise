@@ -100,10 +100,10 @@ impl Strategy for LastDay {
     }
 }
 
-/// The answer after a replay of one share through `last_day`, and the time it dates from: the close
-/// of `last_bar` for ENTER and EXIT, the fill of the first buy of the open position for HOLD, and the
-/// fill of the last sale for OUT. A fill carries the time its bar opened. `None` when the rule never
-/// traded, and for NO ANSWER.
+/// The answer after a replay of one share through `last_day`, and the open time of the bar it dates
+/// from: `last_bar` for ENTER and EXIT, the bar of the first buy of the open position for HOLD, and of
+/// the last sale for OUT. The open names the trading day, as a daily bar can close on the next UTC
+/// day. `None` when the rule never traded, and for NO ANSWER.
 #[must_use]
 pub fn read_answer(
     last_day: &LastDay,
@@ -121,7 +121,7 @@ pub fn read_answer(
         held += fill.side.sign() * fill.fill_qty.as_decimal();
     }
     let waits = |side| result.open_orders.iter().any(|order| order.side == side);
-    let today = Some(last_bar.close_ts_ns);
+    let today = Some(last_bar.open_ts_ns);
     if held > Decimal::ZERO {
         if waits(Side::Sell) {
             (Answer::Exit, today)
@@ -251,9 +251,9 @@ mod tests {
         assert_eq!(answer_of(cross(dec!(10)), &bars[..4]), (Answer::Out, None));
         assert_eq!(
             answer_of(cross(dec!(10)), &bars[..5]),
-            (Answer::Enter, Some(bars[4].close_ts_ns))
+            (Answer::Enter, Some(bars[4].open_ts_ns))
         );
-        // The fill carries the time its bar opened, and the position keeps that date.
+        // The position keeps the date of the bar it was bought on.
         for n in [6, 7] {
             assert_eq!(
                 answer_of(cross(dec!(10)), &bars[..n]),
@@ -263,11 +263,21 @@ mod tests {
     }
 
     #[test]
+    fn a_bar_that_closes_on_the_next_utc_day_dates_by_its_open() {
+        let mut bars = round_trip();
+        bars[4].close_ts_ns = bars[4].open_ts_ns + DAY_NS;
+        assert_eq!(
+            answer_of(cross(dec!(10)), &bars[..5]),
+            (Answer::Enter, Some(bars[4].open_ts_ns))
+        );
+    }
+
+    #[test]
     fn a_sell_on_the_last_day_is_exit_and_the_day_after_is_out() {
         let bars = round_trip();
         assert_eq!(
             answer_of(cross(dec!(10)), &bars[..8]),
-            (Answer::Exit, Some(bars[7].close_ts_ns))
+            (Answer::Exit, Some(bars[7].open_ts_ns))
         );
         assert_eq!(
             answer_of(cross(dec!(10)), &bars),
@@ -286,7 +296,7 @@ mod tests {
             assert_eq!(result.fills.last().unwrap().fill_qty.as_decimal(), dec!(10));
             assert_eq!(
                 read_answer(&last_day, &result, &bars[n - 1]),
-                (Answer::Exit, Some(bars[n - 1].close_ts_ns)),
+                (Answer::Exit, Some(bars[n - 1].open_ts_ns)),
                 "day {n}"
             );
         }
