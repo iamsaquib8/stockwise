@@ -131,7 +131,7 @@ basket needs at least four symbols.
 - Averages and other indicators are ready on the first day: earlier bars are loaded and shown to the
   strategy without trading. Without `--from`, the first saved bars do this and the test starts after them:
   four times as many as the strategy needs and at least 250, or only as many as it needs when that
-  would take half of the history. Exchange files are not downloaded for this; the saved ones are used.
+  would take half of the history.
   A crossover still waits for the next cross. If there is too little history, a note says so.
 - An order decided on a bar fills at the next bar's open. `--fill close` fills at the signal bar's
   close, the price earlier versions used.
@@ -180,7 +180,8 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **Dividends are simplified.** A backtest pays them as cash on the ex-date for the shares held over
   the close before, before tax and not reinvested. `--dividends off` leaves them out. US shares are
   compared with the S&P 500 with dividends, Indian shares with the Nifty 50 without; the names say so.
-  Not counted on paper. Amounts from before some Indian demergers are a few percent too high. Bars saved by an older version are downloaded once more.
+  Not counted on paper. Amounts from before some Indian demergers are a few percent too high. Bars
+  saved by an older version are downloaded once more.
 - **The daily loss limit starts again at midnight UTC**, not when the exchange opens. It counts only
   [today's loss](methodology.md#todays-loss), dividends included. Paper trading counts the loss since
   purchase where it does not know a day's starting price, so it can refuse an order that a backtest fills.
