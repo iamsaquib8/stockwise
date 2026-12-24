@@ -451,6 +451,32 @@ async fn daily_bars_trade_as_in_the_backtest() {
     }
 }
 
+/// One share was downloaded on a half day, so its bars end three hours before those of the other.
+#[tokio::test(start_paused = true)]
+async fn shares_that_end_hours_apart_trade_as_in_the_backtest() {
+    let long = us_days(30);
+    let prices: Vec<Bar> = long.iter().rev().cloned().collect();
+    let short = long.iter().zip(prices).map(|(day, price)| Bar {
+        instrument: inst("MSFT"),
+        open_ts_ns: day.open_ts_ns,
+        close_ts_ns: day.close_ts_ns - 3 * HOUR_NS,
+        ..price
+    });
+    let both: Vec<Bar> = long.iter().cloned().chain(short).collect();
+    let mut want = backtest(trailing(), &both);
+    let shares: std::collections::BTreeSet<_> = want.iter().map(|t| t.0).collect();
+    assert!(want.len() > 6 && shares.len() > 3, "{want:?}");
+    let db = Db::new("half-day");
+    let said = Session1::daily(&both)
+        .run(&db, trailing(), after(&long, 4), after(&long, 29))
+        .await;
+    let mut got = trades(&db.fills(), &both);
+    let key = |t: &Trade| format!("{t:?}");
+    want.sort_by_key(key);
+    got.sort_by_key(key);
+    assert_eq!(got, want, "{said:#?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn two_names_of_one_share_trade_as_one() {
     let bars = us_days(25);
@@ -1377,6 +1403,80 @@ async fn a_share_of_the_account_is_the_same_when_bars_end_hours_apart() {
     let bought: Vec<_> = tested.iter().map(|t| t.2.as_decimal()).collect();
     assert_eq!(bought, [dec!(135), dec!(134)]);
     assert_eq!(ran, tested);
+}
+
+/// Two runs of one strategy number their orders alike.
+#[test]
+fn the_fill_of_another_run_does_not_free_the_cash_of_a_waiting_buy() {
+    let db = Db::new("two-runs");
+    db.open()
+        .deposit(Money::new(dec!(30000), Currency::USD))
+        .unwrap();
+    let [mut own, mut other] = ["run-1", "run-2"].map(|prefix| {
+        let limits = RiskLimits {
+            max_position_weight_pct: dec!(100),
+            ..limits()
+        };
+        let mut broker = RunBroker::new(
+            db.open(),
+            fixed(limits),
+            Currency::USD,
+            prefix.into(),
+            false,
+        );
+        broker.trading = true;
+        broker
+    });
+    own.after_session = true;
+    let mut strategy = buy_after_a_rise("45%");
+    strategy.set_order_prefix("run-1");
+    let days = us_days(2);
+    let mut decide = |symbol: &str, sooner_ns: i64| {
+        let bar = priced(symbol, &days, &[(99, 100)], sooner_ns).remove(0);
+        let clock = TestClock::at(bar.close_ts_ns, None);
+        let event = MarketEvent::Bar(bar);
+        step(strategy.as_mut(), &mut own, &event, &clock, &mut 0).unwrap();
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _inside = runtime.enter();
+
+    decide(AAPL, 3 * HOUR_NS);
+    let waiting = db.open().open_orders().unwrap();
+    let [first] = &waiting[..] else {
+        panic!("{waiting:?}");
+    };
+    assert_eq!(first.qty.as_decimal(), dec!(135));
+    let id = waiting::strategy_order_id(&first.client_order_id).unwrap();
+
+    // The other run buys 50 shares of the same company two hours before the own buy can fill.
+    let mut quote = Tick {
+        instrument: inst(AAPL),
+        ts_ns: days[0].close_ts_ns - 2 * HOUR_NS,
+        last: px(dec!(100)),
+        size: Qty::new(dec!(1000)),
+        bid: None,
+        ask: None,
+        session: SessionState::Regular,
+    };
+    other
+        .price(&MarketEvent::Tick(quote.clone()), quote.ts_ns)
+        .unwrap();
+    Broker::submit(&mut other, &order(id, Side::Buy, 50, None), quote.ts_ns).unwrap();
+    quote.ts_ns += MINUTE_NS;
+    other
+        .price(&MarketEvent::Tick(quote.clone()), quote.ts_ns)
+        .unwrap();
+    let fills = db.fills();
+    assert_eq!(fills.len(), 1, "{fills:?}");
+    assert_eq!(fills[0].client_order_id, format!("run-2-{id}"));
+
+    // 95% of the 25,000 in cash less the 13,500 for the own buy.
+    decide("MSFT", 0);
+    let waiting = db.open().open_orders().unwrap();
+    let second = waiting.iter().find(|o| o.instrument == inst("MSFT"));
+    assert_eq!(second.unwrap().qty.as_decimal(), dec!(109));
 }
 
 #[tokio::test(start_paused = true)]

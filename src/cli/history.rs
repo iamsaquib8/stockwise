@@ -14,7 +14,7 @@ use stockwise_venues::history::{self, Note, Reporter, start_of};
 use stockwise_venues::{KeylessRouter, MarketFeed, VenueError};
 
 pub use history::Synced;
-pub(crate) use history::{DAY_NS, day_of, missing, now_ns};
+pub(crate) use history::{DAY_NS, day_of, missing, now_ns, warmup_lead_ns};
 
 /// Which bars a command asked for, as typed.
 #[derive(Debug, Clone)]
@@ -102,6 +102,9 @@ impl Reporter for Terminal {
                 "warning: could not refresh {id}, using saved bars up to {}: {error:#}",
                 day_of(last_ns)
             ),
+            Note::NoLead { id, from_ns, error } => {
+                eprintln!("warning: {}", history::no_lead_text(id, from_ns, error));
+            }
             Note::Unofficial { bar } => eprintln!("note: {}", history::unofficial_text(bar)),
         }
     }
@@ -125,8 +128,10 @@ pub async fn sync(
     synced
 }
 
-/// Bars for a backtest from the exchange files or feed that was asked for, and the last of them
-/// when its official close is not published yet.
+/// Bars for a backtest from the exchange files or feed that was asked for, starting up to `lead_ns`
+/// before `from`, and the last of them when its official close is not published yet. From exchange
+/// files, the earlier ones are only the saved ones.
+#[allow(clippy::too_many_arguments)]
 pub async fn load_from(
     source: Option<bhavcopy::Source>,
     feed: &dyn MarketFeed,
@@ -135,12 +140,16 @@ pub async fn load_from(
     kind: SegmentKind,
     from: Option<i64>,
     to: Option<i64>,
+    lead_ns: i64,
 ) -> Result<(Vec<Bar>, Option<Bar>)> {
     bhavcopy::refuse_raw(id)?;
     let report = ForReport::default();
     let bars = match source {
-        Some(source) => bhavcopy::load_bars(source, vault, id, kind, from, to).await?,
-        None => history::load_bars(feed, vault, id, kind, from, to, &report).await?,
+        Some(source) => bhavcopy::load_bars(source, vault, id, kind, from, to, lead_ns).await?,
+        None => {
+            let range = (from, to);
+            history::load_with_lead(feed, vault, id, kind, range, lead_ns, &report).await?
+        }
     };
     Ok((
         bars,

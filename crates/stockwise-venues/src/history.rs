@@ -29,8 +29,23 @@ pub enum Note<'a> {
         last_ns: i64,
         error: &'a anyhow::Error,
     },
+    /// The bars before `from_ns`, which only get a strategy ready, could not be downloaded; see
+    /// [`no_lead_text`].
+    NoLead {
+        id: &'a InstrumentId,
+        from_ns: i64,
+        error: &'a anyhow::Error,
+    },
     /// The last bar has no official close yet; see [`unofficial_text`].
     Unofficial { bar: &'a Bar },
+}
+
+/// What to tell the person when the bars before a test could not be downloaded.
+pub fn no_lead_text(id: &InstrumentId, from_ns: i64, error: &anyhow::Error) -> String {
+    format!(
+        "could not download the bars of {id} before {}, which get the averages ready: {error:#}",
+        day_of(from_ns)
+    )
 }
 
 /// What to tell the person about a bar that closes at the venue's last price of the session.
@@ -139,6 +154,23 @@ pub fn start_of(
     Ok(first
         .filter(|f| *f <= end)
         .unwrap_or(end - lookback * DAY_NS))
+}
+
+/// How far before a test to start loading to get `bars` bars. Holidays and closed hours are allowed for.
+#[must_use]
+pub fn warmup_lead_ns(bars: usize, kind: SegmentKind) -> i64 {
+    const MINUTES_PER_SESSION: usize = 375;
+    if bars == 0 {
+        return 0;
+    }
+    let days = if kind == SegmentKind::Bars1m {
+        bars.div_ceil(MINUTES_PER_SESSION) * 3 / 2 + 5
+    } else {
+        bars.saturating_mul(3) / 2 + 15
+    };
+    i64::try_from(days)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(DAY_NS)
 }
 
 /// Parts of `[from, to]` that `covered` (ascending, disjoint) does not include.
@@ -472,6 +504,65 @@ async fn redownload(
         redownloaded: true,
         unofficial: all.unofficial,
     })
+}
+
+/// The first of the bars before `from` that lead up to it without a hole. Weekends, holidays and a few
+/// days without trading are none.
+#[must_use]
+pub fn without_hole(bars: &[Bar], from: i64, kind: SegmentKind) -> usize {
+    // No stock market stays closed for ten days. Minutes come a few days at a time, so a missing page
+    // is shorter, but still longer than a long weekend.
+    let longest_ns = if kind == SegmentKind::Bars1m { 5 } else { 10 } * DAY_NS;
+    let first = bars.partition_point(|b| b.open_ts_ns < from);
+    let mut after = bars.get(first).map_or(from, |b| b.open_ts_ns);
+    for i in (0..first).rev() {
+        if after - bars[i].open_ts_ns > longest_ns {
+            return i + 1;
+        }
+        after = bars[i].open_ts_ns;
+    }
+    0
+}
+
+/// [`load_bars`] of `[from, to]`, and before them the bars of up to `lead_ns` that get a strategy ready.
+/// The days asked for come first: without the earlier ones the test still runs, and a note says so. After
+/// a failure only those earlier bars count that reach up to `from`: older ones would give averages of
+/// another time.
+pub async fn load_with_lead(
+    feed: &dyn MarketFeed,
+    vault: &Vault,
+    id: &InstrumentId,
+    kind: SegmentKind,
+    (from, to): (Option<i64>, Option<i64>),
+    lead_ns: i64,
+    report: &dyn Reporter,
+) -> Result<Vec<Bar>> {
+    let mut bars = load_bars(feed, vault, id, kind, from, to, report).await?;
+    let Some(from_ns) = from.filter(|_| lead_ns > 0) else {
+        return Ok(bars);
+    };
+    let (start, end) = (from_ns.saturating_sub(lead_ns), from_ns - 1);
+    let synced = sync(feed, vault, id, kind, start, end, report).await;
+    report.note(Note::Finished);
+    let failed = synced.is_err();
+    match synced {
+        Err(error) => report.note(Note::NoLead {
+            id,
+            from_ns,
+            error: &error,
+        }),
+        // Every saved price has changed, those of the test included.
+        Ok(synced) if synced.redownloaded => {
+            bars = load_bars(feed, vault, id, kind, from, to, report).await?;
+        }
+        Ok(_) => {}
+    }
+    let mut all = vault.read_bars(id, kind, start, end)?;
+    all.extend(bars);
+    if failed {
+        all.drain(..without_hole(&all, from_ns, kind));
+    }
+    Ok(all)
 }
 
 /// Bars for a backtest: the saved ones, topped up first. A failed download is only a

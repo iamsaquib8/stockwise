@@ -1,5 +1,6 @@
 use super::*;
 use std::sync::{Arc, Mutex};
+use stockwise_engine::split_warmup;
 use stockwise_types::{MarketEvent, Price, private_fs};
 use stockwise_venues::{BinanceFeed, CoinbaseFeed, YahooFeed};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -26,8 +27,10 @@ struct Venue {
     session_price: Option<i64>,
 }
 
+/// The day the tests started on, so that midnight in the middle of one changes nothing.
 fn today() -> i64 {
-    now_ns() / DAY_NS
+    static TODAY: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *TODAY.get_or_init(|| now_ns() / DAY_NS)
 }
 
 fn answer(venue: &mut Venue, path: &str) -> (&'static str, String) {
@@ -339,7 +342,7 @@ async fn a_day_without_an_official_close_is_used_but_not_saved_until_it_has_one(
     // As with `backtest --from .. --to` today.
     let load = async || {
         let (from, to) = (Some(days_ago(30)), Some(days_ago(-1) - 1));
-        load_from(None, &router, &v.1, &ko, kind, from, to)
+        load_from(None, &router, &v.1, &ko, kind, from, to, 0)
             .await
             .unwrap()
     };
@@ -374,6 +377,83 @@ async fn a_day_without_an_official_close_is_used_but_not_saved_until_it_has_one(
 }
 
 #[tokio::test]
+async fn a_close_that_is_not_official_is_tested_once_and_never_warms_up() {
+    let (venue, router) = stub().await;
+    {
+        let mut venue = venue.lock().unwrap();
+        venue.session_over = true;
+        venue.no_close = Some(today());
+        venue.session_price = Some(1_000 * (1 + today() % 7));
+    }
+    let v = TempVault::new("unofficial-lead");
+    let ko: InstrumentId = "KO".parse().unwrap();
+    let kind = SegmentKind::Bars1d;
+    let from = days_ago(10);
+    // The second time, everything but today is saved.
+    for _ in 0..2 {
+        let lead = 20 * DAY_NS;
+        let loaded = load_from(None, &router, &v.1, &ko, kind, Some(from), None, lead).await;
+        let (bars, unofficial) = loaded.unwrap();
+        let last = unofficial.unwrap();
+        assert_eq!((bars.len(), bars.last()), (31, Some(&last)));
+        let events: Vec<_> = bars.into_iter().map(MarketEvent::Bar).collect();
+        let (earlier, tested) = split_warmup(events, Some(from), 5);
+        assert_eq!((earlier.len(), tested.len()), (20, 11));
+        let last = MarketEvent::Bar(last);
+        assert_eq!(tested.iter().filter(|e| **e == last).count(), 1);
+        assert!(!earlier.contains(&last));
+        assert_days(&v.1, &ko, 30);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_download_before_the_test_does_not_stop_it() {
+    let (venue, router) = stub().await;
+    let v = TempVault::new("no-lead");
+    let ko: InstrumentId = "KO".parse().unwrap();
+    let from = days_ago(20);
+    // The days asked for are one request. Everything after it fails.
+    venue.lock().unwrap().serve = Some(1);
+    let kind = SegmentKind::Bars1d;
+    let lead = 300 * DAY_NS;
+    let (bars, _) = load_from(None, &router, &v.1, &ko, kind, Some(from), None, lead)
+        .await
+        .unwrap();
+    assert_eq!(bars.first().unwrap().open_ts_ns / DAY_NS, from / DAY_NS);
+    assert!(bars.len() >= 20, "{}", bars.len());
+}
+
+/// The bars that get a strategy ready come in pages, oldest first, and a later page can fail.
+#[tokio::test]
+async fn a_strategy_does_not_get_ready_on_bars_that_stop_long_before_the_test() {
+    // The first answer has the days asked for, the next two the bars before them.
+    for (answers, ready) in [(1, 0), (2, 0), (3, 250)] {
+        let (venue, router) = stub().await;
+        let v = TempVault::new(&format!("lead-hole-{answers}"));
+        let ko: InstrumentId = "KO".parse().unwrap();
+        let from = days_ago(20);
+        let kind = SegmentKind::Bars1d;
+        let lead = history::warmup_lead_ns(stockwise_engine::lead_bars(30), kind);
+        venue.lock().unwrap().serve = Some(answers);
+        // The second time, what was downloaded before the failure is saved.
+        for _ in 0..2 {
+            let loaded = load_from(None, &router, &v.1, &ko, kind, Some(from), None, lead).await;
+            let events: Vec<_> = loaded
+                .unwrap()
+                .0
+                .into_iter()
+                .map(MarketEvent::Bar)
+                .collect();
+            let (earlier, tested) = split_warmup(events, Some(from), 30);
+            assert_eq!(earlier.len(), ready, "{answers} answers");
+            assert_eq!(tested[0].ts_ns() / DAY_NS, from / DAY_NS);
+            let cold = stockwise_engine::cold_symbols(&earlier, &tested, 30);
+            assert_eq!(cold.is_empty(), ready > 0, "{answers} answers");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_day_without_an_official_close_is_kept_when_a_page_ends_on_it() {
     let (venue, router) = stub().await;
     {
@@ -389,7 +469,7 @@ async fn a_day_without_an_official_close_is_kept_when_a_page_ends_on_it() {
         let v = TempVault::new(&format!("page-edge-{saved_until}"));
         let (from, saved) = (days_ago(400), days_ago(saved_until));
         sync(&router, &v.1, &ko, kind, from, saved).await.unwrap();
-        let (_, unofficial) = load_from(None, &router, &v.1, &ko, kind, Some(from), None)
+        let (_, unofficial) = load_from(None, &router, &v.1, &ko, kind, Some(from), None, 0)
             .await
             .unwrap();
         assert!(unofficial.is_some(), "saved until {saved_until} days ago");
@@ -408,9 +488,18 @@ async fn an_index_that_is_left_out_is_not_named_as_unofficial() {
     let v = TempVault::new("index-left-out");
     let aapl: InstrumentId = "AAPL".parse().unwrap();
     let kind = SegmentKind::Bars1d;
-    let (bars, _) = load_from(None, &router, &v.1, &aapl, kind, Some(days_ago(30)), None)
-        .await
-        .unwrap();
+    let (bars, _) = load_from(
+        None,
+        &router,
+        &v.1,
+        &aapl,
+        kind,
+        Some(days_ago(30)),
+        None,
+        0,
+    )
+    .await
+    .unwrap();
     // With shares that go on for a month longer, the index does not cover the backtest.
     for (days_longer, named) in [(0, 1), (30, 0)] {
         let mut events: Vec<_> = bars.iter().cloned().map(MarketEvent::Bar).collect();

@@ -7,7 +7,7 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use stockwise_engine::benchmark::{display_money, drawdowns, group_thousands};
+use stockwise_engine::benchmark::{display_money, drawdowns, group_thousands, timing_sentence};
 use stockwise_engine::{FillTiming, closed_results};
 use stockwise_types::{Currency, Side};
 use stockwise_venues::{history::unofficial_text, route_venue};
@@ -393,7 +393,7 @@ fn checks_section(output: &BacktestOutput) -> String {
     if let Some(c) = &output.cpcv {
         let _ = write!(
             out,
-            "<p><b>Overfitting (PBO): {:.0}%.</b> {} nearby settings were tried on {} splits of the data. In {:.0}% of the splits, the settings that looked best on one part ranked at or below the median on the rest. Lower is better; near 50% means picking the best settings was no better than chance.</p>\
+            "<p><b>Overfitting (PBO): {:.0}%.</b> {} nearby settings were tried on {} splits of the data. In {:.0}% of the splits, the settings that looked best on one part ranked at or below the median on the rest. Lower is better, but random prices score below 50% almost half of the time, so a low figure alone proves nothing.</p>\
              <p>Median out-of-sample Sharpe: {:.2}. Best settings: {}{}.</p>\
              <div class=\"scroll\"><table><tr><th class=\"l\">Settings</th><th>Return</th><th>Sharpe after warm-up</th><th>Fills</th></tr>",
             c.pbo.pbo * 100.0,
@@ -403,7 +403,7 @@ fn checks_section(output: &BacktestOutput) -> String {
             c.pbo.median_oos_sharpe,
             esc(&c.best_params),
             c.best_dsr
-                .map(|v| format!(", deflated Sharpe probability {v:.2}"))
+                .map(|v| format!(", deflated Sharpe {v:.2} (the chance that it is better than the luckiest of these tries without skill)"))
                 .unwrap_or_default()
         );
         for t in &c.trials {
@@ -521,7 +521,7 @@ fn settings_section(output: &BacktestOutput, run: &Run) -> String {
                 if output.unofficial_closes.is_empty() {
                     ""
                 } else {
-                    " except the last, which has no official close yet"
+                    " except any that has no official close yet (named under Limits of this test)"
                 }
             ),
         ),
@@ -642,6 +642,9 @@ pub(super) fn render(output: &BacktestOutput, run: &Run) -> Result<String> {
         "<p>The strategy held something {:.0}% of the time and had {:.1}% of the account invested on average. Buy and hold is invested all the time.</p>",
         a.exposure.time_in_market_pct, a.exposure.avg_cash_used_pct
     );
+    if let Some(confidence) = a.timing_confidence {
+        let _ = writeln!(out, "<p>Timing: {}.</p>", timing_sentence(confidence));
+    }
     if let Some(why) = &a.no_trades_reason {
         let _ = writeln!(out, "<p>There were no trades: {}.</p>", esc(why));
     }

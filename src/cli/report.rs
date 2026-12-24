@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use stockwise_engine::benchmark::{
-    Assessment, Benchmark, covers_window, display_money, index_name, market_index,
+    Assessment, Benchmark, covers_window, display_money, index_name, market_index, timing_sentence,
     total_return_index,
 };
 use stockwise_engine::{
@@ -316,14 +316,14 @@ pub async fn index_bars(
     if let Some(better) = total_return_index(symbol).filter(|_| total_return)
         && let Ok(id) = better.parse()
         && let Ok((bars, late)) =
-            history::load_from(None, feed, vault, &id, kind, opens().min(), last).await
+            history::load_from(None, feed, vault, &id, kind, opens().min(), last, 0).await
         && covers_window(&bars, events)
     {
         unofficial.extend(late);
         return Ok(bars);
     }
     let id = symbol.parse().map_err(|_| "bad index symbol".to_string())?;
-    let (bars, late) = history::load_from(None, feed, vault, &id, kind, opens().min(), last)
+    let (bars, late) = history::load_from(None, feed, vault, &id, kind, opens().min(), last, 0)
         .await
         .map_err(|e| format!("the {} could not be loaded: {e:#}", index_name(symbol)))?;
     // An index that does not cover the backtest is left out of the report.
@@ -392,7 +392,7 @@ pub fn emit(output: &BacktestOutput, run: &Run, format: OutputFormat) -> Result<
     Ok(())
 }
 
-const CSV_HEADER: &str = "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr,trial_params,trial_return_pct,trial_sharpe,trial_fills,rejected_orders,top_reject_reason,open_orders,no_trades_reason,buy_hold_final_equity,buy_hold_return_pct,index_symbol,index_return_pct,time_in_market_pct,avg_cash_used_pct,dividends_counted,dividends_received,dividend_return_pct,buy_hold_dividends_received,index_includes_dividends,warnings";
+const CSV_HEADER: &str = "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr,trial_params,trial_return_pct,trial_sharpe,trial_fills,rejected_orders,top_reject_reason,open_orders,no_trades_reason,buy_hold_final_equity,buy_hold_return_pct,index_symbol,index_return_pct,time_in_market_pct,avg_cash_used_pct,dividends_counted,dividends_received,dividend_return_pct,buy_hold_dividends_received,index_includes_dividends,warnings,timing_confidence";
 
 /// One summary row, then one row per cross-validated parameter set. New columns go at the end.
 fn csv(report: &BacktestOutput) -> String {
@@ -459,6 +459,7 @@ fn csv(report: &BacktestOutput) -> String {
             .map(|b| b.includes_dividends.to_string())
             .unwrap_or_default(),
         csv_escape(&a.warnings.join("; ")),
+        ratio(a.timing_confidence),
     ];
     let mut out = format!("{CSV_HEADER}\n{}\n", cells.join(","));
     for trial in cv.iter().flat_map(|c| &c.trials) {
@@ -480,7 +481,7 @@ fn trial_csv_row(report: &BacktestOutput, trial: &CpcvTrial) -> String {
         trial.sharpe,
         trial.fills,
         // From `rejected_orders` on.
-        ",".repeat(16),
+        ",".repeat(17),
     )
 }
 
@@ -641,7 +642,7 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
     out.push_str(&row("Final Equity", &money(r.final_equity)));
     out.push_str(&row("Return", &format!("{:.2}%", r.total_return_pct)));
     out.push_str(&row("Max Drawdown", &format!("{:.2}%", r.max_drawdown_pct)));
-    for (label, ratio) in [("Sharpe", r.sharpe), ("Sortino", r.sortino), ("PSR", r.psr)] {
+    for (label, ratio) in [("Sharpe", r.sharpe), ("Sortino", r.sortino)] {
         if let Some(v) = ratio {
             out.push_str(&row(label, &format!("{v:.3}")));
         }
@@ -702,6 +703,9 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
         ));
     }
     out.push_str(&format!("  {}\n", a.verdict.replace(", ", ",\n  ")));
+    if let Some(confidence) = a.timing_confidence {
+        out.push_str(&row("Timing", &timing_sentence(confidence)));
+    }
     if let Some(note) = not_bought_note(report) {
         out.push_str(&format!("  {note}\n"));
     }
@@ -747,6 +751,9 @@ fn validation(report: &BacktestOutput) -> String {
             "    Overfitting (PBO)   : in {:.0}% of splits the best in-sample settings ranked at or below the median out of sample\n",
             c.pbo.pbo * 100.0
         ));
+        out.push_str(
+            "                          (random prices score below 50% almost half of the time, so a low figure alone proves nothing)\n",
+        );
         out.push_str(&format!(
             "    Out-of-sample Sharpe: {:.2} (median across splits)\n",
             c.pbo.median_oos_sharpe
@@ -755,7 +762,12 @@ fn validation(report: &BacktestOutput) -> String {
             "    Best settings       : {}{}\n",
             c.best_params,
             c.best_dsr
-                .map(|v| format!(" (deflated Sharpe probability {v:.2})"))
+                .map(|v| {
+                    format!(
+                        " (deflated Sharpe {v:.2}: the chance that it is better than the luckiest of {} tries without skill)",
+                        c.trials.len()
+                    )
+                })
                 .unwrap_or_default()
         ));
         out.push_str(&format!(
@@ -769,7 +781,7 @@ fn validation(report: &BacktestOutput) -> String {
             ));
         }
         out.push_str(
-            "    * Leaves out the indicators' warm-up, so it can differ from the Sharpe above\n",
+            "    * Leaves out days on which some settings were still getting ready, so it can differ from the Sharpe above\n",
         );
     }
     out

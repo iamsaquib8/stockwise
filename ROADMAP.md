@@ -47,7 +47,7 @@ What does not work yet is on one page:
 
 | | Gap | Effort |
 |---|---|---|
-| 📋 | **Check buying power.** Paper cash can go below zero after a big gap. | M |
+| 📋 | **Fill the same orders in `run` and in a backtest when the cash is short.** | M |
 | 📋 | **Handle a split while you hold a paper position.** | M |
 | 📋 | **Count the daily loss from the day's start**, not from the purchase price. | S |
 | 📋 | **Backtest baskets from the AI server.** It takes one symbol at a time. | S |

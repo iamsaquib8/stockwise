@@ -19,10 +19,11 @@ pub(crate) fn requested(args: &Map<String, Value>) -> Result<bool, String> {
 pub(crate) fn report(
     strategy: &str,
     qty: Qty,
+    earlier: &[MarketEvent],
     events: &[MarketEvent],
     cfg: &ReplayConfig,
 ) -> Result<CpcvReport, String> {
     resolve_strategy_spec(strategy, qty)
-        .and_then(|spec| run_cpcv(&spec, events, cfg))
+        .and_then(|spec| run_cpcv(&spec, earlier, events, cfg))
         .map_err(|e| format!("cross-validation failed for `{strategy}`: {e}"))
 }

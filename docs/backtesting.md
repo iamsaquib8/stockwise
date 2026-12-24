@@ -58,7 +58,7 @@ Set one of these in a strategy file.
 
 `--size 25%` or `--size 10` replaces the file's size for one run. `size` and `risk_per_trade` round
 down to whole shares (8 decimals for crypto) and keep 5% of free cash back, because the order fills
-at the next open. A gap up of more than about 5% can still overdraw the account.
+at the next open. After a larger gap up, the part that the cash does not pay for is refused.
 
 ### Rules
 
@@ -128,20 +128,34 @@ basket needs at least four symbols.
 - Saved bars come from the [vault](data.md) and are refreshed first. Offline, the saved ones are used.
 - A first download takes the last 5 years of daily bars (7 days of minute bars). `--from` and
   `--to` choose the range, and `--resolution 1m` uses minute bars.
+- Averages and other indicators are ready on the first day: earlier bars are loaded and shown to the
+  strategy without trading. Without `--from`, the first saved bars do this and the test starts after them:
+  four times as many as the strategy needs and at least 250, or only as many as it needs when that
+  would take half of the history. Exchange files are not downloaded for this; the saved ones are used.
+  A crossover still waits for the next cross. If there is too little history, a note says so.
 - An order decided on a bar fills at the next bar's open. `--fill close` fills at the signal bar's
-  close, which gives the numbers of earlier versions.
+  close, the price earlier versions used.
 - With several symbols, all of a day's opens and fills come before the first close. Signals of the same
   day are handled in the order of `--symbols`, which matters when the cash is not enough for all.
 - Backtest and paper trading share one fill model.
 - Starting cash is 100,000 in the instrument's currency.
+- A buy gets what the free cash pays for, charges included. The rest is refused and counted. An
+  order that fills the moment it is placed, as with `--fill close` or `order buy` at a live price, is
+  refused whole. Money from a sale or a dividend counts from the next bar. Buying back a short always
+  works. Charges on a small sale can be more than it brings, so cash can end slightly below zero.
 - The [cost model](methodology.md#costs) follows the instrument.
 - The [risk limits](paper.md#risk-limits) apply. Refused orders are counted, with the setting to change.
 - Symbols in one run share one currency and cost model.
 
 ## The report
 
-It shows return, largest drawdown, Sharpe, Sortino, PSR, trades, fees and time invested, next to
+It shows return, largest drawdown, Sharpe, Sortino, trades, fees and time invested, next to
 buy and hold and the S&P 500 (the Nifty 50 for Indian shares). A line says what dividends added.
+
+**Timing** says whether the strategy did better than [holding the same average
+amount](methodology.md#statistics). In a rising market almost any strategy makes money; this line asks
+whether its buying and selling added anything. A score below 95 is no proof. A strategy that
+buys once and holds gets no score.
 
 ```bash
 stockwise backtest sma-cross --symbols AAPL --report aapl.html
@@ -174,13 +188,17 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **The daily loss limit starts again at midnight UTC**, not when the exchange opens. It counts only
   [today's loss](methodology.md#todays-loss), dividends included. Paper trading counts the loss since
   purchase where it does not know a day's starting price, so it can refuse an order that a backtest fills.
-- **An account can spend more cash than it has.** Fixed quantities are not checked against cash, in
-  backtests or on paper, so a result can include borrowed money and the report does not say so. A
-  size in percent keeps 5% back, but for one buy only: several buys that fill at the same open, or a
-  larger gap, can still exceed the cash.
+- **When the cash is not enough for every order of a day, `run` and a backtest can choose differently.**
+  `run` fills orders as prices arrive, one symbol after the other, and money from a sale can pay for a
+  buy later that day. A backtest fills them in the order they were placed, and counts that money from
+  the next bar.
 - **Paper orders fill at the last price while the market is closed**, however old it is.
 - **With markets that open at different hours in one backtest**, a fill can be checked against an older
   price of another symbol, never against a later one.
+- **With several symbols, a decision can already see that a limit order filled later that day**, at a
+  price from after the close it decides on. No built-in strategy uses limit orders.
+- **When a market closes while `run` is loading**, `run` asks for that close again and decides once Yahoo
+  answers.
 - **A backtest does not say when Yahoo has no closing price for a day.** `run` does, and so do the
   exchange files.
 - **A first download on the day of an early close** in London, Paris, Toronto, Sydney or another market
@@ -188,10 +206,6 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
   Move the `vault` folder away and download again on a full trading day.
 - **A damaged or deleted file in the vault blocks its symbol**, and no command repairs it yet. Move the
   whole `vault` folder away; prices are then downloaded again.
-- **Averages start cold.** With `--from`, and in each `--walkforward` fold, a long average has no
-  earlier bars, so the first signals are missing. Start earlier than the period you care about.
-- **The largest fall can be too large with several symbols**, because it is measured after each
-  symbol's bar and not once a day.
 - **Some Yahoo bars for Indian shares are on days without trading**, and orders can fill on them.
 - **Without `--from`, the period depends on what is already saved.** Give the dates to repeat a test.
 - **A split while you hold a paper position is not handled.**

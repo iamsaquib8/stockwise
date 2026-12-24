@@ -3,7 +3,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use stockwise_engine::benchmark::assess;
 use stockwise_engine::{
-    CostModel, DividendSet, FillTiming, resolve_strategy_spec, run_cpcv, run_replay,
+    CostModel, DividendSet, FillTiming, resolve_strategy_spec, run_cpcv, run_replay, split_warmup,
 };
 use stockwise_types::{Dividend, Money, Price, Qty, RiskLimits};
 use stockwise_venues::{BinanceFeed, CoinbaseFeed, KeylessRouter, YahooFeed};
@@ -65,14 +65,14 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
     };
     let spec = resolve_strategy_spec("breakout", Qty::new(dec!(1))).unwrap();
     let result = run_replay(spec.clone().build().unwrap().as_mut(), &events, &config).unwrap();
-    let assessment = assess(&result, &events, &config, Ok(index), 20, Vec::new()).unwrap();
+    let assessment = assess(&result, &events, &config, Ok(index), 20, 0, Vec::new()).unwrap();
     let output = BacktestOutput {
         symbol: symbol.into(),
         source: None,
         missing_days: Vec::new(),
         bars: events.len(),
         unofficial_closes: Vec::new(),
-        cpcv: run_cpcv(&spec, &events, &config).ok(),
+        cpcv: run_cpcv(&spec, &[], &events, &config).ok(),
         result,
         walk_forward: None,
         monte_carlo: None,
@@ -165,6 +165,43 @@ fn dividends_are_shown_in_every_format() {
 }
 
 #[test]
+fn timing_is_shown_in_every_format_and_psr_only_in_json() {
+    let (mut output, run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
+    for (confidence, words) in [
+        (
+            0.612,
+            "no proof that it beats holding the same average amount (score 61, needs 95)",
+        ),
+        (0.949_9, "(score 94, needs 95)"),
+        (
+            0.97,
+            "about 3 in 100 strategies without skill score this well (one try)",
+        ),
+        (0.999, "fewer than 1 in 100"),
+    ] {
+        output.assessment.timing_confidence = Some(confidence);
+        let text = human(&output, &run);
+        let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(one_line.contains(words), "{text}");
+        assert!(!text.contains("PSR"), "{text}");
+        assert!(report_html::render(&output, &run).unwrap().contains(words));
+    }
+    let json = serde_json::to_value(&output).unwrap();
+    assert_eq!(json["timing_confidence"], 0.999);
+    assert!(json["result"]["psr"].is_number());
+    assert!(
+        csv(&output)
+            .lines()
+            .next()
+            .unwrap()
+            .ends_with(",timing_confidence")
+    );
+
+    output.assessment.timing_confidence = None;
+    assert!(!human(&output, &run).contains("Timing"));
+}
+
+#[test]
 fn a_last_close_that_is_not_official_is_named() {
     let (mut output, run) = backtest("AAPL", bars("AAPL", 400, wave), dec!(20_000));
     let json = |o: &BacktestOutput| serde_json::to_value(o).unwrap();
@@ -178,7 +215,10 @@ fn a_last_close_that_is_not_official_is_named() {
     );
     let html = report_html::render(&output, &run).unwrap();
     assert!(html.contains("<li>The official close of AUTO:AAPL"));
-    assert!(html.contains("saved in the local vault except the last"));
+    // The bar can also be one of several, or only the index's.
+    assert!(html.contains(
+        "saved in the local vault except any that has no official close yet (named under Limits of this test)"
+    ));
 }
 
 #[test]
@@ -234,8 +274,9 @@ fn strategy_warnings_are_shown_in_every_format() {
     assert!(text.contains(why), "{text}");
     assert_eq!(serde_json::to_value(&output).unwrap()["warnings"][0], why);
     let table = csv(&output);
-    assert!(CSV_HEADER.ends_with(",warnings"));
-    assert!(table.lines().nth(1).unwrap().ends_with(why), "{table}");
+    let at = CSV_HEADER.split(',').position(|c| c == "warnings").unwrap();
+    let row = table.lines().nth(1).unwrap();
+    assert_eq!(row.split(',').nth(at), Some(why), "{table}");
     for line in table.lines() {
         assert_eq!(line.split(',').count(), CSV_HEADER.split(',').count());
     }
@@ -403,10 +444,11 @@ async fn the_ai_server_gives_the_same_index_numbers_as_the_cli() {
     let vault = Vault::open(&dir.join("vault")).unwrap();
     let kind = SegmentKind::Bars1d;
     let stock = bars("AAPL", 120, wave);
-    // The index moves on its first day, so leaving that day out changes its return.
+    // The first 20 bars get the strategy ready. The index moves on the first day after them, so
+    // leaving that day out changes its return.
     let mut index = bars("^GSPC", 120, |i| 4000 + i);
-    index[0].close = Price::try_new(dec!(4400)).unwrap();
-    index[0].high = index[0].close;
+    index[20].close = Price::try_new(dec!(4400)).unwrap();
+    index[20].high = index[20].close;
     for series in [&stock, &index] {
         vault
             .write_bars(&series[0].instrument, kind, series)
@@ -434,6 +476,7 @@ async fn the_ai_server_gives_the_same_index_numbers_as_the_cli() {
         .unwrap();
 
     let events: Vec<MarketEvent> = stock.into_iter().map(MarketEvent::Bar).collect();
+    let (earlier, events) = split_warmup(events, None, 20);
     let id: InstrumentId = "AAPL".parse().unwrap();
     // No network: both sides read the same saved bars.
     let offline = "http://127.0.0.1:1";
@@ -461,8 +504,9 @@ async fn the_ai_server_gives_the_same_index_numbers_as_the_cli() {
         dividends: DividendSet::new(false),
     };
     let spec = resolve_strategy_spec("breakout", Qty::new(dec!(1))).unwrap();
-    let result = run_replay(spec.clone().build().unwrap().as_mut(), &events, &config).unwrap();
-    let cli = assess(&result, &events, &config, index, 20, Vec::new()).unwrap();
+    let mut strategy = spec.build_warm(&earlier, config.initial_cash).unwrap();
+    let result = run_replay(strategy.as_mut(), &events, &config).unwrap();
+    let cli = assess(&result, &events, &config, index, 20, 20, Vec::new()).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 
     assert!(cli.index.is_some(), "{:?}", cli.index_note);
