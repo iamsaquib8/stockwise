@@ -2426,19 +2426,24 @@ mod tests {
         let quote = quote_at("AAPL", dec!(100), closed, SessionState::Regular);
         let sent = utc("2026-12-21T21:02:00Z");
         let none = CostModel::none();
-        let (mut paper, _) = buy_at_quote(&quote, OrderType::Market, &none, sent);
-        let mut show = |ts: &str, session| {
-            let tick = quote_at("AAPL", dec!(100), utc(ts), session);
-            let marks = BTreeMap::new();
-            let filled = paper
-                .on_market(&MarketEvent::Tick(tick), &test_risk(), &marks, utc(ts))
-                .unwrap();
-            filled.len()
+        let limit = OrderType::Limit {
+            price: Price::try_new(dec!(101)).unwrap(),
         };
-        assert_eq!(show("2026-12-21T21:04:00Z", SessionState::Regular), 0);
-        // Nor before the next open, which is when a backtest fills it.
-        assert_eq!(show("2026-12-22T10:00:00Z", SessionState::PreMarket), 0);
-        assert_eq!(show("2026-12-22T14:30:01Z", SessionState::Regular), 1);
+        for order_type in [OrderType::Market, limit] {
+            let (mut paper, _) = buy_at_quote(&quote, order_type, &none, sent);
+            let mut show = |ts: &str, session| {
+                let tick = quote_at("AAPL", dec!(100), utc(ts), session);
+                let marks = BTreeMap::new();
+                let filled = paper
+                    .on_market(&MarketEvent::Tick(tick), &test_risk(), &marks, utc(ts))
+                    .unwrap();
+                filled.len()
+            };
+            assert_eq!(show("2026-12-21T21:04:00Z", SessionState::Regular), 0);
+            // Nor before the next open, which is when a backtest fills it.
+            assert_eq!(show("2026-12-22T10:00:00Z", SessionState::PreMarket), 0);
+            assert_eq!(show("2026-12-22T14:30:01Z", SessionState::Regular), 1);
+        }
     }
 
     #[test]

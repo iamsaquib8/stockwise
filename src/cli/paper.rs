@@ -27,6 +27,12 @@ use stockwise_venues::{
 pub(super) const DEFAULT_PAPER_CASH: Decimal = dec!(100_000);
 
 pub(super) fn db_path() -> PathBuf {
+    // A test must never see the account of the person who runs it.
+    #[cfg(test)]
+    return std::env::temp_dir()
+        .join(format!("stockwise-no-account-{}", std::process::id()))
+        .join("paper.db");
+    #[cfg(not(test))]
     dirs::data_local_dir()
         .map(|d| d.join("stockwise").join("paper.db"))
         .or_else(|| dirs::home_dir().map(|h| h.join(".stockwise").join("paper.db")))

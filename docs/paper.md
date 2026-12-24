@@ -26,8 +26,8 @@ trade in it. There is no reset command; remove the file to start again.
 - **While the market is closed, every order waits** for the first price of the next session, and the
   output says so. A market counts as closed when the last regular price is older than 30 minutes, so a
   share that hardly trades can wait too. In New York and India the usual closing time counts as well.
-  Elsewhere an order can still fill at the closing price for up to 30 minutes after the close. Crypto
-  never closes.
+  Elsewhere an order can still fill at the closing price for up to 30 minutes after the close. Prices from
+  before and after regular trading fill nothing. Crypto never closes.
 - A waiting order fills while `run` or the desk is open, or the next time you use an `order`
   command; it is then checked against the prices since. `order status` lists it.
 - `--intraday` uses intraday charges for NSE and BSE orders that fill at once. It is refused while the

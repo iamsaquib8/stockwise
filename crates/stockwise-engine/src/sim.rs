@@ -398,10 +398,8 @@ impl SimBroker {
             let Some(s) = shown.iter_mut().find(own) else {
                 continue;
             };
-            // Trading before and after the regular session is not the open a market order waits for.
-            if order.is_one_shot()
-                && matches!(&s.event, MarketEvent::Tick(t) if t.session != SessionState::Regular)
-            {
+            // As in a backtest, orders trade in the regular session only.
+            if matches!(&s.event, MarketEvent::Tick(t) if t.session != SessionState::Regular) {
                 continue;
             }
             let first_ts_ns = first_price_ts_ns(&s.event);
