@@ -85,13 +85,14 @@ struct InFlight {
 impl InFlight {
     /// Whether the account already holds what was bought. The strategy may hear of a fill only with
     /// the next bar of that instrument, which can end later than the one it decides on.
-    fn is_filled(&self, instrument: &InstrumentId, ledger: &PortfolioLedger) -> bool {
+    ///
+    /// Another run on the same account can have an order with the same id, but not the same `prefix`.
+    fn is_filled(&self, prefix: &str, instrument: &InstrumentId, ledger: &PortfolioLedger) -> bool {
         let since = ledger.fills.get(self.fills_before..).unwrap_or_default();
         since.iter().any(|fill| {
-            // `run` stores the order as `run-<time>-<id>`.
-            let before = fill.client_order_id.strip_suffix(&self.client_order_id);
-            fill.instrument == *instrument
-                && before.is_some_and(|b| b.is_empty() || b.ends_with('-'))
+            fill.client_order_id.strip_prefix(prefix) == Some(self.client_order_id.as_str())
+                && fill.instrument == *instrument
+                && fill.side == Side::Buy
         })
     }
 }
@@ -109,6 +110,8 @@ pub struct SizedStrategy {
     rule: SizeRule,
     atrs: BTreeMap<InstrumentId, AtrState>,
     in_flight: BTreeMap<InstrumentId, InFlight>,
+    /// What the account puts before the order ids, with its dash. Empty in a backtest.
+    order_prefix: String,
     warnings: BTreeMap<(InstrumentId, &'static str), String>,
 }
 
@@ -121,6 +124,7 @@ impl SizedStrategy {
             rule,
             atrs: BTreeMap::new(),
             in_flight: BTreeMap::new(),
+            order_prefix: String::new(),
             warnings: BTreeMap::new(),
         }
     }
@@ -171,7 +175,9 @@ impl SizedStrategy {
         let promised: Decimal = self
             .in_flight
             .iter()
-            .filter(|(id, b)| b.currency == currency && !b.is_filled(id, ctx.ledger))
+            .filter(|(id, b)| {
+                b.currency == currency && !b.is_filled(&self.order_prefix, id, ctx.ledger)
+            })
             .map(|(_, b)| b.notional)
             .sum();
         let spendable = (ctx.ledger.cash_balance(currency).amount - promised)
@@ -263,18 +269,21 @@ impl Strategy for SizedStrategy {
     }
 
     fn on_execution(&mut self, env: &EventEnvelope<ExecutionEvent>, ctx: &StrategyContext<'_>) {
-        let answered = match &env.payload {
-            ExecutionEvent::Accepted { .. } => None,
-            ExecutionEvent::Filled(fill) => Some(&fill.client_order_id),
-            ExecutionEvent::Cancelled { client_order_id }
-            | ExecutionEvent::Rejected {
-                client_order_id, ..
-            } => Some(client_order_id),
-        };
-        if let Some(id) = answered {
-            self.in_flight.retain(|_, buy| buy.client_order_id != *id);
+        // Fills are looked up in the ledger, which also knows whose they are.
+        if let ExecutionEvent::Cancelled { client_order_id }
+        | ExecutionEvent::Rejected {
+            client_order_id, ..
+        } = &env.payload
+        {
+            self.in_flight
+                .retain(|_, buy| buy.client_order_id != *client_order_id);
         }
         self.inner.on_execution(env, ctx);
+    }
+
+    fn set_order_prefix(&mut self, prefix: &str) {
+        self.order_prefix = format!("{prefix}-");
+        self.inner.set_order_prefix(prefix);
     }
 
     fn warnings(&self) -> Vec<String> {
@@ -440,23 +449,26 @@ mod tests {
             fills_before: 1,
         };
         let mut ledger = PortfolioLedger::default();
-        let mut fill = |id: &str, symbol: &str| {
+        let mut fill = |id: &str, symbol: &str, side: Side| {
             ledger.fills.push(stockwise_types::Fill {
                 client_order_id: id.into(),
                 venue_order_id: String::new(),
                 instrument: symbol.parse().unwrap(),
-                side: Side::Buy,
+                side,
                 fill_price: Price::try_new(dec!(1)).unwrap(),
                 fill_qty: Qty::new(dec!(1)),
                 fee: Money::new(dec!(0), Currency::USD),
                 ts_ns: 0,
             });
-            buy.is_filled(&"AAPL".parse().unwrap(), &ledger)
+            buy.is_filled("run-7-", &"AAPL".parse().unwrap(), &ledger)
         };
-        assert!(!fill("run-5-sma-1", "AAPL"), "from before the buy");
-        assert!(!fill("run-7-sma-1", "MSFT"), "another run's order");
-        assert!(!fill("run-7-xsma-1", "AAPL"));
-        assert!(fill("run-7-sma-1", "AAPL"));
+        assert!(!fill("run-7-sma-1", "AAPL", Side::Buy), "before the buy");
+        assert!(!fill("run-6-sma-1", "AAPL", Side::Buy), "another run's");
+        assert!(!fill("sma-1", "AAPL", Side::Buy), "placed by hand");
+        assert!(!fill("run-7-sma-1", "MSFT", Side::Buy), "another share");
+        assert!(!fill("run-7-sma-1", "AAPL", Side::Sell), "a sale");
+        assert!(!fill("run-7-xsma-1", "AAPL", Side::Buy), "another id");
+        assert!(fill("run-7-sma-1", "AAPL", Side::Buy));
     }
 
     /// `MSFT` fills on day 1. `AAPL` signals at the end of that day, which can come before the end of

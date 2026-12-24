@@ -1379,6 +1379,80 @@ async fn a_share_of_the_account_is_the_same_when_bars_end_hours_apart() {
     assert_eq!(ran, tested);
 }
 
+/// Two runs of one strategy number their orders alike.
+#[test]
+fn the_fill_of_another_run_does_not_free_the_cash_of_a_waiting_buy() {
+    let db = Db::new("two-runs");
+    db.open()
+        .deposit(Money::new(dec!(30000), Currency::USD))
+        .unwrap();
+    let [mut own, mut other] = ["run-1", "run-2"].map(|prefix| {
+        let limits = RiskLimits {
+            max_position_weight_pct: dec!(100),
+            ..limits()
+        };
+        let mut broker = RunBroker::new(
+            db.open(),
+            fixed(limits),
+            Currency::USD,
+            prefix.into(),
+            false,
+        );
+        broker.trading = true;
+        broker
+    });
+    own.after_session = true;
+    let mut strategy = buy_after_a_rise("45%");
+    strategy.set_order_prefix("run-1");
+    let days = us_days(2);
+    let mut decide = |symbol: &str, sooner_ns: i64| {
+        let bar = priced(symbol, &days, &[(99, 100)], sooner_ns).remove(0);
+        let clock = TestClock::at(bar.close_ts_ns, None);
+        let event = MarketEvent::Bar(bar);
+        step(strategy.as_mut(), &mut own, &event, &clock, &mut 0).unwrap();
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _inside = runtime.enter();
+
+    decide(AAPL, 3 * HOUR_NS);
+    let waiting = db.open().open_orders().unwrap();
+    let [first] = &waiting[..] else {
+        panic!("{waiting:?}");
+    };
+    assert_eq!(first.qty.as_decimal(), dec!(135));
+    let id = waiting::strategy_order_id(&first.client_order_id).unwrap();
+
+    // The other run buys 50 shares of the same company two hours before the own buy can fill.
+    let mut quote = Tick {
+        instrument: inst(AAPL),
+        ts_ns: days[0].close_ts_ns - 2 * HOUR_NS,
+        last: px(dec!(100)),
+        size: Qty::new(dec!(1000)),
+        bid: None,
+        ask: None,
+        session: SessionState::Regular,
+    };
+    other
+        .price(&MarketEvent::Tick(quote.clone()), quote.ts_ns)
+        .unwrap();
+    Broker::submit(&mut other, &order(id, Side::Buy, 50, None), quote.ts_ns).unwrap();
+    quote.ts_ns += MINUTE_NS;
+    other
+        .price(&MarketEvent::Tick(quote.clone()), quote.ts_ns)
+        .unwrap();
+    let fills = db.fills();
+    assert_eq!(fills.len(), 1, "{fills:?}");
+    assert_eq!(fills[0].client_order_id, format!("run-2-{id}"));
+
+    // 95% of the 25,000 in cash less the 13,500 for the own buy.
+    decide("MSFT", 0);
+    let waiting = db.open().open_orders().unwrap();
+    let second = waiting.iter().find(|o| o.instrument == inst("MSFT"));
+    assert_eq!(second.unwrap().qty.as_decimal(), dec!(109));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_trailing_stop_starts_at_the_close_when_bars_end_hours_apart() {
     let days = us_days(12);

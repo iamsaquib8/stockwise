@@ -715,7 +715,7 @@ struct Runner<'a> {
 async fn run(
     settings: Settings,
     risk: LiveRisk,
-    strategy: Box<dyn Strategy>,
+    mut strategy: Box<dyn Strategy>,
     account: PaperBackplane,
     history: Vec<Bar>,
     feed: Arc<dyn MarketFeed>,
@@ -736,13 +736,9 @@ async fn run(
             told_late: false,
         })
         .collect();
-    let broker = RunBroker::new(
-        account,
-        risk,
-        settings.fallback,
-        format!("run-{}", settings.started_ns),
-        settings.basket,
-    );
+    let prefix = format!("run-{}", settings.started_ns);
+    strategy.set_order_prefix(&prefix);
+    let broker = RunBroker::new(account, risk, settings.fallback, prefix, settings.basket);
     let mut runner = Runner {
         settings,
         strategy,

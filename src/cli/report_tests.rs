@@ -178,7 +178,10 @@ fn a_last_close_that_is_not_official_is_named() {
     );
     let html = report_html::render(&output, &run).unwrap();
     assert!(html.contains("<li>The official close of AUTO:AAPL"));
-    assert!(html.contains("saved in the local vault except the last"));
+    // The bar can also be one of several, or only the index's.
+    assert!(html.contains(
+        "saved in the local vault except any that has no official close yet (named under Limits of this test)"
+    ));
 }
 
 #[test]
