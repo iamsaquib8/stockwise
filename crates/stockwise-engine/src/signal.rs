@@ -15,13 +15,15 @@ use serde::Serialize;
 use std::collections::BTreeSet;
 use stockwise_bus::EventEnvelope;
 use stockwise_types::{
-    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, RiskLimits, Side,
+    Bar, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, RiskLimits, Side,
 };
 
 /// Fewer closed trades than this are too few to judge a rule by.
 pub const MIN_TRADES: usize = 20;
 /// Bars a share needs beyond the warm-up to be tested at all.
 const MIN_BARS_AFTER_WARMUP: usize = 20;
+/// Tested days below which there is nothing to judge, as `backtest` has it.
+const MIN_TESTED_BARS: usize = 5;
 /// A share whose first bar opens this soon after the start has the whole period. Markets close for
 /// weekends and holidays.
 const START_SLACK_NS: i64 = 10 * 86_400 * 1_000_000_000;
@@ -235,6 +237,8 @@ pub fn test_share(
         .instrument
         .unit()
         .map_or_else(|| id.clone(), |unit| id.clone().with_unit(unit));
+    // A price of unknown currency must not be booked.
+    let currency = instrument.quote_currency()?;
     let full_period = first.open_ts_ns <= from_ns.saturating_add(START_SLACK_NS);
     let events = bars.into_iter().map(MarketEvent::Bar).collect();
     // A young share warms up on its own first bars.
@@ -249,12 +253,15 @@ pub fn test_share(
     let (Some(first), Some(last_bar)) = (tested.first(), tested.last()) else {
         return Err("no prices in the tested period".into());
     };
+    if tested.len() < MIN_TESTED_BARS {
+        return Err(format!(
+            "too few days in the tested period: {}, needs {MIN_TESTED_BARS}",
+            tested.len()
+        ));
+    }
 
     let config = ReplayConfig {
-        initial_cash: Money::new(
-            account_for(&tested),
-            instrument.infer_currency(Currency::USD),
-        ),
+        initial_cash: Money::new(account_for(&tested), currency),
         cost_model: CostModel::for_instrument(&instrument),
         risk_limits: no_limits(),
         allow_short: false,
@@ -309,6 +316,7 @@ mod tests {
     use rust_decimal::prelude::FromPrimitive;
     use rust_decimal_macros::dec;
     use stockwise_bus::EventEnvelope;
+    use stockwise_types::QuoteUnit;
     use stockwise_types::{
         Bar, Currency, MarketEvent, Money, OrderIntent, OrderType, Price, Qty, RiskLimits, Side,
         TimeInForce,
@@ -675,5 +683,32 @@ mod tests {
             by_risk.result.fills,
             share(&by_qty, bars, 0).unwrap().result.fills
         );
+    }
+
+    #[test]
+    fn a_share_of_unknown_currency_is_not_booked() {
+        let mut bars = waves(40);
+        let id: InstrumentId = "VOD.L".parse().unwrap();
+        for bar in &mut bars {
+            bar.instrument = id.clone();
+        }
+        let err = share(&quick_cross(), bars.clone(), 0).unwrap_err();
+        assert_eq!(err, id.quote_currency().unwrap_err());
+
+        let pence = QuoteUnit::from_feed("GBp").unwrap();
+        for bar in &mut bars {
+            bar.instrument = id.clone().with_unit(pence);
+        }
+        let signal = share(&quick_cross(), bars, 0).unwrap();
+        assert_eq!(signal.result.initial_cash.currency.code(), "GBP");
+    }
+
+    #[test]
+    fn fewer_than_five_tested_days_is_a_reason() {
+        let bars = waves(60);
+        let err = share(&quick_cross(), bars.clone(), bars[56].open_ts_ns).unwrap_err();
+        assert_eq!(err, "too few days in the tested period: 4, needs 5");
+        let signal = share(&quick_cross(), bars.clone(), bars[55].open_ts_ns).unwrap();
+        assert_eq!(signal.first_ns, bars[55].open_ts_ns);
     }
 }
