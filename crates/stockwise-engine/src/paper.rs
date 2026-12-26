@@ -4,6 +4,7 @@ use crate::costs::CostModel;
 use crate::error::{EngineError, RiskRejectReason};
 use crate::fill::{Match, match_price, price_quote};
 use crate::ledger::PortfolioLedger;
+use crate::paper_copy;
 use crate::paper_splits::{self, StoredFill};
 use crate::paper_units;
 use crate::session::Broker;
@@ -12,7 +13,7 @@ use crate::today::{
     CLOCK_SKEW_NS, DayStart, PriceDate, QuoteDate, SeenPrice, StartPrice, TradingDay, after_close,
     event_day, order_day, session_day, utc_day_index, within_day,
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -24,11 +25,13 @@ use stockwise_types::{
     Position, Price, Qty, RiskLimits, Side, private_fs,
 };
 
-const SCHEMA_SQL: &str = r#"
+const PRAGMAS_SQL: &str = "
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
+";
 
+const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS cash (
     currency TEXT PRIMARY KEY,
     amount   TEXT NOT NULL
@@ -257,38 +260,79 @@ fn schema_version(conn: &Connection) -> Result<i64, EngineError> {
     Ok(found)
 }
 
-fn prepare_schema(conn: &mut Connection) -> Result<(), EngineError> {
-    let found = schema_version(conn)?;
-    conn.execute_batch(SCHEMA_SQL)?;
-    if found < SCHEMA_VERSION {
+/// Bring the account to the format of this version. An account of an earlier one is first copied
+/// beside `path`, and without a copy it stays as it is. Returns what to tell the user about it.
+fn prepare_schema(
+    conn: &mut Connection,
+    path: Option<&Path>,
+) -> Result<Option<String>, EngineError> {
+    let has_tables = |conn: &Connection| {
+        let sql = "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table')";
+        conn.query_row(sql, [], |r| r.get::<_, bool>(0))
+    };
+    let mut told = None;
+    if schema_version(conn)? < SCHEMA_VERSION {
+        if !has_tables(conn)? {
+            conn.execute_batch(PRAGMAS_SQL)?;
+        }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Another process may have migrated the file while this one waited for the lock.
         let found = schema_version(&tx)?;
-        for (version, sql) in [
-            (1, MIGRATE_TO_V1_SQL),
-            (2, MIGRATE_TO_V2_SQL),
-            (3, MIGRATE_TO_V3_SQL),
-            (4, MIGRATE_TO_V4_SQL),
-        ] {
-            if found < version {
-                tx.execute_batch(sql)?;
+        let copy = match path {
+            Some(path) if found < SCHEMA_VERSION && has_tables(&tx)? => {
+                Some(paper_copy::save(path, found, SCHEMA_VERSION)?)
             }
-        }
-        if found < 5 {
-            merge_names(&tx)?;
-            tx.execute_batch("PRAGMA user_version = 5;")?;
-        }
-        if found < 6 {
-            tx.execute_batch(paper_units::MIGRATE_TO_V6_SQL)?;
-        }
-        if found < 7 {
-            tx.execute_batch(paper_splits::MIGRATE_TO_V7_SQL)?;
+            _ => None,
+        };
+        if let Err(err) = migrate(&tx, found) {
+            // The account keeps its format, so each new try would leave one more copy.
+            if let Some(copy) = copy {
+                let _ = std::fs::remove_file(copy);
+            }
+            return Err(err);
         }
         tx.commit()?;
-    } else if has_old_names(conn)? {
+        told = copy.map(|copy| {
+            format!(
+                "the paper account changed from format {found} to format {SCHEMA_VERSION}, which \
+                 older versions of stockwise cannot open. A copy from before the change is at {}",
+                copy.display()
+            )
+        });
+    }
+    conn.execute_batch(PRAGMAS_SQL)?;
+    if has_old_names(conn)? {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         merge_names(&tx)?;
         tx.commit()?;
+    }
+    Ok(told)
+}
+
+/// Change the account from format `found` to that of this version.
+fn migrate(conn: &Connection, found: i64) -> Result<(), EngineError> {
+    if found < SCHEMA_VERSION {
+        conn.execute_batch(SCHEMA_SQL)?;
+    }
+    for (version, sql) in [
+        (1, MIGRATE_TO_V1_SQL),
+        (2, MIGRATE_TO_V2_SQL),
+        (3, MIGRATE_TO_V3_SQL),
+        (4, MIGRATE_TO_V4_SQL),
+    ] {
+        if found < version {
+            conn.execute_batch(sql)?;
+        }
+    }
+    if found < 5 {
+        merge_names(conn)?;
+        conn.execute_batch("PRAGMA user_version = 5;")?;
+    }
+    if found < 6 {
+        conn.execute_batch(paper_units::MIGRATE_TO_V6_SQL)?;
+    }
+    if found < 7 {
+        conn.execute_batch(paper_splits::MIGRATE_TO_V7_SQL)?;
     }
     Ok(())
 }
@@ -1008,6 +1052,8 @@ pub struct PaperBackplane {
     plain_file: Option<(std::path::PathBuf, Option<FileState>)>,
     /// Whether this is the account whose orders the alert targets hear about.
     told: bool,
+    /// See [`Self::format_change`].
+    format_change: Option<String>,
 }
 
 /// What changes when a database file is written: its change counter, size and time.
@@ -1068,6 +1114,9 @@ struct Operation<'a> {
 
 impl PaperBackplane {
     /// Open or create a WAL-mode SQLite paper ledger at `path` and restore existing state.
+    ///
+    /// An account of an earlier format is brought to this one, after a copy of it was saved beside
+    /// it. See [`Self::format_change`].
     pub fn open(path: &Path) -> Result<Self, EngineError> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -1080,7 +1129,20 @@ impl PaperBackplane {
         private_fs::prepare_sqlite(path);
         let mut conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
-        prepare_schema(&mut conn)?;
+        let format_change = prepare_schema(&mut conn, Some(path)).map_err(|err| match err {
+            EngineError::Sqlite(e)
+                if matches!(
+                    e.sqlite_error_code(),
+                    Some(ErrorCode::CannotOpen | ErrorCode::ReadOnly)
+                ) =>
+            {
+                paper_copy::explain(path, e)
+            }
+            other => other,
+        })?;
+        if let Some(what) = &format_change {
+            notice::warn(format!("note: {what}"));
+        }
         let mut backplane = Self {
             conn,
             ledger: PortfolioLedger::new(),
@@ -1093,15 +1155,29 @@ impl PaperBackplane {
             clock_in_doubt: false,
             plain_file: None,
             told: notice::is_watched(path),
+            format_change,
         };
         backplane.reload_ledger()?;
         Ok(backplane)
     }
 
+    /// Bring the copy of an account at `path` to the format of this version. It is thrown away
+    /// later, so nothing is saved from before and nothing is said.
+    pub fn update_scratch(path: &Path) -> Result<(), EngineError> {
+        prepare_schema(&mut Connection::open(path)?, None).map(|_| ())
+    }
+
+    /// What to tell the user when opening the account changed its format: from which to which, and
+    /// where the copy from before is. It is printed as a note too.
+    #[must_use]
+    pub fn format_change(&self) -> Option<&str> {
+        self.format_change.as_deref()
+    }
+
     /// Open an isolated in-memory SQLite paper ledger (ideal for tests and ephemeral sessions).
     pub fn open_in_memory() -> Result<Self, EngineError> {
         let mut conn = Connection::open_in_memory()?;
-        prepare_schema(&mut conn)?;
+        prepare_schema(&mut conn, None)?;
         Ok(Self {
             conn,
             ledger: PortfolioLedger::new(),
@@ -1114,6 +1190,7 @@ impl PaperBackplane {
             clock_in_doubt: false,
             plain_file: None,
             told: false,
+            format_change: None,
         })
     }
 
@@ -1171,6 +1248,7 @@ impl PaperBackplane {
             clock_in_doubt: false,
             plain_file,
             told: false,
+            format_change: None,
         };
         look.reload_ledger()?;
         Ok(Some(look))

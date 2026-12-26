@@ -1652,9 +1652,9 @@ fn tool_get_paper_fills(ctx: &McpContext, args: &Map<String, Value>) -> Result<V
         .paper_db_path
         .try_exists()
         .map_err(|e| format!("failed to check paper ledger: {e}"))?;
+    let notes = Notes::default();
     let fills = if exists {
-        PaperBackplane::open(&ctx.paper_db_path)
-            .map_err(|e| format!("failed to open paper ledger: {e}"))?
+        orders::open(ctx, &notes)?
             .recent_fills_filtered(order_id, limit)
             .map_err(|e| format!("failed to read paper fills: {e}"))?
     } else {
@@ -1666,6 +1666,7 @@ fn tool_get_paper_fills(ctx: &McpContext, args: &Map<String, Value>) -> Result<V
         "order_id_filter": order_id,
         "count": fills.len(),
         "fills": fills,
+        "notes": notes.take(),
         "disclaimer": DISCLAIMER,
     }))
 }

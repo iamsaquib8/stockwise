@@ -62,9 +62,14 @@ impl Reporter for Notes {
     }
 }
 
-fn open(ctx: &McpContext) -> Result<PaperBackplane, String> {
-    PaperBackplane::open(&ctx.paper_db_path)
-        .map_err(|e| format!("failed to open paper ledger: {e}"))
+/// Open the paper account. `notes` hears when that changed its format, and where the copy is.
+pub(crate) fn open(ctx: &McpContext, notes: &Notes) -> Result<PaperBackplane, String> {
+    let paper = PaperBackplane::open(&ctx.paper_db_path)
+        .map_err(|e| format!("failed to open paper ledger: {e}"))?;
+    if let Some(what) = paper.format_change() {
+        notes.push(what.to_string());
+    }
+    Ok(paper)
 }
 
 /// Add the current price of `position` to `quotes`, or say why there is none.
@@ -136,7 +141,13 @@ pub(crate) async fn settle_waiting(
     if !ctx.paper_db_path.exists() {
         return Ok(Vec::new());
     }
-    settle(ctx, &mut open(ctx)?, WallClock::new().now_ns(), notes).await
+    settle(
+        ctx,
+        &mut open(ctx, notes)?,
+        WallClock::new().now_ns(),
+        notes,
+    )
+    .await
 }
 
 /// A paper order as a tool or a command asks for it.
@@ -211,7 +222,12 @@ async fn send(
     ensure_supported(id).map_err(|e| e.to_string())?;
     // A symbol that can never be booked is refused before any request.
     let saved: Vec<Position> = if ctx.paper_db_path.exists() {
-        open(ctx)?.ledger().positions.values().cloned().collect()
+        open(ctx, notes)?
+            .ledger()
+            .positions
+            .values()
+            .cloned()
+            .collect()
     } else {
         Vec::new()
     };
@@ -238,7 +254,7 @@ async fn send(
     let reference_price = tick.last;
     // What the feed says of the currency counts, also where the symbol names one.
     let id = &tick.instrument;
-    let mut paper = open(ctx)?;
+    let mut paper = open(ctx, notes)?;
     let failed = |e| format!("failed to read the splits looked up: {e}");
     let before = paper.last_split(id).map_err(failed)?;
     let looked_ns = WallClock::new().now_ns();
@@ -369,6 +385,8 @@ impl ScratchLedger {
             rusqlite::Connection::open(path)
                 .and_then(|db| db.execute("VACUUM INTO ?1", [target]))
                 .map_err(|e| format!("preview could not copy the paper ledger: {e}"))?;
+            PaperBackplane::update_scratch(&copy.path())
+                .map_err(|e| format!("preview could not use the paper ledger: {e}"))?;
         }
         Ok(copy)
     }
