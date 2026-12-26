@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use stockwise_engine::money_weighted::Yearly;
 use stockwise_types::{Bar, Dividend, Price, Split, SplitRatio, Tick};
-use stockwise_venues::{History, VenueError};
+use stockwise_venues::{History, OddBar, VenueError};
 
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
 /// The National Stock Exchange opens at 09:15 in India.
@@ -32,6 +32,8 @@ struct Feed {
     until: &'static str,
     /// A share that has not traded since [`CHANGE`]. The source goes on giving its last price.
     halted: Option<&'static str>,
+    /// Days that the feed itself noticed as odd, and whether it left them out.
+    odd: Vec<(&'static str, &'static str, bool)>,
 }
 
 impl Default for Feed {
@@ -47,6 +49,7 @@ impl Default for Feed {
             down: false,
             until: "2027-12-31",
             halted: None,
+            odd: vec![],
         }
     }
 }
@@ -88,9 +91,20 @@ impl MarketFeed for Feed {
         let Some((symbol, before, after)) = known else {
             return Err(VenueError::NotFound(id.to_string()));
         };
+        let odd: Vec<OddBar> = self
+            .odd
+            .iter()
+            .filter(|(s, ..)| s == symbol)
+            .map(|(_, on, left_out)| {
+                let open = ns(day(on));
+                OddBar::new(open, open + 6 * 3_600 * 1_000_000_000, 19_800, *left_out)
+            })
+            .collect();
+        let gone = |open: &i64| odd.iter().any(|o| o.left_out && o.open_ts_ns == *open);
         let bars = (from_ns.div_euclid(DAY_NS)..=to_ns.div_euclid(DAY_NS))
             .map(|d| d * DAY_NS + OPEN_NS)
             .filter(|open| (from_ns..=to_ns).contains(open) && *open <= ns(day(self.until)))
+            .filter(|open| !gone(open))
             .map(|open_ts_ns| {
                 let price = if open_ts_ns < ns(day(CHANGE)) {
                     before
@@ -134,6 +148,7 @@ impl MarketFeed for Feed {
                     ratio: SplitRatio::try_new((*new).into(), Decimal::ONE),
                 })
                 .collect(),
+            odd,
             ..History::default()
         })
     }
@@ -452,6 +467,29 @@ async fn a_share_that_no_longer_trades_has_no_price() {
     let left = &report.returns.left_out;
     assert_eq!(left.len(), 1);
     assert!(left[0].why.contains("2025-06-01"), "{left:?}");
+}
+
+#[tokio::test]
+async fn days_that_the_feed_left_out_are_named() {
+    let feed = Feed {
+        odd: vec![
+            ("TCS.NS", "2025-12-31", true),
+            // Kept, with a wider range: it is priced, so there is nothing to say.
+            ("TCS.NS", "2025-12-30", false),
+            (FUND, "2025-03-03", true),
+        ],
+        ..Feed::default()
+    };
+    let trades = [line("TCS.NS", "2025-01-01", "buy", "10", "1000")];
+    let report = of("odd", &feed, &trades, "2026-01-01").await;
+    let text = show::text(&report);
+    for part in [
+        "TCS.NS on 2025-12-31 that",
+        "NIFTYBEES.NS on 2025-03-03 that",
+    ] {
+        assert!(text.contains(part), "no `{part}` in:\n{text}");
+    }
+    assert!(!text.contains("2025-12-30"), "{text}");
 }
 
 #[tokio::test]

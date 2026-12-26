@@ -65,7 +65,12 @@ pub(super) async fn load(
             })
             .collect(),
     };
-    let odd = drop_odd_days(&mut history);
+    let mut odd = drop_odd_days(&mut history);
+    // The feed leaves out days of its own accord: those at whose prices nobody can have traded.
+    let by_feed = answer.odd.iter().filter(|bar| bar.left_out);
+    odd.extend(by_feed.map(|bar| day_of(bar.open_ts_ns)));
+    odd.sort_unstable();
+    odd.dedup();
     Ok(Loaded {
         history,
         odd,
