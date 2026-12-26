@@ -29,8 +29,8 @@ use stockwise_vault::{SegmentKind, Vault, series_key};
 use stockwise_venues::risk::{ForWaiting, LiveRisk};
 use stockwise_venues::{
     History, KeylessRouter, LiveConfig, LiveFeed, MarketFeed, OsKeyring, VenueError,
-    ensure_bookable, ensure_supported, history::days_between, history::unofficial_text,
-    open_execution_venue, waiting, with_currency,
+    ensure_bookable, ensure_supported, history::days_between, history::odd_texts,
+    history::unofficial_text, open_execution_venue, waiting, with_currency,
 };
 use tokio::sync::mpsc::Receiver;
 
@@ -840,7 +840,7 @@ struct Runner<'a> {
     /// Quotes that could not be stored yet.
     unsaved: BTreeMap<InstrumentId, Tick>,
     without_quotes: BTreeSet<InstrumentId>,
-    /// Strategy warnings already shown.
+    /// Strategy warnings and notes on odd bars already shown.
     warned: BTreeSet<String>,
     report: &'a mut dyn FnMut(Report<'_>),
 }
@@ -1319,11 +1319,13 @@ impl Runner<'_> {
             let from = track.last_open_ns + 1;
             let resolution = if minutes { "1m" } else { "1d" };
             let mut unofficial = None;
+            let mut odd = Vec::new();
             let mut bars = self
                 .feed
                 .fetch_history(&track.id, resolution, from, now_ns)
                 .await
                 .map(|mut history| {
+                    odd = history.odd;
                     // The closing auction can still move Yahoo's last price for a moment.
                     unofficial = history
                         .unofficial
@@ -1344,6 +1346,12 @@ impl Runner<'_> {
                 bars.sort_by_key(|b| b.open_ts_ns);
                 if let Some(bar) = unofficial.filter(|b| bars.last() == Some(b)) {
                     self.note(format!("note: {}", unofficial_text(&bar)));
+                }
+            }
+            // A bar that is left out is asked for, and left out, again and again.
+            for text in odd_texts(&self.tracks[i].id, &odd) {
+                if self.warned.insert(text.clone()) {
+                    self.note(format!("note: {text}"));
                 }
             }
             out.push((i, now_ns, bars));

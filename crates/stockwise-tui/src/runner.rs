@@ -17,7 +17,9 @@ use stockwise_types::{
 };
 use stockwise_venues::risk::{ForWaiting, LiveRisk};
 use stockwise_venues::waiting::{self, Missed};
-use stockwise_venues::{KeylessRouter, LiveConfig, MarketFeed, VenueError, ensure_bookable};
+use stockwise_venues::{
+    KeylessRouter, LiveConfig, MarketFeed, OddBar, VenueError, ensure_bookable,
+};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
@@ -37,7 +39,7 @@ const DEFAULT_PAPER_CASH: rust_decimal::Decimal =
 const SLEPT_NS: i64 = 5 * 60 * 1_000_000_000;
 
 enum DetailUpdate {
-    Bars(InstrumentId, Result<Vec<Bar>, String>),
+    Bars(InstrumentId, Result<(Vec<Bar>, Vec<OddBar>), String>),
     Book(InstrumentId, Result<OrderBookL2, String>),
 }
 
@@ -80,6 +82,7 @@ impl Detail {
             // Never show one instrument's bars or book under another's name.
             if state.bars.first().is_some_and(|b| b.instrument != *id) {
                 state.bars.clear();
+                state.bars_odd.clear();
             }
             if state.book.as_ref().is_some_and(|b| b.instrument != *id) {
                 state.book = None;
@@ -113,7 +116,8 @@ impl Detail {
             match update {
                 DetailUpdate::Bars(id, _) | DetailUpdate::Book(id, _)
                     if selected.as_ref() != Some(&id) => {}
-                DetailUpdate::Bars(id, Ok(bars)) => {
+                DetailUpdate::Bars(id, Ok((bars, odd))) => {
+                    state.bars_odd = odd_days(&odd);
                     state.bars_note = format!("No daily bars for {}.", id.symbol());
                     state.bars = bars;
                 }
@@ -592,10 +596,22 @@ fn set_ticket_error(state: &mut DeskState, msg: String) {
     }
 }
 
+/// Which days of a chart are not as the venue gave them, short enough for one line.
+fn odd_days(odd: &[OddBar]) -> String {
+    let part = |left_out: bool, done: &str| {
+        let days = odd.iter().rev().filter(|o| o.left_out == left_out);
+        let days: Vec<String> = days.map(|o| o.day.to_string()).collect();
+        (!days.is_empty()).then(|| format!(" {done}: {} ", days.join(", ")))
+    };
+    let parts = [part(true, "left out"), part(false, "range widened")];
+    parts.into_iter().flatten().collect()
+}
+
 async fn fetch_detail(market: &dyn MarketFeed, id: InstrumentId, tab: DeskTab) -> DetailUpdate {
     let timeout = |_| "no answer in time".to_string();
     if tab == DeskTab::Chart {
-        let bars = tokio::time::timeout(FETCH_TIMEOUT, market.fetch_bars(&id, "1d", 60)).await;
+        let bars =
+            tokio::time::timeout(FETCH_TIMEOUT, market.fetch_bars_and_odd(&id, "1d", 60)).await;
         let bars = bars
             .map_err(timeout)
             .and_then(|r| r.map_err(|e| e.to_string()));
@@ -621,6 +637,17 @@ pub(crate) fn now_ns() -> i64 {
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn odd_days_are_named_newest_first() {
+        const DAY_NS: i64 = 86_400 * 1_000_000_000;
+        let odd = |day: i64, left_out| OddBar::new(day * DAY_NS, day * DAY_NS + 1, 0, left_out);
+        assert_eq!(odd_days(&[]), "");
+        assert_eq!(
+            odd_days(&[odd(0, true), odd(1, false), odd(2, true)]),
+            " left out: 1970-01-03, 1970-01-01  range widened: 1970-01-02 "
+        );
+    }
 
     #[test]
     fn order_ticket_refuses_an_unknown_quote_currency() {

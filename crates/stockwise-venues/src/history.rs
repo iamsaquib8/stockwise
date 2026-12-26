@@ -2,12 +2,12 @@
 //! server. Callers word the messages themselves through a [`Reporter`].
 
 use crate::currency::{keeps_unit, learn_unit};
-use crate::{History, MarketFeed, VenueError};
+use crate::{History, MarketFeed, OddBar, VenueError};
 use anyhow::Result;
 use chrono::{DateTime, Datelike, NaiveDate, Weekday};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use stockwise_types::{Bar, Dividend, InstrumentId};
 use stockwise_vault::{SegmentKind, Vault, series_key};
 
@@ -39,6 +39,11 @@ pub enum Note<'a> {
     },
     /// The last bar has no official close yet; see [`unofficial_text`].
     Unofficial { bar: &'a Bar },
+    /// Downloaded bars whose open or close lies outside their own low and high; see [`odd_texts`].
+    Odd {
+        id: &'a InstrumentId,
+        odd: &'a [OddBar],
+    },
 }
 
 /// What to tell the person when the bars before a test could not be downloaded.
@@ -58,6 +63,48 @@ pub fn unofficial_text(bar: &Bar) -> String {
         day_of(bar.close_ts_ns),
         bar.close.as_decimal().normalize()
     )
+}
+
+/// What to tell the person about bars whose open or close lies outside their own low and high: one
+/// text for those left out and one for those kept, each with every day.
+pub fn odd_texts(id: &InstrumentId, odd: &[OddBar]) -> Vec<String> {
+    let text = |left_out: bool, before: &str, after: &str| {
+        // Many minutes can be on one day.
+        let days: BTreeSet<NaiveDate> = odd
+            .iter()
+            .filter(|o| o.left_out == left_out)
+            .map(|o| o.day)
+            .collect();
+        let days: Vec<String> = days.iter().map(ToString::to_string).collect();
+        let days = days.join(", ");
+        (!days.is_empty()).then(|| format!("{before} {id} {after}: {days}"))
+    };
+    let left_out = text(
+        true,
+        "left out bars of",
+        "whose open or close nobody can have traded at, because it is outside the bar's own low and high",
+    );
+    let widened = text(
+        false,
+        "widened the range of bars of",
+        "by at most 1%, because their open or close is just outside it",
+    );
+    left_out.into_iter().chain(widened).collect()
+}
+
+/// Tell of the odd bars in an answer, except those that were `known` before it.
+fn note_odd(
+    id: &InstrumentId,
+    kind: SegmentKind,
+    odd: &[OddBar],
+    known: &BTreeSet<i64>,
+    report: &dyn Reporter,
+) {
+    let new = |o: &&OddBar| !known.contains(&series_key(kind, o.open_ts_ns));
+    let odd: Vec<OddBar> = odd.iter().filter(new).copied().collect();
+    if !odd.is_empty() {
+        report.note(Note::Odd { id, odd: &odd });
+    }
 }
 
 /// Where a caller's messages come from.
@@ -423,7 +470,7 @@ pub async fn sync(
         .take(saved_bars.len().saturating_sub(1))
         .map(|b| (series_key(kind, b.open_ts_ns), b.close.as_decimal()))
         .collect();
-    let mut known: std::collections::BTreeSet<i64> = saved_bars
+    let mut known: BTreeSet<i64> = saved_bars
         .iter()
         .map(|b| series_key(kind, b.open_ts_ns))
         .collect();
@@ -475,6 +522,7 @@ pub async fn sync(
                 return redownload(feed, vault, id, kind, first.min(from), report).await;
             }
             vault.write_bars(id, kind, bars)?;
+            note_odd(id, kind, &page.odd, &known, report);
             synced.new_bars += bars
                 .iter()
                 .filter(|b| known.insert(series_key(kind, b.open_ts_ns)))
@@ -511,6 +559,7 @@ async fn redownload(
         let page = fetch_page(feed, id, kind, start, stop, report).await?;
         all.bars.extend(page.bars);
         all.dividends.extend(page.dividends);
+        all.odd.extend(page.odd);
         all.unofficial = page.unofficial.or(all.unofficial);
         start = stop + 1;
     }
@@ -532,6 +581,7 @@ async fn redownload(
     }
     vault.remove_series(id, kind)?;
     vault.write_bars(id, kind, bars)?;
+    note_odd(id, kind, &all.odd, &BTreeSet::new(), report);
     if feed.has_dividends(id) {
         let known = settled_dividends(from, to, &all);
         vault.replace_dividends(id, kind, (from, to), &all.dividends, known)?;

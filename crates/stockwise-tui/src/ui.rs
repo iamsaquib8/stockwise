@@ -629,6 +629,10 @@ fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
                 .title(truncate(
                     " OHLC Candles  [SMA20: yellow  EMA9: cyan] ",
                     usize::from(chart_split[1].width.saturating_sub(1)),
+                ))
+                .title_bottom(truncate(
+                    &state.bars_odd,
+                    usize::from(chart_split[1].width.saturating_sub(1)),
                 )),
         )
         .marker(Marker::Braille)

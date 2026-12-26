@@ -106,6 +106,12 @@ impl Reporter for Terminal {
                 eprintln!("warning: {}", history::no_lead_text(id, from_ns, error));
             }
             Note::Unofficial { bar } => eprintln!("note: {}", history::unofficial_text(bar)),
+            Note::Odd { id, odd } => {
+                clear_progress();
+                for text in history::odd_texts(id, odd) {
+                    eprintln!("note: {text}");
+                }
+            }
         }
     }
 

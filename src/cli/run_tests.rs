@@ -7,7 +7,7 @@ use stockwise_engine::{
 };
 use stockwise_types::{OrderType, RiskLimits, SessionState, TimeInForce};
 use stockwise_venues::risk::ReadLimits;
-use stockwise_venues::{History, ReconnectPolicy};
+use stockwise_venues::{History, OddBar, ReconnectPolicy};
 
 const AAPL: &str = "AAPL";
 const RELIANCE: &str = "RELIANCE.NS";
@@ -49,6 +49,8 @@ struct Venue {
     late: Option<(i64, i64)>,
     /// What a finished day closes at while its official close is late.
     unofficial: Option<Bar>,
+    /// Given with every answer.
+    odd: Vec<OddBar>,
     /// Nothing answers between these times.
     down: Option<(i64, i64)>,
     /// The session from the first value to the second is what the venue says is running or next.
@@ -157,6 +159,7 @@ impl MarketFeed for Venue {
             bars,
             unofficial,
             hours: self.hours,
+            odd: self.odd.clone(),
             ..History::default()
         })
     }
@@ -323,6 +326,8 @@ struct Session1 {
     daily: Vec<Bar>,
     late: Option<(i64, i64)>,
     unofficial: Option<Bar>,
+    /// Given with every answer.
+    odd: Vec<OddBar>,
     down: Option<(i64, i64)>,
     hours: Option<(i64, i64)>,
     sleep: Option<(i64, i64)>,
@@ -341,6 +346,7 @@ impl Session1 {
             daily: bars.to_vec(),
             late: None,
             unofficial: None,
+            odd: Vec::new(),
             down: None,
             hours: None,
             sleep: None,
@@ -364,6 +370,7 @@ impl Session1 {
             daily: self.daily.clone(),
             late: self.late,
             unofficial: self.unofficial.clone(),
+            odd: self.odd.clone(),
             down: self.down,
             hours: self.hours,
         };
@@ -581,6 +588,24 @@ async fn a_feed_that_changes_its_currency_stops_the_share_and_says_so_once() {
             .iter()
             .all(|f| f.fee.currency == Currency::USD && f.ts_ns < bars[14].open_ts_ns)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_day_that_is_left_out_is_named_once_and_not_traded() {
+    let mut bars = us_days(12);
+    let odd = bars.remove(8);
+    let mut session = Session1::daily(&bars);
+    session.odd = vec![OddBar::new(odd.open_ts_ns, odd.close_ts_ns, 0, true)];
+    let db = Db::new("odd-day");
+    let said = session
+        .run(&db, sma(), after(&bars, 5), after(&bars, 10))
+        .await;
+    let day = stockwise_venues::history::day_of(odd.close_ts_ns);
+    let told: Vec<_> = said.iter().filter(|s| s.contains("left out")).collect();
+    assert_eq!(told.len(), 1, "{said:#?}");
+    assert!(told[0].contains(&day), "{told:?}");
+    let decided = |s: &&String| s.starts_with(&day);
+    assert_eq!(said.iter().filter(decided).count(), 0, "{said:#?}");
 }
 
 #[tokio::test(start_paused = true)]

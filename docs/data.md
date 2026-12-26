@@ -54,6 +54,22 @@ Yahoo has its close:
   also not after a restart. Until you restart it, its averages keep the price it decided on.
 - `backtest --json` lists such bars under `unofficial_closes`.
 
+### Days with impossible prices
+
+On some days Yahoo gives an open or a close that lies outside the day's own high and low. This is common
+for London shares. StockWise never changes such a day silently. `pull`, `backtest`, `run`, the desk's
+chart and the AI server name the day and what was done with it:
+
+- **Left out**, when nobody can have traded at that price: it is more than 1% outside, it is zero, or it
+  is an open that only repeats the close of the day before. An order that waits for that day fills on the
+  next one.
+- **Range widened**, when it is at most 1% outside, as an auction in London can be. The high or low is
+  moved to that price. The open and the close stay as Yahoo gave them.
+
+A day is named when it is downloaded. Later commands use the saved prices and do not name it again. A
+share that hardly trades can lose many days: 40% of the days in five years for the worst one tested.
+If not one of 20 or more days fits, the whole answer is refused.
+
 On Linux and macOS, new data folders are readable only by you (0700) and files are 0600.
 
 ## Official Indian prices
