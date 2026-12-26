@@ -96,6 +96,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
             to: None,
             resolution: "1d".into(),
             source: None,
+            own: false,
         },
         report: None,
         force: false,
@@ -413,7 +414,7 @@ fn html_is_one_file_and_escapes_outside_text() {
 
 #[test]
 fn settings_describe_a_strategy_that_parses_back() {
-    let trailing = "name = \"t \\\"x\\\"\"\nkind = \"sma_cross\"\norder_qty = \"1.5\"\nfast = 3\nslow = 9\ntrailing_stop_pct = \"5\"\natr_stop_mult = 2.5\natr_period = 7\n";
+    let trailing = "name = \"t \\\"x\\\"\"\nkind = \"sma_cross\"\norder_qty = \"1.5\"\nfast = 3\nslow = 9\ntrailing_stop_pct = \"5\"\natr_stop_mult = 2.5\natr_period = 7\nexit_after_bars = 20\n";
     let spec: TomlStrategySpec = toml::from_str(trailing).unwrap();
     assert_eq!(
         toml::from_str::<TomlStrategySpec>(&spec_toml(&spec)).unwrap(),
@@ -503,7 +504,8 @@ fn exchange_files_are_named_and_repeated() {
     }];
     run.args.query.source = Some(source);
     run.config.dividends = DividendSet::new(false);
-    explain_no_dividends(&mut output.assessment, source);
+    let why = run.args.query.no_dividends().unwrap();
+    explain_no_dividends(&mut output.assessment, &why);
     assert!(human(&output, &run).contains("Not counted: the NSE daily files have none"));
     let json = serde_json::to_value(&output).unwrap();
     assert_eq!(json["source"], "nse");
@@ -515,6 +517,19 @@ fn exchange_files_are_named_and_repeated() {
     assert!(page.contains("bars from NSE daily files"));
     assert!(page.contains("no ACME.NS prices for 2026-12-14"));
     assert!(!page.contains("free data from Yahoo Finance"));
+}
+
+#[test]
+fn own_prices_are_named_and_repeated() {
+    let (output, mut run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
+    assert!(!run.command().contains("--own-prices"));
+    run.args.query.own = true;
+    assert!(run.command().contains("--own-prices"));
+    assert!(human(&output, &run).contains("Prices       : your own file"));
+    let page = report_html::render(&output, &run).unwrap();
+    assert!(page.contains("bars from your own file"));
+    assert!(page.contains("Prices are from your own file."));
+    assert!(!page.contains("free data from"));
 }
 
 #[tokio::test]

@@ -161,8 +161,8 @@ fn human(comparison: &Comparison, run: &Run) -> String {
         first.bars
     );
     out.push_str(&row("Period", &format!("{from} to {to}")));
-    if let Some(source) = run.args.query.source {
-        out.push_str(&row("Prices", source.label()));
+    if let Some(label) = run.args.query.source_label() {
+        out.push_str(&row("Prices", label));
     }
     for missing in &first.missing_days {
         out.push_str(&row("Missing", &missing.text()));
@@ -219,8 +219,13 @@ fn human(comparison: &Comparison, run: &Run) -> String {
         }
         None => row("Highest", "none, because no strategy traded."),
     });
-    for one in all {
-        for note in notes(one) {
+    let notes: Vec<Vec<String>> = all.iter().map(notes).collect();
+    let shared = |note: &&String| notes.iter().all(|own| own.contains(note));
+    for note in notes[0].iter().filter(shared) {
+        out.push_str(&row("Note", note));
+    }
+    for (one, own) in all.iter().zip(&notes) {
+        for note in own.iter().filter(|note| !shared(note)) {
             out.push_str(&row("Note", &format!("{}: {note}", one.result.strategy)));
         }
     }

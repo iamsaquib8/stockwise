@@ -71,19 +71,14 @@ impl Home {
         strategies: &[&str],
         options: &[&str],
     ) -> Result<String, String> {
+        let days = ["--from", "2023-10-01", "--to", "2024-11-20"];
+        let symbols = ["--symbols", "AAPL"];
+        self.run(&[format, &["backtest"], strategies, &symbols, &days, options].concat())
+    }
+
+    fn run(&self, args: &[&str]) -> Result<String, String> {
         let out = Command::new(env!("CARGO_BIN_EXE_stockwise"))
-            .args(format)
-            .arg("backtest")
-            .args(strategies)
-            .args([
-                "--symbols",
-                "AAPL",
-                "--from",
-                "2023-10-01",
-                "--to",
-                "2024-11-20",
-            ])
-            .args(options)
+            .args(args)
             .current_dir(&self.0)
             .env("HOME", &self.0)
             .env_remove("XDG_DATA_HOME")
@@ -194,6 +189,54 @@ fn a_comparison_is_readable_as_text_and_csv() {
     assert!(
         last[at("trial_params")].starts_with("dip: rsi("),
         "{last:?}"
+    );
+}
+
+#[test]
+fn a_comparison_on_own_prices_names_them_and_not_the_download() {
+    let home = Home::new("own");
+    let mut file = "date,open,high,low,close,volume\n".to_string();
+    for day in 0..DAYS {
+        let date = chrono::DateTime::from_timestamp_nanos((FIRST_DAY + day) * DAY_NS);
+        // Dearer than the saved prices, and with waves of another length.
+        let close = 5_000 + 30 * (day % 44 - 22).abs() + day;
+        file.push_str(&format!(
+            "{},{close},{close},{close},{close},100000\n",
+            date.format("%Y-%m-%d")
+        ));
+    }
+    std::fs::write(home.0.join("mine.csv"), file).unwrap();
+    let import = [
+        "vault",
+        "import",
+        "AAPL",
+        "mine.csv",
+        "--split-adjusted",
+        "no",
+    ];
+    home.run(&import).unwrap();
+
+    let two = ["sma-cross", "breakout"];
+    let compared = home.json(&two, &["--own-prices"]);
+    for (name, together) in two.iter().zip(compared["strategies"].as_array().unwrap()) {
+        assert_eq!(together["source"], "own");
+        assert_eq!(together["dividends"]["counted"], false);
+        assert_eq!(together, &home.json(&[name], &["--own-prices"]), "{name}");
+        let price = &together["result"]["fills"][0]["fill_price"];
+        assert!(
+            price.as_str().unwrap().parse::<f64>().unwrap() > 4_000.0,
+            "{price}"
+        );
+    }
+    let text = home.backtest(&[], &two, &["--own-prices"]).unwrap();
+    assert!(text.contains("Prices       : your own file"), "{text}");
+    // It is about the prices, not about one of the strategies.
+    assert_eq!(text.matches("not adjusted for").count(), 1, "{text}");
+    assert!(
+        !home
+            .backtest(&[], &two, &[])
+            .unwrap()
+            .contains("your own file")
     );
 }
 

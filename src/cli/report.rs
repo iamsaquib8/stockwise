@@ -69,7 +69,7 @@ impl BacktestArgs {
 #[derive(Debug, Clone, Serialize)]
 pub struct BacktestOutput {
     pub symbol: String,
-    /// Exchange whose daily files the prices are from, when one was asked for.
+    /// Exchange whose daily files the prices are from, or `own` for the user's own file.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<&'static str>,
     /// Days left out because the exchange's files are not there.
@@ -211,6 +211,9 @@ impl Run {
         if let Some(source) = self.args.query.source {
             words.extend(["--source".into(), source.name().into()]);
         }
+        if self.args.query.own {
+            words.push("--own-prices".into());
+        }
         if self.args.fill_timing == FillTiming::SameClose {
             words.extend(["--fill".into(), "close".into()]);
         } else {
@@ -306,13 +309,10 @@ fn currency_label(ids: &[InstrumentId], currency: Currency) -> String {
     }
 }
 
-/// Say that dividends are left out because the files of `source` have none.
-pub fn explain_no_dividends(assessment: &mut Assessment, source: super::bhavcopy::Source) {
+/// Say that dividends are left out and `why`.
+pub fn explain_no_dividends(assessment: &mut Assessment, why: &str) {
     if let Some(dividends) = &mut assessment.dividends {
-        dividends.note = format!(
-            "Not counted: the {} have none, so holding shares is understated.",
-            source.label()
-        );
+        dividends.note = format!("Not counted: {why}, so holding shares is understated.");
     }
 }
 
@@ -746,8 +746,8 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
         report.bars
     );
     out.push_str(&row("Period", &format!("{from} to {to}")));
-    if let Some(source) = run.args.query.source {
-        out.push_str(&row("Prices", source.label()));
+    if let Some(label) = run.args.query.source_label() {
+        out.push_str(&row("Prices", label));
     }
     for missing in &report.missing_days {
         out.push_str(&row("Missing", &missing.text()));

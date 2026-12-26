@@ -11,7 +11,7 @@ use crate::cli::record;
 use crate::cli::references;
 use crate::cli::report::{self, BacktestOutput};
 use crate::cli::symbols;
-use crate::cli::{OutputFormat, VaultCommand, csv_escape, output, paper};
+use crate::cli::{OutputFormat, VaultCommand, csv_escape, output, own, paper};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use std::io::{IsTerminal, Read};
@@ -26,7 +26,7 @@ use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, Position, Qty,
     RiskLimits,
 };
-use stockwise_vault::{SegmentKind, SegmentMeta, Vault, VerifyResult};
+use stockwise_vault::{OwnPrices, SegmentKind, SegmentMeta, Vault, VerifyResult};
 use stockwise_venues::history::{saved_dividends, unofficial_text};
 use stockwise_venues::{
     ExecutionVenue, KeylessRouter, MarketFeed, OsKeyring, SecretBackend, YahooFeed,
@@ -214,7 +214,27 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             let duration = Duration::from_secs(duration_secs.unwrap_or(10));
             record::record(&vault, &ids, duration, format).await
         }
-        VaultCommand::Ls => {
+        VaultCommand::Import {
+            symbol,
+            file,
+            split_adjusted,
+            currency,
+            resolution,
+            replace,
+        } => {
+            let asked = own::Import {
+                symbol,
+                file,
+                split_adjusted: *split_adjusted,
+                currency: currency.as_deref(),
+                resolution,
+                replace: *replace,
+            };
+            own::import(&vault_dir, asked, format)
+        }
+        VaultCommand::Ls { own } => {
+            let opened = own.then(|| OwnPrices::open(&vault_dir)).transpose()?;
+            let vault = opened.as_ref().map_or(&vault, OwnPrices::vault);
             let segments = vault.list_segments(None)?;
             emit_segments(
                 format,
@@ -222,7 +242,9 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
                 &format!("{} segments in {}", segments.len(), vault.root().display()),
             )
         }
-        VaultCommand::Verify { symbol } => {
+        VaultCommand::Verify { symbol, own } => {
+            let opened = own.then(|| OwnPrices::open(&vault_dir)).transpose()?;
+            let vault = opened.as_ref().map_or(&vault, OwnPrices::vault);
             let filter = symbol
                 .as_deref()
                 .map(symbols::parse)
@@ -231,6 +253,11 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             let results = vault.verify_all(filter.as_ref())?;
             emit_verify(format, &results)?;
             let failed = results.iter().filter(|r| !r.ok).count();
+            if *own && failed > 0 {
+                bail!(
+                    "{failed} file(s) with your own prices are damaged; load them again with `stockwise vault import` and `--replace`"
+                );
+            }
             if failed > 0 {
                 bail!("{failed} vault segment(s) failed integrity verification");
             }
@@ -425,18 +452,25 @@ pub async fn run_backtest(
     let mut events = Vec::new();
     let mut missing_days = Vec::new();
     let mut unofficial_closes = Vec::new();
+    let mut not_adjusted = Vec::new();
     for id in &mut ids {
-        let (bars, unofficial) = history::load_from(
-            query.source,
-            &router,
-            &vault,
-            id,
-            kind,
-            from_ns,
-            to_ns,
-            lead_ns,
-        )
-        .await?;
+        let (bars, unofficial) = if query.own {
+            let (bars, adjusted) = own::load_bars(vault.root(), id, kind, from_ns, to_ns, lead_ns)?;
+            not_adjusted.extend((!adjusted).then(|| own::not_adjusted_text(id)));
+            (bars, None)
+        } else {
+            history::load_from(
+                query.source,
+                &router,
+                &vault,
+                id,
+                kind,
+                from_ns,
+                to_ns,
+                lead_ns,
+            )
+            .await?
+        };
         unofficial_closes.extend(unofficial);
         let asked = bars
             .iter()
@@ -458,9 +492,10 @@ pub async fn run_backtest(
     // Again, now that the price feed has named the currencies the symbols leave open.
     let (base_cost_model, base_currency) =
         one_market(&ids, cfg.currency)?.context("the currency of the symbols is not known")?;
-    // Yahoo's dividends are in the units of Yahoo's prices, so they do not fit exchange files.
+    // Yahoo's dividends are in the units of Yahoo's prices, so they do not fit other files.
+    let has_dividends = query.no_dividends().is_none();
     let mut dividends =
-        DividendSet::new(args.dividends && query.source.is_none() && !is_crypto(&base_cost_model));
+        DividendSet::new(args.dividends && has_dividends && !is_crypto(&base_cost_model));
     // Bars that end together keep the order in which the symbols were given, so that the result does
     // not depend on their names. Results with `--fill close` are kept as they were, by name.
     events.sort_by_key(|e| {
@@ -522,6 +557,7 @@ pub async fn run_backtest(
         output.symbol = symbols.join(",");
         output.missing_days.clone_from(&missing_days);
         output.unofficial_closes.clone_from(&unofficial_closes);
+        output.assessment.warnings.extend(not_adjusted.clone());
         output.assessment.warnings.extend(about);
         outputs.push(output);
     }
@@ -617,12 +653,12 @@ fn test_strategy(
              the test, so its averages start cold and its signals can come late"
         )
     }));
-    if let Some(source) = args.query.source {
-        report::explain_no_dividends(&mut assessment, source);
+    if let Some(why) = args.query.no_dividends() {
+        report::explain_no_dividends(&mut assessment, &why);
     }
     Ok(BacktestOutput {
         symbol: String::new(),
-        source: args.query.source.map(super::bhavcopy::Source::name),
+        source: args.query.source_name(),
         missing_days: Vec::new(),
         unofficial_closes: Vec::new(),
         bars: events.len(),
