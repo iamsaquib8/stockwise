@@ -10,7 +10,7 @@ use crate::sim::OpenOrder;
 use crate::sizing::quantity_step;
 use rusqlite::{Connection, OptionalExtension, params};
 use rust_decimal::{Decimal, RoundingStrategy};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 use stockwise_types::{
@@ -80,6 +80,27 @@ fn booked(conn: &Connection, instrument: &str) -> Result<Vec<Booked>, EngineErro
         });
     }
     Ok(found)
+}
+
+/// See [`PaperBackplane::last_split`].
+pub(crate) fn last_split(
+    conn: &Connection,
+    instrument: &InstrumentId,
+) -> Result<Option<(i64, SplitRatio)>, EngineError> {
+    let last = booked(conn, &instrument.canonical().to_string())?.pop();
+    Ok(last.map(|split| (split.ex_ns, split.ratio)))
+}
+
+/// What to tell somebody whose order was meant for the shares from before a split. `held` is what is held
+/// after it.
+#[must_use]
+pub fn split_since(instrument: &InstrumentId, ratio: SplitRatio, held: Decimal) -> String {
+    let id = instrument.to_string();
+    format!(
+        "{} was split {ratio} since you traded it. After the correction you hold {}",
+        id.trim_start_matches("AUTO:"),
+        held.normalize()
+    )
 }
 
 /// Turn the fills from before each split into new shares, at the price of a new share.
@@ -263,6 +284,25 @@ impl PaperBackplane {
     /// ago come first. So a look that runs out of time goes on elsewhere next time, and neither kind can
     /// take all of it.
     pub fn split_checks(&self, now_ns: i64) -> Result<Vec<SplitCheck>, EngineError> {
+        let quarter = |ns: i64| ns.div_euclid(QUARTER_NS);
+        self.checks_of(|_, checked| {
+            checked.is_none_or(|checked| quarter(checked) != quarter(now_ns))
+        })
+    }
+
+    /// The same for those of `instruments` that are held or ordered, whenever they were looked up last.
+    pub fn split_checks_of(
+        &self,
+        instruments: &BTreeSet<InstrumentId>,
+    ) -> Result<Vec<SplitCheck>, EngineError> {
+        self.checks_of(|instrument, _| instruments.contains(instrument))
+    }
+
+    /// The checks for which `wanted` holds, given the share and what `split_checks` has for it.
+    fn checks_of(
+        &self,
+        wanted: impl Fn(&InstrumentId, Option<i64>) -> bool,
+    ) -> Result<Vec<SplitCheck>, EngineError> {
         let orders = self.open_orders()?;
         let mut checks = Vec::new();
         for (instrument, since_ns) in self.held_or_ordered()? {
@@ -274,11 +314,11 @@ impl PaperBackplane {
                     |r| r.get(0),
                 )
                 .optional()?;
-            let quarter = |ns: i64| ns.div_euclid(QUARTER_NS);
-            if checked.is_none_or(|checked| quarter(checked) != quarter(now_ns)) {
+            if wanted(&instrument, checked) {
                 let ordered = orders.iter().any(|o| o.instrument == instrument);
                 let check = self.split_check(instrument, since_ns)?;
-                checks.push((!ordered, checked, check));
+                // One without an answer was tried then, see [`Self::note_split_attempt`].
+                checks.push((!ordered, checked.map(i64::saturating_abs), check));
             }
         }
         checks.sort_by_key(|(no_order, checked, _)| (*no_order, *checked));
@@ -298,8 +338,22 @@ impl PaperBackplane {
         &self,
         instrument: &InstrumentId,
     ) -> Result<Option<(i64, SplitRatio)>, EngineError> {
-        let last = booked(self.connection(), &instrument.canonical().to_string())?.pop();
-        Ok(last.map(|split| (split.ex_ns, split.ratio)))
+        last_split(self.connection(), instrument)
+    }
+
+    /// [`Self::last_split`] of every share that has one.
+    pub fn last_splits(&self) -> Result<BTreeMap<InstrumentId, (i64, SplitRatio)>, EngineError> {
+        let conn = self.connection();
+        let mut stmt = conn.prepare_cached("SELECT DISTINCT instrument FROM splits")?;
+        let names = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut all = BTreeMap::new();
+        for name in names {
+            let id: InstrumentId = name?.parse()?;
+            if let Some(last) = last_split(conn, &id)? {
+                all.insert(id, last);
+            }
+        }
+        Ok(all)
     }
 
     /// The check of one share, whenever it was looked up last. `None` when it is not held or ordered.
@@ -369,13 +423,14 @@ impl PaperBackplane {
         Ok(())
     }
 
-    /// Remember that `instrument` could not be looked up in time. It stays due, and others come first.
+    /// Remember that a look for `instrument` gave no answer. It stays due, and others come first. The time is
+    /// saved below zero, which is no quarter of an hour of today, also for an older version.
     pub fn note_split_attempt(
         &self,
         instrument: &InstrumentId,
         now_ns: i64,
     ) -> Result<(), EngineError> {
-        self.note_split_check(instrument, now_ns.saturating_sub(QUARTER_NS))
+        self.note_split_check(instrument, -now_ns)
     }
 
     /// Show the waiting orders of `instrument` no price from before `from_ns`, because the venue has

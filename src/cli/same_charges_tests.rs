@@ -5,7 +5,9 @@ use crate::cli::{kite_order, runtime};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
-use stockwise_engine::{Charges, CostEstimate, run_replay_after, split_warmup};
+use stockwise_engine::{
+    Charges, CostEstimate, resolve_strategy_spec, run_replay_after, split_warmup,
+};
 use stockwise_mcp::{McpContext, Order, StockWiseMcpServer};
 use stockwise_venues::{
     BinanceFeed, CoinbaseFeed, KeylessRouter, SymbolState, SymbolStatus, YahooFeed,

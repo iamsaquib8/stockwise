@@ -1,7 +1,8 @@
 //! Looks for splits of the shares in the paper account.
 
 use crate::waiting::fetch_dated_quote;
-use crate::{MarketFeed, VenueError, ensure_supported};
+use crate::{MarketFeed, OddBar, VenueError, ensure_supported};
+use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::collections::BTreeSet;
@@ -10,6 +11,9 @@ use stockwise_engine::{EngineError, PaperBackplane, SplitCheck, SplitOutcome};
 use stockwise_types::{Bar, InstrumentId, Price, Split};
 
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
+
+/// No regular session is longer, with its closing auction.
+const SESSION_NS: i64 = DAY_NS / 2;
 
 /// A price this far outside the range of its own day was restated since.
 const RESTATED: Decimal = dec!(1.2);
@@ -32,7 +36,7 @@ pub struct Found {
     /// Shares whose earlier prices were restated although no split is named, and from when on their prices
     /// are current.
     pub restated: Vec<(InstrumentId, i64)>,
-    /// Shares that took too long.
+    /// Shares that took too long, or gave no answer that settles it. The next look begins with others.
     pub attempted: Vec<InstrumentId>,
     /// The first failure, for the user.
     pub failure: Option<String>,
@@ -67,6 +71,8 @@ impl Found {
 enum Look {
     /// Nothing new, or no split is named although earlier prices were restated by so much.
     None(Option<Decimal>),
+    /// No split is named, and the day of the last seen price was left out, so nothing was compared.
+    NotCompared(NaiveDate),
     Splits(Vec<Split>),
     /// There was a split, and the last price is still one of an old share.
     TooEarly,
@@ -131,6 +137,7 @@ pub async fn find(
                 found.looked_up.push(id);
             }
             Ok(Look::TooEarly) => {
+                found.attempted.push(id.clone());
                 found.unsure.insert(id);
             }
             Ok(Look::None(restated)) => {
@@ -145,12 +152,21 @@ pub async fn find(
                 }
                 found.looked_up.push(id);
             }
+            Ok(Look::NotCompared(day)) => {
+                notes.push(format!(
+                    "the prices of {shown} on {day} were left out, because nobody can have traded at them, so its earlier \
+                     prices could not be compared. A split that the price feed does not name would not be noticed. Its \
+                     waiting orders go on"
+                ));
+                found.looked_up.push(id);
+            }
             // A share that is gone is spoken of where its price is missed.
             Err(VenueError::NotFound(_)) => found.looked_up.push(id),
             Err(e) => {
                 found
                     .failure
                     .get_or_insert_with(|| format!("could not look for splits of {shown}: {e}"));
+                found.attempted.push(id.clone());
                 found.unsure.insert(id);
             }
         }
@@ -171,7 +187,10 @@ async fn look(
     let mut splits = history.splits;
     splits.retain(|s| s.ex_ns > check.since_ns && s.ex_ns <= now_ns);
     let Some(last) = splits.last() else {
-        return Ok(Look::None(restated(check.seen, &history.bars)));
+        return Ok(match left_out(check.seen, &history.odd) {
+            Some(day) => Look::NotCompared(day),
+            None => Look::None(restated(check.seen, &history.bars)),
+        });
     };
     // Until the first trade in new shares, the last price is one of an old share.
     let priced = match priced_ns {
@@ -188,16 +207,24 @@ async fn look(
     })
 }
 
+/// Whether a price from `ts_ns` was made in the session of the bar that opened at `open_ns`. Not by the UTC
+/// day, because Sydney opens on the day before. Exactly midnight stands for a price without a time.
+fn made_in(ts_ns: i64, open_ns: i64) -> bool {
+    ts_ns.rem_euclid(DAY_NS) != 0 && (0..SESSION_NS).contains(&(ts_ns - open_ns))
+}
+
+/// The day of the price seen, when it is among the bars that were left out.
+fn left_out(seen: Option<(Price, i64)>, odd: &[OddBar]) -> Option<NaiveDate> {
+    let (_, ts_ns) = seen?;
+    let same = |o: &&OddBar| o.left_out && made_in(ts_ns, o.open_ts_ns);
+    odd.iter().find(same).map(|o| o.day)
+}
+
 /// By how much the price seen on a day differs from what the venue now gives for that day, when no
 /// trade can explain it.
 fn restated(seen: Option<(Price, i64)>, bars: &[Bar]) -> Option<Decimal> {
     let (price, ts_ns) = seen?;
-    let day = |ts_ns: i64| ts_ns.div_euclid(DAY_NS);
-    // Exactly midnight stands for a price without a time.
-    if ts_ns.rem_euclid(DAY_NS) == 0 {
-        return None;
-    }
-    let bar = bars.iter().find(|b| day(b.open_ts_ns) == day(ts_ns))?;
+    let bar = bars.iter().rfind(|b| made_in(ts_ns, b.open_ts_ns))?;
     let (price, low, high) = (
         price.as_decimal(),
         bar.low.as_decimal(),

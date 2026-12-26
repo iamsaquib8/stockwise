@@ -263,9 +263,27 @@ know them.
 Each strategy needs its own `name`. `--size` sets the size of all of them, so it does not work with a basket.
 `--report` saves one strategy only. In `--json`, `strategies` holds the full result of each.
 
+## The trap of today's list
+
+Say you test a strategy on the companies that are in the Nifty 50 today, over the past five years. An index
+keeps the companies that did well and drops those that did badly. So you test on shares that you can only
+know today to have done well, and simply holding them already looks good. That says nothing about the strategy.
+
+Every report on several symbols says this, because StockWise cannot see how you chose them. It does not know
+who was in an index in the past, and it has no list of today's members.
+
+- **Compare the strategy with buy and hold of the same symbols**, not only with the index. Both have the same
+  fault, so the difference between them says more about the strategy. The index itself does not have it.
+- **Use the members of the first day of the test** if you can find that list, with those that left later. A
+  company that left the market often has no prices at Yahoo, so part of the fault stays.
+- **A test on paper from today on does not have this fault.** `stockwise run` starts with today's list
+  and only sees what comes after it.
+
 ## Current limits
 
-This is the one list of known gaps. The [roadmap](roadmap.md) says what is planned.
+This is the one list of known gaps. The [roadmap](roadmap.md) says what is planned. To see what the
+differences between `run` and a backtest did to your own strategy, use
+[`stockwise compare`](paper.md#compare-run-with-its-backtest).
 
 - **Dividends are simplified.** A backtest pays them as cash on the ex-date for the shares held over
   the close before, before tax and not reinvested. `--dividends off` leaves them out. US shares are
@@ -287,7 +305,8 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **When a market closes while `run` is loading**, `run` asks for that close again and decides once Yahoo
   answers.
 - **A backtest does not say when Yahoo has no closing price for a day.** `run` does, and so do the
-  exchange files.
+  exchange files. A day with [impossible prices](data.md#days-with-impossible-prices) is named only when
+  it is downloaded.
 - **A first download on the day of an early close** in London, Paris, Toronto, Sydney or another market
   outside the US saves every day as if it ended early. This matters only in a test with several symbols.
   Move the `vault` folder away and download again on a full trading day.
@@ -303,6 +322,9 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **Buy and hold ignores volume too**: it buys whole on the first day, at the fixed slippage.
 - **The volume of coins from Yahoo is in money, not in coins**, so the volume limit is wrong for them. It is
   right for Binance and Coinbase.
+- **A list of today's shares leaves out those that failed** and left an index or the market, so a backtest on
+  it looks better than it was. The report says so, but cannot correct it. See
+  [the trap of today's list](#the-trap-of-todays-list).
 - **Without `--from`, the period depends on what is already saved.** Give the dates to repeat a test.
 - **Paper positions follow splits only as well as Yahoo names them.** A spin-off changes nothing, and
   when Yahoo names no ratio StockWise only [says so](paper.md#splits-and-bonus-issues). No cash is paid for
@@ -314,6 +336,5 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
   The [UK stamp duty](methodology.md#uk-stamp-duty) also counts for ETFs and AIM shares, which pay none.
 - **The AI server cannot do everything `backtest` can.** `run_backtest` takes several symbols and baskets,
   but it has no `--size`, `--fill close`, `--source` or `--report`.
-- **The AI server cannot test rules that look at another symbol.** Use `stockwise backtest`.
 - **`run --live` does not trade**, and the [broker connectors](brokers.md) are unverified.
 - **WASM strategies do not load.**

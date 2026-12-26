@@ -3,7 +3,7 @@
 //! Backtests own one. Paper trading loads one from its database for each operation, so both
 //! accept, refuse, fill and expire orders by the same rules.
 
-use crate::costs::CostModel;
+use crate::costs::{CostModel, PriceList};
 use crate::dividends::{DividendBook, DividendPayment, pay};
 use crate::error::{EngineError, RiskRejectReason};
 use crate::fill::{Match, first_price_ts_ns, is_one_shot, match_now, match_waiting, price_quote};
@@ -167,10 +167,18 @@ pub enum OrderTerms {
         /// Currency of instruments whose own currency is not known.
         fallback: Currency,
     },
+    /// The instrument's own currency, and the price list that counted when the order was placed.
+    Dated {
+        /// Currency of instruments whose own currency is not known.
+        fallback: Currency,
+        /// Each price list with the time it counts from, the oldest first. The first one also counts
+        /// before its time.
+        charges: Vec<(i64, PriceList)>,
+    },
 }
 
 impl OrderTerms {
-    fn of(&self, instrument: &InstrumentId) -> (Currency, CostModel) {
+    fn of(&self, instrument: &InstrumentId, now_ns: i64) -> (Currency, CostModel) {
         match self {
             Self::Fixed {
                 currency,
@@ -180,6 +188,14 @@ impl OrderTerms {
                 instrument.infer_currency(*fallback),
                 CostModel::for_instrument(instrument),
             ),
+            Self::Dated { fallback, charges } => {
+                let begun = charges.iter().rfind(|(from_ns, _)| *from_ns <= now_ns);
+                let list = begun.or(charges.first()).map(|(_, list)| *list);
+                (
+                    instrument.infer_currency(*fallback),
+                    list.unwrap_or_default().for_instrument(instrument),
+                )
+            }
         }
     }
 }
@@ -958,7 +974,7 @@ impl SimBroker {
             });
             return Ok(());
         }
-        let (currency, cost_model) = self.terms.of(&order.instrument);
+        let (currency, cost_model) = self.terms.of(&order.instrument, now_ns);
         let reference = self.last_prices.get(&order.instrument).copied();
         let working = self.working_qty(&order.instrument, order.side, None)?;
         // An exit is not measured against the account's value, so no other holding holds it back.

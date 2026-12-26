@@ -17,6 +17,31 @@ It is a SQLite file, `stockwise/paper.db`, in your OS data directory (`~/.local/
 `~/Library/Application Support` on macOS). Each currency starts with 100,000 the first time you
 trade in it. There is no reset command; remove the file to start again.
 
+## Going back to an older version
+
+A new version can store the account in a new format, which older versions cannot open. Before it changes
+the format it saves a complete copy beside the account, such as `paper-format-6-2027-01-04.db`: 6 is the
+format from before, followed by the date. The first command that opens the account names the copy once.
+
+- If the copy cannot be saved, for example because the disk is full or the folder cannot be written, the
+  account is not changed. The error says why.
+- Copies are never overwritten or deleted. Remove them yourself when you no longer want them.
+- A preview of an order makes no copy, unless it is the first command that opens the account.
+
+To go back, stop `run`, close the desk and quit your AI apps first. Then, in the folder of the account:
+
+1. Move `paper.db` to another folder, and `paper.db-wal` and `paper.db-shm` too if they are there. These two
+   belong to the account of now and would damage the older one.
+2. Copy the older file and name the copy `paper.db`:
+
+   ```bash
+   cp paper-format-6-2027-01-04.db paper.db
+   ```
+
+3. Install and start the older version.
+
+Orders from after the date of the copy are not in it.
+
 ## Orders and fills
 
 - Without `--limit`, the order is a market order. It fills from a live quote, with slippage and
@@ -84,11 +109,17 @@ shares bought at 1,000 are 100 shares at 100. The total cost stays the same. A b
   only stop seeing prices from before it. A spin-off is such a case: Yahoo lists it with a ratio such as
   1281:1000, and your number of shares stays the same.
 - **No answer from Yahoo:** while it is not known whether a share was split, its waiting orders see no price,
-  and new orders for it are refused. This concerns only shares you hold or have ordered.
+  and new orders for it are refused. This concerns only shares you hold or have ordered. While the market is
+  closed, the desk may ask you to send an order again a moment later, because it looks first.
+- **Yahoo may name a split late.** An order sent before that is not corrected, so on the day of a split check
+  the quantity yourself.
 - **Before you update StockWise, stop `run` and close the desk.** An older version that is still running goes
   on with the old number of shares and can book wrong orders. Once closed, it cannot open the account again.
-- **An order that finds the split is not sent.** Its quantity may be for old shares: check what you hold now
+- **An order that finds the split is not sent,** and neither is one that was typed before another program, such
+  as `run` or the desk, had corrected the account. Its quantity may be for old shares: check what you hold now
   and send it again.
+- **The average cost** can be off by a tiny rounding after a split that leaves fractions of a share, such as
+  899.999973 instead of 900. Cash and the number of shares are not touched by that.
 - `order status` lists fills as they were made, in old shares. The dashboard, `watch --portfolio --paper` and
   `statusbar --paper` only read the account, so they show old shares until another command has corrected it.
 - **`run`** loads its prices again and starts the strategy anew, because its averages were made of old
@@ -103,12 +134,50 @@ stockwise run sma-cross --symbols AAPL,RELIANCE.NS
 `run` paper-trades a strategy on the same finished bars that `backtest` uses (`--resolution 1d` or
 `1m`) and fills on live quotes.
 
+- It says at once how many symbols it loads. A terminal then shows the place of each symbol. Without a
+  terminal, a load that takes longer than a few seconds prints a line now and then. All of this goes to
+  stderr, so `--json` and `--csv` output stays clean.
 - It first shows the strategy its past bars, without placing orders. A strategy that would already
   hold a position starts flat and waits for its next signal.
 - When the cash does not pay for every buy at an open, the buys placed first get it, as in a backtest.
   For this the first quotes wait up to a minute for each other. Money from a sale counts from the next bar.
 - Positions and open orders carry on after a restart. Missed bars are never traded late.
 - It decides when a bar ends, so a daily run must be on at the market's close.
+
+### Compare `run` with its backtest
+
+```bash
+stockwise compare sma-cross
+```
+
+After some weeks of `run`, this tests the same strategy again on the same days, with the same symbols,
+settings and money, and shows both side by side: return, trades, average prices and charges. It only reads
+the paper account.
+
+- **A trade** is an order that filled, at least in part. Two trades are the same when the strategy asked for
+  them on the same bar.
+- **Trades that only one of them made** are listed with the reason, such as "`run` was not on at the close".
+  Where StockWise does not know the reason, it says so.
+- **Charges.** The backtest pays the [charges](methodology.md#your-brokers-charges) that each start of `run`
+  paid. When your settings name others now, the output says so.
+- **Fewer than 30 trades** on either side prove nothing, and the output says that.
+- **Restarts** with the same settings count as one run, from the first start to the last sign of life. A
+  bar that has not ended yet is left out.
+- **The backtest** uses the default options of `backtest`: dividends, and the volume limit, which paper
+  trading does not have. The notes say when one of them made a difference. The strategy file and the risk limits
+  are those of the last start; a limit that you changed while `run` was on is not known.
+- **The return** counts only what `run` traded itself. Both begin with what the account was worth at the first
+  start, holdings at cost. Trades by hand or by another strategy change what `run` can do, and are counted
+  in a note.
+- **Splits** are no difference: trades from before one are shown in new shares, and a note names it. A strategy
+  that buys a fixed number of shares buys old ones in the backtest too until that day. If the price source
+  cannot be asked, a note says that a split would show as a difference.
+- **Several currencies** give one result each, because each has its own cash. Symbols of one currency share its
+  cash and pay their own charges, such as AAPL and BTC-USD.
+
+For this, `run` keeps one small file per start in the folder `run-history` beside `paper.db`: its settings with the
+text of the strategy file, the bars it saw, and its orders. Runs from before this command have none and cannot be
+compared. You can delete the folder when `run` is off; only `compare` uses it.
 
 ## Risk limits
 

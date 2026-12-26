@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 #
-# CodeRabbit configuration for StockWise — 100% pure-Rust 1.97 algorithmic trading,
+# CodeRabbit configuration for StockWise — 100% pure-Rust algorithmic trading,
 # local time-series market vault, multi-venue streaming/execution engine, TUI & MCP server.
 language: "en-US"
 tone_instructions: "Review as a principal Rust quantitative trading systems engineer. Be concise, direct, and uncompromising on exact Decimal financial math, deterministic replay ordering, live RiskGate execution safety, secret redaction, and clean-room Rust idioms."
@@ -27,7 +27,7 @@ reviews:
   path_instructions:
     - path: "{crates/**/*.rs,src/**/*.rs}"
       instructions: |
-        Pure Rust 1.97 (2024 edition). CI enforces `cargo fmt`, `cargo clippy -D warnings`, and `cargo test --workspace`; focus on correctness, invariants, safety, and architecture rather than formatting:
+        Pure Rust, `rust-version` 1.89 (2024 edition). CI enforces `cargo fmt`, `cargo clippy -D warnings`, and `cargo test --workspace`; focus on correctness, invariants, safety, and architecture rather than formatting:
         1. Exact Financial Arithmetic: Flag ANY `f64` or `f32` used for prices, order quantities, notional values, fills, cash balances, lot cost bases, or fees. Require `rust_decimal::Decimal` or fixed-scale `i64` minor units with deterministic remainder conservation (`sum(parts) == total`). `f64` is permitted strictly for statistical ratios (Sharpe, PSR, DSR, PBO, drawdown %, volatility) with explicit `.clamp()` bounds and `Option<f64>` warmup checks.
         2. Signed Position & Lot Invariants: Verify long-to-short and short-to-long flips through zero split pro-rata fees accurately and never underflow unsigned types or corrupt average unit cost.
         3. Determinism & Zero Backtest-to-Live Skew: Flag direct wall-clock calls (`Utc::now()`, `Instant::now()`, `SystemTime::now()`) or non-deterministic `HashMap` iteration inside `Strategy`, `ReplayQueue`, indicators, or `ReplayBackplane`—require `Clock` trait injection and deterministic `(ts_ns, priority, seq)` ordering.

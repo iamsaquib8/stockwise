@@ -2,7 +2,7 @@
 //! waiting orders that these commands and `run` fill.
 
 use crate::cli::config::WorkspaceConfig;
-use crate::cli::error::{bail_invalid, bail_rejected};
+use crate::cli::error::{CliError, bail_invalid, bail_rejected};
 use crate::cli::orders::{When, open_order_lines, short_note};
 use crate::cli::{OrderPreview, OutputFormat, csv_escape, listed, output, symbols};
 use anyhow::{Context, Result};
@@ -16,9 +16,8 @@ use stockwise_engine::{CostModel, OpenOrder, PaperBackplane, QuoteDate};
 use stockwise_mcp::{McpContext, Order, Outcome, ScratchLedger};
 use stockwise_types::{
     Currency, ExecutionEvent, Fill, InstrumentId, Money, OrderIntent, OrderType, Position, Price,
-    Qty, RiskLimits, Side, Tick, TimeInForce,
+    Qty, RiskLimits, Side, SplitRatio, Tick, TimeInForce,
 };
-use stockwise_vault::Vault;
 pub(super) use stockwise_venues::risk::only_reduces;
 use stockwise_venues::{
     KeylessRouter, MarketFeed, VenueError, ensure_bookable, ensure_supported, waiting,
@@ -37,6 +36,14 @@ pub(super) fn db_path() -> PathBuf {
         .map(|d| d.join("stockwise").join("paper.db"))
         .or_else(|| dirs::home_dir().map(|h| h.join(".stockwise").join("paper.db")))
         .unwrap_or_else(|| PathBuf::from(".stockwise").join("paper.db"))
+}
+
+/// The folder of the saved prices. Tests get one beside their account, for the same reason.
+pub(super) fn vault_dir() -> PathBuf {
+    #[cfg(test)]
+    return db_path().with_file_name("vault");
+    #[cfg(not(test))]
+    stockwise_vault::Vault::default_dir()
 }
 
 pub(super) fn open_account(default_currency: Currency) -> Result<PaperBackplane> {
@@ -107,14 +114,15 @@ async fn refresh(
 }
 
 /// What `order` does with the account before it sends an order in `id`. An error means that the quantity
-/// may be for another number of shares than are held.
+/// may be for another number of shares than are held. `before` is the last split of `id` when the command
+/// first read the account.
 async fn settle_first(
     feed: &dyn MarketFeed,
     paper: &mut PaperBackplane,
     limits: &RiskLimits,
     id: &InstrumentId,
+    before: Option<(i64, SplitRatio)>,
 ) -> Result<()> {
-    let before = paper.last_split(id)?;
     let looked_ns = refresh(feed, paper, limits).await?;
     if let Some(why) = waiting::split_unknown(paper, id, looked_ns)? {
         bail_rejected!("{why}");
@@ -122,6 +130,8 @@ async fn settle_first(
     if let Some(what) = waiting::split_just_booked(paper, id, before)? {
         bail_rejected!("{what}. The order was not sent: check its quantity and send it again");
     }
+    // Another program can still book one until the order is placed.
+    paper.expect_split(id, before);
     Ok(())
 }
 
@@ -363,6 +373,19 @@ pub(super) async fn preview(ctx: &McpContext, order: &Order) -> Result<OrderPrev
     })
 }
 
+/// `err` of a [`preview`], with matches when the price feed does not have `id`. The preview gives only
+/// text, so the feed is asked again.
+async fn explain_preview(
+    feed: &dyn MarketFeed,
+    id: &InstrumentId,
+    err: anyhow::Error,
+) -> anyhow::Error {
+    if err.downcast_ref::<CliError>().is_some() {
+        return err;
+    }
+    symbols::explained_by_asking(feed, id, err).await
+}
+
 /// Execute `stockwise order buy|sell` against the paper account.
 #[allow(clippy::too_many_arguments)]
 pub async fn order(
@@ -397,6 +420,8 @@ pub(super) async fn order_on(
     format: OutputFormat,
 ) -> Result<()> {
     symbols::refuse_for_order(symbol_raw)?;
+    // Nobody is asked: an order takes only what was typed.
+    symbols::settle(&[symbol_raw.to_string()], None).await?;
     symbols::note_listed(symbol_raw);
     let id: InstrumentId = symbol_raw
         .parse()
@@ -416,17 +441,20 @@ pub(super) async fn order_on(
         .exists()
         .then(|| PaperBackplane::open(&path))
         .transpose()?;
-    let (held, reduces, selling) = match &account {
+    let (known_split, held, reduces, selling) = match &account {
         Some(paper) => (
+            // Before anything is asked for: the quantity was chosen by now.
+            paper.last_split(&id)?,
             paper.positions()?,
             only_reduces(paper, &id, side, qty)?,
             waiting_sells(&paper.open_orders()?, &id),
         ),
-        None => (Vec::new(), false, Decimal::ZERO),
+        None => (None, Vec::new(), false, Decimal::ZERO),
     };
-    let id = listed::identify(&feed, &id, account.as_ref(), reduces).await?;
+    let identified = listed::identify(&feed, &id, account.as_ref(), reduces).await;
+    let id = symbols::suggest(&id, identified).await?;
     drop(account);
-    ensure_bookable(&id, side, qty, &held)?;
+    symbols::suggest(&id, ensure_bookable(&id, side, qty, &held)).await?;
     let limit = match limit_raw {
         Some(raw) => {
             let p = Decimal::from_str(raw.trim())
@@ -439,7 +467,7 @@ pub(super) async fn order_on(
     let now_ns = WallClock::new().now_ns();
     if dry_run {
         let ctx = McpContext {
-            vault_dir: Vault::default_dir(),
+            vault_dir: vault_dir(),
             paper_db_path: path,
             default_currency: cfg.currency,
             charges: cfg.charges,
@@ -456,7 +484,15 @@ pub(super) async fn order_on(
             limit,
             cost_model,
         };
-        let preview = preview(&ctx, &order).await?;
+        let preview = match preview(&ctx, &order).await {
+            Err(err) => {
+                return Err(match &ctx.router {
+                    Some(feed) if !reduces => explain_preview(feed, &id, err).await,
+                    _ => err,
+                });
+            }
+            Ok(preview) => preview,
+        };
         crate::cli::emit_order_preview(format, &preview)?;
         let had = held_qty(&held, &id);
         if let Some(note) = short_note(When::DryRun, side, qty_dec, had, selling, &id) {
@@ -468,12 +504,15 @@ pub(super) async fn order_on(
     let mut notes = Vec::new();
     let quote = market_price(&feed, &id, order_type, reduces, now_ns, &mut notes).await;
     warn(&notes);
-    let quote = quote?;
+    let quote = match quote {
+        Err(err) if !reduces => symbols::suggest(&id, Err(err)).await?,
+        quote => quote?,
+    };
     let mut paper = open_account_at(&path, cfg.currency)?;
     let mut notes = Vec::new();
     let (id, quote) = listed::after_change(&paper, id, quote, order_type, reduces, &mut notes)?;
     warn(&notes);
-    settle_first(&feed, &mut paper, &cfg.risk, &id).await?;
+    settle_first(&feed, &mut paper, &cfg.risk, &id, known_split).await?;
     let held = paper.positions()?;
     ensure_bookable(&id, side, qty, &held)?;
     let selling = waiting_sells(&paper.open_orders()?, &id);
