@@ -292,6 +292,14 @@ fn trailing() -> Box<dyn Strategy> {
     Box::new(TrailingStopStrategy::new(sma(), Some(dec!(1)), None))
 }
 
+/// Buys whenever it holds nothing, and sells after three bars.
+fn three_bars() -> Box<dyn Strategy> {
+    let text = "name = \"three\"\nkind = \"rules\"\norder_qty = \"3\"\nentry = [\"close > 1\"]\n\
+                exit = [\"close < 1\"]\nexit_after_bars = 3\n";
+    let spec: stockwise_engine::TomlStrategySpec = toml::from_str(text).unwrap();
+    spec.build().unwrap()
+}
+
 /// What has to be the same: bar the order filled in, side, size, price and fee.
 type Trade = (i64, Side, Qty, Price, Money);
 
@@ -527,8 +535,14 @@ fn after(bars: &[Bar], n: usize) -> i64 {
 #[tokio::test(start_paused = true)]
 async fn daily_bars_trade_as_in_the_backtest() {
     let bars = us_days(30);
-    for (tag, strategy) in [("sma", sma as fn() -> _), ("trail", trailing)] {
-        let want = backtest(strategy(), &bars);
+    for (tag, strategy) in [
+        ("sma", sma as fn() -> _),
+        ("trail", trailing),
+        ("three", three_bars),
+    ] {
+        // `run` starts to trade on day 5, with nothing in the account.
+        let first = if tag == "three" { 5 } else { 0 };
+        let want = backtest(strategy(), &bars[first..]);
         assert!(want.len() > 3, "{want:?}");
         let db = Db::new(tag);
         let said = Session1::daily(&bars)
@@ -774,25 +788,37 @@ async fn the_settings_file_halts_a_run_that_is_going() {
 #[tokio::test(start_paused = true)]
 async fn a_restart_goes_on_where_the_run_stopped() {
     let bars = us_days(25);
-    let want = backtest(trailing(), &bars);
-    let db = Db::new("restart");
-    let session = Session1::daily(&bars);
+    stopped_and_started("restart", trailing, &bars, backtest(trailing(), &bars)).await;
+    // The bars held before a restart count too. `run` starts to trade on day 5.
+    let want = backtest(three_bars(), &bars[5..]);
+    assert!(want.len() > 6, "{want:?}");
+    stopped_and_started("restart-three", three_bars, &bars, want).await;
+}
+
+async fn stopped_and_started(
+    tag: &str,
+    strategy: fn() -> Box<dyn Strategy>,
+    bars: &[Bar],
+    want: Vec<Trade>,
+) {
+    let db = Db::new(tag);
+    let session = Session1::daily(bars);
     // Stop in the middle of a session, before it opens and right after each decision.
-    let mut from = after(&bars, 4);
+    let mut from = after(bars, 4);
     let mut said = Vec::new();
     for n in 5..24 {
         let stop = match n % 3 {
             0 => bars[n].open_ts_ns + HOUR_NS,
             1 => bars[n].open_ts_ns - 3 * HOUR_NS,
-            _ => after(&bars, n),
+            _ => after(bars, n),
         };
         if stop > from {
-            said.extend(session.run(&db, trailing(), from, stop).await);
+            said.extend(session.run(&db, strategy(), from, stop).await);
             from = stop + MINUTE_NS;
         }
     }
-    said.extend(session.run(&db, trailing(), from, after(&bars, 24)).await);
-    assert_eq!(trades(&db.fills(), &bars), want, "{said:#?}");
+    said.extend(session.run(&db, strategy(), from, after(bars, 24)).await);
+    assert_eq!(trades(&db.fills(), bars), want, "{said:#?}");
 }
 
 #[tokio::test(start_paused = true)]

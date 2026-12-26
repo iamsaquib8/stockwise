@@ -91,6 +91,27 @@ Feeds and broker connectors live in `crates/stockwise-venues`, behind the
 `Secret` type, stored in the OS keyring. Test against a local mock server, and
 call anything not yet run against a real account experimental.
 
+## Checking how AI models use the tools
+
+`crates/stockwise-mcp/evals/cases.json` holds questions with prepared tool results and live
+resources. A check asks them to a local [Ollama](https://ollama.com) model and grades which tools it
+calls, the numbers it reports, and that it gives no trading advice. No tool runs, and no market data
+is fetched.
+
+```bash
+ollama list                                    # the models you have
+cargo run -p stockwise-mcp --example mcp_eval -- --model <name>
+```
+
+Run it when a pull request changes what a model reads: the name, description or arguments of a tool
+in `crates/stockwise-mcp/src/server.rs`, or the server's instructions. Run it on `main` and on your
+branch with the same model, and put both scores in the pull request with the model's name and the
+date. Explain a lower score. Small models miss many questions, so compare the two scores and
+do not aim for full marks. The command ends with an error unless every question passes.
+
+A new tool needs a question: a test fails without one. A question must never reward trading
+advice. CI checks the questions and the grading, but asks no model.
+
 ## Changelog entries
 
 Changing a command, an output, a file format or an MCP tool? Check the proposed
