@@ -56,6 +56,11 @@ fn number(text: &str) -> Option<Decimal> {
     value.round_sf(15).map(|v| v.normalize())
 }
 
+/// The name of a share, without line breaks and other control characters: it is printed and saved.
+fn share_name(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
 pub(super) fn is_isin(text: &str) -> bool {
     text.len() == 12
         && text.bytes().take(2).all(|b| b.is_ascii_uppercase())
@@ -120,7 +125,7 @@ pub(super) fn holdings(tables: &[Vec<Row>]) -> Result<HoldingsFile, String> {
             (Some(quantity), Some(cost)) if quantity > Decimal::ZERO && cost >= Decimal::ZERO => {
                 held.push(Held {
                     isin: id.to_string(),
-                    name: row.cell(name).to_string(),
+                    name: share_name(row.cell(name)),
                     quantity,
                     average_price: (!cost.is_zero()).then_some(cost),
                 });
@@ -262,7 +267,7 @@ fn trade(cells: [&str; 10]) -> Result<Trade, &'static str> {
             symbol.to_ascii_uppercase(),
             if exchange == "NSE" { "NS" } else { "BO" }
         ),
-        name: name.to_string(),
+        name: share_name(name),
         exchange,
         quantity,
         price: price.round_dp(4).normalize(),
@@ -454,5 +459,16 @@ MADE UP LIMITED,M&M-UP,INE000A00005,BUY,5,50,NSE,1100000000000003,17-03-2026 02:
         assert!(err.contains("row 10: ") && err.contains("twice"), "{err}");
         assert!(orders(FILE).unwrap_err().contains("Stocks Order History"));
         assert!(read(ORDERS).unwrap_err().contains("Average buy price"));
+    }
+
+    #[test]
+    fn control_characters_in_a_share_name_are_dropped() {
+        let name = "\"ASIAN\u{1b}[31m\nPAINTS\t LIMITED\"";
+        let held = read(&FILE.replace("ASIAN PAINTS LIMITED", name))
+            .unwrap()
+            .held;
+        assert_eq!(held[0].name, "ASIAN[31mPAINTS LIMITED");
+        let file = orders(&ORDERS.replacen("ASIAN PAINTS LIMITED", name, 1)).unwrap();
+        assert_eq!(file.trades[0].name, "ASIAN[31mPAINTS LIMITED");
     }
 }

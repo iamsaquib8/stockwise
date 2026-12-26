@@ -258,7 +258,9 @@ It shows a summary and asks before it saves. `--broker` and `--yes` work as for 
 - **No charges.** Groww's file has none, so StockWise says that they are not known. It does not count them
   as zero and does not estimate them here. The price is the order's value divided by its quantity.
 - **Several files.** Import one for each period, also overlapping ones. An order that is saved already is
-  not added again. If its numbers changed, those of the newer import count.
+  not added again. If a file was made while an order was still being filled, the larger quantity counts,
+  whichever file you import first, and the summary says so. A file that has a saved order as another share
+  or with the other side is refused.
 - **Compared with your holdings.** After `holdings import`, the summary names every share whose number does
   not follow from the trades. Splits and bonus issues after a trade are counted, with the ratios Yahoo
   names; for that, the symbols of your trades are asked for. Shares from an IPO, a gift, a demerger or

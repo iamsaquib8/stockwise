@@ -55,10 +55,14 @@ mod side {
         reason = "serde asks for a reference"
     )]
     pub fn serialize<S: Serializer>(side: &Side, to: S) -> Result<S::Ok, S::Error> {
-        to.serialize_str(match side {
+        to.serialize_str(name(*side))
+    }
+
+    pub const fn name(side: Side) -> &'static str {
+        match side {
             Side::Buy => "buy",
             Side::Sell => "sell",
-        })
+        }
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Side, D::Error> {
@@ -124,24 +128,48 @@ pub(super) fn save(folder: &Path, broker: Broker, trades: &[Trade]) -> Result<()
 pub(super) struct Merged {
     pub all: Vec<Trade>,
     pub added: usize,
-    /// Saved before with another quantity or value, as when the file was made while the order was
-    /// still being filled. The new file counts.
+    /// Saved before with a smaller quantity or another value, as when that file was made while the order
+    /// was still being filled. The new file counts.
     pub corrected: usize,
+    /// Saved before with a larger quantity, as when a file made while the order was still being filled
+    /// is imported after a newer one. The saved numbers count.
+    pub kept: usize,
 }
 
-/// Join `new` with the `saved` trades. `known` has the symbol of each ISIN the holdings import matched.
-pub(super) fn merge(saved: &[Trade], new: Vec<Trade>, known: &BTreeMap<String, String>) -> Merged {
+/// Join `new` with the `saved` trades, or say which order the two contradict each other on. `known` has
+/// the symbol of each ISIN the holdings import matched.
+pub(super) fn merge(
+    saved: &[Trade],
+    new: Vec<Trade>,
+    known: &BTreeMap<String, String>,
+) -> Result<Merged, String> {
     let mut all: BTreeMap<String, Trade> =
         saved.iter().map(|t| (t.id.clone(), t.clone())).collect();
-    let (mut added, mut corrected) = (0, 0);
+    let (mut added, mut corrected, mut kept) = (0, 0, 0);
     for trade in new {
-        match all.insert(trade.id.clone(), trade.clone()) {
-            None => added += 1,
-            Some(old) => {
-                let numbers = |t: &Trade| (t.side, t.quantity, t.value);
-                corrected += usize::from(numbers(&old) != numbers(&trade));
-            }
+        let Some(old) = all.get(&trade.id) else {
+            added += 1;
+            all.insert(trade.id.clone(), trade);
+            continue;
+        };
+        // A new ISIN alone is still the same share, after a split of its face value.
+        let other_share = old.isin != trade.isin && old.stem() != trade.stem();
+        if other_share || old.side != trade.side {
+            let what = |t: &Trade| format!("a {} of {} ({})", side::name(t.side), t.symbol, t.isin);
+            return Err(format!(
+                "an order of {} is saved as {}, but the file has it as {}; nothing was loaded",
+                trade.date,
+                what(old),
+                what(&trade)
+            ));
         }
+        // What is filled of an order only grows, so the smaller quantity is the older state.
+        if trade.quantity < old.quantity {
+            kept += 1;
+            continue;
+        }
+        corrected += usize::from((old.quantity, old.value) != (trade.quantity, trade.value));
+        all.insert(trade.id.clone(), trade);
     }
     let mut all: Vec<Trade> = all.into_values().collect();
     // One share can be traded on both exchanges. It is one holding, under its NSE symbol.
@@ -158,11 +186,12 @@ pub(super) fn merge(saved: &[Trade], new: Vec<Trade>, known: &BTreeMap<String, S
         };
     }
     all.sort_by(|a, b| (a.date, a.time, &a.id).cmp(&(b.date, b.time, &b.id)));
-    Merged {
+    Ok(Merged {
         all,
         added,
         corrected,
-    }
+        kept,
+    })
 }
 
 /// The day in India at a moment.
@@ -312,13 +341,16 @@ async fn look(
     let read = match broker {
         Broker::Groww => groww::trades(&tables),
     };
-    let file = match read {
+    let read = match read {
         Ok(read) => read,
         Err(why) => bail_invalid!("cannot use `{}`: {why}", file.display()),
     };
     let saved = saved(folder, broker)?;
     let known = read_json(&folder.join(SYMBOLS))?.unwrap_or_default();
-    let merged = merge(&saved, file.trades.clone(), &known);
+    let merged = match merge(&saved, read.trades.clone(), &known) {
+        Ok(merged) => merged,
+        Err(why) => bail_invalid!("cannot use `{}`: {why}", file.display()),
+    };
     let holdings = load(folder, broker)?;
     let differences = match &holdings {
         Some(holdings) => {
@@ -329,7 +361,7 @@ async fn look(
     };
     Ok(Found {
         changed: merged.all != saved,
-        file,
+        file: read,
         merged,
         differences,
         as_of: holdings.and_then(|h| h.as_of),
@@ -361,8 +393,14 @@ fn preview(found: &Found, broker: Broker) -> String {
     );
     if merged.corrected > 0 {
         out += &format!(
-            "\n{} saved before with other numbers; those of this file count",
+            "\n{} saved before with a smaller quantity or another value; the numbers of this file count",
             merged.corrected
+        );
+    }
+    if merged.kept > 0 {
+        out += &format!(
+            "\n{} saved before with a larger quantity; the saved numbers count",
+            merged.kept
         );
     }
     for (status, count) in &found.file.not_done {
@@ -409,7 +447,7 @@ fn csv(trades: &[Trade]) -> String {
         let cells = [
             t.date.to_string(),
             t.time.map_or_else(String::new, |time| time.to_string()),
-            if t.side == Side::Buy { "buy" } else { "sell" }.to_string(),
+            side::name(t.side).to_string(),
             t.symbol.clone(),
             t.isin.clone(),
             t.name.clone(),
@@ -452,6 +490,7 @@ pub(super) async fn run(
                 "trades": found.file.trades,
                 "added": found.merged.added,
                 "corrected": found.merged.corrected,
+                "kept": found.merged.kept,
                 "not_executed": found.file.not_done,
                 "holdings_as_of": found.as_of,
                 "differences": found.differences,
