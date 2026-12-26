@@ -225,7 +225,7 @@ fn name_of(id: &InstrumentId) -> &str {
 }
 
 /// ` (did you mean ...?)` for a symbol the venue does not have, else empty.
-fn not_found_hint(id: &InstrumentId, err: &VenueError) -> String {
+pub fn not_found_hint(id: &InstrumentId, err: &VenueError) -> String {
     let matches = table_matches(id);
     if matches.is_empty() || !matches!(err, VenueError::NotFound(_)) {
         return String::new();
