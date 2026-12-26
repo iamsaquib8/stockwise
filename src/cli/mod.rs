@@ -822,8 +822,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             if *paper {
                 return portfolio::run_watch(&cfg, true, format).await;
             }
-            portfolio::run_watch(&holdings::with_imported(&cfg)?, false, format).await?;
-            for note in holdings::notes()? {
+            let (cfg, notes) = holdings::imported(&cfg)?;
+            portfolio::run_watch(&cfg, false, format).await?;
+            for note in notes {
                 eprintln!("note: {note}");
             }
             Ok(())

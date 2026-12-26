@@ -454,6 +454,8 @@ pub struct DeskState {
     pub(crate) changed_units: BTreeMap<InstrumentId, String>,
     /// Why there are no bars to draw.
     pub bars_note: String,
+    /// The days of `bars` that were left out or got a wider range, below the chart.
+    pub bars_odd: String,
     /// Why there is no order book to draw.
     pub book_note: String,
     /// Historical OHLCV bars loaded for the selected instrument.
@@ -504,6 +506,7 @@ impl DeskState {
             unlisted: Vec::new(),
             changed_units: BTreeMap::new(),
             bars_note: String::new(),
+            bars_odd: String::new(),
             book_note: String::new(),
             bars: Vec::new(),
             book: None,

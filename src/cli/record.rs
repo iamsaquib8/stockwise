@@ -11,7 +11,8 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 use stockwise_types::{InstrumentId, MarketEvent, Price, Tick};
-use stockwise_vault::{SegmentMeta, Vault};
+use stockwise_vault::{SegmentKind, SegmentMeta, Vault, VaultError};
+use stockwise_venues::history::set_aside_text;
 use stockwise_venues::{KeylessRouter, LiveConfig, LiveFeed, MarketFeed, SymbolState, VenueError};
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::watch;
@@ -47,6 +48,32 @@ async fn prev_closes(
     }
 }
 
+/// Save `ticks`. A damaged file of the month would refuse them, so it is moved out of the way first.
+fn write_ticks(
+    vault: &Vault,
+    id: &InstrumentId,
+    ticks: &[Tick],
+) -> Result<Vec<SegmentMeta>, VaultError> {
+    let failed = match vault.write_ticks(id, ticks) {
+        Ok(written) => return Ok(written),
+        Err(err) => err,
+    };
+    let kind = SegmentKind::Ticks;
+    let (first, last) = ticks.iter().fold((i64::MAX, i64::MIN), |(first, last), t| {
+        (first.min(t.ts_ns), last.max(t.ts_ns))
+    });
+    let aside = vault.set_aside_damaged(id, kind, (first, last))?;
+    if aside.is_empty() {
+        return Err(failed);
+    }
+    for aside in &aside {
+        eprintln!("warning: {}", set_aside_text(id, kind, aside));
+    }
+    // Nothing brings these back, so the month starts anew.
+    vault.forget_gone(id, kind, (first, last))?;
+    vault.write_ticks(id, ticks)
+}
+
 /// What reached the vault.
 #[derive(Default)]
 struct Recorded {
@@ -75,7 +102,7 @@ impl Recorded {
     fn flush(&mut self, vault: &Vault) {
         self.failure = None;
         self.pending
-            .retain(|id, ticks| match vault.write_ticks(id, ticks) {
+            .retain(|id, ticks| match write_ticks(vault, id, ticks) {
                 Ok(written) => {
                     for meta in written {
                         let key = (id.clone(), meta.period.clone());
@@ -450,6 +477,29 @@ mod tests {
         assert_eq!(recorded.ticks[&id], 2);
         assert_eq!(recorded.segments.len(), 1);
         assert_eq!(stored(&root, &id), 3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_damaged_file_is_kept_aside_and_recording_goes_on() {
+        let root = std::env::temp_dir().join(format!("sw-record-damaged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let id: InstrumentId = "COINBASE:BTC-USD".parse().unwrap();
+        let vault = Vault::open(&root).unwrap();
+        let mut recorded = Recorded::default();
+        recorded.push(event(&id, 1));
+        recorded.flush(&vault);
+        let path = vault.list_segments(None).unwrap()[0].rel_path.clone();
+        std::fs::write(root.join(path), b"half a file").unwrap();
+
+        recorded.push(event(&id, 2));
+        recorded.flush(&vault);
+        assert_eq!(recorded.failure, None);
+        assert_eq!(stored(&root, &id), 1);
+        let kept = std::fs::read_dir(root.join("set-aside")).unwrap();
+        let kept: Vec<_> = kept.map(|e| std::fs::read(e.unwrap().path())).collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].as_ref().unwrap(), b"half a file");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -170,15 +170,22 @@ fn load(folder: &Path, broker: Broker) -> Result<Option<Snapshot>> {
 
 /// The settings with every imported share added to the typed `[[lots]]`.
 pub(super) fn with_imported(cfg: &WorkspaceConfig) -> Result<WorkspaceConfig> {
-    add_imported(&folder()?, cfg)
+    Ok(imported(cfg)?.0)
 }
 
-fn add_imported(folder: &Path, cfg: &WorkspaceConfig) -> Result<WorkspaceConfig> {
-    let mut cfg = cfg.clone();
+/// [`with_imported`], and one line for each import: how old it is and what no total counts. Both are
+/// from one read of the files, so that the notes belong to the shares.
+pub(super) fn imported(cfg: &WorkspaceConfig) -> Result<(WorkspaceConfig, Vec<String>)> {
+    imported_from(&folder()?, cfg)
+}
+
+fn imported_from(folder: &Path, cfg: &WorkspaceConfig) -> Result<(WorkspaceConfig, Vec<String>)> {
+    let (mut cfg, mut notes) = (cfg.clone(), Vec::new());
     for &broker in Broker::value_variants() {
         let Some(snapshot) = load(folder, broker)? else {
             continue;
         };
+        notes.push(note(&snapshot));
         for held in snapshot.holdings {
             let lot = lot(&held).with_context(|| {
                 format!("`{}` is damaged", snapshot_path(folder, broker).display())
@@ -186,7 +193,16 @@ fn add_imported(folder: &Path, cfg: &WorkspaceConfig) -> Result<WorkspaceConfig>
             cfg.lots.push(lot);
         }
     }
-    Ok(cfg)
+    Ok((cfg, notes))
+}
+
+fn note(s: &Snapshot) -> String {
+    let mut note = format!("your {} holdings are {}", s.broker.name(), day(s.as_of));
+    if !s.left_out.is_empty() {
+        let names: Vec<&str> = s.left_out.iter().map(|l| l.name.as_str()).collect();
+        note += &format!("; left out: {}", names.join(", "));
+    }
+    note
 }
 
 fn lot(held: &Holding) -> Result<ConfigLot> {
@@ -196,26 +212,6 @@ fn lot(held: &Holding) -> Result<ConfigLot> {
         unit_cost: Price::try_new(held.average_price)?,
         fee: Decimal::ZERO,
     })
-}
-
-/// One line for each import: how old it is and what no total counts.
-pub(super) fn notes() -> Result<Vec<String>> {
-    notes_in(&folder()?)
-}
-
-fn notes_in(folder: &Path) -> Result<Vec<String>> {
-    let mut notes = Vec::new();
-    for &broker in Broker::value_variants() {
-        if let Some(s) = load(folder, broker)? {
-            let mut note = format!("your {} holdings are {}", broker.name(), day(s.as_of));
-            if !s.left_out.is_empty() {
-                let names: Vec<&str> = s.left_out.iter().map(|l| l.name.as_str()).collect();
-                note += &format!("; left out: {}", names.join(", "));
-            }
-            notes.push(note);
-        }
-    }
-    Ok(notes)
 }
 
 fn day(as_of: Option<NaiveDate>) -> String {
@@ -257,12 +253,16 @@ async fn look(
         Err(why) => bail_invalid!("cannot use `{}`: {why}", file.display()),
     };
     let old = load(folder, broker)?;
-    if let Some((new, old)) = read.as_of.zip(old.as_ref().and_then(|s| s.as_of))
-        && new < old
+    if let Some(saved) = old.as_ref().and_then(|s| s.as_of)
+        && read.as_of.is_none_or(|new| new < saved)
     {
+        let this = match read.as_of {
+            Some(new) => format!("is from {new}"),
+            None => "has no date that StockWise can read".into(),
+        };
         bail_invalid!(
-            "this file is from {new}, but the saved holdings are from {old}; download a new file. \
-             To use the old one all the same, delete `{}` first",
+            "this file {this}, but the saved holdings are from {saved}; download a new file. \
+             To use this one all the same, delete `{}` first",
             snapshot_path(folder, broker).display()
         );
     }
@@ -420,6 +420,19 @@ fn outcome(changed: bool, saved: bool, path: &Path) -> String {
     }
 }
 
+/// Save what the user agreed to, unless another import saved something since the preview.
+fn save(folder: &Path, found: &Found) -> Result<()> {
+    let broker = found.new.broker;
+    if load(folder, broker)? != found.old {
+        bail_invalid!(
+            "your saved {} holdings changed while this import was waiting, so nothing was saved; \
+             run the command again",
+            broker.name()
+        );
+    }
+    write_json(&snapshot_path(folder, broker), &found.new)
+}
+
 /// Execute `stockwise holdings`.
 pub(super) async fn run(
     action: &HoldingsCommand,
@@ -445,7 +458,7 @@ pub(super) async fn run(
     }
     let saved = !found.changed() || agreed(format, yes, "Save these holdings?")?;
     if found.changed() && saved {
-        write_json(&path, &found.new)?;
+        save(&folder, &found)?;
     }
     match format {
         OutputFormat::Human => println!("{}", outcome(found.changed(), saved, &path)),

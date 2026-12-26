@@ -323,6 +323,8 @@ pub(super) fn compare(
 #[derive(Debug)]
 struct Found {
     file: TradesFile,
+    /// The saved trades that were joined with.
+    old: Vec<Trade>,
     merged: Merged,
     changed: bool,
     /// `None` without imported holdings.
@@ -362,6 +364,7 @@ async fn look(
     Ok(Found {
         changed: merged.all != saved,
         file: read,
+        old: saved,
         merged,
         differences,
         as_of: holdings.and_then(|h| h.as_of),
@@ -464,6 +467,18 @@ fn csv(trades: &[Trade]) -> String {
     out
 }
 
+/// Save what the user agreed to, unless another import saved something since the preview.
+fn save_agreed(folder: &Path, broker: Broker, found: &Found) -> Result<()> {
+    if saved(folder, broker)? != found.old {
+        bail_invalid!(
+            "your saved {} trades changed while this import was waiting, so nothing was saved; \
+             run the command again",
+            broker.name()
+        );
+    }
+    save(folder, broker, &found.merged.all)
+}
+
 /// Execute `stockwise holdings trades`.
 pub(super) async fn run(
     file: &Path,
@@ -480,7 +495,7 @@ pub(super) async fn run(
     let path = path(&folder, broker);
     let saved = !found.changed || agreed(format, yes, "Save these trades?")?;
     if found.changed && saved {
-        save(&folder, broker, &found.merged.all)?;
+        save_agreed(&folder, broker, &found)?;
     }
     match format {
         OutputFormat::Human => println!("{}", outcome(found.changed, saved, &path)),

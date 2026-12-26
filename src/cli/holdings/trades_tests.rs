@@ -343,3 +343,29 @@ async fn an_older_file_imported_last_says_which_numbers_count() {
         .unwrap_err();
     assert!(err.to_string().contains("saved as a buy"), "{err}");
 }
+
+#[tokio::test]
+async fn trades_saved_while_an_import_waited_are_not_lost() {
+    let folder = Folder::new("trades-meanwhile");
+    let now = on("2026-12-26").and_time(NaiveTime::MIN).and_utc();
+    let now = now.timestamp_nanos_opt().unwrap();
+    let feed = charts().await;
+    let order = |number: u32| {
+        folder.file(&format!(
+            "Stock name,Symbol,ISIN,Type,Quantity,Value,Exchange,Exchange Order Id,Execution date and time,Order status\n\
+             X LIMITED,X,INE000A00013,BUY,1,10,NSE,{number},05-01-2026 10:00 AM,Executed\n"
+        ))
+    };
+    let waiting = look(&feed, &folder.0, Broker::Groww, &order(1), now)
+        .await
+        .unwrap();
+    let other = look(&feed, &folder.0, Broker::Groww, &order(2), now)
+        .await
+        .unwrap();
+    save_agreed(&folder.0, Broker::Groww, &other).unwrap();
+    let err = save_agreed(&folder.0, Broker::Groww, &waiting)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("nothing was saved"), "{err}");
+    assert_eq!(saved(&folder.0, Broker::Groww).unwrap(), other.merged.all);
+}

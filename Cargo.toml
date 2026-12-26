@@ -5,7 +5,7 @@ exclude = ["examples/wasm-strategy-rsi"]
 [workspace.package]
 version = "0.9.0"
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.89"
 authors = ["iamsaquib8 <saquibulhassan6@gmail.com>"]
 documentation = "https://iamsaquib8.github.io/stockwise/"
 homepage = "https://github.com/iamsaquib8/stockwise"
