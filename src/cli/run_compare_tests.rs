@@ -460,3 +460,27 @@ async fn a_symbol_that_is_gone_is_no_wrong_name() {
     drop(vault);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_run_with_other_charges_than_the_settings_have_now_says_so() {
+    use stockwise_engine::PriceList::{Usual, Zerodha};
+    let chosen = |charges| {
+        let settings = settings("sma-cross", MONDAY, None).paying(charges);
+        choose(
+            vec![past(settings, Vec::new())],
+            &args("sma-cross"),
+            &Account::default(),
+        )
+        .unwrap()
+    };
+    for (then, now, told) in [
+        (Usual, Usual, false),
+        (Zerodha, Zerodha, false),
+        (Zerodha, Usual, true),
+        (Usual, Zerodha, true),
+    ] {
+        let note = charges_note(&chosen(then), now);
+        assert_eq!(note.is_some(), told, "{then:?} {now:?}");
+        assert!(note.is_none_or(|n| n.contains("`charges`")));
+    }
+}

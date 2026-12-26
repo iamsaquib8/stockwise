@@ -5,7 +5,9 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use stockwise_engine::{BookedSplit, CostModel, PaperBackplane, QuoteDate, SplitOutcome};
+use stockwise_engine::{
+    BookedSplit, CostModel, PaperBackplane, PriceList, QuoteDate, SplitOutcome,
+};
 use stockwise_types::{
     Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price, Qty,
     RiskLimits, SessionState, Side, Split, SplitRatio, Tick, TimeInForce,
@@ -417,6 +419,37 @@ fn waiting_orders_are_corrected_or_cancelled_and_named() {
         assert_eq!(quote(&mut paper, symbol, dec!(300), MONDAY + 5), 1);
         assert!(paper.positions().unwrap().is_empty());
     }
+}
+
+#[test]
+fn a_corrected_order_keeps_the_charges_it_was_placed_with() {
+    let account = Account::new("charges");
+    let mut paper = account.open();
+    let (symbol, inr) = ("RELIANCE.NS", Currency::INR);
+    fund(&mut paper, symbol);
+    let order = OrderIntent::Submit {
+        client_order_id: "w".into(),
+        instrument: inst(symbol),
+        side: Side::Buy,
+        qty: Qty::new(dec!(10)),
+        order_type: OrderType::Limit {
+            price: px(dec!(90)),
+        },
+        tif: TimeInForce::Gtc,
+    };
+    let (costs, none) = (
+        PriceList::Zerodha.for_instrument(&inst(symbol)),
+        BTreeMap::new(),
+    );
+    paper
+        .submit_for_next_price(&order, px(dec!(100)), inr, &costs, &risk(), &none, FRIDAY)
+        .unwrap();
+    booked(paper.book_split(&split(symbol, 5, 1), MONDAY + 1).unwrap());
+    assert_eq!(quote(&mut paper, symbol, dec!(18), MONDAY + 2), 1);
+    let fills = paper.recent_fills(9).unwrap();
+    assert_eq!(fills[0].fill_qty.as_decimal(), dec!(50));
+    // Of 900 at Zerodha: no brokerage, STT 0.9, exchange 0.02763, SEBI 0.0009, GST, stamp 0.135.
+    assert_eq!(fills[0].fee, Money::new(dec!(1.07), inr));
 }
 
 /// A price from before the split may be one of an old share.

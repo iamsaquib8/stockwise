@@ -54,6 +54,7 @@ fn settings(
         resolution: "1d".into(),
         risk: limits(),
         last_fill: None,
+        charges: session.charges,
     };
     let spec = spec.with_references(Vec::new());
     (kept, move || spec.clone().build().unwrap())
@@ -432,4 +433,41 @@ async fn rules_that_look_at_another_symbol_are_tested_with_its_prices() {
     assert!(market["in_both"].as_u64().unwrap() > 3, "{out:#}");
     assert!(list(market, "only_run").is_empty(), "{out:#}");
     assert!(list(market, "only_backtest").is_empty(), "{out:#}");
+}
+
+/// `run` was started with Zerodha's charges and later without, and the backtest pays the same.
+#[tokio::test(start_paused = true)]
+async fn each_start_is_tested_with_the_charges_it_paid() {
+    let opens = us_days(30).into_iter();
+    let opens = opens.map(|b| b.open_ts_ns.div_euclid(DAY_NS) * DAY_NS + 225 * MINUTE_NS);
+    let mut bars = walk(RELIANCE, 21, opens, 25 * HOUR_NS / 4);
+    for bar in &mut bars {
+        // So much that the size of an order does not move the price.
+        bar.volume = dec!(100000000);
+    }
+    let db = Db::new("compare-charges");
+    let inr = Money::new(dec!(100000), Currency::INR);
+    db.open().ensure_currency_cash(inr).unwrap();
+    let mut session = Session1::daily(&bars);
+    session.charges = PriceList::Zerodha;
+    let first = start(&db, &session, SMA, after(&bars, 4), after(&bars, 15)).await;
+    let before = db.fills().len();
+    session.charges = PriceList::Usual;
+    let second = start(&db, &session, SMA, after(&bars, 15), after(&bars, 29)).await;
+    assert!(before > 0 && db.fills().len() > before + 1);
+
+    let out = compared(&db, vec![first, second.clone()], &bars);
+    let market = &out["markets"][0];
+    assert_eq!(market["in_both"], db.fills().len(), "{out:#}");
+    assert_eq!(
+        market["run"]["charges"], market["backtest"]["charges"],
+        "{out:#}"
+    );
+    let all: Decimal = db.fills().iter().map(|f| f.fee.amount).sum();
+    let paid: Decimal = market["run"]["charges"].as_str().unwrap().parse().unwrap();
+    assert_eq!(paid, all);
+    assert!(out["notes"].to_string().contains("`charges`"), "{out:#}");
+    // One list alone needs no note.
+    let out = compared(&db, vec![second], &bars);
+    assert!(!out["notes"].to_string().contains("`charges`"), "{out:#}");
 }
