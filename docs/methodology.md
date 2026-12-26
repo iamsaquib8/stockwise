@@ -12,8 +12,9 @@ The same input gives the same orders.
 
 `stockwise signal check` makes each answer in three steps:
 
-1. It updates the daily prices of the share and takes finished days only. When the official close is not out yet,
-   it uses Yahoo's last price of that day and says so.
+1. It updates the daily prices of the share and takes finished days only: those whose session ended at least 20
+   minutes ago, and for coins every day that is over. When the official close is not out yet, it uses Yahoo's last
+   price of that day and says so.
 2. It runs your rule on that one share with the engine of `backtest`: orders fill at the next open, with charges,
    dividends and the volume limit.
 3. It reads the end of that test. A waiting order to buy is ENTER, and a waiting order to sell is EXIT. Otherwise a
@@ -30,6 +31,12 @@ The record beside the answer comes from the same test.
   cash is kept back, as for every size in percent.
 - **Not used.** Nothing in `[risk]` applies, the kill switch included, and neither does the size in the strategy file.
   A signal places no order. `backtest`, `run` and `order` keep all their limits.
+- **Volume limit.** Orders fill as in a [backtest](backtesting.md#large-orders): at most 10% of what is traded on a day.
+  An order that wanted more is cut. The rest of a buy is dropped, and the rest of a sale goes on. Holding is bought whole,
+  without this limit. So when a falling share trades little, a rule that could hardly buy it looks better than it was.
+  The answer says so. A list does not count a share when more than 10% of the value your rule wanted to buy did not fill:
+  the missing part of the cut buys at the open that cut them, divided by that and all buys that filled.
+- **Too expensive to test.** A share that fell so far that the account would be over 1,000,000,000,000 has no answer.
 - **Compared with** holding the same share over the same days after costs. US shares are also compared with the
   S&P 500, and Indian shares with the Nifty 50. The Nifty 50 is without dividends, so it did better than it looks.
 - **Too few to judge** means fewer than 20 closed trades. 20 or more are no proof either: that is what the timing

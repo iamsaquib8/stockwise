@@ -14,6 +14,7 @@ src/                  the CLI
   cli/orders.rs       order commands
   cli/quotes.rs       quotes
   cli/record.rs       vault record
+  cli/signals/        signal check: loading prices, testing the rule, card and table
   cli/portfolio.rs    watch and statusbar --portfolio
   cli/report*.rs      backtest report, text and HTML
   cli/alerts*         alerts and their targets
