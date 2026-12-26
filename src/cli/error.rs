@@ -51,6 +51,7 @@ fn engine_code(err: &EngineError) -> &'static str {
         | EngineError::InsufficientCash { .. }
         | EngineError::ShortNotAllowed(_)
         | EngineError::CurrencyChanged(_)
+        | EngineError::SplitUnknown
         | EngineError::LiveNotConfirmed => "rejected",
         EngineError::Types(_)
         | EngineError::InvalidParameter { .. }

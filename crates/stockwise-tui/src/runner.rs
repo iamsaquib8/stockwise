@@ -1856,7 +1856,8 @@ mod tests {
             kill_switch_armed: false,
         };
         const DAY_NS: i64 = 86_400_000_000_000;
-        for answers in [true, false] {
+        // The last one: new shares trade before the open, when nobody can name a split yet.
+        for (answers, early) in [(true, false), (false, false), (false, true)] {
             let (mut state, mut paper) = old_holding();
             let (usd, free) = (stockwise_types::Currency::USD, CostModel::none());
             let px = |price| Price::try_new(price).unwrap();
@@ -1868,7 +1869,9 @@ mod tests {
                     "waits",
                     "NVDA",
                     dec!(1),
-                    OrderType::Limit { price: px(dec!(5)) },
+                    OrderType::Limit {
+                        price: px(dec!(69)),
+                    },
                     dec!(70),
                 ),
             ] {
@@ -1903,7 +1906,11 @@ mod tests {
             });
             orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
             // The first price of a new share.
-            state.apply_quote(&trade("AAPL", dec!(10), open_ns + 1));
+            let mut first = trade("AAPL", dec!(10), open_ns + 1);
+            if early {
+                first.session = stockwise_types::SessionState::PreMarket;
+            }
+            state.apply_quote(&first);
             for _ in 0..40 {
                 orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1926,7 +1933,7 @@ mod tests {
                 assert!(said.contains("AAPL") && !said.contains("loss of"), "{said}");
             }
             // The price reaches the buy of the other share.
-            let price = trade("NVDA", dec!(4.9), state.now_ns);
+            let price = trade("NVDA", dec!(68.9), state.now_ns);
             state.apply_quote(&price);
             orders.kept.push(price);
             orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);

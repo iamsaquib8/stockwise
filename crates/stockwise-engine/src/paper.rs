@@ -1837,14 +1837,18 @@ impl PaperBackplane {
         let own = submitted.map(OrderIntent::instrument);
         usable.retain(|instrument, price| {
             let seen = today.seen.get(instrument).map(|seen| seen.price);
-            own == Some(instrument)
+            let counts = own == Some(instrument)
                 || !self.split_unknown.is_of_other_shares(
                     instrument,
                     (seen, *price),
                     self.quote_times.get(instrument).copied(),
                     splits.get(instrument),
                     now_ns,
-                )
+                );
+            if !counts {
+                changed.insert(instrument.clone(), EngineError::SplitUnknown);
+            }
+            counts
         });
         operation.last_prices = usable;
         // Nor do orders meet such a price. See `Self::currency_conflict`, which callers show to the user.

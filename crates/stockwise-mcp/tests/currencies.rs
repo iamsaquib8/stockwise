@@ -275,9 +275,11 @@ async fn a_buy_waits_until_it_is_known_whether_another_holding_was_split() {
     let bought = place("buy", "VWRL.L", "1").await.unwrap();
     assert!(bought["event"]["Filled"].is_object(), "{bought}");
     *split.lock().unwrap() = true;
-    let refused = place("buy", "VWRL.L", "1").await.unwrap();
-    let why = refused["event"]["Rejected"]["reason"].as_str().unwrap();
-    assert!(why.contains("VOD.L"), "{refused}");
+    let refused = place("buy", "VWRL.L", "1").await.unwrap_err();
+    assert!(
+        refused.contains("VOD.L") && refused.contains("whether it was split"),
+        "{refused}"
+    );
     let preview = call(&server, "preview_order", order("buy", "VWRL.L", "1")).await;
     assert_eq!(preview.unwrap()["allowed"], false);
     let sold = place("sell", "VWRL.L", "5").await.unwrap();

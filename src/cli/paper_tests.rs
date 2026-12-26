@@ -1031,7 +1031,7 @@ async fn an_order_is_sent_only_when_splits_are_known_and_nothing_was_corrected()
         let event = submit(&feed, &mut paper, &cfg, &intent, &free, found, &mut notes).await;
         let said = format!("{event:?}");
         assert_eq!(said.contains("Filled"), sent, "{price} {side}: {said}");
-        assert!(sent || said.contains("AAPL"), "{said}");
+        assert!(sent || said.contains("whether it was split"), "{said}");
     }
     let mut paper = bought();
     let gone = Feed {

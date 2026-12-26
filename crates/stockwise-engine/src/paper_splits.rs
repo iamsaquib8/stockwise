@@ -490,12 +490,21 @@ impl PaperBackplane {
         instrument: &InstrumentId,
         now_ns: i64,
     ) -> Result<(), EngineError> {
+        self.save_split_look(instrument, now_ns)?;
+        self.split_unknown.shares.remove(instrument);
+        Ok(())
+    }
+
+    fn save_split_look(
+        &self,
+        instrument: &InstrumentId,
+        checked_ns: i64,
+    ) -> Result<(), EngineError> {
         self.connection().execute(
             "INSERT INTO split_checks (instrument, checked_ns) VALUES (?1, ?2)
              ON CONFLICT(instrument) DO UPDATE SET checked_ns = excluded.checked_ns",
-            params![instrument.canonical().to_string(), now_ns],
+            params![instrument.canonical().to_string(), checked_ns],
         )?;
-        self.split_unknown.shares.remove(instrument);
         Ok(())
     }
 
@@ -506,7 +515,7 @@ impl PaperBackplane {
         instrument: &InstrumentId,
         now_ns: i64,
     ) -> Result<(), EngineError> {
-        self.note_split_check(instrument, -now_ns)
+        self.save_split_look(instrument, -now_ns)
     }
 
     /// Show the waiting orders of `instrument` no price from before `from_ns`, because the venue has
