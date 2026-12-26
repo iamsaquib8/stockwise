@@ -181,7 +181,7 @@ impl PriceList {
         for (id, other, ccy) in &known {
             if other.name == model.name && other != model {
                 return Err(format!(
-                    "`{first}` and `{id}` pay other charges (`{}`), so they cannot be in one replay; run separate backtests per exchange",
+                    "`{first}` and `{id}` have different charges (`{}`), so they cannot be in one replay; run separate backtests per exchange",
                     model.name,
                 ));
             }

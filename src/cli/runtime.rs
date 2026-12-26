@@ -777,7 +777,7 @@ mod tests {
     use stockwise_types::Price;
 
     #[test]
-    fn nse_and_bse_shares_are_tested_apart_when_they_pay_other_charges() {
+    fn nse_and_bse_shares_are_tested_apart_when_their_charges_differ() {
         let ids = parse_ids(&["INFY.NS".into(), "SBIN.BO".into()]).unwrap();
         let usual = WorkspaceConfig::default();
         assert!(one_market(&ids, &usual).unwrap().is_some());
@@ -787,7 +787,7 @@ mod tests {
         }
         let why = one_market(&ids, &zerodha).unwrap_err().to_string();
         assert!(
-            why.contains("INFY.NS") && why.contains("SBIN.BO") && why.contains("other charges"),
+            why.contains("INFY.NS") && why.contains("SBIN.BO") && why.contains("different charges"),
             "{why}"
         );
     }
