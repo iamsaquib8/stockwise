@@ -28,6 +28,7 @@ mod returns;
 pub mod risk;
 mod run;
 mod run_compare;
+mod run_days;
 mod run_log;
 pub mod runtime;
 mod signals;
@@ -431,6 +432,10 @@ pub enum Command {
         /// Confirm that you mean `--live`.
         #[arg(long)]
         yes_live: bool,
+        /// Decide on the finished day, place the orders for the next open and end. Start it once between
+        /// each close and the next open, for example with launchd, cron or systemd.
+        #[arg(long, conflicts_with = "live")]
+        once: bool,
         /// Has no effect yet: `run` never opens the desk.
         #[arg(long)]
         headless: bool,
@@ -983,6 +988,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             size,
             live,
             yes_live,
+            once,
             ..
         }) => {
             cfg.risk
@@ -1001,19 +1007,27 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             if *live {
                 return run::live(&cfg, strategy, *yes_live);
             }
-            // It places paper orders, so it suggests and never offers a choice.
-            let typed = symbols.as_deref().or(cli.watch.as_deref());
-            let (list, _) = typed_symbols(&cfg, typed.unwrap_or_default(), None).await?;
-            run::paper(
-                &cfg,
-                cli.config.as_deref(),
-                strategy,
-                &list,
-                size.as_deref(),
-                resolution,
-                format,
-            )
-            .await
+            let running = async {
+                // It places paper orders, so it suggests and never offers a choice.
+                let typed = symbols.as_deref().or(cli.watch.as_deref());
+                let (list, _) = typed_symbols(&cfg, typed.unwrap_or_default(), None).await?;
+                run::paper(
+                    &cfg,
+                    cli.config.as_deref(),
+                    strategy,
+                    &list,
+                    size.as_deref(),
+                    resolution,
+                    *once,
+                    format,
+                )
+                .await
+            };
+            let ended = running.await;
+            if *once && let Err(e) = &ended {
+                run::tell_failure(strategy, e);
+            }
+            ended
         }
         Some(Command::Compare {
             strategy,
