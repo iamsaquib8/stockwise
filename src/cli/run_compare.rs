@@ -457,6 +457,11 @@ impl Chosen {
         &self.starts[self.starts.len() - 1]
     }
 
+    /// Bars that ended before are not compared.
+    fn start_ns(&self) -> i64 {
+        self.first().decides_since_ns()
+    }
+
     fn kind(&self) -> Result<SegmentKind> {
         history::bar_kind(&self.last().settings.resolution)
     }
@@ -510,7 +515,7 @@ async fn load(feed: &dyn MarketFeed, vault: &Vault, chosen: &Chosen) -> Result<L
         }
         let (dividends, complete) = saved_dividends(vault, &id, kind, &bars)?;
         if !id.is_crypto_pair() {
-            let from_ns = chosen.first().settings.started_ns;
+            let from_ns = chosen.start_ns();
             match feed.fetch_history(&id, "1d", from_ns, history::now_ns()).await {
                 Ok(found) => out.splits.extend(found.splits),
                 Err(e) => out.notes.push(format!(
@@ -839,6 +844,8 @@ impl Pair<'_> {
                 .starts
                 .iter()
                 .skip(1)
+                // `run --once` goes on where the last start ended, and notes when it cannot.
+                .filter(|p| !p.settings.once)
                 .filter_map(first)
                 .chain(anew)
                 .collect();
@@ -953,7 +960,7 @@ pub(super) fn compare(
     let account = &account.in_new_shares(&splits)?;
     let (settings, kind) = (&chosen.last().settings, chosen.kind()?);
     let spec = settings.spec()?.with_references(references);
-    let start_ns = chosen.first().settings.started_ns;
+    let start_ns = chosen.start_ns();
     let end_ns = chosen.end_ns(kind);
     let compared = |b: &&Bar| b.close_ts_ns > start_ns && b.close_ts_ns <= end_ns;
     let all: Vec<&Bar> = prices
@@ -1134,10 +1141,11 @@ impl Test<'_> {
             asked: Vec::new(),
             ended: BTreeMap::new(),
         };
-        let starts = self.chosen.starts.iter().map(|p| &p.settings);
         let terms = OrderTerms::Dated {
             fallback: currency,
-            charges: starts.map(|s| (s.started_ns, s.charges)).collect(),
+            charges: (self.chosen.starts.iter())
+                .map(|p| (p.decides_since_ns(), p.settings.charges))
+                .collect(),
         };
         let backtest = run_replay_on(&mut noted, &earlier, &events, &config, terms)
             .with_context(|| format!("the backtest of `{}` failed", self.spec.name))?;

@@ -37,6 +37,9 @@ pub(super) struct Settings {
     pub(super) symbols: Vec<String>,
     pub(super) resolution: String,
     pub(super) risk: RiskLimits,
+    /// It was a start of `run --once`, which decides on the day that ended before it.
+    #[serde(default)]
+    pub(super) once: bool,
     /// The order of the last fill in the paper account then. Another account does not have it.
     #[serde(default)]
     pub(super) last_fill: Option<String>,
@@ -73,6 +76,7 @@ impl Settings {
             symbols: spec.symbols.iter().map(ToString::to_string).collect(),
             resolution: resolution.trim().to_ascii_lowercase(),
             risk,
+            once: false,
             last_fill: None,
             charges: PriceList::default(),
         }
@@ -168,7 +172,8 @@ pub(super) enum Line {
     On {
         at_ns: i64,
     },
-    /// The strategy was started anew, on the prices after a split.
+    /// The strategy was started anew, on the prices after a split or because `run --once` could not go on.
+    /// The bars of this file that ended later are its first ones.
     Anew {
         at_ns: i64,
     },
@@ -297,6 +302,16 @@ impl Past {
             }
         }
         Some(past)
+    }
+
+    /// Bars that ended from then on are those it decided on. `run --once` decides on a day that ended before
+    /// it was started.
+    pub(super) fn decides_since_ns(&self) -> i64 {
+        let traded = self.bars.iter().filter(|b| b.traded);
+        let before = traded.map(|b| b.close_ns - 1).min();
+        before.map_or(self.settings.started_ns, |ns| {
+            ns.min(self.settings.started_ns)
+        })
     }
 
     /// Ids of the orders it asked for.

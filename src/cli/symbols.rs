@@ -816,6 +816,7 @@ mod tests {
             &["GC=F".to_string()],
             None,
             "1d",
+            false,
             crate::cli::OutputFormat::Json,
         )
         .await
@@ -828,6 +829,7 @@ mod tests {
             &["TEVA.TA".to_string()],
             None,
             "1d",
+            false,
             crate::cli::OutputFormat::Json,
         )
         .await
