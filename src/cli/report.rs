@@ -25,6 +25,9 @@ use stockwise_venues::{MarketFeed, history::unofficial_text, quote_currency_know
 /// Widest line of the text output, for a default terminal window.
 const WIDTH: usize = 80;
 
+/// Why some symbols are compared with no index.
+pub(super) const NO_INDEX: &str = "there is no index to compare these symbols with";
+
 /// Every report StockWise writes starts with this, so that it may replace it later.
 pub(super) const GENERATOR: &str = "<meta name=\"generator\" content=\"StockWise";
 
@@ -316,7 +319,7 @@ pub async fn index_bars(
 ) -> Result<Vec<Bar>, String> {
     let known = ids.iter().all(quote_currency_known);
     let Some(symbol) = market_index(ids).filter(|_| known) else {
-        return Err("there is no index to compare these symbols with".into());
+        return Err(NO_INDEX.into());
     };
     let opens = || {
         events.iter().filter_map(|e| match e {

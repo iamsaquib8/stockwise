@@ -245,6 +245,8 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **The volume of coins from Yahoo is in money, not in coins**, so the volume limit is wrong for them. It is
   right for Binance and Coinbase.
 - **Without `--from`, the period depends on what is already saved.** Give the dates to repeat a test.
+- **A list of today's shares leaves out those that failed** and left the market, so the records in
+  `signal check` and in a backtest of such a list look better than they were.
 - **A split while you hold a paper position is not handled.**
 - **Strategies do not sell short** and are long only. `order sell` can.
 - **`run` does not trade Tel Aviv listings.** Its trading days and clock changes are not known here.

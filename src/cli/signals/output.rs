@@ -1,0 +1,453 @@
+//! The card, the table, JSON and CSV of `stockwise signal`.
+
+use super::Row;
+use super::prices::day_text;
+use crate::cli::exchange_time::local_date;
+use crate::cli::report::short;
+use crate::cli::{OutputFormat, csv_escape};
+use anyhow::Result;
+use chrono::{DateTime, Datelike, NaiveDate};
+use serde_json::{Value, json};
+use stockwise_engine::benchmark::{Benchmark, index_name, timing_sentence};
+use stockwise_engine::{Answer, MIN_TRADES, ShareSignal, TomlStrategySpec};
+
+/// Widest line. The fixed sentences are up to this long.
+const WIDTH: usize = 90;
+/// Column at which the text of a card starts.
+const INDENT: usize = 15;
+const UNOFFICIAL: &str = "not official yet, using Yahoo's last price";
+const OPENED: &str = "the market has opened since, so the price the rule would get is gone";
+const NO_ANSWER: &str = "NO ANSWER";
+const NOT_USED: &str = "Your [risk] limits and the size in the file are not used here.";
+const NOT_ADVICE: &str = "  Output of a rule you chose. Not advice.\n";
+
+pub(super) fn emit(
+    rows: &[Row],
+    spec: &TomlStrategySpec,
+    from_ns: i64,
+    format: OutputFormat,
+) -> Result<()> {
+    match format {
+        OutputFormat::Json => {
+            let out = json(rows, spec, from_ns);
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        OutputFormat::Csv => print!("{}", csv(rows)),
+        OutputFormat::Human => print!("{}", human(rows, spec)),
+    }
+    Ok(())
+}
+
+/// A card for one share, a table for more.
+pub(super) fn human(rows: &[Row], spec: &TomlStrategySpec) -> String {
+    match rows {
+        [row] => card(row, spec),
+        rows => table(rows),
+    }
+}
+
+/// `start`, then `text` wrapped under its own first word. A line break in `text` stays.
+fn wrapped(start: &str, text: &str) -> String {
+    let indent = start.chars().count();
+    let mut out = start.to_string();
+    for (n, line) in text.lines().enumerate() {
+        let mut used = indent;
+        if n > 0 {
+            out.push_str(&format!("\n{:indent$}", ""));
+        }
+        for word in line.split_whitespace() {
+            let len = word.chars().count();
+            if used > indent && used + 1 + len > WIDTH {
+                out.push_str(&format!("\n{:indent$}", ""));
+                used = indent;
+            }
+            if used > indent {
+                out.push(' ');
+                used += 1;
+            }
+            out.push_str(word);
+            used += len;
+        }
+    }
+    out.push('\n');
+    out
+}
+
+fn line(label: &str, text: &str) -> String {
+    wrapped(&format!("  {label:<11}: "), text)
+}
+
+fn name(row: &Row) -> String {
+    short(&row.id.to_string())
+}
+
+/// The trading day of a bar that opened at `open_ns`.
+fn day(signal: &ShareSignal, open_ns: i64) -> NaiveDate {
+    local_date(&signal.instrument, open_ns)
+}
+
+fn last_day(signal: &ShareSignal) -> NaiveDate {
+    day(signal, signal.last_bar.open_ts_ns)
+}
+
+fn percent(value: f64) -> String {
+    // Adding zero turns -0.0 into 0.0.
+    format!("{:.1}%", (value * 10.0).round() / 10.0 + 0.0)
+}
+
+/// Whether an order waits for the next open.
+fn waits(signal: &ShareSignal) -> bool {
+    matches!(signal.answer, Answer::Enter | Answer::Exit)
+}
+
+/// What the test warned about, but not why it never traded, which the trades say.
+fn warnings(signal: &ShareSignal) -> impl Iterator<Item = &String> {
+    let told = signal.assessment.no_trades_reason.as_ref();
+    let all = signal.assessment.warnings.iter();
+    all.filter(move |warning| Some(*warning) != told)
+}
+
+fn card(row: &Row, spec: &TomlStrategySpec) -> String {
+    let start = |answer: &str| format!("{}   {answer}   ", name(row));
+    let signal = match row.tested() {
+        Ok(signal) => signal,
+        Err(reason) => return wrapped(&start(NO_ANSWER), reason),
+    };
+    let last = day_text(last_day(signal));
+    let mut out = wrapped(&start(signal.answer.word()), &headline(signal));
+    let rule = format!(
+        "{} {}, on daily prices up to {last}",
+        spec.name,
+        spec.params_label()
+    );
+    out.push_str(&line("Rule", &rule));
+    if row.unofficial {
+        out.push_str(&line("Close", UNOFFICIAL));
+    }
+    if row.opened_since && waits(signal) {
+        out.push_str(&line("Note", OPENED));
+    }
+    for warning in warnings(signal) {
+        out.push_str(&line("Note", warning));
+    }
+    out.push_str(&record(signal, &last));
+    out.push_str(&line("Trades", &trades(signal)));
+    if let Some(confidence) = signal.assessment.timing_confidence {
+        // The score keeps to one line.
+        let text = timing_sentence(confidence).replace(" (score", "\n(score");
+        out.push_str(&line("Timing", &text));
+    }
+    if let Some(note) = &signal.assessment.index_note {
+        out.push_str(&line("No index", note));
+    }
+    out.push_str(NOT_ADVICE);
+    out
+}
+
+fn headline(signal: &ShareSignal) -> String {
+    let Some(since) = signal.since_ns.map(|ns| day_text(day(signal, ns))) else {
+        return "your rule has not bought in this period".into();
+    };
+    match signal.answer {
+        Answer::Enter => format!("your rule gave a buy signal on {since}"),
+        Answer::Exit => format!("your rule gave a sell signal on {since}"),
+        Answer::Hold => format!("your rule bought on {since}. Not a signal to buy now"),
+        Answer::Out | Answer::NoAnswer(_) => format!("your rule sold on {since}"),
+    }
+}
+
+/// The returns of the rule, of holding and of the index.
+fn record(signal: &ShareSignal, last: &str) -> String {
+    let first = day_text(day(signal, signal.first_ns));
+    let mut out = line(
+        "Record",
+        &format!("{first} to {last}, whole account in this share, after costs"),
+    );
+    let mut add = |name: &str, return_pct: f64, note: &str| {
+        let value = percent(return_pct);
+        out.push_str(&format!("{:INDENT$}{name:<12}{value:>9}{note}\n", ""));
+    };
+    add("Your rule", signal.result.total_return_pct, "");
+    add(
+        "Holding it",
+        signal.assessment.buy_and_hold.total_return_pct,
+        "",
+    );
+    if let Some(index) = &signal.assessment.index {
+        let name = index_name(&index.symbol);
+        // " with dividends" or " without dividends"
+        let (name, note) = name.split_at(name.find(" with").unwrap_or(name.len()));
+        add(name, index.total_return_pct, note);
+    }
+    out.push_str(&format!("{:INDENT$}{NOT_USED}\n", ""));
+    out
+}
+
+fn trades(signal: &ShareSignal) -> String {
+    if let Some(why) = &signal.assessment.no_trades_reason {
+        let why = why.strip_suffix(" in this period").unwrap_or(why);
+        return format!("no trades in this period: {why}");
+    }
+    let closed = signal.result.trades;
+    let mut text = format!(
+        "{closed} closed, {} at a profit",
+        signal.result.winning_trades
+    );
+    if closed < MIN_TRADES {
+        text.push_str(&format!(". Too few to judge (needs {MIN_TRADES})"));
+    }
+    text
+}
+
+/// How the rule did on the shares whose records cover the same period.
+struct Summary {
+    beat_holding: usize,
+    counted: usize,
+    /// Left out, because their history is shorter.
+    shorter: usize,
+    /// The middle one of the points ahead of holding, where the rule traded.
+    median_points: Option<f64>,
+}
+
+fn summary(rows: &[Row]) -> Summary {
+    let tested = || rows.iter().filter_map(|row| row.tested().ok());
+    let counted: Vec<_> = tested().filter(|signal| signal.full_period).collect();
+    let mut ahead: Vec<f64> = counted
+        .iter()
+        .filter_map(|signal| signal.ahead_of_holding())
+        .collect();
+    ahead.sort_by(f64::total_cmp);
+    Summary {
+        beat_holding: ahead.iter().filter(|points| **points > 0.0).count(),
+        counted: counted.len(),
+        shorter: tested().count() - counted.len(),
+        // With an even number, the average of the two in the middle.
+        median_points: match ahead.len() {
+            0 => None,
+            n => Some((ahead[(n - 1) / 2] + ahead[n / 2]) / 2.0),
+        },
+    }
+}
+
+impl Summary {
+    fn text(&self) -> String {
+        let mut out = match self.counted {
+            0 => "No share has prices for the whole period.".to_string(),
+            n => format!(
+                "Your rule beat holding on {} of {n} share{}.",
+                self.beat_holding,
+                if n == 1 { "" } else { "s" }
+            ),
+        };
+        if let Some(points) = self.median_points {
+            let whole = points.round().abs();
+            let unit = if whole == 1.0 { "point" } else { "points" };
+            out.push_str(&match points.round() {
+                0.0 => " Middle result: level with holding.".to_string(),
+                p if p > 0.0 => format!(" Middle result: {whole} {unit} ahead of holding."),
+                _ => format!(" Middle result: {whole} {unit} behind holding."),
+            });
+        }
+        match self.shorter {
+            0 => {}
+            1 => out.push_str(" 1 share has a shorter history and is not counted."),
+            n => out.push_str(&format!(
+                " {n} shares have a shorter history and are not counted."
+            )),
+        }
+        out
+    }
+}
+
+fn table(rows: &[Row]) -> String {
+    let answered: Vec<(&Row, &ShareSignal)> = rows
+        .iter()
+        .filter_map(|row| Some((row, row.tested().ok()?)))
+        .collect();
+    let mut out = String::new();
+    let mut lines: Vec<Vec<String>> = Vec::new();
+    if answered.is_empty() {
+        lines.push(["SHARE", "SIGNAL", "REASON"].map(String::from).to_vec());
+    } else {
+        out.push_str(&wrapped("", &summary(rows).text()));
+        out.push('\n');
+        let head = ["SHARE", "SIGNAL", "SINCE", "RULE", "HOLDING", "TRADES"];
+        lines.push(head.map(String::from).to_vec());
+    }
+    lines.extend(rows.iter().map(|row| match row.tested() {
+        Ok(signal) => cells(row, signal),
+        Err(reason) => vec![name(row), NO_ANSWER.into(), reason.into()],
+    }));
+    // The reason of a NO ANSWER runs across the other columns.
+    let width = |column: usize| {
+        let cells = lines.iter().filter(|cells| column < 2 || cells.len() > 3);
+        let lengths = cells.filter_map(|cells| Some(cells.get(column)?.chars().count()));
+        lengths.max().unwrap_or(0)
+    };
+    let [a, b, c, d, e] = [0, 1, 2, 3, 4].map(width);
+    for cells in &lines {
+        let start = format!("  {:<a$}  {:<b$}  ", cells[0], cells[1]);
+        match &cells[2..] {
+            [since, rule, holding, trades] => out.push_str(&format!(
+                "{start}{since:<c$}  {rule:>d$}  {holding:>e$}  {trades}\n"
+            )),
+            rest => out.push_str(&wrapped(&start, &rest.concat())),
+        }
+    }
+    if answered.is_empty() {
+        return out;
+    }
+    out.push('\n');
+    out.push_str(&notes(&answered));
+    out.push_str(
+        "  These shares are on your list today. Shares that failed and left the market are missing,\n  \
+         so the records look better than they were.\n",
+    );
+    out.push_str(&format!("  {NOT_USED}\n{NOT_ADVICE}"));
+    out
+}
+
+fn cells(row: &Row, signal: &ShareSignal) -> Vec<String> {
+    let last = last_day(signal);
+    let since = signal.since_ns.map(|ns| day(signal, ns));
+    let mut trades = match signal.result.trades {
+        _ if signal.result.fills.is_empty() => "no trades".to_string(),
+        n if n < MIN_TRADES => format!("{n}, too few"),
+        n => n.to_string(),
+    };
+    if !signal.full_period {
+        let first = day_text(day(signal, signal.first_ns));
+        trades.push_str(&format!("; starts {first}"));
+    }
+    vec![
+        name(row),
+        signal.answer.word().into(),
+        since.map_or("-".into(), |day| {
+            if day.year() == last.year() {
+                day.format("%-d %b").to_string()
+            } else {
+                day_text(day)
+            }
+        }),
+        percent(signal.result.total_return_pct),
+        percent(signal.assessment.buy_and_hold.total_return_pct),
+        trades,
+    ]
+}
+
+/// What a card says about single shares.
+fn notes(answered: &[(&Row, &ShareSignal)]) -> String {
+    let named = |wanted: &dyn Fn(&Row, &ShareSignal) -> bool, text: &str| {
+        let rows = answered.iter().filter(|(row, signal)| wanted(row, signal));
+        let names: Vec<String> = rows.map(|(row, _)| name(row)).collect();
+        if names.is_empty() {
+            return String::new();
+        }
+        wrapped("  ", &format!("{}: {text}", names.join(", ")))
+    };
+    let mut out = named(&|row, _| row.unofficial, &format!("close {UNOFFICIAL}"));
+    out.push_str(&named(
+        &|row, signal| row.opened_since && waits(signal),
+        OPENED,
+    ));
+    for (row, signal) in answered {
+        let warnings: Vec<&str> = warnings(signal).map(String::as_str).collect();
+        if !warnings.is_empty() {
+            out.push_str(&wrapped(
+                "  ",
+                &format!("{}: {}", name(row), warnings.join("; ")),
+            ));
+        }
+    }
+    out
+}
+
+pub(super) fn json(rows: &[Row], spec: &TomlStrategySpec, from_ns: i64) -> Value {
+    let summary = summary(rows);
+    let shares = rows.iter().map(|row| fields(row).into_iter().collect());
+    json!({
+        "strategy": spec.name,
+        "settings": spec.signal_settings().0,
+        "period_from": DateTime::from_timestamp_nanos(from_ns).date_naive(),
+        "shares": shares.collect::<Vec<Value>>(),
+        "beat_holding": summary.beat_holding,
+        "counted": summary.counted,
+        "median_points": summary.median_points,
+    })
+}
+
+/// The keys of a share in JSON, which are the columns in CSV. Without an answer only the first three
+/// have a value.
+fn fields(row: &Row) -> [(&'static str, Value); 18] {
+    let tested = row.tested();
+    let signal = tested.ok();
+    let of = |value: &dyn Fn(&ShareSignal) -> Value| signal.map_or(Value::Null, value);
+    let word = signal.map_or("no_answer", |signal| match signal.answer {
+        Answer::Enter => "enter",
+        Answer::Hold => "hold",
+        Answer::Exit => "exit",
+        Answer::Out => "out",
+        Answer::NoAnswer(_) => "no_answer",
+    });
+    let index = |signal: &ShareSignal, value: &dyn Fn(&Benchmark) -> Value| {
+        signal.assessment.index.as_ref().map_or(Value::Null, value)
+    };
+    [
+        ("symbol", json!(row.id)),
+        ("signal", json!(word)),
+        ("reason", json!(tested.err())),
+        (
+            "since",
+            of(&|s| json!(s.since_ns.map(|since| day(s, since)))),
+        ),
+        ("day", of(&|s| json!(last_day(s)))),
+        ("close", of(&|s| json!(s.last_bar.close))),
+        (
+            "currency",
+            of(&|s| json!(s.result.initial_cash.currency.code())),
+        ),
+        ("official_close", of(&|_| json!(!row.unofficial))),
+        ("opened_since", of(&|_| json!(row.opened_since))),
+        ("full_period", of(&|s| json!(s.full_period))),
+        ("return_pct", of(&|s| json!(s.result.total_return_pct))),
+        (
+            "holding_pct",
+            of(&|s| json!(s.assessment.buy_and_hold.total_return_pct)),
+        ),
+        (
+            "index_pct",
+            of(&|s| index(s, &|i| json!(i.total_return_pct))),
+        ),
+        ("index", of(&|s| index(s, &|i| json!(i.symbol)))),
+        ("trades", of(&|s| json!(s.result.trades))),
+        ("winning_trades", of(&|s| json!(s.result.winning_trades))),
+        (
+            "enough_trades",
+            of(&|s| json!(s.result.trades >= MIN_TRADES)),
+        ),
+        (
+            "timing_confidence",
+            of(&|s| json!(s.assessment.timing_confidence)),
+        ),
+    ]
+}
+
+pub(super) fn csv(rows: &[Row]) -> String {
+    let mut out = String::new();
+    for (n, row) in rows.iter().enumerate() {
+        let (keys, values): (Vec<&str>, Vec<Value>) = fields(row).into_iter().unzip();
+        if n == 0 {
+            out.push_str(&format!("{}\n", keys.join(",")));
+        }
+        let cells = values.iter().map(|value| match value {
+            Value::Null => String::new(),
+            Value::String(text) => csv_escape(text),
+            Value::Number(number) if number.is_f64() => {
+                format!("{:.4}", number.as_f64().unwrap_or_default())
+            }
+            other => other.to_string(),
+        });
+        out.push_str(&format!("{}\n", cells.collect::<Vec<_>>().join(",")));
+    }
+    out
+}

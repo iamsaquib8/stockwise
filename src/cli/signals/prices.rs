@@ -294,9 +294,12 @@ fn refuse_old(
     }
 }
 
+pub(super) fn is_weekend(day: NaiveDate) -> bool {
+    matches!(day.weekday(), Weekday::Sat | Weekday::Sun)
+}
+
 fn weekday_before(day: NaiveDate) -> Option<NaiveDate> {
-    let weekend = |day: &NaiveDate| matches!(day.weekday(), Weekday::Sat | Weekday::Sun);
-    day.iter_days().rev().skip(1).find(|day| !weekend(day))
+    day.iter_days().rev().skip(1).find(|day| !is_weekend(*day))
 }
 
 /// What has the same trading days as `id`: the shares with the same index, else of the same exchange.
@@ -319,6 +322,6 @@ fn last_day(bars: &[Bar]) -> Option<NaiveDate> {
     Some(local_date(&bar.instrument, bar.open_ts_ns))
 }
 
-fn day_text(day: NaiveDate) -> String {
+pub(super) fn day_text(day: NaiveDate) -> String {
     day.format("%-d %b %Y").to_string()
 }

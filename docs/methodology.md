@@ -8,6 +8,37 @@ is the output of a strategy you chose. See the [disclaimer](disclaimer.md).
 The three [built-in strategies](backtesting.md#built-in-strategies) are fixed rules on prices.
 The same input gives the same orders.
 
+## What your rule says today
+
+`stockwise signal check` makes each answer in three steps:
+
+1. It updates the daily prices of the share and takes finished days only. When the official close is not out yet,
+   it uses Yahoo's last price of that day and says so.
+2. It runs your rule on that one share with the engine of `backtest`: orders fill at the next open, with charges,
+   dividends and the volume limit.
+3. It reads the end of that test. A waiting order to buy is ENTER, and a waiting order to sell is EXIT. Otherwise a
+   holding is HOLD, and no holding is OUT.
+
+The record beside the answer comes from the same test.
+
+- **Period.** The last 5 years (1,826 days) for every share, or from the day in `--from`. Earlier prices get the
+  averages ready. A share with a shorter history starts later and shows its own first day. This differs from
+  `backtest`, which without `--from` uses whatever is saved.
+- **Account.** The whole account goes into the share, so that the result can be compared with holding it. The account
+  is 100,000 in the share's currency, or 100 times the share's highest price in the period if that is more. 5% of the
+  cash is kept back, as for every size in percent.
+- **Not used.** Nothing in `[risk]` applies, the kill switch included, and neither does the size in the strategy file.
+  A signal places no order. `backtest`, `run` and `order` keep all their limits.
+- **Compared with** holding the same share over the same days after costs. US shares are also compared with the
+  S&P 500, and Indian shares with the Nifty 50. The Nifty 50 is without dividends, so it did better than it looks.
+- **Too few to judge** means fewer than 20 closed trades. 20 or more are no proof either: that is what the timing
+  score is for.
+- **Timing** is the score described under [Statistics](#statistics).
+
+A rule is known by its kind, numbers, conditions and stops, which `settings` in the JSON output shows. Its name and
+its size do not matter: change them and it is still the same rule. Change a number and it is another rule with
+another record.
+
 ## Money
 
 Prices, quantities, cash and fees use exact decimals. Indicators, chart positions and ratios use

@@ -23,8 +23,6 @@ mod report_html;
 pub mod risk;
 mod run;
 pub mod runtime;
-// Used from the next change on, by `signal check`.
-#[allow(dead_code)]
 mod signals;
 pub mod statusbar;
 pub mod symbols;
@@ -252,7 +250,7 @@ pub enum Switch {
     Off,
 }
 
-/// CLI tree (`Tui`, `Watch`, `Dashboard`, `Statusbar`, `Vault`, `Backtest`, `Run`, `Order`, `Venue`, `Mcp`, plus `Connect`).
+/// CLI tree (`Tui`, `Watch`, `Dashboard`, `Statusbar`, `Vault`, `Backtest`, `Signal`, `Run`, `Order`, `Venue`, `Mcp`, plus `Connect`).
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
     /// Open the live full-screen desk (the default command).
@@ -376,6 +374,13 @@ pub enum Command {
         /// and bonuses on NSE. Default: the keyless feed for the symbol.
         #[arg(long, value_enum)]
         source: Option<bhavcopy::Source>,
+    },
+    /// See what your rule says about each share today.
+    #[command(after_help = "Example: stockwise signal check sma-cross --symbols AAPL,INFY.NS")]
+    Signal {
+        /// Signal operation.
+        #[command(subcommand)]
+        action: signals::SignalCommand,
     },
     /// Run a strategy on live prices with paper money.
     #[command(after_help = "Example: stockwise run sma-cross --symbols AAPL,MSFT")]
@@ -868,6 +873,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             )
             .await
         }
+        Some(Command::Signal { action }) => signals::run(&cfg, action, format).await,
         Some(Command::Run {
             strategy,
             symbols,
