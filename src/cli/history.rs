@@ -2,16 +2,17 @@
 //! [`stockwise_venues::history`]; this file words its messages.
 
 use crate::cli::error::bail_invalid;
-use crate::cli::{OutputFormat, bhavcopy, runtime, symbols};
+use crate::cli::{OutputFormat, bhavcopy, own, runtime, symbols};
 use anyhow::Result;
 #[cfg(test)]
 use rust_decimal_macros::dec;
+use std::collections::BTreeSet;
 use std::io::IsTerminal;
 use std::sync::Mutex;
 use stockwise_types::{Bar, InstrumentId};
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::{self, Note, Reporter, start_of};
-use stockwise_venues::{KeylessRouter, MarketFeed, VenueError};
+use stockwise_venues::{KeylessRouter, MarketFeed, OddBar, VenueError};
 
 pub use history::Synced;
 pub(crate) use history::{DAY_NS, day_of, missing, now_ns, warmup_lead_ns};
@@ -29,6 +30,37 @@ pub struct BarQuery {
     pub resolution: String,
     /// Exchange files to use instead of the default feed.
     pub source: Option<bhavcopy::Source>,
+    /// The user's own prices instead of downloaded ones.
+    pub own: bool,
+}
+
+impl BarQuery {
+    /// Name of the source for machines, when it is not the default feed.
+    pub fn source_name(&self) -> Option<&'static str> {
+        if self.own {
+            Some("own")
+        } else {
+            self.source.map(bhavcopy::Source::name)
+        }
+    }
+
+    /// Why there are no dividends for the prices, when they are not from the default feed.
+    pub fn no_dividends(&self) -> Option<String> {
+        if self.own {
+            return Some(format!("{} has none", own::LABEL));
+        }
+        let source = self.source?;
+        Some(format!("the {} have none", source.label()))
+    }
+
+    /// Where the prices are from, for a reader, when it is not the default feed.
+    pub fn source_label(&self) -> Option<&'static str> {
+        if self.own {
+            Some(own::LABEL)
+        } else {
+            self.source.map(bhavcopy::Source::label)
+        }
+    }
 }
 
 /// The vault series for a `--resolution` value.
@@ -50,6 +82,26 @@ pub fn date_range(from: Option<&str>, to: Option<&str>) -> Result<(Option<i64>, 
 pub(crate) fn clear_progress() {
     if std::io::stderr().is_terminal() {
         eprint!("\r\x1b[K");
+    }
+}
+
+/// Texts of `odd` that are not in `told` yet. `run` can load the same bars again and again.
+fn news(id: &InstrumentId, odd: &[OddBar], told: &Mutex<BTreeSet<String>>) -> Vec<String> {
+    let mut told = told.lock().unwrap_or_else(|e| e.into_inner());
+    let mut texts = history::odd_texts(id, odd);
+    texts.retain(|text| told.insert(text.clone()));
+    texts
+}
+
+/// Name odd bars on stderr, the same ones once.
+pub(crate) fn say_odd(id: &InstrumentId, odd: &[OddBar]) {
+    static TOLD: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let texts = news(id, odd, &TOLD);
+    if !texts.is_empty() {
+        clear_progress();
+    }
+    for text in texts {
+        eprintln!("note: {text}");
     }
 }
 
@@ -106,12 +158,7 @@ impl Reporter for Terminal {
                 eprintln!("warning: {}", history::no_lead_text(id, from_ns, error));
             }
             Note::Unofficial { bar } => eprintln!("note: {}", history::unofficial_text(bar)),
-            Note::Odd { id, odd } => {
-                clear_progress();
-                for text in history::odd_texts(id, odd) {
-                    eprintln!("note: {text}");
-                }
-            }
+            Note::Odd { id, odd } => say_odd(id, odd),
         }
     }
 

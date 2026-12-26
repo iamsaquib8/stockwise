@@ -3,19 +3,20 @@
 
 use crate::history::odd_texts;
 use crate::risk::ForWaiting;
+use crate::splits::{self, Found};
 use crate::{MarketFeed, OddBar, VenueError, ensure_supported, route_venue};
 use anyhow::Context;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
-use stockwise_engine::{EngineError, NewPrice, OpenOrder, PaperBackplane, QuoteDate};
+use stockwise_engine::{EngineError, NewPrice, OpenOrder, PaperBackplane, QuoteDate, SplitCheck};
 use stockwise_types::{
-    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Position, Price, Tick,
+    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Position, Price, SplitRatio, Tick,
 };
 
 const MINUTE_NS: i64 = 60 * 1_000_000_000;
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
 
-/// Longest a caller waits for the prices its waiting orders missed.
+/// Longest a caller waits for the prices its waiting orders missed, after the look for splits.
 const TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Warning for when [`PaperBackplane::clock_in_doubt`].
@@ -88,9 +89,35 @@ pub struct Missed {
     events: Vec<MarketEvent>,
     /// Current price of each holding and ordered instrument.
     quotes: Quotes,
+    /// Splits to book before anything else.
+    found: Found,
 }
 
 impl Missed {
+    /// Shares whose splits are known now.
+    #[must_use]
+    pub fn looked_up(&self) -> &[InstrumentId] {
+        &self.found.looked_up
+    }
+
+    /// Leave out the prices of `ids`: their orders wait for another look.
+    pub fn without(&mut self, ids: &BTreeSet<InstrumentId>) {
+        self.events
+            .retain(|event| !ids.contains(event.instrument()));
+        self.quotes.prices.retain(|id, _| !ids.contains(id));
+        self.quotes.dates.retain(|id, _| !ids.contains(id));
+    }
+
+    /// Correct `paper` for the splits. Do this first: `self` has prices of new shares. Returns what the
+    /// user has to know.
+    pub fn book_splits(
+        &mut self,
+        paper: &mut PaperBackplane,
+        now_ns: i64,
+    ) -> Result<Vec<String>, EngineError> {
+        std::mem::take(&mut self.found).book(paper, now_ns)
+    }
+
     /// Shares that the feed quotes in another unit than they were booked in, for the user. Their
     /// orders go on waiting and their holdings count as unpriced.
     pub fn currency_conflicts(&self, paper: &PaperBackplane) -> Result<Vec<String>, EngineError> {
@@ -197,26 +224,39 @@ async fn bars_since(
     Ok(bars)
 }
 
-/// Ask `feed` for the prices that `orders` have missed. Problems end up in `notes`; the orders they
-/// concern go on waiting.
+/// Ask `feed` for the splits of `checks`, from [`PaperBackplane::split_checks`], and for the prices that
+/// `orders` have missed. Problems end up in `notes`; the orders they concern go on waiting.
 pub async fn missed_prices(
     feed: &dyn MarketFeed,
     orders: &[OpenOrder],
     positions: &[Position],
+    checks: &[SplitCheck],
     now_ns: i64,
     notes: &mut Vec<String>,
 ) -> Missed {
-    if orders.is_empty() {
+    if orders.is_empty() && checks.is_empty() {
         return Missed::default();
     }
-    let fetching = fetch_missed(feed, orders, positions, now_ns, notes);
-    match tokio::time::timeout(TIMEOUT, fetching).await {
+    let mut found = splits::find(feed, checks, |_| None, now_ns, notes).await;
+    notes.extend(found.failure.take());
+    // The prices of these can be of new shares, and the orders are for old ones.
+    let mut orders = orders.to_vec();
+    orders.retain(|o| !found.unsure.contains(&o.instrument));
+    if orders.is_empty() {
+        return Missed {
+            found,
+            ..Missed::default()
+        };
+    }
+    let fetching = fetch_missed(feed, &orders, positions, now_ns, notes);
+    let missed = match tokio::time::timeout(TIMEOUT, fetching).await {
         Ok(missed) => missed,
         Err(_) => {
             notes.push("the price source is slow; waiting orders were not checked".into());
             Missed::default()
         }
-    }
+    };
+    Missed { found, ..missed }
 }
 
 async fn fetch_missed(
@@ -246,6 +286,7 @@ async fn fetch_missed(
             }
         }
         match fetch_dated_quote(feed, id, now_ns).await {
+            Ok((tick, _)) if opened_since(&tick.instrument, tick.ts_ns, now_ns) => {}
             Ok((tick, date)) => {
                 quotes.insert(&tick, date);
                 ticks.push(tick);
@@ -260,10 +301,28 @@ async fn fetch_missed(
             notes.push(format!("{e:#}"));
         }
     }
+    // The look for splits was before this session opened. Until the next one its prices value nothing.
+    let dates = &mut quotes.dates;
+    quotes.prices.retain(|id, _| {
+        let made_ns = dates.get(id).and_then(|date| date.ts_ns);
+        !made_ns.is_some_and(|ts_ns| opened_since(id, ts_ns, now_ns))
+    });
+    dates.retain(|id, _| quotes.prices.contains_key(id));
     events.sort_by_key(|e| (e.ts_ns(), e.instrument().canonical()));
     ticks.sort_by_key(|t| t.ts_ns);
     events.extend(ticks.into_iter().map(MarketEvent::Tick));
-    Missed { events, quotes }
+    Missed {
+        events,
+        quotes,
+        found: Found::default(),
+    }
+}
+
+/// Whether a price made at `ts_ns` can be of a session that opened after `looked_ns`, and so of a new share
+/// after a split nobody has looked for. Sessions open on a quarter of an hour.
+fn opened_since(id: &InstrumentId, ts_ns: i64, looked_ns: i64) -> bool {
+    let quarter = |ns: i64| ns.div_euclid(15 * MINUTE_NS);
+    !id.is_crypto_pair() && quarter(ts_ns) > quarter(looked_ns)
 }
 
 /// Show `missed` to the waiting orders: fill those that a price has reached, and end those whose
@@ -314,7 +373,7 @@ pub fn show_missed(
     Ok(out)
 }
 
-/// [`missed_prices`] and [`show_missed`] in one go. Without a connection this only adds notes.
+/// [`missed_prices`], [`Missed::book_splits`] and [`show_missed`] in one go. Without a connection this only adds notes.
 ///
 /// `limits` is asked after the prices are there, which can take a while: a kill switch armed in the
 /// meantime has to count.
@@ -326,10 +385,51 @@ pub async fn catch_up(
     notes: &mut Vec<String>,
 ) -> Result<Vec<ExecutionEvent>, EngineError> {
     let (orders, positions) = (paper.open_orders()?, paper.positions()?);
-    let missed = missed_prices(feed, &orders, &positions, now_ns, notes).await;
+    let checks = paper.split_checks(now_ns)?;
+    let mut missed = missed_prices(feed, &orders, &positions, &checks, now_ns, notes).await;
+    notes.extend(missed.book_splits(paper, now_ns)?);
     notes.extend(missed.currency_conflicts(paper)?);
     let limits = limits(notes);
     show_missed(paper, missed, limits, now_ns)
+}
+
+/// Why no order for `id` may be sent after the [`catch_up`] at `looked_ns`: it is held or ordered, and
+/// nobody knows whether it was split since. "Sell 10" of ten old shares would go short after a reverse
+/// split.
+pub fn split_unknown(
+    paper: &PaperBackplane,
+    id: &InstrumentId,
+    looked_ns: i64,
+) -> Result<Option<String>, EngineError> {
+    let due = paper.split_checks(looked_ns)?;
+    Ok(due.iter().any(|check| check.instrument == *id).then(|| {
+        let id = id.to_string();
+        format!(
+            "it is not known whether {} was split since you traded it, because the price source gave no answer. \
+             Try again in a moment",
+            id.trim_start_matches("AUTO:")
+        )
+    }))
+}
+
+/// What a [`catch_up`] has just corrected in `id`, when its last split `before` was another one. An order
+/// that comes with it was meant for the old number of shares.
+pub fn split_just_booked(
+    paper: &PaperBackplane,
+    id: &InstrumentId,
+    before: Option<(i64, SplitRatio)>,
+) -> Result<Option<String>, EngineError> {
+    let last = paper.last_split(id)?;
+    let Some((_, ratio)) = last.filter(|_| last != before) else {
+        return Ok(None);
+    };
+    let held = paper.ledger().position(id).map(Position::net_qty);
+    let id = id.to_string();
+    Ok(Some(format!(
+        "{} was split {ratio} since you traded it. After the correction you hold {}",
+        id.trim_start_matches("AUTO:"),
+        held.unwrap_or_default().normalize()
+    )))
 }
 
 /// Show one price to the waiting orders. Whether one of them may open a short was settled when it
@@ -571,6 +671,37 @@ mod tests {
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains(&odd.day.to_string()), "{notes:?}");
         assert!(notes[0].ends_with("were not checked against them"));
+
+        // The same through the whole look, which starts with the splits.
+        let mut paper = PaperBackplane::open_in_memory().unwrap();
+        let (none, free, usd) = (BTreeMap::new(), CostModel::none(), Currency::USD);
+        paper.deposit(Money::new(dec!(1000), usd)).unwrap();
+        paper
+            .submit_for_next_price(
+                &buy("AAPL", 1),
+                px(100),
+                usd,
+                &free,
+                &LIMITS,
+                &none,
+                open_ts_ns,
+            )
+            .unwrap();
+        let orders = paper.open_orders().unwrap();
+        let check = SplitCheck {
+            instrument: "AAPL".parse().unwrap(),
+            since_ns: open_ts_ns,
+            seen: Some((px(100), open_ts_ns)),
+        };
+        notes.clear();
+        let feed = OddMinute(odd);
+        let missed = missed_prices(&feed, &orders, &[], &[check], now(), &mut notes).await;
+        assert!(missed.events.is_empty());
+        assert!(missed.found.splits.is_empty() && missed.found.restated.is_empty());
+        let said = notes
+            .iter()
+            .filter(|n| n.contains("were not checked against them"));
+        assert_eq!(said.count(), 1, "{notes:?}");
     }
 
     #[test]
@@ -690,6 +821,69 @@ mod tests {
             assert!(why.contains("AAPL"), "{why}");
             let command = "`stockwise order sell AAPL 10 --limit PRICE`";
             assert_eq!(why.contains(command), clears, "{why}");
+        }
+    }
+
+    /// Quotes every share at 100, made at the given time, and has no bars.
+    struct QuotedAt(i64);
+
+    #[async_trait::async_trait]
+    impl MarketFeed for QuotedAt {
+        fn id(&self) -> &str {
+            "quoted"
+        }
+        async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
+            Ok(tick(id.symbol(), 100, self.0))
+        }
+        async fn fetch_bars(
+            &self,
+            _: &InstrumentId,
+            _: &str,
+            _: usize,
+        ) -> Result<Vec<Bar>, VenueError> {
+            Ok(Vec::new())
+        }
+        async fn fetch_bars_between(
+            &self,
+            _: &InstrumentId,
+            _: &str,
+            _: i64,
+            _: i64,
+        ) -> Result<Vec<Bar>, VenueError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// The price can be of a new share, and the holding is still of old ones.
+    #[tokio::test]
+    async fn a_price_from_a_session_that_opened_during_the_look_values_nothing() {
+        let quarter = 15 * MINUTE_NS;
+        let looked_ns = now() / quarter * quarter - 1;
+        // AAPL is held, and ordered or not. MSFT is only ordered.
+        for ordered in [&["AAPL", "MSFT"][..], &["MSFT"]] {
+            let mut paper = old_holding(looked_ns);
+            let (free, usd) = (CostModel::none(), Currency::USD);
+            let marks = BTreeMap::from([("AAPL".parse().unwrap(), px(100))]);
+            for symbol in ordered {
+                let mut order = buy(symbol, 1);
+                if let OrderIntent::Submit {
+                    client_order_id, ..
+                } = &mut order
+                {
+                    client_order_id.push_str("-waits");
+                }
+                let then = looked_ns - MINUTE_NS;
+                paper
+                    .submit_for_next_price(&order, px(100), usd, &free, &LIMITS, &marks, then)
+                    .unwrap();
+            }
+            let (orders, held) = (paper.open_orders().unwrap(), paper.positions().unwrap());
+            for (made_ns, prices) in [(looked_ns - 1, 2), (looked_ns + 1, 0)] {
+                let feed = QuotedAt(made_ns);
+                let missed = fetch_missed(&feed, &orders, &held, looked_ns, &mut Vec::new()).await;
+                assert_eq!(missed.quotes.prices.len(), prices, "{ordered:?}");
+                assert_eq!(missed.quotes.dates.len(), prices, "{ordered:?}");
+            }
         }
     }
 

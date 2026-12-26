@@ -7,7 +7,7 @@ use chrono::{DateTime, NaiveDate};
 use std::time::Duration;
 use stockwise_types::{
     Bar, Dividend, ExecutionEvent, InstrumentId, Money, OrderBookL2, OrderIntent, Position, Price,
-    Tick,
+    Split, Tick,
 };
 use thiserror::Error;
 
@@ -189,6 +189,8 @@ pub(crate) fn finished_odd_in_range(mut odd: Vec<OddBar>, from_ns: i64, to_ns: i
 pub struct History {
     pub bars: Vec<Bar>,
     pub dividends: Vec<Dividend>,
+    /// Splits and bonus issues that took effect in the range, with daily bars of venues that name them.
+    pub splits: Vec<Split>,
     /// The newest daily bar, when its session is over but the venue has not published the official
     /// close: it closes at the venue's last price of that session. Not to be saved.
     pub unofficial: Option<Bar>,

@@ -8,20 +8,22 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use stockwise_bus::EventEnvelope;
 use stockwise_engine::{
-    CostModel, DividendSet, FillModel, FillTiming, ReplayConfig, Strategy, StrategyContext,
-    run_replay,
+    CostModel, DividendSet, FillModel, FillTiming, ReplayConfig, SplitCheck, Strategy,
+    StrategyContext, run_replay,
 };
 use stockwise_types::{
-    Bar, Currency, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Qty, RiskLimits, Side,
-    TimeInForce,
+    Bar, Currency, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price, Qty,
+    RiskLimits, Side, TimeInForce,
 };
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::{Note, Reporter, day_of, load_bars, load_with_lead, odd_texts};
+use stockwise_venues::splits::find;
 use stockwise_venues::{MarketFeed, OddBar, YahooFeed};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const D1: SegmentKind = SegmentKind::Bars1d;
-const ALL: (i64, i64) = (0, 1_900_000_000 * 1_000_000_000);
+/// From 2022 on. The feed pauses between two pages, and an earlier start would only add empty ones.
+const ALL: (i64, i64) = (1_640_995_200 * 1_000_000_000, 1_900_000_000 * 1_000_000_000);
 
 fn recorded(symbol: &str) -> Value {
     let all: Value = serde_json::from_str(include_str!("fixtures/yahoo_odd_days.json")).unwrap();
@@ -399,4 +401,52 @@ async fn a_day_is_named_once_when_earlier_bars_are_loaded_for_a_strategy() {
     assert_eq!(bars.len(), 6);
     let said = notes.0.lock().unwrap();
     assert_eq!(said.len(), 1, "{said:?}");
+}
+
+/// Yahoo's range of the odd day is ten times too low, so the price seen that day is ten times above it.
+#[tokio::test]
+async fn an_odd_day_is_no_split_and_no_restatement() {
+    let mut answer = recorded("VOD.L");
+    let quote = &mut answer["chart"]["result"][0]["indicators"]["quote"][0];
+    for column in ["high", "low", "close"] {
+        quote[column][3] = json!(6.75);
+    }
+    let odd_ns = answer["chart"]["result"][0]["timestamp"][3]
+        .as_i64()
+        .unwrap()
+        * 1_000_000_000;
+    let feed = yahoo(&answer).await;
+    let seen = Price::try_new(dec!(0.6932)).unwrap();
+    let check = SplitCheck {
+        instrument: id("VOD.L"),
+        since_ns: odd_ns - 86_400 * 1_000_000_000,
+        seen: Some((seen, odd_ns)),
+    };
+    let mut notes = Vec::new();
+    let found = find(&feed, &[check], |_| None, ALL.1, &mut notes).await;
+    assert!(
+        found.splits.is_empty() && found.restated.is_empty(),
+        "{found:?}"
+    );
+    assert!(found.unsure.is_empty() && notes.is_empty(), "{notes:?}");
+}
+
+/// Yahoo sends both in one answer.
+#[tokio::test]
+async fn a_split_and_an_odd_day_come_from_the_same_answer() {
+    let mut answer = recorded("VOD.L");
+    let result = &mut answer["chart"]["result"][0];
+    let ex = result["timestamp"][5].clone();
+    result["events"] = json!({ "splits": { "1": {
+        "date": ex, "numerator": 5.0, "denominator": 1.0, "splitRatio": "5:1"
+    } } });
+    let feed = yahoo(&answer).await;
+    let page = feed
+        .fetch_history(&id("VOD.L"), "1d", ALL.0, ALL.1)
+        .await
+        .unwrap();
+    assert_eq!(
+        (page.splits.len(), page.odd.len(), page.bars.len()),
+        (1, 1, 6)
+    );
 }

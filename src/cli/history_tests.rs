@@ -673,3 +673,17 @@ async fn old_minute_bars_get_dividends_only_in_their_own_units() {
 fn router_to_nowhere() -> KeylessRouter {
     router("http://127.0.0.1:1")
 }
+
+#[test]
+fn the_same_odd_day_is_told_once_however_often_the_bars_are_loaded() {
+    let told = Mutex::default();
+    let id: InstrumentId = "VOD.L".parse().unwrap();
+    let odd = |day: i64| OddBar::new(day * DAY_NS, (day + 1) * DAY_NS - 1, 0, true);
+    assert_eq!(news(&id, &[odd(1)], &told).len(), 1);
+    assert!(news(&id, &[odd(1)], &told).is_empty());
+    let more = news(&id, &[odd(1), odd(2)], &told);
+    assert!(
+        more.len() == 1 && more[0].contains("1970-01-03"),
+        "{more:?}"
+    );
+}
