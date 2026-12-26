@@ -24,6 +24,7 @@ mod record;
 mod references;
 mod report;
 mod report_html;
+mod returns;
 pub mod risk;
 mod run;
 pub mod runtime;

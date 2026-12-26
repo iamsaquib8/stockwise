@@ -268,7 +268,7 @@ pub(in crate::cli) fn held(
 
 /// A share whose number differs between the trades and the holdings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(super) struct Difference {
+pub(in crate::cli) struct Difference {
     pub symbol: String,
     /// `None` when it is not known whether the share was split.
     pub from_trades: Option<Decimal>,

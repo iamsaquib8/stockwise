@@ -43,7 +43,7 @@ impl Broker {
         }
     }
 
-    const fn name(self) -> &'static str {
+    pub(super) const fn name(self) -> &'static str {
         match self {
             Self::Groww => "Groww",
         }
@@ -85,6 +85,15 @@ pub enum HoldingsCommand {
         /// Save without asking.
         #[arg(long)]
         yes: bool,
+    },
+    /// Show what your imported trades earned after charges, next to the same money in a Nifty 50 fund.
+    ///
+    /// It also lists the dividends you received. It is a record of the past and gives no advice.
+    #[command(after_help = "Example: stockwise holdings returns --to 2026-03-31")]
+    Returns {
+        /// Last day to count (`YYYY-MM-DD`). Default: the last day with a closing price.
+        #[arg(long)]
+        to: Option<String>,
     },
 }
 
@@ -166,6 +175,30 @@ fn load(folder: &Path, broker: Broker) -> Result<Option<Snapshot>> {
         );
     }
     Ok(snapshot)
+}
+
+/// The imported trades of each broker that has any, oldest first.
+pub(super) fn saved_trades(folder: &Path) -> Result<Vec<(Broker, Vec<trades::Trade>)>> {
+    let mut all = Vec::new();
+    for &broker in Broker::value_variants() {
+        let trades = trades::saved(folder, broker)?;
+        if !trades.is_empty() {
+            all.push((broker, trades));
+        }
+    }
+    Ok(all)
+}
+
+/// Every share whose number does not follow from `trades`; `None` without imported holdings of `broker`.
+pub(super) fn differences(
+    folder: &Path,
+    broker: Broker,
+    trades: &[trades::Trade],
+    splits: &trades::Splits,
+    today: NaiveDate,
+) -> Result<Option<Vec<trades::Difference>>> {
+    let holdings = load(folder, broker)?;
+    Ok(holdings.map(|h| trades::compare(trades, splits, &h, today)))
 }
 
 /// The settings with every imported share added to the typed `[[lots]]`.
@@ -435,6 +468,9 @@ pub(super) async fn run(
         } => (file, *broker, matches, *yes),
         HoldingsCommand::Trades { file, broker, yes } => {
             return trades::run(file, *broker, *yes, format).await;
+        }
+        HoldingsCommand::Returns { to } => {
+            return super::returns::run(&folder()?, to.as_deref(), format).await;
         }
     };
     let folder = folder()?;

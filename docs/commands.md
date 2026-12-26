@@ -222,6 +222,7 @@ When a source does not answer, the last good price stays, marked with its age: `
 ```bash
 stockwise holdings import holdings.xlsx --broker groww
 stockwise holdings trades orders.xlsx --broker groww
+stockwise holdings returns
 ```
 
 `import` reads your real shares from the file your broker lets you download, so that you do not have to type
@@ -285,6 +286,16 @@ It shows a summary and asks before it saves. `--broker` and `--yes` work as for 
   a date a spreadsheet has rewritten, or an order that is there twice. Use the file as downloaded.
 - Cancelled, rejected and failed orders are left out and counted. Futures and options are not read.
 - Saved as traded, not adjusted for splits, in `groww-trades.json` in the same folder.
+
+### What your shares earned
+
+`holdings returns` shows what your imported trades earned after charges, next to the same money in a Nifty 50
+index fund on the same days, and the dividends you received. It says when it is too early to tell. How it
+counts is in [What your shares earned](returns.md).
+
+| Option | Meaning |
+|---|---|
+| `--to <DATE>` | Last day to count. Default: the last day with a closing price |
 
 ## vault
 
