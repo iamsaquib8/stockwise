@@ -212,7 +212,7 @@ pub(crate) fn say_odd(id: &InstrumentId, odd: &[OddBar]) {
 }
 
 /// Words the notes on stderr.
-struct Terminal;
+pub(super) struct Terminal;
 
 /// [`Terminal`] that keeps a last bar without an official close for the caller to report.
 #[derive(Default)]

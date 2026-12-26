@@ -33,7 +33,10 @@ fn attach(command: Command) -> Command {
                     .map(|v| CompletionCandidate::new(v.id))
                     .collect()
             })),
-            "config" | "report" | "out" => arg.add(ArgValueCompleter::new(path_candidates)),
+            "group" => arg.add(ArgValueCandidates::new(group_candidates)),
+            "config" | "report" | "out" | "file" => {
+                arg.add(ArgValueCompleter::new(path_candidates))
+            }
             "client" => arg.add(ArgValueCandidates::new(client_candidates)),
             _ => arg,
         })
@@ -64,6 +67,16 @@ fn symbol_candidates() -> Vec<CompletionCandidate> {
         .filter(|symbol| is_plain(symbol) && seen.insert(symbol.clone()))
         .enumerate()
         .map(|(order, symbol)| CompletionCandidate::new(symbol).display_order(Some(order)))
+        .collect()
+}
+
+/// The groups of the default config.
+fn group_candidates() -> Vec<CompletionCandidate> {
+    let groups = load_config(None).unwrap_or_default().groups;
+    let names = groups.into_iter().map(|group| group.name);
+    names
+        .filter(|name| is_plain(name))
+        .map(CompletionCandidate::new)
         .collect()
 }
 
@@ -128,6 +141,11 @@ mod tests {
             (vec!["vault", "verify", "--symbol", "INFY"], "INFY.NS"),
             (vec!["backtest", "sma"], "sma-cross"),
             (vec!["run", "rsi"], "rsi-reversion"),
+            (vec!["signal", "check", "sma"], "sma-cross"),
+            (
+                vec!["signal", "check", "sma-cross", "--symbols", "INFY"],
+                "INFY.NS",
+            ),
             (vec!["venue", "login", "zer"], "zerodha"),
             (vec!["connect", "curs"], "cursor"),
         ] {
