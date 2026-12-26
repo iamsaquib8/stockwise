@@ -12,6 +12,9 @@ use stockwise_types::{Bar, InstrumentId, Price, Split};
 
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
 
+/// No regular session is longer, with its closing auction.
+const SESSION_NS: i64 = DAY_NS / 2;
+
 /// A price this far outside the range of its own day was restated since.
 const RESTATED: Decimal = dec!(1.2);
 
@@ -33,7 +36,7 @@ pub struct Found {
     /// Shares whose earlier prices were restated although no split is named, and from when on their prices
     /// are current.
     pub restated: Vec<(InstrumentId, i64)>,
-    /// Shares that took too long.
+    /// Shares that took too long, or gave no answer that settles it. The next look begins with others.
     pub attempted: Vec<InstrumentId>,
     /// The first failure, for the user.
     pub failure: Option<String>,
@@ -134,6 +137,7 @@ pub async fn find(
                 found.looked_up.push(id);
             }
             Ok(Look::TooEarly) => {
+                found.attempted.push(id.clone());
                 found.unsure.insert(id);
             }
             Ok(Look::None(restated)) => {
@@ -162,6 +166,7 @@ pub async fn find(
                 found
                     .failure
                     .get_or_insert_with(|| format!("could not look for splits of {shown}: {e}"));
+                found.attempted.push(id.clone());
                 found.unsure.insert(id);
             }
         }
@@ -202,15 +207,16 @@ async fn look(
     })
 }
 
-/// The UTC day of a price. Exactly midnight stands for a price without a time.
-fn seen_day(ts_ns: i64) -> Option<i64> {
-    (ts_ns.rem_euclid(DAY_NS) != 0).then(|| ts_ns.div_euclid(DAY_NS))
+/// Whether a price from `ts_ns` was made in the session of the bar that opened at `open_ns`. Not by the UTC
+/// day, because Sydney opens on the day before. Exactly midnight stands for a price without a time.
+fn made_in(ts_ns: i64, open_ns: i64) -> bool {
+    ts_ns.rem_euclid(DAY_NS) != 0 && (0..SESSION_NS).contains(&(ts_ns - open_ns))
 }
 
 /// The day of the price seen, when it is among the bars that were left out.
 fn left_out(seen: Option<(Price, i64)>, odd: &[OddBar]) -> Option<NaiveDate> {
-    let day = seen_day(seen?.1)?;
-    let same = |o: &&OddBar| o.left_out && o.open_ts_ns.div_euclid(DAY_NS) == day;
+    let (_, ts_ns) = seen?;
+    let same = |o: &&OddBar| o.left_out && made_in(ts_ns, o.open_ts_ns);
     odd.iter().find(same).map(|o| o.day)
 }
 
@@ -218,9 +224,7 @@ fn left_out(seen: Option<(Price, i64)>, odd: &[OddBar]) -> Option<NaiveDate> {
 /// trade can explain it.
 fn restated(seen: Option<(Price, i64)>, bars: &[Bar]) -> Option<Decimal> {
     let (price, ts_ns) = seen?;
-    let day = seen_day(ts_ns)?;
-    let same = |b: &&Bar| b.open_ts_ns.div_euclid(DAY_NS) == day;
-    let bar = bars.iter().find(same)?;
+    let bar = bars.iter().rfind(|b| made_in(ts_ns, b.open_ts_ns))?;
     let (price, low, high) = (
         price.as_decimal(),
         bar.low.as_decimal(),

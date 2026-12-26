@@ -44,6 +44,9 @@ pub struct LastGood {
     /// When the market made it, in UTC.
     pub time: Option<String>,
     pub age_seconds: i64,
+    /// When [`Self::age_seconds`] was right, in seconds since 1970.
+    #[serde(skip)]
+    pub aged_at: i64,
 }
 
 impl LastGood {
@@ -53,7 +56,14 @@ impl LastGood {
             currency: currency(&row.instrument()?),
             time: row.ts_ns.map(utc_time),
             age_seconds: row.age_secs(now)?,
+            aged_at: now,
         })
+    }
+
+    /// Let it grow old until `now`: the other symbols can take a while.
+    pub(super) fn age_until(&mut self, now: i64) {
+        self.age_seconds += (now - self.aged_at).max(0);
+        self.aged_at = now;
     }
 
     fn age(&self) -> String {
@@ -62,7 +72,7 @@ impl LastGood {
 }
 
 /// Whether `err` says nothing about the symbol itself, so that its last price still means something.
-fn source_failed(err: &VenueError) -> bool {
+pub(super) fn source_failed(err: &VenueError) -> bool {
     matches!(
         err,
         VenueError::Http(_)
@@ -262,11 +272,12 @@ fn csv_row(r: &QuoteRow) -> String {
         last_good
             .map(|l| l.age_seconds.to_string())
             .unwrap_or_default(),
+        text(&last_good.and_then(|l| l.currency.clone())),
     ]
     .join(",")
 }
 
-const CSV_HEADER: &str = "symbol,venue,last,bid,ask,spread,size,ts_ns,currency,prev_close,change_pct,error,source,time,last_good_price,last_good_time,last_good_age_seconds";
+const CSV_HEADER: &str = "symbol,venue,last,bid,ask,spread,size,ts_ns,currency,prev_close,change_pct,error,source,time,last_good_price,last_good_time,last_good_age_seconds,last_good_currency";
 
 pub(super) fn emit_quotes(
     format: OutputFormat,
@@ -363,7 +374,7 @@ mod tests {
         assert_eq!(json[0]["time"], "2023-11-14T22:13:20Z");
         assert!(CSV_HEADER.contains(",error,source,time"));
         let csv = csv_row(&rows[0]);
-        assert!(csv.ends_with(",yahoo,2023-11-14T22:13:20Z,,,"), "{csv}");
+        assert!(csv.ends_with(",yahoo,2023-11-14T22:13:20Z,,,,"), "{csv}");
         assert_eq!(csv.split(',').count(), CSV_HEADER.split(',').count());
 
         let text = shown(&rows);
@@ -418,10 +429,16 @@ mod tests {
         assert_eq!(last.age_seconds, 3 * 3600);
         let csv = csv_row(&row);
         assert!(
-            csv.ends_with(",yahoo,,1.267,2023-11-14T22:13:20Z,10800"),
+            csv.ends_with(",yahoo,,1.267,2023-11-14T22:13:20Z,10800,GBP"),
             "{csv}"
         );
         assert_eq!(csv.split(',').count(), CSV_HEADER.split(',').count());
+        // Other symbols took an hour. Asked twice, the hour counts once.
+        let mut later = last.clone();
+        for _ in 0..2 {
+            later.age_until(now + 3600);
+        }
+        assert_eq!(later.age_seconds, 4 * 3600);
         let text = shown(&[row]);
         assert!(text.ends_with("last good price, 3h old"), "{text}");
         assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");

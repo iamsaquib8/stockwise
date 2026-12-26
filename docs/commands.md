@@ -1,7 +1,7 @@
 # Commands
 
-Thirteen commands: `tui`, `watch`, `alert`, `dashboard`, `statusbar`, `holdings`, `vault`, `backtest`, `signal`,
-`run`, `order`, `venue` and `mcp`, plus `connect`, which registers `mcp` with AI hosts. `stockwise <command> --help` is the
+Fourteen commands: `tui`, `watch`, `alert`, `dashboard`, `statusbar`, `holdings`, `vault`, `backtest`, `signal`,
+`run`, `compare`, `order`, `venue` and `mcp`, plus `connect`, which registers `mcp` with AI hosts. `stockwise <command> --help` is the
 full reference.
 
 ## Options for every command
@@ -400,6 +400,27 @@ Runs a strategy on finished bars against the paper account until `Ctrl+C`. See
 [Paper trading](paper.md#run). `--file <LIST>` takes the [symbols in a file](#symbols-from-a-file) instead of `--symbols`.
 `--paper` is the default. `--live` needs `--yes-live` and does not
 trade yet. `--headless` is accepted and has no effect.
+
+## compare
+
+```bash
+stockwise compare sma-cross --symbols AAPL,MSFT
+```
+
+Shows how far `run` has drifted from its backtest: both results next to each other, and the trades that
+only one of them made. See [Paper trading](paper.md#compare-run-with-its-backtest). To compare several
+strategies with each other, give them all to [`backtest`](backtesting.md#compare-several-strategies).
+
+`<STRATEGY>` is what you gave to `run`, or the name in the strategy file. Without options, the settings that
+`run` used last count.
+
+| Option | Meaning |
+|---|---|
+| `--symbols` | The symbols `run` traded. Else `-w` |
+| `--resolution`, `--size` | As given to `run` |
+| `--from` | Leave out starts of `run` before this day (`YYYY-MM-DD`) |
+
+`--json` prints everything. `--csv` has one row per trade that only one of them made.
 
 ## order
 

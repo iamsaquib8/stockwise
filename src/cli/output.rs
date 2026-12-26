@@ -216,6 +216,10 @@ mod tests {
         ("backtest", "json, csv"),
         ("signal check", "json, csv"),
         ("run", "json, csv (one record per execution event)"),
+        (
+            "compare",
+            "json, csv (one row per trade that only one of them made)",
+        ),
         ("order buy", "json, csv"),
         ("order sell", "json, csv"),
         ("order cancel", "json, csv"),
@@ -418,6 +422,7 @@ mod tests {
                     currency: Some("USD".into()),
                     time: Some("2026-12-23T21:00:00Z".into()),
                     age_seconds: 60,
+                    aged_at: 0,
                 }),
             }]),
             json(&backtest),
