@@ -43,7 +43,14 @@ There are 15 tools, grouped here by what they change.
 | Changes the paper account | `get_paper_positions` (fills waiting orders first), `cancel_paper_order` |
 | Places a paper order | `place_paper_order` |
 
-There is no live order tool. `run_backtest` takes one symbol at a time.
+There is no live order tool.
+
+`run_backtest` takes one `symbol`, or several `symbols` separated by commas, such as
+`AAPL,MSFT,JNJ,JPM`. Several symbols share one account and must trade in one currency. This is also how
+to test a `rebalance` file ([baskets](backtesting.md#baskets)). The numbers are those of
+`stockwise backtest` for the same symbols, dates and settings. Two differences are left with a single
+`symbol`: `walkforward` uses other windows than `--walkforward`, and a size above your risk limits gives
+refused orders instead of an error.
 
 ## Resources
 
@@ -60,11 +67,23 @@ app reads the resource again. An app that cannot subscribe reads them as before.
 
 - One resource sends at most one update a second. The server follows at most 50 symbols, 5 order books
   and 32 subscriptions at a time, for all apps together.
-- Prices are only fetched while an app is subscribed. A subscription ends when the app unsubscribes or
-  goes away. Updates also pause when the app has read none of many for 10 minutes; reading the resource
-  again brings them back.
-- `late` is true when a price is more than two minutes old in an open market, or when its feed does not
-  answer. `late_note` says why. Free NSE and BSE prices are about 15 minutes late.
+- Prices are only fetched all the time while an app is subscribed. A subscription ends when the app
+  unsubscribes or goes away. Updates also pause when the app has read none of many for 10 minutes;
+  reading the resource again brings them back.
+- Over HTTP, a session ends after 5 minutes without traffic, and its subscriptions with it. While an
+  older app is subscribed, the server therefore sends it a `ping` every 100 seconds or so. An app that
+  leaves three of them unanswered counts as gone. If it comes back later, it has to connect and
+  subscribe again.
+- `late` is true when a price is more than two minutes old in an open market, when an order book is more
+  than 6 seconds old, or when the feed does not answer. `late_note` (`note` in an order book) says why.
+  You get an update when this changes, also if the prices are the same. Free NSE and BSE prices are
+  about 15 minutes late.
+- `last_order` of a running strategy is only ever an order of that run, not a manual one or one of
+  another run.
+- A strategy leaves the list when it stops. If its program was killed or crashed, it is shown as
+  `not answering` after 45 seconds and leaves the list after a day.
+- An app that asks for more than fits is told which resources the server follows. Those places are then
+  its own; no other app can take them.
 - Shares have no order book here, because the free price feed has none. The answer says so.
 
 A running server reads `[risk]` in the settings file again for each order and preview, so arming the
