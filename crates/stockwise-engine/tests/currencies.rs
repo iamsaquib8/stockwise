@@ -94,11 +94,11 @@ fn pence_and_pounds_are_one_currency_for_cash_charges_and_limits() {
         dec!(1.267),
         &none,
     ));
-    // 0.1% slippage, then 0.25% charges, in pounds.
+    // 0.1% slippage, then 0.25% charges and 0.5% stamp duty, in pounds.
     assert_eq!(fill.fill_price, px(dec!(1.268267)));
-    assert_eq!(fill.fee, Money::new(dec!(31.71), Currency::GBP));
+    assert_eq!(fill.fee, Money::new(dec!(95.12), Currency::GBP));
     let cash = paper.ledger().cash_balance(Currency::GBP).amount;
-    assert_eq!(cash, dec!(100000) - dec!(12682.67) - dec!(31.71));
+    assert_eq!(cash, dec!(100000) - dec!(12682.67) - dec!(95.12));
     // 20,000 of them are more than one order may be.
     let more = ("b", Side::Buy, 20_000);
     let event = send(
@@ -126,7 +126,7 @@ fn pence_and_pounds_are_one_currency_for_cash_charges_and_limits() {
     ));
     let marks = BTreeMap::from([(vod, px(dec!(1.267))), (fund.clone(), px(dec!(137.35)))]);
     let equity = paper.ledger().equity(Currency::GBP, &marks).unwrap();
-    assert!((dec!(99900)..dec!(100000)).contains(&equity), "{equity}");
+    assert!((dec!(99700)..dec!(99800)).contains(&equity), "{equity}");
     let too_much = ("d", Side::Buy, 100);
     let event = send(
         &mut paper,
@@ -434,10 +434,10 @@ fn a_buy_in_pence_is_cut_to_the_pounds_there_are() {
         panic!("{events:?}");
     };
     assert!(!rest.is_empty(), "the rest of the order is refused");
-    // One more share, with 0.1% slippage and 0.25% charges, would cost more than 100,000 pounds.
-    assert_eq!(fill.fill_qty.as_decimal(), dec!(78651));
+    // One more share, with 0.1% slippage, 0.25% charges and 0.5% stamp duty, would cost more than 100,000 pounds.
+    assert_eq!(fill.fill_qty.as_decimal(), dec!(78260));
     let ledger = paper.ledger();
-    assert_eq!(ledger.cash_balance(Currency::GBP).amount, dec!(0.152183));
+    assert_eq!(ledger.cash_balance(Currency::GBP).amount, dec!(1.01458));
     assert_eq!(ledger.cash_balance(Currency::USD), dollars);
 }
 
