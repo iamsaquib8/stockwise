@@ -1,7 +1,7 @@
 //! Prices of the symbols that strategy rules look at without trading them.
 
 use crate::cli::error::bail_invalid;
-use crate::cli::history;
+use crate::cli::{history, symbols};
 use anyhow::{Context, Result};
 use stockwise_engine::TomlStrategySpec;
 use stockwise_types::{Bar, InstrumentId, MarketEvent};
@@ -19,17 +19,17 @@ pub(super) async fn load(
     kind: SegmentKind,
     events: &[MarketEvent],
 ) -> Result<(TomlStrategySpec, Vec<Bar>, Vec<String>)> {
-    let symbols = spec.reference_symbols()?;
+    let looked_at = spec.reference_symbols()?;
     let (mut all, mut unofficial, mut warnings) = (Vec::new(), Vec::new(), Vec::new());
-    let Some(needed) = Needed::new(&spec, kind, events).filter(|_| !symbols.is_empty()) else {
+    let Some(needed) = Needed::new(&spec, kind, events).filter(|_| !looked_at.is_empty()) else {
         return Ok((spec, unofficial, warnings));
     };
     let (from, end) = (Some(needed.from), Some(needed.end));
-    for id in &symbols {
-        let (bars, late) =
-            history::load_from(None, feed, vault, id, kind, from, end, needed.lead_ns)
-                .await
-                .with_context(|| no_prices_text(id))?;
+    for id in &looked_at {
+        let loaded = history::load_from(None, feed, vault, id, kind, from, end, needed.lead_ns)
+            .await
+            .with_context(|| no_prices_text(id));
+        let (bars, late) = symbols::suggest(id, loaded).await?;
         warnings.extend(needed.check(id, &bars)?);
         unofficial.extend(late);
         all.extend(bars);
@@ -46,4 +46,79 @@ pub(super) fn ensure_followable(id: &InstrumentId) -> Result<()> {
         );
     }
     Ok(stockwise_venues::ensure_supported(id)?)
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use stockwise_types::{Price, Tick};
+    use stockwise_venues::VenueError;
+
+    /// Has no symbol at all.
+    pub struct Nothing;
+
+    #[async_trait::async_trait]
+    impl MarketFeed for Nothing {
+        fn id(&self) -> &str {
+            "nothing"
+        }
+
+        async fn fetch_quote(&self, _: &InstrumentId) -> Result<Tick, VenueError> {
+            Err(VenueError::NotFound("404".into()))
+        }
+
+        async fn fetch_bars(
+            &self,
+            _: &InstrumentId,
+            _: &str,
+            _: usize,
+        ) -> Result<Vec<Bar>, VenueError> {
+            Err(VenueError::NotFound("404".into()))
+        }
+
+        async fn fetch_bars_between(
+            &self,
+            _: &InstrumentId,
+            _: &str,
+            _: i64,
+            _: i64,
+        ) -> Result<Vec<Bar>, VenueError> {
+            Err(VenueError::NotFound("404".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_symbol_in_the_rules_gets_matches() {
+        let dir = std::env::temp_dir().join(format!("stockwise-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let vault = Vault::open(&dir).unwrap();
+        // The built-in names know HDFC, so nothing is searched.
+        let spec: TomlStrategySpec = toml::from_str(
+            "name = 'follow'\nkind = 'rules'\norder_qty = '1'\n\
+             entry = ['close of HDFC > 10']\nexit = ['close of HDFC < 5']",
+        )
+        .unwrap();
+        let price = Price::try_new(rust_decimal::Decimal::TEN).unwrap();
+        let bar = MarketEvent::Bar(Bar {
+            instrument: "INFY.NS".parse().unwrap(),
+            open_ts_ns: 19_400 * history::DAY_NS,
+            close_ts_ns: 19_401 * history::DAY_NS - 1,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            volume: rust_decimal::Decimal::ONE,
+        });
+        let err = load(spec, &Nothing, &vault, SegmentKind::Bars1d, &[bar])
+            .await
+            .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("(did you mean HDFCBANK.NS, HDFCLIFE.NS, HDFCAMC.NS?)"),
+            "{text}"
+        );
+        assert!(text.contains("which the rules look at"), "{text}");
+        drop(vault);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
