@@ -963,7 +963,7 @@ async fn an_order_is_sent_only_when_splits_are_known_and_nothing_was_corrected()
         quotes: quotes(),
         ..Feed::default()
     };
-    let why = settle_first(&down, &mut paper, &limits(), &aapl()).await;
+    let why = settle_first(&down, &mut paper, &limits(), &aapl(), None).await;
     assert!(
         why.unwrap_err()
             .to_string()
@@ -977,17 +977,21 @@ async fn an_order_is_sent_only_when_splits_are_known_and_nothing_was_corrected()
         splits: vec![split],
         ..Feed::default()
     };
-    let why = settle_first(&feed, &mut paper, &limits(), &aapl()).await;
+    let why = settle_first(&feed, &mut paper, &limits(), &aapl(), None).await;
     assert!(why.unwrap_err().to_string().contains("you hold 2"));
     assert_eq!(held(&paper), dec!(2));
-    settle_first(&feed, &mut paper, &limits(), &aapl())
+    // Booked by another program since the command first read the account, before any look of its own.
+    let why = settle_first(&feed, &mut paper, &limits(), &aapl(), None).await;
+    assert!(why.unwrap_err().to_string().contains("you hold 2"));
+    let known = paper.last_split(&aapl()).unwrap();
+    settle_first(&feed, &mut paper, &limits(), &aapl(), known)
         .await
         .unwrap();
 
     // Another share is not held up, nor is an exit from one that is gone.
     let mut paper = bought();
     let msft = "MSFT".parse().unwrap();
-    settle_first(&feed, &mut paper, &limits(), &msft)
+    settle_first(&feed, &mut paper, &limits(), &msft, None)
         .await
         .unwrap();
     let mut paper = bought();
@@ -995,7 +999,7 @@ async fn an_order_is_sent_only_when_splits_are_known_and_nothing_was_corrected()
         gone: vec![aapl()],
         ..Feed::default()
     };
-    settle_first(&gone, &mut paper, &limits(), &aapl())
+    settle_first(&gone, &mut paper, &limits(), &aapl(), None)
         .await
         .unwrap();
     assert_eq!(held(&paper), dec!(10));
