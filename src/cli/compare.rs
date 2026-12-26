@@ -96,6 +96,7 @@ impl Comparison {
 
 /// Print the comparison. `run` holds the settings that all strategies share.
 pub fn emit(comparison: &Comparison, run: &Run, format: OutputFormat) -> Result<()> {
+    report::note_file(run, format);
     if format != OutputFormat::Human {
         for missing in &comparison.strategies[0].missing_days {
             eprintln!("warning: {}", missing.text());
@@ -161,6 +162,9 @@ fn human(comparison: &Comparison, run: &Run) -> String {
         first.bars
     );
     out.push_str(&row("Period", &format!("{from} to {to}")));
+    if let Some(file) = &run.args.query.file {
+        out.push_str(&row("Symbols", &file.label()));
+    }
     out.push_str(&row("Prices", &report::prices_text(first, run)));
     for missing in &first.missing_days {
         out.push_str(&row("Missing", &missing.text()));

@@ -42,6 +42,10 @@ fn answer(venue: &mut Venue, path: &str) -> (&'static str, String) {
         return ("404 Not Found", "{}".to_string());
     }
     venue.requests.push(path.to_string());
+    if path.contains("NOSUCH") {
+        let body = r#"{"chart":{"error":{"code":"Not Found"}}}"#;
+        return ("404 Not Found", body.to_string());
+    }
     let param = |name: &str| -> i64 {
         path.split(['?', '&'])
             .find_map(|p| p.strip_prefix(name)?.strip_prefix('='))
@@ -668,6 +672,41 @@ async fn old_minute_bars_get_dividends_only_in_their_own_units() {
         let kept = v.1.read_bars(&ko, kind, i64::MIN, days_ago(39)).unwrap();
         assert_eq!(kept, bars, "minutes Yahoo no longer has are kept");
     }
+}
+
+#[tokio::test]
+async fn a_list_is_downloaded_past_a_name_that_the_venue_does_not_have() {
+    let (venue, router) = stub().await;
+    let v = TempVault::new("list");
+    let path = v.0.join("us.txt");
+    std::fs::write(&path, "KO\nNOSUCH\n\nPEP, NOSUCH2\n").unwrap();
+    let file = SymbolFile::read(&path).unwrap();
+    let from = Some(day_of(days_ago(20)).to_string());
+    let pull = async |router: &KeylessRouter| {
+        let format = OutputFormat::Json;
+        let pulled = pull_file(router, &v.1, &file, "1d", from.as_deref(), None, format).await;
+        pulled.unwrap_err()
+    };
+    let err = pull(&router).await;
+    let why = format!("{err:#}");
+    assert!(
+        why.starts_with("2 of 4 symbols were not downloaded: line 2 of `us.txt`: AUTO:NOSUCH: "),
+        "{why}"
+    );
+    assert!(crate::cli::error::json_error(&err).contains("not_found"));
+    for symbol in ["KO", "PEP"] {
+        let id = symbol.parse().unwrap();
+        let bars = v.1.read_bars(&id, SegmentKind::Bars1d, i64::MIN, i64::MAX);
+        assert!(bars.unwrap().len() > 10, "{symbol}");
+    }
+
+    // When the venue wants a pause, the other names are not asked for.
+    let asked = venue.lock().unwrap().requests.len();
+    venue.lock().unwrap().throttle = 1_000;
+    let why = format!("{:#}", pull(&router).await);
+    assert!(why.starts_with("4 of 4 symbols"), "{why}");
+    assert_eq!(venue.lock().unwrap().requests.len(), asked);
+    assert!(venue.lock().unwrap().throttle > 980);
 }
 
 fn router_to_nowhere() -> KeylessRouter {

@@ -499,6 +499,14 @@ fn fill_text(timing: FillTiming) -> &'static str {
     }
 }
 
+fn symbols_text(run: &Run) -> String {
+    let symbols = run.symbols().join(", ");
+    match &run.args.query.file {
+        Some(file) => format!("{symbols} ({})", file.label()),
+        None => symbols,
+    }
+}
+
 fn settings_section(output: &BacktestOutput, run: &Run) -> String {
     let (from, to) = run.period();
     let risk = &run.config.risk_limits;
@@ -509,7 +517,7 @@ fn settings_section(output: &BacktestOutput, run: &Run) -> String {
         ""
     };
     let rows = [
-        ("Symbols", run.symbols().join(", ")),
+        ("Symbols", symbols_text(run)),
         ("Dates", format!("{from} to {to}")),
         (
             "Bars",

@@ -97,7 +97,15 @@ impl RuleCondition {
         }
     }
 
-    fn map(&self, f: impl Fn(&str) -> String) -> Self {
+    /// As in the file: a string, or `{"any_of": [...]}`.
+    pub(crate) fn json(&self) -> serde_json::Value {
+        match self {
+            Self::One(text) => text.as_str().into(),
+            Self::Any(any) => serde_json::json!({ "any_of": any.any_of }),
+        }
+    }
+
+    pub(crate) fn map(&self, f: impl Fn(&str) -> String) -> Self {
         match self {
             Self::One(text) => Self::One(f(text)),
             Self::Any(any) => Self::Any(AnyOf {

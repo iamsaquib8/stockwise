@@ -153,7 +153,8 @@ Sells fill at the next open. Buys are sized at the close of that day and fill at
 A buy that is refused is tried again the next day.
 All symbols share one currency. Only whole shares are bought, never short. Stops, `exit_after_bars` and
 `--size` cannot be used. A target above `max_position_weight_pct` (25% by default) is refused, so an
-equal-weight basket needs at least four symbols.
+equal-weight basket needs at least four symbols. Put a long list in a text file and use
+[`--file`](commands.md#symbols-from-a-file).
 
 ## How a backtest runs
 
@@ -303,6 +304,8 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **The volume of coins from Yahoo is in money, not in coins**, so the volume limit is wrong for them. It is
   right for Binance and Coinbase.
 - **Without `--from`, the period depends on what is already saved.** Give the dates to repeat a test.
+- **A list of today's shares leaves out those that failed** and left the market, so the records in
+  `signal check` and in a backtest of such a list look better than they were.
 - **Paper positions follow splits only as well as Yahoo names them.** A spin-off changes nothing, and
   when Yahoo names no ratio StockWise only [says so](paper.md#splits-and-bonus-issues). No cash is paid for
   fractions of a share.

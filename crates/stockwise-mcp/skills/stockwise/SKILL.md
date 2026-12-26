@@ -34,8 +34,37 @@ arithmetic. Quotes for US and Indian shares and crypto need no key.
    ask the user to install it rather than installing it yourself.
 
 Commands: `stockwise tui` (the default), `stockwise watch`,
-`stockwise statusbar`, `stockwise vault`, `stockwise backtest`, `stockwise run`,
-`stockwise order`, `stockwise venue`, `stockwise mcp`, `stockwise connect`.
+`stockwise statusbar`, `stockwise vault`, `stockwise backtest`,
+`stockwise signal check`, `stockwise run`, `stockwise order`, `stockwise venue`,
+`stockwise mcp`, `stockwise connect`.
+
+## What the User's Rule Says Today
+
+`stockwise signal check` says what a rule the user chose says about each share
+after its last finished day, next to how that rule did on it. There is no MCP
+tool for it.
+
+```bash
+stockwise signal check sma-cross --symbols INFY.NS,AAPL --json
+stockwise signal check ./my-rule.toml --group india --json
+```
+
+| Answer | Meaning |
+| :--- | :--- |
+| `enter` | The rule gave a buy signal, and the order has not filled yet |
+| `hold` | The rule bought earlier and has not sold. This is **not** a signal to buy now |
+| `exit` | The rule gave a sell signal, and the order has not filled yet |
+| `out` | The rule holds nothing and waits |
+| `no_answer` | StockWise cannot tell; `reason` says why. Never guess the answer |
+
+- The user names the rule. If they have not, ask; do not pick one for them.
+- With every answer, name the record: `return_pct` against `holding_pct`,
+  `trades`, and the `warnings`. When `enough_trades` is false, say "too few to
+  judge". When `counted_share` is false, say that the record cannot be compared.
+- When `opened_since` is true, say for `enter` and `exit` that the price the rule
+  would get is gone.
+- Never turn an answer into advice, such as "buy", "sell" or "you should", and
+  never rank shares by their record. It is the output of a rule the user chose.
 
 ## Symbols and Currencies
 

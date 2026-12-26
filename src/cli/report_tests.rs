@@ -70,6 +70,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
     let assessment = assess(&result, &events, &config, Ok(index), 20, 0, Vec::new()).unwrap();
     let output = BacktestOutput {
         symbol: symbol.into(),
+        symbols_file: None,
         source: "yahoo".into(),
         last_bar: last_bar(SegmentKind::Bars1d, &events),
         missing_days: Vec::new(),
@@ -93,6 +94,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
         size: None,
         query: BarQuery {
             symbols: Vec::new(),
+            file: None,
             from: None,
             to: None,
             resolution: "1d".into(),

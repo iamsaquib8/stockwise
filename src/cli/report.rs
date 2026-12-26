@@ -26,6 +26,9 @@ use stockwise_venues::{MarketFeed, history::unofficial_text, quote_currency_know
 /// Widest line of the text output, for a default terminal window.
 const WIDTH: usize = 80;
 
+/// Why some symbols are compared with no index.
+pub(super) const NO_INDEX: &str = "there is no index to compare these symbols with";
+
 /// Every report StockWise writes starts with this, so that it may replace it later.
 pub(super) const GENERATOR: &str = "<meta name=\"generator\" content=\"StockWise";
 
@@ -70,6 +73,9 @@ impl BacktestArgs {
 #[derive(Debug, Clone, Serialize)]
 pub struct BacktestOutput {
     pub symbol: String,
+    /// Name of the file that named the symbols.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbols_file: Option<String>,
     /// Where the prices are from: the feeds, the exchange whose daily files were asked for, or
     /// `own` for the user's own file. From [`source_name`].
     pub source: String,
@@ -368,7 +374,7 @@ pub async fn index_bars(
 ) -> Result<Vec<Bar>, String> {
     let known = ids.iter().all(quote_currency_known);
     let Some(symbol) = market_index(ids).filter(|_| known) else {
-        return Err("there is no index to compare these symbols with".into());
+        return Err(NO_INDEX.into());
     };
     let opens = || {
         events.iter().filter_map(|e| match e {
@@ -427,6 +433,13 @@ pub fn check_target(path: &Path, force: bool) -> Result<()> {
     Ok(())
 }
 
+/// Name the `--file` with the symbols where the output has no place for it.
+pub(super) fn note_file(run: &Run, format: OutputFormat) {
+    if let (Some(file), OutputFormat::Csv) = (&run.args.query.file, format) {
+        eprintln!("note: symbols: {}", file.label());
+    }
+}
+
 /// Print `output`, and save it when `--report` was given.
 pub fn emit(output: &BacktestOutput, run: &Run, format: OutputFormat) -> Result<()> {
     // Saved first, so that closing a pager early does not lose the page.
@@ -435,6 +448,7 @@ pub fn emit(output: &BacktestOutput, run: &Run, format: OutputFormat) -> Result<
         std::fs::write(path, report_html::render(output, run)?)
             .with_context(|| format!("cannot write `{}`", path.display()))?;
     }
+    note_file(run, format);
     if format != OutputFormat::Human {
         for missing in &output.missing_days {
             eprintln!("warning: {}", missing.text());
@@ -787,6 +801,9 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
         report.bars
     );
     out.push_str(&row("Period", &format!("{from} to {to}")));
+    if let Some(file) = &run.args.query.file {
+        out.push_str(&row("Symbols", &file.label()));
+    }
     out.push_str(&row("Prices", &prices_text(report, run)));
     for missing in &report.missing_days {
         out.push_str(&row("Missing", &missing.text()));
