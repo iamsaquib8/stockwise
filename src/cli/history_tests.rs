@@ -848,12 +848,15 @@ async fn a_narrow_request_brings_back_the_whole_damaged_month() {
     let (_venue, router) = stub().await;
     let kind = SegmentKind::Bars1d;
     let ko: InstrumentId = "KO".parse().unwrap();
-    // Within the month, and just after it, where a download reaches back a week.
-    for days_after in [-3, 2] {
-        let v = TempVault::new(&format!("damaged-narrow-{days_after}"));
-        run(&router, &v.1, &ko, 200).await.unwrap();
+    // Within the month, and just after it, where a download reaches back a week. The oldest month has
+    // five days, and no saved bars before it.
+    let five_days = |ago: &i64| day_of(days_ago(ago - 5)).ends_with("-01");
+    let oldest = (170..210).find(five_days).unwrap();
+    for (nth, days_after) in [(2, -3), (2, 2), (0, -3), (0, 2)] {
+        let v = TempVault::new(&format!("damaged-narrow-{nth}-{days_after}"));
+        run(&router, &v.1, &ko, oldest).await.unwrap();
         let segments = v.1.list_segments(Some(&ko)).unwrap();
-        let month = &segments[2];
+        let month = &segments[nth];
         std::fs::write(v.0.join(&month.rel_path), b"half a file").unwrap();
         // The newest days are always asked for again, so this makes a hole after the month.
         let from = month.max_ts_ns + 1 + days_after * DAY_NS;
@@ -863,7 +866,7 @@ async fn a_narrow_request_brings_back_the_whole_damaged_month() {
             .await
             .unwrap();
         assert_eq!(bars[0].open_ts_ns, from);
-        assert_days(&v.1, &ko, 200);
+        assert_days(&v.1, &ko, oldest);
     }
 }
 
@@ -949,4 +952,35 @@ async fn days_without_trading_that_were_saved_before_are_not_tested() {
         .await
         .unwrap();
     assert_eq!(ago(&bars), (1..=19).rev().collect::<Vec<_>>());
+}
+
+/// A download reaches a week into its neighbours, and so from a gap into a damaged month.
+#[tokio::test]
+async fn a_gap_beside_a_damaged_month_does_not_move_its_file() {
+    let kind = SegmentKind::Bars1d;
+    let ko: InstrumentId = "KO".parse().unwrap();
+    for before in [true, false] {
+        let (venue, router) = stub().await;
+        let v = TempVault::new(&format!("damaged-beside-{before}"));
+        run(&router, &v.1, &ko, 200).await.unwrap();
+        let month = v.1.list_segments(Some(&ko)).unwrap()[2].clone();
+        let file = v.0.join(&month.rel_path);
+        std::fs::write(&file, b"half a file").unwrap();
+        let (first, last) = if before {
+            (month.min_ts_ns - 12 * DAY_NS, month.min_ts_ns - 3 * DAY_NS)
+        } else {
+            (month.max_ts_ns + 3 * DAY_NS, month.max_ts_ns + 12 * DAY_NS)
+        };
+        v.1.cut_coverage(&ko, kind, first, last).unwrap();
+        // One answer is enough for the month and the gap together, and none for the newest days.
+        for (answers, moved) in [(0, false), (1, true)] {
+            venue.lock().unwrap().requests.clear();
+            venue.lock().unwrap().serve = Some(answers);
+            let loaded = load_bars(&router, &v.1, &ko, kind, None, None).await;
+            assert_eq!(loaded.is_ok(), moved, "{before} {answers}");
+            let untouched = std::fs::read(&file).unwrap() == b"half a file";
+            assert_eq!(untouched, !moved, "{before} {answers}");
+        }
+        assert_days(&v.1, &ko, 200);
+    }
 }

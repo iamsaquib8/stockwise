@@ -530,13 +530,9 @@ pub async fn sync(
     // A download reaches back into the bars before it, and so into their month.
     let pad = overlap_ns(kind);
     let reach = (from.saturating_sub(pad), to.saturating_add(pad));
-    let whole = Damaged::widen(&damaged, reach);
-    let from = if whole.0 < reach.0 { whole.0 } else { from };
-    let to = if whole.1 > reach.1 {
-        whole.1.min(now_ns())
-    } else {
-        to
-    };
+    let touched = || damaged.iter().filter(|d| d.touches(reach));
+    let from = touched().fold(from, |from, d| from.min(d.span.0));
+    let to = touched().fold(to, |to, d| to.max(d.span.1.min(now_ns())));
     // The newest saved bar may have been saved while still forming, so it proves nothing.
     let saved: BTreeMap<i64, Decimal> = saved_bars
         .iter()
@@ -552,9 +548,10 @@ pub async fn sync(
     if dividends_known {
         covered = both(&covered, &vault.dividend_coverage(id, kind)?);
     }
+    let mut stretches: Vec<(i64, i64)> = Vec::new();
     for (gap_from, gap_to) in missing(&covered, from, to) {
         // Reach into saved bars on either side so the prices can be compared.
-        let mut start = if saved_bars.first().is_some_and(|b| b.open_ts_ns < gap_from) {
+        let start = if saved_bars.first().is_some_and(|b| b.open_ts_ns < gap_from) {
             gap_from - pad
         } else {
             gap_from
@@ -564,6 +561,19 @@ pub async fn sync(
         } else {
             gap_to
         };
+        // Two that reach into one damaged month are one download, as its file moves only once.
+        match stretches.last_mut() {
+            Some(last)
+                if damaged
+                    .iter()
+                    .any(|d| d.touches(*last) && d.touches((start, end))) =>
+            {
+                last.1 = last.1.max(end);
+            }
+            _ => stretches.push((start, end)),
+        }
+    }
+    for (mut start, end) in stretches {
         let repairs = damaged.iter().any(|d| d.touches((start, end)));
         let mut waiting = Vec::new();
         while start <= end {

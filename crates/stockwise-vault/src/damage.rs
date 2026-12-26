@@ -51,15 +51,6 @@ impl Damaged {
     pub fn touches(&self, (from_ns, to_ns): (i64, i64)) -> bool {
         self.range.0 <= to_ns && from_ns <= self.range.1
     }
-
-    /// `range`, made longer to hold every saved record of the months in `damaged` that it touches.
-    #[must_use]
-    pub fn widen(damaged: &[Self], range: (i64, i64)) -> (i64, i64) {
-        let touched = damaged.iter().filter(|d| d.touches(range));
-        touched.fold(range, |(from, to), d| {
-            (from.min(d.span.0), to.max(d.span.1))
-        })
-    }
 }
 
 /// What is wrong with the file at `path`. An error when it cannot be told, for example because the
