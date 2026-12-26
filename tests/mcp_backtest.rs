@@ -193,8 +193,27 @@ fn example(name: &str) -> String {
     file.join(name).to_str().unwrap().into()
 }
 
+/// `report` without `key` in its walk-forward windows, all of which have it.
+fn without(report: &Value, key: &str) -> Value {
+    let mut report = report.clone();
+    if let Some(folds) = report["walk_forward"]["folds"].as_array_mut() {
+        for fold in folds {
+            for part in ["in_sample", "out_of_sample"] {
+                let part = fold[part].as_object_mut().unwrap();
+                assert!(part.remove(key).is_some(), "{key}");
+            }
+        }
+    }
+    report
+}
+
 /// Everything the command reports is in the answer of the tool, with the same value.
 fn assert_same(cli: &Value, tool: &Value) {
+    let cli = if cli.get("walk_forward").is_some() {
+        without(cli, "equity_curve")
+    } else {
+        cli.clone()
+    };
     let mut want: Map<String, Value> = cli.as_object().unwrap().clone();
     let result = want.remove("result").unwrap();
     want.extend(result.as_object().unwrap().clone());
@@ -350,6 +369,137 @@ fn rules_that_look_at_another_symbol_give_the_numbers_of_the_command() {
         let tool = server
             .backtest(&file, json!({ "symbol": "AAPL" }))
             .unwrap_err();
+        assert!(tool.contains(why), "{tool}");
+    }
+}
+
+/// `backtest` with several strategies, from the command and from the tool.
+#[test]
+fn several_strategies_and_a_size_give_the_numbers_of_the_command() {
+    let home = Home::new("strategies");
+    let mut server = Server::start(&home);
+    let dip = home.file(
+        "dip.toml",
+        "entry = ['rsi(14) < 45']\nexit = ['rsi(14) > 55']",
+    );
+    let compare = |symbols: &str, extra: &[&str]| -> Result<Value, String> {
+        let out = home
+            .command()
+            .args(["--json", "backtest", "sma-cross", "breakout", &dip])
+            .args(["--symbols", symbols, "--from", FROM, "--to", TO])
+            .args(extra)
+            .output()
+            .unwrap();
+        if out.status.success() {
+            Ok(serde_json::from_slice(&out.stdout).unwrap())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).into())
+        }
+    };
+    let others = format!("breakout, {dip}");
+    let checks = [
+        "--walkforward",
+        "--cpcv",
+        "--monte-carlo",
+        "50",
+        "--size",
+        "20%",
+    ];
+    for (one, symbols) in [("symbol", "AAPL"), ("symbols", "MSFT,AAPL")] {
+        let cli = compare(symbols, &checks).unwrap();
+        let options = json!({
+            one: symbols,
+            "compare_with": others,
+            "size": "20%",
+            "walkforward": true,
+            "cpcv": true,
+            "monte_carlo": 50,
+        });
+        let tool = server.backtest("sma-cross", options).unwrap();
+        for together in [
+            "highest_sharpe",
+            "walk_forward_choice",
+            "monte_carlo_first_pct",
+            "cpcv",
+        ] {
+            assert!(!cli[together].is_null(), "{together}");
+            assert_eq!(tool[together], cli[together], "{together}");
+        }
+        assert_eq!(tool["highest_sharpe"]["tries"], 3);
+        let (cli, reports) = (&cli["strategies"], &tool["strategies"]);
+        assert_eq!(reports.as_array().unwrap().len(), 3);
+        for (cli, one) in cli
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(reports.as_array().unwrap())
+        {
+            // What is the same for all is said once, and the fills are only counted.
+            assert!(one.get("fills").is_none());
+            assert_eq!(
+                one["fill_count"].as_u64().unwrap() as usize,
+                cli["result"]["fills"].as_array().unwrap().len()
+            );
+            let mut whole = one.as_object().unwrap().clone();
+            whole.insert("fills".into(), cli["result"]["fills"].clone());
+            for shared in ["symbol", "bar_count"] {
+                whole.insert(shared.into(), tool[shared].clone());
+            }
+            assert_same(&without(cli, "fills"), &Value::Object(whole));
+        }
+        assert!(tool["disclaimer"].is_string() && tool["note"].is_string());
+    }
+
+    // A size alone, which also replaces the one in a file.
+    let cli = home.cli(&dip, "AAPL", &["--size", "15%"]).unwrap();
+    let tool = server
+        .backtest(&dip, json!({ "symbol": "AAPL", "size": "15%" }))
+        .unwrap();
+    assert!(tool["fill_count"].as_u64().unwrap() > 2, "{tool}");
+    assert_same(&cli, &tool);
+
+    // More than the risk limits allow, a name twice, and a basket with a size.
+    let basket = example("quarterly_basket.toml");
+    let twice = home.file("twice.toml", "entry = ['close > 1']\nexit = ['close < 1']");
+    for (strategy, options, extra, why) in [
+        (
+            &dip,
+            json!({ "symbol": "AAPL", "size": "60%" }),
+            vec!["--size", "60%"],
+            "max_position_weight_pct",
+        ),
+        (
+            &dip,
+            json!({ "symbol": "AAPL", "compare_with": twice }),
+            vec![twice.as_str()],
+            "two of the strategies are called `other`",
+        ),
+        (
+            &basket,
+            json!({ "symbols": "MSFT,AAPL,JPM,JNJ", "size": "20%" }),
+            vec!["--size", "20%"],
+            "takes its order sizes from the weights",
+        ),
+    ] {
+        let cli = home.cli(strategy, "MSFT,AAPL,JPM,JNJ", &extra).unwrap_err();
+        assert!(cli.contains(why), "{cli}");
+        let tool = server.backtest(strategy, options).unwrap_err();
+        assert!(tool.contains(why), "{tool}");
+    }
+    for (options, why) in [
+        (
+            json!({ "qty": "1", "size": "5%" }),
+            "either `qty` or `size`",
+        ),
+        (json!({ "compare_with": "," }), "`compare_with`"),
+        (
+            json!({ "compare_with": "/etc/hosts" }),
+            "neither a built-in",
+        ),
+    ] {
+        let mut options = options;
+        options["symbol"] = "AAPL".into();
+        let tool = server.backtest("sma-cross", options).unwrap_err();
         assert!(tool.contains(why), "{tool}");
     }
 }

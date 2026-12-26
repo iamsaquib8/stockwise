@@ -3,6 +3,7 @@
 //! quantitative validation statistics for StockWise.
 
 pub mod benchmark;
+pub mod comparison;
 pub mod costs;
 pub mod dividends;
 pub mod error;
@@ -35,6 +36,7 @@ pub mod validation;
 pub mod verdict;
 pub mod volume;
 
+pub use comparison::{Candidate, Choice, Highest, Together, compare_candidates};
 pub use costs::{Brokerage, Charges, CostEstimate, CostModel, PriceList};
 pub use dividends::{DividendPayment, DividendSet, DividendSummary, closed_results};
 pub use error::{EngineError, RiskRejectReason};

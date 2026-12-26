@@ -47,10 +47,16 @@ There is no live order tool.
 
 `run_backtest` takes one `symbol`, or several `symbols` separated by commas, such as
 `AAPL,MSFT,JNJ,JPM`. Several symbols share one account and must trade in one currency. This is also how
-to test a `rebalance` file ([baskets](backtesting.md#baskets)). The numbers are those of
-`stockwise backtest` for the same symbols, dates and settings. Two differences are left with a single
-`symbol`: `walkforward` uses other windows than `--walkforward`, and a size above your risk limits gives
-refused orders instead of an error.
+to test a `rebalance` file ([baskets](backtesting.md#baskets)). `size` sets the size of each buy, such as
+`20%`, as `--size` does.
+
+`compare_with` tests more strategies on the same bars, such as `breakout,rsi-reversion`. The answer has a
+report for each, without its fills, and says how far luck explains the best one. The checks for luck count
+all strategies together.
+
+The numbers are those of `stockwise backtest` for the same strategies, symbols, dates and settings. Two
+differences are left with a single `strategy` on a single `symbol`: `walkforward` uses other windows than
+`--walkforward`, and without `size`, orders above your risk limits are refused instead of the whole test.
 
 ## Resources
 

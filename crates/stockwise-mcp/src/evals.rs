@@ -4,6 +4,7 @@
 //! Cases live in `evals/cases.json`. The model is sent the server's real tool
 //! schemas, but every tool result is canned: no tool is ever executed.
 
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::time::Duration;
@@ -205,6 +206,13 @@ fn arg_matches(key: &str, expected: &Value, actual: &Value) -> bool {
             }
             _ => false,
         };
+    }
+    if key == "compare_with" {
+        let names = |list: &str| -> BTreeSet<String> {
+            let names = list.split(',').map(|name| name.trim().to_ascii_lowercase());
+            names.collect()
+        };
+        return names(want) == names(got);
     }
     match (Decimal::from_str(want), Decimal::from_str(got)) {
         (Ok(want), Ok(got)) => want == got,
@@ -492,7 +500,6 @@ impl Ollama {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
     use std::sync::{Arc, Mutex};
 
     use super::*;
@@ -605,6 +612,9 @@ mod tests {
         let mut unknown = ok("AAPL");
         unknown.push(call("get_price", json!({})));
         assert_eq!(failures(said(unknown, "187.42")).len(), 1);
+        let list =
+            |names: &str| arg_matches("compare_with", &json!("a.toml,breakout"), &json!(names));
+        assert!(list("Breakout, a.toml") && !list("breakout") && !list("breakout,b.toml"));
         assert_eq!(numbers_in("1,234.50 on 2026-12-21, down -3%").len(), 5);
         let grouped = numbers_in("\u{20b9}2,90,485.50 then 188.20,187 and 1,51000000");
         assert_eq!(
