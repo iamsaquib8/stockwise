@@ -422,3 +422,41 @@ async fn saved_prices_are_enough_without_internet_and_the_account_is_not_changed
     drop(vault);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A symbol in the history was right when `run` traded it, so no other names are looked for.
+#[tokio::test]
+async fn a_symbol_that_is_gone_is_no_wrong_name() {
+    let dir = std::env::temp_dir().join(format!("sw-compare-gone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let vault = Vault::open(&dir).unwrap();
+    let rules = |symbol: &str| {
+        format!(
+            "name = \"follow\"\nkind = \"rules\"\norder_qty = \"1\"\n\
+             entry = [\"close of {symbol} > 10\"]\nexit = [\"close of {symbol} < 5\"]\n"
+        )
+    };
+    // The built-in names know HDFC, so `run` would name others at once.
+    for (traded, file) in [("HDFC", None), ("AAPL", Some(rules("HDFC")))] {
+        let mut kept = settings("sma-cross", MONDAY, None);
+        if let Some(text) = &file {
+            let spec: TomlStrategySpec = toml::from_str(text).unwrap();
+            kept = Settings {
+                name: spec.name.clone(),
+                params: spec.params_label(),
+                file,
+                ..kept
+            };
+        }
+        kept.symbols = vec![traded.into()];
+        let chosen = Chosen {
+            starts: vec![past(kept, Vec::new())],
+            notes: Vec::new(),
+        };
+        let feed = crate::cli::references::tests::Nothing;
+        let text = format!("{:#}", load(&feed, &vault, &chosen).await.unwrap_err());
+        assert!(text.contains("HDFC") && text.contains("404"), "{text}");
+        assert!(!text.contains("did you mean"), "{text}");
+    }
+    drop(vault);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

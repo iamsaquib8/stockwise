@@ -2,7 +2,7 @@
 //! changes its mind.
 
 use crate::cli::error::{bail_invalid, bail_rejected};
-use crate::cli::{OutputFormat, paper};
+use crate::cli::{OutputFormat, paper, symbols};
 use anyhow::{Context, Result};
 use stockwise_engine::{PaperBackplane, QuoteDate};
 use stockwise_types::{Currency, InstrumentId, OrderType, Tick};
@@ -80,7 +80,8 @@ pub(super) async fn accept(
         .with_context(|| format!("invalid symbol `{symbol}`"))?;
     ensure_supported(&id)?;
     let feed = KeylessRouter::new()?;
-    let known = feed.fetch_quote(&id).await?.instrument;
+    let quote = feed.fetch_quote(&id).await;
+    let known = symbols::suggest(&id, quote).await?.instrument;
     let Some(unit) = known.unit() else {
         bail_invalid!("the price feed does not say which currency {id} is quoted in");
     };
