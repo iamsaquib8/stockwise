@@ -82,7 +82,7 @@ shares bought at 1,000 are 100 shares at 100. The total cost stays the same. A b
   with a ratio such as 1281:1000, and your number of shares stays the same.
 - `order status` lists fills as they were made, in old shares.
 - **`run`** loads its prices again and starts the strategy anew, because its averages were made of old
-  prices. Positions and orders carry on.
+  prices. It does so too when a share is split that the rules only look at. Positions and orders carry on.
 
 ## Run
 
