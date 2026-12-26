@@ -6,8 +6,8 @@ use stockwise_engine::{
     FillTiming, ReplayConfig, SmaCrossStrategy, StrategyContext, TrailingStopStrategy, run_replay,
 };
 use stockwise_types::{OrderType, RiskLimits, SessionState, Split, SplitRatio, TimeInForce};
+use stockwise_venues::ReconnectPolicy;
 use stockwise_venues::risk::ReadLimits;
-use stockwise_venues::{History, ReconnectPolicy};
 
 const AAPL: &str = "AAPL";
 const RELIANCE: &str = "RELIANCE.NS";
@@ -49,6 +49,8 @@ struct Venue {
     late: Option<(i64, i64)>,
     /// What a finished day closes at while its official close is late.
     unofficial: Option<Bar>,
+    /// Given with every answer.
+    odd: Vec<OddBar>,
     /// Nothing answers between these times.
     down: Option<(i64, i64)>,
     /// The session from the first value to the second is what the venue says is running or next.
@@ -208,6 +210,7 @@ impl MarketFeed for Venue {
             splits: splits.collect(),
             unofficial,
             hours: self.hours,
+            odd: self.odd.clone(),
             ..History::default()
         })
     }
@@ -382,6 +385,8 @@ struct Session1 {
     daily: Vec<Bar>,
     late: Option<(i64, i64)>,
     unofficial: Option<Bar>,
+    /// Given with every answer.
+    odd: Vec<OddBar>,
     down: Option<(i64, i64)>,
     hours: Option<(i64, i64)>,
     slow: Option<(InstrumentId, i64)>,
@@ -415,6 +420,7 @@ impl Session1 {
             daily: bars.to_vec(),
             late: None,
             unofficial: None,
+            odd: Vec::new(),
             down: None,
             hours: None,
             slow: None,
@@ -448,6 +454,7 @@ impl Session1 {
             daily: [&self.daily[..], &self.references].concat(),
             late: self.late,
             unofficial: self.unofficial.clone(),
+            odd: self.odd.clone(),
             down: self.down,
             hours: self.hours,
             slow: self.slow.clone(),
@@ -690,6 +697,29 @@ async fn a_feed_that_changes_its_currency_stops_the_share_and_says_so_once() {
             .iter()
             .all(|f| f.fee.currency == Currency::USD && f.ts_ns < bars[14].open_ts_ns)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_day_that_is_left_out_is_named_once_and_not_traded() {
+    let mut bars = us_days(12);
+    let odd = bars.remove(8);
+    let mut session = Session1::daily(&bars);
+    session.odd = vec![OddBar::new(odd.open_ts_ns, odd.close_ts_ns, 0, true)];
+    let db = Db::new("odd-day");
+    let said = session
+        .run(&db, sma(), after(&bars, 5), after(&bars, 10))
+        .await;
+    let day = stockwise_venues::history::day_of(odd.close_ts_ns);
+    let told: Vec<_> = said.iter().filter(|s| s.contains("left out")).collect();
+    assert_eq!(told.len(), 1, "{said:#?}");
+    assert!(told[0].contains(&day), "{told:?}");
+    // It is not also called late, missing or a holiday.
+    assert!(
+        !said.iter().any(|s| s.contains("no closing price")),
+        "{said:#?}"
+    );
+    let decided = |s: &&String| s.starts_with(&day);
+    assert_eq!(said.iter().filter(decided).count(), 0, "{said:#?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -2265,6 +2295,7 @@ async fn a_strategy_starts_again_on_the_prices_the_venue_gives_now() {
     let bars = us_days(12);
     let clock = Arc::new(TestClock::at(after(&bars, 11), None));
     let venue = |down, listed: Vec<Bar>| Venue {
+        odd: Vec::new(),
         clock: Arc::clone(&clock),
         bars: listed.clone(),
         daily: listed,
@@ -2323,6 +2354,34 @@ async fn a_strategy_starts_again_on_the_prices_the_venue_gives_now() {
         let result = at_current_prices(&venue(down, listed), loaded, kind, clock.as_ref()).await;
         assert!(result.unwrap_err().to_string().contains("no prices for"));
     }
+}
+
+/// A loaded bar that the venue's new answer leaves out goes, and only such a one is told of.
+#[test]
+fn a_saved_bar_that_is_left_out_after_a_split_goes_and_is_told_of() {
+    let bars = us_days(6);
+    let odd =
+        |n: usize, left_out| OddBar::new(bars[n].open_ts_ns, bars[n].close_ts_ns, 0, left_out);
+    let mut now = History {
+        bars: bars.clone(),
+        // The first was never loaded, and the range of the fourth is the one that is saved.
+        odd: vec![odd(0, true), odd(2, true), odd(3, false), odd(4, false)],
+        ..History::default()
+    };
+    now.bars.remove(2);
+    now.bars.remove(0);
+    let wider = now
+        .bars
+        .iter_mut()
+        .find(|b| b.open_ts_ns == bars[4].open_ts_ns);
+    let wider = wider.unwrap();
+    wider.high = px(wider.high.as_decimal() * dec!(1.005));
+    let saved = bars[1..].to_vec();
+    assert_eq!(odd_changes(&saved, &now), [odd(2, true), odd(4, false)]);
+    let kept = replace_bars(saved, now).unwrap();
+    let opens: Vec<_> = kept.iter().map(|b| b.open_ts_ns).collect();
+    let want: Vec<_> = [1, 3, 4, 5].map(|n: usize| bars[n].open_ts_ns).into();
+    assert_eq!(opens, want);
 }
 
 /// `run` is started after a split, with bars that were saved before it because the venue did not answer at
