@@ -253,6 +253,35 @@ impl CostModel {
         }
     }
 
+    /// The one cost model and currency of `ids`, or why they cannot be in one backtest. Those whose
+    /// currency only the price feed knows are left out until it has named it; `None` when that is all
+    /// of them.
+    pub fn for_all(
+        ids: &[InstrumentId],
+        fallback: Currency,
+    ) -> Result<Option<(Self, Currency)>, String> {
+        let known: Vec<(&InstrumentId, Self, Currency)> = ids
+            .iter()
+            .filter(|id| !id.currency_from_feed() || id.unit().is_some())
+            .map(|id| (id, Self::for_instrument(id), id.infer_currency(fallback)))
+            .collect();
+        let Some((first, model, currency)) = known.first() else {
+            return Ok(None);
+        };
+        for (id, other, ccy) in &known {
+            if other.name != model.name || ccy != currency {
+                return Err(format!(
+                    "cannot mix instruments with different currencies or cost models in one replay (`{first}` uses `{}`/{}, `{id}` uses `{}`/{}); run separate backtests per market",
+                    model.name,
+                    currency.code(),
+                    other.name,
+                    ccy.code(),
+                ));
+            }
+        }
+        Ok(Some((model.clone(), *currency)))
+    }
+
     /// Cost model for one order: [`Self::for_instrument`], or the intraday preset when `intraday`
     /// is set. Returns `None` for `intraday` on an instrument that is not an Indian one.
     #[must_use]

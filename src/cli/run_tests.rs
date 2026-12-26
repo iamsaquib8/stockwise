@@ -1808,3 +1808,38 @@ fn a_price_in_another_unit_values_nothing_and_its_order_leaves_no_cash_behind() 
     let cash = db.open().cash_balances().unwrap();
     assert_eq!(cash.len(), 1, "{cash:?}");
 }
+
+#[tokio::test]
+async fn the_status_of_a_run_names_only_orders_of_that_run() {
+    let db = Db::new("status");
+    let status = RunFile::start(&db.0, "sma-cross", vec![AAPL.into()], "1d").unwrap();
+    let last_order = || {
+        let file = std::fs::read_dir(&db.0).unwrap().next().unwrap().unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(file.path()).unwrap()).unwrap();
+        saved["last_order"].as_str().map(str::to_string)
+    };
+    let own = order_prefix(12);
+    let save = |id: &str| {
+        let event = ExecutionEvent::Rejected {
+            client_order_id: id.into(),
+            reason: format!("test of {id}"),
+        };
+        Report::Execution(&event).save(&status, &own);
+    };
+    // A manual order, one of an AI app, and those of an earlier and of a later run.
+    for other in [
+        "cli-12",
+        "mcp-12",
+        "run-11-sma-cross-1",
+        "run-123-sma-cross-1",
+    ] {
+        save(other);
+        assert_eq!(last_order(), None, "{other}");
+    }
+    save("run-12-sma-cross-1");
+    let shown = last_order().unwrap();
+    assert!(shown.contains("test of run-12-sma-cross-1"), "{shown}");
+    save("cli-13");
+    assert_eq!(last_order(), Some(shown), "the own order stays");
+}
