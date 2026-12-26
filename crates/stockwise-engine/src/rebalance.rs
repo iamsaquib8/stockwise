@@ -23,7 +23,7 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use stockwise_bus::EventEnvelope;
 use stockwise_types::{
-    Currency, ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, Price, Qty, Side,
+    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, Price, Qty, Side,
 };
 
 /// Orders below this percent of the account are left out unless the file says otherwise.
@@ -183,6 +183,7 @@ impl TomlStrategySpec {
             ("trailing_stop_pct", self.trailing_stop_pct.is_some()),
             ("atr_stop_mult", self.atr_stop_mult.is_some()),
             ("atr_period", self.atr_period.is_some()),
+            ("exit_after_bars", self.exit_after_bars.is_some()),
         ];
         match unused.iter().find(|(_, set)| *set) {
             Some((name, _)) => invalid(format!(
@@ -396,11 +397,12 @@ impl RebalanceStrategy {
         name: impl Into<String>,
         plan: Plan,
         text: &RuleText,
+        references: &[Bar],
     ) -> Result<Self, EngineError> {
         Ok(Self {
             name: name.into(),
             plan,
-            screen: Screen::new(text)?,
+            screen: Screen::new(text, references)?,
             seq: 0,
             day: None,
             live: BTreeSet::new(),
@@ -700,6 +702,10 @@ impl Strategy for RebalanceStrategy {
             }
             false
         });
+    }
+
+    fn on_reference(&mut self, bar: &Bar) {
+        self.screen.on_reference(bar);
     }
 
     fn clear_warnings(&mut self) {

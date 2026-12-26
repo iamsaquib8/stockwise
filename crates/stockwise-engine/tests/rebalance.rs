@@ -330,6 +330,47 @@ fn the_strongest_symbols_that_pass_the_filter_are_held() {
     assert!(bought(&[80, 85, 80]).is_empty());
 }
 
+#[test]
+fn a_basket_holds_shares_only_while_another_symbol_allows_it() {
+    let symbols = ["AAA", "BBB"];
+    let days: Vec<(i64, &[i64])> = [JAN_30, JAN_31, FEB_3, FEB_4, FEB_5, FEB_6]
+        .iter()
+        .map(|day| (*day, &[100, 100][..]))
+        .collect();
+    let events = table(&symbols, &days);
+    let index = |closes: [i64; 6]| -> Vec<Bar> {
+        let bars = days.iter().zip(closes).map(|((day, _), close)| {
+            let MarketEvent::Bar(bar) =
+                bar("^GSPC", *day, Decimal::from(close), Decimal::from(close))
+            else {
+                unreachable!()
+            };
+            bar
+        });
+        bars.collect()
+    };
+    let body = "every = 'month'\nhold_if = ['close of ^GSPC > 50']\n\
+                weights = { AAA = '40%', BBB = '40%' }";
+    let traded = |closes| {
+        let spec = spec(&symbols, body).with_references(index(closes));
+        let result = run(&spec, &events, &cfg(dec!(10000), CostModel::none()));
+        let days = result.fills.iter().map(|f| (f.ts_ns / DAY_NS, f.side));
+        days.collect::<Vec<_>>()
+    };
+    // The first finished days of the two months are 30 January and 3 February.
+    let bought = [(JAN_31, Buy), (JAN_31, Buy)];
+    assert_eq!(traded([60, 10, 60, 10, 10, 10]), bought);
+    assert_eq!(
+        traded([60, 60, 10, 60, 60, 60]),
+        [bought[0], bought[1], (FEB_4, Sell), (FEB_4, Sell)]
+    );
+    assert_eq!(traded([10; 6]), []);
+    let alone = "every = 'month'\ntop = 1\nrank_by = 'close of ^GSPC'";
+    let error = spec(&symbols, alone).with_references(index([1; 6])).build();
+    let error = error.err().unwrap().to_string();
+    assert!(error.contains("the same for every symbol"), "{error}");
+}
+
 /// Five symbols on random walks, with holes and one late listing.
 fn market(days: i64) -> Vec<MarketEvent> {
     let mut seed = 7_u64;
@@ -461,6 +502,10 @@ fn files_that_cannot_work_are_refused_before_the_run() {
         (
             "every = 'month'\ntrailing_stop_pct = '10'",
             "`trailing_stop_pct` can't be used",
+        ),
+        (
+            "every = 'month'\nexit_after_bars = 10",
+            "`exit_after_bars` can't be used",
         ),
     ] {
         let message = error(&abc, body);

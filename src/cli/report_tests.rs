@@ -411,7 +411,7 @@ fn html_is_one_file_and_escapes_outside_text() {
 
 #[test]
 fn settings_describe_a_strategy_that_parses_back() {
-    let trailing = "name = \"t \\\"x\\\"\"\nkind = \"sma_cross\"\norder_qty = \"1.5\"\nfast = 3\nslow = 9\ntrailing_stop_pct = \"5\"\natr_stop_mult = 2.5\natr_period = 7\n";
+    let trailing = "name = \"t \\\"x\\\"\"\nkind = \"sma_cross\"\norder_qty = \"1.5\"\nfast = 3\nslow = 9\ntrailing_stop_pct = \"5\"\natr_stop_mult = 2.5\natr_period = 7\nexit_after_bars = 20\n";
     let spec: TomlStrategySpec = toml::from_str(trailing).unwrap();
     assert_eq!(
         toml::from_str::<TomlStrategySpec>(&spec_toml(&spec)).unwrap(),

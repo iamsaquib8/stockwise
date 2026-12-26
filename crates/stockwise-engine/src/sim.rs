@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use stockwise_types::{
     Bar, Currency, Dividend, ExecutionEvent, Fill, InstrumentId, MarketEvent, OrderIntent,
-    OrderType, Price, Qty, RiskLimits, Side, TimeInForce,
+    OrderType, Price, Qty, RiskLimits, SessionState, Side, TimeInForce,
 };
 
 /// No stock market stays closed for longer, holidays included.
@@ -88,6 +88,26 @@ impl WaitingOrder {
     }
 }
 
+/// A price for the waiting orders, see [`crate::PaperBackplane::on_prices`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewPrice {
+    /// The quote or bar.
+    pub event: MarketEvent,
+    /// When the bar this quote falls in opened. A backtest fills market orders at that open, where money
+    /// from a sale at the same open does not count yet. So it does not here, also when the quote comes
+    /// later. `None` counts all money there is before the quote, or before the open of a bar.
+    pub opened_ns: Option<i64>,
+}
+
+impl From<MarketEvent> for NewPrice {
+    fn from(event: MarketEvent) -> Self {
+        Self {
+            event,
+            opened_ns: None,
+        }
+    }
+}
+
 /// An event on its way through the broker, and what it did to the orders.
 #[derive(Debug, Clone)]
 struct Shown {
@@ -96,6 +116,8 @@ struct Shown {
     /// orders may still take of it.
     seen: MarketEvent,
     now_ns: i64,
+    /// See [`NewPrice::opened_ns`].
+    opened_ns: Option<i64>,
     /// False for a bar on which nothing traded: it reaches no order.
     traded: bool,
     executions: Vec<ExecutionEvent>,
@@ -107,6 +129,7 @@ impl Shown {
             seen: event.clone(),
             event,
             now_ns,
+            opened_ns: None,
             traded: true,
             executions: Vec::new(),
         }
@@ -305,6 +328,32 @@ impl SimBroker {
         shown.executions
     }
 
+    /// [`Self::on_market`] for prices that count at the same moment. Orders meet them in the order they
+    /// were placed, whichever price is named first. Quotes are acted on at `now_ns`, bars at their close.
+    pub(crate) fn on_prices(&mut self, prices: &[NewPrice], now_ns: i64) -> Vec<ExecutionEvent> {
+        let mut shown: Vec<_> = prices
+            .iter()
+            .map(|price| {
+                let now_ns = match &price.event {
+                    MarketEvent::Bar(bar) => bar.close_ts_ns,
+                    _ => now_ns,
+                };
+                Shown {
+                    opened_ns: price.opened_ns,
+                    ..Shown::new(price.event.clone(), now_ns)
+                }
+            })
+            .collect();
+        self.open(&mut shown);
+        let mut executions = Vec::new();
+        for mut one in shown {
+            self.close(&mut one);
+            executions.append(&mut one.executions);
+            self.current = Some(one.seen);
+        }
+        executions
+    }
+
     /// Fill orders from `bars`, which all open now, before any of them has closed: a fill at the
     /// open must not know a close that comes later, not even that of another instrument. Each bar
     /// closes when [`Broker::on_market`] is given the first one with its close time.
@@ -349,6 +398,10 @@ impl SimBroker {
             let Some(s) = shown.iter_mut().find(own) else {
                 continue;
             };
+            // As in a backtest, orders trade in the regular session only.
+            if matches!(&s.event, MarketEvent::Tick(t) if t.session != SessionState::Regular) {
+                continue;
+            }
             let first_ts_ns = first_price_ts_ns(&s.event);
             if first_ts_ns >= order.eligible_ns && !s.traded {
                 if let (OrderType::Market, Some(v)) = (order.order.order_type, &mut self.volume) {
@@ -357,7 +410,8 @@ impl SimBroker {
             } else if first_ts_ns >= order.eligible_ns {
                 let day = session_day(&order.order.instrument, first_ts_ns);
                 order.first_day.get_or_insert(day);
-                waits[n] = self.meet(order, &mut s.seen, s.now_ns, &mut s.executions);
+                let times = (s.now_ns, s.opened_ns);
+                waits[n] = self.meet(order, &mut s.seen, times, &mut s.executions);
             }
         }
         let mut waits = waits.into_iter();
@@ -519,7 +573,7 @@ impl SimBroker {
         &mut self,
         order: &mut WaitingOrder,
         seen: &mut MarketEvent,
-        now_ns: i64,
+        (now_ns, opened_ns): (i64, Option<i64>),
         out: &mut Vec<ExecutionEvent>,
     ) -> bool {
         let OpenOrder {
@@ -590,7 +644,11 @@ impl SimBroker {
             MarketEvent::Bar(bar) => bar.open_ts_ns,
             _ => now_ns,
         };
-        let payable = match self.payable_qty(order, price, fill_qty, filled_ns) {
+        // An order that could have traded at the open has the cash of that moment.
+        let paid_ns = opened_ns
+            .filter(|_| order.is_one_shot())
+            .map_or(filled_ns, |ns| ns.max(order.eligible_ns).min(filled_ns));
+        let payable = match self.payable_qty(order, price, fill_qty, paid_ns) {
             Ok(payable) => payable,
             Err(e) => {
                 self.reject(&order.order.client_order_id, &e.to_string(), out);

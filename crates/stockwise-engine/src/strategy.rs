@@ -5,7 +5,9 @@ use crate::ledger::PortfolioLedger;
 use rust_decimal::Decimal;
 use std::collections::BTreeMap;
 use stockwise_bus::{Clock, EventEnvelope};
-use stockwise_types::{Currency, ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, Price};
+use stockwise_types::{
+    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, Price,
+};
 
 /// Read-only execution context provided to a [`Strategy`] on every event callback.
 pub struct StrategyContext<'a> {
@@ -79,6 +81,11 @@ pub trait Strategy: Send {
 
     /// React to a sequenced execution event (ack, fill, cancel, reject).
     fn on_execution(&mut self, _env: &EventEnvelope<ExecutionEvent>, _ctx: &StrategyContext<'_>) {}
+
+    /// Take in a finished bar of a symbol that the strategy looks at and does not trade, in the order
+    /// of time. It counts for the events that end with it or later. Only `run` calls this: a backtest
+    /// has all these bars from the start. A wrapper has to pass it on.
+    fn on_reference(&mut self, _bar: &Bar) {}
 
     /// Called before the first event when the account's ledger keeps this strategy's orders as
     /// `<prefix>-<id>`, because others may use the same ids. A wrapper has to pass it on.
