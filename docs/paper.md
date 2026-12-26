@@ -107,11 +107,17 @@ shares bought at 1,000 are 100 shares at 100. The total cost stays the same. A b
   only stop seeing prices from before it. A spin-off is such a case: Yahoo lists it with a ratio such as
   1281:1000, and your number of shares stays the same.
 - **No answer from Yahoo:** while it is not known whether a share was split, its waiting orders see no price,
-  and new orders for it are refused. This concerns only shares you hold or have ordered.
+  and new orders for it are refused. This concerns only shares you hold or have ordered. While the market is
+  closed, the desk may ask you to send an order again a moment later, because it looks first.
+- **Yahoo may name a split late.** An order sent before that is not corrected, so on the day of a split check
+  the quantity yourself.
 - **Before you update StockWise, stop `run` and close the desk.** An older version that is still running goes
   on with the old number of shares and can book wrong orders. Once closed, it cannot open the account again.
-- **An order that finds the split is not sent.** Its quantity may be for old shares: check what you hold now
+- **An order that finds the split is not sent,** and neither is one that was typed before another program, such
+  as `run` or the desk, had corrected the account. Its quantity may be for old shares: check what you hold now
   and send it again.
+- **The average cost** can be off by a tiny rounding after a split that leaves fractions of a share, such as
+  899.999973 instead of 900. Cash and the number of shares are not touched by that.
 - `order status` lists fills as they were made, in old shares. The dashboard, `watch --portfolio --paper` and
   `statusbar --paper` only read the account, so they show old shares until another command has corrected it.
 - **`run`** loads its prices again and starts the strategy anew, because its averages were made of old

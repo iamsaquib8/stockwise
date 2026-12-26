@@ -159,7 +159,8 @@ pub async fn run_watch(
                 }
                 Err(err) => err,
             };
-            let (mut row, mut warning) = quotes::failed_with_last(&id, &err, None, now);
+            let failed_at = chrono::Utc::now().timestamp();
+            let (mut row, mut warning) = quotes::failed_with_last(&id, &err, None, failed_at);
             let unknown = symbols::is_unknown(&id, &err);
             let mut err = anyhow::Error::new(err);
             if unknown && searches > 0 {
@@ -178,6 +179,10 @@ pub async fn run_watch(
             first_error.get_or_insert(err.downcast::<VenueError>()?);
             break;
         }
+    }
+    let shown_at = chrono::Utc::now().timestamp();
+    for last in rows.iter_mut().filter_map(|row| row.last_good.as_mut()) {
+        last.age_until(shown_at);
     }
     // When everything failed, the returned error carries the reasons.
     let all_failed = errors.len() == ids.len();

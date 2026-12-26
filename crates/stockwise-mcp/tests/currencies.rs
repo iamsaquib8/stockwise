@@ -293,6 +293,44 @@ async fn an_order_is_not_sent_by_the_command_that_finds_the_split() {
     }
 }
 
+/// The desk finds the split while this order still waits for its quote.
+#[tokio::test]
+async fn an_order_is_not_sent_when_another_program_books_a_split_meanwhile() {
+    let dir = TempDir::new();
+    let (now, later) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(false)));
+    let (account, flag) = (Arc::clone(&now), Arc::clone(&later));
+    let ctx = online(&dir, move |_| {
+        if std::mem::take(&mut *flag.lock().unwrap()) {
+            let path: std::path::PathBuf = account.lock().unwrap().clone().unwrap();
+            let mut desk = stockwise_engine::PaperBackplane::open(&path).unwrap();
+            let bought = desk.recent_fills(1).unwrap()[0].ts_ns;
+            let split = stockwise_types::Split {
+                instrument: "VOD.L".parse().unwrap(),
+                ex_ns: bought + 1,
+                ratio: stockwise_types::SplitRatio::try_new(dec!(1), dec!(5)),
+            };
+            desk.book_split(&split, bought + 2).unwrap();
+        }
+        Some(trading(recorded("VOD.L")))
+    })
+    .await;
+    *now.lock().unwrap() = Some(ctx.paper_db_path.clone());
+    let server = StockWiseMcpServer::new(ctx);
+    let place = async |side: &str, qty: &str| {
+        let order = json!({ "side": side, "symbol": "VOD.L", "qty": qty });
+        call(&server, "place_paper_order", order).await
+    };
+    place("buy", "10").await.unwrap();
+    *later.lock().unwrap() = true;
+    let refused = place("sell", "10").await.unwrap_err();
+    assert!(
+        refused.contains("you hold 2") && refused.contains("not sent"),
+        "{refused}"
+    );
+    let sold = place("sell", "2").await.unwrap();
+    assert!(sold["event"]["Filled"].is_object(), "{sold}");
+}
+
 #[tokio::test]
 async fn an_order_is_refused_when_the_feed_names_no_currency_or_another_one() {
     let dir = TempDir::new();
