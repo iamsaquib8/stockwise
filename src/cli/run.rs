@@ -7,7 +7,7 @@ use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{bail_invalid, bail_rejected};
 use crate::cli::exchange_time::{hours_known, next_local_day, time_zone};
 use crate::cli::runtime::{VenueRouterAdapter, default_backtest_symbols_or_fallback, parse_ids};
-use crate::cli::{OutputFormat, history, orders, paper, references};
+use crate::cli::{OutputFormat, history, orders, paper, references, symbols};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Datelike, NaiveDate, Weekday};
 use rust_decimal::Decimal;
@@ -117,10 +117,12 @@ pub(super) async fn paper(
             );
         }
         ensure_supported(&id)?;
-        let _place = ask(&id).then(|| loading.next(&id)).flatten();
-        listed.push(with_currency(&*feed, &id).await.with_context(|| {
-            format!("the currency of {id} is not known, so it cannot be traded")
-        })?);
+        let place = ask(&id).then(|| loading.next(&id)).flatten();
+        let known = with_currency(&*feed, &id)
+            .await
+            .with_context(|| format!("the currency of {id} is not known, so it cannot be traded"));
+        drop(place);
+        listed.push(symbols::suggest(&id, known).await?);
     }
     let ids = listed;
     let kind = history::bar_kind(resolution)?;
@@ -149,7 +151,7 @@ pub(super) async fn paper(
     };
     let mut strategy = build()?;
     for id in &ids {
-        ensure_bookable(id, Side::Buy, one, &[])?;
+        symbols::suggest(id, ensure_bookable(id, Side::Buy, one, &[])).await?;
     }
     let currencies: BTreeSet<_> = ids
         .iter()
@@ -161,7 +163,8 @@ pub(super) async fn paper(
     let clock = WallClock::new();
     let started_ns = clock.now_ns();
     let (mut loaded_ns, mut decided, mut current) = (started_ns, BTreeMap::new(), false);
-    let (mut history, mut references) = load_bars(&*feed, &ids, &looked_at, kind, &clock).await?;
+    let first = load_bars(&*feed, &ids, &looked_at, kind, &clock, true).await?;
+    let (mut history, mut references) = first;
     let mut account = paper::open_account(cfg.currency)?;
     for id in &ids {
         if let Some(why) = account.currency_conflict(id)? {
@@ -240,7 +243,7 @@ pub(super) async fn paper(
         let mut told = false;
         (history, references) = loop {
             let loading = async {
-                let loaded = load_bars(&*feed, &ids, &looked_at, kind, &clock).await?;
+                let loaded = load_bars(&*feed, &ids, &looked_at, kind, &clock, false).await?;
                 at_current_prices(&*feed, loaded, kind, &clock).await
             };
             let loaded = tokio::select! {
@@ -266,13 +269,15 @@ pub(super) async fn paper(
 /// Symbols that the rules look at, with their bars.
 type References = Vec<(InstrumentId, Vec<Bar>)>;
 
-/// The finished bars of the symbols to trade, and of those the rules only look at.
+/// The finished bars of the symbols to trade, and of those the rules only look at. Only the `first` time
+/// can a symbol be a wrong name, so only then are matches searched for it.
 async fn load_bars(
     feed: &dyn MarketFeed,
     ids: &[InstrumentId],
     looked_at: &[InstrumentId],
     kind: SegmentKind,
     clock: &dyn Clock,
+    first: bool,
 ) -> Result<(Vec<Bar>, References)> {
     let vault = Vault::open(&paper::vault_dir())?;
     let mut loading = history::Loading::new("prices", ids.len() + looked_at.len());
@@ -285,17 +290,22 @@ async fn load_bars(
         }
         Ok(bars)
     };
+    let explain = async |id: &InstrumentId, loaded: Result<Vec<Bar>>| match loaded {
+        Err(err) if first => Err(symbols::explained(id, err).await),
+        loaded => loaded,
+    };
     let mut history = Vec::new();
     for id in ids {
-        let bars = load(id).await?;
+        let bars = explain(id, load(id).await).await?;
         ensure_same_currency(id, &bars)?;
         history.extend(bars);
     }
     let mut references = Vec::new();
     for id in looked_at {
-        let bars = load(id)
+        let loaded = load(id)
             .await
-            .with_context(|| format!("no prices for {id}, which the rules look at"))?;
+            .with_context(|| format!("no prices for {id}, which the rules look at"));
+        let bars = explain(id, loaded).await?;
         references.push((id.clone(), bars));
     }
     Ok((history, references))
