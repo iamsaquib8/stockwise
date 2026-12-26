@@ -66,6 +66,8 @@ fn write_ticks(
     for aside in &aside {
         eprintln!("warning: {}", set_aside_text(id, kind, aside));
     }
+    // Nothing brings these back, so the month starts anew.
+    vault.forget_gone(id, kind, (first, last))?;
     vault.write_ticks(id, ticks)
 }
 

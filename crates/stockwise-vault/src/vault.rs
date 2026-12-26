@@ -7,7 +7,7 @@ use crate::segment::{
     read_book_l2_segment, read_ticks_segment, verify_segment_file, write_bars_segment,
     write_ticks_segment,
 };
-use crate::{SegmentKind, VaultError};
+use crate::{SegmentKind, SwvHeader, VaultError};
 use chrono::{DateTime, Datelike};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -578,39 +578,7 @@ impl Vault {
     pub(crate) fn verify_one(&self, meta: &SegmentMeta) -> Result<(), VaultError> {
         let path = self.resolve_segment_path(&meta.rel_path)?;
         let (header, byte_len) = verify_segment_file(&path)?;
-        if header.kind != meta.kind {
-            return Err(VaultError::UnexpectedSegmentKind {
-                expected: meta.kind,
-                actual: header.kind,
-            });
-        }
-        if header.price_scale != meta.price_scale {
-            return Err(VaultError::ScaleMismatch {
-                field: "price_scale",
-                expected: meta.price_scale,
-                actual: header.price_scale,
-            });
-        }
-        if header.qty_scale != meta.qty_scale {
-            return Err(VaultError::ScaleMismatch {
-                field: "qty_scale",
-                expected: meta.qty_scale,
-                actual: header.qty_scale,
-            });
-        }
-        if header.crc32 != meta.crc32 {
-            return Err(VaultError::CrcMismatch {
-                expected: meta.crc32,
-                actual: header.crc32,
-            });
-        }
-        if header.record_count != meta.record_count || byte_len != meta.byte_len {
-            return Err(VaultError::PayloadLengthMismatch {
-                expected: meta.byte_len,
-                actual: byte_len,
-            });
-        }
-        Ok(())
+        fits_catalog(&header, byte_len, meta)
     }
 
     /// Writes read, merge and replace whole month files, so only one writer may run at
@@ -1169,6 +1137,47 @@ fn escape_csv(value: &str) -> String {
     } else {
         value.to_string()
     }
+}
+
+/// Whether what a file says about itself is what the catalog says about it. Reads nothing.
+pub(crate) fn fits_catalog(
+    header: &SwvHeader,
+    byte_len: u64,
+    meta: &SegmentMeta,
+) -> Result<(), VaultError> {
+    if header.kind != meta.kind {
+        return Err(VaultError::UnexpectedSegmentKind {
+            expected: meta.kind,
+            actual: header.kind,
+        });
+    }
+    if header.price_scale != meta.price_scale {
+        return Err(VaultError::ScaleMismatch {
+            field: "price_scale",
+            expected: meta.price_scale,
+            actual: header.price_scale,
+        });
+    }
+    if header.qty_scale != meta.qty_scale {
+        return Err(VaultError::ScaleMismatch {
+            field: "qty_scale",
+            expected: meta.qty_scale,
+            actual: header.qty_scale,
+        });
+    }
+    if header.crc32 != meta.crc32 {
+        return Err(VaultError::CrcMismatch {
+            expected: meta.crc32,
+            actual: header.crc32,
+        });
+    }
+    if header.record_count != meta.record_count || byte_len != meta.byte_len {
+        return Err(VaultError::PayloadLengthMismatch {
+            expected: meta.byte_len,
+            actual: byte_len,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]

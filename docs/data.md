@@ -51,6 +51,9 @@ moved to `set-aside/` in the vault folder. Some data has no second copy: Yahoo n
 bars, and nobody has the prices you recorded. You get a warning when bars do not come back.
 
 Without a connection nothing is moved, and a backtest that needs the damaged month stops with an error.
+It is the same when the download is interrupted, and for [official Indian
+prices](#official-indian-prices) when the exchange no longer has the file of one of the days. The next
+command that needs the month tries again.
 
 [Your own prices](#your-own-prices) are never repaired with downloaded ones, because those are not the
 same data. A backtest that needs a damaged month of them stops. Load your file again with `--replace`.

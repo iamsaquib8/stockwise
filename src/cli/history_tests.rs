@@ -1020,3 +1020,64 @@ async fn a_gap_beside_a_damaged_month_does_not_move_its_file() {
         assert_days(&v.1, &ko, 200);
     }
 }
+
+/// As when the program is killed while it saves: some months are there again and the others are not.
+#[tokio::test]
+async fn a_repair_that_stops_while_saving_leaves_the_rest_damaged() {
+    let (venue, router) = stub().await;
+    let v = TempVault::new("damaged-saving");
+    let ko: InstrumentId = "KO".parse().unwrap();
+    let kind = SegmentKind::Bars1d;
+    run(&router, &v.1, &ko, 700).await.unwrap();
+    // More than one request has the answers for these.
+    for ago in (100..500).step_by(28) {
+        std::fs::write(month_file(&v, &ko, kind, ago), b"half a file").unwrap();
+    }
+    let month = &day_of(days_ago(130))[..7];
+    let catalog = rusqlite::Connection::open(v.0.join("catalog.db")).unwrap();
+    catalog
+        .execute_batch(&format!(
+            "CREATE TRIGGER stop BEFORE INSERT ON segments WHEN NEW.period = '{month}'
+             BEGIN SELECT RAISE(ABORT, 'stopped here'); END;"
+        ))
+        .unwrap();
+    let stopped = load_bars(&router, &v.1, &ko, kind, None, None).await;
+    assert!(format!("{:#}", stopped.unwrap_err()).contains("stopped here"));
+    catalog.execute_batch("DROP TRIGGER stop;").unwrap();
+
+    // The month that is only half there, or not at all, is not passed off as prices.
+    let nowhere = router_to_nowhere();
+    let err = load_bars(&nowhere, &v.1, &ko, kind, None, None).await;
+    let err = format!("{:#}", err.unwrap_err());
+    assert!(err.contains("damaged or gone"), "{err}");
+    let recent = load_bars(&nowhere, &v.1, &ko, kind, Some(days_ago(20)), None).await;
+    assert_eq!(recent.unwrap().len(), 20);
+
+    venue.lock().unwrap().requests.clear();
+    load_bars(&router, &v.1, &ko, kind, None, None)
+        .await
+        .unwrap();
+    assert_days(&v.1, &ko, 700);
+}
+
+/// The download for one month reaches a week into the next, which is damaged as well.
+#[tokio::test]
+async fn a_damaged_month_beside_the_one_asked_for_is_not_half_repaired() {
+    let kind = SegmentKind::Bars1d;
+    let ko: InstrumentId = "KO".parse().unwrap();
+    for (asked, beside) in [(2, 3), (3, 2)] {
+        let (_venue, router) = stub().await;
+        let v = TempVault::new(&format!("damaged-both-{asked}"));
+        run(&router, &v.1, &ko, 200).await.unwrap();
+        let segments = v.1.list_segments(Some(&ko)).unwrap();
+        for nth in [asked, beside] {
+            std::fs::write(v.0.join(&segments[nth].rel_path), b"half a file").unwrap();
+        }
+        let from = segments[asked].min_ts_ns + 12 * DAY_NS;
+        let to = from + 3 * DAY_NS;
+        load_bars(&router, &v.1, &ko, kind, Some(from), Some(to))
+            .await
+            .unwrap();
+        assert_days(&v.1, &ko, 200);
+    }
+}

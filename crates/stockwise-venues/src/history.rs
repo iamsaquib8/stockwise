@@ -513,7 +513,9 @@ enum Page {
 /// interrupted run carries on where it stopped. Dividends come with the bars; a range saved
 /// without them is asked for again, which also shows whether a split has changed its prices.
 /// A month whose file is damaged or gone counts as missing, and comes back whole, also when only a
-/// part of it is asked for. The file is moved out of the way once everything for it is there.
+/// part of it is asked for. The file is moved out of the way once everything for it is there, and each
+/// month is saved in one step: when that is interrupted, the months that are not saved yet stay known as
+/// gone.
 pub async fn sync(
     feed: &dyn MarketFeed,
     vault: &Vault,
@@ -527,12 +529,21 @@ pub async fn sync(
     learn_unit(feed, vault, id, report).await?;
     let (saved_bars, damaged) = vault.read_undamaged(id, kind)?;
     let mut aside = Vec::new();
-    // A download reaches back into the bars before it, and so into their month.
+    // A download reaches into the bars beside it, and so into their month. When that is damaged too, it
+    // comes back whole as well, and can reach into the next.
     let pad = overlap_ns(kind);
-    let reach = (from.saturating_sub(pad), to.saturating_add(pad));
-    let touched = || damaged.iter().filter(|d| d.touches(reach));
-    let from = touched().fold(from, |from, d| from.min(d.span.0));
-    let to = touched().fold(to, |to, d| to.max(d.span.1.min(now_ns())));
+    let (mut from, mut to, now) = (from, to, now_ns());
+    loop {
+        let reach = (from.saturating_sub(pad), to.saturating_add(pad));
+        let touched = damaged.iter().filter(|d| d.touches(reach));
+        let wider = touched.fold((from, to), |(from, to), d| {
+            (from.min(d.span.0), to.max(d.span.1.min(now)))
+        });
+        if wider == (from, to) {
+            break;
+        }
+        (from, to) = wider;
+    }
     // The newest saved bar may have been saved while still forming, so it proves nothing.
     let saved: BTreeMap<i64, Decimal> = saved_bars
         .iter()
@@ -609,8 +620,25 @@ pub async fn sync(
             if repairs && start <= end {
                 continue;
             }
-            for (range, page) in waiting.drain(..) {
-                aside.extend(set_aside(vault, id, kind, range, report)?);
+            let pages = std::mem::take(&mut waiting);
+            let whole = (pages[0].0.0, stop);
+            let moved = set_aside(vault, id, kind, whole, report)?;
+            // Together, so that no month is saved with the bars of one page only.
+            let bars: Vec<Bar> = pages
+                .iter()
+                .filter_map(|(_, page)| match page {
+                    Page::Full(page) => Some(&page.bars),
+                    Page::Dividends(_) => None,
+                })
+                .flatten()
+                .cloned()
+                .collect();
+            vault.write_bars(id, kind, &bars)?;
+            if !moved.is_empty() {
+                vault.forget_gone(id, kind, whole)?;
+            }
+            aside.extend(moved);
+            for (range, page) in pages {
                 let page = match page {
                     Page::Full(page) => page,
                     Page::Dividends(paid) => {
@@ -621,7 +649,6 @@ pub async fn sync(
                         continue;
                     }
                 };
-                vault.write_bars(id, kind, &page.bars)?;
                 let new = |b: &&Bar| known.insert(series_key(kind, b.open_ts_ns));
                 synced.new_bars += page.bars.iter().filter(new).count();
                 if dividends_known {
