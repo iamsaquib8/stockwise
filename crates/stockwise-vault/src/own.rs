@@ -2,6 +2,7 @@
 //! `own` of the vault for downloaded prices, so that no command can mix the two.
 
 use crate::catalog::sqlite_err;
+use crate::segment::fit_bars;
 use crate::vault::partition_bars;
 use crate::{SegmentKind, SegmentMeta, Vault, VaultError, infer_bars_scales};
 use rusqlite::{OptionalExtension, params};
@@ -85,8 +86,9 @@ impl OwnPrices {
         bars: &[Bar],
         split_adjusted: bool,
     ) -> Result<Vec<SegmentMeta>, VaultError> {
-        for month in partition_bars(instrument, kind, bars)?.values() {
-            infer_bars_scales(month)?;
+        for mut month in partition_bars(instrument, kind, bars)?.into_values() {
+            fit_bars(&mut month)?;
+            infer_bars_scales(&month)?;
         }
         let id = instrument.canonical();
         if !self.has(&id, |k| k != kind)? {
@@ -153,6 +155,19 @@ mod tests {
     }
 
     #[test]
+    fn an_expensive_share_is_loaded_with_the_decimals_that_fit() {
+        let dir = TempDir::new("expensive");
+        let own = OwnPrices::open(&dir.0).unwrap();
+        let id: InstrumentId = "ELCIDIN.BO".parse().unwrap();
+        let mut month = bars(&id, 0..1, dec!(2.0999999046325684));
+        month.extend(bars(&id, 1..2, dec!(225000)));
+        own.replace(&id, D1, &month, true).unwrap();
+        let saved = own.vault.read_bars(&id, D1, 0, i64::MAX).unwrap();
+        let closes: Vec<_> = saved.iter().map(|b| b.close.as_decimal()).collect();
+        assert_eq!(closes, [dec!(2.0999999046326), dec!(225000)]);
+    }
+
+    #[test]
     fn a_new_file_replaces_the_old_one_and_downloaded_bars_stay_apart() {
         let dir = TempDir::new("replace");
         let id: InstrumentId = "AAPL".parse().unwrap();
@@ -167,7 +182,7 @@ mod tests {
         assert_eq!(own.split_adjusted(&id, M1).unwrap(), None);
 
         // One that cannot be saved leaves everything as it was.
-        let mut broken = bars(&id, 0..3, dec!(9_000_000_000));
+        let mut broken = bars(&id, 0..3, dec!(900_000_000_000_000_000));
         broken[1] = bars(&id, 1..2, dec!(0.123456789012345)).remove(0);
         assert!(own.replace(&id, D1, &broken, false).is_err());
         assert_eq!(own.split_adjusted(&id, D1).unwrap(), Some(true));
