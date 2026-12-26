@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use std::time::Duration;
 use stockwise_types::{
     Bar, Dividend, ExecutionEvent, InstrumentId, Money, OrderBookL2, OrderIntent, Position, Price,
-    Tick,
+    Split, Tick,
 };
 use thiserror::Error;
 
@@ -179,6 +179,8 @@ pub(crate) fn finished_in_range(mut bars: Vec<Bar>, from_ns: i64, to_ns: i64) ->
 pub struct History {
     pub bars: Vec<Bar>,
     pub dividends: Vec<Dividend>,
+    /// Splits and bonus issues that took effect in the range, with daily bars of venues that name them.
+    pub splits: Vec<Split>,
     /// The newest daily bar, when its session is over but the venue has not published the official
     /// close: it closes at the venue's last price of that session. Not to be saved.
     pub unofficial: Option<Bar>,
@@ -267,8 +269,7 @@ pub trait MarketFeed: Send + Sync {
         Ok(History {
             bars,
             dividends,
-            unofficial: None,
-            hours: None,
+            ..History::default()
         })
     }
 

@@ -16,7 +16,7 @@ mod streams;
 pub use connect::{
     CLIENT_IDS, Client, ConnectReport, Format, SKILL, SKILLS, clients, register_client,
 };
-pub use orders::{Order, Outcome, ScratchLedger, preview_order};
+pub use orders::{Order, Outcome, SPLIT_IN_PREVIEW, ScratchLedger, preview_order};
 pub use server::{
     DISCLAIMER, McpContext, RiskSource, StockWiseMcpServer, TOOL_NAMES, all_tools, serve_http,
     serve_stdio,

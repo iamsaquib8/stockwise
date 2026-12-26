@@ -44,6 +44,8 @@ Effort: S under a day, M a few days, L a week or more.
 - ✅ Paper trading behind risk limits, with waiting limit orders and the cost before you order
 - ✅ Paper orders and backtests in London and other listings whose currency only the price feed knows,
   with pence booked as pounds ([#388](https://github.com/iamsaquib8/stockwise/issues/388))
+- ✅ Paper positions and waiting orders that follow a split or bonus issue
+  ([#511](https://github.com/iamsaquib8/stockwise/issues/511))
 - ✅ An MCP server with 15 tools for AI apps: paper orders only
 - ✅ Live prices, order books, running strategies and risk limits that an AI app can subscribe to
   ([#485](https://github.com/iamsaquib8/stockwise/issues/485))
@@ -56,7 +58,6 @@ What does not work yet is on one page:
 
 | | Gap | Effort |
 |---|---|---|
-| 📋 | **Handle a split while you hold a paper position.** | M |
 | 📋 | **Count the daily loss from the day's start**, not from the purchase price. | S |
 | 📋 | **Adjust BSE prices and follow renamed shares.** | M |
 

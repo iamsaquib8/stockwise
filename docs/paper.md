@@ -65,6 +65,33 @@ so and refuses orders in that share. Nothing already booked changes, and waiting
 
 `run` works with all of these except Tel Aviv, whose trading days and clock changes it does not know.
 
+## Splits and bonus issues
+
+When a share you hold or have ordered is split, the paper account follows it: after a 10-for-1 split, 10
+shares bought at 1,000 are 100 shares at 100. The total cost stays the same. A bonus issue of 1:1 counts as
+2 for 1, and a reverse split works the other way.
+
+- **When:** with the first price of a new share. `order` commands, `run`, the desk and the AI server look for
+  splits at Yahoo and say what they changed. A split from before you updated StockWise is corrected too.
+- **Once:** each split is saved in the account and never counts twice, also after a restart.
+- **Waiting orders** from before the split are corrected: a buy of 2 at 900 becomes 20 at 90. One that does
+  not come to whole shares is cancelled, unless it sells what you hold. Corrected orders do not see prices
+  from before the split.
+- **Fractions:** a reverse split can leave part of a share, such as 1.25. You can sell it.
+- **No clear ratio:** then StockWise says so and changes no quantity or limit. Waiting orders in that share
+  only stop seeing prices from before it. A spin-off is such a case: Yahoo lists it with a ratio such as
+  1281:1000, and your number of shares stays the same.
+- **No answer from Yahoo:** while it is not known whether a share was split, its waiting orders see no price,
+  and new orders for it are refused. This concerns only shares you hold or have ordered.
+- **Before you update StockWise, stop `run` and close the desk.** An older version that is still running goes
+  on with the old number of shares and can book wrong orders. Once closed, it cannot open the account again.
+- **An order that finds the split is not sent.** Its quantity may be for old shares: check what you hold now
+  and send it again.
+- `order status` lists fills as they were made, in old shares. The dashboard, `watch --portfolio --paper` and
+  `statusbar --paper` only read the account, so they show old shares until another command has corrected it.
+- **`run`** loads its prices again and starts the strategy anew, because its averages were made of old
+  prices. It does so too when a share is split that the rules only look at. Positions and orders carry on.
+
 ## Run
 
 ```bash
