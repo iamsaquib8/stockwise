@@ -33,8 +33,8 @@ use stockwise_vault::{SegmentKind, Vault, series_key};
 use stockwise_venues::risk::{ForWaiting, LiveRisk};
 use stockwise_venues::{
     History, KeylessRouter, LiveConfig, LiveFeed, MarketFeed, OddBar, OsKeyring, VenueError,
-    ensure_bookable, ensure_supported, history::days_between, history::unofficial_text,
-    open_execution_venue, splits, waiting, with_currency,
+    ensure_bookable, ensure_supported, history::days_between, history::leave_out_idle,
+    history::unofficial_text, open_execution_venue, splits, waiting, with_currency,
 };
 use tokio::sync::mpsc::Receiver;
 
@@ -56,6 +56,10 @@ const LAST_PRICE_SETTLED_NS: i64 = 5 * MINUTE_NS;
 /// it. Orders on daily bars fill at the next open, orders on minute bars right away.
 const REFERENCE_DAY_WAIT_NS: i64 = HOUR_NS;
 const REFERENCE_MINUTE_WAIT_NS: i64 = 20 * SECOND_NS;
+
+/// How far back daily bars of an Indian share are asked for again. A day without trading is only known by
+/// the close before it, and by the share having a volume on other days.
+const IDLE_CONTEXT_NS: i64 = 30 * DAY_NS;
 
 /// Longest the loop sleeps, so that it notices an opening market or a woken computer.
 const MAX_SLEEP_NS: i64 = 30 * SECOND_NS;
@@ -1784,7 +1788,10 @@ impl Runner<'_> {
             if now_ns < track.next_try_ns {
                 continue;
             }
-            let from = track.last_open_ns + 1;
+            let mut from = track.last_open_ns + 1;
+            if !minutes && track.id.is_indian_market() {
+                from -= IDLE_CONTEXT_NS;
+            }
             let resolution = if minutes { "1m" } else { "1d" };
             let mut unofficial = None;
             let mut odd = Vec::new();
@@ -1803,6 +1810,9 @@ impl Runner<'_> {
                 });
             if let Ok(bars) = &mut bars {
                 let last = series_key(kind, track.last_open_ns);
+                bars.sort_by_key(|b| b.open_ts_ns);
+                leave_out_idle(&track.id, kind, &[], &odd, bars);
+                odd.retain(|o| series_key(kind, o.open_ts_ns) > last);
                 bars.retain(|b| {
                     b.close_ts_ns <= now_ns
                         && series_key(kind, b.open_ts_ns) > last
@@ -1811,7 +1821,6 @@ impl Runner<'_> {
                         && (!minutes
                             || (b.open_ts_ns % MINUTE_NS == 0 && session.contains(b.open_ts_ns)))
                 });
-                bars.sort_by_key(|b| b.open_ts_ns);
                 if let Some(bar) = unofficial.filter(|b| bars.last() == Some(b)) {
                     self.note(format!("note: {}", unofficial_text(&bar)));
                 }

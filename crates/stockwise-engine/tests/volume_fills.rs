@@ -1033,9 +1033,14 @@ fn an_order_pays_its_flat_charges_once_a_day_however_many_bars_it_takes() {
         },
         other => other,
     };
-    let fees = |days: &[i64], orders: Vec<(usize, OrderIntent)>| -> Vec<Decimal> {
+    let tested = |cash, days: &[i64], orders: Vec<(usize, OrderIntent)>| {
         let costs = ReplayConfig {
-            initial_cash: Money::new(dec!(1_000_000), Currency::INR),
+            initial_cash: Money::new(cash, Currency::INR),
+            // Only the cash cuts an order here.
+            risk_limits: RiskLimits {
+                max_position_weight_pct: dec!(1000),
+                ..cfg().risk_limits
+            },
             cost_model: CostModel {
                 slippage_bps: dec!(0),
                 ..CostModel::groww(&infy, false).unwrap()
@@ -1043,7 +1048,10 @@ fn an_order_pays_its_flat_charges_once_a_day_however_many_bars_it_takes() {
             ..cfg()
         };
         let orders = orders.into_iter().map(|(at, o)| (at, on_infy(o)));
-        let (result, _) = run(orders.collect(), &minutes(days), &costs);
+        run(orders.collect(), &minutes(days), &costs).0
+    };
+    let fees = |days: &[i64], orders| -> Vec<Decimal> {
+        let result = tested(dec!(1_000_000), days, orders);
         result.fills.iter().map(|f| f.fee.amount).collect()
     };
     let buy = |qty| market("b", Buy, qty, Gtc);
@@ -1060,4 +1068,11 @@ fn an_order_pays_its_flat_charges_once_a_day_however_many_bars_it_takes() {
     // Two orders pay twice.
     let twice = vec![(0, buy(10)), (1, market("c", Buy, 10, Gtc))];
     assert_eq!(fees(&[4], twice), [dec!(7.09), dec!(7.09)]);
+
+    // After the first 10 for 1,007.09 there are 903 left. That pays 9 more with the 1.07 that they add to the
+    // charges of the day. As an order of their own, 9 would cost 906.97.
+    let cut = tested(dec!(1910.09), &[4], vec![(0, buy(20))]);
+    let bought = |f: &stockwise_types::Fill| (f.fill_qty.as_decimal().normalize(), f.fee.amount);
+    let bought: Vec<_> = cut.fills.iter().map(bought).collect();
+    assert_eq!(bought, [(dec!(10), dec!(7.09)), (dec!(9), dec!(1.07))]);
 }

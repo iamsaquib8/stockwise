@@ -251,6 +251,42 @@ fn exchange_pct(instrument: &InstrumentId) -> Option<Decimal> {
     Some(if bse { dec!(0.00375) } else { dec!(0.00307) })
 }
 
+/// The most that `budget` buys at `price` in steps of `step`, with what `fee` says that a quantity costs.
+pub(crate) fn most_payable(
+    budget: Decimal,
+    price: Price,
+    step: Decimal,
+    fee: impl Fn(Qty) -> Option<Money>,
+) -> Option<Qty> {
+    let fits = |units: Decimal| -> Option<bool> {
+        let qty = units.checked_mul(step)?;
+        let cost = qty.checked_mul(price.as_decimal())?;
+        Some(cost.checked_add(fee(Qty::new(qty))?.amount)? <= budget)
+    };
+    // What cannot be computed does not fit either.
+    let fits = |units: Decimal| fits(units).unwrap_or(false);
+    // The cost grows with the order, so the largest order that fits can be searched for. A rebate
+    // pays for more than the price alone would allow.
+    let unit = price.as_decimal().checked_mul(step)?;
+    let (mut low, mut high) = (Decimal::ZERO, budget.checked_div(unit)?.floor());
+    while high > low && fits(high) {
+        low = high;
+        high = high
+            .checked_mul(Decimal::TWO)
+            .and_then(|units| units.checked_add(Decimal::ONE))
+            .unwrap_or(high);
+    }
+    while low < high {
+        let mid = low.checked_add(((high - low) / Decimal::TWO).ceil())?;
+        if fits(mid) {
+            low = mid;
+        } else {
+            high = mid - Decimal::ONE;
+        }
+    }
+    Some(Qty::new(low.checked_mul(step)?))
+}
+
 impl CostModel {
     /// Zero-cost, zero-slippage model.
     #[must_use]
@@ -602,34 +638,9 @@ impl CostModel {
         step: Decimal,
         currency: Currency,
     ) -> Option<Qty> {
-        let fits = |units: Decimal| -> Option<bool> {
-            let qty = units.checked_mul(step)?;
-            let fee = self.checked_fees(Side::Buy, price, Qty::new(qty), Decimal::ONE, currency)?;
-            let cost = qty.checked_mul(price.as_decimal())?;
-            Some(cost.checked_add(fee.amount)? <= budget)
-        };
-        // What cannot be computed does not fit either.
-        let fits = |units: Decimal| fits(units).unwrap_or(false);
-        // The cost grows with the order, so the largest order that fits can be searched for. A rebate
-        // pays for more than the price alone would allow.
-        let unit = price.as_decimal().checked_mul(step)?;
-        let (mut low, mut high) = (Decimal::ZERO, budget.checked_div(unit)?.floor());
-        while high > low && fits(high) {
-            low = high;
-            high = high
-                .checked_mul(Decimal::TWO)
-                .and_then(|units| units.checked_add(Decimal::ONE))
-                .unwrap_or(high);
-        }
-        while low < high {
-            let mid = low.checked_add(((high - low) / Decimal::TWO).ceil())?;
-            if fits(mid) {
-                low = mid;
-            } else {
-                high = mid - Decimal::ONE;
-            }
-        }
-        Some(Qty::new(low.checked_mul(step)?))
+        most_payable(budget, price, step, |qty| {
+            self.checked_fees(Side::Buy, price, qty, Decimal::ONE, currency)
+        })
     }
 
     /// Estimate the full cost of an order before it is sent. Slippage applies to market orders
