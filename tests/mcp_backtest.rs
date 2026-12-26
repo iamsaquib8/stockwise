@@ -2,6 +2,9 @@
 //! symbols. Both are the real program, with the same saved prices. Offline.
 #![cfg(unix)]
 
+mod offline;
+
+use offline::offline;
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, BufReader, Lines, Write};
@@ -59,9 +62,9 @@ impl Home {
             .current_dir(&self.0)
             .env("HOME", &self.0)
             .env_remove("XDG_DATA_HOME")
-            .env_remove("XDG_CONFIG_HOME")
-            // Nothing may be downloaded.
-            .env("HTTPS_PROXY", "http://127.0.0.1:1");
+            .env_remove("XDG_CONFIG_HOME");
+        // Nothing may be downloaded.
+        offline(&mut command);
         command
     }
 

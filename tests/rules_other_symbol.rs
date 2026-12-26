@@ -2,6 +2,9 @@
 //! Offline.
 #![cfg(unix)]
 
+mod offline;
+
+use offline::offline;
 use rust_decimal::Decimal;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -68,7 +71,9 @@ impl Home {
         let file = Path::new("follow.toml");
         let text = format!("name = 'follow'\nkind = 'rules'\norder_qty = '1'\n{rules}");
         std::fs::write(self.0.join(file), text).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_stockwise"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_stockwise"));
+        // Nothing may be downloaded.
+        let out = offline(&mut command)
             .args(["--json", "backtest"])
             .arg(file)
             .args(["--symbols", "INFY.NS"])
@@ -77,8 +82,6 @@ impl Home {
             .env("HOME", &self.0)
             .env_remove("XDG_DATA_HOME")
             .env_remove("XDG_CONFIG_HOME")
-            // Nothing may be downloaded.
-            .env("HTTPS_PROXY", "http://127.0.0.1:1")
             .output()
             .unwrap();
         if out.status.success() {

@@ -15,6 +15,8 @@ struct Feed {
     daily: Vec<Bar>,
     quotes: Vec<Tick>,
     down: bool,
+    /// How long a quote takes.
+    slow: std::time::Duration,
     /// What the venue says it does not know.
     gone: Vec<InstrumentId>,
     splits: Vec<stockwise_types::Split>,
@@ -27,6 +29,7 @@ impl MarketFeed for Feed {
     }
 
     async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
+        tokio::time::sleep(self.slow).await;
         if self.gone.contains(id) {
             return Err(VenueError::NotFound("test".into()));
         }
@@ -850,6 +853,41 @@ async fn the_feed_counts_also_where_the_symbol_names_a_currency() {
         let checked = ensure_bookable(&id, Side::Buy, Qty::new(dec!(1)), &[]);
         assert_eq!(checked.is_ok(), booked, "{code}: {checked:?}");
     }
+}
+
+#[tokio::test]
+async fn a_dry_run_of_an_unknown_share_keeps_its_first_error_and_code() {
+    // The tables know this name, so nothing is searched.
+    let id: InstrumentId = "NSE:HDFC".parse().unwrap();
+    let feed = Feed {
+        gone: vec![id.clone()],
+        ..Feed::default()
+    };
+    let first = || anyhow::anyhow!("no current quote for NSE:HDFC, so no paper order");
+    let err = explain_preview(&feed, &id, first()).await;
+    let json = crate::cli::error::json_error(&err);
+    assert!(json.contains("did you mean HDFCBANK.NS"), "{json}");
+    assert!(json.contains("no current quote for NSE:HDFC"), "{json}");
+    assert!(json.contains(r#""code":"error""#), "{json}");
+
+    // The feed has it, so the first error is about something else.
+    let err = explain_preview(&Feed::default(), &id, first()).await;
+    assert_eq!(format!("{err:#}"), first().to_string());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dry_run_waits_four_seconds_at_most_for_its_suggestions() {
+    let id: InstrumentId = "NSE:HDFC".parse().unwrap();
+    let feed = Feed {
+        gone: vec![id.clone()],
+        slow: std::time::Duration::from_secs(15),
+        ..Feed::default()
+    };
+    let began = tokio::time::Instant::now();
+    let err = explain_preview(&feed, &id, anyhow::anyhow!("first")).await;
+    let took = began.elapsed();
+    assert!(took <= std::time::Duration::from_secs(4), "{took:?}");
+    assert_eq!(format!("{err:#}"), "first");
 }
 
 #[tokio::test]

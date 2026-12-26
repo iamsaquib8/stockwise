@@ -2428,3 +2428,21 @@ async fn the_status_of_a_run_names_only_orders_of_that_run() {
     let shown = last_order().unwrap();
     assert!(shown.contains("test of run-20-sma-cross-1"), "{shown}");
 }
+
+/// After a split `run` loads its bars again, and a symbol it already trades is no wrong name.
+#[tokio::test]
+async fn only_the_first_load_looks_for_other_names() {
+    // The built-in names know HDFC, so nothing is searched.
+    let hdfc: [InstrumentId; 1] = ["HDFC".parse().unwrap()];
+    let feed = crate::cli::references::tests::Nothing;
+    let clock = WallClock::new();
+    for (ids, looked_at) in [(&hdfc[..], &[][..]), (&[][..], &hdfc[..])] {
+        for first in [true, false] {
+            let kind = SegmentKind::Bars1d;
+            let loaded = load_bars(&feed, ids, looked_at, kind, &clock, first).await;
+            let text = format!("{:#}", loaded.unwrap_err());
+            assert_eq!(text.contains("did you mean"), first, "{text}");
+            assert!(text.contains("404"), "{text}");
+        }
+    }
+}

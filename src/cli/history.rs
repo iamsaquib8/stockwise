@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use stockwise_types::{Bar, InstrumentId};
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::{self, Note, Reporter, start_of};
-use stockwise_venues::{KeylessRouter, MarketFeed, VenueError};
+use stockwise_venues::{KeylessRouter, MarketFeed};
 
 pub use history::Synced;
 pub(crate) use history::{DAY_NS, day_of, missing, now_ns, warmup_lead_ns};
@@ -101,10 +101,6 @@ impl Reporter for ForReport {
         }
     }
 
-    fn hint(&self, id: &InstrumentId, error: &VenueError) -> String {
-        Terminal.hint(id, error)
-    }
-
     fn warn(&self, text: &str) {
         Terminal.warn(text);
     }
@@ -142,10 +138,6 @@ impl Reporter for Terminal {
             }
             Note::Unofficial { bar } => eprintln!("note: {}", history::unofficial_text(bar)),
         }
-    }
-
-    fn hint(&self, id: &InstrumentId, error: &VenueError) -> String {
-        symbols::not_found_hint(id, error)
     }
 
     fn warn(&self, text: &str) {
@@ -224,7 +216,8 @@ pub(crate) async fn pull(
         if bar_kind(resolution)? != SegmentKind::Bars1d {
             bail_invalid!("exchange files have daily bars only; use `--resolution 1d`");
         }
-        return bhavcopy::pull(vault, source, symbol, from, to, format).await;
+        let pulled = bhavcopy::pull(vault, source, symbol, from, to, format).await;
+        return symbols::suggest_from_files(pulled).await;
     }
     let Some(symbol) = symbol else {
         bail_invalid!("name a symbol, or a whole market with `--market`");
@@ -235,9 +228,10 @@ pub(crate) async fn pull(
     let (from, to) = date_range(from, to)?;
     let end = to.unwrap_or_else(now_ns);
     let router = KeylessRouter::new()?;
-    let start = start_of(&router, vault, &id, kind, from, end, &Terminal).await?;
+    let start = start_of(&router, vault, &id, kind, from, end, &Terminal).await;
+    let start = symbols::suggest(&id, start).await?;
     let synced = sync(&router, vault, &id, kind, start, end.min(now_ns())).await;
-    let synced = synced?;
+    let synced = symbols::suggest(&id, synced).await?;
 
     let bars = vault.read_bars(&id, kind, start, end)?;
     let mut summary = format!("pulled {} new bars for {id}", synced.new_bars);

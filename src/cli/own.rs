@@ -135,6 +135,15 @@ pub fn import(vault_root: &Path, asked: Import<'_>, format: OutputFormat) -> Res
     runtime::emit_segments(format, &segments, &summary)
 }
 
+/// Whether the user loaded bars of `id`. `false` when they cannot be read: [`load_bars`] says why.
+pub fn has(vault_root: &Path, id: &InstrumentId, kind: SegmentKind) -> bool {
+    let own = OwnPrices::open(vault_root).map_err(anyhow::Error::from);
+    own.is_ok_and(|own| {
+        own.split_adjusted(id, kind)
+            .is_ok_and(|known| known.is_some())
+    })
+}
+
 /// The user's bars for a backtest, starting up to `lead_ns` before `from`, and whether they are
 /// adjusted for splits. Nothing is downloaded, and downloaded bars never stand in for them.
 pub fn load_bars(
