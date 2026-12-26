@@ -905,7 +905,7 @@ fn without_an_answer_a_price_is_compared_with_the_last_one_known() {
     let id = inst("AAPL");
     let doubted = |paper: &mut PaperBackplane, price: Decimal| {
         paper.set_split_unknown(id.clone());
-        assert_eq!(paper.unknown_holdings(), [id.clone()]);
+        assert_eq!(paper.unknown_holdings(), std::slice::from_ref(&id));
         let at_ns = MONDAY + 2;
         paper.is_in_doubt(&id, (px(price), at_ns), at_ns).unwrap()
     };
