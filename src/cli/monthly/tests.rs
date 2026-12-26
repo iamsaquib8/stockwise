@@ -1,14 +1,16 @@
 use super::paper_side::{judged, read, strategy_of};
 use super::watch::{Run, Runs};
 use super::*;
+use crate::cli::config::WorkspaceConfig;
 use crate::cli::returns::tests::{Feed, day, folder, line, ns};
+use crate::cli::run_log::{Line, RunLog, Seen, Settings, dir_beside};
 use chrono::Days;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::json;
 use std::collections::BTreeSet;
-use stockwise_engine::PaperBackplane;
 use stockwise_engine::verdict::Judged;
+use stockwise_engine::{PaperBackplane, resolve_strategy_spec};
 use stockwise_types::{Currency, Fill, InstrumentId, Money, Price, Qty, Side};
 
 const NOW: &str = "2026-12-24";
@@ -708,32 +710,44 @@ async fn it_gives_no_advice_and_no_promise() {
     }
 }
 
-#[test]
-fn the_account_and_the_notes_of_run_are_only_read() {
+#[tokio::test]
+async fn the_account_and_the_notes_of_run_are_only_read() {
     let folder = std::env::temp_dir().join(format!("sw-month-read-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&folder);
-    std::fs::create_dir_all(folder.join("run-history")).unwrap();
     std::fs::create_dir_all(folder.join("run-days")).unwrap();
     let account = folder.join("paper.db");
     assert!(read(&account).unwrap().fills.is_empty());
     assert!(!account.exists());
     drop(PaperBackplane::open(&account).unwrap());
 
-    let bar = |on: &str, traded: bool| json!({"bar": {"symbol": "TCS.NS", "open_ns": ns(day(on)), "close_ns": 0, "traded": traded, "orders": []}});
-    let lines = [
-        json!({"start": {"started_ns": ns(day("2026-11-02")), "name": "my rule", "strategy": "x.toml",
-                         "params": "5/20", "size": null, "resolution": "1d", "symbols": ["TCS.NS", "INFY.NS"]}}),
-        bar("2026-11-02", true),
-        bar("2026-11-03", false),
-        json!({"on": {"at_ns": 1}}),
-        json!({"filled": {"id": "run-1-my rule-1"}}),
-        bar("2026-11-04", true),
-    ];
-    let lines: Vec<String> = lines.iter().map(ToString::to_string).collect();
-    // The last line was cut off by a crash.
-    let text = format!("{}\n{{\"bar\": {{", lines.join("\n"));
-    std::fs::write(folder.join("run-history/1-2.jsonl"), text).unwrap();
-    let days = json!({"shares": {"AUTO:TCS.NS": {"decided_ns": 1, "missed": ["2026-11-03"]}}, "strategies": {}});
+    // Written by `run` itself.
+    let ids: Vec<InstrumentId> = ["TCS.NS", "INFY.NS"].map(|s| s.parse().unwrap()).into();
+    let spec = resolve_strategy_spec("sma-cross", Qty::new(dec!(1))).unwrap();
+    let spec = spec.with_symbols(&ids);
+    let start = |on: &str, filled: Option<&str>| {
+        let risk = WorkspaceConfig::default().risk;
+        let kept = Settings::of(ns(day(on)), "sma-cross", None, None, &spec, "1d", risk);
+        let log = RunLog::start(&dir_beside(&account), kept).unwrap();
+        for (id, on, traded) in [
+            (&ids[0], "2026-11-03", true),
+            (&ids[1], "2026-11-03", true),
+            (&ids[0], "2026-11-04", false),
+            (&ids[1], "2026-11-04", true),
+        ] {
+            log.add(&Line::Bar(Seen {
+                symbol: id.to_string(),
+                open_ns: ns(day(on)),
+                close_ns: ns(day(on)) + 1,
+                traded,
+                orders: Vec::new(),
+            }));
+        }
+        if let Some(id) = filled {
+            log.add(&Line::Filled { id: id.into() });
+        }
+    };
+    start("2026-11-02", None);
+    let days = json!({"shares": {"AUTO:TCS.NS": {"decided_ns": 1, "missed": ["2026-11-04"]}}, "strategies": {}});
     std::fs::write(folder.join("run-days/my%20.rule.json"), days.to_string()).unwrap();
     let before = std::fs::metadata(&account).unwrap().modified().unwrap();
     let facts = read(&account).unwrap();
@@ -741,35 +755,27 @@ fn the_account_and_the_notes_of_run_are_only_read() {
         std::fs::metadata(&account).unwrap().modified().unwrap(),
         before
     );
+    // A fill that is not in this account belongs to an older one.
+    start("2026-11-05", Some("run-1-sma-cross-1"));
+    let lost = read(&account).unwrap();
     std::fs::remove_dir_all(&folder).unwrap();
 
-    // Its fill is not in this account, so it belongs to an older one.
-    assert!(facts.runs.runs.is_empty());
-    let missed = &facts.runs.missed["my rule"][&"TCS.NS".parse().unwrap()];
-    assert_eq!(*missed, [day("2026-11-03")].into());
-}
-
-#[test]
-fn a_start_of_run_is_read_line_by_line() {
-    let lines = [
-        json!({"start": {"started_ns": ns(day("2026-11-02")), "name": "my rule", "params": "5/20",
-                         "resolution": "1d", "symbols": ["TCS.NS", "INFY.NS"]}}),
-        json!({"bar": {"symbol": "NSE:TCS", "open_ns": ns(day("2026-11-02")), "traded": true}}),
-        json!({"bar": {"symbol": "TCS.NS", "open_ns": ns(day("2026-11-03")), "traded": false}}),
-        json!({"filled": {"id": "run-1-my rule-1"}}),
-    ];
-    let text: Vec<String> = lines.iter().map(ToString::to_string).collect();
-    let run = Run::parse(&text.join("\n")).unwrap();
+    let [run] = &facts.runs.runs[..] else {
+        panic!("{:?}", facts.runs);
+    };
     assert_eq!(
         (run.name.as_str(), run.started),
-        ("my rule", day("2026-11-02"))
+        ("sma-cross", day("2026-11-02"))
     );
-    assert_eq!(run.shares.len(), 2);
-    // Both names are of one share.
+    assert_eq!(run.shares, ids.iter().cloned().collect());
+    assert_eq!(run.on[&ids[0]], [day("2026-11-03")].into());
     assert_eq!(
-        run.on[&"TCS.NS".parse().unwrap()],
-        [day("2026-11-02")].into()
+        run.on[&ids[1]],
+        [day("2026-11-03"), day("2026-11-04")].into()
     );
-    assert!(run.filled.contains("run-1-my rule-1"));
-    assert!(Run::parse("{\"bar\": {}}").is_none());
+    assert_eq!(
+        facts.runs.missed["my rule"][&ids[0]],
+        [day("2026-11-04")].into()
+    );
+    assert!(lost.runs.runs.is_empty());
 }

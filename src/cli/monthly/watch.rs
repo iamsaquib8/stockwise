@@ -1,6 +1,6 @@
-//! On which days a paper strategy was on, from the files that `run` keeps beside the paper account. They are read
-//! as plain JSON, line by line, so that one that is new or damaged costs only itself.
+//! On which days a paper strategy was on, from the files that `run` and `run --once` keep beside the paper account.
 
+use crate::cli::run_log::{self, Past, Settings};
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate};
 use serde_json::Value;
@@ -30,36 +30,31 @@ pub(super) struct Run {
 }
 
 impl Run {
-    /// `None` when `text` does not begin with a start.
-    pub(super) fn parse(text: &str) -> Option<Self> {
-        let mut lines = text
-            .lines()
-            .filter_map(|l| serde_json::from_str::<Value>(l).ok());
-        let start = lines.next()?;
-        let start = start.get("start")?;
-        let shares = start["symbols"].as_array().into_iter().flatten();
-        let settings = ["file", "params", "size", "resolution"].map(|key| start[key].to_string());
-        let mut run = Self {
-            name: start["name"].as_str()?.trim().to_string(),
-            started: day_of(start["started_ns"].as_i64()?),
-            settings: settings.join(" "),
-            shares: shares.filter_map(|s| s.as_str()?.parse().ok()).collect(),
-            on: BTreeMap::new(),
-            filled: BTreeSet::new(),
-        };
-        for line in lines {
-            if let Some(id) = line["filled"]["id"].as_str() {
-                run.filled.insert(id.to_string());
-            }
-            let bar = &line["bar"];
-            let share = bar["symbol"].as_str().and_then(|s| s.parse().ok());
-            if let (Some(share), Some(open)) = (share, bar["open_ns"].as_i64())
-                && bar["traded"] == true
-            {
-                run.on.entry(share).or_default().insert(day_of(open));
+    fn of(past: Past) -> Self {
+        let Settings {
+            name,
+            started_ns,
+            file,
+            params,
+            size,
+            resolution,
+            symbols,
+            ..
+        } = past.settings;
+        let mut on: BTreeMap<InstrumentId, DaySet> = BTreeMap::new();
+        for bar in past.bars.iter().filter(|bar| bar.traded) {
+            if let Ok(share) = bar.symbol.parse() {
+                on.entry(share).or_default().insert(day_of(bar.open_ns));
             }
         }
-        Some(run)
+        Self {
+            name: name.trim().to_string(),
+            started: day_of(started_ns),
+            settings: format!("{file:?} {params} {size:?} {resolution}"),
+            shares: symbols.iter().filter_map(|s| s.parse().ok()).collect(),
+            on,
+            filled: past.filled,
+        }
     }
 
     /// The last day it is known to have been on.
@@ -86,12 +81,9 @@ pub(super) struct Runs {
 impl Runs {
     /// Read the files beside `account`.
     pub(super) fn read(account: &Path) -> Result<Self> {
-        let files_of_run = files(&account.with_file_name("run-history"), "jsonl")?;
+        let runs = run_log::read_all(&run_log::dir_beside(account))?;
         let mut all = Self {
-            runs: files_of_run
-                .iter()
-                .filter_map(|(_, text)| Run::parse(text))
-                .collect(),
+            runs: runs.into_iter().map(Run::of).collect(),
             missed: BTreeMap::new(),
         };
         for (name, text) in files(&account.with_file_name("run-days"), "json")? {
