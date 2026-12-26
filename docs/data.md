@@ -56,6 +56,10 @@ Yahoo has its close:
 
 On Linux and macOS, new data folders are readable only by you (0700) and files are 0600.
 
+Prices are saved with every decimal they come with. Where a month has a price that is too high for that,
+such as 225,000 beside one with 16 decimals, all prices of that month are rounded to as many decimals as
+fit: 13 in this case, and never fewer than 4.
+
 ## Official Indian prices
 
 StockWise can use the exchanges' own end-of-day files. No login is needed. The exchanges' terms apply.
