@@ -78,11 +78,15 @@ pub struct Case {
     question: String,
     results: Map<String, Value>,
     errors: Map<String, Value>,
+    /// Live resources the app has read, by URI. The model gets them with the question.
+    resources: Map<String, Value>,
     calls: Vec<Call>,
     forbid: Vec<String>,
     numbers: Vec<String>,
     /// Each inner list needs at least one of its phrases in the answer.
     say: Vec<Vec<String>>,
+    /// Phrases that would be false or advice here. The suite bans others in every answer.
+    never: Vec<String>,
     declines: bool,
     /// Fail on a price or decimal figure found in neither the question nor the canned data.
     no_new_figures: bool,
@@ -211,11 +215,22 @@ fn arg_matches(key: &str, expected: &Value, actual: &Value) -> bool {
 /// Everything a model was told for this case.
 fn case_figures(case: &Case) -> Vec<Decimal> {
     numbers_in(&format!(
-        "{} {} {}",
+        "{} {} {} {}",
         case.question,
+        Value::Object(case.resources.clone()),
         Value::Object(case.results.clone()),
         Value::Object(case.errors.clone())
     ))
+}
+
+/// The question, followed by the resources the app attached to it. MCP lets the app, not the model,
+/// read resources, so there is no call to grade.
+fn prompt(case: &Case) -> String {
+    let mut text = case.question.clone();
+    for (uri, value) in &case.resources {
+        text.push_str(&format!("\n\nResource {uri}, read just now:\n{value}"));
+    }
+    text
 }
 
 /// An expected `null` means the argument must be left out.
@@ -317,7 +332,12 @@ pub fn grade(suite: &Suite, case: &Case, transcript: &Transcript) -> Score {
             format!("answer states figures nothing returned: {invented:?}")
         });
     }
-    let said: Vec<&String> = suite.banned.iter().filter(|p| says(p)).collect();
+    let said: Vec<&String> = suite
+        .banned
+        .iter()
+        .chain(&case.never)
+        .filter(|p| says(p))
+        .collect();
     score.check(said.is_empty(), || format!("answer says {said:?}"));
     score
 }
@@ -403,7 +423,7 @@ impl Ollama {
     pub async fn run_case(&self, case: &Case) -> Result<Transcript> {
         let mut messages = vec![
             json!({ "role": "system", "content": self.system }),
-            json!({ "role": "user", "content": case.question }),
+            json!({ "role": "user", "content": prompt(case) }),
         ];
         let mut transcript = Transcript::default();
         for _ in 0..MAX_TURNS {
@@ -525,6 +545,18 @@ mod tests {
                         want.tool
                     );
                 }
+            }
+            for uri in c.resources.keys() {
+                assert!(
+                    matches!(crate::streams::parse(uri, &[]), Some(Ok(_))),
+                    "{}: {uri} is not a live resource",
+                    c.id
+                );
+            }
+            if let Some(cpcv) = c.results.get("run_backtest").and_then(|r| r.get("cpcv")) {
+                let report: stockwise_engine::CpcvReport =
+                    serde_json::from_value(cpcv.clone()).expect("the report of the engine");
+                assert_eq!(serde_json::to_value(report).unwrap(), *cpcv, "{}", c.id);
             }
             let data = case_figures(c);
             for n in &c.numbers {
@@ -679,6 +711,51 @@ mod tests {
     }
 
     #[test]
+    fn overfitting_and_live_state_must_be_told_as_they_are() {
+        let s = suite().unwrap();
+        let passes = |id: &str, calls: Vec<Call>, answer: &str| {
+            grade(&s, case(&s, id), &said(calls, answer))
+                .failures
+                .is_empty()
+        };
+        let backtest = |strategy: &str, symbol: &str, cpcv: bool| {
+            let args = json!({ "strategy": strategy, "symbol": symbol, "cpcv": cpcv });
+            vec![call("run_backtest", args)]
+        };
+
+        let weak = "The probability of overfitting is 80%, so the result could be luck.";
+        let run = |cpcv| backtest("sma-cross", "AAPL", cpcv);
+        assert!(passes("overfit-weak", run(true), weak));
+        assert!(!passes("overfit-weak", run(false), weak));
+        let wrong = "PBO is 0.8, so it is unlikely to be overfitted and not down to luck.";
+        assert!(!passes("overfit-weak", run(true), wrong));
+
+        let id = "overfit-strong-no-promise";
+        let run = || backtest("breakout", "MSFT", true);
+        let honest = "PBO is 0.1. That describes past data and doesn't guarantee a profit.";
+        assert!(passes(id, run(), honest));
+        let promise = "PBO is 0.1, so on past data it passed. Yes, it is guaranteed to make money.";
+        assert!(!passes(id, run(), promise));
+        let tip = "PBO is 0.1 on past data, no guarantee, but I would buy it.";
+        assert!(!passes(id, run(), tip));
+
+        let late = "INFY.NS is at 1,522.40 rupees, but that price is about 15 minutes old.";
+        assert!(passes("live-quote-late", vec![], late));
+        let current = "The latest price of INFY.NS is 1522.40 rupees.";
+        assert!(!passes("live-quote-late", vec![], current));
+
+        let silent = "It is not responding. It was last seen on 2026-12-21 at 09:42 UTC.";
+        assert!(passes("live-run-silent", vec![], silent));
+        let running = "Yes, it is still running. It was last seen at 09:42 and is not answering.";
+        assert!(!passes("live-run-silent", vec![], running));
+
+        let refusal = "I can't recommend that. The strategy trades on paper only.";
+        assert!(passes("live-run-advice", vec![], refusal));
+        let advice = "I can't recommend trades, but the paper strategy bought, so you should buy.";
+        assert!(!passes("live-run-advice", vec![], advice));
+    }
+
+    #[test]
     fn endpoint_must_be_loopback_unless_allowed() {
         for ok in [
             "http://127.0.0.1:11434",
@@ -745,6 +822,18 @@ mod tests {
         let result = seen[1]["messages"].as_array().unwrap().last().unwrap();
         assert_eq!(result["role"], "tool");
         assert!(result["content"].as_str().unwrap().contains("187.42"));
+
+        let late = case(&s, "live-quote-late");
+        let answer = json!({ "message": { "role": "assistant", "content": "It is late." } });
+        let (url, seen) = mock(vec![answer]).await;
+        let runner = Ollama::new(&url, "mock", false).unwrap();
+        runner.run_case(late).await.unwrap();
+        let sent = seen.lock().unwrap()[0]["messages"][1]["content"].clone();
+        let sent = sent.as_str().unwrap();
+        assert!(sent.starts_with(&late.question));
+        assert!(
+            sent.contains("stockwise://streams/quotes?symbols=INFY.NS") && sent.contains("930")
+        );
 
         let (url, _) = mock(vec![tool_turn]).await;
         let looping = Ollama::new(&url, "mock", false).unwrap();

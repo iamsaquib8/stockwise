@@ -18,8 +18,8 @@ polled, and indices are in effect polled. The desk marks each row live, polled, 
 closed. No live price means no order.
 
 `watch`, `statusbar` and `backtest` name the source and the time of their prices. With `--json` they are
-`source` (`yahoo`, `binance`, `coinbase`, or `nse` and `bse` for exchange files) and `time`; a backtest has
-`last_bar`, the newest day it used, instead of `time`. With several sources in one test, `source` lists them
+`source` (`yahoo`, `binance`, `coinbase`, `nse` and `bse` for exchange files, or `own` for your own file) and
+`time`; a backtest has `last_bar`, the newest day it used, instead of `time`. With several sources in one test, `source` lists them
 with commas.
 
 ## The vault
@@ -60,6 +60,40 @@ Yahoo has its close:
 - `backtest --json` lists such bars under `unofficial_closes`.
 
 On Linux and macOS, new data folders are readable only by you (0700) and files are 0600.
+
+## Your own prices
+
+You can test on prices from a CSV file of your own, for example when the free source fails or does not
+have a share.
+
+```bash
+stockwise vault import AAPL prices.csv --split-adjusted yes
+stockwise backtest sma-cross --symbols AAPL --own-prices
+```
+
+`prices.csv` names its columns in the first line, in any order. The oldest row comes first:
+
+```csv
+date,open,high,low,close,volume
+2026-01-05,101.5,103,100.8,102.2,1200000
+2026-01-06,102.4,104.1,102,103.9,1350000
+```
+
+- **Splits.** You have to say whether the prices are adjusted for splits: `--split-adjusted yes` or `no`.
+  With `no`, every backtest warns that a split looks like a sudden fall or rise.
+- **Bad rows.** A missing price, a high below the low, a date that is there twice or out of order: each is
+  named with its line number, and then nothing of the file is loaded.
+- **Minute bars.** Add `--resolution 1m` to both commands. Times need a time zone, such as
+  `2026-01-05T09:30:00-05:00`.
+- **Currency.** Most symbols settle it. For the others, such as `VOD.L`, add `--currency GBP` for pounds or
+  `--currency GBp` for pence.
+- **Exported files.** A file from `vault export` loads without changes. Its prices are adjusted for splits
+  and in the main currency, so pounds and not pence.
+- **Kept apart.** Your prices are in `own/` in the vault folder and never mixed with downloaded ones. The
+  backtest says `Prices: your own file`, and `"source": "own"` with `--json`. Only the market index it
+  compares with is still downloaded.
+- **Loading again.** `--replace` uses the new file instead of the old one. Two files are never joined.
+- `vault ls --own` and `vault verify --own` list and check them. Dividends are not counted.
 
 ## Official Indian prices
 
