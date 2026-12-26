@@ -331,6 +331,8 @@ struct Session1 {
     loading_ns: i64,
     /// Reads the settings file; without it the limits never change.
     risk: Option<ReadLimits>,
+    /// What `compare` would find.
+    kept: std::cell::RefCell<Vec<Line>>,
 }
 
 impl Session1 {
@@ -347,6 +349,7 @@ impl Session1 {
             basket: false,
             loading_ns: 0,
             risk: None,
+            kept: Default::default(),
         }
     }
 
@@ -398,7 +401,9 @@ impl Session1 {
             .unwrap();
         let mut said = Vec::new();
         let mut report = |r: Report<'_>| {
+            self.kept.borrow_mut().extend(r.line());
             said.push(match r {
+                Report::Bar(..) => return,
                 Report::Note(s) => format!("note {s}"),
                 Report::Decision(s) => s,
                 Report::Execution(e) => format!("event {e:?}"),
@@ -1843,3 +1848,6 @@ async fn the_status_of_a_run_names_only_orders_of_that_run() {
     save("cli-13");
     assert_eq!(last_order(), Some(shown), "the own order stays");
 }
+
+#[path = "run_compare_tests.rs"]
+mod compared;

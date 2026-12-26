@@ -6,6 +6,7 @@
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{bail_invalid, bail_rejected};
 use crate::cli::exchange_time::{hours_known, next_local_day, time_zone};
+use crate::cli::run_log::{self, Asked, Line, RunLog, Seen};
 use crate::cli::runtime::{VenueRouterAdapter, default_backtest_symbols_or_fallback, parse_ids};
 use crate::cli::{OutputFormat, history, orders, paper};
 use anyhow::{Context, Result, bail};
@@ -111,6 +112,7 @@ pub(super) async fn paper(
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
     let basket = spec.kind == StrategyKind::Rebalance;
     let strategy = spec
+        .clone()
         .build()
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
     for id in &ids {
@@ -161,6 +163,7 @@ pub(super) async fn paper(
         // Machine formats keep stdout to one record per execution event.
         Report::Decision(line) if format == OutputFormat::Human => println!("{line}"),
         Report::Decision(line) => eprintln!("{line}"),
+        Report::Bar(..) => {}
         Report::Execution(event) => {
             // The decision line already says what became of a new order.
             let shown =
@@ -176,8 +179,16 @@ pub(super) async fn paper(
     let status = status.inspect_err(|e| {
         eprintln!("warning: AI apps cannot see this run, its status file failed: {e}");
     });
+    let kept = run_log::Settings::of(started_ns, strategy_spec, size, &spec, resolution, cfg.risk);
+    let log = RunLog::start(&run_log::dir_beside(&paper::db_path()), kept);
+    let log = log.inspect_err(|e| {
+        eprintln!("warning: `compare` will not know this run, its file failed: {e}");
+    });
     let own = order_prefix(started_ns);
     let mut report = |message: Report<'_>| {
+        if let (Ok(log), Some(line)) = (&log, message.line()) {
+            log.add(&line);
+        }
         if let Ok(status) = &status {
             message.save(status, &own);
         }
@@ -227,16 +238,46 @@ fn order_prefix(started_ns: i64) -> String {
 enum Report<'a> {
     Note(String),
     Decision(String),
+    /// A bar the strategy saw, what it asked for, and whether it could still trade.
+    Bar(&'a Bar, &'a [Signal], bool),
     Execution(&'a ExecutionEvent),
 }
 
 impl Report<'_> {
+    /// What `compare` needs to know of it.
+    fn line(&self) -> Option<Line> {
+        Some(match self {
+            Self::Note(_) | Self::Decision(_) => return None,
+            Self::Bar(bar, signals, traded) => Line::Bar(Seen {
+                symbol: bar.instrument.to_string(),
+                open_ns: bar.open_ts_ns,
+                close_ns: bar.close_ts_ns,
+                traded: *traded,
+                orders: signals.iter().filter_map(asked).collect(),
+            }),
+            Self::Execution(event) => {
+                let id = event.client_order_id();
+                waiting::strategy_order_id(id)?;
+                let id = id.to_string();
+                match event {
+                    ExecutionEvent::Accepted { .. } => return None,
+                    ExecutionEvent::Filled(_) => Line::Filled { id },
+                    ExecutionEvent::Cancelled { .. } => Line::Ended { id, reason: None },
+                    ExecutionEvent::Rejected { reason, .. } => Line::Ended {
+                        id,
+                        reason: Some(reason.clone()),
+                    },
+                }
+            }
+        })
+    }
+
     /// `own` is the [`order_prefix`] of this run. The paper account also reports manual orders and those
     /// of other runs, which are not this strategy's.
     fn save(&self, status: &RunFile, own: &str) {
         match self {
             Self::Note(text) if text.starts_with("warning:") => status.warning(text),
-            Self::Note(_) => {}
+            Self::Note(_) | Self::Bar(..) => {}
             Self::Decision(line) => status.decision(line),
             Self::Execution(event)
                 if !event
@@ -352,6 +393,21 @@ impl Session {
 
 /// What a strategy asked for on one bar, and the answer when the order was sent.
 type Signal = (OrderIntent, Option<ExecutionEvent>);
+
+/// The new order in `signal`, once it was sent.
+fn asked((intent, answer): &Signal) -> Option<Asked> {
+    let OrderIntent::Submit {
+        instrument, side, ..
+    } = intent
+    else {
+        return None;
+    };
+    Some(Asked {
+        id: answer.as_ref()?.client_order_id().to_string(),
+        symbol: instrument.to_string(),
+        side: *side,
+    })
+}
 
 /// The paper account as `run` uses it. Unlike [`stockwise_engine::PaperBroker`] it closes a holding
 /// in the currency it is booked in, does not let a holding without a price block an exit, and
@@ -1444,7 +1500,7 @@ impl Runner<'_> {
         self.broker.after_session =
             kind == SegmentKind::Bars1d && bar.close_ts_ns - bar.open_ts_ns < 23 * HOUR_NS;
         let closed_ns = bar.close_ts_ns;
-        let event = MarketEvent::Bar(bar);
+        let event = MarketEvent::Bar(bar.clone());
         let done = step(
             self.strategy.as_mut(),
             &mut self.broker,
@@ -1455,6 +1511,7 @@ impl Runner<'_> {
         self.report_executions();
         done?;
         let signals = std::mem::take(&mut self.broker.signals);
+        (self.report)(Report::Bar(&bar, &signals, trade));
         for (intent, answer) in &signals {
             if let Some(ExecutionEvent::Accepted { .. }) = answer
                 && let Some(quote) = self.broker.quotes.get(intent.instrument())

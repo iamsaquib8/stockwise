@@ -74,6 +74,7 @@ stockwise watch AAPL --stream --alert "AAPL > 350"
 | Write your own rules | a TOML file | [Rules](docs/backtesting.md#rules) |
 | Test a basket | a `rebalance` file | [Baskets](docs/backtesting.md#baskets) |
 | Forward-test on paper | `stockwise run` | [Paper trading](docs/paper.md#run) |
+| Check a paper run against its backtest | `stockwise compare` | [Paper trading](docs/paper.md#compare-run-with-its-backtest) |
 | Use Indian exchange files | `stockwise vault pull --source nse` | [Data](docs/data.md#official-indian-prices) |
 | Ask your AI app | `stockwise connect` | [AI apps](docs/ai.md) |
 
