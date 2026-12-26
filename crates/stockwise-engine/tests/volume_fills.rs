@@ -995,3 +995,69 @@ fn a_buy_cut_to_the_cash_pays_for_its_size_and_its_charges() {
         assert!(left >= dec!(0) && left < dec!(2_000), "{left}");
     }
 }
+
+/// Minutes of a share in Mumbai at 100 that trades 100 in each, of which orders get 10. `days` has the
+/// number of minutes on each day.
+fn minutes(days: &[i64]) -> Vec<MarketEvent> {
+    let bar = |day: i64, minute: i64| {
+        let open_ts_ns = (JAN_30 + day) * DAY_NS + (4 * 60 + minute) * 60_000_000_000;
+        MarketEvent::Bar(Bar {
+            open_ts_ns,
+            close_ts_ns: open_ts_ns + 59_999_999_999,
+            ..flat("INFY.NS", JAN_30, dec!(100), 100)
+        })
+    };
+    let days = (0..).zip(days);
+    days.flat_map(|(day, count)| (0..*count).map(move |minute| bar(day, minute)))
+        .collect()
+}
+
+#[test]
+fn an_order_pays_its_flat_charges_once_a_day_however_many_bars_it_takes() {
+    let infy: InstrumentId = "INFY.NS".parse().unwrap();
+    let on_infy = |order: OrderIntent| match order {
+        OrderIntent::Submit {
+            client_order_id,
+            side,
+            qty,
+            order_type,
+            tif,
+            ..
+        } => OrderIntent::Submit {
+            client_order_id,
+            instrument: infy.clone(),
+            side,
+            qty,
+            order_type,
+            tif,
+        },
+        other => other,
+    };
+    let fees = |days: &[i64], orders: Vec<(usize, OrderIntent)>| -> Vec<Decimal> {
+        let costs = ReplayConfig {
+            initial_cash: Money::new(dec!(1_000_000), Currency::INR),
+            cost_model: CostModel {
+                slippage_bps: dec!(0),
+                ..CostModel::groww(&infy, false).unwrap()
+            },
+            ..cfg()
+        };
+        let orders = orders.into_iter().map(|(at, o)| (at, on_infy(o)));
+        let (result, _) = run(orders.collect(), &minutes(days), &costs);
+        result.fills.iter().map(|f| f.fee.amount).collect()
+    };
+    let buy = |qty| market("b", Buy, qty, Gtc);
+
+    // 2,000 in one day: brokerage 5, STT 2, stamp duty 0.30, exchange 0.0614, SEBI 0.002, GST 0.911412.
+    // The first 1,000 alone would be 7.087406.
+    assert_eq!(fees(&[4], vec![(0, buy(20))]), [dec!(7.09), dec!(1.18)]);
+    // On two days they are two orders at the exchange.
+    assert_eq!(fees(&[2, 2], vec![(0, buy(20))]), [dec!(7.09), dec!(7.09)]);
+    // Selling 2,000: 8.274812 less the stamp duty of 0.30, and 23.60 for the depository once.
+    let sell = (3, market("s", Sell, 20, Gtc));
+    let both = fees(&[7], vec![(0, buy(20)), sell]);
+    assert_eq!(both[2..], [dec!(30.54), dec!(1.03)]);
+    // Two orders pay twice.
+    let twice = vec![(0, buy(10)), (1, market("c", Buy, 10, Gtc))];
+    assert_eq!(fees(&[4], twice), [dec!(7.09), dec!(7.09)]);
+}

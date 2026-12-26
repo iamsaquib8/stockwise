@@ -129,7 +129,7 @@ impl Desk {
         limit: Option<&str>,
         dry_run: bool,
         intraday: bool,
-    ) {
+    ) -> Option<crate::cli::OrderPreview> {
         paper::order_on(
             self.feed.clone(),
             self.file(db),
@@ -143,22 +143,13 @@ impl Desk {
             OutputFormat::Json,
         )
         .await
-        .unwrap();
+        .unwrap()
     }
 
     /// `stockwise order --dry-run`: what it prints.
     async fn dry_run(&self, db: &str, side: Side, intraday: bool) -> CostEstimate {
-        self.order(db, side, None, true, intraday).await;
-        let order = Order {
-            client_order_id: "dry".into(),
-            instrument: inst(INFY),
-            side,
-            qty: Qty::new(dec!(10)),
-            limit: None,
-            cost_model: self.cfg.charges.for_order(&inst(INFY), intraday).unwrap(),
-        };
-        let shown = paper::preview(&self.server(db), &order).await.unwrap();
-        shown.costs.unwrap()
+        let shown = self.order(db, side, None, true, intraday).await;
+        shown.unwrap().costs.unwrap()
     }
 
     /// `stockwise order check`, which always means Zerodha.

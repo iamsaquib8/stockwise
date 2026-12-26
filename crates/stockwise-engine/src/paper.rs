@@ -821,6 +821,7 @@ fn row_to_waiting(
         first_day,
         limits_checked: row.get::<_, Option<bool>>(12)?.unwrap_or(false),
         closes_only: row.get::<_, Option<bool>>(13)?.unwrap_or(false),
+        charged: None,
     };
     Ok((waiting, incomplete))
 }

@@ -518,7 +518,6 @@ impl CostModel {
         multiplier: Decimal,
         currency: Currency,
     ) -> Option<Money> {
-        let scale = currency.minor_scale();
         if qty.as_decimal().is_zero()
             || price.as_decimal() <= Decimal::ZERO
             || multiplier <= Decimal::ZERO
@@ -529,6 +528,17 @@ impl CostModel {
             .as_decimal()
             .checked_mul(qty.as_decimal().abs())?
             .checked_mul(multiplier)?;
+        self.fees_on(side, turnover, currency)
+    }
+
+    /// The fees of an order for `turnover`, rounded as in [`Self::compute_fees`].
+    pub(crate) fn fees_on(
+        &self,
+        side: Side,
+        turnover: Decimal,
+        currency: Currency,
+    ) -> Option<Money> {
+        let scale = currency.minor_scale();
         if turnover <= Decimal::ZERO {
             return Some(Money::from_minor_i64(0, currency));
         }

@@ -57,8 +57,9 @@ currency or another one than before, tell the user; do not work around it.
 
 Currency and cost model follow the instrument. With `charges = "zerodha"` or
 `charges = "groww"` in the settings file, NSE and BSE shares use that broker's price
-list (`zerodha-delivery`, `groww-intraday` and so on) in orders and backtests alike.
-One backtest cannot mix them, so test each market separately.
+list: `zerodha-delivery` or `groww-delivery` in backtests and orders alike, and
+`zerodha-intraday` or `groww-intraday` only for an order with `--intraday` (MCP:
+`intraday: true`). One backtest cannot mix NSE and BSE then, so test each separately.
 
 ```bash
 stockwise watch RELIANCE.NS TCS.NS ^NSEI AAPL BINANCE:BTCUSDT --json

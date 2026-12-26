@@ -34,7 +34,8 @@ The Groww rates are from [its price page](https://groww.in/pricing) and a
 [help page](https://groww.in/help/brokerage-and-taxes/charges-for-delivery/what-are-the-different-charges-mentioned-in-the-report),
 read on 26 December 2026. See [what is assumed](#what-is-assumed-for-groww).
 BSE charges 0.1% for groups X, XT, Z and ZP and 1% for SS and ST. The symbol does not tell the group, so
-StockWise always uses 0.00375%; `order check` says so.
+the price lists of brokers always use 0.00375%; `order check` says so. The `in-` models use 0.00297% for
+both exchanges.
 
 ### Your broker's charges
 
@@ -44,8 +45,8 @@ One line in the [settings file](commands.md#configuration) picks the price list 
 charges = "zerodha"     # or "groww"
 ```
 
-- It counts for `order`, `run`, the desk, the AI server and `backtest`, so the same trade costs the same
-  in all of them. There are lists for Zerodha and Groww. `order check` always uses Zerodha's.
+- It counts for `order`, `run`, the desk, the AI server and `backtest`, so the same delivery trade costs the
+  same in all of them. Only an `order` can pay the intraday charges, with `--intraday`. There are lists for Zerodha and Groww. `order check` always uses Zerodha's.
 - Without the line, NSE and BSE keep the `in-` models. Other markets are not affected by it.
 - An order that already waits keeps the charges it was placed with, also when you change it.
 - `run`, the desk and the AI server read the line when they start. Restart them after a change.
@@ -60,8 +61,8 @@ charges = "zerodha"     # or "groww"
   when that is less, and StockWise counts it that way. It matters only for orders under 200 rupees.
 - **A delivery sell costs 23.60 rupees**: 3.50 for the depository, 16.50 for Groww, and 18% GST. Under 100
   rupees only the depository's part counts, 4.13 with GST. Groww's pages say "per sell transaction", so
-  each sell order pays it. An order that needs several days to fill pays it on each of them, and the
-  smallest brokerage too.
+  each sell order pays it, once a day. An order that needs several days to fill pays it on each of them, and
+  the smallest brokerage too. Several fills on one day count as one order.
 - **Women who are the first holder of the account pay 0.25 rupees less** for each sell, before GST.
   StockWise does not ask, so it counts the higher charge.
 - **NSE takes 0.00307%**, with its investor protection fund. The help page gives 0.00297% and 0.0001%, which
