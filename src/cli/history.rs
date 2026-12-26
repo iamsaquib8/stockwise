@@ -2,7 +2,7 @@
 //! [`stockwise_venues::history`]; this file words its messages.
 
 use crate::cli::error::bail_invalid;
-use crate::cli::{OutputFormat, bhavcopy, runtime, symbols};
+use crate::cli::{OutputFormat, bhavcopy, own, runtime, symbols};
 use anyhow::Result;
 #[cfg(test)]
 use rust_decimal_macros::dec;
@@ -29,6 +29,37 @@ pub struct BarQuery {
     pub resolution: String,
     /// Exchange files to use instead of the default feed.
     pub source: Option<bhavcopy::Source>,
+    /// The user's own prices instead of downloaded ones.
+    pub own: bool,
+}
+
+impl BarQuery {
+    /// Name of the source for machines, when it is not the default feed.
+    pub fn source_name(&self) -> Option<&'static str> {
+        if self.own {
+            Some("own")
+        } else {
+            self.source.map(bhavcopy::Source::name)
+        }
+    }
+
+    /// Why there are no dividends for the prices, when they are not from the default feed.
+    pub fn no_dividends(&self) -> Option<String> {
+        if self.own {
+            return Some(format!("{} has none", own::LABEL));
+        }
+        let source = self.source?;
+        Some(format!("the {} have none", source.label()))
+    }
+
+    /// Where the prices are from, for a reader, when it is not the default feed.
+    pub fn source_label(&self) -> Option<&'static str> {
+        if self.own {
+            Some(own::LABEL)
+        } else {
+            self.source.map(bhavcopy::Source::label)
+        }
+    }
 }
 
 /// The vault series for a `--resolution` value.
