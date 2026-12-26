@@ -2035,3 +2035,42 @@ async fn an_order_decided_before_a_split_fills_in_new_shares() {
     let first = CostModel::for_instrument(&inst(AAPL)).try_fill_price(Side::Buy, bars[day].open);
     assert_eq!(Some(fills[0].fill_price), first);
 }
+
+#[tokio::test]
+async fn the_status_of_a_run_names_only_orders_of_that_run() {
+    let db = Db::new("status");
+    let status = RunFile::start(&db.0, "sma-cross", vec![AAPL.into()], "1d").unwrap();
+    let last_order = || {
+        let file = std::fs::read_dir(&db.0).unwrap().next().unwrap().unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(file.path()).unwrap()).unwrap();
+        saved["last_order"].as_str().map(str::to_string)
+    };
+    // It started again at 20, after a split.
+    let own = [order_prefix(12), order_prefix(20)];
+    let save = |id: &str| {
+        let event = ExecutionEvent::Rejected {
+            client_order_id: id.into(),
+            reason: format!("test of {id}"),
+        };
+        Report::Execution(&event).save(&status, &own);
+    };
+    // A manual order, one of an AI app, and those of an earlier and of a later run.
+    for other in [
+        "cli-12",
+        "mcp-12",
+        "run-11-sma-cross-1",
+        "run-123-sma-cross-1",
+    ] {
+        save(other);
+        assert_eq!(last_order(), None, "{other}");
+    }
+    save("run-12-sma-cross-1");
+    let shown = last_order().unwrap();
+    assert!(shown.contains("test of run-12-sma-cross-1"), "{shown}");
+    save("cli-13");
+    assert_eq!(last_order(), Some(shown), "the own order stays");
+    save("run-20-sma-cross-1");
+    let shown = last_order().unwrap();
+    assert!(shown.contains("test of run-20-sma-cross-1"), "{shown}");
+}
