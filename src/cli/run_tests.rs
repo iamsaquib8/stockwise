@@ -426,6 +426,8 @@ struct Session1 {
     /// Seconds between two quotes, if not the usual ones.
     poll_secs: Option<u64>,
     quotes_take: Option<Duration>,
+    /// What `compare` would find.
+    kept: std::cell::RefCell<Vec<Line>>,
 }
 
 impl Session1 {
@@ -458,6 +460,7 @@ impl Session1 {
             label: "test",
             poll_secs: None,
             quotes_take: None,
+            kept: Default::default(),
         }
     }
 
@@ -566,7 +569,9 @@ impl Session1 {
         };
         let mut said = Vec::new();
         let mut report = |r: Report<'_>| {
+            self.kept.borrow_mut().extend(r.line());
             said.push(match r {
+                Report::Bar(..) => return,
                 Report::Note(s) => format!("note {s}"),
                 Report::Decision(s) => s,
                 Report::Execution(e) => format!("event {e:?}"),
@@ -2057,7 +2062,8 @@ async fn a_basket_started_between_two_ends_of_one_day_buys_the_next_morning() {
 async fn a_strategy_warning_is_shown_once() {
     let bars = us_days(25);
     let db = Db::new("warning");
-    let spec = resolve_strategy_spec("sma-cross", Qty::new(DEFAULT_ORDER_QTY)).unwrap();
+    let spec =
+        stockwise_engine::resolve_strategy_spec("sma-cross", Qty::new(DEFAULT_ORDER_QTY)).unwrap();
     let mut spec = spec.with_size("0.5%").unwrap();
     (spec.fast, spec.slow) = (Some(2), Some(5));
     let said = Session1::daily(&bars)
@@ -2570,3 +2576,6 @@ async fn only_the_first_load_looks_for_other_names() {
 
 #[path = "run_once_tests.rs"]
 mod once_tests;
+
+#[path = "run_loop_compare_tests.rs"]
+mod compared;

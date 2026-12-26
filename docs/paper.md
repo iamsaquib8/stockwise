@@ -132,6 +132,9 @@ stockwise run sma-cross --symbols AAPL,RELIANCE.NS
 `run` paper-trades a strategy on the same finished bars that `backtest` uses (`--resolution 1d` or
 `1m`) and fills on live quotes.
 
+- It says at once how many symbols it loads. A terminal then shows the place of each symbol. Without a
+  terminal, a load that takes longer than a few seconds prints a line now and then. All of this goes to
+  stderr, so `--json` and `--csv` output stays clean.
 - It first shows the strategy its past bars, without placing orders. A strategy that would already
   hold a position starts flat and waits for its next signal.
 - When the cash does not pay for every buy at an open, the buys placed first get it, as in a backtest.
@@ -222,6 +225,39 @@ asleep or off.
 0 18 * * *  /home/you/.local/bin/stockwise run /home/you/strategies/trend.toml --symbols AAPL,MSFT --once >> /home/you/run-once.log 2>&1
 30 7 * * *  /home/you/.local/bin/stockwise run /home/you/strategies/trend.toml --symbols AAPL,MSFT --once >> /home/you/run-once.log 2>&1
 ```
+
+### Compare `run` with its backtest
+
+```bash
+stockwise compare sma-cross
+```
+
+After some weeks of `run`, this tests the same strategy again on the same days, with the same symbols,
+settings and money, and shows both side by side: return, trades, average prices and charges. It only reads
+the paper account.
+
+- **A trade** is an order that filled, at least in part. Two trades are the same when the strategy asked for
+  them on the same bar.
+- **Trades that only one of them made** are listed with the reason, such as "`run` was not on at the close".
+  Where StockWise does not know the reason, it says so.
+- **Fewer than 30 trades** on either side prove nothing, and the output says that.
+- **Restarts** with the same settings count as one run, from the first start to the last sign of life. A
+  bar that has not ended yet is left out.
+- **The backtest** uses the default options of `backtest`: dividends, and the volume limit, which paper
+  trading does not have. The notes say when one of them made a difference. The strategy file and the risk limits
+  are those of the last start; a limit that you changed while `run` was on is not known.
+- **The return** counts only what `run` traded itself. Both begin with what the account was worth at the first
+  start, holdings at cost. Trades by hand or by another strategy change what `run` can do, and are counted
+  in a note.
+- **Splits** are no difference: trades from before one are shown in new shares, and a note names it. A strategy
+  that buys a fixed number of shares buys old ones in the backtest too until that day. If the price source
+  cannot be asked, a note says that a split would show as a difference.
+- **Several currencies** give one result each, because each has its own cash. Symbols of one currency share its
+  cash and pay their own charges, such as AAPL and BTC-USD.
+
+For this, `run` keeps one small file per start in the folder `run-history` beside `paper.db`: its settings with the
+text of the strategy file, the bars it saw, and its orders. Runs from before this command have none and cannot be
+compared. You can delete the folder when `run` is off; only `compare` uses it.
 
 ## Risk limits
 
