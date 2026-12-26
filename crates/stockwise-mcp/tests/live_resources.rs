@@ -885,3 +885,18 @@ async fn over_http_a_session_without_a_sign_of_life_still_ends() {
     let ended = tokio::time::timeout(Duration::from_secs(20), ended).await;
     assert!(ended.is_ok(), "nobody answers and the session goes on");
 }
+
+#[tokio::test]
+async fn over_http_an_app_that_ignores_pings_and_still_asks_keeps_its_session() {
+    let dir = TempDir::new();
+    let app = HttpApp::connect(&http_server_with(offline(&dir), idle_soon()).await).await;
+    let mut events = app.events().await;
+    assert!(app.call("resources/subscribe", RISK).await["error"].is_null());
+    // More than twice as long as a silent app gets.
+    for _ in 0..16 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let limits = app.call("resources/read", RISK).await;
+        assert!(limits["error"].is_null(), "{limits}");
+    }
+    events.updated().await;
+}

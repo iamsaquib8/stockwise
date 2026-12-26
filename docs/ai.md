@@ -70,10 +70,10 @@ app reads the resource again. An app that cannot subscribe reads them as before.
 - Prices are only fetched all the time while an app is subscribed. A subscription ends when the app
   unsubscribes or goes away. Updates also pause when the app has read none of many for 10 minutes;
   reading the resource again brings them back.
-- Over HTTP, a session ends after 5 minutes without traffic, and its subscriptions with it. While an
-  older app is subscribed, the server therefore sends it a `ping` every 100 seconds or so. An app that
-  leaves three of them unanswered counts as gone. If it comes back later, it has to connect and
-  subscribe again.
+- Over HTTP, a session ends after 5 minutes without traffic, unless the app keeps a stream open. Its
+  subscriptions end with it. While an older app is subscribed, the server also sends it a `ping` every
+  100 seconds or so. An app that leaves three of them unanswered and asks for nothing for 5 minutes
+  counts as gone, and its session ends. If it comes back later, it has to connect and subscribe again.
 - `late` is true when a price is more than two minutes old in an open market, when an order book is more
   than 6 seconds old, or when the feed does not answer. `late_note` (`note` in an order book) says why.
   You get an update when this changes, also if the prices are the same. Free NSE and BSE prices are

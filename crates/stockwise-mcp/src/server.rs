@@ -18,6 +18,7 @@ use rmcp::model::{
 };
 use rmcp::service::{Peer, PeerRequestOptions, RequestContext, RoleServer, SubscriptionContext};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::session::{SessionId, SessionManager};
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, ServerHandler};
 use rust_decimal::Decimal;
@@ -131,6 +132,18 @@ struct Session {
     idle: Option<Duration>,
     /// Asks the app for a sign of life while it follows something.
     asking: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Over HTTP, all sessions of the server, to end this one.
+    all: Option<Arc<LocalSessionManager>>,
+    /// When the app last asked for something.
+    heard: Heard,
+}
+
+type Heard = Arc<Mutex<Option<Instant>>>;
+
+impl Session {
+    fn heard_now(&self) {
+        *self.heard.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    }
 }
 
 impl Drop for Session {
@@ -146,12 +159,16 @@ impl Drop for Session {
     }
 }
 
-/// Ping the app so that its quiet session does not end, until it leaves [`MISSED_PINGS`] unanswered.
-/// Then nobody may be there any more, and the session is left to end.
-async fn ask_for_life(peer: Peer<RoleServer>, idle: Duration) {
+/// Ping the app so that its quiet session does not end. Returns when it has left [`MISSED_PINGS`]
+/// unanswered and has asked for nothing for the time `idle`: nobody may be there any more.
+async fn ask_for_life(peer: Peer<RoleServer>, idle: Duration, heard: Heard) {
     let pause = idle / 3;
     let mut missed = 0;
-    while missed < MISSED_PINGS {
+    let quiet = || {
+        let heard = *heard.lock().unwrap_or_else(PoisonError::into_inner);
+        heard.is_none_or(|at| at.elapsed() >= idle)
+    };
+    while missed < MISSED_PINGS || !quiet() {
         tokio::time::sleep(pause).await;
         let ping = ServerRequest::PingRequest(PingRequest::default());
         let options = PeerRequestOptions::with_timeout(pause);
@@ -189,9 +206,10 @@ impl StockWiseMcpServer {
     }
 
     /// The same server for another HTTP connection: shared feeds, its own subscriptions.
-    fn for_new_connection(&self) -> Self {
+    fn for_new_connection(&self, all: Arc<LocalSessionManager>) -> Self {
         let mut session = Session::default();
         session.idle = Some(self.hub.settings.idle);
+        session.all = Some(all);
         Self {
             session: Arc::new(session),
             ..self.clone()
@@ -199,18 +217,18 @@ impl StockWiseMcpServer {
     }
 
     /// Send this connection an update whenever `uri` changes.
-    fn follow(&self, uri: String, peer: Peer<RoleServer>) -> Result<(), ErrorData> {
+    fn follow(&self, uri: String, context: &RequestContext<RoleServer>) -> Result<(), ErrorData> {
         let topic = self.topic(&uri)?;
         let following = &self.session.following;
         let mut following = following.lock().unwrap_or_else(PoisonError::into_inner);
         if following.get(&uri).is_some_and(|task| !task.is_finished()) {
-            self.keep_open(&peer);
+            self.keep_open(context);
             return Ok(());
         }
         let subscription = self.hub.subscribe(topic);
         let subscription = subscription.map_err(|e| ErrorData::invalid_params(e, None))?;
-        self.keep_open(&peer);
-        let name = uri.clone();
+        self.keep_open(context);
+        let (name, peer) = (uri.clone(), context.peer.clone());
         let send = move || {
             let update = ResourceUpdatedNotificationParam::new(name.clone());
             let peer = peer.clone();
@@ -231,15 +249,26 @@ impl StockWiseMcpServer {
         promised.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Keep the HTTP session of this connection open while the app answers.
-    fn keep_open(&self, peer: &Peer<RoleServer>) {
-        let Some(idle) = self.session.idle else {
+    /// Keep the HTTP session of this connection open while the app answers, and end it when it does not.
+    /// An app that hangs can leave its stream open, and `rmcp` never ends a session with an open stream.
+    fn keep_open(&self, context: &RequestContext<RoleServer>) {
+        let (Some(idle), Some(all)) = (self.session.idle, &self.session.all) else {
             return;
         };
+        let parts = context.extensions.get::<axum::http::request::Parts>();
+        let id = parts.and_then(|parts| parts.headers.get("mcp-session-id")?.to_str().ok());
+        let id: Option<SessionId> = id.map(Into::into);
         let asking = &self.session.asking;
         let mut asking = asking.lock().unwrap_or_else(PoisonError::into_inner);
         if asking.as_ref().is_none_or(|task| task.is_finished()) {
-            *asking = Some(tokio::spawn(ask_for_life(peer.clone(), idle)));
+            let (peer, all) = (context.peer.clone(), Arc::clone(all));
+            let heard = Arc::clone(&self.session.heard);
+            *asking = Some(tokio::spawn(async move {
+                ask_for_life(peer, idle, heard).await;
+                if let Some(id) = id {
+                    let _ = all.close_session(&id).await;
+                }
+            }));
         }
     }
 
@@ -350,6 +379,11 @@ impl ServerHandler for StockWiseMcpServer {
         )
     }
 
+    async fn ping(&self, _context: RequestContext<RoleServer>) -> Result<(), ErrorData> {
+        self.session.heard_now();
+        Ok(())
+    }
+
     fn get_tool(&self, name: &str) -> Option<Tool> {
         all_tools().into_iter().find(|t| t.name.as_ref() == name)
     }
@@ -359,6 +393,7 @@ impl ServerHandler for StockWiseMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        self.session.heard_now();
         Ok(ListToolsResult::with_all_items(all_tools()))
     }
 
@@ -367,6 +402,7 @@ impl ServerHandler for StockWiseMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
+        self.session.heard_now();
         Ok(ListResourcesResult::with_all_items(crate::resources::list()))
     }
 
@@ -375,6 +411,7 @@ impl ServerHandler for StockWiseMcpServer {
         request: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
+        self.session.heard_now();
         let followed = {
             let following = &self.session.following;
             let following = following.lock().unwrap_or_else(PoisonError::into_inner);
@@ -383,7 +420,7 @@ impl ServerHandler for StockWiseMcpServer {
         // The app is back after its unread updates had stopped, and expects the next ones. When
         // there is no room any more it still gets what it asked for.
         if followed {
-            let _ = self.follow(request.uri.clone(), context.peer);
+            let _ = self.follow(request.uri.clone(), &context);
         }
         let answer = match crate::streams::parse(&request.uri, &self.hub.settings.watch) {
             Some(topic) => {
@@ -410,6 +447,7 @@ impl ServerHandler for StockWiseMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
+        self.session.heard_now();
         Ok(ListResourceTemplatesResult::with_all_items(
             crate::resources::templates(),
         ))
@@ -420,7 +458,8 @@ impl ServerHandler for StockWiseMcpServer {
         request: SubscribeRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
-        self.follow(request.uri, context.peer)
+        self.session.heard_now();
+        self.follow(request.uri, &context)
     }
 
     async fn unsubscribe(
@@ -428,6 +467,7 @@ impl ServerHandler for StockWiseMcpServer {
         request: UnsubscribeRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
+        self.session.heard_now();
         let following = &self.session.following;
         let mut following = following.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(task) = following.remove(&request.uri) {
@@ -500,9 +540,13 @@ impl ServerHandler for StockWiseMcpServer {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        self.session.heard_now();
         let empty = Map::new();
         let args = request.arguments.as_ref().unwrap_or(&empty);
-        match self.dispatch_tool(request.name.as_ref(), args).await {
+        let answer = self.dispatch_tool(request.name.as_ref(), args).await;
+        // Again, because a backtest can take a while.
+        self.session.heard_now();
+        match answer {
             Ok(value) => Ok(CallToolResult::structured(value).into()),
             Err(DispatchError::UnknownTool) => {
                 Err(ErrorData::method_not_found::<CallToolRequestMethod>())
@@ -540,9 +584,11 @@ pub async fn serve_http(server: StockWiseMcpServer, port: u16) -> Result<()> {
     ]);
     let mut sessions = LocalSessionManager::default();
     sessions.session_config.keep_alive = Some(server.hub.settings.idle);
+    let sessions = Arc::new(sessions);
+    let all = Arc::clone(&sessions);
     let mcp_service = StreamableHttpService::new(
-        move || Ok(server.for_new_connection()),
-        Arc::new(sessions),
+        move || Ok(server.for_new_connection(Arc::clone(&all))),
+        sessions,
         config,
     );
     let app = axum::Router::new().nest_service("/mcp", mcp_service);
