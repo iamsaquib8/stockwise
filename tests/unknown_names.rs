@@ -2,6 +2,9 @@
 //! built-in tables, and a search fails at once because its proxy does not exist.
 #![cfg(unix)]
 
+mod offline;
+
+use offline::offline;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -12,13 +15,13 @@ fn run(name: &str, args: &[&str]) -> (Option<i32>, String) {
         std::env::temp_dir().join(format!("stockwise-unknown-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_stockwise"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_stockwise"));
+    let mut child = offline(&mut command)
         .args(args)
         .current_dir(&home)
         .env("HOME", &home)
         .env_remove("XDG_DATA_HOME")
         .env_remove("XDG_CONFIG_HOME")
-        .env("HTTPS_PROXY", "http://127.0.0.1:1")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

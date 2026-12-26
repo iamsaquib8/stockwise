@@ -323,18 +323,15 @@ async fn preview(ctx: &McpContext, order: &Order) -> Result<OrderPreview> {
 
 /// `err` of a [`preview`], with matches when the price feed does not have `id`. The preview gives only
 /// text, so the feed is asked again.
-async fn explain_preview(ctx: &McpContext, id: &InstrumentId, err: anyhow::Error) -> anyhow::Error {
-    let refused = err.downcast_ref::<CliError>().is_some();
-    let (Some(feed), false) = (&ctx.router, refused) else {
+async fn explain_preview(
+    feed: &dyn MarketFeed,
+    id: &InstrumentId,
+    err: anyhow::Error,
+) -> anyhow::Error {
+    if err.downcast_ref::<CliError>().is_some() {
         return err;
-    };
-    match feed.fetch_quote(id).await {
-        Err(missing @ VenueError::NotFound(_)) => {
-            let err = anyhow::Error::new(missing).context(err.to_string());
-            symbols::explained(id, err).await
-        }
-        _ => err,
     }
+    symbols::explained_by_asking(feed, id, err).await
 }
 
 /// Execute `stockwise order buy|sell` against the paper account.
@@ -414,8 +411,13 @@ pub async fn order(
             cost_model,
         };
         let preview = match preview(&ctx, &order).await {
-            Err(err) if !reduces => return Err(explain_preview(&ctx, &id, err).await),
-            preview => preview?,
+            Err(err) => {
+                return Err(match &ctx.router {
+                    Some(feed) if !reduces => explain_preview(feed, &id, err).await,
+                    _ => err,
+                });
+            }
+            Ok(preview) => preview,
         };
         crate::cli::emit_order_preview(format, &preview)?;
         let had = held_qty(&held, &id);

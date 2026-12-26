@@ -1,6 +1,9 @@
 //! `backtest` given two names of one share is the backtest of one share. Offline.
 #![cfg(unix)]
 
+mod offline;
+
+use offline::offline;
 use rust_decimal::Decimal;
 use serde_json::Value;
 use std::path::Path;
@@ -46,7 +49,9 @@ fn save_history(home: &Path) {
 
 fn backtest(home: &Path, symbols: &str) -> Value {
     let strategy = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/strategies/sma.toml");
-    let out = Command::new(env!("CARGO_BIN_EXE_stockwise"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_stockwise"));
+    // Nothing may be downloaded.
+    let out = offline(&mut command)
         .args(["--json", "backtest"])
         .arg(strategy)
         .args([
@@ -61,8 +66,6 @@ fn backtest(home: &Path, symbols: &str) -> Value {
         .env("HOME", home)
         .env_remove("XDG_DATA_HOME")
         .env_remove("XDG_CONFIG_HOME")
-        // Nothing may be downloaded.
-        .env("HTTPS_PROXY", "http://127.0.0.1:1")
         .output()
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
