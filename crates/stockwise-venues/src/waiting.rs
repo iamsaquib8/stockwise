@@ -691,6 +691,7 @@ mod tests {
             instrument: "AAPL".parse().unwrap(),
             since_ns: open_ts_ns,
             seen: Some((px(100), open_ts_ns)),
+            looked: None,
         };
         notes.clear();
         let feed = OddMinute(odd);

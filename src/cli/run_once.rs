@@ -328,7 +328,7 @@ impl Once {
 }
 
 /// Whether `run` stored `id` for an order of this strategy: `<name>-<number>`, or `<name>-stop-<number>`.
-fn is_order_of(strategy: &str, id: &str) -> bool {
+pub(super) fn is_order_of(strategy: &str, id: &str) -> bool {
     let own = waiting::strategy_order_id(id).and_then(|id| id.strip_prefix(strategy));
     let number = own.and_then(|rest| rest.strip_prefix('-'));
     let number = number.map(|rest| rest.strip_prefix("stop-").unwrap_or(rest));
@@ -484,10 +484,7 @@ impl Runner<'_> {
                 return Ok(Ended::Split { decided });
             }
             let mut round = self.judge(&fetched).await;
-            let in_doubt = self.holdings_in_doubt().await?;
-            if !round.missing.is_empty() || !round.days.is_empty() {
-                round.looked_at.extend(in_doubt);
-            }
+            self.doubt(&mut round)?;
             let patient = self.clock.now_ns() - began_ns < PATIENCE_NS;
             let mut waits = !round.missing.is_empty() || !round.looked_at.is_empty();
             if !waits || !patient || round.hurry {
@@ -530,19 +527,16 @@ impl Runner<'_> {
         Ok(())
     }
 
-    /// Holdings without a usable price, because it is not known whether they were split. A buy would be refused.
-    async fn holdings_in_doubt(&self) -> Result<Vec<(InstrumentId, String)>> {
-        let (paper, now_ns) = (&self.broker.paper, self.clock.now_ns());
-        let mut doubts = Vec::new();
-        for id in paper.unknown_holdings() {
-            if let Ok(tick) = self.feed.fetch_quote(&id).await
-                && paper.is_in_doubt(&id, (tick.last, tick.ts_ns), now_ns)?
-            {
-                let why = format!("it is not known whether {id} was split");
-                doubts.push((id, why));
+    /// Wait for the answer whether a holding was split, when a buy of today would be refused without it.
+    fn doubt(&self, round: &mut Round) -> Result<()> {
+        let in_time = |(_, day): &(&InstrumentId, &Day)| **day == Day::InTime;
+        for (id, _) in round.days.iter().filter(in_time) {
+            for holding in self.in_doubt(id)? {
+                let why = format!("it is not known whether {holding} was split");
+                round.looked_at.insert(holding, why);
             }
         }
-        Ok(doubts)
+        Ok(())
     }
 
     /// See which closing prices are still to come, and which days can be traded.

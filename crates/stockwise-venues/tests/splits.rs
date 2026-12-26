@@ -690,6 +690,7 @@ async fn a_restatement_is_noticed_where_the_session_begins_on_the_day_before_in_
         instrument: "BHP.AX".parse().unwrap(),
         since_ns: THURSDAY_OPEN,
         seen: Some((Price::try_new(dec!(1000)).unwrap(), seen_ns)),
+        looked: None,
     };
     // During the session, and in the closing auction ten minutes after it.
     for seen_ns in [
@@ -820,12 +821,12 @@ async fn an_unknown_split_of_one_share_does_not_end_the_order_of_another() {
         assert!(events.iter().all(of), "{events:?}");
     }
 
-    // Bought at 1,000 long ago and at 1,300 now. That was seen when the last look had an answer, so without one
+    // Bought at 1,000, and 1,150 at the close. That was seen when the last look had an answer, so without one
     // today 1,310 is no split, and 131 can be one.
     for (now, filled) in [(dec!(1310), 1), (dec!(131), 0)] {
         let mut paper = account(&aapl, None);
         let mut venue = Two(Venue::new("AAPL", None));
-        venue.0.friday = dec!(1300);
+        venue.0.friday = dec!(1150);
         let limits = |_: &mut Vec<String>| (&tight).into();
         let saturday = FRIDAY + DAY_NS;
         let mut notes = Vec::new();
@@ -840,4 +841,63 @@ async fn an_unknown_split_of_one_share_does_not_end_the_order_of_another() {
         assert_eq!(events.len(), filled, "{now}: {events:?} {notes:?}");
         assert_eq!(paper.open_orders().unwrap().len(), 1 - filled, "{now}");
     }
+}
+
+/// The price of a look is no yardstick when it can be one of new shares while the holding is still in old ones.
+#[tokio::test]
+async fn a_look_that_may_have_seen_new_shares_leaves_the_last_price_known() {
+    let aapl: InstrumentId = "AAPL".parse().unwrap();
+    let limits = |_: &mut Vec<String>| (&LIMITS).into();
+    let doubted = |paper: &mut PaperBackplane, price: Decimal| {
+        paper.set_split_unknown(aapl.clone());
+        paper.set_quote_time(aapl.clone(), MONDAY + 2);
+        let marks = BTreeMap::from([(aapl.clone(), Price::try_new(price).unwrap())]);
+        !paper.doubts(&marks, MONDAY + 2).unwrap().is_empty()
+    };
+    let saturday = FRIDAY + DAY_NS;
+    let old = async || {
+        let mut paper = account(&aapl, None);
+        let mut venue = Venue::new("AAPL", None);
+        venue.friday = dec!(1150);
+        catch_up(&venue, &mut paper, limits, saturday, &mut Vec::new())
+            .await
+            .unwrap();
+        paper
+    };
+    // Friday's price is divided by 10 now, and no split is named, or one without a ratio.
+    for nameless in [false, true] {
+        let mut paper = old().await;
+        let mut venue = Venue::new("AAPL", None);
+        venue.friday = dec!(115);
+        if nameless {
+            venue.splits.push(Split {
+                instrument: aapl.clone(),
+                ex_ns: MONDAY,
+                ratio: None,
+            });
+        }
+        let mut notes = Vec::new();
+        catch_up(&venue, &mut paper, limits, MONDAY + 1, &mut notes)
+            .await
+            .unwrap();
+        assert!(doubted(&mut paper, dec!(130)), "{nameless}: {notes:?}");
+        assert!(!doubted(&mut paper, dec!(1300)), "{nameless}: {notes:?}");
+    }
+
+    // One program asked before the open, and another one booked the split meanwhile.
+    let mut paper = old().await;
+    let checks = paper.split_checks(MONDAY - 1).unwrap();
+    let mut before = Venue::new("AAPL", None);
+    before.friday = dec!(1150);
+    let mut notes = Vec::new();
+    let found =
+        stockwise_venues::splits::find(&before, &checks, |_| None, MONDAY - 1, &mut notes).await;
+    let mut after = Venue::new("AAPL", Some((10, 1)));
+    after.friday = dec!(115);
+    after.quoted.0 = dec!(131);
+    let booked = catch_up(&after, &mut paper, limits, MONDAY + 2, &mut notes).await;
+    booked.unwrap();
+    assert_eq!(held(&paper).0, dec!(100), "{notes:?}");
+    found.book(&mut paper, MONDAY + 3).unwrap();
+    assert!(!doubted(&mut paper, dec!(131)) && doubted(&mut paper, dec!(1310)));
 }

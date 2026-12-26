@@ -1065,7 +1065,7 @@ pub struct PaperBackplane {
     fill_seq: u64,
     allow_short: bool,
     not_current: BTreeSet<InstrumentId>,
-    quote_times: BTreeMap<InstrumentId, i64>,
+    pub(crate) quote_times: BTreeMap<InstrumentId, i64>,
     /// Priced outside regular trading.
     off_hours: BTreeSet<InstrumentId>,
     starts: BTreeMap<InstrumentId, StartPrice>,

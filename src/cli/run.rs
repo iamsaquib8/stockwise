@@ -1853,6 +1853,49 @@ impl Runner<'_> {
         out
     }
 
+    /// End the orders of this strategy that were to fill in `bar` and did not, because a holding is in doubt. The
+    /// strategy decides anew now: an old buy that fills later could miss the signal that sells it.
+    fn end_held_up(&mut self, bar: &Bar) -> Result<()> {
+        let name = self.strategy.name();
+        let mut held_up = self.broker.paper.open_orders()?;
+        held_up.retain(|order| {
+            order.instrument == bar.instrument
+                && order.placed_ns < bar.open_ts_ns
+                && is_one_shot(order.order_type, order.tif)
+                && once::is_order_of(name, &order.client_order_id)
+        });
+        if held_up.is_empty() {
+            return Ok(());
+        }
+        let doubts = self.in_doubt(&bar.instrument)?;
+        let Some(doubt) = doubts.first() else {
+            return Ok(());
+        };
+        let about = ordered(&self.broker.paper)?;
+        for order in held_up {
+            let ended = self.broker.paper.cancel_order(&order.client_order_id)?;
+            self.broker.record(&about, vec![ended]);
+            self.note(format!(
+                "warning: the last order for {} ended without a fill, because it is not known whether {doubt} was split",
+                order.instrument
+            ));
+        }
+        self.report_executions();
+        Ok(())
+    }
+
+    /// Holdings in the currency of `instrument` whose price does not count, because it is not known whether they were
+    /// split. The account refuses every buy in that currency then.
+    fn in_doubt(&self, instrument: &InstrumentId) -> Result<Vec<InstrumentId>> {
+        let currency = instrument.infer_currency(self.settings.fallback);
+        let (broker, now_ns) = (&self.broker, self.clock.now_ns());
+        let doubts = broker.paper.doubts(&broker.prices, now_ns)?.into_iter();
+        Ok(doubts
+            .filter(|(_, own)| *own == currency)
+            .map(|(id, _)| id)
+            .collect())
+    }
+
     fn on_bars(&mut self, fetched: Vec<Fetched>) {
         let first_pause = if self.settings.kind == SegmentKind::Bars1m {
             5 * SECOND_NS
@@ -1927,6 +1970,12 @@ impl Runner<'_> {
                 if daily {
                     let id = bar.instrument.clone();
                     self.note_missing_days(&id, self.tracks[i].last_open_ns, open_ns);
+                }
+                if let Err(e) = self.end_held_up(&bar) {
+                    self.note(format!(
+                        "warning: the paper account is not available: {e:#}"
+                    ));
+                    break 'all;
                 }
                 if let Err(e) = self.on_bar(bar, trade) {
                     // Nothing was changed: this bar and the later ones are asked for again.
@@ -2167,6 +2216,7 @@ impl Runner<'_> {
                     instrument: id.clone(),
                     since_ns: loaded_ns,
                     seen: None,
+                    looked: None,
                 });
                 check.since_ns = check.since_ns.min(loaded_ns);
             }

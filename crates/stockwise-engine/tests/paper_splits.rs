@@ -906,21 +906,32 @@ fn without_an_answer_a_price_is_compared_with_the_last_one_known() {
     let doubted = |paper: &mut PaperBackplane, price: Decimal| {
         paper.set_split_unknown(id.clone());
         assert_eq!(paper.unknown_holdings(), std::slice::from_ref(&id));
-        let at_ns = MONDAY + 2;
-        paper.is_in_doubt(&id, (px(price), at_ns), at_ns).unwrap()
+        paper.set_quote_time(id.clone(), MONDAY + 2);
+        let marks = BTreeMap::from([(id.clone(), px(price))]);
+        let doubts = paper.doubts(&marks, MONDAY + 2).unwrap();
+        assert!(doubts.iter().all(|d| *d == (id.clone(), Currency::USD)));
+        !doubts.is_empty()
+    };
+    let note = |paper: &PaperBackplane, price, ts_ns, sure| {
+        paper
+            .note_look_price(&id, (px(price), ts_ns), sure)
+            .unwrap();
     };
     assert!(doubted(&mut paper, dec!(100)) && !doubted(&mut paper, dec!(1010)));
     // A later look says 1,300, and an older one that arrives after it changes nothing.
-    paper
-        .note_look_price(&id, px(dec!(1300)), FRIDAY + 2)
-        .unwrap();
-    paper
-        .note_look_price(&id, px(dec!(900)), FRIDAY + 1)
-        .unwrap();
+    note(&paper, dec!(1300), FRIDAY + 2, true);
+    note(&paper, dec!(900), FRIDAY + 1, true);
     let mut paper = account.open();
     assert!(!doubted(&mut paper, dec!(1310)) && doubted(&mut paper, dec!(1000)));
-    booked(paper.book_split(&split("AAPL", 10, 1), MONDAY + 1).unwrap());
+    // One that can be of new shares counts once it has lasted.
+    note(&paper, dec!(130), MONDAY, false);
+    assert!(!doubted(&mut paper, dec!(1310)) && doubted(&mut paper, dec!(131)));
+    let splits = paper.book_split(&split("AAPL", 10, 1), MONDAY + 1);
+    booked(splits.unwrap());
     assert!(!doubted(&mut paper, dec!(101)) && doubted(&mut paper, dec!(1010)));
+    note(&paper, dec!(130), MONDAY, true);
+    note(&paper, dec!(200), MONDAY + 11 * DAY_NS, false);
+    assert!(!doubted(&mut paper, dec!(201)) && doubted(&mut paper, dec!(131)));
     paper.note_split_check(&id, MONDAY + 2).unwrap();
     assert!(paper.unknown_holdings().is_empty());
 }

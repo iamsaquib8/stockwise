@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 use stockwise_types::{
-    Fill, InstrumentId, OrderType, Position, Price, Qty, Side, Split, SplitRatio,
+    Currency, Fill, InstrumentId, OrderType, Position, Price, Qty, Side, Split, SplitRatio,
 };
 
 /// An older program must not open the file: it would show and sell the old number of shares, and fill
@@ -368,6 +368,8 @@ pub struct SplitCheck {
     pub since_ns: i64,
     /// Its last known price and when that was made.
     pub seen: Option<(Price, i64)>,
+    /// The price of the last look, see [`PaperBackplane::note_look_price`].
+    pub looked: Option<(Price, i64)>,
 }
 
 /// `order` for new shares. `None` when they are no whole number and `closes` is not set, because then
@@ -490,26 +492,34 @@ impl PaperBackplane {
         self.split_unknown.shares.entry(share).or_insert(None);
     }
 
-    /// Whether `price` of a holding, made at `made_ns`, can be of other shares than are held, because nobody knows
-    /// whether it was split. Buys in its currency then wait.
-    pub fn is_in_doubt(
+    /// Holdings whose price in `marks` does not value them now, because it can be of other shares than are held: nobody
+    /// knows whether they were split. Buys in their currency wait. The times of the prices are those said before.
+    pub fn doubts(
         &self,
-        instrument: &InstrumentId,
-        (price, made_ns): (Price, i64),
+        marks: &BTreeMap<InstrumentId, Price>,
         now_ns: i64,
-    ) -> Result<bool, EngineError> {
-        let conn = self.connection();
-        let seen = self.split_check(instrument.clone(), 0)?.seen;
-        let looked = look_prices(conn)?.remove(instrument);
-        let seen = last_known(self.ledger(), instrument, seen, looked);
-        let last = last_split(conn, instrument)?;
-        Ok(self.split_unknown.is_of_other_shares(
-            instrument,
-            (seen, price),
-            Some(made_ns),
-            last.as_ref(),
-            now_ns,
-        ))
+    ) -> Result<Vec<(InstrumentId, Currency)>, EngineError> {
+        let splits = last_splits(self.connection())?;
+        let mut doubts = Vec::new();
+        for (instrument, position) in &self.ledger().positions {
+            let Some(price) = marks.get(instrument) else {
+                continue;
+            };
+            let check = self.split_check(instrument.clone(), 0)?;
+            let seen = last_known(self.ledger(), instrument, check.seen, check.looked);
+            let doubted = !position.net_qty().is_zero()
+                && self.split_unknown.is_of_other_shares(
+                    instrument,
+                    (seen, *price),
+                    self.quote_times.get(instrument).copied(),
+                    splits.get(instrument),
+                    now_ns,
+                );
+            if doubted {
+                doubts.push((instrument.clone(), position.currency));
+            }
+        }
+        Ok(doubts)
     }
 
     /// Holdings of which it is not known whether they were split.
@@ -523,27 +533,35 @@ impl PaperBackplane {
         unknown.filter(held).cloned().collect()
     }
 
-    /// Remember the newest price that the venue gave when it was asked for splits of `instrument`, with an answer. It
-    /// is one of the shares that are held then. When a later look has no answer, a price is compared with it: without
-    /// it a share that is only held is compared with what it cost, perhaps years ago.
+    /// Remember the newest price that the venue gave when it was asked for splits of `instrument`, with an answer, and
+    /// the session it is from. When a later look has no answer, a price is compared with it: without it a share that
+    /// is only held is compared with what it cost, perhaps years ago.
+    ///
+    /// It has to be one of the shares that are held. Without `sure` it can be one of new shares, because the venue has
+    /// restated its prices and names no split or no ratio. It then counts only when that has lasted.
     pub fn note_look_price(
         &self,
         instrument: &InstrumentId,
-        price: Price,
-        ts_ns: i64,
+        (price, ts_ns): (Price, i64),
+        sure: bool,
     ) -> Result<(), EngineError> {
         let conn = self.connection();
         conn.execute_batch(LOOK_PRICES_SQL)?;
-        conn.execute(
-            "INSERT INTO split_look_prices (instrument, price, ts_ns) VALUES (?1, ?2, ?3)
-             ON CONFLICT(instrument) DO UPDATE SET price = excluded.price, ts_ns = excluded.ts_ns
-             WHERE excluded.ts_ns >= ts_ns",
-            params![
-                instrument.canonical().to_string(),
-                price.as_decimal().to_string(),
-                ts_ns
-            ],
-        )?;
+        let name = instrument.canonical().to_string();
+        let price = price.as_decimal().to_string();
+        if sure {
+            conn.execute(
+                "INSERT INTO split_look_prices (instrument, price, ts_ns) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(instrument) DO UPDATE SET price = excluded.price, ts_ns = excluded.ts_ns
+                 WHERE excluded.ts_ns >= ts_ns",
+                params![name, price, ts_ns],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE split_look_prices SET price = ?2, ts_ns = ?3 WHERE instrument = ?1 AND ts_ns < ?4",
+                params![name, price, ts_ns, ts_ns.saturating_sub(SAME_SPLIT_NS)],
+            )?;
+        }
         Ok(())
     }
 
@@ -585,10 +603,12 @@ impl PaperBackplane {
         let last = booked(self.connection(), &instrument.canonical().to_string())?.pop();
         let since_ns = last.map_or(since_ns, |split| since_ns.max(split.ex_ns));
         let price = |raw: &str| Price::try_new(Decimal::from_str(raw).ok()?).ok();
+        let looked = look_prices(self.connection())?.remove(&instrument);
         Ok(SplitCheck {
             instrument,
             since_ns,
             seen: seen.and_then(|(raw, ts_ns)| Some((price(&raw)?, ts_ns))),
+            looked,
         })
     }
 
