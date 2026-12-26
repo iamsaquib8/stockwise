@@ -249,7 +249,8 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **Strategies do not sell short** and are long only. `order sell` can.
 - **`run` does not trade Tel Aviv listings.** Its trading days and clock changes are not known here.
   `order` and `backtest` work.
-- **Local taxes outside India are not charged**, such as the UK stamp duty of 0.5% on buying shares.
+- **Local taxes are charged only for India and the UK.** Those of other countries, such as France, are not.
+  The [UK stamp duty](methodology.md#uk-stamp-duty) also counts for ETFs and AIM shares, which pay none.
 - **The AI server cannot do everything `backtest` can.** `run_backtest` takes several symbols and baskets,
   but it has no `--size`, `--fill close`, `--source` or `--report`.
 - **`run --live` does not trade**, and the [broker connectors](brokers.md) are unverified.
