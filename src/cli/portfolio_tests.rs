@@ -160,13 +160,42 @@ fn unknown_currencies_shorts_and_long_lists() {
 }
 
 #[test]
+fn every_output_names_the_source_and_the_oldest_price() {
+    let (positions, mut rows) = holdings();
+    rows[1].ts_ns = Some((NOW - 3600) * NS_PER_SEC);
+    let report = report(&positions, &rows, Currency::USD, NOW);
+    let text = table(&report, Currency::USD, &[], &chrono::Utc);
+    assert!(
+        text.contains("\nPrices: Yahoo Finance, oldest price 14 Nov 21:13"),
+        "{text}"
+    );
+    let json = report_json(&report, Currency::USD, false, &[]);
+    assert_eq!(json["holdings"][0]["source"], "yahoo");
+    assert_eq!(json["holdings"][0]["time"], "2023-11-14T22:13:20Z");
+    assert_eq!(json["holdings"][1]["time"], "2023-11-14T21:13:20Z");
+    let csv = report_csv(&report);
+    assert!(csv.lines().next().unwrap().ends_with(",note,source,time"));
+    assert!(
+        csv.lines()
+            .nth(1)
+            .unwrap()
+            .ends_with(",yahoo,2023-11-14T22:13:20Z"),
+        "{csv}"
+    );
+    // The last row quotes a note with a comma.
+    let columns: Vec<usize> = csv.lines().map(|l| l.split(',').count()).collect();
+    assert_eq!(columns, [12, 12, 12, 12, 12, 13], "{csv}");
+}
+
+#[test]
 fn every_output_names_the_rate_and_what_was_left_out() {
     let (positions, rows) = holdings();
     let report = report(&positions, &rows, Currency::USD, NOW);
-    let text = table(&report, Currency::USD, &[]);
+    let text = table(&report, Currency::USD, &[], &chrono::Utc);
     assert!(
         text.contains(
             "All in USD: value 3543.75  today +13.75 (+0.39%)  total gain +238.75\n\
+             Prices: Yahoo Finance, 14 Nov 22:13\n\
              Rate: USDINR=X 80, 0s old (yahoo)"
         ),
         "{text}"

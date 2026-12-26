@@ -556,7 +556,8 @@ pub async fn run_backtest(
     let symbols: Vec<String> = ids.iter().map(ToString::to_string).collect();
     let output = BacktestOutput {
         symbol: symbols.join(","),
-        source: query.source.map(super::bhavcopy::Source::name),
+        source: report::source_name(query.source, &ids),
+        last_bar: report::last_bar(kind, &events),
         missing_days,
         unofficial_closes,
         bars: events.len(),

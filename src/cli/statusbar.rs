@@ -7,6 +7,7 @@
 
 use super::config::WorkspaceConfig;
 use super::portfolio::{self, Report, signed};
+use super::quotes::{prices_note, utc_time};
 use crate::cli::error::bail_invalid;
 use crate::cli::{OutputFormat, csv_escape};
 use anyhow::{Context, Result};
@@ -354,6 +355,18 @@ fn line(
         .join(" | ")
 }
 
+/// Where the prices on the line are from and when they were made.
+fn source_note<Tz: TimeZone>(rows: &[Row], tz: &Tz) -> Option<String>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let priced = rows.iter().filter(|r| r.last.is_some());
+    prices_note(
+        priced.filter_map(|r| Some((r.venue.as_str(), r.ts_ns?))),
+        tz,
+    )
+}
+
 fn plain_line<Tz: TimeZone>(rows: &[Row], pct_only: bool, tz: &Tz) -> String
 where
     Tz::Offset: std::fmt::Display,
@@ -399,6 +412,7 @@ where
             }
         })
         .collect();
+    lines.extend(source_note(rows, tz));
     lines.extend(stale_note(rows, tz));
     lines.join("\n")
 }
@@ -417,7 +431,18 @@ where
     let first = Direction::of(rows.first().and_then(Row::change_pct));
     let stale = rows.iter().any(|r| r.stale);
     match format {
-        None | Some(StatusbarFormat::Starship) => plain_line(rows, pct_only, tz),
+        // A bar has little room, so only the plain text and waybar's tooltip name the source.
+        None => {
+            let mut out = line(rows, pct_only, str::to_string, |_, t| t);
+            if let Some(note) = source_note(rows, tz) {
+                out = format!("{out} ({note})");
+            }
+            if let Some(note) = stale_note(rows, tz) {
+                out = format!("{out} {note}");
+            }
+            out
+        }
+        Some(StatusbarFormat::Starship) => plain_line(rows, pct_only, tz),
         Some(StatusbarFormat::Tmux) => {
             // tmux reads `#` as the start of a format; a literal one is `##`.
             let mut out = line(
@@ -473,6 +498,8 @@ fn json_row(row: &Row, pct_only: bool) -> serde_json::Value {
         "change_pct": row.change_pct(),
         "change_basis": if row.is_24h() { "24h" } else { "previous_close" },
         "stale": row.stale,
+        "source": row.venue,
+        "time": row.ts_ns.map(utc_time),
     });
     if !pct_only {
         let spread = row.bid.zip(row.ask).map(|(b, a)| a - b);
@@ -490,7 +517,7 @@ fn json_row(row: &Row, pct_only: bool) -> serde_json::Value {
 
 fn csv(rows: &[Row], pct_only: bool) -> String {
     let mut out = String::from(
-        "symbol,venue,last,bid,ask,spread,size,ts_ns,prev_close,change_pct,change_basis,stale",
+        "symbol,venue,last,bid,ask,spread,size,ts_ns,prev_close,change_pct,change_basis,stale,source,time",
     );
     for row in rows {
         let v = json_row(row, pct_only);
@@ -647,7 +674,17 @@ where
     }
     let stale = stale_note.is_some() || missing > 0;
     match format {
-        None | Some(StatusbarFormat::Starship) => plain,
+        None => {
+            let mut out = line(&|t| t);
+            if let Some(note) = report.prices_note(tz) {
+                out = format!("{out} ({note})");
+            }
+            if let Some(note) = &stale_note {
+                out = format!("{out} {note}");
+            }
+            out
+        }
+        Some(StatusbarFormat::Starship) => plain,
         Some(StatusbarFormat::Tmux) => {
             let mut out = line(&|t| match dir {
                 Direction::Up => format!("#[fg=green]{t}#[default]"),
@@ -685,6 +722,7 @@ where
                     .iter()
                     .map(|(s, why)| portfolio::left_out_line(s, why)),
             );
+            lines.extend(report.prices_note(tz));
             lines.extend(stale_note.clone());
             serde_json::json!({
                 "text": pango_escape(&plain),
@@ -717,6 +755,8 @@ fn portfolio_json(report: &Report, base: Currency, pct_only: bool) -> serde_json
         "day_change_pct": field("day_change_pct"),
         "stale": report.stale_since.is_some(),
         "left_out": portfolio::left_out_json(report),
+        "source": report.sources().join(","),
+        "time": report.oldest_price().map(utc_time),
     });
     if !pct_only {
         for key in ["value", "day_change", "total_gain"] {
@@ -736,6 +776,8 @@ fn portfolio_csv(report: &Report, base: Currency, pct_only: bool) -> String {
         "total_gain",
         "stale",
         "left_out",
+        "source",
+        "time",
     ];
     let cells: Vec<String> = keys
         .iter()
@@ -850,6 +892,7 @@ mod tests {
             venue: venue.into(),
             last: Some(last),
             prev,
+            ts_ns: Some(NOW * 1_000_000_000),
             fetched_at: NOW,
             ..Row::default()
         }
@@ -896,7 +939,10 @@ mod tests {
     fn up_down_flat_and_unknown_in_every_format() {
         let rows = sample();
         let plain = "AAPL 101 +1.00% | BTC-USD 99 -1.00% 24h | FLAT 100.001 +0.00% | NEW 5.5";
-        assert_eq!(show(&rows, None, false), plain);
+        assert_eq!(
+            show(&rows, None, false),
+            format!("{plain} (Yahoo Finance and Coinbase, 14 Nov 22:13)")
+        );
         assert_eq!(show(&rows, Some(StatusbarFormat::Starship), false), plain);
         assert_eq!(
             show(&rows, Some(StatusbarFormat::Tmux), false),
@@ -914,7 +960,8 @@ mod tests {
         assert_eq!(
             waybar["tooltip"],
             "AAPL 101 +1.00% since previous close\nBTC-USD 99 -1.00% over 24 hours\n\
-             FLAT 100.001 +0.00% since previous close\nNEW 5.5 change unknown"
+             FLAT 100.001 +0.00% since previous close\nNEW 5.5 change unknown\n\
+             Yahoo Finance and Coinbase, 14 Nov 22:13"
         );
         for (i, class) in [(1, "down"), (2, "flat"), (3, "unknown")] {
             let out = show(&rows[i..], Some(StatusbarFormat::Waybar), false);
@@ -927,7 +974,8 @@ mod tests {
         let rows = sample();
         assert_eq!(
             show(&rows, None, true),
-            "AAPL +1.00% | BTC-USD -1.00% 24h | FLAT +0.00% | NEW —"
+            "AAPL +1.00% | BTC-USD -1.00% 24h | FLAT +0.00% | NEW — \
+             (Yahoo Finance and Coinbase, 14 Nov 22:13)"
         );
         for out in [
             show(&rows, Some(StatusbarFormat::Waybar), true),
@@ -939,6 +987,32 @@ mod tests {
                 assert!(!out.contains(price), "{price} in {out}");
             }
         }
+    }
+
+    #[test]
+    fn machine_output_says_the_source_and_the_time() {
+        let rows = sample();
+        for pct_only in [false, true] {
+            let json = json_row(&rows[1], pct_only);
+            assert_eq!(json["source"], "coinbase");
+            assert_eq!(json["time"], "2023-11-14T22:13:20Z");
+            let csv = csv(&rows, pct_only);
+            assert!(csv.lines().next().unwrap().ends_with(",source,time"));
+            assert!(
+                csv.lines()
+                    .nth(1)
+                    .unwrap()
+                    .ends_with(",yahoo,2023-11-14T22:13:20Z"),
+                "{csv}"
+            );
+        }
+        let never = Row {
+            last: None,
+            ts_ns: None,
+            ..rows[0].clone()
+        };
+        assert!(json_row(&never, false)["time"].is_null());
+        assert_eq!(show(&[never], None, false), "AAPL n/a");
     }
 
     #[test]
@@ -961,7 +1035,10 @@ mod tests {
         let list = ids(&["AAPL", "BAD"]);
 
         let (rows, errors) = refresh(Arc::clone(&feed), &list, &path, NOW).await.unwrap();
-        assert_eq!(show(&rows, None, false), "AAPL 101 | BAD n/a");
+        assert_eq!(
+            show(&rows, Some(StatusbarFormat::Starship), false),
+            "AAPL 101 | BAD n/a"
+        );
         assert_eq!(errors.len(), 1);
         assert!(
             !rows[1].not_found,
@@ -975,7 +1052,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             show(&rows, None, false),
-            "AAPL 101 | BAD n/a (stale, as of 14 Nov 22:13)"
+            "AAPL 101 | BAD n/a (Yahoo Finance, 01 Jan 00:00) (stale, as of 14 Nov 22:13)"
         );
         assert!(show(&rows, Some(StatusbarFormat::Waybar), false).contains("\"class\":\"stale\""));
         // A cache hit still says stale, and the good quote survives the failure.
@@ -1050,7 +1127,13 @@ mod tests {
         let (positions, rows) = holdings();
         let report = portfolio::report(&positions, &rows, Currency::USD, THEN);
         let show = |format, pct_only| render_portfolio(&report, format, pct_only, &Utc);
-        assert_eq!(show(None, false), "$3.5k +0.4%");
+        assert_eq!(
+            show(None, false),
+            "$3.5k +0.4% (Yahoo Finance, 14 Nov 22:13)"
+        );
+        let json = portfolio_json(&report, Currency::USD, true);
+        assert_eq!(json["source"], "yahoo");
+        assert_eq!(json["time"], "2023-11-14T22:13:20Z");
         assert_eq!(show(Some(StatusbarFormat::Starship), true), "+0.4%");
         assert_eq!(
             show(Some(StatusbarFormat::Tmux), false),
@@ -1071,14 +1154,14 @@ mod tests {
         }
         let partial = portfolio::report(&positions, &rows[..2], Currency::USD, THEN);
         assert_eq!(
-            render_portfolio(&partial, None, false, &Utc),
+            render_portfolio(&partial, Some(StatusbarFormat::Starship), false, &Utc),
             "$2.0k +1.0% (1 left out)"
         );
         let mut rows = rows.clone();
         rows[0].prev = None;
         let no_prev = portfolio::report(&positions, &rows, Currency::USD, THEN);
         assert_eq!(
-            render_portfolio(&no_prev, None, false, &Utc),
+            render_portfolio(&no_prev, Some(StatusbarFormat::Starship), false, &Utc),
             "$3.5k -0.4% (1 not in today's change)"
         );
     }
