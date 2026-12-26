@@ -212,7 +212,7 @@ pub fn run_replay_after(
         cfg.risk_limits,
         OrderTerms::Fixed {
             currency,
-            cost_model: cfg.cost_model.clone(),
+            cost_model: Box::new(cfg.cost_model.clone()),
         },
         cfg.fill_timing,
         cfg.allow_short,

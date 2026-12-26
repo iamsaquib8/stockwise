@@ -3,11 +3,15 @@ use async_trait::async_trait;
 use rust_decimal_macros::dec;
 use std::path::PathBuf;
 use stockwise_engine::{
-    FillTiming, ReplayConfig, SmaCrossStrategy, StrategyContext, TrailingStopStrategy, run_replay,
+    CostModel, FillTiming, ReplayConfig, SmaCrossStrategy, StrategyContext, TrailingStopStrategy,
+    run_replay,
 };
 use stockwise_types::{OrderType, RiskLimits, SessionState, Split, SplitRatio, TimeInForce};
 use stockwise_venues::risk::ReadLimits;
 use stockwise_venues::{History, ReconnectPolicy};
+
+#[path = "same_charges_tests.rs"]
+mod same_charges;
 
 const AAPL: &str = "AAPL";
 const RELIANCE: &str = "RELIANCE.NS";
@@ -405,6 +409,7 @@ struct Session1 {
     loading_ns: i64,
     /// Reads the settings file; without it the limits never change.
     risk: Option<ReadLimits>,
+    charges: PriceList,
 }
 
 impl Session1 {
@@ -431,6 +436,7 @@ impl Session1 {
             references: Vec::new(),
             loading_ns: 0,
             risk: None,
+            charges: PriceList::default(),
         }
     }
 
@@ -469,6 +475,7 @@ impl Session1 {
             symbols,
             kind: self.kind,
             fallback: Currency::USD,
+            charges: self.charges,
             live: LiveConfig {
                 // Not in step with the loop, so that a quote can be what wakes it.
                 poll_interval: Duration::from_secs(if self.kind == SegmentKind::Bars1d {

@@ -584,6 +584,7 @@ async fn a_dry_run_refuses_what_the_real_order_refuses() {
         vault_dir: dir.join("vault"),
         paper_db_path: dir.join("paper.db"),
         default_currency: Currency::USD,
+        charges: stockwise_engine::PriceList::default(),
         risk_limits: RiskLimits {
             max_order_notional: dec!(100000),
             max_position_weight_pct: dec!(25),
