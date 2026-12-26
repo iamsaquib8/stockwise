@@ -198,6 +198,31 @@ pub enum EngineError {
         current: i64,
     },
 
+    /// An account of an earlier format is only changed once a copy of it is saved.
+    #[error(
+        "the paper account has format {format} and this version needs {current}, but a copy could \
+         not be saved first at {path}: {why}. The account was not changed"
+    )]
+    PaperCopy {
+        /// Format of the account.
+        format: i64,
+        /// Format this version writes.
+        current: i64,
+        /// Where the copy was to be.
+        path: String,
+        /// What went wrong.
+        why: String,
+    },
+
+    /// SQLite cannot create its files beside the account.
+    #[error("the folder {path} cannot be written: {source}. The paper account was not changed")]
+    PaperFolder {
+        /// The folder of the account.
+        path: String,
+        /// Underlying OS error.
+        source: std::io::Error,
+    },
+
     /// JSON serialization/deserialization failure.
     #[error("JSON serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
