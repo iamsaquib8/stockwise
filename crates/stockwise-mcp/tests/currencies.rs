@@ -32,6 +32,13 @@ fn recorded(symbol: &str) -> Value {
     all[symbol]["chart"]["result"][0].clone()
 }
 
+/// The recorded answer, given as if the market traded now.
+fn trading(mut answer: Value) -> Value {
+    let since = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap();
+    answer["meta"]["regularMarketTime"] = json!(since.as_secs());
+    answer
+}
+
 fn dec_of(value: &Value) -> Decimal {
     value.as_str().unwrap().parse().unwrap()
 }
@@ -41,7 +48,7 @@ async fn each_exchange_is_traded_on_paper_in_its_own_currency() {
     let dir = TempDir::new();
     let ctx = online(&dir, |path| {
         let symbol = SYMBOLS.iter().find(|s| path.contains(**s))?;
-        Some(recorded(symbol))
+        Some(trading(recorded(symbol)))
     })
     .await;
     let server = StockWiseMcpServer::new(ctx);
@@ -147,11 +154,32 @@ async fn a_backtest_in_pence_gives_the_same_money_as_one_in_pounds() {
 }
 
 #[tokio::test]
+async fn an_order_at_the_price_of_an_earlier_session_waits_and_says_so() {
+    let dir = TempDir::new();
+    let ctx = online(&dir, |_| Some(recorded("VOD.L"))).await;
+    let server = StockWiseMcpServer::new(ctx);
+    let order = json!({ "side": "buy", "symbol": "VOD.L", "qty": "10" });
+    let preview = call(&server, "preview_order", order.clone()).await.unwrap();
+    assert_eq!(
+        (&preview["allowed"], &preview["would_wait"]),
+        (&json!(true), &json!(true))
+    );
+    let placed = call(&server, "place_paper_order", order).await.unwrap();
+    assert!(placed["event"]["Accepted"].is_object(), "{placed}");
+    for answer in [preview, placed] {
+        assert!(
+            answer["notes"].to_string().contains("next session"),
+            "{answer}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_order_is_refused_when_the_feed_names_no_currency_or_another_one() {
     let dir = TempDir::new();
     let answer = Arc::new(Mutex::new(recorded("VOD.L")));
     let shared = Arc::clone(&answer);
-    let ctx = online(&dir, move |_| Some(shared.lock().unwrap().clone())).await;
+    let ctx = online(&dir, move |_| Some(trading(shared.lock().unwrap().clone()))).await;
     let server = StockWiseMcpServer::new(ctx);
     let place = async |side: &str| {
         let order = json!({ "side": side, "symbol": "VOD.L", "qty": "10" });

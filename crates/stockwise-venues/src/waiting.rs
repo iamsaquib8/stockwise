@@ -6,7 +6,7 @@ use crate::{MarketFeed, VenueError, ensure_supported, route_venue};
 use anyhow::Context;
 use std::collections::BTreeMap;
 use std::time::Duration;
-use stockwise_engine::{EngineError, OpenOrder, PaperBackplane, QuoteDate};
+use stockwise_engine::{EngineError, NewPrice, OpenOrder, PaperBackplane, QuoteDate};
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Position, Price, Tick,
 };
@@ -56,6 +56,22 @@ pub async fn fetch_dated_quote(
     };
     let date = QuoteDate::of(&tick, prev, now_ns);
     Ok((tick, date))
+}
+
+/// What to say about an order that was accepted while its market is closed, `None` while it trades. The
+/// order waits, because `tick` is left over from the last session.
+#[must_use]
+pub fn closed_note(tick: &Tick, date: &QuoteDate, now_ns: i64) -> Option<String> {
+    let id = &tick.instrument;
+    let made = chrono::DateTime::from_timestamp_nanos(tick.ts_ns).format("%Y-%m-%d %H:%M UTC");
+    (!date.is_tradable(id, now_ns)).then(|| {
+        format!(
+            "the market of {id} is closed, and its last price, {}, is from {made}. The order waits for the first \
+             price of the next session. It fills while `run` or the desk is open, or with the next `order` \
+             command after that",
+            tick.last
+        )
+    })
 }
 
 /// What a holding cost per unit. Every lot counts, because the daily loss limit does too.
@@ -256,19 +272,23 @@ pub fn show_missed(
     }
     let mut marks = missed.quotes.prices;
     let mut out = Vec::new();
-    // Bars that end together are shown to the orders before any of their closes counts.
-    for together in missed.events.chunk_by(|a, b| a.ts_ns() == b.ts_ns()) {
+    // Bars that end together are shown to the orders before any of their closes counts. The quotes at
+    // the end are all current.
+    let is_tick = |event: &MarketEvent| matches!(event, MarketEvent::Tick(_));
+    for together in missed
+        .events
+        .chunk_by(|a, b| a.ts_ns() == b.ts_ns() || (is_tick(a) && is_tick(b)))
+    {
         marks.extend(together.iter().filter_map(|event| match event {
             MarketEvent::Bar(bar) => Some((bar.instrument.clone(), bar.open)),
             _ => None,
         }));
-        for event in together {
-            let acted_ns = match event {
-                MarketEvent::Bar(bar) => bar.close_ts_ns,
-                _ => now_ns,
-            };
-            out.extend(on_price(paper, event, limits, &marks, acted_ns)?);
-        }
+        let acted_ns = match &together[0] {
+            MarketEvent::Bar(bar) => bar.close_ts_ns,
+            _ => now_ns,
+        };
+        let prices = together.iter().cloned().map(NewPrice::from).collect();
+        out.extend(on_prices(paper, prices, limits, &marks, acted_ns)?);
         marks.extend(together.iter().filter_map(|event| {
             let last = match event {
                 MarketEvent::Bar(bar) => bar.close,
@@ -308,12 +328,27 @@ pub fn on_price(
     marks: &BTreeMap<InstrumentId, Price>,
     now_ns: i64,
 ) -> Result<Vec<ExecutionEvent>, EngineError> {
+    on_prices(paper, vec![event.clone().into()], limits, marks, now_ns)
+}
+
+/// [`on_price`] for prices that count at the same moment, see [`PaperBackplane::on_prices`].
+pub fn on_prices(
+    paper: &mut PaperBackplane,
+    prices: Vec<NewPrice>,
+    limits: impl Into<ForWaiting>,
+    marks: &BTreeMap<InstrumentId, Price>,
+    now_ns: i64,
+) -> Result<Vec<ExecutionEvent>, EngineError> {
     let ForWaiting { limits, exits_only } = limits.into();
-    if exits_only {
-        paper.on_market_for_exits(event, &limits, marks, now_ns)
-    } else {
-        paper.on_market(event, &limits, marks, now_ns)
+    if !exits_only {
+        return paper.on_prices(prices, &limits, marks, now_ns);
     }
+    // Exits need no cash, so their order does not matter.
+    let mut out = Vec::new();
+    for price in prices {
+        out.extend(paper.on_market_for_exits(&price.event, &limits, marks, now_ns)?);
+    }
+    Ok(out)
 }
 
 /// The id a strategy gave an order that `run` stored as `run-<time>-<id>`; `None` for others.
@@ -472,6 +507,58 @@ mod tests {
         missed.quotes.prices = marks;
         let out = show_missed(&mut paper, missed, &limits, now()).unwrap();
         assert!(matches!(out[..], [ExecutionEvent::Filled(_)]), "{out:?}");
+    }
+
+    #[test]
+    fn too_little_cash_goes_to_the_order_that_was_placed_first() {
+        let usd = Currency::USD;
+        let start = (now() / MINUTE_NS - 5) * MINUTE_NS;
+        let quote = |symbol| MarketEvent::Tick(tick(symbol, 100, start));
+        let bar = |symbol: &str| {
+            MarketEvent::Bar(Bar {
+                instrument: symbol.parse().unwrap(),
+                open_ts_ns: start,
+                close_ts_ns: start + MINUTE_NS - 1,
+                open: px(100),
+                high: px(100),
+                low: px(100),
+                close: px(100),
+                volume: dec!(1),
+            })
+        };
+        // The prices come in the order of the names, the orders do not.
+        for events in [
+            vec![bar("AAPL"), bar("MSFT")],
+            vec![quote("AAPL"), quote("MSFT")],
+        ] {
+            let mut paper = PaperBackplane::open_in_memory().unwrap();
+            paper.deposit(Money::new(dec!(1500), usd)).unwrap();
+            let (none, free) = (BTreeMap::new(), CostModel::none());
+            for symbol in ["MSFT", "AAPL"] {
+                paper
+                    .submit_for_next_price(
+                        &buy(symbol, 10),
+                        px(100),
+                        usd,
+                        &free,
+                        &LIMITS,
+                        &none,
+                        start,
+                    )
+                    .unwrap();
+            }
+            let missed = Missed {
+                events,
+                ..Missed::default()
+            };
+            show_missed(&mut paper, missed, &LIMITS, now()).unwrap();
+            let held = paper.positions().unwrap();
+            let held: Vec<_> = held
+                .iter()
+                .map(|p| (p.instrument.symbol(), p.net_qty()))
+                .collect();
+            assert_eq!(held, [("AAPL", dec!(5)), ("MSFT", dec!(10))]);
+        }
     }
 
     fn sell(id: &str, qty: i64, order_type: OrderType) -> OrderIntent {
