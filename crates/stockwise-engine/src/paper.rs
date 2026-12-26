@@ -1477,7 +1477,7 @@ impl PaperBackplane {
             limits: risk,
             terms: OrderTerms::Fixed {
                 currency,
-                cost_model: cost_model.clone(),
+                cost_model: Box::new(cost_model.clone()),
             },
             last_prices,
             prices: quote.into_iter().map(NewPrice::from).collect(),

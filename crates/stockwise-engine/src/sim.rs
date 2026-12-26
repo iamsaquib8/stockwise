@@ -160,7 +160,7 @@ pub enum OrderTerms {
         /// Settlement currency.
         currency: Currency,
         /// Fees and slippage.
-        cost_model: CostModel,
+        cost_model: Box<CostModel>,
     },
     /// The instrument's own currency and default cost model.
     PerInstrument {
@@ -175,7 +175,7 @@ impl OrderTerms {
             Self::Fixed {
                 currency,
                 cost_model,
-            } => (*currency, cost_model.clone()),
+            } => (*currency, CostModel::clone(cost_model)),
             Self::PerInstrument { fallback } => (
                 instrument.infer_currency(*fallback),
                 CostModel::for_instrument(instrument),
