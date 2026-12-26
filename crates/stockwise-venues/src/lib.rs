@@ -6,6 +6,7 @@ pub mod feeds;
 pub mod history;
 pub mod http;
 pub mod instruments;
+pub mod references;
 pub mod risk;
 pub mod secrets;
 pub mod session;

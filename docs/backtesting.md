@@ -284,6 +284,5 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **Local taxes outside India are not charged**, such as the UK stamp duty of 0.5% on buying shares.
 - **The AI server cannot do everything `backtest` can.** `run_backtest` takes several symbols and baskets,
   but it has no `--size`, `--fill close`, `--source` or `--report`.
-- **The AI server cannot test rules that look at another symbol.** Use `stockwise backtest`.
 - **`run --live` does not trade**, and the [broker connectors](brokers.md) are unverified.
 - **WASM strategies do not load.**

@@ -26,8 +26,8 @@ impl Drop for Home {
 }
 
 impl Home {
-    fn new() -> Self {
-        let home = std::env::temp_dir().join(format!("stockwise-mcp-test-{}", std::process::id()));
+    fn new(tag: &str) -> Self {
+        let home = std::env::temp_dir().join(format!("stockwise-mcp-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         let data = if cfg!(target_os = "macos") {
@@ -43,6 +43,14 @@ impl Home {
             save_history(&vault, symbol, i64::try_from(n).unwrap());
         }
         Self(home)
+    }
+
+    /// A strategy file of `rules`.
+    fn file(&self, name: &str, rules: &str) -> String {
+        let file = self.0.join(name);
+        let text = format!("name = 'other'\nkind = 'rules'\norder_qty = '1'\n{rules}");
+        std::fs::write(&file, text).unwrap();
+        file.to_str().unwrap().into()
     }
 
     fn command(&self) -> Command {
@@ -203,7 +211,7 @@ fn assert_same(cli: &Value, tool: &Value) {
 
 #[test]
 fn a_basket_and_several_symbols_give_the_numbers_of_the_command() {
-    let home = Home::new();
+    let home = Home::new("symbols");
     let mut server = Server::start(&home);
 
     let basket = example("quarterly_basket.toml");
@@ -265,4 +273,51 @@ fn a_basket_and_several_symbols_give_the_numbers_of_the_command() {
     }
     let one = server.backtest(&sma, json!({ "symbol": "AAPL" })).unwrap();
     assert_same(&home.cli(&sma, "AAPL", &[]).unwrap(), &one);
+}
+
+#[test]
+fn rules_that_look_at_another_symbol_give_the_numbers_of_the_command() {
+    let home = Home::new("other");
+    let mut server = Server::start(&home);
+
+    let rules = "entry = ['close of ^GSPC > sma(20) of ^GSPC']\n\
+                 exit = ['close of ^GSPC < sma(20) of ^GSPC']\nexit_after_bars = 15";
+    let file = home.file("follow.toml", rules);
+    let options = ["--walkforward", "--cpcv"];
+    let cli = home.cli(&file, "MSFT,AAPL", &options).unwrap();
+    let options = json!({ "symbols": "MSFT,AAPL", "walkforward": true, "cpcv": true });
+    let tool = server.backtest(&file, options).unwrap();
+    assert!(tool["fill_count"].as_u64().unwrap() > 8, "{tool}");
+    assert!(tool["walkforward"]["folds"].is_array(), "{tool}");
+    assert!(tool["cpcv"]["pbo"].is_object(), "{}", tool["cpcv"]);
+    assert_eq!(tool["symbol"], "AUTO:MSFT,AUTO:AAPL");
+    assert_same(&cli, &tool);
+
+    // The index is saved from 334 days before the test on.
+    let slow = home.file(
+        "slow.toml",
+        "entry = ['close of ^GSPC > sma(400) of ^GSPC']\nexit = ['close < 1']",
+    );
+    let cli = home.cli(&slow, "AAPL", &[]).unwrap();
+    let tool = server.backtest(&slow, json!({ "symbol": "AAPL" })).unwrap();
+    let warnings = tool["warnings"].to_string();
+    assert!(
+        warnings.contains("need 400 bars of ^GSPC and it has 334"),
+        "{warnings}"
+    );
+    assert_same(&cli, &tool);
+
+    for (symbol, why) in [
+        ("^FTSE", "no prices for ^FTSE, which the rules look at"),
+        ("NSE-RAW:INFY", "holds prices as traded, without splits"),
+    ] {
+        let rules = format!("entry = ['close of {symbol} > 1']\nexit = ['close < 1']");
+        let file = home.file("refused.toml", &rules);
+        let cli = home.cli(&file, "AAPL", &[]).unwrap_err();
+        assert!(cli.contains(why), "{cli}");
+        let tool = server
+            .backtest(&file, json!({ "symbol": "AAPL" }))
+            .unwrap_err();
+        assert!(tool.contains(why), "{tool}");
+    }
 }
