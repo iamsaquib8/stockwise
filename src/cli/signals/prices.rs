@@ -159,9 +159,6 @@ impl Reporter for ForSignal {
     }
 
     fn warn(&self, text: &str) {
-        if self.counted {
-            clear_progress();
-        }
         Terminal.warn(text);
     }
 }

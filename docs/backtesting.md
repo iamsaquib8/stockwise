@@ -324,8 +324,6 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
   it looks better than it was. The report says so, but cannot correct it. See
   [the trap of today's list](#the-trap-of-todays-list).
 - **Without `--from`, the period depends on what is already saved.** Give the dates to repeat a test.
-- **A list of today's shares leaves out those that failed** and left the market, so the records in
-  `signal check` and in a backtest of such a list look better than they were.
 - **Paper positions follow splits only as well as Yahoo names them.** A spin-off changes nothing, and
   when Yahoo names no ratio StockWise only [says so](paper.md#splits-and-bonus-issues). No cash is paid for
   fractions of a share.

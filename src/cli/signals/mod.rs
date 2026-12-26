@@ -9,7 +9,7 @@ use crate::cli::error::bail_invalid;
 use crate::cli::exchange_time::{hours_known, time_zone};
 use crate::cli::history::{DAY_NS, date_range, now_ns};
 use crate::cli::symbol_file::SymbolFile;
-use crate::cli::{OutputFormat, report, symbols};
+use crate::cli::{OutputFormat, paper, report, symbols};
 use anyhow::{Context, Result, bail};
 use chrono::DateTime;
 use clap::{ArgGroup, Subcommand};
@@ -110,13 +110,17 @@ pub(crate) async fn run(
     format: OutputFormat,
 ) -> Result<()> {
     let began_ns = now_ns();
+    let mut action = action.clone();
+    let SignalCommand::Check { symbols, .. } = &mut action;
+    // The settings and a list file would bring the same question every time.
+    *symbols = symbols::settle(symbols, symbols::chooser(format)).await?;
     let Request {
         spec,
         ids,
         file,
         from_ns,
-    } = request(cfg, action, began_ns)?;
-    let vault = Vault::open(&Vault::default_dir())?;
+    } = request(cfg, &action, began_ns)?;
+    let vault = Vault::open(&paper::vault_dir())?;
     let router = KeylessRouter::new()?;
     let mut rows = check(&router, &vault, &spec, &ids, from_ns, began_ns, &now_ns).await;
     if let Some(file) = &file {
