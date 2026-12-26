@@ -26,17 +26,35 @@ const PREAMBLE: usize = 40;
 /// The lines above the first table that has all `columns`, where each column is, and the lines below.
 type Found<'a, const N: usize> = (&'a [Row], [usize; N], &'a [Row]);
 
-fn find<'a, const N: usize>(tables: &'a [Vec<Row>], columns: [&str; N]) -> Option<Found<'a, N>> {
-    tables.iter().find_map(|rows| {
-        rows.iter().take(PREAMBLE).enumerate().find_map(|(i, row)| {
-            let mut at = [0; N];
-            for (at, column) in at.iter_mut().zip(columns) {
-                let mut cells = 0..row.cells.len();
-                *at = cells.find(|&c| row.cell(c).eq_ignore_ascii_case(column))?;
+/// Other columns than the needed ones are ignored. `what` names the file for the error.
+fn find<'a, const N: usize>(
+    tables: &'a [Vec<Row>],
+    columns: [&str; N],
+    what: &str,
+) -> Result<Found<'a, N>, String> {
+    for rows in tables {
+        for (i, row) in rows.iter().take(PREAMBLE).enumerate() {
+            let places = columns.map(|column| {
+                let cells = 0..row.cells.len();
+                cells.filter(move |&c| row.cell(c).eq_ignore_ascii_case(column))
+            });
+            let places = places.map(Iterator::collect::<Vec<_>>);
+            if places.iter().any(Vec::is_empty) {
+                continue;
             }
-            Some((&rows[..i], at, &rows[i + 1..]))
-        })
-    })
+            if let Some(twice) = places.iter().position(|at| at.len() > 1) {
+                return Err(format!(
+                    "row {} has the column {} more than once",
+                    row.number, columns[twice]
+                ));
+            }
+            return Ok((&rows[..i], places.map(|at| at[0]), &rows[i + 1..]));
+        }
+    }
+    Err(format!(
+        "it is not Groww's {what}, or Groww changed it: no table has the columns {}",
+        columns.join(", ")
+    ))
 }
 
 /// `2,41,004.00` or `₹ 12.5`. A spreadsheet stores 0.1 as 0.10000000000000001, so digits past the
@@ -51,6 +69,11 @@ fn number(text: &str) -> Option<Decimal> {
         .or_else(|_| Decimal::from_scientific(&plain))
         .ok()?;
     value.round_sf(15).map(|v| v.normalize())
+}
+
+/// The name of a share, without line breaks and other control characters: it is printed and saved.
+fn share_name(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
 }
 
 pub(super) fn is_isin(text: &str) -> bool {
@@ -87,12 +110,8 @@ fn as_on(preamble: &[Row]) -> Option<NaiveDate> {
 
 /// Read the holdings file. Names and client codes above the table are not looked at.
 pub(super) fn holdings(tables: &[Vec<Row>]) -> Result<HoldingsFile, String> {
-    let Some((preamble, [name, isin, quantity, average], rows)) = find(tables, HOLDINGS) else {
-        return Err(format!(
-            "it is not Groww's holdings file, or Groww changed it: no table has the columns {}",
-            HOLDINGS.join(", ")
-        ));
-    };
+    let (preamble, [name, isin, quantity, average], rows) =
+        find(tables, HOLDINGS, "holdings file")?;
     let (mut held, mut bad): (Vec<Held>, _) = (Vec::new(), Vec::new());
     for row in rows {
         let (id, count, cost) = (row.cell(isin), row.cell(quantity), row.cell(average));
@@ -117,7 +136,7 @@ pub(super) fn holdings(tables: &[Vec<Row>]) -> Result<HoldingsFile, String> {
             (Some(quantity), Some(cost)) if quantity > Decimal::ZERO && cost >= Decimal::ZERO => {
                 held.push(Held {
                     isin: id.to_string(),
-                    name: row.cell(name).to_string(),
+                    name: share_name(row.cell(name)),
                     quantity,
                     average_price: (!cost.is_zero()).then_some(cost),
                 });
@@ -242,5 +261,24 @@ This is a computer generated statement.,,,,,,,
         let err = read("Name,A PERSON\nSymbol,ISIN,Qty\nX,INE021A01026,5\n").unwrap_err();
         assert!(err.contains("Average buy price"), "{err}");
         assert!(!err.contains("PERSON"), "{err}");
+    }
+
+    #[test]
+    fn a_needed_column_that_is_there_twice_is_refused_and_an_extra_one_is_not() {
+        let twice = "Stock Name,ISIN,Quantity,Average buy price,QUANTITY\nX,INE021A01026,5,10,50\n";
+        let err = read(&format!("A PERSON\n{twice}")).unwrap_err();
+        assert!(err.contains("row 2") && err.contains("Quantity"), "{err}");
+        assert!(!err.contains("PERSON"), "{err}");
+        let extra = "Stock Name,New,ISIN,Quantity,New,Average buy price\nX,1,INE021A01026,5,2,10\n";
+        assert_eq!(read(extra).unwrap().held[0].quantity, dec!(5));
+    }
+
+    #[test]
+    fn control_characters_in_a_share_name_are_dropped() {
+        let name = "\"ASIAN\u{1b}[31m\nPAINTS\t LIMITED\"";
+        let held = read(&FILE.replace("ASIAN PAINTS LIMITED", name))
+            .unwrap()
+            .held;
+        assert_eq!(held[0].name, "ASIAN[31mPAINTS LIMITED");
     }
 }

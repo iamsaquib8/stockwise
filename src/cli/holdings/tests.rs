@@ -38,6 +38,13 @@ impl Drop for Folder {
 
 /// Stands in for Yahoo's search and keeps the first line of each request.
 async fn yahoo() -> (YahooFeed, Arc<Mutex<Vec<String>>>) {
+    yahoo_while(|| {}).await
+}
+
+/// The same, and `meanwhile` happens before each answer.
+async fn yahoo_while(
+    meanwhile: impl Fn() + Send + 'static,
+) -> (YahooFeed, Arc<Mutex<Vec<String>>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -74,6 +81,7 @@ async fn yahoo() -> (YahooFeed, Arc<Mutex<Vec<String>>>) {
                 (200, "")
             };
             log.lock().unwrap().push(line);
+            meanwhile();
             let body = format!(r#"{{"quotes":[{quotes}]}}"#);
             let answer = format!(
                 "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -83,6 +91,10 @@ async fn yahoo() -> (YahooFeed, Arc<Mutex<Vec<String>>>) {
         }
     });
     (YahooFeed::with_base_url(url).unwrap(), asked)
+}
+
+fn add_imported(folder: &Path, cfg: &WorkspaceConfig) -> Result<WorkspaceConfig> {
+    Ok(imported_from(folder, cfg)?.0)
 }
 
 const ROWS: &str = "ASIAN PAINTS LIMITED,INE021A01026,100,2410.04\n\
@@ -220,7 +232,7 @@ async fn imported_shares_join_the_typed_ones_and_each_counts_once() {
     ];
     assert_eq!(held, want.map(|(symbol, qty)| (symbol.to_string(), qty)));
 
-    let notes = notes_in(&folder.saved()).unwrap();
+    let notes = imported_from(&folder.saved(), &cfg).unwrap().1;
     assert_eq!(
         notes,
         ["your Groww holdings are as of 2026-10-20; left out: MADE UP LIMITED"]
@@ -358,4 +370,60 @@ async fn nse_is_taken_also_when_yahoo_names_only_the_bse_listing() {
     let text = file("20-10-2026", "LISTED TWICE LIMITED,INE000A00039,5,10\n");
     let found = import(&feed, &folder, &text).await.unwrap();
     assert_eq!(found.new.holdings[0].symbol, "TWO.NS");
+}
+
+#[tokio::test]
+async fn a_file_without_a_date_never_replaces_dated_holdings() {
+    let (feed, _) = yahoo().await;
+    let folder = Folder::new("undated");
+    let undated = "Stock Name,ISIN,Quantity,Average buy price\n\
+                   ASIAN PAINTS LIMITED,INE021A01026,40,2400\n";
+    let first = import(&feed, &folder, undated).await.unwrap();
+    assert_eq!(first.new.as_of, None);
+    folder.save(&first.new);
+    // Without a date there is nothing to compare with.
+    assert!(!import(&feed, &folder, undated).await.unwrap().changed());
+
+    let dated = import(&feed, &folder, &file("20-10-2026", ROWS))
+        .await
+        .unwrap();
+    folder.save(&dated.new);
+    for text in [undated.to_string(), file("2026-10-01", ROWS)] {
+        let err = import(&feed, &folder, &text).await.unwrap_err().to_string();
+        for part in ["no date", "2026-10-20", "delete", "groww.json"] {
+            assert!(err.contains(part), "{part}: {err}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn holdings_saved_while_an_import_waited_are_not_overwritten() {
+    let (feed, _) = yahoo().await;
+    let folder = Folder::new("meanwhile");
+    let day = |day: &str| file(day, ROWS);
+    let waiting = import(&feed, &folder, &day("21-10-2026")).await.unwrap();
+    let other = import(&feed, &folder, &day("22-10-2026")).await.unwrap();
+    save(&folder.saved(), &other).unwrap();
+    let err = save(&folder.saved(), &waiting).unwrap_err().to_string();
+    assert!(err.contains("nothing was saved"), "{err}");
+    let kept = load(&folder.saved(), Broker::Groww).unwrap();
+    assert_eq!(kept.as_ref(), Some(&other.new));
+}
+
+#[tokio::test]
+async fn a_symbol_another_import_saved_meanwhile_is_kept() {
+    let folder = Folder::new("symbols");
+    let path = folder.saved().join("symbols.json");
+    let theirs = [("INE021A01026", "MINE.BO"), ("INE000A00013", "OTHER.NS")];
+    let theirs = theirs.map(|(isin, symbol)| (isin.to_string(), symbol.to_string()));
+    let theirs = std::collections::BTreeMap::from(theirs);
+    let meanwhile = (path.clone(), theirs.clone());
+    let (feed, _) = yahoo_while(move || write_json(&meanwhile.0, &meanwhile.1).unwrap()).await;
+    import(&feed, &folder, &file("20-10-2026", ROWS))
+        .await
+        .unwrap();
+    let known: std::collections::BTreeMap<String, String> = read_json(&path).unwrap().unwrap();
+    let mut want = theirs;
+    want.insert("INF204KB14I2".into(), "NIFTYBEES.NS".into());
+    assert_eq!(known, want);
 }

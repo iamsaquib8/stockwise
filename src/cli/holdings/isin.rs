@@ -140,16 +140,20 @@ pub(super) async fn resolve(
     shares: &[(&str, &str)],
     chosen: &[(String, String)],
 ) -> Result<Symbols> {
-    let before: BTreeMap<String, String> = read_json(path)?.unwrap_or_default();
-    let mut known = before.clone();
+    let mut known: BTreeMap<String, String> = read_json(path)?.unwrap_or_default();
     known.extend(chosen.iter().cloned());
+    let mut answered = Vec::new();
     let mut symbols = Symbols::new();
     let mut failed = None;
     for &(isin, name) in shares {
         let symbol = match known.get(isin) {
             Some(symbol) => Ok(symbol.clone()),
             None => match ask(feed, isin).await {
-                Ok(listings) => pick(name, &listings),
+                Ok(listings) => {
+                    let symbol = pick(name, &listings);
+                    answered.extend(symbol.clone().ok().map(|symbol| (isin, symbol)));
+                    symbol
+                }
                 Err(err) => {
                     failed = Some(anyhow::Error::from(err).context(format!(
                         "could not ask Yahoo for the symbol of {isin}, so nothing was imported; try again"
@@ -158,16 +162,26 @@ pub(super) async fn resolve(
                 }
             },
         };
-        if let Ok(symbol) = &symbol {
-            known.insert(isin.to_string(), symbol.clone());
-        }
         symbols.insert(isin.to_string(), symbol);
     }
     // Also after a failure, so that the next try asks only for the rest.
+    remember(path, chosen, answered)?;
+    failed.map_or(Ok(symbols), Err)
+}
+
+/// Add to the symbols in `path`, read again because another import may have saved some meanwhile. What
+/// Yahoo `answered` never replaces one of them; what the user `chose` does.
+fn remember(path: &Path, chosen: &[(String, String)], answered: Vec<(&str, String)>) -> Result<()> {
+    let before: BTreeMap<String, String> = read_json(path)?.unwrap_or_default();
+    let mut known = before.clone();
+    for (isin, symbol) in answered {
+        known.entry(isin.to_string()).or_insert(symbol);
+    }
+    known.extend(chosen.iter().cloned());
     if known != before {
         write_json(path, &known).context("cannot remember the symbols")?;
     }
-    failed.map_or(Ok(symbols), Err)
+    Ok(())
 }
 
 #[cfg(test)]

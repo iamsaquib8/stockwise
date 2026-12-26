@@ -252,12 +252,13 @@ The desk, `watch --portfolio`, `statusbar --portfolio` and `dashboard` then show
 - **Where it is saved.** In `stockwise/holdings/` in your OS config directory, readable only by you on
   Linux and macOS, and never in the current folder. Your name and client code are not read or saved.
 - **Importing again.** The same file changes nothing. A newer one replaces the shares of that broker and
-  nothing else. An older one is refused.
+  nothing else. An older one is refused, and so is one without a date if the saved shares have one.
 - **Typed `[[lots]]` stay.** If you typed the same shares before, both are counted. The import tells you
   which ones.
 - **Splits and bonus issues** after the date of the file are not applied. Download a new file.
-- A row that cannot be read is named by its number, and then nothing is imported. So is a file with other
-  columns: Groww does not document its file, so StockWise reads only the layout it knows.
+- A row that cannot be read is named by its number, and then nothing is imported. A file in which a needed
+  column is missing or there twice is refused too: Groww does not document its file, so StockWise reads
+  only the names it knows. Columns it does not need are ignored.
 - Mutual funds are not read.
 
 To forget an import, delete `groww.json` in that folder.
