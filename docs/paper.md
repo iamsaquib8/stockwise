@@ -85,7 +85,10 @@ shares bought at 1,000 are 100 shares at 100. The total cost stays the same. A b
   and new orders for it are refused. This concerns only shares you hold or have ordered.
 - **Before you update StockWise, stop `run` and close the desk.** An older version that is still running goes
   on with the old number of shares and can book wrong orders. Once closed, it cannot open the account again.
-- `order status` lists fills as they were made, in old shares.
+- **An order that finds the split is not sent.** Its quantity may be for old shares: check what you hold now
+  and send it again.
+- `order status` lists fills as they were made, in old shares. The dashboard, `watch --portfolio --paper` and
+  `statusbar --paper` only read the account, so they show old shares until another command has corrected it.
 - **`run`** loads its prices again and starts the strategy anew, because its averages were made of old
   prices. It does so too when a share is split that the rules only look at. Positions and orders carry on.
 

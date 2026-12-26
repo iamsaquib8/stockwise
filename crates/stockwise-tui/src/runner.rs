@@ -287,6 +287,8 @@ impl WaitingOrders {
                     // The most important news of the day.
                     notes.splice(0..0, found);
                     let _ = sync_paper_state(state, paper);
+                    let check = "A split was found: check the quantity";
+                    set_ticket_error(state, check.into());
                 }
                 Err(e) => {
                     // Asked again, before any price of theirs is used.

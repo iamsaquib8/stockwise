@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 use stockwise_engine::{EngineError, NewPrice, OpenOrder, PaperBackplane, QuoteDate, SplitCheck};
 use stockwise_types::{
-    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Position, Price, Tick,
+    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Position, Price, SplitRatio, Tick,
 };
 
 const MINUTE_NS: i64 = 60 * 1_000_000_000;
@@ -374,6 +374,26 @@ pub fn split_unknown(
             id.trim_start_matches("AUTO:")
         )
     }))
+}
+
+/// What a [`catch_up`] has just corrected in `id`, when its last split `before` was another one. An order
+/// that comes with it was meant for the old number of shares.
+pub fn split_just_booked(
+    paper: &PaperBackplane,
+    id: &InstrumentId,
+    before: Option<(i64, SplitRatio)>,
+) -> Result<Option<String>, EngineError> {
+    let last = paper.last_split(id)?;
+    let Some((_, ratio)) = last.filter(|_| last != before) else {
+        return Ok(None);
+    };
+    let held = paper.ledger().position(id).map(Position::net_qty);
+    let id = id.to_string();
+    Ok(Some(format!(
+        "{} was split {ratio} since you traded it. After the correction you hold {}",
+        id.trim_start_matches("AUTO:"),
+        held.unwrap_or_default().normalize()
+    )))
 }
 
 /// Show one price to the waiting orders. Whether one of them may open a short was settled when it

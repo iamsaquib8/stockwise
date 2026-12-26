@@ -293,6 +293,15 @@ impl PaperBackplane {
         Ok(turns.into_iter().map(|(.., check)| check).collect())
     }
 
+    /// The last split booked for `instrument`: when it took effect, and its ratio.
+    pub fn last_split(
+        &self,
+        instrument: &InstrumentId,
+    ) -> Result<Option<(i64, SplitRatio)>, EngineError> {
+        let last = booked(self.connection(), &instrument.canonical().to_string())?.pop();
+        Ok(last.map(|split| (split.ex_ns, split.ratio)))
+    }
+
     /// The check of one share, whenever it was looked up last. `None` when it is not held or ordered.
     pub fn split_check_of(
         &self,
