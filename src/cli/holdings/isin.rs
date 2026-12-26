@@ -1,0 +1,249 @@
+//! From the ISIN in a broker's file to the symbol prices are found under.
+//!
+//! Yahoo's search is asked for each ISIN once; nothing else of the file is sent. A match is
+//! remembered. One that is not certain is left out with the reason, never guessed.
+
+use super::{read_json, write_json};
+use anyhow::{Context, Result};
+use std::collections::BTreeMap;
+use std::path::Path;
+use stockwise_types::InstrumentId;
+use stockwise_venues::{IndianListing, VenueError, YahooFeed};
+
+/// The symbol of each ISIN, or why there is none.
+pub(super) type Symbols = BTreeMap<String, Result<String, String>>;
+
+/// `INE021A01026=ASIANPAINT.NS` as typed by the user.
+pub(in crate::cli) fn parse_match(typed: &str) -> Result<(String, String), String> {
+    let (isin, symbol) = typed
+        .split_once('=')
+        .ok_or("write it as ISIN=SYMBOL, such as INE021A01026=ASIANPAINT.NS")?;
+    let isin = isin.trim().to_ascii_uppercase();
+    if !super::groww::is_isin(&isin) {
+        return Err(format!("`{isin}` is not an ISIN"));
+    }
+    let id: InstrumentId = symbol.parse().map_err(|e| format!("{e}"))?;
+    let symbol = id.canonical().symbol().to_string();
+    if !(symbol.ends_with(".NS") || symbol.ends_with(".BO")) {
+        return Err(format!(
+            "`{symbol}` is no NSE or BSE share; those end in .NS or .BO"
+        ));
+    }
+    Ok((isin, symbol))
+}
+
+/// Words that say little about which company it is.
+const FILLER: [&str; 12] = [
+    "LTD",
+    "LIMITED",
+    "THE",
+    "INDIA",
+    "AND",
+    "OF",
+    "CO",
+    "COMPANY",
+    "CORP",
+    "CORPORATION",
+    "ETF",
+    "FUND",
+];
+
+fn words(name: &str) -> Vec<String> {
+    let all = name.to_uppercase();
+    let all = all
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty());
+    let telling: Vec<String> = all
+        .clone()
+        .filter(|w| !FILLER.contains(w))
+        .map(Into::into)
+        .collect();
+    if telling.is_empty() {
+        all.map(Into::into).collect()
+    } else {
+        telling
+    }
+}
+
+/// Whether more than half of the words of the shorter name are in the other. Yahoo cuts words off
+/// (`SERV` for `SERVICES`).
+fn same_name(one: &str, other: &str) -> bool {
+    let (mut few, mut many) = (words(one), words(other));
+    if few.len() > many.len() {
+        std::mem::swap(&mut few, &mut many);
+    }
+    let alike = |a: &str, b: &str| {
+        a == b || (a.len().min(b.len()) > 1 && (a.starts_with(b) || b.starts_with(a)))
+    };
+    let found = few.iter().filter(|a| many.iter().any(|b| alike(a, b)));
+    2 * found.count() > few.len()
+}
+
+/// The one listing that is certain: on NSE, or else on BSE.
+fn pick(name: &str, listings: &[IndianListing]) -> Result<String, String> {
+    let on = |suffix| -> Vec<(&str, &IndianListing)> {
+        listings
+            .iter()
+            .filter_map(|l| Some((l.ticker.strip_suffix(suffix)?, l)))
+            .collect()
+    };
+    let found = match (on(".NS").as_slice(), on(".BO").as_slice()) {
+        ([], []) => {
+            return Err(
+                "Yahoo gave no Indian listing for this ISIN; it sometimes does on a second try"
+                    .into(),
+            );
+        }
+        ([(stem, nse)], bse) if bse.iter().all(|(other, _)| other == stem) => *nse,
+        ([], [(_, bse)]) => *bse,
+        _ => {
+            let all: Vec<&str> = listings.iter().map(|l| l.ticker.as_str()).collect();
+            return Err(format!("Yahoo has several listings: {}", all.join(", ")));
+        }
+    };
+    if found.names.iter().any(|theirs| same_name(name, theirs)) {
+        return Ok(found.ticker.clone());
+    }
+    let theirs = found.names.first().map_or("nothing", String::as_str);
+    Err(format!(
+        "Yahoo has {} for it and calls that {theirs}",
+        found.ticker
+    ))
+}
+
+/// What Yahoo has for `isin`. For some shares that is the BSE listing alone, although they are on NSE
+/// too, so the same ticker is then looked for there.
+async fn ask(feed: &YahooFeed, isin: &str) -> Result<Vec<IndianListing>, VenueError> {
+    let mut listings = feed.indian_listings(isin).await?;
+    if let [bse] = listings.as_slice()
+        && let Some(stem) = bse.ticker.strip_suffix(".BO")
+    {
+        let nse = format!("{stem}.NS");
+        let same = |l: &IndianListing| {
+            let mut pairs = l
+                .names
+                .iter()
+                .flat_map(|a| bse.names.iter().map(move |b| (a, b)));
+            l.ticker == nse && pairs.any(|(a, b)| same_name(a, b))
+        };
+        let found = feed.indian_listings(&nse).await?.into_iter().find(same);
+        listings.extend(found);
+    }
+    Ok(listings)
+}
+
+/// The symbols of `shares` (ISIN and name). What the user `chose` counts before anything else, then
+/// what is remembered in `path`.
+pub(super) async fn resolve(
+    feed: &YahooFeed,
+    path: &Path,
+    shares: &[(&str, &str)],
+    chosen: &[(String, String)],
+) -> Result<Symbols> {
+    let before: BTreeMap<String, String> = read_json(path)?.unwrap_or_default();
+    let mut known = before.clone();
+    known.extend(chosen.iter().cloned());
+    let mut symbols = Symbols::new();
+    let mut failed = None;
+    for &(isin, name) in shares {
+        let symbol = match known.get(isin) {
+            Some(symbol) => Ok(symbol.clone()),
+            None => match ask(feed, isin).await {
+                Ok(listings) => pick(name, &listings),
+                Err(err) => {
+                    failed = Some(anyhow::Error::from(err).context(format!(
+                        "could not ask Yahoo for the symbol of {isin}, so nothing was imported; try again"
+                    )));
+                    break;
+                }
+            },
+        };
+        if let Ok(symbol) = &symbol {
+            known.insert(isin.to_string(), symbol.clone());
+        }
+        symbols.insert(isin.to_string(), symbol);
+    }
+    // Also after a failure, so that the next try asks only for the rest.
+    if known != before {
+        write_json(path, &known).context("cannot remember the symbols")?;
+    }
+    failed.map_or(Ok(symbols), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listing(ticker: &str, names: &[&str]) -> IndianListing {
+        IndianListing {
+            ticker: ticker.into(),
+            names: names.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    #[test]
+    fn only_a_certain_match_is_taken() {
+        let nse = listing("ABC.NS", &["ABC PAINTS LTD"]);
+        let bse = listing("ABC.BO", &["ABC PAINTS LTD"]);
+        let name = "ABC PAINTS LIMITED";
+        let ok = |found: &[IndianListing]| pick(name, found).unwrap();
+        assert_eq!(ok(std::slice::from_ref(&nse)), "ABC.NS");
+        assert_eq!(ok(&[bse.clone(), nse.clone()]), "ABC.NS");
+        assert_eq!(ok(std::slice::from_ref(&bse)), "ABC.BO");
+        for (found, why) in [
+            (vec![], "no Indian listing"),
+            (
+                vec![nse.clone(), listing("ABD.NS", &["ABC PAINTS LTD"])],
+                "several",
+            ),
+            (vec![nse, listing("XYZ.BO", &["ABC PAINTS LTD"])], "several"),
+            (vec![listing("XYZ.NS", &["XYZ STEEL LTD"])], "XYZ STEEL LTD"),
+            (vec![listing("XYZ.NS", &[])], "XYZ.NS"),
+        ] {
+            let err = pick(name, &found).unwrap_err();
+            assert!(err.contains(why), "{err}");
+        }
+    }
+
+    #[test]
+    fn names_are_compared_the_way_yahoo_shortens_them() {
+        for (ours, theirs) in [
+            ("ASIAN PAINTS LIMITED", "ASIAN PAINTS LIMITED"),
+            (
+                "TATA CONSULTANCY SERVICES LIMITED",
+                "TATA CONSULTANCY SERV LT",
+            ),
+            (
+                "NIPPON INDIA ETF NIFTY BEES",
+                "Nippon India ETF Nifty 50 BeES",
+            ),
+            ("ITC LIMITED", "ITC LTD"),
+            ("MAHINDRA & MAHINDRA LTD", "Mahindra & Mahindra Limited"),
+        ] {
+            assert!(same_name(ours, theirs), "{ours} / {theirs}");
+        }
+        for (ours, theirs) in [
+            ("TATA MOTORS LIMITED", "TATA STEEL LIMITED"),
+            ("OLD NAME LIMITED", "BRAND LIMITED"),
+            ("", "ITC LTD"),
+        ] {
+            assert!(!same_name(ours, theirs), "{ours} / {theirs}");
+        }
+    }
+
+    #[test]
+    fn a_typed_match_must_be_an_isin_and_an_indian_share() {
+        let ok = |typed: &str| parse_match(typed).unwrap().1;
+        assert_eq!(ok("INE021A01026=asianpaint.ns"), "ASIANPAINT.NS");
+        assert_eq!(ok("ine021a01026=NSE:ASIANPAINT"), "ASIANPAINT.NS");
+        assert_eq!(ok("INE021A01026=ASIANPAINT.BO"), "ASIANPAINT.BO");
+        for typed in [
+            "ASIANPAINT.NS",
+            "INE021=ASIANPAINT.NS",
+            "INE021A01026=AAPL",
+            "INE021A01026=",
+        ] {
+            assert!(parse_match(typed).is_err(), "{typed}");
+        }
+    }
+}

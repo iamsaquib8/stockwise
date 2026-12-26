@@ -8,7 +8,7 @@ mod server;
 use super::config::WorkspaceConfig;
 use super::error::bail_invalid;
 use super::statusbar::{self, Row};
-use super::{OutputFormat, last_test, load_config, paper};
+use super::{OutputFormat, holdings, last_test, load_config, paper};
 use anyhow::{Context, Result};
 use facts::{Sources, View, view, wanted};
 use std::path::{Path, PathBuf};
@@ -123,7 +123,7 @@ impl App {
 
     /// Read the settings again. Holdings start from the newest price known for them.
     fn reload(&self, last: &mut Last) {
-        match load_config(self.config.as_deref()) {
+        match load_config(self.config.as_deref()).and_then(|cfg| holdings::with_imported(&cfg)) {
             Ok(cfg) => {
                 last.cfg = cfg;
                 last.config_error = None;

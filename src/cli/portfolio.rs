@@ -50,7 +50,9 @@ pub(super) fn left_out_line(symbol: &str, why: &str) -> String {
     }
 }
 
-const NO_LOTS: &str = "no holdings to add up. Add one to stockwise.toml:
+const NO_LOTS: &str =
+    "no holdings to add up. Import your broker's file with `stockwise holdings import`,
+or add one to stockwise.toml:
 [[lots]]
 symbol = \"AAPL\"
 qty = \"10\"
