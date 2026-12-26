@@ -2,7 +2,7 @@
 
 use crate::catalog::{Catalog, SegmentMeta};
 use crate::segment::{
-    ensure_bar_kind, infer_bars_scales, infer_ticks_scales, read_bars_segment,
+    ensure_bar_kind, fit_bars, fit_ticks, infer_bars_scales, infer_ticks_scales, read_bars_segment,
     read_book_l2_segment, read_ticks_segment, verify_segment_file, write_bars_segment,
     write_ticks_segment,
 };
@@ -268,7 +268,8 @@ impl Vault {
         for bar in incoming {
             merged_map.insert(key(&bar), bar);
         }
-        let merged: Vec<Bar> = merged_map.into_values().collect();
+        let mut merged: Vec<Bar> = merged_map.into_values().collect();
+        fit_bars(&mut merged)?;
         let (price_scale, qty_scale) = infer_bars_scales(&merged)?;
         let (header, byte_len) =
             write_bars_segment(&abs_path, kind, price_scale, qty_scale, &merged)?;
@@ -372,6 +373,7 @@ impl Vault {
                 merged.extend(read_ticks_segment(&abs_path, instrument)?);
             }
             merged.extend(incoming);
+            fit_ticks(&mut merged)?;
             merged.sort_by_key(|t| {
                 (
                     t.ts_ns,

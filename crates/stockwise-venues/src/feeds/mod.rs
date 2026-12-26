@@ -19,6 +19,7 @@ pub use listing::Listing;
 pub use live::{LiveConfig, LiveFeed, MIN_POLL_INTERVAL, Source, SymbolState, SymbolStatus};
 pub use router::{
     KeylessRouter, ensure_bookable, ensure_supported, quote_currency_known, route_venue,
+    venue_label,
 };
 pub use stream::QuoteStream;
 pub use yahoo::YahooFeed;
