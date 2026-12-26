@@ -40,7 +40,7 @@ There are 15 tools, grouped here by what they change.
 |---|---|
 | Only reads | `get_quote`, `get_bars`, `get_orderbook`, `list_venues`, `vault_list`, `vault_verify`, `vault_export`, `list_strategies`, `get_paper_fills`, `preview_order` |
 | Changes saved price history | `vault_pull`, `run_backtest` |
-| Changes the paper account | `get_paper_positions` (fills waiting orders first), `cancel_paper_order` |
+| Changes the paper account | `get_paper_positions` (corrects splits and fills waiting orders first), `cancel_paper_order` |
 | Places a paper order | `place_paper_order` |
 
 There is no live order tool.
