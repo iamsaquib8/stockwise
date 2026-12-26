@@ -9,7 +9,7 @@ use crate::cli::exchange_time::{hours_known, next_local_day, time_zone};
 use crate::cli::runtime::{VenueRouterAdapter, default_backtest_symbols_or_fallback, parse_ids};
 use crate::cli::{OutputFormat, history, orders, paper, references};
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Datelike, Weekday};
+use chrono::{DateTime, Datelike, NaiveDate, Weekday};
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::pin::pin;
@@ -30,8 +30,8 @@ use stockwise_vault::{SegmentKind, Vault, series_key};
 use stockwise_venues::risk::{ForWaiting, LiveRisk};
 use stockwise_venues::{
     History, KeylessRouter, LiveConfig, LiveFeed, MarketFeed, OsKeyring, VenueError,
-    ensure_bookable, ensure_supported, history::days_between, history::odd_texts,
-    history::unofficial_text, open_execution_venue, waiting, with_currency,
+    ensure_bookable, ensure_supported, history::days_between, history::unofficial_text,
+    open_execution_venue, waiting, with_currency,
 };
 use tokio::sync::mpsc::Receiver;
 
@@ -937,6 +937,8 @@ struct Runner<'a> {
     /// Until when some of them wait for the first price of another share.
     together_until_ns: Option<i64>,
     without_quotes: BTreeSet<InstrumentId>,
+    /// Days of an instrument that the user knows were left out.
+    left_out: BTreeSet<(InstrumentId, NaiveDate)>,
     /// Strategy warnings and notes on odd bars already shown.
     warned: BTreeSet<String>,
     report: &'a mut dyn FnMut(Report<'_>),
@@ -991,6 +993,7 @@ async fn run(
         unsaved: BTreeMap::new(),
         together_until_ns: None,
         without_quotes: BTreeSet::new(),
+        left_out: BTreeSet::new(),
         warned: BTreeSet::new(),
         report,
     };
@@ -1116,6 +1119,9 @@ impl Runner<'_> {
     /// Say which days between two daily bars the strategy never sees.
     fn note_missing_days(&mut self, id: &InstrumentId, before_ns: i64, after_ns: i64) {
         for day in days_between(before_ns, after_ns) {
+            if self.left_out.contains(&(id.canonical(), day)) {
+                continue;
+            }
             self.note(format!(
                 "warning: no closing price for {id} on {day}: its market did not open that day, or the venue does \
                  not have the price. The strategy goes on without that day; a later start of `run` asks for it again"
@@ -1445,8 +1451,14 @@ impl Runner<'_> {
                     self.note(format!("note: {}", unofficial_text(&bar)));
                 }
             }
+            for o in odd.iter().filter(|o| o.left_out && !minutes) {
+                let track = &mut self.tracks[i];
+                self.left_out.insert((track.id.canonical(), o.day));
+                // The note below says why the bar that is waited for does not come.
+                track.told_late |= track.wanted_ns - o.close_ts_ns < DAY_NS / 2;
+            }
             // A bar that is left out is asked for, and left out, again and again.
-            for text in odd_texts(&self.tracks[i].id, &odd) {
+            for text in stockwise_venues::history::odd_texts(&self.tracks[i].id, &odd) {
                 if self.warned.insert(text.clone()) {
                     self.note(format!("note: {text}"));
                 }

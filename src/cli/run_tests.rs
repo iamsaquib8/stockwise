@@ -620,6 +620,11 @@ async fn a_day_that_is_left_out_is_named_once_and_not_traded() {
     let told: Vec<_> = said.iter().filter(|s| s.contains("left out")).collect();
     assert_eq!(told.len(), 1, "{said:#?}");
     assert!(told[0].contains(&day), "{told:?}");
+    // It is not also called late, missing or a holiday.
+    assert!(
+        !said.iter().any(|s| s.contains("no closing price")),
+        "{said:#?}"
+    );
     let decided = |s: &&String| s.starts_with(&day);
     assert_eq!(said.iter().filter(decided).count(), 0, "{said:#?}");
 }

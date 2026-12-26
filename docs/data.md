@@ -57,17 +57,17 @@ Yahoo has its close:
 ### Days with impossible prices
 
 On some days Yahoo gives an open or a close that lies outside the day's own high and low. This is common
-for London shares. StockWise never changes such a day silently. `pull`, `backtest`, `run`, the desk's
+for London shares. StockWise never changes such a day silently. `pull`, `backtest`, `run`, alerts, the desk's
 chart and the AI server name the day and what was done with it:
 
 - **Left out**, when nobody can have traded at that price: it is more than 1% outside, it is zero, or it
-  is an open that only repeats the close of the day before. An order that waits for that day fills on the
-  next one.
+  is an open that only repeats the close of the day before. An order in a backtest that waits for that
+  day fills on the next one, and `run` decides nothing on it.
 - **Range widened**, when it is at most 1% outside, as an auction in London can be. The high or low is
   moved to that price. The open and the close stay as Yahoo gave them.
 
-A day is named when it is downloaded. Later commands use the saved prices and do not name it again. A
-share that hardly trades can lose many days: 40% of the days in five years for the worst one tested.
+A day is named when it is downloaded, so a recent one can be named again for about two weeks. After that,
+commands use the saved prices and do not name it. A share that hardly trades can lose many days: 40% of the days in five years for the worst one tested.
 If not one of 20 or more days fits, the whole answer is refused.
 
 On Linux and macOS, new data folders are readable only by you (0700) and files are 0600.

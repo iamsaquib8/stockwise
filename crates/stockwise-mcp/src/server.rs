@@ -958,8 +958,12 @@ async fn tool_get_bars(ctx: &McpContext, args: &Map<String, Value>) -> Result<Va
             .fetch_bars_and_odd(&instrument, resolution, limit)
             .await
         {
-            Ok((bars, _)) if bars.is_empty() && !old.is_empty() => {
-                Err(format!("the venue returned no bars for {instrument}"))
+            Ok((bars, odd)) if bars.is_empty() && !old.is_empty() => {
+                let mut why = vec![format!(
+                    "the venue returned no usable bars for {instrument}"
+                )];
+                why.extend(history::odd_texts(&instrument, &odd));
+                Err(why.join(": "))
             }
             Ok(answer) => Ok(answer),
             Err(e) => Err(format!("failed to fetch bars for {instrument}: {e}")),

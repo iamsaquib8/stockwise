@@ -224,7 +224,8 @@ fn parse_bars_and_odd(
         .pointer("/meta/gmtoffset")
         .and_then(Value::as_i64)
         .unwrap_or(0);
-    let mut before = result
+    let mut before = None;
+    let before_all = result
         .pointer("/meta/chartPreviousClose")
         .and_then(|v| parse_decimal_value(v, "chartPreviousClose").ok());
     for (idx, ts_val) in timestamps.iter().enumerate() {
@@ -260,7 +261,12 @@ fn parse_bars_and_odd(
             parse_decimal_value(low_v, "low")?,
             parse_decimal_value(high_v, "high")?,
         );
-        let range = unit::range_with((open, close), quoted, before.replace(close));
+        let repeats = match before.replace(close) {
+            Some(before) => open == before,
+            // This one comes rounded to a few decimals.
+            None => before_all.is_some_and(|b: Decimal| (open - b).abs() <= b * dec!(0.0001)),
+        };
+        let range = unit::range_with((open, close), quoted, repeats);
         if range != Some(quoted) {
             odd.push(OddBar::new(
                 open_ts_ns,

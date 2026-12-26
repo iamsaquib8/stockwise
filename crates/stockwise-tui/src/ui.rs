@@ -566,7 +566,7 @@ fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     frame.render_widget(info, chunks[0]);
 
     if state.bars.is_empty() {
-        let placeholder = Paragraph::new(format!("\n{}", state.bars_note))
+        let placeholder = Paragraph::new(format!("\n{}\n{}", state.bars_note, state.bars_odd))
             .wrap(Wrap { trim: true })
             .alignment(Alignment::Center)
             .style(Style::default().fg(TEXT_MUTED))

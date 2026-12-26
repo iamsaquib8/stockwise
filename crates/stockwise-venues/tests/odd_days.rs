@@ -16,7 +16,7 @@ use stockwise_types::{
     TimeInForce,
 };
 use stockwise_vault::{SegmentKind, Vault};
-use stockwise_venues::history::{Note, Reporter, day_of, load_bars, odd_texts};
+use stockwise_venues::history::{Note, Reporter, day_of, load_bars, load_with_lead, odd_texts};
 use stockwise_venues::{MarketFeed, OddBar, YahooFeed};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -321,4 +321,82 @@ async fn a_backtest_fills_on_the_next_day_somebody_could_trade() {
             "{symbol}"
         );
     }
+}
+
+#[tokio::test]
+async fn an_open_near_the_close_before_is_a_price_of_its_own() {
+    let mut answer = recorded("VOD.L");
+    let quote = &mut answer["chart"]["result"][0]["indicators"]["quote"][0];
+    // The day before closes at 500, and this one opens a hair above its high.
+    quote["close"][2] = json!(500.0);
+    quote["high"][2] = json!(500.0);
+    for (column, price) in [
+        ("open", 500.02),
+        ("high", 500.01),
+        ("low", 499.8),
+        ("close", 499.9),
+    ] {
+        quote[column][3] = json!(price);
+    }
+    let feed = yahoo(&answer).await;
+    let page = feed
+        .fetch_history(&id("VOD.L"), "1d", ALL.0, ALL.1)
+        .await
+        .unwrap();
+    assert_eq!(page.bars.len(), 7);
+    assert_eq!(page.odd.len(), 1);
+    assert!(!page.odd[0].left_out);
+}
+
+#[tokio::test]
+async fn a_saved_day_that_gets_a_wider_range_later_is_named() {
+    let dir = TempDir::new("corrected");
+    let vault = Vault::open(&dir.0).unwrap();
+    let mut answer = recorded("VOD.L");
+    let quote = "/chart/result/0/indicators/quote/0";
+    // First without 7 May, and with a usual 3 May.
+    let mut first = answer.clone();
+    for column in ["open", "high", "low", "close"] {
+        first.pointer_mut(quote).unwrap()[column][6] = Value::Null;
+    }
+    let notes = Notes::default();
+    let third_of_may = 1_714_780_799 * 1_000_000_000;
+    let symbol = id("VOD.L");
+    load_bars(
+        &yahoo(&first).await,
+        &vault,
+        &symbol,
+        D1,
+        Some(ALL.0),
+        Some(third_of_may),
+        &notes,
+    )
+    .await
+    .unwrap();
+    notes.0.lock().unwrap().clear();
+    // Then Yahoo corrects the close of 3 May to 0.3% above the high of 68.76.
+    answer.pointer_mut(quote).unwrap()["close"][5] = json!(69.0);
+    load(&yahoo(&answer).await, &vault, "VOD.L", &notes).await;
+    let said = notes.0.lock().unwrap().join("\n");
+    assert!(
+        said.contains("widened") && said.ends_with("2024-05-03"),
+        "{said}"
+    );
+}
+
+#[tokio::test]
+async fn a_day_is_named_once_when_earlier_bars_are_loaded_for_a_strategy() {
+    let feed = yahoo(&recorded("VOD.L")).await;
+    let dir = TempDir::new("lead");
+    let vault = Vault::open(&dir.0).unwrap();
+    let notes = Notes::default();
+    // 29 April 2024.
+    let range = (Some(1_714_348_800 * 1_000_000_000), Some(ALL.1));
+    let lead = 10 * 86_400 * 1_000_000_000;
+    let bars = load_with_lead(&feed, &vault, &id("VOD.L"), D1, range, lead, &notes)
+        .await
+        .unwrap();
+    assert_eq!(bars.len(), 6);
+    let said = notes.0.lock().unwrap();
+    assert_eq!(said.len(), 1, "{said:?}");
 }

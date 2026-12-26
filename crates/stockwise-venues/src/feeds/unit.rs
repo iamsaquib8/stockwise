@@ -107,7 +107,7 @@ pub(super) fn with_unit(
 }
 
 /// `low` and `high` of a bar as they can be used, or `None` when the bar has to be left out because
-/// nobody can have traded at its open or close. `before` is the close of the bar before it.
+/// nobody can have traded at its open or close. `repeats` when its open is the close of the bar before.
 ///
 /// Up to 1% outside, the range is widened to hold them: a London auction is a trade that Yahoo's
 /// range leaves out. Further out it is a wrong price. So is an open outside the range that only
@@ -115,19 +115,17 @@ pub(super) fn with_unit(
 pub(super) fn range_with(
     (open, close): (Decimal, Decimal),
     (low, high): (Decimal, Decimal),
-    before: Option<Decimal>,
+    repeats: bool,
 ) -> Option<(Decimal, Decimal)> {
     let (least, most) = (low.min(open).min(close), high.max(open).max(close));
     if least <= Decimal::ZERO || low > high {
         return None;
     }
-    let near = |a: Decimal, b: Decimal, share: Decimal| (a - b).abs() <= b * share;
-    // Yahoo rounds the close before an answer to a few decimals.
-    let repeated = before.is_some_and(|before| near(open, before, dec!(0.0001)));
-    if repeated && !(low..=high).contains(&open) {
+    if repeats && !(low..=high).contains(&open) {
         return None;
     }
-    (near(least, low, dec!(0.01)) && near(most, high, dec!(0.01))).then_some((least, most))
+    let near = |a: Decimal, b: Decimal| (a - b).abs() <= b * dec!(0.01);
+    (near(least, low) && near(most, high)).then_some((least, most))
 }
 
 #[cfg(test)]
@@ -137,42 +135,20 @@ mod tests {
     #[test]
     fn a_range_is_widened_only_for_a_price_somebody_can_have_had() {
         let range =
-            |open, low, high, close, before| range_with((open, close), (low, high), Some(before));
+            |open, low, high, close, repeats| range_with((open, close), (low, high), repeats);
         // CSPX.L in 2026, as recorded.
-        assert_eq!(
-            range(
-                dec!(726.74),
-                dec!(728.07),
-                dec!(739.16),
-                dec!(735.31),
-                dec!(720)
-            ),
-            Some((dec!(726.74), dec!(739.16)))
-        );
+        let (open, low, high, close) = (dec!(726.74), dec!(728.07), dec!(739.16), dec!(735.31));
+        assert_eq!(range(open, low, high, close, false), Some((open, high)));
         // The same gap, but the open is the close of the day before.
-        assert_eq!(
-            range(
-                dec!(726.74),
-                dec!(728.07),
-                dec!(739.16),
-                dec!(735.31),
-                dec!(726.74)
-            ),
-            None
-        );
+        assert_eq!(range(open, low, high, close, true), None);
         // Inside the range such an open is a price like any other.
         let whole = Some((dec!(4), dec!(6)));
-        assert_eq!(range(dec!(5), dec!(4), dec!(6), dec!(5), dec!(5)), whole);
+        assert_eq!(range(dec!(5), dec!(4), dec!(6), dec!(5), true), whole);
         // A price in another unit, or a wrong one.
-        assert_eq!(
-            range(dec!(126), dec!(1.2), dec!(1.3), dec!(1.25), dec!(1.2)),
-            None
-        );
-        assert_eq!(
-            range(dec!(90), dec!(95), dec!(99), dec!(97), dec!(96)),
-            None
-        );
-        assert_eq!(range(dec!(5), dec!(6), dec!(4), dec!(5), dec!(5)), None);
-        assert_eq!(range(dec!(0), dec!(4), dec!(6), dec!(5), dec!(5)), None);
+        let pence = range(dec!(126), dec!(1.2), dec!(1.3), dec!(1.25), false);
+        assert_eq!(pence, None);
+        assert_eq!(range(dec!(90), dec!(95), dec!(99), dec!(97), false), None);
+        assert_eq!(range(dec!(5), dec!(6), dec!(4), dec!(5), false), None);
+        assert_eq!(range(dec!(0), dec!(4), dec!(6), dec!(5), false), None);
     }
 }

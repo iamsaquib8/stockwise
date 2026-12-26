@@ -92,16 +92,33 @@ pub fn odd_texts(id: &InstrumentId, odd: &[OddBar]) -> Vec<String> {
     left_out.into_iter().chain(widened).collect()
 }
 
-/// Tell of the odd bars in an answer, except those that were `known` before it.
+/// Tell of the odd bars in `page`. Of those left out only the ones in `range` that are not among the
+/// `saved`, which stay; of the others only those that change what was saved.
 fn note_odd(
     id: &InstrumentId,
     kind: SegmentKind,
-    odd: &[OddBar],
-    known: &BTreeSet<i64>,
+    page: &History,
+    saved: &[Bar],
+    range: (i64, i64),
     report: &dyn Reporter,
 ) {
-    let new = |o: &&OddBar| !known.contains(&series_key(kind, o.open_ts_ns));
-    let odd: Vec<OddBar> = odd.iter().filter(new).copied().collect();
+    let find = |bars: &[Bar], open_ts_ns: i64| {
+        let day = series_key(kind, open_ts_ns);
+        let at = bars.partition_point(|b| series_key(kind, b.open_ts_ns) < day);
+        let found = bars.get(at);
+        found
+            .filter(|b| series_key(kind, b.open_ts_ns) == day)
+            .map(|b| [b.open, b.high, b.low, b.close])
+    };
+    let new = |o: &&OddBar| {
+        let before = find(saved, o.open_ts_ns);
+        if o.left_out {
+            before.is_none() && (range.0..=range.1).contains(&o.open_ts_ns)
+        } else {
+            before != find(&page.bars, o.open_ts_ns)
+        }
+    };
+    let odd: Vec<OddBar> = page.odd.iter().filter(new).copied().collect();
     if !odd.is_empty() {
         report.note(Note::Odd { id, odd: &odd });
     }
@@ -522,7 +539,7 @@ pub async fn sync(
                 return redownload(feed, vault, id, kind, first.min(from), report).await;
             }
             vault.write_bars(id, kind, bars)?;
-            note_odd(id, kind, &page.odd, &known, report);
+            note_odd(id, kind, &page, &saved_bars, (from, to), report);
             synced.new_bars += bars
                 .iter()
                 .filter(|b| known.insert(series_key(kind, b.open_ts_ns)))
@@ -581,7 +598,7 @@ async fn redownload(
     }
     vault.remove_series(id, kind)?;
     vault.write_bars(id, kind, bars)?;
-    note_odd(id, kind, &all.odd, &BTreeSet::new(), report);
+    note_odd(id, kind, &all, &[], (from, to), report);
     if feed.has_dividends(id) {
         let known = settled_dividends(from, to, &all);
         vault.replace_dividends(id, kind, (from, to), &all.dividends, known)?;
