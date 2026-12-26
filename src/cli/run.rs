@@ -142,7 +142,7 @@ pub(super) async fn paper(
     }
     let clock = WallClock::new();
     let started_ns = clock.now_ns();
-    let vault = Vault::open(&Vault::default_dir())?;
+    let vault = Vault::open(&paper::vault_dir())?;
     let mut history = Vec::new();
     for id in &ids {
         let (mut bars, unofficial) =

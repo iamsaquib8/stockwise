@@ -177,7 +177,7 @@ pub async fn run_watch(
 
 /// Execute `stockwise vault <pull|record|ls|verify|export>`.
 pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()> {
-    let vault_dir = Vault::default_dir();
+    let vault_dir = paper::vault_dir();
     let vault = Vault::open(&vault_dir)
         .with_context(|| format!("failed to open vault at {}", vault_dir.display()))?;
 
@@ -372,7 +372,7 @@ pub async fn run_backtest(
     // What the symbols alone settle is refused before anything is downloaded.
     one_market(&ids, cfg.currency)?;
 
-    let vault = Vault::open(&Vault::default_dir())?;
+    let vault = Vault::open(&paper::vault_dir())?;
     let kind = history::bar_kind(&query.resolution)?;
     let (from_ns, to_ns) = history::date_range(query.from.as_deref(), query.to.as_deref())?;
     if kind != SegmentKind::Bars1d {
@@ -739,7 +739,7 @@ pub async fn run_mcp(
     let risk = super::risk::RiskSource::new(config, None).starting_from(cfg.risk);
     let router = KeylessRouter::new().ok();
     let ctx = stockwise_mcp::McpContext {
-        vault_dir: Vault::default_dir(),
+        vault_dir: paper::vault_dir(),
         paper_db_path: paper::db_path(),
         default_currency: cfg.currency,
         risk_limits: cfg.risk,

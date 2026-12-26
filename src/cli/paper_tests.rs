@@ -757,6 +757,12 @@ async fn a_share_in_another_currency_now_is_closed_only_at_the_users_own_price()
     );
 }
 
+#[test]
+fn no_test_can_open_the_saved_prices_of_the_person_who_runs_it() {
+    assert_ne!(vault_dir(), stockwise_vault::Vault::default_dir());
+    assert_eq!(vault_dir().parent(), db_path().parent());
+}
+
 #[tokio::test]
 async fn the_feed_counts_also_where_the_symbol_names_a_currency() {
     let sap: InstrumentId = "SAP.DE".parse().unwrap();
