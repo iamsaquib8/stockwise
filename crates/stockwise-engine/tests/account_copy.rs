@@ -219,6 +219,8 @@ fn a_program_that_keeps_writing_loses_nothing_between_the_copy_and_the_change() 
         let writer = s.spawn(|| {
             let mut db = account.raw();
             db.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+            // A slow disk must not hold the lock for long.
+            db.execute_batch("PRAGMA synchronous = OFF;").unwrap();
             let mut before = 0_i64;
             for n in 0..200_000_i64 {
                 let tx = db
@@ -240,7 +242,7 @@ fn a_program_that_keeps_writing_loses_nothing_between_the_copy_and_the_change() 
                     break;
                 }
                 // SQLite's lock has no queue: without a pause the other side can wait for ever.
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
             before
         });
@@ -328,6 +330,29 @@ fn a_change_that_fails_leaves_no_copy() {
     let err = error(&account);
     assert!(err.to_string().contains("the same share"), "{err}");
     assert_eq!(content(&account.raw()), before);
+    assert_eq!(account.copies(), [] as [PathBuf; 0]);
+}
+
+/// The change fails at its very end, as on a disk that the copy has filled.
+#[test]
+fn a_change_that_cannot_be_saved_leaves_no_copy() {
+    let account = Account::old("commit", 4);
+    let raw = account.raw();
+    // The change gives this order the newer name of its share. That adds a row whose reference leads
+    // nowhere, which SQLite refuses when the change is saved.
+    raw.execute_batch(
+        "UPDATE orders SET instrument = 'LSE:VOD' WHERE client_order_id = 'cli-3';
+         CREATE TABLE a (id INTEGER PRIMARY KEY);
+         CREATE TABLE b (a INTEGER REFERENCES a(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER t AFTER UPDATE OF instrument ON orders BEGIN INSERT INTO b VALUES (9); END;",
+    )
+    .unwrap();
+    drop(raw);
+    let before = content(&account.raw());
+    let err = error(&account);
+    assert!(err.to_string().contains("FOREIGN KEY"), "{err}");
+    let raw = account.raw();
+    assert_eq!((version(&raw), content(&raw)), (4, before));
     assert_eq!(account.copies(), [] as [PathBuf; 0]);
 }
 

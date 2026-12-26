@@ -284,14 +284,16 @@ fn prepare_schema(
             }
             _ => None,
         };
-        if let Err(err) = migrate(&tx, found) {
-            // The account keeps its format, so each new try would leave one more copy.
-            if let Some(copy) = copy {
+        let changed = migrate(&tx, found).and_then(|()| Ok(tx.commit()?));
+        if let Err(err) = changed {
+            // While the account keeps its format, each new try would leave one more copy.
+            if let Some(copy) = copy
+                && schema_version(conn).is_ok_and(|now| now == found)
+            {
                 let _ = std::fs::remove_file(copy);
             }
             return Err(err);
         }
-        tx.commit()?;
         told = copy.map(|copy| {
             format!(
                 "the paper account changed from format {found} to format {SCHEMA_VERSION}, which \
@@ -299,6 +301,10 @@ fn prepare_schema(
                 copy.display()
             )
         });
+        // At once: what follows can fail, and the next start would not say it again.
+        if let Some(what) = &told {
+            notice::warn(format!("note: {what}"));
+        }
     }
     conn.execute_batch(PRAGMAS_SQL)?;
     if has_old_names(conn)? {
@@ -1140,9 +1146,6 @@ impl PaperBackplane {
             }
             other => other,
         })?;
-        if let Some(what) = &format_change {
-            notice::warn(format!("note: {what}"));
-        }
         let mut backplane = Self {
             conn,
             ledger: PortfolioLedger::new(),

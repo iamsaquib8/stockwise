@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{
-    CostModel, DividendSet, FillModel, FillTiming, PaperBackplane, ReplayConfig, StrategyKind,
+    CostModel, DividendSet, FillModel, FillTiming, ReplayConfig, StrategyKind,
     benchmark::{assess, covers_window, is_crypto, market_index, total_return_index},
     cold_symbols, lead_bars, monte_carlo_bootstrap, period_count, resolve_strategy_spec,
     run_replay_after, run_walk_forward, split_warmup,
@@ -257,6 +257,27 @@ impl StockWiseMcpServer {
         args: &Map<String, Value>,
     ) -> Result<Value, DispatchError> {
         crate::arguments::check(name, args).map_err(DispatchError::Tool)?;
+        let mut answer = self.run_tool(name, args).await;
+        if let Some(what) = orders::take_format_change(&self.ctx) {
+            match &mut answer {
+                Ok(Value::Object(map)) => {
+                    let notes = map.entry("notes").or_insert_with(|| json!([]));
+                    if let Some(notes) = notes.as_array_mut() {
+                        notes.insert(0, what.into());
+                    }
+                }
+                Err(DispatchError::Tool(why)) => why.push_str(&format!("; {what}")),
+                _ => {}
+            }
+        }
+        answer
+    }
+
+    async fn run_tool(
+        &self,
+        name: &str,
+        args: &Map<String, Value>,
+    ) -> Result<Value, DispatchError> {
         match name {
             "get_quote" => tool_get_quote(&self.ctx, args)
                 .await
@@ -1624,8 +1645,7 @@ async fn tool_settled_positions(ctx: &McpContext) -> Result<Value, String> {
 
 /// The ledger as saved, without checking waiting orders.
 pub(crate) fn tool_get_paper_positions(ctx: &McpContext) -> Result<Value, String> {
-    let paper = PaperBackplane::open(&ctx.paper_db_path)
-        .map_err(|e| format!("failed to open paper ledger: {e}"))?;
+    let paper = orders::open(ctx)?;
     let cash_balances = paper
         .cash_balances()
         .map_err(|e| format!("failed to read paper cash balances: {e}"))?;
@@ -1652,9 +1672,8 @@ fn tool_get_paper_fills(ctx: &McpContext, args: &Map<String, Value>) -> Result<V
         .paper_db_path
         .try_exists()
         .map_err(|e| format!("failed to check paper ledger: {e}"))?;
-    let notes = Notes::default();
     let fills = if exists {
-        orders::open(ctx, &notes)?
+        orders::open(ctx)?
             .recent_fills_filtered(order_id, limit)
             .map_err(|e| format!("failed to read paper fills: {e}"))?
     } else {
@@ -1666,7 +1685,7 @@ fn tool_get_paper_fills(ctx: &McpContext, args: &Map<String, Value>) -> Result<V
         "order_id_filter": order_id,
         "count": fills.len(),
         "fills": fills,
-        "notes": notes.take(),
+        "notes": [],
         "disclaimer": DISCLAIMER,
     }))
 }
@@ -1765,8 +1784,7 @@ async fn tool_cancel_paper_order(
     let order_id = required_str(args, "order_id")?;
     let notes = Notes::default();
     let settled = orders::settle_waiting(ctx, &notes).await?;
-    let mut paper = PaperBackplane::open(&ctx.paper_db_path)
-        .map_err(|e| format!("failed to open paper ledger: {e}"))?;
+    let mut paper = orders::open(ctx)?;
     let event = paper.cancel_order(order_id).map_err(|e| {
         format!("failed to cancel paper order `{order_id}`: {e}; just filled or ended: {settled:?}")
     })?;
@@ -1790,6 +1808,7 @@ mod tests {
     use rust_decimal_macros::dec;
     use std::collections::BTreeMap;
     use std::sync::Mutex;
+    use stockwise_engine::PaperBackplane;
     use stockwise_types::{OrderIntent, OrderType, TimeInForce};
     use stockwise_venues::{BinanceFeed, CoinbaseFeed, MemoryKeyring, YahooFeed};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

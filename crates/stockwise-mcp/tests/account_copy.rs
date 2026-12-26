@@ -53,6 +53,22 @@ async fn the_first_answer_names_the_copy_and_the_next_does_not() {
     }
 }
 
+/// The account has changed all the same, and no later answer would say so.
+#[tokio::test]
+async fn an_answer_that_is_an_error_names_the_copy_too() {
+    let dir = TempDir::new();
+    let server = StockWiseMcpServer::new(old_account(&dir));
+    let unknown = json!({"order_id": "nobody"});
+    let err = common::call(&server, "cancel_paper_order", unknown.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(err.matches("paper-format-5-").count(), 1, "{err}");
+    let err = common::call(&server, "cancel_paper_order", unknown)
+        .await
+        .unwrap_err();
+    assert!(!err.contains("paper-format-5-"), "{err}");
+}
+
 #[test]
 fn a_copy_for_a_preview_has_the_new_format_and_the_account_keeps_its_own() {
     let dir = TempDir::new();

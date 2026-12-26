@@ -35,6 +35,7 @@ impl Home {
             .args(["order", "status"])
             .current_dir(&self.0)
             .env("HOME", &self.0)
+            .env_remove("STOCKWISE_DATA_DIR")
             .env_remove("XDG_DATA_HOME")
             .env_remove("XDG_CONFIG_HOME")
             .output()

@@ -4,9 +4,10 @@
 use crate::server::McpContext;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{CostModel, OpenOrder, PaperBackplane};
 use stockwise_types::{
@@ -62,12 +63,26 @@ impl Reporter for Notes {
     }
 }
 
-/// Open the paper account. `notes` hears when that changed its format, and where the copy is.
-pub(crate) fn open(ctx: &McpContext, notes: &Notes) -> Result<PaperBackplane, String> {
+/// By account: that its format changed and where the copy is, until an answer has said so.
+static FORMAT_CHANGES: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
+
+/// What the next answer has to say about the format of the account, whether it is an error or not.
+pub(crate) fn take_format_change(ctx: &McpContext) -> Option<String> {
+    let mut changes = FORMAT_CHANGES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    changes.remove(&ctx.paper_db_path)
+}
+
+/// Open the paper account. See [`take_format_change`].
+pub(crate) fn open(ctx: &McpContext) -> Result<PaperBackplane, String> {
     let paper = PaperBackplane::open(&ctx.paper_db_path)
         .map_err(|e| format!("failed to open paper ledger: {e}"))?;
     if let Some(what) = paper.format_change() {
-        notes.push(what.to_string());
+        let mut changes = FORMAT_CHANGES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        changes.insert(ctx.paper_db_path.clone(), what.to_string());
     }
     Ok(paper)
 }
@@ -141,13 +156,7 @@ pub(crate) async fn settle_waiting(
     if !ctx.paper_db_path.exists() {
         return Ok(Vec::new());
     }
-    settle(
-        ctx,
-        &mut open(ctx, notes)?,
-        WallClock::new().now_ns(),
-        notes,
-    )
-    .await
+    settle(ctx, &mut open(ctx)?, WallClock::new().now_ns(), notes).await
 }
 
 /// A paper order as a tool or a command asks for it.
@@ -222,12 +231,7 @@ async fn send(
     ensure_supported(id).map_err(|e| e.to_string())?;
     // A symbol that can never be booked is refused before any request.
     let saved: Vec<Position> = if ctx.paper_db_path.exists() {
-        open(ctx, notes)?
-            .ledger()
-            .positions
-            .values()
-            .cloned()
-            .collect()
+        open(ctx)?.ledger().positions.values().cloned().collect()
     } else {
         Vec::new()
     };
@@ -254,7 +258,7 @@ async fn send(
     let reference_price = tick.last;
     // What the feed says of the currency counts, also where the symbol names one.
     let id = &tick.instrument;
-    let mut paper = open(ctx, notes)?;
+    let mut paper = open(ctx)?;
     let failed = |e| format!("failed to read the splits looked up: {e}");
     let before = paper.last_split(id).map_err(failed)?;
     let looked_ns = WallClock::new().now_ns();
