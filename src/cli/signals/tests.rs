@@ -18,7 +18,7 @@ use stockwise_types::{
 };
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::Note;
-use stockwise_venues::{History, MarketFeed, VenueError};
+use stockwise_venues::{History, MarketFeed, OddBar, VenueError};
 
 const HOUR_NS: i64 = 3_600 * 1_000_000_000;
 const WARMUP: usize = 10;
@@ -33,6 +33,8 @@ struct Feed {
     /// Yahoo's last price of a session whose official close is late.
     unofficial: Option<Bar>,
     dividends: Vec<Dividend>,
+    /// Days that the feed leaves out, because their prices are impossible.
+    odd: Vec<(InstrumentId, OddBar)>,
     /// Symbols whose requests fail.
     down: Vec<&'static str>,
     /// Symbols that the feed does not have.
@@ -48,6 +50,7 @@ impl Feed {
             bars: bars.concat(),
             unofficial: None,
             dividends: Vec::new(),
+            odd: Vec::new(),
             down: Vec::new(),
             unknown: Vec::new(),
             no_dividends: Vec::new(),
@@ -120,6 +123,12 @@ impl MarketFeed for Feed {
             unofficial: self.unofficial.clone().filter(asked),
             dividends: self.dividends.iter().filter(|d| paid(d)).cloned().collect(),
             splits: Vec::new(),
+            odd: self
+                .odd
+                .iter()
+                .filter(|(of, _)| of == id)
+                .map(|(_, odd)| *odd)
+                .collect(),
             hours: None,
         })
     }
@@ -335,6 +344,26 @@ async fn a_suspended_share_is_named_with_its_missing_day() {
     let prices = check(&feed, &vault, &["INFY.NS", "TCS.NS"]).await;
     assert_eq!(reason(&prices, 0), "no price for 5 Mar 2026");
     loaded(&prices, 1);
+}
+
+#[tokio::test]
+async fn a_last_day_with_impossible_prices_is_no_answer() {
+    let vault = TempVault::new("impossible");
+    let mut infy = days("INFY.NS", "2026-03-05");
+    let last = infy.pop().unwrap();
+    let mut feed = Feed::new("2026-03-05T12:00:00Z", &[infy, days("^NSEI", "2026-03-05")]);
+    feed.odd.push((
+        last.instrument.clone(),
+        OddBar {
+            open_ts_ns: last.open_ts_ns,
+            close_ts_ns: last.close_ts_ns,
+            day: "2026-03-05".parse().unwrap(),
+            left_out: true,
+            close: Some(last.close.as_decimal()),
+        },
+    ));
+    let prices = check(&feed, &vault, &["INFY.NS"]).await;
+    assert_eq!(reason(&prices, 0), "no price for 5 Mar 2026");
 }
 
 #[tokio::test]
@@ -1413,6 +1442,10 @@ async fn a_list_names_the_rule_and_the_days_it_was_tested_on() {
     assert!(text.contains(days), "{text}");
 }
 
+/// What the card says when a waiting order has missed its open.
+const GONE: &str =
+    "\n  Note       : the market has opened since, so the price the rule would get is gone\n";
+
 #[tokio::test]
 async fn a_waiting_order_keeps_the_day_of_its_signal() {
     let vault = TempVault::new("waiting");
@@ -1420,44 +1453,59 @@ async fn a_waiting_order_keeps_the_day_of_its_signal() {
     let bars = [
         // The sale of 831 shares gets 100 a day.
         thin(ending("INFY.NS", "2026-03-05", &falls), &[1000, 1000]),
-        thin(ending("TCS.NS", "2026-03-05", &[110, 110]), &[0]),
         ending("LT.NS", "2026-03-05", &falls[..4]),
         ending("^NSEI", "2026-03-05", &[]),
     ];
     let feed = Feed::new(NOW, &bars);
-    let rows = rows(&feed, &vault, RULE, &["INFY.NS", "TCS.NS", "LT.NS"]).await;
-    assert_eq!(names(&rows), ["TCS.NS", "INFY.NS", "LT.NS"]);
+    let rows = rows(&feed, &vault, RULE, &["INFY.NS", "LT.NS"]).await;
+    assert_eq!(names(&rows), ["INFY.NS", "LT.NS"]);
     let card = |n: usize| output::human(&rows[n..=n], &rule(RULE), midnight(FROM));
-    let gone =
-        "\n  Note       : the market has opened since, so the price the rule would get is gone\n";
     let sale = "INFY.NS   EXIT   your rule gave a sell signal on 3 Mar 2026; the sale is still waiting,\n\
                 \x20                because too little was traded\n";
-    let text = card(1);
-    assert!(text.starts_with(sale) && text.contains(gone), "{text}");
-    let buy = "TCS.NS   ENTER   your rule gave a buy signal on 4 Mar 2026; the buy is still waiting,\n\
-               \x20                because too little was traded\n";
     let text = card(0);
-    assert!(text.starts_with(buy) && text.contains(gone), "{text}");
+    assert!(text.starts_with(sale) && text.contains(GONE), "{text}");
     // Its sale waits for the next open like any other.
-    let text = card(2);
+    let text = card(1);
     let plain = "LT.NS   EXIT   your rule gave a sell signal on 5 Mar 2026\n";
-    assert!(text.starts_with(plain) && !text.contains(gone), "{text}");
+    assert!(text.starts_with(plain) && !text.contains(GONE), "{text}");
 
     let text = output::human(&rows, &rule(RULE), midnight(FROM));
-    for line in [
-        "TCS.NS   ENTER   4 Mar",
-        "INFY.NS  EXIT    3 Mar",
-        "LT.NS    EXIT    5 Mar",
-    ] {
+    for line in ["INFY.NS  EXIT    3 Mar", "LT.NS    EXIT    5 Mar"] {
         assert!(text.contains(line), "{text}");
     }
     assert!(
-        text.contains("\n  TCS.NS, INFY.NS: the market has opened since"),
+        text.contains("\n  INFY.NS: the market has opened since"),
         "{text}"
     );
     let json = output::json(&rows, &rule(RULE), 0);
-    assert_eq!(json["shares"][1]["since"], "2026-03-03");
-    assert_eq!(json["shares"][1]["day"], "2026-03-05");
+    assert_eq!(json["shares"][0]["since"], "2026-03-03");
+    assert_eq!(json["shares"][0]["day"], "2026-03-05");
+}
+
+#[tokio::test]
+async fn a_buy_waits_over_a_day_without_trades() {
+    let vault = TempVault::new("waiting-buy");
+    let bars = [
+        thin(ending("AAPL", "2026-03-05", &[110, 110]), &[0]),
+        ending("^GSPC", "2026-03-05", &[]),
+    ];
+    let feed = Feed::new("2026-03-05T22:00:00Z", &bars);
+    let rows = rows(&feed, &vault, RULE, &["AAPL"]).await;
+    let text = output::human(&rows, &rule(RULE), midnight(FROM));
+    let buy =
+        "AAPL   ENTER   your rule gave a buy signal on 4 Mar 2026; the buy is still waiting,\n";
+    assert!(text.starts_with(buy) && text.contains(GONE), "{text}");
+}
+
+#[tokio::test]
+async fn an_indian_share_that_did_not_trade_on_the_last_day_is_no_answer() {
+    let vault = TempVault::new("idle");
+    let bars = [
+        thin(ending("TCS.NS", "2026-03-05", &[110, 110]), &[0]),
+        ending("^NSEI", "2026-03-05", &[]),
+    ];
+    let prices = check(&Feed::new(NOW, &bars), &vault, &["TCS.NS"]).await;
+    assert_eq!(reason(&prices, 0), "no price for 5 Mar 2026");
 }
 
 #[tokio::test]

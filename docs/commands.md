@@ -300,6 +300,7 @@ Name the shares in one of three ways, at most 100 in one check:
 - **Markets without an index here**, which are all but the US and India, need a price from the last weekday before today,
   because nothing tells a holiday from a missing price. So after a holiday there is no answer until the next session is
   finished. Coins need yesterday's price.
+  An Indian share that did not trade on that day has no price for it, and so no answer.
 - **Futures get NO ANSWER, and so do indices that StockWise does not know**, because their currency is not known.
 - Baskets (`rebalance`) are refused: they compare shares with each other. So are rules that look at
   [another symbol](backtesting.md#rules-that-look-at-another-symbol), for now.

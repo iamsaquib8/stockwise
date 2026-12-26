@@ -161,6 +161,10 @@ impl Reporter for ForSignal {
     fn hint(&self, id: &InstrumentId, error: &VenueError) -> String {
         Terminal.hint(id, error)
     }
+
+    fn warn(&self, text: &str) {
+        Terminal.warn(text);
+    }
 }
 
 /// Load the daily bars of `ids` that are finished at `now_ns`, updated first, for a test from `from_ns`
