@@ -149,9 +149,10 @@ fn a_backtest_reads_the_list_and_every_report_names_it() {
 fn a_mistake_in_the_list_stops_every_command_before_it_starts() {
     let home = Home::new("mistake");
     home.list("AAPL\n\nMSFT\nAAPL\n");
-    let commands: [&[&str]; 4] = [
+    let commands: [&[&str]; 5] = [
         &["backtest", "sma-cross"],
         &["run", "sma-cross"],
+        &["run", "sma-cross", "--once"],
         &["vault", "pull"],
         &["signal", "check", "sma-cross"],
     ];

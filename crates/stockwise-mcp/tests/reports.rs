@@ -30,6 +30,7 @@ fn server(dir: &TempDir) -> StockWiseMcpServer {
         vault_dir: dir.0.join("vault"),
         paper_db_path: dir.0.join("paper.db"),
         default_currency: Currency::USD,
+        charges: stockwise_engine::PriceList::default(),
         risk_limits: RiskLimits {
             max_order_notional: dec!(100000),
             max_position_weight_pct: dec!(25),

@@ -1,7 +1,7 @@
 //! What a rule says about one share today, read from the end of a replay.
 
 use crate::benchmark::{Assessment, assess};
-use crate::costs::CostModel;
+use crate::costs::PriceList;
 use crate::dividends::DividendSet;
 use crate::replay::{ReplayConfig, ReplayResult, run_replay_after};
 use crate::sim::FillTiming;
@@ -258,7 +258,7 @@ fn no_limits() -> RiskLimits {
 
 /// Replay `spec` on the daily `bars` of one share, sorted by time, with the whole account. The test
 /// starts at `from_ns`, and the bars before it only warm the rule up. `index` holds the bars of the
-/// market index, or says why there are none.
+/// market index, or says why there are none. `charges` are those of the user's broker, as in `backtest`.
 ///
 /// `Err` holds the reason for NO ANSWER, such as too little history.
 pub fn test_share(
@@ -268,6 +268,7 @@ pub fn test_share(
     from_ns: i64,
     dividends: DividendSet,
     index: Result<Vec<Bar>, String>,
+    charges: PriceList,
 ) -> Result<ShareSignal, String> {
     // Sized before the warm-up is counted, so that the size in the file changes nothing.
     let spec = spec.clone().with_size("100%").map_err(|e| e.to_string())?;
@@ -313,7 +314,7 @@ pub fn test_share(
 
     let config = ReplayConfig {
         initial_cash: Money::new(account, currency),
-        cost_model: CostModel::for_instrument(&instrument),
+        cost_model: charges.for_instrument(&instrument),
         risk_limits: no_limits(),
         allow_short: false,
         fill_timing: FillTiming::NextOpen,
@@ -359,6 +360,7 @@ pub fn test_share(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::costs::CostModel;
     use crate::exits::TrailingStopStrategy;
     use crate::replay::run_replay;
     use crate::strategies::SmaCrossStrategy;
@@ -620,7 +622,15 @@ mod tests {
     fn share(spec: &TomlStrategySpec, bars: Vec<Bar>, from_ns: i64) -> Result<ShareSignal, String> {
         let id = bars[0].instrument.clone();
         let index = Err("no index".to_string());
-        test_share(spec, &id, bars, from_ns, DividendSet::default(), index)
+        test_share(
+            spec,
+            &id,
+            bars,
+            from_ns,
+            DividendSet::default(),
+            index,
+            PriceList::Usual,
+        )
     }
 
     /// 40 days of waves around 100, which a quick cross trades several times.

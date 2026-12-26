@@ -133,7 +133,7 @@ fn broker(held: i64, risk: RiskLimits, allow_short: bool) -> SimBroker {
     }
     let terms = OrderTerms::Fixed {
         currency: Currency::USD,
-        cost_model: CostModel::none(),
+        cost_model: Box::new(CostModel::none()),
     };
     SimBroker::new(ledger, risk, terms, NextOpen, allow_short).unwrap()
 }
@@ -882,7 +882,7 @@ fn numbers_too_large_for_the_ledger_are_refused_without_a_panic() {
     let mut ledger = broker(10, limits(), false).ledger().clone();
     let terms = OrderTerms::Fixed {
         currency: Currency::USD,
-        cost_model: CostModel::crypto_bps(dec!(4000)),
+        cost_model: Box::new(CostModel::crypto_bps(dec!(4000))),
     };
     let mut b = SimBroker::new(ledger.clone(), limits(), terms, NextOpen, false).unwrap();
     quote(&mut b, 1, 100);
@@ -902,7 +902,7 @@ fn numbers_too_large_for_the_ledger_are_refused_without_a_panic() {
     ledger = broker(0, limits(), false).ledger().clone();
     let terms = OrderTerms::Fixed {
         currency: Currency::USD,
-        cost_model: CostModel::none(),
+        cost_model: Box::new(CostModel::none()),
     };
     let mut b = SimBroker::new(ledger, limits(), terms, NextOpen, false).unwrap();
     let tiny = Decimal::new(1, 26);

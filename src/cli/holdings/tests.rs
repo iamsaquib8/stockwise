@@ -4,10 +4,10 @@ use rust_decimal_macros::dec;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-struct Folder(PathBuf);
+pub(super) struct Folder(pub PathBuf);
 
 impl Folder {
-    fn new(tag: &str) -> Self {
+    pub fn new(tag: &str) -> Self {
         let name = format!("stockwise-holdings-{tag}-{}", std::process::id());
         let folder = std::env::temp_dir().join(name);
         let _ = std::fs::remove_dir_all(&folder);
@@ -15,7 +15,7 @@ impl Folder {
         Self(folder)
     }
 
-    fn file(&self, text: &str) -> PathBuf {
+    pub fn file(&self, text: &str) -> PathBuf {
         let path = self.0.join("made-up.csv");
         std::fs::write(&path, text).unwrap();
         path
@@ -25,7 +25,7 @@ impl Folder {
         write_json(&snapshot_path(&self.saved(), new.broker), new).unwrap();
     }
 
-    fn saved(&self) -> PathBuf {
+    pub fn saved(&self) -> PathBuf {
         self.0.join("holdings")
     }
 }

@@ -12,12 +12,14 @@ pub mod indicators;
 pub mod insights;
 pub mod ledger;
 pub mod live;
+pub mod money_weighted;
 pub mod paper;
 mod paper_copy;
 mod paper_splits;
 mod paper_units;
 pub mod rebalance;
 pub mod replay;
+pub mod returns;
 pub mod risk_gate;
 pub mod rules;
 pub mod session;
@@ -30,9 +32,10 @@ pub mod strategy;
 pub mod today;
 pub mod toml_strategy;
 pub mod validation;
+pub mod verdict;
 pub mod volume;
 
-pub use costs::{Brokerage, Charges, CostEstimate, CostModel};
+pub use costs::{Brokerage, Charges, CostEstimate, CostModel, Least, PriceList, SmallSale};
 pub use dividends::{DividendPayment, DividendSet, DividendSummary, closed_results};
 pub use error::{EngineError, RiskRejectReason};
 pub use exits::TrailingStopStrategy;
@@ -54,7 +57,7 @@ pub use sim::{FillTiming, NewPrice, OpenOrder, OrderTerms, SimBroker};
 pub use sizing::{DEFAULT_ORDER_QTY, SizeRule, SizedStrategy};
 pub use stats::{deflated_sharpe, expected_max_sharpe, norm_cdf, norm_ppf, probabilistic_sharpe};
 pub use strategies::{BreakoutStrategy, RsiReversionStrategy, SmaCrossStrategy, event_price_f64};
-pub use strategy::{Strategy, StrategyContext};
+pub use strategy::{MissedRebalance, Strategy, StrategyContext};
 pub use today::{QuoteDate, StartPrice};
 pub use toml_strategy::{
     StrategyKind, TomlStrategySpec, load_toml_strategy, parse_toml_strategy, resolve_strategy,

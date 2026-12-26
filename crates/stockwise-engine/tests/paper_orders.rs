@@ -6,7 +6,7 @@ use rust_decimal_macros::dec;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use stockwise_bus::{Clock, WallClock};
-use stockwise_engine::{CostModel, EngineError, PaperBackplane};
+use stockwise_engine::{CostModel, EngineError, PaperBackplane, PriceList};
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price,
     Qty, RiskLimits, SessionState, Side, Tick, TimeInForce,
@@ -937,4 +937,154 @@ fn a_day_order_lasts_for_a_session_that_runs_through_midnight_utc() {
             assert_eq!(events.len(), 1);
         }
     }
+}
+
+/// What became of an order while another program watched, told like that program heard it.
+#[test]
+fn the_end_of_an_order_can_be_looked_up_later() {
+    let db = TempDb::new("outcome");
+    let mut paper = db.open();
+    paper
+        .deposit(Money::new(dec!(1000), Currency::USD))
+        .unwrap();
+    let start = soon();
+    let (none, free) = (BTreeMap::new(), CostModel::none());
+    let mut place = |id: &str, symbol: &str, qty: Decimal| {
+        let intent = order(symbol, id, Buy, qty, OrderType::Market, Gtc);
+        let (at, usd) = (px(dec!(10)), Currency::USD);
+        paper
+            .submit_for_next_price(&intent, at, usd, &free, &risk(), &none, start)
+            .unwrap();
+    };
+    place("whole", "AAPL", dec!(10));
+    // Costs 20 at the open, so 900 pay for 45 of 90.
+    place("cut", "MSFT", dec!(90));
+    place("none", "NVDA", dec!(5));
+    place("waits", "TSLA", dec!(5));
+    let marks = BTreeMap::from([(inst("AAPL"), px(dec!(10))), (inst("MSFT"), px(dec!(20)))]);
+    let mut heard = BTreeMap::new();
+    for (symbol, price_then) in [("AAPL", dec!(10)), ("MSFT", dec!(20)), ("NVDA", dec!(10))] {
+        let quote = tick(symbol, start, price_then);
+        for event in paper.on_market(&quote, &risk(), &marks, start).unwrap() {
+            let id = event.client_order_id().to_string();
+            heard.entry(id).or_insert_with(Vec::new).push(event);
+        }
+    }
+    assert_eq!((heard["whole"].len(), heard["cut"].len()), (1, 2));
+
+    let later = db.open();
+    let kinds = |events: &[ExecutionEvent]| -> Vec<_> {
+        let kind = |e: &ExecutionEvent| match e {
+            ExecutionEvent::Filled(fill) => {
+                format!("{} filled {}", fill.client_order_id, fill.fill_qty)
+            }
+            ExecutionEvent::Rejected {
+                client_order_id, ..
+            } => format!("{client_order_id} refused"),
+            other => format!("{other:?}"),
+        };
+        events.iter().map(kind).collect()
+    };
+    for id in ["whole", "cut", "none"] {
+        assert_eq!(
+            kinds(&later.outcome(id).unwrap()),
+            kinds(&heard[id]),
+            "{id}"
+        );
+    }
+    assert!(later.outcome("waits").unwrap().is_empty());
+    paper.cancel_order("waits").unwrap();
+    let cancelled = later.outcome("waits").unwrap();
+    assert!(matches!(cancelled[..], [ExecutionEvent::Cancelled { .. }]));
+    assert!(later.outcome("unknown").unwrap().is_empty());
+    assert!(later.knows_order("waits").unwrap() && !later.knows_order("unknown").unwrap());
+}
+
+/// Another program fills a part of each order and refuses the rest, in one transaction. Whoever asks
+/// meanwhile hears of both or of neither.
+#[test]
+fn the_end_of_an_order_is_read_at_one_moment() {
+    const ORDERS: usize = 400;
+    let db = TempDb::new("one-moment");
+    let mut paper = db.open();
+    let id = |n: usize| format!("o{n}");
+    for n in 0..ORDERS {
+        let intent = order("AAPL", &id(n), Buy, dec!(2), OrderType::Market, Gtc);
+        paper.record_open_order(&intent, 1).unwrap();
+    }
+    let path = db.path();
+    let settled = std::thread::spawn(move || {
+        let mut other = Connection::open(path).unwrap();
+        other
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        for n in 0..ORDERS {
+            let both = other.transaction().unwrap();
+            both.execute(
+                "INSERT INTO fills (client_order_id, venue_order_id, instrument, side, fill_price, fill_qty,
+                                    fee_amount, fee_currency, ts_ns)
+                 VALUES (?1, ?1, 'AUTO:AAPL', 'BUY', '10', '1', '0', 'USD', 2)",
+                [id(n)],
+            )
+            .unwrap();
+            let end = "UPDATE orders SET status = 'cancelled' WHERE client_order_id = ?1";
+            both.execute(end, [id(n)]).unwrap();
+            both.commit().unwrap();
+        }
+    });
+    for n in 0..ORDERS {
+        loop {
+            let heard = paper.outcome(&id(n)).unwrap();
+            match heard[..] {
+                [] => {}
+                [ExecutionEvent::Filled(_), ExecutionEvent::Rejected { .. }] => break,
+                _ => panic!("order {n}: {heard:?}"),
+            }
+        }
+    }
+    settled.join().unwrap();
+}
+
+#[test]
+fn a_changed_order_keeps_the_charges_it_was_placed_with() {
+    let db = TempDb::new("kept_charges");
+    let (infy, inr) = (inst("INFY.NS"), Currency::INR);
+    let mut paper = db.open();
+    paper.deposit(Money::new(dec!(100000), inr)).unwrap();
+    let buy = OrderIntent::Submit {
+        client_order_id: "w".into(),
+        instrument: infy.clone(),
+        side: Buy,
+        qty: Qty::new(dec!(10)),
+        order_type: limit(dec!(900)),
+        tif: Gtc,
+    };
+    let (old, new) = (
+        PriceList::Usual.for_instrument(&infy),
+        PriceList::Zerodha.for_instrument(&infy),
+    );
+    paper
+        .execute_order(&buy, px(dec!(1000)), inr, &old, &risk())
+        .unwrap();
+    // Another program, whose settings name a broker, changes the order.
+    let amend = OrderIntent::Amend {
+        client_order_id: "w".into(),
+        instrument: infy,
+        new_qty: None,
+        new_limit: Some(px(dec!(950))),
+    };
+    let mut paper = db.open();
+    paper
+        .execute_order(&amend, px(dec!(1000)), inr, &new, &risk())
+        .unwrap();
+    let now_ns = WallClock::new().now_ns();
+    let reached = tick("INFY.NS", now_ns, dec!(950));
+    let events = paper
+        .on_market(&reached, &risk(), &BTreeMap::new(), now_ns)
+        .unwrap();
+    let [ExecutionEvent::Filled(fill)] = &events[..] else {
+        panic!("{events:?}");
+    };
+    // 9,500: brokerage and STT 9.50 each, exchange 0.28215, SEBI 0.0095, GST, stamp duty 1.425.
+    assert_eq!(fill.fee, Money::new(dec!(22.48), inr));
 }

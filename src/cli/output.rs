@@ -207,6 +207,7 @@ mod tests {
         ("watch", "json, csv"),
         ("statusbar", "json, csv"),
         ("holdings import", "json, csv"),
+        ("holdings trades", "json, csv"),
         ("vault pull", "json, csv"),
         ("vault record", "json, csv"),
         ("vault import", "json, csv"),
@@ -241,6 +242,7 @@ mod tests {
         ("venue status", "json, csv"),
         ("venue test", "json, csv"),
         ("dashboard", "json (once, then it exits); csv is refused"),
+        ("holdings returns", "json; csv is refused"),
         ("mcp", "none: stdout carries the MCP protocol"),
         ("connect", "json, csv"),
     ];

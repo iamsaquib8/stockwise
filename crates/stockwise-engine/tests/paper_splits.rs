@@ -5,7 +5,9 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use stockwise_engine::{BookedSplit, CostModel, PaperBackplane, QuoteDate, SplitOutcome};
+use stockwise_engine::{
+    BookedSplit, CostModel, PaperBackplane, PriceList, QuoteDate, SplitOutcome,
+};
 use stockwise_types::{
     Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price, Qty,
     RiskLimits, SessionState, Side, Split, SplitRatio, Tick, TimeInForce,
@@ -419,6 +421,37 @@ fn waiting_orders_are_corrected_or_cancelled_and_named() {
     }
 }
 
+#[test]
+fn a_corrected_order_keeps_the_charges_it_was_placed_with() {
+    let account = Account::new("charges");
+    let mut paper = account.open();
+    let (symbol, inr) = ("RELIANCE.NS", Currency::INR);
+    fund(&mut paper, symbol);
+    let order = OrderIntent::Submit {
+        client_order_id: "w".into(),
+        instrument: inst(symbol),
+        side: Side::Buy,
+        qty: Qty::new(dec!(10)),
+        order_type: OrderType::Limit {
+            price: px(dec!(90)),
+        },
+        tif: TimeInForce::Gtc,
+    };
+    let (costs, none) = (
+        PriceList::Zerodha.for_instrument(&inst(symbol)),
+        BTreeMap::new(),
+    );
+    paper
+        .submit_for_next_price(&order, px(dec!(100)), inr, &costs, &risk(), &none, FRIDAY)
+        .unwrap();
+    booked(paper.book_split(&split(symbol, 5, 1), MONDAY + 1).unwrap());
+    assert_eq!(quote(&mut paper, symbol, dec!(18), MONDAY + 2), 1);
+    let fills = paper.recent_fills(9).unwrap();
+    assert_eq!(fills[0].fill_qty.as_decimal(), dec!(50));
+    // Of 900 at Zerodha: no brokerage, STT 0.9, exchange 0.02763, SEBI 0.0009, GST, stamp 0.135.
+    assert_eq!(fills[0].fee, Money::new(dec!(1.07), inr));
+}
+
 /// A price from before the split may be one of an old share.
 #[test]
 fn a_corrected_order_does_not_fill_on_a_price_from_before_the_split() {
@@ -600,6 +633,23 @@ fn a_fill_from_before_the_split_counts_as_such_wherever_it_is_stored() {
     // One stored after the correction is in new shares, whatever its date.
     buy(&mut paper, "AAPL", "later", dec!(1), dec!(50), FRIDAY + 3);
     assert_eq!(holding(&account.open(), "AAPL").0, dec!(30));
+}
+
+/// `run --once` goes by the time at which an order was placed to see which day it belongs to.
+#[test]
+fn hiding_old_prices_does_not_change_when_an_order_was_placed() {
+    let account = Account::new("placed");
+    let mut paper = account.open();
+    fund(&mut paper, "AAPL");
+    let order = ("waits", Side::Buy, dec!(1), None);
+    place(&mut paper, "AAPL", order, dec!(100), FRIDAY);
+    paper.hide_prices_before(&inst("AAPL"), MONDAY).unwrap();
+    // The prices are hidden ...
+    assert_eq!(quote(&mut paper, "AAPL", dec!(100), FRIDAY + 1), 0);
+    // ... and the order is still one of Friday.
+    let placed = paper.orders_after(FRIDAY - 1).unwrap();
+    assert_eq!(placed, [("waits".to_string(), inst("AAPL"), FRIDAY)]);
+    assert_eq!(quote(&mut paper, "AAPL", dec!(100), MONDAY), 1);
 }
 
 /// "Sell 10" was meant for ten old shares. Another program corrects the account to 2 before it is placed.

@@ -12,7 +12,7 @@ use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use stockwise_engine::volume::CutOrder;
-use stockwise_engine::{Answer, TomlStrategySpec, lead_bars};
+use stockwise_engine::{Answer, PriceList, TomlStrategySpec, lead_bars};
 use stockwise_types::{
     Bar, Dividend, InstrumentId, Price, Qty, QuoteUnit, SessionState, Side, Tick, private_fs,
 };
@@ -704,13 +704,23 @@ fn ending(symbol: &str, last: &str, closes: &[i64]) -> Vec<Bar> {
 }
 
 async fn rows(feed: &Feed, vault: &TempVault, rule_text: &str, symbols: &[&str]) -> Vec<Row> {
+    rows_paying(PriceList::Usual, feed, vault, rule_text, symbols).await
+}
+
+async fn rows_paying(
+    charges: PriceList,
+    feed: &Feed,
+    vault: &TempVault,
+    rule_text: &str,
+    symbols: &[&str],
+) -> Vec<Row> {
     let ids: Vec<InstrumentId> = symbols.iter().map(|s| s.parse().unwrap()).collect();
     let spec = rule(rule_text);
     let clock = || feed.now_ns;
     check_rule(
         feed,
         &vault.1,
-        &spec,
+        (&spec, charges),
         &ids,
         midnight(FROM),
         feed.now_ns,
@@ -1138,6 +1148,37 @@ async fn a_never_traded_rule_says_no_trades() {
 }
 
 #[tokio::test]
+async fn a_signal_pays_the_charges_of_the_chosen_broker() {
+    let falls = [110, 120, 120, 90, 90, 90];
+    for (symbol, index, now) in [
+        ("INFY.NS", "^NSEI", NOW),
+        ("AAPL", "^GSPC", "2026-03-05T22:00:00Z"),
+    ] {
+        let vault = TempVault::new(&format!("charges-{symbol}"));
+        let bars = [
+            ending(symbol, "2026-03-05", &falls),
+            ending(index, "2026-03-05", &[]),
+        ];
+        let feed = Feed::new(now, &bars);
+        let mut all = Vec::new();
+        for list in [PriceList::Usual, PriceList::Zerodha] {
+            let rows = rows_paying(list, &feed, &vault, RULE, &[symbol]).await;
+            let signal = rows[0].signal.as_ref().unwrap();
+            assert!(signal.result.trades > 0, "{symbol}");
+            let costs = list.for_instrument(&signal.instrument);
+            for fill in &signal.result.fills {
+                let (price, qty, one) = (fill.fill_price, fill.fill_qty, Decimal::ONE);
+                let fee = costs.compute_fees(fill.side, price, qty, one, fill.fee.currency);
+                assert_eq!(fill.fee, fee, "{symbol}");
+            }
+            all.push(signal.result.total_fees);
+        }
+        // Zerodha's list is for India only.
+        assert_eq!(all[0] == all[1], symbol == "AAPL", "{symbol}: {all:?}");
+    }
+}
+
+#[tokio::test]
 async fn an_armed_kill_switch_changes_nothing() {
     let vault = TempVault::new("switch");
     let bars = [
@@ -1156,10 +1197,10 @@ async fn an_armed_kill_switch_changes_nothing() {
         let cfg = WorkspaceConfig::load_from_str(&format!("{group}{risk}")).unwrap();
         assert_eq!(cfg.risk.kill_switch_armed, !risk.is_empty());
         let asked = asked(&cfg, &["sma-cross", "--group", "india"]).unwrap();
-        let (spec, ids) = (&asked.spec, &asked.ids);
+        let (spec, ids) = ((&asked.spec, cfg.charges), &asked.ids);
         let (from_ns, clock) = (midnight(FROM), || feed.now_ns);
         let rows = check_rule(&feed, &vault.1, spec, ids, from_ns, feed.now_ns, &clock).await;
-        shown.push(output::human(&rows, spec, midnight(FROM)));
+        shown.push(output::human(&rows, spec.0, midnight(FROM)));
     }
     assert!(shown[0].contains("ENTER") && shown[0].contains("HOLD"));
     assert_eq!(shown[0], shown[1]);
@@ -1592,6 +1633,15 @@ async fn the_open_can_go_by_while_the_prices_load() {
     let ids = ["INFY.NS".parse().unwrap()];
     let (spec, from_ns) = (rule(RULE), midnight(FROM));
     let clock = || at("2026-03-06T03:46:00Z");
-    let rows = check_rule(&feed, &vault.1, &spec, &ids, from_ns, feed.now_ns, &clock).await;
+    let rows = check_rule(
+        &feed,
+        &vault.1,
+        (&spec, PriceList::Usual),
+        &ids,
+        from_ns,
+        feed.now_ns,
+        &clock,
+    )
+    .await;
     assert_eq!(rows[0].opened_since, Some(true));
 }

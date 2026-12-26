@@ -3,7 +3,7 @@
 //! Backtests own one. Paper trading loads one from its database for each operation, so both
 //! accept, refuse, fill and expire orders by the same rules.
 
-use crate::costs::CostModel;
+use crate::costs::{CostModel, PriceList};
 use crate::dividends::{DividendBook, DividendPayment, pay};
 use crate::error::{EngineError, RiskRejectReason};
 use crate::fill::{Match, first_price_ts_ns, is_one_shot, match_now, match_waiting, price_quote};
@@ -23,7 +23,7 @@ use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use stockwise_types::{
-    Bar, Currency, Dividend, ExecutionEvent, Fill, InstrumentId, MarketEvent, OrderIntent,
+    Bar, Currency, Dividend, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent,
     OrderType, Price, Qty, RiskLimits, SessionState, Side, TimeInForce,
 };
 
@@ -80,11 +80,48 @@ pub(crate) struct WaitingOrder {
     /// It was no larger than the holding when it was accepted, or was sent where short selling is
     /// off. If the holding has shrunk by the time it fills, it closes what is left and no more.
     pub(crate) closes_only: bool,
+    /// What it traded and paid on the day of its last fill. Not saved with a paper order: only the
+    /// volume of bars in a backtest and the books of coins, which have no flat charges, split a fill.
+    pub(crate) charged: Option<Charged>,
+}
+
+/// What an order traded and paid on one day. A broker charges an order once a day, however many trades
+/// it takes, so the smallest and largest brokerage and the charge for a sale count for all of them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Charged {
+    /// [`session_day`] of the fills.
+    day: i64,
+    turnover: Decimal,
+    fees: Decimal,
 }
 
 impl WaitingOrder {
     fn is_one_shot(&self) -> bool {
         is_one_shot(self.order.order_type, self.order.tif)
+    }
+
+    /// What a fill now adds to the charges of the day, and what they are with it.
+    fn fee(&self, price: Price, qty: Qty, at_ns: i64) -> Option<(Money, Charged)> {
+        let day = session_day(&self.order.instrument, at_ns);
+        let before = self.charged.filter(|charged| charged.day == day);
+        let (turnover, paid) = before.map_or_else(Default::default, |c| (c.turnover, c.fees));
+        let turnover = price
+            .as_decimal()
+            .checked_mul(qty.as_decimal().abs())?
+            .checked_add(turnover)?;
+        let all = self
+            .cost_model
+            .fees_on(self.order.side, turnover, self.currency)?;
+        let fee = Money::new(all.amount.checked_sub(paid)?, self.currency);
+        let fees = all.amount;
+        Some((
+            fee,
+            Charged {
+                day,
+                turnover,
+                fees,
+            },
+        ))
     }
 }
 
@@ -160,26 +197,42 @@ pub enum OrderTerms {
         /// Settlement currency.
         currency: Currency,
         /// Fees and slippage.
-        cost_model: CostModel,
+        cost_model: Box<CostModel>,
     },
     /// The instrument's own currency and default cost model.
     PerInstrument {
         /// Currency of instruments whose own currency is not known.
         fallback: Currency,
     },
+    /// The instrument's own currency, and the price list that counted when the order was placed.
+    Dated {
+        /// Currency of instruments whose own currency is not known.
+        fallback: Currency,
+        /// Each price list with the time it counts from, the oldest first. The first one also counts
+        /// before its time.
+        charges: Vec<(i64, PriceList)>,
+    },
 }
 
 impl OrderTerms {
-    fn of(&self, instrument: &InstrumentId) -> (Currency, CostModel) {
+    fn of(&self, instrument: &InstrumentId, now_ns: i64) -> (Currency, CostModel) {
         match self {
             Self::Fixed {
                 currency,
                 cost_model,
-            } => (*currency, cost_model.clone()),
+            } => (*currency, CostModel::clone(cost_model)),
             Self::PerInstrument { fallback } => (
                 instrument.infer_currency(*fallback),
                 CostModel::for_instrument(instrument),
             ),
+            Self::Dated { fallback, charges } => {
+                let begun = charges.iter().rfind(|(from_ns, _)| *from_ns <= now_ns);
+                let list = begun.or(charges.first()).map(|(_, list)| *list);
+                (
+                    instrument.infer_currency(*fallback),
+                    list.unwrap_or_default().for_instrument(instrument),
+                )
+            }
         }
     }
 }
@@ -808,9 +861,7 @@ impl SimBroker {
         }
         let (model, currency) = (&waiting.cost_model, waiting.currency);
         let free = self.free_cash(currency, at_ns).ok_or_else(overflow)?;
-        let fee = model
-            .checked_fees(Side::Buy, price, qty, Decimal::ONE, currency)
-            .ok_or_else(overflow)?;
+        let (fee, _) = waiting.fee(price, qty, at_ns).ok_or_else(overflow)?;
         let cost = price
             .as_decimal()
             .checked_mul(qty.as_decimal())
@@ -911,11 +962,11 @@ impl SimBroker {
         out: &mut Vec<ExecutionEvent>,
     ) -> Result<bool, EngineError> {
         let ends = order.is_one_shot() && !self.rest_waits(order);
-        let o = &mut order.order;
-        let fee = order
-            .cost_model
-            .checked_fees(o.side, price, qty, Decimal::ONE, order.currency)
+        let (fee, charged) = order
+            .fee(price, qty, filled_ns)
             .ok_or(EngineError::Overflow("order fee"))?;
+        order.charged = Some(charged);
+        let o = &mut order.order;
         let fill = Fill {
             client_order_id: o.client_order_id.clone(),
             venue_order_id: order.venue_order_id.clone(),
@@ -958,7 +1009,7 @@ impl SimBroker {
             });
             return Ok(());
         }
-        let (currency, cost_model) = self.terms.of(&order.instrument);
+        let (currency, cost_model) = self.terms.of(&order.instrument, now_ns);
         let reference = self.last_prices.get(&order.instrument).copied();
         let working = self.working_qty(&order.instrument, order.side, None)?;
         // An exit is not measured against the account's value, so no other holding holds it back.
@@ -1020,6 +1071,7 @@ impl SimBroker {
                     order.side.sign() * working,
                 ),
             closes_only: self.closes_only(&order),
+            charged: None,
             order,
         };
         let WaitingOrder { order, .. } = &waiting;

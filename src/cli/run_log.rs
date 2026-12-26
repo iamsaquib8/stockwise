@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use stockwise_engine::{
-    DEFAULT_ORDER_QTY, PortfolioLedger, TomlStrategySpec, resolve_strategy_spec,
+    DEFAULT_ORDER_QTY, PortfolioLedger, PriceList, TomlStrategySpec, resolve_strategy_spec,
 };
 use stockwise_types::{InstrumentId, Qty, RiskLimits, Side, private_fs};
 use stockwise_venues::history::now_ns;
@@ -37,9 +37,15 @@ pub(super) struct Settings {
     pub(super) symbols: Vec<String>,
     pub(super) resolution: String,
     pub(super) risk: RiskLimits,
+    /// It was a start of `run --once`, which decides on the day that ended before it.
+    #[serde(default)]
+    pub(super) once: bool,
     /// The order of the last fill in the paper account then. Another account does not have it.
     #[serde(default)]
     pub(super) last_fill: Option<String>,
+    /// Whose charges its orders paid. A file without it is from before there was a choice.
+    #[serde(default)]
+    pub(super) charges: PriceList,
 }
 
 fn read_spec(strategy: &str, file: Option<&str>) -> Result<TomlStrategySpec> {
@@ -70,8 +76,16 @@ impl Settings {
             symbols: spec.symbols.iter().map(ToString::to_string).collect(),
             resolution: resolution.trim().to_ascii_lowercase(),
             risk,
+            once: false,
             last_fill: None,
+            charges: PriceList::default(),
         }
+    }
+
+    /// Note whose charges its orders pay.
+    pub(super) fn paying(mut self, charges: PriceList) -> Self {
+        self.charges = charges;
+        self
     }
 
     /// Note which account it trades in.
@@ -103,7 +117,7 @@ impl Settings {
         Ok(spec.with_symbols(&self.ids()?))
     }
 
-    /// Whether `other` is the same strategy with the same settings. The risk limits can differ.
+    /// Whether `other` is the same strategy with the same settings. The risk limits and the charges can differ.
     pub(super) fn same(&self, other: &Self) -> bool {
         let key = |s: &Self| {
             let source = s.file.clone().unwrap_or_else(|| s.name.clone());
@@ -158,7 +172,8 @@ pub(super) enum Line {
     On {
         at_ns: i64,
     },
-    /// The strategy was started anew, on the prices after a split.
+    /// The strategy was started anew, on the prices after a split or because `run --once` could not go on.
+    /// The bars of this file that ended later are its first ones.
     Anew {
         at_ns: i64,
     },
@@ -289,6 +304,16 @@ impl Past {
         Some(past)
     }
 
+    /// Bars that ended from then on are those it decided on. `run --once` decides on a day that ended before
+    /// it was started.
+    pub(super) fn decides_since_ns(&self) -> i64 {
+        let traded = self.bars.iter().filter(|b| b.traded);
+        let before = traded.map(|b| b.close_ns - 1).min();
+        before.map_or(self.settings.started_ns, |ns| {
+            ns.min(self.settings.started_ns)
+        })
+    }
+
     /// Ids of the orders it asked for.
     pub(super) fn order_ids(&self) -> impl Iterator<Item = &str> {
         let orders = self.bars.iter().flat_map(|b| &b.orders);
@@ -402,6 +427,23 @@ mod tests {
         assert_eq!(past.ended["run-5-sma-cross-1"], reason);
         assert!(past.stopped_ns.is_some());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_from_before_the_choice_of_charges_is_read_as_the_usual_ones() {
+        let spec = resolve_strategy_spec("sma-cross", Qty::new(DEFAULT_ORDER_QTY)).unwrap();
+        let risk = WorkspaceConfig::default().risk;
+        let new = Settings::of(5, "sma-cross", None, None, &spec, "1d", risk);
+        let new = new.paying(PriceList::Zerodha);
+        let mut line = serde_json::to_value(Line::Start(new.clone())).unwrap();
+        assert_eq!(line["start"]["charges"], "zerodha");
+        assert_eq!(
+            serde_json::from_value::<Line>(line.clone()).unwrap(),
+            Line::Start(new.clone())
+        );
+        line["start"].as_object_mut().unwrap().remove("charges");
+        let old = Line::Start(new.paying(PriceList::Usual));
+        assert_eq!(serde_json::from_value::<Line>(line).unwrap(), old);
     }
 
     #[test]

@@ -140,6 +140,8 @@ notify = ["desktop", "slack"]
 - a paper order filled, partly filled, refused or cancelled
 - an order blocked by a risk limit, and the daily loss limit reached
 - the kill switch turned on, while `run` or the desk is open
+- a start of `run --once` that failed, or that came too late for a day (a missed day is not told to
+  PagerDuty)
 - a price feed lost, and back, while prices stream (`watch --stream`, `vault record`, `run`, the
   desk). A feed is lost when it answers for none of the symbols you follow. One symbol that keeps
   failing while others have prices is told by its name, and not to PagerDuty
@@ -243,9 +245,11 @@ When a source does not answer, the last good price stays, marked with its age: `
 
 ```bash
 stockwise holdings import holdings.xlsx --broker groww
+stockwise holdings trades orders.xlsx --broker groww
+stockwise holdings returns
 ```
 
-Reads your real shares from the file your broker lets you download, so that you do not have to type
+`import` reads your real shares from the file your broker lets you download, so that you do not have to type
 them. Groww is the first broker. There is no login, no key and no order.
 
 1. In Groww, open Profile, Reports, Holdings, and download the statement for stocks.
@@ -284,6 +288,39 @@ The desk, `watch --portfolio`, `statusbar --portfolio` and `dashboard` then show
 - Mutual funds are not read.
 
 To forget an import, delete `groww.json` in that folder.
+
+### Dated trades
+
+A holdings file does not say when you bought. `holdings trades` reads your buys and sells with their dates
+from Groww's "Stocks Order History":
+[Profile, Reports, Transactions](https://groww.in/help/my-account/ma-others/where-can-i-get-the-transaction-history).
+It shows a summary and asks before it saves. `--broker` and `--yes` work as for `import`.
+
+- **No charges.** Groww's file has none, so StockWise says that they are not known. It does not count them
+  as zero and does not estimate them here. The price is the order's value divided by its quantity.
+- **Several files.** Import one for each period, also overlapping ones. An order that is saved already is
+  not added again. If a file was made while an order was still being filled, the larger quantity counts,
+  whichever file you import first, and the summary says so. A file that has a saved order as another share
+  or with the other side is refused.
+- **Compared with your holdings.** After `holdings import`, the summary names every share whose number does
+  not follow from the trades. Splits and bonus issues after a trade are counted, with the ratios Yahoo
+  names; for that, the symbols of your trades are asked for. Shares from an IPO, a gift, a demerger or
+  another broker are in no order history, so they show up as a difference. Run the command with the same
+  file again to compare again.
+- **Refused** are files without the columns it needs, or with one of them twice, and rows that are not certain, such as an unknown order status,
+  a date a spreadsheet has rewritten, or an order that is there twice. Use the file as downloaded.
+- Cancelled, rejected and failed orders are left out and counted. Futures and options are not read.
+- Saved as traded, not adjusted for splits, in `groww-trades.json` in the same folder.
+
+### What your shares earned
+
+`holdings returns` shows what your imported trades earned after charges, next to the same money in a Nifty 50
+index fund on the same days, and the dividends you received. It says when it is too early to tell. How it
+counts is in [What your shares earned](returns.md).
+
+| Option | Meaning |
+|---|---|
+| `--to <DATE>` | Last day to count. Default: the last day with a closing price |
 
 ## vault
 
@@ -397,8 +434,9 @@ stockwise run sma-cross --symbols AAPL --resolution 1d
 ```
 
 Runs a strategy on finished bars against the paper account until `Ctrl+C`. See
-[Paper trading](paper.md#run). `--file <LIST>` takes the [symbols in a file](#symbols-from-a-file) instead of `--symbols`.
-`--paper` is the default. `--live` needs `--yes-live` and does not
+[Paper trading](paper.md#run). `--file <LIST>` takes the [symbols in a file](#symbols-from-a-file) instead of
+`--symbols`. `--once` decides on the finished day and ends, so that the computer can start
+it [once a day](paper.md#once-a-day). `--paper` is the default. `--live` needs `--yes-live` and does not
 trade yet. `--headless` is accepted and has no effect.
 
 ## compare
@@ -535,8 +573,9 @@ error, so a 0.8.2 config file is refused.
 refresh_ms = 1000
 currency = "USD"
 default_mode = "paper"        # "live" is refused
+# charges = "zerodha"         # or "groww": your broker's price list for NSE and BSE
 # alert_webhook = "https://..."
-# notify = ["desktop"]        # paper orders, risk limits and price feeds
+# notify = ["desktop"]        # paper orders, risk limits, price feeds and `run --once`
 sort = "change_pct"           # change_pct, alpha, value, custom
 
 [display]
