@@ -450,6 +450,11 @@ fn several_strategies_and_a_size_give_the_numbers_of_the_command() {
         assert!(tool["disclaimer"].is_string() && tool["note"].is_string());
     }
 
+    // Fewer than five days, as the command refuses.
+    let short = json!({ "symbol": "AAPL", "size": "15%", "from": "2025-05-30" });
+    let why = server.backtest(&dip, short).unwrap_err();
+    assert!(why.contains("insufficient bars"), "{why}");
+
     // A size alone, which also replaces the one in a file.
     let cli = home.cli(&dip, "AAPL", &["--size", "15%"]).unwrap();
     let tool = server
@@ -501,5 +506,46 @@ fn several_strategies_and_a_size_give_the_numbers_of_the_command() {
         options["symbol"] = "AAPL".into();
         let tool = server.backtest("sma-cross", options).unwrap_err();
         assert!(tool.contains(why), "{tool}");
+    }
+}
+
+/// The first bars of a month are gone: what follows goes on across a gap.
+#[test]
+fn a_gap_in_the_saved_prices_is_named_as_by_the_command() {
+    let home = Home::new("gap");
+    let data = if cfg!(target_os = "macos") {
+        "Library/Application Support"
+    } else {
+        ".local/share"
+    };
+    let vault = Vault::open(&home.0.join(data).join("stockwise/vault")).unwrap();
+    let id: InstrumentId = "GAPS".parse().unwrap();
+    let mut bars = vault
+        .read_bars(&"AAPL".parse().unwrap(), SegmentKind::Bars1d, 0, i64::MAX)
+        .unwrap();
+    let gap = (FIRST_DAY + 500) * DAY_NS..(FIRST_DAY + 540) * DAY_NS;
+    bars.retain(|b| !gap.contains(&b.open_ts_ns));
+    for bar in &mut bars {
+        bar.instrument = id.clone();
+    }
+    vault.write_bars(&id, SegmentKind::Bars1d, &bars).unwrap();
+    drop(vault);
+
+    let args = ["--json", "backtest", "breakout", "--symbols", "GAPS"];
+    let out = home
+        .command()
+        .args(args)
+        .args(["--from", FROM, "--to", TO])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    let mut server = Server::start(&home);
+    let tool = server
+        .backtest("breakout", json!({ "symbol": "GAPS" }))
+        .unwrap();
+    let notes = tool["data_notes"].to_string();
+    for words in ["there are no bars of", "across that gap"] {
+        assert!(said.contains(words), "{said}");
+        assert!(notes.contains(words), "{notes}");
     }
 }

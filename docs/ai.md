@@ -54,9 +54,13 @@ to test a `rebalance` file ([baskets](backtesting.md#baskets)). `size` sets the 
 report for each, without its fills, and says how far luck explains the best one. The checks for luck count
 all strategies together.
 
-The numbers are those of `stockwise backtest` for the same strategies, symbols, dates and settings. Two
-differences are left with a single `strategy` on a single `symbol`: `walkforward` uses other windows than
-`--walkforward`, and without `size`, orders above your risk limits are refused instead of the whole test.
+The numbers are those of `stockwise backtest` for the same strategies, symbols, dates and settings. These
+differences are left:
+
+- With too few days for `walkforward`, the answer says so and has the rest of the test.
+- One `strategy` on one `symbol` uses other `walkforward` windows than `--walkforward`.
+- One `strategy` on one `symbol` without `size`: orders above your risk limits are refused instead of the
+  whole test, and a test of fewer than 5 days is not refused.
 
 ## Resources
 

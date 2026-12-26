@@ -1560,7 +1560,7 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
         }
         let from = range.0.unwrap_or(i64::MIN);
         let asked = bars.iter().filter(|b| b.open_ts_ns >= from).count();
-        if several && asked < 5 {
+        if (several || args.contains_key("size")) && asked < 5 {
             return Err(format!(
                 "insufficient bars for backtest on {id}: got {asked}"
             ));
@@ -1602,6 +1602,23 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
                 .map_err(|e| format!("failed to read the dividends of {id}: {e:#}"))?;
             dividends.add(id, known, complete);
         }
+    }
+    let late_signals = |spec: &TomlStrategySpec| -> Vec<String> {
+        let warmup = spec.warmup_bars();
+        let cold = cold_symbols(&earlier, &events, warmup);
+        cold.iter()
+            .map(|(id, bars)| {
+                format!(
+                    "the strategy needs {warmup} bars before its first signal and {id} has {bars} from \
+                     before the test, so its signals can start late"
+                )
+            })
+            .collect()
+    };
+    if !compared {
+        late_signals(&specs[0])
+            .into_iter()
+            .for_each(|late| notes.push(late));
     }
     let mut about_references = Vec::new();
     for (spec, symbols) in specs.iter_mut().zip(&looked_at) {
@@ -1669,18 +1686,13 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
     for ((spec, strategy), about) in specs.iter().zip(&names).zip(about_references) {
         let mut one = test_strategy(spec, strategy, &ground, &checks, index.clone())?;
         one.assessment.warnings.extend(about);
-        let warmup = spec.warmup_bars();
-        for (id, bars) in cold_symbols(&earlier, &events, warmup) {
-            let late = format!(
-                "the strategy needs {warmup} bars before its first signal and {id} has {bars} from \
-                 before the test, so its signals can start late"
-            );
-            if compared {
-                one.assessment.warnings.push(late);
-            } else {
-                notes.push(late);
-            }
-        }
+        // With one strategy they are in the notes already.
+        let late = if compared {
+            late_signals(spec)
+        } else {
+            Vec::new()
+        };
+        one.assessment.warnings.extend(late);
         tested.push(one);
     }
 
