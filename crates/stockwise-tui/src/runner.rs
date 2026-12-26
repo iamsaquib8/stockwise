@@ -545,17 +545,20 @@ fn handle_submit_order(
 
     paper.set_not_current(state.stale_marks());
     paper.set_quote_dates(&state.quote_dates());
+    let costs = CostModel::for_instrument(&inst);
+    let assumed = costs.assumption().filter(|_| side == Side::Buy);
+    let assumed = assumed.map_or(String::new(), |note| format!(" · {note}"));
     match paper.execute_order_with_marks(
         &intent,
         reference_price,
         currency,
-        &CostModel::for_instrument(&inst),
+        &costs,
         risk_limits,
         &marks,
     ) {
         Ok(ExecutionEvent::Filled(fill)) => {
             state.status_line = format!(
-                "PAPER FILLED: {} {} {} @ {}",
+                "PAPER FILLED: {} {} {} @ {}{assumed}",
                 fill.side, fill.fill_qty, fill.instrument, fill.fill_price
             );
             state.order_ticket = None;
@@ -563,7 +566,7 @@ fn handle_submit_order(
         }
         Ok(ExecutionEvent::Accepted { venue_order_id, .. }) => {
             state.status_line = format!(
-                "WAITING: {venue_order_id} is off the price of {reference_price}; it fills once the price reaches it"
+                "WAITING: {venue_order_id} is off the price of {reference_price}; it fills once the price reaches it{assumed}"
             );
             state.order_ticket = None;
             let _ = sync_paper_state(state, paper);
@@ -739,6 +742,24 @@ mod tests {
         assert_eq!(fee.currency.code(), "EUR");
         assert!(fee.amount > dec!(0), "not a free US trade");
         assert_eq!(state.paper_positions[0].currency.code(), "EUR");
+    }
+
+    #[test]
+    fn the_desk_says_what_it_assumes_about_a_london_share() {
+        for (symbol, told) in [("BARC.L", true), ("SAP.DE", false)] {
+            let (mut state, mut paper) = quoted(symbol, &["USD", "EUR", "GBP"]);
+            let id: InstrumentId = symbol.parse().unwrap();
+            let unit = if told { "GBp" } else { "EUR" };
+            let unit = stockwise_types::QuoteUnit::from_feed(unit).unwrap();
+            state.groups[0].rows[0].instrument = id.with_unit(unit);
+            for side in [Side::Buy, Side::Sell] {
+                market(&mut state, &mut paper, symbol, side);
+                let line = &state.status_line;
+                assert!(line.starts_with("PAPER FILLED"), "{line}");
+                let noted = line.contains("stamp duty");
+                assert_eq!(noted, told && side == Side::Buy, "{line}");
+            }
+        }
     }
 
     #[test]

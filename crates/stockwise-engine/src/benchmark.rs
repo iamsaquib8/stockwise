@@ -87,7 +87,8 @@ pub struct Assessment {
     pub refused: Vec<RefusedOrders>,
     /// Why nothing was bought, when nothing was.
     pub no_trades_reason: Option<String>,
-    /// What the strategy says it could not do, such as a signal too small for one share.
+    /// What the strategy says it could not do, such as a signal too small for one share, and what the
+    /// costs take for granted.
     pub warnings: Vec<String>,
 }
 
@@ -536,7 +537,7 @@ pub fn assess(
     index: Result<Vec<Bar>, String>,
     warmup: usize,
     ready: usize,
-    warnings: Vec<String>,
+    mut warnings: Vec<String>,
 ) -> Result<Assessment, EngineError> {
     let cost_model = &cfg.cost_model;
     let cash = result.initial_cash.amount;
@@ -590,6 +591,9 @@ pub fn assess(
         })
         .flatten();
     let refused = refused(result);
+    let no_trades_reason = no_trades_reason(result, &refused, events, warmup, ready, &warnings);
+    // After the reason, which can be the first warning of the strategy.
+    warnings.extend(cost_model.assumption().map(String::from));
     let dividends = (!is_crypto(cost_model)).then(|| {
         dividends::summarize(
             &cfg.dividends,
@@ -603,7 +607,7 @@ pub fn assess(
         verdict: verdict(result, &buy_and_hold, index.as_ref()),
         exposure: exposure(result),
         timing_confidence,
-        no_trades_reason: no_trades_reason(result, &refused, events, warmup, ready, &warnings),
+        no_trades_reason,
         warnings,
         buy_and_hold,
         index,
@@ -715,6 +719,24 @@ mod tests {
             "name = \"b\"\nkind = \"breakout\"\norder_qty = \"{qty}\"\nlookback = {lookback}"
         );
         run_replay(parse_toml_strategy(&toml).unwrap().as_mut(), events, &cfg).unwrap()
+    }
+
+    #[test]
+    fn a_test_of_london_shares_says_that_it_counts_stamp_duty() {
+        let id: InstrumentId = "VOD.L".parse().unwrap();
+        let closes = [10, 10, 10, 11, 12, 13].map(Decimal::from);
+        let events = events(flat("VOD.L", &closes));
+        let r = replay(&events, dec!(1000), "1", 2, limits());
+        for (cost_model, told) in [
+            (CostModel::for_instrument(&id), true),
+            (CostModel::us_zero(), false),
+        ] {
+            let mut cfg = config(dec!(1000), limits());
+            cfg.cost_model = cost_model;
+            let a = assess(&r, &events, &cfg, Err("none".into()), 0, 0, Vec::new()).unwrap();
+            assert_eq!(a.warnings.len(), usize::from(told), "{:?}", a.warnings);
+            assert!(a.warnings.iter().all(|w| w.contains("stamp duty")));
+        }
     }
 
     #[test]

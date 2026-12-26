@@ -155,6 +155,10 @@ pub(super) async fn paper(
             bail_rejected!("{why}");
         }
     }
+    let costs = settings.symbols.iter().map(CostModel::for_instrument);
+    if let Some(note) = costs.into_iter().find_map(|c| c.assumption()) {
+        eprintln!("note: for shares in London, {note}");
+    }
     let mut csv_header = true;
     let mut show = |message: Report<'_>| match message {
         Report::Note(text) => eprintln!("{text}"),

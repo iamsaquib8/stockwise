@@ -1745,6 +1745,12 @@ async fn tool_place_paper_order(
     let event = outcome
         .verdict
         .map_err(|e| format!("paper order rejected: {e}"))?;
+    if order.side == Side::Buy
+        && !matches!(event, ExecutionEvent::Rejected { .. })
+        && let Some(note) = order.cost_model.assumption()
+    {
+        notes.push(note.into());
+    }
     Ok(json!({
         "paper_only": true,
         "client_order_id": order.client_order_id,

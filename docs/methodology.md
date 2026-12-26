@@ -20,6 +20,7 @@ The model follows the instrument. Percentages are of the order value.
 | Model | Used for | Charges | Slippage |
 |---|---|---|---|
 | `us-zero` | US stocks, ETFs and indices | none | 5 basis points |
+| `uk-shares` | London (`VOD.L`, `LON:VOD`) | 0.25% each way (an assumption, not a broker's tariff) and 0.5% UK stamp duty on buys | 10 basis points |
 | `generic-bps` | Other exchanges (an assumption, not a broker's tariff) | 0.25% each way, no local taxes | 10 basis points |
 | `crypto-bps` | Crypto | 10 basis points | 10 basis points |
 | `in-delivery` | NSE/BSE | Brokerage (lower of 20 or 0.1%), STT 0.1% each side, exchange, SEBI, stamp duty, GST 18%, DP charge 15.93 per sell | 5 basis points |
@@ -30,6 +31,24 @@ The model follows the instrument. Percentages are of the order value.
 The Zerodha rates are from [its price list](https://zerodha.com/charges), read on 23 December 2026.
 BSE charges 0.1% for groups X, XT, Z and ZP and 1% for SS and ST; `order check` cannot see the group and
 says so. Only `order check` uses these rates; backtests and paper orders keep the `in-` models.
+
+### UK stamp duty
+
+[Buying shares in London costs 0.5% tax](https://www.gov.uk/tax-buy-shares/buy-shares-electronically) (Stamp
+Duty Reserve Tax), and selling costs none. StockWise counts it for every buy in London, because the symbol
+does not tell what kind of share it is. These pay none, so their cost is shown too high:
+
+- [ETFs](https://www.gov.uk/hmrc-internal-manuals/stamp-taxes-shares-manual/stsm101060) that are UCITS funds,
+  which most ETFs in London are;
+- [shares that trade only on a growth market](https://www.gov.uk/hmrc-internal-manuals/stamp-taxes-shares-manual/stsm041270)
+  such as AIM;
+- [companies first listed since 27 November 2025](https://www.gov.uk/hmrc-internal-manuals/stamp-taxes-shares-manual/stsm042600),
+  for three years;
+- [foreign companies](https://www.gov.uk/hmrc-internal-manuals/stamp-taxes-shares-manual/stsm041080) without a
+  share register in the UK.
+
+Orders, dry runs, `run`, the desk, the AI server and backtests say so when they count it. A backtest uses
+today's rules for all years. The 1.5% rate for moving shares into depositary receipts is not counted.
 
 `order --dry-run` prints each charge. Real charges depend on your broker and can change.
 

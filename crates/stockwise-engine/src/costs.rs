@@ -5,6 +5,9 @@ use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use stockwise_types::{Currency, InstrumentId, Money, Price, Qty, Side};
 
+/// Name of [`CostModel::uk_shares`].
+const UK_SHARES: &str = "uk-shares";
+
 fn percent_of(amount: Decimal, rate: Decimal) -> Option<Decimal> {
     amount.checked_mul(rate)?.checked_div(Decimal::ONE_HUNDRED)
 }
@@ -56,7 +59,7 @@ pub struct Charges {
     pub sebi: Decimal,
     /// Goods & Services Tax on brokerage + exchange + SEBI fees.
     pub gst: Decimal,
-    /// Stamp duty (buy side).
+    /// Stamp duty of India or the UK (buy side).
     pub stamp: Decimal,
     /// Depository participant charge (sell side delivery).
     pub dp: Decimal,
@@ -104,6 +107,9 @@ pub struct CostEstimate {
     /// for a sell that opens a short. `None` when no price does, such as a small short whose
     /// charges exceed its proceeds.
     pub breakeven_price: Option<Decimal>,
+    /// [`CostModel::assumption`] for a buy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// Exact `Decimal` fee and slippage model. All percentage fields are expressed as percent of
@@ -235,10 +241,47 @@ impl CostModel {
         }
     }
 
+    /// What the charges of a buy take for granted because the symbol does not tell, for the user to
+    /// read.
+    #[must_use]
+    pub fn assumption(&self) -> Option<&'static str> {
+        (self.name == UK_SHARES).then_some(
+            "0.5% UK stamp duty is counted. ETFs, AIM shares, companies first listed since 27 November 2025 and most foreign companies pay none, which the symbol does not tell",
+        )
+    }
+
+    /// [`Self::generic_bps`] and the UK's stamp duty (Stamp Duty Reserve Tax) for a listing in London:
+    /// 0.5% of what a buyer pays, to the nearest penny, and nothing on a sale. Rules read on
+    /// 26 December 2026:
+    ///
+    /// - The rate: <https://www.gov.uk/tax-buy-shares/buy-shares-electronically> and
+    ///   <https://www.gov.uk/hmrc-internal-manuals/stamp-taxes-shares-manual/stsm031010>
+    /// - Rounding: <https://www.gov.uk/hmrc-internal-manuals/stamp-taxes-shares-manual/stsm031070>
+    ///
+    /// These pay none. The symbol does not tell them apart, so [`Self::assumption`] names them:
+    ///
+    /// - ETFs that are UCITS funds:
+    ///   <https://www.gov.uk/hmrc-internal-manuals/stamp-taxes-shares-manual/stsm101060>
+    /// - Shares that trade only on a growth market such as AIM:
+    ///   <https://www.gov.uk/hmrc-internal-manuals/stamp-taxes-shares-manual/stsm041270>
+    /// - Companies first listed since 27 November 2025, for three years:
+    ///   <https://www.gov.uk/hmrc-internal-manuals/stamp-taxes-shares-manual/stsm042600>
+    /// - Foreign companies without a share register in the UK:
+    ///   <https://www.gov.uk/hmrc-internal-manuals/stamp-taxes-shares-manual/stsm041080>
+    #[must_use]
+    pub fn uk_shares() -> Self {
+        Self {
+            name: UK_SHARES.into(),
+            stamp_buy_pct: dec!(0.5),
+            ..Self::generic_bps()
+        }
+    }
+
     /// Select the default cost model for `instrument`:
     /// - Crypto pairs (`BINANCE:*`, `COINBASE:*`, `*USDT`, `*-USD`, `BTC-EUR`) -> `crypto_bps(10)`
     /// - Indian equities/indices (`NSE:*`, `BSE:*`, `*.NS`, `*.BO`, `^NSEI`, `^BSESN`, ...) -> `in_delivery()`
     /// - US equities, ETFs and indices -> `us_zero()`
+    /// - London (`LSE:*`, `LON:*`, `*.L`) -> `uk_shares()`
     /// - Everything else -> `generic_bps()`
     #[must_use]
     pub fn for_instrument(instrument: &InstrumentId) -> Self {
@@ -248,6 +291,8 @@ impl CostModel {
             Self::in_delivery()
         } else if instrument.is_us_listing() {
             Self::us_zero()
+        } else if instrument.canonical().symbol().ends_with(".L") {
+            Self::uk_shares()
         } else {
             Self::generic_bps()
         }
@@ -524,6 +569,10 @@ impl CostModel {
             fees,
             exit_fees,
             breakeven_price,
+            note: (side == Side::Buy)
+                .then(|| self.assumption())
+                .flatten()
+                .map(Into::into),
         })
     }
 
@@ -916,14 +965,7 @@ mod tests {
     #[test]
     fn other_exchanges_are_not_priced_as_free() {
         let model = |sym: &str| CostModel::for_instrument(&sym.parse().unwrap());
-        for sym in [
-            "SAP.DE",
-            "HKEX:700",
-            "TSX:RCI.B",
-            "TSX:DLR.U",
-            "VWRL.L",
-            "GC=F",
-        ] {
+        for sym in ["SAP.DE", "HKEX:700", "TSX:RCI.B", "TSX:DLR.U", "GC=F"] {
             assert_eq!(model(sym).name, "generic-bps", "{sym}");
         }
         assert_eq!(
@@ -936,5 +978,35 @@ mod tests {
             assert_eq!(model(sym).name, "us-zero", "{sym}");
         }
         assert!(CostModel::for_order(&"SAP.DE".parse().unwrap(), true).is_none());
+    }
+
+    #[test]
+    fn buying_in_london_pays_stamp_duty_and_says_what_it_assumes() {
+        let model = |sym: &str| CostModel::for_instrument(&sym.parse().unwrap());
+        for sym in ["VOD.L", "LON:VOD", "LSE:BP.", "VWRL.L"] {
+            let uk = model(sym);
+            assert_eq!(uk.name, "uk-shares", "{sym}");
+            let buy = uk.charges(Side::Buy, dec!(1000));
+            assert_eq!((buy.stamp, buy.brokerage), (dec!(5), dec!(2.5)), "{sym}");
+            assert_eq!(uk.charges(Side::Sell, dec!(1000)).total(), dec!(2.5));
+            assert_eq!(uk.slippage_bps, model("SAP.DE").slippage_bps);
+        }
+        for sym in ["^FTSE", "SAP.DE", "AAPL", "INFY.NS", "BTC-GBP"] {
+            assert_ne!(model(sym).name, "uk-shares", "{sym}");
+            assert_eq!(model(sym).assumption(), None, "{sym}");
+        }
+
+        let price = Price::try_new(dec!(10)).unwrap();
+        let estimate = |side| {
+            let qty = Qty::new(dec!(100));
+            model("VOD.L").estimate_order(side, price, qty, Currency::GBP, false)
+        };
+        let buy = estimate(Side::Buy).unwrap();
+        assert_eq!((buy.fees, buy.exit_fees), (dec!(7.50), dec!(2.50)));
+        let note = buy.note.unwrap();
+        for exempt in ["ETFs", "AIM"] {
+            assert!(note.contains(exempt), "{note}");
+        }
+        assert_eq!(estimate(Side::Sell).unwrap().note, None);
     }
 }
