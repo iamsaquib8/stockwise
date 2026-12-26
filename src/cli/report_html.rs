@@ -69,7 +69,7 @@ body{font-size:12px}main{max-width:none;padding:0}.scroll{overflow:visible}svg{m
 ";
 
 /// Make `raw` safe in HTML text and in quoted attributes.
-fn esc(raw: &str) -> String {
+pub(super) fn esc(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for c in raw.chars() {
         match c {

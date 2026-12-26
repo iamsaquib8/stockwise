@@ -126,7 +126,7 @@ struct Snapshot {
 }
 
 /// Where imports are kept: in the settings folder of the user, never in the current one.
-fn folder() -> Result<PathBuf> {
+pub(super) fn folder() -> Result<PathBuf> {
     // A test must never see the holdings of the person who runs it.
     #[cfg(test)]
     return Ok(super::paper::db_path().with_file_name("holdings"));

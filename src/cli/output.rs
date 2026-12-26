@@ -238,6 +238,7 @@ mod tests {
         ("venue test", "json, csv"),
         ("dashboard", "json (once, then it exits); csv is refused"),
         ("holdings returns", "json; csv is refused"),
+        ("report", "json (saves and opens no page); csv is refused"),
         ("mcp", "none: stdout carries the MCP protocol"),
         ("connect", "json, csv"),
     ];

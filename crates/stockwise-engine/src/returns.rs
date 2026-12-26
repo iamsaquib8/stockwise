@@ -103,6 +103,18 @@ pub struct IndexResult {
     pub ran_out: Option<NaiveDate>,
 }
 
+/// What happened in the calendar month of the last day.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MonthResult {
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+    pub profit: Decimal,
+    /// Of the money that was in at each time; 0.01 is 1%.
+    pub change: f64,
+    /// The change of the index. `None` without one.
+    pub index: Option<f64>,
+}
+
 /// What the trades came to on one day.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Returns {
@@ -125,6 +137,10 @@ pub struct Returns {
     pub charges_unknown: usize,
     pub yearly: Yearly,
     pub index: Option<IndexResult>,
+    /// The money of a strategy, from [`measure_set_aside`].
+    pub set_aside: Option<Decimal>,
+    /// `None` when nothing was invested in that month, or a price is missing.
+    pub month: Option<MonthResult>,
     /// Better or worse than the index in each whole month; 0.01 is one point.
     pub months: Vec<f64>,
     pub verdict: Judged,
@@ -560,6 +576,50 @@ fn last_of_month(day: NaiveDate) -> Option<NaiveDate> {
     next.pred_opt()
 }
 
+/// What is compared with the index: the shares, and for a strategy the cash beside them.
+struct Account<'a> {
+    shares: Vec<Measured<'a>>,
+    /// The first day and the money of a strategy, and what its trades took from it or gave back.
+    cash: Option<(NaiveDate, Decimal, BTreeMap<NaiveDate, Moves>)>,
+}
+
+impl Account<'_> {
+    fn value_at(&self, day: NaiveDate) -> Option<Decimal> {
+        let mut values = self.shares.iter().map(|s| s.value_at(day));
+        let shares = values.try_fold(Decimal::ZERO, |sum, v| sum.checked_add(v?))?;
+        let Some((_, money, moves)) = self.cash.as_ref().filter(|(begun, ..)| *begun <= day) else {
+            return Some(shares);
+        };
+        moves
+            .range(..=day)
+            .try_fold(shares.checked_add(*money)?, |sum, (_, m)| {
+                sum.checked_add(m.out)?.checked_sub(m.into)
+            })
+    }
+}
+
+/// The most money that was in at one time. `trades` are in the order in which they were made, so that money that
+/// goes round several times in one day counts once.
+fn most_at_once(trades: &[&DatedTrade], received: &[Received]) -> Result<Decimal, EngineError> {
+    let (mut now, mut most) = (Decimal::ZERO, Decimal::ZERO);
+    let mut received = received.iter().peekable();
+    for trade in trades {
+        while let Some(paid) = received.next_if(|p| p.ex_day <= trade.day) {
+            now = plus(now, -paid.cash)?;
+        }
+        let charge = match trade.charge {
+            Charge::Known(c) | Charge::Estimated(c) => c,
+            Charge::Unknown => Decimal::ZERO,
+        };
+        now = match trade.side {
+            Side::Buy => plus(now, plus(trade.value, charge)?)?,
+            Side::Sell => plus(now, plus(-trade.value, charge)?)?,
+        };
+        most = most.max(now);
+    }
+    Ok(most)
+}
+
 /// Money that went in and out on one day.
 #[derive(Clone, Copy, Default)]
 struct Moves {
@@ -579,18 +639,17 @@ struct Growth {
 ///
 /// `None` when a price is missing, `Some(None)` when nothing was in.
 fn growth(
-    shares: &[Measured<'_>],
+    account: &Account<'_>,
     moves: &BTreeMap<NaiveDate, Moves>,
-    fund: &Fund<'_>,
+    fund: Option<&Fund<'_>>,
     start: NaiveDate,
     end: NaiveDate,
 ) -> Option<Option<Growth>> {
-    let value = |day| {
-        let mut values = shares.iter().map(|s| s.value_at(day));
-        let sum = values.try_fold(Decimal::ZERO, |sum, v| sum.checked_add(v?))?;
-        sum.to_f64()
+    let value = |day| account.value_at(day)?.to_f64();
+    let level = |day| match fund {
+        Some(fund) => fund.level(day)?.1.to_f64(),
+        None => Some(1.0),
     };
-    let level = |day| fund.level(day)?.1.to_f64();
     let mut grown = Growth {
         own: 1.0,
         index: 1.0,
@@ -625,7 +684,7 @@ fn growth(
 
 /// How much better or worse each whole month was than the fund, and how many months could not be compared.
 fn compare_months(
-    shares: &[Measured<'_>],
+    account: &Account<'_>,
     moves: &BTreeMap<NaiveDate, Moves>,
     fund: &Fund<'_>,
     as_of: NaiveDate,
@@ -639,13 +698,39 @@ fn compare_months(
         if end > as_of {
             break;
         }
-        match growth(shares, moves, fund, start, end) {
+        match growth(account, moves, Some(fund), start, end) {
             Some(grown) => months.extend(grown.map(|g| g.own - g.index)),
             None => unknown += 1,
         }
         start = end;
     }
     (months, unknown)
+}
+
+/// The month of `as_of`, up to that day.
+fn last_month(
+    account: &Account<'_>,
+    moves: &BTreeMap<NaiveDate, Moves>,
+    fund: Option<&Fund<'_>>,
+    as_of: NaiveDate,
+) -> Option<MonthResult> {
+    let from = as_of.with_day(1)?;
+    let start = from.pred_opt()?;
+    let grown = growth(account, moves, fund, start, as_of)??;
+    let earned = account
+        .value_at(as_of)?
+        .checked_sub(account.value_at(start)?)?;
+    let mut moved = moves.range(from..=as_of);
+    let profit = moved.try_fold(earned, |sum, (_, m)| {
+        sum.checked_add(m.out)?.checked_sub(m.into)
+    })?;
+    Some(MonthResult {
+        from,
+        to: as_of,
+        profit,
+        change: grown.own - 1.0,
+        index: fund.map(|_| grown.index - 1.0),
+    })
 }
 
 fn list_days(days: &BTreeSet<NaiveDate>) -> String {
@@ -663,6 +748,24 @@ pub fn plain_name(id: &InstrumentId) -> String {
     id.to_string().trim_start_matches("AUTO:").to_string()
 }
 
+/// Measure the `trades` of a strategy that began on `begun`, next to `index`.
+///
+/// Unlike a person's shares, a strategy also decides when to be out of the market, and that is part of what it is
+/// judged on. So it has its own money from the first day: the most that its trades had in at one time. The index
+/// gets the same money on the first day and keeps it. Dividends are added in cash, on their ex-dates.
+///
+/// `trades` have to be in the order in which they were made.
+pub fn measure_set_aside(
+    trades: &[DatedTrade],
+    histories: &BTreeMap<InstrumentId, ShareHistory>,
+    index: Option<&ShareHistory>,
+    left_out: Vec<LeftOut>,
+    begun: NaiveDate,
+    as_of: NaiveDate,
+) -> Result<Returns, EngineError> {
+    measure_from(trades, histories, index, left_out, Some(begun), as_of)
+}
+
 /// Measure `trades` up to the end of `as_of`, next to `fund`. `left_out` are shares that already could not be
 /// used, so that the result does not pass for the whole.
 ///
@@ -673,6 +776,17 @@ pub fn measure(
     histories: &BTreeMap<InstrumentId, ShareHistory>,
     fund: Option<&ShareHistory>,
     left_out: Vec<LeftOut>,
+    as_of: NaiveDate,
+) -> Result<Returns, EngineError> {
+    measure_from(trades, histories, fund, left_out, None, as_of)
+}
+
+fn measure_from(
+    trades: &[DatedTrade],
+    histories: &BTreeMap<InstrumentId, ShareHistory>,
+    fund: Option<&ShareHistory>,
+    left_out: Vec<LeftOut>,
+    begun: Option<NaiveDate>,
     as_of: NaiveDate,
 ) -> Result<Returns, EngineError> {
     let mut by_share: BTreeMap<&InstrumentId, Vec<&DatedTrade>> = BTreeMap::new();
@@ -694,6 +808,8 @@ pub fn measure(
         charges_unknown: 0,
         yearly: Yearly::NoRate,
         index: None,
+        set_aside: None,
+        month: None,
         months: Vec::new(),
         verdict: judge(&[], None, None),
         shares: Vec::new(),
@@ -766,12 +882,35 @@ pub fn measure(
             ));
         }
     }
+    let mut days = days_invested(&measured, as_of);
+    let mut account = Account {
+        shares: measured,
+        cash: None,
+    };
+    if let (Some(begun), Some(first)) = (begun, out.first_day) {
+        let begun = begun.min(first);
+        let own: BTreeSet<&InstrumentId> = out.shares.iter().map(|s| &s.instrument).collect();
+        let in_order: Vec<&DatedTrade> = trades
+            .iter()
+            .filter(|t| t.day <= as_of && own.contains(&t.instrument))
+            .collect();
+        let money = most_at_once(&in_order, &out.received)?;
+        let once = Moves {
+            into: money,
+            out: Decimal::ZERO,
+        };
+        let traded = std::mem::replace(&mut moves, BTreeMap::from([(begun, once)]));
+        account.cash = Some((begun, money, traded));
+        days = (as_of - begun).num_days();
+        out.first_day = Some(begun);
+        out.set_aside = Some(money);
+        out.value = plus(money, out.profit)?;
+    }
     // Money put in on each day, less what was taken out.
     let flows: BTreeMap<NaiveDate, Decimal> = moves
         .iter()
         .map(|(day, m)| Ok((*day, plus(m.into, -m.out)?)))
         .collect::<Result<_, EngineError>>()?;
-    let days = days_invested(&measured, as_of);
 
     let mut moved: Vec<CashFlow> = flows
         .iter()
@@ -785,7 +924,8 @@ pub fn measure(
         amount: out.value,
     });
     out.yearly = yearly(&moved, days);
-    if matches!(out.yearly, Yearly::Rate { .. }) && waited < 365.0 * bought {
+    let rated = matches!(out.yearly, Yearly::Rate { .. });
+    if rated && out.set_aside.is_none() && waited < 365.0 * bought {
         out.notes.push(format!(
             "On average the money was in for {:.0} days, less than a year, so the yearly number says little.",
             waited / bought
@@ -801,7 +941,8 @@ pub fn measure(
         match fund.result(&flows, as_of, days)? {
             Ok(index) => {
                 out.index = Some(index);
-                let (months, unknown) = compare_months(&measured, &moves, &fund, as_of);
+                out.month = last_month(&account, &moves, Some(&fund), as_of);
+                let (months, unknown) = compare_months(&account, &moves, &fund, as_of);
                 out.months = months;
                 if unknown > 0 {
                     let s = if unknown == 1 { "" } else { "s" };
@@ -829,6 +970,9 @@ pub fn measure(
                 missing = Some(format!("the price of the index fund on {day}"));
             }
         }
+    }
+    if out.index.is_none() && !flows.is_empty() {
+        out.month = last_month(&account, &moves, None, as_of);
     }
     if let Some(first) = out.left_out.first() {
         let others = match out.left_out.len() - 1 {

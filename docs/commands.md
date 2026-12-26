@@ -1,6 +1,6 @@
 # Commands
 
-Eleven commands: `tui`, `watch`, `dashboard`, `statusbar`, `holdings`, `vault`, `backtest`, `run`, `order`,
+Twelve commands: `tui`, `watch`, `dashboard`, `report`, `statusbar`, `holdings`, `vault`, `backtest`, `run`, `order`,
 `venue` and `mcp`, plus `connect`, which registers `mcp` with AI hosts. `stockwise <command> --help` is the
 full reference.
 
@@ -190,6 +190,32 @@ attention. It refreshes every 5 seconds while its tab is visible. `--json` print
 - **The page is private.** Only this computer can open it, and only with the key in its address. Each
   start makes a new key, so a bookmark does not work: run the command again. The page cannot place
   orders or change anything, and it loads nothing from outside.
+
+## report
+
+```bash
+stockwise report
+stockwise report --month 2026-11 --no-open
+```
+
+Writes one page about a month: your real shares, each paper strategy, and the index, after charges. Each one
+gets a verdict: ahead of the index, behind it, or too early to tell. The rules are in
+[What your shares earned](returns.md#ahead-behind-or-too-early-to-tell).
+
+| Option | Meaning |
+|---|---|
+| `--month <YYYY-MM>` | Month to report on. Default: the last one that is over |
+| `--no-open` | Save the page without opening the browser |
+
+- **Real and paper money are never added together.** Each has its own part.
+- **It names what is missing or not certain,** such as days on which a paper strategy was off, a price that is
+  not known, or charges that are an estimate.
+- **The page is private.** It is saved in `stockwise/reports/` in your OS data directory, beside the paper account,
+  readable only by you on Linux and macOS. It has no scripts and loads nothing. The same month again replaces it,
+  unless prices could not be loaded this time.
+- **A month is over** once its last day has ended in UTC, so that the market in New York has closed too.
+- `--json` prints the same, and saves and opens nothing.
+- It only reads the paper account and your imported trades.
 
 ## statusbar
 

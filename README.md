@@ -71,6 +71,7 @@ stockwise watch AAPL --stream --alert "AAPL > 350"
 | Import your shares and trades from Groww | `stockwise holdings import`, `stockwise holdings trades` | [Commands](docs/commands.md#holdings) |
 | See your day in one page | `stockwise dashboard` | [Commands](docs/commands.md#dashboard) |
 | See what your shares earned, next to the Nifty 50 | `stockwise holdings returns` | [Returns](docs/returns.md) |
+| Get one page a month: shares, paper strategies, index | `stockwise report` | [Commands](docs/commands.md#report) |
 | Get alerts | `stockwise watch --stream --alert`, `stockwise alert` | [Commands](docs/commands.md#alerts) |
 | Backtest a strategy | `stockwise backtest` | [Backtesting](docs/backtesting.md) |
 | Write your own rules | a TOML file | [Rules](docs/backtesting.md#rules) |
