@@ -452,6 +452,8 @@ fn risk_messages_get_through_a_busy_minute_and_only_what_goes_out_counts_as_told
         message(Kind::KillSwitch, "settings", "kill switch on"),
         message(Kind::OrderBlocked, "AAPL", "blocked"),
         message(Kind::ConnectionLost, "yahoo", "lost"),
+        message(Kind::RunFailed, "sma-cross", "`run --once` failed"),
+        message(Kind::RunMissed, "sma-cross", "a day was missed"),
     ] {
         assert!(limiter.admit(urgent, at(5)).is_some());
     }
