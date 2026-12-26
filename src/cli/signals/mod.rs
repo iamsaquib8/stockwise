@@ -107,7 +107,11 @@ pub(crate) async fn run(
     format: OutputFormat,
 ) -> Result<()> {
     let began_ns = now_ns();
-    let Request { spec, ids, from_ns } = request(cfg, action, began_ns)?;
+    let mut action = action.clone();
+    let SignalCommand::Check { symbols, .. } = &mut action;
+    // The settings and a list file would bring the same question every time.
+    *symbols = symbols::settle(symbols, symbols::chooser(format)).await?;
+    let Request { spec, ids, from_ns } = request(cfg, &action, began_ns)?;
     let vault = Vault::open(&paper::vault_dir())?;
     let router = KeylessRouter::new()?;
     let rows = check(&router, &vault, &spec, &ids, from_ns, began_ns, &now_ns).await;

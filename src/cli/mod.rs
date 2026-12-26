@@ -9,6 +9,7 @@ mod dashboard;
 pub mod error;
 mod exchange_time;
 pub mod history;
+mod holdings;
 mod kite_order;
 mod last_test;
 mod listed;
@@ -260,7 +261,7 @@ pub enum YesNo {
     No,
 }
 
-/// CLI tree (`Tui`, `Watch`, `Dashboard`, `Statusbar`, `Vault`, `Backtest`, `Signal`, `Run`, `Order`, `Venue`, `Mcp`, plus `Connect`).
+/// CLI tree (`Tui`, `Watch`, `Dashboard`, `Statusbar`, `Holdings`, `Vault`, `Backtest`, `Signal`, `Run`, `Order`, `Venue`, `Mcp`, plus `Connect`).
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
     /// Open the live full-screen desk (the default command).
@@ -288,10 +289,10 @@ pub enum Command {
         #[arg(long, value_name = "TARGET", requires = "alerts",
               value_parser = alerts::Target::NAMES, value_delimiter = ',')]
         notify: Vec<String>,
-        /// Show what your `[[lots]]` are worth and what they did today.
+        /// Show what your holdings (typed `[[lots]]` and imported ones) are worth and did today.
         #[arg(long, conflicts_with_all = ["symbols", "stream"])]
         portfolio: bool,
-        /// With `--portfolio`: the paper account instead of your `[[lots]]`.
+        /// With `--portfolio`: the paper account instead of your holdings.
         #[arg(long, requires = "portfolio")]
         paper: bool,
     },
@@ -316,12 +317,19 @@ pub enum Command {
         /// Show percent changes only, never a price or an amount.
         #[arg(long)]
         pct_only: bool,
-        /// Show your `[[lots]]` as one total value and today's change.
+        /// Show your holdings as one total value and today's change.
         #[arg(long)]
         portfolio: bool,
-        /// With `--portfolio`: the paper account instead of your `[[lots]]`.
+        /// With `--portfolio`: the paper account instead of your holdings.
         #[arg(long, requires = "portfolio")]
         paper: bool,
+    },
+    /// Read your real shares from your broker's file. No login, and no orders.
+    #[command(after_help = "Example: stockwise holdings import holdings.xlsx --broker groww")]
+    Holdings {
+        /// Holdings operation.
+        #[command(subcommand)]
+        action: holdings::HoldingsCommand,
     },
     /// Download, save and export price history kept on this computer.
     #[command(after_help = "Example: stockwise vault pull AAPL --from 2024-01-01")]
@@ -807,9 +815,10 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
         None | Some(Command::Tui { .. }) => {
             let effective_symbols = resolve_symbols(&cfg, cli.watch.as_deref())?;
             if format == OutputFormat::Human {
+                let cfg = holdings::with_imported(&cfg)?;
                 runtime::run_tui(&cfg, cli.config.as_deref(), &effective_symbols).await
             } else {
-                runtime::run_watch(&cfg, &effective_symbols, false, format).await
+                runtime::run_watch(&cfg, &effective_symbols, false, format, None).await
             }
         }
         Some(Command::Watch {
@@ -818,7 +827,15 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             ..
         }) => {
             reject_watch_list(cli)?;
-            portfolio::run_watch(&cfg, *paper, format).await
+            if *paper {
+                return portfolio::run_watch(&cfg, true, format).await;
+            }
+            let (cfg, notes) = holdings::imported(&cfg)?;
+            portfolio::run_watch(&cfg, false, format).await?;
+            for note in notes {
+                eprintln!("note: {note}");
+            }
+            Ok(())
         }
         Some(Command::Statusbar {
             format: bar,
@@ -827,6 +844,11 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             paper,
         }) => {
             reject_watch_list(cli)?;
+            let cfg = if *paper {
+                cfg
+            } else {
+                holdings::with_imported(&cfg)?
+            };
             statusbar::run_portfolio(&cfg, *paper, *bar, *pct_only, format).await
         }
         Some(Command::Watch {
@@ -848,15 +870,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             } else {
                 symbols
             };
-            if let Some(name) = symbols::unknown_name(typed) {
-                symbols::offer_matches(&stockwise_venues::YahooFeed::new()?, name).await?;
-            }
-            let watch_list = if symbols.is_empty() {
-                resolve_symbols(&cfg, cli.watch.as_deref())?
-            } else {
-                parse_symbol_list(symbols)?
-            };
-            runtime::run_watch(&cfg, &watch_list, *stream, format).await
+            let choose = symbols::chooser(format);
+            let (watch_list, choose) = typed_symbols(&cfg, typed, choose).await?;
+            runtime::run_watch(&cfg, &watch_list, *stream, format, choose).await
         }
         Some(Command::Statusbar {
             format: bar,
@@ -866,6 +882,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             let effective_symbols = resolve_symbols(&cfg, cli.watch.as_deref())?;
             statusbar::run_statusbar(&effective_symbols, *bar, *pct_only, format).await
         }
+        Some(Command::Holdings { action }) => holdings::run(action, &cfg, format).await,
         Some(Command::Vault { action }) => runtime::run_vault(action, format).await,
         Some(Command::Backtest {
             strategy,
@@ -886,41 +903,50 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             source,
             own_prices,
         }) => {
-            let watch_list = match symbols {
-                Some(list) => parse_symbol_list(list)?,
-                None => resolve_symbols(&cfg, cli.watch.as_deref())?,
+            let typed = symbols.as_deref().or(cli.watch.as_deref());
+            let choose = symbols::chooser(format);
+            let typed = typed.unwrap_or_default();
+            let (watch_list, choose) = if *own_prices && !typed.is_empty() {
+                let (root, kind) = (paper::vault_dir(), history::bar_kind(resolution)?);
+                let has = |id: &stockwise_types::InstrumentId| own::has(&root, id, kind);
+                let settled = symbols::settle_own(typed, &has, choose)?;
+                (parse_symbol_list(&settled)?, None)
+            } else {
+                typed_symbols(&cfg, typed, choose).await?
             };
             let fill_timing = fill.map_or_else(FillTiming::default, FillTiming::from);
-            runtime::run_backtest(
-                &cfg,
-                &report::BacktestArgs {
-                    strategy: strategy[0].clone(),
-                    others: strategy[1..].to_vec(),
-                    walkforward: *walkforward,
-                    cpcv: *cpcv,
-                    monte_carlo: *monte_carlo,
+            let mut args = report::BacktestArgs {
+                strategy: strategy[0].clone(),
+                others: strategy[1..].to_vec(),
+                walkforward: *walkforward,
+                cpcv: *cpcv,
+                monte_carlo: *monte_carlo,
+                fill_timing,
+                fill_model: FillModel::from_options(
+                    slippage.as_deref(),
+                    max_volume.as_deref(),
                     fill_timing,
-                    fill_model: FillModel::from_options(
-                        slippage.as_deref(),
-                        max_volume.as_deref(),
-                        fill_timing,
-                    )?,
-                    dividends: *dividends == Switch::On,
-                    size: size.clone(),
-                    query: history::BarQuery {
-                        symbols: watch_list,
-                        from: from.clone(),
-                        to: to.clone(),
-                        resolution: resolution.clone(),
-                        source: *source,
-                        own: *own_prices,
-                    },
-                    report: report.clone(),
-                    force: *force,
+                )?,
+                dividends: *dividends == Switch::On,
+                size: size.clone(),
+                query: history::BarQuery {
+                    symbols: watch_list,
+                    from: from.clone(),
+                    to: to.clone(),
+                    resolution: resolution.clone(),
+                    source: *source,
+                    own: *own_prices,
                 },
-                format,
-            )
-            .await
+                report: report.clone(),
+                force: *force,
+            };
+            loop {
+                let tested = runtime::run_backtest(&cfg, &args, format).await;
+                let Err(err) = &tested else { return tested };
+                if !symbols::replace_unknown(&mut args.query.symbols, err, choose) {
+                    return tested;
+                }
+            }
         }
         Some(Command::Signal { action }) => signals::run(&cfg, action, format).await,
         Some(Command::Run {
@@ -948,10 +974,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             if *live {
                 return run::live(&cfg, strategy, *yes_live);
             }
-            let list = match symbols {
-                Some(list) => parse_symbol_list(list)?,
-                None => resolve_symbols(&cfg, cli.watch.as_deref())?,
-            };
+            // It places paper orders, so it suggests and never offers a choice.
+            let typed = symbols.as_deref().or(cli.watch.as_deref());
+            let (list, _) = typed_symbols(&cfg, typed.unwrap_or_default(), None).await?;
             run::paper(
                 &cfg,
                 cli.config.as_deref(),
@@ -1096,6 +1121,20 @@ fn parse_symbol_list(raw: &[String]) -> Result<Vec<String>> {
         out.push(id.to_string());
     }
     Ok(out)
+}
+
+/// The symbols typed for a command, or those of the settings file. Only about typed ones is a person
+/// asked: the settings would bring the same question every time.
+async fn typed_symbols<'a>(
+    cfg: &WorkspaceConfig,
+    typed: &[String],
+    choose: symbols::Choose<'a>,
+) -> Result<(Vec<String>, symbols::Choose<'a>)> {
+    if typed.is_empty() {
+        return Ok((resolve_symbols(cfg, None)?, None));
+    }
+    let settled = symbols::settle(typed, choose).await?;
+    Ok((parse_symbol_list(&settled)?, choose))
 }
 
 fn resolve_symbols(cfg: &WorkspaceConfig, watch_flag: Option<&[String]>) -> Result<Vec<String>> {
