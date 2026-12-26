@@ -1,6 +1,6 @@
 # Guide for coding agents
 
-StockWise is a local trading engine in Rust 1.97 (edition 2024): a market-data vault, a strategy
+StockWise is a local trading engine in Rust 1.89 or newer (edition 2024): a market-data vault, a strategy
 engine, paper trading, a terminal desk and an MCP server in one binary. It replaced an older
 finance and tax app in December 2026. If an issue or an old file mentions tax, funds, IPOs or
 "actions", that code is gone.

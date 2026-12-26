@@ -1,6 +1,6 @@
 //! `STOCKWISE_DATA_DIR` and `--data-dir`: everything StockWise saves goes into one folder.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Every Rust file of the workspace that is not in `target`.
 fn sources() -> Vec<(String, String)> {
@@ -79,6 +79,7 @@ mod unix {
     use serde_json::Value;
     use std::collections::BTreeSet;
     use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
     use std::process::{Command, Output};
 
     struct Place(PathBuf);

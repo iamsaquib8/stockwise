@@ -6,7 +6,6 @@ use anyhow::{Context, Result};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use stockwise_types::folders;
-use stockwise_vault::Vault;
 
 /// The variable of version 0.8.2 and before. Its folder had other files in it.
 const OLD_VARIABLE: &str = "STOCKWISE_HOME";
@@ -39,7 +38,7 @@ pub(super) fn show(config: Option<&Path>, format: OutputFormat) -> Result<()> {
     let places: [(&str, &str, Option<PathBuf>); 4] = [
         ("settings", "Settings", settings),
         ("paper_account", "Paper account", Some(paper::db_path())),
-        ("saved_prices", "Saved prices", Some(Vault::default_dir())),
+        ("saved_prices", "Saved prices", Some(paper::vault_dir())),
         ("cache", "Cache", folders::cache_dir()),
     ];
     let chosen = folders::chosen();

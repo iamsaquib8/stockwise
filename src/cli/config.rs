@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use stockwise_types::{Currency, InstrumentId, Lot, Price, Qty, RiskLimits, TypesError, folders};
+use stockwise_types::{Currency, InstrumentId, Lot, Price, Qty, RiskLimits, TypesError};
 use thiserror::Error;
 
 /// Default market refresh interval in milliseconds.
@@ -496,11 +496,19 @@ impl WorkspaceConfig {
     /// Candidate default configuration file locations in lookup precedence order.
     #[must_use]
     pub fn default_config_paths() -> Vec<PathBuf> {
-        let mut paths = vec![PathBuf::from("stockwise.toml")];
-        if let Some(cfg_dir) = folders::settings_dir() {
-            paths.push(cfg_dir.join("config.toml"));
+        // A test must never read the settings of the person who runs it.
+        #[cfg(test)]
+        return ["stockwise.toml", "config.toml"]
+            .map(|name| crate::cli::paper::db_path().with_file_name(name))
+            .to_vec();
+        #[cfg(not(test))]
+        {
+            let mut paths = vec![PathBuf::from("stockwise.toml")];
+            if let Some(cfg_dir) = stockwise_types::folders::settings_dir() {
+                paths.push(cfg_dir.join("config.toml"));
+            }
+            paths
         }
-        paths
     }
 
     /// Absolute path of the settings file in use: `explicit`, else the first default that exists.
@@ -648,6 +656,14 @@ mod tests {
         assert_eq!(cfg.account_webhook(None), None);
         // `--alert` still uses it.
         assert!(cfg.alert_webhook().is_some());
+    }
+
+    #[test]
+    fn no_test_can_read_the_settings_of_the_person_who_runs_it() {
+        let scratch = crate::cli::paper::db_path();
+        for path in WorkspaceConfig::default_config_paths() {
+            assert_eq!(path.parent(), scratch.parent(), "{}", path.display());
+        }
     }
 
     #[test]

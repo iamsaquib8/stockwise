@@ -18,7 +18,6 @@ use stockwise_types::{
     Currency, ExecutionEvent, Fill, InstrumentId, Money, OrderIntent, OrderType, Position, Price,
     Qty, RiskLimits, Side, Tick, TimeInForce,
 };
-use stockwise_vault::Vault;
 pub(super) use stockwise_venues::risk::only_reduces;
 use stockwise_venues::{
     KeylessRouter, MarketFeed, VenueError, ensure_bookable, ensure_supported, waiting,
@@ -34,6 +33,14 @@ pub(super) fn db_path() -> PathBuf {
         .join("paper.db");
     #[cfg(not(test))]
     stockwise_types::folders::data_dir().join("paper.db")
+}
+
+/// The folder of the saved prices. Tests get one beside their account, for the same reason.
+pub(super) fn vault_dir() -> PathBuf {
+    #[cfg(test)]
+    return db_path().with_file_name("vault");
+    #[cfg(not(test))]
+    stockwise_vault::Vault::default_dir()
 }
 
 pub(super) fn open_account(default_currency: Currency) -> Result<PaperBackplane> {
@@ -411,7 +418,7 @@ pub async fn order(
     let now_ns = WallClock::new().now_ns();
     if dry_run {
         let ctx = McpContext {
-            vault_dir: Vault::default_dir(),
+            vault_dir: vault_dir(),
             paper_db_path: path,
             default_currency: cfg.currency,
             risk_limits: cfg.risk,

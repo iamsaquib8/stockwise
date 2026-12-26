@@ -9,7 +9,7 @@ cargo install --path . --locked
 stockwise --version
 ```
 
-You need Rust 1.97 or newer.
+You need Rust 1.89 or newer.
 
 ## Released packages
 
