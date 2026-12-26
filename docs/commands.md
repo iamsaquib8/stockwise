@@ -211,8 +211,9 @@ Local market data. See [Data and vault](data.md).
 | `stockwise vault pull <SYMBOL>` | `--resolution 1d` (default) or `1m`, `--from`, `--to` (`YYYY-MM-DD`), `--source nse` or `bse` |
 | `stockwise vault pull --market nse` | `--from`, `--to`: the whole market's daily files |
 | `stockwise vault record [SYMBOLS]...` | `--duration-secs <N>` (default 10) |
-| `stockwise vault ls` | |
-| `stockwise vault verify` | `--symbol <SYMBOL>` |
+| `stockwise vault import <SYMBOL> <FILE>` | Load [your own prices](data.md#your-own-prices) from a CSV file. `--split-adjusted yes` or `no` (required), `--resolution`, `--currency <CODE>`, `--replace` |
+| `stockwise vault ls` | `--own`: the prices from your own files |
+| `stockwise vault verify` | `--symbol <SYMBOL>`, `--own` |
 | `stockwise vault export <SYMBOL>` | `--format csv` (default) or `json`, `--out <FILE>` |
 
 ## backtest
@@ -221,7 +222,8 @@ Local market data. See [Data and vault](data.md).
 stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo 500 --cpcv
 ```
 
-`<STRATEGY>` is `sma-cross`, `rsi-reversion`, `breakout` or a path to a strategy file.
+`<STRATEGY>` is `sma-cross`, `rsi-reversion`, `breakout` or a path to a strategy file. Give several to
+[compare them](backtesting.md#compare-several-strategies) on the same prices and costs.
 
 | Option | Meaning |
 |---|---|
@@ -234,6 +236,7 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 | `--max-volume` | The largest share of a bar's volume that orders fill, `10%` by default |
 | `--report <FILE>`, `--force` | Save one HTML page; replace a file StockWise did not write |
 | `--source` | `nse` or `bse`: the exchange's own files, without dividends |
+| `--own-prices` | Prices you loaded with `vault import`, without dividends. Downloaded ones are not used |
 | `--dividends` | `on` (default) or `off`. See [current limits](backtesting.md#current-limits) |
 | `--walkforward`, `--monte-carlo <N>`, `--cpcv` | [Checks for luck](backtesting.md#checking-for-luck) |
 

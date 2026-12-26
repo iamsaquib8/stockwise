@@ -700,7 +700,7 @@ pub fn all_tools() -> Vec<Tool> {
         .with_annotations(annotations(false, true, true, true)),
         Tool::new(
             "get_paper_positions",
-            "Changes local data: first fills or ends waiting PAPER orders against current prices, then returns cash, positions and the orders still waiting.",
+            "Changes local data: first corrects all holdings and waiting PAPER orders for new share splits, and fills or ends waiting orders against current prices, then returns cash, positions and the orders still waiting.",
             schema_obj(json!({}), &[]),
         )
         .with_annotations(annotations(false, false, true, true)),
@@ -733,7 +733,7 @@ pub fn all_tools() -> Vec<Tool> {
         .with_annotations(read_only_remote()),
         Tool::new(
             "place_paper_order",
-            "Places a PAPER order in the local ledger after the risk checks. It needs a current quote; a limit order the market has not reached waits. NEVER places a live broker order.",
+            "Places a PAPER order in the local ledger after the risk checks. It needs a current quote; a limit order the market has not reached waits. It first corrects the ledger for new share splits; after one in this share the order is refused once, with the quantity held now. NEVER places a live broker order.",
             schema_obj(
                 json!({
                     "side": { "type": "string", "enum": ["buy", "sell"], "description": "Order side." },

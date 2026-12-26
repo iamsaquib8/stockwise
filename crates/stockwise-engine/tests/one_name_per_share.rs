@@ -265,7 +265,7 @@ fn an_account_with_a_share_under_two_names_opens_with_one_position() {
     );
     assert_eq!(
         db.rows("SELECT CAST(user_version AS TEXT) FROM pragma_user_version"),
-        ["6"]
+        ["7"]
     );
 }
 

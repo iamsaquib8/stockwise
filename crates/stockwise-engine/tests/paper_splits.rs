@@ -1,0 +1,636 @@
+//! Splits, bonus issues and reverse splits of shares that are held or ordered on paper.
+
+use rusqlite::Connection;
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use stockwise_engine::{
+    BookedSplit, CostModel, PaperBackplane, PriceList, QuoteDate, SplitOutcome,
+};
+use stockwise_types::{
+    Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price, Qty,
+    RiskLimits, SessionState, Side, Split, SplitRatio, Tick, TimeInForce,
+};
+
+const DAY_NS: i64 = 86_400 * 1_000_000_000;
+/// Friday 18 December 2026, 15:00 UTC, on which everything is bought.
+const FRIDAY: i64 = 20_805 * DAY_NS + 15 * 3_600 * 1_000_000_000;
+/// The open of the next session, from which on the new shares trade.
+const MONDAY: i64 = FRIDAY + 3 * DAY_NS;
+
+struct Account(PathBuf);
+
+impl Account {
+    fn new(tag: &str) -> Self {
+        let name = format!("stockwise-splits-{tag}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> PathBuf {
+        self.0.join("paper.db")
+    }
+
+    fn open(&self) -> PaperBackplane {
+        PaperBackplane::open(&self.path()).unwrap()
+    }
+
+    /// Everything in the file but when a share was last looked at.
+    fn content(&self) -> Vec<String> {
+        let db = Connection::open(self.path()).unwrap();
+        let mut all = Vec::new();
+        for table in [
+            "cash",
+            "orders",
+            "fills",
+            "last_prices",
+            "day_start",
+            "splits",
+        ] {
+            let mut rows = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
+            let columns = rows.column_count();
+            let found = rows.query_map([], |row| {
+                let cells = (0..columns).map(|n| format!("{:?}", row.get_ref(n).unwrap()));
+                Ok(format!("{table} {}", cells.collect::<Vec<_>>().join("|")))
+            });
+            all.extend(found.unwrap().map(Result::unwrap));
+        }
+        all
+    }
+}
+
+impl Drop for Account {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn inst(symbol: &str) -> InstrumentId {
+    symbol.parse().unwrap()
+}
+
+fn px(price: Decimal) -> Price {
+    Price::try_new(price).unwrap()
+}
+
+fn risk() -> RiskLimits {
+    RiskLimits {
+        max_order_notional: dec!(1000000),
+        max_position_weight_pct: dec!(100),
+        max_daily_loss: dec!(1000000),
+        kill_switch_armed: false,
+    }
+}
+
+fn currency(symbol: &str) -> Currency {
+    inst(symbol).infer_currency(Currency::USD)
+}
+
+fn fund(paper: &mut PaperBackplane, symbol: &str) {
+    let cash = Money::new(dec!(100000), currency(symbol));
+    paper.deposit(cash).unwrap();
+}
+
+/// 100 for everything held.
+fn marks(paper: &PaperBackplane) -> BTreeMap<InstrumentId, Price> {
+    let held = paper.positions().unwrap().into_iter();
+    held.map(|p| (p.instrument, px(dec!(100)))).collect()
+}
+
+/// Place an order that waits for a price from `at_ns` on, without costs.
+fn place(
+    paper: &mut PaperBackplane,
+    symbol: &str,
+    (id, side, qty, limit): (&str, Side, Decimal, Option<Decimal>),
+    price: Decimal,
+    at_ns: i64,
+) {
+    let order = OrderIntent::Submit {
+        client_order_id: id.into(),
+        instrument: inst(symbol),
+        side,
+        qty: Qty::new(qty),
+        order_type: limit.map_or(OrderType::Market, |p| OrderType::Limit { price: px(p) }),
+        tif: TimeInForce::Gtc,
+    };
+    let (free, marks) = (CostModel::none(), marks(paper));
+    let ccy = currency(symbol);
+    let event = paper
+        .submit_for_next_price(&order, px(price), ccy, &free, &risk(), &marks, at_ns)
+        .unwrap();
+    assert!(
+        matches!(event, ExecutionEvent::Accepted { .. }),
+        "{event:?}"
+    );
+}
+
+fn quote(paper: &mut PaperBackplane, symbol: &str, price: Decimal, ts_ns: i64) -> usize {
+    let tick = Tick {
+        instrument: inst(symbol),
+        ts_ns,
+        last: px(price),
+        size: Qty::new(dec!(1)),
+        bid: None,
+        ask: None,
+        session: SessionState::Regular,
+    };
+    let marks = marks(paper);
+    paper.set_quote_dates(&BTreeMap::from([(
+        inst(symbol),
+        QuoteDate::of(&tick, None, ts_ns),
+    )]));
+    let event = MarketEvent::Tick(tick);
+    paper
+        .on_market(&event, &risk(), &marks, ts_ns)
+        .unwrap()
+        .len()
+}
+
+fn buy(paper: &mut PaperBackplane, symbol: &str, id: &str, qty: Decimal, price: Decimal, ts: i64) {
+    place(paper, symbol, (id, Side::Buy, qty, None), price, ts);
+    assert_eq!(quote(paper, symbol, price, ts), 1);
+}
+
+fn split(symbol: &str, new: i64, old: i64) -> Split {
+    Split {
+        instrument: inst(symbol),
+        ex_ns: MONDAY,
+        ratio: SplitRatio::try_new(new.into(), old.into()),
+    }
+}
+
+fn booked(outcome: SplitOutcome) -> BookedSplit {
+    match outcome {
+        SplitOutcome::Booked(booked) => booked,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Quantity, average cost and cash.
+fn holding(paper: &PaperBackplane, symbol: &str) -> (Decimal, Decimal, Decimal) {
+    let held = paper.ledger().position(&inst(symbol)).unwrap();
+    let cash = paper.ledger().cash_balance(currency(symbol)).amount;
+    (held.net_qty(), held.avg_unit_cost().unwrap(), cash)
+}
+
+#[test]
+fn a_holding_keeps_its_cost_and_is_corrected_once() {
+    // A split, a bonus issue of one for one, a reverse split and a bonus of one for two, in the
+    // United States and in India.
+    for (n, (new, old, qty, cost)) in [
+        (10, 1, dec!(100), dec!(80)),
+        (2, 1, dec!(20), dec!(400)),
+        (1, 5, dec!(2), dec!(4000)),
+        (3, 2, dec!(15), dec!(533.33333333)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for symbol in ["AAPL", "NSE:RELIANCE"] {
+            let account = Account::new(&format!("once-{n}-{}", inst(symbol).symbol()));
+            let mut paper = account.open();
+            fund(&mut paper, symbol);
+            buy(&mut paper, symbol, "a", dec!(5), dec!(700), FRIDAY);
+            buy(&mut paper, symbol, "b", dec!(5), dec!(900), FRIDAY + 1);
+            let (_, _, cash) = holding(&paper, symbol);
+            assert_eq!(cash, dec!(92000));
+
+            let event = split(symbol, new, old);
+            booked(paper.book_split(&event, MONDAY + 1).unwrap());
+            let after = holding(&paper, symbol);
+            assert_eq!((after.0, after.1.round_dp(8), after.2), (qty, cost, cash));
+            assert_eq!((after.0 * after.1).round_dp(12), dec!(8000), "{new}:{old}");
+
+            // Not again: at once, after a restart, or when the venue moves the date a little.
+            let moved = Split {
+                ex_ns: MONDAY + DAY_NS,
+                ..event.clone()
+            };
+            let content = account.content();
+            for restart in [false, true] {
+                if restart {
+                    paper = account.open();
+                }
+                for again in [&event, &moved] {
+                    let outcome = paper.book_split(again, MONDAY + 2 * DAY_NS).unwrap();
+                    assert!(matches!(outcome, SplitOutcome::Nothing), "{outcome:?}");
+                    assert_eq!(holding(&paper, symbol), after);
+                }
+            }
+            assert_eq!(account.content(), content);
+        }
+    }
+}
+
+#[test]
+fn a_split_is_no_loss_of_today_and_a_sale_of_all_leaves_nothing() {
+    let account = Account::new("loss");
+    let mut paper = account.open();
+    fund(&mut paper, "AAPL");
+    buy(&mut paper, "AAPL", "a", dec!(10), dec!(1000), FRIDAY);
+    // The last price before the split is that of Friday's close.
+    quote(
+        &mut paper,
+        "AAPL",
+        dec!(1000),
+        FRIDAY + 6 * 3_600_000_000_000,
+    );
+    booked(paper.book_split(&split("AAPL", 10, 1), MONDAY + 1).unwrap());
+    quote(&mut paper, "AAPL", dec!(99), MONDAY + 1);
+    let price = |_: &InstrumentId| Some(px(dec!(99)));
+    let (today, _) = paper.ledger().today_pnl(Currency::USD, price).unwrap();
+    assert_eq!(today, dec!(-100));
+    // A limit of 500 lets another buy through, which a loss of 9,010 would not.
+    let another = OrderIntent::Submit {
+        client_order_id: "b".into(),
+        instrument: inst("AAPL"),
+        side: Side::Buy,
+        qty: Qty::new(dec!(1)),
+        order_type: OrderType::Market,
+        tif: TimeInForce::Gtc,
+    };
+    let tight = RiskLimits {
+        max_daily_loss: dec!(500),
+        ..risk()
+    };
+    let (free, usd, none) = (CostModel::none(), Currency::USD, BTreeMap::new());
+    let sent = paper.submit_for_next_price(
+        &another,
+        px(dec!(99)),
+        usd,
+        &free,
+        &tight,
+        &none,
+        MONDAY + 2,
+    );
+    assert!(
+        matches!(sent, Ok(ExecutionEvent::Accepted { .. })),
+        "{sent:?}"
+    );
+    assert_eq!(quote(&mut paper, "AAPL", dec!(99), MONDAY + 3), 1);
+
+    place(
+        &mut paper,
+        "AAPL",
+        ("c", Side::Sell, dec!(101), None),
+        dec!(99),
+        MONDAY + 4,
+    );
+    assert_eq!(quote(&mut paper, "AAPL", dec!(99), MONDAY + 5), 1);
+    for paper in [&paper, &account.open()] {
+        assert!(paper.positions().unwrap().is_empty());
+        assert_eq!(
+            paper.ledger().cash_balance(Currency::USD).amount,
+            dec!(99900)
+        );
+    }
+}
+
+#[test]
+fn only_what_was_held_before_the_split_is_corrected() {
+    let account = Account::new("later-fills");
+    let mut paper = account.open();
+    fund(&mut paper, "AAPL");
+    // Three thirds that do not divide evenly, sold again before the split, leave nothing behind.
+    for (n, side, qty) in [
+        (0, Side::Buy, dec!(1)),
+        (1, Side::Buy, dec!(1)),
+        (2, Side::Sell, dec!(2)),
+    ] {
+        let id = format!("early-{n}");
+        place(
+            &mut paper,
+            "AAPL",
+            (&id, side, qty, None),
+            dec!(900),
+            FRIDAY - 10 + n,
+        );
+        quote(&mut paper, "AAPL", dec!(900), FRIDAY - 10 + n);
+    }
+    buy(&mut paper, "AAPL", "a", dec!(6), dec!(900), FRIDAY);
+    // Bought and sold at the new price before anybody noticed.
+    buy(&mut paper, "AAPL", "b", dec!(9), dec!(1350), MONDAY + 1);
+    place(
+        &mut paper,
+        "AAPL",
+        ("c", Side::Sell, dec!(1), None),
+        dec!(1350),
+        MONDAY + 2,
+    );
+    quote(&mut paper, "AAPL", dec!(1350), MONDAY + 2);
+
+    booked(paper.book_split(&split("AAPL", 2, 3), MONDAY + 3).unwrap());
+    // 6 at 900 became 4 at 1350, then 9 more came and 1 went.
+    let (qty, cost, _) = holding(&paper, "AAPL");
+    assert_eq!((qty, cost), (dec!(12), dec!(1350)));
+
+    // Nothing was held or ordered of this one before its split.
+    buy(&mut paper, "MSFT", "m", dec!(1), dec!(100), MONDAY + 4);
+    let outcome = paper.book_split(&split("MSFT", 2, 1), MONDAY + 5).unwrap();
+    assert!(matches!(outcome, SplitOutcome::Nothing), "{outcome:?}");
+    assert_eq!(holding(&paper, "MSFT").0, dec!(1));
+}
+
+#[test]
+fn a_short_position_is_corrected_too() {
+    let account = Account::new("short");
+    let mut paper = account.open();
+    fund(&mut paper, "AAPL");
+    place(
+        &mut paper,
+        "AAPL",
+        ("s", Side::Sell, dec!(8), None),
+        dec!(100),
+        FRIDAY,
+    );
+    quote(&mut paper, "AAPL", dec!(100), FRIDAY);
+    booked(paper.book_split(&split("AAPL", 1, 8), MONDAY + 1).unwrap());
+    assert_eq!(holding(&paper, "AAPL"), (dec!(-1), dec!(800), dec!(100800)));
+}
+
+#[test]
+fn waiting_orders_are_corrected_or_cancelled_and_named() {
+    for (symbol, name) in [("AAPL", "AAPL"), ("NSE:RELIANCE", "RELIANCE")] {
+        let account = Account::new(&format!("orders-{name}"));
+        let mut paper = account.open();
+        fund(&mut paper, symbol);
+        buy(&mut paper, symbol, "a", dec!(3), dec!(100), FRIDAY);
+        for (id, side, qty, limit) in [
+            ("even", Side::Buy, dec!(4), Some(dec!(90))),
+            ("odd", Side::Buy, dec!(5), Some(dec!(80))),
+            ("exit", Side::Sell, dec!(3), Some(dec!(150))),
+        ] {
+            place(
+                &mut paper,
+                symbol,
+                (id, side, qty, limit),
+                dec!(100),
+                FRIDAY + 2,
+            );
+        }
+        // Sent when the new shares traded already.
+        place(
+            &mut paper,
+            symbol,
+            ("new", Side::Buy, dec!(5), Some(dec!(170))),
+            dec!(200),
+            MONDAY + 1,
+        );
+
+        let report = booked(paper.book_split(&split(symbol, 1, 2), MONDAY + 2).unwrap());
+        let open = paper.open_orders().unwrap();
+        let open: Vec<_> = open
+            .iter()
+            .map(|o| (o.client_order_id.as_str(), o.qty.as_decimal(), o.order_type))
+            .collect();
+        let limit = |p| OrderType::Limit { price: px(p) };
+        assert_eq!(
+            open,
+            [
+                ("even", dec!(2), limit(dec!(180))),
+                // All of what is held, a fraction included, can still be sold.
+                ("exit", dec!(1.5), limit(dec!(300))),
+                ("new", dec!(5), limit(dec!(170))),
+            ]
+        );
+        let text = report.to_string();
+        for part in [
+            name,
+            "1 for 2",
+            "even",
+            "exit",
+            "odd",
+            "cancelled",
+            "180",
+            "300",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(!text.contains("order new"), "{text}");
+        let again = paper.book_split(&split(symbol, 1, 2), MONDAY + 3).unwrap();
+        assert!(matches!(again, SplitOutcome::Nothing));
+        assert_eq!(paper.open_orders().unwrap().len(), 3);
+
+        // 200 is a price of a new share, far above the old limit of 90 and that of the exit.
+        assert_eq!(quote(&mut paper, symbol, dec!(200), MONDAY + 4), 0);
+        assert_eq!(quote(&mut paper, symbol, dec!(300), MONDAY + 5), 1);
+        assert!(paper.positions().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_corrected_order_keeps_the_charges_it_was_placed_with() {
+    let account = Account::new("charges");
+    let mut paper = account.open();
+    let (symbol, inr) = ("RELIANCE.NS", Currency::INR);
+    fund(&mut paper, symbol);
+    let order = OrderIntent::Submit {
+        client_order_id: "w".into(),
+        instrument: inst(symbol),
+        side: Side::Buy,
+        qty: Qty::new(dec!(10)),
+        order_type: OrderType::Limit {
+            price: px(dec!(90)),
+        },
+        tif: TimeInForce::Gtc,
+    };
+    let (costs, none) = (
+        PriceList::Zerodha.for_instrument(&inst(symbol)),
+        BTreeMap::new(),
+    );
+    paper
+        .submit_for_next_price(&order, px(dec!(100)), inr, &costs, &risk(), &none, FRIDAY)
+        .unwrap();
+    booked(paper.book_split(&split(symbol, 5, 1), MONDAY + 1).unwrap());
+    assert_eq!(quote(&mut paper, symbol, dec!(18), MONDAY + 2), 1);
+    let fills = paper.recent_fills(9).unwrap();
+    assert_eq!(fills[0].fill_qty.as_decimal(), dec!(50));
+    // Of 900 at Zerodha: no brokerage, STT 0.9, exchange 0.02763, SEBI 0.0009, GST, stamp 0.135.
+    assert_eq!(fills[0].fee, Money::new(dec!(1.07), inr));
+}
+
+/// A price from before the split may be one of an old share.
+#[test]
+fn a_corrected_order_does_not_fill_on_a_price_from_before_the_split() {
+    let account = Account::new("old-price");
+    let mut paper = account.open();
+    fund(&mut paper, "AAPL");
+    buy(&mut paper, "AAPL", "a", dec!(1), dec!(100), FRIDAY);
+    let exit = ("exit", Side::Sell, dec!(1), Some(dec!(150)));
+    place(&mut paper, "AAPL", exit, dec!(100), FRIDAY + 1);
+    booked(paper.book_split(&split("AAPL", 10, 1), MONDAY + 1).unwrap());
+    // 100 is above the new limit of 15, and was not above the old one.
+    assert_eq!(quote(&mut paper, "AAPL", dec!(100), MONDAY - 1), 0);
+    assert_eq!(quote(&mut paper, "AAPL", dec!(15), MONDAY + 2), 1);
+}
+
+#[test]
+fn without_a_clear_ratio_nothing_changes() {
+    let account = Account::new("unclear");
+    let mut paper = account.open();
+    fund(&mut paper, "AAPL");
+    buy(&mut paper, "AAPL", "a", dec!(10), dec!(100), FRIDAY);
+    let waits = ("w", Side::Buy, dec!(1), Some(dec!(90)));
+    place(&mut paper, "AAPL", waits, dec!(100), FRIDAY + 1);
+    let refused = |paper: &mut PaperBackplane, event: &Split| {
+        // Only from when on the waiting order sees prices may change.
+        let content = || {
+            let all = account.content().into_iter();
+            all.filter(|row| !row.starts_with("orders"))
+                .collect::<Vec<_>>()
+        };
+        let before = (
+            content(),
+            holding(paper, "AAPL"),
+            paper.open_orders().unwrap(),
+        );
+        let outcome = paper.book_split(event, MONDAY + 1).unwrap();
+        let SplitOutcome::Unclear(why) = outcome else {
+            panic!("{outcome:?}");
+        };
+        let after = (
+            content(),
+            holding(paper, "AAPL"),
+            paper.open_orders().unwrap(),
+        );
+        assert_eq!(after, before);
+        assert!(
+            why.contains("AAPL") && why.contains("nothing was changed"),
+            "{why}"
+        );
+    };
+    refused(&mut paper, &split("AAPL", 1281, 1000));
+    // The venue restated Friday's prices for it, so they do not reach the buy at 90. Monday's do.
+    assert_eq!(quote(&mut paper, "AAPL", dec!(78), FRIDAY + 2), 0);
+    // Booked as 2 for 1, and now the venue says 4 for 1.
+    booked(paper.book_split(&split("AAPL", 2, 1), MONDAY + 1).unwrap());
+    refused(&mut paper, &split("AAPL", 4, 1));
+    // Not before it takes effect.
+    let next = Split {
+        ex_ns: MONDAY + 40 * DAY_NS,
+        ..split("AAPL", 4, 1)
+    };
+    let outcome = paper.book_split(&next, MONDAY + 2).unwrap();
+    assert!(matches!(outcome, SplitOutcome::Nothing), "{outcome:?}");
+    // The next one counts from the quantity after the first.
+    booked(paper.book_split(&next, next.ex_ns + 1).unwrap());
+    assert_eq!(holding(&account.open(), "AAPL").0, dec!(80));
+}
+
+#[test]
+fn two_programs_correct_a_split_once() {
+    let account = Account::new("race");
+    let mut paper = account.open();
+    fund(&mut paper, "AAPL");
+    buy(&mut paper, "AAPL", "a", dec!(10), dec!(100), FRIDAY);
+    let done: usize = std::thread::scope(|s| {
+        let tries: Vec<_> = (0..6)
+            .map(|_| {
+                s.spawn(|| {
+                    let outcome = account.open().book_split(&split("AAPL", 10, 1), MONDAY + 1);
+                    usize::from(matches!(outcome, Ok(SplitOutcome::Booked(_))))
+                })
+            })
+            .collect();
+        tries.into_iter().map(|t| t.join().unwrap()).sum()
+    });
+    assert_eq!(done, 1);
+    assert_eq!(holding(&account.open(), "AAPL").0, dec!(100));
+}
+
+/// Splits are looked for from the purchase or the order on, and not again within a quarter of an hour:
+/// sessions open on one.
+#[test]
+fn each_share_is_looked_up_once_in_a_quarter_of_an_hour() {
+    let account = Account::new("checks");
+    let mut paper = account.open();
+    fund(&mut paper, "AAPL");
+    buy(&mut paper, "AAPL", "a", dec!(1), dec!(100), FRIDAY);
+    buy(&mut paper, "BTC-USD", "coin", dec!(1), dec!(100), FRIDAY);
+    place(
+        &mut paper,
+        "MSFT",
+        ("m", Side::Buy, dec!(1), Some(dec!(9))),
+        dec!(10),
+        FRIDAY + 5,
+    );
+    let due = |paper: &PaperBackplane, now_ns| -> Vec<_> {
+        let checks = paper.split_checks(now_ns).unwrap();
+        checks
+            .into_iter()
+            .map(|c| (c.instrument.symbol().to_string(), c.since_ns))
+            .collect()
+    };
+    // The one with a waiting order first.
+    let both = [
+        ("MSFT".to_string(), FRIDAY + 5),
+        ("AAPL".to_string(), FRIDAY),
+    ];
+    assert_eq!(due(&paper, MONDAY - 1), both);
+    paper.note_split_check(&inst("AAPL"), MONDAY - 1).unwrap();
+    assert_eq!(due(&paper, MONDAY - 1), both[..1]);
+    // 15:00 has come.
+    assert_eq!(due(&account.open(), MONDAY + 1), both);
+}
+
+/// The tables that version 7 added, taken out again.
+#[test]
+fn an_account_of_format_6_keeps_everything_and_an_old_split_is_corrected_then() {
+    let account = Account::new("format-6");
+    let mut paper = account.open();
+    fund(&mut paper, "AAPL");
+    buy(&mut paper, "AAPL", "a", dec!(10), dec!(100), FRIDAY);
+    let waits = ("w", Side::Buy, dec!(1), Some(dec!(40)));
+    place(&mut paper, "AAPL", waits, dec!(100), FRIDAY + 1);
+    // Bought after the split, when the program did not know of it.
+    buy(&mut paper, "AAPL", "b", dec!(5), dec!(50), MONDAY + 1);
+    let before = holding(&paper, "AAPL");
+    drop(paper);
+    let content = account.content();
+    let raw = Connection::open(account.path()).unwrap();
+    raw.execute_batch(
+        "DROP TABLE splits; DROP TABLE split_checks; DROP TABLE split_notes; PRAGMA user_version = 6;",
+    )
+    .unwrap();
+    drop(raw);
+    assert!(PaperBackplane::open_read_only(&account.path()).is_err());
+
+    let mut paper = account.open();
+    assert_eq!(holding(&paper, "AAPL"), before);
+    assert_eq!(account.content(), content);
+    booked(paper.book_split(&split("AAPL", 2, 1), MONDAY + 2).unwrap());
+    // 20 at 50 and 5 at 50.
+    let (qty, cost, cash) = holding(&account.open(), "AAPL");
+    assert_eq!((qty, cost, cash), (dec!(25), dec!(50), before.2));
+    // A look without writing sees the same.
+    let look = PaperBackplane::open_read_only(&account.path())
+        .unwrap()
+        .unwrap();
+    assert_eq!(holding(&look, "AAPL"), (qty, cost, cash));
+    // What was traded stays on record as it was.
+    let first = paper.recent_fills(9).unwrap().pop().unwrap();
+    assert_eq!(
+        (first.fill_qty.as_decimal(), first.fill_price),
+        (dec!(10), px(dec!(100)))
+    );
+}
+
+/// A fill can be stored after a later one, when an order meets prices that nobody watched.
+#[test]
+fn a_fill_from_before_the_split_counts_as_such_wherever_it_is_stored() {
+    let account = Account::new("late-fill");
+    let mut paper = account.open();
+    fund(&mut paper, "AAPL");
+    buy(&mut paper, "AAPL", "a", dec!(10), dec!(100), FRIDAY);
+    buy(&mut paper, "AAPL", "b", dec!(5), dec!(50), MONDAY + 1);
+    buy(&mut paper, "AAPL", "late", dec!(2), dec!(100), FRIDAY + 2);
+    booked(paper.book_split(&split("AAPL", 2, 1), MONDAY + 2).unwrap());
+    // Ten and two old shares, and five new ones.
+    assert_eq!(holding(&paper, "AAPL").0, dec!(29));
+    // One stored after the correction is in new shares, whatever its date.
+    buy(&mut paper, "AAPL", "later", dec!(1), dec!(50), FRIDAY + 3);
+    assert_eq!(holding(&account.open(), "AAPL").0, dec!(30));
+}

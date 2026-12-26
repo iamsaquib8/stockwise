@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::str::FromStr;
 use stockwise_bus::EventEnvelope;
 use stockwise_types::{
-    Currency, ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, Qty, Side, TimeInForce,
+    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, Qty, Side, TimeInForce,
 };
 
 /// Shares or units a built-in strategy buys when no size is given.
@@ -337,6 +337,10 @@ impl Strategy for SizedStrategy {
         self.inner.on_execution(env, ctx);
     }
 
+    fn on_reference(&mut self, bar: &Bar) {
+        self.inner.on_reference(bar);
+    }
+
     fn set_order_prefix(&mut self, prefix: &str) {
         self.order_prefix = format!("{prefix}-");
         self.inner.set_order_prefix(prefix);
@@ -362,7 +366,7 @@ mod tests {
     use crate::replay::{ReplayConfig, ReplayResult, run_replay};
     use crate::sim::FillTiming;
     use crate::toml_strategy::{TomlStrategySpec, resolve_strategy_spec};
-    use stockwise_types::{Bar, Money, OrderType, Price, RiskLimits};
+    use stockwise_types::{Money, OrderType, Price, RiskLimits};
 
     fn limits(weight: Decimal) -> RiskLimits {
         RiskLimits {
