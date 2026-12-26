@@ -119,6 +119,7 @@ impl MarketFeed for Feed {
             bars: self.bars.iter().filter(|b| asked(b)).cloned().collect(),
             unofficial: self.unofficial.clone().filter(asked),
             dividends: self.dividends.iter().filter(|d| paid(d)).cloned().collect(),
+            splits: Vec::new(),
             hours: None,
         })
     }
@@ -935,13 +936,15 @@ fn shares_come_from_a_group_or_a_file() {
     };
     assert_eq!(list("\u{feff}AAPL\nMSFT\n"), Ok(2));
     assert_eq!(list("\u{feff}# My list\nAAPL\n"), Ok(1));
-    for line in ["AAPL,MSFT", "AAPL MSFT", "AAPL\tMSFT"] {
+    assert_eq!(list("AAPL, MSFT # both\n"), Ok(2));
+    for line in ["AAPL MSFT", "AAPL\tMSFT"] {
         let why = list(&format!("# My list\n\n{line}\n")).unwrap_err();
-        assert_eq!(why, format!("one symbol on each line; line 3 has `{line}`"));
+        assert!(why.contains("line 3: `AAPL"), "{why}");
+        assert!(why.ends_with("separate symbols with commas"), "{why}");
     }
     let why = list("AAPL\nNOPE:X:Y\n").unwrap_err();
     assert!(
-        why.starts_with("line 2 of `list.txt`: invalid symbol `NOPE:X:Y`"),
+        why.starts_with("`list.txt` has a mistake: line 2: invalid symbol `NOPE:X:Y`"),
         "{why}"
     );
     for text in ["", "\u{feff}", "# AAPL\n\n"] {

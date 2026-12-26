@@ -71,6 +71,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
     let output = BacktestOutput {
         symbol: symbol.into(),
         source: None,
+        symbols_file: None,
         missing_days: Vec::new(),
         bars: events.len(),
         unofficial_closes: Vec::new(),
@@ -92,6 +93,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
         size: None,
         query: BarQuery {
             symbols: Vec::new(),
+            file: None,
             from: None,
             to: None,
             resolution: "1d".into(),

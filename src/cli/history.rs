@@ -2,6 +2,7 @@
 //! [`stockwise_venues::history`]; this file words its messages.
 
 use crate::cli::error::bail_invalid;
+use crate::cli::symbol_file::SymbolFile;
 use crate::cli::{OutputFormat, bhavcopy, own, runtime, symbols};
 use anyhow::Result;
 #[cfg(test)]
@@ -9,7 +10,7 @@ use rust_decimal_macros::dec;
 use std::io::IsTerminal;
 use std::sync::Mutex;
 use stockwise_types::{Bar, InstrumentId};
-use stockwise_vault::{SegmentKind, Vault};
+use stockwise_vault::{SegmentKind, SegmentMeta, Vault};
 use stockwise_venues::history::{self, Note, Reporter, start_of};
 use stockwise_venues::{KeylessRouter, MarketFeed, VenueError};
 
@@ -21,6 +22,8 @@ pub(crate) use history::{DAY_NS, day_of, missing, now_ns, warmup_lead_ns};
 pub struct BarQuery {
     /// Instruments to load; empty for the default.
     pub symbols: Vec<String>,
+    /// The file that names the instruments, instead of `symbols`.
+    pub file: Option<SymbolFile>,
     /// First day, `YYYY-MM-DD`.
     pub from: Option<String>,
     /// Last day, `YYYY-MM-DD`.
@@ -34,6 +37,14 @@ pub struct BarQuery {
 }
 
 impl BarQuery {
+    /// The instruments as typed or from the file; empty for the default.
+    pub fn chosen(&self) -> Vec<String> {
+        match &self.file {
+            Some(file) => file.ids().iter().map(ToString::to_string).collect(),
+            None => self.symbols.clone(),
+        }
+    }
+
     /// Name of the source for machines, when it is not the default feed.
     pub fn source_name(&self) -> Option<&'static str> {
         if self.own {
@@ -221,16 +232,89 @@ pub(crate) async fn pull(
         bail_invalid!("name a symbol, or a whole market with `--market`");
     };
     let id = symbols::parse(symbol)?;
-    bhavcopy::refuse_raw(&id)?;
     let kind = bar_kind(resolution)?;
-    let (from, to) = date_range(from, to)?;
+    let range = date_range(from, to)?;
+    let (segments, summary) = pull_one(&KeylessRouter::new()?, vault, &id, kind, range).await?;
+    runtime::emit_segments(format, &segments, &summary)
+}
+
+/// `stockwise vault pull --file`. A symbol that fails does not stop the others, unless the connection does.
+pub(crate) async fn pull_file(
+    feed: &dyn MarketFeed,
+    vault: &Vault,
+    file: &SymbolFile,
+    resolution: &str,
+    from: Option<&str>,
+    to: Option<&str>,
+    format: OutputFormat,
+) -> Result<()> {
+    let kind = bar_kind(resolution)?;
+    let range = date_range(from, to)?;
+    let ids = file.ids();
+    let (mut segments, mut pulled, mut first_error) = (Vec::new(), 0, None);
+    for id in &ids {
+        match pull_one(feed, vault, id, kind, range).await {
+            Ok((new, summary)) => {
+                if format == OutputFormat::Human {
+                    println!("{summary}");
+                }
+                segments.extend(new);
+                pulled += 1;
+            }
+            Err(e) => {
+                let offline = is_offline(&e);
+                let e = file.locate(e.context(id.to_string()));
+                clear_progress();
+                eprintln!("warning: {e:#}");
+                first_error.get_or_insert(e);
+                if offline {
+                    break;
+                }
+            }
+        }
+    }
+    if format != OutputFormat::Human {
+        runtime::emit_segments(format, &segments, "")?;
+    }
+    let missing = ids.len() - pulled;
+    match first_error {
+        Some(e) => Err(e.context(format!(
+            "{missing} of {} symbols were not downloaded",
+            ids.len()
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Whether the venue cannot be reached or wants a pause, so that the next symbol would fail too.
+fn is_offline(err: &anyhow::Error) -> bool {
+    err.chain().any(|e| {
+        matches!(
+            e.downcast_ref(),
+            Some(
+                VenueError::Disconnected(_)
+                    | VenueError::Timeout(_)
+                    | VenueError::RateLimited { .. }
+            )
+        )
+    })
+}
+
+/// Download one symbol. The answer is what is saved of it, and a sentence about that.
+async fn pull_one(
+    feed: &dyn MarketFeed,
+    vault: &Vault,
+    id: &InstrumentId,
+    kind: SegmentKind,
+    (from, to): (Option<i64>, Option<i64>),
+) -> Result<(Vec<SegmentMeta>, String)> {
+    bhavcopy::refuse_raw(id)?;
     let end = to.unwrap_or_else(now_ns);
-    let router = KeylessRouter::new()?;
-    let start = start_of(&router, vault, &id, kind, from, end, &Terminal).await?;
-    let synced = sync(&router, vault, &id, kind, start, end.min(now_ns())).await;
+    let start = start_of(feed, vault, id, kind, from, end, &Terminal).await?;
+    let synced = sync(feed, vault, id, kind, start, end.min(now_ns())).await;
     let synced = synced?;
 
-    let bars = vault.read_bars(&id, kind, start, end)?;
+    let bars = vault.read_bars(id, kind, start, end)?;
     let mut summary = format!("pulled {} new bars for {id}", synced.new_bars);
     if let (Some(first), Some(last)) = (bars.first(), bars.last()) {
         summary.push_str(&format!(
@@ -247,14 +331,21 @@ pub(crate) async fn pull(
             );
         }
     } else {
-        eprintln!("note: the venue has no finished {resolution} bars for {id} in that range");
+        eprintln!(
+            "note: the venue has no finished {} bars for {id} in that range",
+            if kind == SegmentKind::Bars1d {
+                "1d"
+            } else {
+                "1m"
+            }
+        );
     }
     let segments: Vec<_> = vault
-        .list_segments(Some(&id))?
+        .list_segments(Some(id))?
         .into_iter()
         .filter(|s| s.kind == kind)
         .collect();
-    runtime::emit_segments(format, &segments, &summary)
+    Ok((segments, summary))
 }
 
 #[cfg(test)]

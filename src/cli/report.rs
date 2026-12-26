@@ -72,6 +72,9 @@ impl BacktestArgs {
 #[derive(Debug, Clone, Serialize)]
 pub struct BacktestOutput {
     pub symbol: String,
+    /// Name of the file that named the symbols.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbols_file: Option<String>,
     /// Exchange whose daily files the prices are from, or `own` for the user's own file.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<&'static str>,
@@ -391,6 +394,13 @@ pub fn check_target(path: &Path, force: bool) -> Result<()> {
     Ok(())
 }
 
+/// Name the `--file` with the symbols where the output has no place for it.
+pub(super) fn note_file(run: &Run, format: OutputFormat) {
+    if let (Some(file), OutputFormat::Csv) = (&run.args.query.file, format) {
+        eprintln!("note: symbols: {}", file.label());
+    }
+}
+
 /// Print `output`, and save it when `--report` was given.
 pub fn emit(output: &BacktestOutput, run: &Run, format: OutputFormat) -> Result<()> {
     // Saved first, so that closing a pager early does not lose the page.
@@ -399,6 +409,7 @@ pub fn emit(output: &BacktestOutput, run: &Run, format: OutputFormat) -> Result<
         std::fs::write(path, report_html::render(output, run)?)
             .with_context(|| format!("cannot write `{}`", path.display()))?;
     }
+    note_file(run, format);
     if format != OutputFormat::Human {
         for missing in &output.missing_days {
             eprintln!("warning: {}", missing.text());
@@ -749,6 +760,9 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
         report.bars
     );
     out.push_str(&row("Period", &format!("{from} to {to}")));
+    if let Some(file) = &run.args.query.file {
+        out.push_str(&row("Symbols", &file.label()));
+    }
     if let Some(label) = run.args.query.source_label() {
         out.push_str(&row("Prices", label));
     }

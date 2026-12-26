@@ -10,6 +10,7 @@ use crate::cli::quotes::{self, emit_quotes};
 use crate::cli::record;
 use crate::cli::references;
 use crate::cli::report::{self, BacktestOutput};
+use crate::cli::symbol_file::SymbolFile;
 use crate::cli::symbols;
 use crate::cli::{OutputFormat, VaultCommand, csv_escape, output, own, paper};
 use anyhow::{Context, Result, bail};
@@ -185,7 +186,20 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
 
     match action {
         VaultCommand::Pull {
+            file: Some(path),
+            resolution,
+            from,
+            to,
+            ..
+        } => {
+            let file = SymbolFile::read(path)?;
+            let feed = KeylessRouter::new()?;
+            let (from, to) = (from.as_deref(), to.as_deref());
+            history::pull_file(&feed, &vault, &file, resolution, from, to, format).await
+        }
+        VaultCommand::Pull {
             symbol,
+            file: None,
             source,
             market,
             resolution,
@@ -416,6 +430,15 @@ pub async fn run_backtest(
     args: &report::BacktestArgs,
     format: OutputFormat,
 ) -> Result<()> {
+    let tested = backtest(cfg, args, format).await;
+    tested.map_err(|e| SymbolFile::locate_in(args.query.file.as_ref(), e))
+}
+
+async fn backtest(
+    cfg: &WorkspaceConfig,
+    args: &report::BacktestArgs,
+    format: OutputFormat,
+) -> Result<()> {
     let query = &args.query;
     if let Some(path) = &args.report {
         if !args.others.is_empty() {
@@ -425,7 +448,7 @@ pub async fn run_backtest(
         }
         report::check_target(path, args.force)?;
     }
-    let list = default_backtest_symbols_or_fallback(&query.symbols);
+    let list = default_backtest_symbols_or_fallback(&query.chosen());
     let raw_ids = parse_ids(&list)?;
     // Deduplicate instruments while preserving first-seen order.
     let mut seen = std::collections::BTreeSet::new();
@@ -659,6 +682,7 @@ fn test_strategy(
     Ok(BacktestOutput {
         symbol: String::new(),
         source: args.query.source_name(),
+        symbols_file: args.query.file.as_ref().map(|f| f.name().to_string()),
         missing_days: Vec::new(),
         unofficial_closes: Vec::new(),
         bars: events.len(),

@@ -347,6 +347,7 @@ mod tests {
         BacktestOutput {
             symbol: "NASDAQ:AAPL".into(),
             source: None,
+            symbols_file: None,
             missing_days: Vec::new(),
             bars: events.len(),
             unofficial_closes: Vec::new(),

@@ -19,6 +19,28 @@ Codes: `usage`, `invalid_input`, `rejected`, `not_found`, `io`, `auth`, `network
 `rate_limited`, `venue`, `error`. Exit code `0` is success, `2` is bad arguments, `1` is any other
 failure.
 
+## Symbols from a file
+
+`backtest`, `run`, `vault pull` and `signal check` take `--file <LIST>` instead of symbols on the command line:
+
+```bash
+stockwise backtest sma-cross --file my-basket.txt
+stockwise vault pull --file my-basket.txt --from 2021-01-01
+```
+
+```text
+# my-basket.txt
+AAPL
+MSFT, JNJ      # several on one line, with commas
+```
+
+Everything after `#` is a comment, and empty lines are skipped. Company names work as they do on the command
+line, with spaces too. A symbol that cannot be read, or that is there twice under any of its names, stops the
+command before it starts, and the message names each line. When a price source does not have a symbol, the
+message names its line too. The report names the file (`symbols_file` with `--json`), without its folder.
+
+A computer that starts `stockwise` by itself may do so in another folder, so give it the full path of the file.
+
 ## Tab completion
 
 For symbols, strategies, venues and AI hosts. **Check `stockwise --version` first: it must be 0.9.0 or
@@ -209,6 +231,7 @@ Local market data. See [Data and vault](data.md).
 | Command | Options |
 |---|---|
 | `stockwise vault pull <SYMBOL>` | `--resolution 1d` (default) or `1m`, `--from`, `--to` (`YYYY-MM-DD`), `--source nse` or `bse` |
+| `stockwise vault pull --file <LIST>` | The [symbols in a file](#symbols-from-a-file), with `--resolution`, `--from`, `--to`. A symbol that fails does not stop the others |
 | `stockwise vault pull --market nse` | `--from`, `--to`: the whole market's daily files |
 | `stockwise vault record [SYMBOLS]...` | `--duration-secs <N>` (default 10) |
 | `stockwise vault import <SYMBOL> <FILE>` | Load [your own prices](data.md#your-own-prices) from a CSV file. `--split-adjusted yes` or `no` (required), `--resolution`, `--currency <CODE>`, `--replace` |
@@ -228,6 +251,7 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 | Option | Meaning |
 |---|---|
 | `--symbols` | Symbols to test. Else `-w`, then the config groups, then `AAPL,NVDA` |
+| `--file <LIST>` | The [symbols in a file](#symbols-from-a-file), instead of `--symbols` |
 | `--from`, `--to` | First and last day (`YYYY-MM-DD`) |
 | `--resolution` | `1d` (default) or `1m` |
 | `--size` | `25%` of the account, or a quantity |
@@ -257,7 +281,7 @@ Name the shares in one of three ways, at most 100 in one check:
 |---|---|
 | `--symbols` | Shares, comma separated |
 | `--group <NAME>` | A `[[groups]]` entry of `stockwise.toml` |
-| `--file <LIST>` | A text file with one symbol on each line. Empty lines and lines that start with `#` are skipped |
+| `--file <LIST>` | The [symbols in a file](#symbols-from-a-file) |
 | `--from` | First day to test (`YYYY-MM-DD`). Default: 5 years ago |
 
 | Answer | Meaning |
@@ -311,7 +335,8 @@ stockwise run sma-cross --symbols AAPL --resolution 1d
 ```
 
 Runs a strategy on finished bars against the paper account until `Ctrl+C`. See
-[Paper trading](paper.md#run). `--paper` is the default. `--live` needs `--yes-live` and does not
+[Paper trading](paper.md#run). `--file <LIST>` takes the [symbols in a file](#symbols-from-a-file) instead of `--symbols`.
+`--paper` is the default. `--live` needs `--yes-live` and does not
 trade yet. `--headless` is accepted and has no effect.
 
 ## order

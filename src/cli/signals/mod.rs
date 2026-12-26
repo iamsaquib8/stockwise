@@ -8,12 +8,13 @@ use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
 use crate::cli::exchange_time::{hours_known, time_zone};
 use crate::cli::history::{DAY_NS, date_range, now_ns};
+use crate::cli::symbol_file::SymbolFile;
 use crate::cli::{OutputFormat, report, symbols};
 use anyhow::{Context, Result, bail};
 use chrono::DateTime;
 use clap::{ArgGroup, Subcommand};
 use prices::{Prices, is_weekend, load};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::slice::from_ref;
 use stockwise_engine::benchmark::market_index;
 use stockwise_engine::{
@@ -46,7 +47,7 @@ pub enum SignalCommand {
         /// Check the shares of this group in `stockwise.toml`.
         #[arg(long, value_name = "NAME")]
         group: Option<String>,
-        /// Check the shares in this text file, one on each line.
+        /// Check the shares in this text file: one on each line, or several with commas.
         #[arg(long, value_name = "LIST")]
         file: Option<PathBuf>,
         /// First day to test (`YYYY-MM-DD`). Default: 5 years ago.
@@ -59,6 +60,8 @@ pub enum SignalCommand {
 struct Request {
     spec: TomlStrategySpec,
     ids: Vec<InstrumentId>,
+    /// Where `ids` are from, with `--file`.
+    file: Option<SymbolFile>,
     from_ns: i64,
 }
 
@@ -107,10 +110,18 @@ pub(crate) async fn run(
     format: OutputFormat,
 ) -> Result<()> {
     let began_ns = now_ns();
-    let Request { spec, ids, from_ns } = request(cfg, action, began_ns)?;
+    let Request {
+        spec,
+        ids,
+        file,
+        from_ns,
+    } = request(cfg, action, began_ns)?;
     let vault = Vault::open(&Vault::default_dir())?;
     let router = KeylessRouter::new()?;
-    let rows = check(&router, &vault, &spec, &ids, from_ns, began_ns, &now_ns).await;
+    let mut rows = check(&router, &vault, &spec, &ids, from_ns, began_ns, &now_ns).await;
+    if let Some(file) = &file {
+        name_lines(&mut rows, file);
+    }
     output::emit(&rows, &spec, from_ns, format)?;
     if rows.iter().all(|row| row.tested().is_err()) {
         bail!("no share has an answer");
@@ -127,8 +138,8 @@ fn request(cfg: &WorkspaceConfig, action: &SignalCommand, now_ns: i64) -> Result
         file,
         from,
     } = action;
-    let ids =
-        InstrumentId::one_per_listing(shares(cfg, symbols, group.as_deref(), file.as_deref())?);
+    let file = SymbolFile::given(file.as_deref())?;
+    let ids = InstrumentId::one_per_listing(shares(cfg, symbols, group.as_deref(), file.as_ref())?);
     if ids.is_empty() {
         bail_invalid!("there are no shares to check");
     }
@@ -148,15 +159,27 @@ fn request(cfg: &WorkspaceConfig, action: &SignalCommand, now_ns: i64) -> Result
     Ok(Request {
         spec: rule(strategy)?,
         ids,
+        file,
         from_ns,
     })
+}
+
+/// Say where a symbol stands that could not be tested.
+fn name_lines(rows: &mut [Row], file: &SymbolFile) {
+    for row in rows {
+        if let Err(reason) = &mut row.signal
+            && let Some(line) = file.line_in(&row.id.to_string())
+        {
+            *reason = format!("{line}: {reason}");
+        }
+    }
 }
 
 fn shares(
     cfg: &WorkspaceConfig,
     symbols: &[String],
     group: Option<&str>,
-    file: Option<&Path>,
+    file: Option<&SymbolFile>,
 ) -> Result<Vec<InstrumentId>> {
     if let Some(name) = group {
         let Some(group) = cfg.groups.iter().find(|group| group.name == name) else {
@@ -171,29 +194,10 @@ fn shares(
         };
         return Ok(group.watch.clone());
     }
-    let Some(path) = file else {
-        return symbols.iter().map(|raw| symbols::parse(raw)).collect();
-    };
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("cannot read `{}`", path.display()))?;
-    let mut ids = Vec::new();
-    // Some editors put a byte order mark at the start.
-    let lines = text.trim_start_matches('\u{feff}').lines().map(str::trim);
-    for (n, line) in lines.enumerate() {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let n = n + 1;
-        if line.contains(|c: char| c == ',' || c.is_whitespace()) {
-            bail_invalid!("one symbol on each line; line {n} has `{line}`");
-        }
-        let id = symbols::parse(line);
-        ids.push(id.with_context(|| format!("line {n} of `{}`", path.display()))?);
+    match file {
+        Some(file) => Ok(file.ids()),
+        None => symbols.iter().map(|raw| symbols::parse(raw)).collect(),
     }
-    if ids.is_empty() {
-        bail_invalid!("there are no symbols in `{}`", path.display());
-    }
-    Ok(ids)
 }
 
 /// The rule, sized as it is tested. Built once here, so that a bad file is one error and not a reason
