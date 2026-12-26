@@ -13,7 +13,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::str::FromStr;
-use stockwise_types::{InstrumentId, MarketEvent, Money, Qty, RiskLimits};
+use std::sync::Arc;
+use stockwise_types::{Bar, InstrumentId, MarketEvent, Money, Qty, RiskLimits};
 
 /// Supported built-in declarative strategy kinds for TOML v2 files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -92,6 +93,9 @@ pub struct TomlStrategySpec {
     /// The symbols of the run, set by [`Self::with_symbols`].
     #[serde(skip)]
     pub symbols: Vec<InstrumentId>,
+    /// Bars of the other symbols that the rules look at, set by [`Self::with_references`].
+    #[serde(skip)]
+    pub references: Option<Arc<[Bar]>>,
 }
 
 impl TomlStrategySpec {
@@ -124,6 +128,7 @@ impl TomlStrategySpec {
             rank_by: None,
             min_trade: None,
             symbols: Vec::new(),
+            references: None,
         }
     }
 
@@ -161,6 +166,42 @@ impl TomlStrategySpec {
     pub fn with_symbols(mut self, symbols: &[InstrumentId]) -> Self {
         self.symbols = symbols.to_vec();
         self
+    }
+
+    /// The symbols that the rules look at with `of`, which need not be traded.
+    pub fn reference_symbols(&self) -> Result<Vec<InstrumentId>, EngineError> {
+        Ok(rules::references(&self.rule_text())?.0)
+    }
+
+    /// Bars needed of each of [`Self::reference_symbols`] before every condition can hold.
+    #[must_use]
+    pub fn reference_warmup_bars(&self) -> usize {
+        // Rules that do not parse never run.
+        rules::references(&self.rule_text()).map_or(0, |(_, bars)| bars)
+    }
+
+    /// Give the rules the finished bars of [`Self::reference_symbols`], of all times: a bar counts for
+    /// a decision only once it has ended.
+    #[must_use]
+    pub fn with_references(mut self, mut bars: Vec<Bar>) -> Self {
+        bars.sort_by_key(|bar| bar.close_ts_ns);
+        self.references = Some(bars.into());
+        self
+    }
+
+    /// The bars for the rules. Fails when they need some and got none.
+    fn known_references(&self) -> Result<&[Bar], EngineError> {
+        if let Some(bars) = &self.references {
+            return Ok(bars);
+        }
+        match self.reference_symbols()?.first() {
+            Some(symbol) => Err(EngineError::InvalidStrategySpec(format!(
+                "the rules look at {}, and this command does not load its prices; use `stockwise \
+                 backtest` or `stockwise run`",
+                symbol.to_string().trim_start_matches("AUTO:")
+            ))),
+            None => Ok(&[]),
+        }
     }
 
     /// Replace the size with `raw`: `"25%"` of account equity, or a fixed quantity such as `"10"`.
@@ -525,7 +566,9 @@ impl TomlStrategySpec {
         if self.kind == StrategyKind::Rebalance {
             let plan = self.rebalance_plan()?;
             let text = self.rule_text();
-            return Ok(Box::new(RebalanceStrategy::new(trimmed_name, plan, &text)?));
+            let bars = self.known_references()?;
+            let basket = RebalanceStrategy::new(trimmed_name, plan, &text, bars)?;
+            return Ok(Box::new(basket));
         }
         let (qty, size_rule) = self.sizing()?;
         let (trailing_pct, atr) = self.stops()?;
@@ -578,7 +621,8 @@ impl TomlStrategySpec {
                 Box::new(BreakoutStrategy::new(trimmed_name, lookback, qty))
             }
             StrategyKind::Rules => {
-                Box::new(RulesStrategy::new(trimmed_name, &self.rule_text(), qty)?)
+                let (text, bars) = (self.rule_text(), self.known_references()?);
+                Box::new(RulesStrategy::new(trimmed_name, &text, bars, qty)?)
             }
             StrategyKind::Rebalance => unreachable!("returned above"),
         };

@@ -6,9 +6,14 @@
 //! value     := numbers, price fields and indicators, with + - * / and parentheses
 //! ```
 //!
+//! A price field or an indicator is that of the traded symbol, or of another one with `of`, as in
+//! `sma(200) of ^NSEI`.
+//!
 //! Every condition is judged when a bar has finished, on that bar and earlier ones only.
 //! `highest(n)` and `lowest(n)` leave the current bar out, so a close can break them; the averages
 //! include it. While an indicator warms up, its condition is false.
+
+mod outside;
 
 use crate::error::EngineError;
 use crate::indicators::{
@@ -16,6 +21,7 @@ use crate::indicators::{
 };
 use crate::strategies::{event_high_low_close, market_submit, next_order_id};
 use crate::strategy::{Strategy, StrategyContext};
+use outside::Outside;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
@@ -128,6 +134,13 @@ struct Indicator {
     windows: Vec<usize>,
     /// Band width of `bb_upper` and `bb_lower`, when written.
     width: Option<f64>,
+    /// The symbol after `of`. Without one it is the traded symbol.
+    of: Option<InstrumentId>,
+}
+
+/// A symbol as it is written: `AUTO:` only means that no venue was given.
+fn short_name(symbol: &InstrumentId) -> String {
+    symbol.to_string().trim_start_matches("AUTO:").to_string()
 }
 
 impl fmt::Display for Indicator {
@@ -135,10 +148,13 @@ impl fmt::Display for Indicator {
         f.write_str(self.name)?;
         let mut args: Vec<String> = self.windows.iter().map(ToString::to_string).collect();
         args.extend(self.width.map(|k| k.to_string()));
-        if args.is_empty() {
-            return Ok(());
+        if !args.is_empty() {
+            write!(f, "({})", args.join(", "))?;
         }
-        write!(f, "({})", args.join(", "))
+        match &self.of {
+            Some(symbol) => write!(f, " of {}", short_name(symbol)),
+            None => Ok(()),
+        }
     }
 }
 
@@ -177,6 +193,7 @@ impl Indicator {
             name,
             windows: windows.iter().map(|w| *w as usize).collect(),
             width,
+            of: None,
         })
     }
 
@@ -192,7 +209,9 @@ impl Indicator {
 
     /// Whether both are lines of one indicator, such as `macd(12, 26, 9)` and its signal.
     fn belongs_with(&self, other: &Self) -> bool {
-        self.name.split('_').next() == other.name.split('_').next() && self.windows == other.windows
+        self.name.split('_').next() == other.name.split('_').next()
+            && self.windows == other.windows
+            && self.of == other.of
     }
 
     /// The same indicator with every window at `quarters / 4`, rounded up.
@@ -207,6 +226,7 @@ impl Indicator {
 
 /// One finished bar. A tick or a book has one price and no volume.
 struct Sample {
+    end_ns: i64,
     open: f64,
     high: f64,
     low: f64,
@@ -222,6 +242,7 @@ impl Sample {
             _ => (close, None),
         };
         Some(Self {
+            end_ns: event.ts_ns(),
             open: open.to_f64()?,
             high: high.to_f64()?,
             low: low.to_f64()?,
@@ -302,6 +323,8 @@ impl Running {
 enum Token {
     Number(f64),
     Word(String),
+    /// The market symbol after `of`.
+    Name(String),
     Symbol(&'static str),
     End,
 }
@@ -310,7 +333,7 @@ impl fmt::Display for Token {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Number(v) => write!(f, "`{v}`"),
-            Self::Word(w) => write!(f, "`{w}`"),
+            Self::Word(w) | Self::Name(w) => write!(f, "`{w}`"),
             Self::Symbol(s) => write!(f, "`{s}`"),
             Self::End => f.write_str("the end"),
         }
@@ -394,9 +417,14 @@ fn tokens(text: &str) -> Parsed<Vec<(Range<usize>, Token)>> {
     while let Some(c) = text[at..].chars().next() {
         let rest = &text[at..];
         let run = |keep: fn(char) -> bool| rest.find(|c| !keep(c)).unwrap_or(rest.len());
+        // Symbols can hold characters that mean something else elsewhere: BTC-USD, GC=F, 7203.T.
+        let name = run(|c| !c.is_whitespace() && !"()<>,+*/".contains(c));
+        let after_of = matches!(out.last(), Some((_, Token::Word(w))) if w == "of");
         let (len, token) = if c.is_whitespace() {
             at += c.len_utf8();
             continue;
+        } else if after_of && name > 0 {
+            (name, Token::Name(rest[..name].to_string()))
         } else if c.is_ascii_digit() || c == '.' {
             let len = run(|c| c.is_ascii_digit() || c == '.');
             let number = rest[..len].parse().map_err(|_| ParseError {
@@ -501,7 +529,7 @@ impl Parser {
         if *self.peek() != Token::End {
             return self.expected("the end of the value");
         }
-        if self.indicators.is_empty() {
+        if self.indicators.iter().all(|(_, i)| i.of.is_some()) {
             return Err(ParseError {
                 at: 0,
                 message: format!("is the same for every symbol; use {}", allowed_names()),
@@ -603,11 +631,29 @@ impl Parser {
                 return self.expected("`,` or `)`");
             }
         }
-        let end = self.tokens[self.next - 1].0.end;
-        let indicator =
+        let mut indicator =
             Indicator::new(name, &args).map_err(|message| ParseError { at: start, message })?;
+        indicator.of = self.other_symbol()?;
+        let end = self.tokens[self.next - 1].0.end;
         self.indicators.push((start..end, indicator));
         Ok(Value::Indicator(self.indicators.len() - 1))
+    }
+
+    /// The symbol of `of SYMBOL`, if that comes next.
+    fn other_symbol(&mut self) -> Parsed<Option<InstrumentId>> {
+        if !matches!(self.peek(), Token::Word(w) if w == "of") {
+            return Ok(None);
+        }
+        self.advance();
+        let Token::Name(name) = self.peek().clone() else {
+            return self.expected("a symbol after `of`, such as ^NSEI");
+        };
+        let symbol = name.parse().map_err(|_| ParseError {
+            at: self.at(),
+            message: format!("`{name}` is not a symbol"),
+        })?;
+        self.advance();
+        Ok(Some(symbol))
     }
 }
 
@@ -745,8 +791,13 @@ impl Rules {
         self.conditions.push(condition);
     }
 
-    fn warmup(&self) -> usize {
-        let longest = self.indicators.iter().map(Indicator::warmup).max();
+    /// Bars that the indicators need of the traded symbol, or with `outside` of the other ones.
+    fn warmup(&self, outside: bool) -> usize {
+        let indicators = self.indicators.iter();
+        let longest = indicators
+            .filter(|i| i.of.is_some() == outside)
+            .map(Indicator::warmup)
+            .max();
         let crosses = self
             .conditions
             .iter()
@@ -763,7 +814,24 @@ impl Rules {
 /// Bars needed before every condition can hold. A cross adds one bar to the longest indicator, even
 /// when it does not use that one.
 pub(crate) fn warmup_bars(text: &RuleText) -> Result<usize, EngineError> {
-    Rules::parse(text).map(|r| r.warmup())
+    Rules::parse(text).map(|r| r.warmup(false))
+}
+
+/// The other symbols that the rules look at, and how many of their bars are needed before every
+/// condition can hold.
+pub(crate) fn references(text: &RuleText) -> Result<(Vec<InstrumentId>, usize), EngineError> {
+    if *text == RuleText::default() {
+        return Ok((Vec::new(), 0));
+    }
+    let rules = Rules::parse(text)?;
+    let symbols = rules.indicators.iter().filter_map(|i| i.of.clone());
+    let symbols = InstrumentId::one_per_listing(symbols.collect());
+    let warmup = if symbols.is_empty() {
+        0
+    } else {
+        rules.warmup(true)
+    };
+    Ok((symbols, warmup))
 }
 
 /// The indicators with a window, such as `"sma(200) rsi(14)"`.
@@ -802,7 +870,8 @@ pub(crate) fn neighbours(text: &RuleText) -> Result<Vec<RuleText>, EngineError> 
             .collect();
         let keeps_order = base.iter().zip(&changed).all(|(a, a2)| {
             base.iter().zip(&changed).all(|(b, b2)| {
-                a.name != b.name || a.windows.cmp(&b.windows) == a2.windows.cmp(&b2.windows)
+                (a.name, &a.of) != (b.name, &b.of)
+                    || a.windows.cmp(&b.windows) == a2.windows.cmp(&b2.windows)
             })
         });
         if !keeps_order {
@@ -853,12 +922,13 @@ impl RuleState {
 
     /// Whether each condition holds at `bar`. Always works through all of them, so no indicator or
     /// cross misses a bar.
-    fn update(&mut self, rules: &Rules, bar: &Sample) -> Vec<bool> {
-        let values: Vec<Option<f64>> = self
-            .running
-            .iter_mut()
-            .zip(&rules.indicators)
-            .map(|(running, indicator)| running.update(indicator.name, bar))
+    fn update(&mut self, rules: &Rules, bar: &Sample, outside: &Outside) -> Vec<bool> {
+        let own = self.running.iter_mut().zip(&rules.indicators).enumerate();
+        let values: Vec<Option<f64>> = own
+            .map(|(i, (running, indicator))| match indicator.of {
+                Some(_) => outside.at(i, bar.end_ns),
+                None => running.update(indicator.name, bar),
+            })
             .collect();
         self.rank = rules.rank.as_ref().and_then(|v| v.eval(&values));
         rules
@@ -897,6 +967,11 @@ impl Watched {
     pub fn new(text: &str) -> Result<Self, EngineError> {
         let (condition, found) =
             parse_condition(text).map_err(|e| invalid_text("condition", text, &e))?;
+        if found.iter().any(|(_, i)| i.of.is_some()) {
+            return Err(EngineError::InvalidStrategySpec(format!(
+                "condition \"{text}\" looks at another symbol with `of`, which only strategy files can"
+            )));
+        }
         let mut rules = Rules::default();
         rules.add(condition, found.into_iter().map(|(_, i)| i));
         Ok(Self { rules })
@@ -918,10 +993,10 @@ impl Watched {
     /// know.
     #[must_use]
     pub fn at_each(&self, bars: &[Bar]) -> Vec<Option<bool>> {
-        let mut state = RuleState::new(&self.rules);
+        let (mut state, outside) = (RuleState::new(&self.rules), Outside::default());
         let judge = |(n, bar): (usize, &Bar)| {
             let sample = Sample::of(&MarketEvent::Bar(bar.clone()))?;
-            let holds = state.update(&self.rules, &sample).contains(&true);
+            let holds = state.update(&self.rules, &sample, &outside).contains(&true);
             (n + 1 >= self.warmup()).then_some(holds)
         };
         bars.iter().enumerate().map(judge).collect()
@@ -931,19 +1006,28 @@ impl Watched {
 /// `hold_if` and `rank_by` of a basket, judged for each symbol on its own bars.
 pub(crate) struct Screen {
     rules: Rules,
+    outside: Outside,
     states: BTreeMap<InstrumentId, (RuleState, bool)>,
 }
 
 impl Screen {
-    pub(crate) fn new(text: &RuleText) -> Result<Self, EngineError> {
+    /// `references` are the finished bars of the other symbols that the rules look at.
+    pub(crate) fn new(text: &RuleText, references: &[Bar]) -> Result<Self, EngineError> {
+        let rules = if *text == RuleText::default() {
+            Rules::default()
+        } else {
+            Rules::parse(text)?
+        };
         Ok(Self {
-            rules: if *text == RuleText::default() {
-                Rules::default()
-            } else {
-                Rules::parse(text)?
-            },
+            outside: Outside::new(&rules, references),
+            rules,
             states: BTreeMap::new(),
         })
+    }
+
+    /// See [`Strategy::on_reference`].
+    pub(crate) fn on_reference(&mut self, bar: &Bar) {
+        self.outside.push(bar);
     }
 
     /// Take in a finished bar. Returns false for an event without a price.
@@ -956,7 +1040,7 @@ impl Screen {
             .states
             .entry(event.instrument().clone())
             .or_insert_with(|| (RuleState::new(rules), false));
-        let holds = state.update(rules, &bar);
+        let holds = state.update(rules, &bar, &self.outside);
         *passes = rules
             .hold_if
             .iter()
@@ -988,6 +1072,7 @@ impl Screen {
 pub struct RulesStrategy {
     name: String,
     rules: Rules,
+    outside: Outside,
     order_qty: Qty,
     seq: u64,
     states: BTreeMap<InstrumentId, RuleState>,
@@ -997,11 +1082,14 @@ impl RulesStrategy {
     pub(crate) fn new(
         name: impl Into<String>,
         text: &RuleText,
+        references: &[Bar],
         order_qty: Qty,
     ) -> Result<Self, EngineError> {
+        let rules = Rules::parse(text)?;
         Ok(Self {
             name: name.into(),
-            rules: Rules::parse(text)?,
+            outside: Outside::new(&rules, references),
+            rules,
             order_qty,
             seq: 0,
             states: BTreeMap::new(),
@@ -1027,7 +1115,7 @@ impl Strategy for RulesStrategy {
             .states
             .entry(instrument.clone())
             .or_insert_with(|| RuleState::new(&self.rules))
-            .update(&self.rules, &bar);
+            .update(&self.rules, &bar, &self.outside);
         let all = |list: &[Range<usize>]| list.iter().all(|any| holds[any.clone()].contains(&true));
 
         let held = ctx
@@ -1044,6 +1132,10 @@ impl Strategy for RulesStrategy {
         };
         let id = next_order_id(&self.name, &mut self.seq);
         vec![market_submit(id, instrument, side, qty)]
+    }
+
+    fn on_reference(&mut self, bar: &Bar) {
+        self.outside.push(bar);
     }
 }
 
@@ -1235,6 +1327,169 @@ mod tests {
         }
     }
 
+    /// Daily bars of `symbol` from `open` to `end` o'clock UTC, one for each close; 0 means no bar.
+    fn session(symbol: &str, (open, end): (i64, i64), closes: &[i64]) -> Vec<Bar> {
+        const HOUR: i64 = DAY / 24;
+        let days = (0..).zip(closes).filter(|(_, close)| **close > 0);
+        days.map(|(day, close)| {
+            let price = Price::try_new(Decimal::from(*close)).unwrap();
+            Bar {
+                instrument: symbol.parse().unwrap(),
+                open_ts_ns: day * DAY + open * HOUR,
+                close_ts_ns: day * DAY + end * HOUR - 1,
+                open: price,
+                high: price,
+                low: price,
+                close: price,
+                volume: dec!(100),
+            }
+        })
+        .collect()
+    }
+
+    const TOKYO: (i64, i64) = (0, 6);
+    const LONDON: (i64, i64) = (8, 16);
+    const NEW_YORK: (i64, i64) = (14, 21);
+
+    /// `(day, side)` of every order in a share that never moves, by rules that look at `other`.
+    fn signals_with(rules: &str, hours: (i64, i64), other: &[Bar]) -> Vec<(i64, Side)> {
+        let share = session("AAPL", hours, &[10; 9]);
+        let events: Vec<_> = share.into_iter().map(MarketEvent::Bar).collect();
+        let result = replay(&spec(rules).with_references(other.to_vec()), &events);
+        let fills = result.fills.iter();
+        fills.map(|f| (f.ts_ns / DAY, f.side)).collect()
+    }
+
+    const INDEX_ABOVE_150: &str =
+        "entry = ['close of ^GSPC > 150']\nexit = ['close of ^GSPC < 150']";
+
+    #[test]
+    fn a_bar_of_another_symbol_counts_only_once_it_has_ended() {
+        use Side::{Buy, Sell};
+        // New York rises on day 3 and falls on day 6.
+        let index = session(
+            "^GSPC",
+            NEW_YORK,
+            &[100, 100, 100, 200, 200, 200, 100, 100, 100],
+        );
+        // A share that closes with it knows the same day's close.
+        assert_eq!(
+            signals_with(INDEX_ABOVE_150, NEW_YORK, &index),
+            [(3, Buy), (6, Sell)]
+        );
+        // Tokyo and London close before New York does, so there the same date is still the future.
+        for hours in [TOKYO, LONDON] {
+            assert_eq!(
+                signals_with(INDEX_ABOVE_150, hours, &index),
+                [(4, Buy), (7, Sell)],
+                "{hours:?}"
+            );
+        }
+        // A share in New York knows how London closed that day, and Tokyo.
+        for hours in [TOKYO, LONDON] {
+            let index = session(
+                "^GSPC",
+                hours,
+                &[100, 100, 100, 200, 200, 200, 100, 100, 100],
+            );
+            assert_eq!(
+                signals_with(INDEX_ABOVE_150, NEW_YORK, &index),
+                [(3, Buy), (6, Sell)]
+            );
+        }
+    }
+
+    #[test]
+    fn later_bars_of_another_symbol_never_change_earlier_signals() {
+        let rules = "entry = ['sma(2) of ^GSPC > sma(3) of ^GSPC', 'close of ^GSPC > lowest(2) of ^GSPC']\n\
+                     exit = ['rsi(2) of ^GSPC < 40']";
+        let index = session("^GSPC", NEW_YORK, &[10, 12, 11, 14, 9, 13, 15, 12, 16]);
+        for hours in [TOKYO, LONDON, NEW_YORK] {
+            let all = signals_with(rules, hours, &index);
+            assert!(all.len() > 1, "{all:?}");
+            let share = session("AAPL", hours, &[10; 9]);
+            for (day, bar) in (0..).zip(&share) {
+                // Only what had ended when this bar of the share did.
+                let known = index.iter().filter(|b| b.close_ts_ns <= bar.close_ts_ns);
+                let known: Vec<_> = known.cloned().collect();
+                let until = |list: Vec<(i64, Side)>| -> Vec<_> {
+                    list.into_iter().filter(|(d, _)| *d <= day).collect()
+                };
+                assert_eq!(
+                    until(signals_with(rules, hours, &known)),
+                    until(all.clone()),
+                    "day {day}, {hours:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_day_without_a_bar_of_the_other_symbol_keeps_its_last_value() {
+        use Side::{Buy, Sell};
+        let index = session("^GSPC", NEW_YORK, &[100, 200, 0, 0, 100, 100, 0, 200, 200]);
+        assert_eq!(
+            signals_with(INDEX_ABOVE_150, NEW_YORK, &index),
+            [(1, Buy), (4, Sell), (7, Buy)]
+        );
+        // Without any bar yet, no condition holds.
+        assert_eq!(signals_with(INDEX_ABOVE_150, NEW_YORK, &[]), []);
+        // Indicators of the other symbol count its own bars.
+        let average = "entry = ['close of ^GSPC > sma(3) of ^GSPC']\nexit = ['close < 1']";
+        assert_eq!(signals_with(average, NEW_YORK, &index), [(7, Buy)]);
+    }
+
+    #[test]
+    fn rules_mix_own_and_other_values() {
+        let rules = "entry = ['close > 3 * (close of BTC-USD - 1)', 'close crosses above close of M&M.NS']\n\
+                     exit = ['close < 1']";
+        let rules = spec(rules);
+        let symbols = rules.reference_symbols().unwrap();
+        assert_eq!(symbols, ["BTC-USD", "M&M.NS"].map(|s| s.parse().unwrap()));
+        let mut bars = session("BTC-USD", (0, 24), &[4, 4, 4, 4]);
+        bars.extend(session("M&M.NS", (3, 10), &[11, 11, 9, 9]));
+        let share = session("AAPL", NEW_YORK, &[10; 5]);
+        let events: Vec<_> = share.into_iter().map(MarketEvent::Bar).collect();
+        let fills = replay(&rules.with_references(bars), &events).fills;
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].ts_ns / DAY, 2);
+    }
+
+    #[test]
+    fn other_symbols_have_a_warm_up_of_their_own() {
+        let rules = spec(
+            "entry = ['close > sma(5)']\nfilter = ['close of ^NSEI > sma(200) of ^NSEI']\n\
+             exit = ['close < sma(5)']",
+        );
+        assert_eq!(
+            (rules.warmup_bars(), rules.reference_warmup_bars()),
+            (5, 200)
+        );
+        assert_eq!(rules.params_label(), "sma(5) sma(200) of ^NSEI");
+        let rules = rules.with_references(Vec::new());
+        let labels: Vec<String> = rules
+            .parameter_neighbourhood()
+            .iter()
+            .map(TomlStrategySpec::params_label)
+            .collect();
+        assert_eq!(labels.len(), 9, "{labels:?}");
+        assert_eq!(labels[3], "sma(5) sma(100) of ^NSEI");
+        let plain = spec("entry = ['close > sma(5)']\nexit = ['close < sma(5)']");
+        assert_eq!(plain.reference_warmup_bars(), 0);
+        assert!(plain.reference_symbols().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rules_that_look_at_another_symbol_need_its_prices() {
+        let message = error("entry = ['close of ^NSEI > 1']\nexit = ['close < 1']");
+        assert!(
+            message.contains("^NSEI") && message.contains("backtest"),
+            "{message}"
+        );
+        let alert = Watched::new("close of ^NSEI > 1").unwrap_err().to_string();
+        assert!(alert.contains("another symbol"), "{alert}");
+    }
+
     #[test]
     fn warm_up_is_the_first_bar_a_condition_can_hold() {
         let events = waves(80);
@@ -1314,6 +1569,13 @@ mod tests {
             ("1.2.3 < close", 1, "`1.2.3` is not a number"),
             ("close > ₹5", 9, "unexpected character `₹`"),
             ("₹ < 5", 1, "unexpected character"),
+            (
+                "close of > 5",
+                10,
+                "expected a symbol after `of`, such as ^NSEI, found `>`",
+            ),
+            ("5 of ^NSEI > 5", 3, "expected a comparison"),
+            ("close of A:B:C > 5", 10, "`A:B:C` is not a symbol"),
         ] {
             let msg = entry(condition);
             assert!(msg.contains(needle), "{condition}: {msg}");

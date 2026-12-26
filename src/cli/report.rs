@@ -184,7 +184,10 @@ impl Run {
             Some(size) => spec.with_size(size).ok(),
             None => Some(spec),
         }
-        .map(|spec| spec.with_symbols(&self.ids))
+        .map(|spec| TomlStrategySpec {
+            references: self.spec.references.clone(),
+            ..spec.with_symbols(&self.ids)
+        })
     }
 
     /// The command that repeats this run.

@@ -84,10 +84,38 @@ conditions, or group them with `any_of`.
 | `macd`, `macd_signal`, `macd_hist`, each `(fast, slow, signal)` | All three numbers are required |
 | `bb_upper(n[, k])`, `bb_lower(n[, k])` | Bollinger bands, `k` is 2 by default |
 | `return(n)` | Change of the close over `n` bars (0.10 is 10%) |
+| any of these, then `of SYMBOL` | The same for [another symbol](#rules-that-look-at-another-symbol) |
 
 Conditions are judged on finished bars. While an indicator warms up, its condition is false. Exits
 win over entries on the same bar. After a stop, a level such as `close > sma(200)` can buy again on
 the next bar; use a cross to avoid that.
+
+### Rules that look at another symbol
+
+Put `of` and a symbol behind a price or an indicator. This buys only while the Nifty 50 is above its
+200-day average:
+
+```toml
+filter = ["close of ^NSEI > sma(200) of ^NSEI"]
+```
+
+```bash
+stockwise backtest examples/strategies/market_filter.toml --symbols RELIANCE.NS
+```
+
+- The other symbol is not traded, and it may have another currency or exchange. A space or a bracket ends
+  its name. Write the exact symbol, such as `^NSEI` or `^GSPC`.
+- **A bar of the other symbol counts only once it has ended.** When Mumbai closes, New York has not even
+  opened, so a rule on `^GSPC` sees the close of the day before. Shares that close at the same moment as the
+  other symbol see that day's close.
+- On a day without a bar of the other symbol, its last value stays. Before its indicators are ready, the
+  condition is false. The report says so when its earlier bars are too few, or its prices end early.
+- Its bars have the size of the test, so with `--resolution 1m` `sma(200)` is 200 minutes. They come from the
+  default feed, also with `--source`.
+- It works in `entry`, `exit`, `filter`, `hold_if` and `rank_by`, not in alerts. `--cpcv` tries other windows
+  for it too.
+- `run` waits up to an hour after the close (20 seconds for minute bars) when the other symbol's bar is late.
+  Then it decides with the bar before and says so.
 
 ### Baskets
 
@@ -254,5 +282,6 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **Local taxes outside India are not charged**, such as the UK stamp duty of 0.5% on buying shares.
 - **The AI server cannot do everything `backtest` can.** `run_backtest` takes several symbols and baskets,
   but it has no `--size`, `--fill close`, `--source` or `--report`.
+- **The AI server cannot test rules that look at another symbol.** Use `stockwise backtest`.
 - **`run --live` does not trade**, and the [broker connectors](brokers.md) are unverified.
 - **WASM strategies do not load.**
