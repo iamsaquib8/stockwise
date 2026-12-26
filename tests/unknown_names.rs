@@ -120,7 +120,6 @@ fn a_name_with_spaces_is_searched_in_every_command() {
             &["run", "sma-cross", "--symbols", "Zee Entertainment"],
         ),
         ("pull", &["vault", "pull", "Zee Entertainment"]),
-        ("export", &["vault", "export", "Zee Entertainment"]),
         ("order", &["order", "buy", "Zee Entertainment", "1"]),
         (
             "json",
@@ -129,5 +128,24 @@ fn a_name_with_spaces_is_searched_in_every_command() {
     ] {
         let want = ["`Zee Entertainment` is not a ticker", FAILED];
         refused(&format!("spaces-{place}"), args, &want);
+    }
+}
+
+#[test]
+fn commands_for_saved_prices_search_nothing() {
+    for (command, args) in [
+        ("export", &["vault", "export", "Zee Entertainment"][..]),
+        (
+            "verify",
+            &["vault", "verify", "--symbol", "Zee Entertainment"],
+        ),
+    ] {
+        let (code, err) = run(command, args);
+        assert_eq!(code, Some(1), "{command}: {err}");
+        assert!(
+            err.contains("not a name StockWise knows"),
+            "{command}: {err}"
+        );
+        assert!(!err.contains("search"), "{command}: {err}");
     }
 }

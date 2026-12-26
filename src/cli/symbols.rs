@@ -306,7 +306,14 @@ async fn search(
             let found = symbol.parse::<InstrumentId>();
             found.is_ok_and(|found| Some(&found) != typed)
         })
-        .map(|(symbol, name)| Match { symbol, name })
+        .map(|(symbol, name)| {
+            // Typed alone, `TCS` means the Indian share and not this listing.
+            let symbol = match find(ALIASES, &symbol) {
+                Some(_) => format!("AUTO:{symbol}"),
+                None => symbol,
+            };
+            Match { symbol, name }
+        })
         .collect())
 }
 
@@ -608,6 +615,28 @@ fn is_unknown_name(name: &str) -> bool {
             .is_none()
 }
 
+/// The instrument that `typed` names, and whether a person picked it. Only the built-in names are
+/// offered, and nothing is searched: for commands that read what is saved on this computer.
+pub fn settle_offline(typed: &str, choose: Choose<'_>) -> anyhow::Result<(InstrumentId, bool)> {
+    Ok(match pick_known(typed.trim(), choose)? {
+        Some(picked) => (picked, true),
+        None => (parse(typed)?, false),
+    })
+}
+
+/// What a person picks for a built-in name with several listings. `None` when `name` is none of
+/// those or nobody can be asked.
+fn pick_known(name: &str, choose: Choose<'_>) -> anyhow::Result<Option<InstrumentId>> {
+    let (Some(ask), Some(tickers)) = (choose, find(AMBIGUOUS, name)) else {
+        return Ok(None);
+    };
+    let title = format!("`{name}` could be more than one listing");
+    let Some(picked) = ask(&title, &choices(tickers)) else {
+        bail_invalid!("`{name}` could be {tickers}; type the one you mean");
+    };
+    Ok(Some(picked.parse()?))
+}
+
 /// The names as typed, with what a person picks in place of the unclear ones. A name with spaces
 /// that nobody knows is refused with matches from one search; [`parse`] refuses it if there are none.
 pub async fn settle(typed: &[String], choose: Choose<'_>) -> anyhow::Result<Vec<String>> {
@@ -631,20 +660,15 @@ async fn settle_with(
                     let Some(picked) = choose.and_then(|ask| ask(&title, &found)) else {
                         bail_invalid!("{title} {}", did_you_mean(&found));
                     };
-                    Some(picked)
+                    Some(picked.parse::<InstrumentId>()?)
                 }
                 Err(_) => bail_invalid!("{title}. {SEARCH_FAILED}, or type the ticker"),
             }
-        } else if let (Some(ask), Some(tickers)) = (choose, find(AMBIGUOUS, name)) {
-            let title = format!("`{name}` could be more than one listing");
-            let Some(picked) = ask(&title, &choices(tickers)) else {
-                bail_invalid!("`{name}` could be {tickers}; type the one you mean");
-            };
-            Some(picked)
         } else {
-            None
+            pick_known(name, choose)?
         };
-        settled.push(picked.unwrap_or_else(|| raw.clone()));
+        // With its prefix, so that [`parse`] does not read a picked ticker as a company name.
+        settled.push(picked.map_or_else(|| raw.clone(), |id| id.to_string()));
     }
     Ok(settled)
 }
@@ -1100,7 +1124,12 @@ mod tests {
         let names = typed(&["AAPL", "hdfc", "Tata Motors", "State Bank of India"]);
         assert_eq!(
             settle_with(&feed, &names, Some(&first)).await.unwrap(),
-            ["AAPL", "HDFCBANK.NS", "TMPV.NS", "State Bank of India"]
+            [
+                "AAPL",
+                "AUTO:HDFCBANK.NS",
+                "AUTO:TMPV.NS",
+                "State Bank of India"
+            ]
         );
         assert_eq!(settle_with(&feed, &names, None).await.unwrap(), names);
         let err = settle_with(&feed, &names, Some(&|_, _| None))
@@ -1114,7 +1143,7 @@ mod tests {
         let (feed, thread) = server(ZEE);
         let picked = settle_with(&feed, &names, Some(&first)).await.unwrap();
         thread.join().unwrap();
-        assert_eq!(picked, ["ZEEL.NS"]);
+        assert_eq!(picked, ["AUTO:ZEEL.NS"]);
         let (feed, thread) = server(ZEE);
         let err = settle_with(&feed, &names, None).await.unwrap_err();
         thread.join().unwrap();
@@ -1132,6 +1161,52 @@ mod tests {
         let (empty, thread) = server(r#"{"quotes":[]}"#);
         assert_eq!(settle_with(&empty, &names, None).await.unwrap(), names);
         thread.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_picked_ticker_is_not_read_as_a_company_name() {
+        // Typed, `TCS` means the Indian share. Picked from the list, it is the listing shown there.
+        const STORE: &str =
+            r#"{"quotes":[{"symbol":"TCS","shortname":"Container Store","quoteType":"EQUITY"}]}"#;
+        let (feed, thread) = server(STORE);
+        let first = |_: &str, matches: &[Match]| Some(matches[0].symbol.clone());
+        let names = typed(&["Container Store"]);
+        let picked = settle_with(&feed, &names, Some(&first)).await.unwrap();
+        thread.join().unwrap();
+        assert_eq!(parse(&picked[0]).unwrap(), id("TCS"));
+
+        // The error names what can be typed to get that listing, also for an order.
+        let (feed, thread) = server(STORE);
+        let err = settle_with(&feed, &names, None).await.unwrap_err();
+        thread.join().unwrap();
+        assert!(
+            err.to_string().contains("AUTO:TCS (Container Store)"),
+            "{err}"
+        );
+        assert_eq!(parse("AUTO:TCS").unwrap(), id("TCS"));
+        assert!(refuse_for_order("AUTO:TCS").is_ok());
+    }
+
+    #[test]
+    fn saved_data_is_named_from_the_built_in_names_alone() {
+        let last = |_: &str, matches: &[Match]| matches.last().map(|m| m.symbol.clone());
+        let settled = |typed: &str, choose: Choose<'_>| settle_offline(typed, choose);
+        let picked = settled("Tata Motors", Some(&last)).unwrap();
+        assert_eq!(picked, (id("TMCV.NS"), true));
+        let known = settled("State Bank of India", Some(&last)).unwrap();
+        assert_eq!(known, (id("SBIN.NS"), false));
+        assert_eq!(settled("hdfc", None).unwrap(), (id("HDFC"), false));
+        for choose in [
+            Some(&last as &dyn Fn(&str, &[Match]) -> Option<String>),
+            None,
+        ] {
+            let err = settled("Zee Entertainment", choose)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("not a name StockWise knows"), "{err}");
+        }
+        let err = settled("Tata Motors", Some(&|_, _| None)).unwrap_err();
+        assert!(err.to_string().contains("type the one you mean"), "{err}");
     }
 
     #[test]

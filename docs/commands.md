@@ -331,7 +331,7 @@ Registers the MCP server with an AI host. Without a host, or with `--list`, it c
 `watch`, `backtest`, `run`, `vault pull` and `order` search Yahoo and suggest up to three matches. The
 search takes four seconds at most.
 
-In a terminal, `watch`, `backtest` and `vault` show the matches as a numbered list:
+In a terminal, `watch`, `backtest` and `vault pull` show the matches as a numbered list:
 
 ```text
 no instrument called `SUZLON` was found. Did you mean one of these?
@@ -343,6 +343,10 @@ Type a number from 1 to 2, or press Enter for none:
 They ask only about symbols you type, not about those in `stockwise.toml`. With `--json` or `--csv`, or
 when input or output is not a terminal, nothing waits for an answer: the matches are in the error.
 `order` and `run` place paper orders, so they never offer a list. They stop and name the symbols to type.
+
+`vault verify` and `vault export` read what is saved and search nothing. They offer a list only for
+built-in names with several listings, such as `HDFC`. An export stops if nothing is saved for the share
+you pick.
 
 ## Configuration
 

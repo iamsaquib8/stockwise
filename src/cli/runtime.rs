@@ -193,9 +193,21 @@ pub async fn run_watch(
     }
 }
 
-async fn settle_one(typed: &str, choose: symbols::Choose<'_>) -> Result<String> {
-    let mut settled = symbols::settle(&[typed.to_string()], choose).await?;
-    settled.pop().context("one name in, one name out")
+/// The saved daily bars of `id` as `json` or CSV. Refused for a share that was `picked` from a list and
+/// has none: the list does not say what is saved, and an empty export would replace an older file.
+fn export_text(vault: &Vault, id: &InstrumentId, picked: bool, format: &str) -> Result<String> {
+    let (kind, from, to) = (SegmentKind::Bars1d, i64::MIN, i64::MAX);
+    if picked && vault.read_bars(id, kind, from, to)?.is_empty() {
+        let symbol = id.symbol();
+        bail_invalid!(
+            "no daily prices are saved for {symbol}; run `stockwise vault pull {symbol}` first"
+        );
+    }
+    Ok(if format == "json" {
+        vault.export_bars_json(id, kind, from, to)?
+    } else {
+        vault.export_bars_csv(id, kind, from, to)?
+    })
 }
 
 /// Execute `stockwise vault <pull|record|ls|verify|export>`.
@@ -215,7 +227,9 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             to,
         } => {
             let mut symbol = match symbol {
-                Some(typed) => Some(settle_one(typed, choose).await?),
+                Some(typed) => symbols::settle(std::slice::from_ref(typed), choose)
+                    .await?
+                    .pop(),
                 None => None,
             };
             loop {
@@ -259,15 +273,12 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             )
         }
         VaultCommand::Verify { symbol } => {
-            let filter = match symbol {
-                Some(typed) => Some(settle_one(typed, choose).await?),
-                None => None,
-            };
-            let filter = filter
+            let filter = symbol
                 .as_deref()
-                .map(symbols::parse)
+                .map(|typed| symbols::settle_offline(typed, choose))
                 .transpose()
-                .context("invalid symbol filter")?;
+                .context("invalid symbol filter")?
+                .map(|(id, _)| id);
             let results = vault.verify_all(filter.as_ref())?;
             emit_verify(format, &results)?;
             let failed = results.iter().filter(|r| !r.ok).count();
@@ -282,12 +293,8 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             out,
         } => {
             let fmt_norm = output::export_format(format, export_fmt.as_deref())?;
-            let id = symbols::parse(&settle_one(symbol, choose).await?)?;
-            let content = if fmt_norm == "json" {
-                vault.export_bars_json(&id, SegmentKind::Bars1d, i64::MIN, i64::MAX)?
-            } else {
-                vault.export_bars_csv(&id, SegmentKind::Bars1d, i64::MIN, i64::MAX)?
-            };
+            let (id, picked) = symbols::settle_offline(symbol, choose)?;
+            let content = export_text(&vault, &id, picked, fmt_norm)?;
             if let Some(path) = out {
                 std::fs::write(path, &content)
                     .with_context(|| format!("failed to write export to {}", path.display()))?;
@@ -805,6 +812,25 @@ pub async fn run_mcp(
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn a_picked_share_without_saved_prices_is_not_exported() {
+        let dir = std::env::temp_dir().join(format!("stockwise-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let vault = Vault::open(&dir).unwrap();
+        let id: InstrumentId = "HDFCBANK.NS".parse().unwrap();
+        for format in ["json", "csv"] {
+            let err = export_text(&vault, &id, true, format).unwrap_err();
+            let json = crate::cli::error::json_error(&err);
+            assert!(json.contains("stockwise vault pull HDFCBANK.NS"), "{json}");
+            assert!(json.contains("invalid_input"), "{json}");
+            // A ticker that was typed keeps its empty export.
+            assert!(export_text(&vault, &id, false, format).is_ok());
+        }
+        drop(vault);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     use stockwise_types::Price;
 
     #[test]
