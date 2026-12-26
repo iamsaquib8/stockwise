@@ -23,7 +23,7 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use stockwise_bus::EventEnvelope;
 use stockwise_types::{
-    Currency, ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, Price, Qty, Side,
+    Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, Price, Qty, Side,
 };
 
 /// Orders below this percent of the account are left out unless the file says otherwise.
@@ -396,11 +396,12 @@ impl RebalanceStrategy {
         name: impl Into<String>,
         plan: Plan,
         text: &RuleText,
+        references: &[Bar],
     ) -> Result<Self, EngineError> {
         Ok(Self {
             name: name.into(),
             plan,
-            screen: Screen::new(text)?,
+            screen: Screen::new(text, references)?,
             seq: 0,
             day: None,
             live: BTreeSet::new(),
@@ -700,6 +701,10 @@ impl Strategy for RebalanceStrategy {
             }
             false
         });
+    }
+
+    fn on_reference(&mut self, bar: &Bar) {
+        self.screen.on_reference(bar);
     }
 
     fn clear_warnings(&mut self) {
