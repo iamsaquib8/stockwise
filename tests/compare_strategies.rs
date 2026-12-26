@@ -220,6 +220,9 @@ fn a_comparison_on_own_prices_names_them_and_not_the_download() {
     let compared = home.json(&two, &["--own-prices"]);
     for (name, together) in two.iter().zip(compared["strategies"].as_array().unwrap()) {
         assert_eq!(together["source"], "own");
+        // The index is a downloaded one, and that does not change where the prices are from.
+        assert!(together["index"].is_object(), "{}", together["index_note"]);
+        assert!(together["last_bar"].is_string(), "{together}");
         assert_eq!(together["dividends"]["counted"], false);
         assert_eq!(together, &home.json(&[name], &["--own-prices"]), "{name}");
         let price = &together["result"]["fills"][0]["fill_price"];
@@ -229,7 +232,24 @@ fn a_comparison_on_own_prices_names_them_and_not_the_download() {
         );
     }
     let text = home.backtest(&[], &two, &["--own-prices"]).unwrap();
-    assert!(text.contains("Prices       : your own file"), "{text}");
+    let prices = |text: &str| {
+        let line = text.lines().find(|l| l.starts_with("  Prices"));
+        line.unwrap_or_else(|| panic!("{text}")).to_string()
+    };
+    let own = prices(&text);
+    assert!(
+        own.starts_with("  Prices       : your own file, last bar "),
+        "{own}"
+    );
+    let alone = home
+        .backtest(&[], &["sma-cross"], &["--own-prices"])
+        .unwrap();
+    assert_eq!(own, prices(&alone));
+    let downloaded = prices(&home.backtest(&[], &two, &[]).unwrap());
+    assert!(
+        downloaded.starts_with("  Prices       : Yahoo Finance, last bar "),
+        "{downloaded}"
+    );
     // It is about the prices, not about one of the strategies.
     assert_eq!(text.matches("not adjusted for").count(), 1, "{text}");
     assert!(

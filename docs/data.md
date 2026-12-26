@@ -17,6 +17,23 @@ behind, often about one price a second) and crypto from Binance and Coinbase. Ev
 polled, and indices are in effect polled. The desk marks each row live, polled, stale, failing or
 closed. No live price means no order.
 
+`watch`, `statusbar` and `backtest` name the source and the time of their prices. With `--json` they are
+`source` (`yahoo`, `binance`, `coinbase`, `nse` and `bse` for exchange files, or `own` for your own file) and
+`time`; a backtest has `last_bar`, the newest day it used, instead of `time`. With several sources in one test, `source` lists them
+with commas.
+
+### When a source fails
+
+`watch`, `watch --portfolio`, `statusbar` and `dashboard` show the last good price, marked as old. A portfolio
+total leaves out a price that could not be refreshed for more than 5 minutes. `backtest` uses the saved bars and
+says up to which day.
+
+Orders, `run` and the risk checks never use such a price. Without a current price from the source, an order is
+refused and a waiting order goes on waiting.
+
+The last good prices are kept in `stockwise/` in your OS cache directory (`~/.cache` on Linux,
+`~/Library/Caches` on macOS). You can delete them at any time.
+
 ## The vault
 
 Bars and recorded quotes are stored on your machine in `stockwise/vault/` in your OS data
@@ -24,6 +41,7 @@ directory (`~/.local/share` on Linux, `~/Library/Application Support` on macOS).
 
 - `segments/`: binary `.swv` files, each with a CRC32 checksum.
 - `catalog.db`: a SQLite index of those files.
+- `set-aside/`: files that were damaged, or saved in another currency. StockWise does not read them.
 
 ```bash
 stockwise vault pull AAPL --from 2016-01-01
@@ -39,6 +57,24 @@ Without `--from`, a first pull takes 5 years of daily bars or 7 days of minute b
 about 30 days of minute bars. Prices are split-adjusted. `record` saves every streamed price (10
 seconds by default). `export` writes daily bars.
 
+Yahoo lists some Indian holidays as a day with yesterday's price and no volume. For Indian shares such
+days are left out, also when yesterday itself [was left out](#days-with-impossible-prices).
+
+### Damaged files
+
+`vault verify` finds damaged and deleted files. You do not have to repair them: `pull`, `backtest` and
+`run` download the month again when they need it, and say so. A damaged file is never deleted. It is
+moved to `set-aside/` in the vault folder. Some data has no second copy: Yahoo no longer has old minute
+bars, and nobody has the prices you recorded. You get a warning when bars do not come back.
+
+Without a connection nothing is moved, and a backtest that needs the damaged month stops with an error.
+It is the same when the download is interrupted, and for [official Indian
+prices](#official-indian-prices) when the exchange no longer has the file of one of the days. The next
+command that needs the month tries again.
+
+[Your own prices](#your-own-prices) are never repaired with downloaded ones, because those are not the
+same data. A backtest that needs a damaged month of them stops. Load your file again with `--replace`.
+
 ### The last day before its official close
 
 Yahoo can list a finished US session for 10 hours or more without its close. Until the close is
@@ -53,6 +89,22 @@ Yahoo has its close:
 - `run` decides on it once, at the normal time. It does not trade again if the official close differs,
   also not after a restart. Until you restart it, its averages keep the price it decided on.
 - `backtest --json` lists such bars under `unofficial_closes`.
+
+### Days with impossible prices
+
+On some days Yahoo gives an open or a close that lies outside the day's own high and low. This is common
+for London shares. StockWise never changes such a day silently. `pull`, `backtest`, `run`, alerts, the desk's
+chart and the AI server name the day and what was done with it:
+
+- **Left out**, when nobody can have traded at that price: it is more than 1% outside, it is zero, or it
+  is an open that only repeats the close of the day before. An order in a backtest that waits for that
+  day fills on the next one, and `run` decides nothing on it.
+- **Range widened**, when it is at most 1% outside, as an auction in London can be. The high or low is
+  moved to that price. The open and the close stay as Yahoo gave them.
+
+A day is named when it is downloaded, so a recent one can be named again for about two weeks. After that,
+commands use the saved prices and do not name it. A share that hardly trades can lose many days: 40% of the days in five years for the worst one tested.
+If not one of 20 or more days fits, the whole answer is refused.
 
 On Linux and macOS, new data folders are readable only by you (0700) and files are 0600.
 

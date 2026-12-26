@@ -7,7 +7,7 @@
 
 use crate::catalog::sqlite_err;
 use crate::vault::{WriterLock, now_unix_ns, resolve_segment_path, sanitize_path_component};
-use crate::{SegmentKind, SegmentMeta, Vault, VaultError};
+use crate::{Damaged, SegmentKind, SegmentMeta, Vault, VaultError};
 use rusqlite::{OptionalExtension, params};
 use rust_decimal::Decimal;
 use std::path::PathBuf;
@@ -230,9 +230,30 @@ impl Vault {
         from_ts_ns: i64,
         to_ts_ns: i64,
     ) -> Result<Vec<Bar>, VaultError> {
+        self.read_bars_except(instrument, kind, (from_ts_ns, to_ts_ns), &[])
+    }
+
+    /// Every bar of a series that can be read, and the months whose files are damaged or gone.
+    pub fn read_undamaged(
+        &self,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+    ) -> Result<(Vec<Bar>, Vec<Damaged>), VaultError> {
+        let damaged = self.damaged(instrument, kind)?;
+        let bars = self.read_bars_except(instrument, kind, (i64::MIN, i64::MAX), &damaged)?;
+        Ok((bars, damaged))
+    }
+
+    fn read_bars_except(
+        &self,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+        (from_ts_ns, to_ts_ns): (i64, i64),
+        skip: &[Damaged],
+    ) -> Result<Vec<Bar>, VaultError> {
         let stored = &instrument.canonical();
         let (bars, unit) = self.reading(instrument, || {
-            self.read_bars_stored_as(stored, instrument, kind, from_ts_ns, to_ts_ns)
+            self.read_bars_stored_as(stored, instrument, kind, from_ts_ns, to_ts_ns, skip)
         })?;
         let Some(unit) = unit else {
             return Ok(bars);
@@ -482,7 +503,7 @@ mod tests {
         assert!(csv.unwrap().contains(",1.267,"));
         // The files are the same ones, so an older version can still read them.
         assert!(vault.verify_all(None).unwrap().iter().all(|r| r.ok));
-        let stored = vault.read_bars_stored_as(&id("VOD.L"), &id("VOD.L"), D1, ALL.0, ALL.1);
+        let stored = vault.read_bars_stored_as(&id("VOD.L"), &id("VOD.L"), D1, ALL.0, ALL.1, &[]);
         assert_eq!(stored.unwrap()[0].close, px(dec!(126.7)));
     }
 
@@ -717,7 +738,7 @@ mod tests {
         let reads = std::cell::Cell::new(0);
         let (bars, unit) = vault
             .reading(&pence, || {
-                let bars = vault.read_bars_stored_as(&pence, &pence, D1, ALL.0, ALL.1);
+                let bars = vault.read_bars_stored_as(&pence, &pence, D1, ALL.0, ALL.1, &[]);
                 // Just after the files were read, another program accepts the change.
                 if reads.replace(reads.get() + 1) == 0 {
                     vault.set_aside_changed(&euros).unwrap();

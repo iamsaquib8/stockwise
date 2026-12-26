@@ -93,7 +93,7 @@ pub(super) async fn accept(
         "{id} is booked in {} from now on; the price feed quotes it in {unit}",
         unit.currency()
     );
-    let vault_dir = Vault::default_dir();
+    let vault_dir = paper::vault_dir();
     if vault_dir.exists()
         && let Some(aside) = Vault::open(&vault_dir)?.set_aside_changed(&known)?
     {

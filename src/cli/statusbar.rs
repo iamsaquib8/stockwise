@@ -7,6 +7,7 @@
 
 use super::config::WorkspaceConfig;
 use super::portfolio::{self, Report, signed};
+use super::quotes::{prices_note, utc_time};
 use crate::cli::error::bail_invalid;
 use crate::cli::{OutputFormat, csv_escape};
 use anyhow::{Context, Result};
@@ -16,9 +17,10 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use stockwise_types::{Currency, InstrumentId, QuoteUnit, private_fs};
+use stockwise_types::{Currency, InstrumentId, Price, QuoteUnit, Tick, fmt_age, private_fs};
 use stockwise_venues::{KeylessRouter, MarketFeed, VenueError, route_venue};
 
+const NS_PER_SEC: i64 = 1_000_000_000;
 const FRESH_SECS: i64 = 5;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_SYMBOLS: usize = 6;
@@ -72,6 +74,32 @@ impl Row {
         })
     }
 
+    /// A current quote, asked for as `id`.
+    pub(super) fn quoted(id: &InstrumentId, tick: &Tick, prev: Option<Price>, now: i64) -> Self {
+        Self {
+            id: id.to_string(),
+            symbol: id.symbol().to_string(),
+            venue: route_venue(id).to_string(),
+            last: Some(tick.last.as_decimal()),
+            bid: tick.bid.map(|p| p.as_decimal()),
+            ask: tick.ask.map(|p| p.as_decimal()),
+            size: Some(tick.size.as_decimal()),
+            ts_ns: Some(tick.ts_ns),
+            prev: prev.map(|p| p.as_decimal()),
+            fetched_at: now,
+            stale: false,
+            not_found: false,
+            unit: tick.instrument.unit(),
+        }
+    }
+
+    /// Seconds since the market made the price.
+    pub(super) fn age_secs(&self, now: i64) -> Option<i64> {
+        self.last?;
+        let made = self.ts_ns.map_or(self.fetched_at, |ns| ns / NS_PER_SEC);
+        Some((now - made).max(0))
+    }
+
     fn is_24h(&self) -> bool {
         matches!(self.venue.as_str(), "binance" | "coinbase")
     }
@@ -96,6 +124,13 @@ struct Cache {
 }
 
 pub(super) fn cache_path(ids: &[InstrumentId]) -> PathBuf {
+    let name = cache_name(ids);
+    dirs::cache_dir()
+        .map(|d| d.join("stockwise").join(&name))
+        .unwrap_or_else(|| PathBuf::from(format!(".stockwise-{name}")))
+}
+
+fn cache_name(ids: &[InstrumentId]) -> String {
     // Order matters: it is the order on the line.
     let key: Vec<String> = ids.iter().map(ToString::to_string).collect();
     // FNV-1a 64-bit hash keeps cache paths short, safe, and keyed by the exact symbol list.
@@ -104,10 +139,38 @@ pub(super) fn cache_path(ids: &[InstrumentId]) -> PathBuf {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    let name = format!("statusbar-{hash:016x}.json");
-    dirs::cache_dir()
-        .map(|d| d.join("stockwise").join(&name))
-        .unwrap_or_else(|| PathBuf::from(format!(".stockwise-{name}")))
+    format!("statusbar-{hash:016x}.json")
+}
+
+/// Keep `row`, a current quote, for when its source fails. The file is the one of a status bar with
+/// only this symbol; `path` is any other in the same folder.
+fn keep(path: &Path, id: &InstrumentId, row: &Row) {
+    let cache = Cache {
+        attempted_at: row.fetched_at,
+        rows: vec![row.clone()],
+    };
+    write_cache(
+        &path.with_file_name(cache_name(std::slice::from_ref(id))),
+        &cache,
+    );
+}
+
+/// The last good quote of `id` from [`keep`], however old. Only for showing: an order, `run` and the
+/// risk checks need a price the market makes now.
+fn kept(path: &Path, id: &InstrumentId) -> Option<Row> {
+    let rows = saved(&path.with_file_name(cache_name(std::slice::from_ref(id))));
+    rows.into_iter().find(|r| r.last.is_some())
+}
+
+/// [`keep`] a quote that a command has just shown.
+pub(super) fn keep_quote(id: &InstrumentId, tick: &Tick, prev: Option<Price>, now: i64) {
+    let row = Row::quoted(id, tick, prev, now);
+    keep(&cache_path(std::slice::from_ref(id)), id, &row);
+}
+
+/// The last good quote of `id` that any command has shown. See [`kept`].
+pub(super) fn last_good(id: &InstrumentId) -> Option<Row> {
+    kept(&cache_path(std::slice::from_ref(id)), id)
 }
 
 fn read_cache(path: &Path) -> Option<Cache> {
@@ -178,30 +241,22 @@ where
     for (id, quote) in ids.iter().zip(quotes) {
         let key = id.to_string();
         rows.push(match quote {
-            Ok((tick, prev)) => Row {
-                id: key,
-                symbol: id.symbol().to_string(),
-                venue: route_venue(id).to_string(),
-                last: Some(tick.last.as_decimal()),
-                bid: tick.bid.map(|p| p.as_decimal()),
-                ask: tick.ask.map(|p| p.as_decimal()),
-                size: Some(tick.size.as_decimal()),
-                ts_ns: Some(tick.ts_ns),
-                prev: prev.map(|p| p.as_decimal()),
-                fetched_at: now,
-                stale: false,
-                not_found: false,
-                unit: tick.instrument.unit(),
-            },
+            Ok((tick, prev)) => {
+                let row = Row::quoted(id, &tick, prev, now);
+                keep(path, id, &row);
+                row
+            }
             Err(err) => {
                 let not_found = matches!(err, VenueError::NotFound(_));
                 errors.push(format!("{id}: {err}"));
                 first_error.get_or_insert(err);
-                match old.iter().find(|r| r.id == key && r.last.is_some()) {
+                let old = old.iter().find(|r| r.id == key && r.last.is_some());
+                let newest = old.cloned().into_iter().chain(kept(path, id));
+                match newest.max_by_key(|r| r.fetched_at) {
                     Some(row) => Row {
                         stale: true,
                         not_found,
-                        ..row.clone()
+                        ..row
                     },
                     None => Row {
                         id: key,
@@ -316,18 +371,12 @@ fn price_text(row: &Row) -> String {
         .map_or_else(|| "n/a".into(), |p| p.normalize().to_string())
 }
 
-/// `(stale, as of 03 Jan 14:05)`, from the oldest quote that could not be refreshed.
-fn stale_note<Tz: TimeZone>(rows: &[Row], tz: &Tz) -> Option<String>
-where
-    Tz::Offset: std::fmt::Display,
-{
-    let oldest = rows
-        .iter()
-        .filter(|r| r.stale)
-        .map(|r| r.fetched_at)
-        .min()?;
-    let when = DateTime::from_timestamp(oldest, 0)?.with_timezone(tz);
-    Some(format!("(stale, as of {})", when.format("%d %b %H:%M")))
+/// `(stale, 3h old)`, from the oldest price that could not be refreshed.
+fn stale_note(rows: &[Row], now: i64) -> Option<String> {
+    let stale = rows.iter().filter(|r| r.stale);
+    let oldest = stale.filter_map(|r| r.age_secs(now)).max()?;
+    let age = fmt_age(oldest.saturating_mul(NS_PER_SEC));
+    Some(format!("(stale, {age} old)"))
 }
 
 /// The line, with `symbol` escaping the label and `paint` colouring the change.
@@ -354,12 +403,21 @@ fn line(
         .join(" | ")
 }
 
-fn plain_line<Tz: TimeZone>(rows: &[Row], pct_only: bool, tz: &Tz) -> String
+/// Where the prices on the line are from and when they were made.
+fn source_note<Tz: TimeZone>(rows: &[Row], tz: &Tz) -> Option<String>
 where
     Tz::Offset: std::fmt::Display,
 {
+    let priced = rows.iter().filter(|r| r.last.is_some());
+    prices_note(
+        priced.filter_map(|r| Some((r.venue.as_str(), r.ts_ns?))),
+        tz,
+    )
+}
+
+fn plain_line(rows: &[Row], pct_only: bool, now: i64) -> String {
     let mut out = line(rows, pct_only, str::to_string, |_, t| t);
-    if let Some(note) = stale_note(rows, tz) {
+    if let Some(note) = stale_note(rows, now) {
         out = format!("{out} {note}");
     }
     out
@@ -377,7 +435,7 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-fn tooltip<Tz: TimeZone>(rows: &[Row], pct_only: bool, tz: &Tz) -> String
+fn tooltip<Tz: TimeZone>(rows: &[Row], pct_only: bool, tz: &Tz, now: i64) -> String
 where
     Tz::Offset: std::fmt::Display,
 {
@@ -399,7 +457,8 @@ where
             }
         })
         .collect();
-    lines.extend(stale_note(rows, tz));
+    lines.extend(source_note(rows, tz));
+    lines.extend(stale_note(rows, now));
     lines.join("\n")
 }
 
@@ -409,6 +468,7 @@ fn render<Tz: TimeZone>(
     format: Option<StatusbarFormat>,
     pct_only: bool,
     tz: &Tz,
+    now: i64,
 ) -> String
 where
     Tz::Offset: std::fmt::Display,
@@ -417,7 +477,18 @@ where
     let first = Direction::of(rows.first().and_then(Row::change_pct));
     let stale = rows.iter().any(|r| r.stale);
     match format {
-        None | Some(StatusbarFormat::Starship) => plain_line(rows, pct_only, tz),
+        // A bar has little room, so only the plain text and waybar's tooltip name the source.
+        None => {
+            let mut out = line(rows, pct_only, str::to_string, |_, t| t);
+            if let Some(note) = source_note(rows, tz) {
+                out = format!("{out} ({note})");
+            }
+            if let Some(note) = stale_note(rows, now) {
+                out = format!("{out} {note}");
+            }
+            out
+        }
+        Some(StatusbarFormat::Starship) => plain_line(rows, pct_only, now),
         Some(StatusbarFormat::Tmux) => {
             // tmux reads `#` as the start of a format; a literal one is `##`.
             let mut out = line(
@@ -430,7 +501,7 @@ where
                     _ => text,
                 },
             );
-            if let Some(note) = stale_note(rows, tz) {
+            if let Some(note) = stale_note(rows, now) {
                 out = format!("{out} #[fg=yellow]{note}#[default]");
             }
             out
@@ -444,8 +515,8 @@ where
                 Direction::Unknown => "unknown",
             };
             serde_json::json!({
-                "text": pango_escape(&plain_line(rows, pct_only, tz)),
-                "tooltip": pango_escape(&tooltip(rows, pct_only, tz)),
+                "text": pango_escape(&plain_line(rows, pct_only, now)),
+                "tooltip": pango_escape(&tooltip(rows, pct_only, tz, now)),
                 "class": class,
             })
             .to_string()
@@ -459,20 +530,23 @@ where
             };
             format!(
                 "label={} label.color={color}",
-                sh_quote(&plain_line(rows, pct_only, tz))
+                sh_quote(&plain_line(rows, pct_only, now))
             )
         }
     }
 }
 
 /// The `--json` row. `--pct-only` leaves every price field out.
-fn json_row(row: &Row, pct_only: bool) -> serde_json::Value {
+fn json_row(row: &Row, pct_only: bool, now: i64) -> serde_json::Value {
     let mut out = serde_json::json!({
         "symbol": row.id,
         "venue": row.venue,
         "change_pct": row.change_pct(),
         "change_basis": if row.is_24h() { "24h" } else { "previous_close" },
         "stale": row.stale,
+        "source": row.venue,
+        "time": row.ts_ns.map(utc_time),
+        "age_seconds": row.age_secs(now),
     });
     if !pct_only {
         let spread = row.bid.zip(row.ask).map(|(b, a)| a - b);
@@ -488,12 +562,12 @@ fn json_row(row: &Row, pct_only: bool) -> serde_json::Value {
     out
 }
 
-fn csv(rows: &[Row], pct_only: bool) -> String {
+fn csv(rows: &[Row], pct_only: bool, now: i64) -> String {
     let mut out = String::from(
-        "symbol,venue,last,bid,ask,spread,size,ts_ns,prev_close,change_pct,change_basis,stale",
+        "symbol,venue,last,bid,ask,spread,size,ts_ns,prev_close,change_pct,change_basis,stale,source,time,age_seconds",
     );
     for row in rows {
-        let v = json_row(row, pct_only);
+        let v = json_row(row, pct_only, now);
         let cells: Vec<String> = out
             .lines()
             .next()
@@ -536,12 +610,12 @@ pub async fn run_statusbar(
     let router = || KeylessRouter::new().context("failed to initialize keyless feed router");
     let rows = load(router, &ids, &path, now).await?;
     match output {
-        OutputFormat::Human => println!("{}", render(&rows, format, pct_only, &Local)),
+        OutputFormat::Human => println!("{}", render(&rows, format, pct_only, &Local, now)),
         OutputFormat::Json => {
-            let out: Vec<_> = rows.iter().map(|r| json_row(r, pct_only)).collect();
+            let out: Vec<_> = rows.iter().map(|r| json_row(r, pct_only, now)).collect();
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
-        OutputFormat::Csv => println!("{}", csv(&rows, pct_only)),
+        OutputFormat::Csv => println!("{}", csv(&rows, pct_only, now)),
     }
     Ok(())
 }
@@ -647,7 +721,17 @@ where
     }
     let stale = stale_note.is_some() || missing > 0;
     match format {
-        None | Some(StatusbarFormat::Starship) => plain,
+        None => {
+            let mut out = line(&|t| t);
+            if let Some(note) = report.prices_note(tz) {
+                out = format!("{out} ({note})");
+            }
+            if let Some(note) = &stale_note {
+                out = format!("{out} {note}");
+            }
+            out
+        }
+        Some(StatusbarFormat::Starship) => plain,
         Some(StatusbarFormat::Tmux) => {
             let mut out = line(&|t| match dir {
                 Direction::Up => format!("#[fg=green]{t}#[default]"),
@@ -685,6 +769,7 @@ where
                     .iter()
                     .map(|(s, why)| portfolio::left_out_line(s, why)),
             );
+            lines.extend(report.prices_note(tz));
             lines.extend(stale_note.clone());
             serde_json::json!({
                 "text": pango_escape(&plain),
@@ -717,6 +802,8 @@ fn portfolio_json(report: &Report, base: Currency, pct_only: bool) -> serde_json
         "day_change_pct": field("day_change_pct"),
         "stale": report.stale_since.is_some(),
         "left_out": portfolio::left_out_json(report),
+        "source": report.sources().join(","),
+        "time": report.oldest_price().map(utc_time),
     });
     if !pct_only {
         for key in ["value", "day_change", "total_gain"] {
@@ -736,6 +823,8 @@ fn portfolio_csv(report: &Report, base: Currency, pct_only: bool) -> String {
         "total_gain",
         "stale",
         "left_out",
+        "source",
+        "time",
     ];
     let cells: Vec<String> = keys
         .iter()
@@ -811,7 +900,7 @@ mod tests {
             }
             Ok(Tick {
                 instrument: instrument.clone(),
-                ts_ns: 1,
+                ts_ns: NOW * NS_PER_SEC,
                 last: Price::try_new(dec!(101)).unwrap(),
                 size: Qty::new(dec!(1)),
                 bid: None,
@@ -834,13 +923,13 @@ mod tests {
         symbols.iter().map(|s| s.parse().unwrap()).collect()
     }
 
+    /// A cache file in a folder of its own, because kept quotes lie beside it.
     fn temp_path(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "stockwise-statusbar-{}-{name}.json",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        path
+        let name = format!("stockwise-statusbar-{}-{name}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder.join("bar.json")
     }
 
     fn row(symbol: &str, venue: &str, last: Decimal, prev: Option<Decimal>) -> Row {
@@ -850,6 +939,7 @@ mod tests {
             venue: venue.into(),
             last: Some(last),
             prev,
+            ts_ns: Some(NOW * NS_PER_SEC),
             fetched_at: NOW,
             ..Row::default()
         }
@@ -865,7 +955,7 @@ mod tests {
     }
 
     fn show(rows: &[Row], format: Option<StatusbarFormat>, pct_only: bool) -> String {
-        render(rows, format, pct_only, &Utc)
+        render(rows, format, pct_only, &Utc, NOW)
     }
 
     #[test]
@@ -889,14 +979,17 @@ mod tests {
         };
         write_cache(&path, &cache);
         assert_eq!(read_cache(&path).unwrap().rows, rows);
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn up_down_flat_and_unknown_in_every_format() {
         let rows = sample();
         let plain = "AAPL 101 +1.00% | BTC-USD 99 -1.00% 24h | FLAT 100.001 +0.00% | NEW 5.5";
-        assert_eq!(show(&rows, None, false), plain);
+        assert_eq!(
+            show(&rows, None, false),
+            format!("{plain} (Yahoo Finance and Coinbase, 14 Nov 22:13)")
+        );
         assert_eq!(show(&rows, Some(StatusbarFormat::Starship), false), plain);
         assert_eq!(
             show(&rows, Some(StatusbarFormat::Tmux), false),
@@ -914,7 +1007,8 @@ mod tests {
         assert_eq!(
             waybar["tooltip"],
             "AAPL 101 +1.00% since previous close\nBTC-USD 99 -1.00% over 24 hours\n\
-             FLAT 100.001 +0.00% since previous close\nNEW 5.5 change unknown"
+             FLAT 100.001 +0.00% since previous close\nNEW 5.5 change unknown\n\
+             Yahoo Finance and Coinbase, 14 Nov 22:13"
         );
         for (i, class) in [(1, "down"), (2, "flat"), (3, "unknown")] {
             let out = show(&rows[i..], Some(StatusbarFormat::Waybar), false);
@@ -927,18 +1021,56 @@ mod tests {
         let rows = sample();
         assert_eq!(
             show(&rows, None, true),
-            "AAPL +1.00% | BTC-USD -1.00% 24h | FLAT +0.00% | NEW —"
+            "AAPL +1.00% | BTC-USD -1.00% 24h | FLAT +0.00% | NEW — \
+             (Yahoo Finance and Coinbase, 14 Nov 22:13)"
         );
         for out in [
             show(&rows, Some(StatusbarFormat::Waybar), true),
-            serde_json::to_string(&rows.iter().map(|r| json_row(r, true)).collect::<Vec<_>>())
-                .unwrap(),
-            csv(&rows, true),
+            serde_json::to_string(
+                &rows
+                    .iter()
+                    .map(|r| json_row(r, true, NOW))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            csv(&rows, true, NOW),
         ] {
             for price in ["101", "99", "100.001", "5.5"] {
                 assert!(!out.contains(price), "{price} in {out}");
             }
         }
+    }
+
+    #[test]
+    fn machine_output_says_the_source_and_the_time() {
+        let rows = sample();
+        for pct_only in [false, true] {
+            let json = json_row(&rows[1], pct_only, NOW + 60);
+            assert_eq!(json["source"], "coinbase");
+            assert_eq!(json["time"], "2023-11-14T22:13:20Z");
+            assert_eq!(json["age_seconds"], 60);
+            let csv = csv(&rows, pct_only, NOW + 60);
+            assert!(
+                csv.lines()
+                    .next()
+                    .unwrap()
+                    .ends_with(",source,time,age_seconds")
+            );
+            assert!(
+                csv.lines()
+                    .nth(1)
+                    .unwrap()
+                    .ends_with(",yahoo,2023-11-14T22:13:20Z,60"),
+                "{csv}"
+            );
+        }
+        let never = Row {
+            last: None,
+            ts_ns: None,
+            ..rows[0].clone()
+        };
+        assert!(json_row(&never, false, NOW)["time"].is_null());
+        assert_eq!(show(&[never], None, false), "AAPL n/a");
     }
 
     #[test]
@@ -961,7 +1093,10 @@ mod tests {
         let list = ids(&["AAPL", "BAD"]);
 
         let (rows, errors) = refresh(Arc::clone(&feed), &list, &path, NOW).await.unwrap();
-        assert_eq!(show(&rows, None, false), "AAPL 101 | BAD n/a");
+        assert_eq!(
+            show(&rows, Some(StatusbarFormat::Starship), false),
+            "AAPL 101 | BAD n/a"
+        );
         assert_eq!(errors.len(), 1);
         assert!(
             !rows[1].not_found,
@@ -974,8 +1109,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            show(&rows, None, false),
-            "AAPL 101 | BAD n/a (stale, as of 14 Nov 22:13)"
+            render(&rows, None, false, &Utc, NOW + 60),
+            "AAPL 101 | BAD n/a (Yahoo Finance, 14 Nov 22:13) (stale, 1m old)"
         );
         assert!(show(&rows, Some(StatusbarFormat::Waybar), false).contains("\"class\":\"stale\""));
         // A cache hit still says stale, and the good quote survives the failure.
@@ -986,7 +1121,47 @@ mod tests {
         assert_eq!(cache.rows, rows);
         assert_eq!(cache.rows[0].last, Some(dec!(101)));
         assert_eq!(cache.rows[0].fetched_at, NOW);
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_price_from_another_list_of_symbols_is_the_last_good_one() {
+        let path = temp_path("shared");
+        let feed = Arc::new(FakeFeed::default());
+        refresh(Arc::clone(&feed), &ids(&["AAPL", "MSFT"]), &path, NOW)
+            .await
+            .unwrap();
+        feed.down.store(true, Ordering::SeqCst);
+        let other = path.with_file_name("other.json");
+        let (rows, _) = refresh(feed, &ids(&["AAPL"]), &other, NOW + 7200)
+            .await
+            .unwrap();
+        assert!(rows[0].stale);
+        assert_eq!(
+            render(
+                &rows,
+                Some(StatusbarFormat::Starship),
+                false,
+                &Utc,
+                NOW + 7200
+            ),
+            "AAPL 101 (stale, 2h old)"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_kept_quote_keeps_its_unit_and_one_without_is_dropped() {
+        let path = temp_path("unit");
+        let id: InstrumentId = "VOD.L".parse().unwrap();
+        let mut pounds = row("VOD.L", "yahoo", dec!(1.267), None);
+        pounds.unit = Some(QuoteUnit::from_feed("GBp").unwrap());
+        keep(&path, &id, &pounds);
+        assert_eq!(kept(&path, &id), Some(pounds.clone()));
+        pounds.unit = None;
+        keep(&path, &id, &pounds);
+        assert_eq!(kept(&path, &id), None);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[tokio::test]
@@ -998,7 +1173,7 @@ mod tests {
             .unwrap();
         assert!(rows[1].not_found && !rows[0].not_found);
         assert!(saved(&path)[1].not_found);
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[tokio::test]
@@ -1023,7 +1198,7 @@ mod tests {
         let no_feed = || -> Result<FakeFeed> { panic!("went to the network") };
         let again = load(no_feed, &list, &path, NOW + 4).await.unwrap();
         assert_eq!(again, first);
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
@@ -1050,7 +1225,13 @@ mod tests {
         let (positions, rows) = holdings();
         let report = portfolio::report(&positions, &rows, Currency::USD, THEN);
         let show = |format, pct_only| render_portfolio(&report, format, pct_only, &Utc);
-        assert_eq!(show(None, false), "$3.5k +0.4%");
+        assert_eq!(
+            show(None, false),
+            "$3.5k +0.4% (Yahoo Finance, 14 Nov 22:13)"
+        );
+        let json = portfolio_json(&report, Currency::USD, true);
+        assert_eq!(json["source"], "yahoo");
+        assert_eq!(json["time"], "2023-11-14T22:13:20Z");
         assert_eq!(show(Some(StatusbarFormat::Starship), true), "+0.4%");
         assert_eq!(
             show(Some(StatusbarFormat::Tmux), false),
@@ -1071,14 +1252,14 @@ mod tests {
         }
         let partial = portfolio::report(&positions, &rows[..2], Currency::USD, THEN);
         assert_eq!(
-            render_portfolio(&partial, None, false, &Utc),
+            render_portfolio(&partial, Some(StatusbarFormat::Starship), false, &Utc),
             "$2.0k +1.0% (1 left out)"
         );
         let mut rows = rows.clone();
         rows[0].prev = None;
         let no_prev = portfolio::report(&positions, &rows, Currency::USD, THEN);
         assert_eq!(
-            render_portfolio(&no_prev, None, false, &Utc),
+            render_portfolio(&no_prev, Some(StatusbarFormat::Starship), false, &Utc),
             "$3.5k -0.4% (1 not in today's change)"
         );
     }
