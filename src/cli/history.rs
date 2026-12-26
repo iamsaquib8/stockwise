@@ -54,7 +54,7 @@ pub(crate) fn clear_progress() {
 }
 
 /// Words the notes on stderr.
-struct Terminal;
+pub(super) struct Terminal;
 
 /// [`Terminal`] that keeps a last bar without an official close for the caller to report.
 #[derive(Default)]

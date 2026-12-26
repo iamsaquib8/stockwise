@@ -23,6 +23,9 @@ mod report_html;
 pub mod risk;
 mod run;
 pub mod runtime;
+// Used from the next change on, by `signal check`.
+#[allow(dead_code)]
+mod signals;
 pub mod statusbar;
 pub mod symbols;
 
