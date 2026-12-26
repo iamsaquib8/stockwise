@@ -104,8 +104,10 @@ pub(super) async fn paper(
 ) -> Result<()> {
     let ids = parse_ids(&default_backtest_symbols_or_fallback(symbols))?;
     let feed = Arc::new(KeylessRouter::new()?);
+    let ids = InstrumentId::one_per_listing(ids);
+    eprintln!("{}", history::loading_text(&ids));
     let mut listed = Vec::new();
-    for id in InstrumentId::one_per_listing(ids) {
+    for id in ids {
         if !hours_known(&id) {
             bail_invalid!(
                 "`run` does not know the trading days and hours of {id}'s exchange, so it cannot tell when a bar is finished; `order` and `backtest` work with it"
@@ -269,9 +271,11 @@ async fn load_bars(
     clock: &dyn Clock,
 ) -> Result<(Vec<Bar>, References)> {
     let vault = Vault::open(&paper::vault_dir())?;
-    let load = async |id: &InstrumentId| -> Result<Vec<Bar>> {
+    let mut loading = history::Loading::new("prices", ids.len() + looked_at.len());
+    let mut load = async |id: &InstrumentId| -> Result<Vec<Bar>> {
+        let place = loading.next(id);
         let (mut bars, unofficial) =
-            history::load_from(None, feed, &vault, id, kind, None, None, 0).await?;
+            history::load_next(place, None, feed, &vault, id, kind, None, None, 0).await?;
         if let Some(bar) = drop_unsettled(&mut bars, unofficial, clock.now_ns()) {
             eprintln!("note: {}", unofficial_text(&bar));
         }
@@ -1529,14 +1533,25 @@ impl Runner<'_> {
         let mut ids: BTreeSet<_> = self.tracks.iter().map(|t| t.id.clone()).collect();
         ids.extend(paper::priced_instruments(&self.broker.paper).unwrap_or_default());
         ids.retain(|id| self.session_due_ns.get(id).is_none_or(|due| *due <= now_ns));
+        let always = |id: &InstrumentId| id.is_crypto_pair() || ensure_supported(id).is_err();
+        let asked = ids.iter().filter(|id| !always(id)).count();
+        // Later on this is part of the day and not worth a line.
+        let mut loading = self
+            .session_due_ns
+            .is_empty()
+            .then(|| history::Loading::new("trading hours", asked));
         for id in ids {
-            if id.is_crypto_pair() || ensure_supported(&id).is_err() {
+            if always(&id) {
                 self.session_due_ns.insert(id.clone(), i64::MAX);
                 self.broker.sessions.insert(id, Session::ALWAYS);
                 continue;
             }
             let from = now_ns - 10 * DAY_NS;
+            let shown = loading.as_mut().and_then(|loading| loading.next(&id));
             let daily = self.feed.fetch_history(&id, "1d", from, now_ns).await;
+            if shown.is_some() {
+                history::clear_progress();
+            }
             let known = self.broker.sessions.contains_key(&id);
             let due = match daily.ok().and_then(|d| Session::from_daily(&id, &d)) {
                 Some(session) => {

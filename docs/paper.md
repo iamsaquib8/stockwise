@@ -101,6 +101,9 @@ stockwise run sma-cross --symbols AAPL,RELIANCE.NS
 `run` paper-trades a strategy on the same finished bars that `backtest` uses (`--resolution 1d` or
 `1m`) and fills on live quotes.
 
+- It says at once how many symbols it loads. A terminal then shows the place of each symbol. Without a
+  terminal, a load that takes longer than a few seconds prints a line now and then. All of this goes to
+  stderr, so `--json` and `--csv` output stays clean.
 - It first shows the strategy its past bars, without placing orders. A strategy that would already
   hold a position starts flat and waits for its next signal.
 - When the cash does not pay for every buy at an open, the buys placed first get it, as in a backtest.

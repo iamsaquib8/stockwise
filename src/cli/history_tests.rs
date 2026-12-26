@@ -694,6 +694,60 @@ async fn old_minute_bars_get_dividends_only_in_their_own_units() {
     }
 }
 
+#[test]
+fn a_long_load_says_how_far_it_is() {
+    let id = |symbol: &str| symbol.parse::<InstrumentId>().unwrap();
+    let seconds = Duration::from_secs;
+
+    // Without a terminal: whole lines, and none while it is quick.
+    let mut loading = Loading::on("prices", 50, false);
+    let mut lines = Vec::new();
+    for second in 0..50 {
+        let (place, line) = loading.step(&id("INFY.NS"), seconds(second));
+        assert_eq!(place, None);
+        lines.extend(line);
+    }
+    assert_eq!(
+        lines,
+        [
+            "loading prices: 5 of 50 symbols are ready",
+            "loading prices: 15 of 50 symbols are ready",
+            "loading prices: 25 of 50 symbols are ready",
+            "loading prices: 35 of 50 symbols are ready",
+            "loading prices: 45 of 50 symbols are ready",
+        ]
+    );
+
+    // On a terminal: the place of each symbol, on a line that is replaced.
+    let mut loading = Loading::on("prices", 2, true);
+    for (symbol, place) in [
+        ("INFY.NS", "1 of 2: INFY.NS"),
+        ("NSE:TCS", "2 of 2: NSE:TCS"),
+    ] {
+        let step = loading.step(&id(symbol), seconds(60));
+        assert_eq!(step, (Some(place.to_string()), None));
+    }
+    // One symbol needs no count.
+    for terminal in [false, true] {
+        let step = Loading::on("prices", 1, terminal).step(&id("AAPL"), seconds(60));
+        assert_eq!(step, (None, None));
+    }
+}
+
+#[test]
+fn a_download_keeps_the_place_of_its_symbol_on_the_line() {
+    let id = "INFY.NS".parse().unwrap();
+    let line = |place| downloading_text(place, &id, "1d", 1_704_067_200_000_000_000);
+    assert_eq!(
+        line(None),
+        "AUTO:INFY.NS: downloading 1d bars from 2024-01-01"
+    );
+    assert_eq!(
+        line(Some("3 of 50: INFY.NS")),
+        "3 of 50: INFY.NS: downloading 1d bars from 2024-01-01"
+    );
+}
+
 fn router_to_nowhere() -> KeylessRouter {
     router("http://127.0.0.1:1")
 }
