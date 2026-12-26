@@ -56,6 +56,11 @@ Yahoo has its close:
 
 On Linux and macOS, new data folders are readable only by you (0700) and files are 0600.
 
+Prices are saved with every decimal they come with. Where a month has a price that is too high for that,
+such as 225,000 beside one with 16 decimals, all prices of that month are rounded to as many decimals as
+fit: 13 in this case, and never fewer than 4. That also goes for prices from
+[your own file](#your-own-prices), but a single row that needs too many digits is refused there.
+
 ## Your own prices
 
 You can test on prices from a CSV file of your own, for example when the free source fails or does not
