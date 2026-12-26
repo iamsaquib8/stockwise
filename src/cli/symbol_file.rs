@@ -95,8 +95,12 @@ impl SymbolFile {
     /// more than two, because then it is about the list.
     pub fn line_in(&self, text: &str) -> Option<String> {
         let in_symbol = |c: char| c.is_alphanumeric() || "^&-=._:".contains(c);
-        let words: Vec<&str> = text
-            .split(|c| !in_symbol(c))
+        // A symbol that is offered instead is not what the text is about.
+        let (before, rest) = text.split_once("(did you mean ").unwrap_or((text, ""));
+        let after = rest.split_once("?)").map_or("", |(_, after)| after);
+        let words: Vec<&str> = [before, after]
+            .into_iter()
+            .flat_map(|part| part.split(|c| !in_symbol(c)))
             .map(|word| word.trim_end_matches(['.', ':']))
             .collect();
         let named = |id: &InstrumentId| {
@@ -209,6 +213,12 @@ mod tests {
         assert_eq!(
             located("INFY.BO and BAJAJ-AUTO.NS differ"),
             "line 3 of `list.txt`: INFY.BO and BAJAJ-AUTO.NS differ"
+        );
+        // A match that is offered is not what is wrong.
+        assert_eq!(
+            located("no instrument called `INFY.BO` was found (did you mean INFY.NS (Infosys)?)"),
+            "line 3 of `list.txt`: no instrument called `INFY.BO` was found (did you mean INFY.NS \
+             (Infosys)?)"
         );
         for unchanged in [
             "nothing about a symbol",

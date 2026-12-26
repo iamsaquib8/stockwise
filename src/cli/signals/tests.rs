@@ -120,6 +120,7 @@ impl MarketFeed for Feed {
             unofficial: self.unofficial.clone().filter(asked),
             dividends: self.dividends.iter().filter(|d| paid(d)).cloned().collect(),
             splits: Vec::new(),
+            odd: Vec::new(),
             hours: None,
         })
     }

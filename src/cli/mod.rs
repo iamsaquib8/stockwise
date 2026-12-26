@@ -820,7 +820,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             if format == OutputFormat::Human {
                 runtime::run_tui(&cfg, cli.config.as_deref(), &effective_symbols).await
             } else {
-                runtime::run_watch(&cfg, &effective_symbols, false, format).await
+                runtime::run_watch(&cfg, &effective_symbols, false, format, None).await
             }
         }
         Some(Command::Watch {
@@ -859,15 +859,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             } else {
                 symbols
             };
-            if let Some(name) = symbols::unknown_name(typed) {
-                symbols::offer_matches(&stockwise_venues::YahooFeed::new()?, name).await?;
-            }
-            let watch_list = if symbols.is_empty() {
-                resolve_symbols(&cfg, cli.watch.as_deref())?
-            } else {
-                parse_symbol_list(symbols)?
-            };
-            runtime::run_watch(&cfg, &watch_list, *stream, format).await
+            let choose = symbols::chooser(format);
+            let (watch_list, choose) = typed_symbols(&cfg, typed, choose).await?;
+            runtime::run_watch(&cfg, &watch_list, *stream, format, choose).await
         }
         Some(Command::Statusbar {
             format: bar,
@@ -899,43 +893,54 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             own_prices,
         }) => {
             let file = SymbolFile::given(file.as_deref())?;
-            let watch_list = match symbols {
-                _ if file.is_some() => Vec::new(),
-                Some(list) => parse_symbol_list(list)?,
-                None => resolve_symbols(&cfg, cli.watch.as_deref())?,
+            let typed = symbols.as_deref().or(cli.watch.as_deref());
+            let choose = symbols::chooser(format);
+            let typed = typed.unwrap_or_default();
+            let (watch_list, choose) = if file.is_some() {
+                // Nobody is asked about a file: it would ask the same every time.
+                (Vec::new(), None)
+            } else if *own_prices && !typed.is_empty() {
+                let (root, kind) = (paper::vault_dir(), history::bar_kind(resolution)?);
+                let has = |id: &stockwise_types::InstrumentId| own::has(&root, id, kind);
+                let settled = symbols::settle_own(typed, &has, choose)?;
+                (parse_symbol_list(&settled)?, None)
+            } else {
+                typed_symbols(&cfg, typed, choose).await?
             };
             let fill_timing = fill.map_or_else(FillTiming::default, FillTiming::from);
-            runtime::run_backtest(
-                &cfg,
-                &report::BacktestArgs {
-                    strategy: strategy[0].clone(),
-                    others: strategy[1..].to_vec(),
-                    walkforward: *walkforward,
-                    cpcv: *cpcv,
-                    monte_carlo: *monte_carlo,
+            let mut args = report::BacktestArgs {
+                strategy: strategy[0].clone(),
+                others: strategy[1..].to_vec(),
+                walkforward: *walkforward,
+                cpcv: *cpcv,
+                monte_carlo: *monte_carlo,
+                fill_timing,
+                fill_model: FillModel::from_options(
+                    slippage.as_deref(),
+                    max_volume.as_deref(),
                     fill_timing,
-                    fill_model: FillModel::from_options(
-                        slippage.as_deref(),
-                        max_volume.as_deref(),
-                        fill_timing,
-                    )?,
-                    dividends: *dividends == Switch::On,
-                    size: size.clone(),
-                    query: history::BarQuery {
-                        symbols: watch_list,
-                        file,
-                        from: from.clone(),
-                        to: to.clone(),
-                        resolution: resolution.clone(),
-                        source: *source,
-                        own: *own_prices,
-                    },
-                    report: report.clone(),
-                    force: *force,
+                )?,
+                dividends: *dividends == Switch::On,
+                size: size.clone(),
+                query: history::BarQuery {
+                    symbols: watch_list,
+                    file,
+                    from: from.clone(),
+                    to: to.clone(),
+                    resolution: resolution.clone(),
+                    source: *source,
+                    own: *own_prices,
                 },
-                format,
-            )
-            .await
+                report: report.clone(),
+                force: *force,
+            };
+            loop {
+                let tested = runtime::run_backtest(&cfg, &args, format).await;
+                let Err(err) = &tested else { return tested };
+                if !symbols::replace_unknown(&mut args.query.symbols, err, choose) {
+                    return tested;
+                }
+            }
         }
         Some(Command::Signal { action }) => signals::run(&cfg, action, format).await,
         Some(Command::Run {
@@ -965,10 +970,14 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 return run::live(&cfg, strategy, *yes_live);
             }
             let file = SymbolFile::given(file.as_deref())?;
-            let list = match (&file, symbols) {
-                (Some(file), _) => file.announced(),
-                (None, Some(list)) => parse_symbol_list(list)?,
-                (None, None) => resolve_symbols(&cfg, cli.watch.as_deref())?,
+            let list = if let Some(file) = &file {
+                file.announced()
+            } else {
+                // It places paper orders, so it suggests and never offers a choice.
+                let typed = symbols.as_deref().or(cli.watch.as_deref());
+                typed_symbols(&cfg, typed.unwrap_or_default(), None)
+                    .await?
+                    .0
             };
             let ended = run::paper(
                 &cfg,
@@ -1115,6 +1124,20 @@ fn parse_symbol_list(raw: &[String]) -> Result<Vec<String>> {
         out.push(id.to_string());
     }
     Ok(out)
+}
+
+/// The symbols typed for a command, or those of the settings file. Only about typed ones is a person
+/// asked: the settings would bring the same question every time.
+async fn typed_symbols<'a>(
+    cfg: &WorkspaceConfig,
+    typed: &[String],
+    choose: symbols::Choose<'a>,
+) -> Result<(Vec<String>, symbols::Choose<'a>)> {
+    if typed.is_empty() {
+        return Ok((resolve_symbols(cfg, None)?, None));
+    }
+    let settled = symbols::settle(typed, choose).await?;
+    Ok((parse_symbol_list(&settled)?, choose))
 }
 
 fn resolve_symbols(cfg: &WorkspaceConfig, watch_flag: Option<&[String]>) -> Result<Vec<String>> {

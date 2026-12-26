@@ -115,6 +115,10 @@ fn an_old_cached_price_is_shown_but_not_added_for_long() {
     let (positions, mut rows) = holdings();
     rows[0].stale = true;
     let soon = report(&positions, &rows, Currency::USD, NOW + 60);
+    let text = table(&soon, Currency::USD, &[], &chrono::Utc);
+    assert!(text.contains("USD  (stale, 1m old)\n"), "{text}");
+    let json = report_json(&soon, Currency::USD, false, &[]);
+    assert_eq!(json["holdings"][0]["age_seconds"], 60);
     assert_eq!(soon.stale_since, Some(NOW));
     assert!(soon.left_out.is_empty());
     let late = report(&positions, &rows, Currency::USD, NOW + 301);
