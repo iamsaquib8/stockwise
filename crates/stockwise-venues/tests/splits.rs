@@ -510,3 +510,22 @@ async fn shares_with_orders_that_never_answer_leave_time_for_a_holding() {
 fn held_of(paper: &PaperBackplane, id: &InstrumentId) -> Decimal {
     paper.ledger().position(id).unwrap().net_qty()
 }
+
+/// The look for splits comes before the open and the quote after it. The venue names the split at the open.
+#[tokio::test]
+async fn a_quote_from_a_session_that_opened_during_the_look_fills_nothing() {
+    let mut venue = Venue::new("AAPL", Some((10, 1)));
+    venue.quoted = (dec!(95), MONDAY + 1);
+    let mut paper = account(&venue.id, Some(dec!(900)));
+    let (events, _) = look(&venue, &mut paper, MONDAY - 1).await;
+    assert_eq!(events, [], "95 is a price of a new share");
+    // A quote that is newer than the look, in the same session, is used.
+    let (_, said) = look(&venue, &mut paper, MONDAY + 2).await;
+    assert!(said.contains("10 for 1"), "{said}");
+    venue.quoted = (dec!(89), MONDAY + 60_000_000_000);
+    let (events, _) = look(&venue, &mut paper, MONDAY + 3).await;
+    assert!(
+        matches!(events[..], [ExecutionEvent::Filled(_)]),
+        "{events:?}"
+    );
+}

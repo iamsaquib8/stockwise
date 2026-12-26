@@ -301,6 +301,8 @@ impl WaitingOrders {
             for id in &looked_up {
                 self.unchecked.remove(id);
             }
+            // Those of a session that opened during the look can be of new shares.
+            missed.without(&self.unchecked);
             notes.extend(missed.currency_conflicts(paper).unwrap_or_default());
             // Asked for every few seconds, the same answer is no news.
             notes.retain(|note| self.told.as_ref() != Some(note));
@@ -1093,6 +1095,39 @@ mod tests {
     /// does not say so.
     struct AfterSplit(i64, std::sync::atomic::AtomicBool);
 
+    /// Quotes 10 at the given time, and names no split.
+    struct NoSplit(i64);
+
+    #[async_trait::async_trait]
+    impl MarketFeed for NoSplit {
+        fn id(&self) -> &str {
+            "test"
+        }
+
+        async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
+            AfterSplit(self.0 - 1, false.into()).fetch_quote(id).await
+        }
+
+        async fn fetch_bars(
+            &self,
+            _: &InstrumentId,
+            _: &str,
+            _: usize,
+        ) -> Result<Vec<Bar>, VenueError> {
+            Ok(Vec::new())
+        }
+
+        async fn fetch_bars_between(
+            &self,
+            _: &InstrumentId,
+            _: &str,
+            _: i64,
+            _: i64,
+        ) -> Result<Vec<Bar>, VenueError> {
+            Ok(Vec::new())
+        }
+    }
+
     /// The same for a reverse split of 1 for 10.
     struct ReverseSplit(i64);
 
@@ -1306,12 +1341,28 @@ mod tests {
         sync_paper_state(&mut state, &paper).unwrap();
         let open_ns = state.now_ns - 60_000_000_000;
         // Asked before the open, the venue names no split.
-        let market: Arc<dyn MarketFeed> = Arc::new(AfterSplit(i64::MAX - 1, false.into()));
+        let market: Arc<dyn MarketFeed> = Arc::new(NoSplit(open_ns + 1));
         let mut feeds = DeskFeeds::new(Arc::clone(&market), LiveConfig::default());
         let mut orders = WaitingOrders::new(market);
         let mut risk = LiveRisk::new(LIMITS, Arc::new(|| Ok(LIMITS)));
         state.groups[0].rows[0].price_ts_ns = open_ns - 17 * 3_600_000_000_000;
         orders.note_new_sessions(&state);
+        // An exit at 9 for old shares, which the first price of 10 for a new one would fill.
+        let exit = OrderIntent::Submit {
+            client_order_id: "exit".into(),
+            instrument: "AAPL".parse().unwrap(),
+            side: Side::Sell,
+            qty: Qty::new(dec!(10)),
+            order_type: OrderType::Limit {
+                price: Price::try_new(dec!(9)).unwrap(),
+            },
+            tif: TimeInForce::Gtc,
+        };
+        let (usd, free) = (stockwise_types::Currency::USD, CostModel::none());
+        let (price, none) = (Price::try_new(dec!(100)).unwrap(), BTreeMap::new());
+        paper
+            .submit_for_next_price(&exit, price, usd, &free, &LIMITS, &none, open_ns)
+            .unwrap();
         orders.catch_up(&paper).unwrap();
         state.groups[0].rows[0].price_ts_ns = open_ns + 1;
         for _ in 0..20 {
@@ -1319,6 +1370,12 @@ mod tests {
             assert!(orders.refuses("AAPL").is_some());
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        assert_eq!(
+            paper.open_orders().unwrap().len(),
+            1,
+            "{}",
+            state.status_line
+        );
         // Sold elsewhere, it is no longer waited for.
         paper = PaperBackplane::open_in_memory().unwrap();
         orders.asked_at = None;

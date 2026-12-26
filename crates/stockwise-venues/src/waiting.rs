@@ -5,7 +5,7 @@ use crate::risk::ForWaiting;
 use crate::splits::{self, Found};
 use crate::{MarketFeed, VenueError, ensure_supported, route_venue};
 use anyhow::Context;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use stockwise_engine::{EngineError, NewPrice, OpenOrder, PaperBackplane, QuoteDate, SplitCheck};
 use stockwise_types::{
@@ -97,6 +97,14 @@ impl Missed {
     #[must_use]
     pub fn looked_up(&self) -> &[InstrumentId] {
         &self.found.looked_up
+    }
+
+    /// Leave out the prices of `ids`: their orders wait for another look.
+    pub fn without(&mut self, ids: &BTreeSet<InstrumentId>) {
+        self.events
+            .retain(|event| !ids.contains(event.instrument()));
+        self.quotes.prices.retain(|id, _| !ids.contains(id));
+        self.quotes.dates.retain(|id, _| !ids.contains(id));
     }
 
     /// Correct `paper` for the splits. Do this first: `self` has prices of new shares. Returns what the
@@ -265,6 +273,8 @@ async fn fetch_missed(
             }
         }
         match fetch_dated_quote(feed, id, now_ns).await {
+            // The look for splits was before this session opened, so its prices wait for the next one.
+            Ok((tick, _)) if opened_since(&tick, now_ns) => {}
             Ok((tick, date)) => {
                 quotes.insert(&tick, date);
                 ticks.push(tick);
@@ -287,6 +297,12 @@ async fn fetch_missed(
         quotes,
         found: Found::default(),
     }
+}
+
+/// Whether `tick` can be of a session that opened after `looked_ns`. Sessions open on a quarter of an hour.
+fn opened_since(tick: &Tick, looked_ns: i64) -> bool {
+    let quarter = |ns: i64| ns.div_euclid(15 * MINUTE_NS);
+    !tick.instrument.is_crypto_pair() && quarter(tick.ts_ns) > quarter(looked_ns)
 }
 
 /// Show `missed` to the waiting orders: fill those that a price has reached, and end those whose

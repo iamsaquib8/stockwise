@@ -154,7 +154,7 @@ pub(super) async fn paper(
     }
     let clock = WallClock::new();
     let started_ns = clock.now_ns();
-    let (mut loaded_ns, mut decided) = (started_ns, BTreeMap::new());
+    let (mut loaded_ns, mut decided, mut current) = (started_ns, BTreeMap::new(), false);
     let (mut history, mut references) = load_bars(&*feed, &ids, &looked_at, kind, &clock).await?;
     let mut account = paper::open_account(cfg.currency)?;
     for id in &ids {
@@ -209,6 +209,7 @@ pub(super) async fn paper(
             started_ns,
             loaded_ns,
             decided,
+            current,
             basket,
             references,
         };
@@ -228,7 +229,7 @@ pub(super) async fn paper(
             return Ok(());
         };
         // After a split every earlier price is another one, and so are the strategy's averages.
-        (loaded_ns, decided) = (clock.now_ns(), newest);
+        (loaded_ns, decided, current) = (clock.now_ns(), newest, true);
         own.borrow_mut().push(order_prefix(loaded_ns));
         let mut told = false;
         (history, references) = loop {
@@ -421,6 +422,8 @@ struct Settings {
     loaded_ns: i64,
     /// After a split, from [`Ended::Split`]: these bars warm the strategy up, and later ones do not.
     decided: BTreeMap<InstrumentId, i64>,
+    /// The bars are at the prices the venue gives now. Otherwise saved ones can be among them.
+    current: bool,
     /// The strategy holds a basket at target weights.
     basket: bool,
     /// Symbols that the rules look at, with their bars so far. They are not traded.
@@ -1139,6 +1142,11 @@ async fn run(
         () = &mut stop => return Ok(Ended::Stopped),
         started = runner.start(history) => started?,
     }
+    if runner.split {
+        // Nothing was decided on yet.
+        let decided = BTreeMap::new();
+        return Ok(Ended::Split { decided });
+    }
     runner.awake_ns = runner.clock.now_ns();
     loop {
         // Bars are only read here, so stopping in the middle loses nothing.
@@ -1292,6 +1300,10 @@ impl Runner<'_> {
                 .ensure_currency_cash(Money::new(paper::DEFAULT_PAPER_CASH, currency))?;
         }
         self.catch_up().await?;
+        if !self.settings.current && self.saved_before_a_split(&history)? {
+            self.split = true;
+            return Ok(());
+        }
         self.refresh_sessions().await;
         let now_ns = self.clock.now_ns();
         if self.broker.paper.clock_in_doubt() {
@@ -1320,6 +1332,20 @@ impl Runner<'_> {
         }
         self.broker.paper.set_quote_dates(&dates);
         self.warm_up(history, now_ns)
+    }
+
+    /// Whether `history` goes back to before a split that the account is corrected for. Its bars can then be
+    /// of old shares: without a connection the saved ones stand in.
+    fn saved_before_a_split(&self, history: &[Bar]) -> Result<bool, EngineError> {
+        for id in &self.settings.symbols {
+            let own = history.iter().filter(|bar| bar.instrument == *id);
+            let first_ns = own.map(|bar| bar.open_ts_ns).min();
+            let split = self.broker.paper.last_split(id)?;
+            if split.is_some_and(|(ex_ns, _)| first_ns.is_some_and(|first| first < ex_ns)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Follow the settings file. When the computer slept, or the file could not be read, waiting orders meet the prices of that time before any newer one.

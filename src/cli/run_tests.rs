@@ -384,6 +384,10 @@ struct Session1 {
     no_quotes: bool,
     /// Bars decided on before a split, and those when a session ended for one.
     decided: BTreeMap<InstrumentId, i64>,
+    /// The bars so far are in the prices the venue gives now.
+    current: bool,
+    /// The history was saved before the split.
+    stale: bool,
     ended: std::sync::Mutex<BTreeMap<InstrumentId, i64>>,
     sleep: Option<(i64, i64)>,
     basket: bool,
@@ -411,6 +415,8 @@ impl Session1 {
             early: None,
             no_quotes: false,
             decided: BTreeMap::new(),
+            current: false,
+            stale: false,
             ended: std::sync::Mutex::default(),
             sleep: None,
             basket: false,
@@ -467,6 +473,7 @@ impl Session1 {
             started_ns: from_ns - self.loading_ns,
             loaded_ns: from_ns,
             decided: self.decided.clone(),
+            current: self.current,
             basket: self.basket,
             references: known.into_iter().collect(),
         };
@@ -474,7 +481,7 @@ impl Session1 {
             .bars
             .iter()
             .filter(|b| b.close_ts_ns < from_ns)
-            .map(|b| as_of(b, self.split.as_ref(), from_ns))
+            .map(|b| as_of(b, self.split.as_ref(), if self.stale { 0 } else { from_ns }))
             .collect();
         let mut account = db.open();
         account
@@ -2059,6 +2066,7 @@ fn go_on(session: &mut Session1, said: &[String], from_ns: i64) -> i64 {
         .unwrap();
     session.loading_ns = ended_ns - from_ns;
     session.decided = std::mem::take(&mut session.ended.lock().unwrap());
+    (session.current, session.stale) = (true, false);
     ended_ns
 }
 
@@ -2288,6 +2296,40 @@ async fn a_strategy_starts_again_on_the_prices_the_venue_gives_now() {
         let loaded = (bars[..11].to_vec(), Vec::new());
         let result = at_current_prices(&venue(down, listed), loaded, kind, clock.as_ref()).await;
         assert!(result.unwrap_err().to_string().contains("no prices for"));
+    }
+}
+
+/// `run` is started after a split, with bars that were saved before it because the venue did not answer at
+/// first. The account is corrected at the start, or was by another command already.
+#[tokio::test(start_paused = true)]
+async fn a_start_after_a_split_does_not_use_bars_saved_before_it() {
+    let bars = us_days(20);
+    let want = backtest(sma(), &bars);
+    let bought = want.iter().find(|t| t.1 == Side::Buy).unwrap().0;
+    let day = bars.iter().position(|b| b.open_ts_ns == bought).unwrap() + 1;
+    for booked in [false, true] {
+        let mut session = Session1::daily(&bars);
+        session.split = Some(Split {
+            instrument: inst(AAPL),
+            ex_ns: bars[day].open_ts_ns,
+            ratio: SplitRatio::try_new(dec!(5), dec!(1)),
+        });
+        let db = Db::new(&format!("stale-start-{booked}"));
+        let stopped = after(&bars, day - 1);
+        session.run(&db, sma(), after(&bars, 4), stopped).await;
+        let from = bars[day].open_ts_ns + HOUR_NS;
+        if booked {
+            let split = session.split.clone().unwrap();
+            db.open().book_split(&split, from).unwrap();
+        }
+        session.stale = true;
+        let said = session.run(&db, sma(), from, after(&bars, 19)).await;
+        let ended_ns = go_on(&mut session, &said, from);
+        assert_eq!(ended_ns, from, "{said:#?}");
+        // Without a second restart.
+        let said = session.run(&db, sma(), from, after(&bars, 19)).await;
+        let when = |trades: &[Trade]| -> Vec<_> { trades.iter().map(|t| (t.0, t.1)).collect() };
+        assert_eq!(when(&trades(&db.fills(), &bars)), when(&want), "{said:#?}");
     }
 }
 
