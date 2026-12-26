@@ -1,29 +1,32 @@
 //! End-to-end runtime handlers wiring `stockwise-vault`, `stockwise-venues`, and
 //! `stockwise-engine` into the StockWise CLI.
 
+use crate::cli::compare::{self, Comparison};
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
 use crate::cli::history;
 use crate::cli::last_test;
 use crate::cli::quotes::{self, emit_quotes};
 use crate::cli::record;
+use crate::cli::references;
 use crate::cli::report::{self, BacktestOutput};
 use crate::cli::symbols;
-use crate::cli::{OutputFormat, VaultCommand, csv_escape, output, paper, statusbar};
+use crate::cli::{OutputFormat, VaultCommand, csv_escape, output, own, paper, statusbar};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use std::io::{IsTerminal, Read};
 use std::time::Duration;
 use stockwise_engine::{
     CostModel, DEFAULT_ORDER_QTY, DividendSet, EngineError, FillTiming, LiveOrderRouter,
-    ReplayConfig, benchmark::assess, benchmark::is_crypto, cold_symbols, lead_bars,
-    monte_carlo_bootstrap, period_count, resolve_strategy_spec, run_cpcv, run_replay_after,
-    run_walk_forward, split_warmup,
+    ReplayConfig, TomlStrategySpec, benchmark::assess, benchmark::is_crypto, cold_symbols,
+    lead_bars, monte_carlo_bootstrap, period_count, resolve_strategy_spec, run_cpcv, run_cpcv_all,
+    run_replay_after, run_walk_forward, split_warmup,
 };
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, Position, Qty,
+    RiskLimits,
 };
-use stockwise_vault::{SegmentKind, SegmentMeta, Vault, VerifyResult};
+use stockwise_vault::{OwnPrices, SegmentKind, SegmentMeta, Vault, VerifyResult};
 use stockwise_venues::history::{saved_dividends, unofficial_text};
 use stockwise_venues::{
     ExecutionVenue, KeylessRouter, MarketFeed, OsKeyring, SecretBackend, YahooFeed,
@@ -216,7 +219,27 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             let duration = Duration::from_secs(duration_secs.unwrap_or(10));
             record::record(&vault, &ids, duration, format).await
         }
-        VaultCommand::Ls => {
+        VaultCommand::Import {
+            symbol,
+            file,
+            split_adjusted,
+            currency,
+            resolution,
+            replace,
+        } => {
+            let asked = own::Import {
+                symbol,
+                file,
+                split_adjusted: *split_adjusted,
+                currency: currency.as_deref(),
+                resolution,
+                replace: *replace,
+            };
+            own::import(&vault_dir, asked, format)
+        }
+        VaultCommand::Ls { own } => {
+            let opened = own.then(|| OwnPrices::open(&vault_dir)).transpose()?;
+            let vault = opened.as_ref().map_or(&vault, OwnPrices::vault);
             let segments = vault.list_segments(None)?;
             emit_segments(
                 format,
@@ -224,7 +247,9 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
                 &format!("{} segments in {}", segments.len(), vault.root().display()),
             )
         }
-        VaultCommand::Verify { symbol } => {
+        VaultCommand::Verify { symbol, own } => {
+            let opened = own.then(|| OwnPrices::open(&vault_dir)).transpose()?;
+            let vault = opened.as_ref().map_or(&vault, OwnPrices::vault);
             let filter = symbol
                 .as_deref()
                 .map(symbols::parse)
@@ -233,6 +258,11 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             let results = vault.verify_all(filter.as_ref())?;
             emit_verify(format, &results)?;
             let failed = results.iter().filter(|r| !r.ok).count();
+            if *own && failed > 0 {
+                bail!(
+                    "{failed} file(s) with your own prices are damaged; load them again with `stockwise vault import` and `--replace`"
+                );
+            }
             if failed > 0 {
                 bail!("{failed} vault segment(s) failed integrity verification");
             }
@@ -354,15 +384,50 @@ fn bars_of(id: &InstrumentId, events: &[MarketEvent]) -> Vec<Bar> {
     events.iter().filter_map(bar).collect()
 }
 
+/// The strategies of `args`, ready for a test on `ids`. All are checked before anything is downloaded.
+fn load_strategies(
+    args: &report::BacktestArgs,
+    ids: &[InstrumentId],
+    risk: &RiskLimits,
+) -> Result<Vec<TomlStrategySpec>> {
+    let mut specs: Vec<TomlStrategySpec> = Vec::new();
+    // Read a strategy file once, so every part of the report describes the same settings.
+    for name in args.strategies() {
+        let mut spec = resolve_strategy_spec(name, Qty::new(DEFAULT_ORDER_QTY))
+            .with_context(|| format!("failed to load strategy `{name}`"))?;
+        if let Some(size) = args.size.as_deref() {
+            spec = spec
+                .with_size(size)
+                .with_context(|| format!("cannot use `--size {size}`"))?;
+        }
+        spec = spec.with_symbols(ids);
+        spec.check_limits(risk)
+            .and_then(|()| spec.reference_symbols())
+            .with_context(|| format!("failed to load strategy `{name}`"))?;
+        if specs.iter().any(|s| s.name.trim() == spec.name.trim()) {
+            bail_invalid!(
+                "two of the strategies are called `{}`; give each file its own `name`",
+                spec.name.trim()
+            );
+        }
+        specs.push(spec);
+    }
+    Ok(specs)
+}
+
 /// Execute `stockwise backtest <STRATEGY> [--symbols ...] [--walkforward] [--cpcv] [--monte-carlo N]`.
 pub async fn run_backtest(
     cfg: &WorkspaceConfig,
     args: &report::BacktestArgs,
     format: OutputFormat,
 ) -> Result<()> {
-    let strategy_spec = args.strategy.as_str();
     let query = &args.query;
     if let Some(path) = &args.report {
+        if !args.others.is_empty() {
+            bail_invalid!(
+                "`--report` saves the page of one strategy; leave it out to compare several"
+            );
+        }
         report::check_target(path, args.force)?;
     }
     let list = default_backtest_symbols_or_fallback(&query.symbols);
@@ -382,36 +447,35 @@ pub async fn run_backtest(
     if kind != SegmentKind::Bars1d {
         eprintln!("warning: annualised ratios (Sharpe, Sortino) assume daily bars, not 1m");
     }
-    // Read a strategy file once, so every part of the report describes the same settings.
-    let mut spec = resolve_strategy_spec(strategy_spec, Qty::new(DEFAULT_ORDER_QTY))
-        .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
-    if let Some(size) = args.size.as_deref() {
-        spec = spec
-            .with_size(size)
-            .with_context(|| format!("cannot use `--size {size}`"))?;
-    }
-    spec = spec.with_symbols(&ids);
-    spec.check_limits(&cfg.risk)
-        .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
-    // Earlier bars get the indicators ready, so that the first day asked for can already trade.
-    let warmup = spec.warmup_bars();
+    let mut specs = load_strategies(args, &ids, &cfg.risk)?;
+    // Earlier bars get the indicators ready, so that the first day asked for can already trade. Several
+    // strategies start on the day that suits the slowest of them.
+    let warmups = specs.iter().map(TomlStrategySpec::warmup_bars);
+    let warmup = warmups.max().unwrap_or(0);
     let lead_ns = history::warmup_lead_ns(lead_bars(warmup), kind);
     let router = KeylessRouter::new()?;
     let mut events = Vec::new();
     let mut missing_days = Vec::new();
     let mut unofficial_closes = Vec::new();
+    let mut not_adjusted = Vec::new();
     for id in &mut ids {
-        let (bars, unofficial) = history::load_from(
-            query.source,
-            &router,
-            &vault,
-            id,
-            kind,
-            from_ns,
-            to_ns,
-            lead_ns,
-        )
-        .await?;
+        let (bars, unofficial) = if query.own {
+            let (bars, adjusted) = own::load_bars(vault.root(), id, kind, from_ns, to_ns, lead_ns)?;
+            not_adjusted.extend((!adjusted).then(|| own::not_adjusted_text(id)));
+            (bars, None)
+        } else {
+            history::load_from(
+                query.source,
+                &router,
+                &vault,
+                id,
+                kind,
+                from_ns,
+                to_ns,
+                lead_ns,
+            )
+            .await?
+        };
         unofficial_closes.extend(unofficial);
         let asked = bars
             .iter()
@@ -433,9 +497,10 @@ pub async fn run_backtest(
     // Again, now that the price feed has named the currencies the symbols leave open.
     let (base_cost_model, base_currency) =
         one_market(&ids, cfg.currency)?.context("the currency of the symbols is not known")?;
-    // Yahoo's dividends are in the units of Yahoo's prices, so they do not fit exchange files.
+    // Yahoo's dividends are in the units of Yahoo's prices, so they do not fit other files.
+    let has_dividends = query.no_dividends().is_none();
     let mut dividends =
-        DividendSet::new(args.dividends && query.source.is_none() && !is_crypto(&base_cost_model));
+        DividendSet::new(args.dividends && has_dividends && !is_crypto(&base_cost_model));
     // Bars that end together keep the order in which the symbols were given, so that the result does
     // not depend on their names. Results with `--fill close` are kept as they were, by name.
     events.sort_by_key(|e| {
@@ -449,13 +514,20 @@ pub async fn run_backtest(
             dividends.add(id, known, complete);
         }
     }
-    let cold = cold_symbols(&earlier, &events, warmup);
-    let cold = cold.iter().map(|(id, bars)| {
-        format!(
-            "the strategy needs {warmup} bars before its first signal and {id} has {bars} from before \
-             the test, so its averages start cold and its signals can come late"
-        )
-    });
+    let mut about_references = Vec::new();
+    for (spec, name) in specs.iter_mut().zip(args.strategies()) {
+        let (ready, late, about) = references::load(spec.clone(), &router, &vault, kind, &events)
+            .await
+            .with_context(|| format!("failed to load strategy `{name}`"))?;
+        *spec = ready;
+        for bar in late {
+            // Several strategies can look at the same symbol.
+            if !unofficial_closes.contains(&bar) {
+                unofficial_closes.push(bar);
+            }
+        }
+        about_references.push(about);
+    }
     let ready = period_count(&earlier);
     let replay_cfg = ReplayConfig {
         initial_cash: Money::new(paper::DEFAULT_PAPER_CASH, base_currency),
@@ -466,48 +538,6 @@ pub async fn run_backtest(
         fill_model: args.fill_model,
         dividends,
     };
-    let mut strat = spec
-        .build_warm(&earlier, replay_cfg.initial_cash)
-        .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
-    let result = run_replay_after(strat.as_mut(), &earlier, &events, &replay_cfg)
-        .with_context(|| format!("backtest replay failed for `{strategy_spec}`"))?;
-    for warning in strat.warnings() {
-        eprintln!("warning: {warning}");
-    }
-
-    let wf = if args.walkforward {
-        let days = period_count(&events);
-        if days < 40 {
-            bail_invalid!("`--walkforward` requires at least 40 bars per symbol; got {days}");
-        }
-        let test = (days / 5).max(10);
-        Some(run_walk_forward(
-            &[&earlier[..], &events[..]].concat(),
-            earlier.len(),
-            (days / 2).max(20),
-            test,
-            test,
-            &replay_cfg,
-            |before| spec.build_warm(before, replay_cfg.initial_cash),
-        )?)
-    } else {
-        None
-    };
-
-    let mc = args.monte_carlo.and_then(|iters| {
-        let rets = result.period_returns();
-        monte_carlo_bootstrap(rets.get(1..)?, iters as usize, 42)
-    });
-
-    let cv = if args.cpcv {
-        Some(
-            run_cpcv(&spec, &earlier, &events, &replay_cfg)
-                .with_context(|| format!("cross-validation failed for `{strategy_spec}`"))?,
-        )
-    } else {
-        None
-    };
-
     let index = report::index_bars(
         &router,
         &vault,
@@ -524,38 +554,128 @@ pub async fn run_backtest(
             eprintln!("note: {}", unofficial_text(bar));
         }
     }
+    let symbols: Vec<String> = ids.iter().map(ToString::to_string).collect();
+    let mut outputs = Vec::with_capacity(specs.len());
+    for ((spec, name), about) in specs.iter().zip(args.strategies()).zip(about_references) {
+        let ground = (&earlier[..], &events[..], &replay_cfg);
+        let mut output = test_strategy(spec, name, ground, args, index.clone())?;
+        output.symbol = symbols.join(",");
+        output.source = report::source_name(query, &ids);
+        output.last_bar = report::last_bar(kind, &events);
+        output.missing_days.clone_from(&missing_days);
+        output.unofficial_closes.clone_from(&unofficial_closes);
+        output.assessment.warnings.extend(not_adjusted.clone());
+        output.assessment.warnings.extend(about);
+        outputs.push(output);
+    }
+    let run = |spec| report::Run::new(args, ids, spec, replay_cfg.clone(), kind, &events);
+    if !args.others.is_empty() {
+        let cv = if args.cpcv {
+            let tried = run_cpcv_all(&specs, &earlier, &events, &replay_cfg);
+            Some(tried.context("cross-validation failed")?)
+        } else {
+            None
+        };
+        let comparison = Comparison::new(outputs, warmup.saturating_sub(ready), cv);
+        return compare::emit(&comparison, &run(specs.swap_remove(0)), format);
+    }
+    let (output, spec) = (outputs.swap_remove(0), specs.swap_remove(0));
+    let run = run(spec);
+    report::emit(&output, &run, format)?;
+    let now = chrono::Utc::now().timestamp();
+    last_test::save(&last_test::path(), &output, &run, now);
+    Ok(())
+}
+
+/// Test the strategy called `name` on the command line over `events`, after showing it the `earlier`
+/// ones. The settings around it are only cross-validated when it is the only one: several are one choice.
+fn test_strategy(
+    spec: &TomlStrategySpec,
+    name: &str,
+    (earlier, events, replay_cfg): (&[MarketEvent], &[MarketEvent], &ReplayConfig),
+    args: &report::BacktestArgs,
+    index: Result<Vec<Bar>, String>,
+) -> Result<BacktestOutput> {
+    let alone = args.others.is_empty();
+    let mut strat = spec
+        .build_warm(earlier, replay_cfg.initial_cash)
+        .with_context(|| format!("failed to load strategy `{name}`"))?;
+    let result = run_replay_after(strat.as_mut(), earlier, events, replay_cfg)
+        .with_context(|| format!("backtest replay failed for `{name}`"))?;
+    for warning in strat.warnings() {
+        if alone {
+            eprintln!("warning: {warning}");
+        } else {
+            eprintln!("warning: {}: {warning}", strat.name());
+        }
+    }
+
+    let wf = if args.walkforward {
+        let days = period_count(events);
+        if days < 40 {
+            bail_invalid!("`--walkforward` requires at least 40 bars per symbol; got {days}");
+        }
+        let test = (days / 5).max(10);
+        Some(run_walk_forward(
+            &[earlier, events].concat(),
+            earlier.len(),
+            (days / 2).max(20),
+            test,
+            test,
+            replay_cfg,
+            |before| spec.build_warm(before, replay_cfg.initial_cash),
+        )?)
+    } else {
+        None
+    };
+
+    let mc = args.monte_carlo.and_then(|iters| {
+        let rets = result.period_returns();
+        monte_carlo_bootstrap(rets.get(1..)?, iters as usize, 42)
+    });
+
+    let cv = if args.cpcv && alone {
+        Some(
+            run_cpcv(spec, earlier, events, replay_cfg)
+                .with_context(|| format!("cross-validation failed for `{name}`"))?,
+        )
+    } else {
+        None
+    };
+
+    let warmup = spec.warmup_bars();
     let mut assessment = assess(
         &result,
-        &events,
-        &replay_cfg,
+        events,
+        replay_cfg,
         index,
         warmup,
-        ready,
+        period_count(earlier),
         strat.warnings(),
     )?;
-    assessment.warnings.extend(cold);
-    if let Some(source) = query.source {
-        report::explain_no_dividends(&mut assessment, source);
+    let cold = cold_symbols(earlier, events, warmup);
+    assessment.warnings.extend(cold.iter().map(|(id, bars)| {
+        format!(
+            "the strategy needs {warmup} bars before its first signal and {id} has {bars} from before \
+             the test, so its averages start cold and its signals can come late"
+        )
+    }));
+    if let Some(why) = args.query.no_dividends() {
+        report::explain_no_dividends(&mut assessment, &why);
     }
-    let symbols: Vec<String> = ids.iter().map(ToString::to_string).collect();
-    let output = BacktestOutput {
-        symbol: symbols.join(","),
-        source: report::source_name(query.source, &ids),
-        last_bar: report::last_bar(kind, &events),
-        missing_days,
-        unofficial_closes,
+    Ok(BacktestOutput {
+        symbol: String::new(),
+        source: String::new(),
+        last_bar: String::new(),
+        missing_days: Vec::new(),
+        unofficial_closes: Vec::new(),
         bars: events.len(),
         result,
         walk_forward: wf,
         monte_carlo: mc,
         cpcv: cv,
         assessment,
-    };
-    let run = report::Run::new(args, ids, spec, replay_cfg, kind, &events);
-    report::emit(&output, &run, format)?;
-    let now = chrono::Utc::now().timestamp();
-    last_test::save(&last_test::path(), &output, &run, now);
-    Ok(())
+    })
 }
 
 /// Execute `stockwise venue login <VENUE>` reading credential JSON from stdin (never argv).

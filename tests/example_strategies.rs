@@ -18,8 +18,13 @@ fn every_example_strategy_loads() {
         if path.extension().is_some_and(|ext| ext == "toml") {
             let built =
                 resolve_strategy_spec(&path.display().to_string(), Qty::new(DEFAULT_ORDER_QTY))
-                    // Baskets take their symbols from the command line.
-                    .and_then(|spec| spec.with_symbols(&symbols).build());
+                    // Baskets take their symbols from the command line, and the commands load the prices
+                    // of other symbols that rules look at.
+                    .and_then(|spec| {
+                        spec.with_symbols(&symbols)
+                            .with_references(Vec::new())
+                            .build()
+                    });
             if let Err(err) = built {
                 panic!("{}: {err}", path.display());
             }

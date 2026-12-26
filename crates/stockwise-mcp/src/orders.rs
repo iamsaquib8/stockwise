@@ -306,6 +306,11 @@ pub(crate) async fn submit(
     if paper.clock_in_doubt() {
         notes.push(waiting::CLOCK_IN_DOUBT.into());
     }
+    if let Ok(ExecutionEvent::Accepted { .. }) = &verdict
+        && let Some(note) = waiting::closed_note(&tick, &date, WallClock::new().now_ns())
+    {
+        notes.push(note);
+    }
     Ok(Outcome {
         reference_price,
         currency,
