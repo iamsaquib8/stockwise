@@ -53,6 +53,11 @@ setting to change under [risk limits](paper.md#risk-limits).
 The message names the limit. See [Risk limits](paper.md#risk-limits). If it says the quote
 currency is not known, the price feed did not name one or orders are not supported for that exchange.
 
+## Some days of a share are missing
+
+A `left out` note names them. Yahoo gave a price for those days that nobody can have traded at. See
+[Days with impossible prices](data.md#days-with-impossible-prices).
+
 ## A London price looks 100 times too small
 
 Prices are in pounds, not in pence. See [Currencies](paper.md#currencies).

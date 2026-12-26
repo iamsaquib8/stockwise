@@ -3,10 +3,13 @@
 
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
+use stockwise_bus::notice;
 use stockwise_engine::Watched;
 use stockwise_types::{Bar, InstrumentId, OrderBookL2, Tick};
+use stockwise_venues::history::odd_texts;
 use stockwise_venues::{KeylessRouter, MarketFeed, VenueError};
 use tokio::sync::mpsc;
 
@@ -75,6 +78,8 @@ pub(super) async fn follow(
     every: Duration,
     send: mpsc::Sender<(usize, Data)>,
 ) {
+    // Bars that are left out are asked for, and left out, again and again.
+    let mut told = BTreeSet::new();
     loop {
         let (data, wait) = match &need {
             Need::Bars(indicator) => {
@@ -82,8 +87,16 @@ pub(super) async fn follow(
                 let from = now - indicator.lookback_ns();
                 let resolution = indicator.resolution();
                 let bars = router
-                    .fetch_bars_between(&id, resolution, from, now)
+                    .fetch_history(&id, resolution, from, now)
                     .await
+                    .map(|history| {
+                        for text in odd_texts(&id, &history.odd) {
+                            if told.insert(text.clone()) {
+                                notice::warn(format!("note: alert on {}: {text}", indicator.text));
+                            }
+                        }
+                        history.bars
+                    })
                     .map_or_else(Data::Failed, Data::Bars);
                 let wait = if indicator.minute { 30 } else { 300 };
                 (bars, every.max(Duration::from_secs(wait)))

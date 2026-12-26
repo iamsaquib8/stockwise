@@ -1,9 +1,10 @@
 //! Waiting paper orders and the prices they missed while no program was watching. The commands, the
 //! MCP server and the desk all fill them from here.
 
+use crate::history::odd_texts;
 use crate::risk::ForWaiting;
 use crate::splits::{self, Found};
-use crate::{MarketFeed, VenueError, ensure_supported, route_venue};
+use crate::{MarketFeed, OddBar, VenueError, ensure_supported, route_venue};
 use anyhow::Context;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -176,6 +177,15 @@ fn minute_history_ns(instrument: &InstrumentId) -> i64 {
     }
 }
 
+/// Say which prices an order has not met.
+fn note_left_out(id: &InstrumentId, odd: &[OddBar], notes: &mut Vec<String>) {
+    let mut texts = odd_texts(id, odd);
+    if let Some(first) = texts.first_mut().filter(|_| odd.iter().any(|o| o.left_out)) {
+        first.push_str("; waiting orders were not checked against them");
+    }
+    notes.append(&mut texts);
+}
+
 /// Finished bars since `since_ns`: daily ones as far as minutes no longer reach, then minutes.
 async fn bars_since(
     feed: &dyn MarketFeed,
@@ -191,19 +201,22 @@ async fn bars_since(
         notes.push(format!(
             "an order for {id} has waited for longer than 1-minute prices reach back; daily bars stand in for the first part"
         ));
-        bars = feed
-            .fetch_bars_between(id, "1d", since_ns, oldest_minute)
+        let daily = feed
+            .fetch_history(id, "1d", since_ns, oldest_minute)
             .await?;
+        note_left_out(id, &daily.odd, notes);
+        bars = daily.bars;
         minutes_from = bars
             .last()
             .map_or(oldest_minute, |b| b.close_ts_ns.max(oldest_minute) + 1);
     }
-    let minutes = feed
-        .fetch_bars_between(id, "1m", minutes_from, now_ns)
-        .await?;
+    let mut minutes = feed.fetch_history(id, "1m", minutes_from, now_ns).await?;
+    minutes.odd.retain(|o| o.open_ts_ns % MINUTE_NS == 0);
+    note_left_out(id, &minutes.odd, notes);
     // Yahoo stamps the minute still forming with its last trade.
     bars.extend(
         minutes
+            .bars
             .into_iter()
             .filter(|b| b.open_ts_ns % MINUTE_NS == 0),
     );
@@ -607,6 +620,88 @@ mod tests {
         missed.quotes.prices = marks;
         let out = show_missed(&mut paper, missed, &limits, now()).unwrap();
         assert!(matches!(out[..], [ExecutionEvent::Filled(_)]), "{out:?}");
+    }
+
+    /// Has one odd minute and nothing else.
+    struct OddMinute(OddBar);
+
+    #[async_trait::async_trait]
+    impl MarketFeed for OddMinute {
+        fn id(&self) -> &str {
+            "odd"
+        }
+
+        async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
+            Err(VenueError::NotFound(id.to_string()))
+        }
+
+        async fn fetch_bars(
+            &self,
+            _: &InstrumentId,
+            _: &str,
+            _: usize,
+        ) -> Result<Vec<Bar>, VenueError> {
+            Ok(Vec::new())
+        }
+
+        async fn fetch_history(
+            &self,
+            _: &InstrumentId,
+            _: &str,
+            _: i64,
+            _: i64,
+        ) -> Result<crate::History, VenueError> {
+            Ok(crate::History {
+                odd: vec![self.0],
+                ..crate::History::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_minute_that_is_left_out_is_named_for_the_waiting_orders() {
+        let open_ts_ns = (now() / MINUTE_NS - 5) * MINUTE_NS;
+        let odd = OddBar::new(open_ts_ns, open_ts_ns + MINUTE_NS - 1, 0, true);
+        let id = "VOD.L".parse().unwrap();
+        let mut notes = Vec::new();
+        let bars = bars_since(&OddMinute(odd), &id, open_ts_ns, now(), &mut notes)
+            .await
+            .unwrap();
+        assert!(bars.is_empty());
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains(&odd.day.to_string()), "{notes:?}");
+        assert!(notes[0].ends_with("were not checked against them"));
+
+        // The same through the whole look, which starts with the splits.
+        let mut paper = PaperBackplane::open_in_memory().unwrap();
+        let (none, free, usd) = (BTreeMap::new(), CostModel::none(), Currency::USD);
+        paper.deposit(Money::new(dec!(1000), usd)).unwrap();
+        paper
+            .submit_for_next_price(
+                &buy("AAPL", 1),
+                px(100),
+                usd,
+                &free,
+                &LIMITS,
+                &none,
+                open_ts_ns,
+            )
+            .unwrap();
+        let orders = paper.open_orders().unwrap();
+        let check = SplitCheck {
+            instrument: "AAPL".parse().unwrap(),
+            since_ns: open_ts_ns,
+            seen: Some((px(100), open_ts_ns)),
+        };
+        notes.clear();
+        let feed = OddMinute(odd);
+        let missed = missed_prices(&feed, &orders, &[], &[check], now(), &mut notes).await;
+        assert!(missed.events.is_empty());
+        assert!(missed.found.splits.is_empty() && missed.found.restated.is_empty());
+        let said = notes
+            .iter()
+            .filter(|n| n.contains("were not checked against them"));
+        assert_eq!(said.count(), 1, "{notes:?}");
     }
 
     #[test]

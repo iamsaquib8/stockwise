@@ -98,3 +98,27 @@ async fn saved_bars_are_the_latest_only_while_nothing_newer_has_finished() {
         "{old}"
     );
 }
+
+#[tokio::test]
+async fn a_day_that_is_left_out_is_named_in_the_note() {
+    let dir = TempDir::new();
+    let first = 1_714_460_400;
+    let ctx = online(&dir, move |_| {
+        let mut chart = priced(126);
+        chart["timestamp"] = json!([first, first + DAY]);
+        chart["indicators"]["quote"][0] = json!({
+            "open": [126, 130], "high": [126, 126], "low": [125, 125], "close": [126, 126], "volume": [1, 1]
+        });
+        Some(chart)
+    })
+    .await;
+    let server = StockWiseMcpServer::new(ctx);
+    let bars = call(&server, "get_bars", json!({ "symbol": "AAPL" })).await;
+    let bars = bars.unwrap();
+    assert_eq!(bars["count"], 1, "{bars}");
+    let note = bars["note"].as_str().unwrap();
+    assert!(
+        note.contains("left out") && note.contains("2024-05-01"),
+        "{note}"
+    );
+}

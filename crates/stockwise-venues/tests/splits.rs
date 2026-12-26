@@ -88,7 +88,16 @@ impl MarketFeed for Venue {
         from_ns: i64,
         to_ns: i64,
     ) -> Result<History, VenueError> {
-        assert_eq!(resolution, "1d");
+        if resolution != "1d" {
+            // The prices that an order missed. The look for splits asks for days.
+            let bars = self
+                .fetch_bars_between(id, resolution, from_ns, to_ns)
+                .await?;
+            return Ok(History {
+                bars,
+                ..History::default()
+            });
+        }
         *self.asked.lock().unwrap() += 1;
         if self.no_history {
             return Err(VenueError::Http("test".into()));

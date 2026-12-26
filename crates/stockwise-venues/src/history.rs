@@ -2,13 +2,13 @@
 //! server. Callers word the messages themselves through a [`Reporter`].
 
 use crate::currency::{keeps_unit, learn_unit};
-use crate::{History, MarketFeed, VenueError};
+use crate::{History, MarketFeed, OddBar, VenueError};
 use anyhow::Result;
 use chrono::{DateTime, Datelike, NaiveDate, Weekday};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use std::collections::BTreeMap;
-use stockwise_types::{Bar, Dividend, InstrumentId, Price};
+use std::collections::{BTreeMap, BTreeSet};
+use stockwise_types::{Bar, Dividend, InstrumentId};
 use stockwise_vault::{Damaged, SegmentKind, SetAside, Vault, series_key};
 
 /// Something worth telling the person while history is downloaded.
@@ -39,6 +39,11 @@ pub enum Note<'a> {
     },
     /// The last bar has no official close yet; see [`unofficial_text`].
     Unofficial { bar: &'a Bar },
+    /// Downloaded bars whose open or close lies outside their own low and high; see [`odd_texts`].
+    Odd {
+        id: &'a InstrumentId,
+        odd: &'a [OddBar],
+    },
 }
 
 /// What to tell the person when the bars before a test could not be downloaded.
@@ -58,6 +63,65 @@ pub fn unofficial_text(bar: &Bar) -> String {
         day_of(bar.close_ts_ns),
         bar.close.as_decimal().normalize()
     )
+}
+
+/// What to tell the person about bars whose open or close lies outside their own low and high: one
+/// text for those left out and one for those kept, each with every day.
+pub fn odd_texts(id: &InstrumentId, odd: &[OddBar]) -> Vec<String> {
+    let text = |left_out: bool, before: &str, after: &str| {
+        // Many minutes can be on one day.
+        let days: BTreeSet<NaiveDate> = odd
+            .iter()
+            .filter(|o| o.left_out == left_out)
+            .map(|o| o.day)
+            .collect();
+        let days: Vec<String> = days.iter().map(ToString::to_string).collect();
+        let days = days.join(", ");
+        (!days.is_empty()).then(|| format!("{before} {id} {after}: {days}"))
+    };
+    let left_out = text(
+        true,
+        "left out bars of",
+        "whose open or close nobody can have traded at, because it is outside the bar's own low and high",
+    );
+    let widened = text(
+        false,
+        "widened the range of bars of",
+        "by at most 1%, because their open or close is just outside it",
+    );
+    left_out.into_iter().chain(widened).collect()
+}
+
+/// Tell of the `odd` bars of a download that gave `bars`. Of those left out only the ones in `range`
+/// that are not among the `saved`, which stay; of the others only those that change what was saved.
+fn note_odd(
+    id: &InstrumentId,
+    kind: SegmentKind,
+    (odd, bars): (&[OddBar], &[Bar]),
+    saved: &[Bar],
+    range: (i64, i64),
+    report: &dyn Reporter,
+) {
+    let find = |bars: &[Bar], open_ts_ns: i64| {
+        let day = series_key(kind, open_ts_ns);
+        let at = bars.partition_point(|b| series_key(kind, b.open_ts_ns) < day);
+        let found = bars.get(at);
+        found
+            .filter(|b| series_key(kind, b.open_ts_ns) == day)
+            .map(|b| [b.open, b.high, b.low, b.close])
+    };
+    let new = |o: &&OddBar| {
+        let before = find(saved, o.open_ts_ns);
+        if o.left_out {
+            before.is_none() && (range.0..=range.1).contains(&o.open_ts_ns)
+        } else {
+            before != find(bars, o.open_ts_ns)
+        }
+    };
+    let odd: Vec<OddBar> = odd.iter().filter(new).copied().collect();
+    if !odd.is_empty() {
+        report.note(Note::Odd { id, odd: &odd });
+    }
 }
 
 /// Where a caller's messages come from.
@@ -111,12 +175,14 @@ fn set_aside(
     Ok(done)
 }
 
-/// Say which months of `aside` did not come back whole.
+/// Say which months of `aside` did not come back whole, and how many of the `odd` bars that were left
+/// out are in them. A month that was saved without those is as long as before.
 fn report_lost(
     vault: &Vault,
     id: &InstrumentId,
     kind: SegmentKind,
     aside: &[SetAside],
+    odd: &[OddBar],
     report: &dyn Reporter,
 ) -> Result<()> {
     for Damaged {
@@ -129,8 +195,17 @@ fn report_lost(
         let back = vault.read_bars(id, kind, range.0, range.1)?.len();
         // A venue can leave out a day or a minute it listed before.
         if (back as u64).saturating_mul(10) < records.saturating_mul(9) {
+            let in_month = |o: &&OddBar| (range.0..=range.1).contains(&o.open_ts_ns);
+            let left_out = odd.iter().filter(|o| o.left_out).filter(in_month).count();
+            let and = if left_out == 0 {
+                String::new()
+            } else {
+                format!(
+                    ", and {left_out} with prices nobody can have traded at, which were left out"
+                )
+            };
             report.warn(&format!(
-                "the price feed has only {back} of the {records} bars that were saved of {id} for {period}"
+                "the price feed has only {back} of the {records} bars that were saved of {id} for {period}{and}"
             ));
         }
     }
@@ -310,8 +385,15 @@ fn overlap_ns(kind: SegmentKind) -> i64 {
 /// Leave out the days on which an Indian share did not trade. Yahoo lists some holidays, and now and
 /// then a missing day, with the close of the day before and no volume. `saved` are earlier bars. A
 /// price that moved means that something traded, and where no day has a volume, as for a fund, a
-/// price that stands still proves nothing.
-fn leave_out_idle(id: &InstrumentId, kind: SegmentKind, saved: &[Bar], bars: &mut Vec<Bar>) {
+/// price that stands still proves nothing. The day before can be one of `odd` that was left out: its
+/// close counts too, or a price that nobody can have traded at would come back as that of the next day.
+fn leave_out_idle(
+    id: &InstrumentId,
+    kind: SegmentKind,
+    saved: &[Bar],
+    odd: &[OddBar],
+    bars: &mut Vec<Bar>,
+) {
     let traded = |b: &Bar| b.volume > Decimal::ZERO;
     if kind != SegmentKind::Bars1d
         || !id.is_indian_market()
@@ -323,18 +405,24 @@ fn leave_out_idle(id: &InstrumentId, kind: SegmentKind, saved: &[Bar], bars: &mu
     let mut before = bars.first().and_then(|first| {
         let day = series_key(kind, first.open_ts_ns);
         let next = saved.partition_point(|b| series_key(kind, b.open_ts_ns) < day);
-        saved[..next].last().map(|b| b.close)
+        let last = saved[..next].last();
+        last.map(|b| (b.open_ts_ns, b.close.as_decimal()))
     });
     // A month with a very high price is saved with fewer decimals, so its prices can differ a little
     // from the same ones elsewhere. No real change is that small.
-    let same = |a: Price, b: Price| {
-        let (a, b) = (a.as_decimal(), b.as_decimal());
-        (a - b).abs() <= a * dec!(0.000000001)
-    };
+    let same = |a: Decimal, b: Decimal| (a - b).abs() <= a * dec!(0.000000001);
     bars.retain(|b| {
-        let idle =
-            !traded(b) && b.high == b.low && before.is_some_and(|before| same(before, b.close));
-        before = Some(b.close);
+        let close = b.close.as_decimal();
+        let repeats_left_out = || {
+            let after = before.map_or(i64::MIN, |(open_ts_ns, _)| open_ts_ns);
+            let between = |o: &&OddBar| after < o.open_ts_ns && o.open_ts_ns < b.open_ts_ns;
+            let mut left_out = odd.iter().filter(|o| o.left_out).filter(between);
+            left_out.any(|o| o.close.is_some_and(|c| same(c, close)))
+        };
+        let idle = !traded(b)
+            && b.high == b.low
+            && (before.is_some_and(|(_, before)| same(before, close)) || repeats_left_out());
+        before = Some((b.open_ts_ns, close));
         !idle
     });
 }
@@ -536,6 +624,8 @@ pub async fn sync(
     learn_unit(feed, vault, id, report).await?;
     let (saved_bars, damaged) = vault.read_undamaged(id, kind)?;
     let mut aside = Vec::new();
+    // Those of all pages. The first `told` were named, or change nothing.
+    let (mut odd, mut told) = (Vec::new(), 0);
     // A download reaches into the bars beside it, and so into their month. When that is damaged too, it
     // comes back whole as well, and can reach into the next.
     let pad = overlap_ns(kind);
@@ -557,7 +647,7 @@ pub async fn sync(
         .take(saved_bars.len().saturating_sub(1))
         .map(|b| (series_key(kind, b.open_ts_ns), b.close.as_decimal()))
         .collect();
-    let mut known: std::collections::BTreeSet<i64> = saved_bars
+    let mut known: BTreeSet<i64> = saved_bars
         .iter()
         .map(|b| series_key(kind, b.open_ts_ns))
         .collect();
@@ -604,7 +694,10 @@ pub async fn sync(
                 waiting.push((range, Page::Dividends(paid)));
             } else {
                 let mut page = fetch_page(feed, id, kind, range.0, range.1, report).await?;
-                leave_out_idle(id, kind, &saved_bars, &mut page.bars);
+                // Two stretches can reach into the same days.
+                page.odd.retain(|o| !odd.contains(o));
+                odd.extend(&page.odd);
+                leave_out_idle(id, kind, &saved_bars, &odd, &mut page.bars);
                 let same_unit = keeps_unit(vault, id, &page)?;
                 if !same_unit {
                     // Nothing saved to compare it with, and it is not saved either: wait for the close.
@@ -645,6 +738,15 @@ pub async fn sync(
                 vault.forget_gone(id, kind, whole)?;
             }
             aside.extend(moved);
+            note_odd(
+                id,
+                kind,
+                (&odd[told..], &bars),
+                &saved_bars,
+                (from, to),
+                report,
+            );
+            told = odd.len();
             for (range, page) in pages {
                 let page = match page {
                     Page::Full(page) => page,
@@ -668,7 +770,7 @@ pub async fn sync(
             }
         }
     }
-    report_lost(vault, id, kind, &aside, report)?;
+    report_lost(vault, id, kind, &aside, &odd, report)?;
     Ok(synced)
 }
 
@@ -691,10 +793,11 @@ async fn redownload(
         let page = fetch_page(feed, id, kind, start, stop, report).await?;
         all.bars.extend(page.bars);
         all.dividends.extend(page.dividends);
+        all.odd.extend(page.odd);
         all.unofficial = page.unofficial.or(all.unofficial);
         start = stop + 1;
     }
-    leave_out_idle(id, kind, &[], &mut all.bars);
+    leave_out_idle(id, kind, &[], &all.odd, &mut all.bars);
     let bars = &all.bars;
     let (old, _) = vault.read_undamaged(id, kind)?;
     let (Some(first), Some(old_first)) = (bars.first(), old.first()) else {
@@ -715,13 +818,14 @@ async fn redownload(
     let aside = set_aside(vault, id, kind, (i64::MIN, i64::MAX), report)?;
     vault.remove_series(id, kind)?;
     vault.write_bars(id, kind, bars)?;
+    note_odd(id, kind, (&all.odd, bars), &[], (from, to), report);
     if feed.has_dividends(id) {
         let known = settled_dividends(from, to, &all);
         vault.replace_dividends(id, kind, (from, to), &all.dividends, known)?;
     }
     let (a, b) = settled_bars(kind, from, to, bars);
     vault.add_coverage(id, kind, a, b)?;
-    report_lost(vault, id, kind, &aside, report)?;
+    report_lost(vault, id, kind, &aside, &all.odd, report)?;
     Ok(Synced {
         new_bars: bars.len(),
         redownloaded: true,
@@ -804,7 +908,7 @@ pub async fn load_with_lead(
     if failed {
         all.drain(..without_hole(&all, from_ns, kind));
     }
-    leave_out_idle(id, kind, &[], &mut all);
+    leave_out_idle(id, kind, &[], &[], &mut all);
     Ok(all)
 }
 
@@ -838,7 +942,7 @@ pub async fn load_bars(
     bars.retain(|b| b.close_ts_ns <= now_ns());
     // Older versions saved them. The day before the first one can be a week back.
     let before = vault.read_bars(id, kind, start.saturating_sub(10 * DAY_NS), start - 1);
-    leave_out_idle(id, kind, &before.unwrap_or_default(), &mut bars);
+    leave_out_idle(id, kind, &before.unwrap_or_default(), &[], &mut bars);
     if let Some((last, next)) = hole(&bars, kind) {
         report.warn(&format!(
             "there are no bars of {id} between {} and {}, and what follows goes on across that gap",

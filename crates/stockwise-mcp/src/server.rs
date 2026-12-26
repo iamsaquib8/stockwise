@@ -956,22 +956,31 @@ async fn tool_get_bars(ctx: &McpContext, args: &Map<String, Value>) -> Result<Va
     }
 
     let fetched = match &ctx.router {
-        Some(router) => match router.fetch_bars(&instrument, resolution, limit).await {
-            Ok(bars) if bars.is_empty() && !old.is_empty() => {
-                Err(format!("the venue returned no bars for {instrument}"))
+        Some(router) => match router
+            .fetch_bars_and_odd(&instrument, resolution, limit)
+            .await
+        {
+            Ok((bars, odd)) if bars.is_empty() && !old.is_empty() => {
+                let mut why = vec![format!(
+                    "the venue returned no usable bars for {instrument}"
+                )];
+                why.extend(history::odd_texts(&instrument, &odd));
+                Err(why.join(": "))
             }
-            Ok(bars) => Ok(bars),
+            Ok(answer) => Ok(answer),
             Err(e) => Err(format!("failed to fetch bars for {instrument}: {e}")),
         },
         None => Err("the live router is not enabled (offline mode)".to_string()),
     };
     match (fetched, old.last()) {
-        (Ok(bars), _) => {
+        (Ok((bars, odd)), _) => {
             let late = bars.last().filter(|last| {
                 parse_bar_kind(resolution) == Ok(SegmentKind::Bars1d)
                     && !crate::bars::is_latest(SegmentKind::Bars1d, last, now)
             });
-            let note = late.map(crate::bars::late_venue_note);
+            let mut notes = history::odd_texts(&instrument, &odd);
+            notes.extend(late.map(crate::bars::late_venue_note));
+            let note = (!notes.is_empty()).then(|| notes.join(". "));
             Ok(answer("live", &bars, note))
         }
         (Err(why), Some(last)) => {
