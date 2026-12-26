@@ -114,6 +114,8 @@ notify = ["desktop", "slack"]
 - a paper order filled, partly filled, refused or cancelled
 - an order blocked by a risk limit, and the daily loss limit reached
 - the kill switch turned on, while `run` or the desk is open
+- a start of `run --once` that failed, or that came too late for a day (a missed day is not told to
+  PagerDuty)
 - a price feed lost, and back, while prices stream (`watch --stream`, `vault record`, `run`, the
   desk). A feed is lost when it answers for none of the symbols you follow. One symbol that keeps
   failing while others have prices is told by its name, and not to PagerDuty
@@ -254,7 +256,8 @@ stockwise run sma-cross --symbols AAPL --resolution 1d
 ```
 
 Runs a strategy on finished bars against the paper account until `Ctrl+C`. See
-[Paper trading](paper.md#run). `--paper` is the default. `--live` needs `--yes-live` and does not
+[Paper trading](paper.md#run). `--once` decides on the finished day and ends, so that the computer can start
+it [once a day](paper.md#once-a-day). `--paper` is the default. `--live` needs `--yes-live` and does not
 trade yet. `--headless` is accepted and has no effect.
 
 ## order
@@ -346,7 +349,7 @@ refresh_ms = 1000
 currency = "USD"
 default_mode = "paper"        # "live" is refused
 # alert_webhook = "https://..."
-# notify = ["desktop"]        # paper orders, risk limits and price feeds
+# notify = ["desktop"]        # paper orders, risk limits, price feeds and `run --once`
 sort = "change_pct"           # change_pct, alpha, value, custom
 
 [display]

@@ -25,6 +25,7 @@ mod report;
 mod report_html;
 pub mod risk;
 mod run;
+mod run_days;
 pub mod runtime;
 pub mod statusbar;
 pub mod symbols;
@@ -412,6 +413,10 @@ pub enum Command {
         /// Confirm that you mean `--live`.
         #[arg(long)]
         yes_live: bool,
+        /// Decide on the finished day, place the orders for the next open and end. Start it once between
+        /// each close and the next open, for example with launchd, cron or systemd.
+        #[arg(long, conflicts_with = "live")]
+        once: bool,
         /// Has no effect yet: `run` never opens the desk.
         #[arg(long)]
         headless: bool,
@@ -921,6 +926,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             size,
             live,
             yes_live,
+            once,
             ..
         }) => {
             cfg.risk
@@ -939,20 +945,28 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             if *live {
                 return run::live(&cfg, strategy, *yes_live);
             }
-            let list = match symbols {
-                Some(list) => parse_symbol_list(list)?,
-                None => resolve_symbols(&cfg, cli.watch.as_deref())?,
+            let running = async {
+                let list = match symbols {
+                    Some(list) => parse_symbol_list(list)?,
+                    None => resolve_symbols(&cfg, cli.watch.as_deref())?,
+                };
+                run::paper(
+                    &cfg,
+                    cli.config.as_deref(),
+                    strategy,
+                    &list,
+                    size.as_deref(),
+                    resolution,
+                    *once,
+                    format,
+                )
+                .await
             };
-            run::paper(
-                &cfg,
-                cli.config.as_deref(),
-                strategy,
-                &list,
-                size.as_deref(),
-                resolution,
-                format,
-            )
-            .await
+            let ended = running.await;
+            if *once && let Err(e) = &ended {
+                run::tell_failure(strategy, e);
+            }
+            ended
         }
         Some(Command::Order { action }) => match action {
             OrderCommand::Buy {

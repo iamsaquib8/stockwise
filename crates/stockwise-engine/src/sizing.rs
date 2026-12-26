@@ -1,13 +1,16 @@
 //! Order sizes as a share of the account, or from the risk to the first stop.
 
+use crate::error::EngineError;
 use crate::exits::AtrStop;
 use crate::indicators::AtrState;
 use crate::ledger::PortfolioLedger;
 use crate::strategies::event_high_low_close;
-use crate::strategy::{Strategy, StrategyContext};
+use crate::strategy::{MissedRebalance, Strategy, StrategyContext, saved_state};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal_macros::dec;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::str::FromStr;
 use stockwise_bus::EventEnvelope;
@@ -93,9 +96,11 @@ pub(crate) fn round_down(instrument: &InstrumentId, qty: Decimal) -> Decimal {
 }
 
 /// A buy that was sent but has not been answered yet, so its cash still looks free.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct InFlight {
     client_order_id: String,
+    /// What the account puts before that id, with its dash.
+    prefix: String,
     currency: Currency,
     qty: Decimal,
     notional: Decimal,
@@ -110,10 +115,10 @@ impl InFlight {
     /// that instrument, which can end later than the one it decides on.
     ///
     /// Another run on the same account can have an order with the same id, but not the same `prefix`.
-    fn left(&self, prefix: &str, instrument: &InstrumentId, ledger: &PortfolioLedger) -> Decimal {
+    fn left(&self, instrument: &InstrumentId, ledger: &PortfolioLedger) -> Decimal {
         let since = ledger.fills.get(self.fills_before..).unwrap_or_default();
         let own = since.iter().filter(|fill| {
-            fill.client_order_id.strip_prefix(prefix) == Some(self.client_order_id.as_str())
+            fill.client_order_id.strip_prefix(&self.prefix) == Some(self.client_order_id.as_str())
                 && fill.instrument == *instrument
                 && fill.side == Side::Buy
         });
@@ -125,14 +130,16 @@ impl InFlight {
     }
 
     /// What the rest of the buy is expected to cost.
-    fn reserved(
-        &self,
-        prefix: &str,
-        instrument: &InstrumentId,
-        ledger: &PortfolioLedger,
-    ) -> Decimal {
-        self.notional * (self.left(prefix, instrument, ledger) / self.qty)
+    fn reserved(&self, instrument: &InstrumentId, ledger: &PortfolioLedger) -> Decimal {
+        self.notional * (self.left(instrument, ledger) / self.qty)
     }
+}
+
+/// What [`SizedStrategy`] cannot work out again.
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    in_flight: BTreeMap<InstrumentId, InFlight>,
+    inner: Option<Value>,
 }
 
 /// Wraps a strategy and sets the quantity of every buy from the account.
@@ -214,7 +221,7 @@ impl SizedStrategy {
             .in_flight
             .iter()
             .filter(|(_, b)| b.currency == currency)
-            .map(|(id, b)| b.reserved(&self.order_prefix, id, ctx.ledger))
+            .map(|(id, b)| b.reserved(id, ctx.ledger))
             .sum();
         let spendable = (ctx.ledger.cash_balance(currency).amount - promised)
             * (Decimal::ONE - CASH_RESERVE_PCT / Decimal::ONE_HUNDRED);
@@ -240,6 +247,7 @@ impl SizedStrategy {
         let notional = qty.checked_mul(price).ok_or_else(overflow)?;
         let buy = InFlight {
             client_order_id: String::new(),
+            prefix: self.order_prefix.clone(),
             currency,
             qty,
             notional,
@@ -266,7 +274,7 @@ impl Strategy for SizedStrategy {
         let nothing_traded = matches!(&env.payload, MarketEvent::Bar(bar)
             if bar.volume.is_zero() && bar.high == bar.low);
         let still_open = self.in_flight.get(instrument).is_some_and(|buy| {
-            let left = buy.left(&self.order_prefix, instrument, ctx.ledger);
+            let left = buy.left(instrument, ctx.ledger);
             left > Decimal::ZERO && (nothing_traded || left < buy.qty)
         });
         if !still_open {
@@ -344,6 +352,26 @@ impl Strategy for SizedStrategy {
     fn set_order_prefix(&mut self, prefix: &str) {
         self.order_prefix = format!("{prefix}-");
         self.inner.set_order_prefix(prefix);
+    }
+
+    fn save(&self) -> Option<Value> {
+        let saved = Saved {
+            in_flight: self.in_flight.clone(),
+            inner: self.inner.save(),
+        };
+        serde_json::to_value(saved).ok()
+    }
+
+    fn restore(&mut self, saved: &Value) -> Result<(), EngineError> {
+        let saved: Saved = saved_state(saved)?;
+        self.in_flight = saved.in_flight;
+        saved
+            .inner
+            .map_or(Ok(()), |inner| self.inner.restore(&inner))
+    }
+
+    fn missed_rebalance(&self) -> Option<MissedRebalance> {
+        self.inner.missed_rebalance()
     }
 
     fn warnings(&self) -> Vec<String> {
@@ -510,6 +538,7 @@ mod tests {
     fn only_what_the_same_order_bought_frees_its_cash() {
         let mut buy = InFlight {
             client_order_id: "sma-1".into(),
+            prefix: "run-7-".into(),
             currency: Currency::USD,
             qty: dec!(4),
             notional: dec!(100),
@@ -528,7 +557,7 @@ mod tests {
                 fee: Money::new(dec!(0), Currency::USD),
                 ts_ns: 0,
             });
-            buy.reserved("run-7-", &"AAPL".parse().unwrap(), &ledger)
+            buy.reserved(&"AAPL".parse().unwrap(), &ledger)
         };
         let all = dec!(100);
         assert_eq!(fill("run-7-sma-1", "AAPL", Side::Buy), all, "before");
@@ -542,10 +571,7 @@ mod tests {
         fill("run-7-sma-1", "AAPL", Side::Buy);
         assert_eq!(fill("run-7-sma-1", "AAPL", Side::Buy), dec!(25));
         buy.one_fill = true;
-        assert_eq!(
-            buy.reserved("run-7-", &"AAPL".parse().unwrap(), &ledger),
-            dec!(0)
-        );
+        assert_eq!(buy.reserved(&"AAPL".parse().unwrap(), &ledger), dec!(0));
     }
 
     /// `MSFT` fills on day 1. `AAPL` signals at the end of that day, which can come before the end of

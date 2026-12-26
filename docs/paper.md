@@ -106,7 +106,91 @@ stockwise run sma-cross --symbols AAPL,RELIANCE.NS
 - When the cash does not pay for every buy at an open, the buys placed first get it, as in a backtest.
   For this the first quotes wait up to a minute for each other. Money from a sale counts from the next bar.
 - Positions and open orders carry on after a restart. Missed bars are never traded late.
-- It decides when a bar ends, so a daily run must be on at the market's close.
+- It decides when a bar ends, so a daily run must be on at the market's close, or be started
+  [once a day](#once-a-day).
+
+### Once a day
+
+```bash
+stockwise run sma-cross --symbols AAPL,MSFT --once
+```
+
+With `--once` nothing has to stay open. Each start fills the orders of the day before, decides on the
+day that has just finished, places the orders for the next open and ends. Start it once between each close
+and the next open, at any time. It then makes the same orders as a `run` that stayed on, also over weekends
+and holidays.
+
+- **A second start in the same evening does nothing.** Neither does one next to a `run` of the same strategy
+  that is on, or two at the same moment. A strategy is known by its name, so give two rule files that
+  trade the same share different names.
+- **A start after the next open is too late.** It says which day was missed and trades nothing on it, because
+  the price that the orders would have had is gone. Every later start lists the missed days again.
+- **A basket** keeps its rebalance dates from start to start. When it missed one, it says so and makes up for
+  it on the next day that it decides on in time. A `run` that is started again rebalances at once instead.
+  In a few cases `--once` does that too, also in the middle of a period, and says why: after a split of one of
+  its shares, when you changed its settings, when a `run` was on in between, and after a start that was interrupted.
+- **When a closing price is late** or there is no connection, it tries for up to an hour. Then it fails and names
+  the share, and you can start it again until the market opens. The other shares are traded, but a basket needs
+  the prices of all.
+- **When a `run` is on for only some of the symbols**, it fails and decides nothing. Start it without those.
+- It works with daily bars and with shares. Coins trade without a break, so leave `run` on for them.
+
+**What can differ from a `run` that stays on.** The next start sees the fills of an open hours later:
+
+- It uses the first price of the first minute that each share traded in, and `run` uses the first live
+  quote. They are usually the same or very close. After more than 29 days it uses the open of the day.
+- It checks the daily loss limit, the kill switch and the position limit with the settings and the prices of
+  your other holdings at that time, not those of the open. So a limit can refuse an order that `run` would
+  have filled, or the other way round. The output says when an order ended without filling whole.
+- When the cash does not pay for all buys, those whose shares first traded in the same minute share it in the
+  order in which they were placed. `run` waits up to a minute for a late one.
+
+It keeps what it needs in the folder `run-days` beside `paper.db`. If you delete that, it forgets the missed days
+and a basket begins again. To start again with a new account, remove both.
+
+#### Let the computer start it
+
+StockWise installs nothing by itself. Ready files with made-up paths are in
+[`examples/run-once`](../examples/run-once). Use full paths, and times that are after the close and before
+the next open all year, also when the clocks change. Two times a day, one in the evening and one in the
+morning, give it a second chance.
+
+These start in no particular folder, so put your settings into `stockwise/config.toml` in the
+[config directory](commands.md#configuration), or name the file with `--config`. With `notify` in there you
+[hear of it](commands.md#what-stockwise-tells-you-by-itself) when a start fails or a day was missed. Two things
+send no message: a settings file that cannot be read, and a computer that is off. After the second, the next
+start names the days it missed.
+
+**Mac, with launchd.** Put your paths into `com.example.stockwise.run-once.plist`, then:
+
+```bash
+cp com.example.stockwise.run-once.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.stockwise.run-once.plist
+```
+
+- **Asleep at that time:** launchd starts it once when the Mac wakes up. Before the next open nothing is
+  lost. After it, that day is missed.
+- **Off, or you were not logged in:** that start is left out. The next one is at the next time in the file. So a
+  morning time saves the evening before.
+- To stop it: `launchctl bootout gui/$(id -u)/com.example.stockwise.run-once`.
+
+**Linux, with systemd.** Put your paths into the two files, copy them to `~/.config/systemd/user/`, then:
+
+```bash
+systemctl --user enable --now stockwise-run-once.timer
+loginctl enable-linger
+```
+
+The second command lets it start while you are not logged in. After the computer was asleep or off, it starts at
+once.
+
+**Linux, with cron.** The times are those of the computer. cron leaves out what fell on a time when it was
+asleep or off.
+
+```text
+0 18 * * *  /home/you/.local/bin/stockwise run /home/you/strategies/trend.toml --symbols AAPL,MSFT --once >> /home/you/run-once.log 2>&1
+30 7 * * *  /home/you/.local/bin/stockwise run /home/you/strategies/trend.toml --symbols AAPL,MSFT --once >> /home/you/run-once.log 2>&1
+```
 
 ## Risk limits
 

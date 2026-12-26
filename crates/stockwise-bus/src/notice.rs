@@ -22,6 +22,10 @@ pub enum Kind {
     /// One symbol has no prices while its feed answers for others.
     SymbolLost,
     SymbolBack,
+    /// `run --once` ended with an error.
+    RunFailed,
+    /// `run --once` came too late for a day.
+    RunMissed,
     /// A price or a trigger the user asked for.
     Alert,
     /// `alert test`.
@@ -44,6 +48,8 @@ impl Kind {
             Self::ConnectionBack => "connection_back",
             Self::SymbolLost => "price_lost",
             Self::SymbolBack => "price_back",
+            Self::RunFailed => "run_failed",
+            Self::RunMissed => "run_missed",
             Self::Alert => "alert",
             Self::Test => "test",
         }

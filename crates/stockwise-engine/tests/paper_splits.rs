@@ -601,3 +601,20 @@ fn a_fill_from_before_the_split_counts_as_such_wherever_it_is_stored() {
     buy(&mut paper, "AAPL", "later", dec!(1), dec!(50), FRIDAY + 3);
     assert_eq!(holding(&account.open(), "AAPL").0, dec!(30));
 }
+
+/// `run --once` goes by the time at which an order was placed to see which day it belongs to.
+#[test]
+fn hiding_old_prices_does_not_change_when_an_order_was_placed() {
+    let account = Account::new("placed");
+    let mut paper = account.open();
+    fund(&mut paper, "AAPL");
+    let order = ("waits", Side::Buy, dec!(1), None);
+    place(&mut paper, "AAPL", order, dec!(100), FRIDAY);
+    paper.hide_prices_before(&inst("AAPL"), MONDAY).unwrap();
+    // The prices are hidden ...
+    assert_eq!(quote(&mut paper, "AAPL", dec!(100), FRIDAY + 1), 0);
+    // ... and the order is still one of Friday.
+    let placed = paper.orders_after(FRIDAY - 1).unwrap();
+    assert_eq!(placed, [("waits".to_string(), inst("AAPL"), FRIDAY)]);
+    assert_eq!(quote(&mut paper, "AAPL", dec!(100), MONDAY), 1);
+}

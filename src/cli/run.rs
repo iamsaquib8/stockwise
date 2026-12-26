@@ -5,7 +5,8 @@
 
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{bail_invalid, bail_rejected};
-use crate::cli::exchange_time::{hours_known, next_local_day, time_zone};
+use crate::cli::exchange_time::{hours_known, local_date, next_local_day, time_zone};
+use crate::cli::run_days::Days;
 use crate::cli::runtime::{VenueRouterAdapter, default_backtest_symbols_or_fallback, parse_ids};
 use crate::cli::{OutputFormat, history, orders, paper, references};
 use anyhow::{Context, Result, bail};
@@ -35,6 +36,10 @@ use stockwise_venues::{
     open_execution_venue, splits, waiting, with_currency,
 };
 use tokio::sync::mpsc::Receiver;
+
+#[path = "run_once.rs"]
+mod once;
+pub(super) use once::tell_failure;
 
 const SECOND_NS: i64 = 1_000_000_000;
 const MINUTE_NS: i64 = 60 * SECOND_NS;
@@ -92,7 +97,8 @@ pub(super) fn live(cfg: &WorkspaceConfig, strategy_spec: &str, yes_live: bool) -
     );
 }
 
-/// `run` on the paper account, until Ctrl+C.
+/// `run` on the paper account, until Ctrl+C or, with `once`, until the finished day is decided on.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn paper(
     cfg: &WorkspaceConfig,
     config: Option<&std::path::Path>,
@@ -100,10 +106,18 @@ pub(super) async fn paper(
     symbols: &[String],
     size: Option<&str>,
     resolution: &str,
+    once: bool,
     format: OutputFormat,
 ) -> Result<()> {
     let ids = parse_ids(&default_backtest_symbols_or_fallback(symbols))?;
+    let kind = history::bar_kind(resolution)?;
+    if once {
+        once::ensure_possible(&ids, kind)?;
+    }
     let feed = Arc::new(KeylessRouter::new()?);
+    if let Some(first) = ids.first().filter(|_| once) {
+        once::connected(&*feed, first, &WallClock::new()).await?;
+    }
     let mut listed = Vec::new();
     for id in InstrumentId::one_per_listing(ids) {
         if !hours_known(&id) {
@@ -117,7 +131,6 @@ pub(super) async fn paper(
         })?);
     }
     let ids = listed;
-    let kind = history::bar_kind(resolution)?;
     let one = Qty::new(DEFAULT_ORDER_QTY);
     let mut spec = resolve_strategy_spec(strategy_spec, one)
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
@@ -152,10 +165,23 @@ pub(super) async fn paper(
     if basket && currencies.len() > 1 {
         bail_invalid!("all symbols of a basket must trade in the same currency");
     }
+    let label = once::label(&spec, &ids);
+    let once::Claim::Days(days) = once::claim(once, strategy.name(), &ids, kind).await? else {
+        eprintln!(
+            "nothing to do: `run` is on for `{}` and decides itself, or another `run --once` is at work",
+            strategy.name()
+        );
+        return Ok(());
+    };
     let clock = WallClock::new();
     let started_ns = clock.now_ns();
     let (mut loaded_ns, mut decided, mut current) = (started_ns, BTreeMap::new(), false);
-    let (mut history, mut references) = load_bars(&*feed, &ids, &looked_at, kind, &clock).await?;
+    let load = async || load_bars(&*feed, &ids, &looked_at, kind, &clock).await;
+    let (mut history, mut references) = if once {
+        once::patiently(&clock, load).await?
+    } else {
+        load().await?
+    };
     let mut account = paper::open_account(cfg.currency)?;
     for id in &ids {
         if let Some(why) = account.currency_conflict(id)? {
@@ -198,7 +224,14 @@ pub(super) async fn paper(
     };
     let mut stop = pin!(stop);
     loop {
+        let start = days.as_ref().filter(|_| once);
+        let start = start.map(|days| {
+            let named = (strategy.name(), basket, label.clone());
+            once::Once::begin(days, &ids, named, &account, &history, &mut decided)
+        });
         let settings = Settings {
+            once: start.transpose()?,
+            days: days.clone(),
             symbols: ids.clone(),
             kind,
             fallback: cfg.currency,
@@ -243,6 +276,9 @@ pub(super) async fn paper(
             };
             match loaded {
                 Ok(loaded) => break loaded,
+                Err(e) if once && clock.now_ns() - loaded_ns >= once::PATIENCE_NS => {
+                    return Err(e.context("the prices after a split did not come for an hour"));
+                }
                 Err(e) if !std::mem::replace(&mut told, true) => report(Report::Note(format!(
                     "warning: the prices of the new shares are not there yet, so the strategy waits: {e:#}"
                 ))),
@@ -428,6 +464,10 @@ struct Settings {
     basket: bool,
     /// Symbols that the rules look at, with their bars so far. They are not traded.
     references: References,
+    /// Where the days that were decided on are noted, for daily bars.
+    days: Option<Arc<Days>>,
+    /// Set for `run --once`.
+    once: Option<once::Once>,
 }
 
 /// Regular trading hours of one instrument, taken from the session the venue names, else from its
@@ -1148,6 +1188,12 @@ async fn run(
         return Ok(Ended::Split { decided });
     }
     runner.awake_ns = runner.clock.now_ns();
+    if runner.settings.once.is_some() {
+        return tokio::select! {
+            () = &mut stop => Ok(Ended::Stopped),
+            ended = runner.decide_once() => ended,
+        };
+    }
     loop {
         // Bars are only read here, so stopping in the middle loses nothing.
         let mut fetched = tokio::select! {
@@ -1455,13 +1501,17 @@ impl Runner<'_> {
             .collect();
         let kind = self.settings.kind;
         let last = last_ns.map_or("none".to_string(), |ts| bar_time(kind, ts));
-        self.note(format!(
+        let running = format!(
             "running `{}` on the paper account: {}, {} bars (Ctrl+C to stop)\n\
              warmed up on {bars} finished bars, the last one {last}; they placed no orders, so {}. \
              The first bar to trade on ends {}",
             self.strategy.name(),
             names.join(", "),
-            if kind == SegmentKind::Bars1m { "1-minute" } else { "daily" },
+            if kind == SegmentKind::Bars1m {
+                "1-minute"
+            } else {
+                "daily"
+            },
             if self.settings.basket {
                 "the basket is brought to its target weights on the next day that all its symbols trade, \
                  also when that is in the middle of a period and after every restart"
@@ -1469,7 +1519,13 @@ impl Runner<'_> {
                 "a position the strategy would already hold is not opened"
             },
             self.next_bar_end(now_ns),
-        ));
+        );
+        if self.settings.once.is_some() {
+            // Told by the start that decided on the day after them.
+            gaps.clear();
+        } else {
+            self.note(running);
+        }
         for (id, before_ns, after_ns) in gaps {
             self.note_missing_days(&id, before_ns, after_ns);
         }
@@ -1549,7 +1605,8 @@ impl Runner<'_> {
                     opens.unwrap_or(now_ns + DAY_NS)
                 }
                 None => {
-                    if !known {
+                    // `run --once` asks again until it knows them, and says so itself.
+                    if !known && self.settings.once.is_none() {
                         self.note(format!(
                             "warning: the trading hours of {id} are not known yet, so it is asked for prices all the time"
                         ));
@@ -1663,7 +1720,11 @@ impl Runner<'_> {
                     let newest = bars.len().saturating_sub(1);
                     for (n, bar) in bars.into_iter().enumerate() {
                         // A signal is only worth its order while its bar is the latest.
-                        let trade = n == newest && bar.close_ts_ns > self.settings.started_ns;
+                        let in_time = match &self.settings.once {
+                            Some(once) => once.in_time.contains(&id),
+                            None => bar.close_ts_ns > self.settings.started_ns,
+                        };
+                        let trade = n == newest && in_time;
                         due.push((i, trade, bar));
                     }
                 }
@@ -1782,6 +1843,7 @@ impl Runner<'_> {
         self.broker.after_session =
             kind == SegmentKind::Bars1d && bar.close_ts_ns - bar.open_ts_ns < 23 * HOUR_NS;
         let closed_ns = bar.close_ts_ns;
+        let (id, open_ns) = (bar.instrument.clone(), bar.open_ts_ns);
         let event = MarketEvent::Bar(bar);
         let done = step(
             self.strategy.as_mut(),
@@ -1792,6 +1854,7 @@ impl Runner<'_> {
         );
         self.report_executions();
         done?;
+        self.note_day(&id, open_ns);
         let signals = std::mem::take(&mut self.broker.signals);
         for (intent, answer) in &signals {
             if let Some(ExecutionEvent::Accepted { .. }) = answer

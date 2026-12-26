@@ -1,4 +1,6 @@
+use super::once::Once;
 use super::*;
+use crate::cli::run_days::Days;
 use async_trait::async_trait;
 use rust_decimal_macros::dec;
 use std::path::PathBuf;
@@ -60,6 +62,8 @@ struct Venue {
     /// In the last minute before the session that opens then the quote is one of that minute.
     early: Option<i64>,
     no_quotes: bool,
+    /// How long an answer with a quote is on its way.
+    quotes_take: Option<Duration>,
 }
 
 /// Asked for the history of a share after a point in time, the venue does not answer the second and the
@@ -128,6 +132,9 @@ impl MarketFeed for Venue {
         };
         let soon = |open_ns: &i64| (open_ns - MINUTE_NS..*open_ns).contains(&now);
         let ts_ns = self.early.filter(soon).map_or(ts_ns, |_| now);
+        if let Some(way) = self.quotes_take {
+            tokio::time::sleep(way).await;
+        }
         Ok(Tick {
             instrument: bar.instrument.clone(),
             ts_ns,
@@ -405,6 +412,15 @@ struct Session1 {
     loading_ns: i64,
     /// Reads the settings file; without it the limits never change.
     risk: Option<ReadLimits>,
+    /// It is a start of `run --once`.
+    once: bool,
+    /// It notes the days it decides on, as `run` does.
+    keeps_days: bool,
+    /// The settings of the strategy, for `run --once`.
+    label: &'static str,
+    /// Seconds between two quotes, if not the usual ones.
+    poll_secs: Option<u64>,
+    quotes_take: Option<Duration>,
 }
 
 impl Session1 {
@@ -431,6 +447,11 @@ impl Session1 {
             references: Vec::new(),
             loading_ns: 0,
             risk: None,
+            once: false,
+            keeps_days: false,
+            label: "test",
+            poll_secs: None,
+            quotes_take: None,
         }
     }
 
@@ -441,6 +462,18 @@ impl Session1 {
         from_ns: i64,
         to_ns: i64,
     ) -> Vec<String> {
+        let (ended, said) = self.try_run(db, strategy, from_ns, to_ns).await;
+        ended.unwrap();
+        said
+    }
+
+    async fn try_run(
+        &self,
+        db: &Db,
+        strategy: Box<dyn Strategy>,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> (Result<Ended>, Vec<String>) {
         let clock = Arc::new(TestClock::at(from_ns, self.sleep));
         let venue = Venue {
             clock: Arc::clone(&clock),
@@ -455,6 +488,7 @@ impl Session1 {
             refuses: self.refuses.clone(),
             early: self.early,
             no_quotes: self.no_quotes,
+            quotes_take: self.quotes_take,
         };
         let mut symbols: Vec<_> = self.bars.iter().map(|b| b.instrument.clone()).collect();
         symbols.sort();
@@ -463,29 +497,11 @@ impl Session1 {
         for bar in &self.references {
             let bars = known.entry(bar.instrument.clone()).or_default();
             let shown = as_of(bar, self.split.as_ref(), from_ns);
-            bars.extend((bar.close_ts_ns < from_ns).then_some(shown));
+            let late = self.late.filter(|(open_ns, _)| *open_ns == bar.open_ts_ns);
+            let there_ns = bar.close_ts_ns + late.map_or(0, |(_, by)| by);
+            bars.extend((there_ns < from_ns).then_some(shown));
         }
-        let settings = Settings {
-            symbols,
-            kind: self.kind,
-            fallback: Currency::USD,
-            live: LiveConfig {
-                // Not in step with the loop, so that a quote can be what wakes it.
-                poll_interval: Duration::from_secs(if self.kind == SegmentKind::Bars1d {
-                    29
-                } else {
-                    1
-                }),
-                ..offline()
-            },
-            started_ns: from_ns - self.loading_ns,
-            loaded_ns: from_ns,
-            decided: self.decided.clone(),
-            current: self.current,
-            basket: self.basket,
-            references: known.into_iter().collect(),
-        };
-        let history = self
+        let history: Vec<_> = self
             .bars
             .iter()
             .filter(|b| b.close_ts_ns < from_ns)
@@ -495,6 +511,52 @@ impl Session1 {
         account
             .ensure_currency_cash(Money::new(dec!(100000), Currency::USD))
             .unwrap();
+        let folder = db.0.join("run-days");
+        let days = if self.once {
+            Days::claim(&folder, strategy.name(), &symbols).unwrap()
+        } else if self.keeps_days {
+            Days::watch(&folder, strategy.name(), &symbols).unwrap()
+        } else {
+            None
+        };
+        assert_eq!(days.is_some(), self.once || self.keeps_days);
+        let days = days.map(Arc::new);
+        let mut decided = self.decided.clone();
+        let once = days.as_ref().filter(|_| self.once).map(|days| {
+            let once = Once::begin(
+                days,
+                &symbols,
+                (strategy.name(), self.basket, self.label.into()),
+                &account,
+                &history,
+                &mut decided,
+            );
+            once.unwrap()
+        });
+        let settings = Settings {
+            symbols,
+            kind: self.kind,
+            fallback: Currency::USD,
+            live: LiveConfig {
+                // Not in step with the loop, so that a quote can be what wakes it.
+                poll_interval: Duration::from_secs(self.poll_secs.unwrap_or(
+                    if self.kind == SegmentKind::Bars1d {
+                        29
+                    } else {
+                        1
+                    },
+                )),
+                ..offline()
+            },
+            started_ns: from_ns - self.loading_ns,
+            loaded_ns: from_ns,
+            decided,
+            current: self.current,
+            days,
+            once,
+            basket: self.basket,
+            references: known.into_iter().collect(),
+        };
         let mut said = Vec::new();
         let mut report = |r: Report<'_>| {
             said.push(match r {
@@ -517,13 +579,12 @@ impl Session1 {
             tokio::time::sleep(Duration::from_nanos(nanos)),
             &mut report,
         )
-        .await
-        .unwrap();
-        if let Ended::Split { decided } = ended {
+        .await;
+        if let Ok(Ended::Split { decided }) = &ended {
             said.push(format!("split {}", clock.now_ns()));
-            *self.ended.lock().unwrap() = decided;
+            *self.ended.lock().unwrap() = decided.clone();
         }
-        said
+        (ended, said)
     }
 }
 
@@ -2277,6 +2338,7 @@ async fn a_strategy_starts_again_on_the_prices_the_venue_gives_now() {
         refuses: None,
         early: None,
         no_quotes: false,
+        quotes_take: None,
     };
     // In the prices of old shares, before a split and before the smallest reverse split there is.
     let before = |new: i64, old: i64, bar: &Bar| {
@@ -2428,3 +2490,6 @@ async fn the_status_of_a_run_names_only_orders_of_that_run() {
     let shown = last_order().unwrap();
     assert!(shown.contains("test of run-20-sma-cross-1"), "{shown}");
 }
+
+#[path = "run_once_tests.rs"]
+mod once_tests;
