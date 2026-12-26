@@ -332,44 +332,17 @@ fn emit_verify(format: OutputFormat, results: &[VerifyResult]) -> Result<()> {
     Ok(())
 }
 
-/// The one cost model and currency of `ids`. Those whose currency only the price feed knows are left
-/// out until it has named it; `None` when that is all of them.
+/// [`PriceList::for_all`], which refuses symbols that cannot be in one backtest.
+///
+/// [`PriceList::for_all`]: stockwise_engine::PriceList::for_all
 pub(super) fn one_market(
     ids: &[InstrumentId],
     cfg: &WorkspaceConfig,
 ) -> Result<Option<(CostModel, Currency)>> {
-    let known: Vec<(&InstrumentId, CostModel, Currency)> = ids
-        .iter()
-        .filter(|id| !id.currency_from_feed() || id.unit().is_some())
-        .map(|id| {
-            (
-                id,
-                cfg.charges.for_instrument(id),
-                id.infer_currency(cfg.currency),
-            )
-        })
-        .collect();
-    let Some((first, model, currency)) = known.first() else {
-        return Ok(None);
-    };
-    for (id, other, ccy) in &known {
-        if other.name == model.name && other != model {
-            bail_invalid!(
-                "`{first}` and `{id}` pay other charges (`{}`), so they cannot be in one replay; run separate backtests per exchange",
-                model.name,
-            );
-        }
-        if other.name != model.name || ccy != currency {
-            bail_invalid!(
-                "cannot mix instruments with different currencies or cost models in one replay (`{first}` uses `{}`/{}, `{id}` uses `{}`/{}); run separate backtests per market",
-                model.name,
-                currency.code(),
-                other.name,
-                ccy.code(),
-            );
-        }
+    match cfg.charges.for_all(ids, cfg.currency) {
+        Ok(market) => Ok(market),
+        Err(why) => bail_invalid!("{why}"),
     }
-    Ok(Some((model.clone(), *currency)))
 }
 
 /// The bars of `id` in `events`.

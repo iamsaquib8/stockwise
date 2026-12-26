@@ -622,6 +622,7 @@ pub(crate) fn now_ns() -> i64 {
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+    use stockwise_engine::CostModel;
 
     #[test]
     fn order_ticket_refuses_an_unknown_quote_currency() {

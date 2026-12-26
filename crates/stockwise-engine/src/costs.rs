@@ -161,6 +161,42 @@ impl PriceList {
         }
         .or_else(|| CostModel::for_order(instrument, intraday))
     }
+
+    /// The one cost model and currency of `ids`, or why they cannot be in one backtest. Those whose
+    /// currency only the price feed knows are left out until it has named it; `None` when that is all
+    /// of them.
+    pub fn for_all(
+        self,
+        ids: &[InstrumentId],
+        fallback: Currency,
+    ) -> Result<Option<(CostModel, Currency)>, String> {
+        let known: Vec<(&InstrumentId, CostModel, Currency)> = ids
+            .iter()
+            .filter(|id| !id.currency_from_feed() || id.unit().is_some())
+            .map(|id| (id, self.for_instrument(id), id.infer_currency(fallback)))
+            .collect();
+        let Some((first, model, currency)) = known.first() else {
+            return Ok(None);
+        };
+        for (id, other, ccy) in &known {
+            if other.name == model.name && other != model {
+                return Err(format!(
+                    "`{first}` and `{id}` pay other charges (`{}`), so they cannot be in one replay; run separate backtests per exchange",
+                    model.name,
+                ));
+            }
+            if other.name != model.name || ccy != currency {
+                return Err(format!(
+                    "cannot mix instruments with different currencies or cost models in one replay (`{first}` uses `{}`/{}, `{id}` uses `{}`/{}); run separate backtests per market",
+                    model.name,
+                    currency.code(),
+                    other.name,
+                    ccy.code(),
+                ));
+            }
+        }
+        Ok(Some((model.clone(), *currency)))
+    }
 }
 
 impl CostModel {

@@ -251,6 +251,7 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **`run` does not trade Tel Aviv listings.** Its trading days and clock changes are not known here.
   `order` and `backtest` work.
 - **Local taxes outside India are not charged**, such as the UK stamp duty of 0.5% on buying shares.
-- **The AI server backtests one symbol at a time.**
+- **The AI server cannot do everything `backtest` can.** `run_backtest` takes several symbols and baskets,
+  but it has no `--size`, `--fill close`, `--source` or `--report`.
 - **`run --live` does not trade**, and the [broker connectors](brokers.md) are unverified.
 - **WASM strategies do not load.**
