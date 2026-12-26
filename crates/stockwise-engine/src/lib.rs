@@ -13,6 +13,7 @@ pub mod insights;
 pub mod ledger;
 pub mod live;
 pub mod paper;
+mod paper_splits;
 mod paper_units;
 pub mod rebalance;
 pub mod replay;
@@ -29,7 +30,7 @@ pub mod toml_strategy;
 pub mod validation;
 pub mod volume;
 
-pub use costs::{Brokerage, Charges, CostEstimate, CostModel};
+pub use costs::{Brokerage, Charges, CostEstimate, CostModel, PriceList};
 pub use dividends::{DividendPayment, DividendSet, DividendSummary, closed_results};
 pub use error::{EngineError, RiskRejectReason};
 pub use exits::TrailingStopStrategy;
@@ -40,12 +41,13 @@ pub use indicators::{
 pub use ledger::PortfolioLedger;
 pub use live::{LiveBackplane, LiveConfirmation, LiveOrderRouter};
 pub use paper::{PaperBackplane, PaperBroker, check_order_pricing};
+pub use paper_splits::{BookedSplit, SplitCheck, SplitOutcome};
 pub use rebalance::{Every, RebalanceStrategy, Weights};
 pub use replay::{ReplayConfig, ReplayResult, run_replay, run_replay_after};
 pub use risk_gate::RiskGate;
 pub use rules::{RuleCondition, RulesStrategy, Watched};
 pub use session::{Broker, step, warm_up};
-pub use sim::{FillTiming, OpenOrder, OrderTerms, SimBroker};
+pub use sim::{FillTiming, NewPrice, OpenOrder, OrderTerms, SimBroker};
 pub use sizing::{DEFAULT_ORDER_QTY, SizeRule, SizedStrategy};
 pub use stats::{deflated_sharpe, expected_max_sharpe, norm_cdf, norm_ppf, probabilistic_sharpe};
 pub use strategies::{BreakoutStrategy, RsiReversionStrategy, SmaCrossStrategy, event_price_f64};
@@ -56,10 +58,10 @@ pub use toml_strategy::{
     resolve_strategy_spec,
 };
 pub use validation::{
-    CpcvReport, CpcvTrial, MAX_CPCV_SPLITS, MonteCarloSummary, PboResult, SplitRange,
-    WalkForwardFold, WalkForwardReport, cold_symbols, cpcv_pbo, cpcv_pbo_purged, lead_bars,
-    monte_carlo_bootstrap, period_count, run_cpcv, run_walk_forward, split_warmup,
-    walk_forward_splits,
+    BestOf, CpcvReport, CpcvTrial, MAX_CPCV_SPLITS, MonteCarloSummary, PboResult, SplitRange,
+    WalkForwardChoice, WalkForwardFold, WalkForwardReport, best_of, bootstrap_wins, cold_symbols,
+    cpcv_pbo, cpcv_pbo_purged, lead_bars, monte_carlo_bootstrap, period_count, run_cpcv,
+    run_cpcv_all, run_walk_forward, split_warmup, walk_forward_choice, walk_forward_splits,
 };
 pub use volume::{CutOrder, DEFAULT_MAX_VOLUME_PCT, FillModel, VolumeEffects};
 

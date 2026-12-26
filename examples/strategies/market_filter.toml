@@ -1,0 +1,10 @@
+# Trend following with a market filter: buy only while the whole market is above its 200-day average.
+# Run it with `stockwise backtest examples/strategies/market_filter.toml --symbols RELIANCE.NS`.
+# For US shares, write ^GSPC (the S&P 500) instead of ^NSEI (the Nifty 50).
+name = "market_filter"
+kind = "rules"
+size = "20%"
+entry = ["close crosses above sma(50)"]
+filter = ["close of ^NSEI > sma(200) of ^NSEI"]
+# Sell when the share or the market turns down.
+exit = [{ any_of = ["close < sma(50)", "close of ^NSEI < sma(200) of ^NSEI"] }]

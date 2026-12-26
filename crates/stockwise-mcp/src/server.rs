@@ -31,7 +31,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{
-    CostModel, DividendSet, FillModel, FillTiming, PaperBackplane, ReplayConfig, StrategyKind,
+    CostModel, DividendSet, FillModel, FillTiming, PaperBackplane, PriceList, ReplayConfig,
+    StrategyKind,
     benchmark::{assess, covers_window, is_crypto, market_index, total_return_index},
     cold_symbols, lead_bars, monte_carlo_bootstrap, period_count, resolve_strategy_spec,
     run_replay_after, run_walk_forward, split_warmup,
@@ -89,6 +90,8 @@ pub struct McpContext {
     pub paper_db_path: PathBuf,
     /// Default settlement currency for paper execution and backtests.
     pub default_currency: Currency,
+    /// Whose charges paper orders and backtests pay.
+    pub charges: PriceList,
     /// Risk limits at the start. The tools use [`Self::limits`].
     pub risk_limits: RiskLimits,
     /// Reads the limits again for each paper order and backtest (`None` keeps `risk_limits`).
@@ -697,7 +700,7 @@ pub fn all_tools() -> Vec<Tool> {
         .with_annotations(annotations(false, true, true, true)),
         Tool::new(
             "get_paper_positions",
-            "Changes local data: first fills or ends waiting PAPER orders against current prices, then returns cash, positions and the orders still waiting.",
+            "Changes local data: first corrects all holdings and waiting PAPER orders for new share splits, and fills or ends waiting orders against current prices, then returns cash, positions and the orders still waiting.",
             schema_obj(json!({}), &[]),
         )
         .with_annotations(annotations(false, false, true, true)),
@@ -730,7 +733,7 @@ pub fn all_tools() -> Vec<Tool> {
         .with_annotations(read_only_remote()),
         Tool::new(
             "place_paper_order",
-            "Places a PAPER order in the local ledger after the risk checks. It needs a current quote; a limit order the market has not reached waits. NEVER places a live broker order.",
+            "Places a PAPER order in the local ledger after the risk checks. It needs a current quote; a limit order the market has not reached waits. It first corrects the ledger for new share splits; after one in this share the order is refused once, with the quantity held now. NEVER places a live broker order.",
             schema_obj(
                 json!({
                     "side": { "type": "string", "enum": ["buy", "sell"], "description": "Order side." },
@@ -845,6 +848,7 @@ fn parse_export_kind(raw: &str) -> Result<SegmentKind, String> {
 
 /// Cost model for an order tool call, honouring its optional `intraday` argument.
 fn order_cost_model(
+    charges: PriceList,
     args: &Map<String, Value>,
     instrument: &InstrumentId,
 ) -> Result<CostModel, String> {
@@ -854,7 +858,7 @@ fn order_cost_model(
             .as_bool()
             .ok_or_else(|| "parameter `intraday` must be true or false".to_string())?,
     };
-    CostModel::for_order(instrument, intraday).ok_or_else(|| {
+    charges.for_order(instrument, intraday).ok_or_else(|| {
         format!("`intraday` applies only to Indian (NSE/BSE) symbols, got {instrument}")
     })
 }
@@ -1392,7 +1396,7 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
         ));
     }
     // What the symbols alone settle is refused before anything is downloaded.
-    CostModel::for_all(&ids, ctx.default_currency)?;
+    ctx.charges.for_all(&ids, ctx.default_currency)?;
 
     let vault = Vault::open(&ctx.vault_dir).map_err(|e| format!("failed to open vault: {e}"))?;
     let range = date_args(args)?;
@@ -1437,11 +1441,11 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
     let symbols: Vec<String> = ids.iter().map(ToString::to_string).collect();
     let symbols = symbols.join(",");
     // Again, now that the price feed has named the currencies the symbols leave open.
-    let (cost_model, currency) = match CostModel::for_all(&ids, ctx.default_currency)? {
+    let (cost_model, currency) = match ctx.charges.for_all(&ids, ctx.default_currency)? {
         Some(market) => market,
         None if several => return Err("the currency of the symbols is not known".into()),
         None => (
-            CostModel::for_instrument(&ids[0]),
+            ctx.charges.for_instrument(&ids[0]),
             ids[0].infer_currency(ctx.default_currency),
         ),
     };
@@ -1670,7 +1674,11 @@ fn tool_get_paper_fills(ctx: &McpContext, args: &Map<String, Value>) -> Result<V
     }))
 }
 
-fn parse_order(args: &Map<String, Value>, client_order_id: String) -> Result<Order, String> {
+fn parse_order(
+    charges: PriceList,
+    args: &Map<String, Value>,
+    client_order_id: String,
+) -> Result<Order, String> {
     let side = parse_side(required_str(args, "side")?)?;
     let instrument = parse_instrument(required_str(args, "symbol")?)?;
     let qty = Qty::new(parse_positive_decimal(required_str(args, "qty")?, "qty")?);
@@ -1680,7 +1688,7 @@ fn parse_order(args: &Map<String, Value>, client_order_id: String) -> Result<Ord
             Price::try_new(d).map_err(|e| format!("invalid limit price: {e}"))
         })
         .transpose()?;
-    let cost_model = order_cost_model(args, &instrument)?;
+    let cost_model = order_cost_model(charges, args, &instrument)?;
     Ok(Order {
         client_order_id,
         instrument,
@@ -1692,7 +1700,7 @@ fn parse_order(args: &Map<String, Value>, client_order_id: String) -> Result<Ord
 }
 
 async fn tool_preview_order(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, String> {
-    let order = parse_order(args, next_order_id())?;
+    let order = parse_order(ctx.charges, args, next_order_id())?;
     let notes = Notes::default();
     let outcome = orders::preview(ctx, &order, &notes).await?;
     let (qty, currency) = (order.qty.as_decimal(), outcome.currency);
@@ -1739,7 +1747,7 @@ async fn tool_place_paper_order(
     let client_order_id = optional_str(args, "client_order_id")
         .map(ToString::to_string)
         .unwrap_or_else(next_order_id);
-    let order = parse_order(args, client_order_id)?;
+    let order = parse_order(ctx.charges, args, client_order_id)?;
     let notes = Notes::default();
     let outcome = orders::submit(ctx, &order, &notes).await?;
     let event = outcome
@@ -2129,6 +2137,7 @@ mod tests {
             vault_dir: dir.0.join("vault"),
             paper_db_path: dir.0.join("paper.db"),
             default_currency: Currency::USD,
+            charges: stockwise_engine::PriceList::default(),
             risk_limits: RiskLimits {
                 max_order_notional: dec!(50000),
                 max_position_weight_pct: dec!(100),

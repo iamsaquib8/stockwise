@@ -6,7 +6,7 @@ use rust_decimal_macros::dec;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use stockwise_bus::{Clock, WallClock};
-use stockwise_engine::{CostModel, EngineError, PaperBackplane};
+use stockwise_engine::{CostModel, EngineError, PaperBackplane, PriceList};
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price,
     Qty, RiskLimits, SessionState, Side, Tick, TimeInForce,
@@ -188,7 +188,7 @@ fn an_old_ledger_migrates_and_its_orders_fill_only_on_later_prices() {
     drop(old);
 
     let mut paper = db.open();
-    assert_eq!(user_version(&db.path()), 6);
+    assert_eq!(user_version(&db.path()), 7);
     // In the order they were placed. Unfilled Ioc and Day orders should not have been
     // left open.
     assert_eq!(open_ids(&paper), ["z-first", "a-second"]);
@@ -251,7 +251,7 @@ fn a_ledger_from_a_newer_version_is_refused_and_left_alone() {
     let db = TempDb::new("newer");
     drop(db.open());
     let raw = Connection::open(db.path()).unwrap();
-    raw.execute_batch("PRAGMA user_version = 7; DROP TABLE cash;")
+    raw.execute_batch("PRAGMA user_version = 8; DROP TABLE cash;")
         .unwrap();
     let Err(err) = PaperBackplane::open(&db.path()) else {
         panic!("a newer ledger was opened");
@@ -259,8 +259,8 @@ fn a_ledger_from_a_newer_version_is_refused_and_left_alone() {
     assert!(matches!(
         err,
         EngineError::NewerPaperLedger {
-            found: 7,
-            supported: 6
+            found: 8,
+            supported: 7
         }
     ));
     assert!(err.to_string().contains("update stockwise"), "{err}");
@@ -285,7 +285,7 @@ fn processes_opening_an_old_ledger_together_migrate_it_once() {
             s.spawn(|| db.open());
         }
     });
-    assert_eq!(user_version(&db.path()), 6);
+    assert_eq!(user_version(&db.path()), 7);
 }
 
 #[test]
@@ -813,7 +813,7 @@ fn a_waiting_exit_from_format_1_is_checked_when_it_fills() {
         .unwrap();
 
     let mut paper = db.open();
-    assert_eq!(user_version(&db.path()), 6);
+    assert_eq!(user_version(&db.path()), 7);
     let event = tick(aapl, soon(), dec!(120));
     let events = paper
         .on_market(&event, &small, &BTreeMap::new(), event.ts_ns())
@@ -895,7 +895,7 @@ fn a_waiting_exit_from_format_3_never_goes_short() {
         .unwrap();
 
     let mut paper = db.open();
-    assert_eq!(user_version(&db.path()), 6);
+    assert_eq!(user_version(&db.path()), 7);
     let sell = order("AAPL", "by-hand", Sell, dec!(100), OrderType::Market, Gtc);
     send(&mut paper, &sell, dec!(100));
     price(&mut paper, &tick("AAPL", soon(), dec!(111)));
@@ -937,4 +937,48 @@ fn a_day_order_lasts_for_a_session_that_runs_through_midnight_utc() {
             assert_eq!(events.len(), 1);
         }
     }
+}
+
+#[test]
+fn a_changed_order_keeps_the_charges_it_was_placed_with() {
+    let db = TempDb::new("kept_charges");
+    let (infy, inr) = (inst("INFY.NS"), Currency::INR);
+    let mut paper = db.open();
+    paper.deposit(Money::new(dec!(100000), inr)).unwrap();
+    let buy = OrderIntent::Submit {
+        client_order_id: "w".into(),
+        instrument: infy.clone(),
+        side: Buy,
+        qty: Qty::new(dec!(10)),
+        order_type: limit(dec!(900)),
+        tif: Gtc,
+    };
+    let (old, new) = (
+        PriceList::Usual.for_instrument(&infy),
+        PriceList::Zerodha.for_instrument(&infy),
+    );
+    paper
+        .execute_order(&buy, px(dec!(1000)), inr, &old, &risk())
+        .unwrap();
+    // Another program, whose settings name a broker, changes the order.
+    let amend = OrderIntent::Amend {
+        client_order_id: "w".into(),
+        instrument: infy,
+        new_qty: None,
+        new_limit: Some(px(dec!(950))),
+    };
+    let mut paper = db.open();
+    paper
+        .execute_order(&amend, px(dec!(1000)), inr, &new, &risk())
+        .unwrap();
+    let now_ns = WallClock::new().now_ns();
+    let reached = tick("INFY.NS", now_ns, dec!(950));
+    let events = paper
+        .on_market(&reached, &risk(), &BTreeMap::new(), now_ns)
+        .unwrap();
+    let [ExecutionEvent::Filled(fill)] = &events[..] else {
+        panic!("{events:?}");
+    };
+    // 9,500: brokerage and STT 9.50 each, exchange 0.28215, SEBI 0.0095, GST, stamp duty 1.425.
+    assert_eq!(fill.fee, Money::new(dec!(22.48), inr));
 }

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use stockwise_engine::PriceList;
 use stockwise_types::{Currency, InstrumentId, Lot, Price, Qty, RiskLimits, TypesError};
 use thiserror::Error;
 
@@ -139,6 +140,12 @@ pub enum ConfigError {
     #[error("invalid sort mode {0:?}: expected change_pct, alpha, value, or custom")]
     InvalidSortMode(String),
 
+    /// Unknown `charges` value.
+    #[error(
+        "invalid charges {0:?}: expected \"zerodha\"; leave the line out for the usual charges"
+    )]
+    InvalidCharges(String),
+
     /// Invalid refresh interval (`refresh_ms = 0`).
     #[error("refresh_ms must be strictly positive, got {0}")]
     InvalidRefreshMs(u64),
@@ -236,6 +243,8 @@ pub struct WorkspaceConfig {
     pub currency: Currency,
     /// Default execution mode (always [`ExecutionMode::Paper`]).
     pub default_mode: ExecutionMode,
+    /// Whose charges orders and backtests pay.
+    pub charges: PriceList,
     /// Default watchlist sort ordering.
     pub sort: SortMode,
     /// Terminal display section toggles.
@@ -287,6 +296,7 @@ impl Default for WorkspaceConfig {
             refresh_ms: DEFAULT_REFRESH_MS,
             currency: Currency::USD,
             default_mode: ExecutionMode::Paper,
+            charges: PriceList::default(),
             sort: SortMode::ChangePct,
             display: DisplayConfig::default(),
             groups: Vec::new(),
@@ -346,6 +356,14 @@ impl WorkspaceConfig {
                         source,
                     })?
             }
+        };
+
+        let charges = match raw.charges {
+            None => defaults.charges,
+            Some(broker) => match broker.trim().to_ascii_lowercase().as_str() {
+                "zerodha" => PriceList::Zerodha,
+                _ => return Err(ConfigError::InvalidCharges(broker)),
+            },
         };
 
         let sort = match raw.sort {
@@ -458,6 +476,7 @@ impl WorkspaceConfig {
             refresh_ms,
             currency,
             default_mode,
+            charges,
             sort,
             display,
             groups,
@@ -569,6 +588,7 @@ struct RawWorkspaceConfig {
     refresh_ms: Option<u64>,
     currency: Option<String>,
     default_mode: Option<String>,
+    charges: Option<String>,
     sort: Option<String>,
     display: Option<RawDisplayConfig>,
     #[serde(default)]
@@ -716,6 +736,19 @@ mod tests {
             "[brokers.zerodha]\nurl = \"https://example.com\"",
         ] {
             assert!(WorkspaceConfig::load_from_str(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn charges_name_a_broker_and_are_the_usual_ones_when_left_out() {
+        let read = WorkspaceConfig::load_from_str;
+        assert_eq!(read("").unwrap().charges, PriceList::Usual);
+        for raw in [r#"charges = "zerodha""#, r#"charges = " Zerodha ""#] {
+            assert_eq!(read(raw).unwrap().charges, PriceList::Zerodha, "{raw}");
+        }
+        for raw in [r#"charges = "zeroda""#, r#"charges = """#] {
+            let why = read(raw).unwrap_err().to_string();
+            assert!(why.contains("zerodha"), "{raw}: {why}");
         }
     }
 

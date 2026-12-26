@@ -312,7 +312,7 @@ fn an_account_from_before_keeps_its_holdings_and_books_no_loss_of_99_percent() {
     let pence = share("VOD.L", "GBp");
     let mut paper = old.open();
     // A program that would book pence as pounds cannot open it any more.
-    assert_eq!(format(), 6);
+    assert_eq!(format(), 7);
     assert_eq!(paper.saved_unit(&pence).unwrap(), None);
     assert_eq!(paper.positions().unwrap().len(), 2);
     assert_eq!(paper.open_orders().unwrap().len(), 1);
