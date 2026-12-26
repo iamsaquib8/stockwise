@@ -12,7 +12,9 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::Value;
 use std::time::Duration;
-use stockwise_types::{Bar, Dividend, InstrumentId, Price, Qty, SessionState, Tick};
+use stockwise_types::{
+    Bar, Dividend, InstrumentId, Price, Qty, SessionState, Split, SplitRatio, Tick,
+};
 
 const PACE: Duration = Duration::from_millis(300);
 const DAY_SECS: i64 = 86_400;
@@ -290,6 +292,30 @@ fn parse_dividends(result: &Value, instrument: &InstrumentId) -> Result<Vec<Divi
     Ok(dividends)
 }
 
+/// Splits of a chart payload requested with `events=split`.
+///
+/// Yahoo stamps one with the open of the first session in new shares. A bonus issue of one for one is a
+/// split of 2 for 1, and a spin-off is one with an odd ratio such as 1281 for 1000.
+fn parse_splits(result: &Value, instrument: &InstrumentId) -> Vec<Split> {
+    let events = result.pointer("/events/splits").and_then(Value::as_object);
+    let mut splits: Vec<_> = events
+        .into_iter()
+        .flat_map(|events| events.values())
+        .filter_map(|event| {
+            let side = |key: &str| parse_decimal_value(event.get(key)?, key).ok();
+            Some(Split {
+                instrument: instrument.clone(),
+                ex_ns: event.get("date")?.as_i64()?.saturating_mul(1_000_000_000),
+                ratio: side("numerator")
+                    .zip(side("denominator"))
+                    .and_then(|(new, old)| SplitRatio::try_new(new, old)),
+            })
+        })
+        .collect();
+    splits.sort_by_key(|s| s.ex_ns);
+    splits
+}
+
 /// The last listed day when Yahoo has not published its close, which can take 10 hours and more: it
 /// closes at `regularMarketPrice`, Yahoo's last price of the regular session. `None` when that
 /// session may still run or anything does not fit, so that the day stays missing.
@@ -363,6 +389,7 @@ fn parse_history_page(
     let result = chart_result(body)?;
     let instrument = &unit::with_unit(&result, instrument)?;
     let dividends = parse_dividends(&result, instrument)?;
+    let splits = parse_splits(&result, instrument);
     let session = |key: &str| {
         result
             .pointer(&format!("/meta/currentTradingPeriod/regular/{key}"))
@@ -377,6 +404,7 @@ fn parse_history_page(
     if result.get("timestamp").is_none() {
         return Ok(History {
             dividends,
+            splits,
             hours,
             ..History::default()
         });
@@ -447,6 +475,7 @@ fn parse_history_page(
     Ok(History {
         bars,
         dividends,
+        splits,
         unofficial,
         hours,
     })
@@ -508,7 +537,7 @@ impl YahooFeed {
         let request = self
             .client
             .get(format!("{}/v8/finance/chart/{sym}", self.base_url))
-            .query(&[("interval", interval), ("events", "div")])
+            .query(&[("interval", interval), ("events", "div,split")])
             .query(&[("period1", start), ("period2", stop)]);
         match get_paced(self.id(), request, PACE).await {
             Ok(body) => parse_history_page(&body, instrument, interval),
@@ -654,7 +683,7 @@ impl MarketFeed for YahooFeed {
         let now = now_ts_ns() / 1_000_000_000;
         let end = (to_ns.div_euclid(1_000_000_000) + 1).min(now + 1);
         let mut start = from_ns.div_euclid(1_000_000_000);
-        let (mut bars, mut dividends) = (Vec::new(), Vec::new());
+        let (mut bars, mut dividends, mut splits) = (Vec::new(), Vec::new(), Vec::new());
         let (mut unofficial, mut hours) = (None, None);
         let page = if interval == "1m" {
             let oldest = now - MINUTE_HISTORY_SECS;
@@ -675,6 +704,7 @@ impl MarketFeed for YahooFeed {
             let page = self.history_page(instrument, interval, start, stop).await?;
             bars.extend(page.bars);
             dividends.extend(page.dividends);
+            splits.extend(page.splits);
             unofficial = page.unofficial;
             hours = page.hours;
             start = stop;
@@ -683,9 +713,12 @@ impl MarketFeed for YahooFeed {
         dividends.sort_by_key(|d| d.ex_ns);
         // Two pages can both report the ex-date they meet on.
         dividends.dedup_by_key(|d| d.ex_ns);
+        splits.retain(|s| (from_ns..=to_ns).contains(&s.ex_ns));
+        splits.dedup();
         Ok(History {
             bars: finished_in_range(bars, from_ns, to_ns),
             dividends,
+            splits,
             unofficial: finished_in_range(unofficial.into_iter().collect(), from_ns, to_ns).pop(),
             hours,
         })
@@ -800,6 +833,46 @@ mod tests {
                 .unwrap()
                 .has_dividends(&"^GSPC".parse().unwrap())
         );
+    }
+
+    /// As Yahoo answered for NVIDIA, Reliance's bonus issue of one for one, and General Electric's reverse
+    /// split and later spin-off.
+    #[test]
+    fn splits_bonus_issues_and_spin_offs_are_told_apart() {
+        for (date, sides, want) in [
+            (
+                1_718_026_200,
+                r#""numerator":10.0,"denominator":1.0"#,
+                Some("10 for 1"),
+            ),
+            (
+                1_730_087_100,
+                r#""numerator":2.0,"denominator":1.0"#,
+                Some("2 for 1"),
+            ),
+            (
+                1_627_911_000,
+                r#""numerator":1.0,"denominator":8.0"#,
+                Some("1 for 8"),
+            ),
+            (
+                1_672_842_600,
+                r#""numerator":1281.0,"denominator":1000.0"#,
+                None,
+            ),
+            (1_672_842_600, r#""splitRatio":"?""#, None),
+        ] {
+            let body = format!(
+                r#"{{"chart":{{"result":[{{"meta":{{}},"events":{{"splits":{{"1":{{"date":{date},{sides}}}}}}}}}]}}}}"#
+            );
+            let page = parse_history_page(&body, &"GE".parse().unwrap(), "1d").unwrap();
+            let [split] = &page.splits[..] else {
+                panic!("{:?}", page.splits);
+            };
+            assert_eq!(split.ex_ns, date * 1_000_000_000);
+            let ratio = split.ratio.map(|r| r.to_string());
+            assert_eq!(ratio.as_deref(), want, "{sides}");
+        }
     }
 
     const OPEN: i64 = 1_797_949_800; // 22 December 2026, 09:30 in New York.
