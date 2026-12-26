@@ -2942,6 +2942,7 @@ version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "chrono",
  "rayon",
  "rusqlite",
  "rust_decimal",
