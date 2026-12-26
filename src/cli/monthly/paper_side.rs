@@ -27,7 +27,7 @@ const MOST_OFF_PCT: usize = 10;
 /// The paper account and what `run` noted beside it.
 #[derive(Debug, Clone, Default)]
 pub(in crate::cli) struct PaperFacts {
-    /// In the order in which they were made.
+    /// In the order in which they were booked. A late one can be of an earlier day.
     pub(super) fills: Vec<Fill>,
     pub(super) runs: Runs,
 }
@@ -119,8 +119,8 @@ struct Strategy {
 /// more than it had bought. The paper account keeps one position for everybody.
 ///
 /// Quantities are counted in shares of today, so that a split is no sale.
-fn shared(
-    facts: &PaperFacts,
+fn shared<'a>(
+    fills: impl IntoIterator<Item = &'a Fill>,
     known: &BTreeSet<String>,
     name: &str,
     histories: &BTreeMap<InstrumentId, ShareHistory>,
@@ -128,7 +128,7 @@ fn shared(
     let mut held: BTreeMap<&InstrumentId, Decimal> = BTreeMap::new();
     let mut others: BTreeSet<&InstrumentId> = BTreeSet::new();
     let mut shared = BTreeSet::new();
-    for fill in &facts.fills {
+    for fill in fills {
         let own = strategy_of(&fill.client_order_id, known) == Some(name);
         let now = held.entry(&fill.instrument).or_default();
         if own {
@@ -174,8 +174,10 @@ pub(super) async fn parts(
 ) -> Result<(Vec<Part>, bool)> {
     let known = facts.runs.names();
     let until = end.unwrap_or_else(|| day_of(now_ns));
+    let mut by_date: Vec<&Fill> = facts.fills.iter().collect();
+    by_date.sort_by_key(|f| f.ts_ns);
     let mut groups: BTreeMap<(&str, String), Strategy> = BTreeMap::new();
-    for fill in &facts.fills {
+    for fill in by_date.iter().copied() {
         let (Some(name), day) = (
             strategy_of(&fill.client_order_id, &known),
             day_of(fill.ts_ns),
@@ -229,10 +231,17 @@ pub(super) async fn parts(
         return Err(error).context("the prices for the paper strategies could not be loaded");
     }
     for s in &mut strategies {
-        let shared = shared(facts, &known, &s.name, &prices.histories)?;
+        // By the account and by the calendar: where either one mixes them, nobody knows.
+        let mut mixed = shared(&facts.fills, &known, &s.name, &prices.histories)?;
+        mixed.extend(shared(
+            by_date.iter().copied(),
+            &known,
+            &s.name,
+            &prices.histories,
+        )?);
         let own: BTreeSet<InstrumentId> = s.trades.iter().map(|t| t.instrument.clone()).collect();
         s.shared = own
-                .intersection(&shared)
+                .intersection(&mixed)
                 .map(|id| LeftOut {
                     share: plain_name(id),
                     why: "another strategy or an order of yours also traded it, and the paper account does not say \

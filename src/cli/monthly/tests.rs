@@ -330,6 +330,60 @@ async fn shares_that_someone_else_sold_are_left_out() {
 }
 
 #[tokio::test]
+async fn an_order_that_was_booked_late_counts_by_its_date_as_well() {
+    // A waiting order can fill later, from a price of an earlier day. Then the account and the calendar differ.
+    let mut sold = fill(
+        "x-1",
+        "TCS.NS",
+        "2025-07-01",
+        Side::Sell,
+        dec!(10),
+        dec!(150),
+    );
+    sold.client_order_id = "cli-1700000000000000001".into();
+    for place in [0, 5] {
+        let mut paper = facts();
+        paper.fills.insert(place, sold.clone());
+        let report = made(&format!("late{place}"), &real(), paper, "2026-11-01").await;
+        assert_eq!(
+            part(&report, "sma-cross").json["profit"],
+            Value::Null,
+            "{place}"
+        );
+    }
+    // And the money goes round by date: the sale of one day pays for the buy of the next.
+    let mut paper = facts();
+    paper.fills = vec![
+        fill(
+            "late-3",
+            "INFY.NS",
+            "2025-09-02",
+            Side::Buy,
+            dec!(5),
+            dec!(200),
+        ),
+        fill(
+            "late-1",
+            "TCS.NS",
+            "2025-07-01",
+            Side::Buy,
+            dec!(10),
+            dec!(150),
+        ),
+        fill(
+            "late-2",
+            "TCS.NS",
+            "2025-09-01",
+            Side::Sell,
+            dec!(10),
+            dec!(150),
+        ),
+    ];
+    let report = made("late-money", &real(), paper, "2026-11-01").await;
+    assert_eq!(part(&report, "late").json["set_aside"], "1501.00");
+}
+
+#[tokio::test]
 async fn new_settings_are_named() {
     let mut paper = facts();
     let mut second = on("sma-cross", &["TCS.NS"], "2026-06-01", NOW, &[]);
