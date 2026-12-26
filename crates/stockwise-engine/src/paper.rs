@@ -4,6 +4,7 @@ use crate::costs::CostModel;
 use crate::error::{EngineError, RiskRejectReason};
 use crate::fill::{Match, match_price, price_quote};
 use crate::ledger::PortfolioLedger;
+use crate::paper_splits::{self, StoredFill};
 use crate::paper_units;
 use crate::session::Broker;
 use crate::sim::{FillTiming, NewPrice, OpenOrder, OrderTerms, SimBroker, WaitingOrder};
@@ -60,7 +61,7 @@ CREATE TABLE IF NOT EXISTS fills (
 "#;
 
 /// Stored in the file as `PRAGMA user_version`. Files from before it was used have 0.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 /// `booked_ns` is the time a fill counts at for the daily loss limit. A fill from a bar is dated at
 /// the bar's open. Until version 3 it was booked at the close, which can be the next day.
@@ -279,6 +280,9 @@ fn prepare_schema(conn: &mut Connection) -> Result<(), EngineError> {
         }
         if found < 6 {
             tx.execute_batch(paper_units::MIGRATE_TO_V6_SQL)?;
+        }
+        if found < 7 {
+            tx.execute_batch(paper_splits::MIGRATE_TO_V7_SQL)?;
         }
         tx.commit()?;
     } else if has_old_names(conn)? {
@@ -544,6 +548,24 @@ struct Loaded {
     now_ns: i64,
 }
 
+/// Every fill in the order they were made, in the shares that trade now, see [`paper_splits`].
+pub(crate) fn load_fills(conn: &Connection) -> Result<Vec<StoredFill>, EngineError> {
+    let mut stmt = conn.prepare(
+        "SELECT client_order_id, venue_order_id, instrument, side, fill_price, fill_qty, fee_amount, fee_currency, ts_ns,
+                COALESCE(booked_ns, ts_ns), id
+         FROM fills
+         ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map([], |row| Ok((row_to_fill(row), row.get(9)?, row.get(10)?)))?;
+    let mut fills = Vec::new();
+    for item in rows {
+        let (fill, booked_ns, id) = item?;
+        fills.push((id, fill?, utc_day_index(booked_ns)));
+    }
+    paper_splits::in_new_shares(conn, &mut fills)?;
+    Ok(fills)
+}
+
 /// Load the account for an operation that counts for `day` at `now_ns`.
 ///
 /// The day never goes back for an old bar. With `by_clock` set `now_ns` is the clock's time. If the
@@ -611,24 +633,13 @@ fn load_ledger_from_conn(
     let order_count: i64 = conn.query_row("SELECT COUNT(*) FROM orders", [], |r| r.get(0))?;
     let fill_seq = max_id.max(order_count).max(0) as u64;
 
-    let mut stmt = conn.prepare(
-        "SELECT client_order_id, venue_order_id, instrument, side, fill_price, fill_qty, fee_amount, fee_currency, ts_ns,
-                COALESCE(booked_ns, ts_ns)
-         FROM fills
-         ORDER BY id ASC",
-    )?;
-    let rows = stmt.query_map([], |row| Ok((row_to_fill(row), row.get::<_, i64>(9)?)))?;
-    let mut fills = Vec::new();
-    for item in rows {
-        let (fill, booked_ns) = item?;
-        fills.push((fill?, utc_day_index(booked_ns)));
-    }
+    let fills = load_fills(conn)?;
 
     let seen_from = |day: i64| -> Result<PortfolioLedger, EngineError> {
         let mut ledger = cash.clone();
-        let first = fills.iter().position(|(_, booked)| *booked >= day);
+        let first = fills.iter().position(|(.., booked)| *booked >= day);
         let (before, since) = fills.split_at(first.unwrap_or(fills.len()));
-        for (fill, _) in before {
+        for (_, fill, _) in before {
             let currency = fill.fee.currency;
             let mut position = ledger
                 .position_to_update(&fill.instrument, currency)
@@ -640,8 +651,8 @@ fn load_ledger_from_conn(
         }
         ledger.start_day(|instrument| today.price_before(instrument, day));
         load_day_start(conn, day, &mut ledger)?;
-        ledger.doubtful = since.iter().any(|(_, booked)| *booked < day);
-        for (fill, _) in since {
+        ledger.doubtful = since.iter().any(|(.., booked)| *booked < day);
+        for (_, fill, _) in since {
             let late = utc_day_index(fill.ts_ns) < day;
             ledger.book_fill(fill, fill.fee.currency, Decimal::ONE, late)?;
         }
@@ -697,7 +708,7 @@ fn load_ledger_from_conn(
 
 /// Load the open orders in the order they were placed. The flag marks an order stored without the
 /// means to fill it; what it lacks is filled in here and has to be saved.
-fn load_waiting_from_conn(
+pub(crate) fn load_waiting_from_conn(
     conn: &Connection,
     ledger: &PortfolioLedger,
 ) -> Result<Vec<(WaitingOrder, bool)>, EngineError> {
@@ -789,7 +800,7 @@ fn insert_order(
 }
 
 /// Save the parts of a waiting order that can change, or that [`insert_order`] leaves out.
-fn update_waiting(conn: &Connection, waiting: &WaitingOrder) -> Result<(), EngineError> {
+pub(crate) fn update_waiting(conn: &Connection, waiting: &WaitingOrder) -> Result<(), EngineError> {
     conn.execute(
         "UPDATE orders SET qty = ?2, order_type = ?3, currency = ?4, cost_model = ?5,
                 eligible_ns = ?6, first_day = ?7, limits_checked = ?8, closes_only = ?9
@@ -946,6 +957,13 @@ fn announce_orders(
         };
         notice::send(notice.with("account", "paper").with("order_id", id));
     }
+}
+
+fn announce_cancelled(id: &str, side: &str, qty: &str, instrument: &str) {
+    let (side, symbol) = (side.to_ascii_lowercase(), short_name(instrument));
+    let message = format!("paper order cancelled: {side} {qty} {symbol}");
+    let notice = Notice::new(Kind::OrderCancelled, symbol, message).with("account", "paper");
+    notice::send(notice.with("order_id", id));
 }
 
 /// Tell the alert targets that today's loss is at the daily loss limit.
@@ -1939,12 +1957,7 @@ impl PaperBackplane {
                 tx.commit()?;
                 if self.told {
                     let (side, qty, instrument) = order;
-                    let side = side.to_ascii_lowercase();
-                    let symbol = short_name(&instrument);
-                    let message = format!("paper order cancelled: {side} {qty} {symbol}");
-                    let notice = Notice::new(Kind::OrderCancelled, symbol, message);
-                    let notice = notice.with("account", "paper");
-                    notice::send(notice.with("order_id", client_order_id));
+                    announce_cancelled(client_order_id, &side, &qty, &instrument);
                 }
                 Ok(ExecutionEvent::Cancelled {
                     client_order_id: client_order_id.to_string(),
@@ -1955,6 +1968,15 @@ impl PaperBackplane {
                 reason: format!("cannot cancel order in status {other}"),
             }),
             None => Err(EngineError::OrderNotFound(client_order_id.to_string())),
+        }
+    }
+
+    /// Tell the alert targets of an order that a split has ended.
+    pub(crate) fn tell_cancelled(&self, order: &OpenOrder) {
+        if self.told {
+            let (side, qty) = (encode_side(order.side), order.qty.as_decimal().to_string());
+            let instrument = order.instrument.to_string();
+            announce_cancelled(&order.client_order_id, side, &qty, &instrument);
         }
     }
 
@@ -2026,8 +2048,9 @@ impl PaperBackplane {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let loaded = load_ledger_from_conn(&tx, utc_day_index(now_ns), true, now_ns, &[])?;
-        work(&tx, &loaded.ledger)?;
+        let load = || load_ledger_from_conn(&tx, utc_day_index(now_ns), true, now_ns, &[]);
+        work(&tx, &load()?.ledger)?;
+        let loaded = load()?;
         tx.commit()?;
         self.take(loaded);
         Ok(())
