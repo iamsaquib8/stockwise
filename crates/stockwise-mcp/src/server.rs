@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{
     CostModel, DividendSet, FillModel, FillTiming, PaperBackplane, ReplayConfig, StrategyKind,
+    TomlStrategySpec,
     benchmark::{assess, covers_window, is_crypto, market_index, total_return_index},
     cold_symbols, lead_bars, monte_carlo_bootstrap, period_count, resolve_strategy_spec,
     run_replay_after, run_walk_forward, split_warmup,
@@ -42,6 +43,7 @@ use stockwise_types::{
 };
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history;
+use stockwise_venues::references::{Needed, name, no_prices_text};
 use stockwise_venues::{
     KeylessRouter, MarketFeed, OsKeyring, SecretBackend, build_venue_catalog, is_real,
     quote_currency_known, venue_account_key,
@@ -1284,7 +1286,9 @@ fn tool_list_strategies() -> Value {
                 "trailing_stop_pct": "string, sell this many percent below the highest close since entry",
                 "atr_stop_mult": "f64, sell this many ATRs below the highest close since entry",
                 "atr_period": "usize (atr_stop_mult, default 14)",
+                "exit_after_bars": "usize, sell after the shares were held for this many bars (> 0, not for rebalance)",
                 "entry, exit, filter": "lists of conditions such as \"close > sma(200)\" or \"rsi(14) < 30\" (rules)",
+                "of SYMBOL": "in a condition or rank_by, looks at another symbol that is not traded, such as \"close of ^NSEI > sma(200) of ^NSEI\"; its bar counts once it has ended",
                 "every, drift": "when to rebalance: \"month\", \"quarter\" or \"year\", or points off target such as \"5%\"",
                 "weights, hold_if, top, rank_by, min_trade": "rebalance: target weights and which symbols to hold"
             },
@@ -1330,6 +1334,32 @@ async fn backtest_bars(
         bars.drain(..history::without_hole(&bars, from, kind));
     }
     Ok(bars)
+}
+
+/// Give the rules of `spec` the prices of the other `symbols` they look at, for a test over `events`.
+/// Also returns what the user should know about those prices.
+async fn with_references(
+    ctx: &McpContext,
+    vault: &Vault,
+    spec: TomlStrategySpec,
+    symbols: &[InstrumentId],
+    kind: SegmentKind,
+    events: &[MarketEvent],
+    notes: &Notes,
+) -> Result<(TomlStrategySpec, Vec<String>), String> {
+    let (mut all, mut warnings) = (Vec::new(), Vec::new());
+    let Some(needed) = Needed::new(&spec, kind, events).filter(|_| !symbols.is_empty()) else {
+        return Ok((spec, warnings));
+    };
+    let range = (Some(needed.from), Some(needed.end));
+    for id in symbols {
+        let bars = backtest_bars(ctx, vault, id, kind, range, needed.lead_ns, notes)
+            .await
+            .map_err(|e| format!("{}: {e}", no_prices_text(id)))?;
+        warnings.extend(needed.check(id, &bars).map_err(|e| e.to_string())?);
+        all.extend(bars);
+    }
+    Ok((spec.with_references(all), warnings))
 }
 
 /// The symbols to test, and whether they were given as `symbols`.
@@ -1418,6 +1448,15 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
         spec.check_limits(&limits()?)
             .map_err(|e| format!("failed to resolve strategy `{strategy_spec}`: {e}"))?;
     }
+    let looked_at = spec
+        .reference_symbols()
+        .map_err(|e| format!("failed to resolve strategy `{strategy_spec}`: {e}"))?;
+    if let Some(raw) = looked_at.iter().find(|id| id.venue().ends_with("-RAW")) {
+        return Err(format!(
+            "the rules look at {}, which holds prices as traded, without splits; use its usual symbol, such as INFY.NS",
+            name(raw)
+        ));
+    }
     // Earlier bars get the indicators ready, so that the first day asked for can already trade.
     let warmup = spec.warmup_bars();
     let lead_ns = history::warmup_lead_ns(lead_bars(warmup), kind);
@@ -1481,6 +1520,8 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
              before the test, so its signals can start late"
         ));
     }
+    let (spec, about_references) =
+        with_references(ctx, &vault, spec, &looked_at, kind, &events, &notes).await?;
     let cfg = ReplayConfig {
         initial_cash: Money::new(initial_cash, currency),
         cost_model,
@@ -1571,8 +1612,9 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
     let warnings = strategy.warnings();
     drop(strategy);
     let ready = period_count(&earlier);
-    let assessment = assess(&result, &events, &cfg, index, warmup, ready, warnings)
+    let mut assessment = assess(&result, &events, &cfg, index, warmup, ready, warnings)
         .map_err(|e| format!("comparison failed: {e}"))?;
+    assessment.warnings.extend(about_references);
 
     let cpcv_report = cpcv
         .then(|| crate::cpcv::report(strategy_spec, &spec, &earlier, &events, &cfg))

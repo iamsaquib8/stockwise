@@ -34,7 +34,7 @@ Only your computer can open the page, and it can only read. "Why" means which ho
 
 ## Install
 
-Build from source with Rust 1.97 or newer:
+Build from source with Rust 1.89 or newer:
 
 ```bash
 git clone https://github.com/iamsaquib8/stockwise

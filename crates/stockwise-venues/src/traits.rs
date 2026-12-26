@@ -4,6 +4,7 @@ use crate::http::{map_reqwest_error, now_ts_ns, read_checked_body};
 use crate::secrets::SecretError;
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate};
+use rust_decimal::Decimal;
 use std::time::Duration;
 use stockwise_types::{
     Bar, Dividend, ExecutionEvent, InstrumentId, Money, OrderBookL2, OrderIntent, Position, Price,
@@ -211,6 +212,8 @@ pub struct OddBar {
     /// Nobody can have traded at that price, so the bar is not among the others. Otherwise it is, and
     /// its low or high was moved to that price.
     pub left_out: bool,
+    /// Its close as the venue gave it, when known. The next day can repeat it.
+    pub close: Option<Decimal>,
 }
 
 impl OddBar {
@@ -223,6 +226,7 @@ impl OddBar {
             close_ts_ns,
             day: DateTime::from_timestamp_nanos(local).date_naive(),
             left_out,
+            close: None,
         }
     }
 }

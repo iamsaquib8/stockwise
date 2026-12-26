@@ -270,12 +270,10 @@ fn parse_bars_and_odd(
         };
         let range = unit::range_with((open, close), quoted, repeats);
         if range != Some(quoted) {
-            odd.push(OddBar::new(
-                open_ts_ns,
-                close_ts_ns,
-                offset,
-                range.is_none(),
-            ));
+            odd.push(OddBar {
+                close: Some(close),
+                ..OddBar::new(open_ts_ns, close_ts_ns, offset, range.is_none())
+            });
         }
         let Some((low, high)) = range else {
             continue;

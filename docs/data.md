@@ -41,6 +41,7 @@ directory (`~/.local/share` on Linux, `~/Library/Application Support` on macOS).
 
 - `segments/`: binary `.swv` files, each with a CRC32 checksum.
 - `catalog.db`: a SQLite index of those files.
+- `set-aside/`: files that were damaged, or saved in another currency. StockWise does not read them.
 
 ```bash
 stockwise vault pull AAPL --from 2016-01-01
@@ -55,6 +56,24 @@ stockwise vault export AAPL --out aapl.csv
 Without `--from`, a first pull takes 5 years of daily bars or 7 days of minute bars. Yahoo keeps
 about 30 days of minute bars. Prices are split-adjusted. `record` saves every streamed price (10
 seconds by default). `export` writes daily bars.
+
+Yahoo lists some Indian holidays as a day with yesterday's price and no volume. For Indian shares such
+days are left out, also when yesterday itself [was left out](#days-with-impossible-prices).
+
+### Damaged files
+
+`vault verify` finds damaged and deleted files. You do not have to repair them: `pull`, `backtest` and
+`run` download the month again when they need it, and say so. A damaged file is never deleted. It is
+moved to `set-aside/` in the vault folder. Some data has no second copy: Yahoo no longer has old minute
+bars, and nobody has the prices you recorded. You get a warning when bars do not come back.
+
+Without a connection nothing is moved, and a backtest that needs the damaged month stops with an error.
+It is the same when the download is interrupted, and for [official Indian
+prices](#official-indian-prices) when the exchange no longer has the file of one of the days. The next
+command that needs the month tries again.
+
+[Your own prices](#your-own-prices) are never repaired with downloaded ones, because those are not the
+same data. A backtest that needs a damaged month of them stops. Load your file again with `--replace`.
 
 ### The last day before its official close
 
