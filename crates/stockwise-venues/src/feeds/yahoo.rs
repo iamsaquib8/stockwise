@@ -519,6 +519,10 @@ impl YahooFeed {
         }
     }
 
+    pub(super) fn client(&self) -> &Client {
+        &self.client
+    }
+
     /// Configured REST base URL.
     #[must_use]
     pub fn base_url(&self) -> &str {

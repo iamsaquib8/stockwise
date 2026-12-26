@@ -340,3 +340,56 @@ fn only_commands_that_show_prices_can_read_the_last_good_one() {
         assert!(MAY.contains(&name.as_str()), "{name} reads saved prices");
     }
 }
+
+/// A share read from a broker's file is an ordinary holding here.
+#[test]
+fn an_imported_share_shows_its_last_price_as_stale_like_a_typed_one() {
+    let home = Home::new("imported");
+    let typed =
+        "currency = \"INR\"\n[[lots]]\nsymbol = \"INFY.NS\"\nqty = \"100\"\nunit_cost = \"2000\"\n";
+    std::fs::write(home.0.join("stockwise.toml"), typed).unwrap();
+    let file =
+        "Stock Name,ISIN,Quantity,Average buy price\nMADE UP LIMITED,INE000A00005,100,2000\n";
+    std::fs::write(home.0.join("made-up.csv"), file).unwrap();
+    let import = home.run(&[
+        "holdings",
+        "import",
+        "made-up.csv",
+        "--broker",
+        "groww",
+        "--yes",
+        "--match",
+        "INE000A00005=MADEUP.NS",
+    ]);
+    assert!(import.status.success(), "{}", text(&import.stderr));
+    for id in ["AUTO:INFY.NS", "AUTO:MADEUP.NS"] {
+        home.save_price(id, "2100", None, 3);
+    }
+
+    let shown = home.run(&["watch", "--portfolio"]);
+    let shown = text(&shown.stdout);
+    let rows: Vec<&str> = shown
+        .lines()
+        .filter(|l| l.ends_with("INR  (stale, 3h old)"))
+        .collect();
+    assert_eq!(rows.len(), 2, "{shown}");
+
+    let json = home.run(&["watch", "--portfolio", "--json"]);
+    let json: Value = serde_json::from_slice(&json.stdout).unwrap();
+    let mut holdings = json["holdings"].as_array().unwrap().clone();
+    assert_eq!(holdings.len(), 2, "{json}");
+    for held in &mut holdings {
+        assert!(held["age_seconds"].as_i64().unwrap() >= 3 * HOUR);
+        // They may be read, and were made, in different seconds.
+        for key in ["symbol", "age_seconds", "time", "fetched_at"] {
+            held.as_object_mut().unwrap().remove(key);
+        }
+    }
+    assert_eq!(holdings[0], holdings[1]);
+    assert_eq!(holdings[0]["stale"], true);
+
+    let bar = home.run(&["statusbar", "--portfolio", "--json"]);
+    let bar: Value = serde_json::from_slice(&bar.stdout).unwrap();
+    let reason = |i: usize| bar["left_out"][i]["reason"].as_str().unwrap();
+    assert_eq!([reason(0), reason(1)], ["price is stale"; 2], "{bar}");
+}

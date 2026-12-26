@@ -586,7 +586,8 @@ impl DeskState {
     /// Switch between the declared holdings and the paper account.
     fn toggle_account(&mut self) -> Option<DeskCommand> {
         if self.account() == Account::Paper && !self.show_paper {
-            self.status_line = "No [[lots]] declared: there is only the paper account".into();
+            self.status_line =
+                "No holdings typed or imported: there is only the paper account".into();
             return None;
         }
         let selected = self.selected_instrument();

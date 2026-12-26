@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Commands with subcommands of their own.
-const GROUPS: [&str; 3] = ["vault", "order", "venue"];
+const GROUPS: [&str; 4] = ["holdings", "vault", "order", "venue"];
 
 /// Subcommand names listed by `stockwise [command] --help`.
 fn subcommands(command: &[&str]) -> BTreeSet<String> {

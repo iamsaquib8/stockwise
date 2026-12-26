@@ -9,6 +9,7 @@ mod dashboard;
 pub mod error;
 mod exchange_time;
 pub mod history;
+mod holdings;
 mod kite_order;
 mod last_test;
 mod listed;
@@ -259,7 +260,7 @@ pub enum YesNo {
     No,
 }
 
-/// CLI tree (`Tui`, `Watch`, `Dashboard`, `Statusbar`, `Vault`, `Backtest`, `Run`, `Order`, `Venue`, `Mcp`, plus `Connect`).
+/// CLI tree (`Tui`, `Watch`, `Dashboard`, `Statusbar`, `Holdings`, `Vault`, `Backtest`, `Run`, `Order`, `Venue`, `Mcp`, plus `Connect`).
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
     /// Open the live full-screen desk (the default command).
@@ -287,10 +288,10 @@ pub enum Command {
         #[arg(long, value_name = "TARGET", requires = "alerts",
               value_parser = alerts::Target::NAMES, value_delimiter = ',')]
         notify: Vec<String>,
-        /// Show what your `[[lots]]` are worth and what they did today.
+        /// Show what your holdings (typed `[[lots]]` and imported ones) are worth and did today.
         #[arg(long, conflicts_with_all = ["symbols", "stream"])]
         portfolio: bool,
-        /// With `--portfolio`: the paper account instead of your `[[lots]]`.
+        /// With `--portfolio`: the paper account instead of your holdings.
         #[arg(long, requires = "portfolio")]
         paper: bool,
     },
@@ -315,12 +316,19 @@ pub enum Command {
         /// Show percent changes only, never a price or an amount.
         #[arg(long)]
         pct_only: bool,
-        /// Show your `[[lots]]` as one total value and today's change.
+        /// Show your holdings as one total value and today's change.
         #[arg(long)]
         portfolio: bool,
-        /// With `--portfolio`: the paper account instead of your `[[lots]]`.
+        /// With `--portfolio`: the paper account instead of your holdings.
         #[arg(long, requires = "portfolio")]
         paper: bool,
+    },
+    /// Read your real shares from your broker's file. No login, and no orders.
+    #[command(after_help = "Example: stockwise holdings import holdings.xlsx --broker groww")]
+    Holdings {
+        /// Holdings operation.
+        #[command(subcommand)]
+        action: holdings::HoldingsCommand,
     },
     /// Download, save and export price history kept on this computer.
     #[command(after_help = "Example: stockwise vault pull AAPL --from 2024-01-01")]
@@ -799,6 +807,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
         None | Some(Command::Tui { .. }) => {
             let effective_symbols = resolve_symbols(&cfg, cli.watch.as_deref())?;
             if format == OutputFormat::Human {
+                let cfg = holdings::with_imported(&cfg)?;
                 runtime::run_tui(&cfg, cli.config.as_deref(), &effective_symbols).await
             } else {
                 runtime::run_watch(&cfg, &effective_symbols, false, format).await
@@ -810,7 +819,14 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             ..
         }) => {
             reject_watch_list(cli)?;
-            portfolio::run_watch(&cfg, *paper, format).await
+            if *paper {
+                return portfolio::run_watch(&cfg, true, format).await;
+            }
+            portfolio::run_watch(&holdings::with_imported(&cfg)?, false, format).await?;
+            for note in holdings::notes()? {
+                eprintln!("note: {note}");
+            }
+            Ok(())
         }
         Some(Command::Statusbar {
             format: bar,
@@ -819,6 +835,11 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             paper,
         }) => {
             reject_watch_list(cli)?;
+            let cfg = if *paper {
+                cfg
+            } else {
+                holdings::with_imported(&cfg)?
+            };
             statusbar::run_portfolio(&cfg, *paper, *bar, *pct_only, format).await
         }
         Some(Command::Watch {
@@ -858,6 +879,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             let effective_symbols = resolve_symbols(&cfg, cli.watch.as_deref())?;
             statusbar::run_statusbar(&effective_symbols, *bar, *pct_only, format).await
         }
+        Some(Command::Holdings { action }) => holdings::run(action, &cfg, format).await,
         Some(Command::Vault { action }) => runtime::run_vault(action, format).await,
         Some(Command::Backtest {
             strategy,

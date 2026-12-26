@@ -206,6 +206,7 @@ mod tests {
         ("tui", "desk has no machine format: prints one-shot quotes"),
         ("watch", "json, csv"),
         ("statusbar", "json, csv"),
+        ("holdings import", "json, csv"),
         ("vault pull", "json, csv"),
         ("vault record", "json, csv"),
         ("vault import", "json, csv"),
