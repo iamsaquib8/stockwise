@@ -985,7 +985,9 @@ impl Broker for WarmUp {
         let id = event.instrument();
         let mut told = Vec::new();
         if let Some(fills) = self.fills.get_mut(id) {
-            while let Some(fill) = fills.pop_front_if(|f| f.ts_ns <= now_ns) {
+            while fills.front().is_some_and(|f| f.ts_ns <= now_ns)
+                && let Some(fill) = fills.pop_front()
+            {
                 self.ledger
                     .apply_fill(&fill, fill.fee.currency, Decimal::ONE)?;
                 self.exits.remove(id);
