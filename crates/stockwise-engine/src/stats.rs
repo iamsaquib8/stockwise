@@ -7,7 +7,7 @@
 //!   Journal of Portfolio Management 40(5), 2014 (DSR).
 
 /// Euler-Mascheroni constant γ.
-const EULER_GAMMA: f64 = std::f64::consts::EULER_GAMMA;
+const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
 
 /// Standard normal CDF Φ(x): Hart's (1968) rational approximation (~1e-14 accuracy),
 /// as given by G. West, "Better approximations to cumulative normal functions",

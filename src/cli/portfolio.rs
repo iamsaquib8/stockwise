@@ -101,6 +101,8 @@ pub(super) struct Holding {
     pub as_of: Option<i64>,
     /// When the market made the price.
     pub price_ts_ns: Option<i64>,
+    /// Seconds since then.
+    pub age_secs: Option<i64>,
 }
 
 /// What some holdings add up to.
@@ -241,6 +243,7 @@ pub(super) fn report(positions: &[Position], rows: &[Row], base: Currency, now: 
             stale: row.is_some_and(|r| r.stale),
             as_of: row.filter(|r| r.last.is_some()).map(|r| r.fetched_at),
             price_ts_ns: row.filter(|r| r.last.is_some()).and_then(|r| r.ts_ns),
+            age_secs: row.and_then(|r| r.age_secs(now)),
             ..Holding::default()
         };
         let mark = h.last.and_then(|p| Price::try_new(p).ok());
@@ -411,6 +414,15 @@ fn change(day: Option<Decimal>, pct: Option<Decimal>) -> String {
     format!("{}{pct}", signed(day, 2))
 }
 
+/// Marks a price that could not be refreshed, with its age.
+fn stale_text(h: &Holding) -> String {
+    match h.age_secs {
+        Some(age) if h.stale => format!("  (stale, {} old)", fmt_age(age * NS_PER_SEC)),
+        _ if h.stale => "  (stale)".into(),
+        _ => String::new(),
+    }
+}
+
 fn table<Tz: TimeZone>(report: &Report, base: Currency, cash: &[Money], tz: &Tz) -> String
 where
     Tz::Offset: std::fmt::Display,
@@ -431,7 +443,7 @@ where
             signed_or_na(h.day),
             signed_or_na(h.gain),
             h.currency.as_ref().map_or("?", |c| c.code()),
-            if h.stale { "  (stale)" } else { "" },
+            stale_text(h),
         );
     }
     let line = |label: String, s: &Sum| {
@@ -522,6 +534,7 @@ fn report_json(report: &Report, base: Currency, paper: bool, cash: &[Money]) -> 
                 "fetched_at": h.as_of,
                 "source": h.venue,
                 "time": h.price_ts_ns.map(utc_time),
+                "age_seconds": h.age_secs,
             })
         })
         .collect();
