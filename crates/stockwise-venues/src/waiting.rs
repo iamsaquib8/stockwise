@@ -273,8 +273,7 @@ async fn fetch_missed(
             }
         }
         match fetch_dated_quote(feed, id, now_ns).await {
-            // The look for splits was before this session opened, so its prices wait for the next one.
-            Ok((tick, _)) if opened_since(&tick, now_ns) => {}
+            Ok((tick, _)) if opened_since(&tick.instrument, tick.ts_ns, now_ns) => {}
             Ok((tick, date)) => {
                 quotes.insert(&tick, date);
                 ticks.push(tick);
@@ -289,6 +288,13 @@ async fn fetch_missed(
             notes.push(format!("{e:#}"));
         }
     }
+    // The look for splits was before this session opened. Until the next one its prices value nothing.
+    let dates = &mut quotes.dates;
+    quotes.prices.retain(|id, _| {
+        let made_ns = dates.get(id).and_then(|date| date.ts_ns);
+        !made_ns.is_some_and(|ts_ns| opened_since(id, ts_ns, now_ns))
+    });
+    dates.retain(|id, _| quotes.prices.contains_key(id));
     events.sort_by_key(|e| (e.ts_ns(), e.instrument().canonical()));
     ticks.sort_by_key(|t| t.ts_ns);
     events.extend(ticks.into_iter().map(MarketEvent::Tick));
@@ -299,10 +305,11 @@ async fn fetch_missed(
     }
 }
 
-/// Whether `tick` can be of a session that opened after `looked_ns`. Sessions open on a quarter of an hour.
-fn opened_since(tick: &Tick, looked_ns: i64) -> bool {
+/// Whether a price made at `ts_ns` can be of a session that opened after `looked_ns`, and so of a new share
+/// after a split nobody has looked for. Sessions open on a quarter of an hour.
+fn opened_since(id: &InstrumentId, ts_ns: i64, looked_ns: i64) -> bool {
     let quarter = |ns: i64| ns.div_euclid(15 * MINUTE_NS);
-    !tick.instrument.is_crypto_pair() && quarter(tick.ts_ns) > quarter(looked_ns)
+    !id.is_crypto_pair() && quarter(ts_ns) > quarter(looked_ns)
 }
 
 /// Show `missed` to the waiting orders: fill those that a price has reached, and end those whose
@@ -719,6 +726,69 @@ mod tests {
             assert!(why.contains("AAPL"), "{why}");
             let command = "`stockwise order sell AAPL 10 --limit PRICE`";
             assert_eq!(why.contains(command), clears, "{why}");
+        }
+    }
+
+    /// Quotes every share at 100, made at the given time, and has no bars.
+    struct QuotedAt(i64);
+
+    #[async_trait::async_trait]
+    impl MarketFeed for QuotedAt {
+        fn id(&self) -> &str {
+            "quoted"
+        }
+        async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
+            Ok(tick(id.symbol(), 100, self.0))
+        }
+        async fn fetch_bars(
+            &self,
+            _: &InstrumentId,
+            _: &str,
+            _: usize,
+        ) -> Result<Vec<Bar>, VenueError> {
+            Ok(Vec::new())
+        }
+        async fn fetch_bars_between(
+            &self,
+            _: &InstrumentId,
+            _: &str,
+            _: i64,
+            _: i64,
+        ) -> Result<Vec<Bar>, VenueError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// The price can be of a new share, and the holding is still of old ones.
+    #[tokio::test]
+    async fn a_price_from_a_session_that_opened_during_the_look_values_nothing() {
+        let quarter = 15 * MINUTE_NS;
+        let looked_ns = now() / quarter * quarter - 1;
+        // AAPL is held, and ordered or not. MSFT is only ordered.
+        for ordered in [&["AAPL", "MSFT"][..], &["MSFT"]] {
+            let mut paper = old_holding(looked_ns);
+            let (free, usd) = (CostModel::none(), Currency::USD);
+            let marks = BTreeMap::from([("AAPL".parse().unwrap(), px(100))]);
+            for symbol in ordered {
+                let mut order = buy(symbol, 1);
+                if let OrderIntent::Submit {
+                    client_order_id, ..
+                } = &mut order
+                {
+                    client_order_id.push_str("-waits");
+                }
+                let then = looked_ns - MINUTE_NS;
+                paper
+                    .submit_for_next_price(&order, px(100), usd, &free, &LIMITS, &marks, then)
+                    .unwrap();
+            }
+            let (orders, held) = (paper.open_orders().unwrap(), paper.positions().unwrap());
+            for (made_ns, prices) in [(looked_ns - 1, 2), (looked_ns + 1, 0)] {
+                let feed = QuotedAt(made_ns);
+                let missed = fetch_missed(&feed, &orders, &held, looked_ns, &mut Vec::new()).await;
+                assert_eq!(missed.quotes.prices.len(), prices, "{ordered:?}");
+                assert_eq!(missed.quotes.dates.len(), prices, "{ordered:?}");
+            }
         }
     }
 
