@@ -544,7 +544,11 @@ fn handle_submit_order(
     };
 
     paper.set_not_current(state.stale_marks());
-    paper.set_quote_dates(&state.quote_dates());
+    let dates = state.quote_dates();
+    let trades = dates
+        .get(&inst)
+        .is_none_or(|date| date.is_tradable(&inst, ts_ns));
+    paper.set_quote_dates(&dates);
     match paper.execute_order_with_marks(
         &intent,
         reference_price,
@@ -562,9 +566,13 @@ fn handle_submit_order(
             let _ = sync_paper_state(state, paper);
         }
         Ok(ExecutionEvent::Accepted { venue_order_id, .. }) => {
-            state.status_line = format!(
-                "WAITING: {venue_order_id} is off the price of {reference_price}; it fills once the price reaches it"
-            );
+            state.status_line = if trades {
+                format!(
+                    "WAITING: {venue_order_id} is off the price of {reference_price}; it fills once the price reaches it"
+                )
+            } else {
+                format!("WAITING: the market is closed; {venue_order_id} fills in the next session")
+            };
             state.order_ticket = None;
             let _ = sync_paper_state(state, paper);
         }
@@ -687,7 +695,7 @@ mod tests {
 
         state.apply_quote(&stockwise_types::Tick {
             instrument: id,
-            ts_ns: 1,
+            ts_ns: now_ns(),
             last: Price::try_new(dec!(141)).unwrap(),
             size: Qty::ZERO,
             bid: None,
@@ -709,6 +717,7 @@ mod tests {
         let group = crate::WatchGroupState::new("one", vec![symbol.parse().unwrap()]);
         let mut state = DeskState::new(vec![group], usd, 1_000);
         state.groups[0].rows[0].last = Some(Price::try_new(dec!(100)).unwrap());
+        state.groups[0].rows[0].price_ts_ns = now_ns();
         state.groups[0].rows[0].status = stockwise_venues::SymbolStatus::Polling;
         let mut paper = PaperBackplane::open_in_memory().unwrap();
         for code in cash {
@@ -728,6 +737,20 @@ mod tests {
     fn market(state: &mut DeskState, paper: &mut PaperBackplane, symbol: &str, side: Side) {
         let symbol = symbol.to_string();
         handle_submit_order(state, paper, &LIMITS, symbol, side, dec!(10), None, 1);
+    }
+
+    #[test]
+    fn an_order_for_a_closed_market_says_that_it_waits_for_it_to_open() {
+        let (mut state, mut paper) = quoted("SAP.DE", &["EUR"]);
+        state.groups[0].rows[0].price_ts_ns -= 10 * 3_600_000_000_000;
+        market(&mut state, &mut paper, "SAP.DE", Side::Buy);
+        assert!(paper.recent_fills(1).unwrap().is_empty());
+        assert_eq!(paper.open_orders().unwrap().len(), 1);
+        assert!(
+            state.status_line.contains("closed") && state.status_line.contains("next session"),
+            "{}",
+            state.status_line
+        );
     }
 
     #[test]
