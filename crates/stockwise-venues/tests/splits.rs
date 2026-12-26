@@ -292,8 +292,8 @@ async fn without_a_ratio_the_user_is_told_and_nothing_changes() {
 }
 
 /// Takes a second to answer about each share, all of which were split 2 for 1 on Monday. It never answers
-/// about the named one.
-struct Slow(Option<&'static str>);
+/// about those named.
+struct Slow(&'static [&'static str]);
 
 #[async_trait]
 impl MarketFeed for Slow {
@@ -331,7 +331,7 @@ impl MarketFeed for Slow {
         _: i64,
         _: i64,
     ) -> Result<History, VenueError> {
-        if self.0 == Some(id.symbol()) {
+        if self.0.contains(&id.symbol()) {
             std::future::pending::<()>().await;
         }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -389,7 +389,7 @@ async fn many_holdings_hold_up_neither_the_orders_nor_the_splits() {
         let mut notes = Vec::new();
         let limits = |_: &mut Vec<String>| (&LIMITS).into();
         let now_ns = MONDAY + HOUR_NS * (look_no + 1);
-        let events = catch_up(&Slow(None), &mut paper, limits, now_ns, &mut notes)
+        let events = catch_up(&Slow(&[]), &mut paper, limits, now_ns, &mut notes)
             .await
             .unwrap();
         assert!(began.elapsed().as_secs() <= 15, "{:?}", began.elapsed());
@@ -440,15 +440,9 @@ async fn a_share_without_an_answer_does_not_take_the_time_of_the_others() {
     }
     let mut notes = Vec::new();
     let limits = |_: &mut Vec<String>| (&LIMITS).into();
-    catch_up(
-        &Slow(Some("SA")),
-        &mut paper,
-        limits,
-        MONDAY + 2,
-        &mut notes,
-    )
-    .await
-    .unwrap();
+    catch_up(&Slow(&["SA"]), &mut paper, limits, MONDAY + 2, &mut notes)
+        .await
+        .unwrap();
     let held: Vec<_> = paper
         .positions()
         .unwrap()
@@ -468,4 +462,51 @@ async fn a_share_without_an_answer_does_not_take_the_time_of_the_others() {
             .collect::<Vec<_>>(),
         ["SA"]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn shares_with_orders_that_never_answer_leave_time_for_a_holding() {
+    let mut paper = PaperBackplane::open_in_memory().unwrap();
+    let usd = Currency::USD;
+    paper.deposit(Money::new(dec!(100000), usd)).unwrap();
+    let price = Price::try_new(dec!(1000)).unwrap();
+    let held: InstrumentId = "ZZ".parse().unwrap();
+    let marks = BTreeMap::from([(held.clone(), price)]);
+    let limit = OrderType::Limit {
+        price: Price::try_new(dec!(900)).unwrap(),
+    };
+    for (symbol, order_type) in [
+        ("ZZ", OrderType::Market),
+        ("SA", limit),
+        ("SB", limit),
+        ("SC", limit),
+    ] {
+        let id: InstrumentId = symbol.parse().unwrap();
+        let order = OrderIntent::Submit {
+            client_order_id: symbol.into(),
+            instrument: id.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(2)),
+            order_type,
+            tif: TimeInForce::Gtc,
+        };
+        let free = CostModel::none();
+        paper
+            .submit_for_next_price(&order, price, usd, &free, &LIMITS, &marks, FRIDAY + 1)
+            .unwrap();
+        let event = MarketEvent::Tick(tick(&id, dec!(1000), FRIDAY + 1));
+        paper
+            .on_market(&event, &LIMITS, &marks, FRIDAY + 1)
+            .unwrap();
+    }
+    let limits = |_: &mut Vec<String>| (&LIMITS).into();
+    let venue = Slow(&["SA", "SB", "SC"]);
+    catch_up(&venue, &mut paper, limits, MONDAY + 2, &mut Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(held_of(&paper, &held), dec!(4));
+}
+
+fn held_of(paper: &PaperBackplane, id: &InstrumentId) -> Decimal {
+    paper.ledger().position(id).unwrap().net_qty()
 }

@@ -259,8 +259,9 @@ fn held(position: Option<&Position>) -> Option<(Decimal, Decimal)> {
 
 impl PaperBackplane {
     /// The shares to look for splits of: held or ordered, and not looked up since the last quarter of
-    /// an hour. Those with a waiting order come first, then those looked up longest ago, so that a look
-    /// that runs out of time goes on with the others next time.
+    /// an hour. Those with a waiting order take turns with the others, and of both those looked up longest
+    /// ago come first. So a look that runs out of time goes on elsewhere next time, and neither kind can
+    /// take all of it.
     pub fn split_checks(&self, now_ns: i64) -> Result<Vec<SplitCheck>, EngineError> {
         let orders = self.open_orders()?;
         let mut checks = Vec::new();
@@ -281,7 +282,15 @@ impl PaperBackplane {
             }
         }
         checks.sort_by_key(|(no_order, checked, _)| (*no_order, *checked));
-        Ok(checks.into_iter().map(|(.., check)| check).collect())
+        let mut turn = [0, 0];
+        let mut turns = Vec::with_capacity(checks.len());
+        for (no_order, _, check) in checks {
+            let kind = usize::from(no_order);
+            turns.push((turn[kind], no_order, check));
+            turn[kind] += 1;
+        }
+        turns.sort_by_key(|(turn, no_order, _)| (*turn, *no_order));
+        Ok(turns.into_iter().map(|(.., check)| check).collect())
     }
 
     /// The check of one share, whenever it was looked up last. `None` when it is not held or ordered.

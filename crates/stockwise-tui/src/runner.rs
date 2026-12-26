@@ -152,6 +152,8 @@ struct WaitingOrders {
     /// Those prices, oldest first.
     kept: Vec<Tick>,
     asked_at: Option<Instant>,
+    /// Those that the look now under way can answer for: their price came before it began.
+    asked: BTreeSet<InstrumentId>,
     /// The last note in the status line.
     told: Option<String>,
 }
@@ -166,6 +168,7 @@ impl WaitingOrders {
             unchecked: BTreeSet::new(),
             kept: Vec::new(),
             asked_at: None,
+            asked: BTreeSet::new(),
             told: None,
         }
     }
@@ -189,6 +192,7 @@ impl WaitingOrders {
                 .extend(checks.iter().map(|check| check.instrument.clone()));
             self.asked_at = Some(Instant::now());
         }
+        self.asked = checks.iter().map(|c| c.instrument.clone()).collect();
         if !orders.is_empty() || !checks.is_empty() {
             let market = Arc::clone(&self.market);
             self.task.spawn(async move {
@@ -204,13 +208,9 @@ impl WaitingOrders {
         Ok(())
     }
 
-    /// Look for splits of the held and ordered shares whose first price of a session has come, before the
-    /// orders see it. Returns whether a look has just begun, which all prices wait for.
-    fn check_new_sessions(
-        &mut self,
-        state: &DeskState,
-        paper: &PaperBackplane,
-    ) -> Result<bool, EngineError> {
+    /// Note the held and ordered shares whose first price of a session has come. No order uses such a price
+    /// before it is known whether they were split.
+    fn note_new_sessions(&mut self, state: &DeskState) {
         let held = state.paper_positions.iter().map(|p| &p.instrument);
         let ordered = state.waiting_orders.iter().map(|o| &o.instrument);
         let own: BTreeSet<_> = held.chain(ordered).collect();
@@ -223,21 +223,29 @@ impl WaitingOrders {
             };
             let before = self.priced_ns.insert(id.clone(), ts_ns);
             if before.is_some_and(|before| ts_ns - before > NEW_SESSION_NS) {
+                self.asked.remove(&id);
                 self.unchecked.insert(id);
             }
         }
-        // Sold or cancelled meanwhile.
-        self.unchecked.retain(|id| own.contains(id));
-        let due = !self.unchecked.is_empty();
-        if due && self.asked_at.is_none_or(|at| at.elapsed() >= SPLIT_RETRY) {
-            let mut checks = Vec::new();
-            for id in &self.unchecked {
-                checks.extend(paper.split_check_of(id)?);
-            }
-            self.catch_up_with(paper, checks)?;
-            return Ok(true);
+    }
+
+    /// Ask for splits of the shares of which it is not known. Returns whether a look has just begun, which
+    /// all prices wait for.
+    fn look_for_splits(&mut self, paper: &PaperBackplane) -> Result<bool, EngineError> {
+        if self.unchecked.is_empty() || self.asked_at.is_some_and(|at| at.elapsed() < SPLIT_RETRY) {
+            return Ok(false);
         }
-        Ok(false)
+        let mut checks = Vec::new();
+        for id in &self.unchecked {
+            checks.extend(paper.split_check_of(id)?);
+        }
+        // Others were sold or cancelled meanwhile.
+        self.unchecked = checks.iter().map(|c| c.instrument.clone()).collect();
+        if checks.is_empty() {
+            return Ok(false);
+        }
+        self.catch_up_with(paper, checks)?;
+        Ok(true)
     }
 
     /// Why an order for `symbol` cannot be sent now.
@@ -260,6 +268,7 @@ impl WaitingOrders {
         feeds: &mut DeskFeeds,
     ) -> bool {
         let mut changed = false;
+        self.note_new_sessions(state);
         if self.held {
             changed |= read_limits(state, risk);
             if risk.unknown().is_none() {
@@ -270,7 +279,8 @@ impl WaitingOrders {
             }
         }
         if let Some(Ok((mut missed, mut notes))) = self.task.try_join_next() {
-            let looked_up = missed.looked_up().to_vec();
+            let mut looked_up = missed.looked_up().to_vec();
+            looked_up.retain(|id| self.asked.contains(id));
             match missed.book_splits(paper, state.now_ns) {
                 Ok(found) if found.is_empty() => {}
                 Ok(found) => {
@@ -281,6 +291,8 @@ impl WaitingOrders {
                 Err(e) => {
                     // Asked again, before any price of theirs is used.
                     self.unchecked.extend(looked_up);
+                    // Some of it can be saved.
+                    let _ = sync_paper_state(state, paper);
                     return report_waiting(state, paper, Err(e));
                 }
             }
@@ -302,7 +314,7 @@ impl WaitingOrders {
             changed |= report_waiting(state, paper, shown);
         }
         if self.task.is_empty() {
-            match self.check_new_sessions(state, paper) {
+            match self.look_for_splits(paper) {
                 Ok(true) => return changed,
                 Ok(false) => {}
                 Err(e) => return report_waiting(state, paper, Err(e)),
@@ -1188,6 +1200,32 @@ mod tests {
             paper.recent_fills(1).unwrap()[0].fill_qty,
             Qty::new(dec!(100))
         );
+    }
+
+    #[tokio::test]
+    async fn a_session_that_opens_during_a_look_needs_another_one() {
+        let (mut state, mut paper) = old_holding();
+        sync_paper_state(&mut state, &paper).unwrap();
+        let open_ns = state.now_ns - 60_000_000_000;
+        // Asked before the open, the venue names no split.
+        let market: Arc<dyn MarketFeed> = Arc::new(AfterSplit(i64::MAX - 1, false.into()));
+        let mut feeds = DeskFeeds::new(Arc::clone(&market), LiveConfig::default());
+        let mut orders = WaitingOrders::new(market);
+        let mut risk = LiveRisk::new(LIMITS, Arc::new(|| Ok(LIMITS)));
+        state.groups[0].rows[0].price_ts_ns = open_ns - 17 * 3_600_000_000_000;
+        orders.note_new_sessions(&state);
+        orders.catch_up(&paper).unwrap();
+        state.groups[0].rows[0].price_ts_ns = open_ns + 1;
+        for _ in 0..20 {
+            orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
+            assert!(orders.refuses("AAPL").is_some());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Sold elsewhere, it is no longer waited for.
+        paper = PaperBackplane::open_in_memory().unwrap();
+        orders.asked_at = None;
+        orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
+        assert_eq!(orders.refuses("AAPL"), None);
     }
 
     #[tokio::test]

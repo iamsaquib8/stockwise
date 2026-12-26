@@ -153,8 +153,8 @@ pub(super) async fn paper(
         bail_invalid!("all symbols of a basket must trade in the same currency");
     }
     let clock = WallClock::new();
-    let mut started_ns = clock.now_ns();
-    let mut loaded_ns = started_ns;
+    let started_ns = clock.now_ns();
+    let (mut loaded_ns, mut decided) = (started_ns, BTreeMap::new());
     let (mut history, mut references) = load_bars(&*feed, &ids, &looked_at, kind, &clock).await?;
     let mut account = paper::open_account(cfg.currency)?;
     for id in &ids {
@@ -208,6 +208,7 @@ pub(super) async fn paper(
             },
             started_ns,
             loaded_ns,
+            decided,
             basket,
             references,
         };
@@ -223,11 +224,11 @@ pub(super) async fn paper(
             &mut report,
         )
         .await?;
-        let Ended::Split { undecided_ns } = ended else {
+        let Ended::Split { decided: newest } = ended else {
             return Ok(());
         };
         // After a split every earlier price is another one, and so are the strategy's averages.
-        (started_ns, loaded_ns) = (undecided_ns, clock.now_ns());
+        (loaded_ns, decided) = (clock.now_ns(), newest);
         own.borrow_mut().push(order_prefix(loaded_ns));
         let mut told = false;
         (history, references) = loop {
@@ -325,12 +326,15 @@ async fn ensure_current_prices(
     Ok(())
 }
 
-/// Whether `bars` have the bar of the same time at about the same price.
+/// The smallest split moves a price by 1%, and prices from the same venue differ by rounding at most.
+const SAME_PRICE: Decimal = Decimal::ONE_THOUSAND;
+
+/// Whether `bars` have the bar of the same time at the same price.
 fn same_price(bar: &Bar, bars: &[Bar]) -> bool {
     let now = bars.iter().find(|b| b.open_ts_ns == bar.open_ts_ns);
     now.is_some_and(|now| {
         let (was, is) = (bar.close.as_decimal(), now.close.as_decimal());
-        (was - is).abs() * Decimal::ONE_HUNDRED < is
+        (was - is).abs() * SAME_PRICE < is
     })
 }
 
@@ -351,13 +355,13 @@ fn ensure_same_currency(id: &InstrumentId, bars: &[Bar]) -> Result<()> {
 }
 
 /// Why the loop ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Ended {
     Stopped,
     /// A share the strategy trades or looks at was split, so it has to start again on the new prices.
     Split {
-        /// Bars that ended after this were not decided on yet.
-        undecided_ns: i64,
+        /// Open of the newest bar of each traded symbol that was decided on. Later ones still are to be.
+        decided: BTreeMap<InstrumentId, i64>,
     },
 }
 
@@ -412,6 +416,8 @@ struct Settings {
     started_ns: i64,
     /// When the bars were loaded: earlier splits are in their prices.
     loaded_ns: i64,
+    /// After a split, from [`Ended::Split`]: these bars warm the strategy up, and later ones do not.
+    decided: BTreeMap<InstrumentId, i64>,
     /// The strategy holds a basket at target weights.
     basket: bool,
     /// Symbols that the rules look at, with their bars so far. They are not traded.
@@ -1095,7 +1101,8 @@ async fn run(
     };
     let day_before = settings.started_ns - DAY_NS;
     let traded = settings.symbols.iter();
-    let mut tracks: Vec<_> = traded.map(|id| track(id, day_before, false)).collect();
+    let decided = |id| *settings.decided.get(id).unwrap_or(&day_before);
+    let mut tracks: Vec<_> = traded.map(|id| track(id, decided(id), false)).collect();
     for (id, bars) in &settings.references {
         bars.iter().for_each(|bar| strategy.on_reference(bar));
         let last_open_ns = bars.last().map_or(day_before, |bar| bar.open_ts_ns);
@@ -1139,8 +1146,9 @@ async fn run(
         runner.after_sleep().await?;
         runner.look_for_splits(&mut fetched).await?;
         if runner.split {
-            let undecided_ns = runner.undecided_ns();
-            return Ok(Ended::Split { undecided_ns });
+            let traded = runner.tracks.into_iter().filter(|t| !t.reference);
+            let decided = traded.map(|t| (t.id, t.last_open_ns)).collect();
+            return Ok(Ended::Split { decided });
         }
         runner.drain_quotes();
         runner.on_bars(fetched);
@@ -1354,7 +1362,10 @@ impl Runner<'_> {
     /// Show the strategy every bar up to now without placing an order.
     fn warm_up(&mut self, mut history: Vec<Bar>, now_ns: i64) -> Result<()> {
         // A bar that ended while the history was loading is still to be decided on.
-        history.retain(|b| b.close_ts_ns <= self.settings.started_ns);
+        history.retain(|b| match self.settings.decided.get(&b.instrument) {
+            Some(open_ns) => b.open_ts_ns <= *open_ns,
+            None => b.close_ts_ns <= self.settings.started_ns,
+        });
         history.sort_by_key(|b| (b.close_ts_ns, b.instrument.canonical()));
         let mut broker = WarmUp::default();
         // A basket only fills its indicators here. Without money its first rebalance stays due.
@@ -1938,35 +1949,6 @@ impl Runner<'_> {
             }
             !held
         });
-    }
-
-    /// From when on bars are still to be decided on. Now, unless the newest bar has ended and no symbol
-    /// has decided on it yet: then none does so twice.
-    fn undecided_ns(&self) -> i64 {
-        let now_ns = self.clock.now_ns();
-        let kind = self.settings.kind;
-        let slack = if kind == SegmentKind::Bars1m {
-            0
-        } else {
-            2 * HOUR_NS
-        };
-        let traded = self.tracks.iter().filter(|track| !track.reference);
-        let newest = traded.filter_map(|track| {
-            let (open_ns, end_ns) = self.session(&track.id).newest_bar(kind, now_ns)?;
-            Some((open_ns <= track.last_open_ns + slack, end_ns))
-        });
-        let newest: Vec<_> = newest.collect();
-        let undecided = newest.iter().filter(|(decided, _)| !decided);
-        let Some(first_ns) = undecided.map(|(_, end_ns)| end_ns - SECOND_NS).min() else {
-            return now_ns;
-        };
-        let twice = newest
-            .iter()
-            .any(|(decided, end_ns)| *decided && *end_ns > first_ns);
-        if twice || first_ns <= self.settings.started_ns {
-            return now_ns;
-        }
-        first_ns
     }
 
     /// Follow every instrument that is held, ordered or traded while its market is open.
