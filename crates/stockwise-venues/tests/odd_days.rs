@@ -421,6 +421,7 @@ async fn an_odd_day_is_no_split_and_no_restatement() {
         instrument: id("VOD.L"),
         since_ns: odd_ns - 86_400 * 1_000_000_000,
         seen: Some((seen, seen_ns)),
+        looked: None,
     };
     let mut notes = Vec::new();
     let found = find(&feed, &[check(odd_ns)], |_| None, ALL.1, &mut notes).await;

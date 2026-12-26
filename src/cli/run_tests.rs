@@ -65,6 +65,8 @@ struct Venue {
     slow: Option<(InstrumentId, i64)>,
     split: Option<Split>,
     refuses: Option<Refusal>,
+    /// Whether a quote comes with the close of the day before.
+    closes: bool,
     /// In the last minute before the session that opens then the quote is one of that minute.
     early: Option<i64>,
     no_quotes: bool,
@@ -72,12 +74,13 @@ struct Venue {
     quotes_take: Option<Duration>,
 }
 
-/// Asked for the history of a share after a point in time, the venue does not answer the second and the
-/// fourth time: it gives the bar, and says nothing about splits.
+/// Asked for the history of a share after a point in time, the venue does not answer the `times` given,
+/// counted from 0: it gives the bar, and says nothing about splits.
 #[derive(Clone)]
 struct Refusal {
     id: InstrumentId,
     after_ns: i64,
+    times: Vec<usize>,
     asked: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -152,6 +155,18 @@ impl MarketFeed for Venue {
         })
     }
 
+    async fn fetch_quote_with_prev_close(
+        &self,
+        id: &InstrumentId,
+    ) -> Result<(Tick, Option<Price>), VenueError> {
+        let tick = self.fetch_quote(id).await?;
+        let day = |ts_ns: i64| ts_ns.div_euclid(DAY_NS);
+        let earlier = |b: &&Bar| b.instrument == *id && day(b.open_ts_ns) < day(tick.ts_ns);
+        let before = self.daily.iter().rfind(earlier).filter(|_| self.closes);
+        let close = before.map(|b| as_of(b, self.split.as_ref(), self.clock.now_ns()).close);
+        Ok((tick, close))
+    }
+
     async fn fetch_bars(
         &self,
         _: &InstrumentId,
@@ -196,7 +211,7 @@ impl MarketFeed for Venue {
         if let Some(refusal) = &self.refuses
             && refusal.id == *id
             && refusal.after_ns <= self.clock.now_ns()
-            && [1, 3].contains(
+            && refusal.times.contains(
                 &refusal
                     .asked
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -417,6 +432,12 @@ struct Session1 {
     basket: bool,
     /// Bars of symbols that the rules only look at.
     references: Vec<Bar>,
+    /// Bars of a share that is only held.
+    only_held: Vec<Bar>,
+    /// Whether a quote comes with the close of the day before.
+    closes: bool,
+    /// Until then there is no quote of a share that is only held.
+    held_quoted_ns: i64,
     /// How long the history took to load.
     loading_ns: i64,
     /// Reads the settings file; without it the limits never change.
@@ -458,6 +479,9 @@ impl Session1 {
             sleep: None,
             basket: false,
             references: Vec::new(),
+            only_held: Vec::new(),
+            closes: false,
+            held_quoted_ns: 0,
             loading_ns: 0,
             risk: None,
             once: false,
@@ -492,8 +516,16 @@ impl Session1 {
         let clock = Arc::new(TestClock::at(from_ns, self.sleep));
         let venue = Venue {
             clock: Arc::clone(&clock),
-            bars: [&self.bars[..], &self.references].concat(),
-            daily: [&self.daily[..], &self.references].concat(),
+            bars: {
+                let quoted = |b: &&Bar| b.open_ts_ns >= self.held_quoted_ns;
+                let held = self.only_held.iter().filter(quoted).cloned();
+                [&self.bars[..], &self.references]
+                    .concat()
+                    .into_iter()
+                    .chain(held)
+                    .collect()
+            },
+            daily: [&self.daily[..], &self.references, &self.only_held].concat(),
             late: self.late,
             unofficial: self.unofficial.clone(),
             odd: self.odd.clone(),
@@ -502,6 +534,7 @@ impl Session1 {
             slow: self.slow.clone(),
             split: self.split.clone(),
             refuses: self.refuses.clone(),
+            closes: self.closes,
             early: self.early,
             no_quotes: self.no_quotes,
             quotes_take: self.quotes_take,
@@ -2269,6 +2302,7 @@ async fn a_bar_held_back_for_a_split_is_decided_after_the_restart() {
     session.refuses = Some(Refusal {
         id: inst("MSFT"),
         after_ns: days[day].close_ts_ns,
+        times: vec![1, 3],
         asked: Arc::default(),
     });
     let db = Db::new("staggered");
@@ -2308,6 +2342,7 @@ async fn trades_through_a_split_of_a_share_looked_at(tag: &str, refused: bool) {
     session.refuses = refused.then(|| Refusal {
         id: inst("NVDA"),
         after_ns: days[day].close_ts_ns,
+        times: vec![1, 3],
         asked: Arc::default(),
     });
     let db = Db::new(tag);
@@ -2419,6 +2454,7 @@ async fn a_strategy_starts_again_on_the_prices_the_venue_gives_now() {
         slow: None,
         split: None,
         refuses: None,
+        closes: false,
         early: None,
         no_quotes: false,
         quotes_take: None,
@@ -2617,6 +2653,98 @@ async fn only_the_first_load_looks_for_other_names() {
             assert_eq!(text.contains("did you mean"), first, "{text}");
             assert!(text.contains("404"), "{text}");
         }
+    }
+}
+
+/// `run` trades AAPL and is started on the day on which NVDA is split, which the account only holds. That is
+/// no loss of nine tenths, which would refuse every buy of the day and end the one of MSFT that waits.
+#[tokio::test(start_paused = true)]
+async fn a_split_of_a_share_that_is_only_held_is_no_loss() {
+    let days = us_days(25);
+    let walk_of = |symbol, seed| {
+        let opens = days.iter().map(|b| b.open_ts_ns);
+        walk(symbol, seed, opens, 13 * HOUR_NS / 2)
+    };
+    let (other, third) = (walk_of("NVDA", 6), walk_of("MSFT", 7));
+    let day = 12;
+    let open_ns = days[day].open_ts_ns;
+    for (tag, from, silent, closes) in [
+        ("before-open", open_ns - HOUR_NS, false, true),
+        // What the day began with comes only with the first quote after the open.
+        ("no-quote-before", open_ns - HOUR_NS, false, true),
+        ("after-open", open_ns + HOUR_NS, false, true),
+        // The looks get no answer for two and a half hours, in which MSFT has a new price. Between the first two
+        // comes the question about the trading hours.
+        ("silent", open_ns + HOUR_NS, true, true),
+        ("silent-no-closes", open_ns + HOUR_NS, true, false),
+    ] {
+        let db = Db::new(&format!("only-held-{tag}"));
+        let split = Split {
+            instrument: inst("NVDA"),
+            ex_ns: open_ns,
+            ratio: SplitRatio::try_new(dec!(10), dec!(1)),
+        };
+        // 2 bought the day before, at twice the price when the close of that day is given. Then only today's part
+        // of the loss counts today.
+        let old = as_of(&other[day - 1], Some(&split), 0);
+        let paid = px(old.open.as_decimal() * Decimal::from(1 + u8::from(closes)));
+        let (mut paper, usd, at_ns) = (db.open(), Currency::USD, old.open_ts_ns);
+        let cash = Money::new(dec!(100000), usd);
+        paper.ensure_currency_cash(cash).unwrap();
+        let wide = RiskLimits {
+            max_order_notional: dec!(50000),
+            ..limits()
+        };
+        let (free, marks) = (CostModel::none(), BTreeMap::from([(inst("NVDA"), paid)]));
+        // The buy of MSFT is sent just before `run` starts.
+        for (symbol, qty, price, at_ns) in [
+            ("NVDA", dec!(2), paid, at_ns),
+            ("MSFT", dec!(1), px(dec!(3000)), from - 1),
+        ] {
+            let order = OrderIntent::Submit {
+                client_order_id: symbol.into(),
+                instrument: inst(symbol),
+                side: Side::Buy,
+                qty: Qty::new(qty),
+                order_type: OrderType::Limit { price },
+                tif: TimeInForce::Gtc,
+            };
+            paper
+                .submit_for_next_price(&order, price, usd, &free, &wide, &marks, at_ns)
+                .unwrap();
+            if symbol == "NVDA" {
+                let price = stockwise_engine::fill::price_quote(inst(symbol), paid, at_ns);
+                paper.on_market(&price, &wide, &marks, at_ns).unwrap();
+            }
+        }
+        drop(paper);
+
+        let mut session = Session1::daily(&days);
+        session.only_held = [&other[..], &third].concat();
+        session.closes = closes;
+        if tag == "no-quote-before" {
+            session.held_quoted_ns = open_ns;
+        }
+        session.split = Some(split);
+        session.refuses = silent.then(|| Refusal {
+            id: inst("NVDA"),
+            after_ns: 0,
+            times: (0..300).filter(|n| *n != 1).collect(),
+            asked: Arc::default(),
+        });
+        let said = session
+            .run(&db, three_bars(), from, after(&days, day))
+            .await;
+        let held = db.open().positions().unwrap();
+        let held = held.iter().map(|p| (p.instrument.symbol(), p.net_qty()));
+        let want = [("MSFT", dec!(1)), ("NVDA", dec!(20))];
+        assert_eq!(held.collect::<Vec<_>>(), want, "{tag}: {said:#?}");
+        let decided: Vec<_> = said.iter().filter(|s| s.contains(" close ")).collect();
+        let waits = |s: &&String| s.ends_with("BUY 3 at market, waits for the next price");
+        assert!(
+            !decided.is_empty() && decided.iter().all(waits),
+            "{tag}: {said:#?}"
+        );
     }
 }
 

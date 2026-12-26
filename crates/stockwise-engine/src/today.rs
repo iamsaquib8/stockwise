@@ -149,6 +149,8 @@ pub struct StartPrice {
     pub price: Price,
     /// Days since 1970, UTC.
     pub day: i64,
+    /// When the quote was made that told it. After a split since then it is the price of an old share.
+    pub made_ns: i64,
 }
 
 impl StartPrice {
@@ -176,7 +178,11 @@ impl StartPrice {
         } else {
             return None;
         };
-        Some(Self { price, day })
+        Some(Self {
+            price,
+            day,
+            made_ns: tick.ts_ns,
+        })
     }
 }
 
