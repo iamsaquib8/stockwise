@@ -242,6 +242,48 @@ async fn an_order_in_a_held_share_is_refused_while_a_split_is_not_ruled_out() {
     assert!(sold["event"]["Filled"].is_object(), "{sold}");
 }
 
+/// The price of a new share would value the old number of them, and the loss limit with it.
+#[tokio::test]
+async fn a_buy_waits_until_it_is_known_whether_another_holding_was_split() {
+    let dir = TempDir::new();
+    let silent = Arc::new(Mutex::new(true));
+    let shared = Arc::clone(&silent);
+    let ctx = online(&dir, move |path| {
+        let symbol = if path.contains("VWRL") {
+            "VWRL.L"
+        } else {
+            "VOD.L"
+        };
+        let silent = symbol == "VOD.L" && path.contains("period1") && *shared.lock().unwrap();
+        Some(if silent {
+            json!({})
+        } else {
+            trading(recorded(symbol))
+        })
+    })
+    .await;
+    let server = StockWiseMcpServer::new(ctx);
+    let order =
+        |side: &str, symbol: &str, qty: &str| json!({ "side": side, "symbol": symbol, "qty": qty });
+    let place = async |side: &str, symbol: &str, qty: &str| {
+        call(&server, "place_paper_order", order(side, symbol, qty)).await
+    };
+    place("buy", "VWRL.L", "10").await.unwrap();
+    place("buy", "VOD.L", "10").await.unwrap();
+    let refused = place("buy", "VWRL.L", "1").await.unwrap_err();
+    assert!(
+        refused.contains("VOD.L (it is not known whether it was split"),
+        "{refused}"
+    );
+    let preview = call(&server, "preview_order", order("buy", "VWRL.L", "1")).await;
+    assert_eq!(preview.unwrap()["allowed"], false);
+    let sold = place("sell", "VWRL.L", "5").await.unwrap();
+    assert!(sold["event"]["Filled"].is_object(), "{sold}");
+    *silent.lock().unwrap() = false;
+    let bought = place("buy", "VWRL.L", "1").await.unwrap();
+    assert!(bought["event"]["Filled"].is_object(), "{bought}");
+}
+
 /// The command that corrects the account was typed by somebody who knew of the old shares only.
 #[tokio::test]
 async fn an_order_is_not_sent_by_the_command_that_finds_the_split() {

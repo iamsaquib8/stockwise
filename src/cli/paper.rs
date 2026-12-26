@@ -112,14 +112,14 @@ async fn refresh(
 
 /// What `order` does with the account before it sends an order in `id`. An error means that the quantity
 /// may be for another number of shares than are held. `before` is the last split of `id` when the command
-/// first read the account.
+/// first read the account. Returns when it looked for splits.
 async fn settle_first(
     feed: &dyn MarketFeed,
     paper: &mut PaperBackplane,
     limits: &RiskLimits,
     id: &InstrumentId,
     before: Option<(i64, SplitRatio)>,
-) -> Result<()> {
+) -> Result<i64> {
     let looked_ns = refresh(feed, paper, limits).await?;
     if let Some(why) = waiting::split_unknown(paper, id, looked_ns)? {
         bail_rejected!("{why}");
@@ -129,7 +129,7 @@ async fn settle_first(
     }
     // Another program can still book one until the order is placed.
     paper.expect_split(id, before);
-    Ok(())
+    Ok(looked_ns)
 }
 
 /// The market price an order is judged by. Always a live quote, so that a limit order cannot pass
@@ -202,6 +202,29 @@ fn check_own_price(
                 );
             }
         }
+    }
+    Ok(())
+}
+
+/// Refuse an order that adds risk while a holding in its currency cannot be valued, because nobody knows
+/// after the look at `looked_ns` whether it was split.
+fn ensure_valued(
+    paper: &PaperBackplane,
+    (id, side, qty): (&InstrumentId, Side, Qty),
+    fallback: Currency,
+    looked_ns: i64,
+) -> Result<()> {
+    let currency = id.booking_currency(side, qty, &paper.positions()?, fallback);
+    let unknown = waiting::held_with_unknown_split(paper, currency, looked_ns)?;
+    let Some(other) = unknown.iter().find(|other| *other != id) else {
+        return Ok(());
+    };
+    if !only_reduces(paper, id, side, qty)? {
+        bail_rejected!(
+            "cannot price open position {other}: {}, so the loss and weight limits cannot be checked. Only orders \
+             that reduce a position are accepted until then. Try again in a moment",
+            waiting::SPLIT_UNKNOWN
+        );
     }
     Ok(())
 }
@@ -486,7 +509,8 @@ pub async fn order(
     let mut notes = Vec::new();
     let (id, quote) = listed::after_change(&paper, id, quote, order_type, reduces, &mut notes)?;
     warn(&notes);
-    settle_first(&feed, &mut paper, &cfg.risk, &id, known_split).await?;
+    let looked_ns = settle_first(&feed, &mut paper, &cfg.risk, &id, known_split).await?;
+    ensure_valued(&paper, (&id, side, qty), cfg.currency, looked_ns)?;
     let held = paper.positions()?;
     ensure_bookable(&id, side, qty, &held)?;
     let selling = waiting_sells(&paper.open_orders()?, &id);

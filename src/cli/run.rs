@@ -1330,6 +1330,7 @@ impl Runner<'_> {
                 .paper
                 .ensure_currency_cash(Money::new(paper::DEFAULT_PAPER_CASH, currency))?;
         }
+        let looked_ns = self.clock.now_ns();
         self.catch_up().await?;
         if !self.settings.current && self.saved_before_a_split(&history)? {
             self.split = true;
@@ -1341,7 +1342,17 @@ impl Runner<'_> {
             self.note(format!("warning: {}", waiting::CLOCK_IN_DOUBT));
         }
         let mut dates = BTreeMap::new();
+        let due = self.broker.paper.split_checks(looked_ns)?;
+        let unknown: BTreeSet<_> = due.into_iter().map(|check| check.instrument).collect();
         for id in paper::priced_instruments(&self.broker.paper)? {
+            if unknown.contains(&id) {
+                // Its price can be one of a new share. The first price of a session asks for splits again.
+                self.note(format!(
+                    "warning: no price for {id}: {}",
+                    waiting::SPLIT_UNKNOWN
+                ));
+                continue;
+            }
             // Without a price the engine refuses orders that add risk in that currency.
             match waiting::fetch_dated_quote(&*self.feed, &id, now_ns).await {
                 Ok((tick, date)) => {
@@ -2003,6 +2014,12 @@ impl Runner<'_> {
                 for note in notes {
                     self.note(format!("warning: {note}"));
                 }
+            }
+            // What the day began with is not known yet, or was read at the start as the price of an old share.
+            if self.broker.paper.needs_quote_date(&id)?
+                && let Ok((_, date)) = waiting::fetch_dated_quote(&*self.feed, &id, now_ns).await
+            {
+                self.broker.paper.set_quote_date(id.clone(), date);
             }
             self.split_retry.remove(&id);
             self.price_checked(&id, ts_ns);

@@ -107,8 +107,13 @@ shares bought at 1,000 are 100 shares at 100. The total cost stays the same. A b
   only stop seeing prices from before it. A spin-off is such a case: Yahoo lists it with a ratio such as
   1281:1000, and your number of shares stays the same.
 - **No answer from Yahoo:** while it is not known whether a share was split, its waiting orders see no price,
-  and new orders for it are refused. This concerns only shares you hold or have ordered. While the market is
-  closed, the desk may ask you to send an order again a moment later, because it looks first.
+  and new orders for it are refused. If you hold it, your buys of other shares in the same currency wait too, and
+  new ones are refused: the loss and weight limits need to know what it is worth. Sales of what you hold go on.
+  With many holdings and a slow connection one look may not reach all of them; send the command again within a
+  few minutes, and it goes on where it stopped. While the market is closed, the desk may ask you to send an
+  order again a moment later, because it looks first.
+- **Today's loss** after a split counts from the price of the day before in new shares, so a split is neither a
+  loss nor a gain.
 - **Yahoo may name a split late.** An order sent before that is not corrected, so on the day of a split check
   the quantity yourself.
 - **Before you update StockWise, stop `run` and close the desk.** An older version that is still running goes

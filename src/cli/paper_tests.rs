@@ -991,9 +991,27 @@ async fn an_order_is_sent_only_when_splits_are_known_and_nothing_was_corrected()
     // Another share is not held up, nor is an exit from one that is gone.
     let mut paper = bought();
     let msft = "MSFT".parse().unwrap();
-    settle_first(&feed, &mut paper, &limits(), &msft, None)
+    let looked_ns = settle_first(&feed, &mut paper, &limits(), &msft, None)
         .await
         .unwrap();
+    let order = |id, side| (id, side, Qty::new(dec!(1)));
+    let usd = Currency::USD;
+    ensure_valued(&paper, order(&msft, Side::Buy), usd, looked_ns).unwrap();
+    // Without an answer nobody knows what the 10 AAPL are worth, so only exits and other currencies go on.
+    let mut paper = bought();
+    let looked_ns = settle_first(&down, &mut paper, &limits(), &msft, None)
+        .await
+        .unwrap();
+    let why = ensure_valued(&paper, order(&msft, Side::Buy), usd, looked_ns).unwrap_err();
+    let why = why.to_string();
+    assert!(
+        why.contains("AAPL: it is not known whether it was split"),
+        "{why}"
+    );
+    let infy = "INFY.NS".parse().unwrap();
+    for order in [order(&infy, Side::Buy), order(&aapl(), Side::Sell)] {
+        ensure_valued(&paper, order, usd, looked_ns).unwrap();
+    }
     let mut paper = bought();
     let gone = Feed {
         gone: vec![aapl()],

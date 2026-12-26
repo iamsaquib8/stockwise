@@ -292,6 +292,7 @@ impl WaitingOrders {
     ) -> bool {
         let mut changed = false;
         self.note_new_sessions(state);
+        state.unknown_splits.clone_from(&self.unchecked);
         if self.held {
             changed |= read_limits(state, risk);
             if risk.unknown().is_none() {
@@ -325,6 +326,7 @@ impl WaitingOrders {
             }
             // Those of a session that opened during the look can be of new shares.
             missed.without(&self.unchecked);
+            state.unknown_splits.clone_from(&self.unchecked);
             notes.extend(missed.currency_conflicts(paper).unwrap_or_default());
             // Asked for every few seconds, the same answer is no news.
             notes.retain(|note| self.told.as_ref() != Some(note));
@@ -342,7 +344,7 @@ impl WaitingOrders {
         if self.task.is_empty() {
             match self.look_for_splits(paper) {
                 Ok(true) => return changed,
-                Ok(false) => {}
+                Ok(false) => state.unknown_splits.clone_from(&self.unchecked),
                 Err(e) => return report_waiting(state, paper, Err(e)),
             }
             let mut ticks = std::mem::take(&mut self.kept);
@@ -1669,6 +1671,7 @@ mod tests {
         let start = Some(stockwise_engine::StartPrice {
             price: Price::try_new(dec!(71)).unwrap(),
             day: now_ns().div_euclid(86_400_000_000_000),
+            made_ns: 0,
         });
         for by_order in [true, false] {
             let (mut state, mut paper) = old_holding();
@@ -1817,5 +1820,106 @@ mod tests {
         let dates = state.quote_dates();
         let ts = |symbol: &str| dates[&symbol.parse::<InstrumentId>().unwrap()].ts_ns;
         assert_eq!((ts("AAPL"), ts("NVDA")), (None, Some(state.now_ns)));
+    }
+
+    fn trade(symbol: &str, price: rust_decimal::Decimal, ts_ns: i64) -> Tick {
+        let price = Price::try_new(price).unwrap();
+        let quote = stockwise_engine::fill::price_quote(symbol.parse().unwrap(), price, ts_ns);
+        let MarketEvent::Tick(tick) = quote else {
+            unreachable!()
+        };
+        tick
+    }
+
+    /// 100 AAPL bought at 100 are split 10 for 1, and cost 10 each. That is no loss of 9,000, for which a buy of
+    /// NVDA that waits would be ended. Without an answer about the split it goes on waiting.
+    #[tokio::test]
+    async fn a_split_of_one_share_does_not_end_the_order_of_another() {
+        const TIGHT: RiskLimits = RiskLimits {
+            max_order_notional: dec!(100000),
+            max_position_weight_pct: dec!(100),
+            max_daily_loss: dec!(5000),
+            kill_switch_armed: false,
+        };
+        const DAY_NS: i64 = 86_400_000_000_000;
+        for answers in [true, false] {
+            let (mut state, mut paper) = old_holding();
+            let (usd, free) = (stockwise_types::Currency::USD, CostModel::none());
+            let px = |price| Price::try_new(price).unwrap();
+            let marks = BTreeMap::from([("AAPL".parse().unwrap(), px(dec!(100)))]);
+            let yesterday = state.now_ns - DAY_NS;
+            for (id, symbol, qty, order_type, price) in [
+                ("more", "AAPL", dec!(90), OrderType::Market, dec!(100)),
+                (
+                    "waits",
+                    "NVDA",
+                    dec!(1),
+                    OrderType::Limit { price: px(dec!(5)) },
+                    dec!(70),
+                ),
+            ] {
+                let order = OrderIntent::Submit {
+                    client_order_id: id.into(),
+                    instrument: symbol.parse().unwrap(),
+                    side: Side::Buy,
+                    qty: Qty::new(qty),
+                    order_type,
+                    tif: TimeInForce::Gtc,
+                };
+                paper
+                    .submit_for_next_price(&order, px(price), usd, &free, &TIGHT, &marks, yesterday)
+                    .unwrap();
+                let event = MarketEvent::Tick(trade(symbol, price, yesterday));
+                paper.on_market(&event, &TIGHT, &marks, yesterday).unwrap();
+            }
+            sync_paper_state(&mut state, &mut paper).unwrap();
+            let open_ns = state.now_ns - 60_000_000_000;
+            let market: Arc<dyn MarketFeed> = Arc::new(AfterSplit(open_ns, (!answers).into()));
+            let mut feeds = DeskFeeds::new(Arc::clone(&market), LiveConfig::default());
+            let mut orders = WaitingOrders::new(market);
+            let mut risk = LiveRisk::new(TIGHT, Arc::new(|| Ok(TIGHT)));
+            // Before the open the desk read that the day began at the last close, per old share.
+            let row = &mut state.groups[0].rows[0];
+            row.price_ts_ns = open_ns - 17 * 3_600_000_000_000;
+            row.last = Some(px(dec!(100)));
+            row.start = Some(stockwise_engine::StartPrice {
+                price: px(dec!(100)),
+                day: now_ns().div_euclid(DAY_NS),
+                made_ns: row.price_ts_ns,
+            });
+            orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
+            // The first price of a new share.
+            state.apply_quote(&trade("AAPL", dec!(10), open_ns + 1));
+            for _ in 0..40 {
+                orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let held = paper.positions().unwrap()[0].net_qty();
+            assert_eq!(held, if answers { dec!(1000) } else { dec!(100) });
+            // One sent by hand is refused for the right reason.
+            if !answers {
+                submit_with_live_limits(
+                    &mut state,
+                    &mut paper,
+                    &mut risk,
+                    "NVDA".into(),
+                    Side::Buy,
+                    dec!(1),
+                    None,
+                    1,
+                );
+                let said = &state.status_line;
+                assert!(said.contains("AAPL") && !said.contains("loss of"), "{said}");
+            }
+            // The price reaches the buy of the other share.
+            let price = trade("NVDA", dec!(4.9), state.now_ns);
+            state.apply_quote(&price);
+            orders.kept.push(price);
+            orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
+            let filled = paper.fills_for_order("waits").unwrap().len();
+            let open = paper.open_orders().unwrap().len();
+            let want = if answers { (1, 0) } else { (0, 1) };
+            assert_eq!((filled, open), want, "{}", state.status_line);
+        }
     }
 }

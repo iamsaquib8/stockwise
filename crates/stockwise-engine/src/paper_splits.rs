@@ -91,6 +91,22 @@ pub(crate) fn last_split(
     Ok(last.map(|split| (split.ex_ns, split.ratio)))
 }
 
+/// [`last_split`] of every share that has one.
+pub(crate) fn last_splits(
+    conn: &Connection,
+) -> Result<BTreeMap<InstrumentId, (i64, SplitRatio)>, EngineError> {
+    let mut stmt = conn.prepare_cached("SELECT DISTINCT instrument FROM splits")?;
+    let names = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut all = BTreeMap::new();
+    for name in names {
+        let id: InstrumentId = name?.parse()?;
+        if let Some(last) = last_split(conn, &id)? {
+            all.insert(id, last);
+        }
+    }
+    Ok(all)
+}
+
 /// What to tell somebody whose order was meant for the shares from before a split. `held` is what is held
 /// after it.
 #[must_use]
@@ -343,17 +359,7 @@ impl PaperBackplane {
 
     /// [`Self::last_split`] of every share that has one.
     pub fn last_splits(&self) -> Result<BTreeMap<InstrumentId, (i64, SplitRatio)>, EngineError> {
-        let conn = self.connection();
-        let mut stmt = conn.prepare_cached("SELECT DISTINCT instrument FROM splits")?;
-        let names = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        let mut all = BTreeMap::new();
-        for name in names {
-            let id: InstrumentId = name?.parse()?;
-            if let Some(last) = last_split(conn, &id)? {
-                all.insert(id, last);
-            }
-        }
-        Ok(all)
+        last_splits(self.connection())
     }
 
     /// The check of one share, whenever it was looked up last. `None` when it is not held or ordered.

@@ -1084,19 +1084,33 @@ fn file_state(path: &Path) -> Option<FileState> {
 }
 
 /// Tell `ledger` and `today` what the holdings are worth now and what the day began with.
+///
+/// `splits` has the first moment of the last split of each share. A price made before it is one of an old
+/// share, whoever hands it in.
 fn note_prices<'a>(
     (ledger, today): (&mut PortfolioLedger, &mut TradingDay),
     prices: impl Iterator<Item = (&'a InstrumentId, Price)>,
     times: &BTreeMap<InstrumentId, i64>,
     starts: &BTreeMap<InstrumentId, StartPrice>,
+    splits: &BTreeMap<InstrumentId, (i64, SplitRatio)>,
     (day, now_ns): (i64, i64),
 ) {
+    let of_old_share = |instrument: &InstrumentId, made_ns: i64| {
+        let last = splits.get(instrument);
+        last.is_some_and(|(ex_ns, _)| made_ns < *ex_ns)
+    };
     for (instrument, start) in starts {
-        if start.day == day {
+        if start.day == day && !of_old_share(instrument, start.made_ns) {
             ledger.set_start_price(instrument, start.price, true);
         }
     }
     for (instrument, price) in prices {
+        if times
+            .get(instrument)
+            .is_some_and(|made_ns| of_old_share(instrument, *made_ns))
+        {
+            continue;
+        }
         let date = times.get(instrument).map_or(PriceDate::unknown(day), |ts| {
             PriceDate::seen_at(*ts, now_ns)
         });
@@ -1284,9 +1298,10 @@ impl PaperBackplane {
     ) -> Result<(), EngineError> {
         let times: Vec<_> = self.quote_times.iter().map(|(i, ts)| (i, *ts)).collect();
         let day = utc_day_index(now_ns);
-        let mut loaded = {
+        let (mut loaded, splits) = {
             let tx = self.conn.transaction()?;
-            load_ledger_from_conn(&tx, day, true, now_ns, &times)?
+            let loaded = load_ledger_from_conn(&tx, day, true, now_ns, &times)?;
+            (loaded, paper_splits::last_splits(&tx)?)
         };
         let current = prices
             .iter()
@@ -1297,6 +1312,7 @@ impl PaperBackplane {
             current.map(|(i, price)| (i, *price)),
             &self.quote_times,
             &self.starts,
+            &splits,
             at,
         );
         self.take(loaded);
@@ -1341,16 +1357,42 @@ impl PaperBackplane {
     /// Without this a price may be from any time before the order. Then it does not tell what the
     /// next day began with, and the daily loss limit counts from the cost or an older price.
     pub fn set_quote_dates(&mut self, dates: &BTreeMap<InstrumentId, QuoteDate>) {
-        let times = dates
-            .iter()
-            .filter_map(|(i, d)| Some((i.clone(), d.ts_ns?)));
-        self.quote_times = times.collect();
-        let undated = dates.iter().filter(|(_, d)| d.ts_ns.is_none());
-        self.off_hours = undated.map(|(i, _)| i.clone()).collect();
-        let starts = dates
-            .iter()
-            .filter_map(|(i, d)| Some((i.clone(), d.start?)));
-        self.starts = starts.collect();
+        self.quote_times.clear();
+        self.off_hours.clear();
+        self.starts.clear();
+        for (instrument, date) in dates {
+            self.set_quote_date(instrument.clone(), *date);
+        }
+    }
+
+    /// [`Self::set_quote_dates`] for one instrument. What was said of the others stays.
+    pub fn set_quote_date(&mut self, instrument: InstrumentId, date: QuoteDate) {
+        match date.ts_ns {
+            Some(ts_ns) => {
+                self.off_hours.remove(&instrument);
+                self.quote_times.insert(instrument.clone(), ts_ns);
+            }
+            None => {
+                self.quote_times.remove(&instrument);
+                self.off_hours.insert(instrument.clone());
+            }
+        }
+        match date.start {
+            Some(start) => self.starts.insert(instrument, start),
+            None => self.starts.remove(&instrument),
+        };
+    }
+
+    /// Whether to ask for a quote of `instrument` and give its date to [`Self::set_quote_date`]: nobody has yet,
+    /// or it is from before the last split. Then it was one of an old share and counts no more.
+    pub fn needs_quote_date(&self, instrument: &InstrumentId) -> Result<bool, EngineError> {
+        let made_ns = self.quote_times.get(instrument).copied();
+        let start_ns = self.starts.get(instrument).map(|start| start.made_ns);
+        let Some(oldest) = made_ns.into_iter().chain(start_ns).min() else {
+            return Ok(!self.off_hours.contains(instrument));
+        };
+        let last = paper_splits::last_split(&self.conn, instrument)?;
+        Ok(last.is_some_and(|(ex_ns, _)| oldest < ex_ns))
     }
 
     /// Deposit exact `money` into the persistent paper cash ledger.
@@ -1814,6 +1856,7 @@ impl PaperBackplane {
             quoted.filter_map(|i| Some((i, *operation.last_prices.get(i)?))),
             &self.quote_times,
             &self.starts,
+            &paper_splits::last_splits(&tx)?,
             (day, now_ns),
         );
         sim.last_prices = operation.last_prices;
@@ -2325,6 +2368,7 @@ mod tests {
         let start = StartPrice {
             price: px(dec!(90)),
             day: today,
+            made_ns: 0,
         };
         // Known to have begun at 90 the day has lost 100; unknown, it counts from the last price seen.
         for (name, start, lost) in [("known", Some(start), dec!(100)), ("last", None, dec!(200))] {

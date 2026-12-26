@@ -487,6 +487,8 @@ pub struct DeskState {
     pub waiting_orders: Vec<OpenOrder>,
     /// The last split of each share that was booked when the holdings on screen were read.
     pub(crate) known_splits: BTreeMap<InstrumentId, (i64, SplitRatio)>,
+    /// Held or ordered shares of which it is not known whether they were split at the start of a session.
+    pub(crate) unknown_splits: BTreeSet<InstrumentId>,
     /// Holdings the user declared with `[[lots]]`, shown instead of the paper positions.
     pub declared_positions: Vec<Position>,
     /// The user asked for the paper account although holdings are declared.
@@ -533,6 +535,7 @@ impl DeskState {
             paper_positions: Vec::new(),
             waiting_orders: Vec::new(),
             known_splits: BTreeMap::new(),
+            unknown_splits: BTreeSet::new(),
             declared_positions: Vec::new(),
             show_paper: false,
             holdings_group: None,
@@ -902,11 +905,13 @@ impl DeskState {
         self.select(selected.as_ref());
     }
 
-    /// Build a live mark-price map from all known watchlist rows for risk-gate valuation.
+    /// Build a live mark-price map from all known watchlist rows for risk-gate valuation. Without the shares
+    /// in `unknown_splits`: a price of a new share would value the old number of them wrong.
     #[must_use]
     pub fn marks_map(&self) -> BTreeMap<InstrumentId, Price> {
         let mut marks = BTreeMap::new();
-        for row in self.rows() {
+        let known = |row: &&WatchRow| !self.unknown_splits.contains(&row.instrument);
+        for row in self.rows().filter(known) {
             if let Some(last) = row.last {
                 marks.insert(row.instrument.clone(), last);
             }

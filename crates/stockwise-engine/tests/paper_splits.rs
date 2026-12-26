@@ -5,7 +5,9 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use stockwise_engine::{BookedSplit, CostModel, PaperBackplane, QuoteDate, SplitOutcome};
+use stockwise_engine::{
+    BookedSplit, CostModel, PaperBackplane, QuoteDate, SplitOutcome, StartPrice,
+};
 use stockwise_types::{
     Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price, Qty,
     RiskLimits, SessionState, Side, Split, SplitRatio, Tick, TimeInForce,
@@ -654,4 +656,72 @@ fn an_order_for_old_shares_is_refused_when_another_program_has_booked_the_split(
         !matches!(event, ExecutionEvent::Rejected { .. }),
         "{event:?}"
     );
+}
+
+/// A caller can still hand in what a share was worth when the day began, per old share: it read that
+/// before the split.
+#[test]
+fn a_start_of_the_day_from_before_a_split_counts_no_more() {
+    const CLOSE: i64 = FRIDAY + 6 * 3_600_000_000_000;
+    for (new, old, now, lost) in [
+        // Friday's 1,000 are 100 now, and nothing was lost.
+        (10, 1, dec!(100), dec!(0)),
+        // Friday's 1,000 are 10,000 now, so 7,000 is a loss and no gain.
+        (1, 10, dec!(7000), dec!(-3000)),
+    ] {
+        let account = Account::new(&format!("old-start-{new}"));
+        let mut paper = account.open();
+        fund(&mut paper, "AAPL");
+        buy(&mut paper, "AAPL", "a", dec!(10), dec!(1000), FRIDAY);
+        quote(&mut paper, "AAPL", dec!(1000), CLOSE);
+        let given = |made_ns, price| QuoteDate {
+            ts_ns: Some(made_ns),
+            start: Some(StartPrice {
+                price: px(price),
+                day: MONDAY.div_euclid(DAY_NS),
+                made_ns,
+            }),
+        };
+        // Any price brings the account to now.
+        let today = |paper: &mut PaperBackplane, at_ns| {
+            let tick = Tick {
+                instrument: inst("MSFT"),
+                ts_ns: at_ns,
+                last: px(dec!(50)),
+                size: Qty::new(dec!(1)),
+                bid: None,
+                ask: None,
+                session: SessionState::Regular,
+            };
+            let marks = BTreeMap::from([(inst("AAPL"), px(now))]);
+            paper
+                .on_market(&MarketEvent::Tick(tick), &risk(), &marks, at_ns)
+                .unwrap();
+            let price = |_: &InstrumentId| Some(px(now));
+            paper.ledger().today_pnl(Currency::USD, price).unwrap().0
+        };
+        let before = BTreeMap::from([(inst("AAPL"), given(CLOSE, dec!(1000)))]);
+        paper.set_quote_dates(&before);
+        let other = &mut account.open();
+        other.set_quote_dates(&before);
+        booked(
+            paper
+                .book_split(&split("AAPL", new, old), MONDAY + 1)
+                .unwrap(),
+        );
+        // The one that booked it, one that hands in the same again, and one that knows nothing of it.
+        assert_eq!(today(&mut paper, MONDAY + 2), lost);
+        paper.set_quote_dates(&before);
+        for paper in [&mut paper, &mut *other] {
+            assert_eq!(today(paper, MONDAY + 3), lost);
+            assert!(paper.needs_quote_date(&inst("AAPL")).unwrap());
+        }
+        // What was read since then counts.
+        for paper in [&mut paper, other] {
+            paper.set_quote_date(inst("AAPL"), given(MONDAY + 1, now + dec!(1)));
+            assert!(!paper.needs_quote_date(&inst("AAPL")).unwrap());
+            let held = dec!(10) * Decimal::from(new) / Decimal::from(old);
+            assert_eq!(today(paper, MONDAY + 4), -held);
+        }
+    }
 }

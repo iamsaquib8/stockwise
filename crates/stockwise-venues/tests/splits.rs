@@ -356,10 +356,10 @@ impl MarketFeed for Slow {
     }
 }
 
-/// Many holdings and a slow venue: the waiting order still meets its price, and each look goes on where
-/// the one before stopped, also when it comes hours later.
+/// Many holdings and a slow venue: each look goes on where the one before stopped, also when it comes hours
+/// later. The buy waits until every holding is known, because its limits need their worth.
 #[tokio::test(start_paused = true)]
-async fn many_holdings_hold_up_neither_the_orders_nor_the_splits() {
+async fn many_holdings_are_looked_up_in_turns_and_then_the_order_fills() {
     // The order is for the last share by name.
     let ids: Vec<InstrumentId> = (0..25)
         .map(|n| format!("S{}", char::from(b'A' + n)).parse().unwrap())
@@ -393,22 +393,30 @@ async fn many_holdings_hold_up_neither_the_orders_nor_the_splits() {
     }
     assert_eq!(paper.positions().unwrap().len(), 25);
 
-    for look_no in 0..4 {
+    let minute = HOUR_NS / 60;
+    let later = 2 * HOUR_NS;
+    for (look_no, after_ns) in [HOUR_NS, later, later + minute, later + 2 * minute]
+        .into_iter()
+        .enumerate()
+    {
         let began = tokio::time::Instant::now();
         let mut notes = Vec::new();
         let limits = |_: &mut Vec<String>| (&LIMITS).into();
-        let now_ns = MONDAY + HOUR_NS * (look_no + 1);
+        let now_ns = MONDAY + after_ns;
         let events = catch_up(&Slow(&[]), &mut paper, limits, now_ns, &mut notes)
             .await
             .unwrap();
         assert!(began.elapsed().as_secs() <= 15, "{:?}", began.elapsed());
-        if look_no == 0 {
+        if look_no < 3 {
+            assert!(events.is_empty(), "{events:?}");
+            assert_eq!(paper.open_orders().unwrap().len(), 1);
+            assert!(notes.iter().any(|n| n.contains("no time")), "{notes:?}");
+        } else {
             // 2 at 900 became 4 at 450, and 400 reaches that.
             let [ExecutionEvent::Filled(fill)] = &events[..] else {
                 panic!("{events:?} {notes:?}");
             };
             assert_eq!(fill.fill_qty.as_decimal(), dec!(4));
-            assert!(notes.iter().any(|n| n.contains("no time")), "{notes:?}");
         }
     }
     for position in paper.positions().unwrap() {
@@ -714,5 +722,92 @@ async fn a_restatement_is_noticed_where_the_session_begins_on_the_day_before_in_
                 .await;
         assert!(found.restated.is_empty(), "{notes:?}");
         assert!(notes[0].contains("could not be compared"), "{notes:?}");
+    }
+}
+
+/// AAPL was split 10 for 1 and costs 100 now, but nobody answers whether it was. 10 of them bought at 1,000
+/// are no loss of 9,000, for which a buy of MSFT that waits would be ended.
+#[tokio::test]
+async fn an_unknown_split_of_one_share_does_not_end_the_order_of_another() {
+    struct Two(Venue);
+
+    #[async_trait]
+    impl MarketFeed for Two {
+        fn id(&self) -> &str {
+            "two"
+        }
+
+        async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
+            if *id == self.0.id {
+                return self.0.fetch_quote(id).await;
+            }
+            Ok(tick(id, dec!(49), MONDAY + 1))
+        }
+
+        async fn fetch_bars(
+            &self,
+            _: &InstrumentId,
+            _: &str,
+            _: usize,
+        ) -> Result<Vec<Bar>, VenueError> {
+            Ok(Vec::new())
+        }
+
+        async fn fetch_history(
+            &self,
+            id: &InstrumentId,
+            resolution: &str,
+            from_ns: i64,
+            to_ns: i64,
+        ) -> Result<History, VenueError> {
+            if *id == self.0.id {
+                return self.0.fetch_history(id, resolution, from_ns, to_ns).await;
+            }
+            Ok(History::default())
+        }
+    }
+
+    let tight = RiskLimits {
+        max_daily_loss: dec!(5000),
+        ..LIMITS
+    };
+    let (aapl, msft): (InstrumentId, InstrumentId) =
+        ("AAPL".parse().unwrap(), "MSFT".parse().unwrap());
+    let mut paper = account(&aapl, None);
+    let limit = OrderIntent::Submit {
+        client_order_id: "waits".into(),
+        instrument: msft.clone(),
+        side: Side::Buy,
+        qty: Qty::new(dec!(10)),
+        order_type: OrderType::Limit {
+            price: Price::try_new(dec!(50)).unwrap(),
+        },
+        tif: TimeInForce::Gtc,
+    };
+    let (usd, free) = (Currency::USD, CostModel::none());
+    let price = |p| Price::try_new(p).unwrap();
+    let marks = BTreeMap::from([(aapl.clone(), price(dec!(1000)))]);
+    let at_ns = FRIDAY + HOUR_NS;
+    paper
+        .submit_for_next_price(&limit, price(dec!(60)), usd, &free, &tight, &marks, at_ns)
+        .unwrap();
+    let mut venue = Two(Venue::new("AAPL", Some((10, 1))));
+    for (no_history, filled) in [(true, 0), (false, 1)] {
+        venue.0.no_history = no_history;
+        let mut notes = Vec::new();
+        let events = catch_up(
+            &venue,
+            &mut paper,
+            |_| (&tight).into(),
+            MONDAY + 2,
+            &mut notes,
+        );
+        let events = events.await.unwrap();
+        // Until there is an answer it goes on waiting, and then it fills.
+        assert_eq!(events.len(), filled, "{events:?} {notes:?}");
+        assert_eq!(paper.open_orders().unwrap().len(), 1 - filled);
+        let of =
+            |e: &ExecutionEvent| matches!(e, ExecutionEvent::Filled(f) if f.instrument == msft);
+        assert!(events.iter().all(of), "{events:?}");
     }
 }
