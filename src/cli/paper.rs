@@ -18,7 +18,6 @@ use stockwise_types::{
     Currency, ExecutionEvent, Fill, InstrumentId, Money, OrderIntent, OrderType, Position, Price,
     Qty, RiskLimits, Side, Tick, TimeInForce,
 };
-use stockwise_vault::Vault;
 pub(super) use stockwise_venues::risk::only_reduces;
 use stockwise_venues::{
     KeylessRouter, MarketFeed, VenueError, ensure_bookable, ensure_supported, waiting,
@@ -37,6 +36,14 @@ pub(super) fn db_path() -> PathBuf {
         .map(|d| d.join("stockwise").join("paper.db"))
         .or_else(|| dirs::home_dir().map(|h| h.join(".stockwise").join("paper.db")))
         .unwrap_or_else(|| PathBuf::from(".stockwise").join("paper.db"))
+}
+
+/// The folder of the saved prices. Tests get one beside their account, for the same reason.
+pub(super) fn vault_dir() -> PathBuf {
+    #[cfg(test)]
+    return db_path().with_file_name("vault");
+    #[cfg(not(test))]
+    stockwise_vault::Vault::default_dir()
 }
 
 pub(super) fn open_account(default_currency: Currency) -> Result<PaperBackplane> {
@@ -87,17 +94,37 @@ fn warn(notes: &[String]) {
 }
 
 /// [`waiting::catch_up`] for a command, telling the user on stderr what happened to earlier orders.
+/// Returns when it looked.
 async fn refresh(
     feed: &dyn MarketFeed,
     paper: &mut PaperBackplane,
     limits: &RiskLimits,
-) -> Result<()> {
+) -> Result<i64> {
     let mut notes = Vec::new();
     let now_ns = WallClock::new().now_ns();
     let events = waiting::catch_up(feed, paper, |_| limits.into(), now_ns, &mut notes).await?;
     warn(&notes);
     for event in events {
         eprintln!("note: waiting order {}", event_line(&event));
+    }
+    Ok(now_ns)
+}
+
+/// What `order` does with the account before it sends an order in `id`. An error means that the quantity
+/// may be for another number of shares than are held.
+async fn settle_first(
+    feed: &dyn MarketFeed,
+    paper: &mut PaperBackplane,
+    limits: &RiskLimits,
+    id: &InstrumentId,
+) -> Result<()> {
+    let before = paper.last_split(id)?;
+    let looked_ns = refresh(feed, paper, limits).await?;
+    if let Some(why) = waiting::split_unknown(paper, id, looked_ns)? {
+        bail_rejected!("{why}");
+    }
+    if let Some(what) = waiting::split_just_booked(paper, id, before)? {
+        bail_rejected!("{what}. The order was not sent: check its quantity and send it again");
     }
     Ok(())
 }
@@ -268,7 +295,13 @@ async fn preview_own_price(
     };
     // As the real order does first. What it says about other orders is not about this one.
     let limits = |_: &mut Vec<String>| (&cfg.risk).into();
+    let before = paper.last_split(id)?;
     let settled = waiting::catch_up(feed, &mut paper, limits, now_ns, &mut Vec::new()).await?;
+    if let Some(why) = waiting::split_unknown(&paper, id, now_ns)? {
+        bail_rejected!("{why}");
+    }
+    let split = waiting::split_just_booked(&paper, id, before)?;
+    notes.extend(split.map(|what| format!("{what}. {}", stockwise_mcp::SPLIT_IN_PREVIEW)));
     let currency = id.booking_currency(side, qty, &paper.positions()?, cfg.currency);
     let intent = OrderIntent::Submit {
         client_order_id: order.client_order_id.clone(),
@@ -404,7 +437,7 @@ pub async fn order(
     let now_ns = WallClock::new().now_ns();
     if dry_run {
         let ctx = McpContext {
-            vault_dir: Vault::default_dir(),
+            vault_dir: vault_dir(),
             paper_db_path: path,
             default_currency: cfg.currency,
             risk_limits: cfg.risk,
@@ -448,7 +481,7 @@ pub async fn order(
     let mut notes = Vec::new();
     let (id, quote) = listed::after_change(&paper, id, quote, order_type, reduces, &mut notes)?;
     warn(&notes);
-    refresh(&feed, &mut paper, &cfg.risk).await?;
+    settle_first(&feed, &mut paper, &cfg.risk, &id).await?;
     let held = paper.positions()?;
     ensure_bookable(&id, side, qty, &held)?;
     let selling = waiting_sells(&paper.open_orders()?, &id);

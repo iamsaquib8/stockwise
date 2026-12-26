@@ -643,6 +643,45 @@ pub async fn settle(typed: &[String], choose: Choose<'_>) -> anyhow::Result<Vec<
     settle_with(&YahooFeed::new()?, typed, choose).await
 }
 
+/// [`settle`] for a backtest on the user's own prices: nothing is searched, and only listings that they
+/// loaded (`has`) are offered.
+pub fn settle_own(
+    typed: &[String],
+    has: &dyn Fn(&InstrumentId) -> bool,
+    choose: Choose<'_>,
+) -> anyhow::Result<Vec<String>> {
+    let mut settled = Vec::with_capacity(typed.len());
+    for raw in typed {
+        let name = raw.trim();
+        if find(ALIASES, name).is_some() {
+            settled.push(raw.clone());
+            continue;
+        }
+        let id = name.parse::<InstrumentId>();
+        let mut matches = Vec::new();
+        if !id.as_ref().is_ok_and(has) {
+            let tickers = find(AMBIGUOUS, name).or_else(|| find(LISTED, name));
+            matches = tickers.map(choices).unwrap_or_default();
+            matches.retain(|found| found.symbol.parse().is_ok_and(|id| has(&id)));
+        }
+        if !matches.is_empty() {
+            let title = format!("you have no prices of your own called `{name}`");
+            let Some(picked) = choose.and_then(|ask| ask(&title, &matches)) else {
+                bail_invalid!("{title} {}", did_you_mean(&matches));
+            };
+            settled.push(picked.parse::<InstrumentId>()?.to_string());
+        } else if let Ok(id) = id {
+            // With its prefix, so that no hint names a listing that is not loaded.
+            settled.push(id.to_string());
+        } else {
+            bail_invalid!(
+                "`{name}` is no symbol of your own prices; `stockwise vault ls --own` lists them"
+            );
+        }
+    }
+    Ok(settled)
+}
+
 async fn settle_with(
     feed: &YahooFeed,
     typed: &[String],
@@ -1207,6 +1246,42 @@ mod tests {
         }
         let err = settled("Tata Motors", Some(&|_, _| None)).unwrap_err();
         assert!(err.to_string().contains("type the one you mean"), "{err}");
+    }
+
+    #[test]
+    fn own_prices_offer_only_what_is_loaded() {
+        let loaded = [id("HDFCLIFE.NS"), id("INFY.NS"), id("AAPL")];
+        let has = |id: &InstrumentId| loaded.contains(id);
+        let shown = std::cell::RefCell::new(Vec::new());
+        let first = |_: &str, matches: &[Match]| {
+            shown.borrow_mut().push(did_you_mean(matches));
+            Some(matches[0].symbol.clone())
+        };
+        let names = typed(&["HDFC", "INFY", "AAPL", "infosys", "RELIANCE"]);
+        assert_eq!(
+            settle_own(&names, &has, Some(&first)).unwrap(),
+            [
+                "AUTO:HDFCLIFE.NS",
+                "AUTO:INFY.NS",
+                "AUTO:AAPL",
+                "infosys",
+                "AUTO:RELIANCE"
+            ]
+        );
+        let offered = ["(did you mean HDFCLIFE.NS?)", "(did you mean INFY.NS?)"];
+        assert_eq!(*shown.borrow(), offered);
+        for choose in [
+            None,
+            Some(&(|_: &str, _: &[Match]| None) as &dyn Fn(&str, &[Match]) -> _),
+        ] {
+            let err = settle_own(&typed(&["HDFC"]), &has, choose).unwrap_err();
+            assert!(err.to_string().ends_with(offered[0]), "{err}");
+        }
+        // Both listings of a name are loaded, but not the one it is typed as.
+        let both = |id: &InstrumentId| id.symbol().ends_with("CV.NS") || *id == self::id("INFY");
+        let names = typed(&["Tata Motors", "INFY"]);
+        let settled = settle_own(&names, &both, Some(&first)).unwrap();
+        assert_eq!(settled, ["AUTO:TMCV.NS", "AUTO:INFY"]);
     }
 
     #[test]

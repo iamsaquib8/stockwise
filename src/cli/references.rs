@@ -2,18 +2,12 @@
 
 use crate::cli::error::bail_invalid;
 use crate::cli::{history, symbols};
-use anyhow::{Context, Result, bail};
-use stockwise_engine::{TomlStrategySpec, lead_bars};
+use anyhow::{Context, Result};
+use stockwise_engine::TomlStrategySpec;
 use stockwise_types::{Bar, InstrumentId, MarketEvent};
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::MarketFeed;
-
-/// A symbol whose last bar is older than this at the end of a test has stopped or is not up to date.
-const OLD_NS: i64 = 10 * history::DAY_NS;
-
-fn name(id: &InstrumentId) -> String {
-    id.to_string().trim_start_matches("AUTO:").to_string()
-}
+use stockwise_venues::references::{Needed, name, no_prices_text};
 
 /// Load what the rules of `spec` look at for a test over `events`, with enough earlier bars to get
 /// their indicators ready. Returns the last bars that have no official close yet, and what the user
@@ -27,48 +21,20 @@ pub(super) async fn load(
 ) -> Result<(TomlStrategySpec, Vec<Bar>, Vec<String>)> {
     let looked_at = spec.reference_symbols()?;
     let (mut all, mut unofficial, mut warnings) = (Vec::new(), Vec::new(), Vec::new());
-    let opens = events.iter().filter_map(|event| match event {
-        MarketEvent::Bar(bar) => Some(bar.open_ts_ns),
-        _ => None,
-    });
-    let (Some(from), Some(end)) = (opens.min(), events.iter().map(MarketEvent::ts_ns).max()) else {
+    let Some(needed) = Needed::new(&spec, kind, events).filter(|_| !looked_at.is_empty()) else {
         return Ok((spec, unofficial, warnings));
     };
-    let warmup = spec.reference_warmup_bars();
-    let lead_ns = history::warmup_lead_ns(lead_bars(warmup), kind);
+    let (from, end) = (Some(needed.from), Some(needed.end));
     for id in &looked_at {
-        let loaded =
-            history::load_from(None, feed, vault, id, kind, Some(from), Some(end), lead_ns)
-                .await
-                .with_context(|| format!("no prices for {}, which the rules look at", name(id)));
+        let loaded = history::load_from(None, feed, vault, id, kind, from, end, needed.lead_ns)
+            .await
+            .with_context(|| no_prices_text(id));
         let (bars, late) = symbols::suggest(id, loaded).await?;
-        let Some(last) = bars.last() else {
-            bail!("no prices for {}, which the rules look at", name(id));
-        };
-        let ready = bars.iter().filter(|b| b.close_ts_ns < from).count();
-        if ready < warmup {
-            warnings.push(format!(
-                "the rules need {warmup} bars of {} and it has {ready} from before the test, so \
-                 conditions on it are false at first",
-                name(id)
-            ));
-        }
-        if end - last.close_ts_ns > OLD_NS {
-            warnings.push(format!(
-                "the last price of {} is from {}, and the rules use it until the end of the test",
-                name(id),
-                history::day_of(last.open_ts_ns)
-            ));
-        }
+        warnings.extend(needed.check(id, &bars)?);
         unofficial.extend(late);
         all.extend(bars);
     }
-    let spec = if looked_at.is_empty() {
-        spec
-    } else {
-        spec.with_references(all)
-    };
-    Ok((spec, unofficial, warnings))
+    Ok((spec.with_references(all), unofficial, warnings))
 }
 
 /// Refuse a symbol whose bars `run` cannot follow.
@@ -83,13 +49,13 @@ pub(super) fn ensure_followable(id: &InstrumentId) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use stockwise_types::{Price, Tick};
     use stockwise_venues::VenueError;
 
     /// Has no symbol at all.
-    struct Nothing;
+    pub struct Nothing;
 
     #[async_trait::async_trait]
     impl MarketFeed for Nothing {

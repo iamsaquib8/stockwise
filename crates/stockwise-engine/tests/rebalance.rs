@@ -503,6 +503,10 @@ fn files_that_cannot_work_are_refused_before_the_run() {
             "every = 'month'\ntrailing_stop_pct = '10'",
             "`trailing_stop_pct` can't be used",
         ),
+        (
+            "every = 'month'\nexit_after_bars = 10",
+            "`exit_after_bars` can't be used",
+        ),
     ] {
         let message = error(&abc, body);
         assert!(message.contains(needle), "{body}: {message}");
@@ -699,4 +703,70 @@ fn cash_of_a_sale_held_up_by_a_day_without_trading_is_spent_when_it_comes() {
             row("BBB", 5, Buy, 84),
         ]
     );
+}
+
+/// A weekly basket whose CCC triples on day 4, a Monday, and gets a sell order for 107 of its 200
+/// shares. From day 5 on, its price and volume are `ccc`, and the price of AAA is `aaa`.
+fn a_sale_that_waits_for_the_next_week(
+    aaa: impl Fn(i64) -> i64,
+    ccc: impl Fn(i64) -> (i64, i64),
+) -> Vec<MarketEvent> {
+    let rows: Vec<_> = (0..16)
+        .map(|day| match day {
+            0..4 => [(100, MUCH); 3],
+            4 => [(100, MUCH), (100, MUCH), (300, MUCH)],
+            _ => [(aaa(day), MUCH), (100, MUCH), ccc(day)],
+        })
+        .collect();
+    trio(&rows)
+}
+
+const WEEKLY: &str = "every = 'week'\nweights = { AAA = '40%', BBB = '30%', CCC = '20%' }";
+
+fn sales_of_ccc(result: &ReplayResult) -> Vec<(i64, Decimal)> {
+    let all = fills_from(result, 0).into_iter();
+    all.filter(|(symbol, _, side, _)| symbol == "CCC" && *side == Sell)
+        .map(|(_, day, _, qty)| (day, qty))
+        .collect()
+}
+
+#[test]
+fn a_sale_still_waiting_on_a_rebalance_date_gets_the_new_quantity() {
+    let cfg = ReplayConfig {
+        fill_model: FillModel::default(),
+        ..cfg(dec!(100000), CostModel::none())
+    };
+    let spec = spec(&["AAA", "BBB", "CCC"], WEEKLY);
+    // Nothing trades in CCC until day 12, and on day 11 the next week begins.
+    let sold = |price| {
+        let waits = |day| (price, if day < 12 { 0 } else { MUCH });
+        let events = a_sale_that_waits_for_the_next_week(|_| 100, waits);
+        sales_of_ccc(&run(&spec, &events, &cfg))
+    };
+    // 600 in cash, 454 AAA, 340 BBB and 200 CCC at 150 are 110,000. A fifth of that is 146 CCC.
+    assert_eq!(sold(150), [(12, dec!(54))]);
+    // At 100 the account is worth 100,000, and the 200 CCC are right as they are.
+    assert_eq!(sold(100), []);
+}
+
+#[test]
+fn a_waiting_sale_of_a_share_without_bars_gets_the_new_quantity_too() {
+    // CCC has no bar from day 5 to day 13. AAA doubles, so a fifth of the account is more CCC.
+    let ccc = |day| (if day < 14 { 0 } else { 300 }, MUCH);
+    let events = a_sale_that_waits_for_the_next_week(|_| 200, ccc);
+    let spec = spec(&["AAA", "BBB", "CCC"], WEEKLY);
+    let replayed = run(&spec, &events, &cfg(dec!(100000), CostModel::us_zero()));
+    let sold = sales_of_ccc(&replayed);
+    // Day 12 is the first finished day of the week. The account is worth just under 180,000, because
+    // the buys cost a little, and a fifth of that is 119 CCC at the last price of 300.
+    assert_eq!(sold.first(), Some(&(14, dec!(81))), "{sold:?}");
+
+    let (mut paper, _) = paper(&spec, &events, dec!(100000));
+    let mut expected = replayed.fills;
+    // Orders that fill at one open are booked bar by bar on paper.
+    for fills in [&mut paper, &mut expected] {
+        fills.iter_mut().for_each(|f| f.venue_order_id.clear());
+        fills.sort_by(|a, b| a.client_order_id.cmp(&b.client_order_id));
+    }
+    assert_eq!(paper, expected);
 }

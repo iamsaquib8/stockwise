@@ -29,6 +29,7 @@ Effort: S under a day, M a few days, L a week or more.
   ([#482](https://github.com/iamsaquib8/stockwise/issues/482)). Why: [cointop #75](https://github.com/cointop-sh/cointop/issues/75), [openalgo #272](https://github.com/marketcalls/openalgo/issues/272)
 - ✅ A local store of daily and one-minute bars and recorded ticks, with checksums. A range downloads
   once and only new bars are fetched
+- ✅ Backtests on your own prices from a CSV file ([#514](https://github.com/iamsaquib8/stockwise/issues/514)). Why: The way out when a source breaks
 - ✅ Official NSE daily prices, adjusted for splits and bonuses, and BSE daily prices as traded. Why: Libraries for this break often ([jugaad-data #81](https://github.com/jugaad-py/jugaad-data/issues/81))
 - ✅ Backtests with next-open fills, exact decimals, costs, refused orders explained, and walk-forward,
   Monte Carlo and CPCV ([#394](https://github.com/iamsaquib8/stockwise/issues/394)). Why: Look-ahead and short history are the top trust questions
@@ -43,6 +44,8 @@ Effort: S under a day, M a few days, L a week or more.
 - ✅ Paper trading behind risk limits, with waiting limit orders and the cost before you order
 - ✅ Paper orders and backtests in London and other listings whose currency only the price feed knows,
   with pence booked as pounds ([#388](https://github.com/iamsaquib8/stockwise/issues/388))
+- ✅ Paper positions and waiting orders that follow a split or bonus issue
+  ([#511](https://github.com/iamsaquib8/stockwise/issues/511))
 - ✅ An MCP server with 15 tools for AI apps: paper orders only
 - ✅ Live prices, order books, running strategies and risk limits that an AI app can subscribe to
   ([#485](https://github.com/iamsaquib8/stockwise/issues/485))
@@ -55,7 +58,6 @@ What does not work yet is on one page:
 
 | | Gap | Effort |
 |---|---|---|
-| 📋 | **Handle a split while you hold a paper position.** | M |
 | 📋 | **Count the daily loss from the day's start**, not from the purchase price. | S |
 | 📋 | **Adjust BSE prices and follow renamed shares.** | M |
 
@@ -93,7 +95,6 @@ README.
 | | You could now ... | Why we think so | Effort |
 |---|---|---|---|
 | 📋 | **See how far `run` has drifted from the backtest.** | Asked for in [freqtrade](https://github.com/freqtrade/freqtrade/issues/7190) | S |
-| 📋 | **Bring your own prices** from a CSV file. | The way out when a source breaks | S |
 
 **AI**
 

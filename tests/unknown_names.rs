@@ -11,10 +11,33 @@ use std::time::{Duration, Instant};
 
 /// Exit code and stderr. Its input stays open and silent, so a command that asks something hangs.
 fn run(name: &str, args: &[&str]) -> (Option<i32>, String) {
+    run_after(name, &[], args)
+}
+
+/// [`run`] after another command in the same home, which has prices in `own.csv`.
+fn run_after(name: &str, setup: &[&str], args: &[&str]) -> (Option<i32>, String) {
     let home =
         std::env::temp_dir().join(format!("stockwise-unknown-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).unwrap();
+    if !setup.is_empty() {
+        let rows = (1..=9).map(|day| format!("2024-01-0{day},10,10,10,10,1\n"));
+        let csv = format!(
+            "date,open,high,low,close,volume\n{}",
+            rows.collect::<String>()
+        );
+        std::fs::write(home.join("own.csv"), csv).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_stockwise"));
+        let done = offline(&mut command)
+            .args(setup)
+            .current_dir(&home)
+            .env("HOME", &home)
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+    }
     let mut command = Command::new(env!("CARGO_BIN_EXE_stockwise"));
     let mut child = offline(&mut command)
         .args(args)
@@ -148,4 +171,45 @@ fn commands_for_saved_prices_search_nothing() {
         );
         assert!(!err.contains("search"), "{command}: {err}");
     }
+}
+
+/// With `--own-prices` only what the user loaded counts.
+#[test]
+fn a_backtest_on_own_prices_searches_nothing_and_names_only_loaded_shares() {
+    let test = |name: &str, symbols: &str, setup: &[&str]| {
+        let args = [
+            "backtest",
+            "sma-cross",
+            "--own-prices",
+            "--symbols",
+            symbols,
+        ];
+        let (code, err) = run_after(&format!("own-{name}"), setup, &args);
+        assert_eq!(code, Some(1), "{symbols}: {err}");
+        assert!(!err.contains("search"), "{symbols}: {err}");
+        err
+    };
+    for (name, symbols) in [
+        ("ambiguous", "HDFC"),
+        ("listed", "INFY"),
+        ("spaces", "Tata Motors"),
+        ("unknown", "Zee Entertainment"),
+        ("word", "SUZLON"),
+        ("mixed", "INFY.NS,SUZLON"),
+    ] {
+        let err = test(name, symbols, &[]);
+        assert!(!err.contains("did you mean"), "{symbols}: {err}");
+        assert!(!err.contains("TMPV.NS"), "{symbols}: {err}");
+        assert!(err.contains("your own"), "{symbols}: {err}");
+    }
+    let import = [
+        "vault",
+        "import",
+        "HDFCLIFE.NS",
+        "own.csv",
+        "--split-adjusted",
+        "yes",
+    ];
+    let err = test("loaded", "HDFC", &import);
+    assert!(err.contains("(did you mean HDFCLIFE.NS?)"), "{err}");
 }

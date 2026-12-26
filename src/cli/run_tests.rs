@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use stockwise_engine::{
     FillTiming, ReplayConfig, SmaCrossStrategy, StrategyContext, TrailingStopStrategy, run_replay,
 };
-use stockwise_types::{OrderType, RiskLimits, SessionState, TimeInForce};
+use stockwise_types::{OrderType, RiskLimits, SessionState, Split, SplitRatio, TimeInForce};
 use stockwise_venues::risk::ReadLimits;
 use stockwise_venues::{History, ReconnectPolicy};
 
@@ -55,6 +55,20 @@ struct Venue {
     hours: Option<(i64, i64)>,
     /// The first quotes of this share's bars come so much later than the open.
     slow: Option<(InstrumentId, i64)>,
+    split: Option<Split>,
+    refuses: Option<Refusal>,
+    /// In the last minute before the session that opens then the quote is one of that minute.
+    early: Option<i64>,
+    no_quotes: bool,
+}
+
+/// Asked for the history of a share after a point in time, the venue does not answer the second and the
+/// fourth time: it gives the bar, and says nothing about splits.
+#[derive(Clone)]
+struct Refusal {
+    id: InstrumentId,
+    after_ns: i64,
+    asked: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Venue {
@@ -69,6 +83,18 @@ impl Venue {
     }
 }
 
+/// `bar`, given in new shares, as a venue shows it at `now_ns`: in old ones until the split.
+fn as_of(bar: &Bar, split: Option<&Split>, now_ns: i64) -> Bar {
+    let mut bar = bar.clone();
+    if let Some(split) = split.filter(|s| now_ns < s.ex_ns && s.instrument == bar.instrument) {
+        let ratio = split.ratio.unwrap();
+        for price in [&mut bar.open, &mut bar.high, &mut bar.low, &mut bar.close] {
+            *price = px(ratio.qty(price.as_decimal()).unwrap());
+        }
+    }
+    bar
+}
+
 fn price_between(bar: &Bar) -> Price {
     px((bar.open.as_decimal() + bar.close.as_decimal()) / dec!(2))
 }
@@ -81,6 +107,9 @@ impl MarketFeed for Venue {
 
     async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
         let now = self.check()?;
+        if self.no_quotes {
+            return Err(VenueError::Disconnected("test".into()));
+        }
         let slow = self.slow.as_ref().filter(|(slow, _)| slow == id);
         let first_ns = slow.map_or(0, |(_, by)| *by);
         let bar = self
@@ -88,6 +117,7 @@ impl MarketFeed for Venue {
             .iter()
             .rfind(|b| b.instrument == *id && b.open_ts_ns + first_ns <= now)
             .ok_or_else(|| VenueError::NotFound(id.to_string()))?;
+        let bar = &as_of(bar, self.split.as_ref(), now);
         let half = (bar.close_ts_ns - bar.open_ts_ns + 1) / 2;
         let (last, ts_ns) = if now > bar.close_ts_ns {
             (bar.close, (bar.close_ts_ns + 1 + MINUTE_NS).min(now))
@@ -96,6 +126,8 @@ impl MarketFeed for Venue {
         } else {
             (bar.open, bar.open_ts_ns)
         };
+        let soon = |open_ns: &i64| (open_ns - MINUTE_NS..*open_ns).contains(&now);
+        let ts_ns = self.early.filter(soon).map_or(ts_ns, |_| now);
         Ok(Tick {
             instrument: bar.instrument.clone(),
             ts_ns,
@@ -137,7 +169,7 @@ impl MarketFeed for Venue {
             .iter()
             .filter(|b| b.instrument == *id && (from_ns..=to_ns).contains(&b.open_ts_ns))
             .filter(|b| b.close_ts_ns + late(b) <= now)
-            .cloned()
+            .map(|b| as_of(b, self.split.as_ref(), now))
             .collect())
     }
 
@@ -148,6 +180,17 @@ impl MarketFeed for Venue {
         from_ns: i64,
         to_ns: i64,
     ) -> Result<History, VenueError> {
+        if let Some(refusal) = &self.refuses
+            && refusal.id == *id
+            && refusal.after_ns <= self.clock.now_ns()
+            && [1, 3].contains(
+                &refusal
+                    .asked
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            )
+        {
+            return Err(VenueError::Disconnected("test".into()));
+        }
         let bars = self
             .fetch_bars_between(id, resolution, from_ns, to_ns)
             .await?;
@@ -157,8 +200,12 @@ impl MarketFeed for Venue {
                 && (from_ns..=to_ns).contains(&u.open_ts_ns)
                 && bars.iter().all(|b| b.open_ts_ns < u.open_ts_ns)
         });
+        let split = self.split.iter().cloned();
+        let split = split.filter(|s| s.instrument == *id && s.ex_ns <= now);
+        let splits = split.filter(|s| (from_ns..=to_ns).contains(&s.ex_ns));
         Ok(History {
             bars,
+            splits: splits.collect(),
             unofficial,
             hours: self.hours,
             ..History::default()
@@ -243,6 +290,14 @@ fn sma() -> Box<dyn Strategy> {
 
 fn trailing() -> Box<dyn Strategy> {
     Box::new(TrailingStopStrategy::new(sma(), Some(dec!(1)), None))
+}
+
+/// Buys whenever it holds nothing, and sells after three bars.
+fn three_bars() -> Box<dyn Strategy> {
+    let text = "name = \"three\"\nkind = \"rules\"\norder_qty = \"3\"\nentry = [\"close > 1\"]\n\
+                exit = [\"close < 1\"]\nexit_after_bars = 3\n";
+    let spec: stockwise_engine::TomlStrategySpec = toml::from_str(text).unwrap();
+    spec.build().unwrap()
 }
 
 /// What has to be the same: bar the order filled in, side, size, price and fee.
@@ -330,6 +385,18 @@ struct Session1 {
     down: Option<(i64, i64)>,
     hours: Option<(i64, i64)>,
     slow: Option<(InstrumentId, i64)>,
+    split: Option<Split>,
+    refuses: Option<Refusal>,
+    early: Option<i64>,
+    /// The venue has bars and no quotes.
+    no_quotes: bool,
+    /// Bars decided on before a split, and those when a session ended for one.
+    decided: BTreeMap<InstrumentId, i64>,
+    /// The bars so far are in the prices the venue gives now.
+    current: bool,
+    /// The history was saved before the split.
+    stale: bool,
+    ended: std::sync::Mutex<BTreeMap<InstrumentId, i64>>,
     sleep: Option<(i64, i64)>,
     basket: bool,
     /// Bars of symbols that the rules only look at.
@@ -351,6 +418,14 @@ impl Session1 {
             down: None,
             hours: None,
             slow: None,
+            split: None,
+            refuses: None,
+            early: None,
+            no_quotes: false,
+            decided: BTreeMap::new(),
+            current: false,
+            stale: false,
+            ended: std::sync::Mutex::default(),
             sleep: None,
             basket: false,
             references: Vec::new(),
@@ -376,6 +451,10 @@ impl Session1 {
             down: self.down,
             hours: self.hours,
             slow: self.slow.clone(),
+            split: self.split.clone(),
+            refuses: self.refuses.clone(),
+            early: self.early,
+            no_quotes: self.no_quotes,
         };
         let mut symbols: Vec<_> = self.bars.iter().map(|b| b.instrument.clone()).collect();
         symbols.sort();
@@ -383,7 +462,8 @@ impl Session1 {
         let mut known: BTreeMap<_, Vec<Bar>> = BTreeMap::new();
         for bar in &self.references {
             let bars = known.entry(bar.instrument.clone()).or_default();
-            bars.extend((bar.close_ts_ns < from_ns).then(|| bar.clone()));
+            let shown = as_of(bar, self.split.as_ref(), from_ns);
+            bars.extend((bar.close_ts_ns < from_ns).then_some(shown));
         }
         let settings = Settings {
             symbols,
@@ -399,6 +479,9 @@ impl Session1 {
                 ..offline()
             },
             started_ns: from_ns - self.loading_ns,
+            loaded_ns: from_ns,
+            decided: self.decided.clone(),
+            current: self.current,
             basket: self.basket,
             references: known.into_iter().collect(),
         };
@@ -406,7 +489,7 @@ impl Session1 {
             .bars
             .iter()
             .filter(|b| b.close_ts_ns < from_ns)
-            .cloned()
+            .map(|b| as_of(b, self.split.as_ref(), if self.stale { 0 } else { from_ns }))
             .collect();
         let mut account = db.open();
         account
@@ -421,7 +504,7 @@ impl Session1 {
             });
         };
         let nanos = u64::try_from(to_ns - from_ns).unwrap();
-        run(
+        let ended = run(
             settings,
             self.risk
                 .clone()
@@ -436,6 +519,10 @@ impl Session1 {
         )
         .await
         .unwrap();
+        if let Ended::Split { decided } = ended {
+            said.push(format!("split {}", clock.now_ns()));
+            *self.ended.lock().unwrap() = decided;
+        }
         said
     }
 }
@@ -448,8 +535,14 @@ fn after(bars: &[Bar], n: usize) -> i64 {
 #[tokio::test(start_paused = true)]
 async fn daily_bars_trade_as_in_the_backtest() {
     let bars = us_days(30);
-    for (tag, strategy) in [("sma", sma as fn() -> _), ("trail", trailing)] {
-        let want = backtest(strategy(), &bars);
+    for (tag, strategy) in [
+        ("sma", sma as fn() -> _),
+        ("trail", trailing),
+        ("three", three_bars),
+    ] {
+        // `run` starts to trade on day 5, with nothing in the account.
+        let first = if tag == "three" { 5 } else { 0 };
+        let want = backtest(strategy(), &bars[first..]);
         assert!(want.len() > 3, "{want:?}");
         let db = Db::new(tag);
         let said = Session1::daily(&bars)
@@ -695,25 +788,37 @@ async fn the_settings_file_halts_a_run_that_is_going() {
 #[tokio::test(start_paused = true)]
 async fn a_restart_goes_on_where_the_run_stopped() {
     let bars = us_days(25);
-    let want = backtest(trailing(), &bars);
-    let db = Db::new("restart");
-    let session = Session1::daily(&bars);
+    stopped_and_started("restart", trailing, &bars, backtest(trailing(), &bars)).await;
+    // The bars held before a restart count too. `run` starts to trade on day 5.
+    let want = backtest(three_bars(), &bars[5..]);
+    assert!(want.len() > 6, "{want:?}");
+    stopped_and_started("restart-three", three_bars, &bars, want).await;
+}
+
+async fn stopped_and_started(
+    tag: &str,
+    strategy: fn() -> Box<dyn Strategy>,
+    bars: &[Bar],
+    want: Vec<Trade>,
+) {
+    let db = Db::new(tag);
+    let session = Session1::daily(bars);
     // Stop in the middle of a session, before it opens and right after each decision.
-    let mut from = after(&bars, 4);
+    let mut from = after(bars, 4);
     let mut said = Vec::new();
     for n in 5..24 {
         let stop = match n % 3 {
             0 => bars[n].open_ts_ns + HOUR_NS,
             1 => bars[n].open_ts_ns - 3 * HOUR_NS,
-            _ => after(&bars, n),
+            _ => after(bars, n),
         };
         if stop > from {
-            said.extend(session.run(&db, trailing(), from, stop).await);
+            said.extend(session.run(&db, strategy(), from, stop).await);
             from = stop + MINUTE_NS;
         }
     }
-    said.extend(session.run(&db, trailing(), from, after(&bars, 24)).await);
-    assert_eq!(trades(&db.fills(), &bars), want, "{said:#?}");
+    said.extend(session.run(&db, strategy(), from, after(bars, 24)).await);
+    assert_eq!(trades(&db.fills(), bars), want, "{said:#?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1977,6 +2082,314 @@ fn a_price_in_another_unit_values_nothing_and_its_order_leaves_no_cash_behind() 
     assert_eq!(cash.len(), 1, "{cash:?}");
 }
 
+/// Go on after a split as the command does: with the bars as they are now, and those not decided on yet
+/// still to come. `from_ns` is when the session before began. Returns when that one ended.
+fn go_on(session: &mut Session1, said: &[String], from_ns: i64) -> i64 {
+    let ended = said.last().and_then(|s| s.strip_prefix("split "));
+    let ended_ns: i64 = ended
+        .unwrap_or_else(|| panic!("{said:#?}"))
+        .parse()
+        .unwrap();
+    session.loading_ns = ended_ns - from_ns;
+    session.decided = std::mem::take(&mut session.ended.lock().unwrap());
+    (session.current, session.stale) = (true, false);
+    ended_ns
+}
+
+/// Two shares are traded and there are no quotes. The bars of a day come together, and the look for a split
+/// of the second share fails at first, so the first one is decided on before `run` starts again.
+#[tokio::test(start_paused = true)]
+async fn a_bar_held_back_for_a_split_is_decided_after_the_restart() {
+    let days = us_days(25);
+    let opens = days.iter().map(|b| b.open_ts_ns);
+    let other = walk("MSFT", 6, opens, 13 * HOUR_NS / 2);
+    let both: Vec<Bar> = days.iter().chain(&other).cloned().collect();
+    let trades_of = |fills: &[Fill], bars: &[Bar]| {
+        let own = fills.iter().filter(|f| f.instrument == bars[0].instrument);
+        let own: Vec<_> = own.cloned().collect();
+        let when = trades(&own, bars).into_iter().map(|t| (t.0, t.1));
+        when.collect::<Vec<_>>()
+    };
+    let want =
+        |bars: &[Bar]| -> Vec<_> { backtest(sma(), bars).iter().map(|t| (t.0, t.1)).collect() };
+    // MSFT is decided on the day of the split and trades the morning after.
+    let day = (8..23)
+        .find(|n| want(&other).iter().any(|t| t.0 == days[n + 1].open_ts_ns))
+        .unwrap();
+    let mut session = Session1::daily(&both);
+    session.no_quotes = true;
+    session.split = Some(Split {
+        instrument: inst("MSFT"),
+        ex_ns: days[day].open_ts_ns,
+        ratio: SplitRatio::try_new(dec!(5), dec!(1)),
+    });
+    session.refuses = Some(Refusal {
+        id: inst("MSFT"),
+        after_ns: days[day].close_ts_ns,
+        asked: Arc::default(),
+    });
+    let db = Db::new("staggered");
+    let (from, to) = (after(&days, 4), after(&days, 24));
+    let mut said = session.run(&db, sma(), from, to).await;
+    let ended_ns = go_on(&mut session, &said, from);
+    // The first share decided on that day, and the second did not.
+    let on_that_day = bar_time(SegmentKind::Bars1d, days[day].open_ts_ns);
+    let decided = said.iter().filter(|s| s.starts_with(&on_that_day)).count();
+    assert_eq!(decided, 1, "{said:#?}");
+    said.extend(session.run(&db, sma(), ended_ns, to).await);
+    for bars in [&days, &other] {
+        assert_eq!(trades_of(&db.fills(), bars), want(bars), "{said:#?}");
+    }
+}
+
+/// AAPL is traded by what NVDA does, and NVDA is split 10 for 1. To the rules that would be a fall of 90%.
+async fn trades_through_a_split_of_a_share_looked_at(tag: &str, refused: bool) {
+    let days = us_days(25);
+    let opens = days.iter().map(|b| b.open_ts_ns);
+    let other = walk("NVDA", 6, opens, 13 * HOUR_NS / 2);
+    let want = backtest(follows("NVDA", &other), &days[5..]);
+    // The rules decide on the day of the split, at whose end `run` hears of it, and trade the morning after.
+    let day = (12..20)
+        .find(|n| want.iter().any(|t| t.0 == days[n + 1].open_ts_ns))
+        .unwrap();
+    let mut session = Session1 {
+        references: other,
+        ..Session1::daily(&days)
+    };
+    session.split = Some(Split {
+        instrument: inst("NVDA"),
+        ex_ns: days[day].open_ts_ns,
+        ratio: SplitRatio::try_new(dec!(10), dec!(1)),
+    });
+    // The bar comes, and the look for splits right after it gets no answer.
+    session.refuses = refused.then(|| Refusal {
+        id: inst("NVDA"),
+        after_ns: days[day].close_ts_ns,
+        asked: Arc::default(),
+    });
+    let db = Db::new(tag);
+    let (from, to) = (after(&days, 4), after(&days, 24));
+    let said = session.run(&db, follows("NVDA", &[]), from, to).await;
+    let ended_ns = go_on(&mut session, &said, from);
+    let late_ns = ended_ns - days[day].close_ts_ns;
+    assert!(
+        (0..10 * MINUTE_NS).contains(&late_ns),
+        "{late_ns} {said:#?}"
+    );
+
+    let said = session.run(&db, follows("NVDA", &[]), ended_ns, to).await;
+    assert_eq!(trades(&db.fills(), &days), want, "{said:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_split_of_a_share_the_rules_look_at_costs_no_decision() {
+    trades_through_a_split_of_a_share_looked_at("looked-at", false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bar_waits_while_splits_cannot_be_asked_for() {
+    trades_through_a_split_of_a_share_looked_at("looked-at-refused", true).await;
+}
+
+/// The strategy holds shares when `old` of them become `new`. Its averages would take the new price for a
+/// crash or a jump, and the holding would count at the wrong value.
+async fn trades_through_a_split(tag: &str, (new, old): (i64, i64)) {
+    let (asleep, early) = (tag == "asleep", tag == "early");
+    let bars = us_days(20);
+    let want = backtest(sma(), &bars);
+    // The day after a buy, so that the holding is corrected before it is sold.
+    let bought = want.iter().find(|t| t.1 == Side::Buy).unwrap().0;
+    let day = bars.iter().position(|b| b.open_ts_ns == bought).unwrap() + 1;
+    assert!(
+        want.iter()
+            .any(|t| t.1 == Side::Sell && t.0 > bars[day].open_ts_ns)
+    );
+    let (from, ex_ns) = (after(&bars, 4), bars[day].open_ts_ns);
+    let ratio = SplitRatio::try_new(new.into(), old.into()).unwrap();
+    let mut session = Session1::daily(&bars);
+    session.split = Some(Split {
+        instrument: inst(AAPL),
+        ex_ns,
+        ratio: Some(ratio),
+    });
+    session.early = early.then_some(ex_ns);
+    // Asleep over the open, the account is corrected with the prices missed.
+    session.sleep = asleep.then_some((ex_ns - HOUR_NS - from, 2 * HOUR_NS));
+    let db = Db::new(&format!("split-{tag}"));
+    let said = session.run(&db, sma(), from, after(&bars, 19)).await;
+    let ended_ns = go_on(&mut session, &said, from);
+    assert!(ended_ns - ex_ns < 2 * HOUR_NS, "{said:#?}");
+    assert!(asleep || ended_ns - ex_ns < 2 * MINUTE_NS, "{said:#?}");
+    let told = |said: &[String]| {
+        said.iter()
+            .filter(|s| s.contains(&ratio.to_string()))
+            .count()
+    };
+    assert_eq!(told(&said), 1, "{said:#?}");
+    let held = db.open().positions().unwrap()[0].net_qty();
+    assert_eq!(Some(held), ratio.qty(dec!(3)));
+
+    // The command starts the strategy again on the new prices.
+    session.sleep = None;
+    let said = session.run(&db, sma(), ended_ns, after(&bars, 19)).await;
+    let when = |trades: &[Trade]| -> Vec<_> { trades.iter().map(|t| (t.0, t.1)).collect() };
+    let ran = trades(&db.fills(), &bars);
+    assert_eq!(when(&ran), when(&want), "{said:#?}");
+    assert_eq!(told(&said), 0, "{said:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_strategy_trades_through_a_split_as_in_the_backtest() {
+    trades_through_a_split("five", (5, 1)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_strategy_trades_through_a_reverse_split_as_in_the_backtest() {
+    trades_through_a_split("half", (1, 2)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_strategy_trades_through_a_split_that_came_while_the_computer_slept() {
+    trades_through_a_split("asleep", (5, 1)).await;
+}
+
+/// The venue names the split at the open, so asking on a quote from just before it is too early.
+#[tokio::test(start_paused = true)]
+async fn a_quote_from_just_before_the_open_does_not_pass_for_a_look_at_the_split() {
+    trades_through_a_split("early", (5, 1)).await;
+}
+
+/// Without a connection the bars that were saved before a split stand in. Some of them can be newer.
+#[tokio::test]
+async fn a_strategy_starts_again_on_the_prices_the_venue_gives_now() {
+    let bars = us_days(12);
+    let clock = Arc::new(TestClock::at(after(&bars, 11), None));
+    let venue = |down, listed: Vec<Bar>| Venue {
+        clock: Arc::clone(&clock),
+        bars: listed.clone(),
+        daily: listed,
+        late: None,
+        unofficial: None,
+        down,
+        hours: None,
+        slow: None,
+        split: None,
+        refuses: None,
+        early: None,
+        no_quotes: false,
+    };
+    // In the prices of old shares, before a split and before the smallest reverse split there is.
+    let before = |new: i64, old: i64, bar: &Bar| {
+        let split = Split {
+            instrument: inst(AAPL),
+            ex_ns: i64::MAX,
+            ratio: SplitRatio::try_new(new.into(), old.into()),
+        };
+        as_of(bar, Some(&split), 0)
+    };
+    let kind = SegmentKind::Bars1d;
+    for (new, old) in [(5, 1), (100, 101)] {
+        for stale in [0..11, 0..1, 5..7, 10..11] {
+            let mut saved = bars[..11].to_vec();
+            for bar in &mut saved[stale] {
+                *bar = before(new, old, bar);
+            }
+            let loaded = (saved.clone(), vec![(inst(AAPL), saved)]);
+            let feed = venue(None, bars.clone());
+            let (history, looked_at) = at_current_prices(&feed, loaded, kind, clock.as_ref())
+                .await
+                .unwrap();
+            assert_eq!(history, bars[..11]);
+            assert_eq!(looked_at[0].1, bars[..11]);
+        }
+    }
+    // The venue leaves out one day and the last three, which were saved before the split. The day after
+    // those has no official close yet, and comes apart from the others.
+    let listed = [&bars[..3], &bars[4..8]].concat();
+    let mut saved = bars.clone();
+    for bar in &mut saved[8..11] {
+        *bar = before(5, 1, bar);
+    }
+    let mut feed = venue(None, listed.clone());
+    feed.unofficial = Some(bars[11].clone());
+    let loaded = (saved, Vec::new());
+    let (history, _) = at_current_prices(&feed, loaded, kind, clock.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(history, [&listed[..], &bars[11..]].concat());
+    // It does not answer, or not about these days.
+    for (down, listed) in [(Some((0, i64::MAX)), bars.clone()), (None, Vec::new())] {
+        let loaded = (bars[..11].to_vec(), Vec::new());
+        let result = at_current_prices(&venue(down, listed), loaded, kind, clock.as_ref()).await;
+        assert!(result.unwrap_err().to_string().contains("no prices for"));
+    }
+}
+
+/// `run` is started after a split, with bars that were saved before it because the venue did not answer at
+/// first. The account is corrected at the start, or was by another command already.
+#[tokio::test(start_paused = true)]
+async fn a_start_after_a_split_does_not_use_bars_saved_before_it() {
+    let bars = us_days(20);
+    let want = backtest(sma(), &bars);
+    let bought = want.iter().find(|t| t.1 == Side::Buy).unwrap().0;
+    let day = bars.iter().position(|b| b.open_ts_ns == bought).unwrap() + 1;
+    for booked in [false, true] {
+        let mut session = Session1::daily(&bars);
+        session.split = Some(Split {
+            instrument: inst(AAPL),
+            ex_ns: bars[day].open_ts_ns,
+            ratio: SplitRatio::try_new(dec!(5), dec!(1)),
+        });
+        let db = Db::new(&format!("stale-start-{booked}"));
+        let stopped = after(&bars, day - 1);
+        session.run(&db, sma(), after(&bars, 4), stopped).await;
+        let from = bars[day].open_ts_ns + HOUR_NS;
+        if booked {
+            let split = session.split.clone().unwrap();
+            db.open().book_split(&split, from).unwrap();
+        }
+        session.stale = true;
+        let said = session.run(&db, sma(), from, after(&bars, 19)).await;
+        let ended_ns = go_on(&mut session, &said, from);
+        assert_eq!(ended_ns, from, "{said:#?}");
+        // Without a second restart.
+        let said = session.run(&db, sma(), from, after(&bars, 19)).await;
+        let when = |trades: &[Trade]| -> Vec<_> { trades.iter().map(|t| (t.0, t.1)).collect() };
+        assert_eq!(when(&trades(&db.fills(), &bars)), when(&want), "{said:#?}");
+    }
+}
+
+/// An order that waits over the weekend of a split is for the same money afterwards.
+#[tokio::test(start_paused = true)]
+async fn an_order_decided_before_a_split_fills_in_new_shares() {
+    let bars = us_days(30);
+    let want = backtest(sma(), &bars);
+    let bought = want.iter().find(|t| t.1 == Side::Buy).unwrap().0;
+    let mut session = Session1::daily(&bars);
+    session.split = Some(Split {
+        instrument: inst(AAPL),
+        ex_ns: bought,
+        ratio: SplitRatio::try_new(dec!(5), dec!(1)),
+    });
+    let db = Db::new("split-waiting");
+    let day = bars.iter().position(|b| b.open_ts_ns == bought).unwrap();
+    let said = session
+        .run(&db, sma(), after(&bars, 4), after(&bars, day))
+        .await;
+    assert!(
+        said.iter().any(|s| s.contains("now to buy 15")),
+        "{said:#?}"
+    );
+    session
+        .run(&db, sma(), bought + 5 * MINUTE_NS, after(&bars, day))
+        .await;
+    let fills = db.fills();
+    assert_eq!(fills.len(), 1, "{fills:?}");
+    assert_eq!(fills[0].fill_qty.as_decimal(), dec!(15));
+    let first = CostModel::for_instrument(&inst(AAPL)).try_fill_price(Side::Buy, bars[day].open);
+    assert_eq!(Some(fills[0].fill_price), first);
+}
+
 #[tokio::test]
 async fn the_status_of_a_run_names_only_orders_of_that_run() {
     let db = Db::new("status");
@@ -1987,7 +2400,8 @@ async fn the_status_of_a_run_names_only_orders_of_that_run() {
             serde_json::from_slice(&std::fs::read(file.path()).unwrap()).unwrap();
         saved["last_order"].as_str().map(str::to_string)
     };
-    let own = order_prefix(12);
+    // It started again at 20, after a split.
+    let own = [order_prefix(12), order_prefix(20)];
     let save = |id: &str| {
         let event = ExecutionEvent::Rejected {
             client_order_id: id.into(),
@@ -2010,4 +2424,25 @@ async fn the_status_of_a_run_names_only_orders_of_that_run() {
     assert!(shown.contains("test of run-12-sma-cross-1"), "{shown}");
     save("cli-13");
     assert_eq!(last_order(), Some(shown), "the own order stays");
+    save("run-20-sma-cross-1");
+    let shown = last_order().unwrap();
+    assert!(shown.contains("test of run-20-sma-cross-1"), "{shown}");
+}
+
+/// After a split `run` loads its bars again, and a symbol it already trades is no wrong name.
+#[tokio::test]
+async fn only_the_first_load_looks_for_other_names() {
+    // The built-in names know HDFC, so nothing is searched.
+    let hdfc: [InstrumentId; 1] = ["HDFC".parse().unwrap()];
+    let feed = crate::cli::references::tests::Nothing;
+    let clock = WallClock::new();
+    for (ids, looked_at) in [(&hdfc[..], &[][..]), (&[][..], &hdfc[..])] {
+        for first in [true, false] {
+            let kind = SegmentKind::Bars1d;
+            let loaded = load_bars(&feed, ids, looked_at, kind, &clock, first).await;
+            let text = format!("{:#}", loaded.unwrap_err());
+            assert_eq!(text.contains("did you mean"), first, "{text}");
+            assert!(text.contains("404"), "{text}");
+        }
+    }
 }

@@ -15,12 +15,13 @@ pass `--config <file>`. Unknown keys are errors.
 
 - Check the spelling. Use `.NS` or `.BO` for India.
 - `unknown exchange prefix`: use a supported prefix, or the Yahoo ticker such as `VOD.L`.
-- Network errors and rate limits come from the free feeds. Wait and try again.
+- Network errors and rate limits come from the free feeds. Wait and try again. Until then `watch` and
+  `statusbar` show the last good price and its age. Orders are refused.
 
 ## A price looks old
 
 Look at the row's state on the desk: live, polled, stale, failing or closed. A closed market shows
-its last price.
+its last price. `stockwise watch` shows the time of each price, or its date if it is not from today.
 
 ## The stream is unavailable
 

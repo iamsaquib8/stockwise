@@ -1,12 +1,13 @@
 //! High-level partitioned `.swv` market-data vault API.
 
 use crate::catalog::{Catalog, SegmentMeta};
+use crate::damage::{Damaged, month_range};
 use crate::segment::{
-    ensure_bar_kind, infer_bars_scales, infer_ticks_scales, read_bars_segment,
+    ensure_bar_kind, fit_bars, fit_ticks, infer_bars_scales, infer_ticks_scales, read_bars_segment,
     read_book_l2_segment, read_ticks_segment, verify_segment_file, write_bars_segment,
     write_ticks_segment,
 };
-use crate::{SegmentKind, VaultError};
+use crate::{SegmentKind, SwvHeader, VaultError};
 use chrono::{DateTime, Datelike};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -67,7 +68,7 @@ struct WrittenPeriod {
 }
 
 /// Check `bars` and split them by UTC month.
-fn partition_bars(
+pub(crate) fn partition_bars(
     instrument: &InstrumentId,
     kind: SegmentKind,
     bars: &[Bar],
@@ -268,7 +269,8 @@ impl Vault {
         for bar in incoming {
             merged_map.insert(key(&bar), bar);
         }
-        let merged: Vec<Bar> = merged_map.into_values().collect();
+        let mut merged: Vec<Bar> = merged_map.into_values().collect();
+        fit_bars(&mut merged)?;
         let (price_scale, qty_scale) = infer_bars_scales(&merged)?;
         let (header, byte_len) =
             write_bars_segment(&abs_path, kind, price_scale, qty_scale, &merged)?;
@@ -302,7 +304,7 @@ impl Vault {
     }
 
     /// [`Self::read_bars`] of the series saved under exactly the name `stored`, with prices as the
-    /// files keep them.
+    /// files keep them, without the months in `skip`.
     pub(crate) fn read_bars_stored_as(
         &self,
         stored: &InstrumentId,
@@ -310,6 +312,7 @@ impl Vault {
         kind: SegmentKind,
         from_ts_ns: i64,
         to_ts_ns: i64,
+        skip: &[Damaged],
     ) -> Result<Vec<Bar>, VaultError> {
         ensure_bar_kind(kind)?;
         if from_ts_ns > to_ts_ns {
@@ -320,6 +323,12 @@ impl Vault {
             .find_segments(stored, kind, from_ts_ns, to_ts_ns)?;
         let mut by_open_ts: BTreeMap<i64, Bar> = BTreeMap::new();
         for meta in segments {
+            // A bar belongs to the month it opens in, though it can end in the next one.
+            let elsewhere = month_range(&meta.period)
+                .is_some_and(|(first, last)| last < from_ts_ns || first > to_ts_ns);
+            if elsewhere || skip.iter().any(|d| d.period == meta.period) {
+                continue;
+            }
             let path = self.resolve_segment_path(&meta.rel_path)?;
             for bar in read_bars_segment(&path, instrument)? {
                 if bar.open_ts_ns >= from_ts_ns && bar.open_ts_ns <= to_ts_ns {
@@ -372,6 +381,7 @@ impl Vault {
                 merged.extend(read_ticks_segment(&abs_path, instrument)?);
             }
             merged.extend(incoming);
+            fit_ticks(&mut merged)?;
             merged.sort_by_key(|t| {
                 (
                     t.ts_ns,
@@ -567,42 +577,10 @@ impl Vault {
             .collect())
     }
 
-    fn verify_one(&self, meta: &SegmentMeta) -> Result<(), VaultError> {
+    pub(crate) fn verify_one(&self, meta: &SegmentMeta) -> Result<(), VaultError> {
         let path = self.resolve_segment_path(&meta.rel_path)?;
         let (header, byte_len) = verify_segment_file(&path)?;
-        if header.kind != meta.kind {
-            return Err(VaultError::UnexpectedSegmentKind {
-                expected: meta.kind,
-                actual: header.kind,
-            });
-        }
-        if header.price_scale != meta.price_scale {
-            return Err(VaultError::ScaleMismatch {
-                field: "price_scale",
-                expected: meta.price_scale,
-                actual: header.price_scale,
-            });
-        }
-        if header.qty_scale != meta.qty_scale {
-            return Err(VaultError::ScaleMismatch {
-                field: "qty_scale",
-                expected: meta.qty_scale,
-                actual: header.qty_scale,
-            });
-        }
-        if header.crc32 != meta.crc32 {
-            return Err(VaultError::CrcMismatch {
-                expected: meta.crc32,
-                actual: header.crc32,
-            });
-        }
-        if header.record_count != meta.record_count || byte_len != meta.byte_len {
-            return Err(VaultError::PayloadLengthMismatch {
-                expected: meta.byte_len,
-                actual: byte_len,
-            });
-        }
-        Ok(())
+        fits_catalog(&header, byte_len, meta)
     }
 
     /// Writes read, merge and replace whole month files, so only one writer may run at
@@ -700,7 +678,7 @@ impl Vault {
         })
     }
 
-    fn relative_segment_path(
+    pub(crate) fn relative_segment_path(
         &self,
         instrument: &InstrumentId,
         kind: SegmentKind,
@@ -1161,6 +1139,47 @@ fn escape_csv(value: &str) -> String {
     } else {
         value.to_string()
     }
+}
+
+/// Whether what a file says about itself is what the catalog says about it. Reads nothing.
+pub(crate) fn fits_catalog(
+    header: &SwvHeader,
+    byte_len: u64,
+    meta: &SegmentMeta,
+) -> Result<(), VaultError> {
+    if header.kind != meta.kind {
+        return Err(VaultError::UnexpectedSegmentKind {
+            expected: meta.kind,
+            actual: header.kind,
+        });
+    }
+    if header.price_scale != meta.price_scale {
+        return Err(VaultError::ScaleMismatch {
+            field: "price_scale",
+            expected: meta.price_scale,
+            actual: header.price_scale,
+        });
+    }
+    if header.qty_scale != meta.qty_scale {
+        return Err(VaultError::ScaleMismatch {
+            field: "qty_scale",
+            expected: meta.qty_scale,
+            actual: header.qty_scale,
+        });
+    }
+    if header.crc32 != meta.crc32 {
+        return Err(VaultError::CrcMismatch {
+            expected: meta.crc32,
+            actual: header.crc32,
+        });
+    }
+    if header.record_count != meta.record_count || byte_len != meta.byte_len {
+        return Err(VaultError::PayloadLengthMismatch {
+            expected: meta.byte_len,
+            actual: byte_len,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -17,6 +17,23 @@ behind, often about one price a second) and crypto from Binance and Coinbase. Ev
 polled, and indices are in effect polled. The desk marks each row live, polled, stale, failing or
 closed. No live price means no order.
 
+`watch`, `statusbar` and `backtest` name the source and the time of their prices. With `--json` they are
+`source` (`yahoo`, `binance`, `coinbase`, `nse` and `bse` for exchange files, or `own` for your own file) and
+`time`; a backtest has `last_bar`, the newest day it used, instead of `time`. With several sources in one test, `source` lists them
+with commas.
+
+### When a source fails
+
+`watch`, `watch --portfolio`, `statusbar` and `dashboard` show the last good price, marked as old. A portfolio
+total leaves out a price that could not be refreshed for more than 5 minutes. `backtest` uses the saved bars and
+says up to which day.
+
+Orders, `run` and the risk checks never use such a price. Without a current price from the source, an order is
+refused and a waiting order goes on waiting.
+
+The last good prices are kept in `stockwise/` in your OS cache directory (`~/.cache` on Linux,
+`~/Library/Caches` on macOS). You can delete them at any time.
+
 ## The vault
 
 Bars and recorded quotes are stored on your machine in `stockwise/vault/` in your OS data
@@ -24,6 +41,7 @@ directory (`~/.local/share` on Linux, `~/Library/Application Support` on macOS).
 
 - `segments/`: binary `.swv` files, each with a CRC32 checksum.
 - `catalog.db`: a SQLite index of those files.
+- `set-aside/`: files that were damaged, or saved in another currency. StockWise does not read them.
 
 ```bash
 stockwise vault pull AAPL --from 2016-01-01
@@ -38,6 +56,24 @@ stockwise vault export AAPL --out aapl.csv
 Without `--from`, a first pull takes 5 years of daily bars or 7 days of minute bars. Yahoo keeps
 about 30 days of minute bars. Prices are split-adjusted. `record` saves every streamed price (10
 seconds by default). `export` writes daily bars.
+
+Yahoo lists some Indian holidays as a day with yesterday's price and no volume. For Indian shares such
+days are left out.
+
+### Damaged files
+
+`vault verify` finds damaged and deleted files. You do not have to repair them: `pull`, `backtest` and
+`run` download the month again when they need it, and say so. A damaged file is never deleted. It is
+moved to `set-aside/` in the vault folder. Some data has no second copy: Yahoo no longer has old minute
+bars, and nobody has the prices you recorded. You get a warning when bars do not come back.
+
+Without a connection nothing is moved, and a backtest that needs the damaged month stops with an error.
+It is the same when the download is interrupted, and for [official Indian
+prices](#official-indian-prices) when the exchange no longer has the file of one of the days. The next
+command that needs the month tries again.
+
+[Your own prices](#your-own-prices) are never repaired with downloaded ones, because those are not the
+same data. A backtest that needs a damaged month of them stops. Load your file again with `--replace`.
 
 ### The last day before its official close
 
@@ -55,6 +91,45 @@ Yahoo has its close:
 - `backtest --json` lists such bars under `unofficial_closes`.
 
 On Linux and macOS, new data folders are readable only by you (0700) and files are 0600.
+
+Prices are saved with every decimal they come with. Where a month has a price that is too high for that,
+such as 225,000 beside one with 16 decimals, all prices of that month are rounded to as many decimals as
+fit: 13 in this case, and never fewer than 4. That also goes for prices from
+[your own file](#your-own-prices), but a single row that needs too many digits is refused there.
+
+## Your own prices
+
+You can test on prices from a CSV file of your own, for example when the free source fails or does not
+have a share.
+
+```bash
+stockwise vault import AAPL prices.csv --split-adjusted yes
+stockwise backtest sma-cross --symbols AAPL --own-prices
+```
+
+`prices.csv` names its columns in the first line, in any order. The oldest row comes first:
+
+```csv
+date,open,high,low,close,volume
+2026-01-05,101.5,103,100.8,102.2,1200000
+2026-01-06,102.4,104.1,102,103.9,1350000
+```
+
+- **Splits.** You have to say whether the prices are adjusted for splits: `--split-adjusted yes` or `no`.
+  With `no`, every backtest warns that a split looks like a sudden fall or rise.
+- **Bad rows.** A missing price, a high below the low, a date that is there twice or out of order: each is
+  named with its line number, and then nothing of the file is loaded.
+- **Minute bars.** Add `--resolution 1m` to both commands. Times need a time zone, such as
+  `2026-01-05T09:30:00-05:00`.
+- **Currency.** Most symbols settle it. For the others, such as `VOD.L`, add `--currency GBP` for pounds or
+  `--currency GBp` for pence.
+- **Exported files.** A file from `vault export` loads without changes. Its prices are adjusted for splits
+  and in the main currency, so pounds and not pence.
+- **Kept apart.** Your prices are in `own/` in the vault folder and never mixed with downloaded ones. The
+  backtest says `Prices: your own file`, and `"source": "own"` with `--json`. Only the market index it
+  compares with is still downloaded.
+- **Loading again.** `--replace` uses the new file instead of the old one. Two files are never joined.
+- `vault ls --own` and `vault verify --own` list and check them. Dividends are not counted.
 
 ## Official Indian prices
 
