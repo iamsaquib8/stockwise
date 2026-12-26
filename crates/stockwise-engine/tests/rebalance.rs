@@ -462,6 +462,10 @@ fn files_that_cannot_work_are_refused_before_the_run() {
             "every = 'month'\ntrailing_stop_pct = '10'",
             "`trailing_stop_pct` can't be used",
         ),
+        (
+            "every = 'month'\nexit_after_bars = 10",
+            "`exit_after_bars` can't be used",
+        ),
     ] {
         let message = error(&abc, body);
         assert!(message.contains(needle), "{body}: {message}");

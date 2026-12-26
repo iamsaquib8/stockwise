@@ -42,9 +42,13 @@ stockwise backtest ./my-sma.toml --symbols AAPL
 | `lookback` | `breakout` | Channel length |
 | `trailing_stop_pct` | all but baskets | Sell when a close is this far below the highest close since entry |
 | `atr_stop_mult`, `atr_period` | all but baskets | The same, measured in ATRs (`atr_period` 14) |
+| `exit_after_bars` | all but baskets | Sell after the shares were held for this many bars, such as `10` |
 
-With both stops, the tighter one wins. Unknown keys are an error. Ready files are in
-`examples/strategies/`.
+With both stops, the tighter one wins. `exit_after_bars` counts the finished bars of that symbol, from the
+one the shares were bought on, and sells at the next open. Whichever exit comes first sells everything. If
+the entry conditions still hold then, the next bar buys again; use a cross to avoid that.
+
+Unknown keys are an error. Ready files are in `examples/strategies/`.
 
 ### Size
 
@@ -119,9 +123,9 @@ min_trade = "0.5%"                # default
 
 Sells fill at the next open. Buys are sized at the close of that day and fill at the open after it.
 A buy that is refused is tried again the next day.
-All symbols share one currency. Only whole shares are bought, never short. Stops and `--size` cannot
-be used. A target above `max_position_weight_pct` (25% by default) is refused, so an equal-weight
-basket needs at least four symbols.
+All symbols share one currency. Only whole shares are bought, never short. Stops, `exit_after_bars` and
+`--size` cannot be used. A target above `max_position_weight_pct` (25% by default) is refused, so an
+equal-weight basket needs at least four symbols.
 
 ## How a backtest runs
 
@@ -165,7 +169,7 @@ stockwise backtest sma-cross --symbols AAPL --size 25% --slippage fixed
 - **A buy** keeps what it got on its bar. The rest is cancelled, because a later price is a new decision.
 - **A sell** goes on at the next opens until everything is sold, also when the signal has gone. Until then
   new buy signals are not acted on.
-- **A trailing stop** is such a sell.
+- **A trailing stop** and `exit_after_bars` give such a sell.
 - **A basket** tries the rest of a buy again the next day. It spends the money from a long sell as it
   comes. A new rebalance replaces a sell that is only partly done.
 - **Statistics** count all parts of an order as one trade. Each part pays its own charges. With minute bars

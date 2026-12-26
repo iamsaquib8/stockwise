@@ -1,4 +1,5 @@
-//! Trailing stops that wrap any [`Strategy`], so every run mode shares one implementation.
+//! Trailing stops and an exit after a number of bars, which wrap any [`Strategy`], so every run mode
+//! shares one implementation.
 
 use crate::indicators::AtrState;
 use crate::strategies::event_high_low_close;
@@ -25,9 +26,12 @@ struct Trail {
 struct ExitState {
     atr: Option<AtrState>,
     trail: Option<Trail>,
+    /// Bars of the instrument that ended while the position was held.
+    held_bars: usize,
 }
 
-/// Wraps a strategy and sells the whole long position when a close falls below its trailing stop.
+/// Wraps a strategy and sells the whole long position when a close falls below its trailing stop, or
+/// after a number of bars ([`Self::with_exit_after`]).
 ///
 /// - The stop is the highest close since entry, minus a percentage and/or a multiple of ATR. With
 ///   both, the higher (tighter) stop wins. It only ever moves up, even when ATR grows.
@@ -43,6 +47,7 @@ pub struct TrailingStopStrategy {
     inner: Box<dyn Strategy>,
     trailing_pct: Option<Decimal>,
     atr: Option<AtrStop>,
+    exit_after: Option<usize>,
     seq: u64,
     states: BTreeMap<InstrumentId, ExitState>,
 }
@@ -60,9 +65,19 @@ impl TrailingStopStrategy {
             inner,
             trailing_pct,
             atr,
+            exit_after: None,
             seq: 0,
             states: BTreeMap::new(),
         }
+    }
+
+    /// Also sell after `bars` events of the instrument that ended while it was held, whatever the
+    /// price. The bar at whose open the entry filled is the first one. An exit that did not fill is
+    /// asked for again on each later event.
+    #[must_use]
+    pub fn with_exit_after(mut self, bars: usize) -> Self {
+        self.exit_after = Some(bars);
+        self
     }
 
     /// Move `inst`'s trail up for `close`, starting it if needed, and return the current stop.
@@ -115,10 +130,13 @@ impl Strategy for TrailingStopStrategy {
         }
 
         let Some(qty) = long_qty(ctx, inst) else {
-            state.trail = None;
+            (state.trail, state.held_bars) = (None, 0);
             return intents;
         };
-        if self.advance(inst, close).is_none_or(|stop| close >= stop) {
+        state.held_bars = state.held_bars.saturating_add(1);
+        let too_long = self.exit_after.is_some_and(|bars| state.held_bars >= bars);
+        let stopped = self.advance(inst, close).is_some_and(|stop| close < stop);
+        if !stopped && !too_long {
             return intents;
         }
 
@@ -169,6 +187,7 @@ mod tests {
     use crate::costs::CostModel;
     use crate::ledger::PortfolioLedger;
     use crate::replay::{ReplayConfig, run_replay};
+    use crate::sim::FillTiming;
     use crate::toml_strategy::parse_toml_strategy;
     use rust_decimal_macros::dec;
     use stockwise_bus::{EventPriority, MonotonicSeq, SimulatedClock};
@@ -555,5 +574,57 @@ mod tests {
         assert_eq!(exit.fill_price.as_decimal(), dec!(107));
         assert_eq!(exit.ts_ns, 9_000);
         assert_eq!(r.final_equity, dec!(99974));
+    }
+
+    /// `(event, side)` of every fill of a strategy that buys above 100, counted from 1.
+    fn above_100(exits: &str, prices: &[Decimal], fill_timing: FillTiming) -> Vec<(i64, Side)> {
+        let toml = format!(
+            "name = 'r'\nkind = 'rules'\norder_qty = '1'\nentry = ['close > 100']\n\
+             exit = ['close < 50']\n{exits}"
+        );
+        let mut strategy = parse_toml_strategy(&toml).unwrap();
+        let cfg = ReplayConfig {
+            fill_timing,
+            ..cfg()
+        };
+        let fills = run_replay(strategy.as_mut(), &closes(prices), &cfg)
+            .unwrap()
+            .fills;
+        fills.iter().map(|f| (f.ts_ns / 1_000, f.side)).collect()
+    }
+
+    #[test]
+    fn a_position_is_sold_after_the_set_number_of_bars() {
+        use Side::{Buy, Sell};
+        let mut prices = vec![dec!(100)];
+        prices.extend([dec!(101); 8]);
+        // Signal on bar 2 and bought at the open of bar 3, the first bar held. Bar 4 is the second, so
+        // it is sold at the open of bar 5. That bar gives the next signal, and the count starts again.
+        assert_eq!(
+            above_100("exit_after_bars = 2", &prices, FillTiming::NextOpen),
+            [(3, Buy), (5, Sell), (6, Buy), (8, Sell), (9, Buy)]
+        );
+        // Bought at the close of bar 2, so bar 3 is the first one held.
+        assert_eq!(
+            above_100("exit_after_bars = 2", &prices, FillTiming::SameClose),
+            [(2, Buy), (4, Sell), (5, Buy), (7, Sell), (8, Buy)]
+        );
+        assert_eq!(
+            above_100("exit_after_bars = 1", &prices[..5], FillTiming::NextOpen),
+            [(3, Buy), (4, Sell), (5, Buy)]
+        );
+    }
+
+    #[test]
+    fn whichever_exit_comes_first_sells_and_starts_the_count_again() {
+        use Side::{Buy, Sell};
+        let prices = [101, 101, 80, 80, 101, 101, 101, 101, 101].map(Decimal::from);
+        // Bought on bar 2. Bar 3 breaks the stop, long before four bars are over. Bought again on bar
+        // 6, so bar 9 is the fourth and nothing is sold before the end.
+        let both = "exit_after_bars = 4\ntrailing_stop_pct = '10'";
+        assert_eq!(
+            above_100(both, &prices, FillTiming::NextOpen),
+            [(2, Buy), (4, Sell), (6, Buy)]
+        );
     }
 }
