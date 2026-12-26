@@ -274,13 +274,18 @@ Name the shares in one of three ways, at most 100 in one check:
   every share whose prices could not be updated or whose market has no price from the last 5 days.
 - **Futures get NO ANSWER, and so do indices that StockWise does not know**, because their currency is not known.
 - Baskets (`rebalance`) are refused: they compare shares with each other.
-- When the market has opened since the last finished day, ENTER and EXIT say so: the price your rule would get is
-  gone. On a market holiday StockWise can say this too early.
+- When the market has opened since the signal, ENTER and EXIT say so: the price your rule would get is gone. On a
+  market holiday StockWise can say this too early.
+- An order can wait for days when too little is traded. ENTER and EXIT then keep the day on which your rule gave the
+  signal, and say that the order is still waiting.
 - The first check of a share downloads its history. After that a check is much faster.
 
 `--json` has `strategy`, `settings`, `period_from`, `shares`, `beat_holding`, `counted` and `median_points`. The
-answer of a share is in `signal`: `enter`, `hold`, `exit`, `out` or `no_answer`. `--csv` prints one row for each
-share. The exit code is 1 when no share has an answer.
+answer of a share is in `signal`: `enter`, `hold`, `exit`, `out` or `no_answer`. `since` is the day of the signal, buy
+or sale, and `day` the last finished day. `opened_since` says whether the market has opened since `day`, and is `null`
+where StockWise does not know the hours of the exchange, as in Tel Aviv. `warnings` lists what to know about the test,
+such as why your rule never traded. `--csv` prints one row for each share, with the same names as columns. The exit
+code is 1 when no share has an answer.
 
 [How an answer is made](methodology.md#what-your-rule-says-today) explains the record beside it.
 

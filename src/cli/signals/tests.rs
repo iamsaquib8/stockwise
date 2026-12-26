@@ -1,7 +1,7 @@
 use super::prices::{ForSignal, Loaded, Prices, load, progress};
 use super::{Request, Row, check as check_rule, opened_since, output, request};
 use crate::cli::config::WorkspaceConfig;
-use crate::cli::error::CliError;
+use crate::cli::error::{CliError, json_error};
 use crate::cli::history::{DAY_NS, day_of, warmup_lead_ns};
 use crate::cli::{Cli, Command};
 use async_trait::async_trait;
@@ -9,7 +9,7 @@ use chrono::{DateTime, Datelike, Weekday};
 use clap::Parser;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use stockwise_engine::{Answer, TomlStrategySpec, lead_bars};
 use stockwise_types::{
@@ -513,7 +513,17 @@ fn ending(symbol: &str, last: &str, closes: &[i64]) -> Vec<Bar> {
 async fn rows(feed: &Feed, vault: &TempVault, rule_text: &str, symbols: &[&str]) -> Vec<Row> {
     let ids: Vec<InstrumentId> = symbols.iter().map(|s| s.parse().unwrap()).collect();
     let spec = rule(rule_text);
-    check_rule(feed, &vault.1, &spec, &ids, midnight(FROM), feed.now_ns).await
+    let clock = || feed.now_ns;
+    check_rule(
+        feed,
+        &vault.1,
+        &spec,
+        &ids,
+        midnight(FROM),
+        feed.now_ns,
+        &clock,
+    )
+    .await
 }
 
 /// What `stockwise <line>` asks for, with the settings `cfg`.
@@ -640,7 +650,7 @@ async fn the_summary_counts_only_shares_with_the_whole_period() {
             id: base.id.clone(),
             signal: Ok(signal),
             unofficial: false,
-            opened_since: false,
+            opened_since: None,
         }
     };
     let failed = || Row {
@@ -722,6 +732,32 @@ fn shares_come_from_a_group_or_a_file() {
     std::fs::write(&path, "# My list\nAAPL\n\n  INFY.NS \r\n# TCS.NS\n").unwrap();
     let path = path.to_str().unwrap();
     assert_eq!(symbols(&["sma-cross", "--file", path]), ["AAPL", "INFY.NS"]);
+    let list = |text: &str| {
+        std::fs::write(path, text).unwrap();
+        let asked = asked(&cfg, &["sma-cross", "--file", path]);
+        asked.map(|request| request.ids.len()).map_err(|e| {
+            let json: Value = serde_json::from_str(&json_error(&e)).unwrap();
+            assert_eq!(json["error"]["code"], "invalid_input");
+            format!("{e:#}").replace(path, "list.txt")
+        })
+    };
+    assert_eq!(list("\u{feff}AAPL\nMSFT\n"), Ok(2));
+    assert_eq!(list("\u{feff}# My list\nAAPL\n"), Ok(1));
+    for line in ["AAPL,MSFT", "AAPL MSFT", "AAPL\tMSFT"] {
+        let why = list(&format!("# My list\n\n{line}\n")).unwrap_err();
+        assert_eq!(why, format!("one symbol on each line; line 3 has `{line}`"));
+    }
+    let why = list("AAPL\nNOPE:X:Y\n").unwrap_err();
+    assert!(
+        why.starts_with("line 2 of `list.txt`: invalid symbol `NOPE:X:Y`"),
+        "{why}"
+    );
+    for text in ["", "\u{feff}", "# AAPL\n\n"] {
+        assert_eq!(
+            list(text).unwrap_err(),
+            "there are no symbols in `list.txt`"
+        );
+    }
     let missing = asked(&cfg, &["sma-cross", "--file", "no-such-list"]);
     let missing = format!("{:#}", missing.err().unwrap());
     assert!(
@@ -751,7 +787,8 @@ fn the_test_period_is_five_years_or_from_the_day_given() {
     let cfg = WorkspaceConfig::default();
     let from = |line: &[&str]| asked(&cfg, line).unwrap().from_ns;
     let five_years = from(&["sma-cross", "--symbols", "AAPL"]);
-    assert_eq!(at(NOW) - five_years, 1826 * DAY_NS);
+    // From midnight, so that a check in the morning and one in the evening test the same days.
+    assert_eq!(five_years, midnight("2021-03-05"));
     let line = ["sma-cross", "--symbols", "AAPL", "--from", "2024-01-02"];
     assert_eq!(from(&line), midnight("2024-01-02"));
     let late = ["sma-cross", "--symbols", "AAPL", "--from", "2026-03-06"];
@@ -788,7 +825,7 @@ async fn a_signal_whose_open_is_gone_says_so() {
     // Before the open on Friday, then at 11:00 in India.
     let mut feed = Feed::new("2026-03-06T03:44:00Z", &bars);
     let early = rows(&feed, &vault, RULE, &["INFY.NS"]).await;
-    assert!(!early[0].opened_since);
+    assert_eq!(early[0].opened_since, Some(false));
     let text = output::human(&early, &rule(RULE));
     let headline = "INFY.NS   ENTER   your rule gave a buy signal on 5 Mar 2026\n";
     assert!(text.starts_with(headline) && !text.contains(gone), "{text}");
@@ -800,7 +837,7 @@ async fn a_signal_whose_open_is_gone_says_so() {
 
     // No order waits for LT.
     let list = rows(&feed, &vault, RULE, &["INFY.NS", "LT.NS", "TCS.NS"]).await;
-    assert!(list.iter().all(|row| row.opened_since));
+    assert!(list.iter().all(|row| row.opened_since == Some(true)));
     let text = output::human(&list, &rule(RULE));
     let line = "\n  INFY.NS, TCS.NS: the market has opened since, so the price the rule would get is gone\n";
     assert!(text.contains(line), "{text}");
@@ -813,18 +850,42 @@ fn the_next_open_skips_weekends_and_past_holidays() {
         opened_since(&id, &bar(&id, midnight(last), dec!(100)), at(now))
     };
     // Friday to Monday, and the clocks of New York change on Sunday, 8 March.
-    assert!(!opened("AAPL", "2026-03-06", "2026-03-08T20:00:00Z"));
-    assert!(!opened("AAPL", "2026-03-06", "2026-03-09T13:29:00Z"));
-    assert!(opened("AAPL", "2026-03-06", "2026-03-09T13:30:00Z"));
+    assert_eq!(
+        Some(false),
+        opened("AAPL", "2026-03-06", "2026-03-08T20:00:00Z")
+    );
+    assert_eq!(
+        Some(false),
+        opened("AAPL", "2026-03-06", "2026-03-09T13:29:00Z")
+    );
+    assert_eq!(
+        Some(true),
+        opened("AAPL", "2026-03-06", "2026-03-09T13:30:00Z")
+    );
     // Friday, 25 December is a holiday: the next open is on Monday.
-    assert!(!opened("AAPL", "2026-12-24", "2026-12-26T12:00:00Z"));
-    assert!(opened("AAPL", "2026-12-24", "2026-12-28T15:00:00Z"));
+    assert_eq!(
+        Some(false),
+        opened("AAPL", "2026-12-24", "2026-12-26T12:00:00Z")
+    );
+    assert_eq!(
+        Some(true),
+        opened("AAPL", "2026-12-24", "2026-12-28T15:00:00Z")
+    );
     // Nothing tells a holiday from a missing price in London.
-    assert!(opened("VOD.L", "2026-12-24", "2026-12-26T12:00:00Z"));
+    assert_eq!(
+        Some(true),
+        opened("VOD.L", "2026-12-24", "2026-12-26T12:00:00Z")
+    );
     // Coins trade every day.
-    assert!(opened("BTC-USD", "2026-03-06", "2026-03-07T00:00:00Z"));
+    assert_eq!(
+        Some(true),
+        opened("BTC-USD", "2026-03-06", "2026-03-07T00:00:00Z")
+    );
     // Its hours are not known.
-    assert!(!opened("TEVA.TA", "2026-03-05", "2026-03-09T12:00:00Z"));
+    assert_eq!(
+        None,
+        opened("TEVA.TA", "2026-03-05", "2026-03-09T12:00:00Z")
+    );
 }
 
 #[tokio::test]
@@ -872,7 +933,8 @@ async fn an_armed_kill_switch_changes_nothing() {
         assert_eq!(cfg.risk.kill_switch_armed, !risk.is_empty());
         let asked = asked(&cfg, &["sma-cross", "--group", "india"]).unwrap();
         let (spec, ids) = (&asked.spec, &asked.ids);
-        let rows = check_rule(&feed, &vault.1, spec, ids, midnight(FROM), feed.now_ns).await;
+        let (from_ns, clock) = (midnight(FROM), || feed.now_ns);
+        let rows = check_rule(&feed, &vault.1, spec, ids, from_ns, feed.now_ns, &clock).await;
         shown.push(output::human(&rows, spec));
     }
     assert!(shown[0].contains("ENTER") && shown[0].contains("HOLD"));
@@ -930,6 +992,7 @@ async fn json_has_the_documented_keys() {
         "winning_trades",
         "enough_trades",
         "timing_confidence",
+        "warnings",
     ];
     let (held, failed) = (&json["shares"][0], &json["shares"][1]);
     assert_eq!(keys(held), share_keys);
@@ -950,14 +1013,10 @@ async fn json_has_the_documented_keys() {
     assert_eq!(held["enough_trades"], false);
     assert_eq!(failed["signal"], "no_answer");
     assert_eq!(failed["reason"], "no price for 5 Mar 2026");
-    assert!(
-        failed
-            .as_object()
-            .unwrap()
-            .values()
-            .skip(3)
-            .all(Value::is_null)
-    );
+    let empty = failed.as_object().unwrap().values().skip(3).take(15);
+    assert!(empty.clone().count() == 15 && empty.clone().all(Value::is_null));
+    assert_eq!(held["warnings"], json!([]));
+    assert_eq!(failed["warnings"], json!([]));
 
     let csv = output::csv(&rows);
     let lines: Vec<&str> = csv.lines().collect();
@@ -966,7 +1025,7 @@ async fn json_has_the_documented_keys() {
         lines[1].starts_with("AUTO:INFY.NS,hold,,2026-03-03,2026-03-05,113,INR,true,false,true,"),
         "{csv}"
     );
-    let empty = ",".repeat(15);
+    let empty = ",".repeat(16);
     assert_eq!(
         lines[2],
         format!("AUTO:SBIN.NS,no_answer,no price for 5 Mar 2026{empty}")
@@ -1031,4 +1090,146 @@ async fn a_share_without_an_index_says_so() {
     assert!(text.starts_with(hold), "{text}");
     let note = "  No index   : there is no index to compare these symbols with\n";
     assert!(text.contains(note), "{text}");
+}
+
+/// `bars` with these volumes on the last days.
+fn thin(mut bars: Vec<Bar>, volumes: &[i64]) -> Vec<Bar> {
+    let start = bars.len() - volumes.len();
+    for (bar, volume) in bars[start..].iter_mut().zip(volumes) {
+        bar.volume = Decimal::from(*volume);
+    }
+    bars
+}
+
+#[tokio::test]
+async fn a_waiting_order_keeps_the_day_of_its_signal() {
+    let vault = TempVault::new("waiting");
+    let falls = [110, 120, 120, 90, 90, 90];
+    let bars = [
+        // The sale of 831 shares gets 100 a day.
+        thin(ending("INFY.NS", "2026-03-05", &falls), &[1000, 1000]),
+        thin(ending("TCS.NS", "2026-03-05", &[110, 110]), &[0]),
+        ending("LT.NS", "2026-03-05", &falls[..4]),
+        ending("^NSEI", "2026-03-05", &[]),
+    ];
+    let feed = Feed::new(NOW, &bars);
+    let rows = rows(&feed, &vault, RULE, &["INFY.NS", "TCS.NS", "LT.NS"]).await;
+    assert_eq!(names(&rows), ["TCS.NS", "INFY.NS", "LT.NS"]);
+    let card = |n: usize| output::human(&rows[n..=n], &rule(RULE));
+    let gone =
+        "\n  Note       : the market has opened since, so the price the rule would get is gone\n";
+    let sale = "INFY.NS   EXIT   your rule gave a sell signal on 3 Mar 2026; the sale is still waiting,\n\
+                \x20                because too little was traded\n";
+    let text = card(1);
+    assert!(text.starts_with(sale) && text.contains(gone), "{text}");
+    let buy = "TCS.NS   ENTER   your rule gave a buy signal on 4 Mar 2026; the buy is still waiting,\n\
+               \x20                because too little was traded\n";
+    let text = card(0);
+    assert!(text.starts_with(buy) && text.contains(gone), "{text}");
+    // Its sale waits for the next open like any other.
+    let text = card(2);
+    let plain = "LT.NS   EXIT   your rule gave a sell signal on 5 Mar 2026\n";
+    assert!(text.starts_with(plain) && !text.contains(gone), "{text}");
+
+    let text = output::human(&rows, &rule(RULE));
+    for line in [
+        "TCS.NS   ENTER   4 Mar",
+        "INFY.NS  EXIT    3 Mar",
+        "LT.NS    EXIT    5 Mar",
+    ] {
+        assert!(text.contains(line), "{text}");
+    }
+    assert!(
+        text.contains("\n  TCS.NS, INFY.NS: the market has opened since"),
+        "{text}"
+    );
+    let json = output::json(&rows, &rule(RULE), 0);
+    assert_eq!(json["shares"][1]["since"], "2026-03-03");
+    assert_eq!(json["shares"][1]["day"], "2026-03-05");
+}
+
+#[tokio::test]
+async fn a_us_share_is_compared_with_the_index_with_dividends() {
+    let vault = TempVault::new("us");
+    let bars = [
+        ending("AAPL", "2026-03-05", &rising(2)),
+        ending("^GSPC", "2026-03-05", &[]),
+        ending("^SP500TR", "2026-03-05", &[200]),
+    ];
+    let feed = Feed::new("2026-03-05T22:00:00Z", &bars);
+    let rows = rows(&feed, &vault, RULE, &["AAPL"]).await;
+    let text = output::human(&rows, &rule(RULE));
+    let index = "\n               S&P 500        100.0% with dividends\n";
+    assert!(text.contains(index), "{text}");
+}
+
+#[tokio::test]
+async fn a_rules_file_shows_its_conditions() {
+    let vault = TempVault::new("rules");
+    let bars = [
+        ending("INFY.NS", "2026-03-05", &rising(1)),
+        ending("^NSEI", "2026-03-05", &[]),
+    ];
+    let feed = Feed::new(NOW, &bars);
+    let text = "name = \"my\\nrule\\u001b\\t2\"\nkind = 'rules'\nsize = '10%'\n\
+                entry = ['close > highest(3)', 'close > sma(5)']\n\
+                exit = [{ any_of = ['close < lowest(3)', 'rsi(14) > 95'] }]\ntrailing_stop_pct = '8'";
+    let rows = rows(&feed, &vault, text, &["INFY.NS"]).await;
+    let card = output::human(&rows, &rule(text));
+    let shown = "
+  Rule       : my rule 2 entry=[\"close > highest(3)\",\"close > sma(5)\"] filter=[]
+               exit=[{\"any_of\":[\"close < lowest(3)\",\"rsi(14) > 95\"]}] trailing_stop_pct=8,
+               on daily prices up to 5 Mar 2026
+";
+    assert!(card.contains(shown), "{card}");
+}
+
+#[tokio::test]
+async fn json_and_csv_say_why_a_rule_never_traded() {
+    let vault = TempVault::new("warnings");
+    let young: InstrumentId = "LT.NS".parse().unwrap();
+    let bars = [
+        series(&young, "2026-01-05", "2026-03-05", &[]),
+        ending("^NSEI", "2026-03-05", &[]),
+    ];
+    let feed = Feed::new(NOW, &bars);
+    let rows = rows(&feed, &vault, RULE, &["LT.NS"]).await;
+    let json = output::json(&rows, &rule(RULE), 0);
+    let warnings = json["shares"][0]["warnings"].as_array().unwrap();
+    let why = "the strategy's rules gave no buy signal in this period";
+    assert_eq!(warnings[0], why);
+    let cold = warnings[1].as_str().unwrap();
+    assert!(cold.starts_with("the strategy needs 3 bars"), "{cold}");
+    assert_eq!(warnings.len(), 2);
+    let csv = output::csv(&rows);
+    assert!(csv.contains(&format!("{why}; {cold}")), "{csv}");
+}
+
+#[test]
+fn the_close_has_at_most_six_decimals() {
+    let mut bar = bar(&"AAPL".parse().unwrap(), 0, dec!(1));
+    for (close, shown) in [
+        (dec!(1083.5000000000000), "1083.5"),
+        (dec!(184.78999328613280), "184.789993"),
+        (dec!(1100.000), "1100"),
+    ] {
+        bar.close = Price::try_new(close).unwrap();
+        assert_eq!(output::close(&bar), shown);
+    }
+}
+
+#[tokio::test]
+async fn the_open_can_go_by_while_the_prices_load() {
+    let vault = TempVault::new("slow");
+    let bars = [
+        ending("INFY.NS", "2026-03-05", &rising(0)),
+        ending("^NSEI", "2026-03-05", &[]),
+    ];
+    // Started a minute before the open.
+    let feed = Feed::new("2026-03-06T03:44:00Z", &bars);
+    let ids = ["INFY.NS".parse().unwrap()];
+    let (spec, from_ns) = (rule(RULE), midnight(FROM));
+    let clock = || at("2026-03-06T03:46:00Z");
+    let rows = check_rule(&feed, &vault.1, &spec, &ids, from_ns, feed.now_ns, &clock).await;
+    assert_eq!(rows[0].opened_since, Some(true));
 }

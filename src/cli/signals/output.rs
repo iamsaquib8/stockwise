@@ -9,7 +9,8 @@ use anyhow::Result;
 use chrono::{DateTime, Datelike, NaiveDate};
 use serde_json::{Value, json};
 use stockwise_engine::benchmark::{Benchmark, index_name, timing_sentence};
-use stockwise_engine::{Answer, MIN_TRADES, ShareSignal, TomlStrategySpec};
+use stockwise_engine::{Answer, MIN_TRADES, ShareSignal, StrategyKind, TomlStrategySpec};
+use stockwise_types::Bar;
 
 /// Widest line. The fixed sentences are up to this long.
 const WIDTH: usize = 90;
@@ -46,28 +47,25 @@ pub(super) fn human(rows: &[Row], spec: &TomlStrategySpec) -> String {
     }
 }
 
-/// `start`, then `text` wrapped under its own first word. A line break in `text` stays.
+/// `start`, then `text` wrapped under its own first word. Line breaks and other control characters
+/// in `text`, such as in the name of a strategy, count as spaces.
 fn wrapped(start: &str, text: &str) -> String {
     let indent = start.chars().count();
     let mut out = start.to_string();
-    for (n, line) in text.lines().enumerate() {
-        let mut used = indent;
-        if n > 0 {
+    let mut used = indent;
+    let words = text.split(|c: char| c.is_whitespace() || c.is_control());
+    for word in words.filter(|word| !word.is_empty()) {
+        let len = word.chars().count();
+        if used > indent && used + 1 + len > WIDTH {
             out.push_str(&format!("\n{:indent$}", ""));
+            used = indent;
         }
-        for word in line.split_whitespace() {
-            let len = word.chars().count();
-            if used > indent && used + 1 + len > WIDTH {
-                out.push_str(&format!("\n{:indent$}", ""));
-                used = indent;
-            }
-            if used > indent {
-                out.push(' ');
-                used += 1;
-            }
-            out.push_str(word);
-            used += len;
+        if used > indent {
+            out.push(' ');
+            used += 1;
         }
+        out.push_str(word);
+        used += len;
     }
     out.push('\n');
     out
@@ -95,9 +93,24 @@ fn percent(value: f64) -> String {
     format!("{:.1}%", (value * 10.0).round() / 10.0 + 0.0)
 }
 
-/// Whether an order waits for the next open.
-fn waits(signal: &ShareSignal) -> bool {
+/// The last close without the digits that a feed's binary numbers add.
+pub(super) fn close(bar: &Bar) -> String {
+    let close = bar.close.as_decimal();
+    close.round_dp(6).normalize().to_string()
+}
+
+/// Whether the order of an ENTER or EXIT has waited over a day or more on which too little traded.
+fn still_waits(signal: &ShareSignal) -> bool {
     matches!(signal.answer, Answer::Enter | Answer::Exit)
+        && signal
+            .since_ns
+            .is_some_and(|ns| ns < signal.last_bar.open_ts_ns)
+}
+
+/// Whether the first open after an ENTER or EXIT is gone.
+fn open_is_gone(row: &Row, signal: &ShareSignal) -> bool {
+    let orders = matches!(signal.answer, Answer::Enter | Answer::Exit);
+    orders && (row.opened_since == Some(true) || still_waits(signal))
 }
 
 /// What the test warned about, but not why it never traded, which the trades say.
@@ -115,16 +128,19 @@ fn card(row: &Row, spec: &TomlStrategySpec) -> String {
     };
     let last = day_text(last_day(signal));
     let mut out = wrapped(&start(signal.answer.word()), &headline(signal));
-    let rule = format!(
-        "{} {}, on daily prices up to {last}",
-        spec.name,
+    let settings = if spec.kind == StrategyKind::Rules {
+        // The label names only the windows of the indicators.
+        let settings = spec.signal_settings().0;
+        settings.replacen("rules ", "", 1)
+    } else {
         spec.params_label()
-    );
+    };
+    let rule = format!("{} {settings}, on daily prices up to {last}", spec.name);
     out.push_str(&line("Rule", &rule));
     if row.unofficial {
         out.push_str(&line("Close", UNOFFICIAL));
     }
-    if row.opened_since && waits(signal) {
+    if open_is_gone(row, signal) {
         out.push_str(&line("Note", OPENED));
     }
     for warning in warnings(signal) {
@@ -133,9 +149,13 @@ fn card(row: &Row, spec: &TomlStrategySpec) -> String {
     out.push_str(&record(signal, &last));
     out.push_str(&line("Trades", &trades(signal)));
     if let Some(confidence) = signal.assessment.timing_confidence {
-        // The score keeps to one line.
-        let text = timing_sentence(confidence).replace(" (score", "\n(score");
-        out.push_str(&line("Timing", &text));
+        let text = timing_sentence(confidence);
+        // The score gets a line of its own.
+        let (text, score) = text.split_at(text.find("(score").unwrap_or(text.len()));
+        out.push_str(&line("Timing", text));
+        if !score.is_empty() {
+            out.push_str(&format!("{:INDENT$}{score}\n", ""));
+        }
     }
     if let Some(note) = &signal.assessment.index_note {
         out.push_str(&line("No index", note));
@@ -148,9 +168,16 @@ fn headline(signal: &ShareSignal) -> String {
     let Some(since) = signal.since_ns.map(|ns| day_text(day(signal, ns))) else {
         return "your rule has not bought in this period".into();
     };
+    let waiting = |order: &str| {
+        if still_waits(signal) {
+            format!("; the {order} is still waiting, because too little was traded")
+        } else {
+            String::new()
+        }
+    };
     match signal.answer {
-        Answer::Enter => format!("your rule gave a buy signal on {since}"),
-        Answer::Exit => format!("your rule gave a sell signal on {since}"),
+        Answer::Enter => format!("your rule gave a buy signal on {since}{}", waiting("buy")),
+        Answer::Exit => format!("your rule gave a sell signal on {since}{}", waiting("sale")),
         Answer::Hold => format!("your rule bought on {since}. Not a signal to buy now"),
         Answer::Out | Answer::NoAnswer(_) => format!("your rule sold on {since}"),
     }
@@ -346,10 +373,7 @@ fn notes(answered: &[(&Row, &ShareSignal)]) -> String {
         wrapped("  ", &format!("{}: {text}", names.join(", ")))
     };
     let mut out = named(&|row, _| row.unofficial, &format!("close {UNOFFICIAL}"));
-    out.push_str(&named(
-        &|row, signal| row.opened_since && waits(signal),
-        OPENED,
-    ));
+    out.push_str(&named(&open_is_gone, OPENED));
     for (row, signal) in answered {
         let warnings: Vec<&str> = warnings(signal).map(String::as_str).collect();
         if !warnings.is_empty() {
@@ -377,8 +401,8 @@ pub(super) fn json(rows: &[Row], spec: &TomlStrategySpec, from_ns: i64) -> Value
 }
 
 /// The keys of a share in JSON, which are the columns in CSV. Without an answer only the first three
-/// have a value.
-fn fields(row: &Row) -> [(&'static str, Value); 18] {
+/// have a value, and there are no warnings.
+fn fields(row: &Row) -> [(&'static str, Value); 19] {
     let tested = row.tested();
     let signal = tested.ok();
     let of = |value: &dyn Fn(&ShareSignal) -> Value| signal.map_or(Value::Null, value);
@@ -388,6 +412,11 @@ fn fields(row: &Row) -> [(&'static str, Value); 18] {
         Answer::Exit => "exit",
         Answer::Out => "out",
         Answer::NoAnswer(_) => "no_answer",
+    });
+    // Why the rule never traded can be one of the warnings already.
+    let warnings: Vec<&String> = signal.map_or_else(Vec::new, |signal| {
+        let why = signal.assessment.no_trades_reason.iter();
+        why.chain(warnings(signal)).collect()
     });
     let index = |signal: &ShareSignal, value: &dyn Fn(&Benchmark) -> Value| {
         signal.assessment.index.as_ref().map_or(Value::Null, value)
@@ -401,7 +430,7 @@ fn fields(row: &Row) -> [(&'static str, Value); 18] {
             of(&|s| json!(s.since_ns.map(|since| day(s, since)))),
         ),
         ("day", of(&|s| json!(last_day(s)))),
-        ("close", of(&|s| json!(s.last_bar.close))),
+        ("close", of(&|s| json!(close(&s.last_bar)))),
         (
             "currency",
             of(&|s| json!(s.result.initial_cash.currency.code())),
@@ -429,6 +458,7 @@ fn fields(row: &Row) -> [(&'static str, Value); 18] {
             "timing_confidence",
             of(&|s| json!(s.assessment.timing_confidence)),
         ),
+        ("warnings", json!(warnings)),
     ]
 }
 
@@ -442,6 +472,10 @@ pub(super) fn csv(rows: &[Row]) -> String {
         let cells = values.iter().map(|value| match value {
             Value::Null => String::new(),
             Value::String(text) => csv_escape(text),
+            Value::Array(texts) => {
+                let texts: Vec<&str> = texts.iter().filter_map(Value::as_str).collect();
+                csv_escape(&texts.join("; "))
+            }
             Value::Number(number) if number.is_f64() => {
                 format!("{:.4}", number.as_f64().unwrap_or_default())
             }

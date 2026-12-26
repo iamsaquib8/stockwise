@@ -17,7 +17,8 @@ The same input gives the same orders.
 2. It runs your rule on that one share with the engine of `backtest`: orders fill at the next open, with charges,
    dividends and the volume limit.
 3. It reads the end of that test. A waiting order to buy is ENTER, and a waiting order to sell is EXIT. Otherwise a
-   holding is HOLD, and no holding is OUT.
+   holding is HOLD, and no holding is OUT. When the engine refused an order of the last day, there is NO ANSWER, with
+   the reason.
 
 The record beside the answer comes from the same test.
 

@@ -120,10 +120,11 @@ impl Strategy for LastDay {
     }
 }
 
-/// The answer after a replay of one share through `last_day`, and the open time of the bar it dates
-/// from: `last_bar` for ENTER and EXIT, the bar of the first buy of the open position for HOLD, and of
-/// the last sale for OUT. The open names the trading day, as a daily bar can close on the next UTC
-/// day. `None` when the rule never traded, and for NO ANSWER.
+/// The answer after a replay of one share's `bars` through `last_day`, and the open time of the bar it
+/// dates from: for ENTER and EXIT the one on which the waiting order was placed, for HOLD the one of
+/// the first buy of the open position, and for OUT the one of the last sale. An order can wait for
+/// days when little is traded. The open names the trading day, as a daily bar can close on the next
+/// UTC day. `None` when the rule never traded, and for NO ANSWER.
 ///
 /// Only for replays with [`FillTiming::NextOpen`](crate::sim::FillTiming::NextOpen): with fills at
 /// the same close no order is ever left waiting.
@@ -131,7 +132,7 @@ impl Strategy for LastDay {
 pub fn read_answer(
     last_day: &LastDay,
     result: &ReplayResult,
-    last_bar: &Bar,
+    bars: &[Bar],
 ) -> (Answer, Option<i64>) {
     let mut held = Decimal::ZERO;
     let (mut bought_ns, mut sold_ns) = (None, None);
@@ -143,16 +144,22 @@ pub fn read_answer(
         }
         held += fill.side.sign() * fill.fill_qty.as_decimal();
     }
-    let waits = |side| result.open_orders.iter().any(|order| order.side == side);
-    let today = Some(last_bar.open_ts_ns);
+    let placed_ns = |side| {
+        let orders = result.open_orders.iter().filter(|order| order.side == side);
+        orders.map(|order| order.placed_ns).min()
+    };
+    // An order is placed when the bar that decided it closes.
+    let decided_ns = |placed_ns| {
+        let bar = bars.iter().rfind(|bar| bar.close_ts_ns <= placed_ns);
+        bar.map(|bar| bar.open_ts_ns)
+    };
     if held > Decimal::ZERO {
-        if waits(Side::Sell) {
-            (Answer::Exit, today)
-        } else {
-            (Answer::Hold, bought_ns)
+        match placed_ns(Side::Sell) {
+            Some(placed_ns) => (Answer::Exit, decided_ns(placed_ns)),
+            None => (Answer::Hold, bought_ns),
         }
-    } else if waits(Side::Buy) {
-        (Answer::Enter, today)
+    } else if let Some(placed_ns) = placed_ns(Side::Buy) {
+        (Answer::Enter, decided_ns(placed_ns))
     } else if let Some(reason) = &last_day.refused {
         (Answer::NoAnswer(reason.clone()), None)
     } else {
@@ -292,7 +299,7 @@ pub fn test_share(
              the test, so its averages start cold and its signals can come late"
         )
     }));
-    let (answer, since_ns) = read_answer(&last_day, &result, last_bar);
+    let (answer, since_ns) = read_answer(&last_day, &result, &tested);
     Ok(ShareSignal {
         instrument,
         answer,
@@ -385,7 +392,7 @@ mod tests {
 
     fn answer_of(inner: Box<dyn Strategy>, bars: &[Bar]) -> (Answer, Option<i64>) {
         let (last_day, result) = replay_with(inner, bars, &cfg(false));
-        read_answer(&last_day, &result, bars.last().unwrap())
+        read_answer(&last_day, &result, bars)
     }
 
     /// Orders a buy on every bar.
@@ -463,8 +470,27 @@ mod tests {
             let (last_day, result) = replay_with(cross(dec!(30)), &bars[..n], &cfg(false));
             assert_eq!(result.fills.last().unwrap().fill_qty.as_decimal(), dec!(10));
             assert_eq!(
-                read_answer(&last_day, &result, &bars[n - 1]),
-                (Answer::Exit, Some(bars[n - 1].open_ts_ns)),
+                read_answer(&last_day, &result, &bars[..n]),
+                (Answer::Exit, Some(bars[7].open_ts_ns)),
+                "day {n}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_buy_that_waits_over_a_day_without_trades_keeps_its_date() {
+        // Signal on day 5. Nothing trades on days 6 and 7, and Yahoo's bars can end a day late.
+        let mut bars = daily(&[100, 99, 98, 97, 110, 110, 110].map(Decimal::from));
+        for bar in &mut bars {
+            bar.close_ts_ns = bar.open_ts_ns + DAY_NS;
+        }
+        for bar in &mut bars[5..] {
+            bar.volume = Decimal::ZERO;
+        }
+        for n in 5..=7 {
+            assert_eq!(
+                answer_of(cross(dec!(10)), &bars[..n]),
+                (Answer::Enter, Some(bars[4].open_ts_ns)),
                 "day {n}"
             );
         }
@@ -485,7 +511,7 @@ mod tests {
         let (last_day, result) = replay_with(Box::new(BuyAlways(0)), &bars[..4], &cfg(false));
         assert_eq!(result.open_orders.len(), 1);
         assert_eq!(
-            read_answer(&last_day, &result, &bars[3]),
+            read_answer(&last_day, &result, &bars[..4]),
             (Answer::Hold, Some(bars[1].open_ts_ns))
         );
     }
@@ -494,7 +520,7 @@ mod tests {
     fn a_refused_order_is_no_answer() {
         let bars = round_trip();
         let (last_day, result) = replay_with(cross(dec!(10)), &bars[..5], &cfg(true));
-        let (answer, since) = read_answer(&last_day, &result, &bars[4]);
+        let (answer, since) = read_answer(&last_day, &result, &bars[..5]);
         assert_eq!(answer.word(), "NO ANSWER");
         assert!(
             matches!(&answer, Answer::NoAnswer(why) if why.contains("kill switch")),
@@ -504,7 +530,7 @@ mod tests {
         // A refusal on an earlier day says nothing about today.
         let (last_day, result) = replay_with(cross(dec!(10)), &bars[..6], &cfg(true));
         assert_eq!(
-            read_answer(&last_day, &result, &bars[5]),
+            read_answer(&last_day, &result, &bars[..6]),
             (Answer::Out, None)
         );
     }

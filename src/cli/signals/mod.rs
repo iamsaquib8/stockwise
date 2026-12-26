@@ -70,8 +70,8 @@ pub(super) struct Row {
     pub signal: Result<ShareSignal, String>,
     /// Whether the last close is Yahoo's last price, because the official one is not out yet.
     pub unofficial: bool,
-    /// Whether the market has opened since the last finished day.
-    pub opened_since: bool,
+    /// Whether the market has opened since the last finished day. `None` when its hours are not known.
+    pub opened_since: Option<bool>,
 }
 
 impl Row {
@@ -106,11 +106,11 @@ pub(crate) async fn run(
     action: &SignalCommand,
     format: OutputFormat,
 ) -> Result<()> {
-    let now_ns = now_ns();
-    let Request { spec, ids, from_ns } = request(cfg, action, now_ns)?;
+    let began_ns = now_ns();
+    let Request { spec, ids, from_ns } = request(cfg, action, began_ns)?;
     let vault = Vault::open(&Vault::default_dir())?;
     let router = KeylessRouter::new()?;
-    let rows = check(&router, &vault, &spec, &ids, from_ns, now_ns).await;
+    let rows = check(&router, &vault, &spec, &ids, from_ns, began_ns, &now_ns).await;
     output::emit(&rows, &spec, from_ns, format)?;
     if rows.iter().all(|row| row.tested().is_err()) {
         bail!("no share has an answer");
@@ -138,9 +138,10 @@ fn request(cfg: &WorkspaceConfig, action: &SignalCommand, now_ns: i64) -> Result
             ids.len()
         );
     }
+    // From midnight, so that every check of a day tests the same period.
     let from_ns = date_range(from.as_deref(), None)?
         .0
-        .unwrap_or(now_ns - TESTED_DAYS * DAY_NS);
+        .unwrap_or((now_ns.div_euclid(DAY_NS) - TESTED_DAYS) * DAY_NS);
     if from_ns > now_ns {
         bail_invalid!("`--from` is in the future");
     }
@@ -173,13 +174,26 @@ fn shares(
     let Some(path) = file else {
         return symbols.iter().map(|raw| symbols::parse(raw)).collect();
     };
-    std::fs::read_to_string(path)
-        .with_context(|| format!("cannot read `{}`", path.display()))?
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(symbols::parse)
-        .collect()
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read `{}`", path.display()))?;
+    let mut ids = Vec::new();
+    // Some editors put a byte order mark at the start.
+    let lines = text.trim_start_matches('\u{feff}').lines().map(str::trim);
+    for (n, line) in lines.enumerate() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let n = n + 1;
+        if line.contains(|c: char| c == ',' || c.is_whitespace()) {
+            bail_invalid!("one symbol on each line; line {n} has `{line}`");
+        }
+        let id = symbols::parse(line);
+        ids.push(id.with_context(|| format!("line {n} of `{}`", path.display()))?);
+    }
+    if ids.is_empty() {
+        bail_invalid!("there are no symbols in `{}`", path.display());
+    }
+    Ok(ids)
 }
 
 /// The rule, sized as it is tested. Built once here, so that a bad file is one error and not a reason
@@ -198,7 +212,9 @@ fn rule(strategy: &str) -> Result<TomlStrategySpec> {
     Ok(spec)
 }
 
-/// Test `spec` on each of `ids` from `from_ns` on. The rows come in the order in which they are shown.
+/// Test `spec` on each of `ids` from `from_ns` on, with the days that ended by `now_ns`. A long list
+/// loads for minutes, so `clock` tells the time after that. The rows come in the order in which they
+/// are shown.
 pub(super) async fn check(
     feed: &dyn MarketFeed,
     vault: &Vault,
@@ -206,12 +222,14 @@ pub(super) async fn check(
     ids: &[InstrumentId],
     from_ns: i64,
     now_ns: i64,
+    clock: &(dyn Fn() -> i64 + Sync),
 ) -> Vec<Row> {
     let warmup = spec.warmup_bars();
     let Prices { shares, indices } = load(feed, vault, ids, warmup, from_ns, now_ns).await;
+    let loaded_ns = clock();
     let mut rows = Vec::with_capacity(shares.len());
     for (id, loaded) in shares {
-        let (mut unofficial, mut opened) = (false, false);
+        let (mut unofficial, mut opened) = (false, None);
         let signal = loaded.and_then(|share| {
             let index = market_index(from_ref(&share.id))
                 .and_then(|symbol| indices.get(&(symbol, share.dividends.is_total_return())))
@@ -221,7 +239,7 @@ pub(super) async fn check(
             opened = share
                 .bars
                 .last()
-                .is_some_and(|last| opened_since(&share.id, last, now_ns));
+                .and_then(|last| opened_since(&share.id, last, loaded_ns));
             test_share(spec, &share.id, share.bars, from_ns, share.dividends, index)
         });
         rows.push(Row {
@@ -235,10 +253,11 @@ pub(super) async fn check(
     rows
 }
 
-/// Whether the market of `id` has opened since its bar `last`, so that the next open is gone.
-fn opened_since(id: &InstrumentId, last: &Bar, now_ns: i64) -> bool {
+/// Whether the market of `id` has opened since its bar `last`, so that the next open is gone. `None`
+/// when its hours are not known.
+fn opened_since(id: &InstrumentId, last: &Bar, now_ns: i64) -> Option<bool> {
     if !hours_known(id) {
-        return false;
+        return None;
     }
     let local = |ts_ns| {
         let utc = DateTime::from_timestamp_nanos(ts_ns);
@@ -251,10 +270,10 @@ fn opened_since(id: &InstrumentId, last: &Bar, now_ns: i64) -> bool {
     if market_index(from_ref(id)).is_some() {
         first = first.max(now.date());
     }
-    first
+    let next = first
         .iter_days()
-        .find(|day| id.is_crypto_pair() || !is_weekend(*day))
-        .is_some_and(|day| day.and_time(open.time()) <= now)
+        .find(|day| id.is_crypto_pair() || !is_weekend(*day))?;
+    Some(next.and_time(open.time()) <= now)
 }
 
 #[cfg(test)]
