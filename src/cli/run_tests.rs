@@ -1015,6 +1015,45 @@ async fn a_day_without_a_close_is_reported_and_never_traded() {
     );
 }
 
+/// Yahoo lists some Indian holidays with the close of the day before and no volume. A backtest leaves them
+/// out, so `run` must not decide, count or fill on them either.
+#[tokio::test(start_paused = true)]
+async fn an_indian_day_without_trading_is_no_bar() {
+    let open = |day: i64| at("2026-01-19T03:45:00Z") + day * DAY_NS;
+    // Weekdays from Monday 19 January. Day 7 is Republic Day.
+    let opens = (0..26).filter(|d| d % 7 < 5 && *d != 7).map(open);
+    let bars = walk(RELIANCE, 7, opens, 25 * HOUR_NS / 4);
+    let friday = bars.iter().rposition(|b| b.open_ts_ns < open(7)).unwrap();
+    let close = bars[friday].close;
+    let idle = Bar {
+        open_ts_ns: open(7),
+        close_ts_ns: open(7) + 25 * HOUR_NS / 4 - 1,
+        open: close,
+        high: close,
+        low: close,
+        volume: Decimal::ZERO,
+        ..bars[friday].clone()
+    };
+    let mut session = Session1::daily(&bars);
+    session.daily.insert(friday + 1, idle);
+    // An order waits over the holiday, a holding is counted over it, and the first bar comes after it.
+    for first in [friday, friday - 1, friday + 1] {
+        let db = Db::new(&format!("idle-{first}"));
+        let (from, to) = (after(&bars, first - 1), after(&bars, bars.len() - 1));
+        let said = session.run(&db, three_bars(), from, to).await;
+        let want = backtest(three_bars(), &bars[first..]);
+        assert_eq!(trades(&db.fills(), &bars), want, "{said:#?}");
+        assert!(
+            !said.iter().any(|s| s.starts_with("2026-01-26")),
+            "{said:#?}"
+        );
+        let missing = said
+            .iter()
+            .filter(|s| s.contains("no closing price for AUTO:RELIANCE.NS on 2026-01-26"));
+        assert_eq!(missing.count(), 2, "awaited, then passed over: {said:#?}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_day_without_an_official_close_is_decided_on_time_and_only_once() {
     let bars = us_days(25);
