@@ -417,18 +417,34 @@ async fn an_odd_day_is_no_split_and_no_restatement() {
         * 1_000_000_000;
     let feed = yahoo(&answer).await;
     let seen = Price::try_new(dec!(0.6932)).unwrap();
-    let check = SplitCheck {
+    let check = |seen_ns| SplitCheck {
         instrument: id("VOD.L"),
         since_ns: odd_ns - 86_400 * 1_000_000_000,
-        seen: Some((seen, odd_ns)),
+        seen: Some((seen, seen_ns)),
     };
     let mut notes = Vec::new();
-    let found = find(&feed, &[check], |_| None, ALL.1, &mut notes).await;
+    let found = find(&feed, &[check(odd_ns)], |_| None, ALL.1, &mut notes).await;
     assert!(
         found.splits.is_empty() && found.restated.is_empty(),
         "{found:?}"
     );
-    assert!(found.unsure.is_empty() && notes.is_empty(), "{notes:?}");
+    // Its orders go on, and the user knows that nothing was compared.
+    assert!(
+        found.unsure.is_empty() && found.looked_up.len() == 1,
+        "{found:?}"
+    );
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].contains("VOD.L on 2024-05-01 were left out"),
+        "{notes:?}"
+    );
+    assert!(notes[0].contains("would not be noticed"), "{notes:?}");
+
+    // A price of the day after is compared as always.
+    notes.clear();
+    let next = check(odd_ns + 86_400 * 1_000_000_000);
+    find(&feed, &[next], |_| None, ALL.1, &mut notes).await;
+    assert!(notes.is_empty(), "{notes:?}");
 }
 
 /// Yahoo sends both in one answer.
