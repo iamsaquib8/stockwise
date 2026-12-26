@@ -8,7 +8,7 @@ use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use std::collections::BTreeMap;
 use stockwise_bus::EventEnvelope;
 use stockwise_types::{
-    ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, OrderType, Qty, Side, TimeInForce,
+    Bar, ExecutionEvent, InstrumentId, MarketEvent, OrderIntent, OrderType, Qty, Side, TimeInForce,
 };
 
 /// ATR stop distance as `(multiple, period)`.
@@ -150,6 +150,10 @@ impl Strategy for TrailingStopStrategy {
         self.inner.on_execution(env, ctx);
     }
 
+    fn on_reference(&mut self, bar: &Bar) {
+        self.inner.on_reference(bar);
+    }
+
     fn set_order_prefix(&mut self, prefix: &str) {
         self.inner.set_order_prefix(prefix);
     }
@@ -172,7 +176,7 @@ mod tests {
     use crate::toml_strategy::parse_toml_strategy;
     use rust_decimal_macros::dec;
     use stockwise_bus::{EventPriority, MonotonicSeq, SimulatedClock};
-    use stockwise_types::{Bar, Currency, Fill, Money, Price, RiskLimits};
+    use stockwise_types::{Currency, Fill, Money, Price, RiskLimits};
 
     fn px(v: Decimal) -> Price {
         Price::try_new(v).unwrap()

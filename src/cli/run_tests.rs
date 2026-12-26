@@ -55,6 +55,8 @@ struct Venue {
     down: Option<(i64, i64)>,
     /// The session from the first value to the second is what the venue says is running or next.
     hours: Option<(i64, i64)>,
+    /// The first quotes of this share's bars come so much later than the open.
+    slow: Option<(InstrumentId, i64)>,
 }
 
 impl Venue {
@@ -81,10 +83,12 @@ impl MarketFeed for Venue {
 
     async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
         let now = self.check()?;
+        let slow = self.slow.as_ref().filter(|(slow, _)| slow == id);
+        let first_ns = slow.map_or(0, |(_, by)| *by);
         let bar = self
             .bars
             .iter()
-            .rfind(|b| b.instrument == *id && b.open_ts_ns <= now)
+            .rfind(|b| b.instrument == *id && b.open_ts_ns + first_ns <= now)
             .ok_or_else(|| VenueError::NotFound(id.to_string()))?;
         let half = (bar.close_ts_ns - bar.open_ts_ns + 1) / 2;
         let (last, ts_ns) = if now > bar.close_ts_ns {
@@ -330,8 +334,11 @@ struct Session1 {
     odd: Vec<OddBar>,
     down: Option<(i64, i64)>,
     hours: Option<(i64, i64)>,
+    slow: Option<(InstrumentId, i64)>,
     sleep: Option<(i64, i64)>,
     basket: bool,
+    /// Bars of symbols that the rules only look at.
+    references: Vec<Bar>,
     /// How long the history took to load.
     loading_ns: i64,
     /// Reads the settings file; without it the limits never change.
@@ -349,8 +356,10 @@ impl Session1 {
             odd: Vec::new(),
             down: None,
             hours: None,
+            slow: None,
             sleep: None,
             basket: false,
+            references: Vec::new(),
             loading_ns: 0,
             risk: None,
         }
@@ -366,17 +375,23 @@ impl Session1 {
         let clock = Arc::new(TestClock::at(from_ns, self.sleep));
         let venue = Venue {
             clock: Arc::clone(&clock),
-            bars: self.bars.clone(),
-            daily: self.daily.clone(),
+            bars: [&self.bars[..], &self.references].concat(),
+            daily: [&self.daily[..], &self.references].concat(),
             late: self.late,
             unofficial: self.unofficial.clone(),
             odd: self.odd.clone(),
             down: self.down,
             hours: self.hours,
+            slow: self.slow.clone(),
         };
         let mut symbols: Vec<_> = self.bars.iter().map(|b| b.instrument.clone()).collect();
         symbols.sort();
         symbols.dedup();
+        let mut known: BTreeMap<_, Vec<Bar>> = BTreeMap::new();
+        for bar in &self.references {
+            let bars = known.entry(bar.instrument.clone()).or_default();
+            bars.extend((bar.close_ts_ns < from_ns).then(|| bar.clone()));
+        }
         let settings = Settings {
             symbols,
             kind: self.kind,
@@ -392,6 +407,7 @@ impl Session1 {
             },
             started_ns: from_ns - self.loading_ns,
             basket: self.basket,
+            references: known.into_iter().collect(),
         };
         let history = self
             .bars
@@ -1446,6 +1462,57 @@ fn sessions_follow_the_clocks_of_their_exchange() {
     assert!(Session::ALWAYS.contains(at("2026-03-07T03:00:00Z")));
 }
 
+/// Trades AAPL by what `other` does, on bars of `other` given later or, for a backtest, now.
+fn follows(other: &str, bars: &[Bar]) -> Box<dyn Strategy> {
+    let text = format!(
+        "name = \"follow\"\nkind = \"rules\"\norder_qty = \"3\"\n\
+         entry = [\"close of {other} > sma(2) of {other}\"]\n\
+         exit = [\"close of {other} < sma(2) of {other}\"]\n"
+    );
+    let spec: stockwise_engine::TomlStrategySpec = toml::from_str(&text).unwrap();
+    spec.with_references(bars.to_vec()).build().unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn rules_that_look_at_another_symbol_trade_as_in_the_backtest() {
+    let days = us_days(30);
+    // Tokyo ends before New York opens. The index opens a little earlier and ends with the share.
+    let tokyo = days
+        .iter()
+        .map(|b| b.open_ts_ns.div_euclid(DAY_NS) * DAY_NS);
+    let tokyo = walk("7203.T", 5, tokyo, 6 * HOUR_NS);
+    let index = days.iter().map(|b| b.open_ts_ns - HOUR_NS / 2);
+    let index = walk("^GSPC", 6, index, 7 * HOUR_NS);
+    // One day the index has a holiday, and on another its bar comes ten minutes after the share's.
+    let mut holiday = index.clone();
+    holiday.remove(12);
+    let late = Some((index[15].open_ts_ns, 11 * MINUTE_NS));
+    for (tag, other, bars, late) in [
+        ("tokyo", "7203.T", tokyo, None),
+        ("index", "^GSPC", index, late),
+        ("holiday", "^GSPC", holiday, None),
+    ] {
+        let want = backtest(follows(other, &bars), &days[5..]);
+        assert!(want.len() > 5, "{tag}: {want:?}");
+        let db = Db::new(tag);
+        let session = Session1 {
+            references: bars,
+            late,
+            ..Session1::daily(&days)
+        };
+        // Stopped once on the way.
+        let (from, noon) = (after(&days, 4), days[17].open_ts_ns + HOUR_NS);
+        let mut said = session.run(&db, follows(other, &[]), from, noon).await;
+        let (from, to) = (noon + MINUTE_NS, after(&days, 29) + 2 * HOUR_NS);
+        said.extend(session.run(&db, follows(other, &[]), from, to).await);
+        assert_eq!(trades(&db.fills(), &days), want, "{tag}: {said:#?}");
+        let missing = said.iter().filter(|s| s.contains("no bar of")).count();
+        assert_eq!(missing, usize::from(tag == "holiday"), "{tag}: {said:#?}");
+        // Orders are only for the share.
+        assert!(db.fills().iter().all(|f| f.instrument == inst(AAPL)));
+    }
+}
+
 /// Two US shares that trade on the same days.
 fn two_shares() -> Vec<Bar> {
     let mut bars = us_days(25);
@@ -1500,6 +1567,17 @@ async fn both_ways(
     bars: &[Bar],
     cash: Decimal,
 ) -> [Vec<Trade>; 2] {
+    both_ways_with(tag, strategy, days, Session1::daily(bars), cash).await
+}
+
+async fn both_ways_with(
+    tag: &str,
+    strategy: impl Fn() -> Box<dyn Strategy>,
+    days: &[Bar],
+    session: Session1,
+    cash: Decimal,
+) -> [Vec<Trade>; 2] {
+    let bars = &session.bars;
     let cash = Money::new(cash, Currency::USD);
     let cfg = ReplayConfig {
         initial_cash: cash,
@@ -1515,10 +1593,100 @@ async fn both_ways(
     let db = Db::new(tag);
     db.open().ensure_currency_cash(cash).unwrap();
     let to = days.last().unwrap().close_ts_ns;
-    Session1::daily(bars)
-        .run(&db, strategy(), after(days, 4), to)
-        .await;
+    session.run(&db, strategy(), after(days, 4), to).await;
     [trades(&tested.fills, bars), trades(&db.fills(), bars)]
+}
+
+/// AAPL and MSFT at 100 until they open at 150 and 151 on day 6 and stay there, each with a quote that
+/// may come late.
+fn short_of_cash(slow: Option<(&str, i64)>) -> (Vec<Bar>, Session1) {
+    let days = us_days(10);
+    let prices = |then| -> Vec<_> {
+        (0..10)
+            .map(|n| if n < 6 { (100, 100) } else { (then, then) })
+            .collect()
+    };
+    let mut bars = priced(AAPL, &days, &prices(150), 0);
+    bars.extend(priced("MSFT", &days, &prices(151), 0));
+    let mut session = Session1::daily(&bars);
+    session.slow = slow.map(|(symbol, by)| (inst(symbol), by));
+    (days, session)
+}
+
+/// Sends `orders`, given as the day, symbol, side and quantity, on each day's bar of the symbol.
+fn scripted(orders: &[(usize, &str, Side, i64)]) -> Box<dyn Strategy> {
+    let orders = orders
+        .iter()
+        .enumerate()
+        .map(|(n, (day, symbol, side, qty))| {
+            let mut intent = order(&format!("o{n}"), *side, *qty, None);
+            if let OrderIntent::Submit { instrument, .. } = &mut intent {
+                *instrument = inst(symbol);
+            }
+            (day * 2 + usize::from(*symbol != AAPL), intent)
+        });
+    Box::new(Script {
+        orders: orders.collect(),
+        seen: 0,
+        heard: Arc::default(),
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn too_little_cash_goes_to_the_same_orders_as_in_the_backtest() {
+    // 140 of each are affordable at 100, but not at the 150 they open at.
+    let script = [(5, AAPL, Side::Buy, 140), (5, "MSFT", Side::Buy, 140)];
+    for slow in [None, Some((AAPL, 45)), Some(("MSFT", 45))] {
+        let (days, session) = short_of_cash(slow.map(|(s, by)| (s, by * SECOND_NS)));
+        let tag = format!("cash-{}", slow.map_or("none", |s| s.0));
+        let [tested, ran] =
+            both_ways_with(&tag, || scripted(&script), &days, session, dec!(30000)).await;
+        let bought: Vec<_> = tested.iter().map(|t| t.2.as_decimal()).collect();
+        assert_eq!(bought[0], dec!(140));
+        assert!(bought[1] > dec!(0) && bought[1] < dec!(60), "{bought:?}");
+        assert_eq!(ran, tested, "{slow:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_money_of_a_sale_does_not_pay_for_a_buy_of_the_same_day() {
+    let script = [
+        (5, AAPL, Side::Buy, 100),
+        (7, AAPL, Side::Sell, 100),
+        (7, "MSFT", Side::Buy, 80),
+    ];
+    // MSFT comes long after AAPL was sold: together with it, soon, and when nothing waits for it.
+    for slow in [None, Some(40), Some(600)] {
+        let (days, session) = short_of_cash(slow.map(|by| ("MSFT", by * SECOND_NS)));
+        let tag = format!("sale-{slow:?}");
+        let [tested, ran] =
+            both_ways_with(&tag, || scripted(&script), &days, session, dec!(25000)).await;
+        let last = tested.last().unwrap();
+        assert!(
+            last.1 == Side::Buy && last.2.as_decimal() < dec!(70),
+            "{tested:?}"
+        );
+        let key = |t: &Trade| format!("{t:?}");
+        let [mut tested, mut ran] = [tested, ran];
+        tested.sort_by_key(key);
+        ran.sort_by_key(key);
+        assert_eq!(ran, tested, "{slow:?}");
+    }
+}
+
+/// While one share does not trade, the others do not wait for it all day.
+#[tokio::test(start_paused = true)]
+async fn a_share_without_a_price_holds_the_others_up_for_a_moment_only() {
+    let script = [(5, AAPL, Side::Buy, 10), (5, "MSFT", Side::Buy, 10)];
+    let (days, session) = short_of_cash(Some((AAPL, 3 * HOUR_NS)));
+    let db = Db::new("no-price");
+    let to = days[6].open_ts_ns + 5 * MINUTE_NS;
+    session
+        .run(&db, scripted(&script), after(&days, 4), to)
+        .await;
+    let fills = db.fills();
+    assert_eq!(fills.len(), 1, "{fills:?}");
+    assert_eq!(fills[0].instrument, inst("MSFT"));
 }
 
 #[tokio::test(start_paused = true)]
