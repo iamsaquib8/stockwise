@@ -1,11 +1,13 @@
 //! Trailing stops and an exit after a number of bars, which wrap any [`Strategy`], so every run mode
 //! shares one implementation.
 
+use crate::error::EngineError;
 use crate::indicators::AtrState;
 use crate::strategies::event_high_low_close;
-use crate::strategy::{Strategy, StrategyContext};
+use crate::strategy::{MissedRebalance, Strategy, StrategyContext};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use stockwise_bus::EventEnvelope;
 use stockwise_types::{
@@ -174,6 +176,19 @@ impl Strategy for TrailingStopStrategy {
 
     fn set_order_prefix(&mut self, prefix: &str) {
         self.inner.set_order_prefix(prefix);
+    }
+
+    // The stop and the number of bars follow from the bars and the account's fills.
+    fn save(&self) -> Option<Value> {
+        self.inner.save()
+    }
+
+    fn restore(&mut self, saved: &Value) -> Result<(), EngineError> {
+        self.inner.restore(saved)
+    }
+
+    fn missed_rebalance(&self) -> Option<MissedRebalance> {
+        self.inner.missed_rebalance()
     }
 
     fn warnings(&self) -> Vec<String> {
