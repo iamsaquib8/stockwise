@@ -268,7 +268,7 @@ async fn load_bars(
     kind: SegmentKind,
     clock: &dyn Clock,
 ) -> Result<(Vec<Bar>, References)> {
-    let vault = Vault::open(&Vault::default_dir())?;
+    let vault = Vault::open(&paper::vault_dir())?;
     let load = async |id: &InstrumentId| -> Result<Vec<Bar>> {
         let (mut bars, unofficial) =
             history::load_from(None, feed, &vault, id, kind, None, None, 0).await?;
@@ -985,7 +985,9 @@ impl Broker for WarmUp {
         let id = event.instrument();
         let mut told = Vec::new();
         if let Some(fills) = self.fills.get_mut(id) {
-            while let Some(fill) = fills.pop_front_if(|f| f.ts_ns <= now_ns) {
+            while fills.front().is_some_and(|f| f.ts_ns <= now_ns)
+                && let Some(fill) = fills.pop_front()
+            {
                 self.ledger
                     .apply_fill(&fill, fill.fee.currency, Decimal::ONE)?;
                 self.exits.remove(id);

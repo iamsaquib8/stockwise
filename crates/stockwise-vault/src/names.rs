@@ -49,8 +49,8 @@ impl Vault {
             SegmentKind::BookL2 => return Ok(()),
             SegmentKind::Bars1m | SegmentKind::Bars1d => {}
         }
-        let other = self.read_bars_stored_as(name, &id, kind, all.0, all.1)?;
-        let mut saved = self.read_bars_stored_as(&id, &id, kind, all.0, all.1)?;
+        let other = self.read_bars_stored_as(name, &id, kind, all.0, all.1, &[])?;
+        let mut saved = self.read_bars_stored_as(&id, &id, kind, all.0, all.1, &[])?;
         if !saved.is_empty() && !same_units(kind, &saved, &other) {
             return Ok(());
         }

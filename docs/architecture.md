@@ -1,6 +1,6 @@
 # Architecture
 
-One binary, `stockwise`, over seven crates. Rust 1.97, edition 2024.
+One binary, `stockwise`, over seven crates. Rust 1.89 or newer, edition 2024.
 
 ```text
 src/                  the CLI
