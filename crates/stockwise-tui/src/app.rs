@@ -10,7 +10,7 @@ use std::str::FromStr;
 use stockwise_engine::{OpenOrder, QuoteDate, StartPrice};
 use stockwise_types::{
     Bar, Currency, Fill, InstrumentId, Money, OrderBookL2, Position, Price, RiskLimits,
-    SessionState, Side, Tick,
+    SessionState, Side, SplitRatio, Tick,
 };
 use stockwise_venues::{SymbolState, SymbolStatus, close_for, route_venue};
 
@@ -324,6 +324,9 @@ pub struct OrderTicket {
     pub error: Option<String>,
     /// Informational submission status shown inside the modal.
     pub status: Option<String>,
+    /// A split of this share was found while the ticket was open. Until Enter says that this was read, no
+    /// other key counts: one typed before could make a wrong quantity.
+    pub(crate) unread_split: bool,
 }
 
 impl OrderTicket {
@@ -343,7 +346,21 @@ impl OrderTicket {
             focused_field: 1,
             error: None,
             status: None,
+            unread_split: false,
         }
+    }
+
+    /// Empty the quantity when it was typed for the shares from before a split of `id`.
+    pub(crate) fn note_split(&mut self, id: &InstrumentId) {
+        // One that is not typed yet can become any share.
+        let other = InstrumentId::from_str(self.symbol.trim());
+        if other.is_ok_and(|other| other.canonical() != id.canonical()) {
+            return;
+        }
+        self.qty.clear();
+        self.error = Some("A split was found: check the quantity. Enter to go on".into());
+        self.status = None;
+        self.unread_split = true;
     }
 
     fn focused_buf_mut(&mut self) -> &mut String {
@@ -435,6 +452,8 @@ pub struct DeskState {
     pub sort: SortOrder,
     /// Default display and order currency.
     pub currency: Currency,
+    /// Whose charges the desk's orders pay.
+    pub charges: stockwise_engine::PriceList,
     /// Periodic live refresh interval in milliseconds.
     pub refresh_ms: u64,
     /// The desk's own halt key, `!`. See [`Self::halted_by`] for whether trading is halted.
@@ -468,6 +487,8 @@ pub struct DeskState {
     pub paper_positions: Vec<Position>,
     /// Paper orders waiting for a price, whose symbols need live quotes too.
     pub waiting_orders: Vec<OpenOrder>,
+    /// The last split of each share that was booked when the holdings on screen were read.
+    pub(crate) known_splits: BTreeMap<InstrumentId, (i64, SplitRatio)>,
     /// Holdings the user declared with `[[lots]]`, shown instead of the paper positions.
     pub declared_positions: Vec<Position>,
     /// The user asked for the paper account although holdings are declared.
@@ -497,6 +518,7 @@ impl DeskState {
             selected_row: 0,
             sort: SortOrder::ChangePct,
             currency,
+            charges: Default::default(),
             refresh_ms,
             kill_switch_armed: false,
             settings_halt: None,
@@ -513,6 +535,7 @@ impl DeskState {
             paper_cash: Vec::new(),
             paper_positions: Vec::new(),
             waiting_orders: Vec::new(),
+            known_splits: BTreeMap::new(),
             declared_positions: Vec::new(),
             show_paper: false,
             holdings_group: None,
@@ -754,7 +777,7 @@ impl DeskState {
 
     /// Copy how each symbol is being fed into its rows. Rows that `feed` does not know keep
     /// their last price but are no longer quoted.
-    pub(crate) fn sync_feed(&mut self, feed: impl Fn(&InstrumentId) -> Option<SymbolState>) {
+    pub fn sync_feed(&mut self, feed: impl Fn(&InstrumentId) -> Option<SymbolState>) {
         for row in self.rows_mut() {
             let state = feed(&row.instrument);
             let state = state.as_ref();
@@ -947,6 +970,7 @@ impl DeskState {
                     focused_field: 0,
                     error: None,
                     status: None,
+                    unread_split: false,
                 },
             },
         };
@@ -1067,6 +1091,10 @@ impl DeskState {
         let ctrl_or_alt = key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if ticket.unread_split && key.code != KeyCode::Esc {
+            ticket.unread_split = key.code != KeyCode::Enter;
+            return None;
+        }
 
         match key.code {
             KeyCode::Esc => {

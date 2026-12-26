@@ -1,7 +1,7 @@
 # Commands
 
-Thirteen commands: `tui`, `watch`, `alert`, `dashboard`, `statusbar`, `holdings`, `vault`, `backtest`, `signal`,
-`run`, `order`, `venue` and `mcp`, plus `connect`, which registers `mcp` with AI hosts. `stockwise <command> --help` is the
+Fourteen commands: `tui`, `watch`, `alert`, `dashboard`, `statusbar`, `holdings`, `vault`, `backtest`, `signal`,
+`run`, `compare`, `order`, `venue` and `mcp`, plus `connect`, which registers `mcp` with AI hosts. `stockwise <command> --help` is the
 full reference.
 
 ## Options for every command
@@ -221,9 +221,10 @@ When a source does not answer, the last good price stays, marked with its age: `
 
 ```bash
 stockwise holdings import holdings.xlsx --broker groww
+stockwise holdings trades orders.xlsx --broker groww
 ```
 
-Reads your real shares from the file your broker lets you download, so that you do not have to type
+`import` reads your real shares from the file your broker lets you download, so that you do not have to type
 them. Groww is the first broker. There is no login, no key and no order.
 
 1. In Groww, open Profile, Reports, Holdings, and download the statement for stocks.
@@ -262,6 +263,29 @@ The desk, `watch --portfolio`, `statusbar --portfolio` and `dashboard` then show
 - Mutual funds are not read.
 
 To forget an import, delete `groww.json` in that folder.
+
+### Dated trades
+
+A holdings file does not say when you bought. `holdings trades` reads your buys and sells with their dates
+from Groww's "Stocks Order History":
+[Profile, Reports, Transactions](https://groww.in/help/my-account/ma-others/where-can-i-get-the-transaction-history).
+It shows a summary and asks before it saves. `--broker` and `--yes` work as for `import`.
+
+- **No charges.** Groww's file has none, so StockWise says that they are not known. It does not count them
+  as zero and does not estimate them here. The price is the order's value divided by its quantity.
+- **Several files.** Import one for each period, also overlapping ones. An order that is saved already is
+  not added again. If a file was made while an order was still being filled, the larger quantity counts,
+  whichever file you import first, and the summary says so. A file that has a saved order as another share
+  or with the other side is refused.
+- **Compared with your holdings.** After `holdings import`, the summary names every share whose number does
+  not follow from the trades. Splits and bonus issues after a trade are counted, with the ratios Yahoo
+  names; for that, the symbols of your trades are asked for. Shares from an IPO, a gift, a demerger or
+  another broker are in no order history, so they show up as a difference. Run the command with the same
+  file again to compare again.
+- **Refused** are files without the columns it needs, or with one of them twice, and rows that are not certain, such as an unknown order status,
+  a date a spreadsheet has rewritten, or an order that is there twice. Use the file as downloaded.
+- Cancelled, rejected and failed orders are left out and counted. Futures and options are not read.
+- Saved as traded, not adjusted for splits, in `groww-trades.json` in the same folder.
 
 ## vault
 
@@ -376,6 +400,27 @@ Runs a strategy on finished bars against the paper account until `Ctrl+C`. See
 [Paper trading](paper.md#run). `--paper` is the default. `--live` needs `--yes-live` and does not
 trade yet. `--headless` is accepted and has no effect.
 
+## compare
+
+```bash
+stockwise compare sma-cross --symbols AAPL,MSFT
+```
+
+Shows how far `run` has drifted from its backtest: both results next to each other, and the trades that
+only one of them made. See [Paper trading](paper.md#compare-run-with-its-backtest). To compare several
+strategies with each other, give them all to [`backtest`](backtesting.md#compare-several-strategies).
+
+`<STRATEGY>` is what you gave to `run`, or the name in the strategy file. Without options, the settings that
+`run` used last count.
+
+| Option | Meaning |
+|---|---|
+| `--symbols` | The symbols `run` traded. Else `-w` |
+| `--resolution`, `--size` | As given to `run` |
+| `--from` | Leave out starts of `run` before this day (`YYYY-MM-DD`) |
+
+`--json` prints everything. `--csv` has one row per trade that only one of them made.
+
 ## order
 
 Paper orders, plus `order check` for an order from Kite CLI. No command sends a real order. See [Paper trading and risk limits](paper.md).
@@ -489,6 +534,7 @@ error, so a 0.8.2 config file is refused.
 refresh_ms = 1000
 currency = "USD"
 default_mode = "paper"        # "live" is refused
+# charges = "zerodha"         # your broker's price list for NSE and BSE
 # alert_webhook = "https://..."
 # notify = ["desktop"]        # paper orders, risk limits and price feeds
 sort = "change_pct"           # change_pct, alpha, value, custom

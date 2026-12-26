@@ -20,7 +20,8 @@ Trust the source, then `README.md`, `ROADMAP.md` and the
 - `crates/stockwise-mcp`: MCP server and `connect`.
 
 Commands: `tui`, `watch`, `alert`, `dashboard`, `statusbar`, `holdings`, `vault`, `backtest`, `signal`,
-`run`, `order`, `venue`, `mcp` (`connect` registers it). Details are in [docs/commands.md](docs/commands.md).
+`run`, `compare`, `order`, `venue`, `mcp` (`connect` registers it). Details are in
+[docs/commands.md](docs/commands.md).
 
 ## Build and test
 

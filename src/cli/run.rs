@@ -6,6 +6,7 @@
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{bail_invalid, bail_rejected};
 use crate::cli::exchange_time::{hours_known, next_local_day, time_zone};
+use crate::cli::run_log::{self, Asked, Line, RunLog, Seen};
 use crate::cli::runtime::{VenueRouterAdapter, default_backtest_symbols_or_fallback, parse_ids};
 use crate::cli::{OutputFormat, history, orders, paper, references, symbols};
 use anyhow::{Context, Result, bail};
@@ -18,9 +19,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use stockwise_bus::{Clock, SimulatedClock, TzRule, WallClock};
 use stockwise_engine::{
-    Broker, CostModel, DEFAULT_ORDER_QTY, EngineError, LiveBackplane, LiveConfirmation, NewPrice,
-    PaperBackplane, PortfolioLedger, SplitCheck, Strategy, StrategyKind, fill::is_one_shot,
-    resolve_strategy_spec, step,
+    Broker, DEFAULT_ORDER_QTY, EngineError, LiveBackplane, LiveConfirmation, NewPrice,
+    PaperBackplane, PortfolioLedger, PriceList, SplitCheck, Strategy, StrategyKind,
+    fill::is_one_shot, resolve_strategy_source, step,
 };
 use stockwise_mcp::runs::RunFile;
 use stockwise_types::{
@@ -104,23 +105,30 @@ pub(super) async fn paper(
 ) -> Result<()> {
     let ids = parse_ids(&default_backtest_symbols_or_fallback(symbols))?;
     let feed = Arc::new(KeylessRouter::new()?);
+    let ids = InstrumentId::one_per_listing(ids);
+    eprintln!("{}", history::loading_text(&ids));
+    let ask = |id: &InstrumentId| id.currency_from_feed() && id.unit().is_none();
+    let asked = ids.iter().filter(|id| ask(id)).count();
+    let mut loading = history::Loading::new("currencies", asked);
     let mut listed = Vec::new();
-    for id in InstrumentId::one_per_listing(ids) {
+    for id in ids {
         if !hours_known(&id) {
             bail_invalid!(
                 "`run` does not know the trading days and hours of {id}'s exchange, so it cannot tell when a bar is finished; `order` and `backtest` work with it"
             );
         }
         ensure_supported(&id)?;
+        let place = ask(&id).then(|| loading.next(&id)).flatten();
         let known = with_currency(&*feed, &id)
             .await
             .with_context(|| format!("the currency of {id} is not known, so it cannot be traded"));
+        drop(place);
         listed.push(symbols::suggest(&id, known).await?);
     }
     let ids = listed;
     let kind = history::bar_kind(resolution)?;
     let one = Qty::new(DEFAULT_ORDER_QTY);
-    let mut spec = resolve_strategy_spec(strategy_spec, one)
+    let (mut spec, file) = resolve_strategy_source(strategy_spec, one)
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
     if let Some(size) = size {
         spec = spec
@@ -170,6 +178,7 @@ pub(super) async fn paper(
         // Machine formats keep stdout to one record per execution event.
         Report::Decision(line) if format == OutputFormat::Human => println!("{line}"),
         Report::Decision(line) => eprintln!("{line}"),
+        Report::Bar(..) => {}
         Report::Execution(event) => {
             // The decision line already says what became of a new order.
             let shown =
@@ -185,9 +194,27 @@ pub(super) async fn paper(
     let status = status.inspect_err(|e| {
         eprintln!("warning: AI apps cannot see this run, its status file failed: {e}");
     });
+    let kept = run_log::Settings::of(
+        started_ns,
+        strategy_spec,
+        file,
+        size,
+        &spec,
+        resolution,
+        cfg.risk,
+    )
+    .paying(cfg.charges)
+    .in_account(account.ledger());
+    let log = RunLog::start(&run_log::dir_beside(&paper::db_path()), kept);
+    let log = log.inspect_err(|e| {
+        eprintln!("warning: `compare` will not know this run, its file failed: {e}");
+    });
     // One more after each split, and orders of the ones before can still wait.
     let own = RefCell::new(vec![order_prefix(started_ns)]);
     let mut report = |message: Report<'_>| {
+        if let (Ok(log), Some(line)) = (&log, message.line()) {
+            log.add(&line);
+        }
         if let Ok(status) = &status {
             message.save(status, &own.borrow());
         }
@@ -204,6 +231,7 @@ pub(super) async fn paper(
             symbols: ids.clone(),
             kind,
             fallback: cfg.currency,
+            charges: cfg.charges,
             live: LiveConfig {
                 poll_interval: Duration::from_millis(cfg.refresh_ms.max(500)),
                 ..LiveConfig::default()
@@ -233,6 +261,9 @@ pub(super) async fn paper(
         // After a split every earlier price is another one, and so are the strategy's averages.
         (loaded_ns, decided, current) = (clock.now_ns(), newest, true);
         own.borrow_mut().push(order_prefix(loaded_ns));
+        if let Ok(log) = &log {
+            log.add(&Line::Anew { at_ns: loaded_ns });
+        }
         let mut told = false;
         (history, references) = loop {
             let loading = async {
@@ -273,9 +304,11 @@ async fn load_bars(
     first: bool,
 ) -> Result<(Vec<Bar>, References)> {
     let vault = Vault::open(&paper::vault_dir())?;
-    let load = async |id: &InstrumentId| -> Result<Vec<Bar>> {
+    let mut loading = history::Loading::new("prices", ids.len() + looked_at.len());
+    let mut load = async |id: &InstrumentId| -> Result<Vec<Bar>> {
+        let place = loading.next(id);
         let (mut bars, unofficial) =
-            history::load_from(None, feed, &vault, id, kind, None, None, 0).await?;
+            history::load_next(place, None, feed, &vault, id, kind, None, None, 0).await?;
         if let Some(bar) = drop_unsettled(&mut bars, unofficial, clock.now_ns()) {
             eprintln!("note: {}", unofficial_text(&bar));
         }
@@ -401,6 +434,8 @@ fn order_prefix(loaded_ns: i64) -> String {
 enum Report<'a> {
     Note(String),
     Decision(String),
+    /// A bar the strategy saw, what it asked for, and whether it could still trade.
+    Bar(&'a Bar, &'a [Signal], bool),
     Execution(&'a ExecutionEvent),
 }
 
@@ -410,7 +445,7 @@ impl Report<'_> {
     fn save(&self, status: &RunFile, own: &[String]) {
         match self {
             Self::Note(text) if text.starts_with("warning:") => status.warning(text),
-            Self::Note(_) => {}
+            Self::Note(_) | Self::Bar(..) => {}
             Self::Decision(line) => status.decision(line),
             Self::Execution(event)
                 if !own.iter().any(|own| {
@@ -437,6 +472,8 @@ struct Settings {
     /// Daily or 1-minute bars.
     kind: SegmentKind,
     fallback: Currency,
+    /// Whose charges the orders pay.
+    charges: PriceList,
     /// How quotes are fetched while a market is open.
     live: LiveConfig,
     /// Bars that ended before this only warm the strategy up.
@@ -535,6 +572,51 @@ impl Session {
 /// What a strategy asked for on one bar, and the answer when the order was sent.
 type Signal = (OrderIntent, Option<ExecutionEvent>);
 
+/// The new order in `signal`, once it was sent.
+fn asked((intent, answer): &Signal) -> Option<Asked> {
+    let OrderIntent::Submit {
+        instrument, side, ..
+    } = intent
+    else {
+        return None;
+    };
+    Some(Asked {
+        id: answer.as_ref()?.client_order_id().to_string(),
+        symbol: instrument.to_string(),
+        side: *side,
+    })
+}
+
+impl Report<'_> {
+    /// What `compare` needs to know of it.
+    fn line(&self) -> Option<Line> {
+        Some(match self {
+            Self::Note(_) | Self::Decision(_) => return None,
+            Self::Bar(bar, signals, traded) => Line::Bar(Seen {
+                symbol: bar.instrument.to_string(),
+                open_ns: bar.open_ts_ns,
+                close_ns: bar.close_ts_ns,
+                traded: *traded,
+                orders: signals.iter().filter_map(asked).collect(),
+            }),
+            Self::Execution(event) => {
+                let id = event.client_order_id();
+                waiting::strategy_order_id(id)?;
+                let id = id.to_string();
+                match event {
+                    ExecutionEvent::Accepted { .. } => return None,
+                    ExecutionEvent::Filled(_) => Line::Filled { id },
+                    ExecutionEvent::Cancelled { .. } => Line::Ended { id, reason: None },
+                    ExecutionEvent::Rejected { reason, .. } => Line::Ended {
+                        id,
+                        reason: Some(reason.clone()),
+                    },
+                }
+            }
+        })
+    }
+}
+
 /// The paper account as `run` uses it. Unlike [`stockwise_engine::PaperBroker`] it closes a holding
 /// in the currency it is booked in, does not let a holding without a price block an exit, and
 /// keeps the strategy's order ids apart from those of earlier runs.
@@ -548,6 +630,7 @@ struct RunBroker {
     /// What the user knows of prices in another unit than their share was booked in.
     changed: BTreeSet<String>,
     fallback: Currency,
+    charges: PriceList,
     /// Put before each of the strategy's order ids.
     prefix: String,
     prices: BTreeMap<InstrumentId, Price>,
@@ -628,6 +711,7 @@ impl RunBroker {
             held: false,
             changed: BTreeSet::new(),
             fallback,
+            charges: PriceList::default(),
             prefix,
             prices: BTreeMap::new(),
             quotes: BTreeMap::new(),
@@ -904,7 +988,7 @@ impl RunBroker {
             &intent,
             reference,
             currency,
-            &CostModel::for_instrument(instrument),
+            &self.charges.for_instrument(instrument),
             &self.risk.gate(),
             &marks,
             self.tradable_from(instrument, decided_ns),
@@ -1143,7 +1227,8 @@ async fn run(
     }
     let prefix = order_prefix(settings.loaded_ns);
     strategy.set_order_prefix(&prefix);
-    let broker = RunBroker::new(account, risk, settings.fallback, prefix, settings.basket);
+    let mut broker = RunBroker::new(account, risk, settings.fallback, prefix, settings.basket);
+    broker.charges = settings.charges;
     let mut runner = Runner {
         settings,
         strategy,
@@ -1558,14 +1643,23 @@ impl Runner<'_> {
         let mut ids: BTreeSet<_> = self.tracks.iter().map(|t| t.id.clone()).collect();
         ids.extend(paper::priced_instruments(&self.broker.paper).unwrap_or_default());
         ids.retain(|id| self.session_due_ns.get(id).is_none_or(|due| *due <= now_ns));
+        let always = |id: &InstrumentId| id.is_crypto_pair() || ensure_supported(id).is_err();
+        let asked = ids.iter().filter(|id| !always(id)).count();
+        // Later on this is part of the day and not worth a line.
+        let mut loading = self
+            .session_due_ns
+            .is_empty()
+            .then(|| history::Loading::new("trading hours", asked));
         for id in ids {
-            if id.is_crypto_pair() || ensure_supported(&id).is_err() {
+            if always(&id) {
                 self.session_due_ns.insert(id.clone(), i64::MAX);
                 self.broker.sessions.insert(id, Session::ALWAYS);
                 continue;
             }
             let from = now_ns - 10 * DAY_NS;
+            let place = loading.as_mut().and_then(|loading| loading.next(&id));
             let daily = self.feed.fetch_history(&id, "1d", from, now_ns).await;
+            drop(place);
             let known = self.broker.sessions.contains_key(&id);
             let due = match daily.ok().and_then(|d| Session::from_daily(&id, &d)) {
                 Some(session) => {
@@ -1827,7 +1921,7 @@ impl Runner<'_> {
         self.broker.after_session =
             kind == SegmentKind::Bars1d && bar.close_ts_ns - bar.open_ts_ns < 23 * HOUR_NS;
         let closed_ns = bar.close_ts_ns;
-        let event = MarketEvent::Bar(bar);
+        let event = MarketEvent::Bar(bar.clone());
         let done = step(
             self.strategy.as_mut(),
             &mut self.broker,
@@ -1838,6 +1932,7 @@ impl Runner<'_> {
         self.report_executions();
         done?;
         let signals = std::mem::take(&mut self.broker.signals);
+        (self.report)(Report::Bar(&bar, &signals, trade));
         for (intent, answer) in &signals {
             if let Some(ExecutionEvent::Accepted { .. }) = answer
                 && let Some(quote) = self.broker.quotes.get(intent.instrument())

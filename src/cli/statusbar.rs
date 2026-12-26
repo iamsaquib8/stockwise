@@ -7,7 +7,7 @@
 
 use super::config::WorkspaceConfig;
 use super::portfolio::{self, Report, signed};
-use super::quotes::{prices_note, utc_time};
+use super::quotes::{prices_note, source_failed, utc_time};
 use crate::cli::error::bail_invalid;
 use crate::cli::{OutputFormat, csv_escape};
 use anyhow::{Context, Result};
@@ -248,10 +248,16 @@ where
             }
             Err(err) => {
                 let not_found = matches!(err, VenueError::NotFound(_));
+                // Else what any command saved of this symbol says nothing any more.
+                let failed = source_failed(&err);
+                let others = failed.then(|| kept(path, id)).flatten();
+                let shared =
+                    path.file_name() == Some(cache_name(std::slice::from_ref(id)).as_ref());
                 errors.push(format!("{id}: {err}"));
                 first_error.get_or_insert(err);
                 let old = old.iter().find(|r| r.id == key && r.last.is_some());
-                let newest = old.cloned().into_iter().chain(kept(path, id));
+                let old = old.filter(|_| failed || !shared);
+                let newest = old.cloned().into_iter().chain(others);
                 match newest.max_by_key(|r| r.fetched_at) {
                     Some(row) => Row {
                         stale: true,
@@ -1147,6 +1153,27 @@ mod tests {
             ),
             "AAPL 101 (stale, 2h old)"
         );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The source answered that it has no such symbol, so a price that another command saved is no news.
+    #[tokio::test]
+    async fn a_symbol_that_does_not_exist_gets_no_price_from_another_command() {
+        let path = temp_path("gone-saved");
+        let list = ids(&["GONE"]);
+        keep(&path, &list[0], &row("GONE", "yahoo", dec!(50), None));
+        let feed = Arc::new(FakeFeed::default());
+        let both = ids(&["AAPL", "GONE"]);
+        let (rows, _) = refresh(Arc::clone(&feed), &both, &path, NOW).await.unwrap();
+        assert!(rows[1].not_found && rows[1].last.is_none(), "{rows:?}");
+        // A bar with only this symbol uses the same file as the other commands.
+        let own = path.with_file_name(cache_name(&list));
+        let err = refresh(Arc::clone(&feed), &list, &own, NOW).await;
+        assert!(err.unwrap_err().to_string().contains("GONE"));
+        // Without an answer the price still means something.
+        feed.down.store(true, Ordering::SeqCst);
+        let (rows, _) = refresh(feed, &list, &own, NOW).await.unwrap();
+        assert!(rows[0].stale && rows[0].last == Some(dec!(50)), "{rows:?}");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

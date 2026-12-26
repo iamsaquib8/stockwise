@@ -3,11 +3,15 @@ use async_trait::async_trait;
 use rust_decimal_macros::dec;
 use std::path::PathBuf;
 use stockwise_engine::{
-    FillTiming, ReplayConfig, SmaCrossStrategy, StrategyContext, TrailingStopStrategy, run_replay,
+    CostModel, FillTiming, ReplayConfig, SmaCrossStrategy, StrategyContext, TrailingStopStrategy,
+    run_replay,
 };
 use stockwise_types::{OrderType, RiskLimits, SessionState, Split, SplitRatio, TimeInForce};
 use stockwise_venues::ReconnectPolicy;
 use stockwise_venues::risk::ReadLimits;
+
+#[path = "same_charges_tests.rs"]
+mod same_charges;
 
 const AAPL: &str = "AAPL";
 const RELIANCE: &str = "RELIANCE.NS";
@@ -410,6 +414,9 @@ struct Session1 {
     loading_ns: i64,
     /// Reads the settings file; without it the limits never change.
     risk: Option<ReadLimits>,
+    charges: PriceList,
+    /// What `compare` would find.
+    kept: std::cell::RefCell<Vec<Line>>,
 }
 
 impl Session1 {
@@ -437,6 +444,8 @@ impl Session1 {
             references: Vec::new(),
             loading_ns: 0,
             risk: None,
+            charges: PriceList::default(),
+            kept: Default::default(),
         }
     }
 
@@ -476,6 +485,7 @@ impl Session1 {
             symbols,
             kind: self.kind,
             fallback: Currency::USD,
+            charges: self.charges,
             live: LiveConfig {
                 // Not in step with the loop, so that a quote can be what wakes it.
                 poll_interval: Duration::from_secs(if self.kind == SegmentKind::Bars1d {
@@ -504,7 +514,9 @@ impl Session1 {
             .unwrap();
         let mut said = Vec::new();
         let mut report = |r: Report<'_>| {
+            self.kept.borrow_mut().extend(r.line());
             said.push(match r {
+                Report::Bar(..) => return,
                 Report::Note(s) => format!("note {s}"),
                 Report::Decision(s) => s,
                 Report::Execution(e) => format!("event {e:?}"),
@@ -1996,7 +2008,8 @@ async fn a_basket_started_between_two_ends_of_one_day_buys_the_next_morning() {
 async fn a_strategy_warning_is_shown_once() {
     let bars = us_days(25);
     let db = Db::new("warning");
-    let spec = resolve_strategy_spec("sma-cross", Qty::new(DEFAULT_ORDER_QTY)).unwrap();
+    let spec =
+        stockwise_engine::resolve_strategy_spec("sma-cross", Qty::new(DEFAULT_ORDER_QTY)).unwrap();
     let mut spec = spec.with_size("0.5%").unwrap();
     (spec.fast, spec.slow) = (Some(2), Some(5));
     let said = Session1::daily(&bars)
@@ -2505,3 +2518,6 @@ async fn only_the_first_load_looks_for_other_names() {
         }
     }
 }
+
+#[path = "run_loop_compare_tests.rs"]
+mod compared;

@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 use std::slice::from_ref;
 use stockwise_engine::benchmark::market_index;
 use stockwise_engine::{
-    Answer, DEFAULT_ORDER_QTY, ShareSignal, StrategyKind, TomlStrategySpec, resolve_strategy_spec,
-    test_share,
+    Answer, DEFAULT_ORDER_QTY, PriceList, ShareSignal, StrategyKind, TomlStrategySpec,
+    resolve_strategy_spec, test_share,
 };
 use stockwise_types::{Bar, InstrumentId, Qty};
 use stockwise_vault::Vault;
@@ -114,7 +114,16 @@ pub(crate) async fn run(
     let Request { spec, ids, from_ns } = request(cfg, &action, began_ns)?;
     let vault = Vault::open(&paper::vault_dir())?;
     let router = KeylessRouter::new()?;
-    let rows = check(&router, &vault, &spec, &ids, from_ns, began_ns, &now_ns).await;
+    let rows = check(
+        &router,
+        &vault,
+        (&spec, cfg.charges),
+        &ids,
+        from_ns,
+        began_ns,
+        &now_ns,
+    )
+    .await;
     output::emit(&rows, &spec, from_ns, format)?;
     if rows.iter().all(|row| row.tested().is_err()) {
         bail!("no share has an answer");
@@ -222,7 +231,7 @@ fn rule(strategy: &str) -> Result<TomlStrategySpec> {
 pub(super) async fn check(
     feed: &dyn MarketFeed,
     vault: &Vault,
-    spec: &TomlStrategySpec,
+    (spec, charges): (&TomlStrategySpec, PriceList),
     ids: &[InstrumentId],
     from_ns: i64,
     now_ns: i64,
@@ -244,7 +253,15 @@ pub(super) async fn check(
                 .bars
                 .last()
                 .and_then(|last| opened_since(&share.id, last, loaded_ns));
-            test_share(spec, &share.id, share.bars, from_ns, share.dividends, index)
+            test_share(
+                spec,
+                &share.id,
+                share.bars,
+                from_ns,
+                share.dividends,
+                index,
+                charges,
+            )
         });
         rows.push(Row {
             id,

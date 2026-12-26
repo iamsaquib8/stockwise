@@ -9,14 +9,14 @@ use anyhow::{Context, Result};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{CostModel, OpenOrder, PaperBackplane, QuoteDate};
 use stockwise_mcp::{McpContext, Order, Outcome, ScratchLedger};
 use stockwise_types::{
     Currency, ExecutionEvent, Fill, InstrumentId, Money, OrderIntent, OrderType, Position, Price,
-    Qty, RiskLimits, Side, Tick, TimeInForce,
+    Qty, RiskLimits, Side, SplitRatio, Tick, TimeInForce,
 };
 pub(super) use stockwise_venues::risk::only_reduces;
 use stockwise_venues::{
@@ -47,8 +47,11 @@ pub(super) fn vault_dir() -> PathBuf {
 }
 
 pub(super) fn open_account(default_currency: Currency) -> Result<PaperBackplane> {
-    let path = db_path();
-    let mut paper = PaperBackplane::open(&path)
+    open_account_at(&db_path(), default_currency)
+}
+
+fn open_account_at(path: &Path, default_currency: Currency) -> Result<PaperBackplane> {
+    let mut paper = PaperBackplane::open(path)
         .with_context(|| format!("failed to open paper ledger at {}", path.display()))?;
     if paper.cash_balances()?.is_empty() {
         paper.deposit(Money::new(DEFAULT_PAPER_CASH, default_currency))?;
@@ -111,14 +114,15 @@ async fn refresh(
 }
 
 /// What `order` does with the account before it sends an order in `id`. An error means that the quantity
-/// may be for another number of shares than are held.
+/// may be for another number of shares than are held. `before` is the last split of `id` when the command
+/// first read the account.
 async fn settle_first(
     feed: &dyn MarketFeed,
     paper: &mut PaperBackplane,
     limits: &RiskLimits,
     id: &InstrumentId,
+    before: Option<(i64, SplitRatio)>,
 ) -> Result<()> {
-    let before = paper.last_split(id)?;
     let looked_ns = refresh(feed, paper, limits).await?;
     if let Some(why) = waiting::split_unknown(paper, id, looked_ns)? {
         bail_rejected!("{why}");
@@ -126,6 +130,8 @@ async fn settle_first(
     if let Some(what) = waiting::split_just_booked(paper, id, before)? {
         bail_rejected!("{what}. The order was not sent: check its quantity and send it again");
     }
+    // Another program can still book one until the order is placed.
+    paper.expect_split(id, before);
     Ok(())
 }
 
@@ -323,7 +329,7 @@ async fn preview_own_price(
 }
 
 /// What `order` would do, found out on a copy of the account that is thrown away.
-async fn preview(ctx: &McpContext, order: &Order) -> Result<OrderPreview> {
+pub(super) async fn preview(ctx: &McpContext, order: &Order) -> Result<OrderPreview> {
     let (outcome, notes) = match preview_own_price(ctx, order).await? {
         Some(found) => found,
         None => stockwise_mcp::preview_order(ctx, order)
@@ -389,6 +395,27 @@ pub async fn order(
     intraday: bool,
     format: OutputFormat,
 ) -> Result<()> {
+    let (feed, path) = (KeylessRouter::new()?, db_path());
+    order_on(
+        feed, path, cfg, side, symbol_raw, qty_raw, limit_raw, dry_run, intraday, format,
+    )
+    .await
+}
+
+/// [`order`] with the prices of `feed` and the account at `path`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn order_on(
+    feed: KeylessRouter,
+    path: PathBuf,
+    cfg: &WorkspaceConfig,
+    side: Side,
+    symbol_raw: &str,
+    qty_raw: &str,
+    limit_raw: Option<&str>,
+    dry_run: bool,
+    intraday: bool,
+    format: OutputFormat,
+) -> Result<()> {
     symbols::refuse_for_order(symbol_raw)?;
     // Nobody is asked: an order takes only what was typed.
     symbols::settle(&[symbol_raw.to_string()], None).await?;
@@ -397,7 +424,7 @@ pub async fn order(
         .parse()
         .with_context(|| format!("invalid symbol `{symbol_raw}`"))?;
     ensure_supported(&id)?;
-    let Some(cost_model) = CostModel::for_order(&id, intraday) else {
+    let Some(cost_model) = cfg.charges.for_order(&id, intraday) else {
         bail_invalid!("--intraday applies only to Indian (NSE/BSE) symbols, got {id}");
     };
     let qty_dec = Decimal::from_str(qty_raw.trim())
@@ -407,20 +434,20 @@ pub async fn order(
     }
     let qty = Qty::new(qty_dec);
     // Read the ledger only if there is one: a dry run must not create it.
-    let path = db_path();
     let account = path
         .exists()
         .then(|| PaperBackplane::open(&path))
         .transpose()?;
-    let (held, reduces, selling) = match &account {
+    let (known_split, held, reduces, selling) = match &account {
         Some(paper) => (
+            // Before anything is asked for: the quantity was chosen by now.
+            paper.last_split(&id)?,
             paper.positions()?,
             only_reduces(paper, &id, side, qty)?,
             waiting_sells(&paper.open_orders()?, &id),
         ),
-        None => (Vec::new(), false, Decimal::ZERO),
+        None => (None, Vec::new(), false, Decimal::ZERO),
     };
-    let feed = KeylessRouter::new()?;
     let identified = listed::identify(&feed, &id, account.as_ref(), reduces).await;
     let id = symbols::suggest(&id, identified).await?;
     drop(account);
@@ -440,6 +467,7 @@ pub async fn order(
             vault_dir: vault_dir(),
             paper_db_path: path,
             default_currency: cfg.currency,
+            charges: cfg.charges,
             risk_limits: cfg.risk,
             risk_source: None,
             allow_short: false,
@@ -477,11 +505,11 @@ pub async fn order(
         Err(err) if !reduces => symbols::suggest(&id, Err(err)).await?,
         quote => quote?,
     };
-    let mut paper = open_account(cfg.currency)?;
+    let mut paper = open_account_at(&path, cfg.currency)?;
     let mut notes = Vec::new();
     let (id, quote) = listed::after_change(&paper, id, quote, order_type, reduces, &mut notes)?;
     warn(&notes);
-    settle_first(&feed, &mut paper, &cfg.risk, &id).await?;
+    settle_first(&feed, &mut paper, &cfg.risk, &id, known_split).await?;
     let held = paper.positions()?;
     ensure_bookable(&id, side, qty, &held)?;
     let selling = waiting_sells(&paper.open_orders()?, &id);
