@@ -611,6 +611,12 @@ async fn a_split_equals_staying_on(tag: &str, build: Build, two: bool) {
     let at: Vec<_> = (5..=last).map(|n| after(&days, n)).collect();
     let said = starts(&mut once, &db, build, &at).await;
     assert_eq!(count(&said, "starts again on the prices"), 1, "{said:#?}");
+    let again = "the basket is brought to its target weights again, because a share that it trades";
+    assert_eq!(
+        count(&said, again),
+        usize::from(tag == "split-weekly"),
+        "{said:#?}"
+    );
     assert_eq!(trades(&db.fills(), &bars), want, "{said:#?}");
 }
 

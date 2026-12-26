@@ -166,6 +166,9 @@ impl Once {
             in_time: BTreeSet::new(),
         };
         if !decided.is_empty() {
+            if once.kept().is_some() {
+                once.anew = Some("a share that it trades or looks at was split");
+            }
             once.saved.strategies.remove(&once.shares);
             return Ok(once);
         }

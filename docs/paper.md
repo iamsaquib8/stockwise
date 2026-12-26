@@ -127,6 +127,8 @@ and holidays.
   the price that the orders would have had is gone. Every later start lists the missed days again.
 - **A basket** keeps its rebalance dates from start to start. When it missed one, it says so and makes up for
   it on the next day that it decides on in time. A `run` that is started again rebalances at once instead.
+  In a few cases `--once` does that too, also in the middle of a period, and says why: after a split of one of
+  its shares, when you changed its settings, when a `run` was on in between, and after a start that was interrupted.
 - **When a closing price is late** or there is no connection, it tries for up to an hour. Then it fails and names
   the share, and you can start it again until the market opens. The other shares are traded, but a basket needs
   the prices of all.
