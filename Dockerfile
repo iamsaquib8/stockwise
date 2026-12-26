@@ -39,9 +39,7 @@ COPY --from=build /usr/local/bin/stockwise /usr/local/bin/stockwise
 COPY --from=build /notices /usr/share/doc/stockwise
 COPY --from=build --chown=65532:65532 /data /data
 # Config, vault segments and state live here; mount a volume to keep them.
-ENV STOCKWISE_HOME=/data \
-    XDG_CONFIG_HOME=/data \
-    XDG_DATA_HOME=/data
+ENV STOCKWISE_DATA_DIR=/data/stockwise
 VOLUME ["/data"]
 WORKDIR /data
 USER nonroot

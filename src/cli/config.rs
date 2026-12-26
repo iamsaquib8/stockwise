@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use stockwise_types::{Currency, InstrumentId, Lot, Price, Qty, RiskLimits, TypesError};
+use stockwise_types::{Currency, InstrumentId, Lot, Price, Qty, RiskLimits, TypesError, folders};
 use thiserror::Error;
 
 /// Default market refresh interval in milliseconds.
@@ -497,8 +497,8 @@ impl WorkspaceConfig {
     #[must_use]
     pub fn default_config_paths() -> Vec<PathBuf> {
         let mut paths = vec![PathBuf::from("stockwise.toml")];
-        if let Some(cfg_dir) = dirs::config_dir() {
-            paths.push(cfg_dir.join("stockwise").join("config.toml"));
+        if let Some(cfg_dir) = folders::settings_dir() {
+            paths.push(cfg_dir.join("config.toml"));
         }
         paths
     }

@@ -3,7 +3,7 @@
 use clap::error::ErrorKind;
 use serde_json::json;
 use stockwise_engine::EngineError;
-use stockwise_types::TypesError;
+use stockwise_types::{TypesError, folders::FolderError};
 use stockwise_venues::VenueError;
 
 use super::config::ConfigError;
@@ -89,6 +89,11 @@ fn error_code(err: &anyhow::Error) -> &'static str {
                 Some(engine_code(e))
             } else if let Some(e) = e.downcast_ref::<std::io::Error>() {
                 Some(io_code(e))
+            } else if let Some(e) = e.downcast_ref::<FolderError>() {
+                Some(match e {
+                    FolderError::NotAFullPath { .. } => "invalid_input",
+                    FolderError::NotWritable { .. } => "io",
+                })
             } else if let Some(ConfigError::Io(e)) = e.downcast_ref::<ConfigError>() {
                 Some(io_code(e))
             } else {

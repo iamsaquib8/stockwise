@@ -2903,7 +2903,6 @@ dependencies = [
  "chrono",
  "clap",
  "clap_complete",
- "dirs",
  "getrandom 0.4.3",
  "reqwest",
  "rusqlite",
@@ -2999,6 +2998,7 @@ name = "stockwise-types"
 version = "0.9.0"
 dependencies = [
  "chrono",
+ "dirs",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",
@@ -3012,7 +3012,6 @@ version = "0.9.0"
 dependencies = [
  "anyhow",
  "chrono",
- "dirs",
  "rusqlite",
  "rust_decimal",
  "rust_decimal_macros",

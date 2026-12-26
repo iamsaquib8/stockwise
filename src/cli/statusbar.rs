@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use stockwise_types::{Currency, InstrumentId, QuoteUnit, private_fs};
+use stockwise_types::{Currency, InstrumentId, QuoteUnit, folders, private_fs};
 use stockwise_venues::{KeylessRouter, MarketFeed, VenueError, route_venue};
 
 const FRESH_SECS: i64 = 5;
@@ -106,8 +106,8 @@ pub(super) fn cache_path(ids: &[InstrumentId]) -> PathBuf {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     let name = format!("statusbar-{hash:016x}.json");
-    dirs::cache_dir()
-        .map(|d| d.join("stockwise").join(&name))
+    folders::cache_dir()
+        .map(|d| d.join(&name))
         .unwrap_or_else(|| PathBuf::from(format!(".stockwise-{name}")))
 }
 

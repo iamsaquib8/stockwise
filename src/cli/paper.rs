@@ -33,10 +33,7 @@ pub(super) fn db_path() -> PathBuf {
         .join(format!("stockwise-no-account-{}", std::process::id()))
         .join("paper.db");
     #[cfg(not(test))]
-    dirs::data_local_dir()
-        .map(|d| d.join("stockwise").join("paper.db"))
-        .or_else(|| dirs::home_dir().map(|h| h.join(".stockwise").join("paper.db")))
-        .unwrap_or_else(|| PathBuf::from(".stockwise").join("paper.db"))
+    stockwise_types::folders::data_dir().join("paper.db")
 }
 
 pub(super) fn open_account(default_currency: Currency) -> Result<PaperBackplane> {

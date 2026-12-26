@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
-use stockwise_types::{Bar, Dividend, InstrumentId, Tick, TypesError, private_fs};
+use stockwise_types::{Bar, Dividend, InstrumentId, Tick, TypesError, folders, private_fs};
 
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 
@@ -128,14 +128,10 @@ impl Vault {
         Ok(vault)
     }
 
-    /// Resolve the default local vault directory (`dirs::data_local_dir()/stockwise/vault`,
-    /// falling back to `~/.stockwise/vault`).
+    /// Where the user's saved prices are, see [`folders`].
     #[must_use]
     pub fn default_dir() -> PathBuf {
-        dirs::data_local_dir()
-            .map(|dir| dir.join("stockwise").join("vault"))
-            .or_else(|| dirs::home_dir().map(|home| home.join(".stockwise").join("vault")))
-            .unwrap_or_else(|| PathBuf::from(".stockwise").join("vault"))
+        folders::data_dir().join("vault")
     }
 
     /// Root directory containing `segments/` and `catalog.db`.

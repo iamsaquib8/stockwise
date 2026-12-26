@@ -13,7 +13,6 @@ stockwise-types = { workspace = true }
 stockwise-bus = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
-dirs = { workspace = true }
 rusqlite = { workspace = true }
 rust_decimal = { workspace = true }
 serde = { workspace = true }
