@@ -13,7 +13,7 @@ use stockwise_types::{
     Currency, ExecutionEvent, InstrumentId, Money, OrderIntent, OrderType, Position, Price, Qty,
     RiskLimits, Side, TimeInForce, private_fs,
 };
-use stockwise_venues::history::{Note, Reporter, day_of, no_lead_text, unofficial_text};
+use stockwise_venues::history::{Note, Reporter, day_of, no_lead_text, odd_texts, unofficial_text};
 use stockwise_venues::risk::ForWaiting;
 use stockwise_venues::{ensure_bookable, ensure_supported, waiting, with_currency};
 
@@ -58,6 +58,7 @@ impl Reporter for Notes {
             )),
             Note::NoLead { id, from_ns, error } => self.push(no_lead_text(id, from_ns, error)),
             Note::Unofficial { bar } => self.push(unofficial_text(bar)),
+            Note::Odd { id, odd } => odd_texts(id, odd).into_iter().for_each(|t| self.push(t)),
         }
     }
 }

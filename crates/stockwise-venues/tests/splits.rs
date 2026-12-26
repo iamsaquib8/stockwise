@@ -11,7 +11,7 @@ use stockwise_types::{
     Qty, RiskLimits, SessionState, Side, Split, SplitRatio, Tick, TimeInForce,
 };
 use stockwise_venues::waiting::catch_up;
-use stockwise_venues::{History, MarketFeed, VenueError};
+use stockwise_venues::{History, MarketFeed, OddBar, VenueError};
 
 const HOUR_NS: i64 = 3_600 * 1_000_000_000;
 const DAY_NS: i64 = 24 * HOUR_NS;
@@ -88,7 +88,16 @@ impl MarketFeed for Venue {
         from_ns: i64,
         to_ns: i64,
     ) -> Result<History, VenueError> {
-        assert_eq!(resolution, "1d");
+        if resolution != "1d" {
+            // The prices that an order missed. The look for splits asks for days.
+            let bars = self
+                .fetch_bars_between(id, resolution, from_ns, to_ns)
+                .await?;
+            return Ok(History {
+                bars,
+                ..History::default()
+            });
+        }
         *self.asked.lock().unwrap() += 1;
         if self.no_history {
             return Err(VenueError::Http("test".into()));
@@ -620,7 +629,8 @@ async fn shares_whose_look_fails_go_behind_the_others() {
 #[tokio::test]
 async fn a_restatement_is_noticed_where_the_session_begins_on_the_day_before_in_utc() {
     const THURSDAY_OPEN: i64 = 20_804 * DAY_NS + 23 * HOUR_NS;
-    struct Sydney;
+    /// Its bar, or word that it was left out.
+    struct Sydney(bool);
 
     #[async_trait]
     impl MarketFeed for Sydney {
@@ -659,9 +669,16 @@ async fn a_restatement_is_noticed_where_the_session_begins_on_the_day_before_in_
                 close: price,
                 volume: dec!(1),
             };
-            Ok(History {
-                bars: vec![bar],
-                ..History::default()
+            let odd = OddBar::new(bar.open_ts_ns, bar.close_ts_ns, 11 * 3600, true);
+            Ok(match self.0 {
+                true => History {
+                    bars: vec![bar],
+                    ..History::default()
+                },
+                false => History {
+                    odd: vec![odd],
+                    ..History::default()
+                },
             })
         }
     }
@@ -678,10 +695,24 @@ async fn a_restatement_is_noticed_where_the_session_begins_on_the_day_before_in_
     ] {
         let mut notes = Vec::new();
         let checks = [check(seen_ns)];
-        let found =
-            stockwise_venues::splits::find(&Sydney, &checks, |_| None, MONDAY + 2, &mut notes)
-                .await;
+        let found = stockwise_venues::splits::find(
+            &Sydney(true),
+            &checks,
+            |_| None,
+            MONDAY + 2,
+            &mut notes,
+        )
+        .await;
         assert_eq!(found.restated.len(), 1, "{notes:?}");
         assert!(notes[0].contains("divided by about 10"), "{notes:?}");
+
+        // Friday's bar was left out, so there is nothing to compare with.
+        notes.clear();
+        let left_out = Sydney(false);
+        let found =
+            stockwise_venues::splits::find(&left_out, &checks, |_| None, MONDAY + 2, &mut notes)
+                .await;
+        assert!(found.restated.is_empty(), "{notes:?}");
+        assert!(notes[0].contains("could not be compared"), "{notes:?}");
     }
 }
