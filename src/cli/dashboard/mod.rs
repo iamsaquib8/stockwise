@@ -5,6 +5,8 @@ mod limits;
 mod page;
 mod server;
 
+pub(super) use server::open_file;
+
 use super::config::WorkspaceConfig;
 use super::error::bail_invalid;
 use super::statusbar::{self, Row};

@@ -12,6 +12,7 @@ mod holdings;
 mod kite_order;
 mod last_test;
 mod listed;
+mod monthly;
 mod openalgo;
 mod orders;
 mod output;
@@ -260,7 +261,7 @@ pub enum YesNo {
     No,
 }
 
-/// CLI tree (`Tui`, `Watch`, `Dashboard`, `Statusbar`, `Holdings`, `Vault`, `Backtest`, `Run`, `Order`, `Venue`, `Mcp`, plus `Connect`).
+/// CLI tree (`Tui`, `Watch`, `Dashboard`, `Report`, `Statusbar`, `Holdings`, `Vault`, `Backtest`, `Run`, `Order`, `Venue`, `Mcp`, plus `Connect`).
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
     /// Open the live full-screen desk (the default command).
@@ -304,6 +305,19 @@ pub enum Command {
         #[arg(long, default_value_t = dashboard::DEFAULT_PORT)]
         port: u16,
         /// Print the address without opening the browser.
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// Write one page about a month: your real shares, each paper strategy, and the index.
+    ///
+    /// Prints the report and saves it as a private page that opens in your browser. Real and paper money are never
+    /// added together. It is a record of the past and gives no advice.
+    #[command(after_help = "Example: stockwise report --month 2026-11")]
+    Report {
+        /// Month to report on (`YYYY-MM`). Default: the last one that is over.
+        #[arg(long)]
+        month: Option<String>,
+        /// Save the page without opening the browser.
         #[arg(long)]
         no_open: bool,
     },
@@ -1035,6 +1049,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 runtime::run_venue_test(venue, cli.config.as_deref(), format).await
             }
         },
+        Some(Command::Report { month, no_open }) => {
+            monthly::run(month.as_deref(), !no_open, format).await
+        }
         Some(Command::Dashboard { port, no_open }) => {
             dashboard::run(cli.config.as_deref(), cfg, *port, !no_open, format).await
         }

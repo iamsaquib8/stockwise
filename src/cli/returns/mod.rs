@@ -3,7 +3,7 @@
 
 mod prices;
 mod saved;
-mod show;
+pub(super) mod show;
 
 use super::OutputFormat;
 use super::error::bail_invalid;
@@ -15,7 +15,7 @@ use chrono::{DateTime, NaiveDate};
 use saved::Saved;
 use std::collections::BTreeMap;
 use std::path::Path;
-use stockwise_engine::returns::{LeftOut, Returns, measure, plain_name};
+use stockwise_engine::returns::{DatedTrade, LeftOut, Returns, ShareHistory, measure, plain_name};
 use stockwise_types::InstrumentId;
 use stockwise_venues::{MarketFeed, VenueError, YahooFeed};
 
@@ -33,6 +33,99 @@ pub(super) struct Report {
     pub(super) returns: Returns,
     /// What to know about the prices.
     pub(super) price_notes: Vec<String>,
+    /// Whether some prices are missing that may be there the next time.
+    pub(super) outage: bool,
+}
+
+/// The day in India.
+pub(super) fn today(now_ns: i64) -> NaiveDate {
+    /// India is five and a half hours ahead of UTC, all year.
+    const INDIA_NS: i64 = (5 * 60 + 30) * 60 * 1_000_000_000;
+    DateTime::from_timestamp_nanos(now_ns + INDIA_NS).date_naive()
+}
+
+/// What is known of every traded share.
+#[derive(Default)]
+pub(super) struct Prices {
+    pub(super) histories: BTreeMap<InstrumentId, ShareHistory>,
+    splits: Splits,
+    /// What to know about the prices of a symbol.
+    pub(super) notes: Vec<(String, String)>,
+    /// Shares without prices.
+    pub(super) left_out: Vec<LeftOut>,
+    /// The first failure that can be over the next time. A share that is gone is none.
+    pub(super) outage: Option<VenueError>,
+}
+
+impl Prices {
+    fn failed(&mut self, error: VenueError) {
+        if !matches!(error, VenueError::NotFound(_) | VenueError::Unsupported(_)) {
+            self.outage.get_or_insert(error);
+        }
+    }
+}
+
+/// Load what `trades` need. Those of a share without prices are taken out.
+pub(super) async fn load_all(
+    feed: &dyn MarketFeed,
+    trades: &mut Vec<DatedTrade>,
+    now_ns: i64,
+) -> Prices {
+    let mut from: BTreeMap<InstrumentId, NaiveDate> = BTreeMap::new();
+    for trade in trades.iter() {
+        let day = from.entry(trade.instrument.clone()).or_insert(trade.day);
+        *day = trade.day.min(*day);
+    }
+    let mut out = Prices::default();
+    for (id, day) in from {
+        let share = plain_name(&id);
+        match prices::load(feed, &id, day, now_ns).await {
+            Ok(loaded) => {
+                let odd = odd_note(&share, &loaded.odd);
+                out.notes.extend(odd.map(|note| (share.clone(), note)));
+                out.histories.insert(id, loaded.history);
+                out.splits.insert(share, Ok(loaded.splits));
+            }
+            Err(error) => {
+                out.splits.insert(share.clone(), Err(error.to_string()));
+                trades.retain(|t| t.instrument != id);
+                out.left_out.push(LeftOut {
+                    share,
+                    why: format!("its prices could not be loaded: {error}"),
+                });
+                out.failed(error);
+            }
+        }
+    }
+    out
+}
+
+/// The prices of an index or of the fund that stands for it. A failure becomes a note.
+pub(super) async fn load_index(
+    feed: &dyn MarketFeed,
+    symbol: &str,
+    from: NaiveDate,
+    now_ns: i64,
+    prices: &mut Prices,
+) -> Option<ShareHistory> {
+    let id = symbol.parse().ok()?;
+    match prices::load(feed, &id, from, now_ns).await {
+        Ok(loaded) => {
+            let odd = odd_note(symbol, &loaded.odd);
+            prices
+                .notes
+                .extend(odd.map(|note| (symbol.to_string(), note)));
+            Some(loaded.history)
+        }
+        Err(error) => {
+            let note = format!(
+                "No comparison with the index: the prices of {symbol} could not be loaded: {error}"
+            );
+            prices.notes.push((symbol.to_string(), note));
+            prices.failed(error);
+            None
+        }
+    }
 }
 
 /// Measure the trades saved in `folder` up to the end of `to`, or of the last day with a price.
@@ -57,9 +150,7 @@ pub(super) async fn report(
             })?;
         }
     }
-    /// India is five and a half hours ahead of UTC, all year.
-    const INDIA_NS: i64 = (5 * 60 + 30) * 60 * 1_000_000_000;
-    let today = DateTime::from_timestamp_nanos(now_ns + INDIA_NS).date_naive();
+    let today = today(now_ns);
     if let Some(to) = to.filter(|to| *to > today) {
         bail_invalid!("{to} is in the future");
     }
@@ -76,56 +167,27 @@ pub(super) async fn report(
         .map(|(_, left)| left)
         .collect();
 
-    let mut from: BTreeMap<InstrumentId, NaiveDate> = BTreeMap::new();
-    for trade in &saved.trades {
-        let day = from.entry(trade.instrument.clone()).or_insert(trade.day);
-        *day = trade.day.min(*day);
-    }
-    let mut histories = BTreeMap::new();
-    let mut splits = Splits::new();
-    let mut price_notes = Vec::new();
-    let mut failed = None;
-    let wanted = from.len();
-    for (id, day) in from {
-        let share = plain_name(&id);
-        match prices::load(feed, &id, day, now_ns).await {
-            Ok(loaded) => {
-                price_notes.extend(odd_note(&share, &loaded.odd));
-                histories.insert(id, loaded.history);
-                splits.insert(share, Ok(loaded.splits));
-            }
-            Err(error) => {
-                splits.insert(share.clone(), Err(error.to_string()));
-                saved.trades.retain(|t| t.instrument != id);
-                left_out.push(LeftOut {
-                    share,
-                    why: format!("its prices could not be loaded: {error}"),
-                });
-                failed.get_or_insert(error);
-            }
-        }
-    }
-    // A share that is gone is named below. Without a connection there is nothing to say.
-    let gone = |e: &VenueError| matches!(e, VenueError::NotFound(_) | VenueError::Unsupported(_));
-    if let Some(error) = failed.filter(|e| histories.is_empty() && wanted > 0 && !gone(e)) {
+    let wanted = !saved.trades.is_empty();
+    let mut prices = load_all(feed, &mut saved.trades, now_ns).await;
+    left_out.append(&mut prices.left_out);
+    if prices.histories.is_empty()
+        && wanted
+        && let Some(error) = prices.outage.take()
+    {
         return Err(error).context("no prices of your shares could be loaded");
     }
-
-    let fund = match (first, FUND.parse::<InstrumentId>()) {
-        (Some(first), Ok(id)) => match prices::load(feed, &id, first, now_ns).await {
-            Ok(loaded) => {
-                price_notes.extend(odd_note(FUND, &loaded.odd));
-                Some(loaded.history)
-            }
-            Err(error) => {
-                price_notes.push(format!(
-                    "No comparison with the index: the prices of {FUND} could not be loaded: {error}"
-                ));
-                None
-            }
-        },
-        _ => None,
+    let fund = match first {
+        Some(first) => load_index(feed, FUND, first, now_ns, &mut prices).await,
+        None => None,
     };
+    let Prices {
+        histories,
+        splits,
+        notes,
+        outage,
+        ..
+    } = prices;
+    let mut price_notes: Vec<String> = notes.into_iter().map(|(_, note)| note).collect();
     for (broker, trades) in &imported {
         match differing(folder, *broker, trades, &splits, today)? {
             Some(differing) => {
@@ -160,6 +222,7 @@ pub(super) async fn report(
     Ok(Report {
         returns,
         price_notes,
+        outage: outage.is_some(),
     })
 }
 
@@ -225,4 +288,4 @@ pub(super) async fn run(folder: &Path, to: Option<&str>, format: OutputFormat) -
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -13,25 +13,27 @@ const DAY_NS: i64 = 86_400 * 1_000_000_000;
 /// The National Stock Exchange opens at 09:15 in India.
 const OPEN_NS: i64 = (3 * 60 + 45) * 60 * 1_000_000_000;
 
-fn day(text: &str) -> NaiveDate {
+pub(in crate::cli) fn day(text: &str) -> NaiveDate {
     text.parse().unwrap()
 }
 
-fn ns(on: NaiveDate) -> i64 {
+pub(in crate::cli) fn ns(on: NaiveDate) -> i64 {
     i64::from(on.to_epoch_days()) * DAY_NS + OPEN_NS
 }
 
 /// Made-up shares with one price for every day of the week.
-struct Feed {
+pub(in crate::cli) struct Feed {
     /// Symbol, price before `split_on`, price from then on.
-    prices: Vec<(&'static str, Decimal, Decimal)>,
-    dividends: Vec<(&'static str, &'static str, Decimal)>,
-    split: Option<(&'static str, &'static str, i64)>,
-    down: bool,
+    pub(in crate::cli) prices: Vec<(&'static str, Decimal, Decimal)>,
+    pub(in crate::cli) dividends: Vec<(&'static str, &'static str, Decimal)>,
+    pub(in crate::cli) split: Option<(&'static str, &'static str, i64)>,
+    pub(in crate::cli) down: bool,
+    /// The one symbol for which the connection fails.
+    pub(in crate::cli) slow: Option<&'static str>,
     /// The last day with trading.
-    until: &'static str,
+    pub(in crate::cli) until: &'static str,
     /// A share that has not traded since [`CHANGE`]. The source goes on giving its last price.
-    halted: Option<&'static str>,
+    pub(in crate::cli) halted: Option<&'static str>,
 }
 
 impl Default for Feed {
@@ -41,10 +43,13 @@ impl Default for Feed {
                 ("TCS.NS", dec!(100), dec!(150)),
                 ("INFY.NS", dec!(200), dec!(200)),
                 (FUND, dec!(50), dec!(60)),
+                ("AAPL", dec!(100), dec!(150)),
+                ("^SP500TR", dec!(1000), dec!(1100)),
             ],
             dividends: vec![],
             split: None,
             down: false,
+            slow: None,
             until: "2027-12-31",
             halted: None,
         }
@@ -81,7 +86,7 @@ impl MarketFeed for Feed {
         to_ns: i64,
     ) -> Result<History, VenueError> {
         assert_eq!(resolution, "1d");
-        if self.down {
+        if self.down || self.slow == Some(id.symbol()) {
             return Err(VenueError::Disconnected("no connection".into()));
         }
         let known = self.prices.iter().find(|(s, ..)| *s == id.symbol());
@@ -139,7 +144,7 @@ impl MarketFeed for Feed {
     }
 }
 
-fn line(symbol: &str, on: &str, side: &str, qty: &str, value: &str) -> Value {
+pub(in crate::cli) fn line(symbol: &str, on: &str, side: &str, qty: &str, value: &str) -> Value {
     json!({
         "id": format!("{on}-{side}-{value}"), "date": on, "time": null, "side": side,
         "isin": "INE000A00000", "symbol": symbol, "name": "MADE UP LIMITED", "exchange": "NSE",
@@ -148,7 +153,7 @@ fn line(symbol: &str, on: &str, side: &str, qty: &str, value: &str) -> Value {
 }
 
 /// A folder with `trades` in it as the import saves them.
-fn folder(tag: &str, trades: &[Value]) -> PathBuf {
+pub(in crate::cli) fn folder(tag: &str, trades: &[Value]) -> PathBuf {
     let folder = std::env::temp_dir().join(format!("sw-returns-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(&folder).unwrap();

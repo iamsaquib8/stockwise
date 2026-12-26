@@ -26,6 +26,8 @@ Effort: S under a day, M a few days, L a week or more.
   currency ([#408](https://github.com/iamsaquib8/stockwise/issues/408)). Why: [ticker #180](https://github.com/achannarasappa/ticker/issues/180), [#9](https://github.com/achannarasappa/ticker/issues/9)
 - ✅ What your real shares earned after charges, next to the same money in a Nifty 50 fund on the same days:
   `holdings returns` ([#549](https://github.com/iamsaquib8/stockwise/issues/549))
+- ✅ One page a month about real shares, each paper strategy and the index: `report`
+  ([#550](https://github.com/iamsaquib8/stockwise/issues/550))
 - ✅ Alerts while a command runs: prices, spread, order book, indicators, paper orders, risk limits and lost
   feeds, by desktop, webhook, Slack, Discord, Telegram or PagerDuty
   ([#482](https://github.com/iamsaquib8/stockwise/issues/482)). Why: [cointop #75](https://github.com/cointop-sh/cointop/issues/75), [openalgo #272](https://github.com/marketcalls/openalgo/issues/272)

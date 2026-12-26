@@ -65,6 +65,28 @@ index, and looked every month for ten years. About 9 in 100 still got a verdict.
 it was about 31 in 100. The price of a strict rule is time: a small but real difference can stay "too
 early to tell" for many years.
 
+## Paper strategies in the monthly report
+
+[`stockwise report`](commands.md#report) puts your shares and your paper strategies on one page. They are never added
+together, and a strategy is measured in another way:
+
+- **It has its own money from its first day:** the most that its trades had in at one time. The index gets the same
+  money that day and keeps it. Your real shares are compared on the days of your trades, because only you know
+  what else you did with your money. A strategy also decides when to be out of the market, so that time counts.
+- **Its index** is the fund above for shares in India, and the S&P 500 with dividends (`^SP500TR`, without costs) for
+  shares in the United States. Other markets and crypto have none, and the report says so.
+- **Each currency is a part of its own** when a strategy trades in two.
+- **Dividends are added,** because the index has them. The paper account itself does not book them.
+- **Days on which it was off are named.** A day counts as on when the strategy could trade on at least one bar of it, for
+  each share it ran with.
+- **A share that somebody else sold is left out.** The paper account keeps one position for all strategies and for your own
+  paper orders. When two of them trade the same share, nobody knows whose it was.
+- **More money later counts from the first day.** If you raise its size after a year, the index gets the larger amount for
+  that year too. Give a strategy with new settings a new name.
+
+A strategy gets no verdict when it was off on more than 10 in 100 market days since it began, when nobody knows how often it
+was off, or when its settings changed. This comes on top of the four rules above.
+
 ## What is missing or unsure
 
 - A share is left out, with all its trades, and named when it has no symbol or no price of the last ten days,

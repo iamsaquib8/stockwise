@@ -18,12 +18,12 @@ fn money(amount: Decimal) -> String {
 }
 
 /// `1 January 2026`.
-pub(super) fn long_day(day: NaiveDate) -> String {
+pub(in crate::cli) fn long_day(day: NaiveDate) -> String {
     day.format("%-d %B %Y").to_string()
 }
 
 /// The yearly return, or why there is none.
-pub(super) fn yearly(yearly: &Yearly) -> String {
+pub(in crate::cli) fn yearly(yearly: &Yearly) -> String {
     match yearly {
         Yearly::Rate { rate } => format!("{:.1}%", rate * 100.0),
         Yearly::TooShort { .. } => "none yet".into(),
@@ -33,7 +33,7 @@ pub(super) fn yearly(yearly: &Yearly) -> String {
 }
 
 /// Says in a sentence why there is no single yearly number.
-fn yearly_note(who: &str, yearly: &Yearly) -> Option<String> {
+pub(in crate::cli) fn yearly_note(who: &str, yearly: &Yearly) -> Option<String> {
     match yearly {
         Yearly::Rate { .. } => None,
         Yearly::TooShort { days } => Some(format!(
@@ -52,7 +52,7 @@ fn yearly_note(who: &str, yearly: &Yearly) -> Option<String> {
     }
 }
 
-pub(super) fn verdict(verdict: Verdict) -> &'static str {
+pub(in crate::cli) fn verdict(verdict: Verdict) -> &'static str {
     match verdict {
         Verdict::Ahead => "ahead of the index",
         Verdict::Behind => "behind the index",
@@ -60,11 +60,17 @@ pub(super) fn verdict(verdict: Verdict) -> &'static str {
     }
 }
 
-/// How far the money is apart, in one sentence.
-pub(super) fn so_far(returns: &Returns) -> Option<String> {
+/// How far the money of `who` and of `index` is apart, in one sentence.
+pub(in crate::cli) fn so_far(
+    returns: &Returns,
+    who: &str,
+    index: &str,
+    currency: Currency,
+) -> Option<String> {
+    let money = |amount| display_money(amount, currency);
     let ahead = returns.profit - returns.index.as_ref()?.profit;
     Some(if money(ahead.abs()) == "0.00" {
-        "So far your shares made the same as the same money in the index fund.".into()
+        format!("So far {who} made the same as the same money in {index}.")
     } else {
         let how = if ahead > Decimal::ZERO {
             "more"
@@ -72,7 +78,7 @@ pub(super) fn so_far(returns: &Returns) -> Option<String> {
             "less"
         };
         format!(
-            "So far your shares made {} {how} than the same money in the index fund.",
+            "So far {who} made {} {how} than the same money in {index}.",
             money(ahead.abs())
         )
     })
@@ -89,7 +95,14 @@ fn by_year(returns: &Returns) -> BTreeMap<(String, i32), Decimal> {
 }
 
 /// Everything a reader has to know about the numbers, the most important first.
-pub(super) fn notes(report: &Report) -> Vec<String> {
+fn notes(report: &Report) -> Vec<String> {
+    let mut notes = unsure(report);
+    notes.extend(about(report));
+    notes
+}
+
+/// What is missing or not certain.
+pub(in crate::cli) fn unsure(report: &Report) -> Vec<String> {
     let r = &report.returns;
     let mut notes = Vec::new();
     if !r.is_unknown() {
@@ -102,14 +115,28 @@ pub(super) fn notes(report: &Report) -> Vec<String> {
             r.charges_estimated, r.trades
         ));
     }
+    if let Some(index) = r.index.as_ref().filter(|i| i.yearly != r.yearly) {
+        notes.extend(yearly_note("the index fund", &index.yearly));
+    }
+    notes.extend(r.notes.iter().cloned());
+    notes.extend(report.price_notes.iter().cloned());
+    notes
+}
+
+/// What the fund is that stands for the index.
+pub(in crate::cli) fn fund_note() -> String {
+    format!(
+        "The index is {FUND_NAME} ({FUND}), a real fund that follows the Nifty 50. It keeps the dividends of its \
+         shares, so they and its own costs are in its price. Charges for buying and selling it are not counted."
+    )
+}
+
+/// How the numbers are made.
+pub(in crate::cli) fn about(report: &Report) -> Vec<String> {
+    let r = &report.returns;
+    let mut notes = Vec::new();
     if let Some(index) = &r.index {
-        if index.yearly != r.yearly {
-            notes.extend(yearly_note("the index fund", &index.yearly));
-        }
-        notes.push(format!(
-            "The index is {FUND_NAME} ({FUND}), a real fund that follows the Nifty 50. It keeps the dividends of its \
-             shares, so they and its own costs are in its price. Charges for buying and selling it are not counted."
-        ));
+        notes.push(fund_note());
         notes.push(
             "The same rupees go into the fund and out of it on the days of your buys, sales and dividends."
                 .into(),
@@ -122,8 +149,6 @@ pub(super) fn notes(report: &Report) -> Vec<String> {
             ));
         }
     }
-    notes.extend(r.notes.iter().cloned());
-    notes.extend(report.price_notes.iter().cloned());
     if !r.received.is_empty() {
         notes.push(
             "Dividends count on the ex-date, before tax, for the shares held the day before. The money comes later.".into(),
@@ -180,7 +205,7 @@ pub(super) fn text(report: &Report) -> String {
     row("Yearly return", own_yearly, fund_yearly);
     row("Charges", own(r.charges), None);
     out.push('\n');
-    if let Some(so_far) = so_far(r) {
+    if let Some(so_far) = so_far(r, "your shares", "the index fund", Currency::INR) {
         out += &format!("{so_far}\n");
     }
     out += &format!(
@@ -227,7 +252,7 @@ pub(super) fn text(report: &Report) -> String {
     out
 }
 
-pub(super) fn json(report: &Report) -> Value {
+pub(in crate::cli) fn json(report: &Report) -> Value {
     let r = &report.returns;
     let exact = |amount: Decimal| {
         let mut rounded = amount.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
