@@ -1,0 +1,59 @@
+{
+  "date": "2026-12-26",
+  "github": {
+    "assets": {
+      "stockwise-aarch64-apple-darwin.tar.gz": 29,
+      "stockwise-aarch64-linux-android.tar.gz": 21,
+      "stockwise-aarch64-unknown-linux-gnu.tar.gz": 28,
+      "stockwise-aarch64.rpm": 12,
+      "stockwise-x86_64-apple-darwin.tar.gz": 27,
+      "stockwise-x86_64-pc-windows-msvc.zip": 33,
+      "stockwise-x86_64-unknown-linux-gnu.tar.gz": 39,
+      "stockwise-x86_64.rpm": 16,
+      "stockwise.json": 16,
+      "stockwise_amd64.deb": 23,
+      "stockwise_arm64.deb": 13
+    },
+    "releases": {
+      "v0.3.0": 28,
+      "v0.5.0": 40,
+      "v0.7.0": 34,
+      "v0.8.0": 55,
+      "v0.8.1": 49,
+      "v0.8.2": 51
+    }
+  },
+  "homebrew": {},
+  "repository": "iamsaquib8/stockwise",
+  "sources": {
+    "aur": "not found",
+    "crates.io": "ok",
+    "dockerhub": "not found",
+    "ghcr": "ok",
+    "github": "ok",
+    "homebrew": "ok",
+    "pypi": "not found",
+    "traffic": "skipped: no STATS_TOKEN"
+  },
+  "totals": {
+    "crates.downloads": 91,
+    "crates.recent_downloads_90d": 67,
+    "ghcr.pulls": 108,
+    "github.asset.stockwise-aarch64-apple-darwin.tar.gz": 29,
+    "github.asset.stockwise-aarch64-linux-android.tar.gz": 21,
+    "github.asset.stockwise-aarch64-unknown-linux-gnu.tar.gz": 28,
+    "github.asset.stockwise-aarch64.rpm": 12,
+    "github.asset.stockwise-x86_64-apple-darwin.tar.gz": 27,
+    "github.asset.stockwise-x86_64-pc-windows-msvc.zip": 33,
+    "github.asset.stockwise-x86_64-unknown-linux-gnu.tar.gz": 39,
+    "github.asset.stockwise-x86_64.rpm": 16,
+    "github.asset.stockwise.json": 16,
+    "github.asset.stockwise_amd64.deb": 23,
+    "github.asset.stockwise_arm64.deb": 13,
+    "github.checksum_downloads": 215,
+    "github.forks": 7,
+    "github.release_downloads": 257,
+    "github.stars": 5,
+    "github.watchers": 1
+  }
+}
