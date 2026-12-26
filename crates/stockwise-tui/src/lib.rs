@@ -439,6 +439,26 @@ mod tests {
     }
 
     #[test]
+    fn the_chart_names_the_days_that_were_left_out() {
+        let mut state = DeskState::new(Vec::new(), Currency::USD, 1_000);
+        state.tab = DeskTab::Chart;
+        let px = Price::try_new(dec!(100)).unwrap();
+        state.bars = vec![Bar {
+            instrument: "AAPL".parse().unwrap(),
+            open_ts_ns: 0,
+            close_ts_ns: 1,
+            open: px,
+            high: px,
+            low: px,
+            close: px,
+            volume: dec!(1),
+        }];
+        assert!(!render_text(&state, 80, 40).contains("left out"));
+        state.bars_odd = " left out: 2024-05-01 ".into();
+        assert!(render_text(&state, 80, 40).contains("left out: 2024-05-01"));
+    }
+
+    #[test]
     fn each_volume_bar_stands_under_its_candle() {
         let mut state = DeskState::new(Vec::new(), Currency::USD, 1_000);
         state.tab = DeskTab::Chart;
