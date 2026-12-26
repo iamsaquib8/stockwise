@@ -999,3 +999,48 @@ fn the_end_of_an_order_can_be_looked_up_later() {
     assert!(later.outcome("unknown").unwrap().is_empty());
     assert!(later.knows_order("waits").unwrap() && !later.knows_order("unknown").unwrap());
 }
+
+/// Another program fills a part of each order and refuses the rest, in one transaction. Whoever asks
+/// meanwhile hears of both or of neither.
+#[test]
+fn the_end_of_an_order_is_read_at_one_moment() {
+    const ORDERS: usize = 400;
+    let db = TempDb::new("one-moment");
+    let mut paper = db.open();
+    let id = |n: usize| format!("o{n}");
+    for n in 0..ORDERS {
+        let intent = order("AAPL", &id(n), Buy, dec!(2), OrderType::Market, Gtc);
+        paper.record_open_order(&intent, 1).unwrap();
+    }
+    let path = db.path();
+    let settled = std::thread::spawn(move || {
+        let mut other = Connection::open(path).unwrap();
+        other
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        for n in 0..ORDERS {
+            let both = other.transaction().unwrap();
+            both.execute(
+                "INSERT INTO fills (client_order_id, venue_order_id, instrument, side, fill_price, fill_qty,
+                                    fee_amount, fee_currency, ts_ns)
+                 VALUES (?1, ?1, 'AUTO:AAPL', 'BUY', '10', '1', '0', 'USD', 2)",
+                [id(n)],
+            )
+            .unwrap();
+            let end = "UPDATE orders SET status = 'cancelled' WHERE client_order_id = ?1";
+            both.execute(end, [id(n)]).unwrap();
+            both.commit().unwrap();
+        }
+    });
+    for n in 0..ORDERS {
+        loop {
+            let heard = paper.outcome(&id(n)).unwrap();
+            match heard[..] {
+                [] => {}
+                [ExecutionEvent::Filled(_), ExecutionEvent::Rejected { .. }] => break,
+                _ => panic!("order {n}: {heard:?}"),
+            }
+        }
+    }
+    settled.join().unwrap();
+}
