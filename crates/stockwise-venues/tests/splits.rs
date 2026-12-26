@@ -311,7 +311,7 @@ impl MarketFeed for Slow {
     }
 
     async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
-        Ok(tick(id, dec!(400), MONDAY + 1))
+        Ok(tick(id, dec!(480), MONDAY + 1))
     }
 
     async fn fetch_bars(
@@ -357,7 +357,7 @@ impl MarketFeed for Slow {
 }
 
 /// Many holdings and a slow venue: each look goes on where the one before stopped, also when it comes hours
-/// later. The buy waits until every holding is known, because its limits need their worth.
+/// later. The buy waits until each holding is known whose price can be that of a new share.
 #[tokio::test(start_paused = true)]
 async fn many_holdings_are_looked_up_in_turns_and_then_the_order_fills() {
     // The order is for the last share by name.
@@ -370,7 +370,7 @@ async fn many_holdings_are_looked_up_in_turns_and_then_the_order_fills() {
     let price = Price::try_new(dec!(1000)).unwrap();
     let marks: BTreeMap<_, _> = ids.iter().map(|id| (id.clone(), price)).collect();
     let limit = OrderType::Limit {
-        price: Price::try_new(dec!(900)).unwrap(),
+        price: Price::try_new(dec!(990)).unwrap(),
     };
     let held = ids.iter().map(|id| (id, "held", OrderType::Market));
     for (id, name, order_type) in held.chain([(&ids[24], "waits", limit)]) {
@@ -393,26 +393,21 @@ async fn many_holdings_are_looked_up_in_turns_and_then_the_order_fills() {
     }
     assert_eq!(paper.positions().unwrap().len(), 25);
 
-    let minute = HOUR_NS / 60;
-    let later = 2 * HOUR_NS;
-    for (look_no, after_ns) in [HOUR_NS, later, later + minute, later + 2 * minute]
-        .into_iter()
-        .enumerate()
-    {
+    for look_no in 0..4 {
         let began = tokio::time::Instant::now();
         let mut notes = Vec::new();
         let limits = |_: &mut Vec<String>| (&LIMITS).into();
-        let now_ns = MONDAY + after_ns;
+        let now_ns = MONDAY + HOUR_NS * (look_no + 1);
         let events = catch_up(&Slow(&[]), &mut paper, limits, now_ns, &mut notes)
             .await
             .unwrap();
         assert!(began.elapsed().as_secs() <= 15, "{:?}", began.elapsed());
-        if look_no < 3 {
+        if look_no < 2 {
             assert!(events.is_empty(), "{events:?}");
             assert_eq!(paper.open_orders().unwrap().len(), 1);
             assert!(notes.iter().any(|n| n.contains("no time")), "{notes:?}");
-        } else {
-            // 2 at 900 became 4 at 450, and 400 reaches that.
+        } else if look_no == 2 {
+            // 2 at 990 became 4 at 495, and 480 reaches that.
             let [ExecutionEvent::Filled(fill)] = &events[..] else {
                 panic!("{events:?} {notes:?}");
             };
@@ -773,7 +768,6 @@ async fn an_unknown_split_of_one_share_does_not_end_the_order_of_another() {
     };
     let (aapl, msft): (InstrumentId, InstrumentId) =
         ("AAPL".parse().unwrap(), "MSFT".parse().unwrap());
-    let mut paper = account(&aapl, None);
     let limit = OrderIntent::Submit {
         client_order_id: "waits".into(),
         instrument: msft.clone(),
@@ -788,12 +782,23 @@ async fn an_unknown_split_of_one_share_does_not_end_the_order_of_another() {
     let price = |p| Price::try_new(p).unwrap();
     let marks = BTreeMap::from([(aapl.clone(), price(dec!(1000)))]);
     let at_ns = FRIDAY + HOUR_NS;
-    paper
-        .submit_for_next_price(&limit, price(dec!(60)), usd, &free, &tight, &marks, at_ns)
-        .unwrap();
+    let paper = || {
+        let mut paper = account(&aapl, None);
+        paper
+            .submit_for_next_price(&limit, price(dec!(60)), usd, &free, &tight, &marks, at_ns)
+            .unwrap();
+        paper
+    };
     let mut venue = Two(Venue::new("AAPL", Some((10, 1))));
-    for (no_history, filled) in [(true, 0), (false, 1)] {
+    for (no_history, now, filled) in [
+        (true, dec!(100), 0),
+        // One that is suspended keeps its old price, and values the holding as before.
+        (true, dec!(1000), 1),
+        (false, dec!(100), 1),
+    ] {
+        let mut paper = paper();
         venue.0.no_history = no_history;
+        venue.0.quoted.0 = now;
         let mut notes = Vec::new();
         let events = catch_up(
             &venue,

@@ -242,12 +242,12 @@ async fn an_order_in_a_held_share_is_refused_while_a_split_is_not_ruled_out() {
     assert!(sold["event"]["Filled"].is_object(), "{sold}");
 }
 
-/// The price of a new share would value the old number of them, and the loss limit with it.
+/// VOD.L was split 5 for 1, and nobody answers whether it was. Its price would value the old number of shares.
 #[tokio::test]
 async fn a_buy_waits_until_it_is_known_whether_another_holding_was_split() {
     let dir = TempDir::new();
-    let silent = Arc::new(Mutex::new(true));
-    let shared = Arc::clone(&silent);
+    let (silent, split) = (Arc::new(Mutex::new(true)), Arc::new(Mutex::new(false)));
+    let (shared, fallen) = (Arc::clone(&silent), Arc::clone(&split));
     let ctx = online(&dir, move |path| {
         let symbol = if path.contains("VWRL") {
             "VWRL.L"
@@ -255,11 +255,12 @@ async fn a_buy_waits_until_it_is_known_whether_another_holding_was_split() {
             "VOD.L"
         };
         let silent = symbol == "VOD.L" && path.contains("period1") && *shared.lock().unwrap();
-        Some(if silent {
-            json!({})
-        } else {
-            trading(recorded(symbol))
-        })
+        let mut answer = trading(recorded(symbol));
+        if symbol == "VOD.L" && *fallen.lock().unwrap() {
+            let price = answer["meta"]["regularMarketPrice"].as_f64().unwrap();
+            answer["meta"]["regularMarketPrice"] = json!(price / 5.0);
+        }
+        Some(if silent { json!({}) } else { answer })
     })
     .await;
     let server = StockWiseMcpServer::new(ctx);
@@ -270,15 +271,18 @@ async fn a_buy_waits_until_it_is_known_whether_another_holding_was_split() {
     };
     place("buy", "VWRL.L", "10").await.unwrap();
     place("buy", "VOD.L", "10").await.unwrap();
-    let refused = place("buy", "VWRL.L", "1").await.unwrap_err();
-    assert!(
-        refused.contains("VOD.L (it is not known whether it was split"),
-        "{refused}"
-    );
+    // As long as its price fits, nothing waits.
+    let bought = place("buy", "VWRL.L", "1").await.unwrap();
+    assert!(bought["event"]["Filled"].is_object(), "{bought}");
+    *split.lock().unwrap() = true;
+    let refused = place("buy", "VWRL.L", "1").await.unwrap();
+    let why = refused["event"]["Rejected"]["reason"].as_str().unwrap();
+    assert!(why.contains("VOD.L"), "{refused}");
     let preview = call(&server, "preview_order", order("buy", "VWRL.L", "1")).await;
     assert_eq!(preview.unwrap()["allowed"], false);
     let sold = place("sell", "VWRL.L", "5").await.unwrap();
     assert!(sold["event"]["Filled"].is_object(), "{sold}");
+    // An answer that names no split: then it is a loss like any other.
     *silent.lock().unwrap() = false;
     let bought = place("buy", "VWRL.L", "1").await.unwrap();
     assert!(bought["event"]["Filled"].is_object(), "{bought}");

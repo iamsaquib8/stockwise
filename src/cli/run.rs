@@ -20,7 +20,7 @@ use stockwise_bus::{Clock, SimulatedClock, TzRule, WallClock};
 use stockwise_engine::{
     Broker, CostModel, DEFAULT_ORDER_QTY, EngineError, LiveBackplane, LiveConfirmation, NewPrice,
     PaperBackplane, PortfolioLedger, SplitCheck, Strategy, StrategyKind, fill::is_one_shot,
-    resolve_strategy_spec, step,
+    price_jumped, resolve_strategy_spec, step,
 };
 use stockwise_mcp::runs::RunFile;
 use stockwise_types::{
@@ -1330,7 +1330,6 @@ impl Runner<'_> {
                 .paper
                 .ensure_currency_cash(Money::new(paper::DEFAULT_PAPER_CASH, currency))?;
         }
-        let looked_ns = self.clock.now_ns();
         self.catch_up().await?;
         if !self.settings.current && self.saved_before_a_split(&history)? {
             self.split = true;
@@ -1342,17 +1341,7 @@ impl Runner<'_> {
             self.note(format!("warning: {}", waiting::CLOCK_IN_DOUBT));
         }
         let mut dates = BTreeMap::new();
-        let due = self.broker.paper.split_checks(looked_ns)?;
-        let unknown: BTreeSet<_> = due.into_iter().map(|check| check.instrument).collect();
         for id in paper::priced_instruments(&self.broker.paper)? {
-            if unknown.contains(&id) {
-                // Its price can be one of a new share. The first price of a session asks for splits again.
-                self.note(format!(
-                    "warning: no price for {id}: {}",
-                    waiting::SPLIT_UNKNOWN
-                ));
-                continue;
-            }
             // Without a price the engine refuses orders that add risk in that currency.
             match waiting::fetch_dated_quote(&*self.feed, &id, now_ns).await {
                 Ok((tick, date)) => {
@@ -1873,6 +1862,11 @@ impl Runner<'_> {
     fn on_quote(&mut self, event: MarketEvent) {
         if let MarketEvent::Tick(tick) = event {
             let id = tick.instrument.clone();
+            // Before the open nobody can say yet whether that is a split. The first price of the session is near.
+            let known = self.broker.prices.get(&id);
+            if !in_session(&tick) && known.is_some_and(|known| price_jumped(*known, tick.last)) {
+                return;
+            }
             self.unsaved.entry(id).or_default().push(tick);
             self.show_quotes();
         }
@@ -1999,6 +1993,7 @@ impl Runner<'_> {
                     if let Some(why) = found.failure.filter(|_| retry.is_some() && !told) {
                         self.note(format!("warning: {why}. Its prices wait for that"));
                     }
+                    self.broker.paper.set_split_unknown(id.clone());
                     let at_ns = now_ns + SPLIT_RETRY_NS;
                     self.ask_again(&id, at_ns, fetched);
                     self.split_retry

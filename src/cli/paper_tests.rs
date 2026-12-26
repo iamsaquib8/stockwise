@@ -991,26 +991,47 @@ async fn an_order_is_sent_only_when_splits_are_known_and_nothing_was_corrected()
     // Another share is not held up, nor is an exit from one that is gone.
     let mut paper = bought();
     let msft = "MSFT".parse().unwrap();
-    let looked_ns = settle_first(&feed, &mut paper, &limits(), &msft, None)
+    settle_first(&feed, &mut paper, &limits(), &msft, None)
         .await
         .unwrap();
-    let order = |id, side| (id, side, Qty::new(dec!(1)));
-    let usd = Currency::USD;
-    ensure_valued(&paper, order(&msft, Side::Buy), usd, looked_ns).unwrap();
-    // Without an answer nobody knows what the 10 AAPL are worth, so only exits and other currencies go on.
-    let mut paper = bought();
-    let looked_ns = settle_first(&down, &mut paper, &limits(), &msft, None)
-        .await
-        .unwrap();
-    let why = ensure_valued(&paper, order(&msft, Side::Buy), usd, looked_ns).unwrap_err();
-    let why = why.to_string();
-    assert!(
-        why.contains("AAPL: it is not known whether it was split"),
-        "{why}"
-    );
-    let infy = "INFY.NS".parse().unwrap();
-    for order in [order(&infy, Side::Buy), order(&aapl(), Side::Sell)] {
-        ensure_valued(&paper, order, usd, looked_ns).unwrap();
+    // Without an answer a price that fits still values the 10 AAPL, bought at 100, and one that a split can be
+    // the reason of does not. Then only exits go on.
+    for (price, side, sent) in [
+        (dec!(90), Side::Buy, true),
+        (dec!(500), Side::Buy, false),
+        (dec!(20), Side::Buy, false),
+        (dec!(20), Side::Sell, true),
+    ] {
+        let mut paper = bought();
+        settle_first(&down, &mut paper, &limits(), &msft, None)
+            .await
+            .unwrap();
+        // An exit is one from the share itself, whose sender knows of no split either.
+        let id = if side == Side::Buy { &msft } else { &aapl() };
+        let intent = OrderIntent::Submit {
+            client_order_id: "new".into(),
+            instrument: id.clone(),
+            side,
+            qty: Qty::new(dec!(1)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Day,
+        };
+        let feed = Feed {
+            quotes: vec![quote(&aapl(), price, now), quote(&msft, dec!(50), now)],
+            ..Feed::default()
+        };
+        let own = quote(id, if side == Side::Buy { dec!(50) } else { price }, now);
+        let date = QuoteDate::of(&own, None, now);
+        let cfg = WorkspaceConfig {
+            risk: limits(),
+            ..WorkspaceConfig::default()
+        };
+        let (free, mut notes) = (CostModel::none(), Vec::new());
+        let found = Some((own, date));
+        let event = submit(&feed, &mut paper, &cfg, &intent, &free, found, &mut notes).await;
+        let said = format!("{event:?}");
+        assert_eq!(said.contains("Filled"), sent, "{price} {side}: {said}");
+        assert!(sent || said.contains("AAPL"), "{said}");
     }
     let mut paper = bought();
     let gone = Feed {

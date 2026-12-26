@@ -25,10 +25,6 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 pub const CLOCK_IN_DOUBT: &str = "this computer's clock is or was wrong, so the daily loss limit \
      also counts the whole loss since you bought, until a day after the latest day seen";
 
-/// Why a holding has no price that counts, see [`held_with_unknown_split`].
-pub const SPLIT_UNKNOWN: &str =
-    "it is not known whether it was split, because the price source gave no answer";
-
 /// Prices for the risk checks. A holding carried at cost has no date.
 #[derive(Debug, Default)]
 pub struct Quotes {
@@ -248,16 +244,13 @@ pub async fn missed_prices(
     // The prices of these can be of new shares, and the orders are for old ones.
     let mut orders = orders.to_vec();
     orders.retain(|o| !found.unsure.contains(&o.instrument));
-    // Nor does such a price value the holding, whose quantity can still be that of old shares.
-    let mut positions = positions.to_vec();
-    positions.retain(|p| !found.unsure.contains(&p.instrument));
     if orders.is_empty() {
         return Missed {
             found,
             ..Missed::default()
         };
     }
-    let fetching = fetch_missed(feed, &orders, &positions, now_ns, notes);
+    let fetching = fetch_missed(feed, &orders, positions, now_ns, notes);
     let missed = match tokio::time::timeout(TIMEOUT, fetching).await {
         Ok(missed) => missed,
         Err(_) => {
@@ -397,6 +390,7 @@ pub async fn catch_up(
     let checks = paper.split_checks(now_ns)?;
     let mut missed = missed_prices(feed, &orders, &positions, &checks, now_ns, notes).await;
     notes.extend(missed.book_splits(paper, now_ns)?);
+    paper.set_looked_for_splits(now_ns);
     notes.extend(missed.currency_conflicts(paper)?);
     let limits = limits(notes);
     show_missed(paper, missed, limits, now_ns)
@@ -419,22 +413,6 @@ pub fn split_unknown(
             id.trim_start_matches("AUTO:")
         )
     }))
-}
-
-/// Held shares in `currency` of which nobody knows after the [`catch_up`] at `looked_ns` whether they were split.
-/// The price of a new share would value the old number of them wrong, so an order that adds risk in that
-/// currency has to wait for the answer.
-pub fn held_with_unknown_split(
-    paper: &PaperBackplane,
-    currency: Currency,
-    looked_ns: i64,
-) -> Result<BTreeSet<InstrumentId>, EngineError> {
-    let held = |id: &InstrumentId| {
-        let position = paper.ledger().position(id);
-        position.is_some_and(|p| p.currency == currency && !p.net_qty().is_zero())
-    };
-    let due = paper.split_checks(looked_ns)?.into_iter();
-    Ok(due.map(|c| c.instrument).filter(held).collect())
 }
 
 /// What a [`catch_up`] has just corrected in `id`, when its last split `before` was another one. An order

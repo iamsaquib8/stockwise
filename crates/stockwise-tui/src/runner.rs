@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use stockwise_bus::{Clock, Kind, Notice, WallClock, notice};
-use stockwise_engine::{CostModel, EngineError, PaperBackplane, SplitCheck};
+use stockwise_engine::{CostModel, EngineError, PaperBackplane, SplitCheck, price_jumped};
 use stockwise_types::{
     Bar, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderBookL2, OrderIntent, OrderType,
     Price, Qty, RiskLimits, Side, Tick, TimeInForce,
@@ -151,6 +151,8 @@ struct WaitingOrders {
     /// When the newest price of each held or ordered share was made. After a longer pause the next one
     /// can be the first of new shares after a split.
     priced_ns: BTreeMap<InstrumentId, i64>,
+    /// And that price.
+    priced: BTreeMap<InstrumentId, Price>,
     /// Shares at the start of a session of which it is not known yet whether they were split. Their
     /// prices reach no order until then.
     unchecked: BTreeSet<InstrumentId>,
@@ -170,6 +172,7 @@ impl WaitingOrders {
             task: JoinSet::new(),
             held: false,
             priced_ns: BTreeMap::new(),
+            priced: BTreeMap::new(),
             unchecked: BTreeSet::new(),
             kept: Vec::new(),
             asked_at: None,
@@ -213,8 +216,9 @@ impl WaitingOrders {
         Ok(())
     }
 
-    /// Note the held and ordered shares whose first price of a session has come. No order uses such a price
-    /// before it is known whether they were split.
+    /// Note the held and ordered shares whose first price of a session has come, or one as far from the last as
+    /// a split makes it: new shares can trade before the session opens. No order uses such a price before it is
+    /// known whether they were split.
     fn note_new_sessions(&mut self, state: &DeskState) {
         let held = state.paper_positions.iter().map(|p| &p.instrument);
         let ordered = state.waiting_orders.iter().map(|o| &o.instrument);
@@ -228,6 +232,16 @@ impl WaitingOrders {
             };
             let before = self.priced_ns.insert(id.clone(), ts_ns);
             if before.is_some_and(|before| ts_ns - before > NEW_SESSION_NS) {
+                self.asked.remove(&id);
+                self.unchecked.insert(id);
+            }
+        }
+        for (id, price) in state.marks_map() {
+            if !own.contains(&id) || id.is_crypto_pair() {
+                continue;
+            }
+            let before = self.priced.insert(id.clone(), price);
+            if before.is_some_and(|before| price_jumped(before, price)) {
                 self.asked.remove(&id);
                 self.unchecked.insert(id);
             }
@@ -292,7 +306,7 @@ impl WaitingOrders {
     ) -> bool {
         let mut changed = false;
         self.note_new_sessions(state);
-        state.unknown_splits.clone_from(&self.unchecked);
+        paper.set_unknown_splits(self.unchecked.clone());
         if self.held {
             changed |= read_limits(state, risk);
             if risk.unknown().is_none() {
@@ -326,7 +340,7 @@ impl WaitingOrders {
             }
             // Those of a session that opened during the look can be of new shares.
             missed.without(&self.unchecked);
-            state.unknown_splits.clone_from(&self.unchecked);
+            paper.set_unknown_splits(self.unchecked.clone());
             notes.extend(missed.currency_conflicts(paper).unwrap_or_default());
             // Asked for every few seconds, the same answer is no news.
             notes.retain(|note| self.told.as_ref() != Some(note));
@@ -344,7 +358,7 @@ impl WaitingOrders {
         if self.task.is_empty() {
             match self.look_for_splits(paper) {
                 Ok(true) => return changed,
-                Ok(false) => state.unknown_splits.clone_from(&self.unchecked),
+                Ok(false) => paper.set_unknown_splits(self.unchecked.clone()),
                 Err(e) => return report_waiting(state, paper, Err(e)),
             }
             let mut ticks = std::mem::take(&mut self.kept);

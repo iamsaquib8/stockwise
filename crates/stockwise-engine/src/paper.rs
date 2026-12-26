@@ -1058,6 +1058,8 @@ pub struct PaperBackplane {
     plain_file: Option<(std::path::PathBuf, Option<FileState>)>,
     /// Whether this is the account whose orders the alert targets hear about.
     told: bool,
+    /// Whose splits are not known; see [`Self::set_unknown_splits`].
+    pub(crate) split_unknown: paper_splits::Unknown,
     /// The last split of a share that the sender of an order knows of; see [`Self::expect_split`].
     known_split: Option<(InstrumentId, Option<(i64, SplitRatio)>)>,
     /// See [`Self::format_change`].
@@ -1174,6 +1176,7 @@ impl PaperBackplane {
             clock_in_doubt: false,
             plain_file: None,
             told: notice::is_watched(path),
+            split_unknown: paper_splits::Unknown::default(),
             known_split: None,
             format_change,
         };
@@ -1210,6 +1213,7 @@ impl PaperBackplane {
             clock_in_doubt: false,
             plain_file: None,
             told: false,
+            split_unknown: paper_splits::Unknown::default(),
             known_split: None,
             format_change: None,
         })
@@ -1269,6 +1273,7 @@ impl PaperBackplane {
             clock_in_doubt: false,
             plain_file,
             told: false,
+            split_unknown: paper_splits::Unknown::default(),
             known_split: None,
             format_change: None,
         };
@@ -1826,6 +1831,21 @@ impl PaperBackplane {
                 }
             }
         }
+        // Nor does one count that can be of a new share while the holding is still in old ones, or the other
+        // way round. That of the order itself was settled by its sender.
+        let splits = paper_splits::last_splits(&tx)?;
+        let own = submitted.map(OrderIntent::instrument);
+        usable.retain(|instrument, price| {
+            let seen = today.seen.get(instrument).map(|seen| seen.price);
+            own == Some(instrument)
+                || !self.split_unknown.is_of_other_shares(
+                    instrument,
+                    (seen, *price),
+                    self.quote_times.get(instrument).copied(),
+                    splits.get(instrument),
+                    now_ns,
+                )
+        });
         operation.last_prices = usable;
         // Nor do orders meet such a price. See `Self::currency_conflict`, which callers show to the user.
         let mut prices = Vec::with_capacity(operation.prices.len());
@@ -1856,7 +1876,7 @@ impl PaperBackplane {
             quoted.filter_map(|i| Some((i, *operation.last_prices.get(i)?))),
             &self.quote_times,
             &self.starts,
-            &paper_splits::last_splits(&tx)?,
+            &splits,
             (day, now_ns),
         );
         sim.last_prices = operation.last_prices;

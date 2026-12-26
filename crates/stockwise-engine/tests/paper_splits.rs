@@ -725,3 +725,75 @@ fn a_start_of_the_day_from_before_a_split_counts_no_more() {
         }
     }
 }
+
+/// 10 AAPL bought at 1,000 and a buy of MSFT that waits. A price that belongs to another number of AAPL than are
+/// held would be a loss or a gain that never happened, and end the buy or hide what was lost.
+#[test]
+fn a_price_of_other_shares_than_are_held_values_nothing() {
+    let tight = RiskLimits {
+        max_daily_loss: dec!(5000),
+        ..risk()
+    };
+    let waits = |tag: &str| {
+        let account = Account::new(&format!("other-shares-{tag}"));
+        let mut paper = account.open();
+        fund(&mut paper, "AAPL");
+        buy(&mut paper, "AAPL", "a", dec!(10), dec!(1000), FRIDAY);
+        let order = ("waits", Side::Buy, dec!(1), Some(dec!(60)));
+        place(&mut paper, "MSFT", order, dec!(70), FRIDAY + 1);
+        (account, paper)
+    };
+    let meets = |paper: &mut PaperBackplane, aapl: Decimal, at_ns| {
+        let tick = Tick {
+            instrument: inst("MSFT"),
+            ts_ns: at_ns,
+            last: px(dec!(50)),
+            size: Qty::new(dec!(10)),
+            bid: None,
+            ask: None,
+            session: SessionState::Regular,
+        };
+        let marks = BTreeMap::from([(inst("AAPL"), px(aapl))]);
+        let events = paper.on_market(&MarketEvent::Tick(tick), &tight, &marks, at_ns);
+        match &events.unwrap()[..] {
+            [] => "waits",
+            [ExecutionEvent::Filled(_)] => "filled",
+            [ExecutionEvent::Cancelled { .. }] => "ended",
+            other => panic!("{other:?}"),
+        }
+    };
+    // Not known whether it was split: a price that fits counts, and so does any once there is an answer.
+    let (_one, mut paper) = waits("unknown");
+    paper.set_split_unknown(inst("AAPL"));
+    assert_eq!(meets(&mut paper, dec!(100), MONDAY + 1), "waits");
+    let (_two, mut paper) = waits("fits");
+    paper.set_split_unknown(inst("AAPL"));
+    assert_eq!(meets(&mut paper, dec!(900), MONDAY + 1), "filled");
+    let (_three, mut paper) = waits("answered");
+    paper.set_split_unknown(inst("AAPL"));
+    paper.note_split_check(&inst("AAPL"), MONDAY + 1).unwrap();
+    assert_eq!(meets(&mut paper, dec!(100), MONDAY + 2), "ended");
+
+    // Its session opened after the look.
+    let (_four, mut paper) = waits("opened");
+    paper.set_looked_for_splits(MONDAY - 1);
+    let date = QuoteDate {
+        ts_ns: Some(MONDAY + 1),
+        start: None,
+    };
+    paper.set_quote_date(inst("AAPL"), date);
+    assert_eq!(meets(&mut paper, dec!(100), MONDAY + 2), "waits");
+
+    // Another program booked the split, and this one still has the price of an old share.
+    for (new, old, now) in [(10, 1, dec!(100)), (1, 10, dec!(10000))] {
+        let (account, mut paper) = waits(&format!("booked-{new}"));
+        booked(
+            account
+                .open()
+                .book_split(&split("AAPL", new, old), MONDAY + 1)
+                .unwrap(),
+        );
+        assert_eq!(meets(&mut paper, dec!(1000), MONDAY + 2), "waits");
+        assert_eq!(meets(&mut paper, now, MONDAY + 3), "filled");
+    }
+}

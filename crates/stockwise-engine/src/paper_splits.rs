@@ -10,6 +10,7 @@ use crate::sim::OpenOrder;
 use crate::sizing::quantity_step;
 use rusqlite::{Connection, OptionalExtension, params};
 use rust_decimal::{Decimal, RoundingStrategy};
+use rust_decimal_macros::dec;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
@@ -89,6 +90,58 @@ pub(crate) fn last_split(
 ) -> Result<Option<(i64, SplitRatio)>, EngineError> {
     let last = booked(conn, &instrument.canonical().to_string())?.pop();
     Ok(last.map(|split| (split.ex_ns, split.ratio)))
+}
+
+/// Whether two prices of a share are so far apart that a split can lie between them. A bonus issue of 1 for 5
+/// makes 100 to 83. A smaller one values a holding wrong by little.
+#[must_use]
+pub fn price_jumped(before: Price, now: Price) -> bool {
+    const FALL: Decimal = dec!(0.85);
+    let (before, now) = (before.as_decimal(), now.as_decimal());
+    let fell = |from: Decimal, to: Decimal| from.checked_mul(FALL).is_some_and(|least| to < least);
+    fell(before, now) || fell(now, before)
+}
+
+/// How long after a split somebody can still hand in a price from before it.
+const LEFT_OVER_NS: i64 = 5 * 24 * 3_600 * 1_000_000_000;
+
+/// Shares of which it is not known whether they were split since the account was corrected last.
+#[derive(Debug, Default)]
+pub(crate) struct Unknown {
+    shares: BTreeSet<InstrumentId>,
+    /// When all of them were looked up last. A price of a session that opened since then can be of new shares.
+    looked_ns: Option<i64>,
+}
+
+impl Unknown {
+    /// Whether the price `now` can be of other shares than the holding: it is far from the one `seen` last, and a
+    /// split that is not booked, or a price from before one that is, can be the reason. It then values nothing.
+    pub(crate) fn is_of_other_shares(
+        &self,
+        instrument: &InstrumentId,
+        (seen, now): (Option<Price>, Price),
+        made_ns: Option<i64>,
+        last: Option<&(i64, SplitRatio)>,
+        now_ns: i64,
+    ) -> bool {
+        let Some(seen) = seen.filter(|seen| price_jumped(*seen, now)) else {
+            return false;
+        };
+        let quarter = |ns: i64| ns.div_euclid(QUARTER_NS);
+        let opened_since = |looked_ns: i64| {
+            !instrument.is_crypto_pair()
+                && made_ns.is_some_and(|ns| quarter(ns) > quarter(looked_ns))
+        };
+        // One of an old share fits again once it is restated.
+        let is_old = |(ex_ns, ratio): &(i64, SplitRatio)| {
+            let restated = ratio.price(now.as_decimal()).map(Price::try_new);
+            (0..LEFT_OVER_NS).contains(&(now_ns - ex_ns))
+                && restated.is_some_and(|new| new.is_ok_and(|new| !price_jumped(seen, new)))
+        };
+        self.shares.contains(instrument)
+            || self.looked_ns.is_some_and(opened_since)
+            || last.is_some_and(is_old)
+    }
 }
 
 /// [`last_split`] of every share that has one.
@@ -357,6 +410,22 @@ impl PaperBackplane {
         last_split(self.connection(), instrument)
     }
 
+    /// Say of which shares it is not known whether they were split. While a price of one is far from the last one
+    /// known, it does not value the holding: orders that add risk in that currency wait or are refused.
+    pub fn set_unknown_splits(&mut self, shares: BTreeSet<InstrumentId>) {
+        self.split_unknown.shares = shares;
+    }
+
+    /// [`Self::set_unknown_splits`] for one more share. [`Self::note_split_check`] takes it out again.
+    pub fn set_split_unknown(&mut self, share: InstrumentId) {
+        self.split_unknown.shares.insert(share);
+    }
+
+    /// Say that every share was looked up at `now_ns`, for a caller that asks for prices after that.
+    pub fn set_looked_for_splits(&mut self, now_ns: i64) {
+        self.split_unknown.looked_ns = Some(now_ns);
+    }
+
     /// [`Self::last_split`] of every share that has one.
     pub fn last_splits(&self) -> Result<BTreeMap<InstrumentId, (i64, SplitRatio)>, EngineError> {
         last_splits(self.connection())
@@ -417,7 +486,7 @@ impl PaperBackplane {
 
     /// Remember that `instrument` was looked up.
     pub fn note_split_check(
-        &self,
+        &mut self,
         instrument: &InstrumentId,
         now_ns: i64,
     ) -> Result<(), EngineError> {
@@ -426,6 +495,7 @@ impl PaperBackplane {
              ON CONFLICT(instrument) DO UPDATE SET checked_ns = excluded.checked_ns",
             params![instrument.canonical().to_string(), now_ns],
         )?;
+        self.split_unknown.shares.remove(instrument);
         Ok(())
     }
 

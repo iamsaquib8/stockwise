@@ -60,6 +60,9 @@ impl Found {
         for id in &self.attempted {
             paper.note_split_attempt(id, now_ns)?;
         }
+        for id in self.unsure {
+            paper.set_split_unknown(id);
+        }
         for id in &self.looked_up {
             paper.note_split_check(id, now_ns)?;
         }

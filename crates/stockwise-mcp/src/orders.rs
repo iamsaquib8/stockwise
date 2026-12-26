@@ -297,14 +297,9 @@ async fn send(
     let mut quotes = waiting::Quotes::default();
     quotes.insert(&tick, date);
     let mut unpriced = Vec::new();
-    let unknown = waiting::held_with_unknown_split(&paper, currency, looked_ns).map_err(failed)?;
     for pos in &held {
         let other = &pos.instrument;
         if pos.currency != currency || pos.net_qty().is_zero() {
-            continue;
-        }
-        if other != id && unknown.contains(other) {
-            unpriced.push(format!("{other} ({})", waiting::SPLIT_UNKNOWN));
             continue;
         }
         if let Err(e) = quote_holding(ctx, pos, &mut quotes, notes).await {
