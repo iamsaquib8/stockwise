@@ -755,13 +755,12 @@ impl Runner<'_> {
                 self.next_bar_end(now_ns)
             ));
         }
+        let name = self.strategy.name();
         let waiting = self.broker.paper.open_orders()?;
-        let own = waiting
-            .iter()
-            .filter(|o| waiting::strategy_order_id(&o.client_order_id).is_some());
-        let own = own
-            .filter(|o| self.settings.symbols.contains(&o.instrument))
-            .count();
+        let own = waiting.iter().filter(|o| {
+            is_order_of(name, &o.client_order_id) && self.settings.symbols.contains(&o.instrument)
+        });
+        let own = own.count();
         if own > 0 {
             self.note(format!(
                 "waiting for the next open: {own}. The next start fills them at the prices from that open"

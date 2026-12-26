@@ -1112,6 +1112,11 @@ async fn the_orders_of_a_strategy_with_a_similar_name_do_not_count() {
         let mut once = session(&days, false);
         let said = starts(&mut once, &db, build, &[at + n as i64 * MINUTE_NS]).await;
         assert_eq!(count(&said, "orders already"), 0, "{said:#?}");
+        assert_eq!(
+            count(&said, "waiting for the next open: 1."),
+            1,
+            "{said:#?}"
+        );
         assert_eq!(db.open().open_orders().unwrap().len(), n + 1, "{said:#?}");
     }
 }
