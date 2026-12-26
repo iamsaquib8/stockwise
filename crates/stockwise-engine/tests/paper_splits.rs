@@ -891,3 +891,36 @@ fn a_price_of_other_shares_than_are_held_values_nothing() {
         assert_eq!(meets(&mut paper, now, MONDAY + 3), "filled");
     }
 }
+
+/// A holding is compared with the price of the last look, or with that of its last trade. A split restates both.
+#[test]
+fn without_an_answer_a_price_is_compared_with_the_last_one_known() {
+    let account = Account::new("look-price");
+    let mut paper = account.open();
+    fund(&mut paper, "AAPL");
+    // Bought by an order that waited, so no price was noted.
+    buy(&mut paper, "AAPL", "b", dec!(2), dec!(1000), FRIDAY);
+    let db = Connection::open(account.path()).unwrap();
+    db.execute_batch("DELETE FROM last_prices").unwrap();
+    let id = inst("AAPL");
+    let doubted = |paper: &mut PaperBackplane, price: Decimal| {
+        paper.set_split_unknown(id.clone());
+        assert_eq!(paper.unknown_holdings(), [id.clone()]);
+        let at_ns = MONDAY + 2;
+        paper.is_in_doubt(&id, (px(price), at_ns), at_ns).unwrap()
+    };
+    assert!(doubted(&mut paper, dec!(100)) && !doubted(&mut paper, dec!(1010)));
+    // A later look says 1,300, and an older one that arrives after it changes nothing.
+    paper
+        .note_look_price(&id, px(dec!(1300)), FRIDAY + 2)
+        .unwrap();
+    paper
+        .note_look_price(&id, px(dec!(900)), FRIDAY + 1)
+        .unwrap();
+    let mut paper = account.open();
+    assert!(!doubted(&mut paper, dec!(1310)) && doubted(&mut paper, dec!(1000)));
+    booked(paper.book_split(&split("AAPL", 10, 1), MONDAY + 1).unwrap());
+    assert!(!doubted(&mut paper, dec!(101)) && doubted(&mut paper, dec!(1010)));
+    paper.note_split_check(&id, MONDAY + 2).unwrap();
+    assert!(paper.unknown_holdings().is_empty());
+}

@@ -768,35 +768,39 @@ async fn an_unknown_split_of_one_share_does_not_end_the_order_of_another() {
     };
     let (aapl, msft): (InstrumentId, InstrumentId) =
         ("AAPL".parse().unwrap(), "MSFT".parse().unwrap());
-    let limit = OrderIntent::Submit {
+    let buy = |order_type| OrderIntent::Submit {
         client_order_id: "waits".into(),
         instrument: msft.clone(),
         side: Side::Buy,
         qty: Qty::new(dec!(10)),
-        order_type: OrderType::Limit {
-            price: Price::try_new(dec!(50)).unwrap(),
-        },
+        order_type,
         tif: TimeInForce::Gtc,
+    };
+    let limit = OrderType::Limit {
+        price: Price::try_new(dec!(50)).unwrap(),
     };
     let (usd, free) = (Currency::USD, CostModel::none());
     let price = |p| Price::try_new(p).unwrap();
     let marks = BTreeMap::from([(aapl.clone(), price(dec!(1000)))]);
     let at_ns = FRIDAY + HOUR_NS;
-    let paper = || {
-        let mut paper = account(&aapl, None);
+    let send = |paper: &mut PaperBackplane, order_type, at_ns| {
+        let order = buy(order_type);
         paper
-            .submit_for_next_price(&limit, price(dec!(60)), usd, &free, &tight, &marks, at_ns)
+            .submit_for_next_price(&order, price(dec!(60)), usd, &free, &tight, &marks, at_ns)
             .unwrap();
-        paper
     };
     let mut venue = Two(Venue::new("AAPL", Some((10, 1))));
-    for (no_history, now, filled) in [
-        (true, dec!(100), 0),
+    for (no_history, now, filled, order_type) in [
+        (true, dec!(100), 0, limit),
+        // One for the next price has not had it yet.
+        (true, dec!(100), 0, OrderType::Market),
         // One that is suspended keeps its old price, and values the holding as before.
-        (true, dec!(1000), 1),
-        (false, dec!(100), 1),
+        (true, dec!(1000), 1, limit),
+        (false, dec!(100), 1, limit),
+        (false, dec!(100), 1, OrderType::Market),
     ] {
-        let mut paper = paper();
+        let mut paper = account(&aapl, None);
+        send(&mut paper, order_type, at_ns);
         venue.0.no_history = no_history;
         venue.0.quoted.0 = now;
         let mut notes = Vec::new();
@@ -814,5 +818,26 @@ async fn an_unknown_split_of_one_share_does_not_end_the_order_of_another() {
         let of =
             |e: &ExecutionEvent| matches!(e, ExecutionEvent::Filled(f) if f.instrument == msft);
         assert!(events.iter().all(of), "{events:?}");
+    }
+
+    // Bought at 1,000 long ago and at 1,300 now. That was seen when the last look had an answer, so without one
+    // today 1,310 is no split, and 131 can be one.
+    for (now, filled) in [(dec!(1310), 1), (dec!(131), 0)] {
+        let mut paper = account(&aapl, None);
+        let mut venue = Two(Venue::new("AAPL", None));
+        venue.0.friday = dec!(1300);
+        let limits = |_: &mut Vec<String>| (&tight).into();
+        let saturday = FRIDAY + DAY_NS;
+        let mut notes = Vec::new();
+        catch_up(&venue, &mut paper, limits, saturday, &mut notes)
+            .await
+            .unwrap();
+        send(&mut paper, OrderType::Market, saturday);
+        venue.0.no_history = true;
+        venue.0.quoted.0 = now;
+        let events = catch_up(&venue, &mut paper, limits, MONDAY + 2, &mut notes);
+        let events = events.await.unwrap();
+        assert_eq!(events.len(), filled, "{now}: {events:?} {notes:?}");
+        assert_eq!(paper.open_orders().unwrap().len(), 1 - filled, "{now}");
     }
 }

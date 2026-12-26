@@ -483,7 +483,11 @@ impl Runner<'_> {
                 let decided = traded.map(|t| (t.id.clone(), t.last_open_ns)).collect();
                 return Ok(Ended::Split { decided });
             }
-            let round = self.judge(&fetched).await;
+            let mut round = self.judge(&fetched).await;
+            let in_doubt = self.holdings_in_doubt().await?;
+            if !round.missing.is_empty() || !round.days.is_empty() {
+                round.looked_at.extend(in_doubt);
+            }
             let patient = self.clock.now_ns() - began_ns < PATIENCE_NS;
             let mut waits = !round.missing.is_empty() || !round.looked_at.is_empty();
             if !waits || !patient || round.hurry {
@@ -504,7 +508,41 @@ impl Runner<'_> {
                 self.note(format!("waiting up to an hour: {}", texts.join(", ")));
             }
             tokio::time::sleep(PAUSE).await;
+            if !self.broker.paper.unknown_holdings().is_empty() {
+                self.catch_up().await?;
+                self.price_corrected().await?;
+            }
         }
+    }
+
+    /// Ask for the price of the holdings that lost theirs, because it was one from before a split.
+    async fn price_corrected(&mut self) -> Result<()> {
+        let now_ns = self.clock.now_ns();
+        for id in paper::priced_instruments(&self.broker.paper)? {
+            if self.broker.prices.contains_key(&id) {
+                continue;
+            }
+            if let Ok((tick, date)) = waiting::fetch_dated_quote(&*self.feed, &id, now_ns).await {
+                self.broker.paper.set_quote_date(id, date);
+                self.broker.take_price(tick.instrument, tick.last)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Holdings without a usable price, because it is not known whether they were split. A buy would be refused.
+    async fn holdings_in_doubt(&self) -> Result<Vec<(InstrumentId, String)>> {
+        let (paper, now_ns) = (&self.broker.paper, self.clock.now_ns());
+        let mut doubts = Vec::new();
+        for id in paper.unknown_holdings() {
+            if let Ok(tick) = self.feed.fetch_quote(&id).await
+                && paper.is_in_doubt(&id, (tick.last, tick.ts_ns), now_ns)?
+            {
+                let why = format!("it is not known whether {id} was split");
+                doubts.push((id, why));
+            }
+        }
+        Ok(doubts)
     }
 
     /// See which closing prices are still to come, and which days can be traded.

@@ -109,14 +109,16 @@ shares bought at 1,000 are 100 shares at 100. The total cost stays the same. A b
   only stop seeing prices from before it. A spin-off is such a case: Yahoo lists it with a ratio such as
   1281:1000, and your number of shares stays the same.
 - **No answer from Yahoo:** while it is not known whether a share was split, its waiting orders see no price,
-  and new orders for it are refused. If you hold it and its price has moved by more than about 15%, which can be a
-  split, your buys of other shares in the same currency wait too, and new ones are refused: the loss and weight
-  limits need to know what it is worth. Sales of what you hold go on. While the market is closed, the desk may
-  ask you to send an order again a moment later, because it looks first.
+  and new orders for it are refused. If you hold it and its price has moved by more than about 15%, which can
+  be a split, your buys of other shares in the same currency wait too, and new ones are refused: the loss and
+  weight limits need to know what it is worth. Sales of what you hold go on. `run --once` asks again for up to
+  an hour. While the market is closed, the desk may ask you to send an order again a moment later, because it
+  looks first.
 - **Today's loss** after a split counts from the price of the day before in new shares, so a split is neither a
   loss nor a gain.
-- **Yahoo may name a split late.** An order sent before that is not corrected, so on the day of a split check
-  the quantity yourself.
+- **Yahoo may name a split late.** Until it does, the account shows a loss or gain that is none, and the daily
+  loss limit can refuse a buy because of it. An order sent before that is not corrected, so on the day of a split
+  check the quantity yourself.
 - **Before you update StockWise, stop `run` and close the desk.** An older version that is still running goes
   on with the old number of shares and can book wrong orders. Once closed, it cannot open the account again.
 - **An order that finds the split is not sent,** and neither is one that was typed before another program, such

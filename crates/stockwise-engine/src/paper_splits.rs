@@ -5,6 +5,7 @@
 //! it cannot count twice, whatever program finds it again.
 
 use crate::error::EngineError;
+use crate::ledger::PortfolioLedger;
 use crate::paper::{PaperBackplane, load_fills, load_waiting_from_conn, update_waiting};
 use crate::sim::OpenOrder;
 use crate::sizing::quantity_step;
@@ -40,6 +41,41 @@ CREATE TABLE IF NOT EXISTS split_notes (
 );
 PRAGMA user_version = 7;
 ";
+
+/// The newest price that came with the last answered look for splits, see [`PaperBackplane::note_look_price`]. A table
+/// of its own, because `last_prices` counts for the daily loss. Older programs do not need it, so it is no new version.
+const LOOK_PRICES_SQL: &str = "
+CREATE TABLE IF NOT EXISTS split_look_prices (
+    instrument TEXT PRIMARY KEY,
+    price      TEXT NOT NULL,
+    ts_ns      INTEGER NOT NULL
+);
+";
+
+fn has_look_prices(conn: &Connection) -> Result<bool, EngineError> {
+    let sql = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'split_look_prices'";
+    Ok(conn.query_row(sql, [], |_| Ok(())).optional()?.is_some())
+}
+
+/// The prices of [`PaperBackplane::note_look_price`], and when they were made.
+pub(crate) fn look_prices(
+    conn: &Connection,
+) -> Result<BTreeMap<InstrumentId, (Price, i64)>, EngineError> {
+    let mut all = BTreeMap::new();
+    if !has_look_prices(conn)? {
+        return Ok(all);
+    }
+    let mut stmt = conn.prepare_cached("SELECT instrument, price, ts_ns FROM split_look_prices")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        // One that cannot be read is only a missing help.
+        let price = Decimal::from_str(&row.get::<_, String>(1)?).ok();
+        if let Some(price) = price.and_then(|price| Price::try_new(price).ok()) {
+            all.insert(row.get::<_, String>(0)?.parse()?, (price, row.get(2)?));
+        }
+    }
+    Ok(all)
+}
 
 /// A venue can move a split by some days. Two of one share this close are one.
 const SAME_SPLIT_NS: i64 = 10 * 86_400 * 1_000_000_000;
@@ -102,6 +138,22 @@ pub fn price_jumped(before: Price, now: Price) -> bool {
     fell(before, now) || fell(now, before)
 }
 
+/// The last price known of a holding, in the shares that are held: one that was `seen`, that of the last look, or
+/// that of its last trade. An order that waited leaves only that one.
+pub(crate) fn last_known(
+    ledger: &PortfolioLedger,
+    instrument: &InstrumentId,
+    seen: Option<(Price, i64)>,
+    looked: Option<(Price, i64)>,
+) -> Option<Price> {
+    let traded = ledger.fills.iter().rfind(|f| f.instrument == *instrument);
+    let traded = traded.map(|fill| (fill.fill_price, fill.ts_ns));
+    let known = seen.into_iter().chain(looked).chain(traded);
+    known
+        .max_by_key(|(_, ts_ns)| *ts_ns)
+        .map(|(price, _)| price)
+}
+
 /// How long after a split somebody can still hand in a price from before it that has no time.
 const LEFT_OVER_NS: i64 = 5 * 24 * 3_600 * 1_000_000_000;
 
@@ -123,7 +175,7 @@ pub(crate) struct Unknown {
 
 impl Unknown {
     /// Whether the price `now`, made at `made_ns`, can be of other shares than the holding. It then values nothing.
-    /// `seen` is the last price that the account noted, which can be an old one.
+    /// `seen` is the last price that the account noted, also from a look for splits. It can be an old one.
     pub(crate) fn is_of_other_shares(
         &self,
         instrument: &InstrumentId,
@@ -438,6 +490,63 @@ impl PaperBackplane {
         self.split_unknown.shares.entry(share).or_insert(None);
     }
 
+    /// Whether `price` of a holding, made at `made_ns`, can be of other shares than are held, because nobody knows
+    /// whether it was split. Buys in its currency then wait.
+    pub fn is_in_doubt(
+        &self,
+        instrument: &InstrumentId,
+        (price, made_ns): (Price, i64),
+        now_ns: i64,
+    ) -> Result<bool, EngineError> {
+        let conn = self.connection();
+        let seen = self.split_check(instrument.clone(), 0)?.seen;
+        let looked = look_prices(conn)?.remove(instrument);
+        let seen = last_known(self.ledger(), instrument, seen, looked);
+        let last = last_split(conn, instrument)?;
+        Ok(self.split_unknown.is_of_other_shares(
+            instrument,
+            (seen, price),
+            Some(made_ns),
+            last.as_ref(),
+            now_ns,
+        ))
+    }
+
+    /// Holdings of which it is not known whether they were split.
+    #[must_use]
+    pub fn unknown_holdings(&self) -> Vec<InstrumentId> {
+        let held = |id: &&InstrumentId| {
+            let position = self.ledger().position(id);
+            position.is_some_and(|p| !p.net_qty().is_zero())
+        };
+        let unknown = self.split_unknown.shares.keys();
+        unknown.filter(held).cloned().collect()
+    }
+
+    /// Remember the newest price that the venue gave when it was asked for splits of `instrument`, with an answer. It
+    /// is one of the shares that are held then. When a later look has no answer, a price is compared with it: without
+    /// it a share that is only held is compared with what it cost, perhaps years ago.
+    pub fn note_look_price(
+        &self,
+        instrument: &InstrumentId,
+        price: Price,
+        ts_ns: i64,
+    ) -> Result<(), EngineError> {
+        let conn = self.connection();
+        conn.execute_batch(LOOK_PRICES_SQL)?;
+        conn.execute(
+            "INSERT INTO split_look_prices (instrument, price, ts_ns) VALUES (?1, ?2, ?3)
+             ON CONFLICT(instrument) DO UPDATE SET price = excluded.price, ts_ns = excluded.ts_ns
+             WHERE excluded.ts_ns >= ts_ns",
+            params![
+                instrument.canonical().to_string(),
+                price.as_decimal().to_string(),
+                ts_ns
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Say that every share was looked up at `now_ns`, for a caller that asks for prices after that.
     pub fn set_looked_for_splits(&mut self, now_ns: i64) {
         self.split_unknown.looked_ns = Some(now_ns);
@@ -635,6 +744,13 @@ impl PaperBackplane {
                 changes.push((old, new));
             }
             correct_last_price(conn, &name, split.ex_ns, ratio)?;
+            if has_look_prices(conn)? {
+                // The look that found this split gives a new one.
+                conn.execute(
+                    "DELETE FROM split_look_prices WHERE instrument = ?1",
+                    [&name],
+                )?;
+            }
             // The next price says what the day began at. Until then the loss since the purchase counts.
             conn.execute("DELETE FROM day_start WHERE instrument = ?1", [&name])?;
             outcome = SplitOutcome::Booked(BookedSplit {

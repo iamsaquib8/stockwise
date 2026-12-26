@@ -1142,3 +1142,65 @@ async fn a_late_decision_of_run_does_not_take_the_next_day_with_it() {
     assert_eq!(count(&said, "orders already"), 0, "{said:#?}");
     assert_eq!(count(&said, "SELL 1 at market, waits"), 1, "{said:#?}");
 }
+
+/// NVDA is only held and was split today. While nobody answers whether it was, a buy of AAPL would be refused and
+/// the day would be over.
+#[tokio::test(start_paused = true)]
+async fn a_start_waits_for_the_answer_whether_a_holding_was_split() {
+    const ASKS: &str = "it is not known whether AUTO:NVDA was split";
+    let days = us_days(25);
+    let opens = days.iter().map(|b| b.open_ts_ns);
+    let other = walk("NVDA", 6, opens, 13 * HOUR_NS / 2);
+    let day = 12;
+    for (tag, silent, asks, orders) in [
+        ("answered", 0, 0, 1),
+        ("late", 3, 1, 1),
+        // It goes on without after an hour, and the buy is refused.
+        ("never", 300, 1, 0),
+    ] {
+        let db = Db::new(&format!("once-held-{tag}"));
+        let split = Split {
+            instrument: inst("NVDA"),
+            ex_ns: days[day].open_ts_ns,
+            ratio: SplitRatio::try_new(dec!(10), dec!(1)),
+        };
+        let old = as_of(&other[day - 1], Some(&split), 0);
+        let (mut paper, usd) = (db.open(), Currency::USD);
+        let cash = Money::new(dec!(100000), usd);
+        paper.ensure_currency_cash(cash).unwrap();
+        let order = OrderIntent::Submit {
+            client_order_id: "held".into(),
+            instrument: inst("NVDA"),
+            side: Side::Buy,
+            qty: Qty::new(dec!(1)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Gtc,
+        };
+        let marks = BTreeMap::from([(inst("NVDA"), old.open)]);
+        let free = CostModel::none();
+        paper
+            .execute_order_with_marks(&order, old.open, usd, &free, &limits(), &marks)
+            .unwrap();
+        let bought = rusqlite::Connection::open(db.0.join("paper.db")).unwrap();
+        let sql = "UPDATE fills SET ts_ns = ?1, booked_ns = ?1";
+        bought.execute(sql, [old.open_ts_ns]).unwrap();
+        bought.execute_batch("DELETE FROM last_prices").unwrap();
+        drop((paper, bought));
+
+        let mut session = session(&days, false);
+        session.only_held = other.clone();
+        session.split = Some(split);
+        session.refuses = Some(Refusal {
+            id: inst("NVDA"),
+            after_ns: 0,
+            times: (0..silent).collect(),
+            asked: Arc::default(),
+        });
+        let at_ns = days[day].close_ts_ns + 10 * MINUTE_NS;
+        let (ended, said) = start(&mut session, &db, three_bars, at_ns).await;
+        ended.unwrap_or_else(|e| panic!("{tag}: {e:#}: {said:#?}"));
+        assert_eq!(count(&said, ASKS), asks, "{tag}: {said:#?}");
+        let waiting = db.open().open_orders().unwrap();
+        assert_eq!(waiting.len(), orders, "{tag}: {said:#?}");
+    }
+}

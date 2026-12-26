@@ -36,6 +36,8 @@ pub struct Found {
     /// Shares whose earlier prices were restated although no split is named, and from when on their prices
     /// are current.
     pub restated: Vec<(InstrumentId, i64)>,
+    /// The newest price of those with an answer, and when it was made.
+    pub prices: Vec<(InstrumentId, Price, i64)>,
     /// Shares that took too long, or gave no answer that settles it. The next look begins with others.
     pub attempted: Vec<InstrumentId>,
     /// The first failure, for the user.
@@ -65,6 +67,10 @@ impl Found {
         }
         for id in &self.looked_up {
             paper.note_split_check(id, now_ns)?;
+        }
+        // After the splits are booked: these are of new shares.
+        for (id, price, ts_ns) in &self.prices {
+            paper.note_look_price(id, *price, *ts_ns)?;
         }
         Ok(notes)
     }
@@ -134,6 +140,12 @@ pub async fn find(
                 .extend(left.iter().map(|c| c.instrument.clone()));
             break;
         };
+        let looked = looked.map(|(looked, newest)| {
+            if let (Some((price, ts_ns)), false) = (newest, matches!(looked, Look::TooEarly)) {
+                found.prices.push((id.clone(), price, ts_ns));
+            }
+            looked
+        });
         match looked {
             Ok(Look::Splits(mut splits)) => {
                 found.splits.append(&mut splits);
@@ -177,23 +189,27 @@ pub async fn find(
     found
 }
 
+/// What is known of the share in `check`, with the newest price of its history.
 async fn look(
     feed: &dyn MarketFeed,
     check: &SplitCheck,
     priced_ns: Option<i64>,
     now_ns: i64,
-) -> Result<Look, VenueError> {
+) -> Result<(Look, Option<(Price, i64)>), VenueError> {
     let id = &check.instrument;
     let seen_ns = check.seen.map_or(check.since_ns, |(_, ts_ns)| ts_ns);
     let from = check.since_ns.min(seen_ns).saturating_sub(DAY_NS);
     let history = feed.fetch_history(id, "1d", from, now_ns).await?;
+    let newest = history.bars.last();
+    let newest = newest.map(|bar| (bar.close, bar.close_ts_ns.min(now_ns)));
     let mut splits = history.splits;
     splits.retain(|s| s.ex_ns > check.since_ns && s.ex_ns <= now_ns);
     let Some(last) = splits.last() else {
-        return Ok(match left_out(check.seen, &history.odd) {
+        let look = match left_out(check.seen, &history.odd) {
             Some(day) => Look::NotCompared(day),
             None => Look::None(restated(check.seen, &history.bars)),
-        });
+        };
+        return Ok((look, newest));
     };
     // Until the first trade in new shares, the last price is one of an old share.
     let priced = match priced_ns {
@@ -203,11 +219,12 @@ async fn look(
             quote.ok().map(|(tick, _)| tick.ts_ns)
         }
     };
-    Ok(if priced.is_some_and(|ts_ns| ts_ns >= last.ex_ns) {
+    let look = if priced.is_some_and(|ts_ns| ts_ns >= last.ex_ns) {
         Look::Splits(splits)
     } else {
         Look::TooEarly
-    })
+    };
+    Ok((look, newest))
 }
 
 /// Whether a price from `ts_ns` was made in the session of the bar that opened at `open_ns`. Not by the UTC

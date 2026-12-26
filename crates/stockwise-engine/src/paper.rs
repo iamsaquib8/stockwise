@@ -1855,9 +1855,14 @@ impl PaperBackplane {
         // Nor does one count that can be of a new share while the holding is still in old ones, or the other
         // way round. That of the order itself was settled by its sender.
         let splits = paper_splits::last_splits(&tx)?;
+        let mut looked = paper_splits::look_prices(&tx)?;
         let own = submitted.map(OrderIntent::instrument);
+        let mut in_doubt = BTreeSet::new();
         usable.retain(|instrument, price| {
-            let seen = today.seen.get(instrument).map(|seen| seen.price);
+            let seen = today.seen.get(instrument);
+            let seen = seen.map(|seen| (seen.price, seen.date.ts_ns));
+            let seen =
+                paper_splits::last_known(&ledger, instrument, seen, looked.remove(instrument));
             let counts = own == Some(instrument)
                 || !self.split_unknown.is_of_other_shares(
                     instrument,
@@ -1868,6 +1873,7 @@ impl PaperBackplane {
                 );
             if !counts {
                 changed.insert(instrument.clone(), EngineError::SplitUnknown);
+                in_doubt.insert(instrument.clone());
             }
             counts
         });
@@ -1906,6 +1912,7 @@ impl PaperBackplane {
             (day, now_ns),
         );
         sim.last_prices = operation.last_prices;
+        sim.in_doubt = in_doubt;
         sim.current = prices.last().map(|price| price.event.clone());
         sim.waiting = before.iter().map(|(w, _)| w.clone()).collect();
 
