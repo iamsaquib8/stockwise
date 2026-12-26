@@ -435,9 +435,19 @@ async fn rules_that_look_at_another_symbol_are_tested_with_its_prices() {
     assert!(list(market, "only_backtest").is_empty(), "{out:#}");
 }
 
-/// `run` was started with Zerodha's charges and later without, and the backtest pays the same.
+/// `run` was started with a broker's charges and later without, and the backtest pays the same.
 #[tokio::test(start_paused = true)]
 async fn each_start_is_tested_with_the_charges_it_paid() {
+    let mut paid = Vec::new();
+    for charges in [PriceList::Zerodha, PriceList::Groww] {
+        paid.push(tested_with(charges).await);
+    }
+    // Groww takes brokerage on shares that are kept, and more for a sale.
+    assert!(paid[1] > paid[0], "{paid:?}");
+}
+
+/// Compares a start with `charges` and one with the usual ones. Returns what `run` paid.
+async fn tested_with(charges: PriceList) -> Decimal {
     let opens = us_days(30).into_iter();
     let opens = opens.map(|b| b.open_ts_ns.div_euclid(DAY_NS) * DAY_NS + 225 * MINUTE_NS);
     let mut bars = walk(RELIANCE, 21, opens, 25 * HOUR_NS / 4);
@@ -445,11 +455,11 @@ async fn each_start_is_tested_with_the_charges_it_paid() {
         // So much that the size of an order does not move the price.
         bar.volume = dec!(100000000);
     }
-    let db = Db::new("compare-charges");
+    let db = Db::new(&format!("compare-{charges:?}"));
     let inr = Money::new(dec!(100000), Currency::INR);
     db.open().ensure_currency_cash(inr).unwrap();
     let mut session = Session1::daily(&bars);
-    session.charges = PriceList::Zerodha;
+    session.charges = charges;
     let first = start(&db, &session, SMA, after(&bars, 4), after(&bars, 15)).await;
     let before = db.fills().len();
     session.charges = PriceList::Usual;
@@ -470,4 +480,5 @@ async fn each_start_is_tested_with_the_charges_it_paid() {
     // One list alone needs no note.
     let out = compared(&db, vec![second], &bars);
     assert!(!out["notes"].to_string().contains("`charges`"), "{out:#}");
+    paid
 }

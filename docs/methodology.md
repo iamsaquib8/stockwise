@@ -46,7 +46,8 @@ charges = "zerodha"     # or "groww"
 ```
 
 - It counts for `order`, `run`, the desk, the AI server and `backtest`, so the same delivery trade costs the
-  same in all of them. Only an `order` can pay the intraday charges, with `--intraday`. There are lists for Zerodha and Groww. `order check` always uses Zerodha's.
+  same in all of them. Only an `order` can pay the intraday charges, with `--intraday`. There are lists for
+  Zerodha and Groww. `order check` always uses Zerodha's.
 - Without the line, NSE and BSE keep the `in-` models. Other markets are not affected by it.
 - An order that already waits keeps the charges it was placed with, also when you change it.
 - `run`, the desk and the AI server read the line when they start. Restart them after a change.
@@ -67,8 +68,11 @@ charges = "zerodha"     # or "groww"
   StockWise does not ask, so it counts the higher charge.
 - **NSE takes 0.00307%**, with its investor protection fund. The help page gives 0.00297% and 0.0001%, which
   is the same together. The price page lists the fund next to 0.00307%; it is not added twice.
-- **Not counted**: the 1% brokerage for people who pay from a UPI mandate, the prices for people who live
-  abroad, and the fee when Groww closes an intraday position.
+- **Paying from a UPI mandate balance costs more.** Groww then takes 1% of the order as brokerage, without a
+  largest amount. StockWise does not know how you pay, so it does not count this: an order of 100,000 rupees
+  pays 1,000 rupees and not 20.
+- **Not counted either**: the prices for people who live abroad, and the fee when Groww closes an intraday
+  position.
 
 `order --dry-run` prints each charge. Real charges depend on your broker and can change.
 
