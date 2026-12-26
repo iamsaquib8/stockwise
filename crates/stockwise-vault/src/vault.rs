@@ -678,7 +678,7 @@ impl Vault {
         })
     }
 
-    fn relative_segment_path(
+    pub(crate) fn relative_segment_path(
         &self,
         instrument: &InstrumentId,
         kind: SegmentKind,

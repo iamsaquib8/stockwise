@@ -178,6 +178,7 @@ impl Vault {
                 continue;
             }
             self.catalog().cut_coverage(id, kind, damaged.range)?;
+            self.keep_known(id, kind, &damaged)?;
             let kept_as = match damaged.reason {
                 Some(_) => Some(self.move_aside(id, kind, &damaged)?),
                 None => None,
@@ -185,6 +186,37 @@ impl Vault {
             done.push(SetAside { damaged, kept_as });
         }
         Ok(done)
+    }
+
+    /// List a damaged month in the catalog, without records, when it is not listed. Else nothing would
+    /// tell of it once its file is moved.
+    fn keep_known(
+        &self,
+        id: &InstrumentId,
+        kind: SegmentKind,
+        damaged: &Damaged,
+    ) -> Result<(), VaultError> {
+        if self
+            .catalog()
+            .get_segment(id, kind, &damaged.period)?
+            .is_some()
+        {
+            return Ok(());
+        }
+        self.catalog().upsert_segment(&SegmentMeta {
+            instrument: id.clone(),
+            kind,
+            period: damaged.period.clone(),
+            rel_path: self.relative_segment_path(id, kind, &damaged.period)?,
+            price_scale: 0,
+            qty_scale: 0,
+            record_count: 0,
+            min_ts_ns: damaged.range.0,
+            max_ts_ns: damaged.range.1,
+            crc32: 0,
+            byte_len: 0,
+            updated_at_ns: now_unix_ns(),
+        })
     }
 
     /// Give up the months of a series that touch `range` and have no file any more, once everything
@@ -390,6 +422,10 @@ mod tests {
         assert_eq!(months(&found), [("1970-02", 0, true)]);
         let all = (i64::MIN, i64::MAX);
         assert_eq!(vault.set_aside_damaged(&ko(), D1, all).unwrap().len(), 1);
+        let gone = vault.damaged(&ko(), D1).unwrap();
+        assert_eq!(months(&gone), [("1970-02", 0, false)]);
+        assert_eq!(gone[0].span, gone[0].range);
+        vault.forget_gone(&ko(), D1, all).unwrap();
         assert_eq!(vault.damaged(&ko(), D1).unwrap(), []);
     }
 

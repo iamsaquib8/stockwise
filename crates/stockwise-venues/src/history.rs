@@ -8,7 +8,7 @@ use chrono::{DateTime, Datelike, NaiveDate, Weekday};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::collections::BTreeMap;
-use stockwise_types::{Bar, Dividend, InstrumentId};
+use stockwise_types::{Bar, Dividend, InstrumentId, Price};
 use stockwise_vault::{Damaged, SegmentKind, SetAside, Vault, series_key};
 
 /// Something worth telling the person while history is downloaded.
@@ -325,8 +325,15 @@ fn leave_out_idle(id: &InstrumentId, kind: SegmentKind, saved: &[Bar], bars: &mu
         let next = saved.partition_point(|b| series_key(kind, b.open_ts_ns) < day);
         saved[..next].last().map(|b| b.close)
     });
+    // A month with a very high price is saved with fewer decimals, so its prices can differ a little
+    // from the same ones elsewhere. No real change is that small.
+    let same = |a: Price, b: Price| {
+        let (a, b) = (a.as_decimal(), b.as_decimal());
+        (a - b).abs() <= a * dec!(0.000000001)
+    };
     bars.retain(|b| {
-        let idle = !traded(b) && b.high == b.low && before == Some(b.close);
+        let idle =
+            !traded(b) && b.high == b.low && before.is_some_and(|before| same(before, b.close));
         before = Some(b.close);
         !idle
     });

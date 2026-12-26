@@ -1,4 +1,5 @@
 use super::*;
+use rust_decimal::Decimal;
 use std::sync::{Arc, Mutex};
 use stockwise_engine::split_warmup;
 use stockwise_types::{MarketEvent, Price, private_fs};
@@ -29,6 +30,10 @@ struct Venue {
     idle: Vec<i64>,
     /// No day has a volume, as for a fund.
     no_volume: bool,
+    /// Written behind every price.
+    decimals: &'static str,
+    /// A day with a price of 225000.
+    dear: Option<i64>,
 }
 
 /// The day the tests started on, so that midnight in the middle of one changes nothing.
@@ -90,15 +95,23 @@ fn answer(venue: &mut Venue, path: &str) -> (&'static str, String) {
         let v: Vec<String> = days.iter().map(|&d| f(d).to_string()).collect();
         v.join(",")
     };
-    let prices = list(&price);
+    let text = |d: i64, price: i64| match venue.dear {
+        Some(day) if day == d => "225000".to_string(),
+        _ => format!("{price}{}", venue.decimals),
+    };
+    let list_prices = |f: &dyn Fn(i64) -> i64| {
+        let v: Vec<String> = days.iter().map(|&d| text(d, f(d))).collect();
+        v.join(",")
+    };
+    let prices = list_prices(&price);
     let wide = i64::from(venue.session_price.is_some());
-    let highs = list(&|d| price(d) + 50 * wide);
-    let lows = list(&|d| price(d) - 50 * wide);
+    let highs = list_prices(&|d| price(d) + 50 * wide);
+    let lows = list_prices(&|d| price(d) - 50 * wide);
     let closes: Vec<String> = days
         .iter()
         .map(|&d| match venue.no_close {
             Some(day) if day == d => "null".to_string(),
-            _ => price(d).to_string(),
+            _ => text(d, price(d)),
         })
         .collect();
     let closes = closes.join(",");
@@ -1080,4 +1093,118 @@ async fn a_damaged_month_beside_the_one_asked_for_is_not_half_repaired() {
             .unwrap();
         assert_days(&v.1, &ko, 200);
     }
+}
+
+/// The catalog lost the month, as when it was made anew, and only its damaged file is left.
+#[tokio::test]
+async fn a_repair_of_a_month_that_is_not_listed_can_be_interrupted_too() {
+    let (_venue, router) = stub().await;
+    let v = TempVault::new("damaged-unlisted");
+    let ko: InstrumentId = "KO".parse().unwrap();
+    let kind = SegmentKind::Bars1d;
+    run(&router, &v.1, &ko, 200).await.unwrap();
+    let file = month_file(&v, &ko, kind, 100);
+    std::fs::write(&file, b"half a file").unwrap();
+    let month = &day_of(days_ago(100))[..7];
+    let catalog = rusqlite::Connection::open(v.0.join("catalog.db")).unwrap();
+    catalog
+        .execute_batch(&format!(
+            "DELETE FROM segments WHERE period = '{month}';
+             CREATE TRIGGER stop BEFORE INSERT ON segments
+             WHEN NEW.period = '{month}' AND NEW.record_count > 0
+             BEGIN SELECT RAISE(ABORT, 'stopped here'); END;"
+        ))
+        .unwrap();
+    let stopped = load_bars(&router, &v.1, &ko, kind, None, None).await;
+    assert!(format!("{:#}", stopped.unwrap_err()).contains("stopped here"));
+    catalog.execute_batch("DROP TRIGGER stop;").unwrap();
+    assert_eq!(set_aside(&v), [b"half a file"]);
+    assert!(!file.exists());
+
+    let offline = load_bars(&router_to_nowhere(), &v.1, &ko, kind, None, None).await;
+    let err = format!("{:#}", offline.unwrap_err());
+    assert!(err.contains("damaged or gone"), "{err}");
+    load_bars(&router, &v.1, &ko, kind, None, None)
+        .await
+        .unwrap();
+    assert_days(&v.1, &ko, 200);
+}
+
+/// Prices of a month with a very high one are saved with fewer decimals than the venue gives.
+#[tokio::test]
+async fn a_damaged_month_with_rounded_prices_comes_back_whole() {
+    let (venue, router) = stub().await;
+    {
+        let mut venue = venue.lock().unwrap();
+        venue.split = 1_000;
+        venue.decimals = ".0999999046325684";
+        venue.dear = Some(today() - 100);
+    }
+    let v = TempVault::new("damaged-rounded");
+    let elcid: InstrumentId = "ELCIDIN.BO".parse().unwrap();
+    let kind = SegmentKind::Bars1d;
+    run(&router, &v.1, &elcid, 200).await.unwrap();
+    let whole = assert_days(&v.1, &elcid, 200);
+    let decimals = |ago: i64| {
+        let bar = &whole[usize::try_from(200 - ago).unwrap()];
+        bar.close.as_decimal().normalize().scale()
+    };
+    let most = |ago: std::ops::Range<i64>| ago.map(decimals).max().unwrap();
+    assert!(most(99..102) < 14 && most(30..50) > 14, "one is rounded");
+    assert_eq!(v.1.damaged(&elcid, kind).unwrap(), []);
+
+    let file = month_file(&v, &elcid, kind, 100);
+    let good = std::fs::read(&file).unwrap();
+    let mut wrong_scale = good.clone();
+    wrong_scale[5] += 1;
+    for bad in [b"half a file".to_vec(), wrong_scale] {
+        std::fs::write(&file, bad).unwrap();
+        venue.lock().unwrap().requests.clear();
+        let bars = load_bars(&router, &v.1, &elcid, kind, None, None)
+            .await
+            .unwrap();
+        assert_eq!(bars, whole);
+        // One for the month and one for the newest days: no split was seen in the rounded prices.
+        assert_eq!(venue.lock().unwrap().requests.len(), 2);
+        assert_eq!(std::fs::read(&file).unwrap(), good);
+        assert_eq!(v.1.damaged(&elcid, kind).unwrap(), []);
+        assert!(v.1.verify_all(None).unwrap().iter().all(|r| r.ok));
+    }
+}
+
+/// The day before is in another month, whose prices are not rounded.
+#[tokio::test]
+async fn a_day_without_trading_is_known_by_a_rounded_price_too() {
+    let v = TempVault::new("idle-rounded");
+    let kind = SegmentKind::Bars1d;
+    let elcid: InstrumentId = "ELCIDIN.BO".parse().unwrap();
+    let first = (40..80)
+        .find(|ago| day_of(days_ago(*ago)).ends_with("-01"))
+        .unwrap();
+    let bar = |ago: i64, price: Decimal, volume: Decimal| {
+        let price = Price::try_new(price).unwrap();
+        Bar {
+            instrument: elcid.clone(),
+            open_ts_ns: days_ago(ago),
+            close_ts_ns: days_ago(ago) + DAY_NS - 1,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            volume,
+        }
+    };
+    let long = dec!(2.0999999046325684);
+    let bars = [
+        bar(first + 1, long, dec!(5)),
+        bar(first, long, dec!(0)),
+        // A price that moved by the smallest step is another matter.
+        bar(first - 1, dec!(2.1001), dec!(0)),
+        bar(first - 2, dec!(225000), dec!(5)),
+    ];
+    v.1.write_bars(&elcid, kind, &bars).unwrap();
+    let loaded = load_bars(&router_to_nowhere(), &v.1, &elcid, kind, None, None)
+        .await
+        .unwrap();
+    assert_eq!(ago(&loaded), [first + 1, first - 1, first - 2]);
 }
