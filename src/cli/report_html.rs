@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use stockwise_engine::benchmark::{display_money, drawdowns, group_thousands, timing_sentence};
 use stockwise_engine::{FillTiming, closed_results};
 use stockwise_types::{Currency, Side};
-use stockwise_venues::{history::unofficial_text, route_venue};
+use stockwise_venues::{history::unofficial_text, venue_label};
 
 const HOMEPAGE: &str = env!("CARGO_PKG_HOMEPAGE");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -449,15 +449,14 @@ fn checks_section(output: &BacktestOutput) -> String {
     format!("<section><h2>Checking for luck</h2>{out}</section>")
 }
 
-fn source(run: &Run) -> &'static str {
+/// Where the prices are from, for a reader.
+pub(super) fn source(run: &Run) -> String {
     if let Some(label) = run.args.query.source_label() {
-        return label;
+        return label.into();
     }
-    match run.ids.first().map(route_venue) {
-        Some("binance") => "Binance",
-        Some("coinbase") => "Coinbase",
-        _ => "Yahoo Finance",
-    }
+    let names = report::source_name(&run.args.query, &run.ids);
+    let labels: Vec<&str> = names.split(',').map(venue_label).collect();
+    labels.join(" and ")
 }
 
 fn costs_text(run: &Run) -> String {

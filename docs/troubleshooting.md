@@ -20,7 +20,7 @@ pass `--config <file>`. Unknown keys are errors.
 ## A price looks old
 
 Look at the row's state on the desk: live, polled, stale, failing or closed. A closed market shows
-its last price.
+its last price. `stockwise watch` shows the time of each price, or its date if it is not from today.
 
 ## The stream is unavailable
 
