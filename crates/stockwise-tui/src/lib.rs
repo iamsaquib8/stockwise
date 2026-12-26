@@ -9,7 +9,7 @@ pub mod totals;
 pub mod ui;
 
 pub use app::{DeskCommand, DeskState, DeskTab, OrderTicket, SortOrder, WatchGroupState, WatchRow};
-pub use runner::run_desk;
+pub use runner::{handle_submit_order, run_desk};
 pub use totals::{FxRates, Total, Totals};
 pub use ui::draw;
 

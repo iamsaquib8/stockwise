@@ -40,7 +40,9 @@ Effort: S under a day, M a few days, L a week or more.
 - ✅ Your own rules in one file, position sizes, and baskets with rebalancing
   ([#480](https://github.com/iamsaquib8/stockwise/issues/480)). Why: Three fixed strategies are too few. Baskets: Top request of [backtesting.py](https://github.com/kernc/backtesting.py/issues/20) since 2019; 0.8.2 could do it
 - ✅ `run`: forward-test on the same finished bars and with the same orders as the backtest, also when the
-  cash is short ([#510](https://github.com/iamsaquib8/stockwise/issues/510)); it survives a restart. Why: Asked for in [freqtrade](https://github.com/freqtrade/freqtrade/issues/7190)
+  cash is short ([#510](https://github.com/iamsaquib8/stockwise/issues/510)); it survives a restart
+- ✅ `compare`: how far `run` has drifted from its backtest, trade by trade
+  ([#513](https://github.com/iamsaquib8/stockwise/issues/513)). Why: Asked for in [freqtrade](https://github.com/freqtrade/freqtrade/issues/7190)
 - ✅ Paper trading behind risk limits, with waiting limit orders and the cost before you order
 - ✅ Paper orders and backtests in London and other listings whose currency only the price feed knows,
   with pence booked as pounds ([#388](https://github.com/iamsaquib8/stockwise/issues/388))
@@ -89,12 +91,6 @@ README.
 | | You could now ... | Why we think so | Effort |
 |---|---|---|---|
 | 📋 | **See what a trade really costs** with your broker's charges, in backtest, paper and the ticket. | Charges eat small gains, say [bot builders](https://forum.kite.trade/discussion/16330/notes-from-building-a-kite-connect-intraday-bot-daily-login-static-ip-charge-math-paper-mode) ([#382](https://github.com/iamsaquib8/stockwise/issues/382)) | S |
-
-**Strategies**
-
-| | You could now ... | Why we think so | Effort |
-|---|---|---|---|
-| 📋 | **See how far `run` has drifted from the backtest.** | Asked for in [freqtrade](https://github.com/freqtrade/freqtrade/issues/7190) | S |
 
 **AI**
 

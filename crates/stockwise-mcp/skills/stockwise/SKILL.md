@@ -55,7 +55,9 @@ pence are in pounds: 126.7 pence is `1.267` with currency `GBP`. Never divide by
 100, and give limits in pounds. If an order is refused because the feed names no
 currency or another one than before, tell the user; do not work around it.
 
-Currency and cost model follow the instrument. One backtest cannot mix them, so
+Currency and cost model follow the instrument. With `charges = "zerodha"` in the
+settings file, NSE and BSE shares use Zerodha's price list (`zerodha-delivery`,
+`zerodha-intraday`) in orders and backtests alike. One backtest cannot mix them, so
 test each market separately.
 
 ```bash

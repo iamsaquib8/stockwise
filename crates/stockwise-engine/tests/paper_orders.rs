@@ -6,7 +6,7 @@ use rust_decimal_macros::dec;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use stockwise_bus::{Clock, WallClock};
-use stockwise_engine::{CostModel, EngineError, PaperBackplane};
+use stockwise_engine::{CostModel, EngineError, PaperBackplane, PriceList};
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price,
     Qty, RiskLimits, SessionState, Side, Tick, TimeInForce,
@@ -937,4 +937,48 @@ fn a_day_order_lasts_for_a_session_that_runs_through_midnight_utc() {
             assert_eq!(events.len(), 1);
         }
     }
+}
+
+#[test]
+fn a_changed_order_keeps_the_charges_it_was_placed_with() {
+    let db = TempDb::new("kept_charges");
+    let (infy, inr) = (inst("INFY.NS"), Currency::INR);
+    let mut paper = db.open();
+    paper.deposit(Money::new(dec!(100000), inr)).unwrap();
+    let buy = OrderIntent::Submit {
+        client_order_id: "w".into(),
+        instrument: infy.clone(),
+        side: Buy,
+        qty: Qty::new(dec!(10)),
+        order_type: limit(dec!(900)),
+        tif: Gtc,
+    };
+    let (old, new) = (
+        PriceList::Usual.for_instrument(&infy),
+        PriceList::Zerodha.for_instrument(&infy),
+    );
+    paper
+        .execute_order(&buy, px(dec!(1000)), inr, &old, &risk())
+        .unwrap();
+    // Another program, whose settings name a broker, changes the order.
+    let amend = OrderIntent::Amend {
+        client_order_id: "w".into(),
+        instrument: infy,
+        new_qty: None,
+        new_limit: Some(px(dec!(950))),
+    };
+    let mut paper = db.open();
+    paper
+        .execute_order(&amend, px(dec!(1000)), inr, &new, &risk())
+        .unwrap();
+    let now_ns = WallClock::new().now_ns();
+    let reached = tick("INFY.NS", now_ns, dec!(950));
+    let events = paper
+        .on_market(&reached, &risk(), &BTreeMap::new(), now_ns)
+        .unwrap();
+    let [ExecutionEvent::Filled(fill)] = &events[..] else {
+        panic!("{events:?}");
+    };
+    // 9,500: brokerage and STT 9.50 each, exchange 0.28215, SEBI 0.0095, GST, stamp duty 1.425.
+    assert_eq!(fill.fee, Money::new(dec!(22.48), inr));
 }
