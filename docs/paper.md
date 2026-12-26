@@ -158,6 +158,8 @@ the paper account.
   them on the same bar.
 - **Trades that only one of them made** are listed with the reason, such as "`run` was not on at the close".
   Where StockWise does not know the reason, it says so.
+- **Charges.** The backtest pays the [charges](methodology.md#your-brokers-charges) that each start of `run`
+  paid. When your settings name others now, the output says so.
 - **Fewer than 30 trades** on either side prove nothing, and the output says that.
 - **Restarts** with the same settings count as one run, from the first start to the last sign of life. A
   bar that has not ended yet is left out.

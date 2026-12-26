@@ -203,6 +203,7 @@ pub(super) async fn paper(
         resolution,
         cfg.risk,
     )
+    .paying(cfg.charges)
     .in_account(account.ledger());
     let log = RunLog::start(&run_log::dir_beside(&paper::db_path()), kept);
     let log = log.inspect_err(|e| {
