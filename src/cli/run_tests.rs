@@ -2260,9 +2260,20 @@ async fn saved_prices_of_old_shares_do_not_start_a_strategy_again() {
         .iter()
         .map(|b| as_of(b, Some(&smallest), 0))
         .collect();
+    let mixed = [&nearly[..8], &bars[8..11]].concat();
+    let corrected = [&bars[..8], &nearly[8..9], &bars[9..11]].concat();
     let kind = SegmentKind::Bars1d;
     for (traded, looked_at, down, want) in [
         (&bars[..11], &saved[..0], None, Ok(())),
+        // The newest bars were downloaded after the split and the older ones before it.
+        (
+            &mixed[..],
+            &saved[..0],
+            None,
+            Err("not those the venue gives now"),
+        ),
+        // One close that the venue has corrected since.
+        (&corrected[..], &saved[..0], None, Ok(())),
         // Before a reverse split of 100 for 101, the smallest there is.
         (
             &nearly[..],

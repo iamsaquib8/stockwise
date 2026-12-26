@@ -2983,6 +2983,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "ratatui",
+ "rusqlite",
  "rust_decimal",
  "rust_decimal_macros",
  "stockwise-bus",

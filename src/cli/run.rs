@@ -293,33 +293,30 @@ async fn load_bars(
     Ok((history, references))
 }
 
-/// Refuse bars that the venue gives another price for now. Without a connection the saved ones stand in, and
-/// after a split those are of old shares.
+/// Refuse bars that the venue gives other prices for now. Without a connection the saved ones stand in, and
+/// after a split those, or only the older ones among them, are of old shares.
 async fn ensure_current_prices(
     feed: &dyn MarketFeed,
     (history, references): &(Vec<Bar>, References),
     kind: SegmentKind,
     clock: &dyn Clock,
 ) -> Result<()> {
-    let mut last: BTreeMap<&InstrumentId, i64> = BTreeMap::new();
+    let mut saved: BTreeMap<&InstrumentId, Vec<&Bar>> = BTreeMap::new();
     let looked_at = references.iter().flat_map(|(_, bars)| bars);
     for bar in history.iter().chain(looked_at) {
-        let newest = last.entry(&bar.instrument).or_insert(bar.open_ts_ns);
-        *newest = bar.open_ts_ns.max(*newest);
+        saved.entry(&bar.instrument).or_default().push(bar);
     }
-    for (id, last_ns) in last {
-        let (resolution, back_ns) = match kind {
-            SegmentKind::Bars1m => ("1m", HOUR_NS),
-            _ => ("1d", 10 * DAY_NS),
-        };
-        let from_ns = last_ns - back_ns;
+    let resolution = match kind {
+        SegmentKind::Bars1m => "1m",
+        _ => "1d",
+    };
+    for (id, saved) in saved {
+        let from_ns = saved.iter().map(|b| b.open_ts_ns).min().unwrap_or_default();
         let now = feed
             .fetch_history(id, resolution, from_ns, clock.now_ns())
             .await
             .with_context(|| format!("no prices for {id}"))?;
-        let looked_at = references.iter().flat_map(|(_, bars)| bars);
-        let mut saved = history.iter().chain(looked_at);
-        if !saved.any(|b| b.instrument == *id && same_price(b, &now.bars)) {
+        if !same_prices(&saved, &now.bars) {
             bail!("the saved prices of {id} are not those the venue gives now");
         }
     }
@@ -329,13 +326,21 @@ async fn ensure_current_prices(
 /// The smallest split moves a price by 1%, and prices from the same venue differ by rounding at most.
 const SAME_PRICE: Decimal = Decimal::ONE_THOUSAND;
 
-/// Whether `bars` have the bar of the same time at the same price.
-fn same_price(bar: &Bar, bars: &[Bar]) -> bool {
-    let now = bars.iter().find(|b| b.open_ts_ns == bar.open_ts_ns);
-    now.is_some_and(|now| {
-        let (was, is) = (bar.close.as_decimal(), now.close.as_decimal());
-        (was - is).abs() * SAME_PRICE < is
-    })
+/// Whether bars of the same time have the same price. A venue corrects a close now and then, so one in
+/// five may differ.
+fn same_prices(saved: &[&Bar], now: &[Bar]) -> bool {
+    let now: BTreeMap<i64, Decimal> = now
+        .iter()
+        .map(|bar| (bar.open_ts_ns, bar.close.as_decimal()))
+        .collect();
+    let (mut same, mut other) = (0, 0);
+    for bar in saved {
+        if let Some(is) = now.get(&bar.open_ts_ns) {
+            let near = (bar.close.as_decimal() - is).abs() * SAME_PRICE < *is;
+            *(if near { &mut same } else { &mut other }) += 1;
+        }
+    }
+    same > 0 && other * 4 <= same
 }
 
 /// Refuse saved prices in another currency than the feed quotes `id` in now: the strategy would see a

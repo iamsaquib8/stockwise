@@ -1093,6 +1093,44 @@ mod tests {
     /// does not say so.
     struct AfterSplit(i64, std::sync::atomic::AtomicBool);
 
+    /// The same for a reverse split of 1 for 10.
+    struct ReverseSplit(i64);
+
+    #[async_trait::async_trait]
+    impl MarketFeed for ReverseSplit {
+        fn id(&self) -> &str {
+            "test"
+        }
+
+        async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
+            AfterSplit(self.0, false.into()).fetch_quote(id).await
+        }
+
+        async fn fetch_bars(
+            &self,
+            _: &InstrumentId,
+            _: &str,
+            _: usize,
+        ) -> Result<Vec<Bar>, VenueError> {
+            Ok(Vec::new())
+        }
+
+        async fn fetch_history(
+            &self,
+            id: &InstrumentId,
+            resolution: &str,
+            from_ns: i64,
+            to_ns: i64,
+        ) -> Result<stockwise_venues::History, VenueError> {
+            let split = AfterSplit(self.0, false.into());
+            let mut history = split.fetch_history(id, resolution, from_ns, to_ns).await?;
+            for split in &mut history.splits {
+                split.ratio = stockwise_types::SplitRatio::try_new(dec!(1), dec!(10));
+            }
+            Ok(history)
+        }
+    }
+
     #[async_trait::async_trait]
     impl MarketFeed for AfterSplit {
         fn id(&self) -> &str {
@@ -1202,6 +1240,64 @@ mod tests {
             paper.recent_fills(1).unwrap()[0].fill_qty,
             Qty::new(dec!(100))
         );
+    }
+
+    /// The correction cancels the only order of a share and is saved. What follows it is not.
+    #[tokio::test]
+    async fn a_correction_saved_in_part_leaves_no_share_waiting_for_ever() {
+        let dir = std::env::temp_dir().join(format!("stockwise-desk-part-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("paper.db");
+        let (mut state, _) = old_holding();
+        let mut paper = PaperBackplane::open(&path).unwrap();
+        let usd = stockwise_types::Currency::USD;
+        paper
+            .deposit(stockwise_types::Money::new(dec!(100000), usd))
+            .unwrap();
+        let price = Price::try_new(dec!(100)).unwrap();
+        let odd = OrderIntent::Submit {
+            client_order_id: "odd".into(),
+            instrument: "AAPL".parse().unwrap(),
+            side: Side::Buy,
+            // One new share for ten old ones: no whole share is left of this order.
+            qty: Qty::new(dec!(1)),
+            order_type: OrderType::Limit { price },
+            tif: TimeInForce::Gtc,
+        };
+        let (free, none) = (CostModel::none(), BTreeMap::new());
+        let then = state.now_ns - 86_400_000_000_000;
+        paper
+            .submit_for_next_price(&odd, price, usd, &free, &LIMITS, &none, then)
+            .unwrap();
+        sync_paper_state(&mut state, &paper).unwrap();
+        assert_eq!(state.waiting_orders.len(), 1);
+        let market: Arc<dyn MarketFeed> = Arc::new(ReverseSplit(state.now_ns - 60_000_000_000));
+        let mut feeds = DeskFeeds::new(Arc::clone(&market), LiveConfig::default());
+        let mut orders = WaitingOrders::new(market);
+        let mut risk = LiveRisk::new(LIMITS, Arc::new(|| Ok(LIMITS)));
+        orders.catch_up(&paper).unwrap();
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("DROP TABLE split_checks").unwrap();
+        for _ in 0..200 {
+            orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            if orders.task.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            state.status_line.contains("split_checks"),
+            "{}",
+            state.status_line
+        );
+        // The desk shows that the order is gone, and the next look finds nothing to ask for.
+        assert!(state.waiting_orders.is_empty());
+        orders.asked_at = None;
+        orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
+        assert_eq!(orders.refuses("AAPL"), None);
+        drop((paper, other));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
