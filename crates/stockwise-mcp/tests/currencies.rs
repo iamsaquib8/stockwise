@@ -206,6 +206,41 @@ async fn the_positions_are_corrected_for_a_split_and_a_note_says_so() {
     }
 }
 
+/// Yahoo quotes the share and does not answer about its history, so nobody knows whether it was split.
+#[tokio::test]
+async fn an_order_in_a_held_share_is_refused_while_a_split_is_not_ruled_out() {
+    let dir = TempDir::new();
+    let silent = Arc::new(Mutex::new(false));
+    let shared = Arc::clone(&silent);
+    let ctx = online(&dir, move |path| {
+        let history = path.contains("period1");
+        Some(if history && *shared.lock().unwrap() {
+            // It does not even name the currency.
+            json!({})
+        } else {
+            trading(recorded("VOD.L"))
+        })
+    })
+    .await;
+    let server = StockWiseMcpServer::new(ctx.clone());
+    let place = async |side: &str| {
+        let order = json!({ "side": side, "symbol": "VOD.L", "qty": "10" });
+        call(&server, "place_paper_order", order).await
+    };
+    *silent.lock().unwrap() = true;
+    // Nothing is held yet, so no split matters.
+    let bought = place("buy").await.unwrap();
+    assert!(bought["event"]["Filled"].is_object(), "{bought}");
+    let refused = place("sell").await.unwrap_err();
+    assert!(refused.contains("was split"), "{refused}");
+    let order = json!({ "side": "sell", "symbol": "VOD.L", "qty": "10" });
+    let preview = call(&server, "preview_order", order).await.unwrap();
+    assert_eq!(preview["allowed"], false, "{preview}");
+    *silent.lock().unwrap() = false;
+    let sold = place("sell").await.unwrap();
+    assert!(sold["event"]["Filled"].is_object(), "{sold}");
+}
+
 #[tokio::test]
 async fn an_order_is_refused_when_the_feed_names_no_currency_or_another_one() {
     let dir = TempDir::new();

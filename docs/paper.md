@@ -81,8 +81,8 @@ shares bought at 1,000 are 100 shares at 100. The total cost stays the same. A b
 - **No clear ratio:** then StockWise says so and changes no quantity or limit. Waiting orders in that share
   only stop seeing prices from before it. A spin-off is such a case: Yahoo lists it with a ratio such as
   1281:1000, and your number of shares stays the same.
-- **No answer from Yahoo:** waiting orders in that share see no price until it is known. The desk refuses
-  new orders for it meanwhile.
+- **No answer from Yahoo:** while it is not known whether a share was split, its waiting orders see no price,
+  and new orders for it are refused. This concerns only shares you hold or have ordered.
 - **Before you update StockWise, stop `run` and close the desk.** An older version that is still running goes
   on with the old number of shares and can book wrong orders. Once closed, it cannot open the account again.
 - `order status` lists fills as they were made, in old shares.

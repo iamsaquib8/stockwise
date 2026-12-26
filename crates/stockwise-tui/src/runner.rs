@@ -152,6 +152,8 @@ struct WaitingOrders {
     /// Those prices, oldest first.
     kept: Vec<Tick>,
     asked_at: Option<Instant>,
+    /// The last note in the status line.
+    told: Option<String>,
 }
 
 impl WaitingOrders {
@@ -164,6 +166,7 @@ impl WaitingOrders {
             unchecked: BTreeSet::new(),
             kept: Vec::new(),
             asked_at: None,
+            told: None,
         }
     }
 
@@ -180,6 +183,12 @@ impl WaitingOrders {
         let (orders, positions) = (paper.open_orders()?, paper.positions()?);
         self.task.abort_all();
         self.task = JoinSet::new();
+        if !checks.is_empty() {
+            // Until there is an answer, none of their prices is used, and it is asked for again.
+            self.unchecked
+                .extend(checks.iter().map(|check| check.instrument.clone()));
+            self.asked_at = Some(Instant::now());
+        }
         if !orders.is_empty() || !checks.is_empty() {
             let market = Arc::clone(&self.market);
             self.task.spawn(async move {
@@ -221,7 +230,6 @@ impl WaitingOrders {
         self.unchecked.retain(|id| own.contains(id));
         let due = !self.unchecked.is_empty();
         if due && self.asked_at.is_none_or(|at| at.elapsed() >= SPLIT_RETRY) {
-            self.asked_at = Some(Instant::now());
             let mut checks = Vec::new();
             for id in &self.unchecked {
                 checks.extend(paper.split_check_of(id)?);
@@ -280,7 +288,10 @@ impl WaitingOrders {
                 self.unchecked.remove(id);
             }
             notes.extend(missed.currency_conflicts(paper).unwrap_or_default());
+            // Asked for every few seconds, the same answer is no news.
+            notes.retain(|note| self.told.as_ref() != Some(note));
             if let Some(note) = notes.first() {
+                self.told = Some(note.clone());
                 state.status_line.clone_from(note);
                 changed = true;
             }
@@ -1112,6 +1123,71 @@ mod tests {
                 ..Default::default()
             })
         }
+    }
+
+    #[tokio::test]
+    async fn a_desk_that_opens_without_an_answer_about_splits_uses_no_price_of_the_share() {
+        let (mut state, mut paper) = old_holding();
+        let aapl: InstrumentId = "AAPL".parse().unwrap();
+        let waits = OrderIntent::Submit {
+            client_order_id: "exit".into(),
+            instrument: aapl.clone(),
+            side: Side::Sell,
+            qty: Qty::new(dec!(10)),
+            order_type: OrderType::Limit {
+                price: Price::try_new(dec!(5)).unwrap(),
+            },
+            tif: TimeInForce::Gtc,
+        };
+        let (usd, free) = (stockwise_types::Currency::USD, CostModel::none());
+        let then = state.now_ns - 86_400_000_000_000;
+        let price = Price::try_new(dec!(100)).unwrap();
+        let none = BTreeMap::new();
+        paper
+            .submit_for_next_price(&waits, price, usd, &free, &LIMITS, &none, then)
+            .unwrap();
+        sync_paper_state(&mut state, &paper).unwrap();
+        let venue = Arc::new(AfterSplit(state.now_ns - 60_000_000_000, true.into()));
+        let market: Arc<dyn MarketFeed> = Arc::clone(&venue) as _;
+        let mut feeds = DeskFeeds::new(Arc::clone(&market), LiveConfig::default());
+        let mut orders = WaitingOrders::new(market);
+        let mut risk = LiveRisk::new(LIMITS, Arc::new(|| Ok(LIMITS)));
+        orders.catch_up(&paper).unwrap();
+        // From the start on, and after the look has failed.
+        assert!(orders.refuses("AAPL").is_some());
+        for _ in 0..20 {
+            orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(orders.refuses("AAPL").is_some());
+        let live = stockwise_engine::fill::price_quote(aapl, price, state.now_ns);
+        let MarketEvent::Tick(live) = live else {
+            unreachable!()
+        };
+        orders.kept.push(live);
+        orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
+        assert_eq!(paper.open_orders().unwrap().len(), 1);
+
+        // The answer: 100 shares at 10, and an order for all of them at 0.50.
+        venue.1.store(false, std::sync::atomic::Ordering::Relaxed);
+        orders.asked_at = None;
+        for _ in 0..200 {
+            orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            if orders.unchecked.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(orders.refuses("AAPL"), None);
+        assert!(
+            paper.positions().unwrap().is_empty(),
+            "{}",
+            state.status_line
+        );
+        assert_eq!(
+            paper.recent_fills(1).unwrap()[0].fill_qty,
+            Qty::new(dec!(100))
+        );
     }
 
     #[tokio::test]

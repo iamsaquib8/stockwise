@@ -820,3 +820,26 @@ async fn an_order_for_a_closed_market_says_that_it_waits() {
     // The dollar account pays for it only when it fills.
     assert_eq!(paper.cash_balances().unwrap()[0].amount, DEFAULT_PAPER_CASH);
 }
+
+#[tokio::test]
+async fn an_order_waits_until_a_split_is_ruled_out() {
+    let mut paper = account();
+    wait_for(&mut paper, "cli-1", dec!(98), DAY0);
+    let now = DAY0 + 3 * DAY_NS;
+    let other: InstrumentId = "MSFT".parse().unwrap();
+    for (down, known) in [(true, false), (false, true)] {
+        let feed = Feed {
+            down,
+            quotes: vec![quote(&aapl(), dec!(105), now)],
+            ..Feed::default()
+        };
+        let limits = |_: &mut Vec<String>| (&limits()).into();
+        waiting::catch_up(&feed, &mut paper, limits, now, &mut Vec::new())
+            .await
+            .unwrap();
+        let why = waiting::split_unknown(&paper, &aapl(), now).unwrap();
+        assert_eq!(why.is_none(), known, "{why:?}");
+        // Neither held nor ordered.
+        assert_eq!(waiting::split_unknown(&paper, &other, now).unwrap(), None);
+    }
+}

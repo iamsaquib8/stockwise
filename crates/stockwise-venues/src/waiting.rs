@@ -357,6 +357,25 @@ pub async fn catch_up(
     show_missed(paper, missed, limits, now_ns)
 }
 
+/// Why no order for `id` may be sent after the [`catch_up`] at `looked_ns`: it is held or ordered, and
+/// nobody knows whether it was split since. "Sell 10" of ten old shares would go short after a reverse
+/// split.
+pub fn split_unknown(
+    paper: &PaperBackplane,
+    id: &InstrumentId,
+    looked_ns: i64,
+) -> Result<Option<String>, EngineError> {
+    let due = paper.split_checks(looked_ns)?;
+    Ok(due.iter().any(|check| check.instrument == *id).then(|| {
+        let id = id.to_string();
+        format!(
+            "it is not known whether {} was split since you traded it, because the price source gave no answer. \
+             Try again in a moment",
+            id.trim_start_matches("AUTO:")
+        )
+    }))
+}
+
 /// Show one price to the waiting orders. Whether one of them may open a short was settled when it
 /// was placed: an order of `run` never does, as in a backtest, and one placed by hand may.
 pub fn on_price(

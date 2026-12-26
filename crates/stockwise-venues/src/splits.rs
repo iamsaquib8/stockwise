@@ -87,6 +87,8 @@ pub async fn find(
     for (n, check) in checks.iter().enumerate() {
         let id = check.instrument.clone();
         if ensure_supported(&id).is_err() {
+            // No feed has prices of it, so none names a split.
+            found.looked_up.push(id);
             continue;
         }
         let shown = id.to_string();
@@ -144,7 +146,7 @@ pub async fn find(
                 found.looked_up.push(id);
             }
             // A share that is gone is spoken of where its price is missed.
-            Err(VenueError::NotFound(_) | VenueError::Unsupported(_)) => found.looked_up.push(id),
+            Err(VenueError::NotFound(_)) => found.looked_up.push(id),
             Err(e) => {
                 found
                     .failure

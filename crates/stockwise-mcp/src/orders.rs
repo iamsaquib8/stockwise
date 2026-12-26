@@ -87,6 +87,7 @@ async fn quote_holding(
 async fn settle(
     ctx: &McpContext,
     paper: &mut PaperBackplane,
+    now_ns: i64,
     notes: &Notes,
 ) -> Result<Vec<ExecutionEvent>, String> {
     let open = paper
@@ -117,7 +118,6 @@ async fn settle(
         }
     };
     let mut found = Vec::new();
-    let now_ns = WallClock::new().now_ns();
     let events = waiting::catch_up(router, paper, limits, now_ns, &mut found).await;
     found.into_iter().for_each(|note| notes.push(note));
     Ok(events.unwrap_or_else(|e| {
@@ -136,7 +136,7 @@ pub(crate) async fn settle_waiting(
     if !ctx.paper_db_path.exists() {
         return Ok(Vec::new());
     }
-    settle(ctx, &mut open(ctx)?, notes).await
+    settle(ctx, &mut open(ctx)?, WallClock::new().now_ns(), notes).await
 }
 
 /// A paper order as a tool or a command asks for it.
@@ -225,7 +225,10 @@ pub(crate) async fn submit(
     // What the feed says of the currency counts, also where the symbol names one.
     let id = &tick.instrument;
     let mut paper = open(ctx)?;
-    let settled = settle(ctx, &mut paper, notes).await?;
+    let looked_ns = WallClock::new().now_ns();
+    let settled = settle(ctx, &mut paper, looked_ns, notes).await?;
+    let split = waiting::split_unknown(&paper, id, looked_ns)
+        .map_err(|e| format!("failed to read the splits looked up: {e}"))?;
     let held: Vec<Position> = paper.ledger().positions.values().cloned().collect();
     ensure_bookable(id, order.side, order.qty, &held).map_err(|e| e.to_string())?;
     let currency = id.booking_currency(order.side, order.qty, &held, ctx.default_currency);
@@ -264,7 +267,9 @@ pub(crate) async fn submit(
     }
     // Read last, so that a change made while the quotes were fetched still counts.
     let limits = ctx.limits();
-    let verdict = if let (Err(why), false) = (&limits, reducing) {
+    let verdict = if let Some(why) = split {
+        Err(why)
+    } else if let (Err(why), false) = (&limits, reducing) {
         Err(format!(
             "the risk limits are not known, so only orders that reduce a position are accepted: {why}"
         ))

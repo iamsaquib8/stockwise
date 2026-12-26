@@ -87,11 +87,12 @@ fn warn(notes: &[String]) {
 }
 
 /// [`waiting::catch_up`] for a command, telling the user on stderr what happened to earlier orders.
+/// Returns when it looked.
 async fn refresh(
     feed: &dyn MarketFeed,
     paper: &mut PaperBackplane,
     limits: &RiskLimits,
-) -> Result<()> {
+) -> Result<i64> {
     let mut notes = Vec::new();
     let now_ns = WallClock::new().now_ns();
     let events = waiting::catch_up(feed, paper, |_| limits.into(), now_ns, &mut notes).await?;
@@ -99,7 +100,7 @@ async fn refresh(
     for event in events {
         eprintln!("note: waiting order {}", event_line(&event));
     }
-    Ok(())
+    Ok(now_ns)
 }
 
 /// The market price an order is judged by. Always a live quote, so that a limit order cannot pass
@@ -269,6 +270,9 @@ async fn preview_own_price(
     // As the real order does first. What it says about other orders is not about this one.
     let limits = |_: &mut Vec<String>| (&cfg.risk).into();
     let settled = waiting::catch_up(feed, &mut paper, limits, now_ns, &mut Vec::new()).await?;
+    if let Some(why) = waiting::split_unknown(&paper, id, now_ns)? {
+        bail_rejected!("{why}");
+    }
     let currency = id.booking_currency(side, qty, &paper.positions()?, cfg.currency);
     let intent = OrderIntent::Submit {
         client_order_id: order.client_order_id.clone(),
@@ -421,7 +425,10 @@ pub async fn order(
     let mut notes = Vec::new();
     let (id, quote) = listed::after_change(&paper, id, quote, order_type, reduces, &mut notes)?;
     warn(&notes);
-    refresh(&feed, &mut paper, &cfg.risk).await?;
+    let looked_ns = refresh(&feed, &mut paper, &cfg.risk).await?;
+    if let Some(why) = waiting::split_unknown(&paper, &id, looked_ns)? {
+        bail_rejected!("{why}");
+    }
     let held = paper.positions()?;
     ensure_bookable(&id, side, qty, &held)?;
     let selling = waiting_sells(&paper.open_orders()?, &id);
