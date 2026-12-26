@@ -239,6 +239,8 @@ fn a_program_that_keeps_writing_loses_nothing_between_the_copy_and_the_change() 
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
+                // SQLite's lock has no queue: without a pause the other side can wait for ever.
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
             before
         });
