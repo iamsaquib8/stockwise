@@ -199,7 +199,8 @@ stockwise backtest sma-cross --symbols AAPL --size 25% --slippage fixed
   new buy signals are not acted on.
 - **A trailing stop** and `exit_after_bars` give such a sell.
 - **A basket** tries the rest of a buy again the next day. It spends the money from a long sell as it
-  comes. A new rebalance replaces a sell that is only partly done.
+  comes. A new rebalance replaces a sell that has not finished, or not even begun, with one for the
+  quantity that is right by then.
 - **Statistics** count all parts of an order as one trade. Each part pays its own charges. With minute bars
   that is too much, because a broker charges some of them once a day.
 
@@ -235,6 +236,31 @@ For Indian shares you can test on the exchanges' own files with `--source nse`. 
 | `--cpcv` | Tries nearby settings and reports how often the best in-sample set ranks at or below the median out of sample |
 
 None of these proves a strategy will make money.
+
+### Compare several strategies
+
+```bash
+stockwise backtest sma-cross breakout ./my-sma.toml --symbols AAPL --cpcv
+```
+
+Give several strategies to test them side by side: the same bars, the same first day, the same cash and
+costs, each in its own account. The first day is the one that suits the strategy that needs the most
+earlier bars, so without `--from` it can be later than in a test of one strategy alone.
+
+**The more you try, the better the best one looks by luck.** So every check counts all of them:
+
+| Part | How it counts |
+|---|---|
+| `Highest` (always shown) | The strategy with the highest Sharpe ratio, and its [deflated Sharpe](methodology.md#statistics) for the number of strategies compared |
+| `--walkforward` | Also chooses the strategy with the highest Sharpe ratio in each train window, and shows what that choice earned in the test window after it |
+| `--monte-carlo <N>` | Draws the same bars for all, and shows how often each strategy came first |
+| `--cpcv` | Puts the nearby settings of all strategies in one list. The overfitting figure and the deflated Sharpe count every one of them |
+
+It counts only what is in this command. Strategies you tried before and left out count too, but only you
+know them.
+
+Each strategy needs its own `name`. `--size` sets the size of all of them, so it does not work with a basket.
+`--report` saves one strategy only. In `--json`, `strategies` holds the full result of each.
 
 ## Current limits
 
@@ -279,7 +305,9 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **Without `--from`, the period depends on what is already saved.** Give the dates to repeat a test.
 - **A list of today's shares leaves out those that failed** and left the market, so the records in
   `signal check` and in a backtest of such a list look better than they were.
-- **A split while you hold a paper position is not handled.**
+- **Paper positions follow splits only as well as Yahoo names them.** A spin-off changes nothing, and
+  when Yahoo names no ratio StockWise only [says so](paper.md#splits-and-bonus-issues). No cash is paid for
+  fractions of a share.
 - **Strategies do not sell short** and are long only. `order sell` can.
 - **`run` does not trade Tel Aviv listings.** Its trading days and clock changes are not known here.
   `order` and `backtest` work.

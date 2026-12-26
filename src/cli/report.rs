@@ -36,6 +36,8 @@ pub(super) const GENERATOR: &str = "<meta name=\"generator\" content=\"StockWise
 pub struct BacktestArgs {
     /// Built-in name or strategy file.
     pub strategy: String,
+    /// More of them, to test side by side with the first.
+    pub others: Vec<String>,
     /// Run walk-forward validation.
     pub walkforward: bool,
     /// Cross-validate nearby settings.
@@ -56,6 +58,14 @@ pub struct BacktestArgs {
     pub report: Option<PathBuf>,
     /// Replace a file that StockWise did not write.
     pub force: bool,
+}
+
+impl BacktestArgs {
+    /// All strategies, as typed.
+    pub(super) fn strategies(&self) -> impl Iterator<Item = &str> {
+        let others = self.others.iter().map(String::as_str);
+        std::iter::once(self.strategy.as_str()).chain(others)
+    }
 }
 
 /// Combined backtest report returned by `stockwise backtest`.
@@ -410,17 +420,37 @@ pub fn emit(output: &BacktestOutput, run: &Run, format: OutputFormat) -> Result<
     Ok(())
 }
 
-const CSV_HEADER: &str = "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr,trial_params,trial_return_pct,trial_sharpe,trial_fills,rejected_orders,top_reject_reason,open_orders,no_trades_reason,buy_hold_final_equity,buy_hold_return_pct,index_symbol,index_return_pct,time_in_market_pct,avg_cash_used_pct,dividends_counted,dividends_received,dividend_return_pct,buy_hold_dividends_received,index_includes_dividends,warnings,timing_confidence,slippage_model,max_volume_pct,volume_cut_orders,volume_unfilled_pct";
+pub(super) const CSV_HEADER: &str = "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr,trial_params,trial_return_pct,trial_sharpe,trial_fills,rejected_orders,top_reject_reason,open_orders,no_trades_reason,buy_hold_final_equity,buy_hold_return_pct,index_symbol,index_return_pct,time_in_market_pct,avg_cash_used_pct,dividends_counted,dividends_received,dividend_return_pct,buy_hold_dividends_received,index_includes_dividends,warnings,timing_confidence,slippage_model,max_volume_pct,volume_cut_orders,volume_unfilled_pct,strategies_compared,highest_sharpe_dsr";
 
-/// One summary row, then one row per cross-validated parameter set. New columns go at the end.
+/// One summary row, then one row per cross-validated parameter set.
 fn csv(report: &BacktestOutput) -> String {
+    let cv = report.cpcv.as_ref();
+    let mut out = format!("{CSV_HEADER}\n{}\n", csv_row(report, cv, 1, None));
+    for trial in cv.iter().flat_map(|c| &c.trials) {
+        out.push_str(&trial_csv_row(
+            &report.symbol,
+            &report.result.strategy,
+            trial,
+        ));
+        out.push('\n');
+    }
+    out
+}
+
+/// The summary row of one of `compared` strategies. `deflated` is for the one with the highest Sharpe
+/// ratio of several. New columns go at the end.
+pub(super) fn csv_row(
+    report: &BacktestOutput,
+    cv: Option<&CpcvReport>,
+    compared: usize,
+    deflated: Option<f64>,
+) -> String {
     let ratio = |v: Option<f64>| v.map(|v| format!("{v:.4}")).unwrap_or_default();
     let r = &report.result;
     let a = &report.assessment;
     let dividends = a.dividends.as_ref();
     let wf = report.walk_forward.as_ref();
     let mc = report.monte_carlo.as_ref();
-    let cv = report.cpcv.as_ref();
     let bought = a.buy_and_hold.symbol.split(',').count() > a.buy_and_hold.not_bought.len();
     let held = bought.then_some(&a.buy_and_hold);
     let cells = [
@@ -488,20 +518,17 @@ fn csv(report: &BacktestOutput) -> String {
             .unfilled_pct()
             .map(|pct| format!("{pct:.4}"))
             .unwrap_or_default(),
+        compared.to_string(),
+        ratio(deflated),
     ];
-    let mut out = format!("{CSV_HEADER}\n{}\n", cells.join(","));
-    for trial in cv.iter().flat_map(|c| &c.trials) {
-        out.push_str(&trial_csv_row(report, trial));
-        out.push('\n');
-    }
-    out
+    cells.join(",")
 }
 
-fn trial_csv_row(report: &BacktestOutput, trial: &CpcvTrial) -> String {
+pub(super) fn trial_csv_row(symbol: &str, strategy: &str, trial: &CpcvTrial) -> String {
     format!(
         "{},{}{}{},{:.4},{:.4},{}{}",
-        csv_escape(&report.symbol),
-        csv_escape(&report.result.strategy),
+        csv_escape(symbol),
+        csv_escape(strategy),
         // From `bars` to `cpcv_best_dsr`.
         ",".repeat(19),
         csv_escape(&trial.params),
@@ -509,12 +536,12 @@ fn trial_csv_row(report: &BacktestOutput, trial: &CpcvTrial) -> String {
         trial.sharpe,
         trial.fills,
         // From `rejected_orders` on.
-        ",".repeat(21),
+        ",".repeat(23),
     )
 }
 
 /// `text` after `label`, wrapped to the terminal width and indented under its first word.
-fn row(label: &str, text: &str) -> String {
+pub(super) fn row(label: &str, text: &str) -> String {
     let mut out = if label.is_empty() {
         " ".repeat(16)
     } else {
@@ -672,7 +699,7 @@ pub(super) fn trades_text(output: &BacktestOutput) -> String {
 }
 
 /// Each curve as one row of bars on a shared scale.
-fn sparklines(lines: &[Line<'_>]) -> String {
+pub(super) fn sparklines(lines: &[Line<'_>]) -> String {
     use rust_decimal::prelude::ToPrimitive;
     const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     const COLUMNS: usize = 60;
@@ -705,6 +732,9 @@ fn sparklines(lines: &[Line<'_>]) -> String {
     }
     out
 }
+
+pub(super) const PAST_RESULTS: &str = "Rule-based educational simulation. Past results do not predict \
+     future ones. See DISCLAIMER.md.";
 
 fn human(report: &BacktestOutput, run: &Run) -> String {
     let r = &report.result;
@@ -808,10 +838,7 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
     }
     out.push_str(&sparklines(&lines));
     out.push_str(&validation(report));
-    out.push_str(&row(
-        "Note",
-        "Rule-based educational simulation. Past results do not predict future ones. See DISCLAIMER.md.",
-    ));
+    out.push_str(&row("Note", PAST_RESULTS));
     out
 }
 
@@ -833,26 +860,33 @@ fn validation(report: &BacktestOutput) -> String {
         ));
     }
     if let Some(c) = &report.cpcv {
-        out.push_str(&format!(
-            "  CPCV         : {} parameter sets | {} splits over {} periods (purge {}, embargo {})\n",
-            c.trials.len(),
-            c.pbo.n_splits,
-            c.periods,
-            c.purge,
-            c.embargo
-        ));
-        out.push_str(&format!(
+        out.push_str(&cpcv_text(c));
+    }
+    out
+}
+
+pub(super) fn cpcv_text(c: &CpcvReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "  CPCV         : {} parameter sets | {} splits over {} periods (purge {}, embargo {})\n",
+        c.trials.len(),
+        c.pbo.n_splits,
+        c.periods,
+        c.purge,
+        c.embargo
+    ));
+    out.push_str(&format!(
             "    Overfitting (PBO)   : in {:.0}% of splits the best in-sample settings ranked at or below the median out of sample\n",
             c.pbo.pbo * 100.0
         ));
-        out.push_str(
+    out.push_str(
             "                          (random prices score below 50% almost half of the time, so a low figure alone proves nothing)\n",
         );
-        out.push_str(&format!(
-            "    Out-of-sample Sharpe: {:.2} (median across splits)\n",
-            c.pbo.median_oos_sharpe
-        ));
-        out.push_str(&format!(
+    out.push_str(&format!(
+        "    Out-of-sample Sharpe: {:.2} (median across splits)\n",
+        c.pbo.median_oos_sharpe
+    ));
+    out.push_str(&format!(
             "    Best settings       : {}{}\n",
             c.best_params,
             c.best_dsr
@@ -864,20 +898,19 @@ fn validation(report: &BacktestOutput) -> String {
                 })
                 .unwrap_or_default()
         ));
+    out.push_str(&format!(
+        "    {:<38} {:>9} {:>8} {:>6}\n",
+        "SETTINGS", "RETURN", "SHARPE*", "FILLS"
+    ));
+    for t in &c.trials {
         out.push_str(&format!(
-            "    {:<38} {:>9} {:>8} {:>6}\n",
-            "SETTINGS", "RETURN", "SHARPE*", "FILLS"
+            "    {:<38} {:>8.2}% {:>8.2} {:>6}\n",
+            t.params, t.total_return_pct, t.sharpe, t.fills
         ));
-        for t in &c.trials {
-            out.push_str(&format!(
-                "    {:<38} {:>8.2}% {:>8.2} {:>6}\n",
-                t.params, t.total_return_pct, t.sharpe, t.fills
-            ));
-        }
-        out.push_str(
+    }
+    out.push_str(
             "    * Leaves out days on which some settings were still getting ready, so it can differ from the Sharpe above\n",
         );
-    }
     out
 }
 
