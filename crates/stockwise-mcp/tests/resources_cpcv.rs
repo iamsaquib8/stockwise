@@ -35,6 +35,7 @@ fn ctx(dir: &TempDir) -> McpContext {
         vault_dir: dir.0.join("vault"),
         paper_db_path: dir.0.join("ledger").join("paper.db"),
         default_currency: Currency::USD,
+        charges: stockwise_engine::PriceList::default(),
         risk_limits: RiskLimits {
             max_order_notional: dec!(50000),
             max_position_weight_pct: dec!(100),

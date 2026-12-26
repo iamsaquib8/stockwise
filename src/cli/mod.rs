@@ -1346,6 +1346,9 @@ fn format_costs(side: &str, c: &CostEstimate) -> String {
         Some(price) => format!("  {label}: {price} {ccy}\n"),
         None => format!("  {label}: none, no price recovers the charges\n"),
     });
+    if let Some(note) = &c.note {
+        out.push_str(&format!("  Note          : {note}\n"));
+    }
     out
 }
 
@@ -1454,6 +1457,27 @@ mod tests {
         assert!(Cli::try_parse_from(["stockwise", "venue", "ls", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["stockwise", "mcp"]).is_ok());
         assert!(Cli::try_parse_from(["stockwise", "connect", "cursor"]).is_ok());
+    }
+
+    #[test]
+    fn a_dry_run_in_london_shows_stamp_duty_and_what_it_assumes() {
+        use rust_decimal_macros::dec;
+        use stockwise_engine::CostModel;
+        use stockwise_types::{Currency, InstrumentId, Price, Qty, Side};
+
+        let id: InstrumentId = "VOD.L".parse().unwrap();
+        let costs = CostModel::for_instrument(&id)
+            .estimate_order(
+                Side::Buy,
+                Price::try_new(dec!(10)).unwrap(),
+                Qty::new(dec!(100)),
+                Currency::GBP,
+                false,
+            )
+            .unwrap();
+        let shown = format_costs("buy", &costs);
+        assert!(shown.contains("Stamp duty  : 5\n"), "{shown}");
+        assert!(shown.contains("Note") && shown.contains("ETFs"), "{shown}");
     }
 
     #[test]

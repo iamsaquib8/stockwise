@@ -5,6 +5,9 @@ use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use stockwise_types::{Currency, InstrumentId, Money, Price, Qty, Side};
 
+/// Name of [`CostModel::uk_shares`].
+const UK_SHARES: &str = "uk-shares";
+
 fn percent_of(amount: Decimal, rate: Decimal) -> Option<Decimal> {
     amount.checked_mul(rate)?.checked_div(Decimal::ONE_HUNDRED)
 }
@@ -56,7 +59,7 @@ pub struct Charges {
     pub sebi: Decimal,
     /// Goods & Services Tax on brokerage + exchange + SEBI fees.
     pub gst: Decimal,
-    /// Stamp duty (buy side).
+    /// Stamp duty of India or the UK (buy side).
     pub stamp: Decimal,
     /// Depository participant charge (sell side delivery).
     pub dp: Decimal,
@@ -104,6 +107,9 @@ pub struct CostEstimate {
     /// for a sell that opens a short. `None` when no price does, such as a small short whose
     /// charges exceed its proceeds.
     pub breakeven_price: Option<Decimal>,
+    /// [`CostModel::assumption`] for a buy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// Exact `Decimal` fee and slippage model. All percentage fields are expressed as percent of
@@ -130,6 +136,73 @@ pub struct CostModel {
     pub dp_per_sell: Decimal,
     /// Adverse execution slippage in basis points (`1 bp = 0.01%`).
     pub slippage_bps: Decimal,
+}
+
+/// Whose charges a trade pays: the `charges` setting. Every order and backtest asks this for its
+/// cost model, so that the same trade costs the same in all of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PriceList {
+    /// The preset of each market, from [`CostModel::for_instrument`].
+    #[default]
+    Usual,
+    /// Zerodha's price list for NSE and BSE. It sells nothing else, so other markets keep theirs.
+    Zerodha,
+}
+
+impl PriceList {
+    /// The charges of a trade in `instrument`, as delivery for an Indian share.
+    #[must_use]
+    pub fn for_instrument(self, instrument: &InstrumentId) -> CostModel {
+        self.for_order(instrument, false)
+            .unwrap_or_else(|| CostModel::for_instrument(instrument))
+    }
+
+    /// The charges of one order. `None` for `intraday` on an instrument that is not an Indian one.
+    #[must_use]
+    pub fn for_order(self, instrument: &InstrumentId, intraday: bool) -> Option<CostModel> {
+        match self {
+            Self::Usual => None,
+            Self::Zerodha => CostModel::zerodha(instrument, intraday),
+        }
+        .or_else(|| CostModel::for_order(instrument, intraday))
+    }
+
+    /// The one cost model and currency of `ids`, or why they cannot be in one backtest. Those whose
+    /// currency only the price feed knows are left out until it has named it; `None` when that is all
+    /// of them.
+    pub fn for_all(
+        self,
+        ids: &[InstrumentId],
+        fallback: Currency,
+    ) -> Result<Option<(CostModel, Currency)>, String> {
+        let known: Vec<(&InstrumentId, CostModel, Currency)> = ids
+            .iter()
+            .filter(|id| !id.currency_from_feed() || id.unit().is_some())
+            .map(|id| (id, self.for_instrument(id), id.infer_currency(fallback)))
+            .collect();
+        let Some((first, model, currency)) = known.first() else {
+            return Ok(None);
+        };
+        for (id, other, ccy) in &known {
+            if other.name == model.name && other != model {
+                return Err(format!(
+                    "`{first}` and `{id}` have different charges (`{}`), so they cannot be in one replay; run separate backtests per exchange",
+                    model.name,
+                ));
+            }
+            if other.name != model.name || ccy != currency {
+                return Err(format!(
+                    "cannot mix instruments with different currencies or cost models in one replay (`{first}` uses `{}`/{}, `{id}` uses `{}`/{}); run separate backtests per market",
+                    model.name,
+                    currency.code(),
+                    other.name,
+                    ccy.code(),
+                ));
+            }
+        }
+        Ok(Some((model.clone(), *currency)))
+    }
 }
 
 impl CostModel {
@@ -193,11 +266,15 @@ impl CostModel {
     /// some share groups, which the symbol does not tell.
     #[must_use]
     pub fn zerodha(instrument: &InstrumentId, intraday: bool) -> Option<Self> {
-        let exchange_pct = match instrument.venue() {
-            "NSE" => dec!(0.00307),
-            "BSE" => dec!(0.00375),
-            _ => return None,
-        };
+        if !instrument.is_indian_market() {
+            return None;
+        }
+        let name = instrument.canonical();
+        let symbol = name.symbol();
+        let bse = symbol.ends_with(".BO")
+            || symbol.starts_with("^BSE")
+            || name.venue().starts_with("BSE");
+        let exchange_pct = if bse { dec!(0.00375) } else { dec!(0.00307) };
         Some(if intraday {
             Self {
                 name: "zerodha-intraday".into(),
@@ -235,10 +312,47 @@ impl CostModel {
         }
     }
 
+    /// What the charges of a buy take for granted because the symbol does not tell, for the user to
+    /// read.
+    #[must_use]
+    pub fn assumption(&self) -> Option<&'static str> {
+        (self.name == UK_SHARES).then_some(
+            "0.5% UK stamp duty is counted. ETFs, AIM shares, companies first listed since 27 November 2025 and most foreign companies pay none, which the symbol does not tell",
+        )
+    }
+
+    /// [`Self::generic_bps`] and the UK's stamp duty (Stamp Duty Reserve Tax) for a listing in London:
+    /// 0.5% of what a buyer pays, to the nearest penny, and nothing on a sale. Rules read on
+    /// 26 December 2026:
+    ///
+    /// - The rate: <https://www.gov.uk/tax-buy-shares/buy-shares-electronically> and
+    ///   <https://www.gov.uk/hmrc-internal-manuals/stamp-taxes-shares-manual/stsm031010>
+    /// - Rounding: <https://www.gov.uk/hmrc-internal-manuals/stamp-taxes-shares-manual/stsm031070>
+    ///
+    /// These pay none. The symbol does not tell them apart, so [`Self::assumption`] names them:
+    ///
+    /// - ETFs that are UCITS funds:
+    ///   <https://www.gov.uk/hmrc-internal-manuals/stamp-taxes-shares-manual/stsm101060>
+    /// - Shares that trade only on a growth market such as AIM:
+    ///   <https://www.gov.uk/hmrc-internal-manuals/stamp-taxes-shares-manual/stsm041270>
+    /// - Companies first listed since 27 November 2025, for three years:
+    ///   <https://www.gov.uk/hmrc-internal-manuals/stamp-taxes-shares-manual/stsm042600>
+    /// - Foreign companies without a share register in the UK:
+    ///   <https://www.gov.uk/hmrc-internal-manuals/stamp-taxes-shares-manual/stsm041080>
+    #[must_use]
+    pub fn uk_shares() -> Self {
+        Self {
+            name: UK_SHARES.into(),
+            stamp_buy_pct: dec!(0.5),
+            ..Self::generic_bps()
+        }
+    }
+
     /// Select the default cost model for `instrument`:
     /// - Crypto pairs (`BINANCE:*`, `COINBASE:*`, `*USDT`, `*-USD`, `BTC-EUR`) -> `crypto_bps(10)`
     /// - Indian equities/indices (`NSE:*`, `BSE:*`, `*.NS`, `*.BO`, `^NSEI`, `^BSESN`, ...) -> `in_delivery()`
     /// - US equities, ETFs and indices -> `us_zero()`
+    /// - London (`LSE:*`, `LON:*`, `*.L`) -> `uk_shares()`
     /// - Everything else -> `generic_bps()`
     #[must_use]
     pub fn for_instrument(instrument: &InstrumentId) -> Self {
@@ -248,38 +362,11 @@ impl CostModel {
             Self::in_delivery()
         } else if instrument.is_us_listing() {
             Self::us_zero()
+        } else if instrument.canonical().symbol().ends_with(".L") {
+            Self::uk_shares()
         } else {
             Self::generic_bps()
         }
-    }
-
-    /// The one cost model and currency of `ids`, or why they cannot be in one backtest. Those whose
-    /// currency only the price feed knows are left out until it has named it; `None` when that is all
-    /// of them.
-    pub fn for_all(
-        ids: &[InstrumentId],
-        fallback: Currency,
-    ) -> Result<Option<(Self, Currency)>, String> {
-        let known: Vec<(&InstrumentId, Self, Currency)> = ids
-            .iter()
-            .filter(|id| !id.currency_from_feed() || id.unit().is_some())
-            .map(|id| (id, Self::for_instrument(id), id.infer_currency(fallback)))
-            .collect();
-        let Some((first, model, currency)) = known.first() else {
-            return Ok(None);
-        };
-        for (id, other, ccy) in &known {
-            if other.name != model.name || ccy != currency {
-                return Err(format!(
-                    "cannot mix instruments with different currencies or cost models in one replay (`{first}` uses `{}`/{}, `{id}` uses `{}`/{}); run separate backtests per market",
-                    model.name,
-                    currency.code(),
-                    other.name,
-                    ccy.code(),
-                ));
-            }
-        }
-        Ok(Some((model.clone(), *currency)))
     }
 
     /// Cost model for one order: [`Self::for_instrument`], or the intraday preset when `intraday`
@@ -293,10 +380,10 @@ impl CostModel {
         (default == Self::in_delivery()).then(Self::in_intraday)
     }
 
-    /// Whether this is the Indian intraday preset.
+    /// Whether these are the charges of an Indian intraday trade.
     #[must_use]
     pub fn is_intraday(&self) -> bool {
-        self.name == "in-intraday"
+        matches!(self.name.as_str(), "in-intraday" | "zerodha-intraday")
     }
 
     /// Flat basis-point taker/maker fee model for crypto venues (`10 bps` = `0.1%`).
@@ -524,6 +611,10 @@ impl CostModel {
             fees,
             exit_fees,
             breakeven_price,
+            note: (side == Side::Buy)
+                .then(|| self.assumption())
+                .flatten()
+                .map(Into::into),
         })
     }
 
@@ -916,14 +1007,7 @@ mod tests {
     #[test]
     fn other_exchanges_are_not_priced_as_free() {
         let model = |sym: &str| CostModel::for_instrument(&sym.parse().unwrap());
-        for sym in [
-            "SAP.DE",
-            "HKEX:700",
-            "TSX:RCI.B",
-            "TSX:DLR.U",
-            "VWRL.L",
-            "GC=F",
-        ] {
+        for sym in ["SAP.DE", "HKEX:700", "TSX:RCI.B", "TSX:DLR.U", "GC=F"] {
             assert_eq!(model(sym).name, "generic-bps", "{sym}");
         }
         assert_eq!(
@@ -936,5 +1020,71 @@ mod tests {
             assert_eq!(model(sym).name, "us-zero", "{sym}");
         }
         assert!(CostModel::for_order(&"SAP.DE".parse().unwrap(), true).is_none());
+    }
+
+    #[test]
+    fn buying_in_london_pays_stamp_duty_and_says_what_it_assumes() {
+        let model = |sym: &str| CostModel::for_instrument(&sym.parse().unwrap());
+        for sym in ["VOD.L", "LON:VOD", "LSE:BP.", "VWRL.L"] {
+            let uk = model(sym);
+            assert_eq!(uk.name, "uk-shares", "{sym}");
+            let buy = uk.charges(Side::Buy, dec!(1000));
+            assert_eq!((buy.stamp, buy.brokerage), (dec!(5), dec!(2.5)), "{sym}");
+            assert_eq!(uk.charges(Side::Sell, dec!(1000)).total(), dec!(2.5));
+            assert_eq!(uk.slippage_bps, model("SAP.DE").slippage_bps);
+        }
+        for sym in ["^FTSE", "SAP.DE", "AAPL", "INFY.NS", "BTC-GBP"] {
+            assert_ne!(model(sym).name, "uk-shares", "{sym}");
+            assert_eq!(model(sym).assumption(), None, "{sym}");
+        }
+
+        let price = Price::try_new(dec!(10)).unwrap();
+        let estimate = |side| {
+            let qty = Qty::new(dec!(100));
+            model("VOD.L").estimate_order(side, price, qty, Currency::GBP, false)
+        };
+        let buy = estimate(Side::Buy).unwrap();
+        assert_eq!((buy.fees, buy.exit_fees), (dec!(7.50), dec!(2.50)));
+        let note = buy.note.unwrap();
+        for exempt in ["ETFs", "AIM"] {
+            assert!(note.contains(exempt), "{note}");
+        }
+        assert_eq!(estimate(Side::Sell).unwrap().note, None);
+    }
+
+    #[test]
+    fn a_price_list_covers_its_own_market_and_leaves_the_rest_alone() {
+        let id = |sym: &str| sym.parse::<InstrumentId>().unwrap();
+        let zerodha = PriceList::Zerodha;
+        for (sym, exchange_pct) in [
+            ("NSE:INFY", dec!(0.00307)),
+            ("INFY.NS", dec!(0.00307)),
+            ("NSE_EQ:INFY", dec!(0.00307)),
+            ("^NSEI", dec!(0.00307)),
+            ("BSE:SBIN", dec!(0.00375)),
+            ("500325.BO", dec!(0.00375)),
+            ("^BSESN", dec!(0.00375)),
+        ] {
+            let model = zerodha.for_instrument(&id(sym));
+            assert_eq!(model.name, "zerodha-delivery", "{sym}");
+            assert_eq!(model.exchange_pct, exchange_pct, "{sym}");
+            let intraday = zerodha.for_order(&id(sym), true).unwrap();
+            assert_eq!(intraday.name, "zerodha-intraday", "{sym}");
+            assert!(intraday.is_intraday() && !model.is_intraday());
+        }
+        for sym in ["AAPL", "BINANCE:BTCUSDT", "VWRL.L", "SAP.DE"] {
+            let usual = CostModel::for_instrument(&id(sym));
+            assert_eq!(zerodha.for_instrument(&id(sym)), usual, "{sym}");
+            assert!(zerodha.for_order(&id(sym), true).is_none(), "{sym}");
+        }
+        for sym in ["INFY.NS", "BSE:SBIN", "AAPL"] {
+            for intraday in [false, true] {
+                assert_eq!(
+                    PriceList::default().for_order(&id(sym), intraday),
+                    CostModel::for_order(&id(sym), intraday),
+                    "{sym}"
+                );
+            }
+        }
     }
 }

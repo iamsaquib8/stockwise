@@ -53,9 +53,9 @@ async fn each_exchange_is_traded_on_paper_in_its_own_currency() {
     .await;
     let server = StockWiseMcpServer::new(ctx);
     for (symbol, currency, last, cost) in [
-        ("LON:VOD", "GBP", dec!(1.267), dec!(12.71)),
-        ("VWRL.L", "GBP", dec!(137.35), dec!(1378.31)),
-        ("CSPX.L", "USD", dec!(792.88), dec!(7956.57)),
+        ("LON:VOD", "GBP", dec!(1.267), dec!(12.78)),
+        ("VWRL.L", "GBP", dec!(137.35), dec!(1385.18)),
+        ("CSPX.L", "USD", dec!(792.88), dec!(7996.26)),
         ("EPA:MC", "EUR", dec!(372.3), dec!(3736.04)),
         ("ASML.AS", "EUR", dec!(1262.2), dec!(12666.21)),
         ("KBC.BR", "EUR", dec!(106.4), dec!(1067.72)),
@@ -73,9 +73,18 @@ async fn each_exchange_is_traded_on_paper_in_its_own_currency() {
         assert_eq!(dec_of(&placed["reference_price"]), last, "{symbol}");
         let fill = &placed["event"]["Filled"];
         assert_eq!(fill["fee"]["currency"], currency, "{placed}");
-        // 10 shares with 0.1% slippage, and 0.25% charges.
+        // 10 shares with 0.1% slippage, and 0.25% charges. London adds 0.5% stamp duty.
         let paid = dec_of(&fill["fill_price"]) * dec!(10) + dec_of(&fill["fee"]["amount"]);
         assert_eq!(paid.round_dp(2), cost, "{symbol}");
+        // It could be a fund, which pays none, and nothing here tells.
+        let london = matches!(symbol, "LON:VOD" | "VWRL.L" | "CSPX.L");
+        assert_eq!(preview["costs"]["note"].is_string(), london, "{preview}");
+        let told = placed["notes"].to_string().contains("ETFs");
+        assert_eq!(told, london, "{placed}");
+        let sale = json!({ "side": "sell", "symbol": symbol, "qty": "1" });
+        let sale = call(&server, "preview_order", sale).await.unwrap();
+        assert_eq!(sale["costs"]["charges"]["stamp"], "0", "{sale}");
+        assert!(sale["costs"]["note"].is_null(), "{sale}");
     }
     let state = call(&server, "get_paper_positions", json!({})).await;
     let state = state.unwrap().to_string();

@@ -435,6 +435,8 @@ pub struct DeskState {
     pub sort: SortOrder,
     /// Default display and order currency.
     pub currency: Currency,
+    /// Whose charges the desk's orders pay.
+    pub charges: stockwise_engine::PriceList,
     /// Periodic live refresh interval in milliseconds.
     pub refresh_ms: u64,
     /// The desk's own halt key, `!`. See [`Self::halted_by`] for whether trading is halted.
@@ -495,6 +497,7 @@ impl DeskState {
             selected_row: 0,
             sort: SortOrder::ChangePct,
             currency,
+            charges: Default::default(),
             refresh_ms,
             kill_switch_armed: false,
             settings_halt: None,
@@ -750,7 +753,7 @@ impl DeskState {
 
     /// Copy how each symbol is being fed into its rows. Rows that `feed` does not know keep
     /// their last price but are no longer quoted.
-    pub(crate) fn sync_feed(&mut self, feed: impl Fn(&InstrumentId) -> Option<SymbolState>) {
+    pub fn sync_feed(&mut self, feed: impl Fn(&InstrumentId) -> Option<SymbolState>) {
         for row in self.rows_mut() {
             let state = feed(&row.instrument);
             let state = state.as_ref();

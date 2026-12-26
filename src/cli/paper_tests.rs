@@ -546,6 +546,7 @@ async fn a_dry_run_refuses_what_the_real_order_refuses() {
         vault_dir: dir.join("vault"),
         paper_db_path: dir.join("paper.db"),
         default_currency: Currency::USD,
+        charges: stockwise_engine::PriceList::default(),
         risk_limits: RiskLimits {
             max_order_notional: dec!(100000),
             max_position_weight_pct: dec!(25),
@@ -686,7 +687,7 @@ async fn a_share_in_another_currency_now_is_closed_only_at_the_users_own_price()
     let mut paper = PaperBackplane::open_in_memory().unwrap();
     let known = listed::identify(&feed, &vod, None, false).await.unwrap();
     assert_eq!(known.quote_currency(), Ok(Currency::GBP));
-    let (cfg, free) = (WorkspaceConfig::default(), CostModel::none());
+    let cfg = WorkspaceConfig::default();
     let order = |id: &InstrumentId, tag: &str, side, order_type| OrderIntent::Submit {
         client_order_id: tag.into(),
         instrument: id.clone(),
@@ -700,12 +701,13 @@ async fn a_share_in_another_currency_now_is_closed_only_at_the_users_own_price()
     let market = OrderType::Market;
     let found = market_price(&feed, &known, market, false, now_ns, &mut notes).await;
     let buy = order(&known, "buy", Side::Buy, market);
+    let uk = CostModel::for_instrument(&known);
     let bought = submit(
         &feed,
         &mut paper,
         &cfg,
         &buy,
-        &free,
+        &uk,
         found.unwrap(),
         &mut notes,
     )
@@ -714,6 +716,8 @@ async fn a_share_in_another_currency_now_is_closed_only_at_the_users_own_price()
         matches!(bought, Ok(ExecutionEvent::Filled(_))),
         "{bought:?}"
     );
+    let said = std::mem::take(&mut notes);
+    assert!(said.iter().any(|n| n.contains("ETFs")), "{said:?}");
 
     feed.quotes = vec![quote("USD", dec!(1.7))];
     let now_known = listed::identify(&feed, &vod, Some(&paper), true)
@@ -757,7 +761,7 @@ async fn a_share_in_another_currency_now_is_closed_only_at_the_users_own_price()
     );
     assert_eq!(id.quote_currency(), Ok(Currency::GBP));
     let sell = order(&id, "sell", Side::Sell, limit);
-    let sold = submit(&feed, &mut paper, &cfg, &sell, &free, found, &mut notes).await;
+    let sold = submit(&feed, &mut paper, &cfg, &sell, &uk, found, &mut notes).await;
     let Ok(ExecutionEvent::Filled(fill)) = sold else {
         panic!("{sold:?}");
     };
@@ -765,6 +769,7 @@ async fn a_share_in_another_currency_now_is_closed_only_at_the_users_own_price()
         (fill.fill_price, fill.fee.currency),
         (px(dec!(1.25)), Currency::GBP)
     );
+    assert!(!notes.iter().any(|n| n.contains("ETFs")), "{notes:?}");
     assert!(paper.positions().unwrap().is_empty());
     // It is gone from the feed: what it was booked in is still known.
     feed.gone = vec![vod.clone()];

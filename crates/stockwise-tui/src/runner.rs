@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use stockwise_bus::{Clock, Kind, Notice, WallClock, notice};
-use stockwise_engine::{CostModel, EngineError, PaperBackplane, SplitCheck};
+use stockwise_engine::{EngineError, PaperBackplane, SplitCheck};
 use stockwise_types::{
     Bar, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderBookL2, OrderIntent, OrderType,
     Price, Qty, RiskLimits, Side, Tick, TimeInForce,
@@ -597,8 +597,9 @@ fn submit_with_live_limits(
 
 const REJECTED: &str = "ORDER REJECTED: ";
 
+/// Send the order of a filled-in ticket to the paper account.
 #[allow(clippy::too_many_arguments)]
-fn handle_submit_order(
+pub fn handle_submit_order(
     state: &mut DeskState,
     paper: &mut PaperBackplane,
     risk_limits: &RiskLimits,
@@ -690,17 +691,20 @@ fn handle_submit_order(
         .get(&inst)
         .is_none_or(|date| date.is_tradable(&inst, ts_ns));
     paper.set_quote_dates(&dates);
+    let costs = state.charges.for_instrument(&inst);
+    let assumed = costs.assumption().filter(|_| side == Side::Buy);
+    let assumed = assumed.map_or(String::new(), |note| format!(" · {note}"));
     match paper.execute_order_with_marks(
         &intent,
         reference_price,
         currency,
-        &CostModel::for_instrument(&inst),
+        &costs,
         risk_limits,
         &marks,
     ) {
         Ok(ExecutionEvent::Filled(fill)) => {
             state.status_line = format!(
-                "PAPER FILLED: {} {} {} @ {}",
+                "PAPER FILLED: {} {} {} @ {}{assumed}",
                 fill.side, fill.fill_qty, fill.instrument, fill.fill_price
             );
             state.order_ticket = None;
@@ -709,10 +713,12 @@ fn handle_submit_order(
         Ok(ExecutionEvent::Accepted { venue_order_id, .. }) => {
             state.status_line = if trades {
                 format!(
-                    "WAITING: {venue_order_id} is off the price of {reference_price}; it fills once the price reaches it"
+                    "WAITING: {venue_order_id} is off the price of {reference_price}; it fills once the price reaches it{assumed}"
                 )
             } else {
-                format!("WAITING: the market is closed; {venue_order_id} fills in the next session")
+                format!(
+                    "WAITING: the market is closed; {venue_order_id} fills in the next session{assumed}"
+                )
             };
             state.order_ticket = None;
             let _ = sync_paper_state(state, paper);
@@ -770,6 +776,7 @@ pub(crate) fn now_ns() -> i64 {
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+    use stockwise_engine::CostModel;
 
     #[test]
     fn order_ticket_refuses_an_unknown_quote_currency() {
@@ -903,6 +910,24 @@ mod tests {
         assert_eq!(fee.currency.code(), "EUR");
         assert!(fee.amount > dec!(0), "not a free US trade");
         assert_eq!(state.paper_positions[0].currency.code(), "EUR");
+    }
+
+    #[test]
+    fn the_desk_says_what_it_assumes_about_a_london_share() {
+        for (symbol, told) in [("BARC.L", true), ("SAP.DE", false)] {
+            let (mut state, mut paper) = quoted(symbol, &["USD", "EUR", "GBP"]);
+            let id: InstrumentId = symbol.parse().unwrap();
+            let unit = if told { "GBp" } else { "EUR" };
+            let unit = stockwise_types::QuoteUnit::from_feed(unit).unwrap();
+            state.groups[0].rows[0].instrument = id.with_unit(unit);
+            for side in [Side::Buy, Side::Sell] {
+                market(&mut state, &mut paper, symbol, side);
+                let line = &state.status_line;
+                assert!(line.starts_with("PAPER FILLED"), "{line}");
+                let noted = line.contains("stamp duty");
+                assert_eq!(noted, told && side == Side::Buy, "{line}");
+            }
+        }
     }
 
     #[test]

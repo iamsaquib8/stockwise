@@ -176,7 +176,8 @@ equal-weight basket needs at least four symbols.
   order that fills the moment it is placed, as with `--fill close` or `order buy` at a live price, is
   refused whole. Money from a sale or a dividend counts from the next bar. Buying back a short always
   works. Charges on a small sale can be more than it brings, so cash can end slightly below zero.
-- The [cost model](methodology.md#costs) follows the instrument.
+- The [cost model](methodology.md#costs) follows the instrument, or [your
+  broker](methodology.md#your-brokers-charges) if your settings name one.
 - The [risk limits](paper.md#risk-limits) apply. Refused orders are counted, with the setting to change.
 - Symbols in one run share one currency and cost model.
 
@@ -309,7 +310,8 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **Strategies do not sell short** and are long only. `order sell` can.
 - **`run` does not trade Tel Aviv listings.** Its trading days and clock changes are not known here.
   `order` and `backtest` work.
-- **Local taxes outside India are not charged**, such as the UK stamp duty of 0.5% on buying shares.
+- **Local taxes are charged only for India and the UK.** Those of other countries, such as France, are not.
+  The [UK stamp duty](methodology.md#uk-stamp-duty) also counts for ETFs and AIM shares, which pay none.
 - **The AI server cannot do everything `backtest` can.** `run_backtest` takes several symbols and baskets,
   but it has no `--size`, `--fill close`, `--source` or `--report`.
 - **The AI server cannot test rules that look at another symbol.** Use `stockwise backtest`.

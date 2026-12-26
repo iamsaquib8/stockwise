@@ -5,7 +5,8 @@ use rust_decimal::Decimal;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use stockwise_types::{Bar, InstrumentId, Price};
+use stockwise_engine::PriceList;
+use stockwise_types::{Bar, Currency, Fill, InstrumentId, Price};
 use stockwise_vault::{SegmentKind, Vault};
 
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
@@ -309,4 +310,56 @@ fn minute_bars_need_a_time_zone() {
         home.fails(&[TEST, &["AAPL"]].concat())
             .contains("vault import")
     );
+}
+
+/// On own prices and on downloaded ones, and for a strategy tested alone or beside another.
+#[test]
+fn every_backtest_pays_the_charges_of_the_chosen_broker() {
+    let home = Home::new("charges");
+    let id: InstrumentId = "INFY.NS".parse().unwrap();
+    save_downloaded(&home.vault(), "INFY.NS", 300);
+    home.write("mine.csv", &csv(0..300));
+    let import = [
+        "vault",
+        "import",
+        "INFY.NS",
+        "mine.csv",
+        "--split-adjusted",
+        "yes",
+    ];
+    home.ok(&import);
+    // Both need 30 bars to get ready, so the test starts on the same day alone and together.
+    let quick = "name = \"quick\"\nkind = \"sma_cross\"\norder_qty = \"2\"\nfast = 5\nslow = 30\n";
+    home.write("quick.toml", quick);
+    let strategies = ["sma-cross", "quick.toml"];
+    let test = |strategies: &[&str], source: &[&str]| -> Value {
+        let args = [&["--json", "backtest"], strategies, source].concat();
+        let args = [&args[..], &["--symbols", "INFY.NS", "--slippage", "fixed"]].concat();
+        serde_json::from_str(&home.ok(&args)).unwrap()
+    };
+    for source in [&["--own-prices"][..], &[]] {
+        let mut totals = Vec::new();
+        for (settings, list) in [
+            ("", PriceList::Usual),
+            ("charges = \"zerodha\"\n", PriceList::Zerodha),
+        ] {
+            home.write("stockwise.toml", settings);
+            let costs = list.for_instrument(&id);
+            let together = test(&strategies, source);
+            for (n, strategy) in strategies.iter().enumerate() {
+                let alone = test(&[strategy], source);
+                let result = &alone["result"];
+                assert_eq!(together["strategies"][n]["result"], *result, "{strategy}");
+                let fills: Vec<Fill> = serde_json::from_value(result["fills"].clone()).unwrap();
+                assert!(fills.len() > 1, "{strategy}: {result}");
+                for f in &fills {
+                    let (price, qty) = (f.fill_price, f.fill_qty);
+                    let fee = costs.compute_fees(f.side, price, qty, Decimal::ONE, Currency::INR);
+                    assert_eq!(f.fee, fee, "{strategy} {source:?} {settings}");
+                }
+                totals.push(result["total_fees"].clone());
+            }
+        }
+        assert_ne!(totals[..2], totals[2..]);
+    }
 }

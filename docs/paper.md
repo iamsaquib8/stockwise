@@ -30,6 +30,8 @@ trade in it. There is no reset command; remove the file to start again.
   before and after regular trading fill nothing. Crypto never closes.
 - A waiting order fills while `run` or the desk is open, or the next time you use an `order`
   command; it is then checked against the prices since. `order status` lists it.
+- Your settings can name [your broker's charges](methodology.md#your-brokers-charges). A waiting order keeps
+  the charges it was placed with.
 - `--intraday` uses intraday charges for NSE and BSE orders that fill at once. It is refused while the
   market is closed.
 - `--dry-run` shows the expected fill, slippage, charges and breakeven price. It writes nothing.

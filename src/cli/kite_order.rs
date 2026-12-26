@@ -44,7 +44,7 @@ struct KiteOrder {
 
 /// What `order check` found, as printed by `--json`.
 #[derive(Debug, Serialize)]
-struct Report {
+pub(super) struct Report {
     /// `buy` or `sell`.
     side: &'static str,
     symbol: String,
@@ -196,7 +196,7 @@ async fn last_tick(feed: &dyn MarketFeed, id: &InstrumentId, now: i64) -> Result
     Ok(tick)
 }
 
-async fn check(
+pub(super) async fn check(
     limits: &RiskLimits,
     input: &str,
     feed: &dyn MarketFeed,
