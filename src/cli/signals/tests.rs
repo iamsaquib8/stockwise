@@ -1,4 +1,4 @@
-use super::prices::{Loaded, Prices, load};
+use super::prices::{ForSignal, Loaded, Prices, load, progress};
 use crate::cli::history::{DAY_NS, day_of, warmup_lead_ns};
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Weekday};
@@ -10,6 +10,7 @@ use stockwise_types::{
     Bar, Dividend, InstrumentId, Price, Qty, QuoteUnit, SessionState, Tick, private_fs,
 };
 use stockwise_vault::{SegmentKind, Vault};
+use stockwise_venues::history::Note;
 use stockwise_venues::{History, MarketFeed, VenueError};
 
 const HOUR_NS: i64 = 3_600 * 1_000_000_000;
@@ -265,9 +266,11 @@ async fn a_suspended_share_on_its_own_is_found_by_the_index() {
         days("INFY.NS", "2026-03-03"),
         days("^NSEI", "2026-03-05"),
         days("AAPL", "2026-03-03"),
-        days("^SP500TR", "2026-03-04"),
+        days("^GSPC", "2026-03-04"),
     ];
-    let feed = Feed::new("2026-03-05T12:00:00Z", &bars);
+    let mut feed = Feed::new("2026-03-05T12:00:00Z", &bars);
+    // The one that counts dividends is only for the comparison.
+    feed.down = vec!["^SP500TR"];
     let prices = check(&feed, &vault, &["INFY.NS", "AAPL"]).await;
     assert_eq!(reason(&prices, 0), "no price for 5 Mar 2026");
     assert_eq!(reason(&prices, 1), "no price for 4 Mar 2026");
@@ -413,4 +416,67 @@ async fn an_index_covers_the_longest_history_and_fits_the_dividends() {
     // Without an index there is still an answer.
     assert!(prices.indices[&("^NSEI", true)].is_err());
     loaded(&prices, 2);
+}
+
+#[tokio::test]
+async fn a_failing_index_lets_no_old_price_through() {
+    let vault = TempVault::new("unchecked");
+    let bars = [
+        days("INFY.NS", "2026-03-03"),
+        days("TCS.NS", "2026-03-05"),
+        days("^NSEI", "2026-03-05"),
+    ];
+    let mut feed = Feed::new("2026-03-03T12:00:00Z", &bars);
+    // Saves bars of the index up to the 3rd.
+    loaded(&check(&feed, &vault, &["INFY.NS"]).await, 0);
+
+    feed.now_ns = at("2026-03-05T12:00:00Z");
+    feed.down = vec!["^NSEI"];
+    let prices = check(&feed, &vault, &["INFY.NS"]).await;
+    let why = reason(&prices, 0);
+    let start = "the last trading day could not be checked: ";
+    assert!(why.starts_with(start) && why.contains("^NSEI"), "{why}");
+    let prices = check(&feed, &vault, &["TCS.NS"]).await;
+    assert_eq!(last_day(&loaded(&prices, 0).bars), "2026-03-05");
+    // The other share of the market still names the day.
+    let prices = check(&feed, &vault, &["INFY.NS", "TCS.NS"]).await;
+    assert_eq!(reason(&prices, 0), "no price for 5 Mar 2026");
+}
+
+#[tokio::test]
+async fn an_index_without_any_prices_checks_nothing() {
+    let vault = TempVault::new("no-index");
+    let feed = Feed::new("2026-03-05T12:00:00Z", &[days("INFY.NS", "2026-03-03")]);
+    let prices = check(&feed, &vault, &["INFY.NS"]).await;
+    let why = "the last trading day could not be checked: ^NSEI has no recent prices";
+    assert_eq!(reason(&prices, 0), why);
+}
+
+#[tokio::test]
+async fn a_price_of_friday_is_current_until_monday_ends() {
+    let vault = TempVault::new("monday");
+    let bars = [days("INFY.NS", "2026-03-06"), days("TCS.NS", "2026-03-05")];
+    // Before the open on Monday in India, where it is already the 9th.
+    let mut feed = Feed::new("2026-03-08T19:00:00Z", &bars);
+    feed.down = vec!["^NSEI"];
+    let prices = check(&feed, &vault, &["INFY.NS"]).await;
+    assert_eq!(last_day(&loaded(&prices, 0).bars), "2026-03-06");
+    let prices = check(&feed, &vault, &["TCS.NS"]).await;
+    assert!(reason(&prices, 0).starts_with("the last trading day could not be checked: "));
+}
+
+#[test]
+fn a_list_shows_its_count_instead_of_each_download() {
+    let id: InstrumentId = "TCS.NS".parse().unwrap();
+    assert_eq!(progress(3, 50, &id), "3 of 50: TCS.NS");
+    let downloading = Note::Downloading {
+        id: &id,
+        resolution: "1d",
+        from_ns: 0,
+    };
+    let rewritten = Note::Rewritten { id: &id };
+    let (list, single) = (ForSignal::new(true), ForSignal::new(false));
+    assert!(list.hides(&downloading) && list.hides(&Note::Finished));
+    assert!(!list.hides(&rewritten));
+    assert!(!single.hides(&downloading) && !single.hides(&Note::Finished));
 }

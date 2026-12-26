@@ -4,22 +4,25 @@
 //! into today's, so a share without current prices gets a reason instead.
 
 use crate::cli::exchange_time::local_date;
-use crate::cli::history::{Terminal, clear_progress};
+use crate::cli::history::{DAY_NS, Terminal, clear_progress};
 use crate::cli::{bhavcopy, report};
-use chrono::{DateTime, NaiveDate};
+use chrono::{DateTime, Datelike, NaiveDate, Weekday};
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::slice::from_ref;
 use std::sync::Mutex;
 use stockwise_engine::benchmark::{is_crypto, market_index};
 use stockwise_engine::{CostModel, DividendSet, lead_bars};
-use stockwise_types::{Bar, InstrumentId, MarketEvent, Qty, SessionState, Tick, exchange_suffix};
+use stockwise_types::{Bar, InstrumentId, MarketEvent, exchange_suffix};
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::{Note, Reporter, load_with_lead, saved_dividends, warmup_lead_ns};
 use stockwise_venues::{MarketFeed, VenueError};
 
+const KIND: SegmentKind = SegmentKind::Bars1d;
 /// When the newest price of a market is older than this many days, none of its shares has an answer.
 const OLDEST_DAYS: i64 = 5;
+/// How many days of an index to look at for the last trading day.
+const INDEX_DAYS: i64 = 15;
 
 /// Current daily bars of one share.
 pub(super) struct Loaded {
@@ -39,12 +42,16 @@ pub(super) struct Prices {
     pub shares: Vec<(InstrumentId, Result<Loaded, String>)>,
     /// Bars of each market's index, or why there are none. Key: its [`market_index`] symbol, and
     /// whether the shares compared with it have complete dividends ([`DividendSet::is_total_return`]).
+    /// The bars can be old when the index could not be updated.
     pub indices: BTreeMap<(&'static str, bool), Result<Vec<Bar>, String>>,
 }
 
 /// [`Terminal`] that keeps what decides about an answer.
-#[derive(Default)]
-struct ForSignal(Mutex<Noted>);
+pub(super) struct ForSignal {
+    /// Whether [`progress`] is on the screen, which the notes on each download would replace.
+    counted: bool,
+    noted: Mutex<Noted>,
+}
 
 #[derive(Default)]
 struct Noted {
@@ -53,13 +60,44 @@ struct Noted {
     unofficial: Option<Bar>,
 }
 
+impl ForSignal {
+    pub(super) fn new(counted: bool) -> Self {
+        Self {
+            counted,
+            noted: Mutex::default(),
+        }
+    }
+
+    /// Whether `note` is left out because the count says enough.
+    pub(super) fn hides(&self, note: &Note<'_>) -> bool {
+        self.counted && matches!(note, Note::Downloading { .. } | Note::Finished)
+    }
+
+    fn into_noted(self) -> Noted {
+        self.noted.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// How far a check of several shares is.
+pub(super) fn progress(n: usize, of: usize, id: &InstrumentId) -> String {
+    format!("{n} of {of}: {}", report::short(&id.to_string()))
+}
+
 impl Reporter for ForSignal {
     fn note(&self, note: Note<'_>) {
-        let mut noted = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if self.hides(&note) {
+            return;
+        }
+        let mut noted = self.noted.lock().unwrap_or_else(|e| e.into_inner());
         match note {
             Note::Stale { error, .. } => noted.stale = Some(format!("{error:#}")),
             Note::Unofficial { bar } => noted.unofficial = Some(bar.clone()),
-            other => Terminal.note(other),
+            other => {
+                if self.counted {
+                    clear_progress();
+                }
+                Terminal.note(other);
+            }
         }
     }
 
@@ -79,16 +117,24 @@ pub(super) async fn load(
     now_ns: i64,
 ) -> Prices {
     let mut shares = Vec::with_capacity(ids.len());
+    let counted = ids.len() > 1;
     for (n, id) in ids.iter().enumerate() {
-        if ids.len() > 1 && std::io::stderr().is_terminal() {
-            eprint!("\r\x1b[K{} of {}: {id} ", n + 1, ids.len());
+        if counted && std::io::stderr().is_terminal() {
+            eprint!("\r\x1b[K{} ", progress(n + 1, ids.len(), id));
         }
-        let loaded = load_share(feed, vault, id, warmup, from_ns, now_ns).await;
+        let report = ForSignal::new(counted);
+        let loaded = load_share(feed, vault, id, warmup, (from_ns, now_ns), report).await;
         shares.push((id.clone(), loaded));
     }
     clear_progress();
     let indices = load_indices(feed, vault, &shares, from_ns, now_ns).await;
-    refuse_old(&mut shares, &indices, now_ns);
+    let mut last_days = BTreeMap::new();
+    for (symbol, _) in indices.keys() {
+        if !last_days.contains_key(symbol) {
+            last_days.insert(*symbol, index_day(feed, vault, symbol, now_ns).await);
+        }
+    }
+    refuse_old(&mut shares, &last_days, now_ns);
     Prices { shares, indices }
 }
 
@@ -97,18 +143,16 @@ async fn load_share(
     vault: &Vault,
     id: &InstrumentId,
     warmup: usize,
-    from_ns: i64,
-    now_ns: i64,
+    (from_ns, now_ns): (i64, i64),
+    report: ForSignal,
 ) -> Result<Loaded, String> {
-    const KIND: SegmentKind = SegmentKind::Bars1d;
     bhavcopy::refuse_raw(id).map_err(|e| e.to_string())?;
     let lead_ns = warmup_lead_ns(lead_bars(warmup), KIND);
     let range = (Some(from_ns), Some(now_ns));
-    let report = ForSignal::default();
     let mut bars = load_with_lead(feed, vault, id, KIND, range, lead_ns, &report)
         .await
         .map_err(|e| format!("prices could not be loaded: {e:#}"))?;
-    let noted = report.0.into_inner().unwrap_or_else(|e| e.into_inner());
+    let noted = report.into_noted();
     if let Some(error) = noted.stale {
         return Err(format!("prices could not be updated: {error}"));
     }
@@ -160,26 +204,10 @@ async fn load_indices(
         events.extend(ends.cloned().map(MarketEvent::Bar));
     }
     let mut indices = BTreeMap::new();
-    for (key, (ids, mut events)) in periods {
-        // The index is asked for up to now, not up to the last bar of the shares. Otherwise it could
-        // not show that a share has stopped trading.
-        let now = events.last().and_then(|event| match event {
-            MarketEvent::Bar(bar) => Some(MarketEvent::Tick(Tick {
-                instrument: bar.instrument.clone(),
-                ts_ns: now_ns,
-                last: bar.close,
-                size: Qty::ZERO,
-                bid: None,
-                ask: None,
-                session: SessionState::Closed,
-            })),
-            _ => None,
-        });
-        events.extend(now);
+    for (key, (ids, events)) in periods {
         let mut unofficial = Vec::new();
-        let kind = SegmentKind::Bars1d;
         let bars =
-            report::index_bars(feed, vault, &ids, kind, &events, key.1, &mut unofficial).await;
+            report::index_bars(feed, vault, &ids, KIND, &events, key.1, &mut unofficial).await;
         for bar in &unofficial {
             Terminal.note(Note::Unofficial { bar });
         }
@@ -192,11 +220,47 @@ async fn load_indices(
     indices
 }
 
+/// What a market's index says about its last trading day.
+struct IndexDay {
+    /// Its newest day, also when that is only a saved one.
+    newest: Option<NaiveDate>,
+    /// Why it could not be updated.
+    failed: Option<String>,
+}
+
+/// Look up the last days of the index `symbol`. Apart from [`load_indices`], whose bars end with the
+/// shares and can be old saved ones without saying so.
+async fn index_day(feed: &dyn MarketFeed, vault: &Vault, symbol: &str, now_ns: i64) -> IndexDay {
+    let failed = |why: String| IndexDay {
+        newest: None,
+        failed: Some(why),
+    };
+    let id: InstrumentId = match symbol.parse() {
+        Ok(id) => id,
+        Err(e) => return failed(format!("{e}")),
+    };
+    let report = ForSignal::new(false);
+    let range = (Some(now_ns - INDEX_DAYS * DAY_NS), Some(now_ns));
+    let mut bars = match load_with_lead(feed, vault, &id, KIND, range, 0, &report).await {
+        Ok(bars) => bars,
+        Err(e) => return failed(format!("{e:#}")),
+    };
+    bars.retain(|bar| bar.close_ts_ns <= now_ns);
+    let Some(newest) = last_day(&bars) else {
+        return failed(format!("{symbol} has no recent prices"));
+    };
+    IndexDay {
+        newest: Some(newest),
+        failed: report.into_noted().stale,
+    }
+}
+
 /// Replace the bars of each share that lacks the last trading day of its market by the reason. That day
-/// is the newest one among the market's index and shares, so a holiday is not a missing price.
+/// is the newest one among the market's index and shares, so a holiday is not a missing price. When the
+/// index could not be updated, a share needs the last weekday before today as well.
 fn refuse_old(
     shares: &mut [(InstrumentId, Result<Loaded, String>)],
-    indices: &BTreeMap<(&'static str, bool), Result<Vec<Bar>, String>>,
+    indices: &BTreeMap<&'static str, IndexDay>,
     now_ns: i64,
 ) {
     let mut newest: BTreeMap<String, NaiveDate> = BTreeMap::new();
@@ -206,23 +270,33 @@ fn refuse_old(
         .filter_map(|share| Some((market(&share.id), last_day(&share.bars)?)));
     let of_indices = indices
         .iter()
-        .filter_map(|((symbol, _), bars)| Some((*symbol, last_day(bars.as_ref().ok()?)?)));
+        .filter_map(|(symbol, index)| Some((*symbol, index.newest?)));
     for (market, day) in of_shares.chain(of_indices) {
         let newest = newest.entry(market.to_string()).or_insert(day);
         *newest = day.max(*newest);
     }
     for (_, share) in shares {
         let Ok(loaded) = share else { continue };
-        let Some(newest) = newest.get(market(&loaded.id)).copied() else {
+        let market = market(&loaded.id);
+        let Some(newest) = newest.get(market).copied() else {
             continue;
         };
-        let age = local_date(&loaded.id, now_ns) - newest;
-        if age.num_days() > OLDEST_DAYS {
+        let failed = indices.get(market).and_then(|index| index.failed.as_ref());
+        let today = local_date(&loaded.id, now_ns);
+        let last = last_day(&loaded.bars);
+        if (today - newest).num_days() > OLDEST_DAYS {
             *share = Err(format!("the newest price is from {}", day_text(newest)));
-        } else if last_day(&loaded.bars) < Some(newest) {
+        } else if last < Some(newest) {
             *share = Err(format!("no price for {}", day_text(newest)));
+        } else if let Some(why) = failed.filter(|_| last < weekday_before(today)) {
+            *share = Err(format!("the last trading day could not be checked: {why}"));
         }
     }
+}
+
+fn weekday_before(day: NaiveDate) -> Option<NaiveDate> {
+    let weekend = |day: &NaiveDate| matches!(day.weekday(), Weekday::Sat | Weekday::Sun);
+    day.iter_days().rev().skip(1).find(|day| !weekend(day))
 }
 
 /// What has the same trading days as `id`: the shares with the same index, else of the same exchange.
