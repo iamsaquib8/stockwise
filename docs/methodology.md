@@ -24,12 +24,28 @@ The model follows the instrument. Percentages are of the order value.
 | `crypto-bps` | Crypto | 10 basis points | 10 basis points |
 | `in-delivery` | NSE/BSE | Brokerage (lower of 20 or 0.1%), STT 0.1% each side, exchange, SEBI, stamp duty, GST 18%, DP charge 15.93 per sell | 5 basis points |
 | `in-intraday` | NSE/BSE with `--intraday` | Brokerage (lower of 20 or 0.03%), STT 0.025% on sells, exchange, SEBI, stamp duty, GST | 5 basis points |
-| `zerodha-delivery` | `order check`, CNC | No brokerage, STT 0.1% each side, exchange 0.00307% (NSE) or 0.00375% (BSE), SEBI, stamp duty, GST 18%, depository 15.34 on every sell | 5 basis points |
-| `zerodha-intraday` | `order check`, MIS | Brokerage (lower of 20 or 0.03%), STT 0.025% on sells, the same exchange rates, SEBI, stamp duty, GST | 5 basis points |
+| `zerodha-delivery` | NSE/BSE with `charges = "zerodha"`, and `order check` | No brokerage, STT 0.1% each side, exchange 0.00307% (NSE) or 0.00375% (BSE), SEBI, stamp duty, GST 18%, depository 15.34 on every sell | 5 basis points |
+| `zerodha-intraday` | The same with `--intraday`, or MIS in `order check` | Brokerage (lower of 20 or 0.03%), STT 0.025% on sells, the same exchange rates, SEBI, stamp duty, GST | 5 basis points |
 
 The Zerodha rates are from [its price list](https://zerodha.com/charges), read on 23 December 2026.
-BSE charges 0.1% for groups X, XT, Z and ZP and 1% for SS and ST; `order check` cannot see the group and
-says so. Only `order check` uses these rates; backtests and paper orders keep the `in-` models.
+BSE charges 0.1% for groups X, XT, Z and ZP and 1% for SS and ST. The symbol does not tell the group, so
+StockWise always uses 0.00375%; `order check` says so.
+
+### Your broker's charges
+
+One line in the [settings file](commands.md#configuration) picks the price list of your broker:
+
+```toml
+charges = "zerodha"
+```
+
+- It counts for `order`, `run`, the desk, the AI server and `backtest`, so the same trade costs the same
+  in all of them. Zerodha is the only price list so far. `order check` always uses it.
+- Without the line, NSE and BSE keep the `in-` models. Other markets are not affected by it.
+- An order that already waits keeps the charges it was placed with, also when you change it.
+- `run`, the desk and the AI server read the line when they start. Restart them after a change.
+- NSE and BSE have different rates at Zerodha, so one backtest cannot mix shares of both.
+- An older StockWise refuses a settings file with this line.
 
 `order --dry-run` prints each charge. Real charges depend on your broker and can change.
 

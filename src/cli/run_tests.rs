@@ -5,11 +5,15 @@ use async_trait::async_trait;
 use rust_decimal_macros::dec;
 use std::path::PathBuf;
 use stockwise_engine::{
-    FillTiming, ReplayConfig, SmaCrossStrategy, StrategyContext, TrailingStopStrategy, run_replay,
+    CostModel, FillTiming, ReplayConfig, SmaCrossStrategy, StrategyContext, TrailingStopStrategy,
+    run_replay,
 };
 use stockwise_types::{OrderType, RiskLimits, SessionState, Split, SplitRatio, TimeInForce};
 use stockwise_venues::ReconnectPolicy;
 use stockwise_venues::risk::ReadLimits;
+
+#[path = "same_charges_tests.rs"]
+mod same_charges;
 
 const AAPL: &str = "AAPL";
 const RELIANCE: &str = "RELIANCE.NS";
@@ -426,6 +430,7 @@ struct Session1 {
     /// Seconds between two quotes, if not the usual ones.
     poll_secs: Option<u64>,
     quotes_take: Option<Duration>,
+    charges: PriceList,
     /// What `compare` would find.
     kept: std::cell::RefCell<Vec<Line>>,
 }
@@ -460,6 +465,7 @@ impl Session1 {
             label: "test",
             poll_secs: None,
             quotes_take: None,
+            charges: PriceList::default(),
             kept: Default::default(),
         }
     }
@@ -564,6 +570,7 @@ impl Session1 {
             current: self.current,
             days,
             once,
+            charges: self.charges,
             basket: self.basket,
             references: known.into_iter().collect(),
         };

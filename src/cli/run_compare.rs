@@ -19,8 +19,8 @@ use std::path::Path;
 use stockwise_bus::EventEnvelope;
 use stockwise_engine::{
     CostModel, DEFAULT_ORDER_QTY, DividendSet, FillModel, FillTiming, OrderTerms, PaperBackplane,
-    PortfolioLedger, ReplayConfig, ReplayResult, Strategy, StrategyContext, StrategyKind,
-    TomlStrategySpec, benchmark::display_money, resolve_strategy_spec, run_replay_on,
+    PortfolioLedger, PriceList, ReplayConfig, ReplayResult, Strategy, StrategyContext,
+    StrategyKind, TomlStrategySpec, benchmark::display_money, resolve_strategy_spec, run_replay_on,
 };
 use stockwise_types::{
     Bar, Currency, Dividend, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent,
@@ -241,7 +241,8 @@ pub(super) async fn run(cfg: &WorkspaceConfig, args: &Args, format: OutputFormat
     // trade in it.
     let starts = run_log::read_all(&run_log::dir_beside(&path))?;
     let account = Account::read(&path)?;
-    let chosen = choose(starts, args, &account)?;
+    let mut chosen = choose(starts, args, &account)?;
+    chosen.notes.extend(charges_note(&chosen, cfg.charges));
     let feed = KeylessRouter::new()?;
     let vault = Vault::open(&paper::vault_dir())?;
     let loaded = load(&feed, &vault, &chosen).await?;
@@ -405,9 +406,24 @@ pub(super) fn choose(all: Vec<Past>, args: &Args, account: &Account) -> Result<C
                 .into(),
         );
     }
+    let paid = settings.charges;
+    if fitting.iter().any(|p| p.settings.charges != paid) {
+        notes.push(
+            "The `charges` setting changed between starts of `run`. The backtest uses the one of each start."
+                .into(),
+        );
+    }
     Ok(Chosen {
         starts: fitting,
         notes,
+    })
+}
+
+/// Said when the settings name another price list `now` than the last start of `run` had.
+fn charges_note(chosen: &Chosen, now: PriceList) -> Option<String> {
+    (chosen.last().settings.charges != now).then(|| {
+        "The `charges` setting has changed since. The backtest uses the charges that `run` paid."
+            .into()
     })
 }
 
@@ -1131,7 +1147,11 @@ impl Test<'_> {
             asked: Vec::new(),
             ended: BTreeMap::new(),
         };
-        let terms = OrderTerms::PerInstrument { fallback: currency };
+        let starts = self.chosen.starts.iter().map(|p| &p.settings);
+        let terms = OrderTerms::Dated {
+            fallback: currency,
+            charges: starts.map(|s| (s.started_ns, s.charges)).collect(),
+        };
         let backtest = run_replay_on(&mut noted, &earlier, &events, &config, terms)
             .with_context(|| format!("the backtest of `{}` failed", self.spec.name))?;
 
