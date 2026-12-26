@@ -284,6 +284,25 @@ async fn what_cannot_be_measured_is_named_with_the_reason() {
 }
 
 #[tokio::test]
+async fn when_nothing_can_be_measured_no_zero_stands_for_it() {
+    // Yahoo no longer knows the only share.
+    let trades = [line("GONE.NS", "2025-01-01", "buy", "1", "100")];
+    let report = of("unknown", &Feed::default(), &trades, "2026-01-01").await;
+    let text = show::text(&report);
+    assert!(text.contains("GONE.NS") && !text.contains("0.00"), "{text}");
+    let out = show::json(&report);
+    for field in [
+        "profit",
+        "value",
+        "paid_in",
+        "sold_for",
+        "dividends_received",
+    ] {
+        assert_eq!(out[field], Value::Null, "{field}");
+    }
+}
+
+#[tokio::test]
 async fn without_a_connection_there_is_an_error_and_no_report() {
     let feed = Feed {
         down: true,

@@ -11,6 +11,8 @@ use stockwise_engine::returns::{Returns, plain_name};
 use stockwise_engine::verdict::Verdict;
 use stockwise_types::Currency;
 
+const NOT_KNOWN: &str = "not known";
+
 fn money(amount: Decimal) -> String {
     display_money(amount, Currency::INR)
 }
@@ -90,7 +92,9 @@ fn by_year(returns: &Returns) -> BTreeMap<(String, i32), Decimal> {
 pub(super) fn notes(report: &Report) -> Vec<String> {
     let r = &report.returns;
     let mut notes = Vec::new();
-    notes.extend(yearly_note("your shares", &r.yearly));
+    if !r.is_unknown() {
+        notes.extend(yearly_note("your shares", &r.yearly));
+    }
     if r.charges_estimated > 0 {
         notes.push(format!(
             "The file has no charges for {} of {} trades. They are an estimate from the usual charges for delivery \
@@ -151,18 +155,30 @@ pub(super) fn text(report: &Report) -> String {
         out.push('\n');
     };
     row("", "Your shares".into(), index.map(|_| "Index fund".into()));
-    row("Put in", money(r.paid_in), None);
-    row("Sold for", money(r.taken_out), None);
-    row("Dividends", money(r.dividends), None);
+    let own = |amount| {
+        if r.is_unknown() {
+            NOT_KNOWN.to_string()
+        } else {
+            money(amount)
+        }
+    };
+    let own_yearly = if r.is_unknown() {
+        NOT_KNOWN.to_string()
+    } else {
+        yearly(&r.yearly)
+    };
+    row("Put in", own(r.paid_in), None);
+    row("Sold for", own(r.taken_out), None);
+    row("Dividends", own(r.dividends), None);
     row(
         "Worth at the end",
-        money(r.value),
+        own(r.value),
         index.map(|i| money(i.value)),
     );
-    row("Profit", money(r.profit), index.map(|i| money(i.profit)));
+    row("Profit", own(r.profit), index.map(|i| money(i.profit)));
     let fund_yearly = index.map(|i| yearly(&i.yearly));
-    row("Yearly return", yearly(&r.yearly), fund_yearly);
-    row("Charges", money(r.charges), None);
+    row("Yearly return", own_yearly, fund_yearly);
+    row("Charges", own(r.charges), None);
     out.push('\n');
     if let Some(so_far) = so_far(r) {
         out += &format!("{so_far}\n");
@@ -237,17 +253,18 @@ pub(super) fn json(report: &Report) -> Value {
             })
         })
         .collect();
+    let own = |amount| (!r.is_unknown()).then(|| exact(amount));
     json!({
         "money": "real",
         "currency": "INR",
         "from": r.first_day,
         "to": r.as_of,
         "priced_on": r.priced_on,
-        "paid_in": exact(r.paid_in),
-        "sold_for": exact(r.taken_out),
-        "dividends_received": exact(r.dividends),
-        "value": exact(r.value),
-        "profit": exact(r.profit),
+        "paid_in": own(r.paid_in),
+        "sold_for": own(r.taken_out),
+        "dividends_received": own(r.dividends),
+        "value": own(r.value),
+        "profit": own(r.profit),
         "yearly": r.yearly,
         "charges": {
             "total": exact(r.charges),

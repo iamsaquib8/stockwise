@@ -135,6 +135,14 @@ pub struct Returns {
     pub notes: Vec<String>,
 }
 
+impl Returns {
+    /// Whether there were trades and none of them could be measured. Then a zero would be wrong.
+    #[must_use]
+    pub fn is_unknown(&self) -> bool {
+        self.shares.is_empty() && !self.left_out.is_empty()
+    }
+}
+
 /// How old a price may be, for days on which the market was closed or the share did not trade.
 const OLDEST_PRICE_DAYS: i64 = 10;
 
@@ -746,10 +754,14 @@ pub fn measure(
         .sort_by(|a, b| (a.ex_day, &a.instrument).cmp(&(b.ex_day, &b.instrument)));
     out.first_day = moves.keys().next().copied();
     out.priced_on = measured.iter().filter_map(|m| m.priced_on).max();
+    let market = fund.and_then(|f| f.prices.range(..=as_of).next_back());
+    let newest = out.priced_on.max(market.map(|(day, _)| *day));
     for one in &measured {
-        if let Some(day) = one.priced_on.filter(|_| one.priced_on < out.priced_on) {
+        if let (Some(day), Some(newest)) = (one.priced_on, newest)
+            && day < newest
+        {
             out.notes.push(format!(
-                "The last price of {} is older than the others: it is of {day}.",
+                "The last price of {} is of {day}, older than the last market day, {newest}.",
                 plain_name(&one.result.instrument)
             ));
         }

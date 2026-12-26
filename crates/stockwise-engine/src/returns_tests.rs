@@ -495,6 +495,15 @@ fn a_share_with_an_older_price_than_the_others_is_named() {
 }
 
 #[test]
+fn a_price_from_before_the_last_market_day_is_named_also_for_the_only_share() {
+    let old = line(("2024-01-01", dec!(100)), ("2025-12-28", dec!(100)));
+    let trades = [buy("TCS.NS", "2024-01-01", dec!(1), dec!(100))];
+    let r = run(&trades, &[("TCS.NS", old)], &flat(dec!(50)), "2026-01-01");
+    let named = |n: &String| n.contains("TCS.NS") && n.contains("2025-12-28");
+    assert!(r.notes.iter().any(named), "{:?}", r.notes);
+}
+
+#[test]
 fn holding_the_fund_itself_is_no_different_from_the_index() {
     let fund = line(("2023-01-01", dec!(100)), ("2026-12-31", dec!(180)));
     let price = |on: &str| fund.prices[&day(on)].close;

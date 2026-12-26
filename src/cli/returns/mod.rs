@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use stockwise_engine::returns::{LeftOut, Returns, measure, plain_name};
 use stockwise_types::InstrumentId;
-use stockwise_venues::{MarketFeed, YahooFeed};
+use stockwise_venues::{MarketFeed, VenueError, YahooFeed};
 
 /// The index fund that stands for the Nifty 50, because no free source of the index with dividends has terms that
 /// clearly allow this use.
@@ -105,7 +105,9 @@ pub(super) async fn report(
             }
         }
     }
-    if let Some(error) = failed.filter(|_| histories.is_empty() && wanted > 0) {
+    // A share that is gone is named below. Without a connection there is nothing to say.
+    let gone = |e: &VenueError| matches!(e, VenueError::NotFound(_) | VenueError::Unsupported(_));
+    if let Some(error) = failed.filter(|e| histories.is_empty() && wanted > 0 && !gone(e)) {
         return Err(error).context("no prices of your shares could be loaded");
     }
 
