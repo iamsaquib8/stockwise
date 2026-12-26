@@ -2,6 +2,7 @@
 
 mod alerts;
 pub mod bhavcopy;
+mod compare;
 pub mod complete;
 pub mod config;
 mod dashboard;
@@ -325,8 +326,10 @@ pub enum Command {
         after_help = "Example: stockwise backtest sma-cross --symbols AAPL --from 2022-01-01"
     )]
     Backtest {
-        /// A built-in name such as `sma-cross`, or a `.toml` rule file.
-        strategy: String,
+        /// A built-in name such as `sma-cross`, or a `.toml` rule file. Give several to compare them on
+        /// the same prices and costs.
+        #[arg(required = true)]
+        strategy: Vec<String>,
         /// Run walk-forward validation.
         #[arg(long)]
         walkforward: bool,
@@ -840,7 +843,8 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             runtime::run_backtest(
                 &cfg,
                 &report::BacktestArgs {
-                    strategy: strategy.clone(),
+                    strategy: strategy[0].clone(),
+                    others: strategy[1..].to_vec(),
                     walkforward: *walkforward,
                     cpcv: *cpcv,
                     monte_carlo: *monte_carlo,

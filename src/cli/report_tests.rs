@@ -82,6 +82,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
     };
     let args = BacktestArgs {
         strategy: "breakout".into(),
+        others: Vec::new(),
         walkforward: false,
         cpcv: true,
         monte_carlo: None,
@@ -329,7 +330,8 @@ fn the_slippage_model_and_what_did_not_fill_are_shown_in_every_format() {
     assert_eq!(json["result"]["volume"]["cut"][0]["filled"], "100");
     let table = csv(&output);
     let row = table.lines().nth(1).unwrap();
-    assert!(row.ends_with(",square-root,2.5,2,50.0000"), "{row}");
+    // One strategy, so there is no highest of several.
+    assert!(row.ends_with(",square-root,2.5,2,50.0000,1,"), "{row}");
 
     output.result.volume.cut[0].filled = Qty::new(dec!(300));
     assert!(joined(&output, &run).contains("All of it filled on later bars."));
