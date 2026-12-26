@@ -729,7 +729,7 @@ pub fn walk_forward_choice(reports: &[&WalkForwardReport]) -> Option<WalkForward
     let sum: f64 = returns
         .map(|(&i, fold): (_, usize)| reports[i].folds[fold].out_of_sample.total_return_pct)
         .sum();
-    (folds > 0).then(|| WalkForwardChoice {
+    (folds > 0).then_some(WalkForwardChoice {
         avg_oos_return_pct: sum / folds as f64,
         chosen,
     })
