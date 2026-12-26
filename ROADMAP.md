@@ -29,6 +29,7 @@ Effort: S under a day, M a few days, L a week or more.
   ([#482](https://github.com/iamsaquib8/stockwise/issues/482)). Why: [cointop #75](https://github.com/cointop-sh/cointop/issues/75), [openalgo #272](https://github.com/marketcalls/openalgo/issues/272)
 - ✅ A local store of daily and one-minute bars and recorded ticks, with checksums. A range downloads
   once and only new bars are fetched
+- ✅ Backtests on your own prices from a CSV file ([#514](https://github.com/iamsaquib8/stockwise/issues/514)). Why: The way out when a source breaks
 - ✅ Official NSE daily prices, adjusted for splits and bonuses, and BSE daily prices as traded. Why: Libraries for this break often ([jugaad-data #81](https://github.com/jugaad-py/jugaad-data/issues/81))
 - ✅ Backtests with next-open fills, exact decimals, costs, refused orders explained, and walk-forward,
   Monte Carlo and CPCV ([#394](https://github.com/iamsaquib8/stockwise/issues/394)). Why: Look-ahead and short history are the top trust questions
@@ -93,7 +94,6 @@ README.
 | | You could now ... | Why we think so | Effort |
 |---|---|---|---|
 | 📋 | **See how far `run` has drifted from the backtest.** | Asked for in [freqtrade](https://github.com/freqtrade/freqtrade/issues/7190) | S |
-| 📋 | **Bring your own prices** from a CSV file. | The way out when a source breaks | S |
 
 **AI**
 

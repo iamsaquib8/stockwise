@@ -115,7 +115,7 @@ stockwise backtest examples/strategies/market_filter.toml --symbols RELIANCE.NS
 - On a day without a bar of the other symbol, its last value stays. Before its indicators are ready, the
   condition is false. The report says so when its earlier bars are too few, or its prices end early.
 - Its bars have the size of the test, so with `--resolution 1m` `sma(200)` is 200 minutes. They come from the
-  default feed, also with `--source`.
+  default feed, also with `--source` or `--own-prices`.
 - It works in `entry`, `exit`, `filter`, `hold_if` and `rank_by`, not in alerts. `--cpcv` tries other windows
   for it too.
 - `run` waits up to an hour after the close (20 seconds for minute bars) when the other symbol's bar is late.
