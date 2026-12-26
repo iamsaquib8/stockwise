@@ -244,34 +244,6 @@ enum Report<'a> {
 }
 
 impl Report<'_> {
-    /// What `compare` needs to know of it.
-    fn line(&self) -> Option<Line> {
-        Some(match self {
-            Self::Note(_) | Self::Decision(_) => return None,
-            Self::Bar(bar, signals, traded) => Line::Bar(Seen {
-                symbol: bar.instrument.to_string(),
-                open_ns: bar.open_ts_ns,
-                close_ns: bar.close_ts_ns,
-                traded: *traded,
-                orders: signals.iter().filter_map(asked).collect(),
-            }),
-            Self::Execution(event) => {
-                let id = event.client_order_id();
-                waiting::strategy_order_id(id)?;
-                let id = id.to_string();
-                match event {
-                    ExecutionEvent::Accepted { .. } => return None,
-                    ExecutionEvent::Filled(_) => Line::Filled { id },
-                    ExecutionEvent::Cancelled { .. } => Line::Ended { id, reason: None },
-                    ExecutionEvent::Rejected { reason, .. } => Line::Ended {
-                        id,
-                        reason: Some(reason.clone()),
-                    },
-                }
-            }
-        })
-    }
-
     /// `own` is the [`order_prefix`] of this run. The paper account also reports manual orders and those
     /// of other runs, which are not this strategy's.
     fn save(&self, status: &RunFile, own: &str) {
@@ -407,6 +379,36 @@ fn asked((intent, answer): &Signal) -> Option<Asked> {
         symbol: instrument.to_string(),
         side: *side,
     })
+}
+
+impl Report<'_> {
+    /// What `compare` needs to know of it.
+    fn line(&self) -> Option<Line> {
+        Some(match self {
+            Self::Note(_) | Self::Decision(_) => return None,
+            Self::Bar(bar, signals, traded) => Line::Bar(Seen {
+                symbol: bar.instrument.to_string(),
+                open_ns: bar.open_ts_ns,
+                close_ns: bar.close_ts_ns,
+                traded: *traded,
+                orders: signals.iter().filter_map(asked).collect(),
+            }),
+            Self::Execution(event) => {
+                let id = event.client_order_id();
+                waiting::strategy_order_id(id)?;
+                let id = id.to_string();
+                match event {
+                    ExecutionEvent::Accepted { .. } => return None,
+                    ExecutionEvent::Filled(_) => Line::Filled { id },
+                    ExecutionEvent::Cancelled { .. } => Line::Ended { id, reason: None },
+                    ExecutionEvent::Rejected { reason, .. } => Line::Ended {
+                        id,
+                        reason: Some(reason.clone()),
+                    },
+                }
+            }
+        })
+    }
 }
 
 /// The paper account as `run` uses it. Unlike [`stockwise_engine::PaperBroker`] it closes a holding
