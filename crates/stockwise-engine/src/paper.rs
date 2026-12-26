@@ -4,6 +4,7 @@ use crate::costs::CostModel;
 use crate::error::{EngineError, RiskRejectReason};
 use crate::fill::{Match, match_price, price_quote};
 use crate::ledger::PortfolioLedger;
+use crate::paper_copy;
 use crate::paper_splits::{self, StoredFill};
 use crate::paper_units;
 use crate::session::Broker;
@@ -12,7 +13,7 @@ use crate::today::{
     CLOCK_SKEW_NS, DayStart, PriceDate, QuoteDate, SeenPrice, StartPrice, TradingDay, after_close,
     event_day, order_day, session_day, utc_day_index, within_day,
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -21,14 +22,16 @@ use std::time::Duration;
 use stockwise_bus::{Clock, Kind, Notice, WallClock, notice};
 use stockwise_types::{
     Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
-    Position, Price, Qty, RiskLimits, Side, private_fs,
+    Position, Price, Qty, RiskLimits, Side, SplitRatio, private_fs,
 };
 
-const SCHEMA_SQL: &str = r#"
+const PRAGMAS_SQL: &str = "
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
+";
 
+const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS cash (
     currency TEXT PRIMARY KEY,
     amount   TEXT NOT NULL
@@ -257,38 +260,85 @@ fn schema_version(conn: &Connection) -> Result<i64, EngineError> {
     Ok(found)
 }
 
-fn prepare_schema(conn: &mut Connection) -> Result<(), EngineError> {
-    let found = schema_version(conn)?;
-    conn.execute_batch(SCHEMA_SQL)?;
-    if found < SCHEMA_VERSION {
+/// Bring the account to the format of this version. An account of an earlier one is first copied
+/// beside `path`, and without a copy it stays as it is. Returns what to tell the user about it.
+fn prepare_schema(
+    conn: &mut Connection,
+    path: Option<&Path>,
+) -> Result<Option<String>, EngineError> {
+    let has_tables = |conn: &Connection| {
+        let sql = "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table')";
+        conn.query_row(sql, [], |r| r.get::<_, bool>(0))
+    };
+    let mut told = None;
+    if schema_version(conn)? < SCHEMA_VERSION {
+        if !has_tables(conn)? {
+            conn.execute_batch(PRAGMAS_SQL)?;
+        }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Another process may have migrated the file while this one waited for the lock.
         let found = schema_version(&tx)?;
-        for (version, sql) in [
-            (1, MIGRATE_TO_V1_SQL),
-            (2, MIGRATE_TO_V2_SQL),
-            (3, MIGRATE_TO_V3_SQL),
-            (4, MIGRATE_TO_V4_SQL),
-        ] {
-            if found < version {
-                tx.execute_batch(sql)?;
+        let copy = match path {
+            Some(path) if found < SCHEMA_VERSION && has_tables(&tx)? => {
+                Some(paper_copy::save(path, found, SCHEMA_VERSION)?)
             }
+            _ => None,
+        };
+        let changed = migrate(&tx, found).and_then(|()| Ok(tx.commit()?));
+        if let Err(err) = changed {
+            // While the account keeps its format, each new try would leave one more copy.
+            if let Some(copy) = copy
+                && schema_version(conn).is_ok_and(|now| now == found)
+            {
+                let _ = std::fs::remove_file(copy);
+            }
+            return Err(err);
         }
-        if found < 5 {
-            merge_names(&tx)?;
-            tx.execute_batch("PRAGMA user_version = 5;")?;
+        told = copy.map(|copy| {
+            format!(
+                "the paper account changed from format {found} to format {SCHEMA_VERSION}, which \
+                 older versions of stockwise cannot open. A copy from before the change is at {}",
+                copy.display()
+            )
+        });
+        // At once: what follows can fail, and the next start would not say it again.
+        if let Some(what) = &told {
+            notice::warn(format!("note: {what}"));
         }
-        if found < 6 {
-            tx.execute_batch(paper_units::MIGRATE_TO_V6_SQL)?;
-        }
-        if found < 7 {
-            tx.execute_batch(paper_splits::MIGRATE_TO_V7_SQL)?;
-        }
-        tx.commit()?;
-    } else if has_old_names(conn)? {
+    }
+    conn.execute_batch(PRAGMAS_SQL)?;
+    if has_old_names(conn)? {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         merge_names(&tx)?;
         tx.commit()?;
+    }
+    Ok(told)
+}
+
+/// Change the account from format `found` to that of this version.
+fn migrate(conn: &Connection, found: i64) -> Result<(), EngineError> {
+    if found < SCHEMA_VERSION {
+        conn.execute_batch(SCHEMA_SQL)?;
+    }
+    for (version, sql) in [
+        (1, MIGRATE_TO_V1_SQL),
+        (2, MIGRATE_TO_V2_SQL),
+        (3, MIGRATE_TO_V3_SQL),
+        (4, MIGRATE_TO_V4_SQL),
+    ] {
+        if found < version {
+            conn.execute_batch(sql)?;
+        }
+    }
+    if found < 5 {
+        merge_names(conn)?;
+        conn.execute_batch("PRAGMA user_version = 5;")?;
+    }
+    if found < 6 {
+        conn.execute_batch(paper_units::MIGRATE_TO_V6_SQL)?;
+    }
+    if found < 7 {
+        conn.execute_batch(paper_splits::MIGRATE_TO_V7_SQL)?;
     }
     Ok(())
 }
@@ -1008,6 +1058,10 @@ pub struct PaperBackplane {
     plain_file: Option<(std::path::PathBuf, Option<FileState>)>,
     /// Whether this is the account whose orders the alert targets hear about.
     told: bool,
+    /// The last split of a share that the sender of an order knows of; see [`Self::expect_split`].
+    known_split: Option<(InstrumentId, Option<(i64, SplitRatio)>)>,
+    /// See [`Self::format_change`].
+    format_change: Option<String>,
 }
 
 /// What changes when a database file is written: its change counter, size and time.
@@ -1068,6 +1122,9 @@ struct Operation<'a> {
 
 impl PaperBackplane {
     /// Open or create a WAL-mode SQLite paper ledger at `path` and restore existing state.
+    ///
+    /// An account of an earlier format is brought to this one, after a copy of it was saved beside
+    /// it. See [`Self::format_change`].
     pub fn open(path: &Path) -> Result<Self, EngineError> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -1080,7 +1137,17 @@ impl PaperBackplane {
         private_fs::prepare_sqlite(path);
         let mut conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
-        prepare_schema(&mut conn)?;
+        let format_change = prepare_schema(&mut conn, Some(path)).map_err(|err| match err {
+            EngineError::Sqlite(e)
+                if matches!(
+                    e.sqlite_error_code(),
+                    Some(ErrorCode::CannotOpen | ErrorCode::ReadOnly)
+                ) =>
+            {
+                paper_copy::explain(path, e)
+            }
+            other => other,
+        })?;
         let mut backplane = Self {
             conn,
             ledger: PortfolioLedger::new(),
@@ -1093,15 +1160,30 @@ impl PaperBackplane {
             clock_in_doubt: false,
             plain_file: None,
             told: notice::is_watched(path),
+            known_split: None,
+            format_change,
         };
         backplane.reload_ledger()?;
         Ok(backplane)
     }
 
+    /// Bring the copy of an account at `path` to the format of this version. It is thrown away
+    /// later, so nothing is saved from before and nothing is said.
+    pub fn update_scratch(path: &Path) -> Result<(), EngineError> {
+        prepare_schema(&mut Connection::open(path)?, None).map(|_| ())
+    }
+
+    /// What to tell the user when opening the account changed its format: from which to which, and
+    /// where the copy from before is. It is printed as a note too.
+    #[must_use]
+    pub fn format_change(&self) -> Option<&str> {
+        self.format_change.as_deref()
+    }
+
     /// Open an isolated in-memory SQLite paper ledger (ideal for tests and ephemeral sessions).
     pub fn open_in_memory() -> Result<Self, EngineError> {
         let mut conn = Connection::open_in_memory()?;
-        prepare_schema(&mut conn)?;
+        prepare_schema(&mut conn, None)?;
         Ok(Self {
             conn,
             ledger: PortfolioLedger::new(),
@@ -1114,6 +1196,8 @@ impl PaperBackplane {
             clock_in_doubt: false,
             plain_file: None,
             told: false,
+            known_split: None,
+            format_change: None,
         })
     }
 
@@ -1171,6 +1255,8 @@ impl PaperBackplane {
             clock_in_doubt: false,
             plain_file,
             told: false,
+            known_split: None,
+            format_change: None,
         };
         look.reload_ledger()?;
         Ok(Some(look))
@@ -1610,6 +1696,13 @@ impl PaperBackplane {
         })
     }
 
+    /// Say which split of `instrument` was the last, from [`Self::last_split`], when the quantity of the next
+    /// orders in it was chosen. When another program books one before such an order is placed, the order is
+    /// refused: it is for the old number of shares.
+    pub fn expect_split(&mut self, instrument: &InstrumentId, last: Option<(i64, SplitRatio)>) {
+        self.known_split = Some((instrument.canonical(), last));
+    }
+
     /// Whether the price given with an order for `instrument` is left over from an earlier session.
     /// Without a date it is taken as current.
     fn is_closed(&self, instrument: &InstrumentId, now_ns: i64) -> bool {
@@ -1734,8 +1827,26 @@ impl PaperBackplane {
             _ => false,
         };
         let began = (sim.today.clone(), sim.ledger.today.clone());
+        // In this transaction, so that no other program can book one in between.
+        let split_since = match (submitted, &self.known_split) {
+            (Some(OrderIntent::Submit { instrument, .. }), Some((id, known)))
+                if instrument.canonical() == *id =>
+            {
+                let last = paper_splits::last_split(&tx, instrument)?;
+                last.filter(|_| last != *known).map(|(_, ratio)| {
+                    let held = sim.ledger.position(instrument).map(Position::net_qty);
+                    paper_splits::split_since(instrument, ratio, held.unwrap_or_default())
+                })
+            }
+            _ => None,
+        };
         let acted = if unusable {
             Ok(Vec::new())
+        } else if let Some(what) = split_since {
+            Ok(vec![ExecutionEvent::Rejected {
+                client_order_id: submitted.map_or("", OrderIntent::client_order_id).into(),
+                reason: format!("{what}. Check the quantity and send it again"),
+            }])
         } else if duplicate {
             let client_order_id = submitted.map_or("", OrderIntent::client_order_id).into();
             Ok(vec![ExecutionEvent::Rejected {

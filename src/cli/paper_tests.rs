@@ -15,6 +15,8 @@ struct Feed {
     daily: Vec<Bar>,
     quotes: Vec<Tick>,
     down: bool,
+    /// How long a quote takes.
+    slow: std::time::Duration,
     /// What the venue says it does not know.
     gone: Vec<InstrumentId>,
     splits: Vec<stockwise_types::Split>,
@@ -27,6 +29,7 @@ impl MarketFeed for Feed {
     }
 
     async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
+        tokio::time::sleep(self.slow).await;
         if self.gone.contains(id) {
             return Err(VenueError::NotFound("test".into()));
         }
@@ -584,6 +587,7 @@ async fn a_dry_run_refuses_what_the_real_order_refuses() {
         vault_dir: dir.join("vault"),
         paper_db_path: dir.join("paper.db"),
         default_currency: Currency::USD,
+        charges: stockwise_engine::PriceList::default(),
         risk_limits: RiskLimits {
             max_order_notional: dec!(100000),
             max_position_weight_pct: dec!(25),
@@ -853,6 +857,41 @@ async fn the_feed_counts_also_where_the_symbol_names_a_currency() {
 }
 
 #[tokio::test]
+async fn a_dry_run_of_an_unknown_share_keeps_its_first_error_and_code() {
+    // The tables know this name, so nothing is searched.
+    let id: InstrumentId = "NSE:HDFC".parse().unwrap();
+    let feed = Feed {
+        gone: vec![id.clone()],
+        ..Feed::default()
+    };
+    let first = || anyhow::anyhow!("no current quote for NSE:HDFC, so no paper order");
+    let err = explain_preview(&feed, &id, first()).await;
+    let json = crate::cli::error::json_error(&err);
+    assert!(json.contains("did you mean HDFCBANK.NS"), "{json}");
+    assert!(json.contains("no current quote for NSE:HDFC"), "{json}");
+    assert!(json.contains(r#""code":"error""#), "{json}");
+
+    // The feed has it, so the first error is about something else.
+    let err = explain_preview(&Feed::default(), &id, first()).await;
+    assert_eq!(format!("{err:#}"), first().to_string());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dry_run_waits_four_seconds_at_most_for_its_suggestions() {
+    let id: InstrumentId = "NSE:HDFC".parse().unwrap();
+    let feed = Feed {
+        gone: vec![id.clone()],
+        slow: std::time::Duration::from_secs(15),
+        ..Feed::default()
+    };
+    let began = tokio::time::Instant::now();
+    let err = explain_preview(&feed, &id, anyhow::anyhow!("first")).await;
+    let took = began.elapsed();
+    assert!(took <= std::time::Duration::from_secs(4), "{took:?}");
+    assert_eq!(format!("{err:#}"), "first");
+}
+
+#[tokio::test]
 async fn an_order_for_a_closed_market_says_that_it_waits() {
     let mut paper = account();
     let now_ns = WallClock::new().now_ns();
@@ -925,7 +964,7 @@ async fn an_order_is_sent_only_when_splits_are_known_and_nothing_was_corrected()
         quotes: quotes(),
         ..Feed::default()
     };
-    let why = settle_first(&down, &mut paper, &limits(), &aapl()).await;
+    let why = settle_first(&down, &mut paper, &limits(), &aapl(), None).await;
     assert!(
         why.unwrap_err()
             .to_string()
@@ -939,17 +978,21 @@ async fn an_order_is_sent_only_when_splits_are_known_and_nothing_was_corrected()
         splits: vec![split],
         ..Feed::default()
     };
-    let why = settle_first(&feed, &mut paper, &limits(), &aapl()).await;
+    let why = settle_first(&feed, &mut paper, &limits(), &aapl(), None).await;
     assert!(why.unwrap_err().to_string().contains("you hold 2"));
     assert_eq!(held(&paper), dec!(2));
-    settle_first(&feed, &mut paper, &limits(), &aapl())
+    // Booked by another program since the command first read the account, before any look of its own.
+    let why = settle_first(&feed, &mut paper, &limits(), &aapl(), None).await;
+    assert!(why.unwrap_err().to_string().contains("you hold 2"));
+    let known = paper.last_split(&aapl()).unwrap();
+    settle_first(&feed, &mut paper, &limits(), &aapl(), known)
         .await
         .unwrap();
 
     // Another share is not held up, nor is an exit from one that is gone.
     let mut paper = bought();
     let msft = "MSFT".parse().unwrap();
-    settle_first(&feed, &mut paper, &limits(), &msft)
+    settle_first(&feed, &mut paper, &limits(), &msft, None)
         .await
         .unwrap();
     let mut paper = bought();
@@ -957,7 +1000,7 @@ async fn an_order_is_sent_only_when_splits_are_known_and_nothing_was_corrected()
         gone: vec![aapl()],
         ..Feed::default()
     };
-    settle_first(&gone, &mut paper, &limits(), &aapl())
+    settle_first(&gone, &mut paper, &limits(), &aapl(), None)
         .await
         .unwrap();
     assert_eq!(held(&paper), dec!(10));

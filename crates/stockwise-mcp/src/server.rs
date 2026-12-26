@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{
-    CostModel, DividendSet, FillModel, FillTiming, PaperBackplane, ReplayConfig, StrategyKind,
+    CostModel, DividendSet, FillModel, FillTiming, PriceList, ReplayConfig, StrategyKind,
     TomlStrategySpec,
     benchmark::{assess, covers_window, is_crypto, market_index, total_return_index},
     cold_symbols, lead_bars, monte_carlo_bootstrap, period_count, resolve_strategy_spec,
@@ -91,6 +91,8 @@ pub struct McpContext {
     pub paper_db_path: PathBuf,
     /// Default settlement currency for paper execution and backtests.
     pub default_currency: Currency,
+    /// Whose charges paper orders and backtests pay.
+    pub charges: PriceList,
     /// Risk limits at the start. The tools use [`Self::limits`].
     pub risk_limits: RiskLimits,
     /// Reads the limits again for each paper order and backtest (`None` keeps `risk_limits`).
@@ -259,6 +261,27 @@ impl StockWiseMcpServer {
         args: &Map<String, Value>,
     ) -> Result<Value, DispatchError> {
         crate::arguments::check(name, args).map_err(DispatchError::Tool)?;
+        let mut answer = self.run_tool(name, args).await;
+        if let Some(what) = orders::take_format_change(&self.ctx) {
+            match &mut answer {
+                Ok(Value::Object(map)) => {
+                    let notes = map.entry("notes").or_insert_with(|| json!([]));
+                    if let Some(notes) = notes.as_array_mut() {
+                        notes.insert(0, what.into());
+                    }
+                }
+                Err(DispatchError::Tool(why)) => why.push_str(&format!("; {what}")),
+                _ => {}
+            }
+        }
+        answer
+    }
+
+    async fn run_tool(
+        &self,
+        name: &str,
+        args: &Map<String, Value>,
+    ) -> Result<Value, DispatchError> {
         match name {
             "get_quote" => tool_get_quote(&self.ctx, args)
                 .await
@@ -847,6 +870,7 @@ fn parse_export_kind(raw: &str) -> Result<SegmentKind, String> {
 
 /// Cost model for an order tool call, honouring its optional `intraday` argument.
 fn order_cost_model(
+    charges: PriceList,
     args: &Map<String, Value>,
     instrument: &InstrumentId,
 ) -> Result<CostModel, String> {
@@ -856,7 +880,7 @@ fn order_cost_model(
             .as_bool()
             .ok_or_else(|| "parameter `intraday` must be true or false".to_string())?,
     };
-    CostModel::for_order(instrument, intraday).ok_or_else(|| {
+    charges.for_order(instrument, intraday).ok_or_else(|| {
         format!("`intraday` applies only to Indian (NSE/BSE) symbols, got {instrument}")
     })
 }
@@ -956,22 +980,31 @@ async fn tool_get_bars(ctx: &McpContext, args: &Map<String, Value>) -> Result<Va
     }
 
     let fetched = match &ctx.router {
-        Some(router) => match router.fetch_bars(&instrument, resolution, limit).await {
-            Ok(bars) if bars.is_empty() && !old.is_empty() => {
-                Err(format!("the venue returned no bars for {instrument}"))
+        Some(router) => match router
+            .fetch_bars_and_odd(&instrument, resolution, limit)
+            .await
+        {
+            Ok((bars, odd)) if bars.is_empty() && !old.is_empty() => {
+                let mut why = vec![format!(
+                    "the venue returned no usable bars for {instrument}"
+                )];
+                why.extend(history::odd_texts(&instrument, &odd));
+                Err(why.join(": "))
             }
-            Ok(bars) => Ok(bars),
+            Ok(answer) => Ok(answer),
             Err(e) => Err(format!("failed to fetch bars for {instrument}: {e}")),
         },
         None => Err("the live router is not enabled (offline mode)".to_string()),
     };
     match (fetched, old.last()) {
-        (Ok(bars), _) => {
+        (Ok((bars, odd)), _) => {
             let late = bars.last().filter(|last| {
                 parse_bar_kind(resolution) == Ok(SegmentKind::Bars1d)
                     && !crate::bars::is_latest(SegmentKind::Bars1d, last, now)
             });
-            let note = late.map(crate::bars::late_venue_note);
+            let mut notes = history::odd_texts(&instrument, &odd);
+            notes.extend(late.map(crate::bars::late_venue_note));
+            let note = (!notes.is_empty()).then(|| notes.join(". "));
             Ok(answer("live", &bars, note))
         }
         (Err(why), Some(last)) => {
@@ -1422,7 +1455,7 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
         ));
     }
     // What the symbols alone settle is refused before anything is downloaded.
-    CostModel::for_all(&ids, ctx.default_currency)?;
+    ctx.charges.for_all(&ids, ctx.default_currency)?;
 
     let vault = Vault::open(&ctx.vault_dir).map_err(|e| format!("failed to open vault: {e}"))?;
     let range = date_args(args)?;
@@ -1476,11 +1509,11 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
     let symbols: Vec<String> = ids.iter().map(ToString::to_string).collect();
     let symbols = symbols.join(",");
     // Again, now that the price feed has named the currencies the symbols leave open.
-    let (cost_model, currency) = match CostModel::for_all(&ids, ctx.default_currency)? {
+    let (cost_model, currency) = match ctx.charges.for_all(&ids, ctx.default_currency)? {
         Some(market) => market,
         None if several => return Err("the currency of the symbols is not known".into()),
         None => (
-            CostModel::for_instrument(&ids[0]),
+            ctx.charges.for_instrument(&ids[0]),
             ids[0].infer_currency(ctx.default_currency),
         ),
     };
@@ -1666,8 +1699,7 @@ async fn tool_settled_positions(ctx: &McpContext) -> Result<Value, String> {
 
 /// The ledger as saved, without checking waiting orders.
 pub(crate) fn tool_get_paper_positions(ctx: &McpContext) -> Result<Value, String> {
-    let paper = PaperBackplane::open(&ctx.paper_db_path)
-        .map_err(|e| format!("failed to open paper ledger: {e}"))?;
+    let paper = orders::open(ctx)?;
     let cash_balances = paper
         .cash_balances()
         .map_err(|e| format!("failed to read paper cash balances: {e}"))?;
@@ -1695,8 +1727,7 @@ fn tool_get_paper_fills(ctx: &McpContext, args: &Map<String, Value>) -> Result<V
         .try_exists()
         .map_err(|e| format!("failed to check paper ledger: {e}"))?;
     let fills = if exists {
-        PaperBackplane::open(&ctx.paper_db_path)
-            .map_err(|e| format!("failed to open paper ledger: {e}"))?
+        orders::open(ctx)?
             .recent_fills_filtered(order_id, limit)
             .map_err(|e| format!("failed to read paper fills: {e}"))?
     } else {
@@ -1708,11 +1739,16 @@ fn tool_get_paper_fills(ctx: &McpContext, args: &Map<String, Value>) -> Result<V
         "order_id_filter": order_id,
         "count": fills.len(),
         "fills": fills,
+        "notes": [],
         "disclaimer": DISCLAIMER,
     }))
 }
 
-fn parse_order(args: &Map<String, Value>, client_order_id: String) -> Result<Order, String> {
+fn parse_order(
+    charges: PriceList,
+    args: &Map<String, Value>,
+    client_order_id: String,
+) -> Result<Order, String> {
     let side = parse_side(required_str(args, "side")?)?;
     let instrument = parse_instrument(required_str(args, "symbol")?)?;
     let qty = Qty::new(parse_positive_decimal(required_str(args, "qty")?, "qty")?);
@@ -1722,7 +1758,7 @@ fn parse_order(args: &Map<String, Value>, client_order_id: String) -> Result<Ord
             Price::try_new(d).map_err(|e| format!("invalid limit price: {e}"))
         })
         .transpose()?;
-    let cost_model = order_cost_model(args, &instrument)?;
+    let cost_model = order_cost_model(charges, args, &instrument)?;
     Ok(Order {
         client_order_id,
         instrument,
@@ -1734,7 +1770,7 @@ fn parse_order(args: &Map<String, Value>, client_order_id: String) -> Result<Ord
 }
 
 async fn tool_preview_order(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, String> {
-    let order = parse_order(args, next_order_id())?;
+    let order = parse_order(ctx.charges, args, next_order_id())?;
     let notes = Notes::default();
     let outcome = orders::preview(ctx, &order, &notes).await?;
     let (qty, currency) = (order.qty.as_decimal(), outcome.currency);
@@ -1781,7 +1817,7 @@ async fn tool_place_paper_order(
     let client_order_id = optional_str(args, "client_order_id")
         .map(ToString::to_string)
         .unwrap_or_else(next_order_id);
-    let order = parse_order(args, client_order_id)?;
+    let order = parse_order(ctx.charges, args, client_order_id)?;
     let notes = Notes::default();
     let outcome = orders::submit(ctx, &order, &notes).await?;
     let event = outcome
@@ -1806,8 +1842,7 @@ async fn tool_cancel_paper_order(
     let order_id = required_str(args, "order_id")?;
     let notes = Notes::default();
     let settled = orders::settle_waiting(ctx, &notes).await?;
-    let mut paper = PaperBackplane::open(&ctx.paper_db_path)
-        .map_err(|e| format!("failed to open paper ledger: {e}"))?;
+    let mut paper = orders::open(ctx)?;
     let event = paper.cancel_order(order_id).map_err(|e| {
         format!("failed to cancel paper order `{order_id}`: {e}; just filled or ended: {settled:?}")
     })?;
@@ -1831,6 +1866,7 @@ mod tests {
     use rust_decimal_macros::dec;
     use std::collections::BTreeMap;
     use std::sync::Mutex;
+    use stockwise_engine::PaperBackplane;
     use stockwise_types::{OrderIntent, OrderType, TimeInForce};
     use stockwise_venues::{BinanceFeed, CoinbaseFeed, MemoryKeyring, YahooFeed};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2165,6 +2201,7 @@ mod tests {
             vault_dir: dir.0.join("vault"),
             paper_db_path: dir.0.join("paper.db"),
             default_currency: Currency::USD,
+            charges: stockwise_engine::PriceList::default(),
             risk_limits: RiskLimits {
                 max_order_notional: dec!(50000),
                 max_position_weight_pct: dec!(100),

@@ -2,6 +2,9 @@
 //! symbols. Both are the real program, with the same saved prices. Offline.
 #![cfg(unix)]
 
+mod offline;
+
+use offline::offline;
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, BufReader, Lines, Write};
@@ -60,9 +63,9 @@ impl Home {
             .env("HOME", &self.0)
             .env_remove("STOCKWISE_DATA_DIR")
             .env_remove("XDG_DATA_HOME")
-            .env_remove("XDG_CONFIG_HOME")
-            // Nothing may be downloaded.
-            .env("HTTPS_PROXY", "http://127.0.0.1:1");
+            .env_remove("XDG_CONFIG_HOME");
+        // Nothing may be downloaded.
+        offline(&mut command);
         command
     }
 
@@ -230,6 +233,20 @@ fn a_basket_and_several_symbols_give_the_numbers_of_the_command() {
     assert!(!tool["dividend_payments"].as_array().unwrap().is_empty());
     assert!(tool["index"].is_object(), "{}", tool["index_note"]);
     assert_same(&cli, &tool);
+    assert_eq!(chosen_today(&tool["warnings"].to_string()), 1);
+    // For a reader and on the saved page too, once each.
+    let page = home.0.join("page.html");
+    let args = ["backtest", &basket, "--symbols", symbols, "--from", FROM];
+    let out = home
+        .command()
+        .args(args)
+        .arg("--report")
+        .arg(&page)
+        .output();
+    let text = String::from_utf8(out.unwrap().stdout).unwrap();
+    for shown in [text, std::fs::read_to_string(page).unwrap()] {
+        assert_eq!(chosen_today(&shown), 1, "{shown}");
+    }
 
     let sma = example("sma.toml");
     let options = [
@@ -279,6 +296,16 @@ fn a_basket_and_several_symbols_give_the_numbers_of_the_command() {
     }
     let one = server.backtest(&sma, json!({ "symbol": "AAPL" })).unwrap();
     assert_same(&home.cli(&sma, "AAPL", &[]).unwrap(), &one);
+    assert_eq!(chosen_today(&one.to_string()), 0, "one share is no list");
+}
+
+/// How often `text`, whose lines may be wrapped, says that the list of symbols is from today.
+fn chosen_today(text: &str) -> usize {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words
+        .join(" ")
+        .matches("list of symbols was chosen today")
+        .count()
 }
 
 #[test]

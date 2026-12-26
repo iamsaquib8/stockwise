@@ -43,6 +43,17 @@ fn no_other_code_chooses_a_folder() {
         concat!("\ndir", "s ="),
         concat!("\ndirector", "ies ="),
     ];
+    // How the program itself could find such a folder by name. Tests set these for a program they start.
+    let names = [
+        "\"HOME\"",
+        "\"USERPROFILE\"",
+        "APPDATA\"",
+        "\"XDG_",
+        "Application Support",
+        ".local/share",
+        "\".config\"",
+        "\".cache\"",
+    ];
     let mut wrong = Vec::new();
     // The program itself. The other line in that file is the version for the workspace.
     let root = include_str!("../Cargo.toml");
@@ -57,6 +68,14 @@ fn no_other_code_chooses_a_folder() {
             let allowed = name == APPS && finder.starts_with("env_dir");
             if text.contains(finder) && !allowed {
                 wrong.push(format!("{name}: {}", finder.trim()));
+            }
+        }
+        let program = name.ends_with(".rs") && (name.starts_with("src/") || name.contains("/src/"));
+        if program && name != APPS {
+            for line in text.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                if names.iter().any(|n| line.contains(n)) {
+                    wrong.push(format!("{name}: {}", line.trim()));
+                }
             }
         }
     }
@@ -235,6 +254,56 @@ mod unix {
         }
     }
 
+    /// They are kept with the settings, which are in another usual folder than the account.
+    #[test]
+    fn imported_holdings_and_trades_are_those_of_the_folder() {
+        let place = Place::new("holdings");
+        let work = place.0.join("work");
+        std::fs::write(
+            work.join("shares.csv"),
+            "Holdings statement for stocks as on 20-10-2026,,,\n\
+             Stock Name,ISIN,Quantity,Average buy price\n\
+             ASIAN PAINTS LIMITED,INE021A01026,100,2410.04\n",
+        )
+        .unwrap();
+        std::fs::write(
+            work.join("orders.csv"),
+            "Order history for stocks from 01-01-2026 to 31-03-2026,,,,,,,,,\n\
+             Stock name,Symbol,ISIN,Type,Quantity,Value,Exchange,Exchange Order Id,Execution date and time,Order status\n\
+             ASIAN PAINTS LIMITED,ASIANPAINT,INE021A01026,BUY,10,24100.5,NSE,1100000000000001,16-03-2026 10:15 AM,Executed\n",
+        )
+        .unwrap();
+        let import = ["holdings", "import", "shares.csv", "--broker", "groww"];
+        let known = ["--match", "INE021A01026=ASIANPAINT.NS", "--yes"];
+        place.ok(&[&import[..], &known].concat());
+        place.ok(&[
+            "holdings",
+            "trades",
+            "orders.csv",
+            "--broker",
+            "groww",
+            "--yes",
+        ]);
+        assert_eq!(place.home_files(), [] as [PathBuf; 0]);
+        let holdings = place.data().join("holdings");
+        for name in ["groww.json", "groww-trades.json"] {
+            assert!(holdings.join(name).exists(), "{name}");
+        }
+        for path in files(&place.data()) {
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{}: {mode:o}", path.display());
+        }
+        // They are read from there too: another folder has none.
+        let returns = ["--json", "holdings", "returns"];
+        let other = place.0.join("test-2");
+        let mut command = place.plain(&returns);
+        let out = command.env("STOCKWISE_DATA_DIR", other).output().unwrap();
+        let said = String::from_utf8(out.stderr).unwrap();
+        assert!(said.contains("no trades are saved"), "{said}");
+        let said = String::from_utf8(place.run(&returns).stderr).unwrap();
+        assert!(!said.contains("no trades are saved"), "{said}");
+    }
+
     #[test]
     fn the_settings_and_the_paper_account_are_those_of_the_folder() {
         let place = Place::new("settings");
@@ -310,6 +379,7 @@ mod unix {
         for (key, name) in [
             ("paper_account", "paper.db"),
             ("saved_prices", "vault"),
+            ("holdings", "holdings"),
             ("cache", "cache"),
         ] {
             assert_eq!(said[key], data.join(name).to_str().unwrap(), "{key}");

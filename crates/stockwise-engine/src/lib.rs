@@ -12,11 +12,14 @@ pub mod indicators;
 pub mod insights;
 pub mod ledger;
 pub mod live;
+pub mod money_weighted;
 pub mod paper;
+mod paper_copy;
 mod paper_splits;
 mod paper_units;
 pub mod rebalance;
 pub mod replay;
+pub mod returns;
 pub mod risk_gate;
 pub mod rules;
 pub mod session;
@@ -28,9 +31,10 @@ pub mod strategy;
 pub mod today;
 pub mod toml_strategy;
 pub mod validation;
+pub mod verdict;
 pub mod volume;
 
-pub use costs::{Brokerage, Charges, CostEstimate, CostModel};
+pub use costs::{Brokerage, Charges, CostEstimate, CostModel, PriceList};
 pub use dividends::{DividendPayment, DividendSet, DividendSummary, closed_results};
 pub use error::{EngineError, RiskRejectReason};
 pub use exits::TrailingStopStrategy;
@@ -41,9 +45,9 @@ pub use indicators::{
 pub use ledger::PortfolioLedger;
 pub use live::{LiveBackplane, LiveConfirmation, LiveOrderRouter};
 pub use paper::{PaperBackplane, PaperBroker, check_order_pricing};
-pub use paper_splits::{BookedSplit, SplitCheck, SplitOutcome};
+pub use paper_splits::{BookedSplit, SplitCheck, SplitOutcome, split_since};
 pub use rebalance::{Every, RebalanceStrategy, Weights};
-pub use replay::{ReplayConfig, ReplayResult, run_replay, run_replay_after};
+pub use replay::{ReplayConfig, ReplayResult, run_replay, run_replay_after, run_replay_on};
 pub use risk_gate::RiskGate;
 pub use rules::{RuleCondition, RulesStrategy, Watched};
 pub use session::{Broker, step, warm_up};
@@ -55,7 +59,7 @@ pub use strategy::{Strategy, StrategyContext};
 pub use today::{QuoteDate, StartPrice};
 pub use toml_strategy::{
     StrategyKind, TomlStrategySpec, load_toml_strategy, parse_toml_strategy, resolve_strategy,
-    resolve_strategy_spec,
+    resolve_strategy_source, resolve_strategy_spec,
 };
 pub use validation::{
     BestOf, CpcvReport, CpcvTrial, MAX_CPCV_SPLITS, MonteCarloSummary, PboResult, SplitRange,

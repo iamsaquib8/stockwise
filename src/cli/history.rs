@@ -6,12 +6,14 @@ use crate::cli::{OutputFormat, bhavcopy, own, runtime, symbols};
 use anyhow::Result;
 #[cfg(test)]
 use rust_decimal_macros::dec;
+use std::collections::BTreeSet;
 use std::io::IsTerminal;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use stockwise_types::{Bar, InstrumentId};
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::{self, Note, Reporter, start_of};
-use stockwise_venues::{KeylessRouter, MarketFeed, VenueError};
+use stockwise_venues::{KeylessRouter, MarketFeed, OddBar};
 
 pub use history::Synced;
 pub(crate) use history::{DAY_NS, day_of, missing, now_ns, warmup_lead_ns};
@@ -84,25 +86,165 @@ pub(crate) fn clear_progress() {
     }
 }
 
+/// How long a load goes on before the first line about it, and between two lines.
+const FIRST_LINE: Duration = Duration::from_secs(5);
+const NEXT_LINE: Duration = Duration::from_secs(10);
+
+/// The place of a symbol among several, which is on the terminal. The line is cleared when this is
+/// dropped, so also when loading is refused, fails or is stopped.
+pub(super) struct Place(String);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        clear_progress();
+    }
+}
+
+/// Says on stderr how far a load of several symbols is. A terminal shows the place of each symbol on
+/// one line that is replaced. Anything else gets a whole line now and then, and none when it is quick.
+pub(super) struct Loading {
+    /// What is loaded, such as "prices".
+    what: &'static str,
+    of: usize,
+    begun: usize,
+    terminal: bool,
+    since: Instant,
+    next_line: Duration,
+}
+
+impl Loading {
+    pub(super) fn new(what: &'static str, of: usize) -> Self {
+        Self::on(what, of, std::io::stderr().is_terminal())
+    }
+
+    fn on(what: &'static str, of: usize, terminal: bool) -> Self {
+        Self {
+            what,
+            of,
+            begun: 0,
+            terminal,
+            since: Instant::now(),
+            next_line: FIRST_LINE,
+        }
+    }
+
+    /// Say that `id` is next. The place that a terminal shows stays there until it is dropped.
+    pub(super) fn next(&mut self, id: &InstrumentId) -> Option<Place> {
+        let (place, line) = self.step(id, self.since.elapsed());
+        if let Some(place) = &place {
+            eprint!("\r\x1b[K{place}: loading {} ", self.what);
+        }
+        if let Some(line) = line {
+            eprintln!("{line}");
+        }
+        place.map(Place)
+    }
+
+    /// The place of `id` for a terminal, or a line for anything else when one is due after `elapsed`.
+    fn step(&mut self, id: &InstrumentId, elapsed: Duration) -> (Option<String>, Option<String>) {
+        let ready = self.begun;
+        self.begun += 1;
+        if self.of < 2 {
+            return (None, None);
+        }
+        if self.terminal {
+            let id = id.to_string();
+            let name = id.strip_prefix("AUTO:").unwrap_or(&id);
+            return (Some(format!("{} of {}: {name}", self.begun, self.of)), None);
+        }
+        if elapsed < self.next_line {
+            return (None, None);
+        }
+        self.next_line = elapsed + NEXT_LINE;
+        let line = format!(
+            "loading {}: {ready} of {} symbols are ready",
+            self.what, self.of
+        );
+        (None, Some(line))
+    }
+}
+
+/// What a command says at once before it loads the prices of `ids`.
+pub(super) fn loading_text(ids: &[InstrumentId]) -> String {
+    match ids {
+        [id] => {
+            let id = id.to_string();
+            let name = id.strip_prefix("AUTO:").unwrap_or(&id);
+            format!("loading the prices of {name}")
+        }
+        _ => format!("loading the prices of {} symbols", ids.len()),
+    }
+}
+
+/// The line on a terminal while bars of `id` are downloaded. `place` is that of `id` among several.
+fn downloading_text(
+    place: Option<&str>,
+    id: &InstrumentId,
+    resolution: &str,
+    from_ns: i64,
+) -> String {
+    let id = id.to_string();
+    let from = day_of(from_ns);
+    format!(
+        "{}: downloading {resolution} bars from {from}",
+        place.unwrap_or(&id)
+    )
+}
+
+/// Texts of `odd` that are not in `told` yet. `run` can load the same bars again and again.
+fn news(id: &InstrumentId, odd: &[OddBar], told: &Mutex<BTreeSet<String>>) -> Vec<String> {
+    let mut told = told.lock().unwrap_or_else(|e| e.into_inner());
+    let mut texts = history::odd_texts(id, odd);
+    texts.retain(|text| told.insert(text.clone()));
+    texts
+}
+
+/// Name odd bars on stderr, the same ones once.
+pub(crate) fn say_odd(id: &InstrumentId, odd: &[OddBar]) {
+    static TOLD: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let texts = news(id, odd, &TOLD);
+    if !texts.is_empty() {
+        clear_progress();
+    }
+    for text in texts {
+        eprintln!("note: {text}");
+    }
+}
+
 /// Words the notes on stderr.
 struct Terminal;
 
 /// [`Terminal`] that keeps a last bar without an official close for the caller to report.
 #[derive(Default)]
-struct ForReport(Mutex<Option<Bar>>);
+struct ForReport {
+    unofficial: Mutex<Option<Bar>>,
+    place: Option<Place>,
+}
 
 impl Reporter for ForReport {
     fn note(&self, note: Note<'_>) {
-        match note {
-            Note::Unofficial { bar } => {
-                *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(bar.clone());
+        match (note, &self.place) {
+            (Note::Unofficial { bar }, _) => {
+                *self.unofficial.lock().unwrap_or_else(|e| e.into_inner()) = Some(bar.clone());
             }
-            other => Terminal.note(other),
+            (
+                Note::Downloading {
+                    id,
+                    resolution,
+                    from_ns,
+                },
+                Some(place),
+            ) => {
+                let text = downloading_text(Some(&place.0), id, resolution, from_ns);
+                eprint!("\r\x1b[K{text} ");
+            }
+            (other, place) => {
+                if place.is_some() {
+                    clear_progress();
+                }
+                Terminal.note(other);
+            }
         }
-    }
-
-    fn hint(&self, id: &InstrumentId, error: &VenueError) -> String {
-        Terminal.hint(id, error)
     }
 
     fn warn(&self, text: &str) {
@@ -119,10 +261,7 @@ impl Reporter for Terminal {
                 from_ns,
             } => {
                 if std::io::stderr().is_terminal() {
-                    eprint!(
-                        "\r{id}: downloading {resolution} bars from {} ",
-                        day_of(from_ns)
-                    );
+                    eprint!("\r{} ", downloading_text(None, id, resolution, from_ns));
                 }
             }
             Note::Rewritten { id } => eprintln!(
@@ -141,11 +280,8 @@ impl Reporter for Terminal {
                 eprintln!("warning: {}", history::no_lead_text(id, from_ns, error));
             }
             Note::Unofficial { bar } => eprintln!("note: {}", history::unofficial_text(bar)),
+            Note::Odd { id, odd } => say_odd(id, odd),
         }
-    }
-
-    fn hint(&self, id: &InstrumentId, error: &VenueError) -> String {
-        symbols::not_found_hint(id, error)
     }
 
     fn warn(&self, text: &str) {
@@ -182,19 +318,37 @@ pub async fn load_from(
     to: Option<i64>,
     lead_ns: i64,
 ) -> Result<(Vec<Bar>, Option<Bar>)> {
+    load_next(None, source, feed, vault, id, kind, from, to, lead_ns).await
+}
+
+/// [`load_from`] for one of several symbols, whose `place` [`Loading::next`] has shown.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn load_next(
+    place: Option<Place>,
+    source: Option<bhavcopy::Source>,
+    feed: &dyn MarketFeed,
+    vault: &Vault,
+    id: &InstrumentId,
+    kind: SegmentKind,
+    from: Option<i64>,
+    to: Option<i64>,
+    lead_ns: i64,
+) -> Result<(Vec<Bar>, Option<Bar>)> {
     bhavcopy::refuse_raw(id)?;
-    let report = ForReport::default();
-    let bars = match source {
-        Some(source) => bhavcopy::load_bars(source, vault, id, kind, from, to, lead_ns).await?,
-        None => {
-            let range = (from, to);
-            history::load_with_lead(feed, vault, id, kind, range, lead_ns, &report).await?
-        }
+    if let Some(source) = source {
+        // The files have notes and a progress line of their own.
+        drop(place);
+        let bars = bhavcopy::load_bars(source, vault, id, kind, from, to, lead_ns).await?;
+        return Ok((bars, None));
+    }
+    let report = ForReport {
+        place,
+        ..ForReport::default()
     };
-    Ok((
-        bars,
-        report.0.into_inner().unwrap_or_else(|e| e.into_inner()),
-    ))
+    let range = (from, to);
+    let bars = history::load_with_lead(feed, vault, id, kind, range, lead_ns, &report).await?;
+    let unofficial = report.unofficial.into_inner();
+    Ok((bars, unofficial.unwrap_or_else(|e| e.into_inner())))
 }
 
 /// Bars for a backtest: the saved ones, topped up first.
@@ -224,7 +378,8 @@ pub(crate) async fn pull(
         if bar_kind(resolution)? != SegmentKind::Bars1d {
             bail_invalid!("exchange files have daily bars only; use `--resolution 1d`");
         }
-        return bhavcopy::pull(vault, source, symbol, from, to, format).await;
+        let pulled = bhavcopy::pull(vault, source, symbol, from, to, format).await;
+        return symbols::suggest_from_files(pulled).await;
     }
     let Some(symbol) = symbol else {
         bail_invalid!("name a symbol, or a whole market with `--market`");
@@ -235,9 +390,10 @@ pub(crate) async fn pull(
     let (from, to) = date_range(from, to)?;
     let end = to.unwrap_or_else(now_ns);
     let router = KeylessRouter::new()?;
-    let start = start_of(&router, vault, &id, kind, from, end, &Terminal).await?;
+    let start = start_of(&router, vault, &id, kind, from, end, &Terminal).await;
+    let start = symbols::suggest(&id, start).await?;
     let synced = sync(&router, vault, &id, kind, start, end.min(now_ns())).await;
-    let synced = synced?;
+    let synced = symbols::suggest(&id, synced).await?;
 
     let bars = vault.read_bars(&id, kind, start, end)?;
     let mut summary = format!("pulled {} new bars for {id}", synced.new_bars);
