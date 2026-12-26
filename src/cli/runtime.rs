@@ -932,9 +932,11 @@ pub async fn run_mcp(
     transport: &str,
     port: Option<u16>,
 ) -> Result<()> {
-    let settings = std::sync::Arc::new(cfg.clone());
+    let (settings, file) = (cfg.clone(), config.map(std::path::Path::to_path_buf));
     let compare = move |asked| -> stockwise_mcp::Compared {
-        let settings = std::sync::Arc::clone(&settings);
+        // As they are now, like the command. While they cannot be read, those of the start.
+        let now = super::load_config(file.as_deref());
+        let settings = now.unwrap_or_else(|_| settings.clone());
         Box::pin(async move {
             let compared = super::run_compare::for_ai(&settings, asked).await;
             compared.map_err(|e| format!("{e:#}"))

@@ -4,7 +4,6 @@
 use crate::DISCLAIMER;
 use crate::server::{optional_str, required_str};
 use serde_json::{Map, Value, json};
-use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -16,6 +15,8 @@ const MAX_TRADES: usize = 50;
 pub struct CompareRun {
     /// The strategy as given to `run`, or its name.
     pub strategy: String,
+    /// Whether `strategy` is built in or a strategy file that may be read. Else it only names one.
+    pub readable: bool,
     /// The symbols that `run` traded.
     pub symbols: Option<Vec<String>>,
     /// The bar size of `run`.
@@ -38,13 +39,10 @@ pub(crate) async fn compare(
 ) -> Result<Value, String> {
     let comparer = comparer.ok_or("this server cannot compare paper runs")?;
     let strategy = required_str(args, "strategy")?;
-    // The caller may have no other way to read files. One that is gone can still be compared, because
+    // The caller may have no other way to read files, so any other file is not opened, and the answer does
+    // not say whether it exists. A strategy file that is gone or damaged can still be compared, because
     // `run` has saved its text.
-    let path = Path::new(strategy);
-    let names_a_file = path.components().count() > 1 || path.extension().is_some();
-    if names_a_file && path.exists() {
-        crate::strategy_file::checked(strategy)?;
-    }
+    let readable = crate::strategy_file::checked(strategy).is_ok();
     let text = |key| optional_str(args, key).map(str::to_string);
     let symbols = optional_str(args, "symbols").map(|list| {
         let symbols = list.split(',').map(str::trim).filter(|s| !s.is_empty());
@@ -55,6 +53,7 @@ pub(crate) async fn compare(
     }
     let asked = CompareRun {
         strategy: strategy.into(),
+        readable,
         symbols,
         resolution: text("resolution"),
         size: text("size"),

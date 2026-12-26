@@ -51,6 +51,8 @@ pub(super) struct Args {
     pub(super) resolution: Option<String>,
     pub(super) size: Option<String>,
     pub(super) from: Option<String>,
+    /// `strategy` is only a name to look for, and no file to read.
+    pub(super) name_only: bool,
 }
 
 /// The whole answer, as `--json` prints it.
@@ -265,6 +267,7 @@ pub(super) async fn for_ai(cfg: &WorkspaceConfig, asked: CompareRun) -> Result<V
         resolution: asked.resolution,
         size: asked.size,
         from: asked.from,
+        name_only: !asked.readable,
     };
     let notes = Notes::default();
     let mut answer = serde_json::to_value(comparison(cfg, &args, &notes).await?)?;
@@ -294,7 +297,9 @@ fn symbol_list(symbols: &[String]) -> String {
 /// The starts that `args` mean: of the newest one that fits, and every other with its settings.
 pub(super) fn choose(all: Vec<Past>, args: &Args, account: &Account) -> Result<Chosen> {
     let typed = args.strategy.trim();
-    let loaded = resolve_strategy_spec(typed, Qty::new(DEFAULT_ORDER_QTY)).ok();
+    let loaded = (!args.name_only)
+        .then(|| resolve_strategy_spec(typed, Qty::new(DEFAULT_ORDER_QTY)).ok())
+        .flatten();
     let name = loaded.as_ref().map_or(typed, |spec| spec.name.trim());
     let named = |p: &Past| p.settings.strategy == typed || p.settings.name == name;
 

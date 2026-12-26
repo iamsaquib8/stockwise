@@ -156,6 +156,11 @@ impl Home {
     }
 
     fn tool(&self, arguments: Value) -> Result<Value, String> {
+        self.tool_after(|| {}, arguments)
+    }
+
+    /// The answer of a server that was already on when `change` happened.
+    fn tool_after(&self, change: impl FnOnce(), arguments: Value) -> Result<Value, String> {
         let mut process = self
             .command()
             .arg("mcp")
@@ -178,6 +183,7 @@ impl Home {
                 "clientInfo": { "name": "test", "version": "0" },
             }),
         );
+        change();
         let answer = ask(
             "tools/call",
             json!({ "name": "compare_paper_run", "arguments": arguments }),
@@ -278,9 +284,26 @@ fn what_cannot_be_compared_is_refused_as_by_the_command() {
     // It may not be used to look into files.
     let secret = home.0.join("secret.txt");
     std::fs::write(&secret, "name = 'hidden'").unwrap();
-    let why = home
-        .tool(json!({ "strategy": secret.to_str().unwrap() }))
-        .unwrap_err();
-    assert!(why.contains("neither a built-in strategy"), "{why}");
-    assert!(!why.contains("hidden"), "{why}");
+    let ask = || {
+        home.tool(json!({ "strategy": secret.to_str().unwrap() }))
+            .unwrap_err()
+    };
+    let there = ask();
+    std::fs::remove_file(&secret).unwrap();
+    assert_eq!(there, ask(), "it says whether a file exists");
+    assert!(there.contains("has not traded"), "{there}");
+
+    // The file that `run` read is damaged now. Its text was saved, so both still compare.
+    std::fs::write(home.0.join("each.toml"), "name = ").unwrap();
+    let (cli, _) = home.cli(&["each.toml"]).unwrap();
+    let tool = home.tool(json!({ "strategy": "each.toml" })).unwrap();
+    assert_eq!(tool["bars"], cli["bars"]);
+
+    // Other charges in the settings than `run` had.
+    let settings = home.0.join("stockwise.toml");
+    let change = || std::fs::write(&settings, "charges = \"zerodha\"\n").unwrap();
+    let tool = home.tool_after(change, json!({ "strategy": "each" }));
+    let tool = tool.unwrap();
+    let notes = tool["notes"].to_string();
+    assert!(notes.contains("`charges` setting has changed"), "{notes}");
 }
