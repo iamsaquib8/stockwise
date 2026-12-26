@@ -1,4 +1,4 @@
-//! `stockwise holdings returns` as a program. All offline: every case ends before a price is needed.
+//! `stockwise holdings returns` and `stockwise report` as a program. All offline: every case ends before a price is needed.
 #![cfg(unix)]
 
 use std::process::{Command, Output};
@@ -44,4 +44,34 @@ fn what_it_cannot_do_is_refused_before_anything_is_read() {
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success() && err.contains(want), "{err}");
     }
+}
+
+#[test]
+fn a_report_with_nothing_in_it_is_still_a_private_page() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = std::env::temp_dir().join(format!("stockwise-report-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_stockwise"))
+        .args(["report", "--month", "2026-11", "--no-open"])
+        .current_dir(&home)
+        .env("HOME", &home)
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    let page = text.lines().find_map(|l| l.strip_prefix("Page: ")).unwrap();
+    assert!(page.ends_with("stockwise/reports/2026-11.html"), "{page}");
+    let mode = std::fs::metadata(page).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    // Nothing in the current folder but the folders of the settings and the data.
+    let here = std::fs::read_dir(&home).unwrap();
+    let here: Vec<_> = here.map(|e| e.unwrap().file_name()).collect();
+    assert!(
+        here.iter().all(|n| n == "Library" || n == ".local"),
+        "{here:?}"
+    );
+    std::fs::remove_dir_all(&home).unwrap();
 }
