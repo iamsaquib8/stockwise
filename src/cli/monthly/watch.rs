@@ -1,9 +1,9 @@
 //! On which days a paper strategy was on, from the files that `run` and `run --once` keep beside the paper account.
 
+use crate::cli::run_days;
 use crate::cli::run_log::{self, Past, Settings};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::{DateTime, NaiveDate};
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use stockwise_types::{Currency, InstrumentId};
@@ -86,27 +86,28 @@ impl Runs {
             runs: runs.into_iter().map(Run::of).collect(),
             missed: BTreeMap::new(),
         };
-        for (name, text) in files(&account.with_file_name("run-days"), "json")? {
-            let Ok(saved) = serde_json::from_str::<Value>(&text) else {
+        let dir = run_days::dir_beside(account);
+        for name in all.names() {
+            // The lines of `run-history` say the same, so a damaged file here costs nothing.
+            let Ok(saved) = run_days::look(&dir, &name) else {
                 continue;
             };
-            for (share, kept) in saved["shares"].as_object().into_iter().flatten() {
-                let days = kept["missed"].as_array().into_iter().flatten();
-                let days: DaySet = days.filter_map(|d| d.as_str()?.parse().ok()).collect();
+            let mut missed = BTreeMap::new();
+            for (share, kept) in saved.shares {
+                let days: DaySet = kept.missed.iter().filter_map(|d| d.parse().ok()).collect();
                 if let Ok(share) = share.parse()
                     && !days.is_empty()
                 {
-                    let missed = all.missed.entry(plain_file_name(&name)).or_default();
                     missed.insert(share, days);
                 }
             }
+            all.missed.insert(name, missed);
         }
         Ok(all)
     }
 
     pub(super) fn names(&self) -> BTreeSet<String> {
-        let runs = self.runs.iter().map(|r| r.name.clone());
-        runs.chain(self.missed.keys().cloned()).collect()
+        self.runs.iter().map(|r| r.name.clone()).collect()
     }
 
     /// Forget the starts whose fills are not among `known`, and every older one: they belong to an account that was
@@ -205,43 +206,4 @@ impl Runs {
 pub(super) struct Days {
     pub(super) all: DaySet,
     pub(super) off: DaySet,
-}
-
-/// Name and text of each file in `folder` that ends in `ending`. No folder is no files.
-fn files(folder: &Path, ending: &str) -> Result<Vec<(String, String)>> {
-    let cannot = |path: &Path| format!("cannot read {}", path.display());
-    let entries = match std::fs::read_dir(folder) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e).with_context(|| cannot(folder)),
-    };
-    let mut files = Vec::new();
-    for entry in entries {
-        let path = entry?.path();
-        if path.extension().is_some_and(|e| e == ending) {
-            let text = std::fs::read(&path).with_context(|| cannot(&path))?;
-            let name = path.file_stem().unwrap_or_default().to_string_lossy();
-            let text = String::from_utf8_lossy(&text);
-            files.push((name.into_owned(), text.into_owned()));
-        }
-    }
-    files.sort();
-    Ok(files)
-}
-
-/// `run --once` writes a character that a file name cannot have as `%20.`, its number in hexadecimal.
-fn plain_file_name(name: &str) -> String {
-    let mut out = String::new();
-    let mut rest = name;
-    while let Some((before, after)) = rest.split_once('%') {
-        out.push_str(before);
-        let coded = after.split_once('.').and_then(|(code, rest)| {
-            let c = char::from_u32(u32::from_str_radix(code, 16).ok()?)?;
-            Some((c, rest))
-        });
-        let (c, after) = coded.unwrap_or(('%', after));
-        out.push(c);
-        rest = after;
-    }
-    out + rest
 }

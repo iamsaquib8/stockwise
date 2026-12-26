@@ -3,6 +3,7 @@ use super::watch::{Run, Runs};
 use super::*;
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::returns::tests::{Feed, day, folder, line, ns};
+use crate::cli::run_days;
 use crate::cli::run_log::{Line, RunLog, Seen, Settings, dir_beside};
 use chrono::Days;
 use rust_decimal::Decimal;
@@ -768,7 +769,7 @@ async fn it_gives_no_advice_and_no_promise() {
 async fn the_account_and_the_notes_of_run_are_only_read() {
     let folder = std::env::temp_dir().join(format!("sw-month-read-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&folder);
-    std::fs::create_dir_all(folder.join("run-days")).unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
     let account = folder.join("paper.db");
     assert!(read(&account).unwrap().fills.is_empty());
     assert!(!account.exists());
@@ -801,14 +802,22 @@ async fn the_account_and_the_notes_of_run_are_only_read() {
         }
     };
     start("2026-11-02", None);
-    let days = json!({"shares": {"AUTO:TCS.NS": {"decided_ns": 1, "missed": ["2026-11-04"]}}, "strategies": {}});
-    std::fs::write(folder.join("run-days/my%20.rule.json"), days.to_string()).unwrap();
+    let late = run_days::Days::claim(&run_days::dir_beside(&account), "sma-cross", &ids);
+    let late = late.unwrap().unwrap();
+    late.change(|saved| {
+        let share = saved.shares.entry(run_days::key(&ids[0])).or_default();
+        share.missed.push("2026-11-04".into());
+    })
+    .unwrap();
+    let count = || std::fs::read_dir(folder.join("run-days")).unwrap().count();
+    let locks = count();
     let before = std::fs::metadata(&account).unwrap().modified().unwrap();
     let facts = read(&account).unwrap();
     assert_eq!(
         std::fs::metadata(&account).unwrap().modified().unwrap(),
         before
     );
+    let locks_after = count();
     // A fill that is not in this account belongs to an older one.
     start("2026-11-05", Some("run-1-sma-cross-1"));
     let lost = read(&account).unwrap();
@@ -828,8 +837,10 @@ async fn the_account_and_the_notes_of_run_are_only_read() {
         [day("2026-11-03"), day("2026-11-04")].into()
     );
     assert_eq!(
-        facts.runs.missed["my rule"][&ids[0]],
+        facts.runs.missed["sma-cross"][&ids[0]],
         [day("2026-11-04")].into()
     );
     assert!(lost.runs.runs.is_empty());
+    // While `run --once` is at work the report still reads its file, and it leaves no lock behind.
+    assert_eq!(locks, locks_after);
 }
