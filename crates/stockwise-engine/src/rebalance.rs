@@ -7,7 +7,8 @@
 //!
 //! Sells go out first and fill at the next open. Buys follow on the next finished day, sized from
 //! the cash that is there by then. When the volume lets a sell fill only in part, it goes on at the
-//! next opens, and buys go out each day with the cash it brought. A new period starts afresh.
+//! next opens, and buys go out each day with the cash it brought. A new period starts afresh: a sell
+//! that still waits is cancelled, and what is too much by then is sold instead.
 
 use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
@@ -29,7 +30,8 @@ use stockwise_types::{
 /// Orders below this percent of the account are left out unless the file says otherwise.
 const DEFAULT_MIN_TRADE_PCT: Decimal = dec!(0.5);
 
-/// A symbol without a bar for more than this many days is not waited for and gets no order.
+/// A symbol without a bar for more than this many days is not waited for and gets no order, except in
+/// place of a sell that still waits.
 const LIVE_DAYS: i64 = 7;
 
 /// How often a basket is rebalanced.
@@ -480,17 +482,18 @@ impl RebalanceStrategy {
 
         let period = self.plan.every.map(|every| every.period(day));
         let mut out = Vec::new();
+        let mut unsold = BTreeSet::new();
         if self.targets.is_empty() || period != self.period {
             self.targets = self.choose();
             self.period = period;
-            out = self.cancel_begun();
+            (out, unsold) = self.cancel_outdated();
         } else if self.owes_buys {
             return self.buys(ctx, currency, equity, false);
         } else if !self.drifted(ctx, equity) {
             return self.buys(ctx, currency, equity, !self.late_cash);
         }
 
-        let sells = self.sells(ctx, equity);
+        let sells = self.sells(ctx, equity, &unsold);
         if sells.is_empty() {
             out.extend(self.buys(ctx, currency, equity, false));
             return out;
@@ -500,19 +503,25 @@ impl RebalanceStrategy {
         out
     }
 
-    /// Cancel the orders that are filled in part.
-    fn cancel_begun(&mut self) -> Vec<OrderIntent> {
-        let mut out = Vec::new();
+    /// Cancel the sells and what is left of partly filled buys, whose quantities are from before this
+    /// rebalance. Also returns the symbols of the sells.
+    fn cancel_outdated(&mut self) -> (Vec<OrderIntent>, BTreeSet<InstrumentId>) {
+        let (mut out, mut unsold) = (Vec::new(), BTreeSet::new());
         self.pending.retain(|instrument, order| {
-            if order.begun {
-                out.push(OrderIntent::Cancel {
-                    client_order_id: order.client_order_id.clone(),
-                    instrument: instrument.clone(),
-                });
+            let sell = order.cost.is_zero();
+            if !sell && !order.begun {
+                return true;
             }
-            !order.begun
+            out.push(OrderIntent::Cancel {
+                client_order_id: order.client_order_id.clone(),
+                instrument: instrument.clone(),
+            });
+            if sell {
+                unsold.insert(instrument.clone());
+            }
+            false
         });
-        out
+        (out, unsold)
     }
 
     /// Symbols that can be traded now, with their close, holding and target weight.
@@ -520,8 +529,16 @@ impl RebalanceStrategy {
         &self,
         ctx: &StrategyContext<'_>,
     ) -> Vec<(InstrumentId, Decimal, Decimal, Decimal)> {
-        self.live
-            .iter()
+        self.open_to_orders(ctx, self.live.iter())
+    }
+
+    /// Those of `symbols` that have a price and no order, as [`Self::tradable`] lists them.
+    fn open_to_orders<'a>(
+        &self,
+        ctx: &StrategyContext<'_>,
+        symbols: impl Iterator<Item = &'a InstrumentId>,
+    ) -> Vec<(InstrumentId, Decimal, Decimal, Decimal)> {
+        symbols
             .filter(|i| !self.pending.contains_key(i))
             .filter_map(|i| {
                 let close = self.closes.get(i)?.as_decimal();
@@ -552,9 +569,16 @@ impl RebalanceStrategy {
         qty > Decimal::ZERO && qty * close * Decimal::ONE_HUNDRED >= self.plan.min_trade * equity
     }
 
-    fn sells(&mut self, ctx: &StrategyContext<'_>, equity: Decimal) -> Vec<OrderIntent> {
+    /// Sell what is above the targets, also of the `unsold` symbols that no longer trade.
+    fn sells(
+        &mut self,
+        ctx: &StrategyContext<'_>,
+        equity: Decimal,
+        unsold: &BTreeSet<InstrumentId>,
+    ) -> Vec<OrderIntent> {
         let mut out = Vec::new();
-        for (instrument, close, held, target) in self.tradable(ctx) {
+        let symbols = self.live.union(unsold);
+        for (instrument, close, held, target) in self.open_to_orders(ctx, symbols) {
             let goal = goal(&instrument, close, target, equity);
             let qty = held - goal;
             if self.worth_it(qty, close, equity) {

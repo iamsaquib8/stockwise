@@ -199,6 +199,11 @@ fn assert_same(cli: &Value, tool: &Value) {
     for left_out in ["equity_curve", "reject_reasons"] {
         assert!(want.remove(left_out).is_some(), "{left_out}");
     }
+    // The tool does not name the source of its prices and the last bar yet (issue 338).
+    for not_yet in ["source", "last_bar"] {
+        assert!(want.remove(not_yet).is_some(), "{not_yet}");
+        assert!(tool.get(not_yet).is_none(), "compare `{not_yet}` as well");
+    }
     for (command, tool) in [("bars", "bar_count"), ("walk_forward", "walkforward")] {
         if let Some(value) = want.remove(command) {
             want.insert(tool.into(), value);

@@ -10,6 +10,7 @@ pub mod references;
 pub mod risk;
 pub mod secrets;
 pub mod session;
+pub mod splits;
 pub mod traits;
 pub mod waiting;
 
@@ -24,7 +25,7 @@ pub use currency::with_currency;
 pub use feeds::{
     BinanceFeed, CoinbaseFeed, KeylessRouter, Listing, LiveConfig, LiveFeed, MIN_POLL_INTERVAL,
     Source, SymbolState, SymbolStatus, YahooFeed, ensure_bookable, ensure_supported,
-    quote_currency_known, route_venue,
+    quote_currency_known, route_venue, venue_label,
 };
 pub use http::{USER_AGENT, build_http_client, sha256_hex};
 pub use secrets::{
