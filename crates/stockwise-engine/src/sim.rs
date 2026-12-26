@@ -3,7 +3,7 @@
 //! Backtests own one. Paper trading loads one from its database for each operation, so both
 //! accept, refuse, fill and expire orders by the same rules.
 
-use crate::costs::{CostModel, PriceList};
+use crate::costs::{CostModel, PriceList, most_payable};
 use crate::dividends::{DividendBook, DividendPayment, pay};
 use crate::error::{EngineError, RiskRejectReason};
 use crate::fill::{Match, first_price_ts_ns, is_one_shot, match_now, match_waiting, price_quote};
@@ -859,8 +859,9 @@ impl SimBroker {
         if order.side == Side::Sell || qty.as_decimal() <= closes {
             return Ok(qty);
         }
-        let (model, currency) = (&waiting.cost_model, waiting.currency);
-        let free = self.free_cash(currency, at_ns).ok_or_else(overflow)?;
+        let free = self
+            .free_cash(waiting.currency, at_ns)
+            .ok_or_else(overflow)?;
         let (fee, _) = waiting.fee(price, qty, at_ns).ok_or_else(overflow)?;
         let cost = price
             .as_decimal()
@@ -871,9 +872,8 @@ impl SimBroker {
             return Ok(qty);
         }
         let step = quantity_step(&order.instrument);
-        let fits = model
-            .affordable(free.max(Decimal::ZERO), price, step, currency)
-            .ok_or_else(overflow)?;
+        let fee = |qty| Some(waiting.fee(price, qty, at_ns)?.0);
+        let fits = most_payable(free.max(Decimal::ZERO), price, step, fee).ok_or_else(overflow)?;
         Ok(Qty::new(fits.as_decimal().max(closes)))
     }
 
