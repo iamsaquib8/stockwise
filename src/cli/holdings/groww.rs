@@ -29,17 +29,35 @@ const PREAMBLE: usize = 40;
 /// The lines above the first table that has all `columns`, where each column is, and the lines below.
 type Found<'a, const N: usize> = (&'a [Row], [usize; N], &'a [Row]);
 
-fn find<'a, const N: usize>(tables: &'a [Vec<Row>], columns: [&str; N]) -> Option<Found<'a, N>> {
-    tables.iter().find_map(|rows| {
-        rows.iter().take(PREAMBLE).enumerate().find_map(|(i, row)| {
-            let mut at = [0; N];
-            for (at, column) in at.iter_mut().zip(columns) {
-                let mut cells = 0..row.cells.len();
-                *at = cells.find(|&c| row.cell(c).eq_ignore_ascii_case(column))?;
+/// Other columns than the needed ones are ignored. `what` names the file for the error.
+fn find<'a, const N: usize>(
+    tables: &'a [Vec<Row>],
+    columns: [&str; N],
+    what: &str,
+) -> Result<Found<'a, N>, String> {
+    for rows in tables {
+        for (i, row) in rows.iter().take(PREAMBLE).enumerate() {
+            let places = columns.map(|column| {
+                let cells = 0..row.cells.len();
+                cells.filter(move |&c| row.cell(c).eq_ignore_ascii_case(column))
+            });
+            let places = places.map(Iterator::collect::<Vec<_>>);
+            if places.iter().any(Vec::is_empty) {
+                continue;
             }
-            Some((&rows[..i], at, &rows[i + 1..]))
-        })
-    })
+            if let Some(twice) = places.iter().position(|at| at.len() > 1) {
+                return Err(format!(
+                    "row {} has the column {} more than once",
+                    row.number, columns[twice]
+                ));
+            }
+            return Ok((&rows[..i], places.map(|at| at[0]), &rows[i + 1..]));
+        }
+    }
+    Err(format!(
+        "it is not Groww's {what}, or Groww changed it: no table has the columns {}",
+        columns.join(", ")
+    ))
 }
 
 /// `2,41,004.00` or `₹ 12.5`. A spreadsheet stores 0.1 as 0.10000000000000001, so digits past the
@@ -95,12 +113,8 @@ fn as_on(preamble: &[Row]) -> Option<NaiveDate> {
 
 /// Read the holdings file. Names and client codes above the table are not looked at.
 pub(super) fn holdings(tables: &[Vec<Row>]) -> Result<HoldingsFile, String> {
-    let Some((preamble, [name, isin, quantity, average], rows)) = find(tables, HOLDINGS) else {
-        return Err(format!(
-            "it is not Groww's holdings file, or Groww changed it: no table has the columns {}",
-            HOLDINGS.join(", ")
-        ));
-    };
+    let (preamble, [name, isin, quantity, average], rows) =
+        find(tables, HOLDINGS, "holdings file")?;
     let (mut held, mut bad): (Vec<Held>, _) = (Vec::new(), Vec::new());
     for row in rows {
         let (id, count, cost) = (row.cell(isin), row.cell(quantity), row.cell(average));
@@ -170,12 +184,7 @@ pub(super) struct TradesFile {
 
 /// Read the "Stocks Order History" file. One line is one order; the file has no price and no charges.
 pub(super) fn trades(tables: &[Vec<Row>]) -> Result<TradesFile, String> {
-    let Some((_, at, rows)) = find(tables, TRADES) else {
-        return Err(format!(
-            "it is not Groww's \"Stocks Order History\" file, or Groww changed it: no table has the columns {}",
-            TRADES.join(", ")
-        ));
-    };
+    let (_, at, rows) = find(tables, TRADES, "\"Stocks Order History\" file")?;
     let (mut trades, mut bad) = (Vec::<Trade>::new(), Vec::new());
     let (mut not_done, mut ids) = (BTreeMap::new(), BTreeSet::new());
     for row in rows {
@@ -428,6 +437,7 @@ MADE UP LIMITED,M&M-UP,INE000A00005,BUY,5,50,NSE,1100000000000003,17-03-2026 02:
         for (from, to, why) in [
             ("16-03-2026 10:15 AM", "3/16/2026 10:15", "date"),
             ("16-03-2026 10:15 AM", "46097.42", "date"),
+            ("16-03-2026 10:15 AM", "", "date"),
             (",BUY,10.0", ",HOLD,10.0", "BUY nor SELL"),
             (",10.0,", ",-10,", "quantity"),
             ("\"24,100.50\"", "", "value"),
@@ -459,6 +469,16 @@ MADE UP LIMITED,M&M-UP,INE000A00005,BUY,5,50,NSE,1100000000000003,17-03-2026 02:
         assert!(err.contains("row 10: ") && err.contains("twice"), "{err}");
         assert!(orders(FILE).unwrap_err().contains("Stocks Order History"));
         assert!(read(ORDERS).unwrap_err().contains("Average buy price"));
+    }
+
+    #[test]
+    fn a_needed_column_that_is_there_twice_is_refused_and_an_extra_one_is_not() {
+        let twice = "Stock Name,ISIN,Quantity,Average buy price,QUANTITY\nX,INE021A01026,5,10,50\n";
+        let err = read(&format!("A PERSON\n{twice}")).unwrap_err();
+        assert!(err.contains("row 2") && err.contains("Quantity"), "{err}");
+        assert!(!err.contains("PERSON"), "{err}");
+        let extra = "Stock Name,New,ISIN,Quantity,New,Average buy price\nX,1,INE021A01026,5,2,10\n";
+        assert_eq!(read(extra).unwrap().held[0].quantity, dec!(5));
     }
 
     #[test]

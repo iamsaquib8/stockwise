@@ -5,6 +5,7 @@ use super::report::{self, BacktestOutput, Run};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::path::{Path, PathBuf};
+use stockwise_engine::benchmark::CHOSEN_TODAY;
 use stockwise_engine::insights::{Curve, TestFact};
 use stockwise_types::private_fs;
 
@@ -90,12 +91,20 @@ fn note(output: &BacktestOutput) -> Option<String> {
     let notes: Vec<String> = [
         report::not_bought_note(output),
         first_of(missing.map(|m| format!("This test has {}.", m.text()))),
-        first_of(warnings.map(|w| format!("Warning: {}.", plain(w)))),
+        first_of(list_note_last(warnings).map(|w| format!("Warning: {}.", plain(w)))),
     ]
     .into_iter()
     .flatten()
     .collect();
     (!notes.is_empty()).then(|| notes.join(" "))
+}
+
+/// `warnings` with the note that every list of symbols gets at the end: only the first is shown.
+fn list_note_last<'a>(
+    warnings: impl Iterator<Item = &'a String> + Clone,
+) -> impl Iterator<Item = &'a String> {
+    let own = warnings.clone().filter(|w| *w != CHOSEN_TODAY);
+    own.chain(warnings.filter(|w| *w == CHOSEN_TODAY))
 }
 
 /// Engine texts name symbols in full.
@@ -145,6 +154,21 @@ mod tests {
         }
         assert!(thin(&[], dec!(100)).is_empty());
         assert!(thin(&[(0, dec!(1))], dec!(0)).is_empty());
+    }
+
+    #[test]
+    fn what_is_wrong_with_the_test_comes_before_the_note_on_every_list() {
+        let texts = |warnings: &[&str]| {
+            let warnings: Vec<String> = warnings.iter().map(ToString::to_string).collect();
+            first_of(list_note_last(warnings.iter()).map(Clone::clone))
+        };
+        let more = "a cold start The backtest lists 1 more like this.";
+        assert_eq!(
+            texts(&[CHOSEN_TODAY, "a cold start"]).as_deref(),
+            Some(more)
+        );
+        assert_eq!(texts(&[CHOSEN_TODAY]).as_deref(), Some(CHOSEN_TODAY));
+        assert_eq!(texts(&[]), None);
     }
 
     #[test]

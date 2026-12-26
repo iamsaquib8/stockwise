@@ -14,6 +14,7 @@ pub mod ledger;
 pub mod live;
 pub mod money_weighted;
 pub mod paper;
+mod paper_copy;
 mod paper_splits;
 mod paper_units;
 pub mod rebalance;

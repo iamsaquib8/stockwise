@@ -75,8 +75,8 @@ When a source does not answer, the row shows the last good price that `watch` or
 age. In `--json` it is under `last_good`, and `last` stays empty. If no symbol has a current price, the
 command still ends with exit code 1. [Orders never use such a price](data.md#when-a-source-fails).
 
-Well-known company names work: `"State Bank of India"` is `SBIN.NS`. For a symbol or name it does not
-know, `watch` searches Yahoo once and suggests up to three matches. `order` takes exact symbols only.
+Well-known company names work: `"State Bank of India"` is `SBIN.NS`. For other names see
+[Symbols](#names-stockwise-does-not-know).
 
 `--portfolio` shows what your holdings (typed `[[lots]]` and [imported](#holdings) ones) are worth, today's change and total gain, per currency and
 converted to your configured `currency`. With `--paper` it shows the paper account instead. A holding
@@ -254,12 +254,13 @@ The desk, `watch --portfolio`, `statusbar --portfolio` and `dashboard` then show
 - **Where it is saved.** In `stockwise/holdings/` in your OS config directory, readable only by you on
   Linux and macOS, and never in the current folder. Your name and client code are not read or saved.
 - **Importing again.** The same file changes nothing. A newer one replaces the shares of that broker and
-  nothing else. An older one is refused.
+  nothing else. An older one is refused, and so is one without a date if the saved shares have one.
 - **Typed `[[lots]]` stay.** If you typed the same shares before, both are counted. The import tells you
   which ones.
 - **Splits and bonus issues** after the date of the file are not applied. Download a new file.
-- A row that cannot be read is named by its number, and then nothing is imported. So is a file with other
-  columns: Groww does not document its file, so StockWise reads only the layout it knows.
+- A row that cannot be read is named by its number, and then nothing is imported. A file in which a needed
+  column is missing or there twice is refused too: Groww does not document its file, so StockWise reads
+  only the names it knows. Columns it does not need are ignored.
 - Mutual funds are not read.
 
 To forget an import, delete `groww.json` in that folder.
@@ -282,7 +283,7 @@ It shows a summary and asks before it saves. `--broker` and `--yes` work as for 
   names; for that, the symbols of your trades are asked for. Shares from an IPO, a gift, a demerger or
   another broker are in no order history, so they show up as a difference. Run the command with the same
   file again to compare again.
-- **Refused** are files with other columns and rows that are not certain, such as an unknown order status,
+- **Refused** are files without the columns it needs, or with one of them twice, and rows that are not certain, such as an unknown order status,
   a date a spreadsheet has rewritten, or an order that is there twice. Use the file as downloaded.
 - Cancelled, rejected and failed orders are left out and counted. Futures and options are not read.
 - Saved as traded, not adjusted for splits, in `groww-trades.json` in the same folder.
@@ -421,7 +422,32 @@ Registers the MCP server with an AI host. Without a host, or with `--list`, it c
 | Crypto | `BTC-USD`, `COINBASE:ETH-USD`, `BINANCE:BTCUSDT`, `ETHUSDT` |
 | Other exchanges | `LON:VWRL`, `HKEX:700`, or a Yahoo ticker such as `VOD.L` |
 
-`watch` accepts names such as `TCS`, `NIFTY`, `BANKNIFTY`, `SENSEX` and `SPX`. `order` needs the exact ticker. Unknown `VENUE:` prefixes are refused.
+`watch`, `backtest`, `run` and `vault` accept names such as `TCS`, `NIFTY`, `BANKNIFTY`, `SENSEX` and
+`SPX`. `order` needs the exact ticker. Unknown `VENUE:` prefixes are refused.
+
+### Names StockWise does not know
+
+`watch`, `backtest`, `run`, `vault pull` and `order` search Yahoo and suggest up to three matches. The
+search takes four seconds at most.
+
+In a terminal, `watch`, `backtest` and `vault pull` show the matches as a numbered list:
+
+```text
+no instrument called `SUZLON` was found. Did you mean one of these?
+  1  SUZLON.NS  SUZLON ENERGY LIMITED
+  2  SUZLON.BO  SUZLON ENERGY LTD.
+Type a number from 1 to 2, or press Enter for none:
+```
+
+They ask only about symbols you type, not about those in `stockwise.toml`. With `--json` or `--csv`, or
+when input or output is not a terminal, nothing waits for an answer: the matches are in the error.
+`order` and `run` place paper orders, so they never offer a list. They stop and name the symbols to type.
+
+`backtest --own-prices` searches nothing and suggests only shares whose prices you loaded.
+
+`vault verify` and `vault export` read what is saved and search nothing. They offer a list only for
+built-in names with several listings, such as `HDFC`. An export stops if nothing is saved for the share
+you pick.
 
 ## Configuration
 
