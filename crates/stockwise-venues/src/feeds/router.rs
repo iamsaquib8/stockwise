@@ -33,6 +33,17 @@ pub fn route_venue(instrument: &InstrumentId) -> &'static str {
     "yahoo"
 }
 
+/// The name of a venue from [`route_venue`] for a reader.
+#[must_use]
+pub fn venue_label(venue: &str) -> &str {
+    match venue {
+        "binance" => "Binance",
+        "coinbase" => "Coinbase",
+        "yahoo" => "Yahoo Finance",
+        other => other,
+    }
+}
+
 /// Prefixes that leave the symbol as typed: US exchanges and broker venue names.
 const PLAIN_VENUES: &[&str] = &[
     "AUTO", "YAHOO", "BINANCE", "COINBASE", "NASDAQ", "NYSE", "AMEX", "ARCA", "NYSEARCA", "BATS",
