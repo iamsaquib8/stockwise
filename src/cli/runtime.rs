@@ -7,6 +7,7 @@ use crate::cli::history;
 use crate::cli::last_test;
 use crate::cli::quotes::{self, emit_quotes};
 use crate::cli::record;
+use crate::cli::references;
 use crate::cli::report::{self, BacktestOutput};
 use crate::cli::symbols;
 use crate::cli::{OutputFormat, VaultCommand, csv_escape, output, own, paper};
@@ -414,6 +415,7 @@ pub async fn run_backtest(
     }
     spec = spec.with_symbols(&ids);
     spec.check_limits(&cfg.risk)
+        .and_then(|()| spec.reference_symbols())
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
     // Earlier bars get the indicators ready, so that the first day asked for can already trade.
     let warmup = spec.warmup_bars();
@@ -486,6 +488,10 @@ pub async fn run_backtest(
              the test, so its averages start cold and its signals can come late"
         )
     });
+    let (spec, late, about_references) = references::load(spec, &router, &vault, kind, &events)
+        .await
+        .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
+    unofficial_closes.extend(late);
     let ready = period_count(&earlier);
     let replay_cfg = ReplayConfig {
         initial_cash: Money::new(paper::DEFAULT_PAPER_CASH, base_currency),
@@ -565,6 +571,7 @@ pub async fn run_backtest(
     )?;
     assessment.warnings.extend(cold);
     assessment.warnings.extend(not_adjusted);
+    assessment.warnings.extend(about_references);
     if let Some(why) = no_dividends {
         report::explain_no_dividends(&mut assessment, &why);
     }

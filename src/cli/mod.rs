@@ -19,6 +19,7 @@ mod paper;
 mod portfolio;
 mod quotes;
 mod record;
+mod references;
 mod report;
 mod report_html;
 pub mod risk;
