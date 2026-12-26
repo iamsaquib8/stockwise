@@ -3,6 +3,7 @@
 use crate::cli::bhavcopy::MissingDays;
 use crate::cli::error::bail_invalid;
 use crate::cli::history::{self, BarQuery};
+use crate::cli::quotes::utc_time;
 use crate::cli::{OutputFormat, csv_escape, report_html};
 use anyhow::{Context, Result};
 use chrono::DateTime;
@@ -20,7 +21,7 @@ use stockwise_engine::{
 };
 use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent};
 use stockwise_vault::{SegmentKind, Vault};
-use stockwise_venues::{MarketFeed, history::unofficial_text, quote_currency_known};
+use stockwise_venues::{MarketFeed, history::unofficial_text, quote_currency_known, route_venue};
 
 /// Widest line of the text output, for a default terminal window.
 const WIDTH: usize = 80;
@@ -75,9 +76,11 @@ pub struct BacktestOutput {
     /// Name of the file that named the symbols.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbols_file: Option<String>,
-    /// Exchange whose daily files the prices are from, or `own` for the user's own file.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source: Option<&'static str>,
+    /// Where the prices are from: the feeds, the exchange whose daily files were asked for, or
+    /// `own` for the user's own file. From [`source_name`].
+    pub source: String,
+    /// The newest bar tested, from [`last_bar`].
+    pub last_bar: String,
     /// Days left out because the exchange's files are not there.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing_days: Vec<MissingDays>,
@@ -94,6 +97,42 @@ pub struct BacktestOutput {
     pub cpcv: Option<CpcvReport>,
     #[serde(flatten)]
     pub assessment: Assessment,
+}
+
+/// Name for machines of where the prices of `ids` are from.
+pub fn source_name(query: &BarQuery, ids: &[InstrumentId]) -> String {
+    if let Some(name) = query.source_name() {
+        return name.into();
+    }
+    let mut names: Vec<&str> = Vec::new();
+    for venue in ids.iter().map(route_venue) {
+        if !names.contains(&venue) {
+            names.push(venue);
+        }
+    }
+    names.join(",")
+}
+
+/// Where the tested prices are from and how far they go, for a reader.
+pub(super) fn prices_text(report: &BacktestOutput, run: &Run) -> String {
+    format!(
+        "{}, last bar {}",
+        report_html::source(run),
+        report.last_bar.replace('T', " ").replace('Z', " UTC")
+    )
+}
+
+/// The day of the newest bar in `events`, or when it began (UTC) for minute bars.
+pub fn last_bar(kind: SegmentKind, events: &[MarketEvent]) -> String {
+    let opens = events.iter().filter_map(|e| match e {
+        MarketEvent::Bar(bar) => Some(bar.open_ts_ns),
+        _ => None,
+    });
+    let time = opens.max().map(utc_time).unwrap_or_default();
+    match time.split_once('T') {
+        Some((day, _)) if kind == SegmentKind::Bars1d => day.into(),
+        _ => time,
+    }
 }
 
 /// The settings behind a [`BacktestOutput`], for the reader and for repeating it.
@@ -431,7 +470,7 @@ pub fn emit(output: &BacktestOutput, run: &Run, format: OutputFormat) -> Result<
     Ok(())
 }
 
-pub(super) const CSV_HEADER: &str = "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr,trial_params,trial_return_pct,trial_sharpe,trial_fills,rejected_orders,top_reject_reason,open_orders,no_trades_reason,buy_hold_final_equity,buy_hold_return_pct,index_symbol,index_return_pct,time_in_market_pct,avg_cash_used_pct,dividends_counted,dividends_received,dividend_return_pct,buy_hold_dividends_received,index_includes_dividends,warnings,timing_confidence,slippage_model,max_volume_pct,volume_cut_orders,volume_unfilled_pct,strategies_compared,highest_sharpe_dsr";
+pub(super) const CSV_HEADER: &str = "symbol,strategy,bars,final_equity,total_return_pct,max_drawdown_pct,sharpe,trades,win_rate,total_fees,wf_folds,wf_oos_avg_pct,mc_p5_pct,mc_p50_pct,mc_p95_pct,cpcv_trials,cpcv_pbo,cpcv_oos_sharpe,cpcv_best_params,cpcv_best_dsr,trial_params,trial_return_pct,trial_sharpe,trial_fills,rejected_orders,top_reject_reason,open_orders,no_trades_reason,buy_hold_final_equity,buy_hold_return_pct,index_symbol,index_return_pct,time_in_market_pct,avg_cash_used_pct,dividends_counted,dividends_received,dividend_return_pct,buy_hold_dividends_received,index_includes_dividends,warnings,timing_confidence,slippage_model,max_volume_pct,volume_cut_orders,volume_unfilled_pct,strategies_compared,highest_sharpe_dsr,source,last_bar";
 
 /// One summary row, then one row per cross-validated parameter set.
 fn csv(report: &BacktestOutput) -> String {
@@ -531,6 +570,8 @@ pub(super) fn csv_row(
             .unwrap_or_default(),
         compared.to_string(),
         ratio(deflated),
+        csv_escape(&report.source),
+        report.last_bar.clone(),
     ];
     cells.join(",")
 }
@@ -547,7 +588,7 @@ pub(super) fn trial_csv_row(symbol: &str, strategy: &str, trial: &CpcvTrial) -> 
         trial.sharpe,
         trial.fills,
         // From `rejected_orders` on.
-        ",".repeat(23),
+        ",".repeat(25),
     )
 }
 
@@ -763,9 +804,7 @@ fn human(report: &BacktestOutput, run: &Run) -> String {
     if let Some(file) = &run.args.query.file {
         out.push_str(&row("Symbols", &file.label()));
     }
-    if let Some(label) = run.args.query.source_label() {
-        out.push_str(&row("Prices", label));
-    }
+    out.push_str(&row("Prices", &prices_text(report, run)));
     for missing in &report.missing_days {
         out.push_str(&row("Missing", &missing.text()));
     }

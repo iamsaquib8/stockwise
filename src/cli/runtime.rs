@@ -578,6 +578,8 @@ async fn backtest(
         let ground = (&earlier[..], &events[..], &replay_cfg);
         let mut output = test_strategy(spec, name, ground, args, index.clone())?;
         output.symbol = symbols.join(",");
+        output.source = report::source_name(query, &ids);
+        output.last_bar = report::last_bar(kind, &events);
         output.missing_days.clone_from(&missing_days);
         output.unofficial_closes.clone_from(&unofficial_closes);
         output.assessment.warnings.extend(not_adjusted.clone());
@@ -681,8 +683,9 @@ fn test_strategy(
     }
     Ok(BacktestOutput {
         symbol: String::new(),
-        source: args.query.source_name(),
         symbols_file: args.query.file.as_ref().map(|f| f.name().to_string()),
+        source: String::new(),
+        last_bar: String::new(),
         missing_days: Vec::new(),
         unofficial_closes: Vec::new(),
         bars: events.len(),

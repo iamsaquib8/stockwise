@@ -346,8 +346,9 @@ mod tests {
         let spec = resolve_strategy_spec("sma-cross", qty).unwrap();
         BacktestOutput {
             symbol: "NASDAQ:AAPL".into(),
-            source: None,
             symbols_file: None,
+            source: "yahoo".into(),
+            last_bar: "2026-12-23".into(),
             missing_days: Vec::new(),
             bars: events.len(),
             unofficial_closes: Vec::new(),
@@ -409,6 +410,8 @@ mod tests {
                 prev_close: Some("1".into()),
                 change_pct: Some("0.00".into()),
                 error: Some("x".into()),
+                source: "yahoo".into(),
+                time: Some("2026-12-23T21:00:00Z".into()),
             }]),
             json(&backtest),
             json(&segments),

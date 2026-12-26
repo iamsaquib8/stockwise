@@ -165,9 +165,7 @@ fn human(comparison: &Comparison, run: &Run) -> String {
     if let Some(file) = &run.args.query.file {
         out.push_str(&row("Symbols", &file.label()));
     }
-    if let Some(label) = run.args.query.source_label() {
-        out.push_str(&row("Prices", label));
-    }
+    out.push_str(&row("Prices", &report::prices_text(first, run)));
     for missing in &first.missing_days {
         out.push_str(&row("Missing", &missing.text()));
     }

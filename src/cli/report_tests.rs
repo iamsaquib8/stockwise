@@ -70,8 +70,9 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
     let assessment = assess(&result, &events, &config, Ok(index), 20, 0, Vec::new()).unwrap();
     let output = BacktestOutput {
         symbol: symbol.into(),
-        source: None,
         symbols_file: None,
+        source: "yahoo".into(),
+        last_bar: last_bar(SegmentKind::Bars1d, &events),
         missing_days: Vec::new(),
         bars: events.len(),
         unofficial_closes: Vec::new(),
@@ -334,7 +335,7 @@ fn the_slippage_model_and_what_did_not_fill_are_shown_in_every_format() {
     let table = csv(&output);
     let row = table.lines().nth(1).unwrap();
     // One strategy, so there is no highest of several.
-    assert!(row.ends_with(",square-root,2.5,2,50.0000,1,"), "{row}");
+    assert!(row.contains(",square-root,2.5,2,50.0000,1,,"), "{row}");
 
     output.result.volume.cut[0].filled = Qty::new(dec!(300));
     assert!(joined(&output, &run).contains("All of it filled on later bars."));
@@ -494,12 +495,12 @@ async fn no_index_is_loaded_for_crypto_or_foreign_shares() {
 fn exchange_files_are_named_and_repeated() {
     let (mut output, mut run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
     let json = serde_json::to_value(&output).unwrap();
-    assert!(json.get("source").is_none());
+    assert_eq!(json["source"], "yahoo");
     assert!(json.get("missing_days").is_none());
     assert!(!run.command().contains("--source"));
 
     let source = crate::cli::bhavcopy::Source::Nse;
-    output.source = Some(source.name());
+    output.source = source.name().into();
     output.missing_days = vec![MissingDays {
         symbol: "ACME.NS".into(),
         days: vec!["2026-12-14".into()],
@@ -513,7 +514,7 @@ fn exchange_files_are_named_and_repeated() {
     assert_eq!(json["source"], "nse");
     assert_eq!(json["missing_days"][0]["days"][0], "2026-12-14");
     assert!(human(&output, &run).contains("Missing      : no ACME.NS prices for 2026-12-14"));
-    assert!(human(&output, &run).contains("Prices       : NSE daily files"));
+    assert!(human(&output, &run).contains("Prices       : NSE daily files, last bar 2024-10-26\n"));
     assert!(run.command().contains("--source nse"));
     let page = report_html::render(&output, &run).unwrap();
     assert!(page.contains("bars from NSE daily files"));
@@ -522,12 +523,64 @@ fn exchange_files_are_named_and_repeated() {
 }
 
 #[test]
+fn every_format_says_the_source_and_the_last_bar() {
+    let (output, run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
+    let text = human(&output, &run);
+    assert!(
+        text.contains("Prices       : Yahoo Finance, last bar 2024-10-26\n"),
+        "{text}"
+    );
+    let json = serde_json::to_value(&output).unwrap();
+    assert_eq!(json["source"], "yahoo");
+    assert_eq!(json["last_bar"], "2024-10-26");
+    let csv = csv(&output);
+    let mut rows = csv.lines();
+    assert!(rows.next().unwrap().ends_with(",source,last_bar"));
+    assert!(rows.next().unwrap().ends_with(",yahoo,2024-10-26"), "{csv}");
+}
+
+#[test]
+fn a_minute_bar_is_named_with_its_time() {
+    // The last bar opened at 14:30 UTC, whichever symbol it is of.
+    let mut events: Vec<MarketEvent> = bars("AAPL", 2, wave)
+        .into_iter()
+        .map(MarketEvent::Bar)
+        .collect();
+    events.reverse();
+    assert_eq!(
+        last_bar(SegmentKind::Bars1m, &events),
+        "2024-01-02T14:30:00Z"
+    );
+    assert_eq!(last_bar(SegmentKind::Bars1d, &events), "2024-01-02");
+}
+
+#[test]
+fn each_source_of_a_basket_is_named_once() {
+    let ids =
+        |list: &[&str]| -> Vec<InstrumentId> { list.iter().map(|s| s.parse().unwrap()).collect() };
+    let mut query = backtest("AUTO:AAPL", bars("AAPL", 60, wave), dec!(100_000))
+        .1
+        .args
+        .query;
+    assert_eq!(source_name(&query, &ids(&["AAPL", "NVDA"])), "yahoo");
+    assert_eq!(
+        source_name(&query, &ids(&["BTC-USD", "BINANCE:ETHUSDT", "ETH-USD"])),
+        "coinbase,binance"
+    );
+    query.source = Some(crate::cli::bhavcopy::Source::Nse);
+    assert_eq!(source_name(&query, &ids(&["INFY.NS"])), "nse");
+    query.source = None;
+    query.own = true;
+    assert_eq!(source_name(&query, &ids(&["AAPL"])), "own");
+}
+
+#[test]
 fn own_prices_are_named_and_repeated() {
     let (output, mut run) = backtest("AUTO:AAPL", bars("AAPL", 300, wave), dec!(100_000));
     assert!(!run.command().contains("--own-prices"));
     run.args.query.own = true;
     assert!(run.command().contains("--own-prices"));
-    assert!(human(&output, &run).contains("Prices       : your own file"));
+    assert!(human(&output, &run).contains("Prices       : your own file, last bar 2024-10-26\n"));
     let page = report_html::render(&output, &run).unwrap();
     assert!(page.contains("bars from your own file"));
     assert!(page.contains("Prices are from your own file."));
