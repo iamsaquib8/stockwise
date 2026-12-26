@@ -152,7 +152,7 @@ on your own computer.
 A `./stockwise.toml` may come with a folder from somebody else, so its `alert_webhook` is used for
 your `--alert` and `[[alerts]]` conditions only. Orders, risk limits and price feeds go to an address
 you saved with `alert set`, set in `STOCKWISE_ALERT_…`, or wrote in the `config.toml` in your OS
-config directory. A `notify` in any file only chooses among those. A file named with `--config`
+config directory or in [your own folder](#one-folder-for-everything). A `notify` in any file only chooses among those. A file named with `--config`
 counts like `./stockwise.toml`, unless it is that `config.toml`.
 
 - Messages carry no account number and no balance.

@@ -599,6 +599,35 @@ fn write_skill(skills_root: &Path) -> Result<PathBuf> {
     Ok(path(SKILLS[0].0))
 }
 
+/// Run `claude mcp add`. It refuses a name that is there, so an earlier entry is removed first: it may
+/// name another settings file or folder.
+fn add_to_claude_code(command: &str, args: &[&str]) -> Result<()> {
+    let claude = |args: &[&str]| {
+        let out = std::process::Command::new("claude")
+            .args(args)
+            .output()
+            .context("cannot execute `claude` CLI")?;
+        let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Ok::<_, anyhow::Error>((out.status, said))
+    };
+    let mut add = vec!["mcp", "add", "--scope", "user", "stockwise", "--", command];
+    add.extend(args);
+    let (mut status, mut said) = claude(&add)?;
+    let mut removed = "";
+    if !status.success() && said.contains("already exists") {
+        (status, said) = claude(&["mcp", "remove", "--scope", "user", "stockwise"])?;
+        if !status.success() {
+            bail!("`claude mcp remove` exited with {status}: {said}");
+        }
+        removed = ". The earlier entry is removed; run `connect` again";
+        (status, said) = claude(&add)?;
+    }
+    if !status.success() {
+        bail!("`claude mcp add` exited with {status}: {said}{removed}");
+    }
+    Ok(())
+}
+
 /// Register the `stockwise` MCP server (and its skills, where supported) for `client`.
 ///
 /// `config` is the settings file the server is to read. An AI host starts the server in a folder of
@@ -656,16 +685,7 @@ pub fn register_client(
     }
 
     if client.format == Format::ClaudeCli {
-        let status = std::process::Command::new("claude")
-            .args(["mcp", "add", "--scope", "user", "stockwise", "--"])
-            .arg(&command)
-            .args(&args)
-            .status();
-        match status {
-            Ok(s) if s.success() => {}
-            Ok(s) => bail!("`claude mcp add` exited with status {s}"),
-            Err(e) => bail!("cannot execute `claude` CLI: {e}"),
-        }
+        add_to_claude_code(&command, &args)?;
         let skill_path = client.skills.as_deref().map(write_skill).transpose()?;
         return Ok(ConnectReport {
             client: client.id.to_string(),

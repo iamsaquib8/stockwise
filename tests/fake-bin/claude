@@ -1,0 +1,13 @@
+#!/bin/sh
+# Behaves as `claude mcp` for tests/one_folder.rs: `add` refuses a name that is there.
+# $ENTRY is where the entry is kept. An empty file is no entry.
+case "$2" in
+add)
+    if [ -s "$ENTRY" ]; then
+        echo 'MCP server stockwise already exists in user config' >&2
+        exit 1
+    fi
+    echo "$*" > "$ENTRY" ;;
+remove)
+    [ "$*" = 'mcp remove --scope user stockwise' ] && : > "$ENTRY" ;;
+esac

@@ -348,6 +348,30 @@ mod unix {
         assert_eq!(String::from_utf8(out.unwrap().stderr).unwrap(), "");
     }
 
+    #[test]
+    fn connecting_claude_code_again_changes_the_folder() {
+        let place = Place::new("claude");
+        // A stand-in for the real one.
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake-bin");
+        let entry = place.0.join("entry");
+        let connect = |command: &mut Command| {
+            let path = format!("{}:/usr/bin:/bin", bin.display());
+            let out = command.env("PATH", path).env("ENTRY", &entry).output();
+            let out = out.unwrap();
+            assert!(out.status.success(), "{out:?}");
+            serde_json::from_slice::<Value>(&out.stdout).unwrap();
+            std::fs::read_to_string(&entry).unwrap()
+        };
+        let args = ["--json", "connect", "claude-code"];
+        assert!(!connect(&mut place.plain(&args)).contains("--data-dir"));
+        let mut with_folder = place.plain(&args);
+        with_folder.env("STOCKWISE_DATA_DIR", place.data());
+        let said = connect(&mut with_folder);
+        let wanted = format!("--data-dir {}", place.data().display());
+        assert!(said.contains(&wanted), "{said}");
+        assert!(!connect(&mut place.plain(&args)).contains("--data-dir"));
+    }
+
     /// An AI app starts the server with an environment of its own, so the entry names the folder.
     #[test]
     fn connect_passes_the_folder_on_and_the_server_uses_it() {

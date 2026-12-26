@@ -67,11 +67,13 @@ stockwise watch RELIANCE.NS TCS.NS ^NSEI AAPL BINANCE:BTCUSDT --json
 - Config: `./stockwise.toml`, else `stockwise/config.toml` under `~/.config`
   (Linux) or `~/Library/Application Support` (macOS). `--config <FILE>` picks
   another; unknown keys are rejected. The `[risk]` table holds the user's risk
-  limits and kill switch: never edit it, or pass a `--config` that skips it, to
-  get an order through.
+  limits and kill switch: never edit it, or pass a `--config` or `--data-dir`
+  that skips it, to get an order through.
 - Data: `stockwise/` under the OS local-data directory (`~/.local/share` or
   `$XDG_DATA_HOME` on Linux, `~/Library/Application Support` on macOS,
   `%LOCALAPPDATA%` on Windows) holds the vault and the paper account `paper.db`.
+- With `STOCKWISE_DATA_DIR` or `--data-dir`, all of this is in that one folder.
+  `stockwise folder` says where everything is: run it before you name a place.
 - Venue credentials live in the OS keyring (`service = "stockwise"`), never in
   plain-text config files.
 
