@@ -264,7 +264,9 @@ Each strategy needs its own `name`. `--size` sets the size of all of them, so it
 
 ## Current limits
 
-This is the one list of known gaps. The [roadmap](roadmap.md) says what is planned.
+This is the one list of known gaps. The [roadmap](roadmap.md) says what is planned. To see what the
+differences between `run` and a backtest did to your own strategy, use
+[`stockwise compare`](paper.md#compare-run-with-its-backtest).
 
 - **Dividends are simplified.** A backtest pays them as cash on the ex-date for the shares held over
   the close before, before tax and not reinvested. `--dividends off` leaves them out. US shares are

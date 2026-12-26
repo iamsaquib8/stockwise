@@ -612,20 +612,21 @@ pub fn parse_toml_strategy(toml_str: &str) -> Result<Box<dyn Strategy>, EngineEr
     spec.build()
 }
 
-fn load_toml_spec(path: &Path) -> Result<TomlStrategySpec, EngineError> {
+fn load_toml_spec(path: &Path) -> Result<(TomlStrategySpec, String), EngineError> {
     let text = std::fs::read_to_string(path).map_err(|source| EngineError::Io {
         path: path.display().to_string(),
         source,
     })?;
-    toml::from_str(&text).map_err(|source| EngineError::TomlParse {
+    let spec = toml::from_str(&text).map_err(|source| EngineError::TomlParse {
         path: path.display().to_string(),
         source,
-    })
+    })?;
+    Ok((spec, text))
 }
 
 /// Read and parse a TOML v2 strategy definition from `path`.
 pub fn load_toml_strategy(path: &Path) -> Result<Box<dyn Strategy>, EngineError> {
-    load_toml_spec(path)?.build()
+    load_toml_spec(path)?.0.build()
 }
 
 /// Resolve a built-in identifier or TOML v2 file path to its declarative spec.
@@ -633,14 +634,26 @@ pub fn resolve_strategy_spec(
     spec: &str,
     default_qty: Qty,
 ) -> Result<TomlStrategySpec, EngineError> {
+    Ok(resolve_strategy_source(spec, default_qty)?.0)
+}
+
+/// [`resolve_strategy_spec`] with the text of the file it was read from, which can change later. `None` for
+/// a built-in strategy.
+pub fn resolve_strategy_source(
+    spec: &str,
+    default_qty: Qty,
+) -> Result<(TomlStrategySpec, Option<String>), EngineError> {
     let trimmed = spec.trim();
     let (name, kind) = match trimmed {
         "sma-cross" | "sma_cross" => ("sma-cross", StrategyKind::SmaCross),
         "rsi-reversion" | "rsi_reversion" => ("rsi-reversion", StrategyKind::RsiReversion),
         "breakout" => ("breakout", StrategyKind::Breakout),
-        _ => return load_toml_spec(Path::new(trimmed)),
+        _ => {
+            let (spec, text) = load_toml_spec(Path::new(trimmed))?;
+            return Ok((spec, Some(text)));
+        }
     };
-    Ok(TomlStrategySpec::preset(name, kind, default_qty))
+    Ok((TomlStrategySpec::preset(name, kind, default_qty), None))
 }
 
 /// Resolve a strategy by built-in identifier or TOML v2 file path.

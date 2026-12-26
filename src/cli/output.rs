@@ -214,6 +214,10 @@ mod tests {
         ("vault export", "json, csv (selects the file format)"),
         ("backtest", "json, csv"),
         ("run", "json, csv (one record per execution event)"),
+        (
+            "compare",
+            "json, csv (one row per trade that only one of them made)",
+        ),
         ("order buy", "json, csv"),
         ("order sell", "json, csv"),
         ("order cancel", "json, csv"),

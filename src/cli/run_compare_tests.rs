@@ -1,0 +1,383 @@
+use super::*;
+use crate::cli::run_log::{Asked, Line, Seen, Settings};
+use async_trait::async_trait;
+use rust_decimal_macros::dec;
+use stockwise_types::{Price, Tick};
+use stockwise_venues::VenueError;
+
+const DAY: i64 = 86_400 * 1_000_000_000;
+/// Monday 2 March 2026.
+const MONDAY: i64 = 20_514 * DAY;
+
+fn settings(name: &str, started_ns: i64, size: Option<&str>) -> Settings {
+    let ids = runtime::parse_ids(&["AAPL".into()]).unwrap();
+    let mut spec = resolve_strategy_spec(name, Qty::new(DEFAULT_ORDER_QTY)).unwrap();
+    if let Some(size) = size {
+        spec = spec.with_size(size).unwrap();
+    }
+    let risk = WorkspaceConfig::default().risk;
+    let spec = spec.with_symbols(&ids);
+    Settings::of(started_ns, name, None, size, &spec, "1d", risk)
+}
+
+fn past(settings: Settings, more: Vec<Line>) -> Past {
+    Past::of([Line::Start(settings)].into_iter().chain(more)).unwrap()
+}
+
+fn fill(id: &str, side: Side, qty: i64, price: Decimal, ts_ns: i64) -> Fill {
+    Fill {
+        client_order_id: id.into(),
+        venue_order_id: format!("paper-{id}"),
+        instrument: "AAPL".parse().unwrap(),
+        side,
+        fill_price: Price::try_new(price).unwrap(),
+        fill_qty: Qty::new(qty.into()),
+        fee: Money::new(dec!(1), Currency::USD),
+        ts_ns,
+    }
+}
+
+fn account(fills: &[Fill]) -> Account {
+    let mut ledger = PortfolioLedger::new();
+    let cash = Money::new(dec!(100000), Currency::USD);
+    ledger.deposit(cash).unwrap();
+    for fill in fills {
+        ledger
+            .apply_fill(fill, Currency::USD, Decimal::ONE)
+            .unwrap();
+    }
+    Account {
+        ledger,
+        made: fills.to_vec(),
+        waiting: BTreeSet::new(),
+    }
+}
+
+fn args(strategy: &str) -> Args {
+    Args {
+        strategy: strategy.into(),
+        ..Args::default()
+    }
+}
+
+/// Daily bars from `MONDAY` on, weekends included.
+fn bars(closes: impl IntoIterator<Item = i64>) -> Vec<Bar> {
+    let bar = |(n, close): (i64, i64)| {
+        let price = Price::try_new(close.into()).unwrap();
+        Bar {
+            instrument: "AAPL".parse().unwrap(),
+            open_ts_ns: MONDAY + n * DAY,
+            close_ts_ns: MONDAY + (n + 1) * DAY - 1,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            volume: dec!(1000000),
+        }
+    };
+    (0..).zip(closes).map(bar).collect()
+}
+
+fn prices(bars: Vec<Bar>) -> Loaded {
+    let aapl = Prices {
+        id: "AAPL".parse().unwrap(),
+        bars,
+        dividends: Vec::new(),
+        complete: true,
+    };
+    Loaded {
+        prices: vec![aapl],
+        ..Loaded::default()
+    }
+}
+
+fn seen(bar: &Bar, orders: Vec<Asked>) -> Line {
+    Line::Bar(Seen {
+        symbol: bar.instrument.to_string(),
+        open_ns: bar.open_ts_ns,
+        close_ns: bar.close_ts_ns,
+        traded: true,
+        orders,
+    })
+}
+
+#[test]
+fn a_run_without_saved_settings_cannot_be_compared() {
+    let error =
+        |all, args: &Args, account: &Account| choose(all, args, account).unwrap_err().to_string();
+    let none = error(Vec::new(), &args("sma-cross"), &Account::default());
+    assert!(none.contains("has not traded `sma-cross` yet"), "{none}");
+
+    let old = account(&[
+        fill("run-7-sma-cross-1", Side::Buy, 1, dec!(100), 8),
+        fill("run-7-sma-cross-stop-2", Side::Sell, 1, dec!(100), 9),
+        fill("run-7-sma-cross-wide-1", Side::Buy, 1, dec!(100), 9),
+        fill("cli-9", Side::Buy, 1, dec!(100), 9),
+    ]);
+    let why = error(Vec::new(), &args("sma-cross"), &old);
+    assert!(why.contains("made 2 trade(s)"), "{why}");
+    assert!(why.contains("settings were not saved"), "{why}");
+    // Beside newer ones they are only left out.
+    let new = past(settings("sma-cross", 50, None), Vec::new());
+    let chosen = choose(vec![new.clone()], &args("sma_cross"), &old).unwrap();
+    assert!(
+        chosen.notes[0].starts_with("2 trade(s)"),
+        "{:?}",
+        chosen.notes
+    );
+
+    let other = error(vec![new], &args("breakout"), &old);
+    assert!(other.ends_with("It has traded `sma-cross`"), "{other}");
+}
+
+#[test]
+fn the_last_settings_count_and_options_pick_others() {
+    let all = vec![
+        past(settings("sma-cross", MONDAY, None), Vec::new()),
+        past(settings("sma-cross", MONDAY + DAY, Some("25%")), Vec::new()),
+        past(settings("sma-cross", MONDAY + 2 * DAY, None), Vec::new()),
+    ];
+    let pick = |args: &Args| choose(all.clone(), args, &Account::default());
+    let started = |chosen: &Chosen| -> Vec<i64> {
+        let starts = chosen.starts.iter();
+        starts
+            .map(|p| (p.settings.started_ns - MONDAY) / DAY)
+            .collect()
+    };
+    let last = pick(&args("sma-cross")).unwrap();
+    assert_eq!(started(&last), [0, 2]);
+    let note = &last.notes[0];
+    assert!(note.contains("--symbols AAPL --size 25%"), "{note}");
+    let sized = Args {
+        size: Some("25%".into()),
+        ..args("sma-cross")
+    };
+    assert_eq!(started(&pick(&sized).unwrap()), [1]);
+    let later = Args {
+        from: Some("2026-03-04".into()),
+        ..args("sma-cross")
+    };
+    assert_eq!(started(&pick(&later).unwrap()), [2]);
+    let elsewhere = Args {
+        symbols: Some(vec!["MSFT".into()]),
+        ..args("sma-cross")
+    };
+    let why = pick(&elsewhere).unwrap_err().to_string();
+    assert!(why.contains("not traded `sma-cross` like that"), "{why}");
+}
+
+#[test]
+fn a_new_paper_account_leaves_out_the_runs_of_the_old_one() {
+    let filled = Line::Filled {
+        id: "run-1-sma-cross-1".into(),
+    };
+    let old = past(settings("sma-cross", 1, None), vec![filled]);
+    let why = choose(vec![old.clone()], &args("sma-cross"), &Account::default());
+    let why = why.unwrap_err().to_string();
+    assert!(why.contains("removed or replaced"), "{why}");
+    let new = past(settings("sma-cross", 5, None), Vec::new());
+    let chosen = choose(vec![old, new], &args("sma-cross"), &Account::default()).unwrap();
+    assert_eq!(chosen.starts.len(), 1);
+    assert!(chosen.notes[0].starts_with("1 earlier start(s)"));
+}
+
+/// Falls, then rises from day 40 on, so that `sma-cross` buys once.
+fn turn() -> Vec<Bar> {
+    bars((0..60).map(|n| if n < 40 { 200 - n } else { 160 + 4 * (n - 40) }))
+}
+
+#[test]
+fn an_order_by_hand_is_named_and_a_foreign_holding_is_not_the_runs_result() {
+    let days = turn();
+    let start = days[35].close_ts_ns + 1;
+    let sold = Asked {
+        id: "run-1-sma-cross-1".into(),
+        symbol: "AUTO:AAPL".into(),
+        side: Side::Sell,
+    };
+    let mut lines: Vec<Line> = days[36..].iter().map(|b| seen(b, Vec::new())).collect();
+    lines[2] = seen(&days[38], vec![sold]);
+    lines.push(Line::Stop {
+        at_ns: days[59].close_ts_ns + 1,
+    });
+    let chosen = Chosen {
+        starts: vec![past(settings("sma-cross", start, None), lines)],
+        notes: Vec::new(),
+    };
+    let account = account(&[
+        fill("cli-1", Side::Buy, 5, dec!(170), days[30].open_ts_ns),
+        fill(
+            "run-1-sma-cross-1",
+            Side::Sell,
+            5,
+            dec!(161),
+            days[39].open_ts_ns,
+        ),
+        fill("cli-2", Side::Buy, 2, dec!(200), days[50].open_ts_ns),
+    ]);
+    let out = compare(&chosen, &account, prices(days), Currency::USD).unwrap();
+    let m = &out.markets[0];
+    // Cash of 100000 - 851 and shares that cost 850.
+    assert_eq!(m.initial_cash.trunc(), dec!(99999));
+    assert_eq!((m.run.trades, m.run.return_pct), (1, 0.0));
+    let why = m.only_run[0].reason.as_deref();
+    assert_eq!(why, Some("the backtest held none to sell"));
+    // It was on, and nothing says why it gave no order.
+    assert_eq!(m.only_backtest.len(), 1);
+    assert_eq!(m.only_backtest[0].reason, None);
+    let notes = out.notes.join("\n");
+    assert!(notes.contains("already held 5 AAPL"), "{notes}");
+    assert!(
+        notes.contains("sold 5 AAPL that it had not bought"),
+        "{notes}"
+    );
+    assert!(notes.contains("1 other trade(s)"), "{notes}");
+    let text = human(&out);
+    assert!(text.contains("the reason is not known"), "{text}");
+}
+
+#[test]
+fn few_trades_prove_nothing_and_every_format_says_so() {
+    let days = turn();
+    let start = days[35].close_ts_ns + 1;
+    let stop = Line::Stop {
+        at_ns: days[38].close_ts_ns + 1,
+    };
+    let lines = vec![
+        seen(&days[36], Vec::new()),
+        seen(&days[37], Vec::new()),
+        seen(&days[38], Vec::new()),
+        stop,
+    ];
+    let first = past(settings("sma-cross", start, None), lines);
+    let late = days[58].close_ts_ns + 1;
+    let lines = vec![
+        seen(&days[59], Vec::new()),
+        Line::Stop {
+            at_ns: days[59].close_ts_ns + 1,
+        },
+    ];
+    let second = past(settings("sma-cross", late, None), lines);
+    let chosen = Chosen {
+        starts: vec![first, second],
+        notes: Vec::new(),
+    };
+    let out = compare(&chosen, &account(&[]), prices(days), Currency::USD).unwrap();
+    let few = "Too few trades to conclude anything: `run` made 0 and the backtest 1.";
+    let text = human(&out);
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains(few), "{text}");
+    assert!(flat.contains("on for 4 of 24 bars"), "{text}");
+    assert!(flat.contains("`run` was not on at the close"), "{text}");
+    assert!(flat.contains("AAPL bought at -"), "{text}");
+    assert!(flat.contains("Return 0.00%"), "{text}");
+    assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
+    let json = serde_json::to_value(&out).unwrap();
+    assert!(
+        json["markets"][0]["too_few_trades"]
+            .as_str()
+            .unwrap()
+            .starts_with(few)
+    );
+    let reason = &json["markets"][0]["only_backtest"][0]["reason"];
+    assert_eq!(reason, "`run` was not on at the close");
+    let table = csv(&out);
+    assert!(table.starts_with(CSV_HEADER));
+    assert!(table.contains("backtest,AUTO:AAPL,Buy,2026-"), "{table}");
+}
+
+#[test]
+fn a_run_that_ended_without_a_word_is_not_said_to_have_been_on() {
+    let days = turn();
+    let on = |at_ns| {
+        let start = days[35].close_ts_ns + 1;
+        let first = past(settings("sma-cross", start, None), vec![Line::On { at_ns }]);
+        let again = settings("sma-cross", days[58].close_ts_ns + 1, None);
+        let second = past(again, vec![seen(&days[59], Vec::new())]);
+        let chosen = Chosen {
+            starts: vec![first, second],
+            notes: Vec::new(),
+        };
+        let out = compare(&chosen, &account(&[]), prices(days.clone()), Currency::USD);
+        let trade = out.unwrap().markets[0].only_backtest[0].clone();
+        (trade.reason.unwrap(), trade.decision.close_ns)
+    };
+    let (long_gone, close_ns) = on(0);
+    assert_eq!(long_gone, "`run` was not on at the close");
+    let (unsure, _) = on(close_ns - BEAT_NS / 2);
+    assert!(unsure.contains("may not have been on"), "{unsure}");
+    let (no_price, _) = on(close_ns + 1);
+    assert!(no_price.contains("got no price of that bar"), "{no_price}");
+}
+
+/// A venue that cannot be reached.
+struct Down;
+
+#[async_trait]
+impl MarketFeed for Down {
+    fn id(&self) -> &str {
+        "down"
+    }
+
+    async fn fetch_quote(&self, _: &InstrumentId) -> Result<Tick, VenueError> {
+        Err(VenueError::Disconnected("test".into()))
+    }
+
+    async fn fetch_bars(
+        &self,
+        _: &InstrumentId,
+        _: &str,
+        _: usize,
+    ) -> Result<Vec<Bar>, VenueError> {
+        Err(VenueError::Disconnected("test".into()))
+    }
+
+    async fn fetch_bars_between(
+        &self,
+        _: &InstrumentId,
+        _: &str,
+        _: i64,
+        _: i64,
+    ) -> Result<Vec<Bar>, VenueError> {
+        Err(VenueError::Disconnected("test".into()))
+    }
+}
+
+#[tokio::test]
+async fn saved_prices_are_enough_without_internet_and_the_account_is_not_changed() {
+    let dir = std::env::temp_dir().join(format!("sw-compare-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = dir.join("paper.db");
+    let mut paper = PaperBackplane::open(&db).unwrap();
+    paper
+        .ensure_currency_cash(Money::new(dec!(100000), Currency::USD))
+        .unwrap();
+    drop(paper);
+    let before = std::fs::read(&db).unwrap();
+    let days = turn();
+    let vault = Vault::open(&dir.join("vault")).unwrap();
+    vault
+        .write_bars(&days[0].instrument, SegmentKind::Bars1d, &days)
+        .unwrap();
+    let start = days[35].close_ts_ns + 1;
+    let lines = vec![Line::Stop {
+        at_ns: days[55].close_ts_ns + 1,
+    }];
+    let chosen = Chosen {
+        starts: vec![past(settings("sma-cross", start, None), lines)],
+        notes: Vec::new(),
+    };
+    let loaded = load(&Down, &vault, &chosen).await.unwrap();
+    let out = compare(&chosen, &Account::read(&db).unwrap(), loaded, Currency::USD).unwrap();
+    let notes = out.notes.join("\n");
+    assert!(
+        notes.contains("not known whether AAPL was split"),
+        "{notes}"
+    );
+    // Nothing after the end of `run` counts.
+    assert_eq!((out.bars, out.bars_traded), (20, 0));
+    assert_eq!(out.markets[0].backtest.trades, 1);
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+    drop(vault);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

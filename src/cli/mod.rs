@@ -25,6 +25,8 @@ mod report;
 mod report_html;
 pub mod risk;
 mod run;
+mod run_compare;
+mod run_log;
 pub mod runtime;
 pub mod statusbar;
 pub mod symbols;
@@ -259,7 +261,7 @@ pub enum YesNo {
     No,
 }
 
-/// CLI tree (`Tui`, `Watch`, `Dashboard`, `Statusbar`, `Vault`, `Backtest`, `Run`, `Order`, `Venue`, `Mcp`, plus `Connect`).
+/// CLI tree (`Tui`, `Watch`, `Dashboard`, `Statusbar`, `Vault`, `Backtest`, `Run`, `Compare`, `Order`, `Venue`, `Mcp`, plus `Connect`).
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
     /// Open the live full-screen desk (the default command).
@@ -415,6 +417,30 @@ pub enum Command {
         /// Has no effect yet: `run` never opens the desk.
         #[arg(long)]
         headless: bool,
+    },
+    /// Show how far a paper `run` has drifted from its backtest.
+    ///
+    /// Tests a strategy that `run` has traded again on the same days, with the same symbols and settings,
+    /// and lists the trades that only one of them made. It only reads the paper account. If `run` traded
+    /// the strategy with several settings, the last ones count; the options pick others.
+    ///
+    /// To compare several strategies with each other, give them all to `backtest`.
+    #[command(after_help = "Example: stockwise compare sma-cross --symbols AAPL,MSFT")]
+    Compare {
+        /// The strategy as given to `run`: a built-in name, a `.toml` rule file or the name in it.
+        strategy: String,
+        /// The symbols `run` traded, comma separated.
+        #[arg(long, value_delimiter = ',')]
+        symbols: Option<Vec<String>>,
+        /// The bar size of `run`: `1d` or `1m`.
+        #[arg(long)]
+        resolution: Option<String>,
+        /// The `--size` given to `run`.
+        #[arg(long)]
+        size: Option<String>,
+        /// Leave out starts of `run` before this day (`YYYY-MM-DD`).
+        #[arg(long)]
+        from: Option<String>,
     },
     /// Place and review paper orders, checked against your risk limits.
     #[command(after_help = "Example: stockwise order buy AAPL 1 --dry-run")]
@@ -953,6 +979,23 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 format,
             )
             .await
+        }
+        Some(Command::Compare {
+            strategy,
+            symbols,
+            resolution,
+            size,
+            from,
+        }) => {
+            let typed = symbols.as_deref().or(cli.watch.as_deref());
+            let args = run_compare::Args {
+                strategy: strategy.clone(),
+                symbols: typed.map(parse_symbol_list).transpose()?,
+                resolution: resolution.clone(),
+                size: size.clone(),
+                from: from.clone(),
+            };
+            run_compare::run(&cfg, &args, format).await
         }
         Some(Command::Order { action }) => match action {
             OrderCommand::Buy {
