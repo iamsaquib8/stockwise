@@ -1849,5 +1849,5 @@ async fn the_status_of_a_run_names_only_orders_of_that_run() {
     assert_eq!(last_order(), Some(shown), "the own order stays");
 }
 
-#[path = "run_compare_tests.rs"]
+#[path = "run_loop_compare_tests.rs"]
 mod compared;

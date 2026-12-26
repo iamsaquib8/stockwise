@@ -1280,5 +1280,5 @@ fn signed(amount: Decimal, text: &impl Fn(Decimal) -> String) -> String {
 }
 
 #[cfg(test)]
-#[path = "compare_tests.rs"]
+#[path = "run_compare_tests.rs"]
 mod tests;

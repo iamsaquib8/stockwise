@@ -2,7 +2,6 @@
 
 mod alerts;
 pub mod bhavcopy;
-mod compare;
 pub mod complete;
 pub mod config;
 mod dashboard;
@@ -23,6 +22,7 @@ mod report;
 mod report_html;
 pub mod risk;
 mod run;
+mod run_compare;
 mod run_log;
 pub mod runtime;
 pub mod statusbar;
@@ -937,14 +937,14 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             from,
         }) => {
             let typed = symbols.as_deref().or(cli.watch.as_deref());
-            let args = compare::Args {
+            let args = run_compare::Args {
                 strategy: strategy.clone(),
                 symbols: typed.map(parse_symbol_list).transpose()?,
                 resolution: resolution.clone(),
                 size: size.clone(),
                 from: from.clone(),
             };
-            compare::run(&cfg, &args, format).await
+            run_compare::run(&cfg, &args, format).await
         }
         Some(Command::Order { action }) => match action {
             OrderCommand::Buy {
