@@ -1,8 +1,9 @@
 //! `vault record` and `watch --stream`, both fed by one [`LiveFeed`].
 
 use crate::cli::alerts::{Alerts, close_for};
-use crate::cli::quotes::{emit_quotes, failed_row, quote_row};
+use crate::cli::quotes::{emit_quotes, failed_with_last, quote_row};
 use crate::cli::runtime::emit_segments;
+use crate::cli::statusbar::{self, Row};
 use crate::cli::{OutputFormat, symbols};
 use anyhow::{Result, bail};
 use std::collections::BTreeMap;
@@ -21,6 +22,8 @@ use tokio::time::Instant;
 const FLUSH_EVERY: Duration = Duration::from_secs(5);
 /// Flush early past this many waiting ticks.
 const MAX_BATCH: usize = 10_000;
+/// How often `watch --stream` saves its prices, to show when their source fails later.
+const KEEP_EVERY: Duration = Duration::from_secs(60);
 /// How often `watch --stream` asks for the previous closes again.
 const PREV_CLOSE_EVERY: Duration = Duration::from_secs(300);
 
@@ -303,7 +306,13 @@ pub(super) async fn watch_stream(
     });
     let mut quoted = false;
     let mut first = true;
+    let mut next_keep = Instant::now();
     loop {
+        // Often enough for a price to show when the source fails, without writing at every redraw.
+        let keep = Instant::now() >= next_keep;
+        if keep {
+            next_keep = Instant::now() + KEEP_EVERY;
+        }
         let mut rows = Vec::with_capacity(ids.len());
         let mut warnings = feed.take_warnings();
         for id in ids {
@@ -311,11 +320,18 @@ pub(super) async fn watch_stream(
                 continue;
             };
             if let Some(err) = state.error {
-                warnings.push(symbols::plain_error(id, &err));
-                rows.push(failed_row(id, &err));
+                let now = chrono::Utc::now().timestamp();
+                let seen = state.latest.map(|tick| Row::quoted(id, &tick, None, now));
+                let (row, warning) = failed_with_last(id, &err, seen, now);
+                warnings.push(warning);
+                rows.push(row);
             } else if let Some(tick) = state.latest {
                 let prev = close_for(&tick, closes.borrow().get(id).copied());
                 rows.push(quote_row(id, &tick, prev));
+                if keep {
+                    let now = chrono::Utc::now().timestamp();
+                    statusbar::keep_quote(id, &tick, prev, now);
+                }
                 quoted = true;
             }
         }

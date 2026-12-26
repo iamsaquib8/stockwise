@@ -12,6 +12,7 @@ pub mod position;
 pub mod private_fs;
 pub mod quote_unit;
 pub mod risk;
+pub mod split;
 
 pub use dividend::*;
 pub use error::*;
@@ -24,6 +25,7 @@ pub use order::*;
 pub use position::*;
 pub use quote_unit::*;
 pub use risk::*;
+pub use split::*;
 
 /// Crate identifier used during workspace initialization checks.
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");

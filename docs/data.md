@@ -17,6 +17,23 @@ behind, often about one price a second) and crypto from Binance and Coinbase. Ev
 polled, and indices are in effect polled. The desk marks each row live, polled, stale, failing or
 closed. No live price means no order.
 
+`watch`, `statusbar` and `backtest` name the source and the time of their prices. With `--json` they are
+`source` (`yahoo`, `binance`, `coinbase`, `nse` and `bse` for exchange files, or `own` for your own file) and
+`time`; a backtest has `last_bar`, the newest day it used, instead of `time`. With several sources in one test, `source` lists them
+with commas.
+
+### When a source fails
+
+`watch`, `watch --portfolio`, `statusbar` and `dashboard` show the last good price, marked as old. A portfolio
+total leaves out a price that could not be refreshed for more than 5 minutes. `backtest` uses the saved bars and
+says up to which day.
+
+Orders, `run` and the risk checks never use such a price. Without a current price from the source, an order is
+refused and a waiting order goes on waiting.
+
+The last good prices are kept in `stockwise/` in your OS cache directory (`~/.cache` on Linux,
+`~/Library/Caches` on macOS). You can delete them at any time.
+
 ## The vault
 
 Bars and recorded quotes are stored on your machine in `stockwise/vault/` in your OS data

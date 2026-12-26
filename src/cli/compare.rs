@@ -161,9 +161,7 @@ fn human(comparison: &Comparison, run: &Run) -> String {
         first.bars
     );
     out.push_str(&row("Period", &format!("{from} to {to}")));
-    if let Some(label) = run.args.query.source_label() {
-        out.push_str(&row("Prices", label));
-    }
+    out.push_str(&row("Prices", &report::prices_text(first, run)));
     for missing in &first.missing_days {
         out.push_str(&row("Missing", &missing.text()));
     }
