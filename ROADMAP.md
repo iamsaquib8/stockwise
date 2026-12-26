@@ -59,7 +59,6 @@ What does not work yet is on one page:
 | 📋 | **Fill the same orders in `run` and in a backtest when the cash is short.** | M |
 | 📋 | **Handle a split while you hold a paper position.** | M |
 | 📋 | **Count the daily loss from the day's start**, not from the purchase price. | S |
-| 📋 | **Backtest baskets from the AI server.** It takes one symbol at a time. | S |
 | 📋 | **Adjust BSE prices and follow renamed shares.** | M |
 
 ## 0.9: install it, trust it, show it
