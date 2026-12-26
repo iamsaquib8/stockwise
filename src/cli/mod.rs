@@ -197,7 +197,7 @@ pub struct Cli {
     #[arg(long = "config", global = true)]
     pub config: Option<PathBuf>,
 
-    /// Save everything in this folder: the paper account, prices, settings and reports.
+    /// Save everything in this folder: the paper account, prices, settings and caches.
     /// `STOCKWISE_DATA_DIR` does the same for every command.
     #[arg(long = "data-dir", global = true, value_name = "FOLDER")]
     pub data_dir: Option<PathBuf>,

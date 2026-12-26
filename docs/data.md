@@ -22,6 +22,19 @@ closed. No live price means no order.
 `time`; a backtest has `last_bar`, the newest day it used, instead of `time`. With several sources in one test, `source` lists them
 with commas.
 
+### When a source fails
+
+`watch`, `watch --portfolio`, `statusbar` and `dashboard` show the last good price, marked as old. A portfolio
+total leaves out a price that could not be refreshed for more than 5 minutes. `backtest` uses the saved bars and
+says up to which day.
+
+Orders, `run` and the risk checks never use such a price. Without a current price from the source, an order is
+refused and a waiting order goes on waiting.
+
+The last good prices are kept in `stockwise/` in your OS cache directory (`~/.cache` on Linux,
+`~/Library/Caches` on macOS), or in `cache/` in
+[your own folder](commands.md#one-folder-for-everything). You can delete them at any time.
+
 ## The vault
 
 Bars and recorded quotes are stored on your machine in `stockwise/vault/` in your OS data

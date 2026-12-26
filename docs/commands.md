@@ -73,6 +73,10 @@ Each row names the source of the price and when the market made it, in your loca
 price of today, the date for an older one. Binance and Coinbase prices carry the time you asked.
 `--json` and `--csv` have `source` and `time` (UTC).
 
+When a source does not answer, the row shows the last good price that `watch` or `statusbar` saw, with its
+age. In `--json` it is under `last_good`, and `last` stays empty. If no symbol has a current price, the
+command still ends with exit code 1. [Orders never use such a price](data.md#when-a-source-fails).
+
 Well-known company names work: `"State Bank of India"` is `SBIN.NS`. For a symbol or name it does not
 know, `watch` searches Yahoo once and suggests up to three matches. `order` takes exact symbols only.
 
@@ -209,7 +213,11 @@ A one-line quote summary with the change since the previous close. `--format` ta
 amounts. `--portfolio` prints your total and today's change; add `--paper` for the paper account.
 
 Plain text ends with the source and the time of the oldest price. In a status bar there is no room for
-it, except in the tooltip of `waybar`. `--json` and `--csv` always have `source` and `time` (UTC).
+it, except in the tooltip of `waybar`. `--json` and `--csv` always have `source`, `time` (UTC) and, without
+`--portfolio`, `age_seconds`.
+
+When a source does not answer, the last good price stays, marked with its age: `(stale, 3h old)`. `--json` has
+`"stale": true`.
 
 ## vault
 

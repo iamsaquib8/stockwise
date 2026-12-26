@@ -411,6 +411,12 @@ mod tests {
                 error: Some("x".into()),
                 source: "yahoo".into(),
                 time: Some("2026-12-23T21:00:00Z".into()),
+                last_good: Some(crate::cli::quotes::LastGood {
+                    price: "1".into(),
+                    currency: Some("USD".into()),
+                    time: Some("2026-12-23T21:00:00Z".into()),
+                    age_seconds: 60,
+                }),
             }]),
             json(&backtest),
             json(&segments),

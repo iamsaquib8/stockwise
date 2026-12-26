@@ -382,6 +382,44 @@ async fn try_order(
     (event, notes)
 }
 
+#[tokio::test]
+async fn a_holding_without_a_current_price_stops_a_buy_that_adds_risk() {
+    let mut paper = with_a_gone_holding();
+    let now_ns = WallClock::new().now_ns();
+    let [infy, tcs] = ["INFY.NS", "TCS.NS"].map(|s| s.parse::<InstrumentId>().unwrap());
+    // The source has a price for what is bought, and fails for one of the holdings. The daily loss
+    // limit needs that one now: a price from before would hide what happened since.
+    let feed = Feed {
+        quotes: vec![
+            quote(&infy, dec!(1000), now_ns),
+            quote(&tcs, dec!(1000), now_ns),
+        ],
+        ..Feed::default()
+    };
+    let mut notes = Vec::new();
+    let quote = market_price(&feed, &tcs, OrderType::Market, false, now_ns, &mut notes)
+        .await
+        .unwrap();
+    let intent = OrderIntent::Submit {
+        client_order_id: "adds-risk".into(),
+        instrument: tcs.clone(),
+        side: Side::Buy,
+        qty: Qty::new(dec!(1)),
+        order_type: OrderType::Market,
+        tif: TimeInForce::Day,
+    };
+    let (cfg, free) = (WorkspaceConfig::default(), CostModel::none());
+    let err = submit(&feed, &mut paper, &cfg, &intent, &free, quote, &mut notes)
+        .await
+        .unwrap_err();
+    let said = format!("{err:#}");
+    assert!(
+        said.contains("failed to fetch live mark price for open position AUTO:TATAMOTORS.NS"),
+        "{said}"
+    );
+    assert_eq!(paper.positions().unwrap().len(), 2);
+}
+
 fn with_a_gone_holding() -> PaperBackplane {
     let mut paper = PaperBackplane::open_in_memory().unwrap();
     let inr = Currency::INR;

@@ -16,7 +16,8 @@ pass `--config <file>`. Unknown keys are errors.
 
 - Check the spelling. Use `.NS` or `.BO` for India.
 - `unknown exchange prefix`: use a supported prefix, or the Yahoo ticker such as `VOD.L`.
-- Network errors and rate limits come from the free feeds. Wait and try again.
+- Network errors and rate limits come from the free feeds. Wait and try again. Until then `watch` and
+  `statusbar` show the last good price and its age. Orders are refused.
 
 ## A price looks old
 
