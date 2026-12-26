@@ -28,7 +28,14 @@ impl Home {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_stockwise"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_stockwise"));
+        // Settings of the person who runs this could let it reach the internet.
+        for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
+            command
+                .env_remove(name)
+                .env_remove(name.to_ascii_lowercase());
+        }
+        command
             .args(args)
             .current_dir(&self.0)
             .env("HOME", &self.0)
@@ -140,6 +147,8 @@ fn own_prices_are_loaded_apart_and_the_backtest_names_them() {
     assert!(text.contains("(170 bars)"), "{text}");
     assert!(text.contains("Prices       : your own file"), "{text}");
     let json: Value = serde_json::from_str(&home.ok(&[&["--json"], &test[..]].concat())).unwrap();
+    // The index could not be downloaded, so this test does not reach the internet.
+    assert!(json["index"].is_null(), "{}", json["index"]);
     assert_eq!(
         (&json["source"], &json["bars"]),
         (&"own".into(), &170.into())
