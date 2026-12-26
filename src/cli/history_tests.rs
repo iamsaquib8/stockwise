@@ -28,6 +28,8 @@ struct Venue {
     session_price: Option<i64>,
     /// Days on which nothing traded, listed with the price of the day before and no volume.
     idle: Vec<i64>,
+    /// Days with an open that is twice the high.
+    odd: Vec<i64>,
     /// No day has a volume, as for a fund.
     no_volume: bool,
     /// Written behind every price.
@@ -103,7 +105,7 @@ fn answer(venue: &mut Venue, path: &str) -> (&'static str, String) {
         let v: Vec<String> = days.iter().map(|&d| text(d, f(d))).collect();
         v.join(",")
     };
-    let prices = list_prices(&price);
+    let opens = list_prices(&|d| price(d) * if venue.odd.contains(&d) { 2 } else { 1 });
     let wide = i64::from(venue.session_price.is_some());
     let highs = list_prices(&|d| price(d) + 50 * wide);
     let lows = list_prices(&|d| price(d) - 50 * wide);
@@ -139,7 +141,7 @@ fn answer(venue: &mut Venue, path: &str) -> (&'static str, String) {
         .collect();
     let events = events.join(",");
     let body = format!(
-        r#"{{"chart":{{"result":[{{"meta":{{{last}"currentTradingPeriod":{{"regular":{{"start":{start},"end":{end}}}}}}},"events":{{"dividends":{{{events}}}}},"timestamp":[{}],"indicators":{{"quote":[{{"open":[{prices}],"high":[{highs}],"low":[{lows}],"close":[{closes}],"volume":[{}]}}]}}}}]}}}}"#,
+        r#"{{"chart":{{"result":[{{"meta":{{{last}"currentTradingPeriod":{{"regular":{{"start":{start},"end":{end}}}}}}},"events":{{"dividends":{{{events}}}}},"timestamp":[{}],"indicators":{{"quote":[{{"open":[{opens}],"high":[{highs}],"low":[{lows}],"close":[{closes}],"volume":[{}]}}]}}}}]}}}}"#,
         list(&stamp),
         list(&|d| match idle.contains(&d) || venue.no_volume {
             true => 0,
@@ -698,6 +700,20 @@ fn router_to_nowhere() -> KeylessRouter {
     router("http://127.0.0.1:1")
 }
 
+#[test]
+fn the_same_odd_day_is_told_once_however_often_the_bars_are_loaded() {
+    let told = Mutex::default();
+    let id: InstrumentId = "VOD.L".parse().unwrap();
+    let odd = |day: i64| OddBar::new(day * DAY_NS, (day + 1) * DAY_NS - 1, 0, true);
+    assert_eq!(news(&id, &[odd(1)], &told).len(), 1);
+    assert!(news(&id, &[odd(1)], &told).is_empty());
+    let more = news(&id, &[odd(1), odd(2)], &told);
+    assert!(
+        more.len() == 1 && more[0].contains("1970-01-03"),
+        "{more:?}"
+    );
+}
+
 /// The file of the month `ago` days back.
 fn month_file(v: &TempVault, id: &InstrumentId, kind: SegmentKind, ago: i64) -> std::path::PathBuf {
     let month = day_of(days_ago(ago))[..7].to_string();
@@ -971,6 +987,121 @@ async fn days_without_trading_are_left_out_for_indian_shares() {
             assert_eq!(&ago(&saved), want, "{symbol}");
         }
     }
+}
+
+/// The day before one without trading is left out. Its price must not come back as that of the other.
+#[tokio::test]
+async fn days_without_trading_after_a_day_that_is_left_out_go_too() {
+    let (venue, router) = stub().await;
+    let v = TempVault::new("idle-odd");
+    let infy: InstrumentId = "INFY.NS".parse().unwrap();
+    // The last day of the first page is an odd one as well.
+    let edge = 700 - 299;
+    venue.lock().unwrap().odd = vec![today() - edge, today() - 40, today() - 20];
+    venue.lock().unwrap().idle = [edge - 1, 39, 38].map(|d| today() - d).to_vec();
+    let gone = [edge, edge - 1, 40, 39, 38, 20];
+    let want: Vec<i64> = (1..=700).rev().filter(|d| !gone.contains(d)).collect();
+    for _ in 0..2 {
+        run(&router, &v.1, &infy, 700).await.unwrap();
+        let saved =
+            v.1.read_bars(&infy, SegmentKind::Bars1d, i64::MIN, i64::MAX);
+        assert_eq!(ago(&saved.unwrap()), want);
+    }
+}
+
+/// Keeps what a download says.
+#[derive(Default)]
+struct Told(Mutex<Vec<String>>);
+
+impl Reporter for Told {
+    fn note(&self, note: Note<'_>) {
+        if let Note::Odd { id, odd } = note {
+            let texts = stockwise_venues::history::odd_texts(id, odd);
+            self.0.lock().unwrap().extend(texts);
+        }
+    }
+
+    fn warn(&self, text: &str) {
+        self.0.lock().unwrap().push(text.to_string());
+    }
+}
+
+impl Told {
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+/// The damaged months need two pages, each with a day that is left out.
+#[tokio::test]
+async fn a_repair_names_the_days_it_leaves_out_once_and_the_month_is_whole() {
+    let (venue, router) = stub().await;
+    let v = TempVault::new("damaged-odd");
+    let ko: InstrumentId = "KO".parse().unwrap();
+    let kind = SegmentKind::Bars1d;
+    let odd = [450, 449, 448, 447, 130];
+    venue.lock().unwrap().odd = odd.iter().map(|d| today() - d).collect();
+    run(&router, &v.1, &ko, 700).await.unwrap();
+    let whole = v.1.read_bars(&ko, kind, i64::MIN, i64::MAX).unwrap();
+    assert_eq!(whole.len(), 700 - odd.len());
+    for ago in (100..500).step_by(28) {
+        std::fs::write(month_file(&v, &ko, kind, ago), b"half a file").unwrap();
+    }
+    venue.lock().unwrap().requests.clear();
+    let told = Told::default();
+    let sync = stockwise_venues::history::sync;
+    let range = (days_ago(700), now_ns());
+    sync(&router, &v.1, &ko, kind, range.0, range.1, &told)
+        .await
+        .unwrap();
+    assert!(venue.lock().unwrap().requests.len() >= 3);
+    let said = told.take();
+    let named: Vec<_> = said.iter().filter(|t| t.contains("left out")).collect();
+    assert_eq!(named.len(), 1, "{said:?}");
+    for ago in odd {
+        assert!(named[0].contains(&day_of(days_ago(ago))), "{said:?}");
+    }
+    assert!(!said.iter().any(|t| t.contains("has only")), "{said:?}");
+    assert_eq!(v.1.read_bars(&ko, kind, i64::MIN, i64::MAX).unwrap(), whole);
+    assert!(v.1.damaged(&ko, kind).unwrap().is_empty());
+    // Nothing is left to repair or to tell.
+    sync(&router, &v.1, &ko, kind, range.0, range.1, &told)
+        .await
+        .unwrap();
+    assert_eq!(told.take(), Vec::<String>::new());
+}
+
+/// Every day of a damaged month is left out now: the month is given up, and not asked for for ever.
+#[tokio::test]
+async fn a_damaged_month_with_only_impossible_prices_does_not_stay_damaged() {
+    let (venue, router) = stub().await;
+    let v = TempVault::new("damaged-all-odd");
+    let ko: InstrumentId = "KO".parse().unwrap();
+    let kind = SegmentKind::Bars1d;
+    run(&router, &v.1, &ko, 200).await.unwrap();
+    std::fs::write(month_file(&v, &ko, kind, 100), b"half a file").unwrap();
+    let month = day_of(days_ago(100))[..7].to_string();
+    let of_month: Vec<i64> = (1..200)
+        .filter(|ago| day_of(days_ago(*ago)).starts_with(&month))
+        .collect();
+    venue.lock().unwrap().odd = of_month.iter().map(|d| today() - d).collect();
+    let told = Told::default();
+    let sync = stockwise_venues::history::sync;
+    sync(&router, &v.1, &ko, kind, days_ago(200), now_ns(), &told)
+        .await
+        .unwrap();
+    assert!(v.1.damaged(&ko, kind).unwrap().is_empty());
+    let left = v.1.read_bars(&ko, kind, i64::MIN, i64::MAX).unwrap();
+    assert_eq!(left.len(), 200 - of_month.len());
+    // Good bars that do not come back are said to be missing, with the reason.
+    let said = told.take();
+    let n = of_month.len();
+    let want = format!(
+        "has only 0 of the {n} bars that were saved of {} for {month}, and {n} with prices nobody can \
+         have traded at, which were left out",
+        ko.canonical()
+    );
+    assert!(said.iter().any(|t| t.contains(&want)), "{said:?}");
 }
 
 #[tokio::test]
