@@ -74,6 +74,8 @@ pub struct TomlStrategySpec {
     pub atr_stop_mult: Option<f64>,
     /// ATR period for `atr_stop_mult` (default 14).
     pub atr_period: Option<usize>,
+    /// Exit a long after it was held for this many bars. The bar it was bought on counts.
+    pub exit_after_bars: Option<usize>,
     /// Rebalance in every new period (for `rebalance`).
     pub every: Option<Every>,
     /// Rebalance when a holding is more than this many points off its target, such as `"5%"`
@@ -119,6 +121,7 @@ impl TomlStrategySpec {
             trailing_stop_pct: None,
             atr_stop_mult: None,
             atr_period: None,
+            exit_after_bars: None,
             every: None,
             drift: None,
             weights: None,
@@ -414,6 +417,9 @@ impl TomlStrategySpec {
                 self.atr_period()
             ));
         }
+        if let Some(bars) = self.exit_after_bars {
+            label.push_str(&format!(" exit_after_bars={bars}"));
+        }
         label
     }
 
@@ -439,7 +445,7 @@ impl TomlStrategySpec {
     /// This spec (first) plus the valid parameter sets around it: each window at 0.5x, 1x and
     /// 1.5x (`breakout` also 0.75x, 1.25x and 2x), and RSI thresholds 5 points either side. For
     /// `rules`, each indicator's window alone, then all of them together. For `rebalance`, the other
-    /// periods, the drift at 0.5x and 1.5x, and the windows as for `rules`. Stops, sizes and the other
+    /// periods, the drift at 0.5x and 1.5x, and the windows as for `rules`. Exits, sizes and the other
     /// numbers in conditions stay as they are.
     #[must_use]
     pub fn parameter_neighbourhood(&self) -> Vec<Self> {
@@ -582,10 +588,16 @@ impl TomlStrategySpec {
             }
             StrategyKind::Rebalance => unreachable!("returned above"),
         };
-        let stopped: Box<dyn Strategy> = if trailing_pct.is_none() && atr.is_none() {
-            strategy
-        } else {
-            Box::new(TrailingStopStrategy::new(strategy, trailing_pct, atr))
+        let stops = |inner| TrailingStopStrategy::new(inner, trailing_pct, atr);
+        let stopped: Box<dyn Strategy> = match self.exit_after_bars {
+            Some(0) => {
+                return Err(EngineError::InvalidStrategySpec(
+                    "exit_after_bars must be 1 or more".into(),
+                ));
+            }
+            Some(bars) => Box::new(stops(strategy).with_exit_after(bars)),
+            None if trailing_pct.is_none() && atr.is_none() => strategy,
+            None => Box::new(stops(strategy)),
         };
         Ok(match size_rule {
             Some(rule) => Box::new(SizedStrategy::new(stopped, rule)),
@@ -776,6 +788,7 @@ mod tests {
             ("atr_stop_mult = inf", "atr_stop_mult"),
             ("atr_stop_mult = 3.0\natr_period = 0", "atr_period"),
             ("atr_period = 14", "atr_stop_mult"),
+            ("exit_after_bars = 0", "exit_after_bars"),
         ] {
             match spec_with(extra).build() {
                 Err(EngineError::InvalidStrategySpec(msg)) => {
@@ -796,18 +809,18 @@ mod tests {
 
     #[test]
     fn stops_show_in_the_label_and_survive_the_neighbourhood() {
-        let spec = spec_with("trailing_stop_pct = '7.5'\natr_stop_mult = 3.0");
+        let spec =
+            spec_with("trailing_stop_pct = '7.5'\natr_stop_mult = 3.0\nexit_after_bars = 30");
         assert_eq!(
             spec.params_label(),
-            "lookback=20 trailing_stop_pct=7.5 atr_stop_mult=3 atr_period=14"
+            "lookback=20 trailing_stop_pct=7.5 atr_stop_mult=3 atr_period=14 exit_after_bars=30"
         );
         let sets = spec.parameter_neighbourhood();
         assert_eq!(sets.len(), 6);
         for s in sets {
-            assert!(
-                s.params_label()
-                    .ends_with("trailing_stop_pct=7.5 atr_stop_mult=3 atr_period=14")
-            );
+            assert!(s.params_label().ends_with(
+                "trailing_stop_pct=7.5 atr_stop_mult=3 atr_period=14 exit_after_bars=30"
+            ));
         }
     }
 
