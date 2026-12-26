@@ -327,6 +327,8 @@ struct Session1 {
     hours: Option<(i64, i64)>,
     sleep: Option<(i64, i64)>,
     basket: bool,
+    /// Bars of symbols that the rules only look at.
+    references: Vec<Bar>,
     /// How long the history took to load.
     loading_ns: i64,
     /// Reads the settings file; without it the limits never change.
@@ -345,6 +347,7 @@ impl Session1 {
             hours: None,
             sleep: None,
             basket: false,
+            references: Vec::new(),
             loading_ns: 0,
             risk: None,
         }
@@ -360,8 +363,8 @@ impl Session1 {
         let clock = Arc::new(TestClock::at(from_ns, self.sleep));
         let venue = Venue {
             clock: Arc::clone(&clock),
-            bars: self.bars.clone(),
-            daily: self.daily.clone(),
+            bars: [&self.bars[..], &self.references].concat(),
+            daily: [&self.daily[..], &self.references].concat(),
             late: self.late,
             unofficial: self.unofficial.clone(),
             down: self.down,
@@ -370,6 +373,11 @@ impl Session1 {
         let mut symbols: Vec<_> = self.bars.iter().map(|b| b.instrument.clone()).collect();
         symbols.sort();
         symbols.dedup();
+        let mut known: BTreeMap<_, Vec<Bar>> = BTreeMap::new();
+        for bar in &self.references {
+            let bars = known.entry(bar.instrument.clone()).or_default();
+            bars.extend((bar.close_ts_ns < from_ns).then(|| bar.clone()));
+        }
         let settings = Settings {
             symbols,
             kind: self.kind,
@@ -385,6 +393,7 @@ impl Session1 {
             },
             started_ns: from_ns - self.loading_ns,
             basket: self.basket,
+            references: known.into_iter().collect(),
         };
         let history = self
             .bars
@@ -1419,6 +1428,57 @@ fn sessions_follow_the_clocks_of_their_exchange() {
     assert!(sydney.contains(at("2026-03-08T23:30:00Z")));
     assert!(!sydney.contains(at("2026-03-06T23:30:00Z")));
     assert!(Session::ALWAYS.contains(at("2026-03-07T03:00:00Z")));
+}
+
+/// Trades AAPL by what `other` does, on bars of `other` given later or, for a backtest, now.
+fn follows(other: &str, bars: &[Bar]) -> Box<dyn Strategy> {
+    let text = format!(
+        "name = \"follow\"\nkind = \"rules\"\norder_qty = \"3\"\n\
+         entry = [\"close of {other} > sma(2) of {other}\"]\n\
+         exit = [\"close of {other} < sma(2) of {other}\"]\n"
+    );
+    let spec: stockwise_engine::TomlStrategySpec = toml::from_str(&text).unwrap();
+    spec.with_references(bars.to_vec()).build().unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn rules_that_look_at_another_symbol_trade_as_in_the_backtest() {
+    let days = us_days(30);
+    // Tokyo ends before New York opens. The index opens a little earlier and ends with the share.
+    let tokyo = days
+        .iter()
+        .map(|b| b.open_ts_ns.div_euclid(DAY_NS) * DAY_NS);
+    let tokyo = walk("7203.T", 5, tokyo, 6 * HOUR_NS);
+    let index = days.iter().map(|b| b.open_ts_ns - HOUR_NS / 2);
+    let index = walk("^GSPC", 6, index, 7 * HOUR_NS);
+    // One day the index has a holiday, and on another its bar comes ten minutes after the share's.
+    let mut holiday = index.clone();
+    holiday.remove(12);
+    let late = Some((index[15].open_ts_ns, 11 * MINUTE_NS));
+    for (tag, other, bars, late) in [
+        ("tokyo", "7203.T", tokyo, None),
+        ("index", "^GSPC", index, late),
+        ("holiday", "^GSPC", holiday, None),
+    ] {
+        let want = backtest(follows(other, &bars), &days[5..]);
+        assert!(want.len() > 5, "{tag}: {want:?}");
+        let db = Db::new(tag);
+        let session = Session1 {
+            references: bars,
+            late,
+            ..Session1::daily(&days)
+        };
+        // Stopped once on the way.
+        let (from, noon) = (after(&days, 4), days[17].open_ts_ns + HOUR_NS);
+        let mut said = session.run(&db, follows(other, &[]), from, noon).await;
+        let (from, to) = (noon + MINUTE_NS, after(&days, 29) + 2 * HOUR_NS);
+        said.extend(session.run(&db, follows(other, &[]), from, to).await);
+        assert_eq!(trades(&db.fills(), &days), want, "{tag}: {said:#?}");
+        let missing = said.iter().filter(|s| s.contains("no bar of")).count();
+        assert_eq!(missing, usize::from(tag == "holiday"), "{tag}: {said:#?}");
+        // Orders are only for the share.
+        assert!(db.fills().iter().all(|f| f.instrument == inst(AAPL)));
+    }
 }
 
 /// Two US shares that trade on the same days.
