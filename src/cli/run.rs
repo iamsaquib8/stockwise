@@ -1993,7 +1993,6 @@ impl Runner<'_> {
                     if let Some(why) = found.failure.filter(|_| retry.is_some() && !told) {
                         self.note(format!("warning: {why}. Its prices wait for that"));
                     }
-                    self.broker.paper.set_split_unknown(id.clone());
                     let at_ns = now_ns + SPLIT_RETRY_NS;
                     self.ask_again(&id, at_ns, fetched);
                     self.split_retry

@@ -151,7 +151,7 @@ impl MarketFeed for Venue {
         let tick = self.fetch_quote(id).await?;
         let day = |ts_ns: i64| ts_ns.div_euclid(DAY_NS);
         let earlier = |b: &&Bar| b.instrument == *id && day(b.open_ts_ns) < day(tick.ts_ns);
-        let before = self.bars.iter().rfind(earlier).filter(|_| self.closes);
+        let before = self.daily.iter().rfind(earlier).filter(|_| self.closes);
         let close = before.map(|b| as_of(b, self.split.as_ref(), self.clock.now_ns()).close);
         Ok((tick, close))
     }
@@ -425,6 +425,8 @@ struct Session1 {
     only_held: Vec<Bar>,
     /// Whether a quote comes with the close of the day before.
     closes: bool,
+    /// Until then there is no quote of a share that is only held.
+    held_quoted_ns: i64,
     /// How long the history took to load.
     loading_ns: i64,
     /// Reads the settings file; without it the limits never change.
@@ -456,6 +458,7 @@ impl Session1 {
             references: Vec::new(),
             only_held: Vec::new(),
             closes: false,
+            held_quoted_ns: 0,
             loading_ns: 0,
             risk: None,
         }
@@ -471,7 +474,15 @@ impl Session1 {
         let clock = Arc::new(TestClock::at(from_ns, self.sleep));
         let venue = Venue {
             clock: Arc::clone(&clock),
-            bars: [&self.bars[..], &self.references, &self.only_held].concat(),
+            bars: {
+                let quoted = |b: &&Bar| b.open_ts_ns >= self.held_quoted_ns;
+                let held = self.only_held.iter().filter(quoted).cloned();
+                [&self.bars[..], &self.references]
+                    .concat()
+                    .into_iter()
+                    .chain(held)
+                    .collect()
+            },
             daily: [&self.daily[..], &self.references, &self.only_held].concat(),
             late: self.late,
             unofficial: self.unofficial.clone(),
@@ -2545,6 +2556,8 @@ async fn a_split_of_a_share_that_is_only_held_is_no_loss() {
     let open_ns = days[day].open_ts_ns;
     for (tag, from, silent, closes) in [
         ("before-open", open_ns - HOUR_NS, false, true),
+        // What the day began with comes only with the first quote after the open.
+        ("no-quote-before", open_ns - HOUR_NS, false, true),
         ("after-open", open_ns + HOUR_NS, false, true),
         // The looks get no answer for two and a half hours, in which MSFT has a new price. Between the first two
         // comes the question about the trading hours.
@@ -2595,6 +2608,9 @@ async fn a_split_of_a_share_that_is_only_held_is_no_loss() {
         let mut session = Session1::daily(&days);
         session.only_held = [&other[..], &third].concat();
         session.closes = closes;
+        if tag == "no-quote-before" {
+            session.held_quoted_ns = open_ns;
+        }
         session.split = Some(split);
         session.refuses = silent.then(|| Refusal {
             id: inst("NVDA"),
