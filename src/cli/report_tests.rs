@@ -542,6 +542,7 @@ async fn the_ai_server_gives_the_same_index_numbers_as_the_cli() {
         vault_dir: dir.join("vault"),
         paper_db_path: dir.join("paper.db"),
         default_currency: Currency::USD,
+        charges: stockwise_engine::PriceList::default(),
         risk_limits: limits,
         risk_source: None,
         allow_short: false,

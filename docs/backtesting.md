@@ -144,7 +144,8 @@ basket needs at least four symbols.
   order that fills the moment it is placed, as with `--fill close` or `order buy` at a live price, is
   refused whole. Money from a sale or a dividend counts from the next bar. Buying back a short always
   works. Charges on a small sale can be more than it brings, so cash can end slightly below zero.
-- The [cost model](methodology.md#costs) follows the instrument.
+- The [cost model](methodology.md#costs) follows the instrument, or [your
+  broker](methodology.md#your-brokers-charges) if your settings name one.
 - The [risk limits](paper.md#risk-limits) apply. Refused orders are counted, with the setting to change.
 - Symbols in one run share one currency and cost model.
 

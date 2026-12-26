@@ -377,6 +377,7 @@ impl Ollama {
             vault_dir: Default::default(),
             paper_db_path: Default::default(),
             default_currency: Currency::USD,
+            charges: stockwise_engine::PriceList::default(),
             risk_limits: RiskLimits {
                 max_order_notional: Decimal::ZERO,
                 max_position_weight_pct: Decimal::ZERO,

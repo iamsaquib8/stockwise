@@ -118,10 +118,6 @@ pub(super) fn parse_ids(symbols: &[String]) -> Result<Vec<InstrumentId>> {
         .collect()
 }
 
-fn cost_model_for(instrument: &InstrumentId) -> CostModel {
-    CostModel::for_instrument(instrument)
-}
-
 /// Execute `stockwise watch [SYMBOLS...] [--stream]`.
 pub async fn run_watch(
     cfg: &WorkspaceConfig,
@@ -338,16 +334,31 @@ fn emit_verify(format: OutputFormat, results: &[VerifyResult]) -> Result<()> {
 
 /// The one cost model and currency of `ids`. Those whose currency only the price feed knows are left
 /// out until it has named it; `None` when that is all of them.
-fn one_market(ids: &[InstrumentId], fallback: Currency) -> Result<Option<(CostModel, Currency)>> {
+pub(super) fn one_market(
+    ids: &[InstrumentId],
+    cfg: &WorkspaceConfig,
+) -> Result<Option<(CostModel, Currency)>> {
     let known: Vec<(&InstrumentId, CostModel, Currency)> = ids
         .iter()
         .filter(|id| !id.currency_from_feed() || id.unit().is_some())
-        .map(|id| (id, cost_model_for(id), id.infer_currency(fallback)))
+        .map(|id| {
+            (
+                id,
+                cfg.charges.for_instrument(id),
+                id.infer_currency(cfg.currency),
+            )
+        })
         .collect();
     let Some((first, model, currency)) = known.first() else {
         return Ok(None);
     };
     for (id, other, ccy) in &known {
+        if other.name == model.name && other != model {
+            bail_invalid!(
+                "`{first}` and `{id}` pay other charges (`{}`), so they cannot be in one replay; run separate backtests per exchange",
+                model.name,
+            );
+        }
         if other.name != model.name || ccy != currency {
             bail_invalid!(
                 "cannot mix instruments with different currencies or cost models in one replay (`{first}` uses `{}`/{}, `{id}` uses `{}`/{}); run separate backtests per market",
@@ -390,7 +401,7 @@ pub async fn run_backtest(
         .filter(|id| seen.insert(id.clone()))
         .collect();
     // What the symbols alone settle is refused before anything is downloaded.
-    one_market(&ids, cfg.currency)?;
+    one_market(&ids, cfg)?;
 
     let vault = Vault::open(&Vault::default_dir())?;
     let kind = history::bar_kind(&query.resolution)?;
@@ -448,7 +459,7 @@ pub async fn run_backtest(
     }
     // Again, now that the price feed has named the currencies the symbols leave open.
     let (base_cost_model, base_currency) =
-        one_market(&ids, cfg.currency)?.context("the currency of the symbols is not known")?;
+        one_market(&ids, cfg)?.context("the currency of the symbols is not known")?;
     // Yahoo's dividends are in the units of Yahoo's prices, so they do not fit exchange files.
     let mut dividends =
         DividendSet::new(args.dividends && query.source.is_none() && !is_crypto(&base_cost_model));
@@ -708,7 +719,10 @@ pub async fn run_tui(
 
 /// The desk as it opens, before any quote. `symbols` holds the configured symbols unless
 /// others were asked for on the command line.
-fn desk_state(cfg: &WorkspaceConfig, symbols: &[String]) -> Result<stockwise_tui::DeskState> {
+pub(super) fn desk_state(
+    cfg: &WorkspaceConfig,
+    symbols: &[String],
+) -> Result<stockwise_tui::DeskState> {
     let group = |name: &str, ids| stockwise_tui::WatchGroupState::new(name, ids);
     let ids = parse_ids(&default_symbols_or_fallback(symbols))?;
     let configured = cfg.all_watch_symbols();
@@ -734,6 +748,7 @@ fn desk_state(cfg: &WorkspaceConfig, symbols: &[String]) -> Result<stockwise_tui
     }
 
     let mut state = stockwise_tui::DeskState::new(groups, cfg.currency, cfg.refresh_ms);
+    state.charges = cfg.charges;
     state.risk_limits = Some(cfg.risk);
     state.declared_positions = declared;
     state.holdings_group = holdings_group;
@@ -750,26 +765,35 @@ pub async fn run_mcp(
     transport: &str,
     port: Option<u16>,
 ) -> Result<()> {
-    let risk = super::risk::RiskSource::new(config, None).starting_from(cfg.risk);
-    let router = KeylessRouter::new().ok();
-    let ctx = stockwise_mcp::McpContext {
-        vault_dir: Vault::default_dir(),
-        paper_db_path: paper::db_path(),
-        default_currency: cfg.currency,
-        risk_limits: cfg.risk,
-        risk_source: Some(std::sync::Arc::new(move || risk.current())),
-        allow_short: false,
-        router,
-    };
-    let server =
-        stockwise_mcp::StockWiseMcpServer::new(ctx).streaming(stockwise_mcp::StreamSettings {
+    let server = stockwise_mcp::StockWiseMcpServer::new(mcp_context(cfg, config)).streaming(
+        stockwise_mcp::StreamSettings {
             watch: parse_ids(&default_symbols_or_fallback(watch))?,
             ..Default::default()
-        });
+        },
+    );
     match transport {
         "stdio" => stockwise_mcp::serve_stdio(server).await,
         "http" => stockwise_mcp::serve_http(server, port.unwrap_or(8787)).await,
         other => bail_invalid!("unsupported MCP transport `{other}`: expected `stdio` or `http`"),
+    }
+}
+
+/// What the AI server's tools work with.
+pub(super) fn mcp_context(
+    cfg: &WorkspaceConfig,
+    config: Option<&std::path::Path>,
+) -> stockwise_mcp::McpContext {
+    let risk = super::risk::RiskSource::new(config, None).starting_from(cfg.risk);
+    let router = KeylessRouter::new().ok();
+    stockwise_mcp::McpContext {
+        vault_dir: Vault::default_dir(),
+        paper_db_path: paper::db_path(),
+        default_currency: cfg.currency,
+        charges: cfg.charges,
+        risk_limits: cfg.risk,
+        risk_source: Some(std::sync::Arc::new(move || risk.current())),
+        allow_short: false,
+        router,
     }
 }
 
@@ -778,6 +802,22 @@ mod tests {
     use super::*;
     use rust_decimal_macros::dec;
     use stockwise_types::Price;
+
+    #[test]
+    fn nse_and_bse_shares_are_tested_apart_when_they_pay_other_charges() {
+        let ids = parse_ids(&["INFY.NS".into(), "SBIN.BO".into()]).unwrap();
+        let usual = WorkspaceConfig::default();
+        assert!(one_market(&ids, &usual).unwrap().is_some());
+        let zerodha = WorkspaceConfig::load_from_str("charges = \"zerodha\"").unwrap();
+        for one in &ids {
+            assert!(one_market(std::slice::from_ref(one), &zerodha).is_ok());
+        }
+        let why = one_market(&ids, &zerodha).unwrap_err().to_string();
+        assert!(
+            why.contains("INFY.NS") && why.contains("SBIN.BO") && why.contains("other charges"),
+            "{why}"
+        );
+    }
 
     #[test]
     fn the_desk_shows_every_symbol_before_and_after_its_first_quote() {

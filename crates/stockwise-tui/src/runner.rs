@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use stockwise_bus::{Clock, Kind, Notice, WallClock, notice};
-use stockwise_engine::{CostModel, EngineError, PaperBackplane};
+use stockwise_engine::{EngineError, PaperBackplane};
 use stockwise_types::{
     Bar, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderBookL2, OrderIntent, OrderType,
     Price, Qty, RiskLimits, Side, Tick, TimeInForce,
@@ -456,8 +456,9 @@ fn submit_with_live_limits(
 
 const REJECTED: &str = "ORDER REJECTED: ";
 
+/// Send the order of a filled-in ticket to the paper account.
 #[allow(clippy::too_many_arguments)]
-fn handle_submit_order(
+pub fn handle_submit_order(
     state: &mut DeskState,
     paper: &mut PaperBackplane,
     risk_limits: &RiskLimits,
@@ -549,7 +550,7 @@ fn handle_submit_order(
         &intent,
         reference_price,
         currency,
-        &CostModel::for_instrument(&inst),
+        &state.charges.for_instrument(&inst),
         risk_limits,
         &marks,
     ) {
