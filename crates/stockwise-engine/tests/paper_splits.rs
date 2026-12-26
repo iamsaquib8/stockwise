@@ -634,3 +634,57 @@ fn a_fill_from_before_the_split_counts_as_such_wherever_it_is_stored() {
     buy(&mut paper, "AAPL", "later", dec!(1), dec!(50), FRIDAY + 3);
     assert_eq!(holding(&account.open(), "AAPL").0, dec!(30));
 }
+
+/// "Sell 10" was meant for ten old shares. Another program corrects the account to 2 before it is placed.
+#[test]
+fn an_order_for_old_shares_is_refused_when_another_program_has_booked_the_split() {
+    let file = Account::new("meanwhile");
+    let mut ours = file.open();
+    fund(&mut ours, "AAPL");
+    let buy = ("buy", Side::Buy, dec!(10), None);
+    place(&mut ours, "AAPL", buy, dec!(100), FRIDAY);
+    assert_eq!(quote(&mut ours, "AAPL", dec!(100), FRIDAY + 1), 1);
+    let aapl = inst("AAPL");
+    let known = ours.last_split(&aapl).unwrap();
+    assert_eq!(known, None);
+
+    let split = Split {
+        instrument: aapl.clone(),
+        ex_ns: MONDAY,
+        ratio: SplitRatio::try_new(dec!(1), dec!(5)),
+    };
+    file.open().book_split(&split, MONDAY + 1).unwrap();
+
+    let mut sell = |id: &str, qty: Decimal, known| {
+        let order = OrderIntent::Submit {
+            client_order_id: id.into(),
+            instrument: aapl.clone(),
+            side: Side::Sell,
+            qty: Qty::new(qty),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Gtc,
+        };
+        ours.expect_split(&aapl, known);
+        let (free, none) = (CostModel::none(), BTreeMap::new());
+        let price = px(dec!(500));
+        let event =
+            ours.execute_order_with_marks(&order, price, Currency::USD, &free, &risk(), &none);
+        let held = ours.ledger().position(&aapl).map(|p| p.net_qty());
+        (event.unwrap(), held.unwrap_or_default())
+    };
+    let (event, held) = sell("old", dec!(10), known);
+    let ExecutionEvent::Rejected { reason, .. } = event else {
+        panic!("{event:?}");
+    };
+    assert!(
+        reason.contains("split 1 for 5") && reason.contains("you hold 2"),
+        "{reason}"
+    );
+    assert_eq!(held, dec!(2));
+    // Sent again by somebody who knows of it.
+    let (event, _) = sell("new", dec!(2), Some((MONDAY, split.ratio.unwrap())));
+    assert!(
+        !matches!(event, ExecutionEvent::Rejected { .. }),
+        "{event:?}"
+    );
+}

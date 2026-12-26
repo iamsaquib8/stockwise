@@ -2,7 +2,7 @@
 
 use crate::feeds::listing::{self, Listing};
 use crate::feeds::{BinanceFeed, CoinbaseFeed, YahooFeed};
-use crate::traits::{History, MarketFeed, VenueError};
+use crate::traits::{History, MarketFeed, OddBar, VenueError};
 use async_trait::async_trait;
 use stockwise_types::{
     Bar, Dividend, InstrumentId, OrderBookL2, Position, Price, Qty, Side, Tick, exchange_suffix,
@@ -31,6 +31,17 @@ pub fn route_venue(instrument: &InstrumentId) -> &'static str {
         return "coinbase";
     }
     "yahoo"
+}
+
+/// The name of a venue from [`route_venue`] for a reader.
+#[must_use]
+pub fn venue_label(venue: &str) -> &str {
+    match venue {
+        "binance" => "Binance",
+        "coinbase" => "Coinbase",
+        "yahoo" => "Yahoo Finance",
+        other => other,
+    }
 }
 
 /// Prefixes that leave the symbol as typed: US exchanges and broker venue names.
@@ -180,6 +191,17 @@ impl MarketFeed for KeylessRouter {
     ) -> Result<Vec<Bar>, VenueError> {
         self.select(instrument)?
             .fetch_bars(instrument, resolution, limit)
+            .await
+    }
+
+    async fn fetch_bars_and_odd(
+        &self,
+        instrument: &InstrumentId,
+        resolution: &str,
+        limit: usize,
+    ) -> Result<(Vec<Bar>, Vec<OddBar>), VenueError> {
+        self.select(instrument)?
+            .fetch_bars_and_odd(instrument, resolution, limit)
             .await
     }
 

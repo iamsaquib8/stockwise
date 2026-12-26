@@ -34,7 +34,7 @@ Only your computer can open the page, and it can only read. "Why" means which ho
 
 ## Install
 
-Build from source with Rust 1.97 or newer:
+Build from source with Rust 1.89 or newer:
 
 ```bash
 git clone https://github.com/iamsaquib8/stockwise
@@ -68,12 +68,14 @@ stockwise watch AAPL --stream --alert "AAPL > 350"
 |---|---|---|
 | Watch prices | `stockwise watch`, the desk, `stockwise statusbar` | [Commands](docs/commands.md) |
 | See your portfolio's value | `stockwise watch --portfolio` | [Commands](docs/commands.md#watch) |
+| Import your shares from Groww | `stockwise holdings import` | [Commands](docs/commands.md#holdings) |
 | See your day in one page | `stockwise dashboard` | [Commands](docs/commands.md#dashboard) |
 | Get alerts | `stockwise watch --stream --alert`, `stockwise alert` | [Commands](docs/commands.md#alerts) |
 | Backtest a strategy | `stockwise backtest` | [Backtesting](docs/backtesting.md) |
 | Write your own rules | a TOML file | [Rules](docs/backtesting.md#rules) |
 | Test a basket | a `rebalance` file | [Baskets](docs/backtesting.md#baskets) |
 | Forward-test on paper | `stockwise run` | [Paper trading](docs/paper.md#run) |
+| Check a paper run against its backtest | `stockwise compare` | [Paper trading](docs/paper.md#compare-run-with-its-backtest) |
 | Use Indian exchange files | `stockwise vault pull --source nse` | [Data](docs/data.md#official-indian-prices) |
 | Ask your AI app | `stockwise connect` | [AI apps](docs/ai.md) |
 

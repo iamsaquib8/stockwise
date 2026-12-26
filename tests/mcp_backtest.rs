@@ -2,6 +2,9 @@
 //! symbols. Both are the real program, with the same saved prices. Offline.
 #![cfg(unix)]
 
+mod offline;
+
+use offline::offline;
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, BufReader, Lines, Write};
@@ -26,8 +29,8 @@ impl Drop for Home {
 }
 
 impl Home {
-    fn new() -> Self {
-        let home = std::env::temp_dir().join(format!("stockwise-mcp-test-{}", std::process::id()));
+    fn new(tag: &str) -> Self {
+        let home = std::env::temp_dir().join(format!("stockwise-mcp-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         let data = if cfg!(target_os = "macos") {
@@ -45,15 +48,23 @@ impl Home {
         Self(home)
     }
 
+    /// A strategy file of `rules`.
+    fn file(&self, name: &str, rules: &str) -> String {
+        let file = self.0.join(name);
+        let text = format!("name = 'other'\nkind = 'rules'\norder_qty = '1'\n{rules}");
+        std::fs::write(&file, text).unwrap();
+        file.to_str().unwrap().into()
+    }
+
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_stockwise"));
         command
             .current_dir(&self.0)
             .env("HOME", &self.0)
             .env_remove("XDG_DATA_HOME")
-            .env_remove("XDG_CONFIG_HOME")
-            // Nothing may be downloaded.
-            .env("HTTPS_PROXY", "http://127.0.0.1:1");
+            .env_remove("XDG_CONFIG_HOME");
+        // Nothing may be downloaded.
+        offline(&mut command);
         command
     }
 
@@ -191,6 +202,11 @@ fn assert_same(cli: &Value, tool: &Value) {
     for left_out in ["equity_curve", "reject_reasons"] {
         assert!(want.remove(left_out).is_some(), "{left_out}");
     }
+    // The tool does not name the source of its prices and the last bar yet (issue 338).
+    for not_yet in ["source", "last_bar"] {
+        assert!(want.remove(not_yet).is_some(), "{not_yet}");
+        assert!(tool.get(not_yet).is_none(), "compare `{not_yet}` as well");
+    }
     for (command, tool) in [("bars", "bar_count"), ("walk_forward", "walkforward")] {
         if let Some(value) = want.remove(command) {
             want.insert(tool.into(), value);
@@ -203,7 +219,7 @@ fn assert_same(cli: &Value, tool: &Value) {
 
 #[test]
 fn a_basket_and_several_symbols_give_the_numbers_of_the_command() {
-    let home = Home::new();
+    let home = Home::new("symbols");
     let mut server = Server::start(&home);
 
     let basket = example("quarterly_basket.toml");
@@ -216,6 +232,20 @@ fn a_basket_and_several_symbols_give_the_numbers_of_the_command() {
     assert!(!tool["dividend_payments"].as_array().unwrap().is_empty());
     assert!(tool["index"].is_object(), "{}", tool["index_note"]);
     assert_same(&cli, &tool);
+    assert_eq!(chosen_today(&tool["warnings"].to_string()), 1);
+    // For a reader and on the saved page too, once each.
+    let page = home.0.join("page.html");
+    let args = ["backtest", &basket, "--symbols", symbols, "--from", FROM];
+    let out = home
+        .command()
+        .args(args)
+        .arg("--report")
+        .arg(&page)
+        .output();
+    let text = String::from_utf8(out.unwrap().stdout).unwrap();
+    for shown in [text, std::fs::read_to_string(page).unwrap()] {
+        assert_eq!(chosen_today(&shown), 1, "{shown}");
+    }
 
     let sma = example("sma.toml");
     let options = [
@@ -265,4 +295,61 @@ fn a_basket_and_several_symbols_give_the_numbers_of_the_command() {
     }
     let one = server.backtest(&sma, json!({ "symbol": "AAPL" })).unwrap();
     assert_same(&home.cli(&sma, "AAPL", &[]).unwrap(), &one);
+    assert_eq!(chosen_today(&one.to_string()), 0, "one share is no list");
+}
+
+/// How often `text`, whose lines may be wrapped, says that the list of symbols is from today.
+fn chosen_today(text: &str) -> usize {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words
+        .join(" ")
+        .matches("list of symbols was chosen today")
+        .count()
+}
+
+#[test]
+fn rules_that_look_at_another_symbol_give_the_numbers_of_the_command() {
+    let home = Home::new("other");
+    let mut server = Server::start(&home);
+
+    let rules = "entry = ['close of ^GSPC > sma(20) of ^GSPC']\n\
+                 exit = ['close of ^GSPC < sma(20) of ^GSPC']\nexit_after_bars = 15";
+    let file = home.file("follow.toml", rules);
+    let options = ["--walkforward", "--cpcv"];
+    let cli = home.cli(&file, "MSFT,AAPL", &options).unwrap();
+    let options = json!({ "symbols": "MSFT,AAPL", "walkforward": true, "cpcv": true });
+    let tool = server.backtest(&file, options).unwrap();
+    assert!(tool["fill_count"].as_u64().unwrap() > 8, "{tool}");
+    assert!(tool["walkforward"]["folds"].is_array(), "{tool}");
+    assert!(tool["cpcv"]["pbo"].is_object(), "{}", tool["cpcv"]);
+    assert_eq!(tool["symbol"], "AUTO:MSFT,AUTO:AAPL");
+    assert_same(&cli, &tool);
+
+    // The index is saved from 334 days before the test on.
+    let slow = home.file(
+        "slow.toml",
+        "entry = ['close of ^GSPC > sma(400) of ^GSPC']\nexit = ['close < 1']",
+    );
+    let cli = home.cli(&slow, "AAPL", &[]).unwrap();
+    let tool = server.backtest(&slow, json!({ "symbol": "AAPL" })).unwrap();
+    let warnings = tool["warnings"].to_string();
+    assert!(
+        warnings.contains("need 400 bars of ^GSPC and it has 334"),
+        "{warnings}"
+    );
+    assert_same(&cli, &tool);
+
+    for (symbol, why) in [
+        ("^FTSE", "no prices for ^FTSE, which the rules look at"),
+        ("NSE-RAW:INFY", "holds prices as traded, without splits"),
+    ] {
+        let rules = format!("entry = ['close of {symbol} > 1']\nexit = ['close < 1']");
+        let file = home.file("refused.toml", &rules);
+        let cli = home.cli(&file, "AAPL", &[]).unwrap_err();
+        assert!(cli.contains(why), "{cli}");
+        let tool = server
+            .backtest(&file, json!({ "symbol": "AAPL" }))
+            .unwrap_err();
+        assert!(tool.contains(why), "{tool}");
+    }
 }
