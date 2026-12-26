@@ -67,8 +67,16 @@ stockwise watch --portfolio
 One-shot quotes. `--stream` keeps updating until `Ctrl+C`. Without symbols it uses `-w`, then the
 config groups, then a built-in list.
 
-Well-known company names work: `"State Bank of India"` is `SBIN.NS`. For a symbol or name it does not
-know, `watch` searches Yahoo once and suggests up to three matches. `order` takes exact symbols only.
+Each row names the source of the price and when the market made it, in your local time: the hour for a
+price of today, the date for an older one. Binance and Coinbase prices carry the time you asked.
+`--json` and `--csv` have `source` and `time` (UTC).
+
+When a source does not answer, the row shows the last good price that `watch` or `statusbar` saw, with its
+age. In `--json` it is under `last_good`, and `last` stays empty. If no symbol has a current price, the
+command still ends with exit code 1. [Orders never use such a price](data.md#when-a-source-fails).
+
+Well-known company names work: `"State Bank of India"` is `SBIN.NS`. For other names see
+[Symbols](#names-stockwise-does-not-know).
 
 `--portfolio` shows what your holdings (typed `[[lots]]` and [imported](#holdings) ones) are worth, today's change and total gain, per currency and
 converted to your configured `currency`. With `--paper` it shows the paper account instead. A holding
@@ -229,6 +237,13 @@ A one-line quote summary with the change since the previous close. `--format` ta
 `waybar`, `sketchybar` or `starship`; leave it out for plain text. `--pct-only` hides prices and
 amounts. `--portfolio` prints your total and today's change; add `--paper` for the paper account.
 
+Plain text ends with the source and the time of the oldest price. In a status bar there is no room for
+it, except in the tooltip of `waybar`. `--json` and `--csv` always have `source`, `time` (UTC) and, without
+`--portfolio`, `age_seconds`.
+
+When a source does not answer, the last good price stays, marked with its age: `(stale, 3h old)`. `--json` has
+`"stale": true`.
+
 ## holdings
 
 ```bash
@@ -266,12 +281,13 @@ The desk, `watch --portfolio`, `statusbar --portfolio` and `dashboard` then show
 - **Where it is saved.** In `stockwise/holdings/` in your OS config directory, readable only by you on
   Linux and macOS, and never in the current folder. Your name and client code are not read or saved.
 - **Importing again.** The same file changes nothing. A newer one replaces the shares of that broker and
-  nothing else. An older one is refused.
+  nothing else. An older one is refused, and so is one without a date if the saved shares have one.
 - **Typed `[[lots]]` stay.** If you typed the same shares before, both are counted. The import tells you
   which ones.
 - **Splits and bonus issues** after the date of the file are not applied. Download a new file.
-- A row that cannot be read is named by its number, and then nothing is imported. So is a file with other
-  columns: Groww does not document its file, so StockWise reads only the layout it knows.
+- A row that cannot be read is named by its number, and then nothing is imported. A file in which a needed
+  column is missing or there twice is refused too: Groww does not document its file, so StockWise reads
+  only the names it knows. Columns it does not need are ignored.
 - Mutual funds are not read.
 
 To forget an import, delete `groww.json` in that folder.
@@ -286,13 +302,15 @@ It shows a summary and asks before it saves. `--broker` and `--yes` work as for 
 - **No charges.** Groww's file has none, so StockWise says that they are not known. It does not count them
   as zero and does not estimate them here. The price is the order's value divided by its quantity.
 - **Several files.** Import one for each period, also overlapping ones. An order that is saved already is
-  not added again. If its numbers changed, those of the newer import count.
+  not added again. If a file was made while an order was still being filled, the larger quantity counts,
+  whichever file you import first, and the summary says so. A file that has a saved order as another share
+  or with the other side is refused.
 - **Compared with your holdings.** After `holdings import`, the summary names every share whose number does
   not follow from the trades. Splits and bonus issues after a trade are counted, with the ratios Yahoo
   names; for that, the symbols of your trades are asked for. Shares from an IPO, a gift, a demerger or
   another broker are in no order history, so they show up as a difference. Run the command with the same
   file again to compare again.
-- **Refused** are files with other columns and rows that are not certain, such as an unknown order status,
+- **Refused** are files without the columns it needs, or with one of them twice, and rows that are not certain, such as an unknown order status,
   a date a spreadsheet has rewritten, or an order that is there twice. Use the file as downloaded.
 - Cancelled, rejected and failed orders are left out and counted. Futures and options are not read.
 - Saved as traded, not adjusted for splits, in `groww-trades.json` in the same folder.
@@ -327,7 +345,8 @@ Local market data. See [Data and vault](data.md).
 stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo 500 --cpcv
 ```
 
-`<STRATEGY>` is `sma-cross`, `rsi-reversion`, `breakout` or a path to a strategy file.
+`<STRATEGY>` is `sma-cross`, `rsi-reversion`, `breakout` or a path to a strategy file. Give several to
+[compare them](backtesting.md#compare-several-strategies) on the same prices and costs.
 
 | Option | Meaning |
 |---|---|
@@ -430,7 +449,32 @@ Registers the MCP server with an AI host. Without a host, or with `--list`, it c
 | Crypto | `BTC-USD`, `COINBASE:ETH-USD`, `BINANCE:BTCUSDT`, `ETHUSDT` |
 | Other exchanges | `LON:VWRL`, `HKEX:700`, or a Yahoo ticker such as `VOD.L` |
 
-`watch` accepts names such as `TCS`, `NIFTY`, `BANKNIFTY`, `SENSEX` and `SPX`. `order` needs the exact ticker. Unknown `VENUE:` prefixes are refused.
+`watch`, `backtest`, `run` and `vault` accept names such as `TCS`, `NIFTY`, `BANKNIFTY`, `SENSEX` and
+`SPX`. `order` needs the exact ticker. Unknown `VENUE:` prefixes are refused.
+
+### Names StockWise does not know
+
+`watch`, `backtest`, `run`, `vault pull` and `order` search Yahoo and suggest up to three matches. The
+search takes four seconds at most.
+
+In a terminal, `watch`, `backtest` and `vault pull` show the matches as a numbered list:
+
+```text
+no instrument called `SUZLON` was found. Did you mean one of these?
+  1  SUZLON.NS  SUZLON ENERGY LIMITED
+  2  SUZLON.BO  SUZLON ENERGY LTD.
+Type a number from 1 to 2, or press Enter for none:
+```
+
+They ask only about symbols you type, not about those in `stockwise.toml`. With `--json` or `--csv`, or
+when input or output is not a terminal, nothing waits for an answer: the matches are in the error.
+`order` and `run` place paper orders, so they never offer a list. They stop and name the symbols to type.
+
+`backtest --own-prices` searches nothing and suggests only shares whose prices you loaded.
+
+`vault verify` and `vault export` read what is saved and search nothing. They offer a list only for
+built-in names with several listings, such as `HDFC`. An export stops if nothing is saved for the share
+you pick.
 
 ## Configuration
 

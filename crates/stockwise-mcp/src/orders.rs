@@ -4,16 +4,17 @@
 use crate::server::McpContext;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{CostModel, OpenOrder, PaperBackplane};
 use stockwise_types::{
     Currency, ExecutionEvent, InstrumentId, Money, OrderIntent, OrderType, Position, Price, Qty,
     RiskLimits, Side, TimeInForce, private_fs,
 };
-use stockwise_venues::history::{Note, Reporter, day_of, no_lead_text, unofficial_text};
+use stockwise_venues::history::{Note, Reporter, day_of, no_lead_text, odd_texts, unofficial_text};
 use stockwise_venues::risk::ForWaiting;
 use stockwise_venues::{ensure_bookable, ensure_supported, waiting, with_currency};
 
@@ -58,13 +59,33 @@ impl Reporter for Notes {
             )),
             Note::NoLead { id, from_ns, error } => self.push(no_lead_text(id, from_ns, error)),
             Note::Unofficial { bar } => self.push(unofficial_text(bar)),
+            Note::Odd { id, odd } => odd_texts(id, odd).into_iter().for_each(|t| self.push(t)),
         }
     }
 }
 
-fn open(ctx: &McpContext) -> Result<PaperBackplane, String> {
-    PaperBackplane::open(&ctx.paper_db_path)
-        .map_err(|e| format!("failed to open paper ledger: {e}"))
+/// By account: that its format changed and where the copy is, until an answer has said so.
+static FORMAT_CHANGES: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
+
+/// What the next answer has to say about the format of the account, whether it is an error or not.
+pub(crate) fn take_format_change(ctx: &McpContext) -> Option<String> {
+    let mut changes = FORMAT_CHANGES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    changes.remove(&ctx.paper_db_path)
+}
+
+/// Open the paper account. See [`take_format_change`].
+pub(crate) fn open(ctx: &McpContext) -> Result<PaperBackplane, String> {
+    let paper = PaperBackplane::open(&ctx.paper_db_path)
+        .map_err(|e| format!("failed to open paper ledger: {e}"))?;
+    if let Some(what) = paper.format_change() {
+        let mut changes = FORMAT_CHANGES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        changes.insert(ctx.paper_db_path.clone(), what.to_string());
+    }
+    Ok(paper)
 }
 
 /// Add the current price of `position` to `quotes`, or say why there is none.
@@ -369,6 +390,8 @@ impl ScratchLedger {
             rusqlite::Connection::open(path)
                 .and_then(|db| db.execute("VACUUM INTO ?1", [target]))
                 .map_err(|e| format!("preview could not copy the paper ledger: {e}"))?;
+            PaperBackplane::update_scratch(&copy.path())
+                .map_err(|e| format!("preview could not use the paper ledger: {e}"))?;
         }
         Ok(copy)
     }

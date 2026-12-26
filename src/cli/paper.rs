@@ -2,7 +2,7 @@
 //! waiting orders that these commands and `run` fill.
 
 use crate::cli::config::WorkspaceConfig;
-use crate::cli::error::{bail_invalid, bail_rejected};
+use crate::cli::error::{CliError, bail_invalid, bail_rejected};
 use crate::cli::orders::{When, open_order_lines, short_note};
 use crate::cli::{OrderPreview, OutputFormat, csv_escape, listed, output, symbols};
 use anyhow::{Context, Result};
@@ -18,7 +18,6 @@ use stockwise_types::{
     Currency, ExecutionEvent, Fill, InstrumentId, Money, OrderIntent, OrderType, Position, Price,
     Qty, RiskLimits, Side, Tick, TimeInForce,
 };
-use stockwise_vault::Vault;
 pub(super) use stockwise_venues::risk::only_reduces;
 use stockwise_venues::{
     KeylessRouter, MarketFeed, VenueError, ensure_bookable, ensure_supported, waiting,
@@ -37,6 +36,14 @@ pub(super) fn db_path() -> PathBuf {
         .map(|d| d.join("stockwise").join("paper.db"))
         .or_else(|| dirs::home_dir().map(|h| h.join(".stockwise").join("paper.db")))
         .unwrap_or_else(|| PathBuf::from(".stockwise").join("paper.db"))
+}
+
+/// The folder of the saved prices. Tests get one beside their account, for the same reason.
+pub(super) fn vault_dir() -> PathBuf {
+    #[cfg(test)]
+    return db_path().with_file_name("vault");
+    #[cfg(not(test))]
+    stockwise_vault::Vault::default_dir()
 }
 
 pub(super) fn open_account(default_currency: Currency) -> Result<PaperBackplane> {
@@ -357,6 +364,19 @@ async fn preview(ctx: &McpContext, order: &Order) -> Result<OrderPreview> {
     })
 }
 
+/// `err` of a [`preview`], with matches when the price feed does not have `id`. The preview gives only
+/// text, so the feed is asked again.
+async fn explain_preview(
+    feed: &dyn MarketFeed,
+    id: &InstrumentId,
+    err: anyhow::Error,
+) -> anyhow::Error {
+    if err.downcast_ref::<CliError>().is_some() {
+        return err;
+    }
+    symbols::explained_by_asking(feed, id, err).await
+}
+
 /// Execute `stockwise order buy|sell` against the paper account.
 #[allow(clippy::too_many_arguments)]
 pub async fn order(
@@ -370,6 +390,8 @@ pub async fn order(
     format: OutputFormat,
 ) -> Result<()> {
     symbols::refuse_for_order(symbol_raw)?;
+    // Nobody is asked: an order takes only what was typed.
+    symbols::settle(&[symbol_raw.to_string()], None).await?;
     symbols::note_listed(symbol_raw);
     let id: InstrumentId = symbol_raw
         .parse()
@@ -399,9 +421,10 @@ pub async fn order(
         None => (Vec::new(), false, Decimal::ZERO),
     };
     let feed = KeylessRouter::new()?;
-    let id = listed::identify(&feed, &id, account.as_ref(), reduces).await?;
+    let identified = listed::identify(&feed, &id, account.as_ref(), reduces).await;
+    let id = symbols::suggest(&id, identified).await?;
     drop(account);
-    ensure_bookable(&id, side, qty, &held)?;
+    symbols::suggest(&id, ensure_bookable(&id, side, qty, &held)).await?;
     let limit = match limit_raw {
         Some(raw) => {
             let p = Decimal::from_str(raw.trim())
@@ -414,7 +437,7 @@ pub async fn order(
     let now_ns = WallClock::new().now_ns();
     if dry_run {
         let ctx = McpContext {
-            vault_dir: Vault::default_dir(),
+            vault_dir: vault_dir(),
             paper_db_path: path,
             default_currency: cfg.currency,
             risk_limits: cfg.risk,
@@ -430,7 +453,15 @@ pub async fn order(
             limit,
             cost_model,
         };
-        let preview = preview(&ctx, &order).await?;
+        let preview = match preview(&ctx, &order).await {
+            Err(err) => {
+                return Err(match &ctx.router {
+                    Some(feed) if !reduces => explain_preview(feed, &id, err).await,
+                    _ => err,
+                });
+            }
+            Ok(preview) => preview,
+        };
         crate::cli::emit_order_preview(format, &preview)?;
         let had = held_qty(&held, &id);
         if let Some(note) = short_note(When::DryRun, side, qty_dec, had, selling, &id) {
@@ -442,7 +473,10 @@ pub async fn order(
     let mut notes = Vec::new();
     let quote = market_price(&feed, &id, order_type, reduces, now_ns, &mut notes).await;
     warn(&notes);
-    let quote = quote?;
+    let quote = match quote {
+        Err(err) if !reduces => symbols::suggest(&id, Err(err)).await?,
+        quote => quote?,
+    };
     let mut paper = open_account(cfg.currency)?;
     let mut notes = Vec::new();
     let (id, quote) = listed::after_change(&paper, id, quote, order_type, reduces, &mut notes)?;

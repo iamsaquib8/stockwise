@@ -67,47 +67,63 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Vec<Vec<Row>>, String> {
 const TOO_LARGE: &str = "it holds too large a table for a broker's file";
 const DAMAGED: &str = "the file is damaged; download it again";
 
-/// RFC 4180: quoted fields may hold commas, line breaks and doubled quotes.
+/// RFC 4180: a field in quotes may hold commas, line breaks and doubled quotes. Quotes anywhere else are
+/// refused: `"10"0` must not become 100.
 fn csv(text: &str) -> Result<Vec<Row>, String> {
+    #[derive(PartialEq)]
+    enum Field {
+        Plain,
+        Quoted,
+        /// After the quote that ends it.
+        Closed,
+    }
     let (mut rows, mut cells, mut cell) = (Vec::new(), Vec::new(), String::new());
-    let (mut line, mut start, mut quoted, mut count) = (1, 1, false, 0);
+    let (mut line, mut start, mut field, mut left) = (1, 1, Field::Plain, MAX_CELLS);
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            '"' if quoted && chars.peek() == Some(&'"') => {
-                chars.next();
-                cell.push('"');
-            }
-            '"' if quoted => quoted = false,
-            '"' if cell.is_empty() => quoted = true,
-            ',' if !quoted => {
-                cells.push(std::mem::take(&mut cell));
-                count += 1;
-                if count > MAX_CELLS {
-                    return Err(TOO_LARGE.into());
+            '"' if field == Field::Quoted => {
+                if chars.next_if_eq(&'"').is_some() {
+                    cell.push('"');
+                } else {
+                    field = Field::Closed;
                 }
             }
-            '\r' if !quoted && chars.peek() == Some(&'\n') => {}
-            '\n' if !quoted => {
-                cells.push(std::mem::take(&mut cell));
-                let cells = std::mem::take(&mut cells);
-                rows.push(Row {
-                    number: start,
-                    cells,
-                });
-                line += 1;
-                start = line;
-            }
-            c => {
+            c if field == Field::Quoted => {
                 line += usize::from(c == '\n');
                 cell.push(c);
             }
+            ',' | '\n' => {
+                spend(&mut left, 1)?;
+                cells.push(std::mem::take(&mut cell));
+                field = Field::Plain;
+                if c == '\n' {
+                    rows.push(Row {
+                        number: start,
+                        cells: std::mem::take(&mut cells),
+                    });
+                    line += 1;
+                    start = line;
+                }
+            }
+            '\r' if chars.peek() == Some(&'\n') => {}
+            _ if field == Field::Closed => {
+                return Err(format!("row {start} has text right after a closing quote"));
+            }
+            '"' if cell.is_empty() => field = Field::Quoted,
+            '"' => {
+                return Err(format!(
+                    "row {start} has a quote inside a field without quotes"
+                ));
+            }
+            c => cell.push(c),
         }
     }
-    if quoted {
+    if field == Field::Quoted {
         return Err(format!("a quote that opens in row {start} is never closed"));
     }
-    if !cells.is_empty() || !cell.is_empty() {
+    if !cells.is_empty() || !cell.is_empty() || field == Field::Closed {
+        spend(&mut left, 1)?;
         cells.push(cell);
         rows.push(Row {
             number: start,
@@ -192,8 +208,9 @@ fn unpack(part: &Part<'_>, left: &mut usize) -> Result<String, String> {
     String::from_utf8(out).map_err(|_| DAMAGED.into())
 }
 
-fn spend(left: &mut usize, bytes: usize) -> Result<(), String> {
-    *left = left.checked_sub(bytes).ok_or(TOO_LARGE)?;
+/// Take `amount` from what is `left` of a limit.
+fn spend(left: &mut usize, amount: usize) -> Result<(), String> {
+    *left = left.checked_sub(amount).ok_or(TOO_LARGE)?;
     Ok(())
 }
 
@@ -410,7 +427,7 @@ pub(super) mod tests {
             sheet += &format!("<row r=\"{}\">", r + 1);
             for (c, cell) in row.iter().enumerate().filter(|(_, cell)| !cell.is_empty()) {
                 let at = format!("{}{}", char::from(b'A' + c as u8), r + 1);
-                if cell.parse::<f64>().is_ok() {
+                if cell.parse::<rust_decimal::Decimal>().is_ok() {
                     sheet += &format!("<c r=\"{at}\"><v>{cell}</v></c>");
                 } else {
                     sheet += &format!("<c r=\"{at}\" t=\"s\"><v>{count}</v></c>");
@@ -457,6 +474,41 @@ pub(super) mod tests {
         );
         let err = parse(b"a,b\n\"open,c\nd").unwrap_err();
         assert!(err.contains("row 2"), "{err}");
+    }
+
+    #[test]
+    fn a_quote_that_does_not_enclose_a_whole_field_is_refused() {
+        // Joined, the first one would be 100 shares.
+        for line in [
+            "\"10\"0,x",
+            "\"10\"\"0\" ,x",
+            "1\"0,x",
+            "\"10\"\rx",
+            " \"10\",x",
+        ] {
+            let err = parse(format!("a,b\n{line}\n").as_bytes()).unwrap_err();
+            assert!(
+                err.contains("row 2") && !err.contains("10"),
+                "{line}: {err}"
+            );
+        }
+        let whole = parse(b"\"1\",\"2\"\r\n\"3\"\n\"\",\"4\"").unwrap();
+        assert_eq!(
+            cells(&whole[0]),
+            [(1, vec!["1", "2"]), (2, vec!["3"]), (3, vec!["", "4"])]
+        );
+    }
+
+    #[test]
+    fn every_cell_of_a_csv_file_counts_towards_the_limit() {
+        for (text, fits) in [
+            ("\n".repeat(MAX_CELLS), true),
+            ("\n".repeat(MAX_CELLS + 1), false),
+            (",".repeat(MAX_CELLS - 1), true),
+            (",".repeat(MAX_CELLS), false),
+        ] {
+            assert_eq!(csv(&text).is_ok(), fits, "{:?}", &text[..1]);
+        }
     }
 
     #[test]

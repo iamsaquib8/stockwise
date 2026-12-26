@@ -17,6 +17,31 @@ It is a SQLite file, `stockwise/paper.db`, in your OS data directory (`~/.local/
 `~/Library/Application Support` on macOS). Each currency starts with 100,000 the first time you
 trade in it. There is no reset command; remove the file to start again.
 
+## Going back to an older version
+
+A new version can store the account in a new format, which older versions cannot open. Before it changes
+the format it saves a complete copy beside the account, such as `paper-format-6-2027-01-04.db`: 6 is the
+format from before, followed by the date. The first command that opens the account names the copy once.
+
+- If the copy cannot be saved, for example because the disk is full or the folder cannot be written, the
+  account is not changed. The error says why.
+- Copies are never overwritten or deleted. Remove them yourself when you no longer want them.
+- A preview of an order makes no copy, unless it is the first command that opens the account.
+
+To go back, stop `run`, close the desk and quit your AI apps first. Then, in the folder of the account:
+
+1. Move `paper.db` to another folder, and `paper.db-wal` and `paper.db-shm` too if they are there. These two
+   belong to the account of now and would damage the older one.
+2. Copy the older file and name the copy `paper.db`:
+
+   ```bash
+   cp paper-format-6-2027-01-04.db paper.db
+   ```
+
+3. Install and start the older version.
+
+Orders from after the date of the copy are not in it.
+
 ## Orders and fills
 
 - Without `--limit`, the order is a market order. It fills from a live quote, with slippage and
