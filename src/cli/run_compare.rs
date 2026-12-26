@@ -8,12 +8,13 @@ use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
 use crate::cli::report::short;
 use crate::cli::run_log::{self, Past};
-use crate::cli::{OutputFormat, csv_escape, history, paper, runtime};
+use crate::cli::{OutputFormat, bhavcopy, csv_escape, history, paper, runtime};
 use anyhow::{Context, Result, bail};
 use chrono::DateTime;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Serialize;
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use stockwise_bus::EventEnvelope;
@@ -22,12 +23,13 @@ use stockwise_engine::{
     PortfolioLedger, PriceList, ReplayConfig, ReplayResult, Strategy, StrategyContext,
     StrategyKind, TomlStrategySpec, benchmark::display_money, resolve_strategy_spec, run_replay_on,
 };
+use stockwise_mcp::{CompareRun, Notes};
 use stockwise_types::{
     Bar, Currency, Dividend, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent,
     Price, Qty, RiskLimits, Side, Split,
 };
 use stockwise_vault::{SegmentKind, Vault, series_key};
-use stockwise_venues::history::{day_of, saved_dividends, unofficial_text};
+use stockwise_venues::history::{Reporter, day_of, load_with_lead, saved_dividends};
 use stockwise_venues::{KeylessRouter, MarketFeed, waiting};
 
 /// Below this many trades on either side the output says that they prove nothing.
@@ -235,7 +237,12 @@ pub(super) struct Chosen {
     pub(super) notes: Vec<String>,
 }
 
-pub(super) async fn run(cfg: &WorkspaceConfig, args: &Args, format: OutputFormat) -> Result<()> {
+/// Compare what `args` ask for. What there is to say about the prices goes to `report`.
+async fn comparison(
+    cfg: &WorkspaceConfig,
+    args: &Args,
+    report: &dyn Reporter,
+) -> Result<Comparison> {
     let path = paper::db_path();
     // The history first: `run` writes to it only after the account has the fill, so the account has every
     // trade in it.
@@ -245,8 +252,28 @@ pub(super) async fn run(cfg: &WorkspaceConfig, args: &Args, format: OutputFormat
     chosen.notes.extend(charges_note(&chosen, cfg.charges));
     let feed = KeylessRouter::new()?;
     let vault = Vault::open(&paper::vault_dir())?;
-    let loaded = load(&feed, &vault, &chosen).await?;
-    let comparison = compare(&chosen, &account, loaded, cfg.currency)?;
+    let loaded = load(&feed, &vault, &chosen, report).await?;
+    compare(&chosen, &account, loaded, cfg.currency)
+}
+
+/// The comparison for the AI server, as `--json` prints it, with the messages about prices in it.
+pub(super) async fn for_ai(cfg: &WorkspaceConfig, asked: CompareRun) -> Result<Value> {
+    let symbols = asked.symbols.as_deref().map(super::parse_symbol_list);
+    let args = Args {
+        strategy: asked.strategy,
+        symbols: symbols.transpose()?,
+        resolution: asked.resolution,
+        size: asked.size,
+        from: asked.from,
+    };
+    let notes = Notes::default();
+    let mut answer = serde_json::to_value(comparison(cfg, &args, &notes).await?)?;
+    answer["data_notes"] = serde_json::to_value(notes.take())?;
+    Ok(answer)
+}
+
+pub(super) async fn run(cfg: &WorkspaceConfig, args: &Args, format: OutputFormat) -> Result<()> {
+    let comparison = comparison(cfg, args, &history::Terminal).await?;
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&comparison)?),
         OutputFormat::Csv => {
@@ -486,18 +513,18 @@ fn late_ns(kind: SegmentKind) -> i64 {
     }
 }
 
-async fn load(feed: &dyn MarketFeed, vault: &Vault, chosen: &Chosen) -> Result<Loaded> {
+async fn load(
+    feed: &dyn MarketFeed,
+    vault: &Vault,
+    chosen: &Chosen,
+    report: &dyn Reporter,
+) -> Result<Loaded> {
     let kind = chosen.kind()?;
     let end_ns = chosen.end_ns(kind);
     // All of them, as `run` does: some averages depend on where they begin.
     let bars_of = async |id: &InstrumentId| -> Result<Vec<Bar>> {
-        let to = Some(end_ns);
-        let (bars, unofficial) =
-            history::load_from(None, feed, vault, id, kind, None, to, 0).await?;
-        if let Some(bar) = unofficial {
-            eprintln!("note: {}", unofficial_text(&bar));
-        }
-        Ok(bars)
+        bhavcopy::refuse_raw(id)?;
+        load_with_lead(feed, vault, id, kind, (None, Some(end_ns)), 0, report).await
     };
     let mut out = Loaded::default();
     for id in chosen.last().settings.spec()?.reference_symbols()? {

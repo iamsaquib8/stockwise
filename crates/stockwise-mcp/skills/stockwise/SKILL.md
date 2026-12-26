@@ -35,8 +35,8 @@ arithmetic. Quotes for US and Indian shares and crypto need no key.
 
 Commands: `stockwise tui` (the default), `stockwise watch`,
 `stockwise statusbar`, `stockwise vault`, `stockwise backtest`,
-`stockwise signal check`, `stockwise run`, `stockwise order`, `stockwise venue`,
-`stockwise mcp`, `stockwise connect`.
+`stockwise signal check`, `stockwise run`, `stockwise compare`,
+`stockwise order`, `stockwise venue`, `stockwise mcp`, `stockwise connect`.
 
 ## What the User's Rule Says Today
 

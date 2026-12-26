@@ -408,7 +408,9 @@ async fn saved_prices_are_enough_without_internet_and_the_account_is_not_changed
         starts: vec![past(settings("sma-cross", start, None), lines)],
         notes: Vec::new(),
     };
-    let loaded = load(&Down, &vault, &chosen).await.unwrap();
+    let loaded = load(&Down, &vault, &chosen, &history::Terminal)
+        .await
+        .unwrap();
     let out = compare(&chosen, &Account::read(&db).unwrap(), loaded, Currency::USD).unwrap();
     let notes = out.notes.join("\n");
     assert!(
@@ -453,7 +455,12 @@ async fn a_symbol_that_is_gone_is_no_wrong_name() {
             notes: Vec::new(),
         };
         let feed = crate::cli::references::tests::Nothing;
-        let text = format!("{:#}", load(&feed, &vault, &chosen).await.unwrap_err());
+        let text = format!(
+            "{:#}",
+            load(&feed, &vault, &chosen, &history::Terminal)
+                .await
+                .unwrap_err()
+        );
         assert!(text.contains("HDFC") && text.contains("404"), "{text}");
         assert!(!text.contains("did you mean"), "{text}");
     }

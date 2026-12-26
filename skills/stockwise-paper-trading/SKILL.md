@@ -43,7 +43,8 @@ stockwise order status
 - `--dry-run` writes nothing, but it checks less than a real order: a dry run
   that passes can still be refused for position weight or daily loss.
 - `stockwise run sma-cross --symbols AAPL` runs a strategy on live prices with
-  paper money until stopped. Start it only when the user asks.
+  paper money until stopped. Start it only when the user asks. How far it has drifted
+  from its backtest: `compare_paper_run`, see `stockwise-testing`.
 
 ## Orders and Waiting Orders
 
