@@ -286,7 +286,8 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **When a market closes while `run` is loading**, `run` asks for that close again and decides once Yahoo
   answers.
 - **A backtest does not say when Yahoo has no closing price for a day.** `run` does, and so do the
-  exchange files.
+  exchange files. A day with [impossible prices](data.md#days-with-impossible-prices) is named only when
+  it is downloaded.
 - **A first download on the day of an early close** in London, Paris, Toronto, Sydney or another market
   outside the US saves every day as if it ended early. This matters only in a test with several symbols.
   Move the `vault` folder away and download again on a full trading day.

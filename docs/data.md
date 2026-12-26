@@ -58,7 +58,7 @@ about 30 days of minute bars. Prices are split-adjusted. `record` saves every st
 seconds by default). `export` writes daily bars.
 
 Yahoo lists some Indian holidays as a day with yesterday's price and no volume. For Indian shares such
-days are left out.
+days are left out, also when yesterday itself [was left out](#days-with-impossible-prices).
 
 ### Damaged files
 
@@ -89,6 +89,22 @@ Yahoo has its close:
 - `run` decides on it once, at the normal time. It does not trade again if the official close differs,
   also not after a restart. Until you restart it, its averages keep the price it decided on.
 - `backtest --json` lists such bars under `unofficial_closes`.
+
+### Days with impossible prices
+
+On some days Yahoo gives an open or a close that lies outside the day's own high and low. This is common
+for London shares. StockWise never changes such a day silently. `pull`, `backtest`, `run`, alerts, the desk's
+chart and the AI server name the day and what was done with it:
+
+- **Left out**, when nobody can have traded at that price: it is more than 1% outside, it is zero, or it
+  is an open that only repeats the close of the day before. An order in a backtest that waits for that
+  day fills on the next one, and `run` decides nothing on it.
+- **Range widened**, when it is at most 1% outside, as an auction in London can be. The high or low is
+  moved to that price. The open and the close stay as Yahoo gave them.
+
+A day is named when it is downloaded, so a recent one can be named again for about two weeks. After that,
+commands use the saved prices and do not name it. A share that hardly trades can lose many days: 40% of the days in five years for the worst one tested.
+If not one of 20 or more days fits, the whole answer is refused.
 
 On Linux and macOS, new data folders are readable only by you (0700) and files are 0600.
 
