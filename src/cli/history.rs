@@ -104,6 +104,10 @@ impl Reporter for ForReport {
     fn hint(&self, id: &InstrumentId, error: &VenueError) -> String {
         Terminal.hint(id, error)
     }
+
+    fn warn(&self, text: &str) {
+        Terminal.warn(text);
+    }
 }
 
 impl Reporter for Terminal {
@@ -142,6 +146,11 @@ impl Reporter for Terminal {
 
     fn hint(&self, id: &InstrumentId, error: &VenueError) -> String {
         symbols::not_found_hint(id, error)
+    }
+
+    fn warn(&self, text: &str) {
+        clear_progress();
+        eprintln!("warning: {text}");
     }
 }
 
