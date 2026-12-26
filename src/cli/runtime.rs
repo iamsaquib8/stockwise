@@ -118,10 +118,6 @@ pub(super) fn parse_ids(symbols: &[String]) -> Result<Vec<InstrumentId>> {
         .collect()
 }
 
-fn cost_model_for(instrument: &InstrumentId) -> CostModel {
-    CostModel::for_instrument(instrument)
-}
-
 /// Execute `stockwise watch [SYMBOLS...] [--stream]`.
 pub async fn run_watch(
     cfg: &WorkspaceConfig,
@@ -363,29 +359,12 @@ fn emit_verify(format: OutputFormat, results: &[VerifyResult]) -> Result<()> {
     Ok(())
 }
 
-/// The one cost model and currency of `ids`. Those whose currency only the price feed knows are left
-/// out until it has named it; `None` when that is all of them.
+/// [`CostModel::for_all`], which refuses symbols that cannot be in one backtest.
 fn one_market(ids: &[InstrumentId], fallback: Currency) -> Result<Option<(CostModel, Currency)>> {
-    let known: Vec<(&InstrumentId, CostModel, Currency)> = ids
-        .iter()
-        .filter(|id| !id.currency_from_feed() || id.unit().is_some())
-        .map(|id| (id, cost_model_for(id), id.infer_currency(fallback)))
-        .collect();
-    let Some((first, model, currency)) = known.first() else {
-        return Ok(None);
-    };
-    for (id, other, ccy) in &known {
-        if other.name != model.name || ccy != currency {
-            bail_invalid!(
-                "cannot mix instruments with different currencies or cost models in one replay (`{first}` uses `{}`/{}, `{id}` uses `{}`/{}); run separate backtests per market",
-                model.name,
-                currency.code(),
-                other.name,
-                ccy.code(),
-            );
-        }
+    match CostModel::for_all(ids, fallback) {
+        Ok(market) => Ok(market),
+        Err(why) => bail_invalid!("{why}"),
     }
-    Ok(Some((model.clone(), *currency)))
 }
 
 /// The bars of `id` in `events`.

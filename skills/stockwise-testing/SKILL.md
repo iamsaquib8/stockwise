@@ -12,9 +12,9 @@ license: MIT
 - Change local data: `run_backtest`
 
 `run_backtest` first downloads missing or stale bars into the vault, then replays
-one symbol. It takes `from`, `to`, `walkforward`, `cpcv` and `monte_carlo`,
-compares with buy and hold and the market index, and says why orders were refused
-or never placed.
+one `symbol`, or several `symbols` such as `AAPL,MSFT,JNJ,JPM` in one account. It
+takes `from`, `to`, `walkforward`, `cpcv` and `monte_carlo`, compares with buy and
+hold and the market index, and says why orders were refused or never placed.
 
 ## CLI
 
@@ -41,8 +41,8 @@ stockwise backtest rsi-reversion --symbols AAPL --from 2022-01-01 --size 25% --r
 
 `kind` is `sma_cross`, `rsi_reversion`, `breakout`, `rules` (your own `entry`,
 `exit` and `filter` conditions, such as `close > sma(200)`) or `rebalance` (a
-basket held at target weights; run it from the CLI). `list_strategies` returns
-the schema.
+basket held at target weights; give it `symbols`, at least four with the default
+limits). `list_strategies` returns the schema.
 
 ```toml
 name = "my-sma"
