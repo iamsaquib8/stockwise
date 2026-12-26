@@ -28,6 +28,11 @@ impl Home {
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        // Nothing may be downloaded.
+        self.run_through("http://127.0.0.1:1", args)
+    }
+
+    fn run_through(&self, proxy: &str, args: &[&str]) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_stockwise"));
         // Settings of the person who runs this could let it reach the internet.
         for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
@@ -41,8 +46,7 @@ impl Home {
             .env("HOME", &self.0)
             .env_remove("XDG_DATA_HOME")
             .env_remove("XDG_CONFIG_HOME")
-            // Nothing may be downloaded.
-            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .env("HTTPS_PROXY", proxy)
             .output()
             .unwrap()
     }
@@ -172,6 +176,47 @@ fn own_prices_are_loaded_apart_and_the_backtest_names_them() {
     assert!(text.contains("(70 bars)"), "{text}");
     let json = home.ok(&[&["--json"], &test[..]].concat());
     assert!(json.contains("not adjusted for splits"), "{json}");
+    assert_eq!(home.ok(&["vault", "export", "AAPL"]), downloaded);
+}
+
+#[test]
+fn damaged_own_prices_are_never_replaced_by_downloaded_ones() {
+    let home = Home::new("damaged");
+    save_downloaded(&home.vault(), "AAPL", 300);
+    let downloaded = home.ok(&["vault", "export", "AAPL"]);
+    home.write("mine.csv", &csv(0..200));
+    let import = ["vault", "import", "AAPL", "mine.csv", "--split-adjusted"];
+    home.ok(&[&import[..], &["yes"]].concat());
+    let test = [TEST, &["AAPL"]].concat();
+    let whole = home.ok(&test);
+
+    // Every download would go through here.
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let address = format!("http://{}", proxy.local_addr().unwrap());
+    let own = Vault::open(&home.vault().join("own")).unwrap();
+    let file = own
+        .root()
+        .join(&own.list_segments(None).unwrap()[2].rel_path);
+    for damaged in [true, false] {
+        if damaged {
+            std::fs::write(&file, "junk").unwrap();
+        } else {
+            std::fs::remove_file(&file).unwrap();
+        }
+        let out = home.run_through(&address, &test);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{out:?}");
+        assert!(err.contains("--replace"), "{err}");
+        assert!(proxy.accept().is_err(), "it tried to download");
+        let now = std::fs::read_to_string(&file).ok();
+        assert_eq!(now.as_deref(), damaged.then_some("junk"));
+        assert!(!own.root().join("set-aside").exists());
+    }
+
+    // The user's file brings them back.
+    home.ok(&[&import[..], &["yes", "--replace"]].concat());
+    assert_eq!(home.ok(&test), whole);
     assert_eq!(home.ok(&["vault", "export", "AAPL"]), downloaded);
 }
 

@@ -108,7 +108,14 @@ async fn every_listed_strategy_example_is_accepted() {
         spec.build().expect(name);
     }
     let text = schema.to_string();
-    for field in ["size", "risk_per_trade", "atr_stop_mult", "--symbols"] {
+    for field in [
+        "size",
+        "risk_per_trade",
+        "atr_stop_mult",
+        "exit_after_bars",
+        "of SYMBOL",
+        "--symbols",
+    ] {
         assert!(text.contains(field), "{field}");
     }
 }
