@@ -453,13 +453,15 @@ pub async fn run_backtest(
     let mut missing_days = Vec::new();
     let mut unofficial_closes = Vec::new();
     let mut not_adjusted = Vec::new();
+    let mut loading = history::Loading::new("prices", ids.len());
     for id in &mut ids {
         let (bars, unofficial) = if query.own {
             let (bars, adjusted) = own::load_bars(vault.root(), id, kind, from_ns, to_ns, lead_ns)?;
             not_adjusted.extend((!adjusted).then(|| own::not_adjusted_text(id)));
             (bars, None)
         } else {
-            history::load_from(
+            history::load_next(
+                loading.next(id),
                 query.source,
                 &router,
                 &vault,

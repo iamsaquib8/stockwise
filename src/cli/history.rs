@@ -8,6 +8,7 @@ use anyhow::Result;
 use rust_decimal_macros::dec;
 use std::io::IsTerminal;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use stockwise_types::{Bar, InstrumentId};
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::{self, Note, Reporter, start_of};
@@ -84,20 +85,136 @@ pub(crate) fn clear_progress() {
     }
 }
 
+/// How long a load goes on before the first line about it, and between two lines.
+const FIRST_LINE: Duration = Duration::from_secs(5);
+const NEXT_LINE: Duration = Duration::from_secs(10);
+
+/// Says on stderr how far a load of several symbols is. A terminal shows the place of each symbol on
+/// one line that is replaced. Anything else gets a whole line now and then, and none when it is quick.
+pub(super) struct Loading {
+    /// What is loaded, such as "prices".
+    what: &'static str,
+    of: usize,
+    begun: usize,
+    terminal: bool,
+    since: Instant,
+    next_line: Duration,
+}
+
+impl Loading {
+    pub(super) fn new(what: &'static str, of: usize) -> Self {
+        Self::on(what, of, std::io::stderr().is_terminal())
+    }
+
+    fn on(what: &'static str, of: usize, terminal: bool) -> Self {
+        Self {
+            what,
+            of,
+            begun: 0,
+            terminal,
+            since: Instant::now(),
+            next_line: FIRST_LINE,
+        }
+    }
+
+    /// Say that `id` is next. Returns its place for [`load_next`]. Whoever shows nothing more clears the
+    /// line with [`clear_progress`].
+    pub(super) fn next(&mut self, id: &InstrumentId) -> Option<String> {
+        let (place, line) = self.step(id, self.since.elapsed());
+        if let Some(place) = &place {
+            eprint!("\r\x1b[K{place}: loading {} ", self.what);
+        }
+        if let Some(line) = line {
+            eprintln!("{line}");
+        }
+        place
+    }
+
+    /// The place of `id` for a terminal, or a line for anything else when one is due after `elapsed`.
+    fn step(&mut self, id: &InstrumentId, elapsed: Duration) -> (Option<String>, Option<String>) {
+        let ready = self.begun;
+        self.begun += 1;
+        if self.of < 2 {
+            return (None, None);
+        }
+        if self.terminal {
+            let id = id.to_string();
+            let name = id.strip_prefix("AUTO:").unwrap_or(&id);
+            return (Some(format!("{} of {}: {name}", self.begun, self.of)), None);
+        }
+        if elapsed < self.next_line {
+            return (None, None);
+        }
+        self.next_line = elapsed + NEXT_LINE;
+        let line = format!(
+            "loading {}: {ready} of {} symbols are ready",
+            self.what, self.of
+        );
+        (None, Some(line))
+    }
+}
+
+/// What a command says at once before it loads the prices of `ids`.
+pub(super) fn loading_text(ids: &[InstrumentId]) -> String {
+    match ids {
+        [id] => {
+            let id = id.to_string();
+            let name = id.strip_prefix("AUTO:").unwrap_or(&id);
+            format!("loading the prices of {name}")
+        }
+        _ => format!("loading the prices of {} symbols", ids.len()),
+    }
+}
+
+/// The line on a terminal while bars of `id` are downloaded. `place` is that of `id` among several.
+fn downloading_text(
+    place: Option<&str>,
+    id: &InstrumentId,
+    resolution: &str,
+    from_ns: i64,
+) -> String {
+    let id = id.to_string();
+    let from = day_of(from_ns);
+    format!(
+        "{}: downloading {resolution} bars from {from}",
+        place.unwrap_or(&id)
+    )
+}
+
 /// Words the notes on stderr.
 struct Terminal;
 
 /// [`Terminal`] that keeps a last bar without an official close for the caller to report.
 #[derive(Default)]
-struct ForReport(Mutex<Option<Bar>>);
+struct ForReport {
+    unofficial: Mutex<Option<Bar>>,
+    /// Place among several symbols, which is on the terminal.
+    place: Option<String>,
+}
 
 impl Reporter for ForReport {
     fn note(&self, note: Note<'_>) {
-        match note {
-            Note::Unofficial { bar } => {
-                *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(bar.clone());
+        match (note, &self.place) {
+            (Note::Unofficial { bar }, _) => {
+                *self.unofficial.lock().unwrap_or_else(|e| e.into_inner()) = Some(bar.clone());
             }
-            other => Terminal.note(other),
+            (
+                Note::Downloading {
+                    id,
+                    resolution,
+                    from_ns,
+                },
+                Some(place),
+            ) => {
+                let text = downloading_text(Some(place), id, resolution, from_ns);
+                eprint!("\r\x1b[K{text} ");
+            }
+            (other, place) => {
+                if place.is_some() {
+                    clear_progress();
+                }
+                Terminal.note(other);
+            }
         }
     }
 
@@ -115,10 +232,7 @@ impl Reporter for Terminal {
                 from_ns,
             } => {
                 if std::io::stderr().is_terminal() {
-                    eprint!(
-                        "\r{id}: downloading {resolution} bars from {} ",
-                        day_of(from_ns)
-                    );
+                    eprint!("\r{} ", downloading_text(None, id, resolution, from_ns));
                 }
             }
             Note::Rewritten { id } => eprintln!(
@@ -173,19 +287,40 @@ pub async fn load_from(
     to: Option<i64>,
     lead_ns: i64,
 ) -> Result<(Vec<Bar>, Option<Bar>)> {
+    load_next(None, source, feed, vault, id, kind, from, to, lead_ns).await
+}
+
+/// [`load_from`] for one of several symbols, whose `place` [`Loading::next`] has shown.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn load_next(
+    place: Option<String>,
+    source: Option<bhavcopy::Source>,
+    feed: &dyn MarketFeed,
+    vault: &Vault,
+    id: &InstrumentId,
+    kind: SegmentKind,
+    from: Option<i64>,
+    to: Option<i64>,
+    lead_ns: i64,
+) -> Result<(Vec<Bar>, Option<Bar>)> {
     bhavcopy::refuse_raw(id)?;
-    let report = ForReport::default();
+    let shown = place.is_some();
+    let report = ForReport {
+        place,
+        ..ForReport::default()
+    };
     let bars = match source {
-        Some(source) => bhavcopy::load_bars(source, vault, id, kind, from, to, lead_ns).await?,
+        Some(source) => bhavcopy::load_bars(source, vault, id, kind, from, to, lead_ns).await,
         None => {
             let range = (from, to);
-            history::load_with_lead(feed, vault, id, kind, range, lead_ns, &report).await?
+            history::load_with_lead(feed, vault, id, kind, range, lead_ns, &report).await
         }
     };
-    Ok((
-        bars,
-        report.0.into_inner().unwrap_or_else(|e| e.into_inner()),
-    ))
+    if shown {
+        clear_progress();
+    }
+    let unofficial = report.unofficial.into_inner();
+    Ok((bars?, unofficial.unwrap_or_else(|e| e.into_inner())))
 }
 
 /// Bars for a backtest: the saved ones, topped up first.
