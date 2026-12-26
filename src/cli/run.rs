@@ -181,9 +181,10 @@ pub(super) async fn paper(
     let status = status.inspect_err(|e| {
         eprintln!("warning: AI apps cannot see this run, its status file failed: {e}");
     });
+    let own = order_prefix(started_ns);
     let mut report = |message: Report<'_>| {
         if let Ok(status) = &status {
-            message.save(status);
+            message.save(status, &own);
         }
         show(message);
     };
@@ -222,6 +223,11 @@ fn ensure_same_currency(id: &InstrumentId, bars: &[Bar]) -> Result<()> {
     Ok(())
 }
 
+/// Put before the ids of all orders of the run that started at `started_ns`.
+fn order_prefix(started_ns: i64) -> String {
+    format!("run-{started_ns}")
+}
+
 /// What the loop tells its user.
 enum Report<'a> {
     Note(String),
@@ -230,11 +236,18 @@ enum Report<'a> {
 }
 
 impl Report<'_> {
-    fn save(&self, status: &RunFile) {
+    /// `own` is the [`order_prefix`] of this run. The paper account also reports manual orders and those
+    /// of other runs, which are not this strategy's.
+    fn save(&self, status: &RunFile, own: &str) {
         match self {
             Self::Note(text) if text.starts_with("warning:") => status.warning(text),
             Self::Note(_) => {}
             Self::Decision(line) => status.decision(line),
+            Self::Execution(event)
+                if !event
+                    .client_order_id()
+                    .strip_prefix(own)
+                    .is_some_and(|id| id.starts_with('-')) => {}
             Self::Execution(event) => status.order(&match event {
                 ExecutionEvent::Filled(f) => format!(
                     "{:?} {} {} filled at {}",
@@ -928,7 +941,7 @@ async fn run(
             told_late: false,
         })
         .collect();
-    let prefix = format!("run-{}", settings.started_ns);
+    let prefix = order_prefix(settings.started_ns);
     strategy.set_order_prefix(&prefix);
     let broker = RunBroker::new(account, risk, settings.fallback, prefix, settings.basket);
     let mut runner = Runner {
