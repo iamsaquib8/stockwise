@@ -76,7 +76,8 @@ What does not work yet is on one page:
 
 ## 0.9: install it, trust it, show it
 
-[Milestone](https://github.com/iamsaquib8/stockwise/milestone/2), the current work, target 31 December 2026.
+[Milestone](https://github.com/iamsaquib8/stockwise/milestone/2), the current work. The target of 31 December
+2026 is being reviewed, because more was added.
 
 | | You could now ... | Why we think so | Effort |
 |---|---|---|---|
@@ -84,9 +85,14 @@ What does not work yet is on one page:
 | ✅ | **See it before installing.** The README opens with a recording of the desk and a backtest, and shows a report. | `ticker` and `tickrs` open with one ([#23](https://github.com/iamsaquib8/stockwise/issues/23)) | S |
 | 🚧 | **Check what you download.** Each file has a signed build record and lists the software inside it. Built; the next release has to prove it. | The old checksums could not show who built a file ([#174](https://github.com/iamsaquib8/stockwise/issues/174)) | S |
 | 🔑 | **Read about the right product on GitHub.** The description, topics and preview image still sell the removed finance app. | The first thing a visitor sees ([#196](https://github.com/iamsaquib8/stockwise/issues/196)) | S |
+| 📋 | **Import your holdings from your broker's file**, Groww first, instead of typing them. | The most common feature we lack. [Wealthfolio](https://github.com/wealthfolio/wealthfolio), [Ghostfolio](https://github.com/ghostfolio/ghostfolio) and [Sharesight](https://www.sharesight.com/pricing/) have it ([#546](https://github.com/iamsaquib8/stockwise/issues/546)) | M |
+| 📋 | **Import your dated trades** from the same broker, with charges. | A holdings file has no buy dates, so nobody can say what your money earned ([#547](https://github.com/iamsaquib8/stockwise/issues/547)) | M |
+| 📋 | **See what your shares really earned, next to the same money in the Nifty 50**, with the dividends you received. | [futu_algo](https://github.com/billpwchan/futu_algo) asks whether your trades beat doing nothing, for Hong Kong and US shares; we found no such tool for India ([#549](https://github.com/iamsaquib8/stockwise/issues/549)) | M |
+| 📋 | **Run a paper strategy once a day** with `run --once`, instead of leaving it on at the market's close. | Today a day that `run` missed is never traded ([#548](https://github.com/iamsaquib8/stockwise/issues/548)) | M |
+| 📋 | **Read one page a month** on your holdings, your paper strategies and the index: ahead, behind, or too early to tell. | Good-looking backtests often fail later, as [888 strategies](https://quantpedia.com/quantopians-academic-paper-about-in-vs-out-of-sample-performance-of-trading-alg/) showed ([#550](https://github.com/iamsaquib8/stockwise/issues/550)) | M |
 
 Done when: a clean machine goes from install to a shared report in five minutes using only the
-README.
+README, and a person can import a Groww file and see what the shares earned next to the Nifty 50.
 
 ## 0.10: the tool a stock trader keeps open
 
