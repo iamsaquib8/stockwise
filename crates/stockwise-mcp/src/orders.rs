@@ -83,22 +83,23 @@ async fn quote_holding(
     fetched.map_err(|e| format!("{e:#}"))
 }
 
-/// Show the waiting orders of `paper` the prices since they were placed.
+/// Correct `paper` for splits, and show its waiting orders the prices since they were placed.
 async fn settle(
     ctx: &McpContext,
     paper: &mut PaperBackplane,
+    now_ns: i64,
     notes: &Notes,
 ) -> Result<Vec<ExecutionEvent>, String> {
     let open = paper
         .open_orders()
         .map_err(|e| format!("failed to read waiting orders: {e}"))?;
-    if open.is_empty() {
-        return Ok(Vec::new());
-    }
     let Some(router) = &ctx.router else {
-        notes.push(
-            "waiting orders were not checked: live quotes are not enabled (offline mode)".into(),
-        );
+        if !open.is_empty() {
+            notes.push(
+                "waiting orders were not checked: live quotes are not enabled (offline mode)"
+                    .into(),
+            );
+        }
         return Ok(Vec::new());
     };
     let limits = |found: &mut Vec<String>| match ctx.limits() {
@@ -117,7 +118,6 @@ async fn settle(
         }
     };
     let mut found = Vec::new();
-    let now_ns = WallClock::new().now_ns();
     let events = waiting::catch_up(router, paper, limits, now_ns, &mut found).await;
     found.into_iter().for_each(|note| notes.push(note));
     Ok(events.unwrap_or_else(|e| {
@@ -136,7 +136,7 @@ pub(crate) async fn settle_waiting(
     if !ctx.paper_db_path.exists() {
         return Ok(Vec::new());
     }
-    settle(ctx, &mut open(ctx)?, notes).await
+    settle(ctx, &mut open(ctx)?, WallClock::new().now_ns(), notes).await
 }
 
 /// A paper order as a tool or a command asks for it.
@@ -188,9 +188,23 @@ fn reduces(order: &Order, held: &[Position], waiting: &[OpenOrder]) -> bool {
         .any(|p| order.qty.as_decimal() + queued <= p.closable_qty(order.side))
 }
 
+/// Said of a split that a preview finds, after what is held then.
+pub const SPLIT_IN_PREVIEW: &str = "The real order corrects the account first and is then not sent, so check \
+     the quantity and send it again";
+
 pub(crate) async fn submit(
     ctx: &McpContext,
     order: &Order,
+    notes: &Notes,
+) -> Result<Outcome, String> {
+    send(ctx, order, false, notes).await
+}
+
+/// `preview` says that `ctx` has a copy of the account.
+async fn send(
+    ctx: &McpContext,
+    order: &Order,
+    preview: bool,
     notes: &Notes,
 ) -> Result<Outcome, String> {
     let id = &order.instrument;
@@ -225,7 +239,20 @@ pub(crate) async fn submit(
     // What the feed says of the currency counts, also where the symbol names one.
     let id = &tick.instrument;
     let mut paper = open(ctx)?;
-    let settled = settle(ctx, &mut paper, notes).await?;
+    let failed = |e| format!("failed to read the splits looked up: {e}");
+    let before = paper.last_split(id).map_err(failed)?;
+    let looked_ns = WallClock::new().now_ns();
+    let settled = settle(ctx, &mut paper, looked_ns, notes).await?;
+    let mut split = waiting::split_unknown(&paper, id, looked_ns).map_err(failed)?;
+    if let Some(what) = waiting::split_just_booked(&paper, id, before).map_err(failed)? {
+        if preview {
+            notes.push(format!("{what}. {SPLIT_IN_PREVIEW}"));
+        } else {
+            split = Some(format!(
+                "{what}. The order was not sent: check its quantity and send it again"
+            ));
+        }
+    }
     let held: Vec<Position> = paper.ledger().positions.values().cloned().collect();
     ensure_bookable(id, order.side, order.qty, &held).map_err(|e| e.to_string())?;
     let currency = id.booking_currency(order.side, order.qty, &held, ctx.default_currency);
@@ -264,7 +291,9 @@ pub(crate) async fn submit(
     }
     // Read last, so that a change made while the quotes were fetched still counts.
     let limits = ctx.limits();
-    let verdict = if let (Err(why), false) = (&limits, reducing) {
+    let verdict = if let Some(why) = split {
+        Err(why)
+    } else if let (Err(why), false) = (&limits, reducing) {
         Err(format!(
             "the risk limits are not known, so only orders that reduce a position are accepted: {why}"
         ))
@@ -305,6 +334,11 @@ pub(crate) async fn submit(
     };
     if paper.clock_in_doubt() {
         notes.push(waiting::CLOCK_IN_DOUBT.into());
+    }
+    if let Ok(ExecutionEvent::Accepted { .. }) = &verdict
+        && let Some(note) = waiting::closed_note(&tick, &date, WallClock::new().now_ns())
+    {
+        notes.push(note);
     }
     Ok(Outcome {
         reference_price,
@@ -373,5 +407,5 @@ pub(crate) async fn preview(
         paper_db_path: scratch.path(),
         ..ctx.clone()
     };
-    submit(&copy, order, notes).await
+    send(&copy, order, true, notes).await
 }

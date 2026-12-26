@@ -2,6 +2,7 @@
 
 mod alerts;
 pub mod bhavcopy;
+mod compare;
 pub mod complete;
 pub mod config;
 mod dashboard;
@@ -14,10 +15,12 @@ mod listed;
 mod openalgo;
 mod orders;
 mod output;
+mod own;
 mod paper;
 mod portfolio;
 mod quotes;
 mod record;
+mod references;
 mod report;
 mod report_html;
 pub mod risk;
@@ -251,6 +254,13 @@ pub enum Switch {
     Off,
 }
 
+/// A question only the user can answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum YesNo {
+    Yes,
+    No,
+}
+
 /// CLI tree (`Tui`, `Watch`, `Dashboard`, `Statusbar`, `Vault`, `Backtest`, `Run`, `Compare`, `Order`, `Venue`, `Mcp`, plus `Connect`).
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
@@ -326,8 +336,10 @@ pub enum Command {
         after_help = "Example: stockwise backtest sma-cross --symbols AAPL --from 2022-01-01"
     )]
     Backtest {
-        /// A built-in name such as `sma-cross`, or a `.toml` rule file.
-        strategy: String,
+        /// A built-in name such as `sma-cross`, or a `.toml` rule file. Give several to compare them on
+        /// the same prices and costs.
+        #[arg(required = true)]
+        strategy: Vec<String>,
         /// Run walk-forward validation.
         #[arg(long)]
         walkforward: bool,
@@ -375,6 +387,9 @@ pub enum Command {
         /// and bonuses on NSE. Default: the keyless feed for the symbol.
         #[arg(long, value_enum)]
         source: Option<bhavcopy::Source>,
+        /// Test on the prices you loaded with `vault import`. Downloaded ones are not used.
+        #[arg(long, conflicts_with = "source")]
+        own_prices: bool,
     },
     /// Run a strategy on live prices with paper money.
     #[command(after_help = "Example: stockwise run sma-cross --symbols AAPL,MSFT")]
@@ -408,6 +423,8 @@ pub enum Command {
     /// Tests a strategy that `run` has traded again on the same days, with the same symbols and settings,
     /// and lists the trades that only one of them made. It only reads the paper account. If `run` traded
     /// the strategy with several settings, the last ones count; the options pick others.
+    ///
+    /// To compare several strategies with each other, give them all to `backtest`.
     #[command(after_help = "Example: stockwise compare sma-cross --symbols AAPL,MSFT")]
     Compare {
         /// The strategy as given to `run`: a built-in name, a `.toml` rule file or the name in it.
@@ -503,15 +520,46 @@ pub enum VaultCommand {
         #[arg(long)]
         duration_secs: Option<u64>,
     },
+    /// Load daily or one-minute bars from your own CSV file, to test on with `--own-prices`.
+    ///
+    /// The first line names the columns: date, open, high, low, close and volume, in any order. A
+    /// file from `vault export` works as it is. Your prices are kept apart from downloaded ones.
+    #[command(after_help = "Example: stockwise vault import AAPL aapl.csv --split-adjusted yes")]
+    Import {
+        /// Symbol the prices are of.
+        symbol: String,
+        /// The CSV file.
+        file: PathBuf,
+        /// Whether the prices are already adjusted for splits. A file from `vault export` is.
+        #[arg(long, value_enum)]
+        split_adjusted: YesNo,
+        /// What the prices are in, such as `GBP` or `GBp` (pence). Needed when the symbol leaves
+        /// it open.
+        #[arg(long, value_name = "CODE")]
+        currency: Option<String>,
+        /// Bar size: `1d` or `1m`.
+        #[arg(long, default_value = "1d")]
+        resolution: String,
+        /// Use this file instead of the one you loaded before for this symbol and bar size.
+        #[arg(long)]
+        replace: bool,
+    },
     /// List the saved price history.
     #[command(after_help = "Example: stockwise vault ls")]
-    Ls,
+    Ls {
+        /// List the prices from your own files instead.
+        #[arg(long)]
+        own: bool,
+    },
     /// Check that saved history files are not damaged.
     #[command(after_help = "Example: stockwise vault verify --symbol AAPL")]
     Verify {
         /// Optional symbol filter.
         #[arg(long)]
         symbol: Option<String>,
+        /// Check the prices from your own files instead.
+        #[arg(long)]
+        own: bool,
     },
     /// Write saved history to a CSV or JSON file.
     #[command(after_help = "Example: stockwise vault export AAPL --out aapl.csv")]
@@ -854,6 +902,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             report,
             force,
             source,
+            own_prices,
         }) => {
             let watch_list = match symbols {
                 Some(list) => parse_symbol_list(list)?,
@@ -863,7 +912,8 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             runtime::run_backtest(
                 &cfg,
                 &report::BacktestArgs {
-                    strategy: strategy.clone(),
+                    strategy: strategy[0].clone(),
+                    others: strategy[1..].to_vec(),
                     walkforward: *walkforward,
                     cpcv: *cpcv,
                     monte_carlo: *monte_carlo,
@@ -881,6 +931,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                         to: to.clone(),
                         resolution: resolution.clone(),
                         source: *source,
+                        own: *own_prices,
                     },
                     report: report.clone(),
                     force: *force,

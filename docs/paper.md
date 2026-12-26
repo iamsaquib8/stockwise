@@ -23,9 +23,15 @@ trade in it. There is no reset command; remove the file to start again.
   charges from the [cost model](methodology.md#costs). It fills whole, whatever its size: only a
   [backtest](backtesting.md#large-orders) limits large orders and makes them cost more.
 - With `--limit`, it fills at once only if the live price allows it. Otherwise it waits.
+- **While the market is closed, every order waits** for the first price of the next session, and the
+  output says so. A market counts as closed when the last regular price is older than 30 minutes, so a
+  share that hardly trades can wait too. In New York and India the usual closing time counts as well.
+  Elsewhere an order can still fill at the closing price for up to 30 minutes after the close. Prices from
+  before and after regular trading fill nothing. Crypto never closes.
 - A waiting order fills while `run` or the desk is open, or the next time you use an `order`
   command; it is then checked against the prices since. `order status` lists it.
-- `--intraday` uses intraday charges for NSE and BSE orders that fill at once.
+- `--intraday` uses intraday charges for NSE and BSE orders that fill at once. It is refused while the
+  market is closed.
 - `--dry-run` shows the expected fill, slippage, charges and breakeven price. It writes nothing.
 - Selling more than you hold goes short.
 - A buy that the cash in its currency does not pay for, charges included, is refused, unless it only
@@ -59,6 +65,33 @@ so and refuses orders in that share. Nothing already booked changes, and waiting
 
 `run` works with all of these except Tel Aviv, whose trading days and clock changes it does not know.
 
+## Splits and bonus issues
+
+When a share you hold or have ordered is split, the paper account follows it: after a 10-for-1 split, 10
+shares bought at 1,000 are 100 shares at 100. The total cost stays the same. A bonus issue of 1:1 counts as
+2 for 1, and a reverse split works the other way.
+
+- **When:** with the first price of a new share. `order` commands, `run`, the desk and the AI server look for
+  splits at Yahoo and say what they changed. A split from before you updated StockWise is corrected too.
+- **Once:** each split is saved in the account and never counts twice, also after a restart.
+- **Waiting orders** from before the split are corrected: a buy of 2 at 900 becomes 20 at 90. One that does
+  not come to whole shares is cancelled, unless it sells what you hold. Corrected orders do not see prices
+  from before the split.
+- **Fractions:** a reverse split can leave part of a share, such as 1.25. You can sell it.
+- **No clear ratio:** then StockWise says so and changes no quantity or limit. Waiting orders in that share
+  only stop seeing prices from before it. A spin-off is such a case: Yahoo lists it with a ratio such as
+  1281:1000, and your number of shares stays the same.
+- **No answer from Yahoo:** while it is not known whether a share was split, its waiting orders see no price,
+  and new orders for it are refused. This concerns only shares you hold or have ordered.
+- **Before you update StockWise, stop `run` and close the desk.** An older version that is still running goes
+  on with the old number of shares and can book wrong orders. Once closed, it cannot open the account again.
+- **An order that finds the split is not sent.** Its quantity may be for old shares: check what you hold now
+  and send it again.
+- `order status` lists fills as they were made, in old shares. The dashboard, `watch --portfolio --paper` and
+  `statusbar --paper` only read the account, so they show old shares until another command has corrected it.
+- **`run`** loads its prices again and starts the strategy anew, because its averages were made of old
+  prices. It does so too when a share is split that the rules only look at. Positions and orders carry on.
+
 ## Run
 
 ```bash
@@ -70,6 +103,8 @@ stockwise run sma-cross --symbols AAPL,RELIANCE.NS
 
 - It first shows the strategy its past bars, without placing orders. A strategy that would already
   hold a position starts flat and waits for its next signal.
+- When the cash does not pay for every buy at an open, the buys placed first get it, as in a backtest.
+  For this the first quotes wait up to a minute for each other. Money from a sale counts from the next bar.
 - Positions and open orders carry on after a restart. Missed bars are never traded late.
 - It decides when a bar ends, so a daily run must be on at the market's close.
 
@@ -96,6 +131,9 @@ the paper account.
 - **The return** counts only what `run` traded itself. Both begin with what the account was worth at the first
   start, holdings at cost. Trades by hand or by another strategy change what `run` can do, and are counted
   in a note.
+- **Splits** are no difference: trades from before one are shown in new shares, and a note names it. A strategy
+  that buys a fixed number of shares buys old ones in the backtest too until that day. If the price source
+  cannot be asked, a note says that a split would show as a difference.
 - **Several currencies** give one result each, because each has its own cash.
 
 For this, `run` keeps one small file per start in the folder `run-history` beside `paper.db`: its settings with the

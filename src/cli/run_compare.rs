@@ -25,7 +25,7 @@ use stockwise_engine::{
 };
 use stockwise_types::{
     Bar, Currency, Dividend, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent,
-    Qty, RiskLimits, Side,
+    Price, Qty, RiskLimits, Side, Split,
 };
 use stockwise_vault::{SegmentKind, Vault, series_key};
 use stockwise_venues::history::{day_of, saved_dividends, unofficial_text};
@@ -36,6 +36,8 @@ const ENOUGH_TRADES: usize = 30;
 
 /// How long after its end `run` can still wait for a daily bar.
 const LATE_NS: i64 = 3_600 * 1_000_000_000;
+
+const THOUSAND: Decimal = Decimal::ONE_THOUSAND;
 
 /// How often the account is read again when another program writes it meanwhile.
 const TRIES: usize = 3;
@@ -150,6 +152,9 @@ type Key = (InstrumentId, bool, i64);
 #[derive(Debug, Clone, Default)]
 pub(super) struct Account {
     pub(super) ledger: PortfolioLedger,
+    /// Its fills as they were made, the oldest first. The ledger has those from before a split that it knows
+    /// in new shares.
+    pub(super) made: Vec<Fill>,
     /// Ids of the orders that wait for a price.
     pub(super) waiting: BTreeSet<String>,
 }
@@ -161,8 +166,11 @@ impl Account {
                 return Ok(Self::default());
             };
             let waiting = paper.open_orders()?.into_iter();
+            let mut made = paper.recent_fills(usize::MAX >> 1)?;
+            made.reverse();
             let read = Self {
                 ledger: paper.ledger().clone(),
+                made,
                 waiting: waiting.map(|o| o.client_order_id).collect(),
             };
             if paper.is_current() {
@@ -172,10 +180,45 @@ impl Account {
         bail!("another program is changing the paper account right now; try again")
     }
 
+    /// The account with every fill in the shares of today, as the prices are. It only follows the splits of
+    /// what was held or ordered at that time.
+    fn in_new_shares(&self, splits: &[Split]) -> Result<Self> {
+        let key = |f: &Fill| (f.venue_order_id.clone(), f.ts_ns);
+        let made: BTreeMap<_, Decimal> = (self.made.iter())
+            .map(|f| (key(f), f.fill_qty.as_decimal()))
+            .collect();
+        let mut account = self.clone();
+        for fill in &mut account.ledger.fills {
+            let Some(made) = made.get(&key(fill)) else {
+                continue;
+            };
+            let qty = in_new_shares(splits, &fill.instrument, fill.ts_ns, *made);
+            let off = (qty - fill.fill_qty.as_decimal()).abs();
+            // Its own rounding goes by what is held, so that a closed position stays closed.
+            if off * THOUSAND <= qty {
+                continue;
+            }
+            let price = fill.notional(Decimal::ONE)?.checked_div(qty);
+            fill.fill_price = Price::try_new(price.context("a split left no shares")?)?;
+            fill.fill_qty = Qty::new(qty);
+        }
+        Ok(account)
+    }
+
     /// Units of `id` held once the prices of `ts_ns` were in.
     fn held(&self, id: &InstrumentId, ts_ns: i64) -> Decimal {
         held(&self.ledger.fills, id, ts_ns)
     }
+}
+
+/// `qty` shares of `ts_ns` in those of today.
+fn in_new_shares(splits: &[Split], id: &InstrumentId, ts_ns: i64, qty: Decimal) -> Decimal {
+    let later = splits
+        .iter()
+        .filter(|s| s.instrument == *id && ts_ns < s.ex_ns);
+    later.filter_map(|s| s.ratio).fold(qty, |qty, ratio| {
+        qty * Decimal::from(ratio.new_shares()) / Decimal::from(ratio.old_shares())
+    })
 }
 
 fn held(fills: &[Fill], id: &InstrumentId, ts_ns: i64) -> Decimal {
@@ -202,9 +245,9 @@ pub(super) async fn run(cfg: &WorkspaceConfig, args: &Args, format: OutputFormat
         &account,
     )?;
     let feed = KeylessRouter::new()?;
-    let vault = Vault::open(&Vault::default_dir())?;
-    let prices = load(&feed, &vault, &chosen).await?;
-    let comparison = compare(&chosen, &account, prices, cfg.currency)?;
+    let vault = Vault::open(&paper::vault_dir())?;
+    let loaded = load(&feed, &vault, &chosen).await?;
+    let comparison = compare(&chosen, &account, loaded, cfg.currency)?;
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&comparison)?),
         OutputFormat::Csv => {
@@ -377,6 +420,17 @@ pub(super) struct Prices {
     pub(super) complete: bool,
 }
 
+/// What the backtest needs.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Loaded {
+    pub(super) prices: Vec<Prices>,
+    /// Bars of symbols that the rules only look at.
+    pub(super) references: Vec<Bar>,
+    /// Splits since `run` first started.
+    pub(super) splits: Vec<Split>,
+    pub(super) notes: Vec<String>,
+}
+
 impl Chosen {
     fn first(&self) -> &Past {
         &self.starts[0]
@@ -410,23 +464,45 @@ fn late_ns(kind: SegmentKind) -> i64 {
     }
 }
 
-async fn load(feed: &dyn MarketFeed, vault: &Vault, chosen: &Chosen) -> Result<Vec<Prices>> {
+async fn load(feed: &dyn MarketFeed, vault: &Vault, chosen: &Chosen) -> Result<Loaded> {
     let kind = chosen.kind()?;
     let end_ns = chosen.end_ns(kind);
-    let mut out = Vec::new();
-    for mut id in chosen.last().settings.ids()? {
-        // All of them, as `run` does: some averages depend on where they begin.
+    // All of them, as `run` does: some averages depend on where they begin.
+    let bars_of = async |id: &InstrumentId| -> Result<Vec<Bar>> {
         let to = Some(end_ns);
         let (bars, unofficial) =
-            history::load_from(None, feed, vault, &id, kind, None, to, 0).await?;
+            history::load_from(None, feed, vault, id, kind, None, to, 0).await?;
         if let Some(bar) = unofficial {
             eprintln!("note: {}", unofficial_text(&bar));
         }
+        Ok(bars)
+    };
+    let mut out = Loaded::default();
+    for id in chosen.last().settings.spec()?.reference_symbols()? {
+        let bars = bars_of(&id).await;
+        let bars = bars.with_context(|| {
+            let name = short(&id.to_string());
+            format!("no prices for {name}, which the rules look at")
+        })?;
+        out.references.extend(bars);
+    }
+    for mut id in chosen.last().settings.ids()? {
+        let bars = bars_of(&id).await?;
         if let Some(unit) = bars.first().and_then(|b| b.instrument.unit()) {
             id = id.with_unit(unit);
         }
         let (dividends, complete) = saved_dividends(vault, &id, kind, &bars)?;
-        out.push(Prices {
+        if !id.is_crypto_pair() {
+            let from_ns = chosen.first().settings.started_ns;
+            match feed.fetch_history(&id, "1d", from_ns, history::now_ns()).await {
+                Ok(found) => out.splits.extend(found.splits),
+                Err(e) => out.notes.push(format!(
+                    "It is not known whether {} was split since `run` started. A split would show as a difference: {e}",
+                    short(&id.to_string())
+                )),
+            }
+        }
+        out.prices.push(Prices {
             id,
             bars,
             dividends,
@@ -437,14 +513,16 @@ async fn load(feed: &dyn MarketFeed, vault: &Vault, chosen: &Chosen) -> Result<V
 }
 
 /// Passes everything on to a strategy and notes on which bar it asked for each order.
-struct Noted {
+struct Noted<'a> {
     strategy: Box<dyn Strategy>,
+    /// Splits, when each buy is for a fixed number of shares. `run` bought old ones before a split.
+    fixed_before: &'a [Split],
     asked: Vec<Decision>,
     /// Orders that ended without filling whole, with the reason of a refusal.
     ended: BTreeMap<String, Option<String>>,
 }
 
-impl Strategy for Noted {
+impl Strategy for Noted<'_> {
     fn name(&self) -> &str {
         self.strategy.name()
     }
@@ -454,8 +532,21 @@ impl Strategy for Noted {
         env: &EventEnvelope<MarketEvent>,
         ctx: &StrategyContext<'_>,
     ) -> Vec<OrderIntent> {
-        let intents = self.strategy.on_event(env, ctx);
+        let mut intents = self.strategy.on_event(env, ctx);
         if let MarketEvent::Bar(bar) = &env.payload {
+            for intent in &mut intents {
+                if let OrderIntent::Submit {
+                    instrument,
+                    side: Side::Buy,
+                    qty,
+                    ..
+                } = intent
+                {
+                    let (splits, old) = (self.fixed_before, qty.as_decimal());
+                    let new = in_new_shares(splits, instrument, bar.close_ts_ns, old);
+                    *qty = Qty::new(new.round_dp(8));
+                }
+            }
             self.asked.extend(intents.iter().filter_map(|i| match i {
                 OrderIntent::Submit {
                     client_order_id,
@@ -618,7 +709,7 @@ struct Pair<'a> {
     tested: &'a [Bar],
     asked_by_run: Vec<Decision>,
     backtest: &'a ReplayResult,
-    noted: &'a Noted,
+    noted: &'a Noted<'a>,
 }
 
 impl Pair<'_> {
@@ -719,10 +810,23 @@ impl Pair<'_> {
         if self.basket {
             // `run` cannot know what an earlier start had decided.
             let first = |p: &Past| p.bars.iter().filter(|b| b.traded).map(|b| b.open_ns).min();
-            let restarts = self.starts.iter().skip(1).filter_map(first);
+            let anew = self.starts.iter().flat_map(|p| {
+                let after = |at_ns: &i64| {
+                    let later = p.bars.iter().filter(|b| b.traded && b.close_ns > *at_ns);
+                    later.map(|b| b.open_ns).min()
+                };
+                p.anew_ns.iter().filter_map(after)
+            });
+            let restarts: BTreeSet<i64> = self
+                .starts
+                .iter()
+                .skip(1)
+                .filter_map(first)
+                .chain(anew)
+                .collect();
             let day = |ns| series_key(self.kind, ns);
             return restarts.into_iter().any(|ns| day(ns) == day(d.open_ns)).then(|| {
-                "`run` brings a basket back to its weights after each start, a backtest only once".into()
+                "`run` brings a basket back to its weights after each start and each split, a backtest only once".into()
             });
         }
         let held = held(&self.backtest.fills, &d.instrument, d.close_ns);
@@ -777,7 +881,7 @@ impl Pair<'_> {
 fn run_value(
     fills: &[Fill],
     initial: Money,
-    last: &BTreeMap<InstrumentId, stockwise_types::Price>,
+    last: &BTreeMap<InstrumentId, Price>,
 ) -> Result<(Decimal, BTreeMap<InstrumentId, Decimal>)> {
     let mut ledger = PortfolioLedger::new();
     ledger.deposit(initial)?;
@@ -788,7 +892,8 @@ fn run_value(
             .position(&fill.instrument)
             .map_or(Decimal::ZERO, |p| p.net_qty());
         let qty = fill.fill_qty.as_decimal();
-        if fill.side == Side::Sell && qty > own {
+        // Less than that is rounding after a reverse split.
+        if fill.side == Side::Sell && qty > own && (qty - own) * THOUSAND > qty {
             *foreign.entry(fill.instrument.clone()).or_default() += qty - own;
             if own <= Decimal::ZERO {
                 continue;
@@ -819,11 +924,18 @@ fn by_market(prices: Vec<Prices>, fallback: Currency) -> Vec<(CostModel, Currenc
 pub(super) fn compare(
     chosen: &Chosen,
     account: &Account,
-    prices: Vec<Prices>,
+    loaded: Loaded,
     fallback: Currency,
 ) -> Result<Comparison> {
+    let Loaded {
+        prices,
+        references,
+        splits,
+        notes: found,
+    } = loaded;
+    let account = &account.in_new_shares(&splits)?;
     let (settings, kind) = (&chosen.last().settings, chosen.kind()?);
-    let spec = settings.spec()?;
+    let spec = settings.spec()?.with_references(references);
     let start_ns = chosen.first().settings.started_ns;
     let end_ns = chosen.end_ns(kind);
     let compared = |b: &&Bar| b.close_ts_ns > start_ns && b.close_ts_ns <= end_ns;
@@ -850,13 +962,19 @@ pub(super) fn compare(
         |b: &&&Bar| in_time.contains(&(b.instrument.to_string(), series_key(kind, b.open_ts_ns)));
     let (bars, bars_traded) = (all.len(), all.iter().filter(traded).count());
 
-    let mut notes = chosen.notes.clone();
+    let mut notes = [&chosen.notes[..], &found].concat();
+    notes.extend(
+        splits
+            .iter()
+            .map(|s| split_note(s, spec.order_qty.is_some())),
+    );
     let mut markets = Vec::new();
     for (model, currency, prices) in by_market(prices, fallback) {
         let market = Test {
             chosen,
             account,
             spec: &spec,
+            splits: &splits,
             risk: settings.risk,
             kind,
             start_ns,
@@ -879,6 +997,26 @@ pub(super) fn compare(
         markets,
         notes,
     })
+}
+
+/// What a split did to the numbers.
+fn split_note(split: &Split, fixed: bool) -> String {
+    let name = short(&split.instrument.to_string());
+    let day = day_of(split.ex_ns);
+    match split.ratio {
+        None => format!(
+            "The price source restated the prices of {name} from before {day} without a clear ratio, for example after \
+             a spin-off. The prices that `run` paid before that day do not fit those of the backtest."
+        ),
+        Some(ratio) => format!(
+            "{name} was split {ratio} on {day}. Trades from before are shown in new shares. {}",
+            if fixed {
+                "The backtest buys the fixed size in old shares until that day, as `run` did."
+            } else {
+                "`run` rounded their size to whole old shares, and the backtest rounds to whole new ones."
+            }
+        ),
+    }
 }
 
 /// Trades of others in the account, which change what `run` has to trade with.
@@ -907,6 +1045,7 @@ struct Test<'a> {
     chosen: &'a Chosen,
     account: &'a Account,
     spec: &'a TomlStrategySpec,
+    splits: &'a [Split],
     risk: RiskLimits,
     kind: SegmentKind,
     start_ns: i64,
@@ -965,6 +1104,11 @@ impl Test<'_> {
         };
         let mut noted = Noted {
             strategy: self.spec.build_warm(&earlier, initial)?,
+            fixed_before: if self.spec.order_qty.is_some() {
+                self.splits
+            } else {
+                &[]
+            },
             asked: Vec::new(),
             ended: BTreeMap::new(),
         };

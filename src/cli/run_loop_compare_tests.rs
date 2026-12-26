@@ -1,7 +1,7 @@
 //! `compare` on what the real loop did and left behind.
 
 use super::*;
-use crate::cli::run_compare::{Account, Args, Prices, choose, compare};
+use crate::cli::run_compare::{Account, Args, Loaded, Prices, choose, compare};
 use crate::cli::run_log::{Past, Settings as Kept};
 use serde_json::Value;
 use stockwise_engine::TomlStrategySpec;
@@ -16,6 +16,32 @@ fn spec(text: &str, bars: &[Bar]) -> TomlStrategySpec {
 
 /// One start of `run` with the strategy in `text`, and the file it leaves.
 async fn start(db: &Db, session: &Session1, text: &str, from_ns: i64, to_ns: i64) -> Past {
+    let (settings, strategy) = settings(session, text, from_ns);
+    session.run(db, strategy(), from_ns, to_ns).await;
+    left(settings, session.kept.take(), to_ns)
+}
+
+/// The same for one that meets the split of `session`, and starts its strategy anew as the command does.
+async fn start_split(
+    db: &Db,
+    session: &mut Session1,
+    text: &str,
+    from_ns: i64,
+    to_ns: i64,
+) -> Past {
+    let (settings, strategy) = settings(session, text, from_ns);
+    let said = session.run(db, strategy(), from_ns, to_ns).await;
+    let at_ns = go_on(session, &said, from_ns);
+    session.kept.borrow_mut().push(Line::Anew { at_ns });
+    session.run(db, strategy(), at_ns, to_ns).await;
+    left(settings, session.kept.take(), to_ns)
+}
+
+fn settings(
+    session: &Session1,
+    text: &str,
+    from_ns: i64,
+) -> (Kept, impl Fn() -> Box<dyn Strategy> + use<>) {
     let spec = spec(text, &session.bars);
     let kept = Kept {
         started_ns: from_ns,
@@ -28,10 +54,13 @@ async fn start(db: &Db, session: &Session1, text: &str, from_ns: i64, to_ns: i64
         resolution: "1d".into(),
         risk: limits(),
     };
-    let strategy = spec.build().unwrap();
-    session.run(db, strategy, from_ns, to_ns).await;
-    let mut lines = vec![Line::Start(kept)];
-    lines.extend(session.kept.take());
+    let spec = spec.with_references(Vec::new());
+    (kept, move || spec.clone().build().unwrap())
+}
+
+fn left(settings: Kept, more: Vec<Line>, to_ns: i64) -> Past {
+    let mut lines = vec![Line::Start(settings)];
+    lines.extend(more);
     lines.push(Line::Stop { at_ns: to_ns });
     // Through JSON, as in the file.
     let lines = lines.iter().map(|l| serde_json::to_string(l).unwrap());
@@ -39,9 +68,15 @@ async fn start(db: &Db, session: &Session1, text: &str, from_ns: i64, to_ns: i64
 }
 
 fn compared(db: &Db, starts: Vec<Past>, bars: &[Bar]) -> Value {
+    compared_with(db, starts, bars, Loaded::default())
+}
+
+/// With the splits and references of `more`.
+fn compared_with(db: &Db, starts: Vec<Past>, bars: &[Bar], more: Loaded) -> Value {
     let paper = db.open();
     let account = Account {
         ledger: paper.ledger().clone(),
+        made: db.fills(),
         waiting: paper
             .open_orders()
             .unwrap()
@@ -68,7 +103,8 @@ fn compared(db: &Db, starts: Vec<Past>, bars: &[Bar]) -> Value {
             complete: true,
         })
         .collect();
-    let out = compare(&chosen, &account, prices, Currency::USD).unwrap();
+    let loaded = Loaded { prices, ..more };
+    let out = compare(&chosen, &account, loaded, Currency::USD).unwrap();
     serde_json::to_value(out).unwrap()
 }
 
@@ -237,4 +273,113 @@ async fn a_basket_that_rebalances_after_a_restart_says_why() {
     let only = list(market, "only_run");
     let why = only[0]["reason"].as_str().unwrap();
     assert!(why.contains("after each start"), "{out:#}");
+}
+
+/// `run` buys three old shares before the split, and the prices of the backtest are those of new ones.
+async fn through_a_split(tag: &str, (new, old): (i64, i64), held: bool) {
+    let mut bars = us_days(30);
+    for bar in &mut bars {
+        // So much that the size of an order does not move the price.
+        bar.volume = dec!(100000000);
+    }
+    let want = backtest(sma(), &bars);
+    // Between a buy and its sale, or between a sale and the next buy. The day must be after the start.
+    let before = if held { Side::Buy } else { Side::Sell };
+    let pair = want.windows(2).find(|w| {
+        let days = |ns| bars.iter().position(|b| b.open_ts_ns == ns).unwrap();
+        w[0].1 == before && days(w[0].0) > 5 && days(w[1].0) > days(w[0].0) + 1
+    });
+    let traded_ns = pair.unwrap()[0].0;
+    let day = bars.iter().position(|b| b.open_ts_ns == traded_ns).unwrap() + 1;
+    let split = Split {
+        instrument: inst(AAPL),
+        ex_ns: bars[day].open_ts_ns,
+        ratio: SplitRatio::try_new(new.into(), old.into()),
+    };
+    let mut session = Session1::daily(&bars);
+    session.split = Some(split.clone());
+    let db = Db::new(&format!("compare-split-{tag}"));
+    let past = start_split(&db, &mut session, SMA, after(&bars, 4), after(&bars, 29)).await;
+    let made = db.fills();
+    assert!(
+        made.iter().any(|f| f.ts_ns < split.ex_ns) && made.iter().any(|f| f.ts_ns > split.ex_ns)
+    );
+
+    let with = |splits| Loaded {
+        splits,
+        ..Loaded::default()
+    };
+    let out = compared_with(&db, vec![past.clone()], &bars, with(vec![split]));
+    let market = &out["markets"][0];
+    assert!(list(market, "only_run").is_empty(), "{out:#}");
+    assert!(list(market, "only_backtest").is_empty(), "{out:#}");
+    assert_eq!(market["in_both"], made.len());
+    assert_eq!(market["different_quantity"], 0, "{out:#}");
+    let number = |side: &str, key: &str| market[side][key].as_f64().unwrap();
+    let gap = number("run", "return_pct") - number("backtest", "return_pct");
+    assert!(gap.abs() < 0.02, "{out:#}");
+    let price = |side: &str| -> Decimal {
+        let price = &market[side]["average_prices"][0]["buy"];
+        price.as_str().unwrap().parse().unwrap()
+    };
+    let gap = (price("run") - price("backtest")).abs();
+    assert!(gap < dec!(1), "{out:#}");
+    let notes = out["notes"].to_string();
+    assert!(
+        notes.contains(&format!("was split {new} for {old}")),
+        "{notes}"
+    );
+
+    // Not knowing the split would make it a difference.
+    let out = compared_with(&db, vec![past], &bars, with(Vec::new()));
+    let market = &out["markets"][0];
+    if held {
+        assert_ne!(market["different_quantity"], 0, "{out:#}");
+    } else {
+        // The account has old shares at old prices.
+        let paid = &market["run"]["average_prices"][0]["buy"];
+        let paid: Decimal = paid.as_str().unwrap().parse().unwrap();
+        assert!(paid > dec!(1500), "{out:#}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_split_of_what_run_holds_is_no_difference() {
+    through_a_split("held", (5, 1), true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reverse_split_of_what_run_holds_is_no_difference() {
+    through_a_split("reverse", (1, 2), true).await;
+}
+
+/// The paper account does not follow this one, because there is nothing to correct in it.
+#[tokio::test(start_paused = true)]
+async fn a_split_between_two_holdings_is_no_difference() {
+    through_a_split("flat", (5, 1), false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rules_that_look_at_another_symbol_are_tested_with_its_prices() {
+    let text = "name = \"follow\"\nkind = \"rules\"\norder_qty = \"3\"\n\
+                entry = [\"close of NVDA > sma(2) of NVDA\"]\n\
+                exit = [\"close of NVDA < sma(2) of NVDA\"]\n";
+    let days = us_days(30);
+    let opens = days.iter().map(|b| b.open_ts_ns);
+    let other = walk("NVDA", 6, opens, 13 * HOUR_NS / 2);
+    let session = Session1 {
+        references: other.clone(),
+        ..Session1::daily(&days)
+    };
+    let db = Db::new("compare-other");
+    let past = start(&db, &session, text, after(&days, 4), after(&days, 29)).await;
+    let more = Loaded {
+        references: other,
+        ..Loaded::default()
+    };
+    let out = compared_with(&db, vec![past], &days, more);
+    let market = &out["markets"][0];
+    assert!(market["in_both"].as_u64().unwrap() > 3, "{out:#}");
+    assert!(list(market, "only_run").is_empty(), "{out:#}");
+    assert!(list(market, "only_backtest").is_empty(), "{out:#}");
 }

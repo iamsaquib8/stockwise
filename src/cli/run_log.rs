@@ -151,6 +151,10 @@ pub(super) enum Line {
     On {
         at_ns: i64,
     },
+    /// The strategy was started anew, on the prices after a split.
+    Anew {
+        at_ns: i64,
+    },
     Stop {
         at_ns: i64,
     },
@@ -227,6 +231,8 @@ pub(super) struct Past {
     pub(super) bars: Vec<Seen>,
     pub(super) filled: BTreeSet<String>,
     pub(super) ended: BTreeMap<String, Option<String>>,
+    /// When the strategy was started anew, after splits.
+    pub(super) anew_ns: Vec<i64>,
     /// The latest time it is known to have been on.
     pub(super) last_ns: i64,
     /// When it stopped. `None` while it is on, and when it ended without a word.
@@ -246,6 +252,7 @@ impl Past {
             bars: Vec::new(),
             filled: BTreeSet::new(),
             ended: BTreeMap::new(),
+            anew_ns: Vec::new(),
             stopped_ns: None,
         };
         for line in lines {
@@ -260,6 +267,10 @@ impl Past {
                 }
                 Line::Ended { id, reason } => {
                     past.ended.insert(id, reason);
+                }
+                Line::Anew { at_ns } => {
+                    past.last_ns = past.last_ns.max(at_ns);
+                    past.anew_ns.push(at_ns);
                 }
                 Line::On { at_ns } => past.last_ns = past.last_ns.max(at_ns),
                 Line::Stop { at_ns } => {

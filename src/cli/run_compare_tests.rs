@@ -47,6 +47,7 @@ fn account(fills: &[Fill]) -> Account {
     }
     Account {
         ledger,
+        made: fills.to_vec(),
         waiting: BTreeSet::new(),
     }
 }
@@ -76,13 +77,17 @@ fn bars(closes: impl IntoIterator<Item = i64>) -> Vec<Bar> {
     (0..).zip(closes).map(bar).collect()
 }
 
-fn prices(bars: Vec<Bar>) -> Vec<Prices> {
-    vec![Prices {
+fn prices(bars: Vec<Bar>) -> Loaded {
+    let aapl = Prices {
         id: "AAPL".parse().unwrap(),
         bars,
         dividends: Vec::new(),
         complete: true,
-    }]
+    };
+    Loaded {
+        prices: vec![aapl],
+        ..Loaded::default()
+    }
 }
 
 fn seen(bar: &Bar, orders: Vec<Asked>) -> Line {
@@ -361,8 +366,13 @@ async fn saved_prices_are_enough_without_internet_and_the_account_is_not_changed
         starts: vec![past(settings("sma-cross", start, None), lines)],
         notes: Vec::new(),
     };
-    let prices = load(&Down, &vault, &chosen).await.unwrap();
-    let out = compare(&chosen, &Account::read(&db).unwrap(), prices, Currency::USD).unwrap();
+    let loaded = load(&Down, &vault, &chosen).await.unwrap();
+    let out = compare(&chosen, &Account::read(&db).unwrap(), loaded, Currency::USD).unwrap();
+    let notes = out.notes.join("\n");
+    assert!(
+        notes.contains("not known whether AAPL was split"),
+        "{notes}"
+    );
     // Nothing after the end of `run` counts.
     assert_eq!((out.bars, out.bars_traded), (20, 0));
     assert_eq!(out.markets[0].backtest.trades, 1);

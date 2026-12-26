@@ -67,6 +67,14 @@ stockwise watch --portfolio
 One-shot quotes. `--stream` keeps updating until `Ctrl+C`. Without symbols it uses `-w`, then the
 config groups, then a built-in list.
 
+Each row names the source of the price and when the market made it, in your local time: the hour for a
+price of today, the date for an older one. Binance and Coinbase prices carry the time you asked.
+`--json` and `--csv` have `source` and `time` (UTC).
+
+When a source does not answer, the row shows the last good price that `watch` or `statusbar` saw, with its
+age. In `--json` it is under `last_good`, and `last` stays empty. If no symbol has a current price, the
+command still ends with exit code 1. [Orders never use such a price](data.md#when-a-source-fails).
+
 Well-known company names work: `"State Bank of India"` is `SBIN.NS`. For a symbol or name it does not
 know, `watch` searches Yahoo once and suggests up to three matches. `order` takes exact symbols only.
 
@@ -202,6 +210,13 @@ A one-line quote summary with the change since the previous close. `--format` ta
 `waybar`, `sketchybar` or `starship`; leave it out for plain text. `--pct-only` hides prices and
 amounts. `--portfolio` prints your total and today's change; add `--paper` for the paper account.
 
+Plain text ends with the source and the time of the oldest price. In a status bar there is no room for
+it, except in the tooltip of `waybar`. `--json` and `--csv` always have `source`, `time` (UTC) and, without
+`--portfolio`, `age_seconds`.
+
+When a source does not answer, the last good price stays, marked with its age: `(stale, 3h old)`. `--json` has
+`"stale": true`.
+
 ## vault
 
 Local market data. See [Data and vault](data.md).
@@ -211,8 +226,9 @@ Local market data. See [Data and vault](data.md).
 | `stockwise vault pull <SYMBOL>` | `--resolution 1d` (default) or `1m`, `--from`, `--to` (`YYYY-MM-DD`), `--source nse` or `bse` |
 | `stockwise vault pull --market nse` | `--from`, `--to`: the whole market's daily files |
 | `stockwise vault record [SYMBOLS]...` | `--duration-secs <N>` (default 10) |
-| `stockwise vault ls` | |
-| `stockwise vault verify` | `--symbol <SYMBOL>` |
+| `stockwise vault import <SYMBOL> <FILE>` | Load [your own prices](data.md#your-own-prices) from a CSV file. `--split-adjusted yes` or `no` (required), `--resolution`, `--currency <CODE>`, `--replace` |
+| `stockwise vault ls` | `--own`: the prices from your own files |
+| `stockwise vault verify` | `--symbol <SYMBOL>`, `--own` |
 | `stockwise vault export <SYMBOL>` | `--format csv` (default) or `json`, `--out <FILE>` |
 
 ## backtest
@@ -221,7 +237,8 @@ Local market data. See [Data and vault](data.md).
 stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo 500 --cpcv
 ```
 
-`<STRATEGY>` is `sma-cross`, `rsi-reversion`, `breakout` or a path to a strategy file.
+`<STRATEGY>` is `sma-cross`, `rsi-reversion`, `breakout` or a path to a strategy file. Give several to
+[compare them](backtesting.md#compare-several-strategies) on the same prices and costs.
 
 | Option | Meaning |
 |---|---|
@@ -234,6 +251,7 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 | `--max-volume` | The largest share of a bar's volume that orders fill, `10%` by default |
 | `--report <FILE>`, `--force` | Save one HTML page; replace a file StockWise did not write |
 | `--source` | `nse` or `bse`: the exchange's own files, without dividends |
+| `--own-prices` | Prices you loaded with `vault import`, without dividends. Downloaded ones are not used |
 | `--dividends` | `on` (default) or `off`. See [current limits](backtesting.md#current-limits) |
 | `--walkforward`, `--monte-carlo <N>`, `--cpcv` | [Checks for luck](backtesting.md#checking-for-luck) |
 
@@ -254,7 +272,8 @@ stockwise compare sma-cross --symbols AAPL,MSFT
 ```
 
 Shows how far `run` has drifted from its backtest: both results next to each other, and the trades that
-only one of them made. See [Paper trading](paper.md#compare-run-with-its-backtest).
+only one of them made. See [Paper trading](paper.md#compare-run-with-its-backtest). To compare several
+strategies with each other, give them all to [`backtest`](backtesting.md#compare-several-strategies).
 
 `<STRATEGY>` is what you gave to `run`, or the name in the strategy file. Without options, the settings that
 `run` used last count.
