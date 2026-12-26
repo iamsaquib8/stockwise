@@ -34,6 +34,8 @@ struct Venue {
     friday: Decimal,
     quoted: (Decimal, i64),
     down: bool,
+    /// Only the history does not answer.
+    no_history: bool,
     asked: Mutex<usize>,
 }
 
@@ -51,6 +53,7 @@ impl Venue {
             friday: dec!(100),
             quoted: (dec!(100), MONDAY + 1),
             down: false,
+            no_history: false,
             asked: Mutex::new(0),
         }
     }
@@ -87,6 +90,9 @@ impl MarketFeed for Venue {
     ) -> Result<History, VenueError> {
         assert_eq!(resolution, "1d");
         *self.asked.lock().unwrap() += 1;
+        if self.no_history {
+            return Err(VenueError::Http("test".into()));
+        }
         let bars = self.fetch_bars_between(id, "1d", from_ns, to_ns).await?;
         let mut splits = self.splits.clone();
         splits.retain(|s| (from_ns..=to_ns).contains(&s.ex_ns));
@@ -255,20 +261,26 @@ async fn without_a_ratio_the_user_is_told_and_nothing_changes() {
     // Prices restated without a word of a split, a spin-off, and no connection.
     let mut silent = Venue::new("AAPL", None);
     silent.quoted = (dec!(1000), MONDAY + 1);
-    let spin_off = Venue::new("AAPL", Some((1281, 1000)));
+    let mut spin_off = Venue::new("AAPL", Some((1281, 1000)));
+    spin_off.quoted = (dec!(950), MONDAY + 1);
+    let mut half = Venue::new("AAPL", Some((10, 1)));
+    half.no_history = true;
     let mut down = Venue::new("AAPL", Some((10, 1)));
     down.down = true;
     for (venue, hint) in [
         (&silent, "divided by about 10"),
         (&spin_off, "without a clear ratio"),
+        (&half, "could not look for splits"),
         (&down, "could not look for splits"),
     ] {
-        let limit = (hint == "divided by about 10").then_some(dec!(900));
-        let mut paper = account(&venue.id, limit);
-        let (events, said) = look(venue, &mut paper, MONDAY + 2).await;
-        assert!(said.contains(hint), "{said}");
-        // The restated 100 of Friday did not reach the buy at 900.
-        assert!(events.is_empty(), "{events:?}");
+        let mut paper = account(&venue.id, Some(dec!(900)));
+        // Also not when somebody looks again right away.
+        for look_no in 0..2 {
+            let (events, said) = look(venue, &mut paper, MONDAY + 2 + look_no).await;
+            assert!(look_no > 0 || said.contains(hint), "{said}");
+            // The restated 100 of Friday did not reach the buy at 900.
+            assert!(events.is_empty(), "{hint}: {events:?}");
+        }
         assert_eq!(held(&paper), (dec!(10), dec!(1000)));
     }
     // A price that only fell says nothing.
@@ -279,8 +291,9 @@ async fn without_a_ratio_the_user_is_told_and_nothing_changes() {
     assert_eq!(said, "");
 }
 
-/// Takes a second to answer about each share, all of which were split 2 for 1 on Monday.
-struct Slow;
+/// Takes a second to answer about each share, all of which were split 2 for 1 on Monday. It never answers
+/// about the named one.
+struct Slow(Option<&'static str>);
 
 #[async_trait]
 impl MarketFeed for Slow {
@@ -318,6 +331,9 @@ impl MarketFeed for Slow {
         _: i64,
         _: i64,
     ) -> Result<History, VenueError> {
+        if self.0 == Some(id.symbol()) {
+            std::future::pending::<()>().await;
+        }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         let split = Split {
             instrument: id.clone(),
@@ -373,7 +389,7 @@ async fn many_holdings_hold_up_neither_the_orders_nor_the_splits() {
         let mut notes = Vec::new();
         let limits = |_: &mut Vec<String>| (&LIMITS).into();
         let now_ns = MONDAY + HOUR_NS * (look_no + 1);
-        let events = catch_up(&Slow, &mut paper, limits, now_ns, &mut notes)
+        let events = catch_up(&Slow(None), &mut paper, limits, now_ns, &mut notes)
             .await
             .unwrap();
         assert!(began.elapsed().as_secs() <= 15, "{:?}", began.elapsed());
@@ -394,4 +410,62 @@ async fn many_holdings_hold_up_neither_the_orders_nor_the_splits() {
         };
         assert_eq!(position.net_qty(), want, "{}", position.instrument);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_share_without_an_answer_does_not_take_the_time_of_the_others() {
+    let mut paper = PaperBackplane::open_in_memory().unwrap();
+    let usd = Currency::USD;
+    paper.deposit(Money::new(dec!(100000), usd)).unwrap();
+    let price = Price::try_new(dec!(1000)).unwrap();
+    let ids: Vec<InstrumentId> = ["SA", "SB", "SC"].map(|s| s.parse().unwrap()).into();
+    let marks: BTreeMap<_, _> = ids.iter().map(|id| (id.clone(), price)).collect();
+    for id in &ids {
+        let order = OrderIntent::Submit {
+            client_order_id: id.to_string(),
+            instrument: id.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(2)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Gtc,
+        };
+        let free = CostModel::none();
+        paper
+            .submit_for_next_price(&order, price, usd, &free, &LIMITS, &marks, FRIDAY + 1)
+            .unwrap();
+        let event = MarketEvent::Tick(tick(id, dec!(1000), FRIDAY + 1));
+        paper
+            .on_market(&event, &LIMITS, &marks, FRIDAY + 1)
+            .unwrap();
+    }
+    let mut notes = Vec::new();
+    let limits = |_: &mut Vec<String>| (&LIMITS).into();
+    catch_up(
+        &Slow(Some("SA")),
+        &mut paper,
+        limits,
+        MONDAY + 2,
+        &mut notes,
+    )
+    .await
+    .unwrap();
+    let held: Vec<_> = paper
+        .positions()
+        .unwrap()
+        .iter()
+        .map(|p| p.net_qty())
+        .collect();
+    assert_eq!(held, [dec!(2), dec!(4), dec!(4)], "{notes:?}");
+    assert!(
+        notes.iter().any(|n| n.contains("whether SA was split")),
+        "{notes:?}"
+    );
+    // It is the only one still due.
+    let due = paper.split_checks(MONDAY + 3).unwrap();
+    assert_eq!(
+        due.iter()
+            .map(|c| c.instrument.symbol())
+            .collect::<Vec<_>>(),
+        ["SA"]
+    );
 }

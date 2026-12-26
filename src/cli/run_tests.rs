@@ -57,9 +57,12 @@ struct Venue {
     slow: Option<(InstrumentId, i64)>,
     split: Option<Split>,
     refuses: Option<Refusal>,
+    /// In the last minute before the session that opens then the quote is one of that minute.
+    early: Option<i64>,
 }
 
-/// The venue does not answer the second time it is asked for the history of a share after a point in time.
+/// Asked for the history of a share after a point in time, the venue does not answer the second and the
+/// fourth time: it gives the bar, and says nothing about splits.
 #[derive(Clone)]
 struct Refusal {
     id: InstrumentId,
@@ -119,6 +122,8 @@ impl MarketFeed for Venue {
         } else {
             (bar.open, bar.open_ts_ns)
         };
+        let soon = |open_ns: &i64| (open_ns - MINUTE_NS..*open_ns).contains(&now);
+        let ts_ns = self.early.filter(soon).map_or(ts_ns, |_| now);
         Ok(Tick {
             instrument: bar.instrument.clone(),
             ts_ns,
@@ -174,10 +179,11 @@ impl MarketFeed for Venue {
         if let Some(refusal) = &self.refuses
             && refusal.id == *id
             && refusal.after_ns <= self.clock.now_ns()
-            && refusal
-                .asked
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                == 1
+            && [1, 3].contains(
+                &refusal
+                    .asked
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            )
         {
             return Err(VenueError::Disconnected("test".into()));
         }
@@ -369,6 +375,7 @@ struct Session1 {
     slow: Option<(InstrumentId, i64)>,
     split: Option<Split>,
     refuses: Option<Refusal>,
+    early: Option<i64>,
     sleep: Option<(i64, i64)>,
     basket: bool,
     /// Bars of symbols that the rules only look at.
@@ -392,6 +399,7 @@ impl Session1 {
             slow: None,
             split: None,
             refuses: None,
+            early: None,
             sleep: None,
             basket: false,
             references: Vec::new(),
@@ -419,6 +427,7 @@ impl Session1 {
             slow: self.slow.clone(),
             split: self.split.clone(),
             refuses: self.refuses.clone(),
+            early: self.early,
         };
         let mut symbols: Vec<_> = self.bars.iter().map(|b| b.instrument.clone()).collect();
         symbols.sort();
@@ -2088,7 +2097,8 @@ async fn a_bar_waits_while_splits_cannot_be_asked_for() {
 
 /// The strategy holds shares when `old` of them become `new`. Its averages would take the new price for a
 /// crash or a jump, and the holding would count at the wrong value.
-async fn trades_through_a_split(tag: &str, (new, old): (i64, i64), asleep: bool) {
+async fn trades_through_a_split(tag: &str, (new, old): (i64, i64)) {
+    let (asleep, early) = (tag == "asleep", tag == "early");
     let bars = us_days(20);
     let want = backtest(sma(), &bars);
     // The day after a buy, so that the holding is corrected before it is sold.
@@ -2106,6 +2116,7 @@ async fn trades_through_a_split(tag: &str, (new, old): (i64, i64), asleep: bool)
         ex_ns,
         ratio: Some(ratio),
     });
+    session.early = early.then_some(ex_ns);
     // Asleep over the open, the account is corrected with the prices missed.
     session.sleep = asleep.then_some((ex_ns - HOUR_NS - from, 2 * HOUR_NS));
     let db = Db::new(&format!("split-{tag}"));
@@ -2134,17 +2145,81 @@ async fn trades_through_a_split(tag: &str, (new, old): (i64, i64), asleep: bool)
 
 #[tokio::test(start_paused = true)]
 async fn a_strategy_trades_through_a_split_as_in_the_backtest() {
-    trades_through_a_split("five", (5, 1), false).await;
+    trades_through_a_split("five", (5, 1)).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_strategy_trades_through_a_reverse_split_as_in_the_backtest() {
-    trades_through_a_split("half", (1, 2), false).await;
+    trades_through_a_split("half", (1, 2)).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_strategy_trades_through_a_split_that_came_while_the_computer_slept() {
-    trades_through_a_split("asleep", (5, 1), true).await;
+    trades_through_a_split("asleep", (5, 1)).await;
+}
+
+/// The venue names the split at the open, so asking on a quote from just before it is too early.
+#[tokio::test(start_paused = true)]
+async fn a_quote_from_just_before_the_open_does_not_pass_for_a_look_at_the_split() {
+    trades_through_a_split("early", (5, 1)).await;
+}
+
+#[tokio::test]
+async fn saved_prices_of_old_shares_do_not_start_a_strategy_again() {
+    let bars = us_days(12);
+    let clock = Arc::new(TestClock::at(after(&bars, 11), None));
+    let split = Split {
+        instrument: inst(AAPL),
+        ex_ns: bars[11].open_ts_ns,
+        ratio: SplitRatio::try_new(dec!(5), dec!(1)),
+    };
+    let venue = |down| Venue {
+        clock: Arc::clone(&clock),
+        bars: bars.clone(),
+        daily: bars.clone(),
+        late: None,
+        unofficial: None,
+        down,
+        hours: None,
+        slow: None,
+        split: None,
+        refuses: None,
+        early: None,
+    };
+    let saved: Vec<Bar> = bars[..11]
+        .iter()
+        .map(|b| as_of(b, Some(&split), 0))
+        .collect();
+    let kind = SegmentKind::Bars1d;
+    for (traded, looked_at, down, want) in [
+        (&bars[..11], &saved[..0], None, Ok(())),
+        (
+            &saved[..],
+            &saved[..0],
+            None,
+            Err("not those the venue gives now"),
+        ),
+        (
+            &saved[..0],
+            &saved[..],
+            None,
+            Err("not those the venue gives now"),
+        ),
+        (
+            &bars[..11],
+            &saved[..0],
+            Some((0, i64::MAX)),
+            Err("no prices"),
+        ),
+    ] {
+        let references = vec![(inst(AAPL), looked_at.to_vec())];
+        let loaded = (traded.to_vec(), references);
+        let result = ensure_current_prices(&venue(down), &loaded, kind, clock.as_ref()).await;
+        match want {
+            Ok(()) => result.unwrap(),
+            Err(why) => assert!(result.unwrap_err().to_string().contains(why)),
+        }
+    }
 }
 
 /// An order that waits over the weekend of a split is for the same money afterwards.

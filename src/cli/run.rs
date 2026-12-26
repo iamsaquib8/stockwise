@@ -65,6 +65,9 @@ const NEW_SESSION_NS: i64 = 4 * HOUR_NS;
 /// Pause before splits are asked for again, when there was no answer or the last price is too old.
 const SPLIT_RETRY_NS: i64 = 10 * SECOND_NS;
 
+/// Pause before bars are loaded again when those of the new shares are not there.
+const RELOAD_PAUSE: Duration = Duration::from_secs(60);
+
 /// A pause of the loop longer than this means the computer slept.
 const SLEPT_NS: i64 = 5 * MINUTE_NS;
 
@@ -226,9 +229,28 @@ pub(super) async fn paper(
         // After a split every earlier price is another one, and so are the strategy's averages.
         (started_ns, loaded_ns) = (undecided_ns, clock.now_ns());
         own.borrow_mut().push(order_prefix(loaded_ns));
-        (history, references) = tokio::select! {
-            () = &mut stop => return Ok(()),
-            bars = load_bars(&*feed, &ids, &looked_at, kind, &clock) => bars?,
+        let mut told = false;
+        (history, references) = loop {
+            let loading = async {
+                let loaded = load_bars(&*feed, &ids, &looked_at, kind, &clock).await?;
+                ensure_current_prices(&*feed, &loaded, kind, &clock).await?;
+                anyhow::Ok(loaded)
+            };
+            let loaded = tokio::select! {
+                () = &mut stop => return Ok(()),
+                loaded = loading => loaded,
+            };
+            match loaded {
+                Ok(loaded) => break loaded,
+                Err(e) if !std::mem::replace(&mut told, true) => report(Report::Note(format!(
+                    "warning: the prices of the new shares are not there yet, so the strategy waits: {e:#}"
+                ))),
+                Err(_) => {}
+            }
+            tokio::select! {
+                () = &mut stop => return Ok(()),
+                () = tokio::time::sleep(RELOAD_PAUSE) => {}
+            }
         };
         (strategy, account) = (build()?, paper::open_account(cfg.currency)?);
     }
@@ -268,6 +290,48 @@ async fn load_bars(
         references.push((id.clone(), bars));
     }
     Ok((history, references))
+}
+
+/// Refuse bars that the venue gives another price for now. Without a connection the saved ones stand in, and
+/// after a split those are of old shares.
+async fn ensure_current_prices(
+    feed: &dyn MarketFeed,
+    (history, references): &(Vec<Bar>, References),
+    kind: SegmentKind,
+    clock: &dyn Clock,
+) -> Result<()> {
+    let mut last: BTreeMap<&InstrumentId, i64> = BTreeMap::new();
+    let looked_at = references.iter().flat_map(|(_, bars)| bars);
+    for bar in history.iter().chain(looked_at) {
+        let newest = last.entry(&bar.instrument).or_insert(bar.open_ts_ns);
+        *newest = bar.open_ts_ns.max(*newest);
+    }
+    for (id, last_ns) in last {
+        let (resolution, back_ns) = match kind {
+            SegmentKind::Bars1m => ("1m", HOUR_NS),
+            _ => ("1d", 10 * DAY_NS),
+        };
+        let from_ns = last_ns - back_ns;
+        let now = feed
+            .fetch_history(id, resolution, from_ns, clock.now_ns())
+            .await
+            .with_context(|| format!("no prices for {id}"))?;
+        let looked_at = references.iter().flat_map(|(_, bars)| bars);
+        let mut saved = history.iter().chain(looked_at);
+        if !saved.any(|b| b.instrument == *id && same_price(b, &now.bars)) {
+            bail!("the saved prices of {id} are not those the venue gives now");
+        }
+    }
+    Ok(())
+}
+
+/// Whether `bars` have the bar of the same time at about the same price.
+fn same_price(bar: &Bar, bars: &[Bar]) -> bool {
+    let now = bars.iter().find(|b| b.open_ts_ns == bar.open_ts_ns);
+    now.is_some_and(|now| {
+        let (was, is) = (bar.close.as_decimal(), now.close.as_decimal());
+        (was - is).abs() * Decimal::ONE_HUNDRED < is
+    })
 }
 
 /// Refuse saved prices in another currency than the feed quotes `id` in now: the strategy would see a
@@ -669,8 +733,7 @@ impl RunBroker {
             let (priced, lacking) = buys.entry(id.infer_currency(self.fallback)).or_default();
             let ticks = arrived.get(&id).filter(|_| !unchecked.contains(&id));
             let mut ticks = ticks.into_iter().flatten();
-            let regular = |t: &Tick| t.session == SessionState::Regular;
-            if ticks.any(|t| t.ts_ns >= order.placed_ns && regular(t)) {
+            if ticks.any(|t| t.ts_ns >= order.placed_ns && in_session(t)) {
                 priced.insert(id);
             } else {
                 let session = self.sessions.get(&id).unwrap_or(&Session::ALWAYS);
@@ -997,7 +1060,7 @@ struct Runner<'a> {
     /// When the newest price of each share was made that splits were asked for with, or that came soon
     /// after such a one.
     split_priced_ns: BTreeMap<InstrumentId, i64>,
-    /// When to ask again for a share that had no answer, and whether that is the last time.
+    /// When to ask again for a share that had no answer, and whether the user knows. Its prices wait.
     split_retry: BTreeMap<InstrumentId, (i64, bool)>,
     /// A share the strategy trades or looks at was split.
     split: bool,
@@ -1093,6 +1156,11 @@ async fn run(
             runner.on_quote(event);
         }
     }
+}
+
+/// Whether a quote is from the regular session. Others fill no order.
+fn in_session(tick: &Tick) -> bool {
+    tick.session == SessionState::Regular
 }
 
 async fn next_quote(quotes: &mut Option<Quotes>) -> MarketEvent {
@@ -1733,8 +1801,8 @@ impl Runner<'_> {
         let now_ns = self.clock.now_ns();
         // A price that may be of new shares counts as none until splits were asked for.
         let unchecked = |(id, ticks): &(&InstrumentId, &Vec<Tick>)| {
-            let newest = ticks.iter().map(|t| t.ts_ns).max();
-            newest.is_some_and(|ts_ns| self.may_be_split(id, ts_ns))
+            let mut ticks = ticks.iter().filter(|t| in_session(t));
+            ticks.any(|t| self.may_be_split(id, t.ts_ns))
         };
         let unchecked = self.unsaved.iter().filter(unchecked);
         let unchecked: BTreeSet<_> = unchecked.map(|(id, _)| id.clone()).collect();
@@ -1759,7 +1827,9 @@ impl Runner<'_> {
                 if let Some(ticks) = self.unsaved.get_mut(&tick.instrument) {
                     ticks.remove(0);
                 }
-                self.price_checked(&tick.instrument, tick.ts_ns);
+                if in_session(&tick) {
+                    self.price_checked(&tick.instrument, tick.ts_ns);
+                }
                 self.broker.quotes.insert(tick.instrument.clone(), tick);
             }
             self.unsaved.retain(|_, ticks| !ticks.is_empty());
@@ -1773,10 +1843,17 @@ impl Runner<'_> {
         }
     }
 
-    /// Whether a price made at `ts_ns` can be the first of new shares.
+    /// Whether a price made at `ts_ns` can be the first of new shares: it is the first of a session.
     fn may_be_split(&self, id: &InstrumentId, ts_ns: i64) -> bool {
-        let checked = self.split_priced_ns.get(id);
-        !id.is_crypto_pair() && checked.is_none_or(|before| ts_ns - before > NEW_SESSION_NS)
+        if id.is_crypto_pair() {
+            return false;
+        }
+        let Some(checked_ns) = self.split_priced_ns.get(id) else {
+            return true;
+        };
+        // One from just before the open says nothing about the session.
+        let opened = self.broker.bar_open(id, false, ts_ns);
+        ts_ns - checked_ns > NEW_SESSION_NS || opened.is_some_and(|open| *checked_ns < open)
     }
 
     fn price_checked(&mut self, id: &InstrumentId, ts_ns: i64) {
@@ -1788,7 +1865,7 @@ impl Runner<'_> {
     /// A bar whose share could not be looked up is taken out of `fetched` and asked for again.
     async fn look_for_splits(&mut self, fetched: &mut Vec<Fetched>) -> Result<()> {
         let mut priced: BTreeMap<InstrumentId, i64> = BTreeMap::new();
-        let ticks = self.unsaved.values().flatten();
+        let ticks = self.unsaved.values().flatten().filter(|t| in_session(t));
         let ticks = ticks.map(|t| (&t.instrument, t.ts_ns));
         let bars = fetched.iter().filter_map(|(_, _, bars)| bars.as_ref().ok());
         let bars = bars.flatten().map(|b| (&b.instrument, b.open_ts_ns));
@@ -1819,16 +1896,19 @@ impl Runner<'_> {
             if let Some(check) = check {
                 let mut notes = Vec::new();
                 let newest = |_: &InstrumentId| Some(ts_ns);
-                let mut found =
-                    splits::find(&*self.feed, &[check], newest, now_ns, &mut notes).await;
-                let failure = found.failure.take();
-                if failure.is_some() && !retry.is_some_and(|(_, last)| last) {
+                let found = splits::find(&*self.feed, &[check], newest, now_ns, &mut notes).await;
+                if !found.unsure.is_empty() {
+                    // No answer, or no price of a new share yet. Until then nothing sees its prices.
+                    let told = retry.is_some_and(|(_, told)| told);
+                    if let Some(why) = found.failure.filter(|_| retry.is_some() && !told) {
+                        self.note(format!("warning: {why}. Its prices wait for that"));
+                    }
                     let at_ns = now_ns + SPLIT_RETRY_NS;
                     self.ask_again(&id, at_ns, fetched);
-                    self.split_retry.insert(id, (at_ns, true));
+                    self.split_retry
+                        .insert(id, (at_ns, told || retry.is_some()));
                     continue;
                 }
-                notes.extend(failure);
                 self.split |= followed && found.splits.iter().any(|s| s.ex_ns > loaded_ns);
                 if !found.splits.is_empty() {
                     // That of an old share.

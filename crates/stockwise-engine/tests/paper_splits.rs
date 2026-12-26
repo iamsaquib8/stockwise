@@ -443,19 +443,35 @@ fn without_a_clear_ratio_nothing_changes() {
     let waits = ("w", Side::Buy, dec!(1), Some(dec!(90)));
     place(&mut paper, "AAPL", waits, dec!(100), FRIDAY + 1);
     let refused = |paper: &mut PaperBackplane, event: &Split| {
-        let content = account.content();
-        let held = holding(paper, "AAPL");
+        // Only from when on the waiting order sees prices may change.
+        let content = || {
+            let all = account.content().into_iter();
+            all.filter(|row| !row.starts_with("orders"))
+                .collect::<Vec<_>>()
+        };
+        let before = (
+            content(),
+            holding(paper, "AAPL"),
+            paper.open_orders().unwrap(),
+        );
         let outcome = paper.book_split(event, MONDAY + 1).unwrap();
         let SplitOutcome::Unclear(why) = outcome else {
             panic!("{outcome:?}");
         };
-        assert_eq!((account.content(), holding(paper, "AAPL")), (content, held));
+        let after = (
+            content(),
+            holding(paper, "AAPL"),
+            paper.open_orders().unwrap(),
+        );
+        assert_eq!(after, before);
         assert!(
             why.contains("AAPL") && why.contains("nothing was changed"),
             "{why}"
         );
     };
     refused(&mut paper, &split("AAPL", 1281, 1000));
+    // The venue restated Friday's prices for it, so they do not reach the buy at 90. Monday's do.
+    assert_eq!(quote(&mut paper, "AAPL", dec!(78), FRIDAY + 2), 0);
     // Booked as 2 for 1, and now the venue says 4 for 1.
     booked(paper.book_split(&split("AAPL", 2, 1), MONDAY + 1).unwrap());
     refused(&mut paper, &split("AAPL", 4, 1));
@@ -567,4 +583,21 @@ fn an_account_of_format_6_keeps_everything_and_an_old_split_is_corrected_then() 
         (first.fill_qty.as_decimal(), first.fill_price),
         (dec!(10), px(dec!(100)))
     );
+}
+
+/// A fill can be stored after a later one, when an order meets prices that nobody watched.
+#[test]
+fn a_fill_from_before_the_split_counts_as_such_wherever_it_is_stored() {
+    let account = Account::new("late-fill");
+    let mut paper = account.open();
+    fund(&mut paper, "AAPL");
+    buy(&mut paper, "AAPL", "a", dec!(10), dec!(100), FRIDAY);
+    buy(&mut paper, "AAPL", "b", dec!(5), dec!(50), MONDAY + 1);
+    buy(&mut paper, "AAPL", "late", dec!(2), dec!(100), FRIDAY + 2);
+    booked(paper.book_split(&split("AAPL", 2, 1), MONDAY + 2).unwrap());
+    // Ten and two old shares, and five new ones.
+    assert_eq!(holding(&paper, "AAPL").0, dec!(29));
+    // One stored after the correction is in new shares, whatever its date.
+    buy(&mut paper, "AAPL", "later", dec!(1), dec!(50), FRIDAY + 3);
+    assert_eq!(holding(&account.open(), "AAPL").0, dec!(30));
 }

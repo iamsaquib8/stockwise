@@ -38,8 +38,7 @@ const DEFAULT_PAPER_CASH: rust_decimal::Decimal =
 const SLEPT_NS: i64 = 5 * 60 * 1_000_000_000;
 /// No session has a break this long.
 const NEW_SESSION_NS: i64 = 4 * 3_600 * 1_000_000_000;
-/// How often, and with which pause, splits are asked for before a session goes on without an answer.
-const SPLIT_TRIES: u32 = 6;
+/// Pause before splits are asked for again when there was no answer.
 const SPLIT_RETRY: Duration = Duration::from_secs(10);
 
 enum DetailUpdate {
@@ -147,8 +146,11 @@ struct WaitingOrders {
     /// When the newest price of each held or ordered share was made. After a longer pause the next one
     /// can be the first of new shares after a split.
     priced_ns: BTreeMap<InstrumentId, i64>,
-    /// Shares at the start of a session, and how often splits were asked for since.
-    unchecked: BTreeMap<InstrumentId, u32>,
+    /// Shares at the start of a session of which it is not known yet whether they were split. Their
+    /// prices reach no order until then.
+    unchecked: BTreeSet<InstrumentId>,
+    /// Those prices, oldest first.
+    kept: Vec<Tick>,
     asked_at: Option<Instant>,
 }
 
@@ -159,7 +161,8 @@ impl WaitingOrders {
             task: JoinSet::new(),
             held: false,
             priced_ns: BTreeMap::new(),
-            unchecked: BTreeMap::new(),
+            unchecked: BTreeSet::new(),
+            kept: Vec::new(),
             asked_at: None,
         }
     }
@@ -193,7 +196,7 @@ impl WaitingOrders {
     }
 
     /// Look for splits of the held and ordered shares whose first price of a session has come, before the
-    /// orders see it. Returns whether newer prices have to wait for that.
+    /// orders see it. Returns whether a look has just begun, which all prices wait for.
     fn check_new_sessions(
         &mut self,
         state: &DeskState,
@@ -211,23 +214,33 @@ impl WaitingOrders {
             };
             let before = self.priced_ns.insert(id.clone(), ts_ns);
             if before.is_some_and(|before| ts_ns - before > NEW_SESSION_NS) {
-                self.unchecked.insert(id, 0);
+                self.unchecked.insert(id);
             }
         }
-        self.unchecked.retain(|_, tries| *tries < SPLIT_TRIES);
-        if self.unchecked.is_empty() {
-            return Ok(false);
-        }
-        if self.asked_at.is_none_or(|at| at.elapsed() >= SPLIT_RETRY) {
+        // Sold or cancelled meanwhile.
+        self.unchecked.retain(|id| own.contains(id));
+        let due = !self.unchecked.is_empty();
+        if due && self.asked_at.is_none_or(|at| at.elapsed() >= SPLIT_RETRY) {
             self.asked_at = Some(Instant::now());
             let mut checks = Vec::new();
-            for (id, tries) in &mut self.unchecked {
-                *tries += 1;
+            for id in &self.unchecked {
                 checks.extend(paper.split_check_of(id)?);
             }
             self.catch_up_with(paper, checks)?;
+            return Ok(true);
         }
-        Ok(true)
+        Ok(false)
+    }
+
+    /// Why an order for `symbol` cannot be sent now.
+    fn refuses(&self, symbol: &str) -> Option<String> {
+        let id: InstrumentId = symbol.parse().ok()?;
+        self.unchecked.contains(&id).then(|| {
+            format!(
+                "No order placed: still looking whether {} was split. Try again in a moment.",
+                id.symbol()
+            )
+        })
     }
 
     /// Show the orders what has arrived. Returns whether `state` changed.
@@ -249,9 +262,7 @@ impl WaitingOrders {
             }
         }
         if let Some(Ok((mut missed, mut notes))) = self.task.try_join_next() {
-            for id in missed.looked_up() {
-                self.unchecked.remove(id);
-            }
+            let looked_up = missed.looked_up().to_vec();
             match missed.book_splits(paper, state.now_ns) {
                 Ok(found) if found.is_empty() => {}
                 Ok(found) => {
@@ -259,7 +270,14 @@ impl WaitingOrders {
                     notes.splice(0..0, found);
                     let _ = sync_paper_state(state, paper);
                 }
-                Err(e) => return report_waiting(state, paper, Err(e)),
+                Err(e) => {
+                    // Asked again, before any price of theirs is used.
+                    self.unchecked.extend(looked_up);
+                    return report_waiting(state, paper, Err(e));
+                }
+            }
+            for id in &looked_up {
+                self.unchecked.remove(id);
             }
             notes.extend(missed.currency_conflicts(paper).unwrap_or_default());
             if let Some(note) = notes.first() {
@@ -278,7 +296,13 @@ impl WaitingOrders {
                 Ok(false) => {}
                 Err(e) => return report_waiting(state, paper, Err(e)),
             }
-            for tick in feeds.take_ticks() {
+            let mut ticks = std::mem::take(&mut self.kept);
+            ticks.extend(feeds.take_ticks());
+            for tick in ticks {
+                if self.unchecked.contains(&tick.instrument) {
+                    self.kept.push(tick);
+                    continue;
+                }
                 changed |= read_limits(state, risk);
                 let limits = for_waiting(state, risk);
                 // The prices missed until now come first.
@@ -478,6 +502,11 @@ pub async fn run_desk(
                     qty,
                     limit,
                 }) => {
+                    if let Some(why) = waiting_orders.refuses(&symbol) {
+                        state.status_line.clone_from(&why);
+                        set_ticket_error(&mut state, why);
+                        continue;
+                    }
                     order_seq = order_seq.saturating_add(1);
                     submit_with_live_limits(
                         &mut state, &mut paper, &mut risk, symbol, side, qty, limit, order_seq,
@@ -1035,8 +1064,9 @@ mod tests {
         (state, paper)
     }
 
-    /// Quotes 10 for every share, which was split 10 for 1 at the given time.
-    struct AfterSplit(i64);
+    /// Quotes 10 for every share, which was split 10 for 1 at the given time. While the flag is set it
+    /// does not say so.
+    struct AfterSplit(i64, std::sync::atomic::AtomicBool);
 
     #[async_trait::async_trait]
     impl MarketFeed for AfterSplit {
@@ -1069,6 +1099,9 @@ mod tests {
             _: i64,
             _: i64,
         ) -> Result<stockwise_venues::History, VenueError> {
+            if self.1.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(VenueError::Http("test".into()));
+            }
             let split = stockwise_types::Split {
                 instrument: id.clone(),
                 ex_ns: self.0,
@@ -1086,7 +1119,8 @@ mod tests {
         let (mut state, mut paper) = old_holding();
         sync_paper_state(&mut state, &paper).unwrap();
         let open_ns = state.now_ns - 60_000_000_000;
-        let market: Arc<dyn MarketFeed> = Arc::new(AfterSplit(open_ns));
+        let venue = Arc::new(AfterSplit(open_ns, true.into()));
+        let market: Arc<dyn MarketFeed> = Arc::clone(&venue) as _;
         let mut feeds = DeskFeeds::new(Arc::clone(&market), LiveConfig::default());
         let mut orders = WaitingOrders::new(market);
         let mut risk = LiveRisk::new(LIMITS, Arc::new(|| Ok(LIMITS)));
@@ -1096,6 +1130,17 @@ mod tests {
         assert!(orders.task.is_empty());
 
         state.groups[0].rows[0].price_ts_ns = open_ns + 1;
+        // Without an answer nothing is corrected, and no order for that share is sent.
+        orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
+        while orders.task.try_join_next().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(orders.refuses("AAPL").unwrap().contains("split"));
+        assert_eq!(orders.refuses("NVDA"), None);
+        assert_eq!(paper.positions().unwrap()[0].net_qty(), dec!(10));
+
+        venue.1.store(false, std::sync::atomic::Ordering::Relaxed);
+        orders.asked_at = None;
         for _ in 0..200 {
             orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1115,6 +1160,7 @@ mod tests {
         state.groups[0].rows[0].price_ts_ns = open_ns + 2;
         orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
         assert!(orders.task.is_empty() && orders.unchecked.is_empty());
+        assert_eq!(orders.refuses("AAPL"), None);
     }
 
     /// Today's result with everything at `price`, and whether every start is known.

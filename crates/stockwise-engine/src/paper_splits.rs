@@ -1,7 +1,7 @@
 //! Splits, bonus issues and reverse splits of the shares in the paper account.
 //!
-//! Fills stay stored as they were made. `splits` says from which fill on the new shares count, and the
-//! fills before it are turned into new shares whenever the account is loaded. A split has one row, so
+//! Fills stay stored as they were made. `splits` has the last fill stored when a split was booked. Those up
+//! to it that were made before the split are turned into new shares whenever the account is loaded. A split has one row, so
 //! it cannot count twice, whatever program finds it again.
 
 use crate::error::EngineError;
@@ -97,7 +97,8 @@ pub(crate) fn in_new_shares(
         for split in booked(conn, &name)? {
             let mut held = Decimal::ZERO;
             for (id, fill, _) in &mut *fills {
-                if *id > split.after_fill || fill.instrument != instrument {
+                let old = *id <= split.after_fill && fill.ts_ns < split.ex_ns;
+                if !old || fill.instrument != instrument {
                     continue;
                 }
                 let overflow = || EngineError::Overflow("split quantity");
@@ -350,6 +351,26 @@ impl PaperBackplane {
         Ok(())
     }
 
+    /// Remember that `instrument` could not be looked up in time. It stays due, and others come first.
+    pub fn note_split_attempt(
+        &self,
+        instrument: &InstrumentId,
+        now_ns: i64,
+    ) -> Result<(), EngineError> {
+        self.note_split_check(instrument, now_ns.saturating_sub(QUARTER_NS))
+    }
+
+    /// Show the waiting orders of `instrument` no price from before `from_ns`, because the venue has
+    /// restated those.
+    pub fn hide_prices_before(
+        &self,
+        instrument: &InstrumentId,
+        from_ns: i64,
+    ) -> Result<(), EngineError> {
+        let name = instrument.canonical().to_string();
+        hide_prices_before(self.connection(), &name, from_ns)
+    }
+
     /// Correct what is held and ordered for `split`. Call it once a price of a new share is known and
     /// before that price is used.
     ///
@@ -368,12 +389,10 @@ impl PaperBackplane {
                 .into_iter()
                 .filter(|(_, fill, _)| fill.instrument == instrument)
                 .collect();
-            let first_new = own.iter().find(|(_, fill, _)| fill.ts_ns >= split.ex_ns);
-            let last = own.last().map_or(0, |(id, ..)| *id);
-            let after_fill = first_new.map_or(last, |(id, ..)| id - 1);
+            let after_fill = own.last().map_or(0, |(id, ..)| *id);
             let held_then = own
                 .iter()
-                .filter(|(id, ..)| *id <= after_fill)
+                .filter(|(_, fill, _)| fill.ts_ns < split.ex_ns)
                 .try_fold(Decimal::ZERO, |sum, (_, fill, _)| {
                     sum.checked_add(fill.side.sign() * fill.fill_qty.as_decimal())
                 })
@@ -394,6 +413,10 @@ impl PaperBackplane {
             let ratio = match (split.ratio, near) {
                 (Some(ratio), None) => ratio,
                 (said, near) => {
+                    if said.is_none() {
+                        // Earlier prices are restated for it, whatever it was.
+                        hide_prices_before(conn, &name, split.ex_ns)?;
+                    }
                     let known = conn.execute(
                         "INSERT OR IGNORE INTO split_notes (instrument, ex_ns) VALUES (?1, ?2)",
                         params![name, split.ex_ns],
@@ -460,6 +483,16 @@ impl PaperBackplane {
         }
         Ok(outcome)
     }
+}
+
+fn hide_prices_before(conn: &Connection, name: &str, from_ns: i64) -> Result<(), EngineError> {
+    // One without a time is from an older program, and sees only prices from when it is loaded on.
+    conn.execute(
+        "UPDATE orders SET eligible_ns = max(eligible_ns, ?2)
+         WHERE instrument = ?1 AND status IN ('open', 'accepted') AND ts_ns < ?2",
+        params![name, from_ns],
+    )?;
+    Ok(())
 }
 
 fn unclear(instrument: &InstrumentId, said: Option<SplitRatio>, near: Option<Booked>) -> String {

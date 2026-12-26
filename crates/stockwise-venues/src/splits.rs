@@ -16,6 +16,8 @@ const RESTATED: Decimal = dec!(1.2);
 
 /// Longest a caller waits for this. The waiting orders have a time limit of their own.
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// And for one share, so that it does not take the time of the others.
+const ONE_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// What [`find`] found.
 #[derive(Debug, Default)]
@@ -24,8 +26,14 @@ pub struct Found {
     pub splits: Vec<Split>,
     /// Shares that need no other look until the next session.
     pub looked_up: Vec<InstrumentId>,
-    /// Shares whose saved prices may be of new shares while their orders are still for old ones.
+    /// Shares of which it is not known. Their orders must not meet a price now, which may be of new
+    /// shares while the orders are for old ones.
     pub unsure: BTreeSet<InstrumentId>,
+    /// Shares whose earlier prices were restated although no split is named, and from when on their prices
+    /// are current.
+    pub restated: Vec<(InstrumentId, i64)>,
+    /// Shares that took too long.
+    pub attempted: Vec<InstrumentId>,
     /// The first failure, for the user.
     pub failure: Option<String>,
 }
@@ -41,6 +49,12 @@ impl Found {
                 SplitOutcome::Unclear(why) if notes.contains(&why) => {}
                 SplitOutcome::Unclear(why) => notes.push(why),
             }
+        }
+        for (id, from_ns) in &self.restated {
+            paper.hide_prices_before(id, *from_ns)?;
+        }
+        for id in &self.attempted {
+            paper.note_split_attempt(id, now_ns)?;
         }
         for id in &self.looked_up {
             paper.note_split_check(id, now_ns)?;
@@ -78,7 +92,20 @@ pub async fn find(
         let shown = id.to_string();
         let shown = shown.trim_start_matches("AUTO:");
         let looking = look(feed, check, priced_ns(&id), now_ns);
-        let Ok(looked) = tokio::time::timeout_at(until, looking).await else {
+        let own = until.min(tokio::time::Instant::now() + ONE_TIMEOUT);
+        let looked = tokio::time::timeout_at(own, looking).await;
+        if looked.is_err() && own < until {
+            found.failure.get_or_insert_with(|| {
+                format!(
+                    "the price source is slow: it did not say in time whether {shown} was split, so waiting \
+                     orders in it were not checked"
+                )
+            });
+            found.attempted.push(id.clone());
+            found.unsure.insert(id);
+            continue;
+        }
+        let Ok(looked) = looked else {
             let left = &checks[n..];
             let others = match left.len() - 1 {
                 0 => String::new(),
@@ -108,10 +135,11 @@ pub async fn find(
                 if let Some(times) = restated {
                     notes.push(format!(
                         "the price feed now gives earlier prices of {shown} divided by about {times}, as after a split, but \
-                         names no split. The ratio is not known, so nothing was changed, and its waiting orders were not \
-                         checked. The position may show a profit or loss that never happened"
+                         names no split. The ratio is not known, so no quantity was changed. Its waiting orders see only \
+                         prices from now on. The position may show a profit or loss that never happened"
                     ));
-                    found.unsure.insert(id.clone());
+                    let from_ns = priced_ns(&id).unwrap_or(now_ns);
+                    found.restated.push((id.clone(), from_ns));
                 }
                 found.looked_up.push(id);
             }
@@ -121,6 +149,7 @@ pub async fn find(
                 found
                     .failure
                     .get_or_insert_with(|| format!("could not look for splits of {shown}: {e}"));
+                found.unsure.insert(id);
             }
         }
     }
