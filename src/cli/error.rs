@@ -48,7 +48,8 @@ fn engine_code(err: &EngineError) -> &'static str {
         | EngineError::TomlInlineParse(_)
         | EngineError::TomlParse { .. } => "invalid_input",
         EngineError::OrderNotFound(_) => "not_found",
-        EngineError::Io { source, .. } => io_code(source),
+        EngineError::Io { source, .. } | EngineError::PaperFolder { source, .. } => io_code(source),
+        EngineError::PaperCopy { .. } => "io",
         EngineError::VenueError(_) => "venue",
         _ => "error",
     }
