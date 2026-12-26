@@ -73,13 +73,22 @@ pub struct LiveConfig {
 
 impl Default for LiveConfig {
     fn default() -> Self {
+        let url = |url: &str| {
+            // For tests that start the program: a socket ignores the proxy settings that keep the other
+            // requests on this computer. A release build has no such switch.
+            #[cfg(debug_assertions)]
+            if std::env::var_os("STOCKWISE_TEST_NO_STREAM").is_some() {
+                return "ws://127.0.0.1:1".to_string();
+            }
+            url.to_string()
+        };
         Self {
             poll_interval: Duration::from_secs(1),
             poll_overrides: BTreeMap::new(),
             capacity: 4096,
-            yahoo_url: YAHOO_WS_URL.to_string(),
-            binance_url: BINANCE_WS_URL.to_string(),
-            coinbase_url: COINBASE_WS_URL.to_string(),
+            yahoo_url: url(YAHOO_WS_URL),
+            binance_url: url(BINANCE_WS_URL),
+            coinbase_url: url(COINBASE_WS_URL),
             reconnect: RECONNECT,
         }
     }

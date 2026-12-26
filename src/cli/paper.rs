@@ -16,7 +16,7 @@ use stockwise_engine::{CostModel, OpenOrder, PaperBackplane, QuoteDate};
 use stockwise_mcp::{McpContext, Order, Outcome, ScratchLedger};
 use stockwise_types::{
     Currency, ExecutionEvent, Fill, InstrumentId, Money, OrderIntent, OrderType, Position, Price,
-    Qty, RiskLimits, Side, Tick, TimeInForce,
+    Qty, RiskLimits, Side, SplitRatio, Tick, TimeInForce,
 };
 pub(super) use stockwise_venues::risk::only_reduces;
 use stockwise_venues::{
@@ -114,14 +114,15 @@ async fn refresh(
 }
 
 /// What `order` does with the account before it sends an order in `id`. An error means that the quantity
-/// may be for another number of shares than are held.
+/// may be for another number of shares than are held. `before` is the last split of `id` when the command
+/// first read the account.
 async fn settle_first(
     feed: &dyn MarketFeed,
     paper: &mut PaperBackplane,
     limits: &RiskLimits,
     id: &InstrumentId,
+    before: Option<(i64, SplitRatio)>,
 ) -> Result<()> {
-    let before = paper.last_split(id)?;
     let looked_ns = refresh(feed, paper, limits).await?;
     if let Some(why) = waiting::split_unknown(paper, id, looked_ns)? {
         bail_rejected!("{why}");
@@ -129,6 +130,8 @@ async fn settle_first(
     if let Some(what) = waiting::split_just_booked(paper, id, before)? {
         bail_rejected!("{what}. The order was not sent: check its quantity and send it again");
     }
+    // Another program can still book one until the order is placed.
+    paper.expect_split(id, before);
     Ok(())
 }
 
@@ -436,13 +439,15 @@ pub(super) async fn order_on(
         .exists()
         .then(|| PaperBackplane::open(&path))
         .transpose()?;
-    let (held, reduces, selling) = match &account {
+    let (known_split, held, reduces, selling) = match &account {
         Some(paper) => (
+            // Before anything is asked for: the quantity was chosen by now.
+            paper.last_split(&id)?,
             paper.positions()?,
             only_reduces(paper, &id, side, qty)?,
             waiting_sells(&paper.open_orders()?, &id),
         ),
-        None => (Vec::new(), false, Decimal::ZERO),
+        None => (None, Vec::new(), false, Decimal::ZERO),
     };
     let identified = listed::identify(&feed, &id, account.as_ref(), reduces).await;
     let id = symbols::suggest(&id, identified).await?;
@@ -505,7 +510,7 @@ pub(super) async fn order_on(
     let mut notes = Vec::new();
     let (id, quote) = listed::after_change(&paper, id, quote, order_type, reduces, &mut notes)?;
     warn(&notes);
-    settle_first(&feed, &mut paper, &cfg.risk, &id).await?;
+    settle_first(&feed, &mut paper, &cfg.risk, &id, known_split).await?;
     let held = paper.positions()?;
     ensure_bookable(&id, side, qty, &held)?;
     let selling = waiting_sells(&paper.open_orders()?, &id);

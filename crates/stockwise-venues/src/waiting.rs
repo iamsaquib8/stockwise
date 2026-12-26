@@ -8,7 +8,9 @@ use crate::{MarketFeed, OddBar, VenueError, ensure_supported, route_venue};
 use anyhow::Context;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
-use stockwise_engine::{EngineError, NewPrice, OpenOrder, PaperBackplane, QuoteDate, SplitCheck};
+use stockwise_engine::{
+    EngineError, NewPrice, OpenOrder, PaperBackplane, QuoteDate, SplitCheck, split_since,
+};
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Position, Price, SplitRatio, Tick,
 };
@@ -424,12 +426,7 @@ pub fn split_just_booked(
         return Ok(None);
     };
     let held = paper.ledger().position(id).map(Position::net_qty);
-    let id = id.to_string();
-    Ok(Some(format!(
-        "{} was split {ratio} since you traded it. After the correction you hold {}",
-        id.trim_start_matches("AUTO:"),
-        held.unwrap_or_default().normalize()
-    )))
+    Ok(Some(split_since(id, ratio, held.unwrap_or_default())))
 }
 
 /// Show one price to the waiting orders. Whether one of them may open a short was settled when it
