@@ -624,6 +624,8 @@ fn an_order_for_old_shares_is_refused_when_another_program_has_booked_the_split(
     };
     file.open().book_split(&split, MONDAY + 1).unwrap();
 
+    // The quote that comes with the order is from after the split.
+    ours.set_quote_time(aapl.clone(), MONDAY + 1);
     let mut sell = |id: &str, qty: Decimal, known| {
         let order = OrderIntent::Submit {
             client_order_id: id.into(),
@@ -784,9 +786,53 @@ fn a_price_of_other_shares_than_are_held_values_nothing() {
     paper.set_quote_date(inst("AAPL"), date);
     assert_eq!(meets(&mut paper, dec!(100), MONDAY + 2), "waits");
 
-    // Another program booked the split, and this one still has the price of an old share.
+    // The account noted 1,000 long ago. What counts is the price from just before the doubt.
+    for (before, want) in [(Some(px(dec!(2000))), "filled"), (None, "waits")] {
+        let (_five, mut paper) = waits(&format!("long-ago-{want}"));
+        paper.set_unknown_splits(BTreeMap::from([(inst("AAPL"), before)]));
+        assert_eq!(meets(&mut paper, dec!(2100), MONDAY + 1), want);
+    }
+
+    // Another program booked the split, and this one still has the price of an old share. When it was made
+    // settles that, however far the share has moved since the account noted its price.
+    let made = |ts_ns| QuoteDate {
+        ts_ns: Some(ts_ns),
+        start: None,
+    };
+    for (new, old, before, now) in [
+        (10, 1, dec!(1200), dec!(120)),
+        (1, 10, dec!(1200), dec!(12000)),
+        (2, 1, dec!(2000), dec!(1000)),
+    ] {
+        let (account, mut paper) = waits(&format!("made-{new}-{old}"));
+        booked(
+            account
+                .open()
+                .book_split(&split("AAPL", new, old), MONDAY + 1)
+                .unwrap(),
+        );
+        paper.set_quote_date(inst("AAPL"), made(MONDAY - 1));
+        assert_eq!(meets(&mut paper, before, MONDAY + 2), "waits");
+        // Nor does an order in the share itself use it.
+        let own = OrderIntent::Submit {
+            client_order_id: "own".into(),
+            instrument: inst("AAPL"),
+            side: Side::Buy,
+            qty: Qty::new(dec!(1)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Day,
+        };
+        let (free, usd, none) = (CostModel::none(), Currency::USD, BTreeMap::new());
+        let sent = paper.execute_order_with_marks(&own, px(before), usd, &free, &tight, &none);
+        let sent = format!("{sent:?}");
+        assert!(sent.contains("from before its split"), "{sent}");
+        paper.set_quote_time(inst("AAPL"), MONDAY + 1);
+        assert_eq!(meets(&mut paper, now, MONDAY + 3), "filled");
+    }
+    // Without a time only its size tells.
     for (new, old, now) in [(10, 1, dec!(100)), (1, 10, dec!(10000))] {
         let (account, mut paper) = waits(&format!("booked-{new}"));
+        paper.set_quote_dates(&BTreeMap::new());
         booked(
             account
                 .open()

@@ -1098,8 +1098,7 @@ fn note_prices<'a>(
     (day, now_ns): (i64, i64),
 ) {
     let of_old_share = |instrument: &InstrumentId, made_ns: i64| {
-        let last = splits.get(instrument);
-        last.is_some_and(|(ex_ns, _)| made_ns < *ex_ns)
+        paper_splits::is_of_old_share(Some(made_ns), splits.get(instrument))
     };
     for (instrument, start) in starts {
         if start.day == day && !of_old_share(instrument, start.made_ns) {
@@ -1386,6 +1385,12 @@ impl PaperBackplane {
             Some(start) => self.starts.insert(instrument, start),
             None => self.starts.remove(&instrument),
         };
+    }
+
+    /// Say when the newest price of `instrument` was made, for a caller that goes on giving it as a mark.
+    pub fn set_quote_time(&mut self, instrument: InstrumentId, ts_ns: i64) {
+        self.off_hours.remove(&instrument);
+        self.quote_times.insert(instrument, ts_ns);
     }
 
     /// Whether to ask for a quote of `instrument` and give its date to [`Self::set_quote_date`]: nobody has yet,
@@ -1851,6 +1856,7 @@ impl PaperBackplane {
             counts
         });
         operation.last_prices = usable;
+        let by_clock = operation.by_clock;
         // Nor do orders meet such a price. See `Self::currency_conflict`, which callers show to the user.
         let mut prices = Vec::with_capacity(operation.prices.len());
         for price in operation.prices {
@@ -1907,8 +1913,24 @@ impl PaperBackplane {
             }
             _ => None,
         };
+        // Its own quote does not have to fit, but it has to be one of the shares that are held. An order decided
+        // on a finished bar has no quote.
+        let old_price = own.filter(|own| {
+            if !by_clock {
+                return false;
+            }
+            let made_ns = self.quote_times.get(*own).copied();
+            paper_splits::is_of_old_share(made_ns, splits.get(*own))
+        });
         let acted = if unusable {
             Ok(Vec::new())
+        } else if let (Some(own), None) = (old_price, &split_since) {
+            Ok(vec![ExecutionEvent::Rejected {
+                client_order_id: submitted.map_or("", OrderIntent::client_order_id).into(),
+                reason: format!(
+                    "the last price of {own} is from before its split. Try again when there is a new one"
+                ),
+            }])
         } else if let Some(what) = split_since {
             Ok(vec![ExecutionEvent::Rejected {
                 client_order_id: submitted.map_or("", OrderIntent::client_order_id).into(),

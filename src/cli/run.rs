@@ -706,6 +706,8 @@ impl RunBroker {
             MarketEvent::Tick(tick) => tick.last,
             MarketEvent::BookSnapshot(_) => return Ok(()),
         };
+        self.paper
+            .set_quote_time(event.instrument().clone(), event.ts_ns());
         self.take_price(event.instrument().clone(), last)
     }
 
@@ -718,6 +720,8 @@ impl RunBroker {
         let prices = ticks.iter().map(price).collect();
         self.meet(prices, &self.prices.clone(), now_ns)?;
         for tick in ticks {
+            self.paper
+                .set_quote_time(tick.instrument.clone(), tick.ts_ns);
             self.take_price(tick.instrument.clone(), tick.last)?;
         }
         Ok(())
@@ -1410,7 +1414,14 @@ impl Runner<'_> {
             *held = limits.exits_only;
             limits
         };
+        let known = paper.last_splits()?;
         let events = waiting::catch_up(&*self.feed, paper, limits, now_ns, &mut notes).await?;
+        // The prices here are of old shares until the next one comes.
+        for (id, last) in paper.last_splits()? {
+            if known.get(&id) != Some(&last) {
+                self.broker.prices.remove(&id);
+            }
+        }
         for note in notes {
             self.note(format!("warning: {note}"));
         }

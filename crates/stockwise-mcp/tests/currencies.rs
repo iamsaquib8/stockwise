@@ -375,6 +375,8 @@ async fn an_order_is_not_sent_when_another_program_books_a_split_meanwhile() {
         refused.contains("you hold 2") && refused.contains("not sent"),
         "{refused}"
     );
+    // A quote has whole seconds, and the next one has to be from after the split.
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
     let sold = place("sell", "2").await.unwrap();
     assert!(sold["event"]["Filled"].is_object(), "{sold}");
 }

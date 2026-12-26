@@ -14,7 +14,7 @@ use stockwise_bus::{Clock, Kind, Notice, WallClock, notice};
 use stockwise_engine::{CostModel, EngineError, PaperBackplane, SplitCheck, price_jumped};
 use stockwise_types::{
     Bar, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderBookL2, OrderIntent, OrderType,
-    Price, Qty, RiskLimits, Side, Tick, TimeInForce,
+    Price, Qty, RiskLimits, SessionState, Side, Tick, TimeInForce,
 };
 use stockwise_venues::risk::{ForWaiting, LiveRisk};
 use stockwise_venues::waiting::{self, Missed};
@@ -153,6 +153,13 @@ struct WaitingOrders {
     priced_ns: BTreeMap<InstrumentId, i64>,
     /// And that price.
     priced: BTreeMap<InstrumentId, Price>,
+    /// The last price from before the doubt, of each share in `unchecked` or `early`.
+    before: BTreeMap<InstrumentId, Price>,
+    /// Shares that trade before their session opens. After a split those are new shares, and nobody names it before
+    /// the open.
+    early: BTreeSet<InstrumentId>,
+    /// Those of them whose price jumped. No order of theirs uses it.
+    jumped: BTreeSet<InstrumentId>,
     /// Shares at the start of a session of which it is not known yet whether they were split. Their
     /// prices reach no order until then.
     unchecked: BTreeSet<InstrumentId>,
@@ -173,6 +180,9 @@ impl WaitingOrders {
             held: false,
             priced_ns: BTreeMap::new(),
             priced: BTreeMap::new(),
+            before: BTreeMap::new(),
+            early: BTreeSet::new(),
+            jumped: BTreeSet::new(),
             unchecked: BTreeSet::new(),
             kept: Vec::new(),
             asked_at: None,
@@ -236,16 +246,50 @@ impl WaitingOrders {
                 self.unchecked.insert(id);
             }
         }
-        for (id, price) in state.marks_map() {
-            if !own.contains(&id) || id.is_crypto_pair() {
+        for row in state.rows() {
+            let (id, Some(price)) = (&row.instrument, row.last) else {
+                continue;
+            };
+            if !own.contains(id) || id.is_crypto_pair() {
                 continue;
             }
             let before = self.priced.insert(id.clone(), price);
-            if before.is_some_and(|before| price_jumped(before, price)) {
-                self.asked.remove(&id);
-                self.unchecked.insert(id);
+            let jumped = before.is_some_and(|before| price_jumped(before, price));
+            let was_early = self.early.contains(id);
+            if row.session == SessionState::PreMarket {
+                self.early.insert(id.clone());
+                if jumped {
+                    self.jumped.insert(id.clone());
+                }
+            } else {
+                self.early.remove(id);
+                self.jumped.remove(id);
+                if row.session == SessionState::Regular && (jumped || was_early) {
+                    self.asked.remove(id);
+                    self.unchecked.insert(id.clone());
+                }
+            }
+            if let Some(before) = before
+                && (self.unchecked.contains(id) || self.early.contains(id))
+            {
+                self.before.entry(id.clone()).or_insert(before);
             }
         }
+    }
+
+    /// Whether no order of a share may use its price now.
+    fn is_unknown(&self, id: &InstrumentId) -> bool {
+        self.unchecked.contains(id) || self.jumped.contains(id)
+    }
+
+    /// Tell `paper` which prices can be of new shares.
+    fn tell_unknown(&mut self, paper: &mut PaperBackplane) {
+        let (unchecked, early) = (&self.unchecked, &self.early);
+        self.before
+            .retain(|id, _| unchecked.contains(id) || early.contains(id));
+        let all = unchecked.union(early);
+        let all = all.map(|id| (id.clone(), self.before.get(id).copied()));
+        paper.set_unknown_splits(all.collect());
     }
 
     /// Ask for splits of the shares of which it is not known. Returns whether a look has just begun, which
@@ -288,7 +332,7 @@ impl WaitingOrders {
                 Err(e) => return Some(format!("No order placed: {e}")),
             }
         }
-        self.unchecked.contains(&id).then(|| {
+        self.is_unknown(&id).then(|| {
             format!(
                 "No order placed: still looking whether {} was split. Try again in a moment.",
                 id.symbol()
@@ -306,7 +350,7 @@ impl WaitingOrders {
     ) -> bool {
         let mut changed = false;
         self.note_new_sessions(state);
-        paper.set_unknown_splits(self.unchecked.clone());
+        self.tell_unknown(paper);
         if self.held {
             changed |= read_limits(state, risk);
             if risk.unknown().is_none() {
@@ -339,8 +383,8 @@ impl WaitingOrders {
                 self.unchecked.remove(id);
             }
             // Those of a session that opened during the look can be of new shares.
-            missed.without(&self.unchecked);
-            paper.set_unknown_splits(self.unchecked.clone());
+            missed.without(&self.unchecked.union(&self.jumped).cloned().collect());
+            self.tell_unknown(paper);
             notes.extend(missed.currency_conflicts(paper).unwrap_or_default());
             // Asked for every few seconds, the same answer is no news.
             notes.retain(|note| self.told.as_ref() != Some(note));
@@ -358,13 +402,13 @@ impl WaitingOrders {
         if self.task.is_empty() {
             match self.look_for_splits(paper) {
                 Ok(true) => return changed,
-                Ok(false) => paper.set_unknown_splits(self.unchecked.clone()),
+                Ok(false) => self.tell_unknown(paper),
                 Err(e) => return report_waiting(state, paper, Err(e)),
             }
             let mut ticks = std::mem::take(&mut self.kept);
             ticks.extend(feeds.take_ticks());
             for tick in ticks {
-                if self.unchecked.contains(&tick.instrument) {
+                if self.is_unknown(&tick.instrument) {
                     self.kept.push(tick);
                     continue;
                 }
@@ -1856,8 +1900,8 @@ mod tests {
             kill_switch_armed: false,
         };
         const DAY_NS: i64 = 86_400_000_000_000;
-        // The last one: new shares trade before the open, when nobody can name a split yet.
-        for (answers, early) in [(true, false), (false, false), (false, true)] {
+        // Before the open new shares trade already, and a source that answers names no split yet.
+        for (answers, early) in [(true, false), (false, false), (true, true), (false, true)] {
             let (mut state, mut paper) = old_holding();
             let (usd, free) = (stockwise_types::Currency::USD, CostModel::none());
             let px = |price| Price::try_new(price).unwrap();
@@ -1891,7 +1935,11 @@ mod tests {
             }
             sync_paper_state(&mut state, &mut paper).unwrap();
             let open_ns = state.now_ns - 60_000_000_000;
-            let market: Arc<dyn MarketFeed> = Arc::new(AfterSplit(open_ns, (!answers).into()));
+            let market: Arc<dyn MarketFeed> = if answers && early {
+                Arc::new(NoSplit(open_ns))
+            } else {
+                Arc::new(AfterSplit(open_ns, (!answers).into()))
+            };
             let mut feeds = DeskFeeds::new(Arc::clone(&market), LiveConfig::default());
             let mut orders = WaitingOrders::new(market);
             let mut risk = LiveRisk::new(TIGHT, Arc::new(|| Ok(TIGHT)));
@@ -1908,7 +1956,7 @@ mod tests {
             // The first price of a new share.
             let mut first = trade("AAPL", dec!(10), open_ns + 1);
             if early {
-                first.session = stockwise_types::SessionState::PreMarket;
+                first.session = SessionState::PreMarket;
             }
             state.apply_quote(&first);
             for _ in 0..40 {
@@ -1916,9 +1964,10 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             let held = paper.positions().unwrap()[0].net_qty();
-            assert_eq!(held, if answers { dec!(1000) } else { dec!(100) });
+            let split = answers && !early;
+            assert_eq!(held, if split { dec!(1000) } else { dec!(100) });
             // One sent by hand is refused for the right reason.
-            if !answers {
+            if !split {
                 submit_with_live_limits(
                     &mut state,
                     &mut paper,
@@ -1939,7 +1988,7 @@ mod tests {
             orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
             let filled = paper.fills_for_order("waits").unwrap().len();
             let open = paper.open_orders().unwrap().len();
-            let want = if answers { (1, 0) } else { (0, 1) };
+            let want = if split { (1, 0) } else { (0, 1) };
             assert_eq!((filled, open), want, "{}", state.status_line);
         }
     }

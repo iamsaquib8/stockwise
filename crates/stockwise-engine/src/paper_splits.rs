@@ -102,20 +102,28 @@ pub fn price_jumped(before: Price, now: Price) -> bool {
     fell(before, now) || fell(now, before)
 }
 
-/// How long after a split somebody can still hand in a price from before it.
+/// How long after a split somebody can still hand in a price from before it that has no time.
 const LEFT_OVER_NS: i64 = 5 * 24 * 3_600 * 1_000_000_000;
+
+/// Whether a price made at `made_ns` is one of a share from before the `last` split that is booked.
+pub(crate) fn is_of_old_share(made_ns: Option<i64>, last: Option<&(i64, SplitRatio)>) -> bool {
+    made_ns
+        .zip(last)
+        .is_some_and(|(made_ns, (ex_ns, _))| made_ns < *ex_ns)
+}
 
 /// Shares of which it is not known whether they were split since the account was corrected last.
 #[derive(Debug, Default)]
 pub(crate) struct Unknown {
-    shares: BTreeSet<InstrumentId>,
+    /// With the last price from before the doubt, where the caller has one.
+    shares: BTreeMap<InstrumentId, Option<Price>>,
     /// When all of them were looked up last. A price of a session that opened since then can be of new shares.
     looked_ns: Option<i64>,
 }
 
 impl Unknown {
-    /// Whether the price `now` can be of other shares than the holding: it is far from the one `seen` last, and a
-    /// split that is not booked, or a price from before one that is, can be the reason. It then values nothing.
+    /// Whether the price `now`, made at `made_ns`, can be of other shares than the holding. It then values nothing.
+    /// `seen` is the last price that the account noted, which can be an old one.
     pub(crate) fn is_of_other_shares(
         &self,
         instrument: &InstrumentId,
@@ -124,23 +132,31 @@ impl Unknown {
         last: Option<&(i64, SplitRatio)>,
         now_ns: i64,
     ) -> bool {
-        let Some(seen) = seen.filter(|seen| price_jumped(*seen, now)) else {
-            return false;
-        };
+        if is_of_old_share(made_ns, last) {
+            return true;
+        }
+        let jumped = |before: Option<Price>| before.is_some_and(|p| price_jumped(p, now));
+        if let Some(before) = self.shares.get(instrument) {
+            return jumped(before.or(seen));
+        }
         let quarter = |ns: i64| ns.div_euclid(QUARTER_NS);
         let opened_since = |looked_ns: i64| {
             !instrument.is_crypto_pair()
                 && made_ns.is_some_and(|ns| quarter(ns) > quarter(looked_ns))
         };
-        // One of an old share fits again once it is restated.
-        let is_old = |(ex_ns, ratio): &(i64, SplitRatio)| {
+        if self.looked_ns.is_some_and(opened_since) {
+            return jumped(seen);
+        }
+        // Without a time: one of an old share fits again once it is restated.
+        let is_left_over = |(ex_ns, ratio): &(i64, SplitRatio)| {
             let restated = ratio.price(now.as_decimal()).map(Price::try_new);
             (0..LEFT_OVER_NS).contains(&(now_ns - ex_ns))
-                && restated.is_some_and(|new| new.is_ok_and(|new| !price_jumped(seen, new)))
+                && jumped(seen)
+                && restated.is_some_and(|new| {
+                    new.is_ok_and(|new| !seen.is_none_or(|seen| price_jumped(seen, new)))
+                })
         };
-        self.shares.contains(instrument)
-            || self.looked_ns.is_some_and(opened_since)
-            || last.is_some_and(is_old)
+        made_ns.is_none() && last.is_some_and(is_left_over)
     }
 }
 
@@ -410,15 +426,16 @@ impl PaperBackplane {
         last_split(self.connection(), instrument)
     }
 
-    /// Say of which shares it is not known whether they were split. While a price of one is far from the last one
-    /// known, it does not value the holding: orders that add risk in that currency wait or are refused.
-    pub fn set_unknown_splits(&mut self, shares: BTreeSet<InstrumentId>) {
+    /// Say of which shares it is not known whether they were split, with the last price from before the doubt if
+    /// there is one. While the price of one is far from that, it does not value the holding: orders that add risk
+    /// in that currency wait or are refused.
+    pub fn set_unknown_splits(&mut self, shares: BTreeMap<InstrumentId, Option<Price>>) {
         self.split_unknown.shares = shares;
     }
 
     /// [`Self::set_unknown_splits`] for one more share. [`Self::note_split_check`] takes it out again.
     pub fn set_split_unknown(&mut self, share: InstrumentId) {
-        self.split_unknown.shares.insert(share);
+        self.split_unknown.shares.entry(share).or_insert(None);
     }
 
     /// Say that every share was looked up at `now_ns`, for a caller that asks for prices after that.
