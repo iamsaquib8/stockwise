@@ -824,3 +824,135 @@ fn the_order_and_the_names_of_the_symbols_are_no_settings() {
     assert_eq!(label(&["MSFT", "NASDAQ:AAPL"]), label(&[AAPL, "MSFT"]));
     assert_ne!(label(&[AAPL, "MSFT"]), label(&[AAPL, "NVDA"]));
 }
+
+/// The two best of three shares, chosen once a month. All of the money is in them, so the new one can
+/// only be bought with what the sale of the old one brought.
+fn best_two() -> Box<dyn Strategy> {
+    from_file(
+        "name='best'\nkind='rebalance'\nevery='month'\ntop=2\nrank_by='return(5)'\n",
+        &[AAPL, "MSFT", "NVDA"],
+    )
+}
+
+/// NVDA takes the place of AAPL at the end of March. Prices go on moving after that.
+fn a_new_best_share(days: &[Bar]) -> Vec<Bar> {
+    let path = |price: fn(i64) -> i64| -> Vec<_> {
+        let each = (0..).take(days.len());
+        each.map(|n| (price(n - 1), price(n))).collect()
+    };
+    let aapl = path(|n| {
+        if n < 15 {
+            100 + 2 * n
+        } else {
+            130 - 3 * (n - 15)
+        }
+    });
+    let msft = path(|n| 100 + 3 * n);
+    let nvda = path(|n| if n < 15 { 100 } else { 100 + 8 * (n - 15) });
+    [(AAPL, aapl), ("MSFT", msft), ("NVDA", nvda)]
+        .iter()
+        .flat_map(|(symbol, prices)| priced(symbol, days, prices, 0))
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_monthly_basket_sells_one_evening_and_buys_the_next_and_only_once() {
+    let days = us_days(33);
+    let bars = a_new_best_share(&days);
+    let april = days
+        .iter()
+        .position(|b| b.open_ts_ns > at("2026-04-01T00:00:00Z"));
+    let april = april.unwrap();
+    let mut session = session(&bars, true);
+    let limits = RiskLimits {
+        max_order_notional: dec!(100000),
+        max_position_weight_pct: dec!(100),
+        ..limits()
+    };
+    session.risk = Some(Arc::new(move || Ok(limits)));
+    let db = Db::new("monthly");
+    let mut orders = BTreeMap::new();
+    for n in 6..days.len() {
+        starts(&mut session, &db, best_two, &[after(&days, n)]).await;
+        let placed = db.open().open_orders().unwrap();
+        let placed: Vec<_> = placed
+            .iter()
+            .map(|o| (o.side, o.instrument.symbol().to_string()))
+            .collect();
+        if !placed.is_empty() {
+            orders.insert(n, placed);
+        }
+    }
+    let order = |side, symbol: &str| (side, symbol.to_string());
+    let want = BTreeMap::from([
+        (6, vec![order(Side::Buy, AAPL), order(Side::Buy, "MSFT")]),
+        (april, vec![order(Side::Sell, AAPL)]),
+        (april + 1, vec![order(Side::Buy, "NVDA")]),
+    ]);
+    let mut got = orders.clone();
+    // What MSFT gained is sold in April as well.
+    for (n, side) in [(april, Side::Sell), (april + 1, Side::Buy)] {
+        if let Some(list) = got.get_mut(&n) {
+            list.retain(|(s, symbol)| *s != side || symbol != "MSFT");
+        }
+    }
+    assert_eq!(got, want, "{orders:#?}");
+
+    let fills = db.fills();
+    let of = |symbol: &str, side| -> Decimal {
+        let own = fills
+            .iter()
+            .filter(|f| f.instrument == inst(symbol) && f.side == side);
+        own.map(|f| f.notional(Decimal::ONE).unwrap()).sum()
+    };
+    let spare = dec!(100000) - of(AAPL, Side::Buy) - of("MSFT", Side::Buy);
+    let bought = of("NVDA", Side::Buy);
+    assert!(
+        bought > dec!(3) * spare && bought > dec!(30000),
+        "{bought} with {spare} to spare"
+    );
+    assert_eq!(
+        fills
+            .iter()
+            .filter(|f| f.instrument == inst("NVDA"))
+            .count(),
+        1
+    );
+}
+
+/// AAPL falls below its average in the middle of the quarter. Only the next quarter may sell it.
+#[tokio::test(start_paused = true)]
+async fn a_daily_start_does_not_judge_hold_if_again_inside_the_period() {
+    let quarterly: Build = || {
+        let text = "name='quarterly'\nkind='rebalance'\nevery='quarter'\nhold_if=['close > sma(3)']\n\
+                    [weights]\nAAPL='15%'\nMSFT='15%'\n";
+        from_file(text, &[AAPL, "MSFT"])
+    };
+    let days = us_days(28);
+    let up = |n: i64| 100 + n;
+    let path = |price: &dyn Fn(i64) -> i64| -> Vec<_> {
+        let each = (0..).take(days.len());
+        each.map(|n| (price(n), price(n))).collect()
+    };
+    let aapl = path(&|n| if n < 13 { up(n) } else { up(12) - (n - 12) });
+    let mut bars = priced(AAPL, &days, &aapl, 0);
+    bars.extend(priced("MSFT", &days, &path(&up), 0));
+    let db = Db::new("quarterly");
+    let mut once = session(&bars, true);
+    let april = days
+        .iter()
+        .position(|b| b.open_ts_ns > at("2026-04-01T00:00:00Z"));
+    let april = april.unwrap();
+    let evenings =
+        |from: usize, to: usize| -> Vec<_> { (from..to).map(|n| after(&days, n)).collect() };
+    starts(&mut once, &db, quarterly, &evenings(9, april)).await;
+    let sides = || -> Vec<_> { db.fills().iter().map(|f| f.side).collect() };
+    assert_eq!(sides(), [Side::Buy, Side::Buy]);
+    starts(&mut once, &db, quarterly, &evenings(april, april + 2)).await;
+    let sold: Vec<_> = db
+        .fills()
+        .into_iter()
+        .filter(|f| f.side == Side::Sell)
+        .collect();
+    assert!(sold.iter().any(|f| f.instrument == inst(AAPL)), "{sold:#?}");
+}
