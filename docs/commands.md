@@ -283,7 +283,8 @@ Name the shares in one of three ways, at most 100 in one check:
   because nothing tells a holiday from a missing price. So after a holiday there is no answer until the next session is
   finished. Coins need yesterday's price.
 - **Futures get NO ANSWER, and so do indices that StockWise does not know**, because their currency is not known.
-- Baskets (`rebalance`) are refused: they compare shares with each other.
+- Baskets (`rebalance`) are refused: they compare shares with each other. So are rules that look at
+  [another symbol](backtesting.md#rules-that-look-at-another-symbol), for now.
 - When the market has opened since the signal, ENTER and EXIT say so: the price your rule would get is gone. On a
   market holiday StockWise can say this too early.
 - An order can wait for days when too little is traded. ENTER and EXIT then keep the day on which your rule gave the
