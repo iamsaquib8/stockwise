@@ -53,6 +53,7 @@ fn settings(
         symbols: spec.symbols.iter().map(ToString::to_string).collect(),
         resolution: "1d".into(),
         risk: limits(),
+        once: session.once,
         last_fill: None,
     };
     let spec = spec.with_references(Vec::new());
@@ -432,4 +433,156 @@ async fn rules_that_look_at_another_symbol_are_tested_with_its_prices() {
     assert!(market["in_both"].as_u64().unwrap() > 3, "{out:#}");
     assert!(list(market, "only_run").is_empty(), "{out:#}");
     assert!(list(market, "only_backtest").is_empty(), "{out:#}");
+}
+
+/// A start of `run --once` just after the close of each of `evenings`, and the file each one leaves.
+async fn evenings(db: &Db, session: &mut Session1, text: &str, evenings: &[i64]) -> Vec<Past> {
+    session.once = true;
+    let mut starts = Vec::new();
+    for from_ns in evenings {
+        (session.loading_ns, session.decided, session.current) = (0, BTreeMap::new(), false);
+        starts.push(start(db, session, text, *from_ns, from_ns + 5 * HOUR_NS).await);
+    }
+    starts
+}
+
+/// The first start decides on a day that ended before it. That day counts as well.
+#[tokio::test(start_paused = true)]
+async fn starts_once_a_day_made_the_same_trades() {
+    const EACH: &str = "name = \"each\"\nkind = \"rules\"\norder_qty = \"1\"\nentry = [\"close > 0\"]\n\
+                        exit = [\"close < 1\"]\nexit_after_bars = 2\n";
+    let bars = us_days(20);
+    let db = Db::new("compare-once");
+    let mut session = Session1::daily(&bars);
+    let every: Vec<_> = (6..20).map(|n| after(&bars, n)).collect();
+    let starts = evenings(&db, &mut session, EACH, &every).await;
+    let out = compared(&db, starts, &bars);
+    let market = &out["markets"][0];
+    assert_eq!(
+        (&out["bars"], &out["bars_traded"]),
+        (&14.into(), &14.into())
+    );
+    assert_eq!(market["in_both"], db.fills().len(), "{out:#}");
+    assert!(list(market, "only_run").is_empty(), "{out:#}");
+    assert!(list(market, "only_backtest").is_empty(), "{out:#}");
+}
+
+/// Two evenings without a start.
+#[tokio::test(start_paused = true)]
+async fn a_day_that_run_once_missed_is_named_as_late() {
+    const EACH: &str = "name = \"each\"\nkind = \"rules\"\norder_qty = \"1\"\nentry = [\"close > 0\"]\n\
+                        exit = [\"close < 1\"]\nexit_after_bars = 1\n";
+    let bars = us_days(20);
+    let db = Db::new("compare-once-missed");
+    let mut session = Session1::daily(&bars);
+    let some = (6..20).filter(|n| ![10, 11].contains(n));
+    let some: Vec<_> = some.map(|n| after(&bars, n)).collect();
+    let starts = evenings(&db, &mut session, EACH, &some).await;
+    let out = compared(&db, starts, &bars);
+    assert_eq!(
+        (&out["bars"], &out["bars_traded"]),
+        (&14.into(), &12.into())
+    );
+    let missed = list(&out["markets"][0], "only_backtest");
+    assert!(!missed.is_empty(), "{out:#}");
+    let late = |t: &&Value| {
+        t["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("too late to trade"))
+    };
+    assert!(missed.iter().any(late), "{out:#}");
+}
+
+const HALVES: &str = "name = \"halves\"\nkind = \"rebalance\"\nevery = \"month\"\nmin_trade = \"0.1%\"\n\
+                      [weights]\nAAPL = \"15%\"\nMSFT = \"15%\"\n";
+
+/// Only the start that could not go on is said to have rebalanced.
+#[tokio::test(start_paused = true)]
+async fn run_once_notes_when_its_basket_begins_again() {
+    let days = us_days(16);
+    let opens = days.iter().map(|b| b.open_ts_ns);
+    let bars = [&days[..], &walk("MSFT", 21, opens, 13 * HOUR_NS / 2)].concat();
+    let db = Db::new("compare-anew");
+    let mut session = Session1::daily(&bars);
+    session.basket = true;
+    let mut starts = evenings(
+        &db,
+        &mut session,
+        HALVES,
+        &[after(&days, 6), after(&days, 7)],
+    )
+    .await;
+    session.label = "other";
+    starts.extend(
+        evenings(
+            &db,
+            &mut session,
+            HALVES,
+            &[after(&days, 8), after(&days, 9)],
+        )
+        .await,
+    );
+    let anew: Vec<_> = starts.iter().map(|p| p.anew_ns.clone()).collect();
+    assert_eq!(anew, [vec![], vec![], vec![days[7].open_ts_ns], vec![]]);
+}
+
+/// Half of the basket is sold by hand, and it buys that back in April. A backtest knows nothing of it.
+#[tokio::test(start_paused = true)]
+async fn run_once_is_not_said_to_rebalance_after_each_start() {
+    let days = us_days(27);
+    let opens = days.iter().map(|b| b.open_ts_ns);
+    let bars = [&days[..], &walk("MSFT", 21, opens, 13 * HOUR_NS / 2)].concat();
+    let april = days
+        .iter()
+        .position(|b| b.open_ts_ns > at("2026-04-01T00:00:00Z"));
+    let april = april.unwrap();
+    for (once, said) in [(true, false), (false, true)] {
+        let db = Db::new(&format!("compare-halves-{once}"));
+        let mut session = Session1::daily(&bars);
+        session.basket = true;
+        let mut starts = if once {
+            let march: Vec<_> = (6..april).map(|n| after(&days, n)).collect();
+            evenings(&db, &mut session, HALVES, &march).await
+        } else {
+            vec![
+                start(
+                    &db,
+                    &session,
+                    HALVES,
+                    after(&days, 5),
+                    after(&days, april - 1),
+                )
+                .await,
+            ]
+        };
+        let mut paper = db.open();
+        let price = px(dec!(1000));
+        let marks = BTreeMap::from([(inst(AAPL), price), (inst("MSFT"), price)]);
+        for (n, symbol) in [AAPL, "MSFT"].into_iter().enumerate() {
+            let mut sell = order(&format!("cli-{n}"), Side::Sell, 7, None);
+            if let OrderIntent::Submit { instrument, .. } = &mut sell {
+                *instrument = inst(symbol);
+            }
+            let (free, usd) = (CostModel::none(), Currency::USD);
+            paper
+                .execute_order_with_marks(&sell, price, usd, &free, &limits(), &marks)
+                .unwrap();
+        }
+        drop(paper);
+        if once {
+            let rest: Vec<_> = (april..27).map(|n| after(&days, n)).collect();
+            starts.extend(evenings(&db, &mut session, HALVES, &rest).await);
+        } else {
+            let from = after(&days, april - 1);
+            starts.push(start(&db, &session, HALVES, from, after(&days, 26)).await);
+        }
+        let out = compared(&db, starts, &bars);
+        let only = list(&out["markets"][0], "only_run");
+        assert!(!only.is_empty(), "{once}: {out:#}");
+        let blamed = |t: &&Value| {
+            let reason = t["reason"].as_str();
+            reason.is_some_and(|r| r.contains("after each start"))
+        };
+        assert_eq!(only.iter().any(blamed), said, "{once}: {out:#}");
+    }
 }

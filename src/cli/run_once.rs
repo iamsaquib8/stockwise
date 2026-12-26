@@ -453,6 +453,11 @@ impl Runner<'_> {
         for note in notes {
             self.note(note);
         }
+        if anew.is_some() && self.settings.basket {
+            let decided = self.tracks.iter().filter(|t| !t.reference);
+            let at_ns = decided.map(|t| t.last_open_ns).max().unwrap_or(0);
+            (self.report)(Report::Anew { at_ns });
+        }
         Ok(())
     }
 

@@ -179,6 +179,9 @@ and holidays.
 - When the cash does not pay for all buys, those whose shares first traded in the same minute share it in the
   order in which they were placed. `run` waits up to a minute for a late one.
 
+[`compare`](#compare-run-with-its-backtest) counts all starts with the same settings as one run, and names the
+trades of missed days.
+
 It keeps what it needs in the folder `run-days` beside `paper.db`. If you delete that, it forgets the missed days
 and a basket begins again. To start again with a new account, remove both.
 

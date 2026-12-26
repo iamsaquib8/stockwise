@@ -571,7 +571,7 @@ impl Session1 {
         let mut report = |r: Report<'_>| {
             self.kept.borrow_mut().extend(r.line());
             said.push(match r {
-                Report::Bar(..) => return,
+                Report::Bar(..) | Report::Anew { .. } => return,
                 Report::Note(s) => format!("note {s}"),
                 Report::Decision(s) => s,
                 Report::Execution(e) => format!("event {e:?}"),

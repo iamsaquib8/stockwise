@@ -441,6 +441,17 @@ impl Chosen {
         &self.starts[self.starts.len() - 1]
     }
 
+    /// Bars that ended before are not compared. The first start of `run --once` decides on a day that
+    /// ended before it.
+    fn start_ns(&self) -> i64 {
+        let first = self.first();
+        let traded = first.bars.iter().filter(|b| b.traded);
+        let before = traded.map(|b| b.close_ns - 1).min();
+        before.map_or(first.settings.started_ns, |ns| {
+            ns.min(first.settings.started_ns)
+        })
+    }
+
     fn kind(&self) -> Result<SegmentKind> {
         history::bar_kind(&self.last().settings.resolution)
     }
@@ -494,7 +505,7 @@ async fn load(feed: &dyn MarketFeed, vault: &Vault, chosen: &Chosen) -> Result<L
         }
         let (dividends, complete) = saved_dividends(vault, &id, kind, &bars)?;
         if !id.is_crypto_pair() {
-            let from_ns = chosen.first().settings.started_ns;
+            let from_ns = chosen.start_ns();
             match feed.fetch_history(&id, "1d", from_ns, history::now_ns()).await {
                 Ok(found) => out.splits.extend(found.splits),
                 Err(e) => out.notes.push(format!(
@@ -823,6 +834,8 @@ impl Pair<'_> {
                 .starts
                 .iter()
                 .skip(1)
+                // `run --once` goes on where the last start ended, and notes when it cannot.
+                .filter(|p| !p.settings.once)
                 .filter_map(first)
                 .chain(anew)
                 .collect();
@@ -937,7 +950,7 @@ pub(super) fn compare(
     let account = &account.in_new_shares(&splits)?;
     let (settings, kind) = (&chosen.last().settings, chosen.kind()?);
     let spec = settings.spec()?.with_references(references);
-    let start_ns = chosen.first().settings.started_ns;
+    let start_ns = chosen.start_ns();
     let end_ns = chosen.end_ns(kind);
     let compared = |b: &&Bar| b.close_ts_ns > start_ns && b.close_ts_ns <= end_ns;
     let all: Vec<&Bar> = prices

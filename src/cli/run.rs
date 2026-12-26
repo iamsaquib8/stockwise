@@ -203,7 +203,7 @@ pub(super) async fn paper(
         // Machine formats keep stdout to one record per execution event.
         Report::Decision(line) if format == OutputFormat::Human => println!("{line}"),
         Report::Decision(line) => eprintln!("{line}"),
-        Report::Bar(..) => {}
+        Report::Bar(..) | Report::Anew { .. } => {}
         Report::Execution(event) => {
             // The decision line already says what became of a new order.
             let shown =
@@ -219,7 +219,7 @@ pub(super) async fn paper(
     let status = status.inspect_err(|e| {
         eprintln!("warning: AI apps cannot see this run, its status file failed: {e}");
     });
-    let kept = run_log::Settings::of(
+    let mut kept = run_log::Settings::of(
         started_ns,
         strategy_spec,
         file,
@@ -229,6 +229,7 @@ pub(super) async fn paper(
         cfg.risk,
     )
     .in_account(account.ledger());
+    kept.once = once;
     let log = RunLog::start(&run_log::dir_beside(&paper::db_path()), kept);
     let log = log.inspect_err(|e| {
         eprintln!("warning: `compare` will not know this run, its file failed: {e}");
@@ -291,7 +292,8 @@ pub(super) async fn paper(
         // After a split every earlier price is another one, and so are the strategy's averages.
         (loaded_ns, decided, current) = (clock.now_ns(), newest, true);
         own.borrow_mut().push(order_prefix(loaded_ns));
-        if let Ok(log) = &log {
+        // `run --once` says itself whether it could go on.
+        if let Some(log) = log.as_ref().ok().filter(|_| !once) {
             log.add(&Line::Anew { at_ns: loaded_ns });
         }
         let mut told = false;
@@ -470,6 +472,10 @@ enum Report<'a> {
     /// A bar the strategy saw, what it asked for, and whether it could still trade.
     Bar(&'a Bar, &'a [Signal], bool),
     Execution(&'a ExecutionEvent),
+    /// `run --once` could not go on with its basket. The bars that ended after `at_ns` are its first ones.
+    Anew {
+        at_ns: i64,
+    },
 }
 
 impl Report<'_> {
@@ -478,7 +484,7 @@ impl Report<'_> {
     fn save(&self, status: &RunFile, own: &[String]) {
         match self {
             Self::Note(text) if text.starts_with("warning:") => status.warning(text),
-            Self::Note(_) | Self::Bar(..) => {}
+            Self::Note(_) | Self::Bar(..) | Self::Anew { .. } => {}
             Self::Decision(line) => status.decision(line),
             Self::Execution(event)
                 if !own.iter().any(|own| {
@@ -627,6 +633,7 @@ impl Report<'_> {
     fn line(&self) -> Option<Line> {
         Some(match self {
             Self::Note(_) | Self::Decision(_) => return None,
+            Self::Anew { at_ns } => Line::Anew { at_ns: *at_ns },
             Self::Bar(bar, signals, traded) => Line::Bar(Seen {
                 symbol: bar.instrument.to_string(),
                 open_ns: bar.open_ts_ns,
