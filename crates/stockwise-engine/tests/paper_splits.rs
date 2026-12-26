@@ -918,12 +918,17 @@ fn without_an_answer_a_price_is_compared_with_the_last_one_known() {
             .unwrap();
     };
     assert!(doubted(&mut paper, dec!(100)) && !doubted(&mut paper, dec!(1010)));
+    // One that can be of new shares counts only when nothing newer than ten days is known.
+    note(&paper, dec!(130), MONDAY, false);
+    assert!(!doubted(&mut paper, dec!(1010)));
+    note(&paper, dec!(1290), FRIDAY + 11 * DAY_NS, false);
+    assert!(!doubted(&mut paper, dec!(1310)) && doubted(&mut paper, dec!(1000)));
+    db.execute_batch("DELETE FROM split_look_prices").unwrap();
     // A later look says 1,300, and an older one that arrives after it changes nothing.
     note(&paper, dec!(1300), FRIDAY + 2, true);
     note(&paper, dec!(900), FRIDAY + 1, true);
     let mut paper = account.open();
     assert!(!doubted(&mut paper, dec!(1310)) && doubted(&mut paper, dec!(1000)));
-    // One that can be of new shares counts once it has lasted.
     note(&paper, dec!(130), MONDAY, false);
     assert!(!doubted(&mut paper, dec!(1310)) && doubted(&mut paper, dec!(131)));
     let splits = paper.book_split(&split("AAPL", 10, 1), MONDAY + 1);

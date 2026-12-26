@@ -1853,13 +1853,14 @@ impl Runner<'_> {
         out
     }
 
-    /// End the orders of this strategy that were to fill in `bar` and did not, because a holding is in doubt. The
+    /// End the buys of this strategy that were to fill in `bar` and did not, because a holding is in doubt. The
     /// strategy decides anew now: an old buy that fills later could miss the signal that sells it.
     fn end_held_up(&mut self, bar: &Bar) -> Result<()> {
         let name = self.strategy.name();
         let mut held_up = self.broker.paper.open_orders()?;
         held_up.retain(|order| {
             order.instrument == bar.instrument
+                && order.side == Side::Buy
                 && order.placed_ns < bar.open_ts_ns
                 && is_one_shot(order.order_type, order.tif)
                 && once::is_order_of(name, &order.client_order_id)
@@ -1876,7 +1877,7 @@ impl Runner<'_> {
             let ended = self.broker.paper.cancel_order(&order.client_order_id)?;
             self.broker.record(&about, vec![ended]);
             self.note(format!(
-                "warning: the last order for {} ended without a fill, because it is not known whether {doubt} was split",
+                "warning: the last buy of {} ended without a fill, because it is not known whether {doubt} was split",
                 order.instrument
             ));
         }

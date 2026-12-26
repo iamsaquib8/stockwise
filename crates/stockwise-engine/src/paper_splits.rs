@@ -145,13 +145,11 @@ pub(crate) fn last_known(
     instrument: &InstrumentId,
     seen: Option<(Price, i64)>,
     looked: Option<(Price, i64)>,
-) -> Option<Price> {
+) -> Option<(Price, i64)> {
     let traded = ledger.fills.iter().rfind(|f| f.instrument == *instrument);
     let traded = traded.map(|fill| (fill.fill_price, fill.ts_ns));
     let known = seen.into_iter().chain(looked).chain(traded);
-    known
-        .max_by_key(|(_, ts_ns)| *ts_ns)
-        .map(|(price, _)| price)
+    known.max_by_key(|(_, ts_ns)| *ts_ns)
 }
 
 /// How long after a split somebody can still hand in a price from before it that has no time.
@@ -510,7 +508,7 @@ impl PaperBackplane {
             let doubted = !position.net_qty().is_zero()
                 && self.split_unknown.is_of_other_shares(
                     instrument,
-                    (seen, *price),
+                    (seen.map(|(price, _)| price), *price),
                     self.quote_times.get(instrument).copied(),
                     splits.get(instrument),
                     now_ns,
@@ -538,7 +536,7 @@ impl PaperBackplane {
     /// is only held is compared with what it cost, perhaps years ago.
     ///
     /// It has to be one of the shares that are held. Without `sure` it can be one of new shares, because the venue has
-    /// restated its prices and names no split or no ratio. It then counts only when that has lasted.
+    /// restated its prices and names no split or no ratio. It then counts only when nothing newer than ten days is known.
     pub fn note_look_price(
         &self,
         instrument: &InstrumentId,
@@ -549,19 +547,19 @@ impl PaperBackplane {
         conn.execute_batch(LOOK_PRICES_SQL)?;
         let name = instrument.canonical().to_string();
         let price = price.as_decimal().to_string();
-        if sure {
-            conn.execute(
-                "INSERT INTO split_look_prices (instrument, price, ts_ns) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(instrument) DO UPDATE SET price = excluded.price, ts_ns = excluded.ts_ns
-                 WHERE excluded.ts_ns >= ts_ns",
-                params![name, price, ts_ns],
-            )?;
-        } else {
-            conn.execute(
-                "UPDATE split_look_prices SET price = ?2, ts_ns = ?3 WHERE instrument = ?1 AND ts_ns < ?4",
-                params![name, price, ts_ns, ts_ns.saturating_sub(SAME_SPLIT_NS)],
-            )?;
+        if !sure {
+            let check = self.split_check(instrument.clone(), 0)?;
+            let known = last_known(self.ledger(), instrument, check.seen, check.looked);
+            if known.is_some_and(|(_, known_ns)| ts_ns.saturating_sub(known_ns) < SAME_SPLIT_NS) {
+                return Ok(());
+            }
         }
+        conn.execute(
+            "INSERT INTO split_look_prices (instrument, price, ts_ns) VALUES (?1, ?2, ?3)
+             ON CONFLICT(instrument) DO UPDATE SET price = excluded.price, ts_ns = excluded.ts_ns
+             WHERE excluded.ts_ns >= ts_ns",
+            params![name, price, ts_ns],
+        )?;
         Ok(())
     }
 

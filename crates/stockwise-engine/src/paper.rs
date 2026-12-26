@@ -1866,7 +1866,7 @@ impl PaperBackplane {
             let counts = own == Some(instrument)
                 || !self.split_unknown.is_of_other_shares(
                     instrument,
-                    (seen, *price),
+                    (seen.map(|(price, _)| price), *price),
                     self.quote_times.get(instrument).copied(),
                     splits.get(instrument),
                     now_ns,
