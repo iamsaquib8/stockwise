@@ -23,6 +23,8 @@ const RUNS: &str = "stockwise://engine/runs";
 struct Venue {
     price: AtomicU64,
     down: AtomicBool,
+    /// It takes requests and does not answer them while this is set.
+    stuck: AtomicBool,
     /// When it last traded, in seconds, in a session that is open now. `0` says nothing about time.
     traded_at: AtomicI64,
     requests: AtomicU64,
@@ -43,6 +45,9 @@ impl Venue {
                 let n = socket.read(&mut buf).await.unwrap_or(0);
                 let request = String::from_utf8_lossy(&buf[..n]).into_owned();
                 answering.requests.fetch_add(1, SeqCst);
+                while answering.stuck.load(SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 let p = answering.price.load(SeqCst);
                 let body = if request.contains("/depth") {
                     json!({
@@ -118,7 +123,12 @@ struct App {
 
 impl App {
     fn open(server: StockWiseMcpServer) -> Self {
-        let (client, end) = tokio::io::duplex(1 << 16);
+        Self::open_with(server, 1 << 16)
+    }
+
+    /// The server can send no more than `ahead` bytes before the app reads them.
+    fn open_with(server: StockWiseMcpServer, ahead: usize) -> Self {
+        let (client, end) = tokio::io::duplex(ahead);
         tokio::spawn(async move {
             if let Ok(running) = rmcp::serve_server(server, tokio::io::split(end)).await {
                 let _ = running.waiting().await;
@@ -529,6 +539,91 @@ async fn listening_to_too_much_keeps_what_fits() {
     }
 }
 
+#[tokio::test]
+async fn a_price_kept_over_a_restart_of_a_failing_feed_stays_late() {
+    let dir = TempDir::new();
+    let (venue, ctx) = online(&dir, 100).await;
+    let server = StockWiseMcpServer::new(ctx).streaming(settings());
+    let (mut app, _) = App::connect(server).await;
+    let row = |v: &Value| v["quotes"][0].clone();
+    app.subscribe(QUOTES).await;
+    app.follow(QUOTES, |v| row(v)["last"] == "100").await;
+    venue.down.store(true, SeqCst);
+    app.follow(QUOTES, |v| row(v)["late"] == true).await;
+
+    // Another symbol starts the feed again, and nothing answers it.
+    venue.stuck.store(true, SeqCst);
+    app.subscribe("stockwise://streams/quotes?symbols=MSFT")
+        .await;
+    let mut now = Value::Null;
+    for _ in 0..200 {
+        now = row(&app.read(QUOTES).await);
+        assert_eq!(now["last"], "100", "{now}");
+        assert_eq!(now["late"], true, "{now}");
+        if now["feed"] == "connecting" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(now["feed"], "connecting", "the feed was not started again");
+
+    venue.down.store(false, SeqCst);
+    venue.stuck.store(false, SeqCst);
+    app.follow(QUOTES, |v| row(v)["late"] == false).await;
+}
+
+#[tokio::test]
+async fn a_book_that_is_answered_slowly_says_when_it_is_late_and_when_it_is_not() {
+    let dir = TempDir::new();
+    let (venue, ctx) = online(&dir, 100).await;
+    let server = StockWiseMcpServer::new(ctx).streaming(settings());
+    let (mut app, _) = App::connect(server).await;
+    app.subscribe(BOOK).await;
+    app.follow(BOOK, |v| v["bids"][0]["price"] == "100").await;
+
+    venue.stuck.store(true, SeqCst);
+    let late = app.follow(BOOK, |v| v["late"] == true).await;
+    let why = late["note"].as_str().unwrap();
+    assert!(why.contains("does not answer"), "{why}");
+    assert_eq!(
+        app.updates_in(Duration::from_millis(300)).await,
+        0,
+        "it is said once"
+    );
+    // The same prices as before.
+    venue.stuck.store(false, SeqCst);
+    app.follow(BOOK, |v| v["late"] == false).await;
+}
+
+#[tokio::test]
+async fn what_an_app_was_promised_is_not_given_to_another() {
+    let dir = TempDir::new();
+    let (_venue, ctx) = online(&dir, 100).await;
+    let server = StockWiseMcpServer::new(ctx).streaming(settings());
+    let (mut other, _) = App::connect(server.clone()).await;
+    let mut app = App::open_with(server, 64);
+    app.meta = Some(newer());
+    let book = |n: u32| format!("stockwise://streams/orderbook/BINANCE:COIN{n}USDT");
+    let uris: Vec<String> = (0..5).map(book).collect();
+    app.ask(
+        "subscriptions/listen",
+        json!({ "notifications": { "resourceSubscriptions": uris } }),
+    )
+    .await;
+    // The answer is on its way: its first bytes are here and the others wait to be read.
+    let first = app.lines.get_mut().fill_buf().await.unwrap();
+    assert!(!first.is_empty());
+    let refused = other.subscribe(&book(5)).await;
+
+    let accepted = app.message().await;
+    let accepted = &accepted["params"]["notifications"]["resourceSubscriptions"];
+    assert_eq!(accepted.as_array().unwrap().len(), 5, "{accepted}");
+    let next = app.message().await;
+    assert_eq!(next["method"], "notifications/resources/updated", "{next}");
+    let why = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(why.contains("at most 5"), "{refused}");
+}
+
 /// An event stream of the HTTP server.
 struct Events(reqwest::Response, String);
 
@@ -621,10 +716,14 @@ impl HttpApp {
 }
 
 async fn http_server(ctx: McpContext) -> String {
+    http_server_with(ctx, settings()).await
+}
+
+async fn http_server_with(ctx: McpContext, settings: StreamSettings) -> String {
     let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = free.local_addr().unwrap().port();
     drop(free);
-    let server = StockWiseMcpServer::new(ctx).streaming(settings());
+    let server = StockWiseMcpServer::new(ctx).streaming(settings);
     tokio::spawn(async move { stockwise_mcp::serve_http(server, port).await.unwrap() });
     for _ in 0..200 {
         if tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -743,4 +842,46 @@ async fn an_app_that_comes_and_goes_does_not_restart_the_feed_each_time() {
     app.subscribe(other).await;
     let row = |v: &Value| v["quotes"][2]["feed"] == "polled";
     app.follow(other, row).await;
+}
+
+fn idle_soon() -> StreamSettings {
+    StreamSettings {
+        idle: Duration::from_millis(900),
+        ..settings()
+    }
+}
+
+#[tokio::test]
+async fn over_http_a_quiet_subscription_outlives_the_idle_time_of_its_session() {
+    let dir = TempDir::new();
+    let mut ctx = offline(&dir);
+    let limits = Arc::new(Mutex::new(Ok(ctx.risk_limits)));
+    let now = Arc::clone(&limits);
+    ctx.risk_source = Some(Arc::new(move || now.lock().unwrap().clone()));
+    let app = HttpApp::connect(&http_server_with(ctx.clone(), idle_soon()).await).await;
+    let mut events = app.events().await;
+    assert!(app.call("resources/subscribe", RISK).await["error"].is_null());
+    events.updated().await;
+
+    let quiet = tokio::time::Instant::now() + Duration::from_secs(4);
+    while let Ok(message) = tokio::time::timeout_at(quiet, events.next()).await {
+        assert_eq!(message["method"], "ping", "{message}");
+        app.post(json!({ "jsonrpc": "2.0", "id": message["id"], "result": {} }))
+            .await;
+    }
+    let mut armed = ctx.risk_limits;
+    armed.kill_switch_armed = true;
+    *limits.lock().unwrap() = Ok(armed);
+    events.updated().await;
+}
+
+#[tokio::test]
+async fn over_http_a_session_without_a_sign_of_life_still_ends() {
+    let dir = TempDir::new();
+    let app = HttpApp::connect(&http_server_with(offline(&dir), idle_soon()).await).await;
+    let mut events = app.events().await;
+    assert!(app.call("resources/subscribe", RISK).await["error"].is_null());
+    let ended = async { while let Ok(Some(_)) = events.0.chunk().await {} };
+    let ended = tokio::time::timeout(Duration::from_secs(20), ended).await;
+    assert!(ended.is_ok(), "nobody answers and the session goes on");
 }
