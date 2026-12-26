@@ -206,9 +206,10 @@ amounts. `--portfolio` prints your total and today's change; add `--paper` for t
 
 ```bash
 stockwise holdings import holdings.xlsx --broker groww
+stockwise holdings trades orders.xlsx --broker groww
 ```
 
-Reads your real shares from the file your broker lets you download, so that you do not have to type
+`import` reads your real shares from the file your broker lets you download, so that you do not have to type
 them. Groww is the first broker. There is no login, no key and no order.
 
 1. In Groww, open Profile, Reports, Holdings, and download the statement for stocks.
@@ -246,6 +247,27 @@ The desk, `watch --portfolio`, `statusbar --portfolio` and `dashboard` then show
 - Mutual funds are not read.
 
 To forget an import, delete `groww.json` in that folder.
+
+### Dated trades
+
+A holdings file does not say when you bought. `holdings trades` reads your buys and sells with their dates
+from Groww's "Stocks Order History":
+[Profile, Reports, Transactions](https://groww.in/help/my-account/ma-others/where-can-i-get-the-transaction-history).
+It shows a summary and asks before it saves. `--broker` and `--yes` work as for `import`.
+
+- **No charges.** Groww's file has none, so StockWise says that they are not known. It does not count them
+  as zero and does not estimate them here. The price is the order's value divided by its quantity.
+- **Several files.** Import one for each period, also overlapping ones. An order that is saved already is
+  not added again. If its numbers changed, those of the newer import count.
+- **Compared with your holdings.** After `holdings import`, the summary names every share whose number does
+  not follow from the trades. Splits and bonus issues after a trade are counted, with the ratios Yahoo
+  names; for that, the symbols of your trades are asked for. Shares from an IPO, a gift, a demerger or
+  another broker are in no order history, so they show up as a difference. Run the command with the same
+  file again to compare again.
+- **Refused** are files with other columns and rows that are not certain, such as an unknown order status,
+  a date a spreadsheet has rewritten, or an order that is there twice. Use the file as downloaded.
+- Cancelled, rejected and failed orders are left out and counted. Futures and options are not read.
+- Saved as traded, not adjusted for splits, in `groww-trades.json` in the same folder.
 
 ## vault
 

@@ -1,0 +1,476 @@
+//! Dated buys and sells from a broker's file: saved as traded, joined over several files, and
+//! compared with the imported holdings.
+
+use super::groww::{self, TradesFile};
+use super::{
+    Broker, FORMAT, SYMBOLS, Snapshot, agreed, day, folder, load, outcome, read_json, table,
+    write_json,
+};
+use crate::cli::error::bail_invalid;
+use crate::cli::{OutputFormat, csv_escape};
+use anyhow::Result;
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use stockwise_types::{InstrumentId, Side, Split, SplitRatio};
+use stockwise_venues::{MarketFeed, YahooFeed};
+
+/// One order that was carried out. `quantity` and `price` are those of the day, not adjusted for later
+/// splits and bonus issues; see [`held`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::cli) struct Trade {
+    /// Only for not adding a trade twice.
+    pub id: String,
+    /// Trading day in India.
+    pub date: NaiveDate,
+    pub time: Option<NaiveTime>,
+    #[serde(with = "side")]
+    pub side: Side,
+    /// A split of the face value gives a share a new one, so this does not tell shares apart.
+    pub isin: String,
+    /// The share, as prices are asked for.
+    pub symbol: String,
+    pub name: String,
+    pub exchange: String,
+    pub quantity: Decimal,
+    /// `value / quantity`, rounded.
+    pub price: Decimal,
+    /// Money of the whole trade before charges.
+    pub value: Decimal,
+    pub currency: String,
+    /// All charges of the trade; `None` when the file does not say, which is not zero.
+    pub charges: Option<Decimal>,
+}
+
+/// `buy` and `sell`.
+mod side {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    use stockwise_types::Side;
+
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde asks for a reference"
+    )]
+    pub fn serialize<S: Serializer>(side: &Side, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(match side {
+            Side::Buy => "buy",
+            Side::Sell => "sell",
+        })
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Side, D::Error> {
+        match String::deserialize(from)?.as_str() {
+            "buy" => Ok(Side::Buy),
+            "sell" => Ok(Side::Sell),
+            _ => Err(D::Error::custom("a side is `buy` or `sell`")),
+        }
+    }
+}
+
+impl Trade {
+    /// The symbol without its exchange, as in the broker's file.
+    fn stem(&self) -> &str {
+        stem(&self.symbol)
+    }
+}
+
+fn stem(symbol: &str) -> &str {
+    symbol
+        .strip_suffix(".NS")
+        .or_else(|| symbol.strip_suffix(".BO"))
+        .unwrap_or(symbol)
+}
+
+/// Every trade imported from one broker, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Trades {
+    pub format: u32,
+    pub broker: Broker,
+    pub trades: Vec<Trade>,
+}
+
+pub(super) fn path(folder: &Path, broker: Broker) -> PathBuf {
+    folder.join(format!("{}-trades.json", broker.id()))
+}
+
+pub(super) fn saved(folder: &Path, broker: Broker) -> Result<Vec<Trade>> {
+    let path = path(folder, broker);
+    let Some(saved): Option<Trades> = read_json(&path)? else {
+        return Ok(Vec::new());
+    };
+    if saved.format > FORMAT {
+        bail_invalid!(
+            "`{}` was saved by a newer StockWise; update this one",
+            path.display()
+        );
+    }
+    Ok(saved.trades)
+}
+
+pub(super) fn save(folder: &Path, broker: Broker, trades: &[Trade]) -> Result<()> {
+    let all = Trades {
+        format: FORMAT,
+        broker,
+        trades: trades.to_vec(),
+    };
+    write_json(&path(folder, broker), &all)
+}
+
+/// What a file adds to the saved trades.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Merged {
+    pub all: Vec<Trade>,
+    pub added: usize,
+    /// Saved before with another quantity or value, as when the file was made while the order was
+    /// still being filled. The new file counts.
+    pub corrected: usize,
+}
+
+/// Join `new` with the `saved` trades. `known` has the symbol of each ISIN the holdings import matched.
+pub(super) fn merge(saved: &[Trade], new: Vec<Trade>, known: &BTreeMap<String, String>) -> Merged {
+    let mut all: BTreeMap<String, Trade> =
+        saved.iter().map(|t| (t.id.clone(), t.clone())).collect();
+    let (mut added, mut corrected) = (0, 0);
+    for trade in new {
+        match all.insert(trade.id.clone(), trade.clone()) {
+            None => added += 1,
+            Some(old) => {
+                let numbers = |t: &Trade| (t.side, t.quantity, t.value);
+                corrected += usize::from(numbers(&old) != numbers(&trade));
+            }
+        }
+    }
+    let mut all: Vec<Trade> = all.into_values().collect();
+    // One share can be traded on both exchanges. It is one holding, under its NSE symbol.
+    let on_nse: BTreeSet<String> = all
+        .iter()
+        .filter(|t| t.exchange == "NSE")
+        .map(|t| t.stem().to_string())
+        .collect();
+    for trade in &mut all {
+        trade.symbol = match known.get(&trade.isin) {
+            Some(symbol) => symbol.clone(),
+            None if on_nse.contains(trade.stem()) => format!("{}.NS", trade.stem()),
+            None => format!("{}.BO", trade.stem()),
+        };
+    }
+    all.sort_by(|a, b| (a.date, a.time, &a.id).cmp(&(b.date, b.time, &b.id)));
+    Merged {
+        all,
+        added,
+        corrected,
+    }
+}
+
+/// The day in India at a moment.
+fn india(ns: i64) -> NaiveDate {
+    let zone = FixedOffset::east_opt(19_800).expect("5:30 is a valid offset");
+    DateTime::from_timestamp_nanos(ns)
+        .with_timezone(&zone)
+        .date_naive()
+}
+
+/// Splits and bonus issues of a share since its first trade, or why they are not known.
+pub(in crate::cli) type Splits = BTreeMap<String, Result<Vec<Split>, String>>;
+
+/// Ask `feed` for the splits of every share in `trades`.
+pub(in crate::cli) async fn splits(feed: &dyn MarketFeed, trades: &[Trade], now_ns: i64) -> Splits {
+    const DAY_NS: i64 = 86_400 * 1_000_000_000;
+    let mut first: BTreeMap<&str, NaiveDate> = BTreeMap::new();
+    for trade in trades {
+        first.entry(&trade.symbol).or_insert(trade.date);
+    }
+    let mut splits = Splits::new();
+    for (symbol, day) in first {
+        let midnight = day.and_time(NaiveTime::MIN).and_utc();
+        let from_ns = midnight.timestamp_nanos_opt().unwrap_or(0) - DAY_NS;
+        let found = match symbol.parse::<InstrumentId>() {
+            Ok(id) => feed.fetch_history(&id, "1d", from_ns, now_ns).await,
+            Err(err) => {
+                splits.insert(symbol.to_string(), Err(err.to_string()));
+                continue;
+            }
+        };
+        let found = match found {
+            // A listed ratio that is no split leaves the number of shares alone.
+            Ok(history) => Ok(history.splits),
+            Err(err) => Err(err.to_string()),
+        };
+        splits.insert(symbol.to_string(), found);
+    }
+    splits
+}
+
+/// Shares of `symbol` at the end of `day` that follow from `trades`, which are oldest first. A split
+/// counts for what was traded before its first day. A fraction of a share it leaves is paid out in cash.
+pub(in crate::cli) fn held(
+    trades: &[Trade],
+    symbol: &str,
+    splits: &[Split],
+    day: NaiveDate,
+) -> Decimal {
+    let mut splits: Vec<_> = splits
+        .iter()
+        .filter_map(|s| Some((india(s.ex_ns), s.ratio?)))
+        .filter(|(ex, _)| *ex <= day)
+        .collect();
+    splits.sort_by_key(|(ex, _)| *ex);
+    let mut splits = splits.into_iter().peekable();
+    let after =
+        |held: Decimal, ratio: SplitRatio| ratio.qty(held).map_or(held, |held| held.floor());
+    let mut held = Decimal::ZERO;
+    let own = trades
+        .iter()
+        .filter(|t| t.symbol == symbol && t.date <= day);
+    for trade in own {
+        while let Some((_, ratio)) = splits.next_if(|(ex, _)| *ex <= trade.date) {
+            held = after(held, ratio);
+        }
+        held += match trade.side {
+            Side::Buy => trade.quantity,
+            Side::Sell => -trade.quantity,
+        };
+    }
+    splits.fold(held, |held, (_, ratio)| after(held, ratio))
+}
+
+/// A share whose number differs between the trades and the holdings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct Difference {
+    pub symbol: String,
+    /// `None` when it is not known whether the share was split.
+    pub from_trades: Option<Decimal>,
+    pub in_holdings: Decimal,
+    pub why_unknown: Option<String>,
+}
+
+/// Every share that `trades` and the imported holdings do not agree on.
+pub(super) fn compare(
+    trades: &[Trade],
+    splits: &Splits,
+    holdings: &Snapshot,
+    today: NaiveDate,
+) -> Vec<Difference> {
+    let day = holdings.as_of.unwrap_or(today);
+    // A share the holdings have no symbol for is still held, and found by its ISIN.
+    let by_isin: BTreeMap<&str, &str> = trades
+        .iter()
+        .map(|t| (t.isin.as_str(), t.symbol.as_str()))
+        .collect();
+    let left_out = holdings.left_out.iter().map(|l| {
+        let symbol = by_isin.get(l.isin.as_str()).copied();
+        (symbol.unwrap_or(&l.name), l.quantity)
+    });
+    let listed = holdings
+        .holdings
+        .iter()
+        .map(|h| (h.symbol.as_str(), h.quantity));
+    let listed: BTreeMap<&str, Decimal> = listed.chain(left_out).collect();
+    let traded = trades.iter().map(|t| t.symbol.as_str());
+    let shares: BTreeSet<&str> = traded.chain(listed.keys().copied()).collect();
+    shares
+        .into_iter()
+        .filter_map(|symbol| {
+            let in_holdings = listed.get(symbol).copied().unwrap_or_default();
+            let (from_trades, why_unknown) = match splits.get(symbol) {
+                Some(Err(why)) => (None, Some(why.clone())),
+                Some(Ok(splits)) => (Some(held(trades, symbol, splits, day)), None),
+                None => (Some(Decimal::ZERO), None),
+            };
+            (from_trades != Some(in_holdings)).then(|| Difference {
+                symbol: symbol.to_string(),
+                from_trades,
+                in_holdings,
+                why_unknown,
+            })
+        })
+        .collect()
+}
+
+/// What an import would do, for the user to agree to.
+#[derive(Debug)]
+struct Found {
+    file: TradesFile,
+    merged: Merged,
+    changed: bool,
+    /// `None` without imported holdings.
+    differences: Option<Vec<Difference>>,
+    as_of: Option<NaiveDate>,
+}
+
+async fn look(
+    feed: &dyn MarketFeed,
+    folder: &Path,
+    broker: Broker,
+    file: &Path,
+    now_ns: i64,
+) -> Result<Found> {
+    let tables = table::read(file)?;
+    let read = match broker {
+        Broker::Groww => groww::trades(&tables),
+    };
+    let file = match read {
+        Ok(read) => read,
+        Err(why) => bail_invalid!("cannot use `{}`: {why}", file.display()),
+    };
+    let saved = saved(folder, broker)?;
+    let known = read_json(&folder.join(SYMBOLS))?.unwrap_or_default();
+    let merged = merge(&saved, file.trades.clone(), &known);
+    let holdings = load(folder, broker)?;
+    let differences = match &holdings {
+        Some(holdings) => {
+            let splits = splits(feed, &merged.all, now_ns).await;
+            Some(compare(&merged.all, &splits, holdings, india(now_ns)))
+        }
+        None => None,
+    };
+    Ok(Found {
+        changed: merged.all != saved,
+        file,
+        merged,
+        differences,
+        as_of: holdings.and_then(|h| h.as_of),
+    })
+}
+
+fn preview(found: &Found, broker: Broker) -> String {
+    let (trades, merged) = (&found.file.trades, &found.merged);
+    let mut out = format!("{} trades: {} in the file", broker.name(), trades.len());
+    let days = trades.iter().map(|t| t.date);
+    if let Some((first, last)) = days.clone().min().zip(days.max()) {
+        out += &format!(", from {first} to {last}");
+    }
+    for (side, verb) in [(Side::Buy, "bought"), (Side::Sell, "sold")] {
+        let own = || trades.iter().filter(|t| t.side == side);
+        let sum = own().try_fold(Decimal::ZERO, |sum, t| sum.checked_add(t.value));
+        if let Some(sum) = sum {
+            out += &format!(
+                "\n{verb} {} times for {:.2} INR",
+                own().count(),
+                sum.round_dp(2)
+            );
+        }
+    }
+    out += &format!(
+        "\n{} new, {} saved before",
+        merged.added,
+        trades.len() - merged.added
+    );
+    if merged.corrected > 0 {
+        out += &format!(
+            "\n{} saved before with other numbers; those of this file count",
+            merged.corrected
+        );
+    }
+    for (status, count) in &found.file.not_done {
+        out += &format!("\nLeft out, not carried out: {count} {status}");
+    }
+    if trades.iter().any(|t| t.charges.is_none()) {
+        out += "\nCharges: not in this file, so they are not known. They are not counted as zero.";
+    }
+    out += "\n\n";
+    let Some(differences) = &found.differences else {
+        out += "To check these trades against your shares, import your holdings too: \
+                stockwise holdings import <FILE>";
+        return out;
+    };
+    if differences.is_empty() {
+        out += &format!("The trades explain all your holdings {}.", day(found.as_of));
+        return out;
+    }
+    out += &format!("Not the same as your holdings {}:", day(found.as_of));
+    for d in differences {
+        out += &match (&d.from_trades, &d.why_unknown) {
+            (Some(n), _) => format!(
+                "\n  {}: {n} from trades, {} in holdings",
+                d.symbol, d.in_holdings
+            ),
+            (None, why) => format!(
+                "\n  {}: {} in holdings; not compared, because its splits are not known ({})",
+                d.symbol,
+                d.in_holdings,
+                why.as_deref().unwrap_or("no answer")
+            ),
+        };
+    }
+    out += "\nA file has only the orders of its period. Shares from an IPO, a gift, a demerger or another \
+            broker are in none.";
+    out
+}
+
+fn csv(trades: &[Trade]) -> String {
+    let mut out = String::from(
+        "date,time,side,symbol,isin,name,exchange,quantity,price,value,currency,charges",
+    );
+    for t in trades {
+        let cells = [
+            t.date.to_string(),
+            t.time.map_or_else(String::new, |time| time.to_string()),
+            if t.side == Side::Buy { "buy" } else { "sell" }.to_string(),
+            t.symbol.clone(),
+            t.isin.clone(),
+            t.name.clone(),
+            t.exchange.clone(),
+            t.quantity.to_string(),
+            t.price.to_string(),
+            t.value.to_string(),
+            t.currency.clone(),
+            t.charges.map_or_else(String::new, |c| c.to_string()),
+        ];
+        out.push('\n');
+        out += &cells.map(|cell| csv_escape(&cell)).join(",");
+    }
+    out
+}
+
+/// Execute `stockwise holdings trades`.
+pub(super) async fn run(
+    file: &Path,
+    broker: Broker,
+    yes: bool,
+    format: OutputFormat,
+) -> Result<()> {
+    let folder = folder()?;
+    let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX);
+    let found = look(&YahooFeed::new()?, &folder, broker, file, now_ns).await?;
+    if format == OutputFormat::Human {
+        println!("{}\n", preview(&found, broker));
+    }
+    let path = path(&folder, broker);
+    let saved = !found.changed || agreed(format, yes, "Save these trades?")?;
+    if found.changed && saved {
+        save(&folder, broker, &found.merged.all)?;
+    }
+    match format {
+        OutputFormat::Human => println!("{}", outcome(found.changed, saved, &path)),
+        OutputFormat::Json => {
+            let out = json!({
+                "broker": broker,
+                "trades": found.file.trades,
+                "added": found.merged.added,
+                "corrected": found.merged.corrected,
+                "not_executed": found.file.not_done,
+                "holdings_as_of": found.as_of,
+                "differences": found.differences,
+                "changed": found.changed,
+                "saved": saved,
+                "path": path,
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        OutputFormat::Csv => {
+            println!("{}", csv(&found.file.trades));
+            if !saved {
+                eprintln!("note: nothing was saved; add `--yes`");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "trades_tests.rs"]
+mod tests;

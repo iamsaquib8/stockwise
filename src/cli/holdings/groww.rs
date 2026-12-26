@@ -1,8 +1,11 @@
 //! Groww's files. Groww does not document their columns, so a file with others is refused.
 
 use super::table::Row;
-use chrono::NaiveDate;
+use super::trades::Trade;
+use chrono::{NaiveDate, NaiveDateTime};
 use rust_decimal::Decimal;
+use std::collections::{BTreeMap, BTreeSet};
+use stockwise_types::Side;
 
 /// A share in the holdings file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +143,135 @@ pub(super) fn holdings(tables: &[Vec<Row>]) -> Result<HoldingsFile, String> {
     }
 }
 
+const TRADES: [&str; 10] = [
+    "Stock name",
+    "Symbol",
+    "ISIN",
+    "Type",
+    "Quantity",
+    "Value",
+    "Exchange",
+    "Exchange Order Id",
+    "Execution date and time",
+    "Order status",
+];
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct TradesFile {
+    pub trades: Vec<Trade>,
+    /// Orders that were not carried out, by what the file calls that.
+    pub not_done: BTreeMap<String, usize>,
+}
+
+/// Read the "Stocks Order History" file. One line is one order; the file has no price and no charges.
+pub(super) fn trades(tables: &[Vec<Row>]) -> Result<TradesFile, String> {
+    let Some((_, at, rows)) = find(tables, TRADES) else {
+        return Err(format!(
+            "it is not Groww's \"Stocks Order History\" file, or Groww changed it: no table has the columns {}",
+            TRADES.join(", ")
+        ));
+    };
+    let (mut trades, mut bad) = (Vec::<Trade>::new(), Vec::new());
+    let (mut not_done, mut ids) = (BTreeMap::new(), BTreeSet::new());
+    for row in rows {
+        let cells = at.map(|column| row.cell(column));
+        // Blank lines and notes under the table.
+        if cells[1..].iter().all(|cell| cell.is_empty()) {
+            continue;
+        }
+        let status = cells[9].to_ascii_lowercase();
+        if ["cancelled", "rejected", "failed"].contains(&status.as_str()) {
+            *not_done.entry(status).or_default() += 1;
+            continue;
+        }
+        match trade(cells) {
+            Ok(trade) if ids.insert(trade.id.clone()) => trades.push(trade),
+            Ok(_) => bad.push((row.number, "this order is in the file twice")),
+            Err(why) => bad.push((row.number, why)),
+        }
+    }
+    if bad.is_empty() {
+        Ok(TradesFile { trades, not_done })
+    } else {
+        Err(refused(&bad))
+    }
+}
+
+fn trade(cells: [&str; 10]) -> Result<Trade, &'static str> {
+    let [
+        name,
+        symbol,
+        isin,
+        side,
+        quantity,
+        value,
+        exchange,
+        order,
+        at,
+        status,
+    ] = cells;
+    if !status.eq_ignore_ascii_case("executed") {
+        return Err("the order status is not one StockWise knows");
+    }
+    if !is_isin(isin) {
+        return Err("the ISIN is missing or not valid; only shares are read");
+    }
+    let plain = |text: &str, others: &str| {
+        !text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || others.contains(c))
+    };
+    if !plain(symbol, "&-_") {
+        return Err("the symbol is missing or not valid");
+    }
+    let side = match side.to_ascii_lowercase().as_str() {
+        "buy" => Side::Buy,
+        "sell" => Side::Sell,
+        _ => return Err("the type is neither BUY nor SELL"),
+    };
+    let positive = |text| number(text).filter(|n| *n > Decimal::ZERO);
+    let quantity = positive(quantity).ok_or("the quantity is not a positive number")?;
+    let value = positive(value).ok_or("the value is not a positive number")?;
+    let price = value
+        .checked_div(quantity)
+        .ok_or("the value is out of range")?;
+    let exchange = exchange.to_ascii_uppercase();
+    if !["NSE", "BSE"].contains(&exchange.as_str()) {
+        return Err("the exchange is neither NSE nor BSE");
+    }
+    // A spreadsheet that takes the number for an amount shows it as 1.1E+15, and digits are lost.
+    let order = order.strip_suffix(".0").unwrap_or(order);
+    if !plain(order, "-") {
+        return Err(
+            "the exchange order id is missing, or a spreadsheet changed it; use the file as downloaded",
+        );
+    }
+    let at = NaiveDateTime::parse_from_str(at, "%d-%m-%Y %I:%M %p").map_err(
+        |_| "the date is not written like 13-11-2026 02:31 PM; use the file as downloaded",
+    )?;
+    Ok(Trade {
+        // An exchange may use a number again on another day.
+        id: format!("{exchange}-{}-{order}", at.date()),
+        date: at.date(),
+        time: Some(at.time()),
+        side,
+        isin: isin.to_string(),
+        symbol: format!(
+            "{}.{}",
+            symbol.to_ascii_uppercase(),
+            if exchange == "NSE" { "NS" } else { "BO" }
+        ),
+        name: name.to_string(),
+        exchange,
+        quantity,
+        price: price.round_dp(4).normalize(),
+        value,
+        currency: "INR".to_string(),
+        charges: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::table::parse;
@@ -242,5 +374,85 @@ This is a computer generated statement.,,,,,,,
         let err = read("Name,A PERSON\nSymbol,ISIN,Qty\nX,INE021A01026,5\n").unwrap_err();
         assert!(err.contains("Average buy price"), "{err}");
         assert!(!err.contains("PERSON"), "{err}");
+    }
+
+    /// Made up, in the layout of Groww's "Stocks Order History".
+    pub const ORDERS: &str = "\
+Name,A PERSON,,,,,,,,
+Unique Client Code,0000000000,,,,,,,,
+,,,,,,,,,
+Order history for stocks from 01-01-2026 to 31-03-2026 ,,,,,,,,,
+,,,,,,,,,
+Stock name,Symbol,ISIN,Type,Quantity,Value,Exchange,Exchange Order Id,Execution date and time,Order status
+ASIAN PAINTS LIMITED,ASIANPAINT,INE021A01026,BUY,10.0,\"24,100.50\",NSE,1100000000000001,16-03-2026 10:15 AM,Executed
+ASIAN PAINTS LIMITED,ASIANPAINT,INE021A01026,SELL,3,7300,BSE,1100000000000001,17-03-2026 02:31 PM,Executed
+MADE UP LIMITED,M&M-UP,INE000A00005,BUY,5,50,NSE,1100000000000003,17-03-2026 02:32 PM,Cancelled
+";
+
+    fn orders(text: &str) -> Result<TradesFile, String> {
+        trades(&parse(text.as_bytes()).unwrap())
+    }
+
+    #[test]
+    fn the_order_history_gives_dated_trades_and_says_that_charges_are_unknown() {
+        let file = orders(ORDERS).unwrap();
+        assert_eq!(file.trades.len(), 2);
+        let first = &file.trades[0];
+        assert_eq!(first.date, NaiveDate::from_ymd_opt(2026, 3, 16).unwrap());
+        assert_eq!(first.time, chrono::NaiveTime::from_hms_opt(10, 15, 0));
+        assert_eq!((first.side, first.quantity), (Side::Buy, dec!(10)));
+        assert_eq!((first.value, first.price), (dec!(24100.5), dec!(2410.05)));
+        assert_eq!(
+            (first.symbol.as_str(), first.charges),
+            ("ASIANPAINT.NS", None)
+        );
+        let second = &file.trades[1];
+        assert_eq!((second.side, second.price), (Side::Sell, dec!(2433.3333)));
+        assert_eq!(second.time, chrono::NaiveTime::from_hms_opt(14, 31, 0));
+        assert_eq!(second.symbol, "ASIANPAINT.BO");
+        // The same number on another exchange and day is another order.
+        assert_ne!(first.id, second.id);
+        assert_eq!(
+            file.not_done,
+            BTreeMap::from([("cancelled".to_string(), 1)])
+        );
+    }
+
+    #[test]
+    fn an_order_that_cannot_be_read_with_certainty_refuses_the_file() {
+        for (from, to, why) in [
+            ("16-03-2026 10:15 AM", "3/16/2026 10:15", "date"),
+            ("16-03-2026 10:15 AM", "46097.42", "date"),
+            (",BUY,10.0", ",HOLD,10.0", "BUY nor SELL"),
+            (",10.0,", ",-10,", "quantity"),
+            ("\"24,100.50\"", "", "value"),
+            (
+                ",NSE,1100000000000001,",
+                ",MCX,1100000000000001,",
+                "exchange",
+            ),
+            (",NSE,1100000000000001,", ",NSE,1.1E+15,", "order id"),
+            (
+                "16-03-2026 10:15 AM,Executed",
+                "16-03-2026 10:15 AM,Pending",
+                "status",
+            ),
+            ("ASIANPAINT,INE021A01026,BUY", "NIFTY26MARFUT,,BUY", "ISIN"),
+            (
+                "ASIANPAINT,INE021A01026,BUY",
+                "A B;C,INE021A01026,BUY",
+                "symbol",
+            ),
+        ] {
+            assert!(ORDERS.contains(from), "{from}");
+            let err = orders(&ORDERS.replacen(from, to, 1)).unwrap_err();
+            assert!(err.contains("row 7: ") && err.contains(why), "{err}");
+            assert!(!err.contains("PERSON"), "{err}");
+        }
+        let line = ORDERS.lines().nth(6).unwrap();
+        let err = orders(&format!("{ORDERS}{line}\n")).unwrap_err();
+        assert!(err.contains("row 10: ") && err.contains("twice"), "{err}");
+        assert!(orders(FILE).unwrap_err().contains("Stocks Order History"));
+        assert!(read(ORDERS).unwrap_err().contains("Average buy price"));
     }
 }
