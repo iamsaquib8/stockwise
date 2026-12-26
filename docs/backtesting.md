@@ -42,9 +42,13 @@ stockwise backtest ./my-sma.toml --symbols AAPL
 | `lookback` | `breakout` | Channel length |
 | `trailing_stop_pct` | all but baskets | Sell when a close is this far below the highest close since entry |
 | `atr_stop_mult`, `atr_period` | all but baskets | The same, measured in ATRs (`atr_period` 14) |
+| `exit_after_bars` | all but baskets | Sell after the shares were held for this many bars, such as `10` |
 
-With both stops, the tighter one wins. Unknown keys are an error. Ready files are in
-`examples/strategies/`.
+With both stops, the tighter one wins. `exit_after_bars` counts the finished bars of that symbol, from the
+one the shares were bought on, and sells at the next open. Whichever exit comes first sells everything. If
+the entry conditions still hold then, the next bar buys again; use a cross to avoid that.
+
+Unknown keys are an error. Ready files are in `examples/strategies/`.
 
 ### Size
 
@@ -111,7 +115,7 @@ stockwise backtest examples/strategies/market_filter.toml --symbols RELIANCE.NS
 - On a day without a bar of the other symbol, its last value stays. Before its indicators are ready, the
   condition is false. The report says so when its earlier bars are too few, or its prices end early.
 - Its bars have the size of the test, so with `--resolution 1m` `sma(200)` is 200 minutes. They come from the
-  default feed, also with `--source`.
+  default feed, also with `--source` or `--own-prices`.
 - It works in `entry`, `exit`, `filter`, `hold_if` and `rank_by`, not in alerts. `--cpcv` tries other windows
   for it too.
 - `run` waits up to an hour after the close (20 seconds for minute bars) when the other symbol's bar is late.
@@ -147,9 +151,9 @@ min_trade = "0.5%"                # default
 
 Sells fill at the next open. Buys are sized at the close of that day and fill at the open after it.
 A buy that is refused is tried again the next day.
-All symbols share one currency. Only whole shares are bought, never short. Stops and `--size` cannot
-be used. A target above `max_position_weight_pct` (25% by default) is refused, so an equal-weight
-basket needs at least four symbols.
+All symbols share one currency. Only whole shares are bought, never short. Stops, `exit_after_bars` and
+`--size` cannot be used. A target above `max_position_weight_pct` (25% by default) is refused, so an
+equal-weight basket needs at least four symbols.
 
 ## How a backtest runs
 
@@ -193,9 +197,10 @@ stockwise backtest sma-cross --symbols AAPL --size 25% --slippage fixed
 - **A buy** keeps what it got on its bar. The rest is cancelled, because a later price is a new decision.
 - **A sell** goes on at the next opens until everything is sold, also when the signal has gone. Until then
   new buy signals are not acted on.
-- **A trailing stop** is such a sell.
+- **A trailing stop** and `exit_after_bars` give such a sell.
 - **A basket** tries the rest of a buy again the next day. It spends the money from a long sell as it
-  comes. A new rebalance replaces a sell that is only partly done.
+  comes. A new rebalance replaces a sell that has not finished, or not even begun, with one for the
+  quantity that is right by then.
 - **Statistics** count all parts of an order as one trade. Each part pays its own charges. With minute bars
   that is too much, because a broker charges some of them once a day.
 
@@ -231,6 +236,31 @@ For Indian shares you can test on the exchanges' own files with `--source nse`. 
 | `--cpcv` | Tries nearby settings and reports how often the best in-sample set ranks at or below the median out of sample |
 
 None of these proves a strategy will make money.
+
+### Compare several strategies
+
+```bash
+stockwise backtest sma-cross breakout ./my-sma.toml --symbols AAPL --cpcv
+```
+
+Give several strategies to test them side by side: the same bars, the same first day, the same cash and
+costs, each in its own account. The first day is the one that suits the strategy that needs the most
+earlier bars, so without `--from` it can be later than in a test of one strategy alone.
+
+**The more you try, the better the best one looks by luck.** So every check counts all of them:
+
+| Part | How it counts |
+|---|---|
+| `Highest` (always shown) | The strategy with the highest Sharpe ratio, and its [deflated Sharpe](methodology.md#statistics) for the number of strategies compared |
+| `--walkforward` | Also chooses the strategy with the highest Sharpe ratio in each train window, and shows what that choice earned in the test window after it |
+| `--monte-carlo <N>` | Draws the same bars for all, and shows how often each strategy came first |
+| `--cpcv` | Puts the nearby settings of all strategies in one list. The overfitting figure and the deflated Sharpe count every one of them |
+
+It counts only what is in this command. Strategies you tried before and left out count too, but only you
+know them.
+
+Each strategy needs its own `name`. `--size` sets the size of all of them, so it does not work with a basket.
+`--report` saves one strategy only. In `--json`, `strategies` holds the full result of each.
 
 ## Current limits
 
@@ -273,7 +303,9 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **The volume of coins from Yahoo is in money, not in coins**, so the volume limit is wrong for them. It is
   right for Binance and Coinbase.
 - **Without `--from`, the period depends on what is already saved.** Give the dates to repeat a test.
-- **A split while you hold a paper position is not handled.**
+- **Paper positions follow splits only as well as Yahoo names them.** A spin-off changes nothing, and
+  when Yahoo names no ratio StockWise only [says so](paper.md#splits-and-bonus-issues). No cash is paid for
+  fractions of a share.
 - **Strategies do not sell short** and are long only. `order sell` can.
 - **`run` does not trade Tel Aviv listings.** Its trading days and clock changes are not known here.
   `order` and `backtest` work.

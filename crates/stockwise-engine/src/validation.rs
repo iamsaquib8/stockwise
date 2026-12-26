@@ -4,8 +4,8 @@
 use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
 use crate::replay::{
-    ReplayConfig, ReplayResult, TRADING_DAYS_PER_YEAR, return_moments, run_replay_after,
-    same_period,
+    ReplayConfig, ReplayResult, ReturnMoments, TRADING_DAYS_PER_YEAR, return_moments,
+    run_replay_after, same_period,
 };
 use crate::stats::deflated_sharpe;
 use crate::strategy::Strategy;
@@ -548,7 +548,21 @@ pub fn run_cpcv(
     events: &[MarketEvent],
     cfg: &ReplayConfig,
 ) -> Result<CpcvReport, EngineError> {
-    let specs = spec.parameter_neighbourhood();
+    run_cpcv_all(std::slice::from_ref(spec), earlier, events, cfg)
+}
+
+/// [`run_cpcv`] over the parameter sets around all of `strategies`, as one choice among all of them. With
+/// several strategies each set is called by the name of its strategy, such as `"breakout: lookback=20"`.
+pub fn run_cpcv_all(
+    strategies: &[TomlStrategySpec],
+    earlier: &[MarketEvent],
+    events: &[MarketEvent],
+    cfg: &ReplayConfig,
+) -> Result<CpcvReport, EngineError> {
+    let specs: Vec<TomlStrategySpec> = strategies
+        .iter()
+        .flat_map(TomlStrategySpec::parameter_neighbourhood)
+        .collect();
     let warmup = specs
         .iter()
         .map(TomlStrategySpec::warmup_bars)
@@ -560,7 +574,10 @@ pub fn run_cpcv(
     let mut moments = Vec::with_capacity(specs.len());
     let mut returns = Vec::with_capacity(specs.len());
     for variant in specs {
-        let params = variant.params_label();
+        let params = match strategies {
+            [_] => variant.params_label(),
+            _ => format!("{}: {}", variant.name, variant.params_label()),
+        };
         let result = run_replay_after(
             variant.build_warm(earlier, cfg.initial_cash)?.as_mut(),
             earlier,
@@ -622,31 +639,99 @@ pub fn run_cpcv(
         }
     })?;
 
+    let best = best_of_moments(&moments, periods);
+    Ok(CpcvReport {
+        best_params: trials[best.index].params.clone(),
+        best_dsr: best.deflated_sharpe,
+        periods,
+        purge: gap,
+        embargo: gap,
+        pbo,
+        trials,
+    })
+}
+
+/// The highest Sharpe ratio among several tries.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct BestOf {
+    /// Which one it is.
+    pub index: usize,
+    /// How many were tried.
+    pub tries: usize,
+    /// Its Deflated Sharpe Ratio, corrected for `tries`: the chance that it is better than the luckiest
+    /// of so many tries without skill.
+    pub deflated_sharpe: Option<f64>,
+}
+
+/// Find the highest Sharpe ratio among `returns`, one series of the same length for each strategy tried.
+/// `None` when none of them has any variation.
+#[must_use]
+pub fn best_of(returns: &[Vec<f64>]) -> Option<BestOf> {
+    let moments: Vec<_> = returns.iter().map(|r| return_moments(r)).collect();
+    let periods = returns.first()?.len();
+    let any = moments.iter().any(Option::is_some);
+    any.then(|| best_of_moments(&moments, periods))
+}
+
+fn best_of_moments(moments: &[Option<ReturnMoments>], periods: usize) -> BestOf {
     // Deflated Sharpe works on per-period ratios. A set that never traded still counts as a try.
     let ratios: Vec<f64> = moments
         .iter()
         .map(|m| m.as_ref().map_or(0.0, |m| m.sharpe))
         .collect();
     // It cannot be the best one though, even when every set that traded lost money.
-    let best = (0..ratios.len())
+    let index = (0..ratios.len())
         .filter(|&i| moments[i].is_some())
         .reduce(|b, i| if ratios[i] > ratios[b] { i } else { b })
         .unwrap_or(0);
     let mean = ratios.iter().sum::<f64>() / ratios.len() as f64;
-    let spread =
-        (ratios.iter().map(|s| (s - mean).powi(2)).sum::<f64>() / (ratios.len() - 1) as f64).sqrt();
-    let best_dsr = moments[best]
+    let spread = (ratios.iter().map(|s| (s - mean).powi(2)).sum::<f64>()
+        / (ratios.len().max(2) - 1) as f64)
+        .sqrt();
+    let deflated_sharpe = moments[index]
         .as_ref()
         .and_then(|m| deflated_sharpe(m.sharpe, spread, ratios.len(), periods, m.skew, m.kurt));
+    BestOf {
+        index,
+        tries: ratios.len(),
+        deflated_sharpe,
+    }
+}
 
-    Ok(CpcvReport {
-        best_params: trials[best].params.clone(),
-        best_dsr,
-        periods,
-        purge: gap,
-        embargo: gap,
-        pbo,
-        trials,
+/// What came of choosing the strategy with the highest Sharpe ratio in each train window.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WalkForwardChoice {
+    /// The strategy chosen in each fold, by its place in the list.
+    pub chosen: Vec<usize>,
+    /// Mean return of the chosen ones on the test windows that followed (percent).
+    pub avg_oos_return_pct: f64,
+}
+
+/// Choose among strategies as a person would who sees only the train windows. `reports` are over the
+/// same folds. One that did not trade in a train window counts with a Sharpe ratio of 0.
+#[must_use]
+pub fn walk_forward_choice(reports: &[&WalkForwardReport]) -> Option<WalkForwardChoice> {
+    let folds = reports.iter().map(|r| r.folds.len()).min()?;
+    let sharpe = |i: usize, fold: usize| reports[i].folds[fold].in_sample.sharpe.unwrap_or(0.0);
+    let chosen: Vec<usize> = (0..folds)
+        .map(|fold| {
+            let all = 1..reports.len();
+            all.fold(0, |b, i| {
+                if sharpe(i, fold) > sharpe(b, fold) {
+                    i
+                } else {
+                    b
+                }
+            })
+        })
+        .collect();
+    let returns = chosen.iter().zip(0..);
+    let sum: f64 = returns
+        .map(|(&i, fold): (_, usize)| reports[i].folds[fold].out_of_sample.total_return_pct)
+        .sum();
+    (folds > 0).then_some(WalkForwardChoice {
+        avg_oos_return_pct: sum / folds as f64,
+        chosen,
     })
 }
 
@@ -751,6 +836,37 @@ pub fn monte_carlo_bootstrap(
         max_drawdown_p50_pct: percentile_sorted(&max_drawdowns, 0.50),
         max_drawdown_p95_pct: percentile_sorted(&max_drawdowns, 0.95),
     })
+}
+
+/// How often each of several strategies ends with the highest return (percent of `iterations`), when the
+/// same periods are drawn at random for all of them. Equal returns share the win. The draws are those
+/// of [`monte_carlo_bootstrap`] with the same seed.
+#[must_use]
+pub fn bootstrap_wins(returns: &[Vec<f64>], iterations: usize, seed: u64) -> Option<Vec<f64>> {
+    let n = returns.first()?.len();
+    let usable = |r: &Vec<f64>| r.len() == n && r.iter().all(|x| x.is_finite());
+    if n == 0 || iterations == 0 || !returns.iter().all(usable) {
+        return None;
+    }
+    let mut rng = SplitMix64(seed);
+    let mut wins = vec![0.0; returns.len()];
+    for _ in 0..iterations {
+        let mut ends = vec![1.0_f64; returns.len()];
+        for _ in 0..n {
+            let period = rng.next_usize(n);
+            for (end, series) in ends.iter_mut().zip(returns) {
+                *end = (*end * (1.0 + series[period])).max(0.0);
+            }
+        }
+        let top = ends.iter().copied().fold(f64::MIN, f64::max);
+        let first = ends.iter().filter(|end| **end == top).count() as f64;
+        for (win, end) in wins.iter_mut().zip(&ends) {
+            if *end == top {
+                *win += 100.0 / first / iterations as f64;
+            }
+        }
+    }
+    Some(wins)
 }
 
 #[cfg(test)]
@@ -997,6 +1113,108 @@ mod tests {
         let undeflated =
             crate::stats::probabilistic_sharpe(m.sharpe, 0.0, r.len(), m.skew, m.kurt).unwrap();
         assert!(report.best_dsr.unwrap() < undeflated);
+    }
+
+    #[test]
+    fn cpcv_over_several_strategies_counts_the_settings_of_all_of_them() {
+        let specs = ["sma-cross", "breakout", "rsi-reversion"]
+            .map(|name| resolve_strategy_spec(name, Qty::new(dec!(5))).unwrap());
+        let events = wavy_events(&["AAPL"], 300);
+        let sets: usize = specs
+            .iter()
+            .map(|s| s.parameter_neighbourhood().len())
+            .sum();
+        let all = run_cpcv_all(&specs, &[], &events, &cpcv_cfg()).unwrap();
+        assert_eq!((all.trials.len(), all.pbo.n_trials), (sets, sets));
+        assert_eq!(all.trials[0].params, "sma-cross: fast=10 slow=30");
+        assert!(
+            all.trials
+                .iter()
+                .any(|t| t.params == "breakout: lookback=20")
+        );
+
+        // One strategy alone gives what it always gave.
+        let alone = run_cpcv(&specs[0], &[], &events, &cpcv_cfg()).unwrap();
+        assert_eq!(alone.trials[0].params, "fast=10 slow=30");
+        let one = run_cpcv_all(&specs[..1], &[], &events, &cpcv_cfg()).unwrap();
+        assert_eq!(one, alone);
+    }
+
+    #[test]
+    fn every_strategy_tried_makes_the_best_one_less_sure() {
+        let noise = |seed: u64, edge: f64| -> Vec<f64> {
+            let mut rng = SplitMix64(seed);
+            let draw = |_| (rng.next_usize(2_001) as f64 - 1_000.0) / 100_000.0 + edge;
+            (0..500).map(draw).collect()
+        };
+        let good = noise(1, 0.001);
+        let mut tried = vec![good.clone()];
+        let mut sure = best_of(&tried).unwrap().deflated_sharpe.unwrap();
+        assert!(sure > 0.9, "{sure}");
+        for others in [2, 10] {
+            tried.extend((0..others).map(|seed| noise(50 + others + seed, -0.000_2)));
+            let best = best_of(&tried).unwrap();
+            assert_eq!((best.index, best.tries), (0, tried.len()));
+            let less = best.deflated_sharpe.unwrap();
+            assert!(less < sure, "{less} is not below {sure}");
+            sure = less;
+        }
+        // One that never traded counts as a try, but is not the best even when the other lost.
+        let lost = noise(3, -0.002);
+        let best = best_of(&[vec![0.0; 500], lost]).unwrap();
+        assert_eq!((best.index, best.tries), (1, 2));
+        assert_eq!(best_of(&[vec![0.0; 500]]), None);
+        assert_eq!(best_of(&[]), None);
+    }
+
+    #[test]
+    fn walk_forward_chooses_by_the_train_window_only() {
+        let report = |folds: &[(Option<f64>, f64)]| {
+            let spec = resolve_strategy_spec("breakout", Qty::new(dec!(5))).unwrap();
+            let mut strategy = spec.build().unwrap();
+            let events = wavy_events(&["AAPL"], 30);
+            let any = run_replay(strategy.as_mut(), &events, &cpcv_cfg()).unwrap();
+            let folds = folds.iter().enumerate().map(|(fold, (sharpe, later))| {
+                let (mut in_sample, mut out_of_sample) = (any.clone(), any.clone());
+                in_sample.sharpe = *sharpe;
+                out_of_sample.total_return_pct = *later;
+                WalkForwardFold {
+                    fold,
+                    train: 0..1,
+                    test: 1..2,
+                    in_sample,
+                    out_of_sample,
+                }
+            });
+            WalkForwardReport {
+                folds: folds.collect(),
+                avg_is_return_pct: 0.0,
+                avg_oos_return_pct: 0.0,
+                avg_is_sharpe: None,
+                avg_oos_sharpe: None,
+            }
+        };
+        let a = report(&[(Some(1.0), -4.0), (Some(0.5), 3.0), (Some(-1.0), 9.0)]);
+        let b = report(&[(Some(0.9), 10.0), (Some(2.0), 1.0), (None, 0.0)]);
+        let choice = walk_forward_choice(&[&a, &b]).unwrap();
+        assert_eq!(choice.chosen, [0, 1, 1]);
+        assert_eq!(choice.avg_oos_return_pct, -1.0);
+        assert_eq!(walk_forward_choice(&[]), None);
+        assert_eq!(walk_forward_choice(&[&report(&[])]), None);
+    }
+
+    #[test]
+    fn redrawn_periods_are_the_same_for_every_strategy() {
+        let ups = vec![0.02, -0.01, 0.03, -0.02, 0.01];
+        // Always a little better in the same periods, so it wins every time.
+        let better: Vec<f64> = ups.iter().map(|r| r + 0.001).collect();
+        let wins = bootstrap_wins(&[ups.clone(), better], 200, 42).unwrap();
+        assert!(wins[0] == 0.0 && (wins[1] - 100.0).abs() < 1e-9, "{wins:?}");
+        let even = bootstrap_wins(&[ups.clone(), ups.clone()], 200, 42).unwrap();
+        assert!(even.iter().all(|w| (w - 50.0).abs() < 1e-9), "{even:?}");
+        assert_eq!(bootstrap_wins(&[ups.clone(), vec![0.1]], 200, 42), None);
+        assert_eq!(bootstrap_wins(&[], 200, 42), None);
+        assert_eq!(bootstrap_wins(&[ups], 0, 42), None);
     }
 
     #[test]
