@@ -162,3 +162,46 @@ fn a_bad_row_and_an_unanswered_search_save_nothing() {
     );
     assert!(!home.saved().exists());
 }
+
+const ORDERS: &str = "\
+Name,A PERSON,,,,,,,,
+Order history for stocks from 01-01-2026 to 31-03-2026,,,,,,,,,
+Stock name,Symbol,ISIN,Type,Quantity,Value,Exchange,Exchange Order Id,Execution date and time,Order status
+ASIAN PAINTS LIMITED,ASIANPAINT,INE021A01026,BUY,10,24100.5,NSE,1100000000000001,16-03-2026 10:15 AM,Executed
+";
+
+#[test]
+fn dated_trades_are_saved_once_next_to_the_holdings() {
+    let home = Home::new("trades");
+    std::fs::write(home.0.join("work/orders.csv"), ORDERS).unwrap();
+    let args = ["holdings", "trades", "orders.csv", "--broker", "groww"];
+    let path = home.saved().with_file_name("groww-trades.json");
+    let shown = text(&home.run(&args));
+    assert!(
+        shown.contains("Nothing was saved") && !path.exists(),
+        "{shown}"
+    );
+
+    let yes = [&args[..], &["--yes", "--json"]].concat();
+    for added in [1, 0] {
+        let out: Value = serde_json::from_slice(&home.run(&yes).stdout).unwrap();
+        assert_eq!(
+            (&out["added"], &out["saved"]),
+            (&added.into(), &true.into())
+        );
+        assert_eq!(out["trades"][0]["charges"], Value::Null);
+    }
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("PERSON"));
+    let saved: Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(saved["trades"].as_array().unwrap().len(), 1);
+
+    // Offline, a comparison says what it could not find out.
+    assert!(home.import(&["--yes"]).status.success());
+    let compared = text(&home.run(&args));
+    assert!(compared.contains("splits are not known"), "{compared}");
+    assert!(
+        compared.contains("MADEUP.BO: 0 from trades, 5 in holdings"),
+        "{compared}"
+    );
+}

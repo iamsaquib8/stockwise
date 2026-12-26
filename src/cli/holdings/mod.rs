@@ -6,6 +6,7 @@
 mod groww;
 pub(super) mod isin;
 mod table;
+pub(super) mod trades;
 
 use super::config::{ConfigLot, WorkspaceConfig};
 use super::error::bail_invalid;
@@ -21,6 +22,9 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use stockwise_types::{InstrumentId, Price, Qty, private_fs};
 use stockwise_venues::YahooFeed;
+
+/// The symbol of each ISIN that was matched.
+const SYMBOLS: &str = "symbols.json";
 
 /// Version of the saved files.
 const FORMAT: u32 = 1;
@@ -63,6 +67,21 @@ pub enum HoldingsCommand {
         /// Symbol of a share that was left out, such as `INE021A01026=ASIANPAINT.NS`. Repeatable.
         #[arg(long = "match", value_name = "ISIN=SYMBOL", value_parser = isin::parse_match)]
         matches: Vec<(String, String)>,
+        /// Save without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Read your dated buys and sells from the order history file of your broker, `.xlsx` or CSV.
+    ///
+    /// Shows a summary and saves only after you agree. A trade that is saved already is not added again.
+    /// With imported holdings it also names every share whose number does not follow from the trades.
+    #[command(after_help = "Example: stockwise holdings trades orders.xlsx --broker groww")]
+    Trades {
+        /// The file you downloaded.
+        file: PathBuf,
+        /// Broker the file is from.
+        #[arg(long, value_enum)]
+        broker: Broker,
         /// Save without asking.
         #[arg(long)]
         yes: bool,
@@ -260,7 +279,7 @@ async fn look(
         .filter(|h| h.average_price.is_some())
         .map(|h| (h.isin.as_str(), h.name.as_str()))
         .collect();
-    let symbols = isin::resolve(feed, &folder.join("symbols.json"), &shares, matches).await?;
+    let symbols = isin::resolve(feed, &folder.join(SYMBOLS), &shares, matches).await?;
     let mut new = Snapshot {
         format: FORMAT,
         broker,
@@ -378,8 +397,12 @@ fn preview_csv(new: &Snapshot) -> String {
     out
 }
 
-/// Ask on the terminal. Anything but yes means no.
-fn agreed(question: &str) -> Result<bool> {
+/// Whether to save: `--yes`, or a yes on the terminal. Anything else means no.
+fn agreed(format: OutputFormat, yes: bool, question: &str) -> Result<bool> {
+    let ask = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if yes || format != OutputFormat::Human || !ask {
+        return Ok(yes);
+    }
     print!("{question} [y/N] ");
     std::io::stdout().flush()?;
     let mut answer = String::new();
@@ -388,41 +411,44 @@ fn agreed(question: &str) -> Result<bool> {
     Ok(matches!(answer.as_str(), "y" | "yes"))
 }
 
+/// How it ended.
+fn outcome(changed: bool, saved: bool, path: &Path) -> String {
+    match (changed, saved) {
+        (false, _) => "Nothing changed: all of it is saved already.".into(),
+        (true, true) => format!("Saved in {}", path.display()),
+        (true, false) => "Nothing was saved. Add `--yes` to save without a question.".into(),
+    }
+}
+
 /// Execute `stockwise holdings`.
 pub(super) async fn run(
     action: &HoldingsCommand,
     cfg: &WorkspaceConfig,
     format: OutputFormat,
 ) -> Result<()> {
-    let HoldingsCommand::Import {
-        file,
-        broker,
-        matches,
-        yes,
-    } = action;
+    let (file, broker, matches, yes) = match action {
+        HoldingsCommand::Import {
+            file,
+            broker,
+            matches,
+            yes,
+        } => (file, *broker, matches, *yes),
+        HoldingsCommand::Trades { file, broker, yes } => {
+            return trades::run(file, *broker, *yes, format).await;
+        }
+    };
     let folder = folder()?;
-    let found = look(&YahooFeed::new()?, &folder, cfg, *broker, file, matches).await?;
-    let path = snapshot_path(&folder, *broker);
-    let human = format == OutputFormat::Human;
-    if human {
+    let found = look(&YahooFeed::new()?, &folder, cfg, broker, file, matches).await?;
+    let path = snapshot_path(&folder, broker);
+    if format == OutputFormat::Human {
         println!("{}", preview(&found));
     }
-    let mut saved = !found.changed();
-    if !saved {
-        let ask = human && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-        saved = *yes || (ask && agreed("Save these holdings?")?);
-        if saved {
-            write_json(&path, &found.new)?;
-        }
+    let saved = !found.changed() || agreed(format, yes, "Save these holdings?")?;
+    if found.changed() && saved {
+        write_json(&path, &found.new)?;
     }
     match format {
-        OutputFormat::Human if !found.changed() => {
-            println!("Nothing changed: these holdings are saved already.");
-        }
-        OutputFormat::Human if saved => println!("Saved in {}", path.display()),
-        OutputFormat::Human => {
-            println!("Nothing was saved. Add `--yes` to save without a question.")
-        }
+        OutputFormat::Human => println!("{}", outcome(found.changed(), saved, &path)),
         OutputFormat::Json => {
             let new = &found.new;
             let out = json!({
