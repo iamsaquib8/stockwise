@@ -17,25 +17,6 @@ It is a SQLite file, `stockwise/paper.db`, in your OS data directory (`~/.local/
 `~/Library/Application Support` on macOS). Each currency starts with 100,000 the first time you
 trade in it. There is no reset command; remove the file to start again.
 
-## A test in its own folder
-
-To try a strategy with a clean account, and keep your own account and settings as they are, give the test
-[a folder of its own](commands.md#one-folder-for-everything):
-
-```bash
-export STOCKWISE_DATA_DIR="$HOME/stockwise-january"
-stockwise folder
-stockwise run sma-cross --symbols AAPL,MSFT
-```
-
-`stockwise folder` shows which account the next commands use. The variable counts only in this terminal. Set it
-again in each new one, or a command goes to your usual account. Prices are downloaded once more, because
-the folder has its own.
-
-To end the test, close the terminal or run `unset STOCKWISE_DATA_DIR`. The folder stays until you remove it.
-
-**Not apart:** broker keys are in the keyring of your system, which every folder shares.
-
 ## Orders and fills
 
 - Without `--limit`, the order is a market order. It fills from a live quote, with slippage and
@@ -55,6 +36,25 @@ To end the test, close the terminal or run `unset STOCKWISE_DATA_DIR`. The folde
 - Selling more than you hold goes short.
 - A buy that the cash in its currency does not pay for, charges included, is refused, unless it only
   closes a short. A waiting buy is cut to what the cash pays for when it fills.
+
+## A test in its own folder
+
+To try a strategy with a clean account, and keep your own account and settings as they are, give the test
+[a folder of its own](commands.md#one-folder-for-everything):
+
+```bash
+export STOCKWISE_DATA_DIR="$HOME/stockwise-january"
+stockwise folder
+stockwise run sma-cross --symbols AAPL,MSFT
+```
+
+`stockwise folder` shows which account the next commands use. The variable counts only in this terminal. Set it
+again in each new one, or a command goes to your usual account. Prices are downloaded once more, because
+the folder has its own.
+
+To end the test, close the terminal or run `unset STOCKWISE_DATA_DIR`. The folder stays until you remove it.
+
+**Not apart:** broker keys are in the keyring of your system, which every folder shares.
 
 ## Currencies
 
