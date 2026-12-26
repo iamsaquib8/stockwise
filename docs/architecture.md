@@ -11,6 +11,7 @@ src/                  the CLI
   cli/config.rs       stockwise.toml
   cli/error.rs        --json error codes
   cli/history.rs      downloading price history
+  cli/holdings/       holdings imported from a broker's file
   cli/orders.rs       order commands
   cli/quotes.rs       quotes
   cli/record.rs       vault record
