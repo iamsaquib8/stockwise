@@ -259,6 +259,9 @@ async fn submit(
         &cfg.risk,
         &quotes.prices,
     )?;
+    if *side == Side::Buy && !matches!(event, ExecutionEvent::Rejected { .. }) {
+        notes.extend(cost_model.assumption().map(String::from));
+    }
     if let (ExecutionEvent::Accepted { .. }, Some((tick, date))) = (&event, &quote) {
         notes.extend(waiting::closed_note(tick, date, WallClock::new().now_ns()));
     }

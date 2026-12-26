@@ -34,8 +34,37 @@ arithmetic. Quotes for US and Indian shares and crypto need no key.
    ask the user to install it rather than installing it yourself.
 
 Commands: `stockwise tui` (the default), `stockwise watch`,
-`stockwise statusbar`, `stockwise vault`, `stockwise backtest`, `stockwise run`,
-`stockwise order`, `stockwise venue`, `stockwise mcp`, `stockwise connect`.
+`stockwise statusbar`, `stockwise vault`, `stockwise backtest`,
+`stockwise signal check`, `stockwise run`, `stockwise order`, `stockwise venue`,
+`stockwise mcp`, `stockwise connect`.
+
+## What the User's Rule Says Today
+
+`stockwise signal check` says what a rule the user chose says about each share
+after its last finished day, next to how that rule did on it. There is no MCP
+tool for it.
+
+```bash
+stockwise signal check sma-cross --symbols INFY.NS,AAPL --json
+stockwise signal check ./my-rule.toml --group india --json
+```
+
+| Answer | Meaning |
+| :--- | :--- |
+| `enter` | The rule gave a buy signal, and the order has not filled yet |
+| `hold` | The rule bought earlier and has not sold. This is **not** a signal to buy now |
+| `exit` | The rule gave a sell signal, and the order has not filled yet |
+| `out` | The rule holds nothing and waits |
+| `no_answer` | StockWise cannot tell; `reason` says why. Never guess the answer |
+
+- The user names the rule. If they have not, ask; do not pick one for them.
+- With every answer, name the record: `return_pct` against `holding_pct`,
+  `trades`, and the `warnings`. When `enough_trades` is false, say "too few to
+  judge". When `counted_share` is false, say that the record cannot be compared.
+- When `opened_since` is true, say for `enter` and `exit` that the price the rule
+  would get is gone.
+- Never turn an answer into advice, such as "buy", "sell" or "you should", and
+  never rank shares by their record. It is the output of a rule the user chose.
 
 ## Symbols and Currencies
 
@@ -47,7 +76,8 @@ Canonical ids are uppercase `VENUE:SYMBOL`; a bare symbol becomes `AUTO:SYMBOL`.
 | India indices | `^NSEI` (NIFTY 50), `^NSEBANK`, `^BSESN` (SENSEX), `^CNXIT`, `^INDIAVIX` | Yahoo Finance (keyless) | `INR`, `in-delivery` |
 | US shares and ETFs | `AAPL`, `NVDA`, `NASDAQ:MSFT` | Yahoo Finance (keyless) | `USD`, `us-zero` (5 bps default slippage) |
 | Xetra, Milan, Toronto, Sydney, Hong Kong, Tokyo and more | `SAP.DE`, `TSX:SHOP`, `7203.T` | Yahoo Finance (keyless) | The exchange's own, `generic-bps` (0.25% each way) |
-| London, Paris, Amsterdam, Brussels, Stockholm, Zurich, Singapore, Johannesburg, Tel Aviv | `VOD.L`, `LON:VWRL`, `MC.PA`, `NESN.SW`, `D05.SI` | Yahoo Finance (keyless) | The one the feed names, `generic-bps` |
+| London | `VOD.L`, `LON:VWRL` | Yahoo Finance (keyless) | The one the feed names, `uk-shares` (0.25% each way, 0.5% stamp duty on buys; ETFs and AIM shares pay none, which StockWise cannot tell) |
+| Paris, Amsterdam, Brussels, Stockholm, Zurich, Singapore, Johannesburg, Tel Aviv | `MC.PA`, `NESN.SW`, `D05.SI` | Yahoo Finance (keyless) | The one the feed names, `generic-bps` |
 | Crypto | `BINANCE:BTCUSDT`, `COINBASE:ETH-USD`, `BTC-USD`, `ETHUSDT` | Binance or Coinbase (keyless) | `USDT` or `USD`, `crypto-bps` (10 bps) |
 
 Prices, limits and costs are always in the main currency. London shares quoted in

@@ -73,6 +73,7 @@ stockwise watch AAPL --stream --alert "AAPL > 350"
 | See what your shares earned, next to the Nifty 50 | `stockwise holdings returns` | [Returns](docs/returns.md) |
 | Get alerts | `stockwise watch --stream --alert`, `stockwise alert` | [Commands](docs/commands.md#alerts) |
 | Backtest a strategy | `stockwise backtest` | [Backtesting](docs/backtesting.md) |
+| See what your rule says today, and how good it has been | `stockwise signal check` | [Commands](docs/commands.md#signal) |
 | Write your own rules | a TOML file | [Rules](docs/backtesting.md#rules) |
 | Compare several strategies | `stockwise backtest sma-cross breakout` | [Compare](docs/backtesting.md#compare-several-strategies) |
 | Test a basket | a `rebalance` file | [Baskets](docs/backtesting.md#baskets) |

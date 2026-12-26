@@ -23,6 +23,7 @@ pub mod returns;
 pub mod risk_gate;
 pub mod rules;
 pub mod session;
+pub mod signal;
 pub mod sim;
 pub mod sizing;
 pub mod stats;
@@ -51,11 +52,12 @@ pub use replay::{ReplayConfig, ReplayResult, run_replay, run_replay_after, run_r
 pub use risk_gate::RiskGate;
 pub use rules::{RuleCondition, RulesStrategy, Watched};
 pub use session::{Broker, step, warm_up};
+pub use signal::{Answer, LastDay, MIN_TRADES, ShareSignal, account_for, read_answer, test_share};
 pub use sim::{FillTiming, NewPrice, OpenOrder, OrderTerms, SimBroker};
 pub use sizing::{DEFAULT_ORDER_QTY, SizeRule, SizedStrategy};
 pub use stats::{deflated_sharpe, expected_max_sharpe, norm_cdf, norm_ppf, probabilistic_sharpe};
 pub use strategies::{BreakoutStrategy, RsiReversionStrategy, SmaCrossStrategy, event_price_f64};
-pub use strategy::{Strategy, StrategyContext};
+pub use strategy::{MissedRebalance, Strategy, StrategyContext};
 pub use today::{QuoteDate, StartPrice};
 pub use toml_strategy::{
     StrategyKind, TomlStrategySpec, load_toml_strategy, parse_toml_strategy, resolve_strategy,

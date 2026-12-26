@@ -29,8 +29,10 @@ mod returns;
 pub mod risk;
 mod run;
 mod run_compare;
+mod run_days;
 mod run_log;
 pub mod runtime;
+mod signals;
 pub mod statusbar;
 pub mod symbols;
 
@@ -270,7 +272,7 @@ pub enum YesNo {
     No,
 }
 
-/// CLI tree (`Tui`, `Watch`, `Dashboard`, `Statusbar`, `Holdings`, `Vault`, `Backtest`, `Run`, `Compare`, `Order`, `Venue`, `Mcp`, plus `Connect`).
+/// CLI tree (`Tui`, `Watch`, `Dashboard`, `Statusbar`, `Holdings`, `Vault`, `Backtest`, `Signal`, `Run`, `Compare`, `Order`, `Venue`, `Mcp`, plus `Connect`).
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
     /// Open the live full-screen desk (the default command).
@@ -407,6 +409,13 @@ pub enum Command {
         #[arg(long, conflicts_with = "source")]
         own_prices: bool,
     },
+    /// See what your rule says about each share today.
+    #[command(after_help = "Example: stockwise signal check sma-cross --symbols AAPL,INFY.NS")]
+    Signal {
+        /// Signal operation.
+        #[command(subcommand)]
+        action: signals::SignalCommand,
+    },
     /// Run a strategy on live prices with paper money.
     #[command(after_help = "Example: stockwise run sma-cross --symbols AAPL,MSFT")]
     Run {
@@ -430,6 +439,10 @@ pub enum Command {
         /// Confirm that you mean `--live`.
         #[arg(long)]
         yes_live: bool,
+        /// Decide on the finished day, place the orders for the next open and end. Start it once between
+        /// each close and the next open, for example with launchd, cron or systemd.
+        #[arg(long, conflicts_with = "live")]
+        once: bool,
         /// Has no effect yet: `run` never opens the desk.
         #[arg(long)]
         headless: bool,
@@ -982,6 +995,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 }
             }
         }
+        Some(Command::Signal { action }) => signals::run(&cfg, action, format).await,
         Some(Command::Run {
             strategy,
             symbols,
@@ -989,6 +1003,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             size,
             live,
             yes_live,
+            once,
             ..
         }) => {
             cfg.risk
@@ -1007,19 +1022,27 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             if *live {
                 return run::live(&cfg, strategy, *yes_live);
             }
-            // It places paper orders, so it suggests and never offers a choice.
-            let typed = symbols.as_deref().or(cli.watch.as_deref());
-            let (list, _) = typed_symbols(&cfg, typed.unwrap_or_default(), None).await?;
-            run::paper(
-                &cfg,
-                cli.config.as_deref(),
-                strategy,
-                &list,
-                size.as_deref(),
-                resolution,
-                format,
-            )
-            .await
+            let running = async {
+                // It places paper orders, so it suggests and never offers a choice.
+                let typed = symbols.as_deref().or(cli.watch.as_deref());
+                let (list, _) = typed_symbols(&cfg, typed.unwrap_or_default(), None).await?;
+                run::paper(
+                    &cfg,
+                    cli.config.as_deref(),
+                    strategy,
+                    &list,
+                    size.as_deref(),
+                    resolution,
+                    *once,
+                    format,
+                )
+                .await
+            };
+            let ended = running.await;
+            if *once && let Err(e) = &ended {
+                run::tell_failure(strategy, e);
+            }
+            ended
         }
         Some(Command::Compare {
             strategy,
@@ -1446,6 +1469,9 @@ fn format_costs(side: &str, c: &CostEstimate) -> String {
         Some(price) => format!("  {label}: {price} {ccy}\n"),
         None => format!("  {label}: none, no price recovers the charges\n"),
     });
+    if let Some(note) = &c.note {
+        out.push_str(&format!("  Note          : {note}\n"));
+    }
     out
 }
 
@@ -1554,6 +1580,27 @@ mod tests {
         assert!(Cli::try_parse_from(["stockwise", "venue", "ls", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["stockwise", "mcp"]).is_ok());
         assert!(Cli::try_parse_from(["stockwise", "connect", "cursor"]).is_ok());
+    }
+
+    #[test]
+    fn a_dry_run_in_london_shows_stamp_duty_and_what_it_assumes() {
+        use rust_decimal_macros::dec;
+        use stockwise_engine::CostModel;
+        use stockwise_types::{Currency, InstrumentId, Price, Qty, Side};
+
+        let id: InstrumentId = "VOD.L".parse().unwrap();
+        let costs = CostModel::for_instrument(&id)
+            .estimate_order(
+                Side::Buy,
+                Price::try_new(dec!(10)).unwrap(),
+                Qty::new(dec!(100)),
+                Currency::GBP,
+                false,
+            )
+            .unwrap();
+        let shown = format_costs("buy", &costs);
+        assert!(shown.contains("Stamp duty  : 5\n"), "{shown}");
+        assert!(shown.contains("Note") && shown.contains("ETFs"), "{shown}");
     }
 
     #[test]

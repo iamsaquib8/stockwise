@@ -45,6 +45,8 @@ Effort: S under a day, M a few days, L a week or more.
   cash is short ([#510](https://github.com/iamsaquib8/stockwise/issues/510)); it survives a restart
 - ✅ `compare`: how far `run` has drifted from its backtest, trade by trade
   ([#513](https://github.com/iamsaquib8/stockwise/issues/513)). Why: Asked for in [freqtrade](https://github.com/freqtrade/freqtrade/issues/7190)
+- ✅ `run --once`: the computer starts a paper strategy once a day, and nothing has to stay open
+  ([#548](https://github.com/iamsaquib8/stockwise/issues/548))
 - ✅ Paper trading behind risk limits, with waiting limit orders and the cost before you order
 - ✅ Paper orders and backtests in London and other listings whose currency only the price feed knows,
   with pence booked as pounds ([#388](https://github.com/iamsaquib8/stockwise/issues/388))
