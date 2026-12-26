@@ -132,6 +132,73 @@ pub struct CostModel {
     pub slippage_bps: Decimal,
 }
 
+/// Whose charges a trade pays: the `charges` setting. Every order and backtest asks this for its
+/// cost model, so that the same trade costs the same in all of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PriceList {
+    /// The preset of each market, from [`CostModel::for_instrument`].
+    #[default]
+    Usual,
+    /// Zerodha's price list for NSE and BSE. It sells nothing else, so other markets keep theirs.
+    Zerodha,
+}
+
+impl PriceList {
+    /// The charges of a trade in `instrument`, as delivery for an Indian share.
+    #[must_use]
+    pub fn for_instrument(self, instrument: &InstrumentId) -> CostModel {
+        self.for_order(instrument, false)
+            .unwrap_or_else(|| CostModel::for_instrument(instrument))
+    }
+
+    /// The charges of one order. `None` for `intraday` on an instrument that is not an Indian one.
+    #[must_use]
+    pub fn for_order(self, instrument: &InstrumentId, intraday: bool) -> Option<CostModel> {
+        match self {
+            Self::Usual => None,
+            Self::Zerodha => CostModel::zerodha(instrument, intraday),
+        }
+        .or_else(|| CostModel::for_order(instrument, intraday))
+    }
+
+    /// The one cost model and currency of `ids`, or why they cannot be in one backtest. Those whose
+    /// currency only the price feed knows are left out until it has named it; `None` when that is all
+    /// of them.
+    pub fn for_all(
+        self,
+        ids: &[InstrumentId],
+        fallback: Currency,
+    ) -> Result<Option<(CostModel, Currency)>, String> {
+        let known: Vec<(&InstrumentId, CostModel, Currency)> = ids
+            .iter()
+            .filter(|id| !id.currency_from_feed() || id.unit().is_some())
+            .map(|id| (id, self.for_instrument(id), id.infer_currency(fallback)))
+            .collect();
+        let Some((first, model, currency)) = known.first() else {
+            return Ok(None);
+        };
+        for (id, other, ccy) in &known {
+            if other.name == model.name && other != model {
+                return Err(format!(
+                    "`{first}` and `{id}` have different charges (`{}`), so they cannot be in one replay; run separate backtests per exchange",
+                    model.name,
+                ));
+            }
+            if other.name != model.name || ccy != currency {
+                return Err(format!(
+                    "cannot mix instruments with different currencies or cost models in one replay (`{first}` uses `{}`/{}, `{id}` uses `{}`/{}); run separate backtests per market",
+                    model.name,
+                    currency.code(),
+                    other.name,
+                    ccy.code(),
+                ));
+            }
+        }
+        Ok(Some((model.clone(), *currency)))
+    }
+}
+
 impl CostModel {
     /// Zero-cost, zero-slippage model.
     #[must_use]
@@ -193,11 +260,15 @@ impl CostModel {
     /// some share groups, which the symbol does not tell.
     #[must_use]
     pub fn zerodha(instrument: &InstrumentId, intraday: bool) -> Option<Self> {
-        let exchange_pct = match instrument.venue() {
-            "NSE" => dec!(0.00307),
-            "BSE" => dec!(0.00375),
-            _ => return None,
-        };
+        if !instrument.is_indian_market() {
+            return None;
+        }
+        let name = instrument.canonical();
+        let symbol = name.symbol();
+        let bse = symbol.ends_with(".BO")
+            || symbol.starts_with("^BSE")
+            || name.venue().starts_with("BSE");
+        let exchange_pct = if bse { dec!(0.00375) } else { dec!(0.00307) };
         Some(if intraday {
             Self {
                 name: "zerodha-intraday".into(),
@@ -253,35 +324,6 @@ impl CostModel {
         }
     }
 
-    /// The one cost model and currency of `ids`, or why they cannot be in one backtest. Those whose
-    /// currency only the price feed knows are left out until it has named it; `None` when that is all
-    /// of them.
-    pub fn for_all(
-        ids: &[InstrumentId],
-        fallback: Currency,
-    ) -> Result<Option<(Self, Currency)>, String> {
-        let known: Vec<(&InstrumentId, Self, Currency)> = ids
-            .iter()
-            .filter(|id| !id.currency_from_feed() || id.unit().is_some())
-            .map(|id| (id, Self::for_instrument(id), id.infer_currency(fallback)))
-            .collect();
-        let Some((first, model, currency)) = known.first() else {
-            return Ok(None);
-        };
-        for (id, other, ccy) in &known {
-            if other.name != model.name || ccy != currency {
-                return Err(format!(
-                    "cannot mix instruments with different currencies or cost models in one replay (`{first}` uses `{}`/{}, `{id}` uses `{}`/{}); run separate backtests per market",
-                    model.name,
-                    currency.code(),
-                    other.name,
-                    ccy.code(),
-                ));
-            }
-        }
-        Ok(Some((model.clone(), *currency)))
-    }
-
     /// Cost model for one order: [`Self::for_instrument`], or the intraday preset when `intraday`
     /// is set. Returns `None` for `intraday` on an instrument that is not an Indian one.
     #[must_use]
@@ -293,10 +335,10 @@ impl CostModel {
         (default == Self::in_delivery()).then(Self::in_intraday)
     }
 
-    /// Whether this is the Indian intraday preset.
+    /// Whether these are the charges of an Indian intraday trade.
     #[must_use]
     pub fn is_intraday(&self) -> bool {
-        self.name == "in-intraday"
+        matches!(self.name.as_str(), "in-intraday" | "zerodha-intraday")
     }
 
     /// Flat basis-point taker/maker fee model for crypto venues (`10 bps` = `0.1%`).
@@ -936,5 +978,41 @@ mod tests {
             assert_eq!(model(sym).name, "us-zero", "{sym}");
         }
         assert!(CostModel::for_order(&"SAP.DE".parse().unwrap(), true).is_none());
+    }
+
+    #[test]
+    fn a_price_list_covers_its_own_market_and_leaves_the_rest_alone() {
+        let id = |sym: &str| sym.parse::<InstrumentId>().unwrap();
+        let zerodha = PriceList::Zerodha;
+        for (sym, exchange_pct) in [
+            ("NSE:INFY", dec!(0.00307)),
+            ("INFY.NS", dec!(0.00307)),
+            ("NSE_EQ:INFY", dec!(0.00307)),
+            ("^NSEI", dec!(0.00307)),
+            ("BSE:SBIN", dec!(0.00375)),
+            ("500325.BO", dec!(0.00375)),
+            ("^BSESN", dec!(0.00375)),
+        ] {
+            let model = zerodha.for_instrument(&id(sym));
+            assert_eq!(model.name, "zerodha-delivery", "{sym}");
+            assert_eq!(model.exchange_pct, exchange_pct, "{sym}");
+            let intraday = zerodha.for_order(&id(sym), true).unwrap();
+            assert_eq!(intraday.name, "zerodha-intraday", "{sym}");
+            assert!(intraday.is_intraday() && !model.is_intraday());
+        }
+        for sym in ["AAPL", "BINANCE:BTCUSDT", "VWRL.L", "SAP.DE"] {
+            let usual = CostModel::for_instrument(&id(sym));
+            assert_eq!(zerodha.for_instrument(&id(sym)), usual, "{sym}");
+            assert!(zerodha.for_order(&id(sym), true).is_none(), "{sym}");
+        }
+        for sym in ["INFY.NS", "BSE:SBIN", "AAPL"] {
+            for intraday in [false, true] {
+                assert_eq!(
+                    PriceList::default().for_order(&id(sym), intraday),
+                    CostModel::for_order(&id(sym), intraday),
+                    "{sym}"
+                );
+            }
+        }
     }
 }

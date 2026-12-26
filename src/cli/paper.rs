@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{CostModel, OpenOrder, PaperBackplane, QuoteDate};
@@ -40,8 +40,11 @@ pub(super) fn db_path() -> PathBuf {
 }
 
 pub(super) fn open_account(default_currency: Currency) -> Result<PaperBackplane> {
-    let path = db_path();
-    let mut paper = PaperBackplane::open(&path)
+    open_account_at(&db_path(), default_currency)
+}
+
+fn open_account_at(path: &Path, default_currency: Currency) -> Result<PaperBackplane> {
+    let mut paper = PaperBackplane::open(path)
         .with_context(|| format!("failed to open paper ledger at {}", path.display()))?;
     if paper.cash_balances()?.is_empty() {
         paper.deposit(Money::new(DEFAULT_PAPER_CASH, default_currency))?;
@@ -316,7 +319,7 @@ async fn preview_own_price(
 }
 
 /// What `order` would do, found out on a copy of the account that is thrown away.
-async fn preview(ctx: &McpContext, order: &Order) -> Result<OrderPreview> {
+pub(super) async fn preview(ctx: &McpContext, order: &Order) -> Result<OrderPreview> {
     let (outcome, notes) = match preview_own_price(ctx, order).await? {
         Some(found) => found,
         None => stockwise_mcp::preview_order(ctx, order)
@@ -369,13 +372,34 @@ pub async fn order(
     intraday: bool,
     format: OutputFormat,
 ) -> Result<()> {
+    let (feed, path) = (KeylessRouter::new()?, db_path());
+    order_on(
+        feed, path, cfg, side, symbol_raw, qty_raw, limit_raw, dry_run, intraday, format,
+    )
+    .await
+}
+
+/// [`order`] with the prices of `feed` and the account at `path`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn order_on(
+    feed: KeylessRouter,
+    path: PathBuf,
+    cfg: &WorkspaceConfig,
+    side: Side,
+    symbol_raw: &str,
+    qty_raw: &str,
+    limit_raw: Option<&str>,
+    dry_run: bool,
+    intraday: bool,
+    format: OutputFormat,
+) -> Result<()> {
     symbols::refuse_for_order(symbol_raw)?;
     symbols::note_listed(symbol_raw);
     let id: InstrumentId = symbol_raw
         .parse()
         .with_context(|| format!("invalid symbol `{symbol_raw}`"))?;
     ensure_supported(&id)?;
-    let Some(cost_model) = CostModel::for_order(&id, intraday) else {
+    let Some(cost_model) = cfg.charges.for_order(&id, intraday) else {
         bail_invalid!("--intraday applies only to Indian (NSE/BSE) symbols, got {id}");
     };
     let qty_dec = Decimal::from_str(qty_raw.trim())
@@ -385,7 +409,6 @@ pub async fn order(
     }
     let qty = Qty::new(qty_dec);
     // Read the ledger only if there is one: a dry run must not create it.
-    let path = db_path();
     let account = path
         .exists()
         .then(|| PaperBackplane::open(&path))
@@ -398,7 +421,6 @@ pub async fn order(
         ),
         None => (Vec::new(), false, Decimal::ZERO),
     };
-    let feed = KeylessRouter::new()?;
     let id = listed::identify(&feed, &id, account.as_ref(), reduces).await?;
     drop(account);
     ensure_bookable(&id, side, qty, &held)?;
@@ -417,6 +439,7 @@ pub async fn order(
             vault_dir: Vault::default_dir(),
             paper_db_path: path,
             default_currency: cfg.currency,
+            charges: cfg.charges,
             risk_limits: cfg.risk,
             risk_source: None,
             allow_short: false,
@@ -443,7 +466,7 @@ pub async fn order(
     let quote = market_price(&feed, &id, order_type, reduces, now_ns, &mut notes).await;
     warn(&notes);
     let quote = quote?;
-    let mut paper = open_account(cfg.currency)?;
+    let mut paper = open_account_at(&path, cfg.currency)?;
     let mut notes = Vec::new();
     let (id, quote) = listed::after_change(&paper, id, quote, order_type, reduces, &mut notes)?;
     warn(&notes);
