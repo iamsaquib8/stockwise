@@ -278,3 +278,120 @@ async fn without_a_ratio_the_user_is_told_and_nothing_changes() {
     let (_, said) = look(&crash, &mut paper, MONDAY + 2).await;
     assert_eq!(said, "");
 }
+
+/// Takes a second to answer about each share, all of which were split 2 for 1 on Monday.
+struct Slow;
+
+#[async_trait]
+impl MarketFeed for Slow {
+    fn id(&self) -> &str {
+        "slow"
+    }
+
+    async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
+        Ok(tick(id, dec!(400), MONDAY + 1))
+    }
+
+    async fn fetch_bars(
+        &self,
+        _: &InstrumentId,
+        _: &str,
+        _: usize,
+    ) -> Result<Vec<Bar>, VenueError> {
+        Ok(Vec::new())
+    }
+
+    async fn fetch_bars_between(
+        &self,
+        _: &InstrumentId,
+        _: &str,
+        _: i64,
+        _: i64,
+    ) -> Result<Vec<Bar>, VenueError> {
+        Ok(Vec::new())
+    }
+
+    async fn fetch_history(
+        &self,
+        id: &InstrumentId,
+        _: &str,
+        _: i64,
+        _: i64,
+    ) -> Result<History, VenueError> {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let split = Split {
+            instrument: id.clone(),
+            ex_ns: MONDAY,
+            ratio: SplitRatio::try_new(dec!(2), dec!(1)),
+        };
+        Ok(History {
+            splits: vec![split],
+            ..History::default()
+        })
+    }
+}
+
+/// Many holdings and a slow venue: the waiting order still meets its price, and each look goes on where
+/// the one before stopped, also when it comes hours later.
+#[tokio::test(start_paused = true)]
+async fn many_holdings_hold_up_neither_the_orders_nor_the_splits() {
+    // The order is for the last share by name.
+    let ids: Vec<InstrumentId> = (0..25)
+        .map(|n| format!("S{}", char::from(b'A' + n)).parse().unwrap())
+        .collect();
+    let mut paper = PaperBackplane::open_in_memory().unwrap();
+    let usd = Currency::USD;
+    paper.deposit(Money::new(dec!(1000000), usd)).unwrap();
+    let price = Price::try_new(dec!(1000)).unwrap();
+    let marks: BTreeMap<_, _> = ids.iter().map(|id| (id.clone(), price)).collect();
+    let limit = OrderType::Limit {
+        price: Price::try_new(dec!(900)).unwrap(),
+    };
+    let held = ids.iter().map(|id| (id, "held", OrderType::Market));
+    for (id, name, order_type) in held.chain([(&ids[24], "waits", limit)]) {
+        let order = OrderIntent::Submit {
+            client_order_id: format!("{name}-{id}"),
+            instrument: id.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(2)),
+            order_type,
+            tif: TimeInForce::Gtc,
+        };
+        let free = CostModel::none();
+        paper
+            .submit_for_next_price(&order, price, usd, &free, &LIMITS, &marks, FRIDAY + 1)
+            .unwrap();
+        let event = MarketEvent::Tick(tick(id, dec!(1000), FRIDAY + 1));
+        paper
+            .on_market(&event, &LIMITS, &marks, FRIDAY + 1)
+            .unwrap();
+    }
+    assert_eq!(paper.positions().unwrap().len(), 25);
+
+    for look_no in 0..4 {
+        let began = tokio::time::Instant::now();
+        let mut notes = Vec::new();
+        let limits = |_: &mut Vec<String>| (&LIMITS).into();
+        let now_ns = MONDAY + HOUR_NS * (look_no + 1);
+        let events = catch_up(&Slow, &mut paper, limits, now_ns, &mut notes)
+            .await
+            .unwrap();
+        assert!(began.elapsed().as_secs() <= 15, "{:?}", began.elapsed());
+        if look_no == 0 {
+            // 2 at 900 became 4 at 450, and 400 reaches that.
+            let [ExecutionEvent::Filled(fill)] = &events[..] else {
+                panic!("{events:?} {notes:?}");
+            };
+            assert_eq!(fill.fill_qty.as_decimal(), dec!(4));
+            assert!(notes.iter().any(|n| n.contains("no time")), "{notes:?}");
+        }
+    }
+    for position in paper.positions().unwrap() {
+        let want = if position.instrument == ids[24] {
+            dec!(8)
+        } else {
+            dec!(4)
+        };
+        assert_eq!(position.net_qty(), want, "{}", position.instrument);
+    }
+}

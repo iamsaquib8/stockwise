@@ -5,6 +5,7 @@ use crate::{MarketFeed, VenueError, ensure_supported};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::collections::BTreeSet;
+use std::time::Duration;
 use stockwise_engine::{EngineError, PaperBackplane, SplitCheck, SplitOutcome};
 use stockwise_types::{Bar, InstrumentId, Price, Split};
 
@@ -12,6 +13,9 @@ const DAY_NS: i64 = 86_400 * 1_000_000_000;
 
 /// A price this far outside the range of its own day was restated since.
 const RESTATED: Decimal = dec!(1.2);
+
+/// Longest a caller waits for this. The waiting orders have a time limit of their own.
+const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What [`find`] found.
 #[derive(Debug, Default)]
@@ -45,8 +49,18 @@ impl Found {
     }
 }
 
-/// Ask `feed` for splits of the shares in `checks`. `priced_ns` says when the newest known price of a
-/// share was made; without one the quote is asked for.
+/// What is known of one share.
+enum Look {
+    /// Nothing new, or no split is named although earlier prices were restated by so much.
+    None(Option<Decimal>),
+    Splits(Vec<Split>),
+    /// There was a split, and the last price is still one of an old share.
+    TooEarly,
+}
+
+/// Ask `feed` for splits of the shares in `checks`, for no longer than [`TIMEOUT`]. What was found until
+/// then counts. `priced_ns` says when the newest known price of a share was made; without one the quote is
+/// asked for.
 pub async fn find(
     feed: &dyn MarketFeed,
     checks: &[SplitCheck],
@@ -54,60 +68,93 @@ pub async fn find(
     now_ns: i64,
     notes: &mut Vec<String>,
 ) -> Found {
+    let until = tokio::time::Instant::now() + TIMEOUT;
     let mut found = Found::default();
-    for check in checks {
-        let id = &check.instrument;
-        let shown = id.to_string();
-        let shown = shown.trim_start_matches("AUTO:");
-        if ensure_supported(id).is_err() {
+    for (n, check) in checks.iter().enumerate() {
+        let id = check.instrument.clone();
+        if ensure_supported(&id).is_err() {
             continue;
         }
-        let seen_ns = check.seen.map_or(check.since_ns, |(_, ts_ns)| ts_ns);
-        let from = check.since_ns.min(seen_ns).saturating_sub(DAY_NS);
-        let history = match feed.fetch_history(id, "1d", from, now_ns).await {
-            Ok(history) => history,
-            // A share that is gone is spoken of where its price is missed.
-            Err(VenueError::NotFound(_) | VenueError::Unsupported(_)) => {
-                found.looked_up.push(id.clone());
-                continue;
+        let shown = id.to_string();
+        let shown = shown.trim_start_matches("AUTO:");
+        let looking = look(feed, check, priced_ns(&id), now_ns);
+        let Ok(looked) = tokio::time::timeout_at(until, looking).await else {
+            let left = &checks[n..];
+            let others = match left.len() - 1 {
+                0 => String::new(),
+                1 => " and 1 other share".into(),
+                others => format!(" and {others} other shares"),
+            };
+            found.failure.get_or_insert_with(|| {
+                format!(
+                    "the price source is slow: there was no time to look for splits of {shown}{others}, and waiting \
+                     orders in them were not checked. The next look goes on there"
+                )
+            });
+            found
+                .unsure
+                .extend(left.iter().map(|c| c.instrument.clone()));
+            break;
+        };
+        match looked {
+            Ok(Look::Splits(mut splits)) => {
+                found.splits.append(&mut splits);
+                found.looked_up.push(id);
             }
+            Ok(Look::TooEarly) => {
+                found.unsure.insert(id);
+            }
+            Ok(Look::None(restated)) => {
+                if let Some(times) = restated {
+                    notes.push(format!(
+                        "the price feed now gives earlier prices of {shown} divided by about {times}, as after a split, but \
+                         names no split. The ratio is not known, so nothing was changed, and its waiting orders were not \
+                         checked. The position may show a profit or loss that never happened"
+                    ));
+                    found.unsure.insert(id.clone());
+                }
+                found.looked_up.push(id);
+            }
+            // A share that is gone is spoken of where its price is missed.
+            Err(VenueError::NotFound(_) | VenueError::Unsupported(_)) => found.looked_up.push(id),
             Err(e) => {
                 found
                     .failure
                     .get_or_insert_with(|| format!("could not look for splits of {shown}: {e}"));
-                continue;
             }
-        };
-        let mut splits = history.splits;
-        splits.retain(|s| s.ex_ns > check.since_ns && s.ex_ns <= now_ns);
-        let Some(last) = splits.last() else {
-            if let Some(times) = restated(check.seen, &history.bars) {
-                notes.push(format!(
-                    "the price feed now gives earlier prices of {shown} divided by about {times}, as after a split, but \
-                     names no split. The ratio is not known, so nothing was changed, and its waiting orders were not \
-                     checked. The position may show a profit or loss that never happened"
-                ));
-                found.unsure.insert(id.clone());
-            }
-            found.looked_up.push(id.clone());
-            continue;
-        };
-        // Until the first trade in new shares, the last price is one of an old share.
-        let priced = match priced_ns(id) {
-            Some(ts_ns) => Some(ts_ns),
-            None => {
-                let quote = fetch_dated_quote(feed, id, now_ns).await;
-                quote.ok().map(|(tick, _)| tick.ts_ns)
-            }
-        };
-        if priced.is_some_and(|ts_ns| ts_ns >= last.ex_ns) {
-            found.splits.append(&mut splits);
-            found.looked_up.push(id.clone());
-        } else {
-            found.unsure.insert(id.clone());
         }
     }
     found
+}
+
+async fn look(
+    feed: &dyn MarketFeed,
+    check: &SplitCheck,
+    priced_ns: Option<i64>,
+    now_ns: i64,
+) -> Result<Look, VenueError> {
+    let id = &check.instrument;
+    let seen_ns = check.seen.map_or(check.since_ns, |(_, ts_ns)| ts_ns);
+    let from = check.since_ns.min(seen_ns).saturating_sub(DAY_NS);
+    let history = feed.fetch_history(id, "1d", from, now_ns).await?;
+    let mut splits = history.splits;
+    splits.retain(|s| s.ex_ns > check.since_ns && s.ex_ns <= now_ns);
+    let Some(last) = splits.last() else {
+        return Ok(Look::None(restated(check.seen, &history.bars)));
+    };
+    // Until the first trade in new shares, the last price is one of an old share.
+    let priced = match priced_ns {
+        Some(ts_ns) => Some(ts_ns),
+        None => {
+            let quote = fetch_dated_quote(feed, id, now_ns).await;
+            quote.ok().map(|(tick, _)| tick.ts_ns)
+        }
+    };
+    Ok(if priced.is_some_and(|ts_ns| ts_ns >= last.ex_ns) {
+        Look::Splits(splits)
+    } else {
+        Look::TooEarly
+    })
 }
 
 /// By how much the price seen on a day differs from what the venue now gives for that day, when no

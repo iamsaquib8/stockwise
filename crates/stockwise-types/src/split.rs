@@ -25,6 +25,8 @@ pub struct SplitRatio {
 
 /// A venue also lists spin-offs as splits, such as 1281 for 1000. Those change the price and leave the
 /// number of shares alone. A stock dividend of 1% is 101 for 100.
+///
+/// It is the venue's own numbers that count: 1025 for 1000 was a spin-off, though 41 for 40 is the same.
 const LARGEST_SMALLER_SIDE: i64 = 100;
 
 impl SplitRatio {
@@ -35,18 +37,17 @@ impl SplitRatio {
         let factor = Decimal::from(10_i64.checked_pow(scale)?);
         let whole = |side: Decimal| i64::try_from(side.checked_mul(factor)?.normalize()).ok();
         let (new, old) = (whole(new)?, whole(old)?);
-        if new <= 0 || old <= 0 || new == old {
+        if new <= 0 || old <= 0 || new == old || new.min(old) > LARGEST_SMALLER_SIDE {
             return None;
         }
         let (mut a, mut b) = (new, old);
         while b != 0 {
             (a, b) = (b, a % b);
         }
-        let ratio = Self {
+        Some(Self {
             new: new / a,
             old: old / a,
-        };
-        (ratio.new.min(ratio.old) <= LARGEST_SMALLER_SIDE).then_some(ratio)
+        })
     }
 
     /// New shares for [`Self::old`] ones.
@@ -99,6 +100,10 @@ mod tests {
             // General Electric, when it spun off its health and its energy business.
             (dec!(1281), dec!(1000), None),
             (dec!(1253), dec!(1000), None),
+            // Becton Dickinson, when it spun off embecta: 41 for 40 would look like a stock dividend.
+            (dec!(1025), dec!(1000), None),
+            (dec!(1250), dec!(1000), None),
+            (dec!(1.025), dec!(1), None),
             (dec!(1), dec!(1), None),
             (dec!(0), dec!(1), None),
             (dec!(-2), dec!(1), None),

@@ -15,7 +15,7 @@ use stockwise_types::{
 const MINUTE_NS: i64 = 60 * 1_000_000_000;
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
 
-/// Longest a caller waits for the prices its waiting orders missed.
+/// Longest a caller waits for the prices its waiting orders missed, after the look for splits.
 const TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Warning for when [`PaperBackplane::clock_in_doubt`].
@@ -216,30 +216,26 @@ pub async fn missed_prices(
     if orders.is_empty() && checks.is_empty() {
         return Missed::default();
     }
-    let fetching = async {
-        let mut found = splits::find(feed, checks, |_| None, now_ns, notes).await;
-        notes.extend(found.failure.take());
-        if orders.is_empty() {
-            return Missed {
-                found,
-                ..Missed::default()
-            };
-        }
-        // Their prices can be of new shares, and the orders are for old ones.
-        let mut orders = orders.to_vec();
-        orders.retain(|o| !found.unsure.contains(&o.instrument));
-        let missed = fetch_missed(feed, &orders, positions, now_ns, notes).await;
-        Missed { found, ..missed }
-    };
-    match tokio::time::timeout(TIMEOUT, fetching).await {
+    let mut found = splits::find(feed, checks, |_| None, now_ns, notes).await;
+    notes.extend(found.failure.take());
+    // The prices of these can be of new shares, and the orders are for old ones.
+    let mut orders = orders.to_vec();
+    orders.retain(|o| !found.unsure.contains(&o.instrument));
+    if orders.is_empty() {
+        return Missed {
+            found,
+            ..Missed::default()
+        };
+    }
+    let fetching = fetch_missed(feed, &orders, positions, now_ns, notes);
+    let missed = match tokio::time::timeout(TIMEOUT, fetching).await {
         Ok(missed) => missed,
         Err(_) => {
-            notes.push(
-                "the price source is slow; waiting orders and splits were not checked".into(),
-            );
+            notes.push("the price source is slow; waiting orders were not checked".into());
             Missed::default()
         }
-    }
+    };
+    Missed { found, ..missed }
 }
 
 async fn fetch_missed(

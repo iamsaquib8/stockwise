@@ -515,13 +515,14 @@ fn each_share_is_looked_up_once_in_a_quarter_of_an_hour() {
             .map(|c| (c.instrument.symbol().to_string(), c.since_ns))
             .collect()
     };
+    // The one with a waiting order first.
     let both = [
-        ("AAPL".to_string(), FRIDAY),
         ("MSFT".to_string(), FRIDAY + 5),
+        ("AAPL".to_string(), FRIDAY),
     ];
     assert_eq!(due(&paper, MONDAY - 1), both);
     paper.note_split_check(&inst("AAPL"), MONDAY - 1).unwrap();
-    assert_eq!(due(&paper, MONDAY - 1), both[1..]);
+    assert_eq!(due(&paper, MONDAY - 1), both[..1]);
     // 15:00 has come.
     assert_eq!(due(&account.open(), MONDAY + 1), both);
 }
