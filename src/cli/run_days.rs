@@ -26,9 +26,20 @@ pub(super) struct Saved {
 pub(super) struct Share {
     /// Open of the newest daily bar that was decided on, or that came too late for that.
     pub(super) decided_ns: i64,
+    /// The strategy's last order in the account when that was noted, for any share. Only later ones can
+    /// be of a later day.
+    #[serde(default)]
+    pub(super) last_order: Option<String>,
     /// Days that `run --once` came too late for, as `2026-12-22`, the oldest first.
     #[serde(default)]
     pub(super) missed: Vec<String>,
+}
+
+impl Share {
+    pub(super) fn decided(&mut self, open_ns: i64, last_order: Option<String>) {
+        self.decided_ns = self.decided_ns.max(open_ns);
+        self.last_order = last_order;
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -186,10 +197,15 @@ impl Days {
     }
 
     /// Note that `run` decided on the bar of `id` that opened at `open_ns`.
-    pub(super) fn note(&self, id: &InstrumentId, open_ns: i64) -> Result<()> {
+    pub(super) fn note(
+        &self,
+        id: &InstrumentId,
+        open_ns: i64,
+        last_order: Option<String>,
+    ) -> Result<()> {
         self.change(|saved| {
             let share = saved.shares.entry(key(id)).or_default();
-            share.decided_ns = share.decided_ns.max(open_ns);
+            share.decided(open_ns, last_order);
         })
     }
 }
@@ -214,8 +230,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let ids = ["AAPL".parse().unwrap()];
         let days = Days::claim(&dir, "sma", &ids).unwrap().unwrap();
-        days.note(&ids[0], 7).unwrap();
-        days.note(&ids[0], 5).unwrap();
+        days.note(&ids[0], 7, None).unwrap();
+        days.note(&ids[0], 5, None).unwrap();
         assert_eq!(days.read().unwrap().shares["AUTO:AAPL"].decided_ns, 7);
         #[cfg(unix)]
         {
@@ -224,7 +240,7 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         std::fs::write(&days.file, "{").unwrap();
-        assert!(days.read().is_err() && days.note(&ids[0], 9).is_err());
+        assert!(days.read().is_err() && days.note(&ids[0], 9, None).is_err());
         assert_eq!(std::fs::read_to_string(&days.file).unwrap(), "{");
         std::fs::remove_dir_all(&dir).unwrap();
     }

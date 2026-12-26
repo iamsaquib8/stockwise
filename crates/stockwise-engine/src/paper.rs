@@ -1916,10 +1916,11 @@ impl PaperBackplane {
         fills_of(&self.conn, client_order_id)
     }
 
-    /// Orders that wait or waited for a price from after `ns`, whatever became of them: id, instrument and
-    /// the time from which a price could fill them.
+    /// Orders placed to wait for a price from after `ns`, whatever became of them, in the order in which they
+    /// were placed: id, instrument and the time from which a price could fill them then.
     pub fn orders_after(&self, ns: i64) -> Result<Vec<(String, InstrumentId, i64)>, EngineError> {
-        let sql = "SELECT client_order_id, instrument, ts_ns FROM orders WHERE ts_ns > ?1";
+        let sql =
+            "SELECT client_order_id, instrument, ts_ns FROM orders WHERE ts_ns > ?1 ORDER BY rowid";
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map(params![ns], |r| {
             Ok((r.get(0)?, r.get::<_, String>(1)?, r.get(2)?))

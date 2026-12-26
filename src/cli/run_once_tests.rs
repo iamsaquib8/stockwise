@@ -1115,3 +1115,25 @@ async fn the_orders_of_a_strategy_with_a_similar_name_do_not_count() {
         assert_eq!(db.open().open_orders().unwrap().len(), n + 1, "{said:#?}");
     }
 }
+
+/// The close came so late that `run` decided on it in the next session, and then it was stopped. That
+/// order says nothing about the day it was placed on.
+#[tokio::test(start_paused = true)]
+async fn a_late_decision_of_run_does_not_take_the_next_day_with_it() {
+    let days = us_days(16);
+    let db = Db::new("late-run");
+    let mut on = session(&days, false);
+    on.keeps_days = true;
+    let late_ns = days[7].open_ts_ns + 4 * HOUR_NS;
+    on.late = Some((days[6].open_ts_ns, late_ns - days[6].close_ts_ns));
+    let from = after(&days, 5);
+    let said = on
+        .run(&db, always_in_and_out(), from, late_ns + 2 * HOUR_NS)
+        .await;
+    assert_eq!(count(&said, "BUY 1 at market"), 1, "{said:#?}");
+    assert_eq!(db.fills().len(), 1, "{said:#?}");
+    let mut once = session(&days, false);
+    let said = starts(&mut once, &db, always_in_and_out, &[after(&days, 7)]).await;
+    assert_eq!(count(&said, "orders already"), 0, "{said:#?}");
+    assert_eq!(count(&said, "SELL 1 at market, waits"), 1, "{said:#?}");
+}

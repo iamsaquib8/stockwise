@@ -271,14 +271,20 @@ impl Once {
             return Ok(());
         };
         // An order waits for a price from after the day it was decided on, and before the next one opens.
+        let mut placed = account.orders_after(*first_ns)?;
+        placed.retain(|(order, ..)| is_order_of(strategy, order));
+        // Those that were there when the last decision was noted can have a later time: a close that came late
+        // was decided on in the next session.
+        let noted = |id: &InstrumentId| {
+            let last = self.saved.shares.get(&key(id))?.last_order.as_ref()?;
+            placed.iter().position(|(order, ..)| order == last)
+        };
         let mut until: BTreeMap<&InstrumentId, i64> = BTreeMap::new();
-        for (order, instrument, from_ns) in account.orders_after(*first_ns)? {
-            if !is_order_of(strategy, &order) || !days.contains_key(&instrument) {
-                continue;
-            }
-            for id in ids.iter().filter(|id| basket || **id == instrument) {
-                let last = until.entry(id).or_insert(from_ns);
-                *last = from_ns.max(*last);
+        for id in ids {
+            let later = placed.iter().skip(noted(id).map_or(0, |n| n + 1));
+            let own = later.filter(|(_, share, _)| share == id || (basket && ids.contains(share)));
+            if let Some(from_ns) = own.map(|(.., from_ns)| *from_ns).max() {
+                until.insert(id, from_ns);
             }
         }
         let mut over = BTreeMap::new();
@@ -301,11 +307,12 @@ impl Once {
         ));
         self.anew = Some("the last start was interrupted");
         let shares = self.shares.clone();
+        let last = placed.last().map(|(order, ..)| order.clone());
         // Only what this is about: others can write to the file at the same time.
         self.days.change(|saved| {
             for (share, (_, open_ns)) in over {
                 let share = saved.shares.entry(share).or_default();
-                share.decided_ns = share.decided_ns.max(open_ns);
+                share.decided(open_ns, last.clone());
             }
             // What the strategy saved is from before that day.
             saved.strategies.remove(&shares);
@@ -326,6 +333,14 @@ fn is_order_of(strategy: &str, id: &str) -> bool {
     let number = own.and_then(|rest| rest.strip_prefix('-'));
     let number = number.map(|rest| rest.strip_prefix("stop-").unwrap_or(rest));
     number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The last order that the strategy placed in the two weeks before the bar that opened at `open_ns`, or
+/// after it. An older one is of no day that is still to be decided on.
+fn last_order(account: &PaperBackplane, strategy: &str, open_ns: i64) -> Result<Option<String>> {
+    let placed = account.orders_after(open_ns - 14 * DAY_NS)?;
+    let mut own = placed.into_iter().map(|(id, ..)| id);
+    Ok(own.rfind(|id| is_order_of(strategy, id)))
 }
 
 /// Whether the day of a finished bar can still be traded.
@@ -376,7 +391,8 @@ impl Runner<'_> {
         else {
             return;
         };
-        if let Err(e) = days.note(id, open_ns) {
+        let last = last_order(&self.broker.paper, self.strategy.name(), open_ns);
+        if let Err(e) = last.and_then(|last| days.note(id, open_ns, last)) {
             let text =
                 format!("warning: `run --once` will not know which days `run` decided on: {e:#}");
             if self.warned.insert(text.clone()) {
@@ -651,6 +667,8 @@ impl Runner<'_> {
                 orders.insert(id, order.instrument);
             }
         }
+        let newest_ns = opens.values().max().copied().unwrap_or(0);
+        let last = last_order(&self.broker.paper, self.strategy.name(), newest_ns)?;
         let last_fill = self.broker.paper.ledger().fills.last();
         let kept = Kept {
             last_fill: last_fill.map(|fill| fill.client_order_id.clone()),
@@ -668,7 +686,7 @@ impl Runner<'_> {
         days.change(|saved| {
             for (share, open_ns) in opens {
                 let share = saved.shares.entry(share).or_default();
-                share.decided_ns = share.decided_ns.max(open_ns);
+                share.decided(open_ns, last.clone());
             }
             for (share, day) in missed {
                 saved.shares.entry(share).or_default().missed.push(day);
