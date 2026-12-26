@@ -1449,23 +1449,6 @@ mod tests {
             Some(Command::Backtest { size: Some(size), .. }) if size == "25%"
         ));
 
-        // The ready files that let the computer start it.
-        let plist = include_str!("../../examples/run-once/com.example.stockwise.run-once.plist");
-        let list = plist.split("<array>").nth(1).unwrap();
-        let list = list.split("</array>").next().unwrap();
-        let mac = list.split("<string>").skip(1);
-        let mac: Vec<_> = mac.map(|s| s.split("</string>").next().unwrap()).collect();
-        let service = include_str!("../../examples/run-once/stockwise-run-once.service");
-        let line = service.lines().find_map(|l| l.strip_prefix("ExecStart="));
-        let linux: Vec<_> = line.unwrap().split(' ').collect();
-        for args in [mac, linux] {
-            let ready = Cli::try_parse_from(&args).unwrap();
-            assert!(
-                matches!(ready.command, Some(Command::Run { once: true, .. })),
-                "{args:?}"
-            );
-        }
-
         // --json and --csv are mutually exclusive.
         assert!(Cli::try_parse_from(["stockwise", "--json", "--csv", "venue", "ls"]).is_err());
 

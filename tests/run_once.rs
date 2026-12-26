@@ -48,6 +48,37 @@ fn it_refuses_what_has_no_night_between_two_days() {
     std::fs::remove_dir_all(&home).unwrap();
 }
 
+/// The commands in the ready files for launchd and systemd get as far as the check of the symbols.
+#[test]
+fn the_ready_files_start_it() {
+    let home = home("once-files");
+    let file = |name: &str| {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/run-once");
+        std::fs::read_to_string(dir.join(name)).unwrap()
+    };
+    let plist = file("com.example.stockwise.run-once.plist");
+    let list = plist.split("<array>").nth(1).unwrap();
+    let list = list.split("</array>").next().unwrap();
+    let mac = list.split("<string>").skip(1);
+    let mac: Vec<_> = mac.map(|s| s.split("</string>").next().unwrap()).collect();
+    let service = file("stockwise-run-once.service");
+    let line = service.lines().find_map(|l| l.strip_prefix("ExecStart="));
+    let linux: Vec<_> = line.unwrap().split(' ').collect();
+    for command in [mac, linux] {
+        assert!(command[0].ends_with("/stockwise"), "{command:?}");
+        // A coin is refused before anything needs the internet, and only with `--once`.
+        let args: Vec<_> = command[1..]
+            .iter()
+            .map(|arg| if *arg == "AAPL,MSFT" { "BTC-USD" } else { arg })
+            .collect();
+        assert!(args.contains(&"BTC-USD"), "{args:?}");
+        let out = run(&home, &args, None);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("around the clock"), "{args:?}: {err}");
+    }
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
 #[test]
 fn a_failure_goes_to_the_targets_of_notify() {
     let home = home("once-alert");

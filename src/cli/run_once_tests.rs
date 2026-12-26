@@ -1068,3 +1068,50 @@ async fn the_first_download_is_tried_again_while_the_network_fails() {
     assert!(format!("{:#}", never.unwrap_err()).contains("slow"));
     assert!((HOUR_NS..2 * HOUR_NS).contains(&(clock.now_ns() - began)));
 }
+
+/// The kill switch refuses the order at once, and the start is interrupted. The day is over then, also
+/// when the switch is off again an hour later.
+#[tokio::test(start_paused = true)]
+async fn a_refused_order_of_an_interrupted_start_is_not_placed_again() {
+    let days = us_days(16);
+    let db = Db::new("interrupted-refused");
+    let mut once = session(&days, false);
+    let halted = RiskLimits {
+        kill_switch_armed: true,
+        ..limits()
+    };
+    once.risk = Some(Arc::new(move || Ok(halted)));
+    let at = after(&days, 6);
+    let said = starts(&mut once, &db, always_in_and_out, &[at]).await;
+    assert_eq!(count(&said, "BUY 1 at market, refused"), 1, "{said:#?}");
+    interrupt(&db, &serde_json::json!({}));
+    once.risk = None;
+    let said = starts(&mut once, &db, always_in_and_out, &[at + HOUR_NS]).await;
+    let orders = db.open().open_orders().unwrap();
+    assert!(orders.is_empty(), "{said:#?}");
+}
+
+/// Another strategy with a longer name traded the same share on that evening.
+#[tokio::test(start_paused = true)]
+async fn the_orders_of_a_strategy_with_a_similar_name_do_not_count() {
+    fn named(name: &str) -> Box<dyn Strategy> {
+        let rules = "kind='rules'\norder_qty='1'\nentry=['close > 0']\nexit=['close < 1']";
+        from_file(&format!("name='{name}'\n{rules}"), &[AAPL])
+    }
+    let days = us_days(16);
+    let db = Db::new("similar-names");
+    let at = after(&days, 6);
+    let builds: [Build; 5] = [
+        || named("each-2"),
+        || named("each-stop-x"),
+        || named("my-each"),
+        || named("each2"),
+        || named("each"),
+    ];
+    for (n, build) in builds.into_iter().enumerate() {
+        let mut once = session(&days, false);
+        let said = starts(&mut once, &db, build, &[at + n as i64 * MINUTE_NS]).await;
+        assert_eq!(count(&said, "orders already"), 0, "{said:#?}");
+        assert_eq!(db.open().open_orders().unwrap().len(), n + 1, "{said:#?}");
+    }
+}
