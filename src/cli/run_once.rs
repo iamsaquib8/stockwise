@@ -183,7 +183,7 @@ impl Once {
             in_time: BTreeSet::new(),
         };
         if !decided.is_empty() {
-            if once.kept().is_some() {
+            if once.last_start().is_some() {
                 once.anew = Some("a share that it trades or looks at was split");
             }
             once.saved.strategies.remove(&once.shares);
@@ -216,7 +216,7 @@ impl Once {
 
     /// Forget what was decided when the paper account was removed to start again.
     fn leave_other_account(&mut self, account: &PaperBackplane) -> Result<()> {
-        let Some(kept) = self.kept() else {
+        let Some(kept) = self.last_start() else {
             return Ok(());
         };
         let mut known = true;
@@ -322,7 +322,7 @@ impl Once {
     }
 
     /// What the last whole start left.
-    fn kept(&self) -> Option<&Kept> {
+    fn last_start(&self) -> Option<&Kept> {
         self.saved.strategies.get(&self.shares)
     }
 }
@@ -409,7 +409,7 @@ impl Runner<'_> {
         let mut notes = std::mem::take(&mut once.notes);
         let shares = &once.saved.shares;
         let mut anew = once.anew.take();
-        if let Some(kept) = once.kept() {
+        if let Some(kept) = once.last_start() {
             // A split since then changes the prices the strategy knows.
             self.settings.loaded_ns = self.settings.loaded_ns.min(kept.loaded_ns);
             let since = |(share, open): (&String, &i64)| {
@@ -659,7 +659,7 @@ impl Runner<'_> {
         let Some(once) = &mut self.settings.once else {
             return Ok(());
         };
-        let before = once.kept().map(|kept| &kept.orders);
+        let before = once.last_start().map(|kept| &kept.orders);
         let own = format!("{}-", self.broker.prefix);
         for order in self.broker.paper.open_orders()? {
             let id = order.client_order_id;
