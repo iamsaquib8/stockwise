@@ -128,17 +128,9 @@ fn kept(db: &Db) -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string(kept_file(db)).unwrap()).unwrap()
 }
 
-/// As if the last start had stopped right after it placed `order` on the bar of `day`.
-fn interrupt(db: &Db, before: &serde_json::Value, shares: &str, day: &Bar) {
-    let orders = db.open().open_orders().unwrap();
-    let id = &orders.last().unwrap().client_order_id;
-    let prefix = id.split('-').take(2).collect::<Vec<_>>().join("-");
-    let opens = shares.split(',').map(|s| (s, day.open_ts_ns));
-    let opens: BTreeMap<_, _> = opens.collect();
-    let mut noted = before.clone();
-    noted["strategies"][shares]["deciding"] =
-        serde_json::json!({ "prefix": prefix, "opens": opens });
-    std::fs::write(kept_file(db), noted.to_string()).unwrap();
+/// As if the last start had stopped after its first order: its end is not noted.
+fn interrupt(db: &Db, before: &serde_json::Value) {
+    std::fs::write(kept_file(db), before.to_string()).unwrap();
 }
 
 fn count(said: &[String], text: &str) -> usize {
@@ -457,33 +449,6 @@ async fn a_first_start_without_a_close_has_missed_nothing() {
     assert_eq!(db.open().open_orders().unwrap().len(), 1);
 }
 
-/// The power failed in the very first start, before it placed an order.
-#[tokio::test(start_paused = true)]
-async fn a_first_start_that_was_interrupted_leaves_nothing_behind() {
-    let days = us_days(16);
-    let bars = with_second(&days);
-    let db = Db::new("first-interrupted");
-    let folder = db.0.join("run-days");
-    std::fs::create_dir_all(&folder).unwrap();
-    let noted = serde_json::json!({ "strategies": { "AUTO:AAPL,AUTO:MSFT": { "deciding": {
-        "prefix": "run-5",
-        "opens": { "AUTO:AAPL": days[6].open_ts_ns, "AUTO:MSFT": days[6].open_ts_ns },
-    } } } });
-    std::fs::write(folder.join("weekly.json"), noted.to_string()).unwrap();
-    let mut once = session(&bars, true);
-    // It is not taken for a split long ago, or for other settings.
-    once.split = Some(Split {
-        instrument: inst(AAPL),
-        ex_ns: days[2].open_ts_ns,
-        ratio: SplitRatio::try_new(dec!(5), dec!(1)),
-    });
-    let said = starts(&mut once, &db, weekly, &[after(&days, 6)]).await;
-    for text in ["interrupted", "starts again", "settings changed"] {
-        assert_eq!(count(&said, text), 0, "{said:#?}");
-    }
-    assert_eq!(count(&said, " close "), 2, "{said:#?}");
-}
-
 /// A close that is some minutes late is waited for.
 #[tokio::test(start_paused = true)]
 async fn a_late_close_is_waited_for() {
@@ -563,7 +528,7 @@ async fn an_interrupted_start_is_not_repeated_once_it_placed_an_order() {
         starts(&mut once, &db, always_in_and_out, &[after(&days, 6)]).await;
         let orders = db.open().open_orders().unwrap();
         assert_eq!(orders.len(), 1);
-        interrupt(&db, &before, "AUTO:AAPL", &days[6]);
+        interrupt(&db, &before);
         if !placed {
             // It stopped even before that.
             let sql = rusqlite::Connection::open(db.0.join("paper.db")).unwrap();
@@ -791,7 +756,7 @@ async fn an_interrupted_day_is_over_for_each_of_its_shares() {
     starts(&mut once, &db, both, &[after(&days, 6)]).await;
     let orders = db.open().open_orders().unwrap();
     assert_eq!(orders.len(), 2);
-    interrupt(&db, &before, "AUTO:AAPL,AUTO:MSFT", &days[6]);
+    interrupt(&db, &before);
     let mut one = session(&days, false);
     let said = starts(&mut one, &db, both, &[after(&days, 6) + HOUR_NS]).await;
     assert_eq!(count(&said, "was interrupted"), 1, "{said:#?}");
@@ -811,7 +776,7 @@ async fn a_basket_says_that_it_begins_again_after_an_interrupted_start() {
         starts(&mut once, &db, weekly, &[after(&days, n)]).await;
         n += 1;
     }
-    interrupt(&db, &before, "AUTO:AAPL,AUTO:MSFT", &days[n - 1]);
+    interrupt(&db, &before);
     let said = starts(&mut once, &db, weekly, &[after(&days, n)]).await;
     assert_eq!(
         count(&said, "because the last start was interrupted"),
@@ -961,4 +926,145 @@ async fn a_daily_start_does_not_judge_hold_if_again_inside_the_period() {
         .filter(|f| f.side == Side::Sell)
         .collect();
     assert!(sold.iter().any(|f| f.instrument == inst(AAPL)), "{sold:#?}");
+}
+
+/// The order of an interrupted start was cancelled by hand before the next one.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_order_of_an_interrupted_start_is_not_placed_again() {
+    let days = us_days(16);
+    let db = Db::new("interrupted-cancelled");
+    let mut once = session(&days, false);
+    starts(&mut once, &db, always_in_and_out, &[after(&days, 5)]).await;
+    let before = kept(&db);
+    starts(&mut once, &db, always_in_and_out, &[after(&days, 6)]).await;
+    let order = db.open().open_orders().unwrap().remove(0);
+    db.open().cancel_order(&order.client_order_id).unwrap();
+    interrupt(&db, &before);
+    let again = after(&days, 6) + HOUR_NS;
+    let said = starts(&mut once, &db, always_in_and_out, &[again]).await;
+    assert!(db.open().open_orders().unwrap().is_empty(), "{said:#?}");
+}
+
+/// Of two shares only the first was traded when the start ended. The other one is still to be decided.
+#[tokio::test(start_paused = true)]
+async fn an_interrupted_start_goes_on_with_the_shares_it_did_not_reach() {
+    let days = us_days(16);
+    let both: Build = || {
+        let text =
+            "name='each'\nkind='rules'\norder_qty='1'\nentry=['close > 0']\nexit=['close < 1']";
+        from_file(text, &[AAPL, "MSFT"])
+    };
+    let db = Db::new("interrupted-between");
+    let mut once = session(&with_second(&days), false);
+    let at = after(&days, 6);
+    starts(&mut once, &db, both, &[at]).await;
+    interrupt(&db, &serde_json::json!({}));
+    let sql = rusqlite::Connection::open(db.0.join("paper.db")).unwrap();
+    let gone = sql.execute("DELETE FROM orders WHERE instrument LIKE '%MSFT%'", []);
+    assert_eq!(gone.unwrap(), 1);
+    let said = starts(&mut once, &db, both, &[at + HOUR_NS]).await;
+    let orders = db.open().open_orders().unwrap();
+    let mut symbols: Vec<_> = orders.iter().map(|o| o.instrument.symbol()).collect();
+    symbols.sort();
+    assert_eq!(symbols, [AAPL, "MSFT"], "{said:#?}");
+}
+
+/// `run` could not write its note, or stopped just before it.
+#[tokio::test(start_paused = true)]
+async fn a_day_that_run_traded_without_a_note_is_not_traded_again() {
+    let days = us_days(16);
+    let db = Db::new("run-without-note");
+    let on = session(&days, false);
+    let (from, to) = (after(&days, 5), after(&days, 6));
+    on.run(&db, always_in_and_out(), from, to).await;
+    let orders = db.open().open_orders().unwrap();
+    assert_eq!(orders.len(), 1);
+    let mut once = session(&days, false);
+    let said = starts(&mut once, &db, always_in_and_out, &[to + HOUR_NS]).await;
+    assert_eq!(db.open().open_orders().unwrap(), orders, "{said:#?}");
+}
+
+/// Fails on the first bar after the past ones, as when the program stops in the middle of it.
+struct Stops(Box<dyn Strategy>, i64);
+
+impl Strategy for Stops {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn on_event(
+        &mut self,
+        env: &stockwise_bus::EventEnvelope<MarketEvent>,
+        ctx: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        assert!(env.payload.ts_ns() < self.1, "stopped in the middle");
+        self.0.on_event(env, ctx)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_day_on_which_run_stopped_before_it_decided_is_still_open() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::task::Poll;
+    let days = us_days(16);
+    let db = Db::new("run-stopped-in-between");
+    let mut on = session(&days, false);
+    on.keeps_days = true;
+    let (from, to) = (after(&days, 5), after(&days, 6));
+    let stops = Box::new(Stops(always_in_and_out(), days[6].close_ts_ns));
+    let mut running = Box::pin(on.run(&db, stops, from, to));
+    let stopped = std::future::poll_fn(|cx| {
+        match catch_unwind(AssertUnwindSafe(|| running.as_mut().poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            ended => Poll::Ready(ended.is_err()),
+        }
+    });
+    assert!(stopped.await);
+    drop(running);
+    let mut once = session(&days, false);
+    let said = starts(&mut once, &db, always_in_and_out, &[to + HOUR_NS]).await;
+    assert_eq!(db.open().open_orders().unwrap().len(), 1, "{said:#?}");
+}
+
+/// The answer to the last question for a price comes after the open.
+#[tokio::test(start_paused = true)]
+async fn a_start_that_asks_across_the_open_places_nothing() {
+    let days = us_days(16);
+    let db = Db::new("across-the-open");
+    let mut once = session(&days, false);
+    once.quotes_take = Some(Duration::from_secs(120));
+    let at = days[7].open_ts_ns - MINUTE_NS;
+    let (_, said) = start(&mut once, &db, always_in_and_out, at).await;
+    let sent = count(&said, "waits for the next price");
+    assert_eq!(sent, 0, "{said:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_download_is_tried_again_while_the_network_fails() {
+    let clock = TestClock::at(0, None);
+    let failing = |times: usize, why: fn() -> anyhow::Error| {
+        let asked = std::cell::Cell::new(0);
+        async move || {
+            asked.set(asked.get() + 1);
+            if asked.get() > times {
+                Ok(asked.get())
+            } else {
+                Err(why())
+            }
+        }
+    };
+    let offline = || anyhow::Error::from(VenueError::Timeout("slow".into())).context("no bars");
+    let wrong = || anyhow::Error::from(VenueError::NotFound("no such share".into()));
+    let patiently = super::once::patiently(&clock, failing(3, offline)).await;
+    assert_eq!(patiently.unwrap(), 4);
+    let began = clock.now_ns();
+    assert!(
+        super::once::patiently(&clock, failing(9, wrong))
+            .await
+            .is_err()
+    );
+    assert_eq!(clock.now_ns(), began);
+    let never = super::once::patiently(&clock, failing(usize::MAX, offline)).await;
+    assert!(format!("{:#}", never.unwrap_err()).contains("slow"));
+    assert!((HOUR_NS..2 * HOUR_NS).contains(&(clock.now_ns() - began)));
 }

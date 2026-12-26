@@ -851,6 +851,22 @@ fn status_of(conn: &Connection, client_order_id: &str) -> Result<Option<String>,
     Ok(status)
 }
 
+/// The fills of an order, the newest first.
+fn fills_of(conn: &Connection, client_order_id: &str) -> Result<Vec<Fill>, EngineError> {
+    let mut stmt = conn.prepare(
+        "SELECT client_order_id, venue_order_id, instrument, side, fill_price, fill_qty, fee_amount, fee_currency, ts_ns
+         FROM fills
+         WHERE client_order_id = ?1
+         ORDER BY id DESC",
+    )?;
+    let rows = stmt.query_map(params![client_order_id], |row| Ok(row_to_fill(row)))?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item??);
+    }
+    Ok(out)
+}
+
 /// Stored status of an order that has ended, from the last thing that happened to it. One that
 /// traded in part before it was refused is stored as cancelled.
 fn final_status(events: &[ExecutionEvent], client_order_id: &str) -> &'static str {
@@ -1897,16 +1913,21 @@ impl PaperBackplane {
 
     /// Return all persisted fills for a specific `client_order_id` (newest first).
     pub fn fills_for_order(&self, client_order_id: &str) -> Result<Vec<Fill>, EngineError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT client_order_id, venue_order_id, instrument, side, fill_price, fill_qty, fee_amount, fee_currency, ts_ns
-             FROM fills
-             WHERE client_order_id = ?1
-             ORDER BY id DESC",
-        )?;
-        let rows = stmt.query_map(params![client_order_id], |row| Ok(row_to_fill(row)))?;
+        fills_of(&self.conn, client_order_id)
+    }
+
+    /// Orders that wait or waited for a price from after `ns`, whatever became of them: id, instrument and
+    /// the time from which a price could fill them.
+    pub fn orders_after(&self, ns: i64) -> Result<Vec<(String, InstrumentId, i64)>, EngineError> {
+        let sql = "SELECT client_order_id, instrument, ts_ns FROM orders WHERE ts_ns > ?1";
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![ns], |r| {
+            Ok((r.get(0)?, r.get::<_, String>(1)?, r.get(2)?))
+        })?;
         let mut out = Vec::new();
-        for item in rows {
-            out.push(item??);
+        for row in rows {
+            let (id, instrument, from_ns) = row?;
+            out.push((id, instrument.parse()?, from_ns));
         }
         Ok(out)
     }
@@ -1919,8 +1940,11 @@ impl PaperBackplane {
     /// What became of an order that this program may not have watched, as [`Self::on_market`] would have
     /// told it. Empty while the order waits. The reason of a refusal is not stored.
     pub fn outcome(&self, client_order_id: &str) -> Result<Vec<ExecutionEvent>, EngineError> {
-        let status = self.order_status(client_order_id)?;
-        let mut fills = self.fills_for_order(client_order_id)?;
+        // Both of the same moment: another program can fill the order in between.
+        let moment = self.conn.unchecked_transaction()?;
+        let status = status_of(&moment, client_order_id)?;
+        let mut fills = fills_of(&moment, client_order_id)?;
+        drop(moment);
         fills.reverse();
         let mut events: Vec<_> = fills.into_iter().map(ExecutionEvent::Filled).collect();
         let client_order_id = client_order_id.to_string();

@@ -46,16 +46,6 @@ pub(super) struct Kept {
     pub(super) orders: BTreeMap<String, InstrumentId>,
     /// The order of the account's last fill then. Another account does not have it.
     pub(super) last_fill: Option<String>,
-    /// Set from before the first order of a start until its end is noted.
-    pub(super) deciding: Option<Deciding>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(super) struct Deciding {
-    /// What the ids of its orders begin with.
-    pub(super) prefix: String,
-    /// Open of the bar it decides on, for each share.
-    pub(super) opens: BTreeMap<String, i64>,
 }
 
 /// The one name of a share.
@@ -179,16 +169,23 @@ impl Days {
         change(&mut saved);
         let draft = self.file.with_extension("new");
         private_fs::write(&draft, &serde_json::to_vec_pretty(&saved)?).with_context(cannot)?;
-        // The orders must not be older than this after a power cut.
         OpenOptions::new()
             .write(true)
             .open(&draft)
             .and_then(|file| file.sync_all())
             .with_context(cannot)?;
-        std::fs::rename(&draft, &self.file).with_context(cannot)
+        std::fs::rename(&draft, &self.file).with_context(cannot)?;
+        // The new name is in the folder, which is written on its own.
+        #[cfg(unix)]
+        if let Some(dir) = self.file.parent() {
+            File::open(dir)
+                .and_then(|dir| dir.sync_all())
+                .with_context(cannot)?;
+        }
+        Ok(())
     }
 
-    /// Note that `run` decides on the bar of `id` that opened at `open_ns`.
+    /// Note that `run` decided on the bar of `id` that opened at `open_ns`.
     pub(super) fn note(&self, id: &InstrumentId, open_ns: i64) -> Result<()> {
         self.change(|saved| {
             let share = saved.shares.entry(key(id)).or_default();

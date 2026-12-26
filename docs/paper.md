@@ -146,7 +146,7 @@ and holidays.
   order in which they were placed. `run` waits up to a minute for a late one.
 
 It keeps what it needs in the folder `run-days` beside `paper.db`. If you delete that, it forgets the missed days
-and could trade an evening twice. To start again with a new account, remove both.
+and a basket begins again. To start again with a new account, remove both.
 
 #### Let the computer start it
 

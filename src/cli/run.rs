@@ -176,7 +176,12 @@ pub(super) async fn paper(
     let clock = WallClock::new();
     let started_ns = clock.now_ns();
     let (mut loaded_ns, mut decided, mut current) = (started_ns, BTreeMap::new(), false);
-    let (mut history, mut references) = load_bars(&*feed, &ids, &looked_at, kind, &clock).await?;
+    let load = async || load_bars(&*feed, &ids, &looked_at, kind, &clock).await;
+    let (mut history, mut references) = if once {
+        once::patiently(&clock, load).await?
+    } else {
+        load().await?
+    };
     let mut account = paper::open_account(cfg.currency)?;
     for id in &ids {
         if let Some(why) = account.currency_conflict(id)? {
@@ -221,7 +226,8 @@ pub(super) async fn paper(
     loop {
         let start = days.as_ref().filter(|_| once);
         let start = start.map(|days| {
-            once::Once::begin(days, &ids, label.clone(), &account, &history, &mut decided)
+            let named = (strategy.name(), basket, label.clone());
+            once::Once::begin(days, &ids, named, &account, &history, &mut decided)
         });
         let settings = Settings {
             once: start.transpose()?,
@@ -1826,7 +1832,6 @@ impl Runner<'_> {
             self.report_executions();
             return Ok(());
         }
-        self.note_day(&bar.instrument, bar.open_ts_ns);
         let kind = self.settings.kind;
         let head = format!(
             "{} {} close {}",
@@ -1838,6 +1843,7 @@ impl Runner<'_> {
         self.broker.after_session =
             kind == SegmentKind::Bars1d && bar.close_ts_ns - bar.open_ts_ns < 23 * HOUR_NS;
         let closed_ns = bar.close_ts_ns;
+        let (id, open_ns) = (bar.instrument.clone(), bar.open_ts_ns);
         let event = MarketEvent::Bar(bar);
         let done = step(
             self.strategy.as_mut(),
@@ -1848,6 +1854,7 @@ impl Runner<'_> {
         );
         self.report_executions();
         done?;
+        self.note_day(&id, open_ns);
         let signals = std::mem::take(&mut self.broker.signals);
         for (intent, answer) in &signals {
             if let Some(ExecutionEvent::Accepted { .. }) = answer

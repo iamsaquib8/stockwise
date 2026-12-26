@@ -62,6 +62,8 @@ struct Venue {
     /// In the last minute before the session that opens then the quote is one of that minute.
     early: Option<i64>,
     no_quotes: bool,
+    /// How long an answer with a quote is on its way.
+    quotes_take: Option<Duration>,
 }
 
 /// Asked for the history of a share after a point in time, the venue does not answer the second and the
@@ -130,6 +132,9 @@ impl MarketFeed for Venue {
         };
         let soon = |open_ns: &i64| (open_ns - MINUTE_NS..*open_ns).contains(&now);
         let ts_ns = self.early.filter(soon).map_or(ts_ns, |_| now);
+        if let Some(way) = self.quotes_take {
+            tokio::time::sleep(way).await;
+        }
         Ok(Tick {
             instrument: bar.instrument.clone(),
             ts_ns,
@@ -415,6 +420,7 @@ struct Session1 {
     label: &'static str,
     /// Seconds between two quotes, if not the usual ones.
     poll_secs: Option<u64>,
+    quotes_take: Option<Duration>,
 }
 
 impl Session1 {
@@ -445,6 +451,7 @@ impl Session1 {
             keeps_days: false,
             label: "test",
             poll_secs: None,
+            quotes_take: None,
         }
     }
 
@@ -481,6 +488,7 @@ impl Session1 {
             refuses: self.refuses.clone(),
             early: self.early,
             no_quotes: self.no_quotes,
+            quotes_take: self.quotes_take,
         };
         let mut symbols: Vec<_> = self.bars.iter().map(|b| b.instrument.clone()).collect();
         symbols.sort();
@@ -518,7 +526,7 @@ impl Session1 {
             let once = Once::begin(
                 days,
                 &symbols,
-                self.label.into(),
+                (strategy.name(), self.basket, self.label.into()),
                 &account,
                 &history,
                 &mut decided,
@@ -2330,6 +2338,7 @@ async fn a_strategy_starts_again_on_the_prices_the_venue_gives_now() {
         refuses: None,
         early: None,
         no_quotes: false,
+        quotes_take: None,
     };
     // In the prices of old shares, before a split and before the smallest reverse split there is.
     let before = |new: i64, old: i64, bar: &Bar| {
