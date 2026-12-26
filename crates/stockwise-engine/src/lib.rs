@@ -46,7 +46,7 @@ pub use indicators::{
 pub use ledger::PortfolioLedger;
 pub use live::{LiveBackplane, LiveConfirmation, LiveOrderRouter};
 pub use paper::{PaperBackplane, PaperBroker, check_order_pricing};
-pub use paper_splits::{BookedSplit, SplitCheck, SplitOutcome, split_since};
+pub use paper_splits::{BookedSplit, SplitCheck, SplitOutcome, price_jumped, split_since};
 pub use rebalance::{Every, RebalanceStrategy, Weights};
 pub use replay::{ReplayConfig, ReplayResult, run_replay, run_replay_after, run_replay_on};
 pub use risk_gate::RiskGate;

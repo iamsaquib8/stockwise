@@ -329,7 +329,7 @@ impl Once {
 }
 
 /// Whether `run` stored `id` for an order of this strategy: `<name>-<number>`, or `<name>-stop-<number>`.
-fn is_order_of(strategy: &str, id: &str) -> bool {
+pub(super) fn is_order_of(strategy: &str, id: &str) -> bool {
     let own = waiting::strategy_order_id(id).and_then(|id| id.strip_prefix(strategy));
     let number = own.and_then(|rest| rest.strip_prefix('-'));
     let number = number.map(|rest| rest.strip_prefix("stop-").unwrap_or(rest));
@@ -484,7 +484,8 @@ impl Runner<'_> {
                 let decided = traded.map(|t| (t.id.clone(), t.last_open_ns)).collect();
                 return Ok(Ended::Split { decided });
             }
-            let round = self.judge(&fetched).await;
+            let mut round = self.judge(&fetched).await;
+            self.doubt(&mut round)?;
             let patient = self.clock.now_ns() - began_ns < PATIENCE_NS;
             let mut waits = !round.missing.is_empty() || !round.looked_at.is_empty();
             if !waits || !patient || round.hurry {
@@ -505,7 +506,38 @@ impl Runner<'_> {
                 self.note(format!("waiting up to an hour: {}", texts.join(", ")));
             }
             tokio::time::sleep(PAUSE).await;
+            if !self.broker.paper.unknown_holdings().is_empty() {
+                self.catch_up().await?;
+                self.price_corrected().await?;
+            }
         }
+    }
+
+    /// Ask for the price of the holdings that lost theirs, because it was one from before a split.
+    async fn price_corrected(&mut self) -> Result<()> {
+        let now_ns = self.clock.now_ns();
+        for id in paper::priced_instruments(&self.broker.paper)? {
+            if self.broker.prices.contains_key(&id) {
+                continue;
+            }
+            if let Ok((tick, date)) = waiting::fetch_dated_quote(&*self.feed, &id, now_ns).await {
+                self.broker.paper.set_quote_date(id, date);
+                self.broker.take_price(tick.instrument, tick.last)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Wait for the answer whether a holding was split, when a buy of today would be refused without it.
+    fn doubt(&self, round: &mut Round) -> Result<()> {
+        let in_time = |(_, day): &(&InstrumentId, &Day)| **day == Day::InTime;
+        for (id, _) in round.days.iter().filter(in_time) {
+            for holding in self.in_doubt(id)? {
+                let why = format!("it is not known whether {holding} was split");
+                round.looked_at.insert(holding, why);
+            }
+        }
+        Ok(())
     }
 
     /// See which closing prices are still to come, and which days can be traded.

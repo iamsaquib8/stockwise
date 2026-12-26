@@ -86,8 +86,12 @@ fn no_other_code_chooses_a_folder() {
 #[test]
 fn tests_that_start_the_program_take_the_setting_away() {
     for (name, text) in sources() {
-        if text.contains("CARGO_BIN_EXE_stockwise") && text.contains(".env(\"HOME\"") {
-            assert!(text.contains("STOCKWISE_DATA_DIR"), "{name}");
+        if text.contains("CARGO_BIN_EXE_stockwise") {
+            let starts = text.matches(".env(\"HOME\"").count();
+            assert!(
+                text.matches("STOCKWISE_DATA_DIR").count() >= starts,
+                "{name}"
+            );
         }
     }
 }
@@ -215,6 +219,7 @@ mod unix {
         place.ok(&import);
         let test = ["backtest", "sma-cross", "--own-prices", "--symbols", "AAPL"];
         place.ok(&test);
+        place.ok(&["report", "--month", "2026-11", "--no-open"]);
         // The last price of AAPL, saved long ago under the name for a line with only that symbol. Offline
         // it is shown again, and saved with the time of this attempt.
         let hash = b"AUTO:AAPL"
@@ -242,7 +247,13 @@ mod unix {
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
-        for name in ["paper.db", "vault", "last-backtest.json", "cache"] {
+        for name in [
+            "paper.db",
+            "vault",
+            "last-backtest.json",
+            "reports",
+            "cache",
+        ] {
             assert!(names.contains(name), "{name}: {names:?}");
         }
         assert_eq!(place.home_files(), [] as [PathBuf; 0]);

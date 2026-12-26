@@ -6,7 +6,7 @@ use rust_decimal_macros::dec;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use stockwise_engine::{
-    BookedSplit, CostModel, PaperBackplane, PriceList, QuoteDate, SplitOutcome,
+    BookedSplit, CostModel, PaperBackplane, PriceList, QuoteDate, SplitOutcome, StartPrice,
 };
 use stockwise_types::{
     Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price, Qty,
@@ -672,6 +672,8 @@ fn an_order_for_old_shares_is_refused_when_another_program_has_booked_the_split(
     };
     file.open().book_split(&split, MONDAY + 1).unwrap();
 
+    // The quote that comes with the order is from after the split.
+    ours.set_quote_time(aapl.clone(), MONDAY + 1);
     let mut sell = |id: &str, qty: Decimal, known| {
         let order = OrderIntent::Submit {
             client_order_id: id.into(),
@@ -704,4 +706,237 @@ fn an_order_for_old_shares_is_refused_when_another_program_has_booked_the_split(
         !matches!(event, ExecutionEvent::Rejected { .. }),
         "{event:?}"
     );
+}
+
+/// A caller can still hand in what a share was worth when the day began, per old share: it read that
+/// before the split.
+#[test]
+fn a_start_of_the_day_from_before_a_split_counts_no_more() {
+    const CLOSE: i64 = FRIDAY + 6 * 3_600_000_000_000;
+    for (new, old, now, lost) in [
+        // Friday's 1,000 are 100 now, and nothing was lost.
+        (10, 1, dec!(100), dec!(0)),
+        // Friday's 1,000 are 10,000 now, so 7,000 is a loss and no gain.
+        (1, 10, dec!(7000), dec!(-3000)),
+    ] {
+        let account = Account::new(&format!("old-start-{new}"));
+        let mut paper = account.open();
+        fund(&mut paper, "AAPL");
+        buy(&mut paper, "AAPL", "a", dec!(10), dec!(1000), FRIDAY);
+        quote(&mut paper, "AAPL", dec!(1000), CLOSE);
+        let given = |made_ns, price| QuoteDate {
+            ts_ns: Some(made_ns),
+            start: Some(StartPrice {
+                price: px(price),
+                day: MONDAY.div_euclid(DAY_NS),
+                made_ns,
+            }),
+        };
+        // Any price brings the account to now.
+        let today = |paper: &mut PaperBackplane, at_ns| {
+            let tick = Tick {
+                instrument: inst("MSFT"),
+                ts_ns: at_ns,
+                last: px(dec!(50)),
+                size: Qty::new(dec!(1)),
+                bid: None,
+                ask: None,
+                session: SessionState::Regular,
+            };
+            let marks = BTreeMap::from([(inst("AAPL"), px(now))]);
+            paper
+                .on_market(&MarketEvent::Tick(tick), &risk(), &marks, at_ns)
+                .unwrap();
+            let price = |_: &InstrumentId| Some(px(now));
+            paper.ledger().today_pnl(Currency::USD, price).unwrap().0
+        };
+        let before = BTreeMap::from([(inst("AAPL"), given(CLOSE, dec!(1000)))]);
+        paper.set_quote_dates(&before);
+        let other = &mut account.open();
+        other.set_quote_dates(&before);
+        booked(
+            paper
+                .book_split(&split("AAPL", new, old), MONDAY + 1)
+                .unwrap(),
+        );
+        // The one that booked it, one that hands in the same again, and one that knows nothing of it.
+        assert_eq!(today(&mut paper, MONDAY + 2), lost);
+        paper.set_quote_dates(&before);
+        for paper in [&mut paper, &mut *other] {
+            assert_eq!(today(paper, MONDAY + 3), lost);
+            assert!(paper.needs_quote_date(&inst("AAPL")).unwrap());
+        }
+        // What was read since then counts.
+        for paper in [&mut paper, other] {
+            paper.set_quote_date(inst("AAPL"), given(MONDAY + 1, now + dec!(1)));
+            assert!(!paper.needs_quote_date(&inst("AAPL")).unwrap());
+            let held = dec!(10) * Decimal::from(new) / Decimal::from(old);
+            assert_eq!(today(paper, MONDAY + 4), -held);
+        }
+    }
+}
+
+/// 10 AAPL bought at 1,000 and a buy of MSFT that waits. A price that belongs to another number of AAPL than are
+/// held would be a loss or a gain that never happened, and end the buy or hide what was lost.
+#[test]
+fn a_price_of_other_shares_than_are_held_values_nothing() {
+    let tight = RiskLimits {
+        max_daily_loss: dec!(5000),
+        ..risk()
+    };
+    let waits = |tag: &str| {
+        let account = Account::new(&format!("other-shares-{tag}"));
+        let mut paper = account.open();
+        fund(&mut paper, "AAPL");
+        buy(&mut paper, "AAPL", "a", dec!(10), dec!(1000), FRIDAY);
+        let order = ("waits", Side::Buy, dec!(1), Some(dec!(60)));
+        place(&mut paper, "MSFT", order, dec!(70), FRIDAY + 1);
+        (account, paper)
+    };
+    let meets = |paper: &mut PaperBackplane, aapl: Decimal, at_ns| {
+        let tick = Tick {
+            instrument: inst("MSFT"),
+            ts_ns: at_ns,
+            last: px(dec!(50)),
+            size: Qty::new(dec!(10)),
+            bid: None,
+            ask: None,
+            session: SessionState::Regular,
+        };
+        let marks = BTreeMap::from([(inst("AAPL"), px(aapl))]);
+        let events = paper.on_market(&MarketEvent::Tick(tick), &tight, &marks, at_ns);
+        match &events.unwrap()[..] {
+            [] => "waits",
+            [ExecutionEvent::Filled(_)] => "filled",
+            [ExecutionEvent::Cancelled { .. }] => "ended",
+            other => panic!("{other:?}"),
+        }
+    };
+    // Not known whether it was split: a price that fits counts, and so does any once there is an answer.
+    let (_one, mut paper) = waits("unknown");
+    paper.set_split_unknown(inst("AAPL"));
+    assert_eq!(meets(&mut paper, dec!(100), MONDAY + 1), "waits");
+    let (_two, mut paper) = waits("fits");
+    paper.set_split_unknown(inst("AAPL"));
+    assert_eq!(meets(&mut paper, dec!(900), MONDAY + 1), "filled");
+    let (_three, mut paper) = waits("answered");
+    paper.set_split_unknown(inst("AAPL"));
+    paper.note_split_check(&inst("AAPL"), MONDAY + 1).unwrap();
+    assert_eq!(meets(&mut paper, dec!(100), MONDAY + 2), "ended");
+
+    // Its session opened after the look.
+    let (_four, mut paper) = waits("opened");
+    paper.set_looked_for_splits(MONDAY - 1);
+    let date = QuoteDate {
+        ts_ns: Some(MONDAY + 1),
+        start: None,
+    };
+    paper.set_quote_date(inst("AAPL"), date);
+    assert_eq!(meets(&mut paper, dec!(100), MONDAY + 2), "waits");
+
+    // The account noted 1,000 long ago. What counts is the price from just before the doubt.
+    for (before, want) in [(Some(px(dec!(2000))), "filled"), (None, "waits")] {
+        let (_five, mut paper) = waits(&format!("long-ago-{want}"));
+        paper.set_unknown_splits(BTreeMap::from([(inst("AAPL"), before)]));
+        assert_eq!(meets(&mut paper, dec!(2100), MONDAY + 1), want);
+    }
+
+    // Another program booked the split, and this one still has the price of an old share. When it was made
+    // settles that, however far the share has moved since the account noted its price.
+    let made = |ts_ns| QuoteDate {
+        ts_ns: Some(ts_ns),
+        start: None,
+    };
+    for (new, old, before, now) in [
+        (10, 1, dec!(1200), dec!(120)),
+        (1, 10, dec!(1200), dec!(12000)),
+        (2, 1, dec!(2000), dec!(1000)),
+    ] {
+        let (account, mut paper) = waits(&format!("made-{new}-{old}"));
+        booked(
+            account
+                .open()
+                .book_split(&split("AAPL", new, old), MONDAY + 1)
+                .unwrap(),
+        );
+        paper.set_quote_date(inst("AAPL"), made(MONDAY - 1));
+        assert_eq!(meets(&mut paper, before, MONDAY + 2), "waits");
+        // Nor does an order in the share itself use it.
+        let own = OrderIntent::Submit {
+            client_order_id: "own".into(),
+            instrument: inst("AAPL"),
+            side: Side::Buy,
+            qty: Qty::new(dec!(1)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Day,
+        };
+        let (free, usd, none) = (CostModel::none(), Currency::USD, BTreeMap::new());
+        let sent = paper.execute_order_with_marks(&own, px(before), usd, &free, &tight, &none);
+        let sent = format!("{sent:?}");
+        assert!(sent.contains("from before its split"), "{sent}");
+        paper.set_quote_time(inst("AAPL"), MONDAY + 1);
+        assert_eq!(meets(&mut paper, now, MONDAY + 3), "filled");
+    }
+    // Without a time only its size tells.
+    for (new, old, now) in [(10, 1, dec!(100)), (1, 10, dec!(10000))] {
+        let (account, mut paper) = waits(&format!("booked-{new}"));
+        paper.set_quote_dates(&BTreeMap::new());
+        booked(
+            account
+                .open()
+                .book_split(&split("AAPL", new, old), MONDAY + 1)
+                .unwrap(),
+        );
+        assert_eq!(meets(&mut paper, dec!(1000), MONDAY + 2), "waits");
+        assert_eq!(meets(&mut paper, now, MONDAY + 3), "filled");
+    }
+}
+
+/// A holding is compared with the price of the last look, or with that of its last trade. A split restates both.
+#[test]
+fn without_an_answer_a_price_is_compared_with_the_last_one_known() {
+    let account = Account::new("look-price");
+    let mut paper = account.open();
+    fund(&mut paper, "AAPL");
+    // Bought by an order that waited, so no price was noted.
+    buy(&mut paper, "AAPL", "b", dec!(2), dec!(1000), FRIDAY);
+    let db = Connection::open(account.path()).unwrap();
+    db.execute_batch("DELETE FROM last_prices").unwrap();
+    let id = inst("AAPL");
+    let doubted = |paper: &mut PaperBackplane, price: Decimal| {
+        paper.set_split_unknown(id.clone());
+        assert_eq!(paper.unknown_holdings(), std::slice::from_ref(&id));
+        paper.set_quote_time(id.clone(), MONDAY + 2);
+        let marks = BTreeMap::from([(id.clone(), px(price))]);
+        let doubts = paper.doubts(&marks, MONDAY + 2).unwrap();
+        assert!(doubts.iter().all(|d| *d == (id.clone(), Currency::USD)));
+        !doubts.is_empty()
+    };
+    let note = |paper: &PaperBackplane, price, ts_ns, sure| {
+        paper
+            .note_look_price(&id, (px(price), ts_ns), sure)
+            .unwrap();
+    };
+    assert!(doubted(&mut paper, dec!(100)) && !doubted(&mut paper, dec!(1010)));
+    // One that can be of new shares counts only when nothing newer than ten days is known.
+    note(&paper, dec!(130), MONDAY, false);
+    assert!(!doubted(&mut paper, dec!(1010)));
+    note(&paper, dec!(1290), FRIDAY + 11 * DAY_NS, false);
+    assert!(!doubted(&mut paper, dec!(1310)) && doubted(&mut paper, dec!(1000)));
+    db.execute_batch("DELETE FROM split_look_prices").unwrap();
+    // A later look says 1,300, and an older one that arrives after it changes nothing.
+    note(&paper, dec!(1300), FRIDAY + 2, true);
+    note(&paper, dec!(900), FRIDAY + 1, true);
+    let mut paper = account.open();
+    assert!(!doubted(&mut paper, dec!(1310)) && doubted(&mut paper, dec!(1000)));
+    note(&paper, dec!(130), MONDAY, false);
+    assert!(!doubted(&mut paper, dec!(1310)) && doubted(&mut paper, dec!(131)));
+    let splits = paper.book_split(&split("AAPL", 10, 1), MONDAY + 1);
+    booked(splits.unwrap());
+    assert!(!doubted(&mut paper, dec!(101)) && doubted(&mut paper, dec!(1010)));
+    note(&paper, dec!(130), MONDAY, true);
+    note(&paper, dec!(200), MONDAY + 11 * DAY_NS, false);
+    assert!(!doubted(&mut paper, dec!(201)) && doubted(&mut paper, dec!(131)));
+    paper.note_split_check(&id, MONDAY + 2).unwrap();
+    assert!(paper.unknown_holdings().is_empty());
 }
