@@ -11,7 +11,7 @@ use stockwise_types::{Bar, InstrumentId, Price, Split};
 
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
 
-/// No regular session is longer, with the closing auction and the trades after it.
+/// No regular session is longer, with its closing auction.
 const SESSION_NS: i64 = DAY_NS / 2;
 
 /// A price this far outside the range of its own day was restated since.
@@ -197,16 +197,13 @@ async fn look(
 /// trade can explain it.
 fn restated(seen: Option<(Price, i64)>, bars: &[Bar]) -> Option<Decimal> {
     let (price, ts_ns) = seen?;
-    let day = |ts_ns: i64| ts_ns.div_euclid(DAY_NS);
     // Exactly midnight stands for a price without a time.
     if ts_ns.rem_euclid(DAY_NS) == 0 {
         return None;
     }
     // The session it was made in. Sydney opens on the day before in UTC.
     let made_in = |b: &&Bar| (0..SESSION_NS).contains(&(ts_ns - b.open_ts_ns));
-    let same_day = |b: &&Bar| day(b.open_ts_ns) == day(ts_ns);
-    let bar = bars.iter().rfind(made_in);
-    let bar = bar.or_else(|| bars.iter().find(same_day))?;
+    let bar = bars.iter().rfind(made_in)?;
     let (price, low, high) = (
         price.as_decimal(),
         bar.low.as_decimal(),

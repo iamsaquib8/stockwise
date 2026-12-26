@@ -598,6 +598,10 @@ async fn shares_whose_look_fails_go_behind_the_others() {
             .on_market(&event, &LIMITS, &marks, FRIDAY + 1)
             .unwrap();
     }
+    // All of them were looked up before the open.
+    for id in &ids {
+        paper.note_split_check(id, MONDAY - 60_000_000_000).unwrap();
+    }
     for look_no in 0..3 {
         let limits = |_: &mut Vec<String>| (&LIMITS).into();
         let now_ns = MONDAY + 2 + look_no * 60_000_000_000;

@@ -286,13 +286,30 @@ fn run_does_not_trade_at_the_last_good_price() {
         said.contains("warmed up"),
         "it got as far as trading: {said}"
     );
-    if let Some((_, why)) = said.split_once("no live stream") {
-        let why = why.lines().next().unwrap_or_default();
-        assert!(why.contains("refused"), "not on this computer: {why}");
-    }
     assert!(!said.contains("101.5"), "{said}");
     assert_eq!(home.paper().open_orders().unwrap().len(), 1, "{said}");
     assert!(home.paper().positions().unwrap().is_empty(), "{said}");
+}
+
+/// The proxy settings of these tests do not count for a socket.
+#[cfg(debug_assertions)]
+#[test]
+fn no_socket_of_these_tests_leaves_this_computer() {
+    let home = Home::new("socket");
+    let mut child = home
+        .command(&["watch", "AAPL", "--stream"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    let _ = child.kill();
+    let mut said = String::new();
+    let mut stderr = child.stderr.take().unwrap();
+    stderr.read_to_string(&mut said).unwrap();
+    let _ = child.wait();
+    let why = said.lines().find(|line| line.contains("no live stream"));
+    assert!(why.is_some_and(|line| line.contains("refused")), "{said}");
 }
 
 /// The saved prices are read in one file of the program. The crates with the engine, the risk gate,

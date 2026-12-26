@@ -236,10 +236,8 @@ impl WaitingOrders {
         if self.unchecked.is_empty() || self.asked_at.is_some_and(|at| at.elapsed() < SPLIT_RETRY) {
             return Ok(false);
         }
-        let mut checks = Vec::new();
-        for id in &self.unchecked {
-            checks.extend(paper.split_check_of(id)?);
-        }
+        // Those that gave no answer last time come last.
+        let checks = paper.split_checks_of(&self.unchecked)?;
         // Others were sold or cancelled meanwhile.
         self.unchecked = checks.iter().map(|c| c.instrument.clone()).collect();
         if checks.is_empty() {
@@ -249,9 +247,29 @@ impl WaitingOrders {
         Ok(true)
     }
 
-    /// Why an order for `symbol` cannot be sent now.
-    fn refuses(&self, symbol: &str) -> Option<String> {
+    /// Why an order for `symbol` cannot be sent now. While the price on screen is from an earlier session, a
+    /// share that is held or ordered needs a look first: a new session may have begun with a split, and
+    /// its first price is not here yet.
+    fn refuses(
+        &mut self,
+        state: &DeskState,
+        paper: &PaperBackplane,
+        symbol: &str,
+    ) -> Option<String> {
         let id: InstrumentId = symbol.parse().ok()?;
+        let date = state.quote_dates().get(&id).copied();
+        let old = date.is_none_or(|date| !date.is_tradable(&id, state.now_ns));
+        if old && !self.unchecked.contains(&id) {
+            match waiting::split_unknown(paper, &id, state.now_ns) {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    self.unchecked.insert(id.clone());
+                    // At once, and not after the pause that follows a failed look.
+                    self.asked_at = None;
+                }
+                Err(e) => return Some(format!("No order placed: {e}")),
+            }
+        }
         self.unchecked.contains(&id).then(|| {
             format!(
                 "No order placed: still looking whether {} was split. Try again in a moment.",
@@ -530,7 +548,7 @@ pub async fn run_desk(
                     qty,
                     limit,
                 }) => {
-                    if let Some(why) = waiting_orders.refuses(&symbol) {
+                    if let Some(why) = waiting_orders.refuses(&state, &paper, &symbol) {
                         state.status_line.clone_from(&why);
                         set_ticket_error(&mut state, why);
                         continue;
@@ -571,6 +589,10 @@ fn sync_paper_state(state: &mut DeskState, paper: &mut PaperBackplane) -> Result
     let waiting = paper.open_orders()?;
     if splits != state.known_splits {
         set_ticket_error(state, SPLIT_FOUND.into());
+        // A second Enter must not send it: it was typed for the holdings from before.
+        if let Some(ticket) = state.order_ticket.as_mut() {
+            ticket.qty.clear();
+        }
     }
     state.known_splits = splits;
     state.paper_cash = cash;
@@ -1256,12 +1278,12 @@ mod tests {
         let mut risk = LiveRisk::new(LIMITS, Arc::new(|| Ok(LIMITS)));
         orders.catch_up(&paper).unwrap();
         // From the start on, and after the look has failed.
-        assert!(orders.refuses("AAPL").is_some());
+        assert!(orders.refuses(&state, &paper, "AAPL").is_some());
         for _ in 0..20 {
             orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(orders.refuses("AAPL").is_some());
+        assert!(orders.refuses(&state, &paper, "AAPL").is_some());
         let live = stockwise_engine::fill::price_quote(aapl, price, state.now_ns);
         let MarketEvent::Tick(live) = live else {
             unreachable!()
@@ -1280,7 +1302,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(orders.refuses("AAPL"), None);
+        assert_eq!(orders.refuses(&state, &paper, "AAPL"), None);
         assert!(
             paper.positions().unwrap().is_empty(),
             "{}",
@@ -1334,6 +1356,7 @@ mod tests {
         command.book_split(&split, state.now_ns).unwrap();
 
         state.open_order_ticket();
+        state.order_ticket.as_mut().unwrap().qty = "10".into();
         let mut sell = |state: &mut DeskState, qty| {
             let symbol = "AAPL".to_string();
             handle_submit_order(state, &mut paper, &LIMITS, symbol, Side::Sell, qty, None, 1);
@@ -1346,6 +1369,9 @@ mod tests {
         );
         let error = state.order_ticket.as_ref().unwrap().error.clone();
         assert!(error.unwrap().contains("you hold 1"));
+        // Enter once more, before anybody has read that: there is no quantity to send.
+        let ticket = state.order_ticket.as_ref().unwrap();
+        assert_eq!(ticket.qty, "");
         // Now the desk shows what is held, and an order for that goes through.
         assert_eq!(state.paper_positions[0].net_qty(), dec!(1));
         sell(&mut state, dec!(1));
@@ -1406,7 +1432,7 @@ mod tests {
         assert!(state.waiting_orders.is_empty());
         orders.asked_at = None;
         orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
-        assert_eq!(orders.refuses("AAPL"), None);
+        assert_eq!(orders.refuses(&state, &paper, "AAPL"), None);
         drop((paper, other));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1443,7 +1469,7 @@ mod tests {
         state.groups[0].rows[0].price_ts_ns = open_ns + 1;
         for _ in 0..20 {
             orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
-            assert!(orders.refuses("AAPL").is_some());
+            assert!(orders.refuses(&state, &paper, "AAPL").is_some());
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(
@@ -1456,7 +1482,36 @@ mod tests {
         paper = PaperBackplane::open_in_memory().unwrap();
         orders.asked_at = None;
         orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
-        assert_eq!(orders.refuses("AAPL"), None);
+        assert_eq!(orders.refuses(&state, &paper, "AAPL"), None);
+    }
+
+    /// A session has opened, and the row still shows the price of the one before.
+    #[tokio::test]
+    async fn an_order_on_an_old_price_waits_for_a_look_for_splits() {
+        let (mut state, mut paper) = old_holding();
+        sync_paper_state(&mut state, &mut paper).unwrap();
+        let market: Arc<dyn MarketFeed> = Arc::new(NoSplit(state.now_ns));
+        let mut feeds = DeskFeeds::new(Arc::clone(&market), LiveConfig::default());
+        let mut orders = WaitingOrders::new(market);
+        let mut risk = LiveRisk::new(LIMITS, Arc::new(|| Ok(LIMITS)));
+        // With a price of now, its first one of the session has asked for a look already.
+        assert_eq!(orders.refuses(&state, &paper, "AAPL"), None);
+        for row in &mut state.groups[0].rows {
+            row.price_ts_ns = state.now_ns - 3 * 86_400_000_000_000;
+        }
+        let why = orders.refuses(&state, &paper, "AAPL");
+        assert!(why.unwrap().contains("was split"));
+        // Nothing of this one is held or ordered.
+        assert_eq!(orders.refuses(&state, &paper, "NVDA"), None);
+        for _ in 0..200 {
+            orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
+            if orders.unchecked.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        state.now_ns = now_ns();
+        assert_eq!(orders.refuses(&state, &paper, "AAPL"), None);
     }
 
     /// Others that use the account must look again themselves when a session opened during the look.
@@ -1504,8 +1559,13 @@ mod tests {
         while orders.task.try_join_next().is_none() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(orders.refuses("AAPL").unwrap().contains("split"));
-        assert_eq!(orders.refuses("NVDA"), None);
+        assert!(
+            orders
+                .refuses(&state, &paper, "AAPL")
+                .unwrap()
+                .contains("split")
+        );
+        assert_eq!(orders.refuses(&state, &paper, "NVDA"), None);
         assert_eq!(paper.positions().unwrap()[0].net_qty(), dec!(10));
 
         venue.1.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1529,7 +1589,7 @@ mod tests {
         state.groups[0].rows[0].price_ts_ns = open_ns + 2;
         orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
         assert!(orders.task.is_empty() && orders.unchecked.is_empty());
-        assert_eq!(orders.refuses("AAPL"), None);
+        assert_eq!(orders.refuses(&state, &paper, "AAPL"), None);
     }
 
     /// Today's result with everything at `price`, and whether every start is known.
