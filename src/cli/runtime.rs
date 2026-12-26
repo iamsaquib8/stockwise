@@ -11,7 +11,7 @@ use crate::cli::record;
 use crate::cli::references;
 use crate::cli::report::{self, BacktestOutput};
 use crate::cli::symbols;
-use crate::cli::{OutputFormat, VaultCommand, csv_escape, output, own, paper};
+use crate::cli::{OutputFormat, VaultCommand, csv_escape, output, own, paper, statusbar};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use std::io::{IsTerminal, Read};
@@ -141,17 +141,22 @@ pub async fn run_watch(
     let mut errors = Vec::new();
     let mut first_error = None;
     let mut searches = 3;
+    let now = chrono::Utc::now().timestamp();
     for id in &ids {
         match router.fetch_quote_with_prev_close(id).await {
-            Ok((tick, prev)) => rows.push(quotes::quote_row(id, &tick, prev)),
+            Ok((tick, prev)) => {
+                statusbar::keep_quote(id, &tick, prev, now);
+                rows.push(quotes::quote_row(id, &tick, prev));
+            }
             Err(err) => {
-                let mut row = quotes::failed_row(id, &err);
+                let (mut row, mut warning) = quotes::failed_with_last(id, &err, None, now);
                 if searches > 0 && symbols::worth_a_search(id, &err) {
                     searches -= 1;
                     let feed = YahooFeed::new().context("failed to initialize search")?;
-                    row.error = Some(symbols::searched_error(&feed, id, &err).await);
+                    warning = symbols::searched_error(&feed, id, &err).await;
+                    row.error = Some(warning.clone());
                 }
-                errors.extend(row.error.clone());
+                errors.push(warning);
                 rows.push(row);
                 first_error.get_or_insert(err);
             }
@@ -160,7 +165,7 @@ pub async fn run_watch(
     // When everything failed, the returned error carries the reasons.
     let all_failed = errors.len() == ids.len();
     if all_failed {
-        rows.clear();
+        rows.retain(|row| row.last_good.is_some());
     }
     let warnings: &[String] = if all_failed { &[] } else { &errors };
     emit_quotes(format, &rows, warnings, true)?;
