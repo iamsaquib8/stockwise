@@ -75,10 +75,14 @@ stockwise watch AAPL --stream --alert "AAPL > 350"
 | Backtest a strategy | `stockwise backtest` | [Backtesting](docs/backtesting.md) |
 | See what your rule says today, and how good it has been | `stockwise signal check` | [Commands](docs/commands.md#signal) |
 | Write your own rules | a TOML file | [Rules](docs/backtesting.md#rules) |
+| Compare several strategies | `stockwise backtest sma-cross breakout` | [Compare](docs/backtesting.md#compare-several-strategies) |
 | Test a basket | a `rebalance` file | [Baskets](docs/backtesting.md#baskets) |
+| Place a paper order | `stockwise order buy`, `stockwise order sell` | [Paper trading](docs/paper.md) |
 | Forward-test on paper | `stockwise run` | [Paper trading](docs/paper.md#run) |
 | Check a paper run against its backtest | `stockwise compare` | [Paper trading](docs/paper.md#compare-run-with-its-backtest) |
 | Use Indian exchange files | `stockwise vault pull --source nse` | [Data](docs/data.md#official-indian-prices) |
+| Test on your own prices | `stockwise vault import` | [Data](docs/data.md#your-own-prices) |
+| Check an order from Zerodha's Kite CLI | `stockwise order check` | [Commands](docs/commands.md#check-a-kite-order-before-you-send-it) |
 | Ask your AI app | `stockwise connect` | [AI apps](docs/ai.md) |
 
 ## What it does not do yet
@@ -86,12 +90,12 @@ stockwise watch AAPL --stream --alert "AAPL > 350"
 - It does not place real orders.
 - The broker connectors are unverified.
 - Backtests do not sell short.
-- The free price feeds can be late, wrong or unavailable.
+- The free price feeds can be late, wrong or unavailable. When one fails, `watch` shows the last price it saw with its age, and orders are refused.
 - The full list is under [current limits](docs/backtesting.md#current-limits). Plans are in the [roadmap](ROADMAP.md).
 
 ## Safety
 
-Paper trading is the default. Risk limits check every paper order; they reduce mistakes but do not prevent losses. StockWise is educational software, **not financial advice**, and is not a SEBI-registered investment adviser or research analyst. Read the [disclaimer](DISCLAIMER.md).
+Paper trading is the default. Risk limits check every paper order; they reduce mistakes but do not prevent losses. An AI app that you connect can place paper orders, never real ones. StockWise is educational software, **not financial advice**, and is not a SEBI-registered investment adviser or research analyst. Read the [disclaimer](DISCLAIMER.md).
 
 ## Docs
 
