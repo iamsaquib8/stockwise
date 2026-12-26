@@ -1,10 +1,11 @@
 //! The `watch` rows and how they print.
 
 use super::{OutputFormat, csv_escape, history::now_ns, statusbar, symbols};
+use crate::cli::statusbar::Row;
 use anyhow::Result;
 use chrono::{DateTime, Local, SecondsFormat, TimeZone, Utc};
 use serde::Serialize;
-use stockwise_types::{Currency, InstrumentId, Price, Tick};
+use stockwise_types::{Currency, InstrumentId, Price, Tick, fmt_age};
 use stockwise_venues::{VenueError, quote_currency_known, route_venue, venue_label};
 
 /// Live quote row returned by `stockwise watch`. A symbol with no quote has only
@@ -30,6 +31,66 @@ pub struct QuoteRow {
     /// `ts_ns` for a reader: when the market made the price, in UTC. Crypto prices carry the time
     /// they were asked for.
     pub time: Option<String>,
+    /// For a symbol whose source failed. Apart from `last`, so that nobody takes it for current.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_good: Option<LastGood>,
+}
+
+/// The last price of a source that does not answer now. Only for showing.
+#[derive(Debug, Clone, Serialize)]
+pub struct LastGood {
+    pub price: String,
+    pub currency: Option<String>,
+    /// When the market made it, in UTC.
+    pub time: Option<String>,
+    pub age_seconds: i64,
+}
+
+impl LastGood {
+    fn new(row: &Row, now: i64) -> Option<Self> {
+        Some(Self {
+            price: row.last?.to_string(),
+            currency: currency(&row.instrument()?),
+            time: row.ts_ns.map(utc_time),
+            age_seconds: row.age_secs(now)?,
+        })
+    }
+
+    fn age(&self) -> String {
+        fmt_age(self.age_seconds.saturating_mul(1_000_000_000))
+    }
+}
+
+/// Whether `err` says nothing about the symbol itself, so that its last price still means something.
+fn source_failed(err: &VenueError) -> bool {
+    matches!(
+        err,
+        VenueError::Http(_)
+            | VenueError::Parse(_)
+            | VenueError::RateLimited { .. }
+            | VenueError::Disconnected(_)
+            | VenueError::Timeout(_)
+    )
+}
+
+/// The row of a symbol that failed, with its last good quote, and the warning about it. `seen` is a
+/// quote from earlier in this run; else the one saved on disk is used.
+pub(super) fn failed_with_last(
+    id: &InstrumentId,
+    err: &VenueError,
+    seen: Option<Row>,
+    now: i64,
+) -> (QuoteRow, String) {
+    let mut row = failed_row(id, err);
+    let mut warning = row.error.clone().unwrap_or_default();
+    if source_failed(err) {
+        let last = seen.or_else(|| statusbar::last_good(id));
+        row.last_good = last.and_then(|r| LastGood::new(&r, now));
+    }
+    if let Some(last) = &row.last_good {
+        warning.push_str(&format!("; the last good price is {} old", last.age()));
+    }
+    (row, warning)
 }
 
 /// `2026-12-23T21:00:00Z`, for machines.
@@ -101,6 +162,7 @@ pub(super) fn quote_row(id: &InstrumentId, tick: &Tick, prev: Option<Price>) -> 
         error: None,
         source: route_venue(id).to_string(),
         time: Some(utc_time(tick.ts_ns)),
+        last_good: None,
     }
 }
 
@@ -121,6 +183,7 @@ pub(super) fn failed_row(id: &InstrumentId, err: &VenueError) -> QuoteRow {
         error: Some(symbols::plain_error(id, err)),
         source: route_venue(id).to_string(),
         time: None,
+        last_good: None,
     }
 }
 
@@ -138,7 +201,21 @@ where
     let mut out = line([
         "SYMBOL", "SOURCE", "LAST", "CHG%", "CCY", "BID", "ASK", "TIME",
     ]);
-    for r in rows.iter().filter(|r| r.error.is_none()) {
+    for r in rows {
+        if let Some(last) = &r.last_good {
+            let currency = last.currency.as_deref().unwrap_or("-");
+            out.push_str(&format!(
+                "\n{:<16} {:<8} {:>12} {:>8} {currency:<3} {:>28}",
+                r.symbol,
+                r.source,
+                last.price,
+                "-",
+                format!("last good price, {} old", last.age())
+            ));
+        }
+        if r.error.is_some() {
+            continue;
+        }
         let change = match &r.change_pct {
             Some(c) if !c.starts_with('-') && c.contains(|d| matches!(d, '1'..='9')) => {
                 format!("+{c}%")
@@ -163,6 +240,7 @@ where
 }
 
 fn csv_row(r: &QuoteRow) -> String {
+    let last_good = r.last_good.as_ref();
     let text = |v: &Option<String>| csv_escape(v.as_deref().unwrap_or(""));
     [
         csv_escape(&r.symbol),
@@ -179,12 +257,16 @@ fn csv_row(r: &QuoteRow) -> String {
         text(&r.error),
         csv_escape(&r.source),
         text(&r.time),
+        last_good.map(|l| csv_escape(&l.price)).unwrap_or_default(),
+        text(&last_good.and_then(|l| l.time.clone())),
+        last_good
+            .map(|l| l.age_seconds.to_string())
+            .unwrap_or_default(),
     ]
     .join(",")
 }
 
-const CSV_HEADER: &str =
-    "symbol,venue,last,bid,ask,spread,size,ts_ns,currency,prev_close,change_pct,error,source,time";
+const CSV_HEADER: &str = "symbol,venue,last,bid,ask,spread,size,ts_ns,currency,prev_close,change_pct,error,source,time,last_good_price,last_good_time,last_good_age_seconds";
 
 pub(super) fn emit_quotes(
     format: OutputFormat,
@@ -279,9 +361,9 @@ mod tests {
         assert_eq!(json[0]["source"], "yahoo");
         assert_eq!(json[1]["source"], "coinbase");
         assert_eq!(json[0]["time"], "2023-11-14T22:13:20Z");
-        assert_eq!(CSV_HEADER.split(',').next_back(), Some("time"));
+        assert!(CSV_HEADER.contains(",error,source,time"));
         let csv = csv_row(&rows[0]);
-        assert!(csv.ends_with(",yahoo,2023-11-14T22:13:20Z"), "{csv}");
+        assert!(csv.ends_with(",yahoo,2023-11-14T22:13:20Z,,,"), "{csv}");
         assert_eq!(csv.split(',').count(), CSV_HEADER.split(',').count());
 
         let text = shown(&rows);
@@ -305,6 +387,49 @@ mod tests {
         let json = serde_json::to_value(&failed).unwrap();
         assert_eq!(json["source"], "yahoo");
         assert!(json["time"].is_null(), "{json}");
+    }
+
+    #[test]
+    fn a_failed_source_leaves_the_last_good_price_apart_from_current_ones() {
+        let id: InstrumentId = "VOD.L".parse().unwrap();
+        let unit = stockwise_types::QuoteUnit::from_feed("GBp").unwrap();
+        let tick = Tick {
+            instrument: id.clone().with_unit(unit),
+            ts_ns: NOW_NS,
+            last: Price::from_mantissa(1_267, 3).unwrap(),
+            size: Qty::default(),
+            bid: None,
+            ask: None,
+            session: SessionState::Regular,
+        };
+        let now = NOW_NS / 1_000_000_000 + 3 * 3600;
+        let seen = Row::quoted(&id, &tick, None, now);
+        let slow = VenueError::Timeout("yahoo".into());
+        let (row, warning) = failed_with_last(&id, &slow, Some(seen.clone()), now);
+        assert!(
+            warning.ends_with("; the last good price is 3h old"),
+            "{warning}"
+        );
+        assert_eq!(row.last, None);
+        assert_eq!(row.currency, None);
+        let last = row.last_good.as_ref().unwrap();
+        assert_eq!(last.price, "1.267");
+        assert_eq!(last.currency.as_deref(), Some("GBP"));
+        assert_eq!(last.age_seconds, 3 * 3600);
+        let csv = csv_row(&row);
+        assert!(
+            csv.ends_with(",yahoo,,1.267,2023-11-14T22:13:20Z,10800"),
+            "{csv}"
+        );
+        assert_eq!(csv.split(',').count(), CSV_HEADER.split(',').count());
+        let text = shown(&[row]);
+        assert!(text.ends_with("last good price, 3h old"), "{text}");
+        assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
+
+        // The source answered: it has no such symbol, so an old price of it says nothing.
+        let gone = VenueError::NotFound("404".into());
+        let (row, warning) = failed_with_last(&id, &gone, Some(seen), now);
+        assert!(row.last_good.is_none() && !warning.contains("last good"));
     }
 
     #[test]
