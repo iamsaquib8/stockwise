@@ -89,6 +89,16 @@ pub(crate) fn clear_progress() {
 const FIRST_LINE: Duration = Duration::from_secs(5);
 const NEXT_LINE: Duration = Duration::from_secs(10);
 
+/// The place of a symbol among several, which is on the terminal. The line is cleared when this is
+/// dropped, so also when loading is refused, fails or is stopped.
+pub(super) struct Place(String);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        clear_progress();
+    }
+}
+
 /// Says on stderr how far a load of several symbols is. A terminal shows the place of each symbol on
 /// one line that is replaced. Anything else gets a whole line now and then, and none when it is quick.
 pub(super) struct Loading {
@@ -117,9 +127,8 @@ impl Loading {
         }
     }
 
-    /// Say that `id` is next. Returns its place for [`load_next`]. Whoever shows nothing more clears the
-    /// line with [`clear_progress`].
-    pub(super) fn next(&mut self, id: &InstrumentId) -> Option<String> {
+    /// Say that `id` is next. The place that a terminal shows stays there until it is dropped.
+    pub(super) fn next(&mut self, id: &InstrumentId) -> Option<Place> {
         let (place, line) = self.step(id, self.since.elapsed());
         if let Some(place) = &place {
             eprint!("\r\x1b[K{place}: loading {} ", self.what);
@@ -127,7 +136,7 @@ impl Loading {
         if let Some(line) = line {
             eprintln!("{line}");
         }
-        place
+        place.map(Place)
     }
 
     /// The place of `id` for a terminal, or a line for anything else when one is due after `elapsed`.
@@ -188,8 +197,7 @@ struct Terminal;
 #[derive(Default)]
 struct ForReport {
     unofficial: Mutex<Option<Bar>>,
-    /// Place among several symbols, which is on the terminal.
-    place: Option<String>,
+    place: Option<Place>,
 }
 
 impl Reporter for ForReport {
@@ -206,7 +214,7 @@ impl Reporter for ForReport {
                 },
                 Some(place),
             ) => {
-                let text = downloading_text(Some(place), id, resolution, from_ns);
+                let text = downloading_text(Some(&place.0), id, resolution, from_ns);
                 eprint!("\r\x1b[K{text} ");
             }
             (other, place) => {
@@ -302,7 +310,7 @@ pub async fn load_from(
 /// [`load_from`] for one of several symbols, whose `place` [`Loading::next`] has shown.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn load_next(
-    place: Option<String>,
+    place: Option<Place>,
     source: Option<bhavcopy::Source>,
     feed: &dyn MarketFeed,
     vault: &Vault,
@@ -313,23 +321,20 @@ pub(super) async fn load_next(
     lead_ns: i64,
 ) -> Result<(Vec<Bar>, Option<Bar>)> {
     bhavcopy::refuse_raw(id)?;
-    let shown = place.is_some();
+    if let Some(source) = source {
+        // The files have notes and a progress line of their own.
+        drop(place);
+        let bars = bhavcopy::load_bars(source, vault, id, kind, from, to, lead_ns).await?;
+        return Ok((bars, None));
+    }
     let report = ForReport {
         place,
         ..ForReport::default()
     };
-    let bars = match source {
-        Some(source) => bhavcopy::load_bars(source, vault, id, kind, from, to, lead_ns).await,
-        None => {
-            let range = (from, to);
-            history::load_with_lead(feed, vault, id, kind, range, lead_ns, &report).await
-        }
-    };
-    if shown {
-        clear_progress();
-    }
+    let range = (from, to);
+    let bars = history::load_with_lead(feed, vault, id, kind, range, lead_ns, &report).await?;
     let unofficial = report.unofficial.into_inner();
-    Ok((bars?, unofficial.unwrap_or_else(|e| e.into_inner())))
+    Ok((bars, unofficial.unwrap_or_else(|e| e.into_inner())))
 }
 
 /// Bars for a backtest: the saved ones, topped up first.

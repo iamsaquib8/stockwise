@@ -106,6 +106,9 @@ pub(super) async fn paper(
     let feed = Arc::new(KeylessRouter::new()?);
     let ids = InstrumentId::one_per_listing(ids);
     eprintln!("{}", history::loading_text(&ids));
+    let ask = |id: &InstrumentId| id.currency_from_feed() && id.unit().is_none();
+    let asked = ids.iter().filter(|id| ask(id)).count();
+    let mut loading = history::Loading::new("currencies", asked);
     let mut listed = Vec::new();
     for id in ids {
         if !hours_known(&id) {
@@ -114,6 +117,7 @@ pub(super) async fn paper(
             );
         }
         ensure_supported(&id)?;
+        let _place = ask(&id).then(|| loading.next(&id)).flatten();
         listed.push(with_currency(&*feed, &id).await.with_context(|| {
             format!("the currency of {id} is not known, so it cannot be traded")
         })?);
@@ -1547,11 +1551,9 @@ impl Runner<'_> {
                 continue;
             }
             let from = now_ns - 10 * DAY_NS;
-            let shown = loading.as_mut().and_then(|loading| loading.next(&id));
+            let place = loading.as_mut().and_then(|loading| loading.next(&id));
             let daily = self.feed.fetch_history(&id, "1d", from, now_ns).await;
-            if shown.is_some() {
-                history::clear_progress();
-            }
+            drop(place);
             let known = self.broker.sessions.contains_key(&id);
             let due = match daily.ok().and_then(|d| Session::from_daily(&id, &d)) {
                 Some(session) => {
