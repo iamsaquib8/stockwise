@@ -312,7 +312,7 @@ async fn at_current_prices(
             .fetch_history(id, resolution, from_ns, clock.now_ns())
             .await
             .with_context(|| format!("no prices for {id}"))?;
-        replace_bars(saved, now.bars).with_context(|| format!("no prices for {id} yet"))
+        replace_bars(saved, now).with_context(|| format!("no prices for {id} yet"))
     };
     let mut by_symbol: BTreeMap<InstrumentId, Vec<Bar>> = BTreeMap::new();
     for bar in history {
@@ -331,20 +331,14 @@ async fn at_current_prices(
     Ok((history, looked_at))
 }
 
-/// `saved` with each bar as it is in `now`. One that is missing there is left out, unless it is newer than
-/// all of them: that is a last day without an official close, which was only just loaded. `None` when `now`
-/// has none of the bars.
-fn replace_bars(saved: Vec<Bar>, now: Vec<Bar>) -> Option<Vec<Bar>> {
-    let mut now: BTreeMap<i64, Bar> = now.into_iter().map(|bar| (bar.open_ts_ns, bar)).collect();
-    let last_ns = *now.last_key_value()?.0;
-    let mut found = false;
-    let bars = saved.into_iter().filter_map(|bar| {
-        let current = now.remove(&bar.open_ts_ns);
-        found |= current.is_some();
-        current.or((bar.open_ts_ns > last_ns).then_some(bar))
-    });
-    let bars = bars.collect();
-    found.then_some(bars)
+/// The bars of `saved` as they are in `now`, also a last day without an official close. One that is missing
+/// there is left out: it can be of old shares. `None` when `now` has none of them.
+fn replace_bars(saved: Vec<Bar>, now: History) -> Option<Vec<Bar>> {
+    let now = now.bars.into_iter().chain(now.unofficial);
+    let mut now: BTreeMap<i64, Bar> = now.map(|bar| (bar.open_ts_ns, bar)).collect();
+    let bars = saved.iter().filter_map(|bar| now.remove(&bar.open_ts_ns));
+    let bars: Vec<_> = bars.collect();
+    (!bars.is_empty()).then_some(bars)
 }
 
 /// Refuse saved prices in another currency than the feed quotes `id` in now: the strategy would see a

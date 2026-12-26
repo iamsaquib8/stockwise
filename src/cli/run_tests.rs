@@ -2269,10 +2269,16 @@ async fn a_strategy_starts_again_on_the_prices_the_venue_gives_now() {
             assert_eq!(looked_at[0].1, bars[..11]);
         }
     }
-    // The venue has no bar for one day, and no official close for the last one yet.
-    let listed = [&bars[..3], &bars[4..11]].concat();
-    let loaded = (bars.clone(), Vec::new());
-    let feed = venue(None, listed.clone());
+    // The venue leaves out one day and the last three, which were saved before the split. The day after
+    // those has no official close yet, and comes apart from the others.
+    let listed = [&bars[..3], &bars[4..8]].concat();
+    let mut saved = bars.clone();
+    for bar in &mut saved[8..11] {
+        *bar = before(5, 1, bar);
+    }
+    let mut feed = venue(None, listed.clone());
+    feed.unofficial = Some(bars[11].clone());
+    let loaded = (saved, Vec::new());
     let (history, _) = at_current_prices(&feed, loaded, kind, clock.as_ref())
         .await
         .unwrap();
