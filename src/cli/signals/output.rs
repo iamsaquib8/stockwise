@@ -7,10 +7,12 @@ use crate::cli::report::short;
 use crate::cli::{OutputFormat, csv_escape};
 use anyhow::Result;
 use chrono::{DateTime, Datelike, NaiveDate};
+use rust_decimal::prelude::ToPrimitive;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use stockwise_engine::benchmark::{Benchmark, index_name, timing_sentence};
 use stockwise_engine::{Answer, MIN_TRADES, ShareSignal, StrategyKind, TomlStrategySpec};
-use stockwise_types::Bar;
+use stockwise_types::{Bar, Side};
 
 /// Widest line. The fixed sentences are up to this long.
 const WIDTH: usize = 90;
@@ -34,16 +36,16 @@ pub(super) fn emit(
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
         OutputFormat::Csv => print!("{}", csv(rows)),
-        OutputFormat::Human => print!("{}", human(rows, spec)),
+        OutputFormat::Human => print!("{}", human(rows, spec, from_ns)),
     }
     Ok(())
 }
 
-/// A card for one share, a table for more.
-pub(super) fn human(rows: &[Row], spec: &TomlStrategySpec) -> String {
+/// A card for one share, a table for more. The test was asked for from `from_ns` on.
+pub(super) fn human(rows: &[Row], spec: &TomlStrategySpec, from_ns: i64) -> String {
     match rows {
         [row] => card(row, spec),
-        rows => table(rows),
+        rows => table(rows, spec, from_ns),
     }
 }
 
@@ -93,6 +95,17 @@ fn percent(value: f64) -> String {
     format!("{:.1}%", (value * 10.0).round() / 10.0 + 0.0)
 }
 
+/// A part of something in a sentence. Only nothing is 0%, and only all is 100%.
+pub(super) fn part(pct: f64) -> String {
+    match pct {
+        p if p <= 0.0 => "0%".into(),
+        p if p < 0.1 => "less than 0.1%".into(),
+        p if p < 9.95 => format!("{p:.1}%"),
+        p if p > 99.0 && p < 100.0 => "over 99%".into(),
+        p => format!("{p:.0}%"),
+    }
+}
+
 /// The last close without the digits that a feed's binary numbers add.
 pub(super) fn close(bar: &Bar) -> String {
     let close = bar.close.as_decimal();
@@ -113,11 +126,48 @@ fn open_is_gone(row: &Row, signal: &ShareSignal) -> bool {
     orders && (row.opened_since == Some(true) || still_waits(signal))
 }
 
-/// What the test warned about, but not why it never traded, which the trades say.
-fn warnings(signal: &ShareSignal) -> impl Iterator<Item = &String> {
+/// What to know about the test, but not why the rule never traded, which the trades say.
+fn warnings(signal: &ShareSignal) -> Vec<String> {
     let told = signal.assessment.no_trades_reason.as_ref();
     let all = signal.assessment.warnings.iter();
-    all.filter(move |warning| Some(*warning) != told)
+    let others = all.filter(|warning| Some(*warning) != told).cloned();
+    cut_orders(signal).into_iter().chain(others).collect()
+}
+
+/// What the volume limit did to the orders. Without it a rule that could hardly buy a falling share
+/// looks far better than it was.
+fn cut_orders(signal: &ShareSignal) -> Option<String> {
+    let cut = &signal.result.volume.cut;
+    let orders = match cut.len() {
+        0 => return None,
+        1 => "1 order got less than it wanted on its day".to_string(),
+        n => format!("{n} orders got less than they wanted on their day"),
+    };
+    let unfilled = signal.unfilled_buys_pct().and_then(|pct| pct.to_f64());
+    let bought = match unfilled {
+        Some(pct) if cut.iter().any(|order| order.side == Side::Buy) => {
+            format!(
+                "Of what your rule wanted to buy, {} did not fill",
+                part(pct)
+            )
+        }
+        _ => "Only sales were cut".into(),
+    };
+    Some(format!(
+        "{orders}, because too little was traded. {bought}. Holding is shown without this limit"
+    ))
+}
+
+/// The rule with its settings.
+fn rule(spec: &TomlStrategySpec) -> String {
+    let settings = if spec.kind == StrategyKind::Rules {
+        // The label names only the windows of the indicators.
+        let settings = spec.signal_settings().0;
+        settings.replacen("rules ", "", 1)
+    } else {
+        spec.params_label()
+    };
+    format!("{} {settings}", spec.name)
 }
 
 fn card(row: &Row, spec: &TomlStrategySpec) -> String {
@@ -128,14 +178,7 @@ fn card(row: &Row, spec: &TomlStrategySpec) -> String {
     };
     let last = day_text(last_day(signal));
     let mut out = wrapped(&start(signal.answer.word()), &headline(signal));
-    let settings = if spec.kind == StrategyKind::Rules {
-        // The label names only the windows of the indicators.
-        let settings = spec.signal_settings().0;
-        settings.replacen("rules ", "", 1)
-    } else {
-        spec.params_label()
-    };
-    let rule = format!("{} {settings}, on daily prices up to {last}", spec.name);
+    let rule = format!("{}, on daily prices up to {last}", rule(spec));
     out.push_str(&line("Rule", &rule));
     if row.unofficial {
         out.push_str(&line("Close", UNOFFICIAL));
@@ -144,7 +187,7 @@ fn card(row: &Row, spec: &TomlStrategySpec) -> String {
         out.push_str(&line("Note", OPENED));
     }
     for warning in warnings(signal) {
-        out.push_str(&line("Note", warning));
+        out.push_str(&line("Note", &warning));
     }
     out.push_str(&record(signal, &last));
     out.push_str(&line("Trades", &trades(signal)));
@@ -186,9 +229,15 @@ fn headline(signal: &ShareSignal) -> String {
 /// The returns of the rule, of holding and of the index.
 fn record(signal: &ShareSignal, last: &str) -> String {
     let first = day_text(day(signal, signal.first_ns));
+    let invested = if signal.result.volume.cut.is_empty() {
+        "whole account".to_string()
+    } else {
+        let average = signal.assessment.exposure.avg_cash_used_pct;
+        format!("on average {} of the account", part(average))
+    };
     let mut out = line(
         "Record",
-        &format!("{first} to {last}, whole account in this share, after costs"),
+        &format!("{first} to {last}, {invested} in this share, after costs"),
     );
     let mut add = |name: &str, return_pct: f64, note: &str| {
         let value = percent(return_pct);
@@ -226,19 +275,22 @@ fn trades(signal: &ShareSignal) -> String {
     text
 }
 
-/// How the rule did on the shares whose records cover the same period.
+/// How the rule did on the shares whose records can be compared.
 struct Summary {
     beat_holding: usize,
     counted: usize,
     /// Left out, because their history is shorter.
     shorter: usize,
+    /// Left out, because too much of what the rule wanted to buy did not fill.
+    thin: usize,
     /// The middle one of the points ahead of holding, where the rule traded.
     median_points: Option<f64>,
 }
 
 fn summary(rows: &[Row]) -> Summary {
     let tested = || rows.iter().filter_map(|row| row.tested().ok());
-    let counted: Vec<_> = tested().filter(|signal| signal.full_period).collect();
+    let counted: Vec<_> = tested().filter(|signal| signal.is_counted()).collect();
+    let shorter = tested().filter(|signal| !signal.full_period).count();
     let mut ahead: Vec<f64> = counted
         .iter()
         .filter_map(|signal| signal.ahead_of_holding())
@@ -247,7 +299,8 @@ fn summary(rows: &[Row]) -> Summary {
     Summary {
         beat_holding: ahead.iter().filter(|points| **points > 0.0).count(),
         counted: counted.len(),
-        shorter: tested().count() - counted.len(),
+        shorter,
+        thin: tested().count() - counted.len() - shorter,
         // With an even number, the average of the two in the middle.
         median_points: match ahead.len() {
             0 => None,
@@ -259,6 +312,7 @@ fn summary(rows: &[Row]) -> Summary {
 impl Summary {
     fn text(&self) -> String {
         let mut out = match self.counted {
+            0 if self.thin > 0 => "No share can be compared with holding.".to_string(),
             0 => "No share has prices for the whole period.".to_string(),
             n => format!(
                 "Your rule beat holding on {} of {n} share{}.",
@@ -282,11 +336,35 @@ impl Summary {
                 " {n} shares have a shorter history and are not counted."
             )),
         }
+        match self.thin {
+            0 => {}
+            1 => out.push_str(" 1 share trades too little for this test and is not counted."),
+            n => out.push_str(&format!(
+                " {n} shares trade too little for this test and are not counted."
+            )),
+        }
         out
     }
 }
 
-fn table(rows: &[Row]) -> String {
+/// What a list tested, and on which days.
+fn tested(answered: &[(&Row, &ShareSignal)], spec: &TomlStrategySpec, from_ns: i64) -> String {
+    let from = day_text(DateTime::from_timestamp_nanos(from_ns).date_naive());
+    let days: BTreeSet<NaiveDate> = answered.iter().map(|(_, s)| last_day(s)).collect();
+    let several = if days.len() > 1 {
+        ", depending on the market"
+    } else {
+        ""
+    };
+    let days: Vec<String> = days.into_iter().map(day_text).collect();
+    format!(
+        "{}, tested from {from} up to {}{several}.",
+        rule(spec),
+        days.join(" or ")
+    )
+}
+
+fn table(rows: &[Row], spec: &TomlStrategySpec, from_ns: i64) -> String {
     let answered: Vec<(&Row, &ShareSignal)> = rows
         .iter()
         .filter_map(|row| Some((row, row.tested().ok()?)))
@@ -297,6 +375,7 @@ fn table(rows: &[Row]) -> String {
         lines.push(["SHARE", "SIGNAL", "REASON"].map(String::from).to_vec());
     } else {
         out.push_str(&wrapped("", &summary(rows).text()));
+        out.push_str(&wrapped("Rule: ", &tested(&answered, spec, from_ns)));
         out.push('\n');
         let head = ["SHARE", "SIGNAL", "SINCE", "RULE", "HOLDING", "TRADES"];
         lines.push(head.map(String::from).to_vec());
@@ -346,6 +425,9 @@ fn cells(row: &Row, signal: &ShareSignal) -> Vec<String> {
         let first = day_text(day(signal, signal.first_ns));
         trades.push_str(&format!("; starts {first}"));
     }
+    if signal.trades_too_little() {
+        trades.push_str("; trades too little");
+    }
     vec![
         name(row),
         signal.answer.word().into(),
@@ -375,7 +457,7 @@ fn notes(answered: &[(&Row, &ShareSignal)]) -> String {
     let mut out = named(&|row, _| row.unofficial, &format!("close {UNOFFICIAL}"));
     out.push_str(&named(&open_is_gone, OPENED));
     for (row, signal) in answered {
-        let warnings: Vec<&str> = warnings(signal).map(String::as_str).collect();
+        let warnings = warnings(signal);
         if !warnings.is_empty() {
             out.push_str(&wrapped(
                 "  ",
@@ -401,8 +483,8 @@ pub(super) fn json(rows: &[Row], spec: &TomlStrategySpec, from_ns: i64) -> Value
 }
 
 /// The keys of a share in JSON, which are the columns in CSV. Without an answer only the first three
-/// have a value, and there are no warnings.
-fn fields(row: &Row) -> [(&'static str, Value); 19] {
+/// have a value, the share is not counted, and there are no warnings.
+fn fields(row: &Row) -> [(&'static str, Value); 20] {
     let tested = row.tested();
     let signal = tested.ok();
     let of = |value: &dyn Fn(&ShareSignal) -> Value| signal.map_or(Value::Null, value);
@@ -414,8 +496,8 @@ fn fields(row: &Row) -> [(&'static str, Value); 19] {
         Answer::NoAnswer(_) => "no_answer",
     });
     // Why the rule never traded can be one of the warnings already.
-    let warnings: Vec<&String> = signal.map_or_else(Vec::new, |signal| {
-        let why = signal.assessment.no_trades_reason.iter();
+    let warnings: Vec<String> = signal.map_or_else(Vec::new, |signal| {
+        let why = signal.assessment.no_trades_reason.iter().cloned();
         why.chain(warnings(signal)).collect()
     });
     let index = |signal: &ShareSignal, value: &dyn Fn(&Benchmark) -> Value| {
@@ -438,6 +520,10 @@ fn fields(row: &Row) -> [(&'static str, Value); 19] {
         ("official_close", of(&|_| json!(!row.unofficial))),
         ("opened_since", of(&|_| json!(row.opened_since))),
         ("full_period", of(&|s| json!(s.full_period))),
+        (
+            "counted_share",
+            json!(signal.is_some_and(ShareSignal::is_counted)),
+        ),
         ("return_pct", of(&|s| json!(s.result.total_return_pct))),
         (
             "holding_pct",

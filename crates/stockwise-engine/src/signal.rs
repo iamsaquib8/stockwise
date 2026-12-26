@@ -27,6 +27,11 @@ const MIN_TESTED_BARS: usize = 5;
 /// A share whose first bar opens this soon after the start has the whole period. Markets close for
 /// weekends and holidays.
 const START_SLACK_NS: i64 = 10 * 86_400 * 1_000_000_000;
+/// A larger account would meet the limits of [`no_limits`], and refused orders read like OUT.
+const MAX_ACCOUNT: Decimal = dec!(1_000_000_000_000);
+/// When more than this much of what a rule wanted to buy did not fill, its record cannot be compared with
+/// holding, which is bought whole.
+const MAX_UNFILLED_PCT: Decimal = dec!(10);
 
 /// What the rule says about one share after its last finished day.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -195,6 +200,41 @@ impl ShareSignal {
         let ahead = self.result.total_return_pct - self.assessment.buy_and_hold.total_return_pct;
         (!self.result.fills.is_empty()).then_some(ahead)
     }
+
+    /// Percent of the value the rule wanted to buy that the volume of the bars did not let through.
+    /// `None` when it tried to buy nothing.
+    #[must_use]
+    pub fn unfilled_buys_pct(&self) -> Option<Decimal> {
+        let sum = |values: &mut dyn Iterator<Item = Decimal>| {
+            values.fold(Decimal::ZERO, Decimal::saturating_add)
+        };
+        let bought = self.result.fills.iter().filter(|f| f.side == Side::Buy);
+        let bought = sum(&mut bought.map(|f| {
+            let price = f.fill_price.as_decimal();
+            price.saturating_mul(f.fill_qty.as_decimal())
+        }));
+        let cut = self.result.volume.cut.iter();
+        let unfilled = sum(&mut cut.filter(|c| c.side == Side::Buy).map(|c| {
+            let missing = c.qty.as_decimal() - c.filled.as_decimal();
+            c.price.as_decimal().saturating_mul(missing)
+        }));
+        unfilled
+            .checked_div(bought.saturating_add(unfilled))?
+            .checked_mul(Decimal::ONE_HUNDRED)
+    }
+
+    /// Whether too little is traded for this test: over 10% of what the rule wanted to buy did not fill.
+    #[must_use]
+    pub fn trades_too_little(&self) -> bool {
+        self.unfilled_buys_pct()
+            .is_some_and(|pct| pct > MAX_UNFILLED_PCT)
+    }
+
+    /// Whether the record can be compared with those of other shares.
+    #[must_use]
+    pub fn is_counted(&self) -> bool {
+        self.full_period && !self.trades_too_little()
+    }
 }
 
 /// Cash to test a share with: 100,000, or 100 times its highest price if that is more, so that
@@ -206,7 +246,7 @@ pub fn account_for(tested: &[Bar]) -> Decimal {
         .max(dec!(100_000))
 }
 
-/// Limits that never bind: a signal follows the rule alone, not `[risk]`.
+/// Limits that never bind up to [`MAX_ACCOUNT`]: a signal follows the rule alone, not `[risk]`.
 fn no_limits() -> RiskLimits {
     RiskLimits {
         max_order_notional: dec!(1_000_000_000_000_000),
@@ -266,9 +306,13 @@ pub fn test_share(
             tested.len()
         ));
     }
+    let account = account_for(&tested);
+    if account > MAX_ACCOUNT {
+        return Err("its price fell too far to test this rule with whole shares".into());
+    }
 
     let config = ReplayConfig {
-        initial_cash: Money::new(account_for(&tested), currency),
+        initial_cash: Money::new(account, currency),
         cost_model: CostModel::for_instrument(&instrument),
         risk_limits: no_limits(),
         allow_short: false,
@@ -736,5 +780,70 @@ mod tests {
         assert_eq!(err, "too few days in the tested period: 4, needs 5");
         let signal = share(&quick_cross(), bars.clone(), bars[55].open_ts_ns).unwrap();
         assert_eq!(signal.first_ns, bars[55].open_ts_ns);
+    }
+
+    #[test]
+    fn a_share_that_fell_too_far_is_a_reason() {
+        // 100 times the first price is more than the limits that must never bind.
+        let mut closes = vec![dec!(200_000_000_000_000), dec!(5_000_000_000), dec!(9)];
+        closes.resize(40, dec!(5));
+        let why = "its price fell too far to test this rule with whole shares";
+        let err = share(&quick_cross(), daily(&closes), 0).unwrap_err();
+        assert_eq!(err, why);
+        for (high, tested) in [(dec!(10_000_000_000), true), (dec!(10_000_000_001), false)] {
+            closes[0] = high;
+            let signal = share(&quick_cross(), daily(&closes), 0);
+            assert_eq!(signal.is_ok(), tested, "{high}");
+        }
+    }
+
+    #[test]
+    fn what_a_thin_market_did_not_sell_is_counted() {
+        let traded = |volume: Decimal| {
+            let mut bars = waves(60);
+            for bar in &mut bars {
+                bar.volume = volume;
+            }
+            share(&quick_cross(), bars, 0).unwrap()
+        };
+        let whole = traded(dec!(1_000_000));
+        assert!(whole.result.volume.cut.is_empty());
+        assert_eq!(whole.unfilled_buys_pct(), Some(Decimal::ZERO));
+        assert!(whole.is_counted());
+
+        // Of about 900 shares, 100 can be bought on a day.
+        let thin = traded(dec!(1_000));
+        let pct = thin.unfilled_buys_pct().unwrap();
+        assert!(pct > dec!(85) && pct < dec!(92), "{pct}");
+        assert!(thin.full_period && !thin.is_counted());
+
+        // Counted by value, over all buys: a tenth may be missing, but not more.
+        let of_100 = |unfilled: Decimal| {
+            let mut signal = whole.clone();
+            let mut buy = whole.result.fills[0].clone();
+            assert_eq!(buy.side, Side::Buy);
+            buy.fill_qty = Qty::new(dec!(100) - unfilled);
+            buy.fill_price = Price::try_new(dec!(2)).unwrap();
+            signal.result.fills = vec![buy];
+            let mut cut = thin.result.volume.cut[0].clone();
+            assert_eq!(cut.side, Side::Buy);
+            cut.qty = Qty::new(dec!(50));
+            cut.filled = Qty::new(dec!(50) - unfilled);
+            cut.price = Price::try_new(dec!(2)).unwrap();
+            let sale = crate::volume::CutOrder {
+                side: Side::Sell,
+                ..cut.clone()
+            };
+            signal.result.volume.cut = vec![cut, sale];
+            signal
+        };
+        assert_eq!(of_100(dec!(10)).unfilled_buys_pct(), Some(dec!(10)));
+        assert!(of_100(dec!(10)).is_counted());
+        assert!(!of_100(dec!(11)).is_counted());
+        let young = ShareSignal {
+            full_period: false,
+            ..whole
+        };
+        assert!(!young.is_counted());
     }
 }

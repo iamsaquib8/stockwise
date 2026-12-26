@@ -1,4 +1,4 @@
-use super::prices::{ForSignal, Loaded, Prices, load, progress};
+use super::prices::{ForSignal, Loaded, Prices, load, plain_error, progress};
 use super::{Request, Row, check as check_rule, opened_since, output, request};
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{CliError, json_error};
@@ -11,9 +11,10 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use stockwise_engine::volume::CutOrder;
 use stockwise_engine::{Answer, TomlStrategySpec, lead_bars};
 use stockwise_types::{
-    Bar, Dividend, InstrumentId, Price, Qty, QuoteUnit, SessionState, Tick, private_fs,
+    Bar, Dividend, InstrumentId, Price, Qty, QuoteUnit, SessionState, Side, Tick, private_fs,
 };
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::Note;
@@ -34,6 +35,8 @@ struct Feed {
     dividends: Vec<Dividend>,
     /// Symbols whose requests fail.
     down: Vec<&'static str>,
+    /// Symbols that the feed does not have.
+    unknown: Vec<&'static str>,
     /// Symbols whose dividends the feed does not know.
     no_dividends: Vec<&'static str>,
 }
@@ -46,6 +49,7 @@ impl Feed {
             unofficial: None,
             dividends: Vec::new(),
             down: Vec::new(),
+            unknown: Vec::new(),
             no_dividends: Vec::new(),
         }
     }
@@ -53,6 +57,10 @@ impl Feed {
     fn check(&self, id: &InstrumentId) -> Result<(), VenueError> {
         if self.down.contains(&id.symbol()) {
             return Err(VenueError::Disconnected("test".into()));
+        }
+        if self.unknown.contains(&id.symbol()) {
+            let raw = r#"yahoo: HTTP 404 {"chart":{"result":null,"error":{"code":"Not Found"}}}"#;
+            return Err(VenueError::NotFound(raw.into()));
         }
         Ok(())
     }
@@ -150,6 +158,8 @@ fn bar(id: &InstrumentId, day_ns: i64, close: Decimal) -> Bar {
         _ if id.is_crypto_pair() => (0, 24 * HOUR_NS),
         _ if id.is_indian_market() => (15 * HOUR_NS / 4, 25 * HOUR_NS / 4),
         s if s.ends_with(".L") => (8 * HOUR_NS, 17 * HOUR_NS / 2),
+        // Opens on the evening before in UTC.
+        s if s.ends_with(".AX") => (-HOUR_NS, 6 * HOUR_NS),
         _ => (29 * HOUR_NS / 2, 13 * HOUR_NS / 2),
     };
     let price = Price::try_new(close).unwrap();
@@ -224,9 +234,8 @@ async fn a_failed_update_is_no_answer_even_with_saved_bars() {
     feed.now_ns = at("2026-03-05T12:00:00Z");
     feed.down = vec!["TCS.NS"];
     let after = check(&feed, &vault, &["TCS.NS", "INFY.NS"]).await;
-    let why = reason(&after, 0);
-    assert!(why.starts_with("prices could not be updated: "), "{why}");
-    assert!(why.contains("TCS.NS"), "{why}");
+    let why = "prices could not be updated: Yahoo Finance could not be reached";
+    assert_eq!(reason(&after, 0), why);
     assert_eq!(last_day(&loaded(&after, 1).bars), "2026-03-05");
 }
 
@@ -238,8 +247,70 @@ async fn a_share_that_was_never_loaded_says_why() {
     assert_eq!(reason(&prices, 0), "no daily prices since 1 Jan 2026");
     feed.down = vec!["INFY.NS"];
     let prices = check(&feed, &vault, &["INFY.NS"]).await;
-    let why = reason(&prices, 0);
-    assert!(why.starts_with("prices could not be loaded: "), "{why}");
+    let why = "prices could not be loaded: Yahoo Finance could not be reached";
+    assert_eq!(reason(&prices, 0), why);
+}
+
+#[tokio::test]
+async fn an_unknown_symbol_is_a_plain_sentence() {
+    let vault = TempVault::new("unknown");
+    let mut feed = Feed::new("2026-03-05T12:00:00Z", &[]);
+    feed.unknown = vec!["NOSUCHXYZ", "SBI.NS", "NOSUCH.L", "NOSUCH-USD"];
+    let symbols = ["NOSUCHXYZ", "SBI.NS", "NOSUCH.L", "NOSUCH-USD"];
+    let prices = check(&feed, &vault, &symbols).await;
+    let why = "Yahoo Finance does not know this symbol";
+    assert_eq!(reason(&prices, 0), why);
+    let hint = format!("{why} (did you mean SBIN.NS?)");
+    assert_eq!(reason(&prices, 1), hint);
+    assert_eq!(reason(&prices, 2), why);
+    assert_eq!(reason(&prices, 3), "Coinbase does not know this symbol");
+}
+
+#[test]
+fn a_failed_download_has_a_short_reason() {
+    let id: InstrumentId = "TCS.NS".parse().unwrap();
+    let raw = |e: VenueError| {
+        let error = anyhow::Error::new(e).context(format!("failed to fetch 1d bars for {id}"));
+        plain_error(&id, &error)
+    };
+    for (error, want) in [
+        (
+            VenueError::Http("yahoo: HTTP 502 <html>Bad Gateway</html>".into()),
+            "Yahoo Finance answered with an error (HTTP 502)",
+        ),
+        (
+            VenueError::Http("yahoo: transport error: body".into()),
+            "the request to Yahoo Finance failed",
+        ),
+        (
+            VenueError::Parse("yahoo dividend: {\"date\":1}".into()),
+            "the answer of Yahoo Finance could not be read",
+        ),
+        (
+            VenueError::Timeout("yahoo: request timed out".into()),
+            "Yahoo Finance did not answer in time",
+        ),
+        (
+            VenueError::RateLimited {
+                venue: "yahoo".into(),
+                retry_after_ms: None,
+            },
+            "Yahoo Finance got too many requests; try again later",
+        ),
+        (
+            VenueError::Rejected {
+                venue: "yahoo".into(),
+                reason: "HTTP 403 (auth rejected)".into(),
+            },
+            "Yahoo Finance refused the request",
+        ),
+    ] {
+        assert_eq!(raw(error), want);
+    }
+    // StockWise's own sentences stay.
+    let own = anyhow::anyhow!("the price feed names another unit for {id} than before");
+    let want = "the price feed names another unit for TCS.NS than before";
+    assert_eq!(plain_error(&id, &own), want);
 }
 
 #[tokio::test]
@@ -316,6 +387,95 @@ async fn a_market_without_an_index_is_judged_on_its_own_too() {
     assert_eq!(share.id.unit(), Some(pence));
     assert_eq!(last_day(&loaded(&prices, 1).bars), "2026-03-07");
     assert!(prices.indices.is_empty());
+}
+
+#[tokio::test]
+async fn a_market_without_an_index_needs_the_last_weekday() {
+    let vault = TempVault::new("no-calendar");
+    let pence = QuoteUnit::from_feed("GBp").unwrap();
+    let london = |symbol: &str, last: &str| {
+        let id: InstrumentId = symbol.parse().unwrap();
+        series(&id.with_unit(pence), FIRST, last, &[])
+    };
+    let unchecked = "the last trading day could not be checked: this market has no index here";
+    // Thursday, 5 March, before London and after Sydney has closed.
+    let bars = [
+        london("VOD.L", "2026-03-03"),
+        london("TSCO.L", "2026-03-04"),
+        days("BTC-USD", "2026-03-03"),
+        days("ETH-EUR", "2026-03-04"),
+        days("BHP.AX", "2026-03-03"),
+        days("CBA.AX", "2026-03-04"),
+    ];
+    let feed = Feed::new("2026-03-05T12:00:00Z", &bars);
+    for (symbol, last) in [
+        ("VOD.L", None),
+        ("TSCO.L", Some("2026-03-04")),
+        ("BTC-USD", None),
+        ("ETH-EUR", Some("2026-03-04")),
+        ("BHP.AX", None),
+        // The bar of the 4th opened on the evening of the 3rd in UTC.
+        ("CBA.AX", Some("2026-03-03")),
+    ] {
+        // One at a time, as another share of the market would name the missing day.
+        let prices = check(&feed, &vault, &[symbol]).await;
+        match last {
+            Some(last) => assert_eq!(last_day(&loaded(&prices, 0).bars), last, "{symbol}"),
+            None => assert_eq!(reason(&prices, 0), unchecked, "{symbol}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_index_keeps_the_days_of_its_own_market() {
+    let vault = TempVault::new("index-days");
+    // Tuesday, 3 March, was a holiday in India.
+    let bars = [
+        days("^NSEI", "2026-03-02"),
+        days("^NSEBANK", "2026-03-02"),
+        days("^CNXIT", "2026-02-27"),
+        days("^GSPC", "2026-03-03"),
+    ];
+    let feed = Feed::new("2026-03-04T05:00:00Z", &bars);
+    for symbol in ["^NSEI", "^NSEBANK", "^GSPC"] {
+        loaded(&check(&feed, &vault, &[symbol]).await, 0);
+    }
+    let prices = check(&feed, &vault, &["^CNXIT"]).await;
+    assert_eq!(reason(&prices, 0), "no price for 2 Mar 2026");
+}
+
+#[tokio::test]
+async fn a_day_is_finished_twenty_minutes_after_the_close() {
+    let bars = [
+        days("INFY.NS", "2026-03-05"),
+        days("^NSEI", "2026-03-05"),
+        days("AAPL", "2026-03-05"),
+        days("^GSPC", "2026-03-05"),
+        days("^SP500TR", "2026-03-05"),
+        days("BTC-USD", "2026-03-05"),
+    ];
+    // India closes at 10:00 UTC and New York at 21:00.
+    for (n, (symbol, index, now, last)) in [
+        ("INFY.NS", "^NSEI", "2026-03-05T10:05:00Z", "2026-03-04"),
+        ("INFY.NS", "^NSEI", "2026-03-05T10:25:00Z", "2026-03-05"),
+        ("AAPL", "^GSPC", "2026-03-05T21:05:00Z", "2026-03-04"),
+        ("AAPL", "^GSPC", "2026-03-05T21:25:00Z", "2026-03-05"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let vault = TempVault::new(&format!("settled-{n}"));
+        let feed = Feed::new(now, &bars);
+        let prices = check(&feed, &vault, &[symbol]).await;
+        assert_eq!(last_day(&loaded(&prices, 0).bars), last, "{symbol} {now}");
+        let index = prices.indices[&(index, true)].as_ref().unwrap();
+        assert_eq!(last_day(index), last, "{symbol} {now}");
+    }
+    // Coins have no closing auction.
+    let vault = TempVault::new("settled-coin");
+    let feed = Feed::new("2026-03-06T00:05:00Z", &bars);
+    let prices = check(&feed, &vault, &["BTC-USD"]).await;
+    assert_eq!(last_day(&loaded(&prices, 0).bars), "2026-03-05");
 }
 
 #[tokio::test]
@@ -420,7 +580,9 @@ async fn an_index_covers_the_longest_history_and_fits_the_dividends() {
     let without = prices.indices[&("^GSPC", false)].as_ref().unwrap();
     assert_eq!(without[0].instrument.symbol(), "^GSPC");
     // Without an index there is still an answer.
-    assert!(prices.indices[&("^NSEI", true)].is_err());
+    let missing = prices.indices[&("^NSEI", true)].as_ref().unwrap_err();
+    let why = "the Nifty 50 without dividends could not be loaded";
+    assert_eq!(missing, why);
     loaded(&prices, 2);
 }
 
@@ -440,8 +602,9 @@ async fn a_failing_index_lets_no_old_price_through() {
     feed.down = vec!["^NSEI"];
     let prices = check(&feed, &vault, &["INFY.NS"]).await;
     let why = reason(&prices, 0);
-    let start = "the last trading day could not be checked: ";
-    assert!(why.starts_with(start) && why.contains("^NSEI"), "{why}");
+    let want =
+        "the last trading day could not be checked: Yahoo Finance could not be reached (^NSEI)";
+    assert_eq!(why, want);
     let prices = check(&feed, &vault, &["TCS.NS"]).await;
     assert_eq!(last_day(&loaded(&prices, 0).bars), "2026-03-05");
     // The other share of the market still names the day.
@@ -561,7 +724,7 @@ async fn one_share_prints_the_card() {
     ];
     let feed = Feed::new(NOW, &bars);
     let rows = rows(&feed, &vault, RULE, &["INFY.NS"]).await;
-    let text = output::human(&rows, &rule(RULE));
+    let text = output::human(&rows, &rule(RULE), midnight(FROM));
     assert_eq!(
         text,
         "\
@@ -596,14 +759,14 @@ async fn a_list_starts_with_the_summary_and_is_never_sorted_by_record() {
     let rows = rows(&feed, &vault, RULE, &given).await;
     let sorted = ["LT.NS", "TCS.NS", "WIPRO.NS", "INFY.NS", "SBIN.NS"];
     assert_eq!(names(&rows), sorted);
-    let text = output::human(&rows, &rule(RULE));
+    let text = output::human(&rows, &rule(RULE), midnight(FROM));
     assert!(
         text.starts_with("Your rule beat holding on 0 of 4 shares. Middle result: "),
         "{text}"
     );
     let shown: Vec<Vec<&str>> = text
         .lines()
-        .skip(2)
+        .skip_while(|line| !line.contains("SHARE"))
         .take(6)
         .map(|line| line.split_whitespace().take(3).collect())
         .collect();
@@ -658,8 +821,8 @@ async fn the_summary_counts_only_shares_with_the_whole_period() {
         ..row(None, true)
     };
     let first = |rows: &[Row]| {
-        let text = output::human(rows, &rule(RULE));
-        let summary = text.split("\n\n").next().unwrap();
+        let text = output::human(rows, &rule(RULE), midnight(FROM));
+        let summary = text.split("\nRule: ").next().unwrap();
         summary.replace('\n', " ")
     };
     // A rule that never traded beat nothing, also when holding lost, and is not in the middle.
@@ -691,8 +854,37 @@ async fn the_summary_counts_only_shares_with_the_whole_period() {
         "No share has prices for the whole period. \
          2 shares have a shorter history and are not counted."
     );
+    // What could hardly be bought is left out as well, and counted for one reason only.
+    let thin = |ahead: f64, full_period: bool| {
+        let mut row = row(Some(ahead), full_period);
+        let result = &mut row.signal.as_mut().unwrap().result;
+        let id = result.fills[0].instrument.clone();
+        result.volume.cut = vec![cut_order(&id, Side::Buy, dec!(5000), dec!(831))];
+        row
+    };
+    let some = [
+        row(Some(3.0), true),
+        thin(90.0, true),
+        thin(80.0, true),
+        thin(70.0, false),
+    ];
+    assert_eq!(
+        first(&some),
+        "Your rule beat holding on 1 of 1 share. Middle result: 3 points ahead of holding. \
+         1 share has a shorter history and is not counted. 2 shares trade too little for this \
+         test and are not counted."
+    );
+    let json = output::json(&some, &rule(RULE), 0);
+    let counted = |n: usize| json["shares"][n]["counted_share"].as_bool().unwrap();
+    assert_eq!([0, 1, 2, 3].map(counted), [true, false, false, false]);
+    assert_eq!(json["counted"], 1);
+    assert_eq!(
+        first(&[thin(90.0, true), failed()]),
+        "No share can be compared with holding. \
+         1 share trades too little for this test and is not counted."
+    );
     // Only the rows, without a word on records.
-    let none = output::human(&[failed(), failed()], &rule(RULE));
+    let none = output::human(&[failed(), failed()], &rule(RULE), midnight(FROM));
     assert_eq!(
         none,
         "  SHARE    SIGNAL     REASON\n  INFY.NS  NO ANSWER  no price\n  INFY.NS  NO ANSWER  no price\n"
@@ -826,19 +1018,19 @@ async fn a_signal_whose_open_is_gone_says_so() {
     let mut feed = Feed::new("2026-03-06T03:44:00Z", &bars);
     let early = rows(&feed, &vault, RULE, &["INFY.NS"]).await;
     assert_eq!(early[0].opened_since, Some(false));
-    let text = output::human(&early, &rule(RULE));
+    let text = output::human(&early, &rule(RULE), midnight(FROM));
     let headline = "INFY.NS   ENTER   your rule gave a buy signal on 5 Mar 2026\n";
     assert!(text.starts_with(headline) && !text.contains(gone), "{text}");
 
     feed.now_ns = at("2026-03-06T05:30:00Z");
     let late = rows(&feed, &vault, RULE, &["INFY.NS"]).await;
-    let text = output::human(&late, &rule(RULE));
+    let text = output::human(&late, &rule(RULE), midnight(FROM));
     assert!(text.starts_with(headline) && text.contains(gone), "{text}");
 
     // No order waits for LT.
     let list = rows(&feed, &vault, RULE, &["INFY.NS", "LT.NS", "TCS.NS"]).await;
     assert!(list.iter().all(|row| row.opened_since == Some(true)));
-    let text = output::human(&list, &rule(RULE));
+    let text = output::human(&list, &rule(RULE), midnight(FROM));
     let line = "\n  INFY.NS, TCS.NS: the market has opened since, so the price the rule would get is gone\n";
     assert!(text.contains(line), "{text}");
 }
@@ -898,14 +1090,14 @@ async fn a_never_traded_rule_says_no_trades() {
     ];
     let feed = Feed::new(NOW, &bars);
     let both = rows(&feed, &vault, RULE, &["INFY.NS", "TCS.NS"]).await;
-    let text = output::human(&both[..1], &rule(RULE));
+    let text = output::human(&both[..1], &rule(RULE), midnight(FROM));
     let headline = "INFY.NS   OUT   your rule has not bought in this period\n";
     assert!(text.starts_with(headline), "{text}");
     let trades =
         "  Trades     : no trades in this period: the strategy's rules gave no buy signal\n";
     assert!(text.contains(trades), "{text}");
     assert!(!text.contains("Timing"), "{text}");
-    let text = output::human(&both, &rule(RULE));
+    let text = output::human(&both, &rule(RULE), midnight(FROM));
     assert!(
         text.starts_with("Your rule beat holding on 0 of 2 shares.\n"),
         "{text}"
@@ -935,7 +1127,7 @@ async fn an_armed_kill_switch_changes_nothing() {
         let (spec, ids) = (&asked.spec, &asked.ids);
         let (from_ns, clock) = (midnight(FROM), || feed.now_ns);
         let rows = check_rule(&feed, &vault.1, spec, ids, from_ns, feed.now_ns, &clock).await;
-        shown.push(output::human(&rows, spec));
+        shown.push(output::human(&rows, spec, midnight(FROM)));
     }
     assert!(shown[0].contains("ENTER") && shown[0].contains("HOLD"));
     assert_eq!(shown[0], shown[1]);
@@ -984,6 +1176,7 @@ async fn json_has_the_documented_keys() {
         "official_close",
         "opened_since",
         "full_period",
+        "counted_share",
         "return_pct",
         "holding_pct",
         "index_pct",
@@ -1013,8 +1206,14 @@ async fn json_has_the_documented_keys() {
     assert_eq!(held["enough_trades"], false);
     assert_eq!(failed["signal"], "no_answer");
     assert_eq!(failed["reason"], "no price for 5 Mar 2026");
-    let empty = failed.as_object().unwrap().values().skip(3).take(15);
-    assert!(empty.clone().count() == 15 && empty.clone().all(Value::is_null));
+    assert_eq!(held["counted_share"], true);
+    // Without an answer a share is not counted, and nothing else is known about it.
+    assert_eq!(failed["counted_share"], false);
+    let known = failed.as_object().unwrap().iter();
+    let known = known.filter(|(_, value)| !value.is_null());
+    let known: Vec<&str> = known.map(|(key, _)| key.as_str()).collect();
+    let want = ["symbol", "signal", "reason", "counted_share", "warnings"];
+    assert_eq!(known, want);
     assert_eq!(held["warnings"], json!([]));
     assert_eq!(failed["warnings"], json!([]));
 
@@ -1022,13 +1221,14 @@ async fn json_has_the_documented_keys() {
     let lines: Vec<&str> = csv.lines().collect();
     assert_eq!(lines[0], share_keys.join(","));
     assert!(
-        lines[1].starts_with("AUTO:INFY.NS,hold,,2026-03-03,2026-03-05,113,INR,true,false,true,"),
+        lines[1]
+            .starts_with("AUTO:INFY.NS,hold,,2026-03-03,2026-03-05,113,INR,true,false,true,true,"),
         "{csv}"
     );
-    let empty = ",".repeat(16);
+    let (before, after) = (",".repeat(8), ",".repeat(9));
     assert_eq!(
         lines[2],
-        format!("AUTO:SBIN.NS,no_answer,no price for 5 Mar 2026{empty}")
+        format!("AUTO:SBIN.NS,no_answer,no price for 5 Mar 2026{before}false{after}")
     );
 }
 
@@ -1044,7 +1244,7 @@ async fn an_order_the_engine_refused_is_no_answer() {
     let mut signal = rows[0].signal.clone().unwrap();
     signal.answer = Answer::NoAnswer("the order was refused".into());
     rows[0].signal = Ok(signal);
-    let text = output::human(&rows, &rule(RULE));
+    let text = output::human(&rows, &rule(RULE), midnight(FROM));
     assert_eq!(text, "INFY.NS   NO ANSWER   the order was refused\n");
     let json = output::json(&rows, &rule(RULE), 0);
     assert_eq!(json["shares"][0]["signal"], "no_answer");
@@ -1066,13 +1266,13 @@ async fn an_unofficial_close_and_a_cold_start_are_told() {
     let mut feed = Feed::new(NOW, &bars);
     feed.unofficial = Some(bar(&infy, midnight("2026-03-05"), dec!(101.5)));
     let both = rows(&feed, &vault, RULE, &["INFY.NS", "LT.NS"]).await;
-    let card = output::human(&both[..1], &rule(RULE));
+    let card = output::human(&both[..1], &rule(RULE), midnight(FROM));
     let close = "\n  Close      : not official yet, using Yahoo's last price\n";
     assert!(card.contains(close), "{card}");
-    let card = output::human(&both[1..], &rule(RULE));
+    let card = output::human(&both[1..], &rule(RULE), midnight(FROM));
     let cold = "\n  Note       : the strategy needs 3 bars before its first signal and AUTO:LT.NS has 0 from\n";
     assert!(card.contains(cold), "{card}");
-    let text = output::human(&both, &rule(RULE));
+    let text = output::human(&both, &rule(RULE), midnight(FROM));
     let close = "\n  INFY.NS: close not official yet, using Yahoo's last price\n";
     assert!(text.contains(close), "{text}");
     let cold = "\n  LT.NS: the strategy needs 3 bars before its first signal and AUTO:LT.NS has 0";
@@ -1085,7 +1285,7 @@ async fn a_share_without_an_index_says_so() {
     let bars = ending("BTC-USD", "2026-03-04", &rising(2));
     let feed = Feed::new("2026-03-05T12:00:00Z", &[bars]);
     let rows = rows(&feed, &vault, RULE, &["BTC-USD"]).await;
-    let text = output::human(&rows, &rule(RULE));
+    let text = output::human(&rows, &rule(RULE), midnight(FROM));
     let hold = "BTC-USD   HOLD   your rule bought on 3 Mar 2026. Not a signal to buy now\n";
     assert!(text.starts_with(hold), "{text}");
     let note = "  No index   : there is no index to compare these symbols with\n";
@@ -1099,6 +1299,117 @@ fn thin(mut bars: Vec<Bar>, volumes: &[i64]) -> Vec<Bar> {
         bar.volume = Decimal::from(*volume);
     }
     bars
+}
+
+fn cut_order(id: &InstrumentId, side: Side, qty: Decimal, filled: Decimal) -> CutOrder {
+    CutOrder {
+        client_order_id: "x".into(),
+        venue_order_id: "x".into(),
+        instrument: id.clone(),
+        side,
+        qty: Qty::new(qty),
+        filled: Qty::new(filled),
+        price: Price::try_new(dec!(120)).unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn orders_that_the_volume_cut_are_told_everywhere() {
+    let vault = TempVault::new("cut");
+    let falls = [110, 120, 120, 90, 90];
+    // The rule wants 863 shares at 120, and a tenth of 1,000 can be bought. So 763 of them, or 88%
+    // of the value, do not fill.
+    let bars = [
+        thin(ending("INFY.NS", "2026-03-05", &falls), &[1000; 5]),
+        ending("TCS.NS", "2026-03-05", &falls),
+        ending("^NSEI", "2026-03-05", &[]),
+    ];
+    let feed = Feed::new(NOW, &bars);
+    let rows = rows(&feed, &vault, RULE, &["INFY.NS", "TCS.NS"]).await;
+    let card = output::human(&rows[..1], &rule(RULE), midnight(FROM));
+    let note = "
+  Note       : 1 order got less than it wanted on its day, because too little was traded.
+               Of what your rule wanted to buy, 88% did not fill. Holding is shown without
+               this limit
+  Record     : 1 Jan 2026 to 5 Mar 2026, on average 0.7% of the account in this share,
+               after costs
+";
+    assert!(card.contains(note), "{card}");
+    assert!(!card.contains("whole account"), "{card}");
+    let card = output::human(&rows[1..], &rule(RULE), midnight(FROM));
+    assert!(card.contains(", whole account in this share"), "{card}");
+    assert!(!card.contains("less than it wanted"), "{card}");
+
+    let table = output::human(&rows, &rule(RULE), midnight(FROM));
+    let note = "
+  INFY.NS: 1 order got less than it wanted on its day, because too little was traded. Of
+  what your rule wanted to buy, 88% did not fill. Holding is shown without this limit
+";
+    assert!(table.contains(note), "{table}");
+    assert!(table.contains("1, too few; trades too little\n"), "{table}");
+    let said = "1 order got less than it wanted on its day, because too little was traded. \
+                Of what your rule wanted to buy, 88% did not fill. Holding is shown without this \
+                limit";
+    let json = output::json(&rows, &rule(RULE), 0);
+    assert_eq!(json["shares"][0]["warnings"], json!([said]));
+    assert_eq!(json["shares"][1]["warnings"], json!([]));
+    assert!(output::csv(&rows).contains(said));
+
+    // The rest of a sale goes on, so nothing is missing from what the rule wanted to buy.
+    let mut sales = rows[1].signal.clone().unwrap();
+    let id = sales.instrument.clone();
+    let sale = cut_order(&id, Side::Sell, dec!(831), dec!(831));
+    sales.result.volume.cut = vec![sale.clone(), sale];
+    let row = Row {
+        signal: Ok(sales),
+        id,
+        unofficial: false,
+        opened_since: None,
+    };
+    let json = output::json(&[row], &rule(RULE), 0);
+    let said = "2 orders got less than they wanted on their day, because too little was traded. \
+                Only sales were cut. Holding is shown without this limit";
+    assert_eq!(json["shares"][0]["warnings"], json!([said]));
+    assert_eq!(json["shares"][0]["counted_share"], true);
+}
+
+#[test]
+fn a_part_is_never_rounded_to_all_or_nothing() {
+    for (pct, shown) in [
+        (0.0, "0%"),
+        (0.04, "less than 0.1%"),
+        (0.14, "0.1%"),
+        (9.84, "9.8%"),
+        (9.96, "10%"),
+        (33.4, "33%"),
+        (99.4, "over 99%"),
+        (99.99, "over 99%"),
+        (100.0, "100%"),
+    ] {
+        assert_eq!(output::part(pct), shown, "{pct}");
+    }
+}
+
+#[tokio::test]
+async fn a_list_names_the_rule_and_the_days_it_was_tested_on() {
+    let vault = TempVault::new("rule-line");
+    let bars = [
+        ending("INFY.NS", "2026-03-05", &rising(1)),
+        ending("TCS.NS", "2026-03-05", &rising(1)),
+        ending("AAPL", "2026-03-04", &rising(1)),
+        ending("^NSEI", "2026-03-05", &[]),
+        ending("^GSPC", "2026-03-04", &[]),
+    ];
+    let feed = Feed::new(NOW, &bars);
+    let one = rows(&feed, &vault, RULE, &["INFY.NS", "TCS.NS"]).await;
+    let text = output::human(&one, &rule(RULE), midnight(FROM));
+    let line = "\nRule: quick fast=2 slow=3, tested from 1 Jan 2026 up to 5 Mar 2026.\n\n";
+    assert!(text.contains(line), "{text}");
+    let both = rows(&feed, &vault, RULE, &["INFY.NS", "AAPL", "TCS.NS"]).await;
+    let text = output::human(&both, &rule(RULE), midnight(FROM));
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let days = " up to 4 Mar 2026 or 5 Mar 2026, depending on the market. SHARE ";
+    assert!(text.contains(days), "{text}");
 }
 
 #[tokio::test]
@@ -1115,7 +1426,7 @@ async fn a_waiting_order_keeps_the_day_of_its_signal() {
     let feed = Feed::new(NOW, &bars);
     let rows = rows(&feed, &vault, RULE, &["INFY.NS", "TCS.NS", "LT.NS"]).await;
     assert_eq!(names(&rows), ["TCS.NS", "INFY.NS", "LT.NS"]);
-    let card = |n: usize| output::human(&rows[n..=n], &rule(RULE));
+    let card = |n: usize| output::human(&rows[n..=n], &rule(RULE), midnight(FROM));
     let gone =
         "\n  Note       : the market has opened since, so the price the rule would get is gone\n";
     let sale = "INFY.NS   EXIT   your rule gave a sell signal on 3 Mar 2026; the sale is still waiting,\n\
@@ -1131,7 +1442,7 @@ async fn a_waiting_order_keeps_the_day_of_its_signal() {
     let plain = "LT.NS   EXIT   your rule gave a sell signal on 5 Mar 2026\n";
     assert!(text.starts_with(plain) && !text.contains(gone), "{text}");
 
-    let text = output::human(&rows, &rule(RULE));
+    let text = output::human(&rows, &rule(RULE), midnight(FROM));
     for line in [
         "TCS.NS   ENTER   4 Mar",
         "INFY.NS  EXIT    3 Mar",
@@ -1158,7 +1469,7 @@ async fn a_us_share_is_compared_with_the_index_with_dividends() {
     ];
     let feed = Feed::new("2026-03-05T22:00:00Z", &bars);
     let rows = rows(&feed, &vault, RULE, &["AAPL"]).await;
-    let text = output::human(&rows, &rule(RULE));
+    let text = output::human(&rows, &rule(RULE), midnight(FROM));
     let index = "\n               S&P 500        100.0% with dividends\n";
     assert!(text.contains(index), "{text}");
 }
@@ -1175,7 +1486,7 @@ async fn a_rules_file_shows_its_conditions() {
                 entry = ['close > highest(3)', 'close > sma(5)']\n\
                 exit = [{ any_of = ['close < lowest(3)', 'rsi(14) > 95'] }]\ntrailing_stop_pct = '8'";
     let rows = rows(&feed, &vault, text, &["INFY.NS"]).await;
-    let card = output::human(&rows, &rule(text));
+    let card = output::human(&rows, &rule(text), midnight(FROM));
     let shown = "
   Rule       : my rule 2 entry=[\"close > highest(3)\",\"close > sma(5)\"] filter=[]
                exit=[{\"any_of\":[\"close < lowest(3)\",\"rsi(14) > 95\"]}] trailing_stop_pct=8,

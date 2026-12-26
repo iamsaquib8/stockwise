@@ -5,22 +5,25 @@
 
 use crate::cli::exchange_time::local_date;
 use crate::cli::history::{DAY_NS, Terminal, clear_progress};
-use crate::cli::{bhavcopy, report};
+use crate::cli::{bhavcopy, report, symbols};
 use chrono::{DateTime, Datelike, NaiveDate, Weekday};
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::slice::from_ref;
 use std::sync::Mutex;
-use stockwise_engine::benchmark::{is_crypto, market_index};
+use stockwise_engine::benchmark::{index_name, is_crypto, market_index};
 use stockwise_engine::{CostModel, DividendSet, lead_bars};
 use stockwise_types::{Bar, InstrumentId, MarketEvent, exchange_suffix};
 use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::{Note, Reporter, load_with_lead, saved_dividends, warmup_lead_ns};
-use stockwise_venues::{MarketFeed, VenueError};
+use stockwise_venues::{MarketFeed, VenueError, route_venue};
 
 const KIND: SegmentKind = SegmentKind::Bars1d;
 /// When the newest price of a market is older than this many days, none of its shares has an answer.
 const OLDEST_DAYS: i64 = 5;
+/// How long after its close a session counts as finished. Free Indian prices are about 15 minutes late,
+/// and the closing auction needs 5. Until then the price of a day can still change.
+const SETTLED_NS: i64 = 20 * 60 * 1_000_000_000;
 /// How many days of an index to look at for the last trading day.
 const INDEX_DAYS: i64 = 15;
 
@@ -55,7 +58,7 @@ pub(super) struct ForSignal {
 
 #[derive(Default)]
 struct Noted {
-    /// Why the prices could not be updated.
+    /// Why the prices could not be updated, in plain words.
     stale: Option<String>,
     unofficial: Option<Bar>,
 }
@@ -78,6 +81,60 @@ impl ForSignal {
     }
 }
 
+/// Why the prices of `id` could not be downloaded, in a few words. The raw reply of a price source says
+/// nothing to the user.
+pub(super) fn plain_error(id: &InstrumentId, error: &anyhow::Error) -> String {
+    let source = match route_venue(id) {
+        "binance" => "Binance",
+        "coinbase" => "Coinbase",
+        _ => "Yahoo Finance",
+    };
+    let Some(error) = venue_error(error) else {
+        // A sentence of StockWise itself.
+        return format!("{error:#}").replace("AUTO:", "");
+    };
+    match error {
+        VenueError::NotFound(_) => format!(
+            "{source} does not know this symbol{}",
+            symbols::not_found_hint(id, error)
+        ),
+        VenueError::Http(raw) => match http_status(raw) {
+            Some(status) => format!("{source} answered with an error (HTTP {status})"),
+            None => format!("the request to {source} failed"),
+        },
+        VenueError::Parse(_) => format!("the answer of {source} could not be read"),
+        VenueError::Timeout(_) => format!("{source} did not answer in time"),
+        VenueError::Disconnected(_) => format!("{source} could not be reached"),
+        VenueError::RateLimited { .. } => {
+            format!("{source} got too many requests; try again later")
+        }
+        VenueError::Rejected { .. } => format!("{source} refused the request"),
+        // Written by StockWise, such as for an unknown exchange prefix.
+        other => other.to_string().replace("AUTO:", ""),
+    }
+}
+
+/// What a price source answered, if that is why something failed.
+fn venue_error(error: &anyhow::Error) -> Option<&VenueError> {
+    error.chain().find_map(|e| e.downcast_ref())
+}
+
+/// The status in `yahoo: HTTP 502 <reply>`.
+fn http_status(raw: &str) -> Option<u16> {
+    let (_, rest) = raw.split_once(": HTTP ")?;
+    rest.split_whitespace().next()?.parse().ok()
+}
+
+/// Whether the session of `bar` is over and its close can be used. Coins have no closing auction.
+fn is_finished(bar: &Bar, now_ns: i64) -> bool {
+    let wait_ns = if bar.instrument.is_crypto_pair() {
+        0
+    } else {
+        SETTLED_NS
+    };
+    bar.close_ts_ns.saturating_add(wait_ns) <= now_ns
+}
+
 /// How far a check of several shares is.
 pub(super) fn progress(n: usize, of: usize, id: &InstrumentId) -> String {
     format!("{n} of {of}: {}", report::short(&id.to_string()))
@@ -90,7 +147,7 @@ impl Reporter for ForSignal {
         }
         let mut noted = self.noted.lock().unwrap_or_else(|e| e.into_inner());
         match note {
-            Note::Stale { error, .. } => noted.stale = Some(format!("{error:#}")),
+            Note::Stale { id, error, .. } => noted.stale = Some(plain_error(id, error)),
             Note::Unofficial { bar } => noted.unofficial = Some(bar.clone()),
             other => {
                 if self.counted {
@@ -106,8 +163,8 @@ impl Reporter for ForSignal {
     }
 }
 
-/// Load the daily bars of `ids` that ended by `now_ns`, updated first, for a test from `from_ns` on of
-/// a rule that needs `warmup` bars, and the index of each market.
+/// Load the daily bars of `ids` that are finished at `now_ns`, updated first, for a test from `from_ns`
+/// on of a rule that needs `warmup` bars, and the index of each market.
 pub(super) async fn load(
     feed: &dyn MarketFeed,
     vault: &Vault,
@@ -129,9 +186,10 @@ pub(super) async fn load(
     clear_progress();
     let indices = load_indices(feed, vault, &shares, from_ns, now_ns).await;
     let mut last_days = BTreeMap::new();
-    for (symbol, _) in indices.keys() {
+    let loaded = shares.iter().filter_map(|(_, share)| share.as_ref().ok());
+    for symbol in loaded.filter_map(|share| calendar(&share.id)) {
         if !last_days.contains_key(symbol) {
-            last_days.insert(*symbol, index_day(feed, vault, symbol, now_ns).await);
+            last_days.insert(symbol, index_day(feed, vault, symbol, now_ns).await);
         }
     }
     refuse_old(&mut shares, &last_days, now_ns);
@@ -151,13 +209,16 @@ async fn load_share(
     let range = (Some(from_ns), Some(now_ns));
     let mut bars = load_with_lead(feed, vault, id, KIND, range, lead_ns, &report)
         .await
-        .map_err(|e| format!("prices could not be loaded: {e:#}"))?;
+        .map_err(|e| match plain_error(id, &e) {
+            why if matches!(venue_error(&e), Some(VenueError::NotFound(_))) => why,
+            why => format!("prices could not be loaded: {why}"),
+        })?;
     let noted = report.into_noted();
     if let Some(error) = noted.stale {
         return Err(format!("prices could not be updated: {error}"));
     }
     // A long list takes minutes, and a session that ends meanwhile would be there for some shares only.
-    bars.retain(|bar| bar.close_ts_ns <= now_ns);
+    bars.retain(|bar| is_finished(bar, now_ns));
     let tested = &bars[bars.partition_point(|bar| bar.open_ts_ns < from_ns)..];
     let Some(first) = tested.first() else {
         let from = DateTime::from_timestamp_nanos(from_ns).date_naive();
@@ -172,7 +233,7 @@ async fn load_share(
     let mut dividends = DividendSet::new(!is_crypto(&CostModel::for_instrument(&id)));
     if dividends.counted {
         let (known, complete) = saved_dividends(vault, &id, KIND, tested)
-            .map_err(|e| format!("its dividends could not be read: {e:#}"))?;
+            .map_err(|e| format!("its dividends could not be read: {}", plain_error(&id, &e)))?;
         dividends.add(&id, known, complete);
     }
     Ok(Loaded {
@@ -208,14 +269,18 @@ async fn load_indices(
         let mut unofficial = Vec::new();
         let bars =
             report::index_bars(feed, vault, &ids, KIND, &events, key.1, &mut unofficial).await;
-        for bar in &unofficial {
+        for bar in unofficial.iter().filter(|bar| is_finished(bar, now_ns)) {
             Terminal.note(Note::Unofficial { bar });
         }
-        let ended = |mut bars: Vec<Bar>| {
-            bars.retain(|bar| bar.close_ts_ns <= now_ns);
-            bars
+        let bars = match bars {
+            Ok(mut bars) => {
+                bars.retain(|bar| is_finished(bar, now_ns));
+                Ok(bars)
+            }
+            // What follows in the message is the raw reply of the price source.
+            Err(_) => Err(format!("the {} could not be loaded", index_name(key.0))),
         };
-        indices.insert(key, bars.map(ended));
+        indices.insert(key, bars);
     }
     indices
 }
@@ -243,21 +308,22 @@ async fn index_day(feed: &dyn MarketFeed, vault: &Vault, symbol: &str, now_ns: i
     let range = (Some(now_ns - INDEX_DAYS * DAY_NS), Some(now_ns));
     let mut bars = match load_with_lead(feed, vault, &id, KIND, range, 0, &report).await {
         Ok(bars) => bars,
-        Err(e) => return failed(format!("{e:#}")),
+        Err(e) => return failed(format!("{} ({symbol})", plain_error(&id, &e))),
     };
-    bars.retain(|bar| bar.close_ts_ns <= now_ns);
+    bars.retain(|bar| is_finished(bar, now_ns));
     let Some(newest) = last_day(&bars) else {
         return failed(format!("{symbol} has no recent prices"));
     };
     IndexDay {
         newest: Some(newest),
-        failed: report.into_noted().stale,
+        failed: (report.into_noted().stale).map(|why| format!("{why} ({symbol})")),
     }
 }
 
 /// Replace the bars of each share that lacks the last trading day of its market by the reason. That day
 /// is the newest one among the market's index and shares, so a holiday is not a missing price. When the
-/// index could not be updated, a share needs the last weekday before today as well.
+/// index could not be updated, or the market has none, nothing tells a holiday from a missing price: a
+/// share then needs the last weekday before today as well, and a coin yesterday in UTC.
 fn refuse_old(
     shares: &mut [(InstrumentId, Result<Loaded, String>)],
     indices: &BTreeMap<&'static str, IndexDay>,
@@ -281,14 +347,22 @@ fn refuse_old(
         let Some(newest) = newest.get(market).copied() else {
             continue;
         };
-        let failed = indices.get(market).and_then(|index| index.failed.as_ref());
+        let unchecked = match indices.get(market) {
+            Some(index) => index.failed.as_deref(),
+            None => Some("this market has no index here"),
+        };
         let today = local_date(&loaded.id, now_ns);
+        let needed = if loaded.id.is_crypto_pair() {
+            today.pred_opt()
+        } else {
+            weekday_before(today)
+        };
         let last = last_day(&loaded.bars);
         if (today - newest).num_days() > OLDEST_DAYS {
             *share = Err(format!("the newest price is from {}", day_text(newest)));
         } else if last < Some(newest) {
             *share = Err(format!("no price for {}", day_text(newest)));
-        } else if let Some(why) = failed.filter(|_| last < weekday_before(today)) {
+        } else if let Some(why) = unchecked.filter(|_| last < needed) {
             *share = Err(format!("the last trading day could not be checked: {why}"));
         }
     }
@@ -302,10 +376,22 @@ fn weekday_before(day: NaiveDate) -> Option<NaiveDate> {
     day.iter_days().rev().skip(1).find(|day| !is_weekend(*day))
 }
 
+/// The index whose days are the trading days of `id`. An index has nothing to be compared with, but it
+/// has the days of its own market.
+fn calendar(id: &InstrumentId) -> Option<&'static str> {
+    market_index(from_ref(id)).or_else(|| {
+        if id.is_indian_market() {
+            Some("^NSEI")
+        } else {
+            id.is_us_listing().then_some("^GSPC")
+        }
+    })
+}
+
 /// What has the same trading days as `id`: the shares with the same index, else of the same exchange.
 /// `AUTO` is no exchange, so `VOD.L` and `BTC-USD` are kept apart.
 fn market(id: &InstrumentId) -> &str {
-    if let Some(index) = market_index(from_ref(id)) {
+    if let Some(index) = calendar(id) {
         return index;
     }
     if id.is_crypto_pair() {
