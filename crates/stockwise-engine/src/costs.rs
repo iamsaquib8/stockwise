@@ -9,7 +9,8 @@ fn percent_of(amount: Decimal, rate: Decimal) -> Option<Decimal> {
     amount.checked_mul(rate)?.checked_div(Decimal::ONE_HUNDRED)
 }
 
-/// Brokerage per order: flat amount, percent of turnover, or the lower of both.
+/// Brokerage per order: flat amount, percent of turnover, or the lower of both, and at least the smallest
+/// one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Brokerage {
     /// Fixed per-order fee in the instrument's quote currency.
@@ -17,6 +18,28 @@ pub struct Brokerage {
     /// Percentage of order turnover (e.g. `0.03` means `0.03%`).
     #[serde(rename = "percent")]
     pub pct: Option<Decimal>,
+    /// The smallest brokerage of an order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub least: Option<Least>,
+}
+
+/// The smallest brokerage of an order: `flat`, or `pct` percent of a small order when that is less.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Least {
+    /// Amount in the instrument's quote currency.
+    pub flat: Decimal,
+    /// Percentage of order turnover.
+    #[serde(rename = "percent")]
+    pub pct: Decimal,
+}
+
+/// A lower depository charge for small sales.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmallSale {
+    /// Sales of less than this pay `dp`.
+    pub under: Decimal,
+    /// What they pay instead of [`CostModel::dp_per_sell`].
+    pub dp: Decimal,
 }
 
 impl Brokerage {
@@ -34,11 +57,15 @@ impl Brokerage {
             Some(p) => Some(percent_of(turnover, p)?),
             None => None,
         };
-        Some(match (self.flat, pct_fee) {
+        let fee = match (self.flat, pct_fee) {
             (Some(f), Some(p)) => f.min(p),
             (Some(f), None) => f,
             (None, Some(p)) => p,
             (None, None) => Decimal::ZERO,
+        };
+        Some(match self.least {
+            Some(least) => fee.max(least.flat.min(percent_of(turnover, least.pct)?)),
+            None => fee,
         })
     }
 }
@@ -128,6 +155,9 @@ pub struct CostModel {
     pub gst_pct: Decimal,
     /// Flat DP charge per delivery sell order.
     pub dp_per_sell: Decimal,
+    /// Small sales that pay a lower DP charge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dp_small_sale: Option<SmallSale>,
     /// Adverse execution slippage in basis points (`1 bp = 0.01%`).
     pub slippage_bps: Decimal,
 }
@@ -142,6 +172,8 @@ pub enum PriceList {
     Usual,
     /// Zerodha's price list for NSE and BSE. It sells nothing else, so other markets keep theirs.
     Zerodha,
+    /// Groww's price list for NSE and BSE. Other markets keep theirs.
+    Groww,
 }
 
 impl PriceList {
@@ -158,6 +190,7 @@ impl PriceList {
         match self {
             Self::Usual => None,
             Self::Zerodha => CostModel::zerodha(instrument, intraday),
+            Self::Groww => CostModel::groww(instrument, intraday),
         }
         .or_else(|| CostModel::for_order(instrument, intraday))
     }
@@ -199,6 +232,19 @@ impl PriceList {
     }
 }
 
+/// What the exchange of an Indian share takes, in percent of each trade, with its investor protection
+/// fund. `None` for any other listing. BSE takes more in some share groups, which the symbol does not tell.
+fn exchange_pct(instrument: &InstrumentId) -> Option<Decimal> {
+    if !instrument.is_indian_market() {
+        return None;
+    }
+    let name = instrument.canonical();
+    let symbol = name.symbol();
+    let bse =
+        symbol.ends_with(".BO") || symbol.starts_with("^BSE") || name.venue().starts_with("BSE");
+    Some(if bse { dec!(0.00375) } else { dec!(0.00307) })
+}
+
 impl CostModel {
     /// Zero-cost, zero-slippage model.
     #[must_use]
@@ -213,6 +259,7 @@ impl CostModel {
             stamp_buy_pct: Decimal::ZERO,
             gst_pct: Decimal::ZERO,
             dp_per_sell: Decimal::ZERO,
+            dp_small_sale: None,
             slippage_bps: Decimal::ZERO,
         }
     }
@@ -225,6 +272,7 @@ impl CostModel {
             brokerage: Brokerage {
                 flat: Some(dec!(20)),
                 pct: Some(dec!(0.1)),
+                least: None,
             },
             stt_buy_pct: dec!(0.1),
             stt_sell_pct: dec!(0.1),
@@ -233,6 +281,7 @@ impl CostModel {
             stamp_buy_pct: dec!(0.015),
             gst_pct: dec!(18),
             dp_per_sell: dec!(15.93),
+            dp_small_sale: None,
             slippage_bps: dec!(5),
         }
     }
@@ -245,6 +294,7 @@ impl CostModel {
             brokerage: Brokerage {
                 flat: Some(dec!(20)),
                 pct: Some(dec!(0.03)),
+                least: None,
             },
             stt_buy_pct: Decimal::ZERO,
             stt_sell_pct: dec!(0.025),
@@ -260,15 +310,7 @@ impl CostModel {
     /// some share groups, which the symbol does not tell.
     #[must_use]
     pub fn zerodha(instrument: &InstrumentId, intraday: bool) -> Option<Self> {
-        if !instrument.is_indian_market() {
-            return None;
-        }
-        let name = instrument.canonical();
-        let symbol = name.symbol();
-        let bse = symbol.ends_with(".BO")
-            || symbol.starts_with("^BSE")
-            || name.venue().starts_with("BSE");
-        let exchange_pct = if bse { dec!(0.00375) } else { dec!(0.00307) };
+        let exchange_pct = exchange_pct(instrument)?;
         Some(if intraday {
             Self {
                 name: "zerodha-intraday".into(),
@@ -281,6 +323,51 @@ impl CostModel {
                 brokerage: Brokerage::default(),
                 exchange_pct,
                 dp_per_sell: dec!(15.34),
+                ..Self::in_delivery()
+            }
+        })
+    }
+
+    /// Groww's charges for a share on NSE or BSE, or `None` for any other listing. Read on
+    /// 26 December 2026 from <https://groww.in/pricing> and, for what that page leaves open, from
+    /// <https://groww.in/help/brokerage-and-taxes/charges-for-delivery/what-are-the-different-charges-mentioned-in-the-report>:
+    ///
+    /// - Brokerage on delivery and intraday alike: `₹20` or `0.1%`, whichever is lower, but at least `₹5`,
+    ///   or `2.5%` of an order for which that is less.
+    /// - Each delivery sell: `₹3.50` for the depository and `₹16.50` for Groww, `₹23.60` with GST. Under
+    ///   `₹100` only the depository's part, `₹4.13` with GST. CDSL names the same `₹3.50` on
+    ///   <https://www.cdslindia.com/DP/CurrentDPs.html>. Women who are first holders pay `₹0.25` less;
+    ///   that is not counted.
+    /// - NSE takes `0.00307%`. The help page splits it into `0.00297%` and `0.0001%` for the investor
+    ///   protection fund. The price page names the whole and the fund, which is not added a second time.
+    #[must_use]
+    pub fn groww(instrument: &InstrumentId, intraday: bool) -> Option<Self> {
+        let exchange_pct = exchange_pct(instrument)?;
+        let brokerage = Brokerage {
+            flat: Some(dec!(20)),
+            pct: Some(dec!(0.1)),
+            least: Some(Least {
+                flat: dec!(5),
+                pct: dec!(2.5),
+            }),
+        };
+        Some(if intraday {
+            Self {
+                name: "groww-intraday".into(),
+                brokerage,
+                exchange_pct,
+                ..Self::in_intraday()
+            }
+        } else {
+            Self {
+                name: "groww-delivery".into(),
+                brokerage,
+                exchange_pct,
+                dp_per_sell: dec!(23.60),
+                dp_small_sale: Some(SmallSale {
+                    under: dec!(100),
+                    dp: dec!(4.13),
+                }),
                 ..Self::in_delivery()
             }
         })
@@ -338,7 +425,10 @@ impl CostModel {
     /// Whether these are the charges of an Indian intraday trade.
     #[must_use]
     pub fn is_intraday(&self) -> bool {
-        matches!(self.name.as_str(), "in-intraday" | "zerodha-intraday")
+        matches!(
+            self.name.as_str(),
+            "in-intraday" | "zerodha-intraday" | "groww-intraday"
+        )
     }
 
     /// Flat basis-point taker/maker fee model for crypto venues (`10 bps` = `0.1%`).
@@ -350,6 +440,7 @@ impl CostModel {
             brokerage: Brokerage {
                 flat: None,
                 pct: Some(bps / dec!(100)),
+                least: None,
             },
             slippage_bps: dec!(10),
             ..Self::none()
@@ -378,7 +469,11 @@ impl CostModel {
                 pct(self.stamp_buy_pct)?,
                 Decimal::ZERO,
             ),
-            Side::Sell => (pct(self.stt_sell_pct)?, Decimal::ZERO, self.dp_per_sell),
+            Side::Sell => {
+                let small = self.dp_small_sale.filter(|small| turnover < small.under);
+                let dp = small.map_or(self.dp_per_sell, |small| small.dp);
+                (pct(self.stt_sell_pct)?, Decimal::ZERO, dp)
+            }
         };
         let gst = percent_of(
             brokerage.checked_add(exchange)?.checked_add(sebi)?,
@@ -861,6 +956,7 @@ mod tests {
         let flat_only = Brokerage {
             flat: Some(dec!(20)),
             pct: None,
+            least: None,
         };
         assert_eq!(flat_only.on(Decimal::ZERO), Decimal::ZERO);
         assert_eq!(flat_only.on(dec!(1000)), dec!(20));
@@ -941,6 +1037,141 @@ mod tests {
         assert!(CostModel::zerodha(&"AAPL".parse().unwrap(), false).is_none());
     }
 
+    /// Worked out by hand from Groww's price list, for one order of each value. STT is 0.1% each way, or
+    /// 0.025% of an intraday sale; stamp duty is 0.015% or 0.003% of a buy; the exchange takes 0.00307%
+    /// (BSE 0.00375%) and SEBI 0.0001%. GST is 18% of brokerage, exchange and SEBI, and inside `dp`.
+    #[test]
+    fn groww_charges_match_its_price_list() {
+        let cost = |symbol: &str, intraday, side, value| {
+            let model = CostModel::groww(&symbol.parse().unwrap(), intraday).unwrap();
+            let c = model.charges(side, value);
+            (c.brokerage, c.dp, c.total())
+        };
+        let (nse, delivery, day) = ("NSE:INFY", false, true);
+        for (symbol, intraday, side, value, want) in [
+            // The largest brokerage, from 20,000 on.
+            (
+                nse,
+                delivery,
+                Side::Buy,
+                dec!(100000),
+                (dec!(20), dec!(0), dec!(142.3406)),
+            ),
+            (
+                nse,
+                delivery,
+                Side::Sell,
+                dec!(100000),
+                (dec!(20), dec!(23.60), dec!(150.9406)),
+            ),
+            (
+                nse,
+                delivery,
+                Side::Buy,
+                dec!(20000),
+                (dec!(20), dec!(0), dec!(47.34812)),
+            ),
+            // In between it is 0.1%.
+            (
+                nse,
+                delivery,
+                Side::Buy,
+                dec!(10000),
+                (dec!(10), dec!(0), dec!(23.67406)),
+            ),
+            (
+                nse,
+                delivery,
+                Side::Sell,
+                dec!(10000),
+                (dec!(10), dec!(23.60), dec!(45.77406)),
+            ),
+            // The smallest, up to 5,000.
+            (
+                nse,
+                delivery,
+                Side::Buy,
+                dec!(5000),
+                (dec!(5), dec!(0), dec!(11.83703)),
+            ),
+            (
+                nse,
+                delivery,
+                Side::Buy,
+                dec!(1000),
+                (dec!(5), dec!(0), dec!(7.087406)),
+            ),
+            (
+                nse,
+                delivery,
+                Side::Sell,
+                dec!(1000),
+                (dec!(5), dec!(23.60), dec!(30.537406)),
+            ),
+            // Under 200, 2.5% is less than 5. Under 100, Groww leaves out its part of the charge for a sale.
+            (
+                nse,
+                delivery,
+                Side::Sell,
+                dec!(100),
+                (dec!(2.5), dec!(23.60), dec!(26.6537406)),
+            ),
+            (
+                nse,
+                delivery,
+                Side::Sell,
+                dec!(80),
+                (dec!(2), dec!(4.13), dec!(6.57299248)),
+            ),
+            (
+                nse,
+                day,
+                Side::Buy,
+                dec!(100000),
+                (dec!(20), dec!(0), dec!(30.3406)),
+            ),
+            (
+                nse,
+                day,
+                Side::Sell,
+                dec!(100000),
+                (dec!(20), dec!(0), dec!(52.3406)),
+            ),
+            (
+                nse,
+                day,
+                Side::Buy,
+                dec!(1000),
+                (dec!(5), dec!(0), dec!(5.967406)),
+            ),
+            (
+                "BSE:SBIN",
+                delivery,
+                Side::Buy,
+                dec!(100000),
+                (dec!(20), dec!(0), dec!(143.143)),
+            ),
+        ] {
+            assert_eq!(
+                cost(symbol, intraday, side, value),
+                want,
+                "{symbol} {intraday} {side:?} {value}"
+            );
+        }
+        assert!(CostModel::groww(&"AAPL".parse().unwrap(), false).is_none());
+    }
+
+    #[test]
+    fn a_cost_model_saved_by_an_older_version_is_read_and_looks_the_same() {
+        let old = r#"{"name":"in-delivery","brokerage":{"flat":"20","percent":"0.1"},"stt_buy_pct":"0.1","stt_sell_pct":"0.1","exchange_pct":"0.00297","sebi_pct":"0.0001","stamp_buy_pct":"0.015","gst_pct":"18","dp_per_sell":"15.93","slippage_bps":"5"}"#;
+        let model: CostModel = serde_json::from_str(old).unwrap();
+        assert_eq!(model, CostModel::in_delivery());
+        assert_eq!(serde_json::to_string(&model).unwrap(), old);
+        let groww = CostModel::groww(&"INFY.NS".parse().unwrap(), false).unwrap();
+        let saved = serde_json::to_string(&groww).unwrap();
+        assert_eq!(serde_json::from_str::<CostModel>(&saved).unwrap(), groww);
+    }
+
     #[test]
     fn for_order_offers_intraday_only_for_indian_instruments() {
         let name = |sym: &str, intraday| {
@@ -1005,6 +1236,13 @@ mod tests {
             assert_eq!(zerodha.for_instrument(&id(sym)), usual, "{sym}");
             assert!(zerodha.for_order(&id(sym), true).is_none(), "{sym}");
         }
+        let groww = PriceList::Groww;
+        for sym in ["INFY.NS", "BSE:SBIN"] {
+            let (kept, day) = (id(sym), groww.for_order(&id(sym), true).unwrap());
+            assert_eq!(groww.for_instrument(&kept).name, "groww-delivery");
+            assert!(day.name == "groww-intraday" && day.is_intraday());
+        }
+        assert_eq!(groww.for_instrument(&id("AAPL")).name, "us-zero");
         for sym in ["INFY.NS", "BSE:SBIN", "AAPL"] {
             for intraday in [false, true] {
                 assert_eq!(

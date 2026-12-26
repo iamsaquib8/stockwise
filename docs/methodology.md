@@ -26,8 +26,13 @@ The model follows the instrument. Percentages are of the order value.
 | `in-intraday` | NSE/BSE with `--intraday` | Brokerage (lower of 20 or 0.03%), STT 0.025% on sells, exchange, SEBI, stamp duty, GST | 5 basis points |
 | `zerodha-delivery` | NSE/BSE with `charges = "zerodha"`, and `order check` | No brokerage, STT 0.1% each side, exchange 0.00307% (NSE) or 0.00375% (BSE), SEBI, stamp duty, GST 18%, depository 15.34 on every sell | 5 basis points |
 | `zerodha-intraday` | The same with `--intraday`, or MIS in `order check` | Brokerage (lower of 20 or 0.03%), STT 0.025% on sells, the same exchange rates, SEBI, stamp duty, GST | 5 basis points |
+| `groww-delivery` | NSE/BSE with `charges = "groww"` | Brokerage (lower of 20 or 0.1%, at least 5, or 2.5% of an order under 200), STT 0.1% each side, exchange 0.00307% (NSE) or 0.00375% (BSE), SEBI, stamp duty, GST 18%, depository 23.60 on every sell, or 4.13 under 100 | 5 basis points |
+| `groww-intraday` | The same with `--intraday` | The same brokerage, STT 0.025% on sells, the same exchange rates, SEBI, stamp duty, GST | 5 basis points |
 
 The Zerodha rates are from [its price list](https://zerodha.com/charges), read on 23 December 2026.
+The Groww rates are from [its price page](https://groww.in/pricing) and a
+[help page](https://groww.in/help/brokerage-and-taxes/charges-for-delivery/what-are-the-different-charges-mentioned-in-the-report),
+read on 26 December 2026. See [what is assumed](#what-is-assumed-for-groww).
 BSE charges 0.1% for groups X, XT, Z and ZP and 1% for SS and ST. The symbol does not tell the group, so
 StockWise always uses 0.00375%; `order check` says so.
 
@@ -36,16 +41,33 @@ StockWise always uses 0.00375%; `order check` says so.
 One line in the [settings file](commands.md#configuration) picks the price list of your broker:
 
 ```toml
-charges = "zerodha"
+charges = "zerodha"     # or "groww"
 ```
 
 - It counts for `order`, `run`, the desk, the AI server and `backtest`, so the same trade costs the same
-  in all of them. Zerodha is the only price list so far. `order check` always uses it.
+  in all of them. There are lists for Zerodha and Groww. `order check` always uses Zerodha's.
 - Without the line, NSE and BSE keep the `in-` models. Other markets are not affected by it.
 - An order that already waits keeps the charges it was placed with, also when you change it.
 - `run`, the desk and the AI server read the line when they start. Restart them after a change.
-- NSE and BSE have different rates at Zerodha, so one backtest cannot mix shares of both.
+- NSE and BSE have different rates, so one backtest with a price list cannot mix shares of both.
 - An older StockWise refuses a settings file with this line.
+
+### What is assumed for Groww
+
+- **Brokerage is the same for delivery and intraday.** The price page says only "equity"; the help page
+  gives the same rule for both.
+- **The smallest brokerage** is 5 rupees on the price page. The help page adds that it is 2.5% of the order
+  when that is less, and StockWise counts it that way. It matters only for orders under 200 rupees.
+- **A delivery sell costs 23.60 rupees**: 3.50 for the depository, 16.50 for Groww, and 18% GST. Under 100
+  rupees only the depository's part counts, 4.13 with GST. Groww's pages say "per sell transaction", so
+  each sell order pays it. An order that needs several days to fill pays it on each of them, and the
+  smallest brokerage too.
+- **Women who are the first holder of the account pay 0.25 rupees less** for each sell, before GST.
+  StockWise does not ask, so it counts the higher charge.
+- **NSE takes 0.00307%**, with its investor protection fund. The help page gives 0.00297% and 0.0001%, which
+  is the same together. The price page lists the fund next to 0.00307%; it is not added twice.
+- **Not counted**: the 1% brokerage for people who pay from a UPI mandate, the prices for people who live
+  abroad, and the fee when Groww closes an intraday position.
 
 `order --dry-run` prints each charge. Real charges depend on your broker and can change.
 

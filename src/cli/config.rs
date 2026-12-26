@@ -142,7 +142,7 @@ pub enum ConfigError {
 
     /// Unknown `charges` value.
     #[error(
-        "invalid charges {0:?}: expected \"zerodha\"; leave the line out for the usual charges"
+        "invalid charges {0:?}: expected \"zerodha\" or \"groww\"; leave the line out for the usual charges"
     )]
     InvalidCharges(String),
 
@@ -362,6 +362,7 @@ impl WorkspaceConfig {
             None => defaults.charges,
             Some(broker) => match broker.trim().to_ascii_lowercase().as_str() {
                 "zerodha" => PriceList::Zerodha,
+                "groww" => PriceList::Groww,
                 _ => return Err(ConfigError::InvalidCharges(broker)),
             },
         };
@@ -746,9 +747,14 @@ mod tests {
         for raw in [r#"charges = "zerodha""#, r#"charges = " Zerodha ""#] {
             assert_eq!(read(raw).unwrap().charges, PriceList::Zerodha, "{raw}");
         }
+        let groww = read(r#"charges = "Groww""#).unwrap();
+        assert_eq!(groww.charges, PriceList::Groww);
         for raw in [r#"charges = "zeroda""#, r#"charges = """#] {
             let why = read(raw).unwrap_err().to_string();
-            assert!(why.contains("zerodha"), "{raw}: {why}");
+            assert!(
+                why.contains("zerodha") && why.contains("groww"),
+                "{raw}: {why}"
+            );
         }
     }
 

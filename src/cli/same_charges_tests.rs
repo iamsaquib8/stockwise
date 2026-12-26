@@ -427,6 +427,27 @@ fn one_order_costs_the_same_everywhere() {
             dec!(15.93),
         ],
     ];
+    // Groww: brokerage 0.1%, exchange 0.00307%, depository 20 and GST on it.
+    let groww = [
+        [
+            dec!(10.005),
+            dec!(10.005),
+            dec!(0.3071535),
+            dec!(0.010005),
+            dec!(1.85798853),
+            dec!(1.50075),
+            dec!(0),
+        ],
+        [
+            dec!(9.995),
+            dec!(9.995),
+            dec!(0.3068465),
+            dec!(0.009995),
+            dec!(1.85613147),
+            dec!(0),
+            dec!(23.60),
+        ],
+    ];
     let charges = |[brokerage, stt, exchange, sebi, gst, stamp, dp]: [Decimal; 7]| Charges {
         brokerage,
         stt,
@@ -442,6 +463,7 @@ fn one_order_costs_the_same_everywhere() {
             zerodha,
             [dec!(11.88), dec!(25.71)],
         ),
+        ("charges = \"groww\"\n", groww, [dec!(23.69), dec!(45.76)]),
         ("", usual, [dec!(23.67), dec!(38.08)]),
     ] {
         let want = Paid {
