@@ -11,7 +11,7 @@ use stockwise_types::{
     Qty, RiskLimits, SessionState, Side, Split, SplitRatio, Tick, TimeInForce,
 };
 use stockwise_venues::waiting::catch_up;
-use stockwise_venues::{History, MarketFeed, VenueError};
+use stockwise_venues::{History, MarketFeed, OddBar, VenueError};
 
 const HOUR_NS: i64 = 3_600 * 1_000_000_000;
 const DAY_NS: i64 = 24 * HOUR_NS;
@@ -537,4 +537,182 @@ async fn a_quote_from_a_session_that_opened_during_the_look_fills_nothing() {
         matches!(events[..], [ExecutionEvent::Filled(_)]),
         "{events:?}"
     );
+}
+
+/// Answers with an error about each share but one, and only after almost four seconds.
+struct Failing(&'static str);
+
+#[async_trait]
+impl MarketFeed for Failing {
+    fn id(&self) -> &str {
+        "failing"
+    }
+
+    async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
+        Slow(&[]).fetch_quote(id).await
+    }
+
+    async fn fetch_bars(
+        &self,
+        _: &InstrumentId,
+        _: &str,
+        _: usize,
+    ) -> Result<Vec<Bar>, VenueError> {
+        Ok(Vec::new())
+    }
+
+    async fn fetch_history(
+        &self,
+        id: &InstrumentId,
+        resolution: &str,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<History, VenueError> {
+        if id.symbol() == self.0 {
+            return Slow(&[])
+                .fetch_history(id, resolution, from_ns, to_ns)
+                .await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(3_900)).await;
+        Err(VenueError::Http("test".into()))
+    }
+}
+
+/// An error is no answer either. The next look goes on with the others.
+#[tokio::test(start_paused = true)]
+async fn shares_whose_look_fails_go_behind_the_others() {
+    let mut paper = PaperBackplane::open_in_memory().unwrap();
+    let usd = Currency::USD;
+    paper.deposit(Money::new(dec!(100000), usd)).unwrap();
+    let price = Price::try_new(dec!(1000)).unwrap();
+    let ids: Vec<InstrumentId> = ["SA", "SB", "SC", "SD", "ZZ"]
+        .map(|s| s.parse().unwrap())
+        .into();
+    let marks: BTreeMap<_, _> = ids.iter().map(|id| (id.clone(), price)).collect();
+    for id in &ids {
+        let order = OrderIntent::Submit {
+            client_order_id: id.to_string(),
+            instrument: id.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(2)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Gtc,
+        };
+        let free = CostModel::none();
+        paper
+            .submit_for_next_price(&order, price, usd, &free, &LIMITS, &marks, FRIDAY + 1)
+            .unwrap();
+        let event = MarketEvent::Tick(tick(id, dec!(1000), FRIDAY + 1));
+        paper
+            .on_market(&event, &LIMITS, &marks, FRIDAY + 1)
+            .unwrap();
+    }
+    // All of them were looked up before the open.
+    for id in &ids {
+        paper.note_split_check(id, MONDAY - 60_000_000_000).unwrap();
+    }
+    for look_no in 0..3 {
+        let limits = |_: &mut Vec<String>| (&LIMITS).into();
+        let now_ns = MONDAY + 2 + look_no * 60_000_000_000;
+        catch_up(&Failing("ZZ"), &mut paper, limits, now_ns, &mut Vec::new())
+            .await
+            .unwrap();
+    }
+    assert_eq!(held_of(&paper, &ids[4]), dec!(4));
+    // The others are still due.
+    let due = paper.split_checks(MONDAY + 4 * 60_000_000_000).unwrap();
+    assert_eq!(due.len(), 4);
+}
+
+/// Sydney opens in the evening before in UTC, so the last price of Friday is of a bar that opened on
+/// Thursday, and no bar opens on Friday.
+#[tokio::test]
+async fn a_restatement_is_noticed_where_the_session_begins_on_the_day_before_in_utc() {
+    const THURSDAY_OPEN: i64 = 20_804 * DAY_NS + 23 * HOUR_NS;
+    /// Its bar, or word that it was left out.
+    struct Sydney(bool);
+
+    #[async_trait]
+    impl MarketFeed for Sydney {
+        fn id(&self) -> &str {
+            "sydney"
+        }
+
+        async fn fetch_quote(&self, id: &InstrumentId) -> Result<Tick, VenueError> {
+            Ok(tick(id, dec!(1000), MONDAY + 1))
+        }
+
+        async fn fetch_bars(
+            &self,
+            _: &InstrumentId,
+            _: &str,
+            _: usize,
+        ) -> Result<Vec<Bar>, VenueError> {
+            Ok(Vec::new())
+        }
+
+        async fn fetch_history(
+            &self,
+            id: &InstrumentId,
+            _: &str,
+            _: i64,
+            _: i64,
+        ) -> Result<History, VenueError> {
+            let price = Price::try_new(dec!(100)).unwrap();
+            let bar = Bar {
+                instrument: id.clone(),
+                open_ts_ns: THURSDAY_OPEN,
+                close_ts_ns: THURSDAY_OPEN + 6 * HOUR_NS - 1,
+                open: price,
+                high: price,
+                low: price,
+                close: price,
+                volume: dec!(1),
+            };
+            let odd = OddBar::new(bar.open_ts_ns, bar.close_ts_ns, 11 * 3600, true);
+            Ok(match self.0 {
+                true => History {
+                    bars: vec![bar],
+                    ..History::default()
+                },
+                false => History {
+                    odd: vec![odd],
+                    ..History::default()
+                },
+            })
+        }
+    }
+
+    let check = |seen_ns| stockwise_engine::SplitCheck {
+        instrument: "BHP.AX".parse().unwrap(),
+        since_ns: THURSDAY_OPEN,
+        seen: Some((Price::try_new(dec!(1000)).unwrap(), seen_ns)),
+    };
+    // During the session, and in the closing auction ten minutes after it.
+    for seen_ns in [
+        THURSDAY_OPEN + 5 * HOUR_NS,
+        THURSDAY_OPEN + 6 * HOUR_NS + HOUR_NS / 6,
+    ] {
+        let mut notes = Vec::new();
+        let checks = [check(seen_ns)];
+        let found = stockwise_venues::splits::find(
+            &Sydney(true),
+            &checks,
+            |_| None,
+            MONDAY + 2,
+            &mut notes,
+        )
+        .await;
+        assert_eq!(found.restated.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("divided by about 10"), "{notes:?}");
+
+        // Friday's bar was left out, so there is nothing to compare with.
+        notes.clear();
+        let left_out = Sydney(false);
+        let found =
+            stockwise_venues::splits::find(&left_out, &checks, |_| None, MONDAY + 2, &mut notes)
+                .await;
+        assert!(found.restated.is_empty(), "{notes:?}");
+        assert!(notes[0].contains("could not be compared"), "{notes:?}");
+    }
 }
