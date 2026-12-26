@@ -2022,9 +2022,11 @@ impl Runner<'_> {
             }
             // What the day began with is not known yet, or was read at the start as the price of an old share.
             if self.broker.paper.needs_quote_date(&id)?
-                && let Ok((_, date)) = waiting::fetch_dated_quote(&*self.feed, &id, now_ns).await
+                && let Ok((tick, date)) = waiting::fetch_dated_quote(&*self.feed, &id, now_ns).await
             {
+                // The price with its time: the one here can be of an old share.
                 self.broker.paper.set_quote_date(id.clone(), date);
+                self.broker.take_price(tick.instrument, tick.last)?;
             }
             self.split_retry.remove(&id);
             self.price_checked(&id, ts_ns);

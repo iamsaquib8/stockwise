@@ -153,8 +153,9 @@ struct WaitingOrders {
     priced_ns: BTreeMap<InstrumentId, i64>,
     /// And that price.
     priced: BTreeMap<InstrumentId, Price>,
-    /// The last price from before the doubt, of each share in `unchecked` or `early`.
-    before: BTreeMap<InstrumentId, Price>,
+    /// The last price from before the doubt, of each share in `unchecked` or `early`. `None` when the desk had none:
+    /// its first price can be one of a new share already.
+    before: BTreeMap<InstrumentId, Option<Price>>,
     /// Shares that trade before their session opens. After a split those are new shares, and nobody names it before
     /// the open.
     early: BTreeSet<InstrumentId>,
@@ -246,6 +247,9 @@ impl WaitingOrders {
                 self.unchecked.insert(id);
             }
         }
+        // What was sold or cancelled is of no interest any more.
+        self.early.retain(|id| own.contains(id));
+        self.jumped.retain(|id| own.contains(id));
         for row in state.rows() {
             let (id, Some(price)) = (&row.instrument, row.last) else {
                 continue;
@@ -269,9 +273,7 @@ impl WaitingOrders {
                     self.unchecked.insert(id.clone());
                 }
             }
-            if let Some(before) = before
-                && (self.unchecked.contains(id) || self.early.contains(id))
-            {
+            if self.unchecked.contains(id) || self.early.contains(id) {
                 self.before.entry(id.clone()).or_insert(before);
             }
         }
@@ -288,7 +290,7 @@ impl WaitingOrders {
         self.before
             .retain(|id, _| unchecked.contains(id) || early.contains(id));
         let all = unchecked.union(early);
-        let all = all.map(|id| (id.clone(), self.before.get(id).copied()));
+        let all = all.map(|id| (id.clone(), self.before.get(id).copied().flatten()));
         paper.set_unknown_splits(all.collect());
     }
 
@@ -1900,8 +1902,16 @@ mod tests {
             kill_switch_armed: false,
         };
         const DAY_NS: i64 = 86_400_000_000_000;
-        // Before the open new shares trade already, and a source that answers names no split yet.
-        for (answers, early) in [(true, false), (false, false), (true, true), (false, true)] {
+        // Before the open new shares trade already, and a source that answers names no split yet. A desk that starts
+        // then has never seen the price of an old one.
+        for (answers, early, starts) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (false, true, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
             let (mut state, mut paper) = old_holding();
             let (usd, free) = (stockwise_types::Currency::USD, CostModel::none());
             let px = |price| Price::try_new(price).unwrap();
@@ -1952,7 +1962,13 @@ mod tests {
                 day: now_ns().div_euclid(DAY_NS),
                 made_ns: row.price_ts_ns,
             });
-            orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
+            if starts {
+                let row = &mut state.groups[0].rows[0];
+                (row.last, row.start) = (None, None);
+                orders.catch_up(&paper).unwrap();
+            } else {
+                orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
+            }
             // The first price of a new share.
             let mut first = trade("AAPL", dec!(10), open_ns + 1);
             if early {
