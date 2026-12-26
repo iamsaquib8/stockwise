@@ -17,11 +17,14 @@ use stockwise_engine::benchmark::display_money;
 use stockwise_engine::returns::Returns;
 use stockwise_engine::verdict::Verdict;
 use stockwise_types::{Currency, private_fs};
-use stockwise_venues::{KeylessRouter, MarketFeed};
+use stockwise_venues::{KeylessRouter, MarketFeed, VenueError};
 
 pub(super) use paper_side::PaperFacts;
 
 const NOT_KNOWN: &str = "not known";
+/// Titles of the two sides.
+const REAL: &str = "Your shares";
+const PAPER: &str = "Paper strategies";
 
 /// Real and paper money are never in one part, and nothing adds parts up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,11 +201,10 @@ async fn real_part(
     end: Option<NaiveDate>,
     now_ns: i64,
 ) -> Result<(Part, bool)> {
-    const TITLE: &str = "Your shares";
     let report = match returns::report(feed, folder, end, now_ns).await {
         Ok(report) => report,
         Err(error) if error.downcast_ref::<CliError>().is_some() => {
-            let part = Part::empty(Kind::Real, TITLE.into(), format!("{error}."));
+            let part = Part::empty(Kind::Real, REAL.into(), format!("{error}."));
             return Ok((part, false));
         }
         Err(error) => return Err(error),
@@ -231,7 +233,7 @@ async fn real_part(
     json["month"] = month_json(r, month);
     let part = Part {
         kind: Kind::Real,
-        title: TITLE.into(),
+        title: REAL.into(),
         empty: None,
         index: r.index.as_ref().map(|_| returns::FUND_NAME.into()),
         rows,
@@ -245,6 +247,29 @@ async fn real_part(
     Ok((part, report.outage))
 }
 
+/// Add the parts of one side. When its prices cannot be had now, a part without numbers says so, and `down` keeps
+/// the failure. Returns whether something is missing that may be there the next time.
+fn add(
+    parts: &mut Vec<Part>,
+    side: Result<(Vec<Part>, bool)>,
+    (kind, title): (Kind, &str),
+    down: &mut Option<anyhow::Error>,
+) -> Result<bool> {
+    match side {
+        Ok((side, outage)) => {
+            parts.extend(side);
+            Ok(outage)
+        }
+        Err(error) if error.chain().any(|e| e.is::<VenueError>()) => {
+            let said = format!("{error:#}. Run this again later.");
+            parts.push(Part::empty(kind, title.into(), said));
+            down.get_or_insert(error);
+            Ok(true)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) async fn build(
     feed: &dyn MarketFeed,
     holdings: &Path,
@@ -256,9 +281,12 @@ pub(super) async fn build(
     let last = next.and_then(|d| d.pred_opt()).context("no such month")?;
     // The day in UTC ends after the market in New York, and long after the one in India.
     let end = Some(last).filter(|last| *last < watch::day_of(now_ns));
-    let (real, mut outage) = real_part(feed, holdings, month, end, now_ns).await?;
-    let mut parts = vec![real];
-    let none = |said: String| Part::empty(Kind::Paper, "Paper strategies".into(), said);
+    let mut down = None;
+    let mut parts = Vec::new();
+    let real = real_part(feed, holdings, month, end, now_ns).await;
+    let real = real.map(|(part, outage)| (vec![part], outage));
+    let mut outage = add(&mut parts, real, (Kind::Real, REAL), &mut down)?;
+    let none = |said: String| Part::empty(Kind::Paper, PAPER.into(), said);
     match paper {
         Err(error) => {
             outage = true;
@@ -267,16 +295,20 @@ pub(super) async fn build(
             )));
         }
         Ok(facts) => {
-            let (strategies, failed) = paper_side::parts(feed, facts, month, end, now_ns).await?;
-            outage |= failed;
-            if strategies.is_empty() {
+            let before = parts.len();
+            let strategies = paper_side::parts(feed, facts, month, end, now_ns).await;
+            outage |= add(&mut parts, strategies, (Kind::Paper, PAPER), &mut down)?;
+            if parts.len() == before {
                 parts.push(none(
                     "No strategy had begun by then. `stockwise run` starts one with paper money."
                         .into(),
                 ));
             }
-            parts.extend(strategies);
         }
+    }
+    // With numbers on one side the page is worth having. With none, the failure is the answer.
+    if let Some(error) = down.filter(|_| parts.iter().all(|p| p.empty.is_some())) {
+        return Err(error);
     }
     Ok(Report {
         month,

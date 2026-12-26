@@ -212,7 +212,7 @@ impl ShareHistory {
     }
 
     /// `qty` shares of `day` in shares of today. Splits without a ratio count as none.
-    fn in_todays_shares(&self, qty: Decimal, day: NaiveDate) -> Result<Decimal, EngineError> {
+    pub fn in_todays_shares(&self, qty: Decimal, day: NaiveDate) -> Result<Decimal, EngineError> {
         let (new, old) = self.ratio_after(day)?;
         times(qty, new)?.checked_div(old).ok_or_else(overflow)
     }
@@ -327,7 +327,8 @@ fn days_invested(shares: &[Measured<'_>], as_of: NaiveDate) -> i64 {
 }
 
 /// A rest that comes only from dividing by the ratio of a split is nothing.
-fn settled(qty: Decimal) -> Decimal {
+#[must_use]
+pub fn settled(qty: Decimal) -> Decimal {
     if qty.abs() < dec!(0.000001) {
         Decimal::ZERO
     } else {

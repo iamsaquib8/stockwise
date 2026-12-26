@@ -13,7 +13,7 @@ use std::path::Path;
 use stockwise_engine::PaperBackplane;
 use stockwise_engine::benchmark::{display_money, index_name, market_index, total_return_index};
 use stockwise_engine::returns::{
-    Charge, DatedTrade, LeftOut, Returns, ShareHistory, measure_set_aside, plain_name,
+    Charge, DatedTrade, LeftOut, Returns, ShareHistory, measure_set_aside, plain_name, settled,
 };
 use stockwise_engine::verdict::{Judged, Verdict};
 use stockwise_types::{Currency, Fill, InstrumentId, Side};
@@ -117,7 +117,14 @@ struct Strategy {
 
 /// The shares that the strategy `name` did not trade alone: somebody else sold them while it held some, or it sold
 /// more than it had bought. The paper account keeps one position for everybody.
-fn shared(facts: &PaperFacts, known: &BTreeSet<String>, name: &str) -> BTreeSet<InstrumentId> {
+///
+/// Quantities are counted in shares of today, so that a split is no sale.
+fn shared(
+    facts: &PaperFacts,
+    known: &BTreeSet<String>,
+    name: &str,
+    histories: &BTreeMap<InstrumentId, ShareHistory>,
+) -> Result<BTreeSet<InstrumentId>> {
     let mut held: BTreeMap<&InstrumentId, Decimal> = BTreeMap::new();
     let mut others: BTreeSet<&InstrumentId> = BTreeSet::new();
     let mut shared = BTreeSet::new();
@@ -125,7 +132,12 @@ fn shared(facts: &PaperFacts, known: &BTreeSet<String>, name: &str) -> BTreeSet<
         let own = strategy_of(&fill.client_order_id, known) == Some(name);
         let now = held.entry(&fill.instrument).or_default();
         if own {
-            *now += fill.side.sign() * fill.fill_qty.as_decimal();
+            let made = fill.fill_qty.as_decimal();
+            let qty = match histories.get(&fill.instrument) {
+                Some(history) => history.in_todays_shares(made, day_of(fill.ts_ns))?,
+                None => made,
+            };
+            *now = settled(*now + fill.side.sign() * qty);
             if *now < Decimal::ZERO && others.contains(&fill.instrument) {
                 shared.insert(fill.instrument.clone());
             }
@@ -136,7 +148,7 @@ fn shared(facts: &PaperFacts, known: &BTreeSet<String>, name: &str) -> BTreeSet<
             }
         }
     }
-    shared
+    Ok(shared)
 }
 
 /// Symbol and name of what a strategy is compared with.
@@ -203,18 +215,6 @@ pub(super) async fn parts(
             }
             let first = facts.runs.first_day(&s.name, s.currency);
             s.begun = first.map_or(s.begun, |first| first.min(s.begun));
-            let shared = shared(facts, &known, &s.name);
-            let own: BTreeSet<InstrumentId> =
-                s.trades.iter().map(|t| t.instrument.clone()).collect();
-            s.shared = own
-                .intersection(&shared)
-                .map(|id| LeftOut {
-                    share: plain_name(id),
-                    why: "another strategy or an order of yours also traded it, and the paper account does not say \
-                          whose shares were sold"
-                        .into(),
-                })
-                .collect();
             s
         })
         .collect();
@@ -226,7 +226,20 @@ pub(super) async fn parts(
         && wanted
         && let Some(error) = prices.outage.take()
     {
-        return Err(error).context("no prices for the paper strategies could be loaded");
+        return Err(error).context("the prices for the paper strategies could not be loaded");
+    }
+    for s in &mut strategies {
+        let shared = shared(facts, &known, &s.name, &prices.histories)?;
+        let own: BTreeSet<InstrumentId> = s.trades.iter().map(|t| t.instrument.clone()).collect();
+        s.shared = own
+                .intersection(&shared)
+                .map(|id| LeftOut {
+                    share: plain_name(id),
+                    why: "another strategy or an order of yours also traded it, and the paper account does not say \
+                          whose shares were sold"
+                        .into(),
+                })
+                .collect();
     }
     let mut indices: BTreeMap<&str, Option<ShareHistory>> = BTreeMap::new();
     let begun = strategies.iter().map(|s| s.begun).min();

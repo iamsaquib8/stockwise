@@ -174,7 +174,7 @@ pub(super) async fn report(
         && wanted
         && let Some(error) = prices.outage.take()
     {
-        return Err(error).context("no prices of your shares could be loaded");
+        return Err(error).context("the prices of your shares could not be loaded");
     }
     let fund = match first {
         Some(first) => load_index(feed, FUND, first, now_ns, &mut prices).await,

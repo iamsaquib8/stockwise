@@ -213,6 +213,7 @@ gets a verdict: ahead of the index, behind it, or too early to tell. The rules a
 - **The page is private.** It is saved in `stockwise/reports/` in your OS data directory, beside the paper account,
   readable only by you on Linux and macOS. It has no scripts and loads nothing. The same month again replaces it,
   unless prices could not be loaded this time.
+- **When prices cannot be loaded** for your shares or for the strategies, the other side is still reported.
 - **A month is over** once its last day has ended in UTC, so that the market in New York has closed too.
 - `--json` prints the same, and saves and opens nothing.
 - It only reads the paper account and your imported trades.

@@ -573,6 +573,130 @@ async fn an_outage_is_known_to_the_report() {
     assert!(report.outage && second.unwrap().outage);
 }
 
+/// A report with one paper strategy in INFY.NS and real shares in TCS.NS, without a connection for `slow`.
+async fn half(tag: &str, slow: &'static str) -> Report {
+    let holdings = folder(tag, &real());
+    let feed = Feed {
+        slow: Some(slow),
+        ..Feed::default()
+    };
+    let paper = PaperFacts {
+        fills: vec![fill(
+            "rsi-1",
+            "INFY.NS",
+            "2025-02-03",
+            Side::Buy,
+            dec!(2),
+            dec!(200),
+        )],
+        runs: runs(vec![on("rsi", &["INFY.NS"], "2025-02-01", NOW, &[])]),
+    };
+    let report = build(
+        &feed,
+        &holdings,
+        &Ok(paper),
+        day("2026-11-01"),
+        ns(day(NOW)),
+    )
+    .await;
+    std::fs::remove_dir_all(&holdings).unwrap();
+    report.unwrap()
+}
+
+#[tokio::test]
+async fn paper_strategies_without_prices_leave_the_real_shares_on_the_page() {
+    let report = half("no-paper", "INFY.NS").await;
+    assert_eq!(part(&report, "Your shares").json["profit"], "500.00");
+    let paper = part(&report, "Paper strategies").empty.as_ref().unwrap();
+    assert!(
+        paper.contains("could not be loaded") && paper.contains("no connection"),
+        "{paper}"
+    );
+    assert!(report.outage);
+}
+
+#[tokio::test]
+async fn real_shares_without_prices_leave_the_paper_strategies_on_the_page() {
+    let report = half("no-real", "TCS.NS").await;
+    let real = part(&report, "Your shares").empty.as_ref().unwrap();
+    assert!(
+        real.contains("could not be loaded") && real.contains("no connection"),
+        "{real}"
+    );
+    assert_eq!(part(&report, "rsi").json["set_aside"], "401.00");
+    assert!(report.outage);
+}
+
+#[tokio::test]
+async fn without_any_prices_there_is_an_error_and_no_page() {
+    let feed = Feed {
+        down: true,
+        ..Feed::default()
+    };
+    let now = ns(day(NOW));
+    let holdings = folder("all-down", &real());
+    let nothing = holdings.join("none");
+    for from in [&holdings, &nothing] {
+        let report = build(&feed, from, &Ok(facts()), day("2026-11-01"), now).await;
+        let err = format!("{:#}", report.err().unwrap());
+        assert!(err.contains("no connection"), "{err}");
+    }
+    std::fs::remove_dir_all(&holdings).unwrap();
+}
+
+#[tokio::test]
+async fn a_split_does_not_look_like_a_sale_of_somebody_elses_shares() {
+    // One old share for 1,000 is ten new ones for 100. Somebody else holds the share as well and never sells.
+    let holdings = folder("split-shared", &real());
+    let feed = Feed {
+        split: Some(("TCS.NS", "2025-03-03", 10)),
+        ..Feed::default()
+    };
+    let mut by_hand = fill(
+        "x-1",
+        "TCS.NS",
+        "2025-02-03",
+        Side::Buy,
+        dec!(1),
+        dec!(1000),
+    );
+    by_hand.client_order_id = "cli-1700000000000000001".into();
+    let paper = PaperFacts {
+        fills: vec![
+            by_hand,
+            fill(
+                "sma-1",
+                "TCS.NS",
+                "2025-02-03",
+                Side::Buy,
+                dec!(1),
+                dec!(1000),
+            ),
+            fill(
+                "sma-2",
+                "TCS.NS",
+                "2025-09-01",
+                Side::Sell,
+                dec!(10),
+                dec!(150),
+            ),
+        ],
+        runs: runs(vec![on("sma", &["TCS.NS"], "2025-02-01", NOW, &[])]),
+    };
+    let report = build(
+        &feed,
+        &holdings,
+        &Ok(paper),
+        day("2026-11-01"),
+        ns(day(NOW)),
+    )
+    .await;
+    std::fs::remove_dir_all(&holdings).unwrap();
+    let report = report.unwrap();
+    // 1,001 in and 1,499 out.
+    assert_eq!(part(&report, "sma").json["profit"], "498.00");
+}
+
 #[tokio::test]
 async fn it_gives_no_advice_and_no_promise() {
     let report = made("advice", &real(), facts(), "2026-11-01").await;
