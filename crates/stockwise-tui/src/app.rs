@@ -324,6 +324,9 @@ pub struct OrderTicket {
     pub error: Option<String>,
     /// Informational submission status shown inside the modal.
     pub status: Option<String>,
+    /// A split of this share was found while the ticket was open. Until Enter says that this was read, no
+    /// other key counts: one typed before could make a wrong quantity.
+    pub(crate) unread_split: bool,
 }
 
 impl OrderTicket {
@@ -343,7 +346,21 @@ impl OrderTicket {
             focused_field: 1,
             error: None,
             status: None,
+            unread_split: false,
         }
+    }
+
+    /// Empty the quantity when it was typed for the shares from before a split of `id`.
+    pub(crate) fn note_split(&mut self, id: &InstrumentId) {
+        // One that is not typed yet can become any share.
+        let other = InstrumentId::from_str(self.symbol.trim());
+        if other.is_ok_and(|other| other.canonical() != id.canonical()) {
+            return;
+        }
+        self.qty.clear();
+        self.error = Some("A split was found: check the quantity. Enter to go on".into());
+        self.status = None;
+        self.unread_split = true;
     }
 
     fn focused_buf_mut(&mut self) -> &mut String {
@@ -946,6 +963,7 @@ impl DeskState {
                     focused_field: 0,
                     error: None,
                     status: None,
+                    unread_split: false,
                 },
             },
         };
@@ -1066,6 +1084,10 @@ impl DeskState {
         let ctrl_or_alt = key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if ticket.unread_split && key.code != KeyCode::Esc {
+            ticket.unread_split = key.code != KeyCode::Enter;
+            return None;
+        }
 
         match key.code {
             KeyCode::Esc => {

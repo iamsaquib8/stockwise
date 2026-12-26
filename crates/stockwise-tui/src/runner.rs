@@ -307,7 +307,6 @@ impl WaitingOrders {
                     // The most important news of the day.
                     notes.splice(0..0, found);
                     let _ = sync_paper_state(state, paper);
-                    set_ticket_error(state, SPLIT_FOUND.into());
                 }
                 Err(e) => {
                     // Asked again, before any price of theirs is used.
@@ -587,12 +586,13 @@ fn sync_paper_state(state: &mut DeskState, paper: &mut PaperBackplane) -> Result
     let positions = paper.positions()?;
     let fills = paper.recent_fills(50)?;
     let waiting = paper.open_orders()?;
-    if splits != state.known_splits {
-        set_ticket_error(state, SPLIT_FOUND.into());
-        // A second Enter must not send it: it was typed for the holdings from before.
-        if let Some(ticket) = state.order_ticket.as_mut() {
-            ticket.qty.clear();
-        }
+    if let Some(ticket) = state.order_ticket.as_mut() {
+        // A second Enter must not send what was typed for the holdings from before.
+        let new = |(id, last): &(&InstrumentId, _)| state.known_splits.get(*id) != Some(*last);
+        splits
+            .iter()
+            .filter(new)
+            .for_each(|(id, _)| ticket.note_split(id));
     }
     state.known_splits = splits;
     state.paper_cash = cash;
@@ -627,7 +627,6 @@ fn submit_with_live_limits(
 }
 
 const REJECTED: &str = "ORDER REJECTED: ";
-const SPLIT_FOUND: &str = "A split was found: check the quantity";
 
 #[allow(clippy::too_many_arguments)]
 fn handle_submit_order(
@@ -756,7 +755,9 @@ fn handle_submit_order(
             // Another program can have changed the account, which may be the reason.
             let _ = sync_paper_state(state, paper);
             state.status_line = format!("{REJECTED}{reason}");
-            set_ticket_error(state, format!("Rejected: {reason}"));
+            let split = state.order_ticket.as_ref().is_some_and(|t| t.unread_split);
+            let go_on = if split { ". Enter to go on" } else { "" };
+            set_ticket_error(state, format!("Rejected: {reason}{go_on}"));
         }
         Ok(ExecutionEvent::Cancelled { client_order_id }) => {
             state.status_line = format!("ORDER CANCELLED: {client_order_id}");
@@ -806,6 +807,7 @@ pub(crate) fn now_ns() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::crossterm::event::KeyCode;
     use rust_decimal_macros::dec;
 
     #[test]
@@ -1369,9 +1371,22 @@ mod tests {
         );
         let error = state.order_ticket.as_ref().unwrap().error.clone();
         assert!(error.unwrap().contains("you hold 1"));
-        // Enter once more, before anybody has read that: there is no quantity to send.
-        let ticket = state.order_ticket.as_ref().unwrap();
-        assert_eq!(ticket.qty, "");
+        // Enter once more, before anybody has read that, sends nothing, and neither does what was typed.
+        let press = |state: &mut DeskState, code| {
+            state.handle_key(ratatui::crossterm::event::KeyEvent::from(code))
+        };
+        assert!(press(&mut state, KeyCode::Char('5')).is_none());
+        for _ in 0..3 {
+            assert!(press(&mut state, KeyCode::Enter).is_none());
+        }
+        assert_eq!(state.order_ticket.as_ref().unwrap().qty, "");
+        // Now it counts.
+        press(&mut state, KeyCode::Char('1'));
+        assert!(press(&mut state, KeyCode::Enter).is_some());
+        // A split of another share leaves the ticket alone.
+        let ticket = state.order_ticket.as_mut().unwrap();
+        ticket.note_split(&"MSFT".parse().unwrap());
+        assert_eq!((ticket.qty.as_str(), ticket.unread_split), ("1", false));
         // Now the desk shows what is held, and an order for that goes through.
         assert_eq!(state.paper_positions[0].net_qty(), dec!(1));
         sell(&mut state, dec!(1));
