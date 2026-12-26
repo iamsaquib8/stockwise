@@ -387,7 +387,7 @@ fn overlap_ns(kind: SegmentKind) -> i64 {
 /// price that moved means that something traded, and where no day has a volume, as for a fund, a
 /// price that stands still proves nothing. The day before can be one of `odd` that was left out: its
 /// close counts too, or a price that nobody can have traded at would come back as that of the next day.
-fn leave_out_idle(
+pub fn leave_out_idle(
     id: &InstrumentId,
     kind: SegmentKind,
     saved: &[Bar],
