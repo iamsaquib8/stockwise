@@ -234,8 +234,7 @@ pub(super) async fn paper(
         (history, references) = loop {
             let loading = async {
                 let loaded = load_bars(&*feed, &ids, &looked_at, kind, &clock).await?;
-                ensure_current_prices(&*feed, &loaded, kind, &clock).await?;
-                anyhow::Ok(loaded)
+                at_current_prices(&*feed, loaded, kind, &clock).await
             };
             let loaded = tokio::select! {
                 () = &mut stop => return Ok(()),
@@ -293,54 +292,59 @@ async fn load_bars(
     Ok((history, references))
 }
 
-/// Refuse bars that the venue gives other prices for now. Without a connection the saved ones stand in, and
-/// after a split those, or only the older ones among them, are of old shares.
-async fn ensure_current_prices(
+/// The loaded bars at the prices the venue gives for them now. Without a connection the saved ones stand
+/// in, and after a split those, or some among them, can be of old shares.
+async fn at_current_prices(
     feed: &dyn MarketFeed,
-    (history, references): &(Vec<Bar>, References),
+    (history, references): (Vec<Bar>, References),
     kind: SegmentKind,
     clock: &dyn Clock,
-) -> Result<()> {
-    let mut saved: BTreeMap<&InstrumentId, Vec<&Bar>> = BTreeMap::new();
-    let looked_at = references.iter().flat_map(|(_, bars)| bars);
-    for bar in history.iter().chain(looked_at) {
-        saved.entry(&bar.instrument).or_default().push(bar);
-    }
+) -> Result<(Vec<Bar>, References)> {
     let resolution = match kind {
         SegmentKind::Bars1m => "1m",
         _ => "1d",
     };
-    for (id, saved) in saved {
-        let from_ns = saved.iter().map(|b| b.open_ts_ns).min().unwrap_or_default();
+    let current = async |id: &InstrumentId, saved: Vec<Bar>| -> Result<Vec<Bar>> {
+        let Some(from_ns) = saved.iter().map(|bar| bar.open_ts_ns).min() else {
+            return Ok(saved);
+        };
         let now = feed
             .fetch_history(id, resolution, from_ns, clock.now_ns())
             .await
             .with_context(|| format!("no prices for {id}"))?;
-        if !same_prices(&saved, &now.bars) {
-            bail!("the saved prices of {id} are not those the venue gives now");
-        }
+        replace_bars(saved, now.bars).with_context(|| format!("no prices for {id} yet"))
+    };
+    let mut by_symbol: BTreeMap<InstrumentId, Vec<Bar>> = BTreeMap::new();
+    for bar in history {
+        let bars = by_symbol.entry(bar.instrument.clone()).or_default();
+        bars.push(bar);
     }
-    Ok(())
+    let mut history = Vec::new();
+    for (id, bars) in by_symbol {
+        history.extend(current(&id, bars).await?);
+    }
+    let mut looked_at = Vec::new();
+    for (id, bars) in references {
+        let bars = current(&id, bars).await?;
+        looked_at.push((id, bars));
+    }
+    Ok((history, looked_at))
 }
 
-/// The smallest split moves a price by 1%, and prices from the same venue differ by rounding at most.
-const SAME_PRICE: Decimal = Decimal::ONE_THOUSAND;
-
-/// Whether bars of the same time have the same price. A venue corrects a close now and then, so one in
-/// five may differ.
-fn same_prices(saved: &[&Bar], now: &[Bar]) -> bool {
-    let now: BTreeMap<i64, Decimal> = now
-        .iter()
-        .map(|bar| (bar.open_ts_ns, bar.close.as_decimal()))
-        .collect();
-    let (mut same, mut other) = (0, 0);
-    for bar in saved {
-        if let Some(is) = now.get(&bar.open_ts_ns) {
-            let near = (bar.close.as_decimal() - is).abs() * SAME_PRICE < *is;
-            *(if near { &mut same } else { &mut other }) += 1;
-        }
-    }
-    same > 0 && other * 4 <= same
+/// `saved` with each bar as it is in `now`. One that is missing there is left out, unless it is newer than
+/// all of them: that is a last day without an official close, which was only just loaded. `None` when `now`
+/// has none of the bars.
+fn replace_bars(saved: Vec<Bar>, now: Vec<Bar>) -> Option<Vec<Bar>> {
+    let mut now: BTreeMap<i64, Bar> = now.into_iter().map(|bar| (bar.open_ts_ns, bar)).collect();
+    let last_ns = *now.last_key_value()?.0;
+    let mut found = false;
+    let bars = saved.into_iter().filter_map(|bar| {
+        let current = now.remove(&bar.open_ts_ns);
+        found |= current.is_some();
+        current.or((bar.open_ts_ns > last_ns).then_some(bar))
+    });
+    let bars = bars.collect();
+    found.then_some(bars)
 }
 
 /// Refuse saved prices in another currency than the feed quotes `id` in now: the strategy would see a

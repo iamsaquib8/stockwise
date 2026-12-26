@@ -2225,19 +2225,15 @@ async fn a_quote_from_just_before_the_open_does_not_pass_for_a_look_at_the_split
     trades_through_a_split("early", (5, 1)).await;
 }
 
+/// Without a connection the bars that were saved before a split stand in. Some of them can be newer.
 #[tokio::test]
-async fn saved_prices_of_old_shares_do_not_start_a_strategy_again() {
+async fn a_strategy_starts_again_on_the_prices_the_venue_gives_now() {
     let bars = us_days(12);
     let clock = Arc::new(TestClock::at(after(&bars, 11), None));
-    let split = Split {
-        instrument: inst(AAPL),
-        ex_ns: bars[11].open_ts_ns,
-        ratio: SplitRatio::try_new(dec!(5), dec!(1)),
-    };
-    let venue = |down| Venue {
+    let venue = |down, listed: Vec<Bar>| Venue {
         clock: Arc::clone(&clock),
-        bars: bars.clone(),
-        daily: bars.clone(),
+        bars: listed.clone(),
+        daily: listed,
         late: None,
         unofficial: None,
         down,
@@ -2248,65 +2244,44 @@ async fn saved_prices_of_old_shares_do_not_start_a_strategy_again() {
         early: None,
         no_quotes: false,
     };
-    let saved: Vec<Bar> = bars[..11]
-        .iter()
-        .map(|b| as_of(b, Some(&split), 0))
-        .collect();
-    let smallest = Split {
-        ratio: SplitRatio::try_new(dec!(100), dec!(101)),
-        ..split.clone()
+    // In the prices of old shares, before a split and before the smallest reverse split there is.
+    let before = |new: i64, old: i64, bar: &Bar| {
+        let split = Split {
+            instrument: inst(AAPL),
+            ex_ns: i64::MAX,
+            ratio: SplitRatio::try_new(new.into(), old.into()),
+        };
+        as_of(bar, Some(&split), 0)
     };
-    let nearly: Vec<Bar> = bars[..11]
-        .iter()
-        .map(|b| as_of(b, Some(&smallest), 0))
-        .collect();
-    let mixed = [&nearly[..8], &bars[8..11]].concat();
-    let corrected = [&bars[..8], &nearly[8..9], &bars[9..11]].concat();
     let kind = SegmentKind::Bars1d;
-    for (traded, looked_at, down, want) in [
-        (&bars[..11], &saved[..0], None, Ok(())),
-        // The newest bars were downloaded after the split and the older ones before it.
-        (
-            &mixed[..],
-            &saved[..0],
-            None,
-            Err("not those the venue gives now"),
-        ),
-        // One close that the venue has corrected since.
-        (&corrected[..], &saved[..0], None, Ok(())),
-        // Before a reverse split of 100 for 101, the smallest there is.
-        (
-            &nearly[..],
-            &saved[..0],
-            None,
-            Err("not those the venue gives now"),
-        ),
-        (
-            &saved[..],
-            &saved[..0],
-            None,
-            Err("not those the venue gives now"),
-        ),
-        (
-            &saved[..0],
-            &saved[..],
-            None,
-            Err("not those the venue gives now"),
-        ),
-        (
-            &bars[..11],
-            &saved[..0],
-            Some((0, i64::MAX)),
-            Err("no prices"),
-        ),
-    ] {
-        let references = vec![(inst(AAPL), looked_at.to_vec())];
-        let loaded = (traded.to_vec(), references);
-        let result = ensure_current_prices(&venue(down), &loaded, kind, clock.as_ref()).await;
-        match want {
-            Ok(()) => result.unwrap(),
-            Err(why) => assert!(result.unwrap_err().to_string().contains(why)),
+    for (new, old) in [(5, 1), (100, 101)] {
+        for stale in [0..11, 0..1, 5..7, 10..11] {
+            let mut saved = bars[..11].to_vec();
+            for bar in &mut saved[stale] {
+                *bar = before(new, old, bar);
+            }
+            let loaded = (saved.clone(), vec![(inst(AAPL), saved)]);
+            let feed = venue(None, bars.clone());
+            let (history, looked_at) = at_current_prices(&feed, loaded, kind, clock.as_ref())
+                .await
+                .unwrap();
+            assert_eq!(history, bars[..11]);
+            assert_eq!(looked_at[0].1, bars[..11]);
         }
+    }
+    // The venue has no bar for one day, and no official close for the last one yet.
+    let listed = [&bars[..3], &bars[4..11]].concat();
+    let loaded = (bars.clone(), Vec::new());
+    let feed = venue(None, listed.clone());
+    let (history, _) = at_current_prices(&feed, loaded, kind, clock.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(history, [&listed[..], &bars[11..]].concat());
+    // It does not answer, or not about these days.
+    for (down, listed) in [(Some((0, i64::MAX)), bars.clone()), (None, Vec::new())] {
+        let loaded = (bars[..11].to_vec(), Vec::new());
+        let result = at_current_prices(&venue(down, listed), loaded, kind, clock.as_ref()).await;
+        assert!(result.unwrap_err().to_string().contains("no prices for"));
     }
 }
 
