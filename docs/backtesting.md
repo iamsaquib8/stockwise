@@ -199,7 +199,8 @@ stockwise backtest sma-cross --symbols AAPL --size 25% --slippage fixed
   new buy signals are not acted on.
 - **A trailing stop** and `exit_after_bars` give such a sell.
 - **A basket** tries the rest of a buy again the next day. It spends the money from a long sell as it
-  comes. A new rebalance replaces a sell that is only partly done.
+  comes. A new rebalance replaces a sell that has not finished, or not even begun, with one for the
+  quantity that is right by then.
 - **Statistics** count all parts of an order as one trade. Each part pays its own charges. With minute bars
   that is too much, because a broker charges some of them once a day.
 
