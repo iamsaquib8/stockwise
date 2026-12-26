@@ -566,7 +566,7 @@ fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
     frame.render_widget(info, chunks[0]);
 
     if state.bars.is_empty() {
-        let placeholder = Paragraph::new(format!("\n{}", state.bars_note))
+        let placeholder = Paragraph::new(format!("\n{}\n{}", state.bars_note, state.bars_odd))
             .wrap(Wrap { trim: true })
             .alignment(Alignment::Center)
             .style(Style::default().fg(TEXT_MUTED))
@@ -628,6 +628,10 @@ fn draw_chart_tab(frame: &mut Frame<'_>, area: Rect, state: &DeskState) {
                 .border_style(Style::default().fg(BORDER_MUTED))
                 .title(truncate(
                     " OHLC Candles  [SMA20: yellow  EMA9: cyan] ",
+                    usize::from(chart_split[1].width.saturating_sub(1)),
+                ))
+                .title_bottom(truncate(
+                    &state.bars_odd,
                     usize::from(chart_split[1].width.saturating_sub(1)),
                 )),
         )
