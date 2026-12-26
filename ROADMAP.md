@@ -41,6 +41,8 @@ Effort: S under a day, M a few days, L a week or more.
   ([#480](https://github.com/iamsaquib8/stockwise/issues/480)). Why: Three fixed strategies are too few. Baskets: Top request of [backtesting.py](https://github.com/kernc/backtesting.py/issues/20) since 2019; 0.8.2 could do it
 - ✅ `run`: forward-test on the same finished bars and with the same orders as the backtest, also when the
   cash is short ([#510](https://github.com/iamsaquib8/stockwise/issues/510)); it survives a restart. Why: Asked for in [freqtrade](https://github.com/freqtrade/freqtrade/issues/7190)
+- ✅ `run --once`: the computer starts a paper strategy once a day, and nothing has to stay open
+  ([#548](https://github.com/iamsaquib8/stockwise/issues/548))
 - ✅ Paper trading behind risk limits, with waiting limit orders and the cost before you order
 - ✅ Paper orders and backtests in London and other listings whose currency only the price feed knows,
   with pence booked as pounds ([#388](https://github.com/iamsaquib8/stockwise/issues/388))

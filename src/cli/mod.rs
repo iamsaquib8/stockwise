@@ -25,6 +25,7 @@ mod report;
 mod report_html;
 pub mod risk;
 mod run;
+mod run_days;
 pub mod runtime;
 pub mod statusbar;
 pub mod symbols;
@@ -412,6 +413,10 @@ pub enum Command {
         /// Confirm that you mean `--live`.
         #[arg(long)]
         yes_live: bool,
+        /// Decide on the finished day, place the orders for the next open and end. Start it once between
+        /// each close and the next open, for example with launchd, cron or systemd.
+        #[arg(long, conflicts_with = "live")]
+        once: bool,
         /// Has no effect yet: `run` never opens the desk.
         #[arg(long)]
         headless: bool,
@@ -921,6 +926,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             size,
             live,
             yes_live,
+            once,
             ..
         }) => {
             cfg.risk
@@ -939,20 +945,28 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             if *live {
                 return run::live(&cfg, strategy, *yes_live);
             }
-            let list = match symbols {
-                Some(list) => parse_symbol_list(list)?,
-                None => resolve_symbols(&cfg, cli.watch.as_deref())?,
+            let running = async {
+                let list = match symbols {
+                    Some(list) => parse_symbol_list(list)?,
+                    None => resolve_symbols(&cfg, cli.watch.as_deref())?,
+                };
+                run::paper(
+                    &cfg,
+                    cli.config.as_deref(),
+                    strategy,
+                    &list,
+                    size.as_deref(),
+                    resolution,
+                    *once,
+                    format,
+                )
+                .await
             };
-            run::paper(
-                &cfg,
-                cli.config.as_deref(),
-                strategy,
-                &list,
-                size.as_deref(),
-                resolution,
-                format,
-            )
-            .await
+            let ended = running.await;
+            if *once && let Err(e) = &ended {
+                run::tell_failure(strategy, e);
+            }
+            ended
         }
         Some(Command::Order { action }) => match action {
             OrderCommand::Buy {
@@ -1434,6 +1448,23 @@ mod tests {
             sized.unwrap().command,
             Some(Command::Backtest { size: Some(size), .. }) if size == "25%"
         ));
+
+        // The ready files that let the computer start it.
+        let plist = include_str!("../../examples/run-once/com.example.stockwise.run-once.plist");
+        let list = plist.split("<array>").nth(1).unwrap();
+        let list = list.split("</array>").next().unwrap();
+        let mac = list.split("<string>").skip(1);
+        let mac: Vec<_> = mac.map(|s| s.split("</string>").next().unwrap()).collect();
+        let service = include_str!("../../examples/run-once/stockwise-run-once.service");
+        let line = service.lines().find_map(|l| l.strip_prefix("ExecStart="));
+        let linux: Vec<_> = line.unwrap().split(' ').collect();
+        for args in [mac, linux] {
+            let ready = Cli::try_parse_from(&args).unwrap();
+            assert!(
+                matches!(ready.command, Some(Command::Run { once: true, .. })),
+                "{args:?}"
+            );
+        }
 
         // --json and --csv are mutually exclusive.
         assert!(Cli::try_parse_from(["stockwise", "--json", "--csv", "venue", "ls"]).is_err());

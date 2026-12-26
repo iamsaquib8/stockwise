@@ -55,8 +55,8 @@ impl Target {
         })
     }
 
-    /// PagerDuty wakes people, so fills, cancellations and one symbol without prices do not go
-    /// there.
+    /// PagerDuty wakes people, so fills, cancellations, one symbol without prices and a day that is
+    /// gone do not go there.
     pub(crate) fn wants(self, kind: Kind) -> bool {
         let routine = matches!(
             kind,
@@ -65,6 +65,7 @@ impl Target {
                 | Kind::OrderCancelled
                 | Kind::SymbolLost
                 | Kind::SymbolBack
+                | Kind::RunMissed
         );
         !(self == Self::PagerDuty && routine)
     }

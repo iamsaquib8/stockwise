@@ -3,6 +3,8 @@
 use crate::error::EngineError;
 use crate::ledger::PortfolioLedger;
 use rust_decimal::Decimal;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
 use std::collections::BTreeMap;
 use stockwise_bus::{Clock, EventEnvelope};
 use stockwise_types::{
@@ -64,6 +66,22 @@ impl<'a> StrategyContext<'a> {
     }
 }
 
+/// A rebalance of a basket that fell on a day on which it could not trade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissedRebalance {
+    /// The day it was due, counted from 1970-01-01.
+    pub day: i64,
+    /// It was made on a later day. Otherwise it is still due.
+    pub made_up: bool,
+}
+
+/// Read what a [`Strategy::save`] gave.
+pub(crate) fn saved_state<T: DeserializeOwned>(saved: &Value) -> Result<T, EngineError> {
+    T::deserialize(saved).map_err(|e| {
+        EngineError::InvalidStrategySpec(format!("the saved state of the strategy: {e}"))
+    })
+}
+
 /// Deterministic trading strategy consuming sequenced market and execution events.
 ///
 /// The exact same implementation runs unchanged in `ReplayBackplane`, `PaperBackplane`,
@@ -90,6 +108,22 @@ pub trait Strategy: Send {
     /// Called before the first event when the account's ledger keeps this strategy's orders as
     /// `<prefix>-<id>`, because others may use the same ids. A wrapper has to pass it on.
     fn set_order_prefix(&mut self, _prefix: &str) {}
+
+    /// What the strategy remembers and cannot work out again from past bars and the account's fills, for
+    /// [`Self::restore`]. `None` when there is nothing of the kind. A wrapper adds that of its strategy.
+    fn save(&self) -> Option<Value> {
+        None
+    }
+
+    /// Go on from what [`Self::save`] gave, after the bars up to then were shown again.
+    fn restore(&mut self, _saved: &Value) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    /// The last rebalance that could not be made on its day. A wrapper has to pass it on.
+    fn missed_rebalance(&self) -> Option<MissedRebalance> {
+        None
+    }
 
     /// What the user should know after a run, such as signals that gave no order. Each problem is
     /// listed once.

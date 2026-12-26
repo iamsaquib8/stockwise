@@ -938,3 +938,64 @@ fn a_day_order_lasts_for_a_session_that_runs_through_midnight_utc() {
         }
     }
 }
+
+/// What became of an order while another program watched, told like that program heard it.
+#[test]
+fn the_end_of_an_order_can_be_looked_up_later() {
+    let db = TempDb::new("outcome");
+    let mut paper = db.open();
+    paper
+        .deposit(Money::new(dec!(1000), Currency::USD))
+        .unwrap();
+    let start = soon();
+    let (none, free) = (BTreeMap::new(), CostModel::none());
+    let mut place = |id: &str, symbol: &str, qty: Decimal| {
+        let intent = order(symbol, id, Buy, qty, OrderType::Market, Gtc);
+        let (at, usd) = (px(dec!(10)), Currency::USD);
+        paper
+            .submit_for_next_price(&intent, at, usd, &free, &risk(), &none, start)
+            .unwrap();
+    };
+    place("whole", "AAPL", dec!(10));
+    // Costs 20 at the open, so 900 pay for 45 of 90.
+    place("cut", "MSFT", dec!(90));
+    place("none", "NVDA", dec!(5));
+    place("waits", "TSLA", dec!(5));
+    let marks = BTreeMap::from([(inst("AAPL"), px(dec!(10))), (inst("MSFT"), px(dec!(20)))]);
+    let mut heard = BTreeMap::new();
+    for (symbol, price_then) in [("AAPL", dec!(10)), ("MSFT", dec!(20)), ("NVDA", dec!(10))] {
+        let quote = tick(symbol, start, price_then);
+        for event in paper.on_market(&quote, &risk(), &marks, start).unwrap() {
+            let id = event.client_order_id().to_string();
+            heard.entry(id).or_insert_with(Vec::new).push(event);
+        }
+    }
+    assert_eq!((heard["whole"].len(), heard["cut"].len()), (1, 2));
+
+    let later = db.open();
+    let kinds = |events: &[ExecutionEvent]| -> Vec<_> {
+        let kind = |e: &ExecutionEvent| match e {
+            ExecutionEvent::Filled(fill) => {
+                format!("{} filled {}", fill.client_order_id, fill.fill_qty)
+            }
+            ExecutionEvent::Rejected {
+                client_order_id, ..
+            } => format!("{client_order_id} refused"),
+            other => format!("{other:?}"),
+        };
+        events.iter().map(kind).collect()
+    };
+    for id in ["whole", "cut", "none"] {
+        assert_eq!(
+            kinds(&later.outcome(id).unwrap()),
+            kinds(&heard[id]),
+            "{id}"
+        );
+    }
+    assert!(later.outcome("waits").unwrap().is_empty());
+    paper.cancel_order("waits").unwrap();
+    let cancelled = later.outcome("waits").unwrap();
+    assert!(matches!(cancelled[..], [ExecutionEvent::Cancelled { .. }]));
+    assert!(later.outcome("unknown").unwrap().is_empty());
+    assert!(later.knows_order("waits").unwrap() && !later.knows_order("unknown").unwrap());
+}

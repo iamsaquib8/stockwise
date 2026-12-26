@@ -1,0 +1,234 @@
+//! Which days a paper strategy has decided on, so that no two programs trade the same one. One owner-only
+//! file per strategy in the folder `run-days` beside the paper account. `run` notes its days there, and
+//! `run --once` keeps what it needs for the next start. The paper account itself has the orders and fills.
+
+use crate::cli::error::bail_rejected;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use stockwise_types::{InstrumentId, private_fs};
+
+/// Everything known of one strategy.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Saved {
+    /// By the name of the share, from [`key`].
+    pub(super) shares: BTreeMap<String, Share>,
+    /// What `run --once` needs to go on, by the shares it trades, from [`keys`].
+    pub(super) strategies: BTreeMap<String, Kept>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct Share {
+    /// Open of the newest daily bar that was decided on, or that came too late for that.
+    pub(super) decided_ns: i64,
+    /// Days that `run --once` came too late for, as `2026-12-22`, the oldest first.
+    #[serde(default)]
+    pub(super) missed: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Kept {
+    /// When the last start loaded its prices. A later split changes them.
+    pub(super) loaded_ns: i64,
+    /// The settings of the strategy. With others it cannot go on from `state`.
+    pub(super) label: String,
+    /// `decided_ns` of each share then.
+    pub(super) opens: BTreeMap<String, i64>,
+    /// From [`stockwise_engine::Strategy::save`].
+    pub(super) state: Option<Value>,
+    /// Orders that waited then, by their id in the account, with their share.
+    pub(super) orders: BTreeMap<String, InstrumentId>,
+    /// The order of the account's last fill then. Another account does not have it.
+    pub(super) last_fill: Option<String>,
+    /// Set from before the first order of a start until its end is noted.
+    pub(super) deciding: Option<Deciding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct Deciding {
+    /// What the ids of its orders begin with.
+    pub(super) prefix: String,
+    /// Open of the bar it decides on, for each share.
+    pub(super) opens: BTreeMap<String, i64>,
+}
+
+/// The one name of a share.
+pub(super) fn key(id: &InstrumentId) -> String {
+    id.canonical().to_string()
+}
+
+pub(super) fn keys(ids: &[InstrumentId]) -> String {
+    let mut keys: Vec<_> = ids.iter().map(key).collect();
+    keys.sort();
+    keys.join(",")
+}
+
+/// Where the runs that use the account at `paper_db` keep their files.
+pub(super) fn dir_beside(paper_db: &Path) -> PathBuf {
+    paper_db.with_file_name("run-days")
+}
+
+/// `text` as part of a file name, a different one for each text also where case does not count.
+fn file_name(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_' {
+            out.push(c);
+        } else {
+            out.push_str(&format!("%{:x}.", u32::from(c)));
+        }
+    }
+    out
+}
+
+fn open_lock(path: &Path) -> std::io::Result<File> {
+    match private_fs::create_new(path) {
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => OpenOptions::new().write(true).open(path),
+        created => created,
+    }
+}
+
+/// The file of one strategy, and the right to work on some shares with it. Dropping it, or the end of
+/// the program in any way, gives that right back.
+pub(super) struct Days {
+    file: PathBuf,
+    _held: Vec<File>,
+}
+
+impl Days {
+    /// Be the only program that works on these shares with the strategy. `None` when a `run` or another
+    /// `run --once` works on all of them, and an error when they leave some that nobody would decide on.
+    pub(super) fn claim(dir: &Path, strategy: &str, ids: &[InstrumentId]) -> Result<Option<Self>> {
+        let (days, taken) = Self::hold(dir, strategy, ids, File::try_lock)?;
+        if taken.is_empty() || taken.len() == ids.len() {
+            return Ok(days);
+        }
+        bail_rejected!(
+            "another `run` or `run --once` of `{strategy}` works on {}, and not on the other symbols, so nothing was \
+             decided. Start this one without them",
+            taken.join(", ")
+        )
+    }
+
+    /// Keep `run --once` away while `run` is on. `None` while one is at work.
+    pub(super) fn watch(dir: &Path, strategy: &str, ids: &[InstrumentId]) -> Result<Option<Self>> {
+        Ok(Self::hold(dir, strategy, ids, File::try_lock_shared)?.0)
+    }
+
+    /// Lock all of `ids`, or none and name those that others hold.
+    fn hold(
+        dir: &Path,
+        strategy: &str,
+        ids: &[InstrumentId],
+        lock: fn(&File) -> Result<(), TryLockError>,
+    ) -> Result<(Option<Self>, Vec<String>)> {
+        private_fs::create_dir_all(dir)
+            .with_context(|| format!("cannot create {}", dir.display()))?;
+        let name = file_name(strategy.trim());
+        // One start at a time, so that two of them do not take a part each.
+        let gate = dir.join(format!("{name}.start.lock"));
+        let cannot = || format!("cannot lock {}", gate.display());
+        let gate = open_lock(&gate).with_context(cannot)?;
+        gate.lock().with_context(cannot)?;
+        let (mut held, mut taken) = (Vec::new(), Vec::new());
+        for id in ids {
+            // Symbols are the same in lower case.
+            let share = file_name(&key(id).to_lowercase());
+            let path = dir.join(format!("{name}.{share}.lock"));
+            let cannot = || format!("cannot lock {}", path.display());
+            let file = open_lock(&path).with_context(cannot)?;
+            match lock(&file) {
+                Ok(()) => held.push(file),
+                Err(TryLockError::WouldBlock) => taken.push(id.to_string()),
+                Err(TryLockError::Error(e)) => return Err(e).with_context(cannot),
+            }
+        }
+        let days = Self {
+            file: dir.join(format!("{name}.json")),
+            _held: held,
+        };
+        Ok((taken.is_empty().then_some(days), taken))
+    }
+
+    pub(super) fn read(&self) -> Result<Saved> {
+        let cannot = || {
+            format!(
+                "cannot read {}, which says which days were decided on",
+                self.file.display()
+            )
+        };
+        match std::fs::read(&self.file) {
+            Ok(text) => serde_json::from_slice(&text).with_context(cannot),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Saved::default()),
+            Err(e) => Err(e).with_context(cannot),
+        }
+    }
+
+    /// Change the file, one program at a time. After a failure it is as it was.
+    pub(super) fn change(&self, change: impl FnOnce(&mut Saved)) -> Result<()> {
+        let cannot = || format!("cannot write {}", self.file.display());
+        let lock = open_lock(&self.file.with_extension("writing.lock")).with_context(cannot)?;
+        lock.lock().with_context(cannot)?;
+        let mut saved = self.read()?;
+        change(&mut saved);
+        let draft = self.file.with_extension("new");
+        private_fs::write(&draft, &serde_json::to_vec_pretty(&saved)?).with_context(cannot)?;
+        // The orders must not be older than this after a power cut.
+        OpenOptions::new()
+            .write(true)
+            .open(&draft)
+            .and_then(|file| file.sync_all())
+            .with_context(cannot)?;
+        std::fs::rename(&draft, &self.file).with_context(cannot)
+    }
+
+    /// Note that `run` decides on the bar of `id` that opened at `open_ns`.
+    pub(super) fn note(&self, id: &InstrumentId, open_ns: i64) -> Result<()> {
+        self.change(|saved| {
+            let share = saved.shares.entry(key(id)).or_default();
+            share.decided_ns = share.decided_ns.max(open_ns);
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_of_strategies_do_not_meet_in_one_file() {
+        let names = ["sma", "SMA", "sma.", "sma%2e.", "../sma", "s ma", "सम"].map(file_name);
+        for (n, name) in names.iter().enumerate() {
+            assert!(!name.contains(['/', '\\', ' ']) && !name.starts_with('.'));
+            let lower = name.to_lowercase();
+            assert!(!names[..n].iter().any(|other| other.to_lowercase() == lower));
+        }
+    }
+
+    #[test]
+    fn a_damaged_file_is_an_error_and_is_not_replaced() {
+        let dir = std::env::temp_dir().join(format!("stockwise-days-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ids = ["AAPL".parse().unwrap()];
+        let days = Days::claim(&dir, "sma", &ids).unwrap().unwrap();
+        days.note(&ids[0], 7).unwrap();
+        days.note(&ids[0], 5).unwrap();
+        assert_eq!(days.read().unwrap().shares["AUTO:AAPL"].decided_ns, 7);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&days.file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        std::fs::write(&days.file, "{").unwrap();
+        assert!(days.read().is_err() && days.note(&ids[0], 9).is_err());
+        assert_eq!(std::fs::read_to_string(&days.file).unwrap(), "{");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

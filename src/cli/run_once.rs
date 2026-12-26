@@ -1,0 +1,744 @@
+//! `run --once`: one start of `run` between a market's close and its next open. It fills what waited,
+//! decides on the finished day, places the orders for the next open and ends.
+//!
+//! The strategy is built anew each time. Past bars and the account's fills bring back most of what it
+//! knew, as after a restart of `run`; [`Strategy::save`] has the rest.
+
+use super::*;
+use crate::cli::run_days::{Days, Deciding, Kept, Saved, dir_beside, key, keys};
+use stockwise_bus::notice::{self, Kind, Notice};
+
+/// How long a start waits for a closing price or a connection before it fails.
+pub(super) const PATIENCE_NS: i64 = HOUR_NS;
+const PAUSE: Duration = Duration::from_secs(30);
+/// So long before an open the wait for the close of another share ends.
+const HURRY_NS: i64 = 3 * MINUTE_NS;
+
+/// What the user has to do when a start fails for want of a price.
+const AGAIN: &str = "start `run --once` again before the market opens, or the day is missed";
+
+/// The right to decide on the days of the shares, when that is needed.
+pub(super) enum Claim {
+    Days(Option<Arc<Days>>),
+    /// Another program decides on them, and this one has nothing to do.
+    Taken,
+}
+
+/// The settings of a strategy as one text: all of them, also those that no short text names, such as
+/// weights. How the symbols are typed makes no difference.
+pub(super) fn label(spec: &stockwise_engine::TomlStrategySpec, ids: &[InstrumentId]) -> String {
+    let mut ids: Vec<_> = ids.iter().map(InstrumentId::canonical).collect();
+    ids.sort();
+    format!("{:?}", spec.clone().with_symbols(&ids))
+}
+
+/// The date of a daily bar at its exchange. Sydney opens on the evening before in UTC.
+fn day_of(id: &InstrumentId, open_ns: i64) -> String {
+    local_date(id, open_ns).to_string()
+}
+
+/// Tell the targets of `notify` that a start failed: nobody may be looking.
+pub(in crate::cli) fn tell_failure(strategy: &str, error: &anyhow::Error) {
+    // Not the folders of the user, which messages to others need not show.
+    let name = std::path::Path::new(strategy).file_stem();
+    let name = name.map_or(strategy.into(), |name| name.to_string_lossy());
+    let mut text = format!("`run --once` of {name} failed: {error:#}");
+    if let Some(home) = dirs::home_dir().filter(|home| home.parent().is_some()) {
+        text = text.replace(&*home.to_string_lossy(), "~");
+    }
+    notice::send(Notice::new(Kind::RunFailed, name, text));
+}
+
+/// Refuse what one start a day cannot trade.
+pub(super) fn ensure_possible(ids: &[InstrumentId], kind: SegmentKind) -> Result<()> {
+    if kind != SegmentKind::Bars1d {
+        bail_invalid!("`--once` decides on finished days, so it needs `--resolution 1d`");
+    }
+    if let Some(coin) = ids.iter().find(|id| id.is_crypto_pair()) {
+        bail_invalid!(
+            "{coin} trades around the clock, so there is no time between a close and the next open for `--once`. Leave `run` on for it"
+        );
+    }
+    Ok(())
+}
+
+/// Take the shares for `run --once`, or keep it away from them while `run` is on.
+pub(super) async fn claim(
+    once: bool,
+    strategy: &str,
+    ids: &[InstrumentId],
+    kind: SegmentKind,
+) -> Result<Claim> {
+    if kind != SegmentKind::Bars1d {
+        return Ok(Claim::Days(None));
+    }
+    let dir = dir_beside(&paper::db_path());
+    if once {
+        let days = Days::claim(&dir, strategy, ids)?;
+        return Ok(days.map_or(Claim::Taken, |days| Claim::Days(Some(Arc::new(days)))));
+    }
+    let mut told = false;
+    loop {
+        match Days::watch(&dir, strategy, ids) {
+            Ok(Some(days)) => return Ok(Claim::Days(Some(Arc::new(days)))),
+            Ok(None) if !std::mem::replace(&mut told, true) => {
+                eprintln!(
+                    "`run --once` is at work on `{strategy}`; `run` starts when it has ended"
+                );
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!(
+                    "warning: do not use `run --once` for `{strategy}` now, it could trade the same days again: {e:#}"
+                );
+                return Ok(Claim::Days(None));
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Wait until the price source answers: a computer that has just woken up has no network yet.
+pub(super) async fn connected(
+    feed: &dyn MarketFeed,
+    id: &InstrumentId,
+    clock: &dyn Clock,
+) -> Result<()> {
+    let began_ns = clock.now_ns();
+    let mut told = false;
+    loop {
+        let e = match feed.fetch_quote(id).await {
+            Err(
+                e @ (VenueError::Http(_)
+                | VenueError::Disconnected(_)
+                | VenueError::Timeout(_)
+                | VenueError::RateLimited { .. }),
+            ) => e,
+            // Whatever is wrong with the share itself is said by those who need its price.
+            _ => return Ok(()),
+        };
+        if clock.now_ns() - began_ns >= PATIENCE_NS {
+            return Err(e).with_context(|| {
+                format!("the price source did not answer for an hour. Nothing was decided; {AGAIN}")
+            });
+        }
+        if !std::mem::replace(&mut told, true) {
+            eprintln!("warning: the price source does not answer, trying again for an hour: {e}");
+        }
+        tokio::time::sleep(PAUSE).await;
+    }
+}
+
+/// One start of `run --once`.
+pub(super) struct Once {
+    days: Arc<Days>,
+    saved: Saved,
+    /// The shares it trades, from [`keys`].
+    shares: String,
+    /// The settings of the strategy.
+    label: String,
+    /// Shares whose newest bar is still in time.
+    pub(super) in_time: BTreeSet<InstrumentId>,
+    /// What the user has to know before anything else.
+    notes: Vec<String>,
+    /// Why a basket cannot go on from its last start.
+    anew: Option<&'static str>,
+}
+
+impl Once {
+    /// `decided` is empty at the start, and is set to the bars that only warm the strategy up. After a
+    /// split it has them already, and the strategy starts anew as that of `run` does.
+    pub(super) fn begin(
+        days: &Arc<Days>,
+        ids: &[InstrumentId],
+        label: String,
+        account: &PaperBackplane,
+        history: &[Bar],
+        decided: &mut BTreeMap<InstrumentId, i64>,
+    ) -> Result<Self> {
+        let mut once = Self {
+            days: Arc::clone(days),
+            notes: Vec::new(),
+            anew: None,
+            saved: days.read()?,
+            shares: keys(ids),
+            label,
+            in_time: BTreeSet::new(),
+        };
+        if !decided.is_empty() {
+            once.saved.strategies.remove(&once.shares);
+            return Ok(once);
+        }
+        once.leave_other_account(account)?;
+        once.settle_interrupted(account)?;
+        for id in ids {
+            let mut opens = history.iter().filter(|b| b.instrument == *id);
+            let newest = opens.clone().map(|b| b.open_ts_ns).max();
+            let open_ns = match (once.saved.shares.get(&key(id)), newest) {
+                (Some(share), _) => share.decided_ns,
+                // The first start decides on the newest day only.
+                (None, Some(newest)) => {
+                    let before = opens.by_ref().map(|b| b.open_ts_ns);
+                    before.filter(|ns| *ns < newest).max().unwrap_or(newest - 1)
+                }
+                (None, None) => continue,
+            };
+            if newest.is_some_and(|newest| newest < open_ns) {
+                bail!(
+                    "the saved prices of {id} end before {}, which was decided on already, and newer ones could not be loaded. Nothing was decided; {AGAIN}",
+                    day_of(id, open_ns)
+                );
+            }
+            decided.insert(id.clone(), open_ns);
+        }
+        Ok(once)
+    }
+
+    /// Forget what was decided when the paper account was removed to start again.
+    fn leave_other_account(&mut self, account: &PaperBackplane) -> Result<()> {
+        let Some(kept) = self.kept() else {
+            return Ok(());
+        };
+        let mut known = true;
+        // An account keeps every order, also after it has ended.
+        for id in kept.orders.keys() {
+            known &= account.knows_order(id)?;
+        }
+        if let Some(id) = &kept.last_fill {
+            known &= !account.fills_for_order(id)?.is_empty();
+        }
+        if known {
+            return Ok(());
+        }
+        let (all, shares) = (self.shares.clone(), kept.opens.clone());
+        self.days.change(|saved| {
+            for share in shares.keys() {
+                saved.shares.remove(share);
+            }
+            saved.strategies.remove(&all);
+        })?;
+        self.saved = self.days.read()?;
+        self.notes.push(
+            "this is another paper account than at the last start, so the strategy begins anew"
+                .into(),
+        );
+        Ok(())
+    }
+
+    /// Whether a start that traded one of these shares ended between its first order and its last note.
+    /// When it placed an order, its day is over: nobody knows which ones are missing. Without any it can
+    /// be decided on again.
+    fn settle_interrupted(&mut self, account: &PaperBackplane) -> Result<()> {
+        let waiting = account.open_orders()?;
+        let fills = &account.ledger().fills;
+        let placed = |prefix: &str| {
+            let own = format!("{prefix}-");
+            let ids = waiting.iter().map(|o| &o.client_order_id);
+            let mut ids = ids.chain(fills.iter().map(|f| &f.client_order_id));
+            ids.any(|id| id.starts_with(&own))
+        };
+        let own: Vec<_> = self.shares.split(',').collect();
+        let mut over = Vec::new();
+        for (shares, kept) in &self.saved.strategies {
+            if let Some(deciding) = &kept.deciding
+                && shares.split(',').any(|share| own.contains(&share))
+                && placed(&deciding.prefix)
+            {
+                over.push((shares.clone(), deciding.opens.clone()));
+            }
+        }
+        if over.is_empty() {
+            return Ok(());
+        }
+        let mut days = BTreeSet::new();
+        for (share, open_ns) in over.iter().flat_map(|(_, opens)| opens) {
+            days.insert(day_of(&share.parse()?, *open_ns));
+        }
+        self.notes.push(format!(
+            "warning: the last start was interrupted while it placed its orders for {}. Those that it placed count, \
+             and it is not known whether some are missing",
+            days.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+        self.anew = Some("the last start was interrupted");
+        // Only what this is about: others can write to the file at the same time.
+        self.days.change(|saved| {
+            for (shares, opens) in over {
+                for (share, open_ns) in opens {
+                    let share = saved.shares.entry(share).or_default();
+                    share.decided_ns = share.decided_ns.max(open_ns);
+                }
+                // What the strategy saved is from before that day.
+                saved.strategies.remove(&shares);
+            }
+        })?;
+        self.saved = self.days.read()?;
+        Ok(())
+    }
+
+    /// What the last whole start left. One that was interrupted before any other has no label.
+    fn kept(&self) -> Option<&Kept> {
+        let kept = self.saved.strategies.get(&self.shares);
+        kept.filter(|kept| !kept.label.is_empty())
+    }
+}
+
+/// Whether the day of a finished bar can still be traded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Day {
+    InTime,
+    /// The next session has begun.
+    Over,
+    /// The next session should have begun, and there is no price of it.
+    Unclear,
+}
+
+impl Session {
+    /// The open of the first session on a later day than that of `ts_ns`, if no holiday comes in between.
+    fn open_after(&self, ts_ns: i64) -> Option<i64> {
+        let day = self.local(ts_ns).div_euclid(DAY_NS);
+        let later = (day + 1..day + 9).filter_map(|d| self.on_day(d));
+        later.map(|(open, _)| open).next()
+    }
+}
+
+/// When a price of the regular session was made. `None` without an answer.
+async fn last_price_ns(feed: &dyn MarketFeed, id: &InstrumentId) -> Option<i64> {
+    let tick = feed.fetch_quote(id).await.ok()?;
+    Some(if in_session(&tick) { tick.ts_ns } else { 0 })
+}
+
+/// Bars asked for in one round, judged.
+#[derive(Default)]
+struct Round {
+    /// Traded shares whose newest close should be there and is not, and what is missing.
+    missing: BTreeMap<InstrumentId, String>,
+    /// The same for shares that the rules only look at.
+    looked_at: BTreeMap<InstrumentId, String>,
+    days: BTreeMap<InstrumentId, Day>,
+    /// A day that is in time will not be for long.
+    hurry: bool,
+}
+
+impl Runner<'_> {
+    /// Let `run --once` leave a day to the `run` that decides on it.
+    pub(super) fn note_day(&mut self, id: &InstrumentId, open_ns: i64) {
+        let Some(days) = self
+            .settings
+            .days
+            .as_ref()
+            .filter(|_| self.settings.once.is_none())
+        else {
+            return;
+        };
+        if let Err(e) = days.note(id, open_ns) {
+            let text =
+                format!("warning: `run --once` will not know which days `run` decided on: {e:#}");
+            if self.warned.insert(text.clone()) {
+                self.note(text);
+            }
+        }
+    }
+
+    /// Give the strategy what the last start saved, and tell it what became of its orders.
+    fn resume(&mut self) -> Result<()> {
+        let Some(once) = &mut self.settings.once else {
+            return Ok(());
+        };
+        let mut notes = std::mem::take(&mut once.notes);
+        let shares = &once.saved.shares;
+        let mut anew = once.anew.take();
+        if let Some(kept) = once.kept() {
+            // A split since then changes the prices the strategy knows.
+            self.settings.loaded_ns = self.settings.loaded_ns.min(kept.loaded_ns);
+            let since = |(share, open): (&String, &i64)| {
+                shares.get(share).is_none_or(|s| s.decided_ns != *open)
+            };
+            if kept.label != once.label {
+                anew = Some("its settings changed");
+            } else if kept.opens.iter().any(since) {
+                anew = Some("`run` was on since");
+            } else {
+                if let Some(state) = &kept.state {
+                    self.strategy.restore(state)?;
+                }
+                for (id, instrument) in &kept.orders {
+                    let Some(own) = waiting::strategy_order_id(id) else {
+                        continue;
+                    };
+                    for event in self.broker.paper.outcome(id)? {
+                        let filled = matches!(event, ExecutionEvent::Filled(_));
+                        if !filled {
+                            notes.push(format!(
+                                "warning: an order for {instrument} ended without filling whole. A late start judges the risk limits \
+                                 with the prices of now, and a `run` that stayed on would have used those of the open"
+                            ));
+                        }
+                        // Those of other strategies are known from the bars and the account.
+                        if !filled || self.settings.basket {
+                            let told = with_id(&event, own);
+                            let untold = &mut self.broker.untold;
+                            untold.entry(instrument.clone()).or_default().push(told);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(why) = anew.filter(|_| self.settings.basket) {
+            notes.push(format!(
+                "the basket is brought to its target weights again, because {why}"
+            ));
+        }
+        for note in notes {
+            self.note(note);
+        }
+        Ok(())
+    }
+
+    /// Decide on the finished day, once every closing price is there.
+    pub(super) async fn decide_once(&mut self) -> Result<Ended> {
+        let loaded_ns = self.settings.loaded_ns;
+        self.resume()?;
+        let began_ns = self.clock.now_ns();
+        let mut told = false;
+        loop {
+            for track in &mut self.tracks {
+                // The pauses of a `run` that stays on are too long here.
+                track.next_try_ns = track.next_try_ns.min(track.wanted_ns + MINUTE_NS);
+                if !self.broker.sessions.contains_key(&track.id) {
+                    self.session_due_ns.remove(&track.id);
+                }
+            }
+            let mut fetched = self.fetch_due().await;
+            self.after_sleep().await?;
+            self.look_for_splits(&mut fetched).await?;
+            if self.split {
+                let traded = self.tracks.iter().filter(|t| !t.reference);
+                let decided = traded.map(|t| (t.id.clone(), t.last_open_ns)).collect();
+                return Ok(Ended::Split { decided });
+            }
+            let round = self.judge(&fetched).await;
+            let patient = self.clock.now_ns() - began_ns < PATIENCE_NS;
+            let mut waits = !round.missing.is_empty() || !round.looked_at.is_empty();
+            if !waits || !patient || round.hurry {
+                // A rule can wait for a price of a share that it only looks at.
+                let held_back = self.trade(fetched, &round, loaded_ns)?;
+                waits = held_back || !round.missing.is_empty();
+                if !waits || !patient {
+                    self.sum_up(&round)?;
+                    if waits {
+                        bail!("the finished day could not be decided on for an hour; {AGAIN}");
+                    }
+                    return Ok(Ended::Stopped);
+                }
+            }
+            if !std::mem::replace(&mut told, true) {
+                let texts = round.missing.values().chain(round.looked_at.values());
+                let texts: Vec<_> = texts.cloned().collect();
+                self.note(format!("waiting up to an hour: {}", texts.join(", ")));
+            }
+            tokio::time::sleep(PAUSE).await;
+        }
+    }
+
+    /// See which closing prices are still to come, and which days can be traded.
+    async fn judge(&self, fetched: &[Fetched]) -> Round {
+        let now_ns = self.clock.now_ns();
+        let mut round = Round::default();
+        for (i, track) in self.tracks.iter().enumerate() {
+            let mut lacks = |what: String| {
+                let list = if track.reference {
+                    &mut round.looked_at
+                } else {
+                    &mut round.missing
+                };
+                list.insert(track.id.clone(), what);
+            };
+            let Some(session) = self.broker.sessions.get(&track.id) else {
+                lacks(format!("the trading hours of {} are not known", track.id));
+                continue;
+            };
+            let slack = 2 * HOUR_NS;
+            let expected = session.newest_bar(self.settings.kind, now_ns);
+            let expected = expected.filter(|(open, _)| *open > track.last_open_ns + slack);
+            let answer = fetched
+                .iter()
+                .find(|(n, ..)| *n == i)
+                .map(|(.., bars)| bars);
+            let newest = answer.and_then(|bars| bars.as_ref().ok()?.last());
+            let newest = newest.map(|bar| bar.open_ts_ns);
+            if expected.is_none() && newest.is_none() {
+                continue;
+            }
+            let priced_ns = last_price_ns(&*self.feed, &track.id).await;
+            if let Some((open_ns, _)) = expected
+                && newest.is_none_or(|newest| newest < open_ns - slack)
+            {
+                let failed = answer.and_then(|bars| bars.as_ref().err());
+                // Without any price of that day its market did not open.
+                if failed.is_some() || priced_ns.is_none_or(|ns| ns >= open_ns - slack) {
+                    let why = failed.map_or(String::new(), |why| format!(" ({why})"));
+                    let day = day_of(&track.id, open_ns);
+                    lacks(format!("no closing price of {} for {day}{why}", track.id));
+                }
+            }
+            if let Some(newest) = newest.filter(|_| !track.reference) {
+                let traded = priced_ns.is_some_and(|ns| ns >= next_local_day(&track.id, newest));
+                let day = if traded {
+                    Day::Over
+                } else if session.open_after(newest).is_none_or(|open| now_ns < open) {
+                    Day::InTime
+                } else if priced_ns.is_none() || session.contains(now_ns) {
+                    Day::Unclear
+                } else {
+                    // The session that should have been is over, without a price: it was a holiday.
+                    Day::InTime
+                };
+                let opens = session.next(now_ns).map(|(open, _)| open);
+                let soon = opens.is_some_and(|open| open > now_ns && open - now_ns <= HURRY_NS);
+                // A basket needs all of its shares.
+                round.hurry |= soon && day == Day::InTime && !self.settings.basket;
+                round.days.insert(track.id.clone(), day);
+            }
+        }
+        if round.missing.is_empty() && round.days.is_empty() {
+            // There is nothing to decide with them.
+            round.looked_at.clear();
+        }
+        round
+    }
+
+    /// Show the bars to the strategy and place the orders of those in time. Returns whether some of them
+    /// could not be shown yet.
+    fn trade(&mut self, mut fetched: Vec<Fetched>, round: &Round, loaded_ns: i64) -> Result<bool> {
+        let unclear = |id: &InstrumentId| round.days.get(id) == Some(&Day::Unclear);
+        // A basket weighs its shares against each other, so it needs all of them.
+        let held_up = !round.missing.is_empty() || round.days.keys().any(unclear);
+        if self.settings.basket && held_up {
+            return Ok(false);
+        }
+        fetched.retain(|(i, _, bars)| {
+            let id = &self.tracks[*i].id;
+            bars.as_ref().is_ok_and(|bars| !bars.is_empty()) && !unclear(id)
+        });
+        let Some(once) = &mut self.settings.once else {
+            return Ok(false);
+        };
+        let days = Arc::clone(&once.days);
+        let shares = once.shares.clone();
+        once.in_time.clear();
+        let (mut opens, mut late) = (BTreeMap::new(), Vec::new());
+        for (i, _, bars) in &fetched {
+            let track = &self.tracks[*i];
+            let (Ok(bars), false) = (bars, track.reference) else {
+                continue;
+            };
+            let known = once.saved.shares.contains_key(&key(&track.id));
+            let in_time = round.days.get(&track.id) == Some(&Day::InTime);
+            for (n, bar) in bars.iter().enumerate() {
+                let newest = n + 1 == bars.len();
+                if newest && in_time {
+                    once.in_time.insert(track.id.clone());
+                    opens.insert(key(&track.id), bar.open_ts_ns);
+                } else if known || (newest && !round.missing.contains_key(&track.id)) {
+                    late.push((*i, bar.open_ts_ns));
+                }
+            }
+        }
+        // One of a basket that is over makes the day over for all.
+        if self.settings.basket && round.days.values().any(|day| *day == Day::Over) {
+            once.in_time.clear();
+            let newest = opens.iter().filter_map(|(share, open)| {
+                let i = self.tracks.iter().position(|t| key(&t.id) == *share)?;
+                Some((i, *open))
+            });
+            late.extend(newest);
+            opens.clear();
+        }
+        let prefix = self.broker.prefix.clone();
+        if !opens.is_empty() {
+            let deciding = Deciding { prefix, opens };
+            days.change(|saved| {
+                let kept = saved.strategies.entry(shares.clone()).or_default();
+                kept.deciding = Some(deciding);
+            })?;
+        }
+        let opens_of = |tracks: &[Track]| -> Vec<i64> {
+            let traded = tracks.iter().filter(|t| !t.reference);
+            traded.map(|t| t.last_open_ns).collect()
+        };
+        let before = opens_of(&self.tracks);
+        let newest =
+            |bars: &Result<Vec<Bar>, VenueError>| Some(bars.as_ref().ok()?.last()?.open_ts_ns);
+        let wanted: Vec<_> = fetched
+            .iter()
+            .map(|(i, _, bars)| (*i, newest(bars)))
+            .collect();
+        self.on_bars(fetched);
+        // Otherwise the strategy has not heard yet what became of its orders.
+        if opens_of(&self.tracks) != before {
+            late.retain(|(i, open_ns)| self.tracks[*i].last_open_ns >= *open_ns);
+            self.save_day(&days, &shares, &late, loaded_ns)?;
+            self.name_missed(&late);
+        }
+        let waits =
+            |(i, newest): &(usize, Option<i64>)| Some(self.tracks[*i].last_open_ns) < *newest;
+        Ok(wanted.iter().any(waits))
+    }
+
+    /// Note what was decided on, for the next start.
+    fn save_day(
+        &mut self,
+        days: &Days,
+        shares: &str,
+        late: &[(usize, i64)],
+        loaded_ns: i64,
+    ) -> Result<()> {
+        let traded = || self.tracks.iter().filter(|t| !t.reference);
+        let opens: BTreeMap<_, _> = traded().map(|t| (key(&t.id), t.last_open_ns)).collect();
+        let mut orders = BTreeMap::new();
+        let Some(once) = &mut self.settings.once else {
+            return Ok(());
+        };
+        let before = once.kept().map(|kept| &kept.orders);
+        let own = format!("{}-", self.broker.prefix);
+        for order in self.broker.paper.open_orders()? {
+            let id = order.client_order_id;
+            if id.starts_with(&own) || before.is_some_and(|before| before.contains_key(&id)) {
+                orders.insert(id, order.instrument);
+            }
+        }
+        let last_fill = self.broker.paper.ledger().fills.last();
+        let kept = Kept {
+            last_fill: last_fill.map(|fill| fill.client_order_id.clone()),
+            loaded_ns,
+            label: once.label.clone(),
+            opens: opens.clone(),
+            state: self.strategy.save(),
+            orders,
+            deciding: None,
+        };
+        let missed = late.iter().map(|(i, open_ns)| {
+            let id = &self.tracks[*i].id;
+            (key(id), day_of(id, *open_ns))
+        });
+        let missed: Vec<_> = missed.collect();
+        days.change(|saved| {
+            for (share, open_ns) in opens {
+                let share = saved.shares.entry(share).or_default();
+                share.decided_ns = share.decided_ns.max(open_ns);
+            }
+            for (share, day) in missed {
+                saved.shares.entry(share).or_default().missed.push(day);
+            }
+            saved.strategies.insert(shares.to_string(), kept);
+        })
+        .context("the orders are placed, but the day could not be noted")?;
+        once.saved = days.read()?;
+        Ok(())
+    }
+
+    /// Say which days this start came too late for.
+    fn name_missed(&mut self, late: &[(usize, i64)]) {
+        let name = self.strategy.name().to_string();
+        let mut texts = Vec::new();
+        for (i, open_ns) in late {
+            let id = &self.tracks[*i].id;
+            let day = day_of(id, *open_ns);
+            texts.push(format!(
+                "missed {day} for {id}: this start came after the next open. That day is not traded"
+            ));
+        }
+        if let Some(missed) = self.strategy.missed_rebalance() {
+            let day = bar_time(SegmentKind::Bars1d, missed.day * DAY_NS);
+            let next = if missed.made_up {
+                "It is made up for now, on the closing prices of the newest day"
+            } else {
+                "`run --once` makes up for it on the next day that it decides on in time"
+            };
+            texts.push(format!(
+                "the basket was to be rebalanced on {day}, which was missed. {next}"
+            ));
+        }
+        for text in texts {
+            notice::send(Notice::new(
+                Kind::RunMissed,
+                name.clone(),
+                format!("`run --once` of {name}: {text}"),
+            ));
+            self.note(format!("warning: {text}"));
+        }
+    }
+
+    /// Say what is left to say at the end. An error when a closing price did not come.
+    fn sum_up(&mut self, round: &Round) -> Result<()> {
+        let now_ns = self.clock.now_ns();
+        for (id, day) in &round.days {
+            if *day == Day::Unclear {
+                self.note(format!(
+                    "warning: it is not clear whether the market of {id} opens today: there is no price yet. Nothing \
+                     was decided on it. If today is a holiday, start again after the usual close"
+                ));
+            }
+        }
+        if round.days.is_empty() && round.missing.is_empty() {
+            let newest = self.tracks.iter().filter(|t| !t.reference);
+            let newest = newest.map(|t| day_of(&t.id, t.last_open_ns)).max();
+            self.note(format!(
+                "nothing to decide: {} was decided on before, and no later day has finished. The next one ends {}",
+                newest.unwrap_or_default(),
+                self.next_bar_end(now_ns)
+            ));
+        }
+        let waiting = self.broker.paper.open_orders()?;
+        let own = waiting
+            .iter()
+            .filter(|o| waiting::strategy_order_id(&o.client_order_id).is_some());
+        let own = own
+            .filter(|o| self.settings.symbols.contains(&o.instrument))
+            .count();
+        if own > 0 {
+            self.note(format!(
+                "waiting for the next open: {own}. The next start fills them at the prices from that open"
+            ));
+        }
+        self.list_missed();
+        if round.missing.is_empty() {
+            return Ok(());
+        }
+        let texts: Vec<_> = round.missing.values().cloned().collect();
+        bail!(
+            "{}. That did not change within an hour, so nothing was decided there; {AGAIN}",
+            texts.join(", ")
+        );
+    }
+
+    /// Every day missed so far.
+    fn list_missed(&mut self) {
+        const SHOWN: usize = 10;
+        let Some(once) = &self.settings.once else {
+            return;
+        };
+        let mut lines = Vec::new();
+        for id in &self.settings.symbols {
+            let Some(share) = once.saved.shares.get(&key(id)) else {
+                continue;
+            };
+            let missed = &share.missed;
+            if let Some(earlier) = missed.len().checked_sub(1) {
+                let from = earlier.saturating_sub(SHOWN - 1);
+                let more = if from > 0 {
+                    format!(" and {from} before them")
+                } else {
+                    String::new()
+                };
+                lines.push(format!(
+                    "days not traded so far for {id}: {}{more}",
+                    missed[from..].join(", ")
+                ));
+            }
+        }
+        for line in lines {
+            self.note(line);
+        }
+    }
+}

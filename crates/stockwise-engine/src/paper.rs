@@ -1911,6 +1911,36 @@ impl PaperBackplane {
         Ok(out)
     }
 
+    /// Whether an order was ever placed on this account.
+    pub fn knows_order(&self, client_order_id: &str) -> Result<bool, EngineError> {
+        Ok(self.order_status(client_order_id)?.is_some())
+    }
+
+    /// What became of an order that this program may not have watched, as [`Self::on_market`] would have
+    /// told it. Empty while the order waits. The reason of a refusal is not stored.
+    pub fn outcome(&self, client_order_id: &str) -> Result<Vec<ExecutionEvent>, EngineError> {
+        let status = self.order_status(client_order_id)?;
+        let mut fills = self.fills_for_order(client_order_id)?;
+        fills.reverse();
+        let mut events: Vec<_> = fills.into_iter().map(ExecutionEvent::Filled).collect();
+        let client_order_id = client_order_id.to_string();
+        match status.as_deref() {
+            // What the cash did not pay for was refused.
+            Some("rejected") => {}
+            Some("cancelled") if !events.is_empty() => {}
+            Some("cancelled") => {
+                events.push(ExecutionEvent::Cancelled { client_order_id });
+                return Ok(events);
+            }
+            _ => return Ok(events),
+        }
+        events.push(ExecutionEvent::Rejected {
+            client_order_id,
+            reason: "refused when its price came".into(),
+        });
+        Ok(events)
+    }
+
     /// Return up to `limit` persisted fills, optionally filtering by `client_order_id` before limiting.
     pub fn recent_fills_filtered(
         &self,

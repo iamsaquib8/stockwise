@@ -1,0 +1,13 @@
+# Starts stockwise-run-once.service in the evening and the morning, in the time of New York. The second
+# start does nothing if the first one worked.
+[Unit]
+Description=StockWise paper strategy, once a day
+
+[Timer]
+OnCalendar=*-*-* 18:00 America/New_York
+OnCalendar=*-*-* 07:30 America/New_York
+# After the computer was off, start at once.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

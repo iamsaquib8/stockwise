@@ -1,0 +1,8 @@
+# Starts a paper strategy once, on Linux with systemd. The paths are made up: put in your own.
+# How to use it: docs/paper.md, "Once a day".
+[Unit]
+Description=StockWise paper strategy, once a day
+
+[Service]
+Type=oneshot
+ExecStart=/home/you/.local/bin/stockwise run /home/you/strategies/trend.toml --symbols AAPL,MSFT --once
