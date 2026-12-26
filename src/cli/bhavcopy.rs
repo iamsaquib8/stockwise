@@ -26,7 +26,7 @@ use stockwise_venues::feeds::bhavcopy::{
     ActionEffect, BhavcopyClient, CorporateAction, DayFile, DayRow, ParsedDay, UNDATED,
     parse_actions, parse_day,
 };
-use stockwise_venues::history::{set_aside_text, without_hole};
+use stockwise_venues::history::{no_lead_text, set_aside_text, without_hole};
 
 const KIND: SegmentKind = SegmentKind::Bars1d;
 /// 09:15 and 15:30 in India, in UTC nanoseconds of the day: the stamps other venues use.
@@ -640,10 +640,41 @@ fn in_market_load(source: Source, raw: &InstrumentId) -> bool {
     !name.starts_with('^') && !name.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Download the files that the bars of `day` are built from, unless they are saved and can be read.
+/// Days that the exchange has no file for are left to [`sync`].
+async fn have_files(
+    client: &BhavcopyClient,
+    store: &Store,
+    file: DayFile,
+    day: NaiveDate,
+) -> Result<()> {
+    let usable = match store.read(file, day)? {
+        Stored::Closed => return Ok(()),
+        Stored::File(body) => parse_day(file, day, &body).is_ok(),
+        Stored::Unknown => false,
+    };
+    if !usable {
+        let Some(body) = client.fetch(file, day).await? else {
+            return Ok(());
+        };
+        parse_day(file, day, &body)?;
+        store.write(&store.path(file, day), &body)?;
+    }
+    let list = DayFile::NseActions;
+    if file == DayFile::NseShares && matches!(store.read(list, day)?, Stored::Unknown) {
+        match client.fetch(list, day).await {
+            Ok(Some(body)) => store.write(&store.path(list, day), &body)?,
+            Ok(None) | Err(VenueError::Parse(_)) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
 /// Move damaged files of the stored bars in `[from, to]` out of the way and count their months as not
 /// loaded, so that [`sync`] builds them again. Without `wanted`, those of every share. The daily files
-/// they are built from come first: without them nothing is moved. Returns the days to load, which
-/// include the damaged months whole.
+/// they are built from come first: without them nothing is moved. Returns the days of the damaged
+/// months.
 async fn repair(
     client: &BhavcopyClient,
     vault: &Vault,
@@ -651,7 +682,7 @@ async fn repair(
     wanted: Option<&Wanted>,
     from: NaiveDate,
     to: NaiveDate,
-) -> Result<(NaiveDate, NaiveDate)> {
+) -> Result<Vec<(NaiveDate, NaiveDate)>> {
     let ids: BTreeSet<InstrumentId> = match wanted {
         Some(wanted) => [wanted.raw.clone()].into(),
         None => {
@@ -671,23 +702,21 @@ async fn repair(
     }
     let file = wanted.map_or(source.shares().0, |w| w.file);
     let store = Store::new(vault);
-    let mut range = (from, to);
+    let mut months = BTreeSet::new();
     for (id, damaged) in &found {
         let (first, last) = (date_of(damaged.span.0), date_of(damaged.span.1));
         for day in first.iter_days().take_while(|d| *d <= last) {
-            if !is_weekend(day) && matches!(store.read(file, day)?, Stored::Unknown) {
-                let body = client.fetch(file, day).await.with_context(|| {
-                    format!(
-                        "the saved file of {id} for {} is damaged or gone, and the daily file of {day} to build it again could not be downloaded",
-                        damaged.period
-                    )
-                })?;
-                if let Some(body) = body {
-                    store.write(&store.path(file, day), &body)?;
-                }
+            if is_weekend(day) && matches!(store.read(file, day)?, Stored::Unknown) {
+                continue;
             }
+            have_files(client, &store, file, day).await.with_context(|| {
+                format!(
+                    "the saved file of {id} for {} is damaged or gone, and the daily file of {day} to build it again could not be downloaded",
+                    damaged.period
+                )
+            })?;
         }
-        range = (range.0.min(first), range.1.max(last));
+        months.insert((first, last));
     }
     for (id, damaged) in &found {
         // First, so that an interrupted repair does not leave a month that only seems to be loaded.
@@ -699,7 +728,7 @@ async fn repair(
             eprintln!("warning: {}", set_aside_text(id, KIND, &aside));
         }
     }
-    Ok(range)
+    Ok(months.into_iter().collect())
 }
 
 /// Download and store what is missing of `[from, to]`. What was finished before an error
@@ -992,6 +1021,20 @@ fn read_adjusted(
     })
 }
 
+/// [`repair`] the damaged months that touch the days `from` to `to`, and load them again whole.
+async fn repair_and_sync(
+    client: &BhavcopyClient,
+    vault: &Vault,
+    source: Source,
+    wanted: &Wanted,
+    (from, to): (NaiveDate, NaiveDate),
+) -> Result<()> {
+    for (first, last) in repair(client, vault, source, Some(wanted), from, to).await? {
+        sync(client, vault, source, Some(wanted), first, last).await?;
+    }
+    Ok(())
+}
+
 /// Bars for a backtest from an exchange's files, topped up when only the last weeks are
 /// missing. Saved bars of up to `lead_ns` before `from` come with them, as far back as
 /// they are without a hole: they only get a strategy ready, so nothing is downloaded for them.
@@ -1035,11 +1078,20 @@ pub async fn load_bars(
         );
     }
     let client = BhavcopyClient::new()?;
-    let (first, last) = repair(&client, vault, source, Some(&wanted), start, end).await?;
-    let synced = sync(&client, vault, source, Some(&wanted), first, last).await;
+    // A test across the hole that a damaged month leaves would mislead, so a failure ends it here.
+    repair_and_sync(&client, vault, source, &wanted, (start, end)).await?;
+    let synced = sync(&client, vault, source, Some(&wanted), start, end).await;
     let range = (day_ns(start), day_ns(end) + DAY_NS - 1);
     let lead_ns = if from.is_some() { lead_ns } else { 0 };
-    let earliest = range.0.saturating_sub(lead_ns);
+    let mut earliest = range.0.saturating_sub(lead_ns);
+    if lead_ns > 0 {
+        let before = (date_of(earliest), start - Days::new(1));
+        // Without the bars before it the test still runs.
+        if let Err(err) = repair_and_sync(&client, vault, source, &wanted, before).await {
+            eprintln!("warning: {}", no_lead_text(id, range.0, &err));
+            earliest = range.0;
+        }
+    }
     let Adjusted {
         mut bars, warnings, ..
     } = read_adjusted(vault, &wanted, id, earliest, range.1)?;
@@ -1130,7 +1182,11 @@ async fn pull_with(
             .first()
             .map_or(to - Days::new(365), |r| date_of(r.0)),
     };
-    let (from, to) = repair(client, vault, source, wanted.as_ref(), from, to).await?;
+    let months = repair(client, vault, source, wanted.as_ref(), from, to).await?;
+    // The damaged months come back whole, also when only a part of one was asked for.
+    let (from, to) = months.iter().fold((from, to), |(from, to), month| {
+        (from.min(month.0), to.max(month.1))
+    });
     let days: i64 = gaps(vault, source, wanted.as_ref(), from, to)?
         .iter()
         .map(|(a, b)| (*b - *a).num_days() + 1)

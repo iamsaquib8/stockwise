@@ -959,3 +959,64 @@ async fn a_damaged_month_stays_until_its_daily_files_are_there() {
     assert_eq!(std::fs::read(&index).unwrap(), b"half a file");
     assert_eq!(load(&vault.1, "2024-07-08", "2024-09-06").await.len(), 45);
 }
+
+#[tokio::test]
+async fn a_damaged_month_before_the_test_does_not_stop_it() {
+    let vault = TempVault::new("damaged-lead");
+    let (client, exchange) = serve(Exchange::default()).await;
+    sync_acme(&client, &vault.1, "2024-07-08", "2024-09-06")
+        .await
+        .unwrap();
+    let raw = Wanted::new(Source::Nse, &acme()).unwrap().raw;
+    let segments = vault.1.list_segments(Some(&raw)).unwrap();
+    std::fs::write(vault.0.join(&segments[0].rel_path), b"half a file").unwrap();
+    let asked = exchange.lock().unwrap().requests.len();
+    let (from, to) = date_range(Some("2024-08-05"), Some("2024-09-06")).unwrap();
+    // The bars that get the averages ready reach back into July.
+    let lead = 20 * DAY_NS;
+    let bars = load_bars(Source::Nse, &vault.1, &acme(), KIND, from, to, lead).await;
+    assert_eq!(
+        date_of(bars.unwrap()[0].open_ts_ns),
+        day("2024-07-16"),
+        "after 16 July, the 17th is a holiday"
+    );
+    assert_eq!(exchange.lock().unwrap().requests.len(), asked);
+}
+
+#[tokio::test]
+async fn a_damaged_month_stays_when_a_file_it_needs_is_unreadable_or_gone() {
+    for (tag, file, body) in [
+        ("prices", DayFile::NseShares, Some(b"junk".as_slice())),
+        ("actions", DayFile::NseActions, None),
+    ] {
+        let vault = TempVault::new(&format!("damaged-{tag}"));
+        let (client, _) = serve(Exchange::default()).await;
+        sync_acme(&client, &vault.1, "2024-08-01", "2024-08-30")
+            .await
+            .unwrap();
+        let raw = Wanted::new(Source::Nse, &acme()).unwrap().raw;
+        let month = vault
+            .0
+            .join(&vault.1.list_segments(Some(&raw)).unwrap()[0].rel_path);
+        std::fs::write(&month, b"half a file").unwrap();
+        let needed = Store::new(&vault.1).path(file, day("2024-08-14"));
+        match body {
+            Some(body) => std::fs::write(&needed, body).unwrap(),
+            None => std::fs::remove_file(&needed).unwrap(),
+        }
+        let (offline, _) = serve(Exchange {
+            fail_after: Some((0, "503 Service Unavailable")),
+            ..Exchange::default()
+        })
+        .await;
+        for (client, works) in [(&offline, false), (&client, true)] {
+            let (symbol, from) = (Some("ACME.NS"), Some("2024-08-01"));
+            let (to, format) = (Some("2024-08-30"), OutputFormat::Csv);
+            let pulled = pull_with(client, &vault.1, Source::Nse, symbol, from, to, format).await;
+            assert_eq!(pulled.is_ok(), works, "{tag}");
+            let untouched = std::fs::read(&month).unwrap() == b"half a file";
+            assert_eq!(untouched, !works, "{tag}");
+        }
+        assert_eq!(load(&vault.1, "2024-08-01", "2024-08-30").await.len(), 22);
+    }
+}
