@@ -25,6 +25,7 @@ mod report_html;
 pub mod risk;
 mod run;
 pub mod runtime;
+mod signals;
 pub mod statusbar;
 pub mod symbols;
 
@@ -258,7 +259,7 @@ pub enum YesNo {
     No,
 }
 
-/// CLI tree (`Tui`, `Watch`, `Dashboard`, `Statusbar`, `Vault`, `Backtest`, `Run`, `Order`, `Venue`, `Mcp`, plus `Connect`).
+/// CLI tree (`Tui`, `Watch`, `Dashboard`, `Statusbar`, `Vault`, `Backtest`, `Signal`, `Run`, `Order`, `Venue`, `Mcp`, plus `Connect`).
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
     /// Open the live full-screen desk (the default command).
@@ -385,6 +386,13 @@ pub enum Command {
         /// Test on the prices you loaded with `vault import`. Downloaded ones are not used.
         #[arg(long, conflicts_with = "source")]
         own_prices: bool,
+    },
+    /// See what your rule says about each share today.
+    #[command(after_help = "Example: stockwise signal check sma-cross --symbols AAPL,INFY.NS")]
+    Signal {
+        /// Signal operation.
+        #[command(subcommand)]
+        action: signals::SignalCommand,
     },
     /// Run a strategy on live prices with paper money.
     #[command(after_help = "Example: stockwise run sma-cross --symbols AAPL,MSFT")]
@@ -910,6 +918,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             )
             .await
         }
+        Some(Command::Signal { action }) => signals::run(&cfg, action, format).await,
         Some(Command::Run {
             strategy,
             symbols,

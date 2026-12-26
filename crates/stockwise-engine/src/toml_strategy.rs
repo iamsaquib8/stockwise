@@ -10,6 +10,7 @@ use crate::strategies::{BreakoutStrategy, RsiReversionStrategy, SmaCrossStrategy
 use crate::strategy::Strategy;
 use rust_decimal::Decimal;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -408,6 +409,13 @@ impl TomlStrategySpec {
             }
             StrategyKind::Rebalance => self.rebalance_label(),
         };
+        label.push_str(&self.stops_label());
+        label
+    }
+
+    /// The stops as [`Self::params_label`] writes them, each with a space before it.
+    fn stops_label(&self) -> String {
+        let mut label = String::new();
         if let Some(pct) = &self.trailing_stop_pct {
             label.push_str(&format!(" trailing_stop_pct={}", pct.trim()));
         }
@@ -421,6 +429,42 @@ impl TomlStrategySpec {
             label.push_str(&format!(" exit_after_bars={bars}"));
         }
         label
+    }
+
+    /// The kind and the settings in effect, without name and size, and their SHA-256 as hex. A
+    /// saved record of a rule belongs to these settings.
+    #[must_use]
+    pub fn signal_settings(&self) -> (String, String) {
+        let kind = match self.kind {
+            StrategyKind::SmaCross => "sma_cross",
+            StrategyKind::RsiReversion => "rsi_reversion",
+            StrategyKind::Breakout => "breakout",
+            StrategyKind::Rules => "rules",
+            StrategyKind::Rebalance => "rebalance",
+        };
+        let params = if self.kind == StrategyKind::Rules {
+            // `params_label` names only the windows, so `>` and `<` would read the same.
+            let json = |list: &Option<Vec<RuleCondition>>| {
+                let one_space = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let list = list.iter().flatten().map(|c| c.map(one_space));
+                serde_json::Value::from_iter(list.map(|c| c.json())).to_string()
+            };
+            format!(
+                "entry={} filter={} exit={}{}",
+                json(&self.entry),
+                json(&self.filter),
+                json(&self.exit),
+                self.stops_label()
+            )
+        } else {
+            self.params_label()
+        };
+        let settings = format!("{kind} {params}");
+        let hash = Sha256::digest(settings.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        (settings, hash)
     }
 
     /// Bars needed before the strategy can emit its first signal.
@@ -652,6 +696,63 @@ pub fn resolve_strategy(spec: &str, default_qty: Qty) -> Result<Box<dyn Strategy
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+
+    fn settings(body: &str) -> (String, String) {
+        let spec: TomlStrategySpec = toml::from_str(body).unwrap();
+        spec.signal_settings()
+    }
+
+    #[test]
+    fn size_and_name_do_not_change_the_settings() {
+        let one = settings("name='a'\nkind='sma_cross'\norder_qty='1'");
+        let other = settings("name='b'\nkind='sma_cross'\nsize='25%'\nfast=10\nslow=30");
+        assert_eq!(one, other);
+        assert_eq!(one.0, "sma_cross fast=10 slow=30");
+    }
+
+    #[test]
+    fn a_changed_condition_changes_the_settings() {
+        let rules = |filter: &str| {
+            settings(&format!(
+                "name='t'\nkind='rules'\norder_qty='1'\nentry=['rsi(14) < 30']\n\
+                 exit=['rsi(14) > 70']\nfilter={filter}\ntrailing_stop_pct='5'"
+            ))
+        };
+        let above = rules("['close > sma(200)']");
+        assert_eq!(
+            above.0,
+            r#"rules entry=["rsi(14) < 30"] filter=["close > sma(200)"] exit=["rsi(14) > 70"] trailing_stop_pct=5"#
+        );
+        assert_eq!(above, rules("['  close  >   sma(200) ']"));
+        assert_ne!(above.1, rules("['close < sma(200)']").1);
+        let both = rules("['close > sma(200)', 'close > 5']");
+        let either = rules("[{ any_of = ['close > sma(200)', 'close > 5'] }]");
+        assert_ne!(both.1, either.1);
+    }
+
+    #[test]
+    fn an_exit_after_some_bars_is_part_of_the_settings() {
+        for kind in [
+            "kind='sma_cross'",
+            "kind='rules'\nentry=['rsi(14) < 30']\nexit=['rsi(14) > 70']",
+        ] {
+            let after = |exit: &str| settings(&format!("name='t'\norder_qty='1'\n{kind}\n{exit}"));
+            let ten = after("exit_after_bars=10");
+            assert!(ten.0.ends_with(" exit_after_bars=10"), "{}", ten.0);
+            assert_ne!(ten.1, after("exit_after_bars=11").1);
+            assert_ne!(ten.1, after("").1);
+        }
+    }
+
+    #[test]
+    fn the_hash_of_sma_cross_is_fixed() {
+        // A change of the label would cut every share off from its saved record.
+        let (_, hash) = settings("name='t'\nkind='sma_cross'\norder_qty='1'");
+        assert_eq!(
+            hash,
+            "cef6061cd45d2bc740c09ac42ca5405ad5fcba429d1077235fb19df2625bd3f5"
+        );
+    }
 
     #[test]
     fn a_setting_of_another_kind_is_refused_with_the_right_key() {

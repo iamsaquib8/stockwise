@@ -213,6 +213,7 @@ mod tests {
         ("vault verify", "json, csv"),
         ("vault export", "json, csv (selects the file format)"),
         ("backtest", "json, csv"),
+        ("signal check", "json, csv"),
         ("run", "json, csv (one record per execution event)"),
         ("order buy", "json, csv"),
         ("order sell", "json, csv"),

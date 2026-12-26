@@ -71,6 +71,7 @@ stockwise watch AAPL --stream --alert "AAPL > 350"
 | See your day in one page | `stockwise dashboard` | [Commands](docs/commands.md#dashboard) |
 | Get alerts | `stockwise watch --stream --alert`, `stockwise alert` | [Commands](docs/commands.md#alerts) |
 | Backtest a strategy | `stockwise backtest` | [Backtesting](docs/backtesting.md) |
+| See what your rule says today, and how good it has been | `stockwise signal check` | [Commands](docs/commands.md#signal) |
 | Write your own rules | a TOML file | [Rules](docs/backtesting.md#rules) |
 | Test a basket | a `rebalance` file | [Baskets](docs/backtesting.md#baskets) |
 | Forward-test on paper | `stockwise run` | [Paper trading](docs/paper.md#run) |

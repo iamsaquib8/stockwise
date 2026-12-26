@@ -1,7 +1,7 @@
 # Commands
 
-Ten commands: `tui`, `watch`, `dashboard`, `statusbar`, `vault`, `backtest`, `run`, `order`,
-`venue` and `mcp`, plus `connect`, which registers `mcp` with AI hosts. `stockwise <command> --help` is the
+Twelve commands: `tui`, `watch`, `alert`, `dashboard`, `statusbar`, `vault`, `backtest`, `signal`, `run`,
+`order`, `venue` and `mcp`, plus `connect`, which registers `mcp` with AI hosts. `stockwise <command> --help` is the
 full reference.
 
 ## Options for every command
@@ -238,6 +238,70 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 | `--own-prices` | Prices you loaded with `vault import`, without dividends. Downloaded ones are not used |
 | `--dividends` | `on` (default) or `off`. See [current limits](backtesting.md#current-limits) |
 | `--walkforward`, `--monte-carlo <N>`, `--cpcv` | [Checks for luck](backtesting.md#checking-for-luck) |
+
+## signal
+
+```bash
+stockwise signal check sma-cross --symbols INFY.NS
+stockwise signal check ./my-sma.toml --group india
+```
+
+What the rule you choose says about each share after its last finished day, and how good that rule has been
+on it. One share prints a card, more print a table. It places no order.
+
+`<STRATEGY>` is `sma-cross`, `rsi-reversion`, `breakout` or a path to a strategy file. There is no default.
+Name the shares in one of three ways, at most 100 in one check:
+
+| Option | Meaning |
+|---|---|
+| `--symbols` | Shares, comma separated |
+| `--group <NAME>` | A `[[groups]]` entry of `stockwise.toml` |
+| `--file <LIST>` | A text file with one symbol on each line. Empty lines and lines that start with `#` are skipped |
+| `--from` | First day to test (`YYYY-MM-DD`). Default: 5 years ago |
+
+| Answer | Meaning |
+|---|---|
+| ENTER | Your rule gave a buy signal, and the order has not filled yet. It would buy at the next open |
+| HOLD | Your rule bought earlier and has not sold. **This is not a signal to buy now** |
+| EXIT | Your rule gave a sell signal, and the order has not filled yet. It would sell at the next open |
+| OUT | Your rule holds nothing and waits |
+| NO ANSWER | StockWise cannot tell. The reason follows, such as `no price for 23 Dec 2026` |
+
+- **The list is never sorted by the best record.** In a long list some shares look good by luck. The order is
+  ENTER, EXIT, HOLD, OUT, NO ANSWER, then the order in which you gave the shares.
+- **The first line of a list** counts the shares on which your rule beat holding. A share with less than the whole
+  period shows its first day and is not counted. "Middle result" is the median, without shares on which your rule never
+  traded. The line below names your rule, the tested period and the last day of prices.
+- **Cut orders.** An order gets at most 10% of what is traded on a day, so in a share with little trading your rule can
+  get less than it wanted. The answer then says how many orders were cut and how much of what your rule wanted to buy
+  did not fill, and the card shows the average part of the account that was in the share. Holding is shown without this
+  limit, so your rule can look better than it was. When more than 10% of what it wanted to buy did not fill, the share
+  "trades too little" and is not counted.
+- **A day counts as finished 20 minutes after the close**, because free prices can be late and the closing auction can
+  still move them. Until then the answer is that of the day before. Coins do not wait: their day ends at midnight UTC.
+- **Old prices give no answer.** A share that lacks the last trading day of its market gets NO ANSWER, and so does
+  every share whose prices could not be updated or whose market has no price from the last 5 days.
+- **Markets without an index here**, which are all but the US and India, need a price from the last weekday before today,
+  because nothing tells a holiday from a missing price. So after a holiday there is no answer until the next session is
+  finished. Coins need yesterday's price.
+- **Futures get NO ANSWER, and so do indices that StockWise does not know**, because their currency is not known.
+- Baskets (`rebalance`) are refused: they compare shares with each other. So are rules that look at
+  [another symbol](backtesting.md#rules-that-look-at-another-symbol), for now.
+- When the market has opened since the signal, ENTER and EXIT say so: the price your rule would get is gone. On a
+  market holiday StockWise can say this too early.
+- An order can wait for days when too little is traded. ENTER and EXIT then keep the day on which your rule gave the
+  signal, and say that the order is still waiting.
+- The first check of a share downloads its history. After that a check is much faster.
+
+`--json` has `strategy`, `settings`, `period_from`, `shares`, `beat_holding`, `counted` and `median_points`. The
+answer of a share is in `signal`: `enter`, `hold`, `exit`, `out` or `no_answer`. `since` is the day of the signal, buy
+or sale, and `day` the last finished day. `opened_since` says whether the market has opened since `day`, and is `null`
+where StockWise does not know the hours of the exchange, as in Tel Aviv. `counted_share` says whether the share is in
+`counted`: it is `false` for a short history, for too little trading and for `no_answer`. `warnings` lists what to know
+about the test, such as cut orders or why your rule never traded. `--csv` prints one row for each share, with the same
+names as columns. The exit code is 1 when no share has an answer.
+
+[How an answer is made](methodology.md#what-your-rule-says-today) explains the record beside it.
 
 ## run
 
