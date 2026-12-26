@@ -53,6 +53,7 @@ fn settings(
         symbols: spec.symbols.iter().map(ToString::to_string).collect(),
         resolution: "1d".into(),
         risk: limits(),
+        last_fill: None,
     };
     let spec = spec.with_references(Vec::new());
     (kept, move || spec.clone().build().unwrap())

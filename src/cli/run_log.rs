@@ -12,13 +12,14 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use stockwise_engine::{DEFAULT_ORDER_QTY, TomlStrategySpec, resolve_strategy_spec};
+use stockwise_engine::{
+    DEFAULT_ORDER_QTY, PortfolioLedger, TomlStrategySpec, resolve_strategy_spec,
+};
 use stockwise_types::{InstrumentId, Qty, RiskLimits, Side, private_fs};
 use stockwise_venues::history::now_ns;
 
 /// How often a run notes that it is still on, for one that ends without a word.
 const BEAT: Duration = Duration::from_secs(600);
-pub(super) const BEAT_NS: i64 = 600 * 1_000_000_000;
 
 /// Everything needed to test the same thing again.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -36,6 +37,9 @@ pub(super) struct Settings {
     pub(super) symbols: Vec<String>,
     pub(super) resolution: String,
     pub(super) risk: RiskLimits,
+    /// The order of the last fill in the paper account then. Another account does not have it.
+    #[serde(default)]
+    pub(super) last_fill: Option<String>,
 }
 
 fn read_spec(strategy: &str, file: Option<&str>) -> Result<TomlStrategySpec> {
@@ -66,7 +70,15 @@ impl Settings {
             symbols: spec.symbols.iter().map(ToString::to_string).collect(),
             resolution: resolution.trim().to_ascii_lowercase(),
             risk,
+            last_fill: None,
         }
+    }
+
+    /// Note which account it trades in.
+    pub(super) fn in_account(mut self, ledger: &PortfolioLedger) -> Self {
+        let last = ledger.fills.last();
+        self.last_fill = last.map(|fill| fill.client_order_id.clone());
+        self
     }
 
     pub(super) fn ids(&self) -> Result<Vec<InstrumentId>> {
@@ -298,6 +310,7 @@ pub(super) fn read_all(dir: &Path) -> Result<Vec<Past>> {
         if path.extension().is_none_or(|e| e != "jsonl") {
             continue;
         }
+        private_fs::tighten(&path);
         let text =
             std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
         let lines = text.split(|b| *b == b'\n');
@@ -375,7 +388,16 @@ mod tests {
         let mut text = std::fs::read_to_string(file.path()).unwrap();
         text.push_str("{\"bar\":{\"sym");
         std::fs::write(file.path(), text).unwrap();
+        // A copy from elsewhere can be readable by others.
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(file.path(), PermissionsExt::from_mode(0o644)).unwrap();
+            || file.metadata().unwrap().permissions().mode() & 0o777
+        };
         let past = read_all(&dir).unwrap().remove(0);
+        #[cfg(unix)]
+        assert_eq!(mode(), 0o600);
         assert_eq!((past.settings, past.bars), (kept, vec![bar]));
         assert_eq!(past.ended["run-5-sma-cross-1"], reason);
         assert!(past.stopped_ns.is_some());

@@ -7,7 +7,7 @@
 use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::bail_invalid;
 use crate::cli::report::short;
-use crate::cli::run_log::{self, BEAT_NS, Past};
+use crate::cli::run_log::{self, Past};
 use crate::cli::{OutputFormat, csv_escape, history, paper, runtime};
 use anyhow::{Context, Result, bail};
 use chrono::DateTime;
@@ -309,21 +309,24 @@ pub(super) fn choose(all: Vec<Past>, args: &Args, account: &Account) -> Result<C
         .map(|f| f.client_order_id.as_str())
         .collect();
     let before = fitting.len();
-    fitting.retain(|p| p.filled.iter().all(|id| booked.contains(id.as_str())));
+    fitting.retain(|p| {
+        let mut ids = p.filled.iter().chain(&p.settings.last_fill);
+        ids.all(|id| booked.contains(id.as_str()))
+    });
     let mut notes = Vec::new();
     match before - fitting.len() {
         0 => {}
         n if fitting.is_empty() => bail_invalid!(
-            "the paper account no longer has the trades of `{name}`: it was removed or replaced after {n} start(s) of `run`"
+            "the paper account that `{name}` traded in was removed or replaced after {n} start(s) of `run`"
         ),
         n => notes.push(format!(
-            "{n} earlier start(s) of `run` are left out: the paper account no longer has their trades."
+            "{n} earlier start(s) of `run` are left out: their paper account was removed or replaced."
         )),
     }
     if unknown > 0 {
         notes.push(format!(
-            "{unknown} trade(s) with `{name}` are left out: `run` did not save its settings for them, as in versions \
-             before this command."
+            "{unknown} trade(s) with `{name}` are left out: `run` did not save them for `compare`, as in versions \
+             before this command or after a write error."
         ));
     }
 
@@ -740,6 +743,7 @@ impl Pair<'_> {
         } else {
             "at the end of that minute"
         };
+        let mut unsure = false;
         for past in self.starts {
             if close_ns <= past.settings.started_ns {
                 continue;
@@ -749,16 +753,16 @@ impl Pair<'_> {
                 Some(at_ns) if close_ns > at_ns - late_ns(self.kind) => {
                     return Some("`run` was stopped before it had the closing price".into());
                 }
-                None if close_ns > past.last_ns + BEAT_NS => {}
-                None if close_ns > past.last_ns => {
-                    return Some(format!(
-                        "`run` ended without a word around that time, so it may not have been on {when}"
-                    ));
-                }
+                // It crashed, or it went on and could not write any more.
+                None if close_ns > past.last_ns => unsure = true,
                 _ => return Some(format!("`run` was on {when}, but got no price of that bar")),
             }
         }
-        Some(format!("`run` was not on {when}"))
+        Some(if unsure {
+            format!("`run` was not on {when}, or could not save that it was")
+        } else {
+            format!("`run` was not on {when}")
+        })
     }
 
     fn why_not_run(&self, trade: &Trade) -> Option<String> {

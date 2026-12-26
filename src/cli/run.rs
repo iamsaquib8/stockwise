@@ -193,7 +193,8 @@ pub(super) async fn paper(
         &spec,
         resolution,
         cfg.risk,
-    );
+    )
+    .in_account(account.ledger());
     let log = RunLog::start(&run_log::dir_beside(&paper::db_path()), kept);
     let log = log.inspect_err(|e| {
         eprintln!("warning: `compare` will not know this run, its file failed: {e}");

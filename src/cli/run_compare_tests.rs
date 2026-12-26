@@ -181,6 +181,33 @@ fn a_new_paper_account_leaves_out_the_runs_of_the_old_one() {
     assert!(chosen.notes[0].starts_with("1 earlier start(s)"));
 }
 
+#[test]
+fn a_start_without_trades_is_known_by_the_last_fill_of_its_account() {
+    let by_hand = |id: &str| account(&[fill(id, Side::Buy, 1, dec!(100), 1)]);
+    let start = |at_ns, account: &Account| {
+        let settings = settings("sma-cross", at_ns, None).in_account(&account.ledger);
+        past(settings, Vec::new())
+    };
+    let (removed, now) = (by_hand("cli-1"), by_hand("cli-9"));
+    let all = vec![start(5, &removed), start(7, &account(&[])), start(9, &now)];
+    let chosen = choose(all.clone(), &args("sma-cross"), &now).unwrap();
+    let started: Vec<_> = chosen
+        .starts
+        .iter()
+        .map(|p| p.settings.started_ns)
+        .collect();
+    assert_eq!(started, [7, 9]);
+    assert!(chosen.notes[0].starts_with("1 earlier start(s)"));
+    let why = choose(all[..1].to_vec(), &args("sma-cross"), &now).unwrap_err();
+    assert!(why.to_string().contains("removed or replaced"), "{why}");
+
+    // A file from before that note is still read.
+    let mut old = serde_json::to_value(&all[0].settings).unwrap();
+    old.as_object_mut().unwrap().remove("last_fill");
+    let old: Settings = serde_json::from_value(old).unwrap();
+    assert_eq!(old.last_fill, None);
+}
+
 /// Falls, then rises from day 40 on, so that `sma-cross` buys once.
 fn turn() -> Vec<Bar> {
     bars((0..60).map(|n| if n < 40 { 200 - n } else { 160 + 4 * (n - 40) }))
@@ -287,26 +314,40 @@ fn few_trades_prove_nothing_and_every_format_says_so() {
 }
 
 #[test]
-fn a_run_that_ended_without_a_word_is_not_said_to_have_been_on() {
+fn only_a_run_that_noted_its_end_is_said_to_have_been_off() {
     let days = turn();
-    let on = |at_ns| {
-        let start = days[35].close_ts_ns + 1;
-        let first = past(settings("sma-cross", start, None), vec![Line::On { at_ns }]);
-        let again = settings("sma-cross", days[58].close_ts_ns + 1, None);
-        let second = past(again, vec![seen(&days[59], Vec::new())]);
+    let later = |n: usize, more| {
+        let start = settings("sma-cross", days[n].close_ts_ns + 1, None);
+        past(start, more)
+    };
+    let last = || later(58, vec![seen(&days[59], Vec::new())]);
+    let why = |starts: Vec<Past>| {
         let chosen = Chosen {
-            starts: vec![first, second],
+            starts,
             notes: Vec::new(),
         };
         let out = compare(&chosen, &account(&[]), prices(days.clone()), Currency::USD);
         let trade = out.unwrap().markets[0].only_backtest[0].clone();
         (trade.reason.unwrap(), trade.decision.close_ns)
     };
-    let (long_gone, close_ns) = on(0);
-    assert_eq!(long_gone, "`run` was not on at the close");
-    let (unsure, _) = on(close_ns - BEAT_NS / 2);
-    assert!(unsure.contains("may not have been on"), "{unsure}");
-    let (no_price, _) = on(close_ns + 1);
+    let stop = Line::Stop {
+        at_ns: days[36].close_ts_ns,
+    };
+    let (off, close_ns) = why(vec![later(35, vec![stop]), last()]);
+    assert_eq!(off, "`run` was not on at the close");
+    // Without that line it may have gone on, with a full disk.
+    let unsure = "`run` was not on at the close, or could not save that it was";
+    assert_eq!(why(vec![later(35, Vec::new()), last()]).0, unsure);
+    let on = |at_ns| vec![Line::On { at_ns }];
+    let just_before = later(35, on(close_ns - 1));
+    assert_eq!(why(vec![just_before, last()]).0, unsure);
+    // What another start is known to have done counts more.
+    let no_price = why(vec![
+        later(35, Vec::new()),
+        later(36, on(close_ns + 1)),
+        last(),
+    ])
+    .0;
     assert!(no_price.contains("got no price of that bar"), "{no_price}");
 }
 
