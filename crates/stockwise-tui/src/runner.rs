@@ -140,7 +140,8 @@ impl Detail {
 /// until then newer quotes are held back, because one could fill an order at a worse price.
 struct WaitingOrders {
     market: Arc<dyn MarketFeed>,
-    task: JoinSet<(Missed, Vec<String>)>,
+    /// What was found, what to say about it, and when the look began.
+    task: JoinSet<(Missed, Vec<String>, i64)>,
     /// Orders missed a price because the risk limits were not known.
     held: bool,
     /// When the newest price of each held or ordered share was made. After a longer pause the next one
@@ -202,7 +203,7 @@ impl WaitingOrders {
                     &*market, &orders, &positions, &checks, now_ns, &mut notes,
                 )
                 .await;
-                (missed, notes)
+                (missed, notes, now_ns)
             });
         }
         Ok(())
@@ -278,17 +279,17 @@ impl WaitingOrders {
                 }
             }
         }
-        if let Some(Ok((mut missed, mut notes))) = self.task.try_join_next() {
+        if let Some(Ok((mut missed, mut notes, looked_ns))) = self.task.try_join_next() {
             let mut looked_up = missed.looked_up().to_vec();
             looked_up.retain(|id| self.asked.contains(id));
-            match missed.book_splits(paper, state.now_ns) {
+            // A session that opened since then needs another look, also by other programs.
+            match missed.book_splits(paper, looked_ns) {
                 Ok(found) if found.is_empty() => {}
                 Ok(found) => {
                     // The most important news of the day.
                     notes.splice(0..0, found);
                     let _ = sync_paper_state(state, paper);
-                    let check = "A split was found: check the quantity";
-                    set_ticket_error(state, check.into());
+                    set_ticket_error(state, SPLIT_FOUND.into());
                 }
                 Err(e) => {
                     // Asked again, before any price of theirs is used.
@@ -409,7 +410,7 @@ fn note_changed_units(state: &mut DeskState, paper: &PaperBackplane) -> bool {
 /// Say what became of waiting orders. Returns whether anything did.
 fn report_waiting(
     state: &mut DeskState,
-    paper: &PaperBackplane,
+    paper: &mut PaperBackplane,
     shown: Result<Vec<ExecutionEvent>, EngineError>,
 ) -> bool {
     let events = match shown {
@@ -449,7 +450,7 @@ pub async fn run_desk(
     paper_db_path: PathBuf,
 ) -> Result<()> {
     let mut paper = PaperBackplane::open(&paper_db_path)?;
-    sync_paper_state(&mut state, &paper)?;
+    sync_paper_state(&mut state, &mut paper)?;
 
     if paper.clock_in_doubt() {
         state.status_line = waiting::CLOCK_IN_DOUBT.into();
@@ -560,14 +561,22 @@ pub async fn run_desk(
     Ok(())
 }
 
-fn sync_paper_state(state: &mut DeskState, paper: &PaperBackplane) -> Result<()> {
+fn sync_paper_state(state: &mut DeskState, paper: &mut PaperBackplane) -> Result<()> {
+    // Before the holdings: one that another program books in between is then found by the next order.
+    let splits = paper.last_splits()?;
+    paper.look_at(&BTreeMap::new())?;
     let cash = paper.cash_balances()?;
     let positions = paper.positions()?;
     let fills = paper.recent_fills(50)?;
+    let waiting = paper.open_orders()?;
+    if splits != state.known_splits {
+        set_ticket_error(state, SPLIT_FOUND.into());
+    }
+    state.known_splits = splits;
     state.paper_cash = cash;
     state.paper_positions = positions;
     state.recent_fills = fills;
-    state.waiting_orders = paper.open_orders()?;
+    state.waiting_orders = waiting;
     state.sync_positions();
     Ok(())
 }
@@ -596,6 +605,7 @@ fn submit_with_live_limits(
 }
 
 const REJECTED: &str = "ORDER REJECTED: ";
+const SPLIT_FOUND: &str = "A split was found: check the quantity";
 
 #[allow(clippy::too_many_arguments)]
 fn handle_submit_order(
@@ -690,6 +700,9 @@ fn handle_submit_order(
         .get(&inst)
         .is_none_or(|date| date.is_tradable(&inst, ts_ns));
     paper.set_quote_dates(&dates);
+    // The quantity was typed with the holdings on screen in view.
+    let last = state.known_splits.get(&inst.canonical()).copied();
+    paper.expect_split(&inst, last);
     match paper.execute_order_with_marks(
         &intent,
         reference_price,
@@ -718,6 +731,8 @@ fn handle_submit_order(
             let _ = sync_paper_state(state, paper);
         }
         Ok(ExecutionEvent::Rejected { reason, .. }) => {
+            // Another program can have changed the account, which may be the reason.
+            let _ = sync_paper_state(state, paper);
             state.status_line = format!("{REJECTED}{reason}");
             set_ticket_error(state, format!("Rejected: {reason}"));
         }
@@ -1233,7 +1248,7 @@ mod tests {
         paper
             .submit_for_next_price(&waits, price, usd, &free, &LIMITS, &none, then)
             .unwrap();
-        sync_paper_state(&mut state, &paper).unwrap();
+        sync_paper_state(&mut state, &mut paper).unwrap();
         let venue = Arc::new(AfterSplit(state.now_ns - 60_000_000_000, true.into()));
         let market: Arc<dyn MarketFeed> = Arc::clone(&venue) as _;
         let mut feeds = DeskFeeds::new(Arc::clone(&market), LiveConfig::default());
@@ -1277,6 +1292,67 @@ mod tests {
         );
     }
 
+    /// The desk still shows ten old shares when a command corrects the account to one.
+    #[test]
+    fn an_order_typed_for_old_shares_is_refused_after_another_program_booked_the_split() {
+        let dir = std::env::temp_dir().join(format!("stockwise-desk-two-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("paper.db");
+        let (mut state, _) = old_holding();
+        let mut paper = PaperBackplane::open(&path).unwrap();
+        let (usd, price) = (
+            stockwise_types::Currency::USD,
+            Price::try_new(dec!(100)).unwrap(),
+        );
+        paper.deposit(Money::new(dec!(100000), usd)).unwrap();
+        let aapl: InstrumentId = "AAPL".parse().unwrap();
+        let buy = OrderIntent::Submit {
+            client_order_id: "old".into(),
+            instrument: aapl.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(10)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Gtc,
+        };
+        let (free, none) = (CostModel::none(), BTreeMap::new());
+        let then = state.now_ns - 21 * 86_400_000_000_000;
+        paper
+            .submit_for_next_price(&buy, price, usd, &free, &LIMITS, &none, then)
+            .unwrap();
+        let tick = stockwise_engine::fill::price_quote(aapl.clone(), price, then);
+        paper.on_market(&tick, &LIMITS, &none, then).unwrap();
+        sync_paper_state(&mut state, &mut paper).unwrap();
+        assert_eq!(state.paper_positions[0].net_qty(), dec!(10));
+
+        let split = stockwise_types::Split {
+            instrument: aapl,
+            ex_ns: state.now_ns - 60_000_000_000,
+            ratio: stockwise_types::SplitRatio::try_new(dec!(1), dec!(10)),
+        };
+        let mut command = PaperBackplane::open(&path).unwrap();
+        command.book_split(&split, state.now_ns).unwrap();
+
+        state.open_order_ticket();
+        let mut sell = |state: &mut DeskState, qty| {
+            let symbol = "AAPL".to_string();
+            handle_submit_order(state, &mut paper, &LIMITS, symbol, Side::Sell, qty, None, 1);
+        };
+        sell(&mut state, dec!(10));
+        assert!(
+            state.status_line.contains("you hold 1"),
+            "{}",
+            state.status_line
+        );
+        let error = state.order_ticket.as_ref().unwrap().error.clone();
+        assert!(error.unwrap().contains("you hold 1"));
+        // Now the desk shows what is held, and an order for that goes through.
+        assert_eq!(state.paper_positions[0].net_qty(), dec!(1));
+        sell(&mut state, dec!(1));
+        assert!(state.paper_positions.is_empty(), "{}", state.status_line);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The correction cancels the only order of a share and is saved. What follows it is not.
     #[tokio::test]
     async fn a_correction_saved_in_part_leaves_no_share_waiting_for_ever() {
@@ -1305,7 +1381,7 @@ mod tests {
         paper
             .submit_for_next_price(&odd, price, usd, &free, &LIMITS, &none, then)
             .unwrap();
-        sync_paper_state(&mut state, &paper).unwrap();
+        sync_paper_state(&mut state, &mut paper).unwrap();
         assert_eq!(state.waiting_orders.len(), 1);
         let market: Arc<dyn MarketFeed> = Arc::new(ReverseSplit(state.now_ns - 60_000_000_000));
         let mut feeds = DeskFeeds::new(Arc::clone(&market), LiveConfig::default());
@@ -1338,7 +1414,7 @@ mod tests {
     #[tokio::test]
     async fn a_session_that_opens_during_a_look_needs_another_one() {
         let (mut state, mut paper) = old_holding();
-        sync_paper_state(&mut state, &paper).unwrap();
+        sync_paper_state(&mut state, &mut paper).unwrap();
         let open_ns = state.now_ns - 60_000_000_000;
         // Asked before the open, the venue names no split.
         let market: Arc<dyn MarketFeed> = Arc::new(NoSplit(open_ns + 1));
@@ -1383,10 +1459,34 @@ mod tests {
         assert_eq!(orders.refuses("AAPL"), None);
     }
 
+    /// Others that use the account must look again themselves when a session opened during the look.
+    #[tokio::test]
+    async fn a_look_counts_from_when_it_began() {
+        let (mut state, mut paper) = old_holding();
+        sync_paper_state(&mut state, &mut paper).unwrap();
+        let market: Arc<dyn MarketFeed> = Arc::new(NoSplit(state.now_ns));
+        let mut feeds = DeskFeeds::new(Arc::clone(&market), LiveConfig::default());
+        let mut orders = WaitingOrders::new(market);
+        let mut risk = LiveRisk::new(LIMITS, Arc::new(|| Ok(LIMITS)));
+        orders.catch_up(&paper).unwrap();
+        let began_ns = now_ns();
+        // The answer is only taken in after the next quarter of an hour has begun.
+        state.now_ns = began_ns + 16 * 60 * 1_000_000_000;
+        for _ in 0..200 {
+            orders.pump(&mut state, &mut paper, &mut risk, &mut feeds);
+            if orders.unchecked.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(orders.unchecked.is_empty(), "{}", state.status_line);
+        assert_eq!(paper.split_checks(state.now_ns).unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn a_desk_left_open_corrects_a_split_at_the_first_price_of_the_session() {
         let (mut state, mut paper) = old_holding();
-        sync_paper_state(&mut state, &paper).unwrap();
+        sync_paper_state(&mut state, &mut paper).unwrap();
         let open_ns = state.now_ns - 60_000_000_000;
         let venue = Arc::new(AfterSplit(open_ns, true.into()));
         let market: Arc<dyn MarketFeed> = Arc::clone(&venue) as _;
@@ -1568,7 +1668,7 @@ mod tests {
     fn a_fill_keeps_the_cursor_and_an_open_form_on_their_share() {
         let (mut state, mut paper) = old_holding();
         state.sort = crate::SortOrder::Value;
-        sync_paper_state(&mut state, &paper).unwrap();
+        sync_paper_state(&mut state, &mut paper).unwrap();
         state.select(Some(&"NVDA".parse().unwrap()));
         assert_eq!(state.selected_row, 1);
         state.open_order_ticket();
@@ -1579,7 +1679,7 @@ mod tests {
         assert_eq!(state.selected_row, 0, "{}", state.status_line);
         assert_eq!(state.selected_instrument().unwrap().symbol(), "NVDA");
         state.order_ticket = form;
-        sync_paper_state(&mut state, &paper).unwrap();
+        sync_paper_state(&mut state, &mut paper).unwrap();
         assert!(state.order_ticket.unwrap().symbol.contains("NVDA"));
     }
 

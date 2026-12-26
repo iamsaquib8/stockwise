@@ -415,6 +415,7 @@ mod tests {
                     currency: Some("USD".into()),
                     time: Some("2026-12-23T21:00:00Z".into()),
                     age_seconds: 60,
+                    aged_at: 0,
                 }),
             }]),
             json(&backtest),

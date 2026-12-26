@@ -149,7 +149,8 @@ pub async fn run_watch(
                 rows.push(quotes::quote_row(id, &tick, prev));
             }
             Err(err) => {
-                let (mut row, mut warning) = quotes::failed_with_last(id, &err, None, now);
+                let failed_at = chrono::Utc::now().timestamp();
+                let (mut row, mut warning) = quotes::failed_with_last(id, &err, None, failed_at);
                 if searches > 0 && symbols::worth_a_search(id, &err) {
                     searches -= 1;
                     let feed = YahooFeed::new().context("failed to initialize search")?;
@@ -161,6 +162,10 @@ pub async fn run_watch(
                 first_error.get_or_insert(err);
             }
         }
+    }
+    let shown_at = chrono::Utc::now().timestamp();
+    for last in rows.iter_mut().filter_map(|row| row.last_good.as_mut()) {
+        last.age_until(shown_at);
     }
     // When everything failed, the returned error carries the reasons.
     let all_failed = errors.len() == ids.len();

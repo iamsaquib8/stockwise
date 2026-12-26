@@ -209,11 +209,15 @@ async fn send(
 ) -> Result<Outcome, String> {
     let id = &order.instrument;
     ensure_supported(id).map_err(|e| e.to_string())?;
-    // A symbol that can never be booked is refused before any request.
-    let saved: Vec<Position> = if ctx.paper_db_path.exists() {
-        open(ctx)?.ledger().positions.values().cloned().collect()
+    let failed = |e| format!("failed to read the splits looked up: {e}");
+    // A symbol that can never be booked is refused before any request. The last split is read here too: the
+    // quantity was chosen by now, and another program can book one during the requests.
+    let (saved, before): (Vec<Position>, _) = if ctx.paper_db_path.exists() {
+        let paper = open(ctx)?;
+        let saved = paper.ledger().positions.values().cloned().collect();
+        (saved, paper.last_split(id).map_err(failed)?)
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
     let known = match &ctx.router {
         Some(router) => with_currency(router, id).await.map_err(|e| {
@@ -239,8 +243,6 @@ async fn send(
     // What the feed says of the currency counts, also where the symbol names one.
     let id = &tick.instrument;
     let mut paper = open(ctx)?;
-    let failed = |e| format!("failed to read the splits looked up: {e}");
-    let before = paper.last_split(id).map_err(failed)?;
     let looked_ns = WallClock::new().now_ns();
     let settled = settle(ctx, &mut paper, looked_ns, notes).await?;
     let mut split = waiting::split_unknown(&paper, id, looked_ns).map_err(failed)?;
@@ -253,6 +255,13 @@ async fn send(
             ));
         }
     }
+    // Until the order is placed, too. A preview goes on with the one it has just found, on its own copy.
+    let known = if preview {
+        paper.last_split(id).map_err(failed)?
+    } else {
+        before
+    };
+    paper.expect_split(id, known);
     let held: Vec<Position> = paper.ledger().positions.values().cloned().collect();
     ensure_bookable(id, order.side, order.qty, &held).map_err(|e| e.to_string())?;
     let currency = id.booking_currency(order.side, order.qty, &held, ctx.default_currency);

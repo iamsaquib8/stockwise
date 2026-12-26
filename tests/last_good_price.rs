@@ -82,8 +82,9 @@ impl Home {
             .env_remove("XDG_DATA_HOME")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_CACHE_HOME")
-            // No request reaches a price source.
-            .env("HTTPS_PROXY", "http://127.0.0.1:1");
+            // No request reaches a price source, and no socket.
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .env("STOCKWISE_TEST_NO_STREAM", "1");
         command
     }
 
@@ -285,6 +286,10 @@ fn run_does_not_trade_at_the_last_good_price() {
         said.contains("warmed up"),
         "it got as far as trading: {said}"
     );
+    if let Some((_, why)) = said.split_once("no live stream") {
+        let why = why.lines().next().unwrap_or_default();
+        assert!(why.contains("refused"), "not on this computer: {why}");
+    }
     assert!(!said.contains("101.5"), "{said}");
     assert_eq!(home.paper().open_orders().unwrap().len(), 1, "{said}");
     assert!(home.paper().positions().unwrap().is_empty(), "{said}");

@@ -10,7 +10,7 @@ use std::str::FromStr;
 use stockwise_engine::{OpenOrder, QuoteDate, StartPrice};
 use stockwise_types::{
     Bar, Currency, Fill, InstrumentId, Money, OrderBookL2, Position, Price, RiskLimits,
-    SessionState, Side, Tick,
+    SessionState, Side, SplitRatio, Tick,
 };
 use stockwise_venues::{SymbolState, SymbolStatus, close_for, route_venue};
 
@@ -466,6 +466,8 @@ pub struct DeskState {
     pub paper_positions: Vec<Position>,
     /// Paper orders waiting for a price, whose symbols need live quotes too.
     pub waiting_orders: Vec<OpenOrder>,
+    /// The last split of each share that was booked when the holdings on screen were read.
+    pub(crate) known_splits: BTreeMap<InstrumentId, (i64, SplitRatio)>,
     /// Holdings the user declared with `[[lots]]`, shown instead of the paper positions.
     pub declared_positions: Vec<Position>,
     /// The user asked for the paper account although holdings are declared.
@@ -510,6 +512,7 @@ impl DeskState {
             paper_cash: Vec::new(),
             paper_positions: Vec::new(),
             waiting_orders: Vec::new(),
+            known_splits: BTreeMap::new(),
             declared_positions: Vec::new(),
             show_paper: false,
             holdings_group: None,

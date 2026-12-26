@@ -21,7 +21,7 @@ use std::time::Duration;
 use stockwise_bus::{Clock, Kind, Notice, WallClock, notice};
 use stockwise_types::{
     Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
-    Position, Price, Qty, RiskLimits, Side, private_fs,
+    Position, Price, Qty, RiskLimits, Side, SplitRatio, private_fs,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -1008,6 +1008,8 @@ pub struct PaperBackplane {
     plain_file: Option<(std::path::PathBuf, Option<FileState>)>,
     /// Whether this is the account whose orders the alert targets hear about.
     told: bool,
+    /// The last split of a share that the sender of an order knows of; see [`Self::expect_split`].
+    known_split: Option<(InstrumentId, Option<(i64, SplitRatio)>)>,
 }
 
 /// What changes when a database file is written: its change counter, size and time.
@@ -1093,6 +1095,7 @@ impl PaperBackplane {
             clock_in_doubt: false,
             plain_file: None,
             told: notice::is_watched(path),
+            known_split: None,
         };
         backplane.reload_ledger()?;
         Ok(backplane)
@@ -1114,6 +1117,7 @@ impl PaperBackplane {
             clock_in_doubt: false,
             plain_file: None,
             told: false,
+            known_split: None,
         })
     }
 
@@ -1171,6 +1175,7 @@ impl PaperBackplane {
             clock_in_doubt: false,
             plain_file,
             told: false,
+            known_split: None,
         };
         look.reload_ledger()?;
         Ok(Some(look))
@@ -1610,6 +1615,13 @@ impl PaperBackplane {
         })
     }
 
+    /// Say which split of `instrument` was the last, from [`Self::last_split`], when the quantity of the next
+    /// orders in it was chosen. When another program books one before such an order is placed, the order is
+    /// refused: it is for the old number of shares.
+    pub fn expect_split(&mut self, instrument: &InstrumentId, last: Option<(i64, SplitRatio)>) {
+        self.known_split = Some((instrument.canonical(), last));
+    }
+
     /// Whether the price given with an order for `instrument` is left over from an earlier session.
     /// Without a date it is taken as current.
     fn is_closed(&self, instrument: &InstrumentId, now_ns: i64) -> bool {
@@ -1734,8 +1746,26 @@ impl PaperBackplane {
             _ => false,
         };
         let began = (sim.today.clone(), sim.ledger.today.clone());
+        // In this transaction, so that no other program can book one in between.
+        let split_since = match (submitted, &self.known_split) {
+            (Some(OrderIntent::Submit { instrument, .. }), Some((id, known)))
+                if instrument.canonical() == *id =>
+            {
+                let last = paper_splits::last_split(&tx, instrument)?;
+                last.filter(|_| last != *known).map(|(_, ratio)| {
+                    let held = sim.ledger.position(instrument).map(Position::net_qty);
+                    paper_splits::split_since(instrument, ratio, held.unwrap_or_default())
+                })
+            }
+            _ => None,
+        };
         let acted = if unusable {
             Ok(Vec::new())
+        } else if let Some(what) = split_since {
+            Ok(vec![ExecutionEvent::Rejected {
+                client_order_id: submitted.map_or("", OrderIntent::client_order_id).into(),
+                reason: format!("{what}. Check the quantity and send it again"),
+            }])
         } else if duplicate {
             let client_order_id = submitted.map_or("", OrderIntent::client_order_id).into();
             Ok(vec![ExecutionEvent::Rejected {

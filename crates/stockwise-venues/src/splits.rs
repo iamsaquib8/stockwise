@@ -11,6 +11,9 @@ use stockwise_types::{Bar, InstrumentId, Price, Split};
 
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
 
+/// No regular session is longer, with the closing auction and the trades after it.
+const SESSION_NS: i64 = DAY_NS / 2;
+
 /// A price this far outside the range of its own day was restated since.
 const RESTATED: Decimal = dec!(1.2);
 
@@ -32,7 +35,7 @@ pub struct Found {
     /// Shares whose earlier prices were restated although no split is named, and from when on their prices
     /// are current.
     pub restated: Vec<(InstrumentId, i64)>,
-    /// Shares that took too long.
+    /// Shares that took too long, or gave no answer that settles it. The next look begins with others.
     pub attempted: Vec<InstrumentId>,
     /// The first failure, for the user.
     pub failure: Option<String>,
@@ -131,6 +134,7 @@ pub async fn find(
                 found.looked_up.push(id);
             }
             Ok(Look::TooEarly) => {
+                found.attempted.push(id.clone());
                 found.unsure.insert(id);
             }
             Ok(Look::None(restated)) => {
@@ -151,6 +155,7 @@ pub async fn find(
                 found
                     .failure
                     .get_or_insert_with(|| format!("could not look for splits of {shown}: {e}"));
+                found.attempted.push(id.clone());
                 found.unsure.insert(id);
             }
         }
@@ -197,7 +202,11 @@ fn restated(seen: Option<(Price, i64)>, bars: &[Bar]) -> Option<Decimal> {
     if ts_ns.rem_euclid(DAY_NS) == 0 {
         return None;
     }
-    let bar = bars.iter().find(|b| day(b.open_ts_ns) == day(ts_ns))?;
+    // The session it was made in. Sydney opens on the day before in UTC.
+    let made_in = |b: &&Bar| (0..SESSION_NS).contains(&(ts_ns - b.open_ts_ns));
+    let same_day = |b: &&Bar| day(b.open_ts_ns) == day(ts_ns);
+    let bar = bars.iter().rfind(made_in);
+    let bar = bar.or_else(|| bars.iter().find(same_day))?;
     let (price, low, high) = (
         price.as_decimal(),
         bar.low.as_decimal(),

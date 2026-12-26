@@ -82,6 +82,27 @@ fn booked(conn: &Connection, instrument: &str) -> Result<Vec<Booked>, EngineErro
     Ok(found)
 }
 
+/// See [`PaperBackplane::last_split`].
+pub(crate) fn last_split(
+    conn: &Connection,
+    instrument: &InstrumentId,
+) -> Result<Option<(i64, SplitRatio)>, EngineError> {
+    let last = booked(conn, &instrument.canonical().to_string())?.pop();
+    Ok(last.map(|split| (split.ex_ns, split.ratio)))
+}
+
+/// What to tell somebody whose order was meant for the shares from before a split. `held` is what is held
+/// after it.
+#[must_use]
+pub fn split_since(instrument: &InstrumentId, ratio: SplitRatio, held: Decimal) -> String {
+    let id = instrument.to_string();
+    format!(
+        "{} was split {ratio} since you traded it. After the correction you hold {}",
+        id.trim_start_matches("AUTO:"),
+        held.normalize()
+    )
+}
+
 /// Turn the fills from before each split into new shares, at the price of a new share.
 ///
 /// Rounding goes by what is held after each fill, so that a position that was closed stays closed.
@@ -298,8 +319,22 @@ impl PaperBackplane {
         &self,
         instrument: &InstrumentId,
     ) -> Result<Option<(i64, SplitRatio)>, EngineError> {
-        let last = booked(self.connection(), &instrument.canonical().to_string())?.pop();
-        Ok(last.map(|split| (split.ex_ns, split.ratio)))
+        last_split(self.connection(), instrument)
+    }
+
+    /// [`Self::last_split`] of every share that has one.
+    pub fn last_splits(&self) -> Result<BTreeMap<InstrumentId, (i64, SplitRatio)>, EngineError> {
+        let conn = self.connection();
+        let mut stmt = conn.prepare_cached("SELECT DISTINCT instrument FROM splits")?;
+        let names = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut all = BTreeMap::new();
+        for name in names {
+            let id: InstrumentId = name?.parse()?;
+            if let Some(last) = last_split(conn, &id)? {
+                all.insert(id, last);
+            }
+        }
+        Ok(all)
     }
 
     /// The check of one share, whenever it was looked up last. `None` when it is not held or ordered.
