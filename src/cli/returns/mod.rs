@@ -51,7 +51,7 @@ pub(super) async fn report(
     let mut saved = Saved::default();
     for (broker, trades) in &imported {
         for trade in trades {
-            saved.add(trade).with_context(|| {
+            saved.add(trade, broker.price_list()).with_context(|| {
                 let (name, folder) = (broker.name(), folder.display());
                 format!("the saved trades of {name} in {folder} are damaged")
             })?;

@@ -15,6 +15,8 @@ use stockwise_venues::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const INFY: &str = "INFY.NS";
+/// Quoted in pence.
+const VODAFONE: &str = "VOD.L";
 
 /// What the round trip costs: 10 shares bought at the market, then sold, at a price of 1000.
 #[derive(Debug, Clone, PartialEq)]
@@ -83,12 +85,15 @@ impl Desk {
         let now = Arc::clone(&price);
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
-                let _ = socket.read(&mut [0_u8; 4096]).await;
+                let mut request = [0_u8; 4096];
+                let n = socket.read(&mut request).await.unwrap_or(0);
                 let last = now.load(Ordering::Relaxed);
-                let body = json!({ "chart": { "error": null, "result": [{
-                    "meta": { "regularMarketPrice": last, "chartPreviousClose": last }
-                }]}})
-                .to_string();
+                let mut meta = json!({ "regularMarketPrice": last, "chartPreviousClose": last });
+                if String::from_utf8_lossy(&request[..n]).contains(VODAFONE) {
+                    meta["currency"] = "GBp".into();
+                }
+                let body =
+                    json!({ "chart": { "error": null, "result": [{ "meta": meta }] } }).to_string();
                 let reply = format!(
                     "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
@@ -564,4 +569,57 @@ async fn a_waiting_order_keeps_the_charges_it_was_placed_with() {
         (new.fill_price, new.fee.amount),
         (px(dec!(1000.5)), dec!(11.88))
     );
+}
+
+/// A broker's list for India says nothing about London, so the tax there counts with every list.
+#[tokio::test]
+async fn london_shares_pay_stamp_duty_whatever_the_broker() {
+    for (tag, settings) in [
+        ("london-usual", ""),
+        ("london-zerodha", "charges = \"zerodha\"\n"),
+    ] {
+        let desk = Desk::new(tag, settings).await;
+        let server = StockWiseMcpServer::new(desk.server("ai.db"));
+        let order = json!({ "side": "buy", "symbol": VODAFONE, "qty": "100" });
+        let shown = call(&server, "preview_order", &order).await;
+        let costs: CostEstimate = serde_json::from_value(shown["costs"].clone()).unwrap();
+        assert_eq!(costs.model, "uk-shares", "{settings:?}");
+        // 100 shares at 10 pounds with 0.1% slippage: 0.5% of 1,001.
+        assert_eq!(costs.charges.stamp, dec!(5.005), "{settings:?}");
+        call(&server, "place_paper_order", &order).await;
+        paper::order_on(
+            desk.feed.clone(),
+            desk.file("order.db"),
+            &desk.cfg,
+            Side::Buy,
+            VODAFONE,
+            "100",
+            None,
+            false,
+            false,
+            OutputFormat::Json,
+        )
+        .await
+        .unwrap();
+        for db in ["ai.db", "order.db"] {
+            let fills = PaperBackplane::open(&desk.file(db))
+                .unwrap()
+                .recent_fills(9);
+            // And 0.25% for the broker.
+            let fee = fills.unwrap()[0].fee;
+            assert_eq!(
+                fee,
+                Money::new(dec!(7.51), Currency::GBP),
+                "{db}, {settings:?}"
+            );
+        }
+        let pence = stockwise_types::QuoteUnit::from_feed("GBp").unwrap();
+        let id = inst(VODAFONE).with_unit(pence);
+        let (tested, currency) = runtime::one_market(std::slice::from_ref(&id), &desk.cfg)
+            .unwrap()
+            .unwrap();
+        assert_eq!((tested, currency), (CostModel::uk_shares(), Currency::GBP));
+        // What `run` and the desk ask.
+        assert_eq!(desk.cfg.charges.for_instrument(&id), CostModel::uk_shares());
+    }
 }

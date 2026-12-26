@@ -236,8 +236,9 @@ async fn unknown_charges_are_estimated_and_the_report_says_so() {
     let report = of("charges", &Feed::default(), &[trade], "2025-02-01").await;
     let r = &report.returns;
     assert_eq!((r.charges_estimated, r.charges_unknown), (1, 0));
-    // 0.1% brokerage and tax each, 0.015% stamp duty, and 18% GST on brokerage and exchange fees.
-    assert_eq!(r.charges, dec!(2.37));
+    // The file is Groww's. Brokerage 5, the smallest, tax 1, stamp duty 0.15, exchange and SEBI 0.0317, and
+    // 18% GST on brokerage and fees.
+    assert_eq!(r.charges, dec!(7.09));
     let text = show::text(&report);
     assert!(text.contains("estimate"), "{text}");
     assert!(text.contains("less than a year"), "{text}");
