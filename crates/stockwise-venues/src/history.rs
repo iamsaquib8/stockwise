@@ -511,7 +511,7 @@ fn settled_bars(kind: SegmentKind, from: i64, to: i64, bars: &[Bar]) -> (i64, i6
 
 /// What the venue answered for one stretch.
 enum Page {
-    Full(History),
+    Full(Box<History>),
     /// Too old for minute bars; see [`old_dividends`].
     Dividends(Option<Vec<Dividend>>),
 }
@@ -621,7 +621,7 @@ pub async fn sync(
                     let first = damaged.first().map_or(first, |d| first.min(d.span.0));
                     return redownload(feed, vault, id, kind, first.min(from), report).await;
                 }
-                waiting.push((range, Page::Full(page)));
+                waiting.push((range, Page::Full(Box::new(page))));
             }
             // Half of a damaged month would be a hole that nothing tells of any more.
             if repairs && start <= end {
