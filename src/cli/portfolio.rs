@@ -9,10 +9,12 @@
 //! exchange rate are not part of today's change.
 
 use super::config::WorkspaceConfig;
+use super::quotes::{prices_note, utc_time};
 use super::statusbar::{self, Row};
 use crate::cli::error::bail_invalid;
 use crate::cli::{OutputFormat, csv_escape};
 use anyhow::{Context, Result};
+use chrono::TimeZone;
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -164,6 +166,36 @@ pub(super) struct Report {
     pub left_out: Vec<(String, &'static str)>,
     /// Oldest fetch behind a cached price in use that could not be refreshed.
     pub stale_since: Option<i64>,
+}
+
+impl Report {
+    /// Venue and time of each price.
+    fn prices(&self) -> impl Iterator<Item = (&str, i64)> {
+        self.holdings
+            .iter()
+            .filter_map(|h| Some((h.venue.as_str(), h.price_ts_ns?)))
+    }
+
+    /// Where the prices are from, each venue once.
+    pub(super) fn sources(&self) -> Vec<&str> {
+        self.prices()
+            .map(|(venue, _)| venue)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// When the market made the oldest price.
+    pub(super) fn oldest_price(&self) -> Option<i64> {
+        self.prices().map(|(_, ts_ns)| ts_ns).min()
+    }
+
+    pub(super) fn prices_note<Tz: TimeZone>(&self, tz: &Tz) -> Option<String>
+    where
+        Tz::Offset: std::fmt::Display,
+    {
+        prices_note(self.prices(), tz)
+    }
 }
 
 fn quote_ids(positions: &[Position], base: Currency) -> Vec<InstrumentId> {
@@ -379,7 +411,10 @@ fn change(day: Option<Decimal>, pct: Option<Decimal>) -> String {
     format!("{}{pct}", signed(day, 2))
 }
 
-fn table(report: &Report, base: Currency, cash: &[Money]) -> String {
+fn table<Tz: TimeZone>(report: &Report, base: Currency, cash: &[Money], tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
     let mut out = format!(
         "{:<14} {:>12} {:>12} {:>15} {:>13} {:>14}  CCY",
         "SYMBOL", "QTY", "LAST", "VALUE", "TODAY", "TOTAL GAIN"
@@ -415,6 +450,9 @@ fn table(report: &Report, base: Currency, cash: &[Money]) -> String {
     let repeats = matches!(report.by_currency.as_slice(), [one] if one.currency == base);
     if let Some(total) = report.total.as_ref().filter(|_| !repeats) {
         out += &line(format!("All in {}", base.code()), total);
+    }
+    if let Some(note) = report.prices_note(tz) {
+        out += &format!("\nPrices: {note}");
     }
     for r in &report.rates {
         out += &format!(
@@ -482,6 +520,8 @@ fn report_json(report: &Report, base: Currency, paper: bool, cash: &[Money]) -> 
                 "total_gain": h.gain,
                 "stale": h.stale,
                 "fetched_at": h.as_of,
+                "source": h.venue,
+                "time": h.price_ts_ns.map(utc_time),
             })
         })
         .collect();
@@ -518,10 +558,10 @@ fn report_json(report: &Report, base: Currency, paper: bool, cash: &[Money]) -> 
 /// One line per holding, then a `total` line per currency and the `converted` one.
 fn report_csv(report: &Report) -> String {
     let mut out = String::from(
-        "row,symbol,currency,quantity,last,value,day_change,day_change_pct,total_gain,note",
+        "row,symbol,currency,quantity,last,value,day_change,day_change_pct,total_gain,note,source,time",
     );
     let text = |v: Option<Decimal>| v.map_or_else(String::new, |v| v.to_string());
-    let mut push = |cells: [String; 10]| {
+    let mut push = |cells: [String; 12]| {
         out.push('\n');
         out += &cells.map(|c| csv_escape(&c)).join(",");
     };
@@ -546,6 +586,8 @@ fn report_csv(report: &Report) -> String {
             String::new(),
             text(h.gain),
             notes.join("; "),
+            h.venue.clone(),
+            h.price_ts_ns.map(utc_time).unwrap_or_default(),
         ]);
     }
     let rate_note: Vec<String> = report
@@ -581,6 +623,8 @@ fn report_csv(report: &Report) -> String {
             text(sum.day_pct().map(|p| round(p, 2))),
             minor(sum.gain, sum.currency).to_string(),
             note,
+            String::new(),
+            String::new(),
         ]);
     }
     out
@@ -600,7 +644,7 @@ pub(super) async fn run_watch(
                 println!("{}", cash_line(c));
             }
         }
-        OutputFormat::Human => println!("{}", table(&report, cfg.currency, &cash)),
+        OutputFormat::Human => println!("{}", table(&report, cfg.currency, &cash, &chrono::Local)),
         OutputFormat::Json => {
             let out = report_json(&report, cfg.currency, paper, &cash);
             println!("{}", serde_json::to_string_pretty(&out)?);

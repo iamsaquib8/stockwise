@@ -67,6 +67,10 @@ stockwise watch --portfolio
 One-shot quotes. `--stream` keeps updating until `Ctrl+C`. Without symbols it uses `-w`, then the
 config groups, then a built-in list.
 
+Each row names the source of the price and when the market made it, in your local time: the hour for a
+price of today, the date for an older one. Binance and Coinbase prices carry the time you asked.
+`--json` and `--csv` have `source` and `time` (UTC).
+
 Well-known company names work: `"State Bank of India"` is `SBIN.NS`. For a symbol or name it does not
 know, `watch` searches Yahoo once and suggests up to three matches. `order` takes exact symbols only.
 
@@ -203,6 +207,9 @@ stockwise statusbar --portfolio
 A one-line quote summary with the change since the previous close. `--format` takes `tmux`,
 `waybar`, `sketchybar` or `starship`; leave it out for plain text. `--pct-only` hides prices and
 amounts. `--portfolio` prints your total and today's change; add `--paper` for the paper account.
+
+Plain text ends with the source and the time of the oldest price. In a status bar there is no room for
+it, except in the tooltip of `waybar`. `--json` and `--csv` always have `source` and `time` (UTC).
 
 ## vault
 

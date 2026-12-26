@@ -17,6 +17,11 @@ behind, often about one price a second) and crypto from Binance and Coinbase. Ev
 polled, and indices are in effect polled. The desk marks each row live, polled, stale, failing or
 closed. No live price means no order.
 
+`watch`, `statusbar` and `backtest` name the source and the time of their prices. With `--json` they are
+`source` (`yahoo`, `binance`, `coinbase`, `nse` and `bse` for exchange files, or `own` for your own file) and
+`time`; a backtest has `last_bar`, the newest day it used, instead of `time`. With several sources in one test, `source` lists them
+with commas.
+
 ## The vault
 
 Bars and recorded quotes are stored on your machine in `stockwise/vault/` in your OS data
