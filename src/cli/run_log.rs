@@ -304,6 +304,16 @@ impl Past {
         Some(past)
     }
 
+    /// Bars that ended from then on are those it decided on. `run --once` decides on a day that ended before
+    /// it was started.
+    pub(super) fn decides_since_ns(&self) -> i64 {
+        let traded = self.bars.iter().filter(|b| b.traded);
+        let before = traded.map(|b| b.close_ns - 1).min();
+        before.map_or(self.settings.started_ns, |ns| {
+            ns.min(self.settings.started_ns)
+        })
+    }
+
     /// Ids of the orders it asked for.
     pub(super) fn order_ids(&self) -> impl Iterator<Item = &str> {
         let orders = self.bars.iter().flat_map(|b| &b.orders);

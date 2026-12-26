@@ -624,3 +624,50 @@ async fn each_start_is_tested_with_the_charges_it_paid() {
     let out = compared(&db, vec![second], &bars);
     assert!(!out["notes"].to_string().contains("`charges`"), "{out:#}");
 }
+
+/// `run --once` pays the charges in the settings, and the first evening after a change pays the new ones,
+/// although its day ended before that start.
+#[tokio::test(start_paused = true)]
+async fn run_once_pays_the_charges_of_its_settings() {
+    const EACH: &str = "name = \"each\"\nkind = \"rules\"\norder_qty = \"3\"\nentry = [\"close > 0\"]\n\
+                        exit = [\"close < 1\"]\nexit_after_bars = 1\n";
+    let opens = us_days(20).into_iter();
+    let opens = opens.map(|b| b.open_ts_ns.div_euclid(DAY_NS) * DAY_NS + 225 * MINUTE_NS);
+    let mut bars = walk(RELIANCE, 21, opens, 25 * HOUR_NS / 4);
+    for bar in &mut bars {
+        bar.volume = dec!(100000000);
+    }
+    let db = Db::new("once-charges");
+    let inr = Money::new(dec!(100000), Currency::INR);
+    db.open().ensure_currency_cash(inr).unwrap();
+    let mut session = Session1::daily(&bars);
+    // An order goes out on every evening: buy, sell, buy ...
+    let nights = |n: std::ops::Range<usize>| n.map(|n| after(&bars, n)).collect::<Vec<_>>();
+    session.charges = PriceList::Zerodha;
+    let mut starts = evenings(&db, &mut session, EACH, &nights(6..11)).await;
+    session.charges = PriceList::Usual;
+    starts.extend(evenings(&db, &mut session, EACH, &nights(11..18)).await);
+    let saved = |of: PriceList| starts.iter().filter(|p| p.settings.charges == of).count();
+    assert_eq!((saved(PriceList::Zerodha), saved(PriceList::Usual)), (5, 7));
+
+    let fills = db.fills();
+    assert_eq!(fills.len(), 11);
+    for (n, fill) in fills.iter().enumerate() {
+        let list = if n < 5 {
+            PriceList::Zerodha
+        } else {
+            PriceList::Usual
+        };
+        let costs = list.for_instrument(&inst(RELIANCE));
+        let value = fill.notional(Decimal::ONE).unwrap();
+        let fee = costs.charges(fill.side, value).total();
+        assert_eq!(fill.fee.amount, fee.round_dp(2), "fill {n}");
+    }
+    let out = compared(&db, starts, &bars);
+    let market = &out["markets"][0];
+    assert_eq!(market["in_both"], fills.len(), "{out:#}");
+    assert_eq!(
+        market["run"]["charges"], market["backtest"]["charges"],
+        "{out:#}"
+    );
+}

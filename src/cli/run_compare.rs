@@ -457,15 +457,9 @@ impl Chosen {
         &self.starts[self.starts.len() - 1]
     }
 
-    /// Bars that ended before are not compared. The first start of `run --once` decides on a day that
-    /// ended before it.
+    /// Bars that ended before are not compared.
     fn start_ns(&self) -> i64 {
-        let first = self.first();
-        let traded = first.bars.iter().filter(|b| b.traded);
-        let before = traded.map(|b| b.close_ns - 1).min();
-        before.map_or(first.settings.started_ns, |ns| {
-            ns.min(first.settings.started_ns)
-        })
+        self.first().decides_since_ns()
     }
 
     fn kind(&self) -> Result<SegmentKind> {
@@ -1147,10 +1141,11 @@ impl Test<'_> {
             asked: Vec::new(),
             ended: BTreeMap::new(),
         };
-        let starts = self.chosen.starts.iter().map(|p| &p.settings);
         let terms = OrderTerms::Dated {
             fallback: currency,
-            charges: starts.map(|s| (s.started_ns, s.charges)).collect(),
+            charges: (self.chosen.starts.iter())
+                .map(|p| (p.decides_since_ns(), p.settings.charges))
+                .collect(),
         };
         let backtest = run_replay_on(&mut noted, &earlier, &events, &config, terms)
             .with_context(|| format!("the backtest of `{}` failed", self.spec.name))?;
