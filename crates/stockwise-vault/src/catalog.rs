@@ -466,6 +466,17 @@ impl Catalog {
         Ok(())
     }
 
+    /// Forget what a listing is quoted in. Only right when nothing is saved in that unit any more.
+    pub(crate) fn forget_unit(&self, instrument: &InstrumentId) -> Result<(), VaultError> {
+        self.lock_conn()?
+            .execute(
+                "DELETE FROM listings WHERE venue = ?1 AND symbol = ?2",
+                params![instrument.venue(), instrument.symbol()],
+            )
+            .map(|_| ())
+            .map_err(|err| sqlite_err("forget the currency of a listing".to_string(), err))
+    }
+
     /// Forget everything about a listing, also what it is quoted in, all or nothing.
     pub(crate) fn forget_listing(&self, instrument: &InstrumentId) -> Result<(), VaultError> {
         let mut conn = self.lock_conn()?;

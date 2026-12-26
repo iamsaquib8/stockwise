@@ -42,9 +42,13 @@ stockwise backtest ./my-sma.toml --symbols AAPL
 | `lookback` | `breakout` | Channel length |
 | `trailing_stop_pct` | all but baskets | Sell when a close is this far below the highest close since entry |
 | `atr_stop_mult`, `atr_period` | all but baskets | The same, measured in ATRs (`atr_period` 14) |
+| `exit_after_bars` | all but baskets | Sell after the shares were held for this many bars, such as `10` |
 
-With both stops, the tighter one wins. Unknown keys are an error. Ready files are in
-`examples/strategies/`.
+With both stops, the tighter one wins. `exit_after_bars` counts the finished bars of that symbol, from the
+one the shares were bought on, and sells at the next open. Whichever exit comes first sells everything. If
+the entry conditions still hold then, the next bar buys again; use a cross to avoid that.
+
+Unknown keys are an error. Ready files are in `examples/strategies/`.
 
 ### Size
 
@@ -84,10 +88,38 @@ conditions, or group them with `any_of`.
 | `macd`, `macd_signal`, `macd_hist`, each `(fast, slow, signal)` | All three numbers are required |
 | `bb_upper(n[, k])`, `bb_lower(n[, k])` | Bollinger bands, `k` is 2 by default |
 | `return(n)` | Change of the close over `n` bars (0.10 is 10%) |
+| any of these, then `of SYMBOL` | The same for [another symbol](#rules-that-look-at-another-symbol) |
 
 Conditions are judged on finished bars. While an indicator warms up, its condition is false. Exits
 win over entries on the same bar. After a stop, a level such as `close > sma(200)` can buy again on
 the next bar; use a cross to avoid that.
+
+### Rules that look at another symbol
+
+Put `of` and a symbol behind a price or an indicator. This buys only while the Nifty 50 is above its
+200-day average:
+
+```toml
+filter = ["close of ^NSEI > sma(200) of ^NSEI"]
+```
+
+```bash
+stockwise backtest examples/strategies/market_filter.toml --symbols RELIANCE.NS
+```
+
+- The other symbol is not traded, and it may have another currency or exchange. A space or a bracket ends
+  its name. Write the exact symbol, such as `^NSEI` or `^GSPC`.
+- **A bar of the other symbol counts only once it has ended.** When Mumbai closes, New York has not even
+  opened, so a rule on `^GSPC` sees the close of the day before. Shares that close at the same moment as the
+  other symbol see that day's close.
+- On a day without a bar of the other symbol, its last value stays. Before its indicators are ready, the
+  condition is false. The report says so when its earlier bars are too few, or its prices end early.
+- Its bars have the size of the test, so with `--resolution 1m` `sma(200)` is 200 minutes. They come from the
+  default feed, also with `--source` or `--own-prices`.
+- It works in `entry`, `exit`, `filter`, `hold_if` and `rank_by`, not in alerts. `--cpcv` tries other windows
+  for it too.
+- `run` waits up to an hour after the close (20 seconds for minute bars) when the other symbol's bar is late.
+  Then it decides with the bar before and says so.
 
 ### Baskets
 
@@ -119,9 +151,9 @@ min_trade = "0.5%"                # default
 
 Sells fill at the next open. Buys are sized at the close of that day and fill at the open after it.
 A buy that is refused is tried again the next day.
-All symbols share one currency. Only whole shares are bought, never short. Stops and `--size` cannot
-be used. A target above `max_position_weight_pct` (25% by default) is refused, so an equal-weight
-basket needs at least four symbols.
+All symbols share one currency. Only whole shares are bought, never short. Stops, `exit_after_bars` and
+`--size` cannot be used. A target above `max_position_weight_pct` (25% by default) is refused, so an
+equal-weight basket needs at least four symbols.
 
 ## How a backtest runs
 
@@ -165,7 +197,7 @@ stockwise backtest sma-cross --symbols AAPL --size 25% --slippage fixed
 - **A buy** keeps what it got on its bar. The rest is cancelled, because a later price is a new decision.
 - **A sell** goes on at the next opens until everything is sold, also when the signal has gone. Until then
   new buy signals are not acted on.
-- **A trailing stop** is such a sell.
+- **A trailing stop** and `exit_after_bars` give such a sell.
 - **A basket** tries the rest of a buy again the next day. It spends the money from a long sell as it
   comes. A new rebalance replaces a sell that is only partly done.
 - **Statistics** count all parts of an order as one trade. Each part pays its own charges. With minute bars
@@ -216,11 +248,11 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **The daily loss limit starts again at midnight UTC**, not when the exchange opens. It counts only
   [today's loss](methodology.md#todays-loss), dividends included. Paper trading counts the loss since
   purchase where it does not know a day's starting price, so it can refuse an order that a backtest fills.
-- **When the cash is not enough for every order of a day, `run` and a backtest can choose differently.**
-  `run` fills orders as prices arrive, one symbol after the other, and money from a sale can pay for a
-  buy later that day. A backtest fills them in the order they were placed, and counts that money from
-  the next bar.
-- **Paper orders fill at the last price while the market is closed**, however old it is.
+- **When the cash is not enough for every order of a day, `run` and a backtest can still differ in rare
+  cases.** Both fill orders in the order they were placed, and count money from a sale from the next bar.
+  But `run` waits only a minute for a share without a first price. After an interruption it uses the
+  first minute each share traded, and money from a sale a minute earlier counts. While only the desk is
+  open, orders fill as prices arrive.
 - **With markets that open at different hours in one backtest**, a fill can be checked against an older
   price of another symbol, never against a later one.
 - **With several symbols, a decision can already see that a limit order filled later that day**, at a
@@ -250,6 +282,8 @@ This is the one list of known gaps. The [roadmap](roadmap.md) says what is plann
 - **`run` does not trade Tel Aviv listings.** Its trading days and clock changes are not known here.
   `order` and `backtest` work.
 - **Local taxes outside India are not charged**, such as the UK stamp duty of 0.5% on buying shares.
-- **The AI server backtests one symbol at a time.**
+- **The AI server cannot do everything `backtest` can.** `run_backtest` takes several symbols and baskets,
+  but it has no `--size`, `--fill close`, `--source` or `--report`.
+- **The AI server cannot test rules that look at another symbol.** Use `stockwise backtest`.
 - **`run --live` does not trade**, and the [broker connectors](brokers.md) are unverified.
 - **WASM strategies do not load.**

@@ -450,8 +450,8 @@ fn checks_section(output: &BacktestOutput) -> String {
 }
 
 fn source(run: &Run) -> &'static str {
-    if let Some(source) = run.args.query.source {
-        return source.label();
+    if let Some(label) = run.args.query.source_label() {
+        return label;
     }
     match run.ids.first().map(route_venue) {
         Some("binance") => "Binance",
@@ -581,10 +581,14 @@ fn settings_section(output: &BacktestOutput, run: &Run) -> String {
 }
 
 fn limits_section(output: &BacktestOutput, run: &Run) -> String {
-    let mut items = vec![format!(
-        "Prices are free data from {}. They can be wrong, late or incomplete.",
-        source(run)
-    )];
+    let mut items = vec![if run.args.query.own {
+        "Prices are from your own file. StockWise did not compare them with another source.".into()
+    } else {
+        format!(
+            "Prices are free data from {}. They can be wrong, late or incomplete.",
+            source(run)
+        )
+    }];
     items.extend(
         output
             .missing_days
@@ -598,7 +602,7 @@ fn limits_section(output: &BacktestOutput, run: &Run) -> String {
     if let Some(dividends) = &output.assessment.dividends {
         items.push(if dividends.counted {
             "Prices are adjusted for splits, and dividends are added as cash on the ex-date, to the strategy and to buy and hold alike. They are not reinvested and no tax is taken off. In reality the cash comes days or weeks later. Dividends from before a demerger can count a few percent too high. The index name says whether it counts dividends; one that does reinvests them.".into()
-        } else if run.args.query.source.is_some() {
+        } else if run.args.query.source_label().is_some() {
             "Dividends are left out of the strategy, of buy and hold and of the index alike, so holding is understated the most.".into()
         } else {
             "Prices are adjusted for splits but not for dividends. Dividends are left out of the strategy, of buy and hold and of the index alike, so holding is understated the most.".to_string()

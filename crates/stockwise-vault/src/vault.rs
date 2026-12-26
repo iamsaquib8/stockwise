@@ -68,7 +68,7 @@ struct WrittenPeriod {
 }
 
 /// Check `bars` and split them by UTC month.
-fn partition_bars(
+pub(crate) fn partition_bars(
     instrument: &InstrumentId,
     kind: SegmentKind,
     bars: &[Bar],

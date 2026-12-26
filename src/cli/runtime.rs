@@ -7,9 +7,10 @@ use crate::cli::history;
 use crate::cli::last_test;
 use crate::cli::quotes::{self, emit_quotes};
 use crate::cli::record;
+use crate::cli::references;
 use crate::cli::report::{self, BacktestOutput};
 use crate::cli::symbols;
-use crate::cli::{OutputFormat, VaultCommand, csv_escape, output, paper};
+use crate::cli::{OutputFormat, VaultCommand, csv_escape, output, own, paper};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use std::io::{IsTerminal, Read};
@@ -23,7 +24,7 @@ use stockwise_engine::{
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, Position, Qty,
 };
-use stockwise_vault::{SegmentKind, SegmentMeta, Vault, VerifyResult};
+use stockwise_vault::{OwnPrices, SegmentKind, SegmentMeta, Vault, VerifyResult};
 use stockwise_venues::history::{saved_dividends, unofficial_text};
 use stockwise_venues::{
     ExecutionVenue, KeylessRouter, MarketFeed, OsKeyring, SecretBackend, YahooFeed,
@@ -116,10 +117,6 @@ pub(super) fn parse_ids(symbols: &[String]) -> Result<Vec<InstrumentId>> {
                 .with_context(|| format!("invalid symbol `{s}`"))
         })
         .collect()
-}
-
-fn cost_model_for(instrument: &InstrumentId) -> CostModel {
-    CostModel::for_instrument(instrument)
 }
 
 /// Execute `stockwise watch [SYMBOLS...] [--stream]`.
@@ -215,7 +212,27 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             let duration = Duration::from_secs(duration_secs.unwrap_or(10));
             record::record(&vault, &ids, duration, format).await
         }
-        VaultCommand::Ls => {
+        VaultCommand::Import {
+            symbol,
+            file,
+            split_adjusted,
+            currency,
+            resolution,
+            replace,
+        } => {
+            let asked = own::Import {
+                symbol,
+                file,
+                split_adjusted: *split_adjusted,
+                currency: currency.as_deref(),
+                resolution,
+                replace: *replace,
+            };
+            own::import(&vault_dir, asked, format)
+        }
+        VaultCommand::Ls { own } => {
+            let opened = own.then(|| OwnPrices::open(&vault_dir)).transpose()?;
+            let vault = opened.as_ref().map_or(&vault, OwnPrices::vault);
             let segments = vault.list_segments(None)?;
             emit_segments(
                 format,
@@ -223,7 +240,9 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
                 &format!("{} segments in {}", segments.len(), vault.root().display()),
             )
         }
-        VaultCommand::Verify { symbol } => {
+        VaultCommand::Verify { symbol, own } => {
+            let opened = own.then(|| OwnPrices::open(&vault_dir)).transpose()?;
+            let vault = opened.as_ref().map_or(&vault, OwnPrices::vault);
             let filter = symbol
                 .as_deref()
                 .map(symbols::parse)
@@ -232,6 +251,11 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
             let results = vault.verify_all(filter.as_ref())?;
             emit_verify(format, &results)?;
             let failed = results.iter().filter(|r| !r.ok).count();
+            if *own && failed > 0 {
+                bail!(
+                    "{failed} file(s) with your own prices are damaged; load them again with `stockwise vault import` and `--replace`"
+                );
+            }
             if failed > 0 {
                 bail!(
                     "{failed} vault segment(s) failed integrity verification; `stockwise vault pull` \
@@ -339,29 +363,12 @@ fn emit_verify(format: OutputFormat, results: &[VerifyResult]) -> Result<()> {
     Ok(())
 }
 
-/// The one cost model and currency of `ids`. Those whose currency only the price feed knows are left
-/// out until it has named it; `None` when that is all of them.
+/// [`CostModel::for_all`], which refuses symbols that cannot be in one backtest.
 fn one_market(ids: &[InstrumentId], fallback: Currency) -> Result<Option<(CostModel, Currency)>> {
-    let known: Vec<(&InstrumentId, CostModel, Currency)> = ids
-        .iter()
-        .filter(|id| !id.currency_from_feed() || id.unit().is_some())
-        .map(|id| (id, cost_model_for(id), id.infer_currency(fallback)))
-        .collect();
-    let Some((first, model, currency)) = known.first() else {
-        return Ok(None);
-    };
-    for (id, other, ccy) in &known {
-        if other.name != model.name || ccy != currency {
-            bail_invalid!(
-                "cannot mix instruments with different currencies or cost models in one replay (`{first}` uses `{}`/{}, `{id}` uses `{}`/{}); run separate backtests per market",
-                model.name,
-                currency.code(),
-                other.name,
-                ccy.code(),
-            );
-        }
+    match CostModel::for_all(ids, fallback) {
+        Ok(market) => Ok(market),
+        Err(why) => bail_invalid!("{why}"),
     }
-    Ok(Some((model.clone(), *currency)))
 }
 
 /// The bars of `id` in `events`.
@@ -411,6 +418,7 @@ pub async fn run_backtest(
     }
     spec = spec.with_symbols(&ids);
     spec.check_limits(&cfg.risk)
+        .and_then(|()| spec.reference_symbols())
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
     // Earlier bars get the indicators ready, so that the first day asked for can already trade.
     let warmup = spec.warmup_bars();
@@ -419,18 +427,25 @@ pub async fn run_backtest(
     let mut events = Vec::new();
     let mut missing_days = Vec::new();
     let mut unofficial_closes = Vec::new();
+    let mut not_adjusted = Vec::new();
     for id in &mut ids {
-        let (bars, unofficial) = history::load_from(
-            query.source,
-            &router,
-            &vault,
-            id,
-            kind,
-            from_ns,
-            to_ns,
-            lead_ns,
-        )
-        .await?;
+        let (bars, unofficial) = if query.own {
+            let (bars, adjusted) = own::load_bars(vault.root(), id, kind, from_ns, to_ns, lead_ns)?;
+            not_adjusted.extend((!adjusted).then(|| own::not_adjusted_text(id)));
+            (bars, None)
+        } else {
+            history::load_from(
+                query.source,
+                &router,
+                &vault,
+                id,
+                kind,
+                from_ns,
+                to_ns,
+                lead_ns,
+            )
+            .await?
+        };
         unofficial_closes.extend(unofficial);
         let asked = bars
             .iter()
@@ -452,9 +467,10 @@ pub async fn run_backtest(
     // Again, now that the price feed has named the currencies the symbols leave open.
     let (base_cost_model, base_currency) =
         one_market(&ids, cfg.currency)?.context("the currency of the symbols is not known")?;
-    // Yahoo's dividends are in the units of Yahoo's prices, so they do not fit exchange files.
+    // Yahoo's dividends are in the units of Yahoo's prices, so they do not fit other files.
+    let no_dividends = query.no_dividends();
     let mut dividends =
-        DividendSet::new(args.dividends && query.source.is_none() && !is_crypto(&base_cost_model));
+        DividendSet::new(args.dividends && no_dividends.is_none() && !is_crypto(&base_cost_model));
     // Bars that end together keep the order in which the symbols were given, so that the result does
     // not depend on their names. Results with `--fill close` are kept as they were, by name.
     events.sort_by_key(|e| {
@@ -475,6 +491,10 @@ pub async fn run_backtest(
              the test, so its averages start cold and its signals can come late"
         )
     });
+    let (spec, late, about_references) = references::load(spec, &router, &vault, kind, &events)
+        .await
+        .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
+    unofficial_closes.extend(late);
     let ready = period_count(&earlier);
     let replay_cfg = ReplayConfig {
         initial_cash: Money::new(paper::DEFAULT_PAPER_CASH, base_currency),
@@ -553,13 +573,15 @@ pub async fn run_backtest(
         strat.warnings(),
     )?;
     assessment.warnings.extend(cold);
-    if let Some(source) = query.source {
-        report::explain_no_dividends(&mut assessment, source);
+    assessment.warnings.extend(not_adjusted);
+    assessment.warnings.extend(about_references);
+    if let Some(why) = no_dividends {
+        report::explain_no_dividends(&mut assessment, &why);
     }
     let symbols: Vec<String> = ids.iter().map(ToString::to_string).collect();
     let output = BacktestOutput {
         symbol: symbols.join(","),
-        source: query.source.map(super::bhavcopy::Source::name),
+        source: query.source_name(),
         missing_days,
         unofficial_closes,
         bars: events.len(),

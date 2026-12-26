@@ -751,6 +751,42 @@ async fn a_damaged_or_deleted_month_is_downloaded_again() {
     }
 }
 
+/// The same month is damaged in both: the downloaded one comes back, the user's own one must not be
+/// filled with downloaded prices.
+#[tokio::test]
+async fn a_repair_leaves_damaged_own_prices_alone() {
+    let (venue, router) = stub().await;
+    let v = TempVault::new("damaged-own");
+    let ko: InstrumentId = "KO".parse().unwrap();
+    let kind = SegmentKind::Bars1d;
+    run(&router, &v.1, &ko, 200).await.unwrap();
+    let whole = assert_days(&v.1, &ko, 200);
+    let own = stockwise_vault::OwnPrices::open(&v.0).unwrap();
+    own.replace(&ko, kind, &whole, true).unwrap();
+    let theirs = month_file(&v, &ko, kind, 100);
+    let mine = v.0.join("own").join(theirs.strip_prefix(&v.0).unwrap());
+    assert!(mine.exists());
+    for file in [&theirs, &mine] {
+        std::fs::write(file, b"half a file").unwrap();
+    }
+
+    let bars = load_bars(&router, &v.1, &ko, kind, None, None)
+        .await
+        .unwrap();
+    assert_eq!(bars, whole);
+    assert_eq!(set_aside(&v), [b"half a file"]);
+
+    venue.lock().unwrap().requests.clear();
+    let own_bars =
+        |from| crate::cli::own::load_bars(&v.0, &ko, kind, from, None, 0).map(|(bars, _)| bars);
+    let err = format!("{:#}", own_bars(None).unwrap_err());
+    assert!(err.contains("--replace"), "{err}");
+    assert_eq!(own_bars(Some(days_ago(20))).unwrap().len(), 20);
+    assert_eq!(std::fs::read(&mine).unwrap(), b"half a file");
+    assert!(!v.0.join("own/set-aside").exists());
+    assert!(venue.lock().unwrap().requests.is_empty());
+}
+
 #[tokio::test]
 async fn a_damaged_first_month_does_not_move_the_start() {
     let (_venue, router) = stub().await;
