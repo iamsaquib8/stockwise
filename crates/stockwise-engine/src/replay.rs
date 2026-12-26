@@ -200,6 +200,22 @@ pub fn run_replay_after(
     events: &[MarketEvent],
     cfg: &ReplayConfig,
 ) -> Result<ReplayResult, EngineError> {
+    let terms = OrderTerms::Fixed {
+        currency: cfg.initial_cash.currency,
+        cost_model: cfg.cost_model.clone(),
+    };
+    run_replay_on(strategy, earlier, events, cfg, terms)
+}
+
+/// [`run_replay_after`] with `terms` in place of `cfg.cost_model`, so that instruments with different
+/// costs share one cash balance. All of them must settle in the currency of `cfg.initial_cash`.
+pub fn run_replay_on(
+    strategy: &mut dyn Strategy,
+    earlier: &[MarketEvent],
+    events: &[MarketEvent],
+    cfg: &ReplayConfig,
+    terms: OrderTerms,
+) -> Result<ReplayResult, EngineError> {
     let currency: Currency = cfg.initial_cash.currency;
     let mut ledger = PortfolioLedger::new();
     ledger.deposit(cfg.initial_cash)?;
@@ -210,10 +226,7 @@ pub fn run_replay_after(
     let mut broker = SimBroker::new(
         ledger,
         cfg.risk_limits,
-        OrderTerms::Fixed {
-            currency,
-            cost_model: cfg.cost_model.clone(),
-        },
+        terms,
         cfg.fill_timing,
         cfg.allow_short,
     )?

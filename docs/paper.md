@@ -134,7 +134,8 @@ the paper account.
 - **Splits** are no difference: trades from before one are shown in new shares, and a note names it. A strategy
   that buys a fixed number of shares buys old ones in the backtest too until that day. If the price source
   cannot be asked, a note says that a split would show as a difference.
-- **Several currencies** give one result each, because each has its own cash.
+- **Several currencies** give one result each, because each has its own cash. Symbols of one currency share its
+  cash and pay their own charges, such as AAPL and BTC-USD.
 
 For this, `run` keeps one small file per start in the folder `run-history` beside `paper.db`: its settings with the
 text of the strategy file, the bars it saw, and its orders. Runs from before this command have none and cannot be

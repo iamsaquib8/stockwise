@@ -46,26 +46,21 @@ fn read_spec(strategy: &str, file: Option<&str>) -> Result<TomlStrategySpec> {
 }
 
 impl Settings {
-    /// The settings of a run of `spec`, which was loaded from `strategy` and given `size`.
+    /// The settings of a run of `spec`, which was read from the text `file` of `strategy` and given `size`.
     pub(super) fn of(
         started_ns: i64,
         strategy: &str,
+        file: Option<String>,
         size: Option<&str>,
         spec: &TomlStrategySpec,
         resolution: &str,
         risk: RiskLimits,
     ) -> Self {
-        let strategy = strategy.trim();
-        // A built-in name wins over a file of that name, as when it was loaded.
-        let text = std::fs::read_to_string(strategy).ok().filter(|text| {
-            let read = read_spec(strategy, Some(text)).ok();
-            read.is_some_and(|read| read_spec(strategy, None).is_ok_and(|loaded| loaded == read))
-        });
         Self {
             started_ns,
-            strategy: strategy.into(),
+            strategy: strategy.trim().into(),
             name: spec.name.trim().into(),
-            file: text,
+            file,
             params: spec.params_label(),
             size: size.map(|s| s.trim().into()),
             symbols: spec.symbols.iter().map(ToString::to_string).collect(),
@@ -318,15 +313,23 @@ pub(super) fn read_all(dir: &Path) -> Result<Vec<Past>> {
 mod tests {
     use super::*;
     use crate::cli::config::WorkspaceConfig;
+    use stockwise_engine::resolve_strategy_source;
 
-    fn settings(strategy: &str, size: Option<&str>) -> Settings {
-        let mut spec = resolve_strategy_spec(strategy, Qty::new(DEFAULT_ORDER_QTY)).unwrap();
+    /// What `run` saves when `meanwhile` happens while it loads the prices.
+    fn settings_after(strategy: &str, size: Option<&str>, meanwhile: impl FnOnce()) -> Settings {
+        let one = Qty::new(DEFAULT_ORDER_QTY);
+        let (mut spec, file) = resolve_strategy_source(strategy, one).unwrap();
+        meanwhile();
         if let Some(size) = size {
             spec = spec.with_size(size).unwrap();
         }
         let spec = spec.with_symbols(&parse_ids(&["AAPL".into(), "RELIANCE.NS".into()]).unwrap());
         let risk = WorkspaceConfig::default().risk;
-        Settings::of(5, strategy, size, &spec, "1d", risk)
+        Settings::of(5, strategy, file, size, &spec, "1d", risk)
+    }
+
+    fn settings(strategy: &str, size: Option<&str>) -> Settings {
+        settings_after(strategy, size, || {})
     }
 
     fn dir(tag: &str) -> PathBuf {
@@ -395,6 +398,13 @@ mod tests {
         assert!(!before.same(&settings(typed, None)));
         std::fs::remove_file(&path).unwrap();
         assert_eq!(before.spec().unwrap().fast, Some(5));
+
+        // Also when only the size changes while `run` still loads the prices.
+        std::fs::write(&path, text(5)).unwrap();
+        let changed = text(5).replace("\"2\"", "\"9\"");
+        let kept = settings_after(typed, None, || std::fs::write(&path, changed).unwrap());
+        assert_eq!(kept.file, Some(text(5)));
+        assert_eq!(kept.spec().unwrap().order_qty.as_deref(), Some("2"));
         std::fs::remove_dir_all(&dir).unwrap();
 
         let built_in = settings("sma-cross", Some("25%"));

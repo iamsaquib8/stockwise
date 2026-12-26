@@ -249,6 +249,55 @@ async fn each_currency_is_compared_on_its_own() {
     }
 }
 
+/// A coin and two shares have other charges, but the account can spend its dollars only once.
+#[tokio::test(start_paused = true)]
+async fn symbols_with_other_charges_share_the_cash_of_their_currency() {
+    let text = "name = \"rise\"\nkind = \"rules\"\norder_qty = \"4\"\n\
+                entry = [\"close > open\"]\nexit = [\"close < 1\"]\n";
+    let days = us_days(15);
+    let first = days[0].open_ts_ns.div_euclid(DAY_NS) * DAY_NS;
+    let whole = walk("BTC-USD", 1, (0..21).map(|d| first + d * DAY_NS), DAY_NS);
+    let rise_on = |n: usize, len: usize| {
+        let mut prices = vec![(100, 100); len];
+        prices[n] = (99, 100);
+        prices
+    };
+    // Each buys for 400 of the 1,000 dollars, one after the other, so the last one gets 1 of 4 shares.
+    let mut bars = priced("BTC-USD", &whole, &rise_on(8, 21), 0);
+    bars.extend(priced(AAPL, &days, &rise_on(8, 15), 0));
+    bars.extend(priced("MSFT", &days, &rise_on(10, 15), 0));
+    for bar in &mut bars {
+        bar.volume = dec!(1000000);
+    }
+    let db = Db::new("compare-shared-cash");
+    db.open()
+        .ensure_currency_cash(Money::new(dec!(1000), Currency::USD))
+        .unwrap();
+    let session = Session1::daily(&bars);
+    let past = start(&db, &session, text, after(&days, 4), after(&days, 14)).await;
+    let bought: Vec<_> = (db.fills().into_iter())
+        .map(|f| (f.instrument, f.fill_qty.as_decimal()))
+        .collect();
+    let want = [("BTC-USD", dec!(4)), (AAPL, dec!(4)), ("MSFT", dec!(1))];
+    assert_eq!(bought, want.map(|(symbol, qty)| (inst(symbol), qty)));
+
+    let out = compared(&db, vec![past], &bars);
+    let markets = list(&out, "markets");
+    assert_eq!(markets.len(), 1, "{out:#}");
+    let market = markets[0];
+    assert_eq!(market["in_both"], 3, "{out:#}");
+    assert_eq!(market["different_quantity"], 0, "{out:#}");
+    assert!(list(market, "only_run").is_empty(), "{out:#}");
+    assert!(list(market, "only_backtest").is_empty(), "{out:#}");
+    // The coin pays 0.1%, and the share nothing.
+    let charges = |who: &str| -> Decimal {
+        let text = market[who]["charges"].as_str().unwrap();
+        text.parse().unwrap()
+    };
+    assert_eq!(charges("run").round_dp(2), dec!(0.40), "{out:#}");
+    assert_eq!(charges("backtest").round_dp(2), dec!(0.40), "{out:#}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_basket_that_rebalances_after_a_restart_says_why() {
     let text = "name = \"basket\"\nkind = \"rebalance\"\nevery = \"quarter\"\nmin_trade = \"0.01%\"\n\

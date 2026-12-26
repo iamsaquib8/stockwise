@@ -21,7 +21,7 @@ use stockwise_bus::{Clock, SimulatedClock, TzRule, WallClock};
 use stockwise_engine::{
     Broker, CostModel, DEFAULT_ORDER_QTY, EngineError, LiveBackplane, LiveConfirmation, NewPrice,
     PaperBackplane, PortfolioLedger, SplitCheck, Strategy, StrategyKind, fill::is_one_shot,
-    resolve_strategy_spec, step,
+    resolve_strategy_source, step,
 };
 use stockwise_mcp::runs::RunFile;
 use stockwise_types::{
@@ -120,7 +120,7 @@ pub(super) async fn paper(
     let ids = listed;
     let kind = history::bar_kind(resolution)?;
     let one = Qty::new(DEFAULT_ORDER_QTY);
-    let mut spec = resolve_strategy_spec(strategy_spec, one)
+    let (mut spec, file) = resolve_strategy_source(strategy_spec, one)
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
     if let Some(size) = size {
         spec = spec
@@ -185,7 +185,15 @@ pub(super) async fn paper(
     let status = status.inspect_err(|e| {
         eprintln!("warning: AI apps cannot see this run, its status file failed: {e}");
     });
-    let kept = run_log::Settings::of(started_ns, strategy_spec, size, &spec, resolution, cfg.risk);
+    let kept = run_log::Settings::of(
+        started_ns,
+        strategy_spec,
+        file,
+        size,
+        &spec,
+        resolution,
+        cfg.risk,
+    );
     let log = RunLog::start(&run_log::dir_beside(&paper::db_path()), kept);
     let log = log.inspect_err(|e| {
         eprintln!("warning: `compare` will not know this run, its file failed: {e}");

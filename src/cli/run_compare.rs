@@ -18,10 +18,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use stockwise_bus::EventEnvelope;
 use stockwise_engine::{
-    CostModel, DEFAULT_ORDER_QTY, DividendSet, FillModel, FillTiming, PaperBackplane,
+    CostModel, DEFAULT_ORDER_QTY, DividendSet, FillModel, FillTiming, OrderTerms, PaperBackplane,
     PortfolioLedger, ReplayConfig, ReplayResult, Strategy, StrategyContext, StrategyKind,
-    TomlStrategySpec, benchmark::display_money, benchmark::is_crypto, resolve_strategy_spec,
-    run_replay_after,
+    TomlStrategySpec, benchmark::display_money, resolve_strategy_spec, run_replay_on,
 };
 use stockwise_types::{
     Bar, Currency, Dividend, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent,
@@ -68,7 +67,7 @@ pub(super) struct Comparison {
     /// Bars that ended in that time, and on how many of them `run` could trade.
     bars: usize,
     bars_traded: usize,
-    /// One result for each currency and set of charges, because each has its own cash.
+    /// One result for each currency, because each has its own cash.
     markets: Vec<Market>,
     notes: Vec<String>,
 }
@@ -238,12 +237,11 @@ pub(super) struct Chosen {
 
 pub(super) async fn run(cfg: &WorkspaceConfig, args: &Args, format: OutputFormat) -> Result<()> {
     let path = paper::db_path();
+    // The history first: `run` writes to it only after the account has the fill, so the account has every
+    // trade in it.
+    let starts = run_log::read_all(&run_log::dir_beside(&path))?;
     let account = Account::read(&path)?;
-    let chosen = choose(
-        run_log::read_all(&run_log::dir_beside(&path))?,
-        args,
-        &account,
-    )?;
+    let chosen = choose(starts, args, &account)?;
     let feed = KeylessRouter::new()?;
     let vault = Vault::open(&paper::vault_dir())?;
     let loaded = load(&feed, &vault, &chosen).await?;
@@ -700,7 +698,7 @@ fn worth_before(ledger: &PortfolioLedger, currency: Currency, ts_ns: i64) -> Res
     Ok((cash + held.sum::<Decimal>()).round_dp(currency.minor_scale()))
 }
 
-/// Everything about one currency and set of charges.
+/// Everything about one currency.
 struct Pair<'a> {
     kind: SegmentKind,
     basket: bool,
@@ -906,16 +904,15 @@ fn run_value(
     Ok((ledger.equity(initial.currency, last)?, foreign))
 }
 
-/// `prices` by currency and charges, in the order of the symbols.
-fn by_market(prices: Vec<Prices>, fallback: Currency) -> Vec<(CostModel, Currency, Vec<Prices>)> {
-    let mut out: Vec<(CostModel, Currency, Vec<Prices>)> = Vec::new();
+/// `prices` by currency, in the order of the symbols. Those of one currency share its cash, also when their
+/// charges differ.
+fn by_currency(prices: Vec<Prices>, fallback: Currency) -> Vec<(Currency, Vec<Prices>)> {
+    let mut out: Vec<(Currency, Vec<Prices>)> = Vec::new();
     for one in prices {
-        let model = CostModel::for_instrument(&one.id);
         let currency = one.id.infer_currency(fallback);
-        let same = |(m, c, _): &&mut (CostModel, _, _)| m.name == model.name && *c == currency;
-        match out.iter_mut().find(same) {
-            Some((_, _, list)) => list.push(one),
-            None => out.push((model, currency, vec![one])),
+        match out.iter_mut().find(|(c, _)| *c == currency) {
+            Some((_, list)) => list.push(one),
+            None => out.push((currency, vec![one])),
         }
     }
     out
@@ -969,7 +966,7 @@ pub(super) fn compare(
             .map(|s| split_note(s, spec.order_qty.is_some())),
     );
     let mut markets = Vec::new();
-    for (model, currency, prices) in by_market(prices, fallback) {
+    for (currency, prices) in by_currency(prices, fallback) {
         let market = Test {
             chosen,
             account,
@@ -980,7 +977,7 @@ pub(super) fn compare(
             start_ns,
             end_ns,
         };
-        markets.extend(market.compare(model, currency, prices, &mut notes)?);
+        markets.extend(market.compare(currency, prices, &mut notes)?);
     }
     notes.extend(others_note(chosen, account, start_ns, end_ns));
     Ok(Comparison {
@@ -1056,28 +1053,32 @@ impl Test<'_> {
     /// `None` when no bar of this market has ended.
     fn compare(
         &self,
-        model: CostModel,
         currency: Currency,
         prices: Vec<Prices>,
         notes: &mut Vec<String>,
     ) -> Result<Option<Market>> {
         let ids: Vec<InstrumentId> = prices.iter().map(|p| p.id.clone()).collect();
-        let names = symbol_list(&ids.iter().map(ToString::to_string).collect::<Vec<_>>());
         // Paper trading pays no dividends, but `backtest` does.
-        let mut dividends = DividendSet::new(!is_crypto(&model));
+        let mut dividends = DividendSet::new(true);
         let mut bars = Vec::new();
         for one in prices {
-            dividends.add(&one.id, one.dividends, one.complete);
+            if !one.id.is_crypto_pair() {
+                dividends.add(&one.id, one.dividends, one.complete);
+            }
             bars.extend(one.bars);
         }
         bars.retain(|b| b.close_ts_ns <= self.end_ns);
         // As in a backtest: those that end together keep the order of the symbols.
         bars.sort_by_key(|b| b.close_ts_ns);
         let tested = bars.split_off(bars.partition_point(|b| b.close_ts_ns <= self.start_ns));
-        if tested.is_empty() {
+        let ended = |id: &&InstrumentId| tested.iter().any(|b| b.instrument == **id);
+        for id in ids.iter().filter(|id| !ended(id)) {
+            let name = short(&id.to_string());
             notes.push(format!(
-                "No bar of {names} has ended yet, so it is left out."
+                "No bar of {name} has ended yet, so it is left out."
             ));
+        }
+        if tested.is_empty() {
             return Ok(None);
         }
 
@@ -1095,7 +1096,8 @@ impl Test<'_> {
         let (earlier, events) = (events(&bars), events(&tested));
         let config = ReplayConfig {
             initial_cash: initial,
-            cost_model: model,
+            // Not used: each instrument has its own.
+            cost_model: CostModel::none(),
             risk_limits: self.risk,
             allow_short: false,
             fill_timing: FillTiming::default(),
@@ -1112,7 +1114,8 @@ impl Test<'_> {
             asked: Vec::new(),
             ended: BTreeMap::new(),
         };
-        let backtest = run_replay_after(&mut noted, &earlier, &events, &config)
+        let terms = OrderTerms::PerInstrument { fallback: currency };
+        let backtest = run_replay_on(&mut noted, &earlier, &events, &config, terms)
             .with_context(|| format!("the backtest of `{}` failed", self.spec.name))?;
 
         let last: BTreeMap<InstrumentId, &Bar> =

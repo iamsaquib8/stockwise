@@ -1971,7 +1971,8 @@ async fn a_basket_started_between_two_ends_of_one_day_buys_the_next_morning() {
 async fn a_strategy_warning_is_shown_once() {
     let bars = us_days(25);
     let db = Db::new("warning");
-    let spec = resolve_strategy_spec("sma-cross", Qty::new(DEFAULT_ORDER_QTY)).unwrap();
+    let spec =
+        stockwise_engine::resolve_strategy_spec("sma-cross", Qty::new(DEFAULT_ORDER_QTY)).unwrap();
     let mut spec = spec.with_size("0.5%").unwrap();
     (spec.fast, spec.slow) = (Some(2), Some(5));
     let said = Session1::daily(&bars)

@@ -16,7 +16,8 @@ fn settings(name: &str, started_ns: i64, size: Option<&str>) -> Settings {
         spec = spec.with_size(size).unwrap();
     }
     let risk = WorkspaceConfig::default().risk;
-    Settings::of(started_ns, name, size, &spec.with_symbols(&ids), "1d", risk)
+    let spec = spec.with_symbols(&ids);
+    Settings::of(started_ns, name, None, size, &spec, "1d", risk)
 }
 
 fn past(settings: Settings, more: Vec<Line>) -> Past {
