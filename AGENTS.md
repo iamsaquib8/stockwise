@@ -20,7 +20,7 @@ Trust the source, then `README.md`, `ROADMAP.md` and the
 - `crates/stockwise-mcp`: MCP server and `connect`.
 
 Commands: `tui`, `watch`, `statusbar`, `vault`, `backtest`, `run`, `order`, `venue`, `mcp`
-(`connect` registers it). Details are in [docs/commands.md](docs/commands.md).
+(`connect` registers it), `folder`. Details are in [docs/commands.md](docs/commands.md).
 
 ## Build and test
 
@@ -32,13 +32,15 @@ python3 scripts/changelog.py check
 ```
 
 Without `--workspace`, cargo skips the crates. To try the binary without touching your own data,
-run it with `HOME` set to a scratch directory.
+run it with `STOCKWISE_DATA_DIR` set to the full path of a scratch directory. Broker keys are still the real ones.
 
 ## Rules
 
 - **Money.** Prices, quantities, cash and fees use `rust_decimal::Decimal`. `f64` is only for
   indicators, charts and ratios.
 - **Tests run offline.** No live venue, no real keyring. Use local mock servers.
+- **Folders.** Only `stockwise_types::folders` chooses where files go, so that `STOCKWISE_DATA_DIR` moves all of
+  them. `tests/one_folder.rs` fails on any other use of `dirs` or `HOME`.
 - **Errors.** `anyhow` with context in the binary, typed errors in crates. In the CLI use
   `bail_invalid!` and `bail_rejected!` so `--json` codes stay right.
 - **Changelog.** Each user-visible change adds a fragment in `changelog.d/`

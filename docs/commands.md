@@ -1,7 +1,8 @@
 # Commands
 
 Ten commands: `tui`, `watch`, `dashboard`, `statusbar`, `vault`, `backtest`, `run`, `order`,
-`venue` and `mcp`, plus `connect`, which registers `mcp` with AI hosts. `stockwise <command> --help` is the
+`venue` and `mcp`, plus `connect`, which registers `mcp` with AI hosts, and `folder`, which shows where your
+data is. `stockwise <command> --help` is the
 full reference.
 
 ## Options for every command
@@ -10,6 +11,7 @@ full reference.
 |---|---|
 | `-w, --watch <LIST>` | Comma-separated symbols, such as `-w AAPL,BTC-USD` |
 | `--config <FILE>` | Use this [`stockwise.toml`](#configuration) |
+| `--data-dir <FOLDER>` | Save everything in [this folder](#one-folder-for-everything) |
 | `--json` | JSON output |
 | `--csv` | CSV output (not together with `--json`) |
 | `-h, --help` | Help. `stockwise -V` prints the version |
@@ -150,7 +152,7 @@ on your own computer.
 A `./stockwise.toml` may come with a folder from somebody else, so its `alert_webhook` is used for
 your `--alert` and `[[alerts]]` conditions only. Orders, risk limits and price feeds go to an address
 you saved with `alert set`, set in `STOCKWISE_ALERT_…`, or wrote in the `config.toml` in your OS
-config directory. A `notify` in any file only chooses among those. A file named with `--config`
+config directory or in [your own folder](#one-folder-for-everything). A `notify` in any file only chooses among those. A file named with `--config`
 counts like `./stockwise.toml`, unless it is that `config.toml`.
 
 - Messages carry no account number and no balance.
@@ -343,11 +345,47 @@ Registers the MCP server with an AI host. Without a host, or with `--list`, it c
 
 `watch` accepts names such as `TCS`, `NIFTY`, `BANKNIFTY`, `SENSEX` and `SPX`. `order` needs the exact ticker. Unknown `VENUE:` prefixes are refused.
 
+## folder
+
+```bash
+stockwise folder
+```
+
+Shows where the paper account, saved prices, settings and cache are, and whether a setting chose the place.
+The settings line has the file in use, or `none`.
+
+### One folder for everything
+
+By default these are in the usual folders of your computer. To put everything into one folder instead, name it
+in the environment, or with `--data-dir` for one command:
+
+```bash
+export STOCKWISE_DATA_DIR="$HOME/stockwise-test"
+stockwise folder
+```
+
+- **What goes there:** `paper.db`, `vault/` (saved prices), `config.toml` (settings), `cache/`, and everything
+  else that StockWise saves by itself, such as the last backtest and the lists of brokers.
+- **Every command follows it**, also `run`, the desk and the AI server. `--data-dir` comes before the variable.
+- **It needs a full path.** An empty value, a path such as `data` or `~/data` in quotes, or a folder that cannot
+  be written is an error. StockWise never uses the usual folder instead.
+- **A new folder is created**, readable only by you, and the first command says so. Look at that line: a typing
+  mistake makes a new folder too. A folder that is there keeps its permissions.
+- **Existing data stays where it is.** Nothing is copied or moved.
+- **`./stockwise.toml` still comes first**, before the `config.toml` in the folder. Start your commands where
+  there is none, or name a file with `--config`.
+- **Broker keys are not in it.** They stay in the keyring of your system, which all folders share.
+- **Other programs have an environment of their own.** For cron, launchd or systemd, write `--data-dir` into
+  the command. For AI apps, see [AI apps](ai.md#connect).
+
+`STOCKWISE_HOME`, from version 0.8.2, does nothing any more. Its folder had other files in it, so StockWise does
+not open it. While it is set and `STOCKWISE_DATA_DIR` is not, each command prints a warning.
+
 ## Configuration
 
 Optional. StockWise reads `./stockwise.toml`, or else `stockwise/config.toml` in your OS config
-directory (`~/.config` on Linux, `~/Library/Application Support` on macOS). Unknown keys are an
-error, so a 0.8.2 config file is refused.
+directory (`~/.config` on Linux, `~/Library/Application Support` on macOS), or `config.toml` in
+[your own folder](#one-folder-for-everything). Unknown keys are an error, so a 0.8.2 config file is refused.
 
 ```toml
 refresh_ms = 1000

@@ -90,7 +90,7 @@ impl MarketFeed for Feed {
 /// Opening an account can upgrade its file, which older versions then refuse.
 #[test]
 fn no_test_can_open_the_account_of_the_person_who_runs_it() {
-    let own = dirs::data_local_dir().unwrap();
+    let own = stockwise_types::folders::data_dir();
     assert!(!db_path().starts_with(own), "{}", db_path().display());
 }
 

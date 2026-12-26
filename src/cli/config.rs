@@ -504,8 +504,8 @@ impl WorkspaceConfig {
         #[cfg(not(test))]
         {
             let mut paths = vec![PathBuf::from("stockwise.toml")];
-            if let Some(cfg_dir) = dirs::config_dir() {
-                paths.push(cfg_dir.join("stockwise").join("config.toml"));
+            if let Some(cfg_dir) = stockwise_types::folders::settings_dir() {
+                paths.push(cfg_dir.join("config.toml"));
             }
             paths
         }

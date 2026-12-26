@@ -2,7 +2,8 @@
 
 ## Where is my data?
 
-In `stockwise/` inside your OS data directory: `~/.local/share` on Linux,
+Run `stockwise folder`. Unless you [chose a folder](commands.md#one-folder-for-everything), it is in
+`stockwise/` inside your OS data directory: `~/.local/share` on Linux,
 `~/Library/Application Support` on macOS. It holds `paper.db` and `vault/`. The config file is
 described under [Configuration](commands.md#configuration).
 

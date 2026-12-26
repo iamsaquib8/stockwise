@@ -20,8 +20,19 @@ skills: `stockwise`, `stockwise-research`, `stockwise-testing` and `stockwise-pa
 `connect` also registers the settings file in use, `./stockwise.toml` or the one in your config
 directory, so that the server keeps to its risk limits. Connect again if you move that file.
 
+An AI app does not see the variables of your terminal. So if you use
+[one folder for everything](commands.md#one-folder-for-everything), run `connect` with the same setting. It then
+registers the folder too:
+
+```bash
+stockwise connect cursor --data-dir /home/you/stockwise-test
+```
+
+The app uses that folder until you connect again. Without the setting, `connect` goes back to the usual one. The
+Claude Desktop extension (`.mcpb`) always uses the usual folder.
+
 To add it by hand, run the command `stockwise` with the arguments `mcp --config` and the full path of
-your settings file, or with `mcp` alone if you have none.
+your settings file, or with `mcp` alone if you have none. For your own folder add `--data-dir` and its full path.
 
 ## HTTP
 

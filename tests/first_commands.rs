@@ -16,6 +16,7 @@ fn command(home: &std::path::Path, args: &[&str]) -> Command {
         .args(args)
         .current_dir(home)
         .env("HOME", home)
+        .env_remove("STOCKWISE_DATA_DIR")
         .env_remove("XDG_DATA_HOME")
         .env_remove("XDG_CONFIG_HOME");
     command

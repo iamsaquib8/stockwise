@@ -33,7 +33,9 @@ fn attach(command: Command) -> Command {
                     .map(|v| CompletionCandidate::new(v.id))
                     .collect()
             })),
-            "config" | "report" | "out" => arg.add(ArgValueCompleter::new(path_candidates)),
+            "config" | "data_dir" | "report" | "out" => {
+                arg.add(ArgValueCompleter::new(path_candidates))
+            }
             "client" => arg.add(ArgValueCandidates::new(client_candidates)),
             _ => arg,
         })
@@ -92,7 +94,7 @@ fn path_candidates(current: &OsStr) -> Vec<CompletionCandidate> {
 }
 
 fn client_candidates() -> Vec<CompletionCandidate> {
-    dirs::home_dir()
+    stockwise_types::folders::user_home()
         .map(|home| stockwise_mcp::clients(&home))
         .unwrap_or_default()
         .iter()

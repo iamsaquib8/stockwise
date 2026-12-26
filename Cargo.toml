@@ -123,7 +123,6 @@ axum = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }
 clap_complete = { workspace = true, features = ["unstable-dynamic"] }
-dirs = { workspace = true }
 getrandom = { workspace = true }
 reqwest = { workspace = true }
 rust_decimal = { workspace = true }

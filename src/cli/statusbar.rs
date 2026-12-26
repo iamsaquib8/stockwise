@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use stockwise_types::{Currency, InstrumentId, Price, QuoteUnit, Tick, fmt_age, private_fs};
+use stockwise_types::{
+    Currency, InstrumentId, Price, QuoteUnit, Tick, fmt_age, folders, private_fs,
+};
 use stockwise_venues::{KeylessRouter, MarketFeed, VenueError, route_venue};
 
 const NS_PER_SEC: i64 = 1_000_000_000;
@@ -125,8 +127,8 @@ struct Cache {
 
 pub(super) fn cache_path(ids: &[InstrumentId]) -> PathBuf {
     let name = cache_name(ids);
-    dirs::cache_dir()
-        .map(|d| d.join("stockwise").join(&name))
+    folders::cache_dir()
+        .map(|d| d.join(&name))
         .unwrap_or_else(|| PathBuf::from(format!(".stockwise-{name}")))
 }
 
