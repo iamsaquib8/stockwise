@@ -43,22 +43,60 @@ fn an_overlapping_file_adds_no_trade_twice() {
         trade("2026-03-17", Side::Sell, dec!(3), "X.NS"),
     ];
     let none = BTreeMap::new();
-    let one = merge(&[], first.clone(), &none);
+    let one = merge(&[], first.clone(), &none).unwrap();
     assert_eq!((one.added, one.corrected), (2, 0));
-    assert_eq!(merge(&one.all, first.clone(), &none).all, one.all);
+    assert_eq!(merge(&one.all, first.clone(), &none).unwrap().all, one.all);
 
     let mut more = first[1..].to_vec();
     more.push(trade("2026-03-01", Side::Buy, dec!(1), "X.NS"));
-    let two = merge(&one.all, more, &none);
+    let two = merge(&one.all, more, &none).unwrap();
     assert_eq!((two.added, two.corrected, two.all.len()), (1, 0, 3));
     assert_eq!(two.all[0].date, on("2026-03-01"), "oldest first");
+}
 
-    // The first file was made while the order was still being filled.
-    let mut grown = first[0].clone();
-    (grown.quantity, grown.value) = (dec!(12), dec!(120));
-    let three = merge(&one.all, vec![grown], &none);
-    assert_eq!((three.added, three.corrected), (0, 1));
-    assert_eq!(three.all[0].quantity, dec!(12));
+#[test]
+fn an_order_saved_while_it_was_being_filled_keeps_its_larger_quantity() {
+    let part = trade("2026-03-16", Side::Buy, dec!(10), "X.NS");
+    let mut whole = part.clone();
+    (whole.quantity, whole.value) = (dec!(12), dec!(121));
+    let none = BTreeMap::new();
+    let import = |saved: &Trade, new: &Trade| {
+        merge(std::slice::from_ref(saved), vec![new.clone()], &none).unwrap()
+    };
+    let newer_last = import(&part, &whole);
+    assert_eq!(newer_last.all, [whole.clone()]);
+    assert_eq!(
+        (newer_last.added, newer_last.corrected, newer_last.kept),
+        (0, 1, 0)
+    );
+    // The older file comes last: nothing that was saved is lost.
+    let older_last = import(&whole, &part);
+    assert_eq!(older_last.all, [whole.clone()]);
+    assert_eq!(
+        (older_last.added, older_last.corrected, older_last.kept),
+        (0, 0, 1)
+    );
+    // The same quantity for another value: the file imported last counts.
+    let mut other = whole.clone();
+    other.value = dec!(122);
+    assert_eq!(import(&whole, &other).all, [other]);
+}
+
+#[test]
+fn a_file_that_contradicts_a_saved_order_is_refused() {
+    let saved = [trade("2026-03-16", Side::Buy, dec!(10), "X.NS")];
+    let mut sold = saved[0].clone();
+    sold.side = Side::Sell;
+    let mut other_share = saved[0].clone();
+    other_share.isin = "INE000A00005".into();
+    // The same share under the ISIN it has since a split of its face value.
+    let new_isin = merge(&saved, vec![other_share.clone()], &BTreeMap::new());
+    assert_eq!(new_isin.unwrap().all, [other_share.clone()]);
+    other_share.symbol = "Y.NS".into();
+    for new in [sold, other_share] {
+        let err = merge(&saved, vec![new], &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("2026-03-16") && err.contains("X.NS"), "{err}");
+    }
 }
 
 #[test]
@@ -67,18 +105,18 @@ fn a_share_traded_on_both_exchanges_is_one_share() {
         trade("2026-03-16", Side::Buy, dec!(10), "X.BO"),
         trade("2026-03-17", Side::Buy, dec!(3), "Y.BO"),
     ];
-    let one = merge(&[], trades, &BTreeMap::new());
+    let one = merge(&[], trades, &BTreeMap::new()).unwrap();
     assert_eq!(
         [one.all[0].symbol.as_str(), &one.all[1].symbol],
         ["X.BO", "Y.BO"]
     );
     let nse = trade("2026-03-18", Side::Sell, dec!(4), "X.NS");
-    let two = merge(&one.all, vec![nse], &BTreeMap::new());
+    let two = merge(&one.all, vec![nse], &BTreeMap::new()).unwrap();
     let symbols: Vec<&str> = two.all.iter().map(|t| t.symbol.as_str()).collect();
     assert_eq!(symbols, ["X.NS", "Y.BO", "X.NS"]);
     // What the holdings import matched for the ISIN counts first.
     let known = BTreeMap::from([("INE021A01026".to_string(), "Z.NS".to_string())]);
-    let three = merge(&[], one.all, &known);
+    let three = merge(&[], one.all, &known).unwrap();
     assert!(three.all.iter().all(|t| t.symbol == "Z.NS"));
 }
 
@@ -274,4 +312,34 @@ async fn an_import_compares_with_the_holdings_after_the_splits_the_feed_names() 
     let text = preview(&again, Broker::Groww);
     assert!(text.contains("0 new, 3 saved before"), "{text}");
     assert!(text.contains("its splits are not known"), "{text}");
+}
+
+#[tokio::test]
+async fn an_older_file_imported_last_says_which_numbers_count() {
+    let folder = Folder::new("trades-older");
+    let now = on("2026-12-26").and_time(NaiveTime::MIN).and_utc();
+    let now = now.timestamp_nanos_opt().unwrap();
+    let feed = charts().await;
+    let order = |side: &str, quantity: u32| {
+        folder.file(&format!(
+            "Stock name,Symbol,ISIN,Type,Quantity,Value,Exchange,Exchange Order Id,Execution date and time,Order status\n\
+             X LIMITED,X,INE000A00013,{side},{quantity},{quantity}00,NSE,1,05-01-2026 10:00 AM,Executed\n"
+        ))
+    };
+    let whole = look(&feed, &folder.0, Broker::Groww, &order("BUY", 12), now)
+        .await
+        .unwrap();
+    save(&folder.0, Broker::Groww, &whole.merged.all).unwrap();
+
+    let part = look(&feed, &folder.0, Broker::Groww, &order("BUY", 10), now)
+        .await
+        .unwrap();
+    assert!(!part.changed);
+    let text = preview(&part, Broker::Groww);
+    assert!(text.contains("the saved numbers count"), "{text}");
+
+    let err = look(&feed, &folder.0, Broker::Groww, &order("SELL", 12), now)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("saved as a buy"), "{err}");
 }

@@ -268,7 +268,7 @@ async fn load_bars(
     kind: SegmentKind,
     clock: &dyn Clock,
 ) -> Result<(Vec<Bar>, References)> {
-    let vault = Vault::open(&Vault::default_dir())?;
+    let vault = Vault::open(&paper::vault_dir())?;
     let load = async |id: &InstrumentId| -> Result<Vec<Bar>> {
         let (mut bars, unofficial) =
             history::load_from(None, feed, &vault, id, kind, None, None, 0).await?;

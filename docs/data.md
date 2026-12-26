@@ -17,6 +17,23 @@ behind, often about one price a second) and crypto from Binance and Coinbase. Ev
 polled, and indices are in effect polled. The desk marks each row live, polled, stale, failing or
 closed. No live price means no order.
 
+`watch`, `statusbar` and `backtest` name the source and the time of their prices. With `--json` they are
+`source` (`yahoo`, `binance`, `coinbase`, `nse` and `bse` for exchange files, or `own` for your own file) and
+`time`; a backtest has `last_bar`, the newest day it used, instead of `time`. With several sources in one test, `source` lists them
+with commas.
+
+### When a source fails
+
+`watch`, `watch --portfolio`, `statusbar` and `dashboard` show the last good price, marked as old. A portfolio
+total leaves out a price that could not be refreshed for more than 5 minutes. `backtest` uses the saved bars and
+says up to which day.
+
+Orders, `run` and the risk checks never use such a price. Without a current price from the source, an order is
+refused and a waiting order goes on waiting.
+
+The last good prices are kept in `stockwise/` in your OS cache directory (`~/.cache` on Linux,
+`~/Library/Caches` on macOS). You can delete them at any time.
+
 ## The vault
 
 Bars and recorded quotes are stored on your machine in `stockwise/vault/` in your OS data
@@ -55,6 +72,11 @@ Yahoo has its close:
 - `backtest --json` lists such bars under `unofficial_closes`.
 
 On Linux and macOS, new data folders are readable only by you (0700) and files are 0600.
+
+Prices are saved with every decimal they come with. Where a month has a price that is too high for that,
+such as 225,000 beside one with 16 decimals, all prices of that month are rounded to as many decimals as
+fit: 13 in this case, and never fewer than 4. That also goes for prices from
+[your own file](#your-own-prices), but a single row that needs too many digits is refused there.
 
 ## Your own prices
 
