@@ -31,6 +31,9 @@ impl Folder {
             .current_dir(&self.0)
             .env("HOME", &self.0)
             .env("STOCKWISE_DATA_DIR", self.0.join("data"))
+            // CI forces colour for the whole test run.
+            .env_remove("CLICOLOR_FORCE")
+            .env("NO_COLOR", "1")
             .output()
             .unwrap()
     }
