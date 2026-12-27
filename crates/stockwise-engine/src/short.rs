@@ -126,7 +126,8 @@ pub(crate) fn why_no_short(instrument: &InstrumentId) -> Option<String> {
     })
 }
 
-/// Shares that were bought back because the account could no longer cover the loss.
+/// Shares that had to be bought back because the account could no longer cover the loss. The fills tell when: it
+/// takes several bars when little is traded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForcedCover {
     /// The share.
@@ -150,7 +151,11 @@ pub struct ShortSummary {
     pub borrow_cost: Decimal,
     /// Positions that had to be closed.
     pub forced_covers: Vec<ForcedCover>,
-    /// The cost of each night and share, with negative cash.
+    /// At the last close the account no longer covered its loss, and no later open was there to buy back at.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ends_uncovered: bool,
+    /// The cost of each night and share, with negative cash. JSON has only the sum, because this can be a line
+    /// for each day and share.
     #[serde(skip)]
     pub payments: Vec<DividendPayment>,
 }

@@ -246,8 +246,10 @@ short strategy uses no borrowed money, as a strategy that buys does not.
 **When it ends.** At each close:
 
 ```text
-buy everything back at the next open if  account value < 30% x value of the shares owed
+buy everything back from the next open on if  account value < 30% x value of the shares owed
 ```
+
+The [volume limit](backtesting.md#large-orders) counts for these purchases too, so they can take several bars.
 
 30% is the least that [FINRA rule 4210](https://www.finra.org/rules-guidance/rulebooks/finra-rules/4210) lets a US
 broker ask for most shares. For shares under 16.67 it is more, which is not counted.
@@ -308,8 +310,8 @@ as on any other day:
 
   | Bar size | Bars in a year |
   |---|---|
-  | `1d` and `1m`, every market | 252. With minute bars the annual figure is therefore not comparable |
-  | `1w` | 52 |
+  | Other `1d` and `1m`, every market | 252. With minute bars the annual figure is therefore not comparable |
+  | `1w`, and your own prices with one day a week | 52 |
   | `5m` to `1h`, shares | 252 times the bars of a full session, the shorter one at its end included. A session has 6.5 hours in New York, 6.25 in Mumbai and 8.5 in London, so on `1h` that is 7, 7 and 9 bars, and on `5m` 78, 75 and 102 |
   | `5m` to `1h`, coins | 365 times those of 24 hours |
 

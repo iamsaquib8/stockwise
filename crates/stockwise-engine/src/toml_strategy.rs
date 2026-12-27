@@ -212,6 +212,42 @@ impl TomlStrategySpec {
         self
     }
 
+    /// The strategy with the symbol `new` wherever it names `old`: in its weights and in its rules.
+    #[must_use]
+    pub fn renamed(mut self, old: &InstrumentId, new: &InstrumentId) -> Self {
+        let is_old = |name: &str| name.parse().is_ok_and(|id: InstrumentId| id == *old);
+        if let Some(Weights::Table(table)) = &mut self.weights {
+            let named = std::mem::take(table).into_iter().map(|(name, weight)| {
+                let name = if is_old(&name) { new.to_string() } else { name };
+                (name, weight)
+            });
+            *table = named.collect();
+        }
+        let lists = [
+            &mut self.entry,
+            &mut self.exit,
+            &mut self.filter,
+            &mut self.hold_if,
+        ];
+        for condition in lists.into_iter().flatten().flatten() {
+            condition.each(|text| *text = rules::renamed(text, old, new));
+        }
+        if let Some(text) = &mut self.rank_by {
+            *text = rules::renamed(text, old, new);
+        }
+        for symbol in self.symbols.iter_mut().filter(|s| *s == old) {
+            *symbol = new.clone();
+        }
+        self
+    }
+
+    /// The symbols that the rules look at with `of`, which need not be traded.
+    pub fn reference_symbols(&self) -> Result<Vec<InstrumentId>, EngineError> {
+        let (mut symbols, _) = rules::references(&self.rule_text())?;
+        symbols.extend(rules::references(&self.rank_text())?.0);
+        Ok(InstrumentId::one_per_listing(symbols))
+    }
+
     /// Let the strategy sell short, if its file says so. Only a backtest knows what that costs and when a
     /// broker would end it, and only with the settings of [`Self::config`]. Everywhere else [`Self::build`]
     /// refuses such a file.
@@ -261,13 +297,6 @@ impl TomlStrategySpec {
             Some(why) => Err(EngineError::InvalidStrategySpec(why)),
             None => Ok(()),
         }
-    }
-
-    /// The symbols that the rules look at with `of`, which need not be traded.
-    pub fn reference_symbols(&self) -> Result<Vec<InstrumentId>, EngineError> {
-        let (mut symbols, _) = rules::references(&self.rule_text())?;
-        symbols.extend(rules::references(&self.rank_text())?.0);
-        Ok(InstrumentId::one_per_listing(symbols))
     }
 
     /// Bars needed of each of [`Self::reference_symbols`] before every condition can hold.
@@ -622,7 +651,9 @@ impl TomlStrategySpec {
             label.push_str(&format!(" wait_after_exit={bars}"));
         }
         if let (Some("short"), Some(rate)) = (self.side.as_deref(), &self.borrow_rate) {
-            label.push_str(&format!(" side=short borrow_rate={}", rate.trim()));
+            // Without spaces, because the settings of a label are apart by one.
+            let rate: String = rate.split_whitespace().collect();
+            label.push_str(&format!(" side=short borrow_rate={rate}"));
         }
         label
     }

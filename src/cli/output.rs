@@ -239,6 +239,7 @@ mod tests {
         ("alert forget", "none: prints text"),
         ("alert test", "none: prints text"),
         ("order currency", "json, csv"),
+        ("order rename", "json, csv"),
         ("order confirm", "refused: it is for a person at a terminal"),
         ("venue ls", "json, csv"),
         (
@@ -369,6 +370,7 @@ mod tests {
             missing_days: Vec::new(),
             bars: events.len(),
             unofficial_closes: Vec::new(),
+            instead: Vec::new(),
             monte_carlo: monte_carlo_bootstrap(&[0.01, -0.01, 0.02], 10, 42),
             walk_forward: Some(
                 run_walk_forward(&events, 0, 150, 60, 60, &cfg, |_| Ok(strategy())).unwrap(),

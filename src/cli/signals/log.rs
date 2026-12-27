@@ -5,6 +5,7 @@ use crate::cli::exchange_time::local_date;
 use crate::cli::paper;
 use std::path::{Path, PathBuf};
 use stockwise_engine::{EngineError, LogEntry, SignalLog, TomlStrategySpec};
+use stockwise_venues::backup::NOT_KEPT;
 use stockwise_venues::route_venue;
 
 /// Why a check was not saved.
@@ -17,7 +18,8 @@ pub(in crate::cli) fn log_path() -> PathBuf {
     paper::db_path().with_file_name("signals.db")
 }
 
-/// Save every answer among `rows` in the log at `path`. The signals are shown also when that fails, so
+/// Save every answer among `rows` in the log at `path`, but none that Massive's prices gave: an entry has a
+/// close and is there for good. The signals are shown also when that fails, so
 /// this returns a warning instead of an error.
 pub(super) fn keep(
     rows: &mut [Row],
@@ -25,7 +27,14 @@ pub(super) fn keep(
     path: &Path,
     now_ns: i64,
 ) -> Option<String> {
-    if rows.iter().all(|row| row.tested().is_err()) {
+    let (from_massive, rows): (Vec<_>, Vec<_>) = rows
+        .iter_mut()
+        .filter(|row| row.tested().is_ok())
+        .partition(|row| row.instead.is_some());
+    for row in from_massive {
+        row.saved = Some(Err(NOT_KEPT));
+    }
+    if rows.is_empty() {
         return None;
     }
     let mut failed: Option<EngineError> = None;

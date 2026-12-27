@@ -296,7 +296,7 @@ pub enum EngineError {
 
     /// A holding has no price, so the loss and weight limits cannot be checked.
     #[error(
-        "{instrument} is held but has no price, so orders that add risk in its currency are refused. If its symbol no longer exists, `stockwise order {close} {typed} {qty} --limit PRICE` closes it at your own price"
+        "{instrument} is held but has no price, so orders that add risk in its currency are refused. If its symbol no longer exists, `stockwise order {close} {typed} {qty} --limit PRICE` closes it at your own price, and if it has a new symbol, `stockwise order rename` moves it there"
     )]
     UnpricedHolding {
         /// The holding.

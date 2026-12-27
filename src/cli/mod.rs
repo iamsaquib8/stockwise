@@ -29,6 +29,7 @@ mod practice_order;
 mod quotes;
 mod record;
 mod references;
+mod rename;
 mod report;
 mod report_html;
 mod returns;
@@ -39,6 +40,8 @@ mod run_days;
 mod run_log;
 mod run_status;
 pub mod runtime;
+#[cfg(test)]
+mod second_source_tests;
 mod signals;
 #[cfg(test)]
 mod stable_tests;
@@ -75,7 +78,7 @@ pub struct VenueDescriptor {
 }
 
 /// Planned open retail venues reported by `stockwise venue ls`.
-/// Includes 10 authenticated exchange/broker venues plus `keyless_quotes`.
+/// The exchanges and brokers, `keyless_quotes`, and a second source of prices.
 pub const PLANNED_VENUES: &[VenueDescriptor] = &[
     VenueDescriptor {
         id: "binance",
@@ -130,6 +133,11 @@ pub const PLANNED_VENUES: &[VenueDescriptor] = &[
     VenueDescriptor {
         id: "openalgo",
         market: "in",
+        auth_required: true,
+    },
+    VenueDescriptor {
+        id: "massive",
+        market: "us",
         auth_required: true,
     },
 ];
@@ -778,6 +786,20 @@ pub enum OrderCommand {
         /// What the price feed quotes it in now, as the refused order said, such as `GBp` for pence.
         code: String,
     },
+    /// Move a share to its new symbol, in the paper account and your imported holdings.
+    ///
+    /// Shows what is booked under the old symbol and changes it only after you agree. Prices, cash and
+    /// quantities stay as they are.
+    #[command(after_help = "Example: stockwise order rename ZOMATO.NS ETERNAL.NS")]
+    Rename {
+        /// Symbol until now.
+        old: String,
+        /// Symbol the same share has now.
+        new: String,
+        /// Rename without asking.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Check an order from Zerodha's Kite CLI before you send it. Sends nothing.
     ///
     /// Pipe the order in without `--confirm`: `kite --json orders place ... | stockwise order check`.
@@ -1286,6 +1308,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             }
             OrderCommand::Currency { symbol, code } => {
                 listed::accept(&cfg, symbol, code, format).await
+            }
+            OrderCommand::Rename { old, new, yes } => {
+                rename::run(&cfg, old, new, *yes, format).await
             }
             OrderCommand::Check => kite_order::run(&cfg, format).await,
             OrderCommand::Confirm { id } => {
@@ -1879,6 +1904,7 @@ mod tests {
                 "dhan",
                 "fyers",
                 "openalgo",
+                "massive",
             ]
         );
         let binance = statuses.iter().find(|v| v.id == "binance").unwrap();

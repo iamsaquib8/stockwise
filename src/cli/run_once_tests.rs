@@ -19,6 +19,9 @@ fn days_with_holidays(count: i64) -> Vec<Bar> {
     bars
 }
 
+#[path = "run_rename_tests.rs"]
+mod renames;
+
 /// The same days with a second share.
 fn with_second(days: &[Bar]) -> Vec<Bar> {
     let opens = days.iter().map(|b| b.open_ts_ns);

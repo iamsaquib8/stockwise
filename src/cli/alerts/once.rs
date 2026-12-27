@@ -313,9 +313,7 @@ async fn send(
     for (name, (target, keys)) in &wanted {
         let (mut after, mut refused) = (0, 0);
         while refused < MOST_REFUSED
-            && let Some(queued) = notes
-                .claim(name, keys, after, clock())
-                .with_context(failed)?
+            && let Some(queued) = notes.claim(name, keys, after, clock).with_context(failed)?
         {
             after = queued.id;
             let event: Value = serde_json::from_str(&queued.event).with_context(failed)?;

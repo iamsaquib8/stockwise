@@ -78,6 +78,7 @@ fn backtest(symbol: &str, bars: Vec<Bar>, max_order: Decimal) -> (BacktestOutput
         missing_days: Vec::new(),
         bars: events.len(),
         unofficial_closes: Vec::new(),
+        instead: Vec::new(),
         cpcv: run_cpcv(&spec, &[], &events, &config).ok(),
         result,
         walk_forward: None,
@@ -565,16 +566,30 @@ fn each_source_of_a_basket_is_named_once() {
         .1
         .args
         .query;
-    assert_eq!(source_name(&query, &ids(&["AAPL", "NVDA"])), "yahoo");
+    assert_eq!(source_name(&query, &ids(&["AAPL", "NVDA"]), &[]), "yahoo");
     assert_eq!(
-        source_name(&query, &ids(&["BTC-USD", "BINANCE:ETHUSDT", "ETH-USD"])),
+        source_name(
+            &query,
+            &ids(&["BTC-USD", "BINANCE:ETHUSDT", "ETH-USD"]),
+            &[]
+        ),
         "coinbase,binance"
     );
     query.source = Some(crate::cli::bhavcopy::Source::Nse);
-    assert_eq!(source_name(&query, &ids(&["INFY.NS"])), "nse");
+    assert_eq!(source_name(&query, &ids(&["INFY.NS"]), &[]), "nse");
     query.source = None;
+    let instead = [Instead {
+        symbol: "AUTO:NVDA".into(),
+        source: "massive".into(),
+        instead_of: "yahoo".into(),
+        reason: String::new(),
+        last_day: String::new(),
+        starts: None,
+    }];
+    let both = ids(&["AAPL", "NVDA"]);
+    assert_eq!(source_name(&query, &both, &instead), "yahoo,massive");
     query.own = true;
-    assert_eq!(source_name(&query, &ids(&["AAPL"])), "own");
+    assert_eq!(source_name(&query, &ids(&["AAPL"]), &[]), "own");
 }
 
 #[test]
@@ -698,6 +713,23 @@ fn a_finished_backtest_is_kept_for_the_dashboard() {
         assert_eq!(mode & 0o077, 0, "{mode:o}");
     }
     assert_eq!(kept.note, None);
+
+    // One with prices of Massive neither replaces it nor makes a file.
+    let mut other = output.clone();
+    other.instead = vec![Instead {
+        symbol: "AUTO:AAPL".into(),
+        source: "massive".into(),
+        instead_of: "yahoo".into(),
+        reason: String::new(),
+        last_day: String::new(),
+        starts: None,
+    }];
+    save(&path, &other, &run, 6);
+    assert_eq!(read(&path).unwrap().tested_at, 5);
+    let fresh = folder.join("fresh.json");
+    save(&fresh, &other, &run, 6);
+    assert!(!fresh.exists());
+
     let missing = |symbol: &str| MissingDays {
         symbol: symbol.into(),
         days: vec!["2026-12-14".into()],
@@ -759,6 +791,33 @@ fn a_weekly_report_can_be_repeated_and_counts_a_week_in_the_year_it_closed() {
     );
     assert_eq!(run.period().1, "2026-04-02");
     drop(output);
+}
+
+/// Without `--from`, the first bars get the averages ready, and the test can begin at any hour.
+#[test]
+fn the_command_names_a_first_day_only_when_the_test_began_with_it() {
+    let (_, mut run) = backtest("AUTO:AAPL", bars("AAPL", 60, wave), dec!(100_000));
+    let mut command = |frame, first: &str, from: Option<&str>| {
+        let open = DateTime::parse_from_rfc3339(first).unwrap();
+        let open = open.timestamp_nanos_opt().unwrap();
+        run.opens = [(open + 59 * 60_000_000_000, open)].into();
+        (run.frame, run.args.query.from) = (frame, from.map(Into::into));
+        run.command()
+    };
+    let (noon, open) = ("2026-06-02T16:30:00Z", "2026-06-02T13:30:00Z");
+    for frame in [TimeFrame::M1, TimeFrame::H1] {
+        let said = command(frame, noon, None);
+        assert!(said.contains("--symbols AAPL --to 2026-06-02 "), "{said}");
+        for (first, from) in [(open, None), (noon, Some("2026-06-02"))] {
+            let said = command(frame, first, from);
+            assert!(
+                said.contains("--from 2026-06-02 --to 2026-06-02 "),
+                "{said}"
+            );
+        }
+    }
+    let said = command(TimeFrame::D1, noon, None);
+    assert!(said.contains("--from 2026-06-02 "), "{said}");
 }
 
 /// Has the days of every symbol that are given to it.

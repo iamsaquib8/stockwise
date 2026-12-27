@@ -272,14 +272,15 @@ fn same_window(index: Vec<Bar>, events: &[MarketEvent]) -> Result<Vec<MarketEven
         let weeks = week(first_bar)..=week(last_bar);
         let mut kept = index;
         kept.retain(|b| weeks.contains(&week(b)));
-        let ends = (kept.first().map(week), kept.last().map(week));
-        return match ends {
-            (None, _) | (_, None) => Err("no saved index bars for these dates".into()),
-            (Some(from), Some(to)) if from == *weeks.start() && to == *weeks.end() => {
-                Ok(kept.into_iter().map(MarketEvent::Bar).collect())
-            }
-            _ => too_short(),
-        };
+        if kept.is_empty() {
+            return Err("no saved index bars for these dates".into());
+        }
+        // Without one of the weeks a fall in it would not be seen.
+        let known: BTreeSet<i64> = kept.iter().map(week).collect();
+        if !bars().map(week).all(|week| known.contains(&week)) {
+            return too_short();
+        }
+        return Ok(kept.into_iter().map(MarketEvent::Bar).collect());
     }
     // Exchanges stamp the same session differently, so daily bars are lined up by day.
     let minutes = bars().all(|b| b.close_ts_ns - b.open_ts_ns < LONGEST_INTRADAY_BAR_NS);
@@ -692,7 +693,7 @@ fn about_short(short: &ShortSummary, open_orders: &[OpenOrder], currency: Curren
     if let Some(first) = short.forced_covers.first() {
         about.push(format!(
             "the account could no longer cover its losses {}: it was worth {} {} and owed shares for {}. Below \
-             {MAINTENANCE_PCT}% everything is bought back at the next open",
+             {MAINTENANCE_PCT}% everything is bought back, from the next open on",
             match covers.len() {
                 1 => "once".to_string(),
                 n => format!("{n} times, first"),
@@ -700,6 +701,12 @@ fn about_short(short: &ShortSummary, open_orders: &[OpenOrder], currency: Curren
             display_money(first.equity, currency),
             currency.code(),
             display_money(first.owed, currency),
+        ));
+    }
+    if short.ends_uncovered {
+        about.push(format!(
+            "at the last close the account was worth less than {MAINTENANCE_PCT}% of the shares it owed. A broker would \
+             buy everything back at the next open, which the data does not have"
         ));
     }
     let stuck = |o: &&OpenOrder| o.client_order_id.starts_with(FORCED_ID);

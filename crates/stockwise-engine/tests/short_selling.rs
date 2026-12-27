@@ -467,6 +467,84 @@ fn a_forced_purchase_goes_on_until_all_is_bought() {
     assert!(result.short.unwrap().forced_covers.is_empty());
 }
 
+/// A strategy can send a purchase that ends without a share, or take back the one of the account. Neither keeps
+/// the shares owed.
+#[test]
+fn a_strategy_cannot_get_out_of_a_forced_purchase() {
+    let prices = [
+        (100, 100),
+        (100, 100),
+        (165, 165),
+        (165, 165),
+        (165, 165),
+        (165, 165),
+    ];
+    let events: Vec<_> = (0..)
+        .zip(prices)
+        .map(|(day, (o, c)): (i64, (i64, i64))| {
+            let volume = if day < 3 { 1_000_000 } else { 4_000 };
+            bar_with("AAPL", day, o.into(), c.into(), volume)
+        })
+        .collect();
+    let id: InstrumentId = "AAPL".parse().unwrap();
+    let order = |name: &str, side, tif| OrderIntent::Submit {
+        client_order_id: name.into(),
+        instrument: id.clone(),
+        side,
+        qty: Qty::new(dec!(900)),
+        order_type: OrderType::Market,
+        tif,
+    };
+    let cfg = ReplayConfig {
+        fill_model: FillModel::default(),
+        ..cfg()
+    };
+    let cfg = simple("order_qty = \"1\"").config(&cfg).unwrap();
+    let run = |more: Vec<(usize, OrderIntent)>| {
+        let mut orders = vec![(0, order("sale", Sell, TimeInForce::Day))];
+        orders.extend(more);
+        run_replay(&mut Script(orders, 0), &events, &cfg).unwrap()
+    };
+    let bought = |result: &ReplayResult| -> Vec<(i64, Decimal)> {
+        let bought = fills(result).into_iter().filter(|f| f.1 == Buy);
+        bought.map(|f| (f.0, f.2)).collect()
+    };
+    let alone = run(Vec::new());
+    let want = [(3, dec!(400)), (4, dec!(400)), (5, dec!(100))];
+    assert_eq!(bought(&alone), want);
+    let forced = alone.fills[1].client_order_id.clone();
+    // The volume of day 3 is too small for all or nothing.
+    let whole = run(vec![(2, order("whole", Buy, TimeInForce::Fok))]);
+    assert_eq!(bought(&whole), want);
+    let cancelled = run(vec![(
+        3,
+        OrderIntent::Cancel {
+            client_order_id: forced,
+            instrument: id.clone(),
+        },
+    )]);
+    assert_eq!(bought(&cancelled), want);
+    assert_eq!(cancelled.rejected_orders, alone.rejected_orders + 1);
+}
+
+/// The rise comes with the last close, so no open is left to buy at.
+#[test]
+fn a_loss_that_shows_at_the_last_close_is_told() {
+    let hold = simple("order_qty = \"900\"").without_exit();
+    let events = days(&[(100, 110), (100, 100), (100, 175)]);
+    let result = test(&hold, &events);
+    let short = result.short.as_ref().unwrap();
+    assert!(short.forced_covers.is_empty() && short.ends_uncovered);
+    let own = hold.config(&cfg()).unwrap();
+    let about = assess(&result, &events, &own, Err("none".into()), 0, 0, Vec::new()).unwrap();
+    let told = |w: &String| w.contains("at the last close the account was worth less than 30%");
+    assert_eq!(about.warnings.iter().filter(|w| told(w)).count(), 1);
+    // One close earlier it is bought back, and nothing is left to tell.
+    let events = days(&[(100, 110), (100, 100), (100, 175), (175, 175)]);
+    let short = test(&hold, &events).short.unwrap();
+    assert!(short.forced_covers.len() == 1 && !short.ends_uncovered);
+}
+
 /// MSFT has no prices after the third day. What is owed of it still costs money and counts, and the report says
 /// that it could not be bought back.
 #[test]
@@ -1035,4 +1113,100 @@ fn weeks_bar_by_bar_cost_and_end_the_same_as_in_a_backtest() {
         let worth = ledger.equity(Currency::USD, prices).unwrap();
         assert_eq!(worth, whole.final_equity, "{rows:?}");
     }
+}
+
+/// The week of another share can begin on a later day, or go on when this one has no prices any more.
+#[test]
+fn the_weeks_of_another_share_do_not_change_what_borrowing_costs() {
+    let own = weeks(&[(100, 110), (100, 98), (99, 90)]);
+    let hold = simple("order_qty = \"10\"").without_exit();
+    let alone = test(&hold, &own);
+    // Three nights at 98 over the weekend, and four each at the closes of 98 and 90.
+    assert_eq!(borrow_cost(&alone), dec!(3.92) + dec!(2.94) + dec!(3.6));
+    // MSFT, which is never sold, does not trade on Mondays.
+    let other = |from: i64| -> Vec<MarketEvent> {
+        let week = |n: i64| {
+            let MarketEvent::Bar(day) = bar("MSFT", 7 * n + from, dec!(100), dec!(100)) else {
+                unreachable!()
+            };
+            MarketEvent::Bar(Bar {
+                close_ts_ns: day.close_ts_ns + (4 - from) * DAY_NS,
+                ..day
+            })
+        };
+        (0..4).map(week).collect()
+    };
+    for from in [0, 1] {
+        let together = [own.clone(), other(from)[..3].to_vec()].concat();
+        let result = test(&hold, &together);
+        assert_eq!(borrow_cost(&result), borrow_cost(&alone), "{from}");
+        assert_eq!(result.final_equity, alone.final_equity, "{from}");
+        // One week more without a price of AAPL: seven nights at its last one.
+        let longer = [own.clone(), other(from)].concat();
+        let result = test(&hold, &longer);
+        assert_eq!(
+            borrow_cost(&result),
+            borrow_cost(&alone) + dec!(6.3),
+            "{from}"
+        );
+    }
+}
+
+/// On a quote an order fills at once, and there too a purchase only gives back what is owed.
+#[test]
+fn a_purchase_on_a_quote_never_owns_a_share() {
+    let id: InstrumentId = "AAPL".parse().unwrap();
+    let cfg = simple("order_qty = \"1\"").config(&cfg()).unwrap();
+    let mut ledger = PortfolioLedger::new();
+    ledger.deposit(cfg.initial_cash).unwrap();
+    let terms = OrderTerms::Fixed {
+        currency: Currency::USD,
+        cost_model: Box::new(cfg.cost_model.clone()),
+    };
+    let mut broker = SimBroker::new(ledger, cfg.risk_limits, terms, cfg.fill_timing, true)
+        .unwrap()
+        .with_short_terms(cfg.cost_model.short.unwrap());
+    let tick = MarketEvent::Tick(stockwise_types::Tick {
+        instrument: id.clone(),
+        ts_ns: open_ns(0),
+        last: px(dec!(100)),
+        size: Qty::new(dec!(1000)),
+        bid: None,
+        ask: None,
+        session: stockwise_types::SessionState::Regular,
+    });
+    stockwise_engine::Broker::on_market(&mut broker, &tick, open_ns(0)).unwrap();
+    for (n, (side, qty, owed)) in [
+        (Buy, 1, 0),
+        (Sell, 10, 10),
+        (Buy, 11, 10),
+        (Buy, 4, 6),
+        (Buy, 6, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let order = OrderIntent::Submit {
+            client_order_id: format!("o{n}"),
+            instrument: id.clone(),
+            side,
+            qty: Qty::new(Decimal::from(qty)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Ioc,
+        };
+        broker.submit(&order, open_ns(0)).unwrap();
+        let held = stockwise_engine::Broker::ledger(&broker).position(&id);
+        let net = held.map_or(Decimal::ZERO, |p| p.net_qty());
+        assert_eq!(net, Decimal::from(-owed), "{side} {qty}");
+    }
+}
+
+#[test]
+fn a_rate_with_a_space_stays_whole_in_the_label() {
+    let text = "name='s'\nkind='breakout'\norder_qty='1'\nside='short'\nborrow_rate=' 0.25 % '";
+    let spec = TomlStrategySpec::from_toml(text).unwrap();
+    assert!(
+        spec.params_label()
+            .ends_with(" side=short borrow_rate=0.25%")
+    );
 }

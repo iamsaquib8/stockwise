@@ -185,7 +185,8 @@ trailing_stop_pct = "10"      # optional
 - **The account has to cover it.** All shares owed together can be worth at most what the account is worth when
   they are sold. The money of the sale is security and pays for nothing else.
 - **A large rise ends it.** When the account is worth less than 30% of the shares it owes at a close, everything is
-  bought back at the next open. A jump can still cost more than the account has. The result is then below
+  bought back, from the next open on. When little is traded that takes several bars, and what is left is still
+  owed. A jump can still cost more than the account has. The result is then below
   -100%, as it would be for you. Sharpe, Sortino and the drawdown count no changes below zero, and `--monte-carlo`
   ends at -100%.
 - **Every [bar size](#bar-sizes) works.** Borrowing goes by nights and not by bars: a week costs seven, and the hours of
@@ -457,6 +458,10 @@ differences between `run` and a backtest did to your own strategy, use
   Auckland, São Paulo and Mexico, are refused for these sizes. A weekly bar works everywhere.
 - **On weekly bars the [daily loss limit](paper.md#risk-limits) counts a whole week** when a backtest decides, because there
   are no prices of the days between. `run` counts the last day only, so it can place an order that the backtest refuses.
+- **On weekly bars, a week of [another symbol](#rules-that-look-at-another-symbol) that ends before a holiday can count
+  later in `run`.** That is so when the other symbol's exchange closes later than that of the share, such as New York and
+  Mumbai. A backtest uses that week. `run` decides on Friday with the week before, because it does not
+  know holidays and the other exchange could still open.
 - **After an early close the last hour of a backtest is dated to its usual end.** Its prices are right, and its
   orders fill at the next open as always.
 - **Without `--from`, the period depends on what is already saved.** Give the dates to repeat a test.

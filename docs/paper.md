@@ -266,6 +266,40 @@ shares bought at 1,000 are 100 shares at 100. The total cost stays the same. A b
 - **`run`** loads its prices again and starts the strategy anew, because its averages were made of old
   prices. It does so too when a share is split that the rules only look at. Positions and orders carry on.
 
+## New symbols
+
+When a company changes its symbol, Yahoo gives no price for the old one any more. The paper account and
+imported holdings still have it. StockWise does not find this out by itself, so name both symbols once:
+
+```bash
+stockwise order rename ZOMATO.NS ETERNAL.NS
+```
+
+- It shows what is booked under the old symbol and changes it after you agree. Quantities, costs, cash and
+  waiting orders stay as they are. A split on the same day is then found and counted as usual.
+- What you imported from a broker is renamed too, and later imports use the new symbol.
+- Stop a `run` that trades the share first, and start it again with the new symbol. The command is refused while
+  one with the old or the new symbol is on, and up to 20 minutes after one that ended without a word, as when the
+  computer was switched off.
+- `run --once` goes on with the next day: no day is decided on twice or left out. The strategy begins anew from
+  the prices and the account, as after a split, so a basket is brought to its target weights again.
+- `compare` and `report` find earlier runs under the new symbol. The list of saved signals keeps the old symbol
+  for old signals.
+- It is refused when you already have a position or a waiting order under the new symbol: two shares are never
+  joined into one. Sell it or cancel the order first. It is also refused when you traded the new symbol while you
+  held the old one, because that would change what the old shares cost.
+- It is refused, too, when the price feed does not know the new symbol, or quotes it in another currency than your
+  shares are booked in.
+- It cannot tell whether both are the same company. If the price differs a lot, or the old symbol still has a
+  price, it says so: check that before you agree.
+- Shares you imported from a broker are added to those that the same import has under the new symbol, and it says
+  so first.
+- A refusal changes nothing. If a file cannot be written on the way, the paper account stays as it was: run the
+  same command again, and it does the rest. The saved prices of the old symbol are moved last, when the rename is
+  done. If only that fails, it says so, and the same command does that as well.
+- Your settings file and your strategy files are not changed. If the settings have the old symbol, you are told
+  where. In a strategy file, change it in `[weights]` and in rules with `of` yourself.
+
 ## Run
 
 ```bash
@@ -521,7 +555,8 @@ The values above are the defaults. A refused order says why, and `order` exits w
 - Coins count per venue: `BTC-USD`, `COINBASE:BTC-USD` and `BINANCE:BTCUSDT` are three positions, each
   with its own limit. A coin under a stock exchange or broker, such as `NASDAQ:BTC-USD`, is refused.
 - A holding without a price stops orders that add risk in its currency. If its symbol no longer
-  exists, `order sell SYMBOL QTY --limit PRICE` closes it at the price you give. A price more than twice
+  exists, `order sell SYMBOL QTY --limit PRICE` closes it at the price you give. If it has another one now, see
+  [New symbols](#new-symbols). A price more than twice
   what it cost and its last known price is refused (for closing a short, less than half).
 - An order that only reduces a position passes the kill switch, the daily loss limit and
   `max_order_notional`.
