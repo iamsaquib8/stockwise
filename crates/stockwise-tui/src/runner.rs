@@ -3,6 +3,7 @@
 use crate::RestoreGuard;
 use crate::app::{DeskCommand, DeskState, DeskTab};
 use crate::feeds::DeskFeeds;
+use crate::marks::ChartTrade;
 use crate::ui;
 use anyhow::{Context, Result};
 use ratatui::crossterm::event::{self, Event};
@@ -16,8 +17,8 @@ use stockwise_engine::{
     CostModel, EngineError, OpenOrder, OrderSize, PaperBackplane, SplitCheck, price_jumped,
 };
 use stockwise_types::{
-    Bar, ExecutionEvent, InstrumentId, MarketEvent, OrderBookL2, OrderIntent, OrderType, Price,
-    Qty, RiskLimits, SessionState, Side, StartingCash, Tick, TimeInForce,
+    Bar, ExecutionEvent, Fill, InstrumentId, MarketEvent, OrderBookL2, OrderIntent, OrderType,
+    Price, Qty, RiskLimits, SessionState, Side, Split, StartingCash, Tick, TimeInForce,
 };
 use stockwise_venues::risk::{ForWaiting, LiveRisk};
 use stockwise_venues::waiting::{self, Missed};
@@ -42,6 +43,10 @@ const SLEPT_NS: i64 = 5 * 60 * 1_000_000_000;
 const NEW_SESSION_NS: i64 = 4 * 3_600 * 1_000_000_000;
 /// Pause before the volume is read again that an order waits for.
 const VOLUME_PAUSE: Duration = Duration::from_secs(70);
+/// How long the splits of a share with imported trades are taken as known.
+const SPLITS_KNOWN: Duration = Duration::from_secs(4 * 3_600);
+/// Years of days can take longer than the bars of a chart.
+const SPLITS_TIMEOUT: Duration = Duration::from_secs(20);
 /// Pause before splits are asked for again when there was no answer.
 const SPLIT_RETRY: Duration = Duration::from_secs(10);
 
@@ -180,6 +185,67 @@ impl LookUp {
                 state.looked_up(&id, quote);
                 changed = true;
             }
+        }
+        changed
+    }
+}
+
+/// Finds the splits since the first imported trade of the share on the chart, once a day.
+struct OwnSplits {
+    market: Arc<dyn MarketFeed>,
+    task: JoinSet<(InstrumentId, Result<Vec<Split>, String>)>,
+    /// The share asked for.
+    asked: Option<InstrumentId>,
+    /// When each answer is asked for again.
+    until_ns: BTreeMap<InstrumentId, i64>,
+}
+
+impl OwnSplits {
+    fn new(market: Arc<dyn MarketFeed>) -> Self {
+        Self {
+            market,
+            task: JoinSet::new(),
+            asked: None,
+            until_ns: BTreeMap::new(),
+        }
+    }
+
+    /// Returns whether `state` changed.
+    fn pump(&mut self, state: &mut DeskState) -> bool {
+        let mut changed = false;
+        while let Some(done) = self.task.try_join_next() {
+            self.asked = None;
+            if let Ok((id, splits)) = done {
+                let pause = if splits.is_ok() {
+                    SPLITS_KNOWN
+                } else {
+                    VOLUME_PAUSE
+                };
+                let pause = i64::try_from(pause.as_nanos()).unwrap_or(i64::MAX);
+                self.until_ns
+                    .insert(id.clone(), state.now_ns.saturating_add(pause));
+                state.own_splits.insert(id, splits);
+                changed = true;
+            }
+        }
+        if let Some((id, first_day)) = state.wants_splits()
+            && self.asked.as_ref() != Some(&id)
+            && self.until_ns.get(&id).is_none_or(|ns| *ns <= state.now_ns)
+        {
+            self.task = JoinSet::new();
+            self.asked = Some(id.clone());
+            let (market, now_ns) = (Arc::clone(&self.market), state.now_ns);
+            // From the day before: the clocks of the exchanges differ.
+            let from_ns = (first_day - 1).saturating_mul(86_400_000_000_000);
+            self.task.spawn(async move {
+                let ask = market.fetch_history(&id, "1d", from_ns, now_ns);
+                let splits = match tokio::time::timeout(SPLITS_TIMEOUT, ask).await {
+                    Ok(Ok(history)) => Ok(history.splits),
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(_) => Err("no answer in time".into()),
+                };
+                (id, splits)
+            });
         }
         changed
     }
@@ -750,6 +816,7 @@ pub async fn run_desk(
     let mut detail = Detail::new(Arc::clone(&market), refresh);
     let mut sizes = Sizes::new(Arc::clone(&market));
     let mut look_up = LookUp::new(Arc::clone(&market));
+    let mut own_splits = OwnSplits::new(Arc::clone(&market));
     let mut waiting_orders = WaitingOrders::new(market);
     waiting_orders.catch_up(&paper)?;
     let mut order_seq: u64 = 0;
@@ -776,6 +843,7 @@ pub async fn run_desk(
             state.select(selected.as_ref());
             dirty |= look_up.pump(&mut state);
             dirty |= detail.pump(&mut state);
+            dirty |= own_splits.pump(&mut state);
             dirty |= sizes.pump(&mut state);
         }
         if limits_read.elapsed() >= LIMITS_REFRESH {
@@ -849,6 +917,7 @@ fn sync_paper_state(state: &mut DeskState, paper: &mut PaperBackplane) -> Result
     let cash = paper.cash_balances()?;
     let positions = paper.positions()?;
     let fills = paper.recent_fills(50)?;
+    let trades = paper.all_fills()?;
     let waiting = paper.open_orders()?;
     if let Some(ticket) = state.order_ticket.as_mut() {
         // A second Enter must not send what was typed for the holdings from before.
@@ -862,6 +931,19 @@ fn sync_paper_state(state: &mut DeskState, paper: &mut PaperBackplane) -> Result
     state.paper_cash = cash;
     state.paper_positions = positions;
     state.recent_fills = fills;
+    let strategies = &state.strategies;
+    let mark = |fill: Fill| ChartTrade {
+        day: session_day(&fill.instrument, fill.ts_ns),
+        at_ns: fill.ts_ns,
+        side: fill.side,
+        qty: fill.fill_qty.as_decimal(),
+        price: fill.fill_price.as_decimal(),
+        who: waiting::strategy_of(&fill.client_order_id, strategies)
+            .unwrap_or("you")
+            .into(),
+        instrument: fill.instrument,
+    };
+    state.paper_trades = trades.into_iter().map(mark).collect();
     state.waiting_orders = waiting;
     state.sync_positions();
     Ok(())
@@ -1701,6 +1783,58 @@ mod tests {
         ) -> Result<Vec<Bar>, VenueError> {
             Ok(Vec::new())
         }
+    }
+
+    #[test]
+    fn the_chart_gets_every_trade_of_the_account() {
+        let (mut state, mut paper) = old_holding();
+        sync_paper_state(&mut state, &mut paper).unwrap();
+        let [trade] = &state.paper_trades[..] else {
+            panic!("{:?}", state.paper_trades);
+        };
+        assert_eq!((trade.qty, trade.price), (dec!(10), dec!(100)));
+        assert_eq!((trade.side, trade.who.as_str()), (Side::Buy, "you"));
+        let then = state.now_ns - 21 * 86_400_000_000_000;
+        assert_eq!(trade.day, session_day(&trade.instrument, then));
+    }
+
+    #[tokio::test]
+    async fn the_splits_of_imported_trades_are_asked_for_until_they_are_known() {
+        let (mut state, _) = old_holding();
+        let aapl = state.groups[0].symbols[0].clone();
+        state.sort = crate::SortOrder::Custom;
+        let today = session_day(&aapl, state.now_ns);
+        state.own_trades = vec![ChartTrade {
+            instrument: aapl.clone(),
+            day: today - 10,
+            at_ns: 0,
+            side: Side::Buy,
+            qty: dec!(1),
+            price: dec!(700),
+            who: "you".into(),
+        }];
+        let feed = Arc::new(AfterSplit(
+            state.now_ns - 5 * 86_400_000_000_000,
+            true.into(),
+        ));
+        let mut splits = OwnSplits::new(feed.clone());
+        async fn answer(splits: &mut OwnSplits, state: &mut DeskState) {
+            while !splits.pump(state) {
+                tokio::task::yield_now().await;
+            }
+        }
+        // Nobody asks for the paper account, or on another tab.
+        state.own_marks = true;
+        assert!(!splits.pump(&mut state) && splits.asked.is_none());
+        state.set_tab(DeskTab::Chart);
+        answer(&mut splits, &mut state).await;
+        assert!(state.own_splits[&aapl].is_err());
+        // Not again at once.
+        assert!(!splits.pump(&mut state) && splits.asked.is_none());
+        feed.1.store(false, std::sync::atomic::Ordering::Relaxed);
+        state.now_ns += 71 * 1_000_000_000;
+        answer(&mut splits, &mut state).await;
+        assert_eq!(state.own_splits[&aapl].as_ref().unwrap().len(), 1);
     }
 
     /// The same for a reverse split of 1 for 10.
