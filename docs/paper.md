@@ -171,11 +171,15 @@ stockwise order rename ZOMATO.NS ETERNAL.NS
 - It shows what is booked under the old symbol and changes it after you agree. Quantities, costs, cash and
   waiting orders stay as they are. A split on the same day is then found and counted as usual.
 - What you imported from a broker is renamed too, and later imports use the new symbol.
-- `compare` finds earlier runs of the share under the new symbol. Stop a `run` that trades it first, and start
-  it again with the new one. The list of saved signals keeps the old symbol for old signals.
+- Stop a `run` that trades the share first, and start it again with the new symbol; it is refused while one is
+  on. `run --once` goes on with the next day: no day is decided on twice or left out. The strategy begins anew
+  from the prices and the account, as after a split, so a basket is brought to its target weights again.
+- `compare` and `report` find earlier runs under the new symbol. The list of saved signals keeps the old symbol
+  for old signals.
 - It is refused when the price feed does not know the new symbol, when the two are in different currencies,
   or when you traded the new one before you last traded the old one. It cannot tell whether both are the same
-  company. If the price differs a lot, it says so: check that before you agree.
+  company. If the price differs a lot, or the old symbol still has a price, it says so: check that before you
+  agree.
 - Your settings file is not changed. If it has the old symbol, you are told where.
 - **Yahoo may name a split late.** Until it does, the account shows a loss or gain that is none, and the daily
   loss limit can refuse a buy because of it. An order sent before that is not corrected, so on the day of a split

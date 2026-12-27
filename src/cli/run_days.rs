@@ -6,7 +6,7 @@ use crate::cli::error::bail_rejected;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -220,6 +220,96 @@ impl Days {
             let share = saved.shares.entry(key(id)).or_default();
             share.decided(open_ns, last_order);
         })
+    }
+}
+
+/// Give a share the new symbol in the files of all strategies, so that no day is decided on twice or left
+/// out. It keeps every program away from the two shares until it is dropped.
+pub(super) struct Renaming {
+    files: Vec<PathBuf>,
+    held: Vec<File>,
+}
+
+impl Renaming {
+    /// `Err` with the name of a share that a program works on. Without `create` nothing is written: a lock
+    /// that no program ever took is not made.
+    pub(super) fn hold(
+        dir: &Path,
+        [old, new]: [&InstrumentId; 2],
+        create: bool,
+    ) -> Result<std::result::Result<Self, String>> {
+        let cannot = || format!("cannot read {}", dir.display());
+        let mut all = Self {
+            files: Vec::new(),
+            held: Vec::new(),
+        };
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Ok(all)),
+            Err(e) => return Err(e).with_context(cannot),
+        };
+        let shares = [old, new].map(|id| (id, file_name(&key(id).to_lowercase())));
+        let mut strategies = BTreeSet::new();
+        for entry in entries {
+            let name = entry.with_context(cannot)?.file_name();
+            let name = name.to_string_lossy();
+            if let Some(strategy) = name.strip_suffix(".json") {
+                strategies.insert(strategy.to_string());
+                all.files.push(dir.join(&*name));
+            }
+            for (_, share) in &shares {
+                strategies.extend(name.strip_suffix(&format!(".{share}.lock")).map(Into::into));
+            }
+        }
+        for strategy in strategies {
+            for (id, share) in &shares {
+                let path = dir.join(format!("{strategy}.{share}.lock"));
+                let cannot = || format!("cannot lock {}", path.display());
+                let file = match OpenOptions::new().write(true).open(&path) {
+                    Err(e) if e.kind() == ErrorKind::NotFound && !create => continue,
+                    Err(e) if e.kind() == ErrorKind::NotFound => open_lock(&path),
+                    opened => opened,
+                };
+                let file = file.with_context(cannot)?;
+                match file.try_lock() {
+                    Ok(()) => all.held.push(file),
+                    Err(TryLockError::WouldBlock) => return Ok(Err(id.to_string())),
+                    Err(TryLockError::Error(e)) => return Err(e).with_context(cannot),
+                }
+            }
+        }
+        Ok(Ok(all))
+    }
+
+    /// What was decided on for `old` counts for `new`. What a strategy kept for its next start names its
+    /// shares in many places, so that goes: it begins anew from the prices and the account, as after a split.
+    pub(super) fn rename(&self, [old, new]: [&InstrumentId; 2]) -> Result<()> {
+        let [old, new] = [old, new].map(key);
+        for file in &self.files {
+            let kept_for = |shares: &str| shares.split(',').any(|s| s == old || s == new);
+            let saved = read_file(file)?;
+            if !saved.shares.contains_key(&old) && !saved.strategies.keys().any(|s| kept_for(s)) {
+                continue;
+            }
+            let days = Days {
+                file: file.clone(),
+                _held: Vec::new(),
+            };
+            days.change(|saved| {
+                saved.strategies.retain(|shares, _| !kept_for(shares));
+                if let Some(before) = saved.shares.remove(&old) {
+                    let share = saved.shares.entry(new.clone()).or_default();
+                    if before.decided_ns > share.decided_ns {
+                        (share.decided_ns, share.last_order) =
+                            (before.decided_ns, before.last_order);
+                    }
+                    share.missed.extend(before.missed);
+                    share.missed.sort();
+                    share.missed.dedup();
+                }
+            })?;
+        }
+        Ok(())
     }
 }
 

@@ -1,6 +1,7 @@
 //! `run --once` against a `run` that stayed on, with the same recorded prices.
 
 use super::*;
+use crate::cli::run_days::{Days, Renaming};
 use stockwise_engine::TomlStrategySpec;
 
 type Build = fn() -> Box<dyn Strategy>;
@@ -1280,4 +1281,62 @@ async fn a_buy_that_is_held_up_ends_with_the_next_decision() {
         .map(|p| (p.instrument.symbol(), p.net_qty()))
         .collect();
     assert_eq!(held, [(AAPL, dec!(3)), ("NVDA", dec!(10))], "{said:#?}");
+}
+
+/// The same share under another symbol, from an evening on which `run --once` has decided already. No day is
+/// decided on twice and none is left out, whether an order waits or not.
+#[tokio::test(start_paused = true)]
+async fn a_new_symbol_neither_repeats_nor_skips_a_day() {
+    const NEW: &str = "NEWA";
+    fn each(symbol: &str) -> Box<dyn Strategy> {
+        from_file(
+            "name='each'\nkind='rules'\norder_qty='1'\nentry=['close > 0']\nexit=['close > 100000']\nexit_after_bars=1",
+            &[symbol],
+        )
+    }
+    let days = us_days(16);
+    let mut new_days = days.clone();
+    new_days.iter_mut().for_each(|b| b.instrument = inst(NEW));
+    let evenings: Vec<_> = (6..14).map(|n| after(&days, n)).collect();
+    let traded = |db: &Db| -> Vec<_> {
+        let fills = db.fills().into_iter();
+        fills.map(|f| (f.side, f.ts_ns, f.fill_price)).collect()
+    };
+    let db = Db::new("unrenamed");
+    starts(&mut session(&days, false), &db, || each(AAPL), &evenings).await;
+    let want = traded(&db);
+    assert!(want.len() > 5);
+
+    // After a buy, after a sale, and with an evening left out right after it.
+    for (cut, skip) in [(2, 0), (3, 0), (3, 1)] {
+        let db = Db::new(&format!("renamed-{cut}-{skip}"));
+        let mut once = session(&days, false);
+        starts(&mut once, &db, || each(AAPL), &evenings[..cut]).await;
+        let waiting = || -> Vec<String> {
+            let orders = db.open().open_orders().unwrap();
+            orders.into_iter().map(|o| o.client_order_id).collect()
+        };
+        let waited = waiting();
+        let dir = db.0.join("run-days");
+        let ids = [&inst(AAPL), &inst(NEW)];
+        let held = Renaming::hold(&dir, ids, true).unwrap().unwrap();
+        held.rename(ids).unwrap();
+        db.open().rename(ids[0], ids[1]).unwrap();
+        // No start can decide on the share meanwhile.
+        assert!(Days::claim(&dir, "each", &[inst(NEW)]).unwrap().is_none());
+        drop(held);
+
+        let mut once = session(&new_days, false);
+        let again = evenings[cut - 1] + HOUR_NS;
+        let said = starts(&mut once, &db, || each(NEW), &[again]).await;
+        assert_eq!(count(&said, "nothing to decide"), 1, "{said:#?}");
+        assert_eq!(waiting(), waited, "{said:#?}");
+
+        let said = starts(&mut once, &db, || each(NEW), &evenings[cut + skip..]).await;
+        assert_eq!(count(&said, "warning: missed "), skip, "{said:#?}");
+        assert!(db.fills().iter().all(|f| f.instrument == inst(NEW)));
+        if skip == 0 {
+            assert_eq!(traded(&db), want, "cut {cut}: {said:#?}");
+        }
+    }
 }

@@ -6,7 +6,8 @@
 //! user names both, sees what would change, and agrees.
 
 use crate::cli::config::WorkspaceConfig;
-use crate::cli::error::{bail_invalid, bail_rejected};
+use crate::cli::error::{CliError, bail_invalid, bail_rejected};
+use crate::cli::run_days::{self, Renaming};
 use crate::cli::{OutputFormat, holdings, own, paper, run_log, symbols};
 use anyhow::Result;
 use serde::Serialize;
@@ -58,7 +59,12 @@ fn is_running(paper: &Path, id: &InstrumentId, now_ns: i64) -> Result<bool> {
 }
 
 /// What is booked for `old`, and the last price known of it.
-fn in_paper(path: &Path, old: &InstrumentId) -> Result<(Option<String>, Option<Price>)> {
+///
+/// An error when it cannot be the same share as `new`.
+fn in_paper(
+    path: &Path,
+    [old, new]: [&InstrumentId; 2],
+) -> Result<(Option<String>, Option<Price>)> {
     let Some(account) = PaperBackplane::look(path)? else {
         return Ok((None, None));
     };
@@ -69,6 +75,7 @@ fn in_paper(path: &Path, old: &InstrumentId) -> Result<(Option<String>, Option<P
     if fills + orders == 0 {
         return Ok((None, None));
     }
+    account.check_rename(old, new)?;
     let held = account.ledger().position(old).map(|p| p.net_qty());
     let text = format!(
         "paper account: {} held, {fills} fill(s), {orders} waiting order(s)",
@@ -135,7 +142,7 @@ async fn rename(
     let now_ns = now_ns();
     // Before a mistyped symbol gets a holding.
     let quote = symbols::suggest(new, feed.fetch_quote(new).await).await?;
-    let (paper, last) = in_paper(places.paper, old)?;
+    let (paper, last) = in_paper(places.paper, [old, new])?;
     let imported = holdings::rename(places.holdings, old, new, false)?;
     let mut found = Found {
         old: name(old),
@@ -154,12 +161,27 @@ async fn rename(
             found.old
         );
     }
+    let days = run_days::dir_beside(places.paper);
+    let still_on = |share: &str| -> anyhow::Error {
+        CliError::Rejected(format!(
+            "a `run` with {share} is still on; stop it, rename the share, and start it with {}",
+            name(new)
+        ))
+        .into()
+    };
+    // `run` on minute bars keeps no days, so only its notes tell of it.
     if is_running(places.paper, old, now_ns)? {
-        bail_rejected!(
-            "a `run` with {} is still on; stop it, rename the share, and start it with {}",
-            found.old,
-            found.new
-        );
+        return Err(still_on(&found.old));
+    }
+    if let Err(share) = Renaming::hold(&days, [old, new], false)? {
+        return Err(still_on(&share));
+    }
+    if feed.fetch_quote(old).await.is_ok() {
+        found.notes.push(format!(
+            "the price feed still has a price of {0}. If {0} is another company now and you traded it since, \
+             those trades move too, so do not rename it then",
+            found.old
+        ));
     }
     if let Some(last) = last.filter(|last| price_jumped(*last, quote.last)) {
         found.notes.push(format!(
@@ -176,8 +198,10 @@ async fn rename(
             settings.join(" and ")
         ));
     }
+    // Looking for them makes their folder.
+    let has_own = places.vault.join("own").exists();
     for kind in [SegmentKind::Bars1d, SegmentKind::Bars1m] {
-        if places.vault.exists() && own::has(places.vault, old, kind) {
+        if has_own && own::has(places.vault, old, kind) {
             found.notes.push(format!(
                 "your own prices of {} stay under that name; to test {} on them, load the file again for it",
                 found.old, found.new
@@ -188,10 +212,28 @@ async fn rename(
     if !agreed(&found)? {
         return Ok(found);
     }
-    if paper.is_some() {
-        PaperBackplane::open(places.paper)?.rename(old, new, now_ns)?;
+    // Kept until all is renamed, so that no `run` begins in between.
+    let held = match Renaming::hold(&days, [old, new], true)? {
+        Ok(held) => held,
+        Err(share) => return Err(still_on(&share)),
+    };
+    // The answer can take a while, and it was about what was shown.
+    if in_paper(places.paper, [old, new])?.0 != paper
+        || holdings::rename(places.holdings, old, new, false)? != imported
+    {
+        bail_rejected!(
+            "what is booked under {} changed while this waited, so nothing was renamed; run the command again",
+            found.old
+        );
     }
+    // The account last: with it there the command finds the share again after an interruption, and each of
+    // the other steps can be done twice.
+    run_log::note_rename(&run_log::dir_beside(places.paper), old, new, now_ns)?;
     holdings::rename(places.holdings, old, new, true)?;
+    held.rename([old, new])?;
+    if paper.is_some() {
+        PaperBackplane::open(places.paper)?.rename(old, new)?;
+    }
     found.renamed = true;
     // The old symbol can go to another company, whose prices must not continue these.
     if places.vault.exists() {

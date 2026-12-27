@@ -1,6 +1,7 @@
 use super::*;
 use async_trait::async_trait;
 use rust_decimal_macros::dec;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use stockwise_engine::CostModel;
 use stockwise_types::{
@@ -9,9 +10,10 @@ use stockwise_types::{
 };
 use stockwise_venues::{History, VenueError};
 
-/// Has NEW.NS at 100, and its bars from `since_ns` on. Nothing else.
+/// Has NEW.NS at 100, and its bars from `since_ns` on. With `reused`, OLD.NS has a price as well.
 struct Feed {
     since_ns: i64,
+    reused: bool,
 }
 
 fn id(symbol: &str) -> InstrumentId {
@@ -58,6 +60,9 @@ impl MarketFeed for Feed {
         if *asked == id("NEW.NS") {
             return Ok(tick("NEW.NS", now_ns()));
         }
+        if self.reused && *asked == id("OLD.NS") {
+            return Ok(tick("OLD.NS", now_ns()));
+        }
         Err(VenueError::Timeout("test".into()))
     }
 
@@ -86,6 +91,23 @@ impl MarketFeed for Feed {
     }
 }
 
+/// Buys 10 OLD.NS once a price comes.
+fn order(paper: &mut PaperBackplane, client_order_id: &str, at_ns: i64) {
+    let order = OrderIntent::Submit {
+        client_order_id: client_order_id.into(),
+        instrument: id("OLD.NS"),
+        side: Side::Buy,
+        qty: Qty::new(dec!(10)),
+        order_type: OrderType::Market,
+        tif: TimeInForce::Gtc,
+    };
+    let (free, none) = (CostModel::none(), BTreeMap::new());
+    let (price, risk) = (px(dec!(100)), WorkspaceConfig::default().risk);
+    paper
+        .submit_for_next_price(&order, price, Currency::INR, &free, &risk, &none, at_ns)
+        .unwrap();
+}
+
 /// A paper account with 10 OLD.NS, an import with 20 of them, and saved prices.
 struct World(PathBuf);
 
@@ -100,27 +122,9 @@ impl World {
             .deposit(Money::new(dec!(100000), Currency::INR))
             .unwrap();
         let at_ns = now_ns() - DAY_NS;
-        let order = OrderIntent::Submit {
-            client_order_id: "a".into(),
-            instrument: id("OLD.NS"),
-            side: Side::Buy,
-            qty: Qty::new(dec!(10)),
-            order_type: OrderType::Market,
-            tif: TimeInForce::Gtc,
-        };
-        let (free, none) = (CostModel::none(), std::collections::BTreeMap::new());
+        order(&mut paper, "a", at_ns);
         let risk = WorkspaceConfig::default().risk;
-        paper
-            .submit_for_next_price(
-                &order,
-                px(dec!(100)),
-                Currency::INR,
-                &free,
-                &risk,
-                &none,
-                at_ns,
-            )
-            .unwrap();
+        let none = BTreeMap::new();
         let event = MarketEvent::Tick(tick("OLD.NS", at_ns));
         assert_eq!(
             paper.on_market(&event, &risk, &none, at_ns).unwrap().len(),
@@ -175,7 +179,36 @@ impl World {
         bars.unwrap().len()
     }
 
-    async fn rename(&self, since_ns: i64, [old, new]: [&str; 2], yes: bool) -> Result<Found> {
+    /// Every file and what is in it.
+    fn files(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        let (mut all, mut folders) = (BTreeMap::new(), vec![self.0.clone()]);
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    all.insert(path.clone(), std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        all
+    }
+
+    async fn rename(&self, since_ns: i64, symbols: [&str; 2], yes: bool) -> Result<Found> {
+        let feed = Feed {
+            since_ns,
+            reused: false,
+        };
+        self.rename_after(&feed, symbols, || yes).await
+    }
+
+    async fn rename_after(
+        &self,
+        feed: &Feed,
+        [old, new]: [&str; 2],
+        answer: impl FnOnce() -> bool,
+    ) -> Result<Found> {
         let places = Places {
             paper: &self.paper(),
             holdings: &self.0.join("holdings"),
@@ -189,7 +222,7 @@ impl World {
             ..WorkspaceConfig::default()
         };
         let symbols = [&id(old), &id(new)];
-        rename(&Feed { since_ns }, &cfg, &places, symbols, |_| Ok(yes)).await
+        rename(feed, &cfg, &places, symbols, |_| Ok(answer())).await
     }
 }
 
@@ -292,4 +325,57 @@ async fn nothing_changes_for_a_wrong_symbol_or_while_a_run_is_on() {
             .unwrap()
             .renamed
     );
+}
+
+#[tokio::test]
+async fn a_no_changes_no_file() {
+    let world = World::new("no");
+    let dir = run_days::dir_beside(&world.paper());
+    let days = run_days::Days::claim(&dir, "sma", &[id("OLD.NS")]).unwrap();
+    days.unwrap().note(&id("OLD.NS"), 7, None).unwrap();
+    let before = world.files();
+    let found = world.rename(0, ["OLD.NS", "NEW.NS"], false).await.unwrap();
+    assert!(!found.renamed && !found.booked.is_empty());
+    let after = world.files();
+    let files = after.keys().chain(before.keys());
+    let changed: Vec<_> = files.filter(|f| after.get(*f) != before.get(*f)).collect();
+    assert!(changed.is_empty(), "{changed:?}");
+
+    // A yes takes the days along.
+    world.rename(0, ["OLD.NS", "NEW.NS"], true).await.unwrap();
+    let saved = run_days::look(&dir, "sma").unwrap();
+    assert_eq!(saved.shares.len(), 1);
+    assert_eq!(saved.shares["AUTO:NEW.NS"].decided_ns, 7);
+}
+
+#[tokio::test]
+async fn a_change_while_the_question_waits_stops_the_rename() {
+    let world = World::new("meanwhile");
+    let feed = Feed {
+        since_ns: 0,
+        reused: true,
+    };
+    let trade = || {
+        let mut paper = PaperBackplane::open(&world.paper()).unwrap();
+        order(&mut paper, "b", now_ns());
+        true
+    };
+    let symbols = ["OLD.NS", "NEW.NS"];
+    let refused = world.rename_after(&feed, symbols, trade).await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("changed while this waited"), "{refused}");
+    assert!(world.read("groww.json").contains("OLD.NS"));
+
+    // A program that decides on the share keeps it, and so does one on the new symbol.
+    let dir = run_days::dir_beside(&world.paper());
+    for share in symbols {
+        let at_work = run_days::Days::claim(&dir, "sma", &[id(share)]).unwrap();
+        assert!(at_work.is_some());
+        let refused = world.rename(0, symbols, true).await.unwrap_err();
+        assert!(refused.to_string().contains("is still on"), "{share}");
+    }
+    // The old symbol still has a price, perhaps of another company.
+    let found = world.rename_after(&feed, symbols, || true).await.unwrap();
+    let warned = |n: &String| n.contains("still has a price of OLD.NS");
+    assert!(found.notes.iter().any(warned), "{found:?}");
 }

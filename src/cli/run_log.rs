@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use stockwise_engine::{
-    DEFAULT_ORDER_QTY, PortfolioLedger, PriceList, Rename, TomlStrategySpec, resolve_strategy_spec,
+    DEFAULT_ORDER_QTY, PortfolioLedger, PriceList, TomlStrategySpec, resolve_strategy_spec,
 };
 use stockwise_types::{InstrumentId, Qty, RiskLimits, Side, private_fs};
 use stockwise_venues::history::now_ns;
@@ -318,8 +318,8 @@ impl Past {
         })
     }
 
-    /// Use the symbols of today for the shares that were renamed in the account after this start.
-    pub(super) fn rename(&mut self, renames: &[Rename]) {
+    /// Use the symbols of today for the shares that got a new one after this start.
+    fn rename(&mut self, renames: &[Rename]) {
         let since = self.settings.started_ns;
         let later: Vec<_> = renames.iter().filter(|r| r.at_ns > since).collect();
         if later.is_empty() {
@@ -348,8 +348,60 @@ impl Past {
     }
 }
 
+/// A share that has another symbol since `at_ns`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Rename {
+    old: InstrumentId,
+    new: InstrumentId,
+    at_ns: i64,
+}
+
+/// One JSON object per line. The files of the runs stay as they were written.
+fn renames_in(dir: &Path) -> PathBuf {
+    dir.join("renames.log")
+}
+
+/// Note that `old` is called `new` from now on, so that earlier runs are found under the new symbol.
+pub(super) fn note_rename(
+    dir: &Path,
+    old: &InstrumentId,
+    new: &InstrumentId,
+    at_ns: i64,
+) -> Result<()> {
+    let path = renames_in(dir);
+    let (old, new) = (old.canonical(), new.canonical());
+    let add = || -> io::Result<()> {
+        private_fs::create_dir_all(dir)?;
+        let mut file = match private_fs::create_new(&path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                File::options().append(true).open(&path)?
+            }
+            created => created?,
+        };
+        let mut line = serde_json::to_vec(&Rename { old, new, at_ns })?;
+        line.push(b'\n');
+        file.write_all(&line)?;
+        file.sync_all()
+    };
+    add().with_context(|| format!("cannot write {}", path.display()))
+}
+
+fn renames(dir: &Path) -> Result<Vec<Rename>> {
+    let path = renames_in(dir);
+    match std::fs::read(&path) {
+        Ok(text) => {
+            let lines = text.split(|b| *b == b'\n');
+            Ok(lines
+                .filter_map(|line| serde_json::from_slice(line).ok())
+                .collect())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
 /// Every start in `dir`, the oldest first. A line that cannot be read, such as one cut off by a crash, is
-/// skipped.
+/// skipped. Shares have the symbols of today, see [`note_rename`].
 pub(super) fn read_all(dir: &Path) -> Result<Vec<Past>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -371,6 +423,10 @@ pub(super) fn read_all(dir: &Path) -> Result<Vec<Past>> {
         ));
     }
     all.sort_by_key(|p| p.settings.started_ns);
+    let renames = renames(dir)?;
+    for past in &mut all {
+        past.rename(&renames);
+    }
     Ok(all)
 }
 
@@ -509,5 +565,45 @@ mod tests {
         };
         let err = other.spec().unwrap_err().to_string();
         assert!(err.contains("cannot be compared"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_older_run_goes_by_the_symbol_that_its_share_has_now() {
+        let dir = dir("renamed");
+        let id = |symbol: &str| symbol.parse::<InstrumentId>().unwrap();
+        for (started_ns, symbol) in [(10, "A.NS"), (25, "B.NS"), (40, "A.NS")] {
+            let spec = resolve_strategy_spec("sma-cross", Qty::new(DEFAULT_ORDER_QTY)).unwrap();
+            let spec = spec.with_symbols(&[id(symbol), id("KEPT.NS")]);
+            let risk = WorkspaceConfig::default().risk;
+            let settings = Settings::of(started_ns, "sma-cross", None, None, &spec, "1d", risk);
+            let log = RunLog::start(&dir, settings).unwrap();
+            log.add(&Line::Bar(Seen {
+                symbol: id(symbol).to_string(),
+                open_ns: 1,
+                close_ns: 2,
+                traded: true,
+                orders: vec![Asked {
+                    id: "run-1".into(),
+                    symbol: id(symbol).to_string(),
+                    side: Side::Buy,
+                }],
+            }));
+        }
+        // Renamed twice, and then another share got the first symbol.
+        note_rename(&dir, &id("NSE:A"), &id("B.NS"), 20).unwrap();
+        note_rename(&dir, &id("B.NS"), &id("C.NS"), 30).unwrap();
+        let now: Vec<_> = read_all(&dir)
+            .unwrap()
+            .into_iter()
+            .map(|past| {
+                let bar = &past.bars[0];
+                assert_eq!(bar.symbol, past.settings.symbols[0]);
+                assert_eq!(bar.orders[0].symbol, bar.symbol);
+                assert_eq!(past.settings.symbols[1], "AUTO:KEPT.NS");
+                bar.symbol.clone()
+            })
+            .collect();
+        assert_eq!(now, ["AUTO:C.NS", "AUTO:C.NS", "AUTO:A.NS"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
