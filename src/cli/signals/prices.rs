@@ -15,7 +15,9 @@ use stockwise_engine::benchmark::{index_name, is_crypto, market_index};
 use stockwise_engine::{CostModel, DividendSet, lead_bars};
 use stockwise_types::{Bar, InstrumentId, MarketEvent, exchange_suffix};
 use stockwise_vault::{SegmentKind, Vault};
-use stockwise_venues::history::{Note, Reporter, load_with_lead, saved_dividends, warmup_lead_ns};
+use stockwise_venues::history::{
+    Note, Reporter, load_with_lead, range_of, saved_dividends, warmup_lead_ns,
+};
 use stockwise_venues::{MarketFeed, VenueError, route_venue, sources, venue_label};
 
 const KIND: SegmentKind = SegmentKind::Bars1d;
@@ -171,6 +173,12 @@ pub(super) async fn load(
     Prices { shares, indices }
 }
 
+/// When the day that begins at midnight UTC, `from_ns`, begins for `id`: in summer Sydney opens the evening
+/// before.
+pub(super) fn start_of_day(id: &InstrumentId, from_ns: i64) -> i64 {
+    range_of(id, (Some(from_ns), None)).0.unwrap_or(from_ns)
+}
+
 async fn load_share(
     feed: &dyn MarketFeed,
     vault: &Vault,
@@ -181,7 +189,8 @@ async fn load_share(
 ) -> Result<Loaded, String> {
     bhavcopy::refuse_raw(id).map_err(|e| e.to_string())?;
     let lead_ns = warmup_lead_ns(lead_bars(warmup), KIND);
-    let range = (Some(from_ns), Some(now_ns));
+    let start_ns = start_of_day(id, from_ns);
+    let range = (Some(start_ns), Some(now_ns));
     let mut bars = load_with_lead(feed, vault, id, KIND, range, lead_ns, &report)
         .await
         .map_err(|e| match plain_error(id, &e) {
@@ -194,7 +203,7 @@ async fn load_share(
     }
     // A long list takes minutes, and a session that ends meanwhile would be there for some shares only.
     bars.retain(|bar| is_finished(bar, now_ns));
-    let tested = &bars[bars.partition_point(|bar| bar.open_ts_ns < from_ns)..];
+    let tested = &bars[bars.partition_point(|bar| bar.open_ts_ns < start_ns)..];
     let Some(first) = tested.first() else {
         let from = DateTime::from_timestamp_nanos(from_ns).date_naive();
         return Err(format!("no daily prices since {}", day_text(from)));
@@ -235,7 +244,8 @@ async fn load_indices(
         let key = (symbol, share.dividends.is_total_return());
         let (ids, events) = periods.entry(key).or_default();
         ids.push(share.id.clone());
-        let first = share.bars.iter().find(|bar| bar.open_ts_ns >= from_ns);
+        let start_ns = start_of_day(&share.id, from_ns);
+        let first = share.bars.iter().find(|bar| bar.open_ts_ns >= start_ns);
         let ends = first.into_iter().chain(share.bars.last());
         events.extend(ends.cloned().map(MarketEvent::Bar));
     }
