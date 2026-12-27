@@ -372,7 +372,7 @@ async fn the_check_says_what_was_understood_and_opens_nothing() {
             "buys no more once its money is 15% below the highest value at a close, and still sells",
         ),
         (
-            short(),
+            self::short(),
             "sells short no more once its money is 15% below the highest value at a close, and still buys back",
         ),
         (
