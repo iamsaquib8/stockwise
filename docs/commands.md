@@ -588,7 +588,8 @@ Runs a strategy on finished bars against the paper account until `Ctrl+C`. See
 [Paper trading](paper.md#run). `--size` is the size of each buy, as for [`backtest`](#backtest).
 `--file <LIST>` takes the [symbols in a file](#symbols-from-a-file) instead of
 `--symbols`. `--once` decides on the finished day and ends, so that the computer can start
-it [once a day](paper.md#once-a-day). `--paper` is the default. `--live` is
+it [once a day](paper.md#once-a-day). `--status` trades nothing and shows whether each paper strategy is
+[still running](paper.md#is-it-still-running). `--paper` is the default. `--live` is
 refused: StockWise does not trade with real money. `--headless` has no
 effect and is [deprecated](stability.md#how-changes-are-announced).
 
