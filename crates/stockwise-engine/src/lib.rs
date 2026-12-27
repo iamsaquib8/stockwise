@@ -4,6 +4,7 @@
 
 pub mod alert_notes;
 pub mod benchmark;
+pub mod breakdown;
 pub mod calendar;
 pub mod comparison;
 pub mod costs;
@@ -24,10 +25,12 @@ mod paper_splits;
 pub mod paper_trades;
 mod paper_units;
 pub mod price_limit;
+pub mod reason;
 pub mod rebalance;
 pub mod replay;
 pub mod returns;
 pub mod risk_gate;
+mod room;
 pub mod rules;
 pub mod session;
 mod short;
@@ -47,6 +50,7 @@ pub mod verdict;
 pub mod volume;
 
 pub use alert_notes::{AlertCheck, AlertNotes, AlertState, QueuedAlert};
+pub use breakdown::{Breakdown, breakdown};
 pub use comparison::{Candidate, Choice, Highest, Together, compare_candidates};
 pub use costs::{Brokerage, Charges, CostEstimate, CostModel, Least, PriceList, SmallSale};
 pub use dividends::{DividendPayment, DividendSet, DividendSummary, closed_results};
@@ -59,15 +63,16 @@ pub use indicators::{
 };
 pub use ledger::PortfolioLedger;
 pub use live::{LiveBackplane, LiveConfirmation, LiveOrderRouter};
-pub use paper::{PaperBackplane, PaperBroker, check_order_pricing};
+pub use paper::{PaperBackplane, PaperBroker, check_order_pricing, opening_buys};
 pub use paper_copy::copy_database;
 pub use paper_splits::{BookedSplit, SplitCheck, SplitOutcome, price_jumped, split_since};
 pub use paper_trades::{RoundTrip, TripState};
+pub use reason::{Reason, ReasonKind, Reasons};
 pub use rebalance::{Every, RebalanceStrategy, Weights};
 pub use replay::{ReplayConfig, ReplayResult, run_replay, run_replay_after, run_replay_on};
 pub use risk_gate::RiskGate;
 pub use rules::{RuleCondition, RulesStrategy, Watched};
-pub use session::{Broker, step, warm_up};
+pub use session::{Broker, end_bars, ends_of_time, step, warm_up};
 pub use short::{Direction, FORCED_ID, ForcedCover, MAINTENANCE_PCT, ShortSummary, ShortTerms};
 pub use signal::{Answer, LastDay, MIN_TRADES, ShareSignal, account_for, read_answer, test_share};
 pub use signal_log::{LogEntry, Saved, SignalLog};
@@ -80,8 +85,8 @@ pub use strategies::{BreakoutStrategy, RsiReversionStrategy, SmaCrossStrategy, e
 pub use strategy::{MissedRebalance, Strategy, StrategyContext};
 pub use today::{QuoteDate, StartPrice};
 pub use toml_strategy::{
-    StrategyKind, TomlStrategySpec, load_toml_strategy, parse_toml_strategy, resolve_strategy,
-    resolve_strategy_source, resolve_strategy_spec,
+    Explained, StrategyKind, TomlStrategySpec, load_toml_strategy, parse_toml_strategy,
+    resolve_strategy, resolve_strategy_source, resolve_strategy_spec,
 };
 pub use validation::{
     BestOf, CpcvReport, CpcvTrial, MAX_CPCV_SPLITS, MonteCarloSummary, PboResult, SplitRange,

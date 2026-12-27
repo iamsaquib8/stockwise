@@ -20,9 +20,9 @@ use std::io::{IsTerminal, Read};
 use std::time::Duration;
 use stockwise_engine::{
     CostModel, DEFAULT_ORDER_QTY, DividendSet, FillTiming, ReplayConfig, TomlStrategySpec,
-    benchmark::assess, benchmark::is_crypto, cold_symbols, lead_bars, monte_carlo_bootstrap,
-    period_count, resolve_strategy_spec, run_cpcv, run_cpcv_all, run_replay_after,
-    run_walk_forward, split_warmup,
+    benchmark::assess, benchmark::is_crypto, breakdown, cold_symbols, lead_bars,
+    monte_carlo_bootstrap, period_count, resolve_strategy_spec, run_cpcv, run_cpcv_all,
+    run_replay_after, run_walk_forward, split_warmup,
 };
 use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, Money, Qty, RiskLimits};
 use stockwise_vault::{OwnPrices, SegmentKind, SegmentMeta, Vault, VerifyResult};
@@ -678,6 +678,7 @@ async fn backtest(
         let ground = (&earlier[..], &events[..], &replay_cfg);
         let mut output = test_strategy(spec, name, ground, args, index.clone())?;
         output.symbol = symbols.join(",");
+        output.breakdown = breakdown(&output.result, &ids, &events)?;
         output.source = report::source_name(query, &ids, &instead);
         output.instead.clone_from(&instead);
         output.last_bar = report::last_bar(frame, &events);
@@ -725,7 +726,8 @@ fn test_strategy(
         .with_context(|| format!("failed to load strategy `{name}`"))?;
     let result = run_replay_after(strat.as_mut(), earlier, events, replay_cfg)
         .with_context(|| format!("backtest replay failed for `{name}`"))?;
-    for warning in strat.warnings() {
+    let warnings = [strat.warnings(), strat.left_out()].concat();
+    for warning in &warnings {
         if alone {
             eprintln!("warning: {warning}");
         } else {
@@ -774,7 +776,7 @@ fn test_strategy(
         index,
         warmup,
         period_count(earlier),
-        strat.warnings(),
+        warnings,
     )?;
     let cold = cold_symbols(earlier, events, warmup);
     assessment.warnings.extend(cold.iter().map(|(id, bars)| {
@@ -799,6 +801,7 @@ fn test_strategy(
         walk_forward: wf,
         monte_carlo: mc,
         cpcv: cv,
+        breakdown: Default::default(),
         assessment,
     })
 }
@@ -1021,7 +1024,7 @@ pub(super) fn desk_state(
     Ok(state)
 }
 
-/// Launch the 16-tool `rmcp` MCP server (`stdio` or loopback-only streamable HTTP).
+/// Launch the 17-tool `rmcp` MCP server (`stdio` or loopback-only streamable HTTP).
 ///
 /// `config` is the `--config` file, which is read again for each order.
 pub async fn run_mcp(
@@ -1030,6 +1033,7 @@ pub async fn run_mcp(
     watch: &[String],
     transport: &str,
     port: Option<u16>,
+    read_only: bool,
 ) -> Result<()> {
     let (settings, file) = (cfg.clone(), config.map(std::path::Path::to_path_buf));
     let compare = move |asked| -> stockwise_mcp::Compared {
@@ -1049,6 +1053,9 @@ pub async fn run_mcp(
         });
     if cfg.practice_orders.alpaca && transport == "stdio" {
         server = server.staging();
+    }
+    if read_only {
+        server = server.reading_only();
     }
     match transport {
         "stdio" => stockwise_mcp::serve_stdio(server).await,

@@ -242,6 +242,36 @@ fn example(name: &str) -> String {
     file.join(name).to_str().unwrap().into()
 }
 
+/// A rule that sells short, as a file for the command and as a text for the AI app.
+#[test]
+fn a_short_rule_from_the_chat_gives_the_numbers_of_the_command() {
+    let home = Home::new("short-text");
+    let mut server = Server::start(&home);
+    let text = "name = 'down'\nkind = 'rules'\nsize = '20%'\nside = 'short'\nborrow_rate = '6%'\n\
+                entry = ['close < sma(20)']\nexit = ['close > sma(20)']\ntrailing_stop_pct = '9'\n";
+    let path = home.0.join("down.toml");
+    std::fs::write(&path, text).unwrap();
+    let path = path.to_str().unwrap();
+    for (symbols, options, more) in [
+        ("AAPL,MSFT", &[][..], json!({ "symbols": "AAPL,MSFT" })),
+        (
+            "JPM,JNJ",
+            &["--resolution", "1w"][..],
+            json!({ "symbols": "JPM,JNJ", "resolution": "1w" }),
+        ),
+    ] {
+        let cli = home.cli(path, symbols, options).unwrap();
+        let tool = server.backtest(text, more).unwrap();
+        assert!(cli["result"]["short"].is_object(), "{cli}");
+        assert!(tool["fill_count"].as_u64().unwrap() > 4, "{tool}");
+        assert_same(&cli, &tool);
+    }
+    let cli = home.cli(path, "INFY.NS", &[]).unwrap_err();
+    let tool = server.backtest(text, json!({ "symbol": "INFY.NS" }));
+    let why = tool.unwrap_err();
+    assert!(cli.contains("INFY") && why.contains("INFY"), "{cli} {why}");
+}
+
 /// `report` without `key` in its walk-forward windows, all of which have it.
 fn without(report: &Value, key: &str) -> Value {
     let mut report = report.clone();
@@ -266,8 +296,8 @@ fn assert_same(cli: &Value, tool: &Value) {
     let mut want: Map<String, Value> = cli.as_object().unwrap().clone();
     let result = want.remove("result").unwrap();
     want.extend(result.as_object().unwrap().clone());
-    // The tool leaves these out: one is too long for an AI app, the other is `refused` in short.
-    for left_out in ["equity_curve", "reject_reasons"] {
+    // The tool leaves these out: two are too long for an AI app, and the last is `refused` in short.
+    for left_out in ["equity_curve", "breakdown", "reject_reasons"] {
         assert!(want.remove(left_out).is_some(), "{left_out}");
     }
     // The tool does not name the source of its prices and the last bar yet (issue 338).

@@ -456,6 +456,31 @@ mod unix {
         assert!(!connect(&mut place.plain(&args)).contains("--data-dir"));
     }
 
+    /// Claude Code keeps its own settings, so they are read to know what the entry was before.
+    #[test]
+    fn connecting_claude_code_again_says_that_it_can_do_more() {
+        let place = Place::new("claude-reads");
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake-bin");
+        let connect = |options: &[&str]| {
+            let args = [&["connect", "claude-code"], options].concat();
+            let mut command = place.plain(&args);
+            command.env_remove("CLAUDE_CONFIG_DIR");
+            command.env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+            let out = command.env("ENTRY", place.0.join("entry")).output();
+            let out = out.unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .contains("Until now this app could only read")
+        };
+        assert!(!connect(&[]));
+        let settings =
+            r#"{"mcpServers":{"stockwise":{"command":"stockwise","args":["mcp","--read-only"]}}}"#;
+        std::fs::write(place.0.join("home/.claude.json"), settings).unwrap();
+        assert!(!connect(&["--read-only"]));
+        assert!(connect(&[]));
+    }
+
     /// An AI app starts the server with an environment of its own, so the entry names the folder.
     #[test]
     fn connect_passes_the_folder_on_and_the_server_uses_it() {

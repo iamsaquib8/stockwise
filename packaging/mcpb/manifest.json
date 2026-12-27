@@ -33,7 +33,7 @@
     },
     {
       "name": "get_bars",
-      "description": "Only reads: returns the latest OHLCV bars, from the local .swv vault when it is up to date, else from the live feed. If `note` is set, the bars are old: say so. Informational data only."
+      "description": "Only reads: returns OHLCV prices, saved or from the live feed. Without dates: the newest bars. For certain days give `from` and `to`; for a long period add `summary`, which gives the first and last close, the highest and the lowest price instead of rows. `cut` says what is left out and how to get it. If `note` is set, say it. Informational data only."
     },
     {
       "name": "get_orderbook",
@@ -57,11 +57,15 @@
     },
     {
       "name": "vault_export",
-      "description": "Only reads: returns local .swv records for a symbol as JSON or CSV (exact Decimal strings)."
+      "description": "Only reads: returns records saved in the local vault as JSON or CSV, oldest first, for certain days with `from` and `to`. Use it for CSV and for recorded prices (`ticks`), and get_bars for all other questions about prices. `cut` says what is left out and how to get it."
     },
     {
       "name": "list_strategies",
       "description": "Only reads: lists the built-in strategies (sma-cross, rsi-reversion, breakout) and the TOML v2 strategy schema, with rules, baskets, position sizes and stops."
+    },
+    {
+      "name": "check_strategy",
+      "description": "Only reads: checks the text of a strategy file that you wrote and says in plain words what the rule does: when it buys and sells, size and stops. Downloads and saves nothing. An error names the line to correct. Use it before run_backtest when the user describes a rule of their own."
     },
     {
       "name": "run_backtest",

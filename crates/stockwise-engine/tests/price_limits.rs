@@ -5,8 +5,8 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use stockwise_bus::EventEnvelope;
 use stockwise_engine::{
-    CostModel, FillModel, FillTiming, ReplayConfig, ReplayResult, Strategy, StrategyContext,
-    TomlStrategySpec, run_replay,
+    CostModel, FillModel, FillTiming, ReasonKind, ReplayConfig, ReplayResult, Strategy,
+    StrategyContext, TomlStrategySpec, run_replay,
 };
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price,
@@ -332,4 +332,135 @@ fn a_basket_buys_the_share_when_it_trades_again() {
     let paid = first(SHARE);
     assert!(paid >= dec!(108) && paid < dec!(110), "{paid}");
     assert!(!result.volume.locked.is_empty());
+}
+
+/// A rule that buys when a day ends above its open, on the days of several shares.
+fn rule(lines: &str, bars: &[Bar]) -> ReplayResult {
+    let text =
+        format!("name = 'r'\nkind = 'rules'\norder_qty = '10'\nentry = ['close > open']\n{lines}");
+    let spec: TomlStrategySpec = toml::from_str(&text).unwrap();
+    let mut ids: Vec<InstrumentId> = Vec::new();
+    for bar in bars {
+        if !ids.contains(&bar.instrument) {
+            ids.push(bar.instrument.clone());
+        }
+    }
+    let mut events: Vec<_> = bars.iter().cloned().map(MarketEvent::Bar).collect();
+    events.sort_by_key(MarketEvent::ts_ns);
+    let mut strategy = spec.with_symbols(&ids).build().unwrap();
+    run_replay(strategy.as_mut(), &events, &cfg()).unwrap()
+}
+
+/// The day of each fill, with its side and symbol.
+fn by_day(result: &ReplayResult) -> Vec<(i64, Side, &str)> {
+    let day = |f: &stockwise_types::Fill| f.ts_ns / (24 * HOUR_NS) - MONDAY;
+    let fills = result.fills.iter();
+    fills
+        .map(|f| (day(f), f.side, f.instrument.symbol()))
+        .collect()
+}
+
+/// Weekdays that open and close at these prices.
+fn moving(symbol: &str, prices: &[(Decimal, Decimal)]) -> Vec<Bar> {
+    let weekdays = (0..).filter(|day| day % 7 < 5);
+    let one = |(day, (open, close)): (i64, &(Decimal, Decimal))| {
+        let (open, close) = (*open, *close);
+        bar(symbol, day, [open, open.max(close), open.min(close), close])
+    };
+    weekdays.zip(prices).map(one).collect()
+}
+
+#[test]
+fn a_stop_loss_and_a_target_wait_at_the_lower_limit_and_keep_their_reason() {
+    // Bought on Tuesday at 100. On Thursday and Friday the share is locked at its lower limit, 10% down each
+    // time, and on Monday it trades again.
+    let days = |wednesday: Decimal, limits: [Decimal; 2]| {
+        let [thursday, friday] = limits;
+        let prices = [
+            (dec!(99), dec!(100)),
+            (dec!(100), dec!(100)),
+            (dec!(100), wednesday),
+            (thursday, thursday),
+            (friday, friday),
+            (dec!(85), dec!(85)),
+            (dec!(85), dec!(85)),
+        ];
+        moving(SHARE, &prices)
+    };
+    let both =
+        "exit = ['close < 1']\nstop_loss_pct = '5'\ntake_profit_pct = '4'\nwait_after_exit = 5";
+    for (bars, kind) in [
+        (
+            days(dec!(94), [dec!(84.6), dec!(76.14)]),
+            ReasonKind::StopLoss,
+        ),
+        // While the sale at the target waits, the price falls through the stop as well.
+        (
+            days(dec!(105), [dec!(94.5), dec!(85.05)]),
+            ReasonKind::TakeProfit,
+        ),
+    ] {
+        let result = rule(both, &bars);
+        assert_eq!(by_day(&result), [(1, Buy, "TINY.NS"), (7, Sell, "TINY.NS")]);
+        let [locked] = &result.volume.locked[..] else {
+            panic!("{:?}", result.volume);
+        };
+        assert_eq!((locked.side, locked.days), (Sell, 2));
+        let sale = &result.fills[1].client_order_id;
+        assert_eq!(*sale, locked.client_order_id);
+        assert_eq!(result.reasons[sale].kind, kind);
+    }
+}
+
+#[test]
+fn a_share_that_cannot_be_sold_keeps_its_place() {
+    // It is bought on Tuesday, asks to be sold on Wednesday and is locked on Thursday and Friday.
+    let mut bars = moving(
+        SHARE,
+        &[
+            (dec!(99), dec!(100)),
+            (dec!(100), dec!(100)),
+            (dec!(100), dec!(94)),
+            (dec!(84.6), dec!(84.6)),
+            (dec!(76.14), dec!(76.14)),
+            (dec!(80), dec!(80)),
+            (dec!(80), dec!(80)),
+            (dec!(80), dec!(80)),
+        ],
+    );
+    // The other one gives a signal every day from Wednesday on.
+    let still = (dec!(50), dec!(50));
+    let rises = (dec!(50), dec!(50.5));
+    let other = [still, still, rises, rises, rises, rises, rises, rises];
+    bars.extend(moving("OTHER.NS", &other));
+    let one = "exit = ['close < 1']\nstop_loss_pct = '5'\nmax_positions = 1";
+    // The sale fills on Monday, and its place is free from the end of that day on.
+    let result = rule(one, &bars);
+    assert_eq!(
+        by_day(&result),
+        [
+            (1, Buy, "TINY.NS"),
+            (7, Sell, "TINY.NS"),
+            (8, Buy, "OTHER.NS")
+        ]
+    );
+}
+
+#[test]
+fn a_buy_that_ends_at_the_upper_limit_gives_its_place_back() {
+    // Both rise on Monday, and the first of the list gets the only place. It is locked on Tuesday.
+    let mut bars = moving(
+        SHARE,
+        &[
+            (dec!(99), dec!(100)),
+            (dec!(105), dec!(105)),
+            (dec!(105), dec!(105)),
+            (dec!(105), dec!(105)),
+        ],
+    );
+    bars.extend(moving("OTHER.NS", &[(dec!(50), dec!(50.5)); 4]));
+    let result = rule("exit = ['close < 1']\nmax_positions = 1", &bars);
+    assert_eq!(by_day(&result), [(2, Buy, "OTHER.NS")]);
+    assert_eq!(result.volume.locked.len(), 1);
+    assert_eq!(result.volume.locked[0].side, Buy);
 }

@@ -3,7 +3,7 @@ use super::*;
 use crate::cli::run_days::Days;
 use async_trait::async_trait;
 use rust_decimal_macros::dec;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use stockwise_engine::{
     CostModel, FillTiming, ReplayConfig, SmaCrossStrategy, StrategyContext, TrailingStopStrategy,
     run_replay, run_replay_after,
@@ -14,6 +14,8 @@ use stockwise_venues::risk::ReadLimits;
 
 #[path = "run_frames_tests.rs"]
 mod frames;
+#[path = "run_pause_tests.rs"]
+mod paused;
 #[path = "same_charges_tests.rs"]
 mod same_charges;
 
@@ -55,6 +57,8 @@ struct Venue {
     daily: Vec<Bar>,
     /// Extra time before the bar that opened at the first value appears.
     late: Option<(i64, i64)>,
+    /// The bars of this share come so much later than they end.
+    late_share: Option<(InstrumentId, i64)>,
     /// What a finished day closes at while its official close is late.
     unofficial: Option<Bar>,
     /// What the venue gives for the day of this bar until then, with the price before the closing auction.
@@ -76,7 +80,11 @@ struct Venue {
     no_quotes: bool,
     /// How long an answer with a quote is on its way.
     quotes_take: Option<Duration>,
+    /// Happens while the venue is asked for a history.
+    meanwhile: Option<Meanwhile>,
 }
+
+type Meanwhile = Arc<dyn Fn() + Send + Sync>;
 
 /// Asked for the history of a share after a point in time, the venue does not answer the `times` given,
 /// counted from 0: it gives the bar, and says nothing about splits.
@@ -213,8 +221,9 @@ impl MarketFeed for Venue {
         } else {
             &self.bars
         };
-        let late = |b: &Bar| match self.late {
-            Some((open_ns, by)) if open_ns == b.open_ts_ns => by,
+        let late = |b: &Bar| match (self.late, &self.late_share) {
+            (Some((open_ns, by)), _) if open_ns == b.open_ts_ns => by,
+            (_, Some((share, by))) if *share == b.instrument => *by,
             _ => 0,
         };
         let asked = |b: &&Bar| b.instrument == *id && (from_ns..=to_ns).contains(&b.open_ts_ns);
@@ -248,6 +257,9 @@ impl MarketFeed for Venue {
         from_ns: i64,
         to_ns: i64,
     ) -> Result<History, VenueError> {
+        if let Some(meanwhile) = &self.meanwhile {
+            meanwhile();
+        }
         if let Some(refusal) = &self.refuses
             && refusal.id == *id
             && refusal.after_ns <= self.clock.now_ns()
@@ -443,11 +455,21 @@ impl Db {
         paper
     }
 
+    fn pauses(&self) -> Pauses {
+        std::fs::create_dir_all(&self.0).unwrap();
+        Pauses::beside(&self.0.join("paper.db"))
+    }
+
     fn fills(&self) -> Vec<Fill> {
         let mut fills = self.open().recent_fills(usize::MAX >> 1).unwrap();
         fills.reverse();
         fills
     }
+}
+
+/// For a broker that no strategy uses.
+fn no_pauses() -> (&'static str, Pauses) {
+    ("none", Pauses::beside(Path::new("/nonexistent/paper.db")))
 }
 
 impl Drop for Db {
@@ -478,6 +500,7 @@ struct Session1 {
     bars: Vec<Bar>,
     daily: Vec<Bar>,
     late: Option<(i64, i64)>,
+    late_share: Option<(InstrumentId, i64)>,
     unofficial: Option<Bar>,
     /// What the venue gives for the day of this bar until then, with the price before the closing auction.
     before_final: Option<(Bar, i64)>,
@@ -500,6 +523,7 @@ struct Session1 {
     ended: std::sync::Mutex<BTreeMap<InstrumentId, i64>>,
     sleep: Option<(i64, i64)>,
     basket: bool,
+    picks: bool,
     /// Bars of symbols that the rules only look at.
     references: Vec<Bar>,
     /// Bars of a share that is only held.
@@ -521,6 +545,8 @@ struct Session1 {
     /// Seconds between two quotes, if not the usual ones.
     poll_secs: Option<u64>,
     quotes_take: Option<Duration>,
+    /// Happens while the venue is asked for a history.
+    meanwhile: Option<Meanwhile>,
     charges: PriceList,
     /// What `compare` would find.
     kept: std::cell::RefCell<Vec<Line>>,
@@ -534,6 +560,7 @@ impl Session1 {
             bars: bars.to_vec(),
             daily: bars.to_vec(),
             late: None,
+            late_share: None,
             unofficial: None,
             before_final: None,
             odd: Vec::new(),
@@ -550,6 +577,7 @@ impl Session1 {
             ended: std::sync::Mutex::default(),
             sleep: None,
             basket: false,
+            picks: false,
             references: Vec::new(),
             only_held: Vec::new(),
             closes: false,
@@ -561,6 +589,7 @@ impl Session1 {
             label: "test",
             poll_secs: None,
             quotes_take: None,
+            meanwhile: None,
             charges: PriceList::default(),
             kept: Default::default(),
         }
@@ -612,6 +641,7 @@ impl Session1 {
             },
             daily: [&self.daily[..], &self.references, &self.only_held].concat(),
             late: self.late,
+            late_share: self.late_share.clone(),
             unofficial: self.unofficial.clone(),
             before_final: self.before_final.clone(),
             odd: self.odd.clone(),
@@ -624,6 +654,7 @@ impl Session1 {
             early: self.early,
             no_quotes: self.no_quotes,
             quotes_take: self.quotes_take,
+            meanwhile: self.meanwhile.clone(),
         };
         let mut symbols: Vec<_> = self.bars.iter().map(|b| b.instrument.clone()).collect();
         symbols.sort();
@@ -642,7 +673,9 @@ impl Session1 {
             .filter(|b| {
                 let late = self.late.filter(|(open_ns, _)| *open_ns == b.open_ts_ns);
                 let late = late.filter(|_| self.frame.is_some());
-                b.close_ts_ns + late.map_or(0, |(_, by)| by) < from_ns
+                let share = self.late_share.iter().find(|(id, _)| *id == b.instrument);
+                let by = late.map_or(0, |(_, by)| by) + share.map_or(0, |(_, by)| *by);
+                b.close_ts_ns + by < from_ns
             })
             .map(|b| as_of(b, self.split.as_ref(), if self.stale { 0 } else { from_ns }))
             .collect();
@@ -699,7 +732,9 @@ impl Session1 {
             once,
             charges: self.charges,
             basket: self.basket,
+            picks: self.picks,
             references: known.into_iter().collect(),
+            pauses: db.pauses(),
         };
         let mut said = Vec::new();
         let mut report = |r: Report<'_>| {
@@ -1535,7 +1570,14 @@ fn orders_due_at_one_open_do_not_know_the_closes_of_that_bar() {
     paper
         .deposit(Money::new(dec!(100000), Currency::USD))
         .unwrap();
-    let mut broker = RunBroker::new(paper, fixed(limits()), Currency::USD, "run-1".into(), false);
+    let mut broker = RunBroker::new(
+        paper,
+        fixed(limits()),
+        Currency::USD,
+        "run-1".into(),
+        no_pauses(),
+        false,
+    );
     broker.trading = true;
     let bars = |day: i64, prices: [(i64, i64); 2]| -> Vec<Bar> {
         let bars = [AAPL, "MSFT"].into_iter().zip(prices);
@@ -2332,6 +2374,7 @@ fn the_fill_of_another_run_does_not_free_the_cash_of_a_waiting_buy() {
             fixed(limits),
             Currency::USD,
             prefix.into(),
+            no_pauses(),
             false,
         );
         broker.trading = true;
@@ -2562,6 +2605,7 @@ fn a_price_in_another_unit_values_nothing_and_its_order_leaves_no_cash_behind() 
         fixed(limits()),
         Currency::USD,
         "run-1".into(),
+        no_pauses(),
         false,
     );
     broker.trading = true;
@@ -2803,6 +2847,7 @@ async fn a_strategy_starts_again_on_the_prices_the_venue_gives_now() {
         bars: listed.clone(),
         daily: listed,
         late: None,
+        late_share: None,
         unofficial: None,
         before_final: None,
         down,
@@ -2814,6 +2859,7 @@ async fn a_strategy_starts_again_on_the_prices_the_venue_gives_now() {
         early: None,
         no_quotes: false,
         quotes_take: None,
+        meanwhile: None,
     };
     // In the prices of old shares, before a split and before the smallest reverse split there is.
     let before = |new: i64, old: i64, bar: &Bar| {

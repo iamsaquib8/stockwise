@@ -41,44 +41,80 @@ async fn locked_days_trade_alike_in_run_once_a_run_that_stayed_on_and_the_backte
     let mut sides = BTreeSet::new();
     // From two starts, so that a buy meets a limit and a sale does.
     for first in [6, 7] {
-        let days = locked_days();
-        let events: Vec<_> = days.iter().cloned().map(MarketEvent::Bar).collect();
-        let cfg = ReplayConfig {
-            initial_cash: Money::new(dec!(100000), Currency::INR),
-            cost_model: CostModel::for_instrument(&inst(RELIANCE)),
-            risk_limits: limits(),
-            allow_short: false,
-            fill_timing: FillTiming::NextOpen,
-            fill_model: stockwise_engine::FillModel::default(),
-            dividends: Default::default(),
-        };
-        let (earlier, tested) = events.split_at(first);
-        let tested = run_replay_after(in_and_out().as_mut(), earlier, tested, &cfg).unwrap();
-        sides.extend(tested.volume.locked.iter().map(|l| l.side == Side::Buy));
-        let want = trades(&tested.fills, &days);
-        assert!(want.len() > 5, "{want:?}");
-
-        let evening = |n: usize| days[n].close_ts_ns + 40 * MINUTE_NS;
-        let mut on = session(&days, false);
-        let tag = format!("limits-{first}");
-        let (from, to) = (days[first].close_ts_ns - MINUTE_NS, evening(17));
-        let stayed = stayed_on(&tag, &mut on, in_and_out, from, to).await;
-        assert_eq!(stayed, want, "stayed on from {first}");
-
-        let db = Db::new(&format!("once-{tag}"));
-        let mut once = session(&days, false);
-        let at: Vec<_> = (first..18).map(evening).collect();
-        let said = starts(&mut once, &db, in_and_out, &at).await;
-        assert_eq!(trades(&db.fills(), &days), want, "{said:#?}");
-        // Each order that met such a day is named with what happens to it.
-        for locked in &tested.volume.locked {
-            let (limit, then) = match locked.side {
-                Side::Buy => ("upper limit, where nobody sold", "was cancelled"),
-                Side::Sell => ("lower limit, where nobody bought", "goes on"),
-            };
-            let told = |s: &&String| s.contains(limit) && s.contains(then);
-            assert!(said.iter().any(|s| told(&s)), "{limit}: {said:#?}");
-        }
+        sides.extend(all_alike("each", in_and_out, &locked_days(), first, 6).await);
     }
     assert_eq!(sides.len(), 2, "a buy and a sale");
+}
+
+/// Bought at 100 or 101, down 6% on day 11, and then locked for two days.
+#[tokio::test(start_paused = true)]
+async fn a_stop_loss_waits_alike_at_the_lower_limit() {
+    let days = days_with(&[
+        (11, dec!(100), dec!(94)),
+        (12, dec!(84.60), dec!(84.60)),
+        (13, dec!(76.14), dec!(76.14)),
+        (14, dec!(80), dec!(79)),
+    ]);
+    let stop: Build = || {
+        from_file(
+            "name='stop'\nkind='rules'\norder_qty='1'\nentry=['close > open']\nexit=['close < 1']\n\
+             stop_loss_pct='5'\nwait_after_exit=9",
+            &[RELIANCE],
+        )
+    };
+    let sides = all_alike("stop", stop, &days, 7, 2).await;
+    assert_eq!(sides, BTreeSet::from([false]), "only the sale");
+}
+
+/// The trades of the backtest are at least `least`, and the other two make the same ones. Returns for each order that
+/// met a locked day whether it is a buy.
+async fn all_alike(
+    tag: &str,
+    build: Build,
+    days: &[Bar],
+    first: usize,
+    least: usize,
+) -> BTreeSet<bool> {
+    let events: Vec<_> = days.iter().cloned().map(MarketEvent::Bar).collect();
+    let cfg = ReplayConfig {
+        initial_cash: Money::new(dec!(100000), Currency::INR),
+        cost_model: CostModel::for_instrument(&inst(RELIANCE)),
+        risk_limits: limits(),
+        allow_short: false,
+        fill_timing: FillTiming::NextOpen,
+        fill_model: stockwise_engine::FillModel::default(),
+        dividends: Default::default(),
+    };
+    let (earlier, tested) = events.split_at(first);
+    let tested = run_replay_after(build().as_mut(), earlier, tested, &cfg).unwrap();
+    let want = trades(&tested.fills, days);
+    assert!(want.len() >= least, "{want:?}");
+
+    let evening = |n: usize| days[n].close_ts_ns + 40 * MINUTE_NS;
+    let mut on = session(days, false);
+    let tag = format!("limits-{tag}-{first}");
+    let (from, to) = (days[first].close_ts_ns - MINUTE_NS, evening(17));
+    let stayed = stayed_on(&tag, &mut on, build, from, to).await;
+    assert_eq!(stayed, want, "stayed on from {first}");
+
+    let db = Db::new(&format!("once-{tag}"));
+    let mut once = session(days, false);
+    let at: Vec<_> = (first..18).map(evening).collect();
+    let said = starts(&mut once, &db, build, &at).await;
+    assert_eq!(trades(&db.fills(), days), want, "{said:#?}");
+    // Each order that met such a day is named with what happens to it.
+    for locked in &tested.volume.locked {
+        let (limit, then) = match locked.side {
+            Side::Buy => ("upper limit, where nobody sold", "was cancelled"),
+            Side::Sell => ("lower limit, where nobody bought", "goes on"),
+        };
+        let told = |s: &&String| s.contains(limit) && s.contains(then);
+        assert!(said.iter().any(|s| told(&s)), "{limit}: {said:#?}");
+    }
+    tested
+        .volume
+        .locked
+        .iter()
+        .map(|l| l.side == Side::Buy)
+        .collect()
 }

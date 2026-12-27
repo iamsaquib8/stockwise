@@ -6,7 +6,8 @@ use crate::dividends::{self, DividendPayment, DividendSet, closed_results};
 use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
 use crate::ledger::PortfolioLedger;
-use crate::session::step;
+use crate::reason::Reason;
+use crate::session::{end_bars, ends_of_time, step};
 use crate::short::{ShortSummary, why_no_short};
 use crate::sim::{FillTiming, OpenOrder, OrderTerms, SimBroker};
 use crate::stats::{deflated_sharpe, probabilistic_sharpe};
@@ -15,7 +16,7 @@ use crate::volume::{FillModel, VolumeEffects};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use stockwise_bus::{BusEvent, ReplayQueue, SimulatedClock};
 use stockwise_types::{Bar, Currency, Fill, InstrumentId, MarketEvent, Money, RiskLimits};
 
@@ -104,6 +105,12 @@ pub struct ReplayResult {
     /// What selling short did. `None` for a strategy that does not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short: Option<ShortSummary>,
+    /// Why each order that filled was sent, by its `client_order_id`.
+    #[serde(default, skip)]
+    pub reasons: BTreeMap<String, Reason>,
+    /// The price at which orders filled.
+    #[serde(default, skip)]
+    pub fill_timing: FillTiming,
 }
 
 /// Dividends and the cost of borrowed shares in the order they were booked, for [`dividends::closed_results`].
@@ -277,7 +284,12 @@ pub fn run_replay_on(
     let mut opens = &opens[..];
     let mut equity_curve: Vec<(i64, Decimal)> = Vec::with_capacity(events.len());
     let mut seq = 0;
+    let (mut reasons, mut most_reasons) = (BTreeMap::new(), MOST_REASONS);
+    let mut in_order: Vec<&MarketEvent> = events.iter().collect();
+    in_order.sort_by_key(|event| event.ts_ns());
+    let mut ends = ends_of_time(in_order).into_iter();
     while let Some(env) = queue.pop_next(&clock) {
+        let last = ends.next() == Some(true);
         let BusEvent::Market(event) = env.payload else {
             continue;
         };
@@ -289,10 +301,20 @@ pub fn run_replay_on(
             opens = later;
         }
         step(strategy, &mut broker, &event, &clock, &mut seq)?;
+        if last {
+            end_bars(strategy, &mut broker, env.ts_ns, &clock, &mut seq)?;
+        }
+        reasons.extend(strategy.reasons());
+        // A strategy can ask again on every bar for what is refused, so only what filled or waits is kept.
+        if reasons.len() > most_reasons {
+            keep_reasons(&mut reasons, &broker);
+            most_reasons = MOST_REASONS.max(2 * reasons.len());
+        }
         let equity = broker.ledger.equity(currency, &broker.last_prices)?;
         push_value(&mut equity_curve, &event, equity);
     }
 
+    keep_reasons(&mut reasons, &broker);
     let open_orders = broker.open_orders();
     let reject_reasons = broker.rejections().clone();
     let volume = broker.volume_effects();
@@ -365,7 +387,26 @@ pub fn run_replay_on(
         fill_model,
         volume,
         short,
+        reasons,
+        fill_timing: cfg.fill_timing,
     })
+}
+
+/// So many reasons are kept before those of refused orders are forgotten.
+const MOST_REASONS: usize = 10_000;
+
+/// Forget the reasons of orders that neither filled nor wait.
+fn keep_reasons(reasons: &mut BTreeMap<String, Reason>, broker: &SimBroker) {
+    let waiting = broker.open_orders();
+    let filled = broker
+        .ledger
+        .fills
+        .iter()
+        .map(|f| f.client_order_id.as_str());
+    let known: BTreeSet<&str> = filled
+        .chain(waiting.iter().map(|o| o.client_order_id.as_str()))
+        .collect();
+    reasons.retain(|id, _| known.contains(id.as_str()));
 }
 
 /// One return per point of the equity curve, starting from `initial_cash`.

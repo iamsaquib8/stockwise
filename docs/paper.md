@@ -503,6 +503,34 @@ set to Indian time:
   `STOCKWISE_ALERT_SLACK`, in a file that only you can read.
 - Send yourself a test first: `stockwise alert test slack`.
 
+### Pause a strategy
+
+```bash
+stockwise pause sma-cross
+stockwise resume sma-cross
+```
+
+A paused strategy buys nothing and still sells. That is not the same as stopping `run`: then its stops do not work
+either.
+
+- **Sales, stops and other exits go on.** Leave `run` on, or keep starting `run --once`.
+- **Purchases are left out.** The output names each one: `refused: the strategy is paused`.
+- **Waiting purchases are cancelled.** `pause` lists them first. `resume` does not bring them back. One that only closes
+  a short position stays, because that is an exit. If another program gives such an order a price in the same
+  moment, it can still fill.
+- **After `resume` it buys at its next signal.** The ones in between are not made up for.
+- **It lasts until `resume`**, also over restarts of `run` and of the computer.
+- **It goes by the name of the strategy**, so a strategy that you run on two lists of symbols is paused on both.
+- **It loosens nothing.** The kill switch and your limits count as before, also after `resume`.
+
+**A paused basket does not rebalance.** Its shares stay as they are, and none is sold, also one that its rules would
+drop. A sale that already waits still fills. To sell a share, use `stockwise order sell`. After `resume` it
+rebalances when its next bar has ended, if that was due in the meantime.
+
+`run --status` and the monthly `report` name the pause, and `compare` gives it as the reason of a missing trade. The file is
+`paused.json` beside `paper.db`. While it cannot be read, no strategy buys anything, because nobody knows
+which ones are paused. Waiting purchases are kept, and can fill once it can be read again.
+
 ### Compare `run` with its backtest
 
 ```bash

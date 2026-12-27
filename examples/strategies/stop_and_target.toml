@@ -1,0 +1,13 @@
+# Dip with a stop and a target: sell 8% below or 20% above the price you paid, whichever comes first.
+# Run it with `stockwise backtest examples/strategies/stop_and_target.toml --symbols AAPL`.
+name = "stop_and_target"
+kind = "rules"
+# A fall to the stop loses about 1% of the account.
+risk_per_trade = "1%"
+entry = ["rsi(14) < 35", "close > sma(100)"]
+exit = ["rsi(14) > 75"]
+# Both count from the average price paid and sell at the next open. The price there can be better or worse.
+stop_loss_pct = "8"
+take_profit_pct = "20"
+# After a sale, ignore the buy signals of 5 bars.
+wait_after_exit = 5

@@ -2,6 +2,8 @@
 
 use crate::error::EngineError;
 use crate::ledger::PortfolioLedger;
+use crate::reason::Reasons;
+use crate::sim::OpenOrder;
 use rust_decimal::Decimal;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -101,6 +103,25 @@ pub trait Strategy: Send {
         ctx: &StrategyContext<'_>,
     ) -> Vec<OrderIntent>;
 
+    /// Why the orders were sent that it gave since the start of the last [`Self::on_event`], those of
+    /// [`Self::on_bars_end`] included. A wrapper has to pass them on.
+    fn reasons(&self) -> Reasons {
+        Reasons::new()
+    }
+
+    /// Called once all bars of one time were seen, the last of which ended at `now_ns`. Here a strategy can
+    /// choose between its symbols, which [`Self::on_event`] shows one after the other. `waiting` are the orders
+    /// that wait in the account now. After orders were answered it is called again, until it gives none: then it
+    /// can put another one in the place of one that was refused. A wrapper has to pass it on.
+    fn on_bars_end(
+        &mut self,
+        _now_ns: i64,
+        _waiting: &[OpenOrder],
+        _ctx: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        Vec::new()
+    }
+
     /// React to a sequenced execution event (ack, fill, cancel, reject).
     fn on_execution(&mut self, _env: &EventEnvelope<ExecutionEvent>, _ctx: &StrategyContext<'_>) {}
 
@@ -129,12 +150,24 @@ pub trait Strategy: Send {
         None
     }
 
+    /// How many more bars of `instrument` have to end until a signal to open a position in it counts, while
+    /// the strategy waits after an exit. A wrapper has to pass it on.
+    fn bars_to_wait(&self, _instrument: &InstrumentId) -> Option<usize> {
+        None
+    }
+
     /// What the user should know after a run, such as signals that gave no order. Each problem is
     /// listed once.
     fn warnings(&self) -> Vec<String> {
         Vec::new()
     }
 
-    /// Forget the warnings so far, such as those about bars before the first day.
+    /// Signals that gave no order because the file says so, counted for each reason. A test shows them beside the
+    /// warnings. A wrapper adds that of its strategy.
+    fn left_out(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Forget the warnings and the counts so far, such as those about bars before the first day.
     fn clear_warnings(&mut self) {}
 }

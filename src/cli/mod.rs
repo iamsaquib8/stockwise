@@ -24,6 +24,7 @@ mod output;
 mod own;
 mod paper;
 mod paper_trades;
+mod pause;
 mod portfolio;
 mod practice_order;
 mod quotes;
@@ -534,6 +535,22 @@ pub enum Command {
         #[arg(long)]
         headless: bool,
     },
+    /// Pause a paper strategy: it buys nothing and still sells.
+    ///
+    /// The waiting purchases of the strategy are cancelled. Sales, stops and other exits go on, so leave `run`
+    /// on, or keep starting `run --once`. A basket does not rebalance and keeps its shares. The pause lasts until
+    /// `resume`, also over restarts. The kill switch and your limits count as before.
+    #[command(after_help = "Example: stockwise pause sma-cross")]
+    Pause {
+        /// The strategy as given to `run`: a built-in name, a `.toml` rule file or the name in it.
+        strategy: String,
+    },
+    /// Let a paused paper strategy buy again.
+    #[command(after_help = "Example: stockwise resume sma-cross")]
+    Resume {
+        /// The strategy as given to `pause`.
+        strategy: String,
+    },
     /// Show how far a paper `run` has drifted from its backtest.
     ///
     /// Tests a strategy that `run` has traded again on the same days, with the same symbols and settings,
@@ -591,6 +608,9 @@ pub enum Command {
         /// Port for `--transport http`.
         #[arg(long)]
         port: Option<u16>,
+        /// Offer no tool that changes the paper account or prepares an order.
+        #[arg(long)]
+        read_only: bool,
     },
     /// Show where the paper account, saved prices and settings are.
     #[command(after_help = "Example: stockwise folder")]
@@ -607,6 +627,9 @@ pub enum Command {
         /// List the supported assistants without changing any file.
         #[arg(long)]
         list: bool,
+        /// Let the assistant only read: it gets no tool that changes the paper account or prepares an order.
+        #[arg(long, requires = "client", conflicts_with = "list")]
+        read_only: bool,
     },
 }
 
@@ -917,6 +940,7 @@ pub fn run_connect_with_home(
     bin_path: &Path,
     config: Option<&Path>,
     data_dir: Option<&Path>,
+    read_only: bool,
 ) -> Result<Vec<ConnectReport>> {
     let all = clients(home);
     if list || client_id.is_none() {
@@ -952,7 +976,8 @@ pub fn run_connect_with_home(
                 "unknown MCP client `{target}`; run `stockwise connect --list` to inspect supported hosts"
             )
         })?;
-    Ok(vec![register_client(client, bin_path, config, data_dir)?])
+    let report = register_client(client, bin_path, config, data_dir, read_only)?;
+    Ok(vec![report])
 }
 
 /// `--portfolio` is about the holdings, so a watch list would be silently ignored.
@@ -975,7 +1000,11 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
     // Config- and watchlist-independent commands must work even when `./stockwise.toml`
     // is malformed or `-w` contains an invalid symbol.
     match &cli.command {
-        Some(Command::Connect { client, list }) => {
+        Some(Command::Connect {
+            client,
+            list,
+            read_only,
+        }) => {
             let home = folders::user_home()
                 .context("cannot determine home directory for `connect` command")?;
             let bin_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("stockwise"));
@@ -992,6 +1021,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 &bin_path,
                 config.as_deref(),
                 folders::chosen().map(|(_, folder)| folder),
+                *read_only,
             )?;
             return emit_connect_reports(format, &reports);
         }
@@ -1245,6 +1275,12 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             }
             ended
         }
+        Some(Command::Pause { strategy }) => {
+            pause::run(strategy, false, cfg.risk.kill_switch_armed, format)
+        }
+        Some(Command::Resume { strategy }) => {
+            pause::run(strategy, true, cfg.risk.kill_switch_armed, format)
+        }
         Some(Command::Compare {
             strategy,
             symbols,
@@ -1347,7 +1383,11 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
         Some(Command::Dashboard { port, no_open }) => {
             dashboard::run(cli.config.as_deref(), cfg, *port, !no_open, format).await
         }
-        Some(Command::Mcp { transport, port }) => {
+        Some(Command::Mcp {
+            transport,
+            port,
+            read_only,
+        }) => {
             let transport_norm = transport.trim().to_ascii_lowercase();
             if !matches!(transport_norm.as_str(), "stdio" | "http") {
                 bail_invalid!(
@@ -1361,7 +1401,8 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 bail_invalid!("`--port` must be in 1..=65535");
             }
             let watch = resolve_symbols(&cfg, cli.watch.as_deref())?;
-            runtime::run_mcp(&cfg, cli.config.as_deref(), &watch, &transport_norm, *port).await
+            let config = cli.config.as_deref();
+            runtime::run_mcp(&cfg, config, &watch, &transport_norm, *port, *read_only).await
         }
         Some(Command::Connect { .. } | Command::Folder { .. }) => {
             unreachable!("handled before loading config")
@@ -1984,7 +2025,7 @@ mod tests {
         let tmp = TempDir::new("connect");
         let bin = PathBuf::from("/usr/local/bin/stockwise");
         let reports =
-            run_connect_with_home(Some("cursor"), false, &tmp.0, &bin, None, None).unwrap();
+            run_connect_with_home(Some("cursor"), false, &tmp.0, &bin, None, None, false).unwrap();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].client, "cursor");
         assert_eq!(reports[0].status, "connected");
@@ -1996,7 +2037,7 @@ mod tests {
             "/usr/local/bin/stockwise"
         );
 
-        let all = run_connect_with_home(None, true, &tmp.0, &bin, None, None).unwrap();
+        let all = run_connect_with_home(None, true, &tmp.0, &bin, None, None, false).unwrap();
         assert_eq!(all.len(), stockwise_mcp::CLIENT_IDS.len());
     }
 

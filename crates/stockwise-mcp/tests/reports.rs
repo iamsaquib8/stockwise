@@ -115,6 +115,10 @@ async fn every_listed_strategy_example_is_accepted() {
         "risk_per_trade",
         "atr_stop_mult",
         "exit_after_bars",
+        "stop_loss_pct",
+        "take_profit_pct",
+        "wait_after_exit",
+        "max_positions",
         "of SYMBOL",
         "--symbols",
     ] {

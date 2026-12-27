@@ -1,6 +1,7 @@
 //! Deterministic built-in trading strategies implementing [`Strategy`].
 
 use crate::indicators::{RsiState, SmaState};
+use crate::reason::{Reasons, of_signal};
 use crate::short::Direction;
 use crate::strategy::{Strategy, StrategyContext};
 use rust_decimal::Decimal;
@@ -99,6 +100,7 @@ pub struct SmaCrossStrategy {
     order_qty: Qty,
     direction: Direction,
     seq: u64,
+    reasons: Reasons,
     states: BTreeMap<InstrumentId, SmaCrossState>,
 }
 
@@ -118,6 +120,7 @@ impl SmaCrossStrategy {
             order_qty,
             direction: Direction::Long,
             seq: 0,
+            reasons: Reasons::new(),
             states: BTreeMap::new(),
         }
     }
@@ -131,7 +134,17 @@ impl SmaCrossStrategy {
         ctx: &StrategyContext<'_>,
     ) -> Vec<OrderIntent> {
         let own = (self.direction, self.order_qty, up, down);
-        act(&self.name, &mut self.seq, own, instrument, ctx)
+        let orders = act(&self.name, &mut self.seq, own, instrument, ctx);
+        if !orders.is_empty() {
+            let text = format!(
+                "sma({}) crosses {} sma({})",
+                self.fast_period,
+                if up { "above" } else { "below" },
+                self.slow_period
+            );
+            self.reasons = of_signal(&orders, self.direction, &text);
+        }
+        orders
     }
 
     /// Trade the opposite signals: sell short where it would sell, and buy back where it would buy.
@@ -149,6 +162,10 @@ impl SmaCrossStrategy {
 }
 
 impl Strategy for SmaCrossStrategy {
+    fn reasons(&self) -> Reasons {
+        self.reasons.clone()
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -158,6 +175,7 @@ impl Strategy for SmaCrossStrategy {
         env: &EventEnvelope<MarketEvent>,
         ctx: &StrategyContext<'_>,
     ) -> Vec<OrderIntent> {
+        self.reasons.clear();
         if self.fast_period == 0
             || self.slow_period == 0
             || self.fast_period >= self.slow_period
@@ -206,6 +224,7 @@ pub struct RsiReversionStrategy {
     order_qty: Qty,
     direction: Direction,
     seq: u64,
+    reasons: Reasons,
     states: BTreeMap<InstrumentId, RsiState>,
 }
 
@@ -227,6 +246,7 @@ impl RsiReversionStrategy {
             order_qty,
             direction: Direction::Long,
             seq: 0,
+            reasons: Reasons::new(),
             states: BTreeMap::new(),
         }
     }
@@ -240,7 +260,16 @@ impl RsiReversionStrategy {
         ctx: &StrategyContext<'_>,
     ) -> Vec<OrderIntent> {
         let own = (self.direction, self.order_qty, up, down);
-        act(&self.name, &mut self.seq, own, instrument, ctx)
+        let orders = act(&self.name, &mut self.seq, own, instrument, ctx);
+        if !orders.is_empty() {
+            let text = if up {
+                format!("rsi({}) <= {}", self.period, self.oversold)
+            } else {
+                format!("rsi({}) >= {}", self.period, self.overbought)
+            };
+            self.reasons = of_signal(&orders, self.direction, &text);
+        }
+        orders
     }
 
     /// Trade the opposite signals: sell short where it would sell, and buy back where it would buy.
@@ -258,6 +287,10 @@ impl RsiReversionStrategy {
 }
 
 impl Strategy for RsiReversionStrategy {
+    fn reasons(&self) -> Reasons {
+        self.reasons.clone()
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -267,6 +300,7 @@ impl Strategy for RsiReversionStrategy {
         env: &EventEnvelope<MarketEvent>,
         ctx: &StrategyContext<'_>,
     ) -> Vec<OrderIntent> {
+        self.reasons.clear();
         if self.period == 0 || self.order_qty.as_decimal() <= Decimal::ZERO {
             return Vec::new();
         }
@@ -299,6 +333,7 @@ pub struct BreakoutStrategy {
     order_qty: Qty,
     direction: Direction,
     seq: u64,
+    reasons: Reasons,
     windows: BTreeMap<InstrumentId, BreakoutWindow>,
 }
 
@@ -312,6 +347,7 @@ impl BreakoutStrategy {
             order_qty,
             direction: Direction::Long,
             seq: 0,
+            reasons: Reasons::new(),
             windows: BTreeMap::new(),
         }
     }
@@ -325,7 +361,16 @@ impl BreakoutStrategy {
         ctx: &StrategyContext<'_>,
     ) -> Vec<OrderIntent> {
         let own = (self.direction, self.order_qty, up, down);
-        act(&self.name, &mut self.seq, own, instrument, ctx)
+        let orders = act(&self.name, &mut self.seq, own, instrument, ctx);
+        if !orders.is_empty() {
+            let text = if up {
+                format!("close > highest({})", self.lookback)
+            } else {
+                format!("close < lowest({})", self.lookback)
+            };
+            self.reasons = of_signal(&orders, self.direction, &text);
+        }
+        orders
     }
 
     /// Trade the opposite signals: sell short where it would sell, and buy back where it would buy.
@@ -343,6 +388,10 @@ impl BreakoutStrategy {
 }
 
 impl Strategy for BreakoutStrategy {
+    fn reasons(&self) -> Reasons {
+        self.reasons.clone()
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -352,6 +401,7 @@ impl Strategy for BreakoutStrategy {
         env: &EventEnvelope<MarketEvent>,
         ctx: &StrategyContext<'_>,
     ) -> Vec<OrderIntent> {
+        self.reasons.clear();
         if self.lookback == 0 || self.order_qty.as_decimal() <= Decimal::ZERO {
             return Vec::new();
         }
