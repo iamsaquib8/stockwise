@@ -537,6 +537,7 @@ pub(super) async fn order_at(
             charges: cfg.charges,
             risk_limits: cfg.risk,
             risk_source: None,
+            test_log: None,
             allow_short: false,
             router: Some(feed),
         };

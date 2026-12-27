@@ -33,6 +33,11 @@ correct what they did not mean. An error names the line. In `compare_with` put a
 with `---` before and after a text. Do not add conditions that the user did not ask for.
 The answer returns the text as `strategy_text`, for the user to save for `stockwise run`.
 
+`tested_before` counts the other `settings` that were tested on the same symbols
+before, by the user or by you, and gives the `deflated_sharpe` for all `tries`. When
+`settings` is not 0, say both with the result. It is missing when the user turned the
+list off. `stockwise tested` shows the list.
+
 `compare_paper_run` tests a strategy that `stockwise run` has traded on paper over the
 same days, with the same settings, and lists the trades that only one of them made. Give
 it the strategy as the user gave it to `run`. When `too_few_trades` is set, say it before

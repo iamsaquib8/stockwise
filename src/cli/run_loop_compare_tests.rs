@@ -569,6 +569,131 @@ async fn a_restart_keeps_the_stop_and_the_wait_after_a_sale() {
     }
 }
 
+/// A rule on daily bars that looks at weeks, of the share and of the index. Weeks end on a Thursday, begin on a
+/// Tuesday or have one day only, and `run` is on all the time, started again within a week, or each evening.
+async fn with_weekly_values(tag: &str) {
+    const WEEKS: &str = "name = \"weeks\"\nkind = \"rules\"\norder_qty = \"1\"\n\
+                         entry = [\"close > close on 1w\", \"close of MSFT > low[1] on 1w of MSFT\"]\n\
+                         exit = [{ any_of = [\"close < sma(2) on 1w\", \"close of MSFT < low on 1w of MSFT\"] }]\n";
+    let all = us_days(45);
+    // The third week lacks its Friday, the fifth its Monday, and of the seventh only the Wednesday is left.
+    let holidays = [14, 20, 30, 31, 33, 34];
+    let days: Vec<Bar> = (0..)
+        .zip(&all)
+        .filter(|(n, _)| !holidays.contains(n))
+        .map(|(_, b)| b.clone())
+        .collect();
+    let last = days.len() - 1;
+    let other = walk(
+        "MSFT",
+        11,
+        days.iter().map(|b| b.open_ts_ns),
+        13 * HOUR_NS / 2,
+    );
+    let more = || Loaded {
+        references: other.clone(),
+        ..Loaded::default()
+    };
+    let db = Db::new(&format!("compare-weeks-{tag}"));
+    let mut session = Session1::daily(&days);
+    session.references = other.clone();
+    let starts = match tag {
+        "always" => {
+            vec![start(&db, &session, WEEKS, after(&days, 12), after(&days, last)).await]
+        }
+        "again" => {
+            let mut starts = Vec::new();
+            for (from, to) in [(12, 16), (16, 23), (23, 28), (28, last)] {
+                starts
+                    .push(start(&db, &session, WEEKS, after(&days, from), after(&days, to)).await);
+            }
+            starts
+        }
+        _ => {
+            let every: Vec<_> = (18..last).map(|n| after(&days, n)).collect();
+            evenings(&db, &mut session, WEEKS, &every).await
+        }
+    };
+    assert!(db.fills().len() > 3, "{tag}: {:#?}", db.fills());
+    let out = compared_with(&db, starts, &days, more());
+    let market = &out["markets"][0];
+    assert_eq!(market["in_both"], db.fills().len(), "{tag}: {out:#}");
+    assert!(list(market, "only_run").is_empty(), "{tag}: {out:#}");
+    assert!(list(market, "only_backtest").is_empty(), "{tag}: {out:#}");
+}
+
+/// The share is split on `day` of the bars. The week that is still running and those before it are then all in
+/// new shares: with old ones among them, the rule would not buy or not sell in the week after.
+async fn weekly_values_through_a_split(day: usize) {
+    const WEEKS: &str = "name = \"weeks\"\nkind = \"rules\"\norder_qty = \"1\"\n\
+                         entry = [\"close > open\", \"close > 0.4 * (high on 1w + low on 1w)\"]\n\
+                         exit = [\"close < open\", \"close < 0.6 * (high on 1w + low[1] on 1w)\"]\n";
+    let mut bars = us_days(31);
+    for bar in &mut bars {
+        // So much that the size of an order does not move the price.
+        bar.volume = dec!(100_000_000);
+    }
+    let split = Split {
+        instrument: inst(AAPL),
+        ex_ns: bars[day].open_ts_ns,
+        ratio: SplitRatio::try_new(5.into(), 1.into()),
+    };
+    let mut session = Session1::daily(&bars);
+    session.split = Some(split.clone());
+    let db = Db::new(&format!("compare-weeks-split-{day}"));
+    let last = bars.len() - 1;
+    let past = start_split(
+        &db,
+        &mut session,
+        WEEKS,
+        after(&bars, 14),
+        after(&bars, last),
+    )
+    .await;
+    let made = db.fills();
+    let after_it = made.iter().filter(|f| f.ts_ns > split.ex_ns).count();
+    assert!(after_it > 2 && made.len() > after_it, "{day}: {made:#?}");
+    let splits = Loaded {
+        splits: vec![split],
+        ..Loaded::default()
+    };
+    let out = compared_with(&db, vec![past], &bars, splits);
+    let market = &out["markets"][0];
+    assert_eq!(market["in_both"], made.len(), "{day}: {out:#}");
+    assert!(list(market, "only_run").is_empty(), "{day}: {out:#}");
+    assert!(list(market, "only_backtest").is_empty(), "{day}: {out:#}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_split_on_a_monday_changes_no_weekly_value() {
+    weekly_values_through_a_split(20).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_split_within_a_week_changes_no_weekly_value() {
+    weekly_values_through_a_split(22).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_split_on_a_friday_changes_no_weekly_value() {
+    weekly_values_through_a_split(24).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_with_weekly_values_that_was_always_on_trades_as_its_backtest() {
+    with_weekly_values("always").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_with_weekly_values_that_starts_within_a_week_trades_as_its_backtest() {
+    with_weekly_values("again").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn evenings_with_weekly_values_trade_as_their_backtest() {
+    with_weekly_values("evenings").await;
+}
+
 /// Three shares and room for one. The best of a day can come minutes after the others, and `run` waits for it.
 #[tokio::test(start_paused = true)]
 async fn a_rule_with_room_for_one_share_chooses_as_its_backtest() {

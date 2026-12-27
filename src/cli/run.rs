@@ -160,7 +160,7 @@ pub(super) async fn paper(
             .with_size(size)
             .with_context(|| format!("cannot use `--size {size}`"))?;
     }
-    let spec = spec.with_symbols(&ids);
+    let spec = spec.with_symbols(&ids).on_bars(frame.bar_size());
     spec.check_limits(&cfg.risk)
         .with_context(|| format!("failed to load strategy `{strategy_spec}`"))?;
     let basket = spec.kind == StrategyKind::Rebalance;

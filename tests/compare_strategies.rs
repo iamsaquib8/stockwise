@@ -115,6 +115,9 @@ fn each_strategy_does_what_it_does_alone_and_the_checks_count_all() {
         let mut alone = home.json(&[name], &CHECKS);
         // Alone, the settings around one strategy are the whole choice.
         let own = alone.as_object_mut().unwrap().remove("cpcv").unwrap();
+        // It was tested with the others before, which is said once for all when they are compared.
+        let before = alone.as_object_mut().unwrap().remove("tested_before");
+        assert_eq!(before.unwrap()["settings"], 2, "{name}");
         sets += own["trials"].as_array().unwrap().len();
         assert_eq!(&alone, together, "{name}");
         assert!(
@@ -225,7 +228,9 @@ fn a_comparison_on_own_prices_names_them_and_not_the_download() {
         assert!(together["index"].is_object(), "{}", together["index_note"]);
         assert!(together["last_bar"].is_string(), "{together}");
         assert_eq!(together["dividends"]["counted"], false);
-        assert_eq!(together, &home.json(&[name], &["--own-prices"]), "{name}");
+        let mut alone = home.json(&[name], &["--own-prices"]);
+        alone.as_object_mut().unwrap().remove("tested_before");
+        assert_eq!(together, &alone, "{name}");
         let price = &together["result"]["fills"][0]["fill_price"];
         assert!(
             price.as_str().unwrap().parse::<f64>().unwrap() > 4_000.0,
@@ -291,6 +296,7 @@ fn a_short_strategy_can_be_compared_and_works_nowhere_else() {
     for (name, together) in ["breakout", "down.toml"].iter().zip(strategies) {
         let mut alone = home.json(&[name], &CHECKS);
         alone.as_object_mut().unwrap().remove("cpcv");
+        alone.as_object_mut().unwrap().remove("tested_before");
         assert_eq!(&alone, together, "{name}");
     }
     let first = |n: usize| &strategies[n]["result"]["fills"][0]["side"];

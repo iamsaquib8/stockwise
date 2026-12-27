@@ -7,15 +7,19 @@
 //! ```
 //!
 //! A price field or an indicator is that of the traded symbol, or of another one with `of`, as in
-//! `sma(200) of ^NSEI`.
+//! `sma(200) of ^NSEI`. With `on` it is one of larger bars, as in `sma(30) on 1w` or `sma(30) on 1w of ^NSEI`:
+//! see [`larger`].
 //!
 //! Every condition is judged when a bar has finished, on that bar and earlier ones only.
 //! `highest(n)` and `lowest(n)` leave the current bar out, so a close can break them; the averages
 //! include it. While an indicator warms up, its condition is false.
 
+mod larger;
 mod outside;
 
+use crate::calendar::BarSize;
 use crate::error::EngineError;
+use crate::fill::first_price_ts_ns;
 use crate::indicators::{
     AtrState, BollingerState, EmaState, MacdState, PriorExtremeState, RsiState, SmaState,
     StochasticState,
@@ -24,6 +28,7 @@ use crate::reason::{Reasons, of_signal};
 use crate::short::Direction;
 use crate::strategies::{event_high_low_close, market_submit, next_order_id};
 use crate::strategy::{Strategy, StrategyContext};
+use larger::{Larger, Now};
 use outside::Outside;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
@@ -32,6 +37,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::ops::Range;
 use stockwise_bus::EventEnvelope;
+use stockwise_bus::hours::Hours;
 use stockwise_types::{Bar, InstrumentId, MarketEvent, OrderIntent, Qty};
 
 /// Longest condition, in characters.
@@ -143,6 +149,18 @@ pub(crate) struct RuleText {
     pub(crate) hold_if: Vec<RuleCondition>,
     /// The value symbols are ranked by (`kind = "rebalance"`).
     pub(crate) rank_by: Option<String>,
+    /// The size of the bars that the rules are judged on, once that is known.
+    pub(crate) base: Option<BarSize>,
+    /// The traded symbols, as far as they are known.
+    pub(crate) symbols: Vec<InstrumentId>,
+}
+
+impl RuleText {
+    /// Whether nothing is written.
+    pub(crate) fn is_empty(&self) -> bool {
+        let lists = [&self.entry, &self.exit, &self.filter, &self.hold_if];
+        lists.iter().all(|list| list.is_empty()) && self.rank_by.is_none()
+    }
 }
 
 /// A price field or an indicator with its arguments, such as `sma(200)`.
@@ -154,6 +172,8 @@ struct Indicator {
     width: Option<f64>,
     /// Finished bars ago from `[n]`, or 0 for the current bar.
     lag: usize,
+    /// The larger bars after `on`. Without them it is one of the bars that the rule is judged on.
+    on: Option<BarSize>,
     /// The symbol after `of`. Without one it is the traded symbol.
     of: Option<InstrumentId>,
 }
@@ -173,6 +193,9 @@ impl fmt::Display for Indicator {
         }
         if self.lag > 0 {
             write!(f, "[{}]", self.lag)?;
+        }
+        if let Some(size) = self.on {
+            write!(f, " on {}", size.name())?;
         }
         match &self.of {
             Some(symbol) => write!(f, " of {}", short_name(symbol)),
@@ -220,13 +243,14 @@ impl Indicator {
             windows: windows.iter().map(|w| *w as usize).collect(),
             width,
             lag: 0,
+            on: None,
             of: None,
         })
     }
 
-    /// Bars until the first value.
-    fn warmup(&self) -> usize {
-        let base = match (self.name, &self.windows[..]) {
+    /// Bars of size `base` until the first value, in a rule on `symbols`.
+    fn warmup(&self, base: BarSize, symbols: &[InstrumentId]) -> usize {
+        let own = match (self.name, &self.windows[..]) {
             ("rsi" | "highest" | "lowest" | "return", [n]) => n + 1,
             ("stoch_k", [n, k]) => n + k - 1,
             ("stoch_d", [n, k, d]) => n + k + d - 2,
@@ -234,7 +258,17 @@ impl Indicator {
             (_, [_, slow, signal]) => slow + signal - 1,
             _ => 1,
         };
-        base + self.lag
+        let bars = own + self.lag;
+        let Some(size) = self.on else {
+            return bars;
+        };
+        let each = match &self.of {
+            Some(symbol) => size.bars_of(base, std::slice::from_ref(symbol)),
+            None => size.bars_of(base, symbols),
+        };
+        // The first one is left out, and the last one counts from the bar after it.
+        each.saturating_mul(bars.saturating_add(1))
+            .saturating_add(1)
     }
 
     /// Whether both are lines of one indicator, such as `macd(12, 26, 9)` and its signal.
@@ -247,6 +281,7 @@ impl Indicator {
         };
         self.name.split('_').next() == other.name.split('_').next()
             && same_windows
+            && self.on == other.on
             && self.of == other.of
     }
 
@@ -261,7 +296,9 @@ impl Indicator {
 }
 
 /// One finished bar. A tick or a book has one price and no volume.
+#[derive(Debug, Clone)]
 struct Sample {
+    open_ns: i64,
     end_ns: i64,
     open: f64,
     high: f64,
@@ -278,6 +315,7 @@ impl Sample {
             _ => (close, None),
         };
         Some(Self {
+            open_ns: first_price_ts_ns(event),
             end_ns: event.ts_ns(),
             open: open.to_f64()?,
             high: high.to_f64()?,
@@ -285,6 +323,15 @@ impl Sample {
             close: close.to_f64()?,
             volume,
         })
+    }
+
+    /// Make this bar longer by the `next` one.
+    fn add(&mut self, next: &Self) {
+        self.end_ns = next.end_ns;
+        self.high = self.high.max(next.high);
+        self.low = self.low.min(next.low);
+        self.close = next.close;
+        self.volume = self.volume.zip(next.volume).map(|(a, b)| a + b);
     }
 }
 
@@ -705,19 +752,16 @@ impl Parser {
         let mut indicator =
             Indicator::new(name, &args).map_err(|message| ParseError { at: start, message })?;
         indicator.lag = self.bar_offset()?;
+        indicator.on = self.larger_bars()?;
         indicator.of = self.other_symbol()?;
-        if let Some(symbol) = indicator.of.clone()
-            && *self.peek() == Token::Symbol("[")
-        {
+        self.no_bars_here(&indicator)?;
+        if indicator.of.is_some() && *self.peek() == Token::Symbol("[") {
             let bracket_at = self.at();
             let lag = self.bar_offset()?;
             let message = if indicator.lag == 0 {
-                let mut base = indicator.clone();
-                base.of = None;
-                format!(
-                    "write the bar offset before `of`, as in `{base}[{lag}] of {}`",
-                    short_name(&symbol)
-                )
+                let mut right = indicator.clone();
+                right.lag = lag.max(1);
+                format!("write the bar offset before `of`, as in `{right}`")
             } else {
                 "write the bar offset once, before `of`".to_string()
             };
@@ -766,6 +810,53 @@ impl Parser {
             return self.expected("`]`");
         }
         Ok(v as usize)
+    }
+
+    /// The size of `on SIZE`, if that comes next.
+    fn larger_bars(&mut self) -> Parsed<Option<BarSize>> {
+        if !matches!(self.peek(), Token::Word(w) if w == "on") {
+            return Ok(None);
+        }
+        self.advance();
+        let at = self.at();
+        const WHAT: &str = "a bar size after `on`, such as 1w";
+        let Token::Number(count) = *self.peek() else {
+            return self.expected(WHAT);
+        };
+        self.advance();
+        let Token::Word(unit) = self.peek().clone() else {
+            return self.expected(WHAT);
+        };
+        let name = format!("{count}{unit}");
+        let size = BarSize::parse(&name).ok_or_else(|| ParseError {
+            at,
+            message: format!(
+                "`{name}` is not a bar size: use {}",
+                BarSize::SMALLEST.larger_names()
+            ),
+        })?;
+        self.advance();
+        Ok(Some(size))
+    }
+
+    /// Refuse `on` and `[n]` in the wrong place, which would be read as something else.
+    fn no_bars_here(&self, indicator: &Indicator) -> Parsed<()> {
+        let mut right = indicator.clone();
+        let what = match self.peek() {
+            Token::Word(w) if w == "on" && indicator.on.is_none() && indicator.of.is_some() => {
+                right.on = Some(BarSize::WEEK);
+                "the bar size before `of`"
+            }
+            Token::Symbol("[") if indicator.on.is_some() && indicator.of.is_none() => {
+                right.lag = right.lag.max(1);
+                "the bar offset before `on`"
+            }
+            _ => return Ok(()),
+        };
+        Err(ParseError {
+            at: self.at(),
+            message: format!("write {what}, as in `{right}`"),
+        })
     }
 
     /// The symbol of `of SYMBOL`, if that comes next.
@@ -825,6 +916,8 @@ fn invalid_text(place: &str, text: &str, e: &ParseError) -> EngineError {
 /// all of its groups do.
 #[derive(Debug, Clone, Default)]
 struct Rules {
+    base: Option<BarSize>,
+    symbols: Vec<InstrumentId>,
     indicators: Vec<Indicator>,
     conditions: Vec<Condition>,
     /// Each condition as written.
@@ -839,7 +932,11 @@ struct Rules {
 impl Rules {
     fn parse(text: &RuleText) -> Result<Self, EngineError> {
         let invalid = |message: String| Err(EngineError::InvalidStrategySpec(message));
-        let mut rules = Self::default();
+        let mut rules = Self {
+            base: text.base,
+            symbols: text.symbols.clone(),
+            ..Self::default()
+        };
         let basket = !text.hold_if.is_empty() || text.rank_by.is_some();
         for (list, items) in [("entry", &text.entry), ("exit", &text.exit)] {
             if items.is_empty() && !basket {
@@ -923,12 +1020,55 @@ impl Rules {
         self.conditions.push(condition);
     }
 
+    /// The size of the bars that the rules are judged on. Without one it is a day.
+    fn base(&self) -> BarSize {
+        self.base.unwrap_or(BarSize::DAY)
+    }
+
+    /// Fail when the rules look at bars that are not larger than their own.
+    fn check_sizes(&self) -> Result<(), EngineError> {
+        let base = self.base();
+        let hours = |i: &&Indicator| i.on.is_some_and(BarSize::is_intraday);
+        if let Some(indicator) = self.indicators.iter().find(hours) {
+            let looked_at = indicator.of.as_slice();
+            let ids = if looked_at.is_empty() {
+                &self.symbols
+            } else {
+                looked_at
+            };
+            if let Some(id) = ids.iter().find(|id| Hours::of(id).is_none()) {
+                return Err(EngineError::InvalidStrategySpec(format!(
+                    "`{indicator}` needs the opening hours of the exchange of {}, which are not known here; use \
+                     `1d` or `1w` after `on`",
+                    short_name(id)
+                )));
+            }
+        }
+        let wrong = self
+            .indicators
+            .iter()
+            .find(|i| i.on.is_some_and(|size| size <= base));
+        let Some(wrong) = wrong else {
+            return Ok(());
+        };
+        let (name, larger) = (base.name(), base.larger_names());
+        let instead = if larger.is_empty() {
+            "leave out `on`".to_string()
+        } else {
+            format!("use {larger} after `on`, or a test on smaller bars")
+        };
+        Err(EngineError::InvalidStrategySpec(format!(
+            "`{wrong}` looks at bars that are not larger than the `{name}` bars the rules are judged on, and a \
+             smaller bar cannot be known from them: {instead}"
+        )))
+    }
+
     /// Bars that the indicators need of the traded symbol, or with `outside` of the other ones.
     fn warmup(&self, outside: bool) -> usize {
         let indicators = self.indicators.iter();
         let longest = indicators
             .filter(|i| i.of.is_some() == outside)
-            .map(Indicator::warmup)
+            .map(|i| i.warmup(self.base(), &self.symbols))
             .max();
         let crosses = self
             .conditions
@@ -941,6 +1081,27 @@ impl Rules {
     fn windowed(&self) -> impl Iterator<Item = &Indicator> {
         self.indicators.iter().filter(|i| !i.windows.is_empty())
     }
+}
+
+/// The sizes of the larger bars that the rules look at.
+pub(crate) fn larger_sizes(text: &RuleText) -> Vec<BarSize> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let indicators = Rules::parse(text).map(|rules| rules.indicators);
+    indicators
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|i| i.on)
+        .collect()
+}
+
+/// Fail when the rules look at bars that are not larger than their own.
+pub(crate) fn check_sizes(text: &RuleText) -> Result<(), EngineError> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    Rules::parse(text)?.check_sizes()
 }
 
 /// Bars needed before every condition can hold. A cross adds one bar to the longest indicator, even
@@ -966,7 +1127,7 @@ pub(crate) fn renamed(text: &str, old: &InstrumentId, new: &InstrumentId) -> Str
 /// The other symbols that the rules look at, and how many of their bars are needed before every
 /// condition can hold.
 pub(crate) fn references(text: &RuleText) -> Result<(Vec<InstrumentId>, usize), EngineError> {
-    if *text == RuleText::default() {
+    if text.is_empty() {
         return Ok((Vec::new(), 0));
     }
     let rules = Rules::parse(text)?;
@@ -1016,7 +1177,7 @@ pub(crate) fn neighbours(text: &RuleText) -> Result<Vec<RuleText>, EngineError> 
             .collect();
         let keeps_order = base.iter().zip(&changed).all(|(a, a2)| {
             base.iter().zip(&changed).all(|(b, b2)| {
-                (a.name, &a.of) != (b.name, &b.of)
+                (a.name, a.on, &a.of) != (b.name, b.on, &b.of)
                     || a.windows.cmp(&b.windows) == a2.windows.cmp(&b2.windows)
             })
         });
@@ -1043,14 +1204,24 @@ pub(crate) fn neighbours(text: &RuleText) -> Result<Vec<RuleText>, EngineError> 
             filter: list(&text.filter),
             hold_if: list(&text.hold_if),
             rank_by: text.rank_by.as_deref().map(rewrite),
+            base: text.base,
+            symbols: text.symbols.clone(),
         });
     }
     Ok(out)
 }
 
+/// An indicator of the traded symbol, on its bars or on larger ones.
+enum Own {
+    Each(Running),
+    Larger(Larger),
+}
+
 /// Indicators and the last side of every cross, for one instrument.
 struct RuleState {
-    running: Vec<Running>,
+    /// The size of the bars, when the rules also look at larger ones.
+    base: Option<BarSize>,
+    running: Vec<Own>,
     /// `left - right` of each condition at the previous bar.
     gaps: Vec<Option<f64>>,
     /// The value to rank by at the last bar.
@@ -1059,8 +1230,15 @@ struct RuleState {
 
 impl RuleState {
     fn new(rules: &Rules) -> Self {
+        let larger = rules.indicators.iter().any(|i| i.on.is_some());
         Self {
-            running: rules.indicators.iter().map(Running::new).collect(),
+            base: larger.then(|| rules.base()),
+            running: (rules.indicators.iter())
+                .map(|indicator| match indicator.on {
+                    Some(size) => Own::Larger(Larger::new(indicator, size, rules.base())),
+                    None => Own::Each(Running::new(indicator)),
+                })
+                .collect(),
             gaps: vec![None; rules.conditions.len()],
             rank: None,
         }
@@ -1068,12 +1246,20 @@ impl RuleState {
 
     /// Whether each condition holds at `bar`. Always works through all of them, so no indicator or
     /// cross misses a bar.
-    fn update(&mut self, rules: &Rules, bar: &Sample, outside: &Outside) -> Vec<bool> {
+    fn update(
+        &mut self,
+        rules: &Rules,
+        id: &InstrumentId,
+        bar: &Sample,
+        outside: &mut Outside,
+    ) -> Vec<bool> {
+        let now = Now::new(id, bar, self.base);
         let own = self.running.iter_mut().zip(&rules.indicators).enumerate();
         let values: Vec<Option<f64>> = own
-            .map(|(i, (running, indicator))| match indicator.of {
-                Some(_) => outside.at(i, bar.end_ns),
-                None => running.update(indicator.name, bar),
+            .map(|(i, (running, indicator))| match running {
+                _ if indicator.of.is_some() => outside.at(i, now),
+                Own::Each(running) => running.update(indicator.name, bar),
+                Own::Larger(larger) => larger.own(id, bar, now),
             })
             .collect();
         self.rank = rules.rank.as_ref().and_then(|v| v.eval(&values));
@@ -1118,6 +1304,11 @@ impl Watched {
                 "condition \"{text}\" looks at another symbol with `of`, which only strategy files can"
             )));
         }
+        if found.iter().any(|(_, i)| i.on.is_some()) {
+            return Err(EngineError::InvalidStrategySpec(format!(
+                "condition \"{text}\" looks at larger bars with `on`, which only strategy files can"
+            )));
+        }
         let mut rules = Rules::default();
         rules.add(condition, found.into_iter().map(|(_, i)| i));
         Ok(Self { rules })
@@ -1144,7 +1335,8 @@ impl Watched {
     /// Bars needed before it can hold.
     #[must_use]
     pub fn warmup(&self) -> usize {
-        let longest = self.rules.indicators.iter().map(Indicator::warmup).max();
+        let warmup = |i: &Indicator| i.warmup(BarSize::DAY, &[]);
+        let longest = self.rules.indicators.iter().map(warmup).max();
         // A cross also needs the bar before.
         let cross = matches!(
             self.rules.conditions[0].compare,
@@ -1157,10 +1349,11 @@ impl Watched {
     /// know.
     #[must_use]
     pub fn at_each(&self, bars: &[Bar]) -> Vec<Option<bool>> {
-        let (mut state, outside) = (RuleState::new(&self.rules), Outside::default());
+        let (mut state, mut outside) = (RuleState::new(&self.rules), Outside::default());
         let judge = |(n, bar): (usize, &Bar)| {
             let sample = Sample::of(&MarketEvent::Bar(bar.clone()))?;
-            let holds = state.update(&self.rules, &sample, &outside).contains(&true);
+            let holds = state.update(&self.rules, &bar.instrument, &sample, &mut outside);
+            let holds = holds.contains(&true);
             (n + 1 >= self.warmup()).then_some(holds)
         };
         bars.iter().enumerate().map(judge).collect()
@@ -1177,11 +1370,12 @@ pub(crate) struct Screen {
 impl Screen {
     /// `references` are the finished bars of the other symbols that the rules look at.
     pub(crate) fn new(text: &RuleText, references: &[Bar]) -> Result<Self, EngineError> {
-        let rules = if *text == RuleText::default() {
+        let rules = if text.is_empty() {
             Rules::default()
         } else {
             Rules::parse(text)?
         };
+        rules.check_sizes()?;
         Ok(Self {
             outside: Outside::new(&rules, references),
             rules,
@@ -1204,7 +1398,7 @@ impl Screen {
             .states
             .entry(event.instrument().clone())
             .or_insert_with(|| (RuleState::new(rules), false));
-        let holds = state.update(rules, &bar, &self.outside);
+        let holds = state.update(rules, event.instrument(), &bar, &mut self.outside);
         *passes = rules
             .hold_if
             .iter()
@@ -1254,6 +1448,7 @@ impl RulesStrategy {
         order_qty: Qty,
     ) -> Result<Self, EngineError> {
         let rules = Rules::parse(text)?;
+        rules.check_sizes()?;
         Ok(Self {
             name: name.into(),
             outside: Outside::new(&rules, references),
@@ -1292,7 +1487,7 @@ impl Strategy for RulesStrategy {
             .states
             .entry(instrument.clone())
             .or_insert_with(|| RuleState::new(&self.rules))
-            .update(&self.rules, &bar, &self.outside);
+            .update(&self.rules, &instrument, &bar, &mut self.outside);
         let all = |list: &[Range<usize>]| list.iter().all(|any| holds[any.clone()].contains(&true));
 
         let held = self.direction.held(ctx, &instrument);
@@ -1674,6 +1869,8 @@ mod tests {
         );
         let alert = Watched::new("close of ^NSEI > 1").unwrap_err().to_string();
         assert!(alert.contains("another symbol"), "{alert}");
+        let alert = Watched::new("close on 1w > 1").unwrap_err().to_string();
+        assert!(alert.contains("larger bars"), "{alert}");
     }
 
     #[test]

@@ -16,6 +16,7 @@ use stockwise_engine::{
     DEFAULT_ORDER_QTY, PortfolioLedger, PriceList, Reason, TomlStrategySpec, resolve_strategy_spec,
 };
 use stockwise_types::{InstrumentId, Qty, RiskLimits, Side, private_fs};
+use stockwise_venues::TimeFrame;
 use stockwise_venues::history::now_ns;
 
 /// How often a run notes that it is still on, for one that ends without a word.
@@ -122,7 +123,11 @@ impl Settings {
                 spec.params_label()
             );
         }
-        Ok(self.of_today(spec).with_symbols(&self.ids()?))
+        let spec = self.of_today(spec).with_symbols(&self.ids()?);
+        Ok(match TimeFrame::parse(&self.resolution) {
+            Ok(frame) => spec.on_bars(frame.bar_size()),
+            Err(_) => spec,
+        })
     }
 
     /// `spec`, which is from that time, with the symbols that its shares have now.
