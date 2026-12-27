@@ -390,6 +390,46 @@ fn a_damaged_file_of_own_prices_is_named_and_does_not_stop_the_copy() {
     assert!(home.target().join("paper.db").exists());
 }
 
+/// Only the account and its notes are worth stopping for.
+#[test]
+fn broken_signals_or_lists_of_prices_are_named_and_the_account_is_copied() {
+    let home = full("lists");
+    let junk = "this is no database, but it is long enough to be read as one";
+    for database in ["signals.db", "vault/catalog.db", "vault/own/catalog.db"] {
+        let path = format!("data/{database}");
+        let _ = fs::remove_file(home.0.join(format!("{path}-wal")));
+        home.write(&path, junk);
+    }
+    for (recorded, name) in [(false, "one"), (true, "two")] {
+        let target = home.0.join(name);
+        let report = copy(&target, &home.places(), recorded, NOW).unwrap();
+        let left = &report.left_out;
+        assert_eq!(left.len(), 3, "{left:?}");
+        for (text, what) in left.iter().zip(["signals", "recorded prices", "own files"]) {
+            assert!(
+                text.contains(what) && text.contains("could not be copied"),
+                "{text}"
+            );
+        }
+        assert!(counts(&report).contains(&("paper_account", 1)));
+        let paper = PaperBackplane::open_read_only(&target.join("paper.db"));
+        assert_eq!(paper.unwrap().unwrap().ledger().fills.len(), 1);
+        assert!(!target.join("signals.db").exists() && !target.join("vault/own").exists());
+    }
+    // A note of `run` that is there and cannot be read stops it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let notes = home.0.join("data/run-days/sma.json");
+        fs::set_permissions(&notes, PermissionsExt::from_mode(0o000)).unwrap();
+        if fs::read(&notes).is_err() {
+            let error = home.copy(false).unwrap_err();
+            assert!(format!("{error:#}").contains("sma.json"), "{error:#}");
+            assert!(!home.target().exists());
+        }
+    }
+}
+
 #[test]
 fn without_any_data_there_is_no_copy() {
     let home = Home::new("nothing");

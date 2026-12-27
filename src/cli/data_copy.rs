@@ -250,8 +250,10 @@ impl Draft {
     /// Everything that does not depend on the account. `recorded` adds the prices that nobody can download
     /// again.
     fn rest(&mut self, places: &Places, recorded: bool, now_ns: i64) -> Result<()> {
-        let signals = self.database(&places.signals, "signals.db")?;
-        self.add("saved_signals", usize::from(signals));
+        match self.database(&places.signals, "signals.db") {
+            Ok(copied) => self.add("saved_signals", usize::from(copied)),
+            Err(why) => self.lacks("your saved signals", &why),
+        }
         if let Some(folder) = &places.holdings {
             let files = self.files(folder, "holdings", "json")?;
             self.add("holdings", files);
@@ -264,8 +266,25 @@ impl Draft {
             self.add("settings", usize::from(settings));
         }
         // In this order: a new try for the outer folder begins with an empty one.
-        self.recorded_prices(&places.vault, recorded, now_ns)?;
-        self.own_prices(&places.vault)
+        if let Err(why) = self.recorded_prices(&places.vault, recorded, now_ns) {
+            remove(&self.folder.join("vault"))?;
+            self.lacks(
+                "recorded prices and old minute bars, if there are any",
+                &why,
+            );
+        }
+        if let Err(why) = self.own_prices(&places.vault) {
+            remove(&self.folder.join("vault/own"))?;
+            self.lacks("the prices from your own files", &why);
+        }
+        Ok(())
+    }
+
+    /// Say that something is missing which cannot be read. It must not keep the user from a copy of the account.
+    fn lacks(&mut self, what: &str, why: &anyhow::Error) {
+        self.report
+            .left_out
+            .push(format!("{what}, which could not be copied: {why:#}"));
     }
 
     /// The prices from the user's own files, which are in a vault of their own.
