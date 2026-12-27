@@ -349,10 +349,19 @@ fn an_interrupted_copy_is_not_taken_for_a_whole_one() {
     assert!(left.ends_with("elsewhere/copy.unfinished"));
 
     let report = home.copy(false).unwrap();
-    assert!(report.notes[0].contains("copy.unfinished is of an earlier copy"));
+    assert!(report.notes[0].contains("copy.unfinished is of another copy"));
     assert!(home.target().join("paper.db").exists() && left.exists());
     let beside = fs::read_dir(home.target().parent().unwrap()).unwrap();
     assert_eq!(beside.count(), 2);
+
+    // Two at the same moment do not share a folder.
+    let third = home.0.join("elsewhere/third");
+    let first = Draft::begin(&third, &from).unwrap();
+    let second = Draft::begin(&third, &from).unwrap();
+    assert_ne!(first.folder, second.folder);
+    drop(second);
+    assert!(first.folder.exists());
+    drop(first);
 
     // After an error nothing is left.
     let broken = Home::new("broken");

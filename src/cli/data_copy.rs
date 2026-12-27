@@ -98,6 +98,15 @@ fn real(path: &Path) -> PathBuf {
     }
 }
 
+/// Create a folder that does not exist yet, only for the user.
+fn create_new_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
 impl Draft {
     pub(super) fn begin(target: &Path, places: &Places) -> Result<Self> {
         let target = std::path::absolute(target)
@@ -136,20 +145,21 @@ impl Draft {
                 unfinished.push(format!("-{n}"));
             }
             let folder = parent.join(unfinished);
-            if !exists(&folder)? {
-                break folder;
+            // Only one program gets a name, so none removes the folder of another.
+            match create_new_dir(&folder) {
+                Ok(()) => break folder,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => left = Some(folder),
+                Err(e) => return Err(e).with_context(cannot),
             }
-            left = Some(folder);
             n += 1;
         };
-        private_fs::create_dir_all(&folder).with_context(cannot)?;
         let mut report = Report {
             folder: target.clone(),
             ..Report::default()
         };
         report.notes.extend(left.map(|left| {
             format!(
-                "{} is of an earlier copy that was interrupted. It is not whole, and you can delete it",
+                "{} is of another copy that is not whole. If none is being made now, you can delete it",
                 left.display()
             )
         }));
