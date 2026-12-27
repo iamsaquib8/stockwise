@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
+use stockwise_types::folders;
 
 /// Embedded core agent skill installed into AI hosts that support `SKILL.md` directories.
 pub const SKILL: &str = include_str!("../skills/stockwise/SKILL.md");
@@ -598,14 +599,45 @@ fn write_skill(skills_root: &Path) -> Result<PathBuf> {
     Ok(path(SKILLS[0].0))
 }
 
+/// Run `claude mcp add`. It refuses a name that is there, so an earlier entry is removed first: it may
+/// name another settings file or folder.
+fn add_to_claude_code(command: &str, args: &[&str]) -> Result<()> {
+    let claude = |args: &[&str]| {
+        let out = std::process::Command::new("claude")
+            .args(args)
+            .output()
+            .context("cannot execute `claude` CLI")?;
+        let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Ok::<_, anyhow::Error>((out.status, said))
+    };
+    let mut add = vec!["mcp", "add", "--scope", "user", "stockwise", "--", command];
+    add.extend(args);
+    let (mut status, mut said) = claude(&add)?;
+    let mut removed = "";
+    if !status.success() && said.contains("already exists") {
+        (status, said) = claude(&["mcp", "remove", "--scope", "user", "stockwise"])?;
+        if !status.success() {
+            bail!("`claude mcp remove` exited with {status}: {said}");
+        }
+        removed = ". The earlier entry is removed; run `connect` again";
+        (status, said) = claude(&add)?;
+    }
+    if !status.success() {
+        bail!("`claude mcp add` exited with {status}: {said}{removed}");
+    }
+    Ok(())
+}
+
 /// Register the `stockwise` MCP server (and its skills, where supported) for `client`.
 ///
 /// `config` is the settings file the server is to read. An AI host starts the server in a folder of
-/// its own, where it would not find one next to the user's project.
+/// its own, where it would not find one next to the user's project. `data_dir` is the one folder for
+/// everything, if the user has set one: the host does not pass on the environment of the user's shell.
 pub fn register_client(
     client: &Client,
     bin_path: &Path,
     config: Option<&Path>,
+    data_dir: Option<&Path>,
 ) -> Result<ConnectReport> {
     let command = bin_path
         .to_str()
@@ -617,6 +649,12 @@ pub fn register_client(
             .to_str()
             .with_context(|| format!("settings path is not valid UTF-8: {}", config.display()))?;
         args.extend(["--config", path]);
+    }
+    if let Some(folder) = data_dir {
+        let path = folder
+            .to_str()
+            .with_context(|| format!("folder is not valid UTF-8: {}", folder.display()))?;
+        args.extend([folders::OPTION, path]);
     }
     let shown = std::iter::once(command.as_str())
         .chain(args.iter().copied())
@@ -647,16 +685,7 @@ pub fn register_client(
     }
 
     if client.format == Format::ClaudeCli {
-        let status = std::process::Command::new("claude")
-            .args(["mcp", "add", "--scope", "user", "stockwise", "--"])
-            .arg(&command)
-            .args(&args)
-            .status();
-        match status {
-            Ok(s) if s.success() => {}
-            Ok(s) => bail!("`claude mcp add` exited with status {s}"),
-            Err(e) => bail!("cannot execute `claude` CLI: {e}"),
-        }
+        add_to_claude_code(&command, &args)?;
         let skill_path = client.skills.as_deref().map(write_skill).transpose()?;
         return Ok(ConnectReport {
             client: client.id.to_string(),
@@ -862,7 +891,7 @@ mod tests {
 
         for id in ["claude-desktop", "cursor", "antigravity"] {
             let c = list.iter().find(|c| c.id == id).unwrap();
-            let report = register_client(c, bin, None).unwrap();
+            let report = register_client(c, bin, None, None).unwrap();
             assert_eq!(report.client, id);
             assert_eq!(report.status, "connected");
             let cfg_path = report.config_path.expect("config path");
@@ -892,7 +921,7 @@ mod tests {
             "model = \"o4\"\n\n[mcp_servers.github]\ncommand = \"gh\"\n",
         )
         .unwrap();
-        let report = register_client(codex, bin, None).unwrap();
+        let report = register_client(codex, bin, None, None).unwrap();
         assert_eq!(report.status, "connected");
         assert!(report.backup_path.expect("backup path").exists());
         let text = std::fs::read_to_string(codex_path).unwrap();
@@ -904,14 +933,14 @@ mod tests {
         );
 
         // Idempotent second run produces no duplicate table.
-        let second = register_client(codex, bin, None).unwrap();
+        let second = register_client(codex, bin, None, None).unwrap();
         assert_eq!(second.backup_path, None);
         let text2 = std::fs::read_to_string(codex_path).unwrap();
         assert_eq!(text2, text);
 
         // Manual host prints snippet.
         let goose = list.iter().find(|c| c.id == "goose").unwrap();
-        let goose_report = register_client(goose, bin, None).unwrap();
+        let goose_report = register_client(goose, bin, None, None).unwrap();
         assert_eq!(goose_report.status, "manual");
         assert!(goose_report.detail.contains("/usr/local/bin/stockwise mcp"));
     }
@@ -930,7 +959,7 @@ mod tests {
         std::fs::create_dir_all(link.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&real, link).unwrap();
 
-        let report = register_client(ag, bin, None).unwrap();
+        let report = register_client(ag, bin, None, None).unwrap();
         assert_eq!(report.status, "connected");
         assert!(
             std::fs::symlink_metadata(link)

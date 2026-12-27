@@ -139,8 +139,8 @@ pub(super) fn folder() -> Result<PathBuf> {
     #[cfg(test)]
     return Ok(super::paper::db_path().with_file_name("holdings"));
     #[cfg(not(test))]
-    dirs::config_dir()
-        .map(|dir| dir.join("stockwise").join("holdings"))
+    stockwise_types::folders::settings_dir()
+        .map(|dir| dir.join("holdings"))
         .context("cannot find your settings folder")
 }
 

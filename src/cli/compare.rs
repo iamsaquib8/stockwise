@@ -5,9 +5,7 @@ use crate::cli::report::{self, BacktestOutput, Line, Run};
 use anyhow::Result;
 use serde::Serialize;
 use stockwise_engine::benchmark::display_money;
-use stockwise_engine::{
-    CpcvReport, WalkForwardReport, best_of, bootstrap_wins, walk_forward_choice,
-};
+use stockwise_engine::{Candidate, Choice, CpcvReport, Highest, Together, compare_candidates};
 use stockwise_venues::history::unofficial_text;
 
 /// The report over all strategies. Each check for luck counts all of them.
@@ -28,62 +26,24 @@ pub struct Comparison {
     pub cpcv: Option<CpcvReport>,
 }
 
-/// The strategy with the highest Sharpe ratio, and how far luck explains it.
-#[derive(Debug, Serialize)]
-pub struct Highest {
-    pub strategy: String,
-    /// How many strategies were compared.
-    pub tries: usize,
-    /// The chance that it is better than the luckiest of `tries` without skill.
-    pub deflated_sharpe: Option<f64>,
-}
-
-/// The strategy with the highest Sharpe ratio of each train window, held over the test window.
-#[derive(Debug, Serialize)]
-pub struct Choice {
-    /// The strategy of each fold.
-    pub chosen: Vec<String>,
-    /// Mean return on the test windows (percent).
-    pub avg_oos_return_pct: f64,
-}
-
 impl Comparison {
     /// Compare `strategies`, whose first `cold` periods are left out of the Sharpe ratios because some
     /// were still getting ready.
     pub fn new(strategies: Vec<BacktestOutput>, cold: usize, cpcv: Option<CpcvReport>) -> Self {
-        let name = |i: usize| strategies[i].result.strategy.clone();
-        let returns: Vec<Vec<f64>> = strategies
+        let candidates: Vec<Candidate<'_>> = strategies
             .iter()
-            .map(|s| s.result.period_returns())
+            .map(|s| Candidate {
+                name: &s.result.strategy,
+                returns: s.result.period_returns(),
+                walk_forward: s.walk_forward.as_ref(),
+            })
             .collect();
-        let ready: Vec<Vec<f64>> = returns
-            .iter()
-            .map(|r| r.get(cold..).unwrap_or_default().to_vec())
-            .collect();
-        let highest_sharpe = best_of(&ready).map(|best| Highest {
-            strategy: name(best.index),
-            tries: best.tries,
-            deflated_sharpe: best.deflated_sharpe,
-        });
-        let folds: Option<Vec<&WalkForwardReport>> =
-            strategies.iter().map(|s| s.walk_forward.as_ref()).collect();
-        let walk_forward_choice =
-            folds
-                .and_then(|reports| walk_forward_choice(&reports))
-                .map(|choice| Choice {
-                    chosen: choice.chosen.into_iter().map(name).collect(),
-                    avg_oos_return_pct: choice.avg_oos_return_pct,
-                });
         let drawn = strategies[0].monte_carlo.as_ref();
-        let monte_carlo_first_pct = drawn.and_then(|m| {
-            // The first bar has no return yet, as in the summary of each strategy.
-            let after_first = returns.iter().map(|r| r.get(1..).map(<[f64]>::to_vec));
-            bootstrap_wins(
-                &after_first.collect::<Option<Vec<_>>>()?,
-                m.iterations,
-                m.seed,
-            )
-        });
+        let Together {
+            highest_sharpe,
+            walk_forward_choice,
+            monte_carlo_first_pct,
+        } = compare_candidates(&candidates, cold, drawn.map(|m| (m.iterations, m.seed)));
         Self {
             highest_sharpe,
             walk_forward_choice,
@@ -96,6 +56,7 @@ impl Comparison {
 
 /// Print the comparison. `run` holds the settings that all strategies share.
 pub fn emit(comparison: &Comparison, run: &Run, format: OutputFormat) -> Result<()> {
+    report::note_file(run, format);
     if format != OutputFormat::Human {
         for missing in &comparison.strategies[0].missing_days {
             eprintln!("warning: {}", missing.text());
@@ -161,6 +122,9 @@ fn human(comparison: &Comparison, run: &Run) -> String {
         first.bars
     );
     out.push_str(&row("Period", &format!("{from} to {to}")));
+    if let Some(file) = &run.args.query.file {
+        out.push_str(&row("Symbols", &file.label()));
+    }
     out.push_str(&row("Prices", &report::prices_text(first, run)));
     for missing in &first.missing_days {
         out.push_str(&row("Missing", &missing.text()));

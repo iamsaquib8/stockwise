@@ -20,8 +20,19 @@ skills: `stockwise`, `stockwise-research`, `stockwise-testing` and `stockwise-pa
 `connect` also registers the settings file in use, `./stockwise.toml` or the one in your config
 directory, so that the server keeps to its risk limits. Connect again if you move that file.
 
+An AI app does not see the variables of your terminal. So if you use
+[one folder for everything](commands.md#one-folder-for-everything), run `connect` with the same setting. It then
+registers the folder too:
+
+```bash
+stockwise connect cursor --data-dir /home/you/stockwise-test
+```
+
+The app uses that folder until you connect again. Without the setting, `connect` goes back to the usual one. The
+Claude Desktop extension (`.mcpb`) always uses the usual folder.
+
 To add it by hand, run the command `stockwise` with the arguments `mcp --config` and the full path of
-your settings file, or with `mcp` alone if you have none.
+your settings file, or with `mcp` alone if you have none. For your own folder add `--data-dir` and its full path.
 
 ## HTTP
 
@@ -34,12 +45,12 @@ any program on your machine can call it.
 
 ## Tools
 
-There are 15 tools, grouped here by what they change.
+There are 16 tools, grouped here by what they change.
 
 | What it does | Tools |
 |---|---|
 | Only reads | `get_quote`, `get_bars`, `get_orderbook`, `list_venues`, `vault_list`, `vault_verify`, `vault_export`, `list_strategies`, `get_paper_fills`, `preview_order` |
-| Changes saved price history | `vault_pull`, `run_backtest` |
+| Changes saved price history | `vault_pull`, `run_backtest`, `compare_paper_run` |
 | Changes the paper account | `get_paper_positions` (corrects splits and fills waiting orders first), `cancel_paper_order` |
 | Places a paper order | `place_paper_order` |
 
@@ -47,10 +58,26 @@ There is no live order tool.
 
 `run_backtest` takes one `symbol`, or several `symbols` separated by commas, such as
 `AAPL,MSFT,JNJ,JPM`. Several symbols share one account and must trade in one currency. This is also how
-to test a `rebalance` file ([baskets](backtesting.md#baskets)). The numbers are those of
-`stockwise backtest` for the same symbols, dates and settings. Two differences are left with a single
-`symbol`: `walkforward` uses other windows than `--walkforward`, and a size above your risk limits gives
-refused orders instead of an error.
+to test a `rebalance` file ([baskets](backtesting.md#baskets)). `size` sets the size of each buy, such as
+`20%`, as `--size` does.
+
+`compare_with` tests more strategies on the same bars, such as `breakout,rsi-reversion`. The answer has a
+report for each, without its fills, and says how far luck explains the best one. The checks for luck count
+all strategies together.
+
+The numbers are those of `stockwise backtest` for the same strategies, symbols, dates and settings. These
+differences are left:
+
+- With too few days for `walkforward`, the answer says so and has the rest of the test.
+- One `strategy` on one `symbol` uses other `walkforward` windows than `--walkforward`. Windows start at 10
+  days of prices, where the command needs 40.
+- One `strategy` on one `symbol` without `size`: orders above your risk limits are refused instead of the
+  whole test, and a test of fewer than 5 days is not refused.
+
+`compare_paper_run` shows how far a strategy that `stockwise run` traded on paper has drifted from its
+backtest, with the numbers of `stockwise compare`
+([paper trading](paper.md#compare-run-with-its-backtest)). It lists the newest 50 trades that only one of
+them made, and counts all. It only reads the paper account.
 
 ## Resources
 
@@ -70,10 +97,10 @@ app reads the resource again. An app that cannot subscribe reads them as before.
 - Prices are only fetched all the time while an app is subscribed. A subscription ends when the app
   unsubscribes or goes away. Updates also pause when the app has read none of many for 10 minutes;
   reading the resource again brings them back.
-- Over HTTP, a session ends after 5 minutes without traffic, and its subscriptions with it. While an
-  older app is subscribed, the server therefore sends it a `ping` every 100 seconds or so. An app that
-  leaves three of them unanswered counts as gone. If it comes back later, it has to connect and
-  subscribe again.
+- Over HTTP, a session ends after 5 minutes without traffic, unless the app keeps a stream open. Its
+  subscriptions end with it. While an older app is subscribed, the server also sends it a `ping` every
+  100 seconds or so. An app that leaves three of them unanswered, asks for nothing for 5 minutes and
+  waits for no answer counts as gone, and its session ends. If it comes back later, it has to connect and subscribe again.
 - `late` is true when a price is more than two minutes old in an open market, when an order book is more
   than 6 seconds old, or when the feed does not answer. `late_note` (`note` in an order book) says why.
   You get an update when this changes, also if the prices are the same. Free NSE and BSE prices are

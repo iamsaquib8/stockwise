@@ -10,6 +10,7 @@ use crate::cli::quotes::{self, emit_quotes};
 use crate::cli::record;
 use crate::cli::references;
 use crate::cli::report::{self, BacktestOutput};
+use crate::cli::symbol_file::SymbolFile;
 use crate::cli::symbols;
 use crate::cli::{OutputFormat, VaultCommand, csv_escape, output, own, paper, statusbar};
 use anyhow::{Context, Result, bail};
@@ -230,7 +231,20 @@ pub async fn run_vault(action: &VaultCommand, format: OutputFormat) -> Result<()
 
     match action {
         VaultCommand::Pull {
+            file: Some(path),
+            resolution,
+            from,
+            to,
+            ..
+        } => {
+            let file = SymbolFile::read(path)?;
+            let feed = KeylessRouter::new()?;
+            let (from, to) = (from.as_deref(), to.as_deref());
+            history::pull_file(&feed, &vault, &file, resolution, from, to, format).await
+        }
+        VaultCommand::Pull {
             symbol,
+            file: None,
             source,
             market,
             resolution,
@@ -482,6 +496,15 @@ pub async fn run_backtest(
     args: &report::BacktestArgs,
     format: OutputFormat,
 ) -> Result<()> {
+    let tested = backtest(cfg, args, format).await;
+    tested.map_err(|e| SymbolFile::locate_in(args.query.file.as_ref(), e))
+}
+
+async fn backtest(
+    cfg: &WorkspaceConfig,
+    args: &report::BacktestArgs,
+    format: OutputFormat,
+) -> Result<()> {
     let query = &args.query;
     if let Some(path) = &args.report {
         if !args.others.is_empty() {
@@ -491,7 +514,7 @@ pub async fn run_backtest(
         }
         report::check_target(path, args.force)?;
     }
-    let list = default_backtest_symbols_or_fallback(&query.symbols);
+    let list = default_backtest_symbols_or_fallback(&query.chosen());
     let raw_ids = parse_ids(&list)?;
     // Deduplicate instruments while preserving first-seen order.
     let mut seen = std::collections::BTreeSet::new();
@@ -738,6 +761,7 @@ fn test_strategy(
     }
     Ok(BacktestOutput {
         symbol: String::new(),
+        symbols_file: args.query.file.as_ref().map(|f| f.name().to_string()),
         source: String::new(),
         last_bar: String::new(),
         missing_days: Vec::new(),
@@ -922,7 +946,7 @@ pub(super) fn desk_state(
     Ok(state)
 }
 
-/// Launch the 15-tool `rmcp` MCP server (`stdio` or loopback-only streamable HTTP).
+/// Launch the 16-tool `rmcp` MCP server (`stdio` or loopback-only streamable HTTP).
 ///
 /// `config` is the `--config` file, which is read again for each order.
 pub async fn run_mcp(
@@ -932,12 +956,22 @@ pub async fn run_mcp(
     transport: &str,
     port: Option<u16>,
 ) -> Result<()> {
-    let server = stockwise_mcp::StockWiseMcpServer::new(mcp_context(cfg, config)).streaming(
-        stockwise_mcp::StreamSettings {
+    let (settings, file) = (cfg.clone(), config.map(std::path::Path::to_path_buf));
+    let compare = move |asked| -> stockwise_mcp::Compared {
+        // As they are now, like the command. While they cannot be read, those of the start.
+        let now = super::load_config(file.as_deref());
+        let settings = now.unwrap_or_else(|_| settings.clone());
+        Box::pin(async move {
+            let compared = super::run_compare::for_ai(&settings, asked).await;
+            compared.map_err(|e| format!("{e:#}"))
+        })
+    };
+    let server = stockwise_mcp::StockWiseMcpServer::new(mcp_context(cfg, config))
+        .comparing_runs(std::sync::Arc::new(compare))
+        .streaming(stockwise_mcp::StreamSettings {
             watch: parse_ids(&default_symbols_or_fallback(watch))?,
             ..Default::default()
-        },
-    );
+        });
     match transport {
         "stdio" => stockwise_mcp::serve_stdio(server).await,
         "http" => stockwise_mcp::serve_http(server, port.unwrap_or(8787)).await,

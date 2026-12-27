@@ -25,16 +25,20 @@ const DEFAULT_PAPER_CASH: Decimal = dec!(100_000);
 
 /// Download messages, returned to the caller in the tool result.
 #[derive(Default)]
-pub(crate) struct Notes(Mutex<Vec<String>>);
+pub struct Notes(Mutex<Vec<String>>);
 
 impl Notes {
     pub(crate) fn push(&self, note: String) {
-        if let Ok(mut notes) = self.0.lock() {
+        if let Ok(mut notes) = self.0.lock()
+            // Several strategies can look at the same symbol.
+            && !notes.contains(&note)
+        {
             notes.push(note);
         }
     }
 
-    pub(crate) fn take(&self) -> Vec<String> {
+    /// The messages so far, which are gone afterwards.
+    pub fn take(&self) -> Vec<String> {
         self.0
             .lock()
             .map(|mut notes| std::mem::take(&mut *notes))
@@ -61,6 +65,10 @@ impl Reporter for Notes {
             Note::Unofficial { bar } => self.push(unofficial_text(bar)),
             Note::Odd { id, odd } => odd_texts(id, odd).into_iter().for_each(|t| self.push(t)),
         }
+    }
+
+    fn warn(&self, text: &str) {
+        self.push(text.into());
     }
 }
 

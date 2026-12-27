@@ -8,6 +8,7 @@ pub mod config;
 mod dashboard;
 pub mod error;
 mod exchange_time;
+mod folder;
 pub mod history;
 mod holdings;
 mod kite_order;
@@ -34,6 +35,7 @@ mod run_log;
 pub mod runtime;
 mod signals;
 pub mod statusbar;
+mod symbol_file;
 pub mod symbols;
 
 use anyhow::{Context, Result};
@@ -48,7 +50,9 @@ use std::str::FromStr;
 use stockwise_engine::{CostEstimate, FillModel, FillTiming};
 use stockwise_mcp::{ConnectReport, clients, register_client};
 use stockwise_tui::parse_size;
+use stockwise_types::folders;
 use stockwise_venues::{Login, LoginState, OsKeyring, SecretBackend, is_real, session};
+use symbol_file::SymbolFile;
 
 /// Descriptor for a planned open retail venue adapter.
 #[derive(Debug, Clone, Copy)]
@@ -201,6 +205,11 @@ pub struct Cli {
     /// Settings file to use instead of `stockwise.toml`.
     #[arg(long = "config", global = true)]
     pub config: Option<PathBuf>,
+
+    /// Save everything in this folder: the paper account, prices, settings and caches.
+    /// `STOCKWISE_DATA_DIR` does the same for every command.
+    #[arg(long = "data-dir", global = true, value_name = "FOLDER")]
+    pub data_dir: Option<PathBuf>,
 
     /// Print JSON instead of text.
     #[arg(long = "json", global = true, conflicts_with = "csv")]
@@ -392,6 +401,9 @@ pub enum Command {
         /// Symbols to test, comma separated.
         #[arg(long, value_delimiter = ',')]
         symbols: Option<Vec<String>>,
+        /// Test the symbols in this text file: one on each line, or several with commas.
+        #[arg(long, value_name = "LIST", conflicts_with = "symbols")]
+        file: Option<PathBuf>,
         /// First day to test (`YYYY-MM-DD`). Default: every saved bar, or on a first
         /// download the last 5 years (`1d`) or 7 days (`1m`).
         #[arg(long)]
@@ -437,6 +449,9 @@ pub enum Command {
         /// Symbols to trade, such as `AAPL,MSFT`. Default: the ones in stockwise.toml.
         #[arg(long, value_delimiter = ',')]
         symbols: Option<Vec<String>>,
+        /// Trade the symbols in this text file: one on each line, or several with commas.
+        #[arg(long, value_name = "LIST", conflicts_with = "symbols")]
+        file: Option<PathBuf>,
         /// Bar size the strategy decides on: `1d` or `1m`, as for `backtest`.
         #[arg(long, default_value = "1d")]
         resolution: String,
@@ -509,6 +524,9 @@ pub enum Command {
         #[arg(long)]
         port: Option<u16>,
     },
+    /// Show where the paper account, saved prices and settings are.
+    #[command(after_help = "Example: stockwise folder")]
+    Folder,
     /// Add StockWise to an AI assistant on this computer.
     #[command(after_help = "Example: stockwise connect claude-desktop")]
     Connect {
@@ -527,8 +545,11 @@ pub enum VaultCommand {
     #[command(after_help = "Example: stockwise vault pull INFY.NS --from 2024-01-01")]
     Pull {
         /// Symbol to download.
-        #[arg(required_unless_present = "market")]
+        #[arg(required_unless_present_any = ["market", "file"])]
         symbol: Option<String>,
+        /// Download the symbols in this text file: one on each line, or several with commas.
+        #[arg(long, value_name = "LIST", conflicts_with_all = ["symbol", "source", "market"])]
+        file: Option<PathBuf>,
         /// Take the symbol from an exchange's official daily files instead of the
         /// default feed. The files are kept in the vault and never downloaded twice.
         #[arg(long, value_enum)]
@@ -749,6 +770,7 @@ pub fn run_connect_with_home(
     home: &Path,
     bin_path: &Path,
     config: Option<&Path>,
+    data_dir: Option<&Path>,
 ) -> Result<Vec<ConnectReport>> {
     let all = clients(home);
     if list || client_id.is_none() {
@@ -784,7 +806,7 @@ pub fn run_connect_with_home(
                 "unknown MCP client `{target}`; run `stockwise connect --list` to inspect supported hosts"
             )
         })?;
-    Ok(vec![register_client(client, bin_path, config)?])
+    Ok(vec![register_client(client, bin_path, config, data_dir)?])
 }
 
 /// `--portfolio` is about the holdings, so a watch list would be silently ignored.
@@ -798,12 +820,14 @@ fn reject_watch_list(cli: &Cli) -> Result<()> {
 /// Dispatch the parsed CLI command.
 pub async fn dispatch(cli: &Cli) -> Result<()> {
     let format = cli.output_format();
+    // Before anything looks for a file.
+    folder::choose(cli.data_dir.as_deref())?;
 
     // Config- and watchlist-independent commands must work even when `./stockwise.toml`
     // is malformed or `-w` contains an invalid symbol.
     match &cli.command {
         Some(Command::Connect { client, list }) => {
-            let home = dirs::home_dir()
+            let home = folders::user_home()
                 .context("cannot determine home directory for `connect` command")?;
             let bin_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("stockwise"));
             let config = config::WorkspaceConfig::path_in_use(cli.config.as_deref())
@@ -818,9 +842,11 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 &home,
                 &bin_path,
                 config.as_deref(),
+                folders::chosen().map(|(_, folder)| folder),
             )?;
             return emit_connect_reports(format, &reports);
         }
+        Some(Command::Folder) => return folder::show(cli.config.as_deref(), format),
         Some(Command::Venue {
             action: VenueCommand::Ls,
         }) => {
@@ -941,6 +967,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             dividends,
             size,
             symbols,
+            file,
             from,
             to,
             resolution,
@@ -949,10 +976,14 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             source,
             own_prices,
         }) => {
+            let file = SymbolFile::given(file.as_deref())?;
             let typed = symbols.as_deref().or(cli.watch.as_deref());
             let choose = symbols::chooser(format);
             let typed = typed.unwrap_or_default();
-            let (watch_list, choose) = if *own_prices && !typed.is_empty() {
+            let (watch_list, choose) = if file.is_some() {
+                // Nobody is asked about a file: it would ask the same every time.
+                (Vec::new(), None)
+            } else if *own_prices && !typed.is_empty() {
                 let (root, kind) = (paper::vault_dir(), history::bar_kind(resolution)?);
                 let has = |id: &stockwise_types::InstrumentId| own::has(&root, id, kind);
                 let settled = symbols::settle_own(typed, &has, choose)?;
@@ -977,6 +1008,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 size: size.clone(),
                 query: history::BarQuery {
                     symbols: watch_list,
+                    file,
                     from: from.clone(),
                     to: to.clone(),
                     resolution: resolution.clone(),
@@ -998,6 +1030,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
         Some(Command::Run {
             strategy,
             symbols,
+            file,
             resolution,
             size,
             live,
@@ -1022,10 +1055,17 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 return run::live(&cfg, strategy, *yes_live);
             }
             let running = async {
-                // It places paper orders, so it suggests and never offers a choice.
-                let typed = symbols.as_deref().or(cli.watch.as_deref());
-                let (list, _) = typed_symbols(&cfg, typed.unwrap_or_default(), None).await?;
-                run::paper(
+                let file = SymbolFile::given(file.as_deref())?;
+                let list = if let Some(file) = &file {
+                    file.announced()
+                } else {
+                    // It places paper orders, so it suggests and never offers a choice.
+                    let typed = symbols.as_deref().or(cli.watch.as_deref());
+                    typed_symbols(&cfg, typed.unwrap_or_default(), None)
+                        .await?
+                        .0
+                };
+                let ended = run::paper(
                     &cfg,
                     cli.config.as_deref(),
                     strategy,
@@ -1035,7 +1075,8 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                     *once,
                     format,
                 )
-                .await
+                .await;
+                ended.map_err(|e| SymbolFile::locate_in(file.as_ref(), e))
             };
             let ended = running.await;
             if *once && let Err(e) = &ended {
@@ -1057,6 +1098,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 resolution: resolution.clone(),
                 size: size.clone(),
                 from: from.clone(),
+                name_only: false,
             };
             run_compare::run(&cfg, &args, format).await
         }
@@ -1144,7 +1186,9 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             let watch = resolve_symbols(&cfg, cli.watch.as_deref())?;
             runtime::run_mcp(&cfg, cli.config.as_deref(), &watch, &transport_norm, *port).await
         }
-        Some(Command::Connect { .. }) => unreachable!("handled before loading config"),
+        Some(Command::Connect { .. } | Command::Folder) => {
+            unreachable!("handled before loading config")
+        }
         Some(Command::Alert { .. }) => unreachable!("handled after loading config"),
     }
 }
@@ -1687,7 +1731,8 @@ mod tests {
     fn connect_registers_client_in_isolated_temp_home() {
         let tmp = TempDir::new("connect");
         let bin = PathBuf::from("/usr/local/bin/stockwise");
-        let reports = run_connect_with_home(Some("cursor"), false, &tmp.0, &bin, None).unwrap();
+        let reports =
+            run_connect_with_home(Some("cursor"), false, &tmp.0, &bin, None, None).unwrap();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].client, "cursor");
         assert_eq!(reports[0].status, "connected");
@@ -1699,7 +1744,7 @@ mod tests {
             "/usr/local/bin/stockwise"
         );
 
-        let all = run_connect_with_home(None, true, &tmp.0, &bin, None).unwrap();
+        let all = run_connect_with_home(None, true, &tmp.0, &bin, None, None).unwrap();
         assert_eq!(all.len(), stockwise_mcp::CLIENT_IDS.len());
     }
 

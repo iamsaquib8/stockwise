@@ -1,4 +1,4 @@
-//! 15-tool `rmcp` MCP server over stdio and loopback-only Streamable HTTP.
+//! 16-tool `rmcp` MCP server over stdio and loopback-only Streamable HTTP.
 //!
 //! All tools return deterministic market data, local `.swv` vault records,
 //! historical backtest simulations, or paper-account operations. No live
@@ -7,17 +7,18 @@
 //! targets.
 
 use crate::orders::{self, Notes, Order};
+use crate::paper_run::RunComparer;
+use crate::sessions::{self, Calls, HttpSessions};
 use crate::streams::{Hub, Reads, StreamSettings, Subscription, Topic};
 use anyhow::{Context, Result};
 use rmcp::model::{
     CallToolRequestMethod, CallToolRequestParams, CallToolResponse, CallToolResult, Implementation,
     JsonObject, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
-    PaginatedRequestParams, PingRequest, ReadResourceRequestParams, ReadResourceResponse,
-    ResourceUpdatedNotificationParam, ServerCapabilities, ServerConfig, ServerRequest,
-    SubscribeRequestParams, SubscriptionFilter, Tool, ToolAnnotations, UnsubscribeRequestParams,
+    PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
+    ResourceUpdatedNotificationParam, ServerCapabilities, ServerConfig, SubscribeRequestParams,
+    SubscriptionFilter, Tool, ToolAnnotations, UnsubscribeRequestParams,
 };
-use rmcp::service::{Peer, PeerRequestOptions, RequestContext, RoleServer, SubscriptionContext};
-use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::service::{RequestContext, RoleServer, SubscriptionContext};
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, ServerHandler};
 use rust_decimal::Decimal;
@@ -28,14 +29,14 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::{
-    CostModel, DividendSet, FillModel, FillTiming, PriceList, ReplayConfig, StrategyKind,
-    TomlStrategySpec,
-    benchmark::{assess, covers_window, is_crypto, market_index, total_return_index},
-    cold_symbols, lead_bars, monte_carlo_bootstrap, period_count, resolve_strategy_spec,
-    run_replay_after, run_walk_forward, split_warmup,
+    Candidate, CostModel, DividendSet, FillModel, FillTiming, MonteCarloSummary, PriceList,
+    ReplayConfig, ReplayResult, StrategyKind, TomlStrategySpec, WalkForwardReport,
+    benchmark::{Assessment, assess, covers_window, is_crypto, market_index, total_return_index},
+    cold_symbols, compare_candidates, lead_bars, monte_carlo_bootstrap, period_count,
+    resolve_strategy_spec, run_cpcv_all, run_replay_after, run_walk_forward, split_warmup,
 };
 use stockwise_types::{
     Bar, Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderBookL2, Price, Qty,
@@ -55,7 +56,7 @@ operations for educational and research purposes only. Not financial advice, not
 recommendation, and not a SEBI-registered investment advisory or research analyst service. \
 No price targets or forecasts.";
 
-/// Canonical names of all 15 MCP tools exposed by [`StockWiseMcpServer`].
+/// Canonical names of all 16 MCP tools exposed by [`StockWiseMcpServer`].
 pub const TOOL_NAMES: &[&str] = &[
     "get_quote",
     "get_bars",
@@ -67,6 +68,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "vault_export",
     "list_strategies",
     "run_backtest",
+    "compare_paper_run",
     "get_paper_positions",
     "get_paper_fills",
     "preview_order",
@@ -75,9 +77,6 @@ pub const TOOL_NAMES: &[&str] = &[
 ];
 
 static ORDER_SEQ: AtomicU64 = AtomicU64::new(1);
-
-/// This many unanswered pings in a row, and an app over HTTP counts as gone.
-const MISSED_PINGS: u32 = 3;
 
 /// Gives the risk limits as they are now, or why they cannot be read.
 pub type RiskSource = Arc<dyn Fn() -> Result<RiskLimits, String> + Send + Sync>;
@@ -112,12 +111,13 @@ impl McpContext {
     }
 }
 
-/// `rmcp` [`ServerHandler`] exposing StockWise's 15 trading, vault, backtest, and paper-order tools.
+/// `rmcp` [`ServerHandler`] exposing StockWise's 16 trading, vault, backtest, and paper-order tools.
 #[derive(Clone)]
 pub struct StockWiseMcpServer {
     ctx: Arc<McpContext>,
     hub: Arc<Hub>,
     session: Arc<Session>,
+    compare_run: Option<RunComparer>,
 }
 
 /// The subscriptions of one connection, by URI. They end with it.
@@ -127,8 +127,9 @@ struct Session {
     reads: Reads,
     /// Subscriptions that a newer app was promised, until [`ServerHandler::listen`] takes them.
     promised: Mutex<Vec<(String, Subscription)>>,
-    /// Over HTTP, the time without traffic after which this session ends.
-    idle: Option<Duration>,
+    /// Over HTTP, all sessions of the server, to end this one.
+    http: Option<Arc<HttpSessions>>,
+    calls: Arc<Calls>,
     /// Asks the app for a sign of life while it follows something.
     asking: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -143,23 +144,6 @@ impl Drop for Session {
         if let Some(task) = asking.unwrap_or_else(PoisonError::into_inner) {
             task.abort();
         }
-    }
-}
-
-/// Ping the app so that its quiet session does not end, until it leaves [`MISSED_PINGS`] unanswered.
-/// Then nobody may be there any more, and the session is left to end.
-async fn ask_for_life(peer: Peer<RoleServer>, idle: Duration) {
-    let pause = idle / 3;
-    let mut missed = 0;
-    while missed < MISSED_PINGS {
-        tokio::time::sleep(pause).await;
-        let ping = ServerRequest::PingRequest(PingRequest::default());
-        let options = PeerRequestOptions::with_timeout(pause);
-        let answered = match peer.send_request_with_option(ping, options).await {
-            Ok(asked) => asked.await_response().await.is_ok(),
-            Err(_) => false,
-        };
-        missed = if answered { 0 } else { missed + 1 };
     }
 }
 
@@ -178,7 +162,15 @@ impl StockWiseMcpServer {
             ctx,
             hub,
             session: Arc::default(),
+            compare_run: None,
         }
+    }
+
+    /// Let `compare_paper_run` work, with `compare`.
+    #[must_use]
+    pub fn comparing_runs(mut self, compare: RunComparer) -> Self {
+        self.compare_run = Some(compare);
+        self
     }
 
     /// Feed the live resources with `settings`.
@@ -189,9 +181,9 @@ impl StockWiseMcpServer {
     }
 
     /// The same server for another HTTP connection: shared feeds, its own subscriptions.
-    fn for_new_connection(&self) -> Self {
+    fn for_new_connection(&self, http: Arc<HttpSessions>) -> Self {
         let mut session = Session::default();
-        session.idle = Some(self.hub.settings.idle);
+        session.http = Some(http);
         Self {
             session: Arc::new(session),
             ..self.clone()
@@ -199,18 +191,18 @@ impl StockWiseMcpServer {
     }
 
     /// Send this connection an update whenever `uri` changes.
-    fn follow(&self, uri: String, peer: Peer<RoleServer>) -> Result<(), ErrorData> {
+    fn follow(&self, uri: String, context: &RequestContext<RoleServer>) -> Result<(), ErrorData> {
         let topic = self.topic(&uri)?;
         let following = &self.session.following;
         let mut following = following.lock().unwrap_or_else(PoisonError::into_inner);
         if following.get(&uri).is_some_and(|task| !task.is_finished()) {
-            self.keep_open(&peer);
+            self.keep_open(context);
             return Ok(());
         }
         let subscription = self.hub.subscribe(topic);
         let subscription = subscription.map_err(|e| ErrorData::invalid_params(e, None))?;
-        self.keep_open(&peer);
-        let name = uri.clone();
+        self.keep_open(context);
+        let (name, peer) = (uri.clone(), context.peer.clone());
         let send = move || {
             let update = ResourceUpdatedNotificationParam::new(name.clone());
             let peer = peer.clone();
@@ -231,15 +223,20 @@ impl StockWiseMcpServer {
         promised.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Keep the HTTP session of this connection open while the app answers.
-    fn keep_open(&self, peer: &Peer<RoleServer>) {
-        let Some(idle) = self.session.idle else {
+    /// Keep the HTTP session of this connection open while the app is there.
+    fn keep_open(&self, context: &RequestContext<RoleServer>) {
+        let Some(http) = &self.session.http else {
+            return;
+        };
+        let Some(id) = sessions::session_id(context.extensions.get()) else {
             return;
         };
         let asking = &self.session.asking;
         let mut asking = asking.lock().unwrap_or_else(PoisonError::into_inner);
         if asking.as_ref().is_none_or(|task| task.is_finished()) {
-            *asking = Some(tokio::spawn(ask_for_life(peer.clone(), idle)));
+            let calls = Arc::clone(&self.session.calls);
+            let watch = Arc::clone(http).watch(id, context.peer.clone(), calls);
+            *asking = Some(tokio::spawn(watch));
         }
     }
 
@@ -301,6 +298,9 @@ impl StockWiseMcpServer {
             "vault_export" => tool_vault_export(&self.ctx, args).map_err(DispatchError::Tool),
             "list_strategies" => Ok(tool_list_strategies()),
             "run_backtest" => tool_run_backtest(&self.ctx, args)
+                .await
+                .map_err(DispatchError::Tool),
+            "compare_paper_run" => crate::paper_run::compare(self.compare_run.as_ref(), args)
                 .await
                 .map_err(DispatchError::Tool),
             "get_paper_positions" => tool_settled_positions(&self.ctx)
@@ -383,7 +383,7 @@ impl ServerHandler for StockWiseMcpServer {
         // The app is back after its unread updates had stopped, and expects the next ones. When
         // there is no room any more it still gets what it asked for.
         if followed {
-            let _ = self.follow(request.uri.clone(), context.peer);
+            let _ = self.follow(request.uri.clone(), &context);
         }
         let answer = match crate::streams::parse(&request.uri, &self.hub.settings.watch) {
             Some(topic) => {
@@ -420,7 +420,7 @@ impl ServerHandler for StockWiseMcpServer {
         request: SubscribeRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
-        self.follow(request.uri, context.peer)
+        self.follow(request.uri, &context)
     }
 
     async fn unsubscribe(
@@ -502,6 +502,7 @@ impl ServerHandler for StockWiseMcpServer {
     ) -> Result<CallToolResponse, ErrorData> {
         let empty = Map::new();
         let args = request.arguments.as_ref().unwrap_or(&empty);
+        let _running = self.session.calls.begin();
         match self.dispatch_tool(request.name.as_ref(), args).await {
             Ok(value) => Ok(CallToolResult::structured(value).into()),
             Err(DispatchError::UnknownTool) => {
@@ -516,7 +517,7 @@ impl ServerHandler for StockWiseMcpServer {
     }
 }
 
-/// Serve the 15-tool StockWise MCP server over stdin/stdout.
+/// Serve the 16-tool StockWise MCP server over stdin/stdout.
 pub async fn serve_stdio(server: StockWiseMcpServer) -> Result<()> {
     let running = rmcp::serve_server(server, rmcp::transport::io::stdio())
         .await
@@ -528,7 +529,7 @@ pub async fn serve_stdio(server: StockWiseMcpServer) -> Result<()> {
     Ok(())
 }
 
-/// Serve the 15-tool StockWise MCP server over Streamable HTTP bound strictly to `127.0.0.1:{port}`.
+/// Serve the 16-tool StockWise MCP server over Streamable HTTP bound strictly to `127.0.0.1:{port}`.
 pub async fn serve_http(server: StockWiseMcpServer, port: u16) -> Result<()> {
     let config = StreamableHttpServerConfig::default().with_allowed_hosts([
         "localhost".to_string(),
@@ -538,14 +539,17 @@ pub async fn serve_http(server: StockWiseMcpServer, port: u16) -> Result<()> {
         format!("127.0.0.1:{port}"),
         format!("[::1]:{port}"),
     ]);
-    let mut sessions = LocalSessionManager::default();
-    sessions.session_config.keep_alive = Some(server.hub.settings.idle);
+    let http = HttpSessions::new(server.hub.settings.idle);
+    let (all, listener) = (Arc::clone(&http.all), Arc::clone(&http));
     let mcp_service = StreamableHttpService::new(
-        move || Ok(server.for_new_connection()),
-        Arc::new(sessions),
+        move || Ok(server.for_new_connection(Arc::clone(&http))),
+        all,
         config,
     );
-    let app = axum::Router::new().nest_service("/mcp", mcp_service);
+    let listen = axum::middleware::from_fn_with_state(listener, HttpSessions::listen);
+    let app = axum::Router::new()
+        .nest_service("/mcp", mcp_service)
+        .layer(listen);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -592,7 +596,7 @@ fn read_only_remote() -> ToolAnnotations {
     annotations(true, false, true, true)
 }
 
-/// Build the complete list of all 15 MCP [`Tool`] definitions.
+/// Build the complete list of all 16 MCP [`Tool`] definitions.
 #[must_use]
 pub fn all_tools() -> Vec<Tool> {
     vec![
@@ -698,14 +702,16 @@ pub fn all_tools() -> Vec<Tool> {
         .with_annotations(read_only_local()),
         Tool::new(
             "run_backtest",
-            "Changes local data: first downloads missing or stale bars into the local vault, then replays a strategy over them, for one `symbol` or for several `symbols` in one account. Orders fill at the next bar's open. Large orders cost more and take at most `max_volume` of a bar's volume; `volume` in the result lists the orders that got less than they wanted. Dividends are paid as cash on the ex-date to the shares held, before tax and not reinvested; `dividends` in the result says how much of the return they are, or that none were available. Compares with buy and hold and the market index (^SP500TR, which counts dividends, else ^GSPC or ^NSEI, which do not; see `index.includes_dividends`) and says why orders were refused or never placed. Historical samples only, not forecasts or advice.",
+            "Changes local data: first downloads missing or stale bars into the local vault, then replays a strategy over them, for one `symbol` or for several `symbols` in one account. To compare strategies, give all in one call with `compare_with`, not one call each: only then do the checks for luck count every try. Orders fill at the next bar's open. Large orders cost more and take at most `max_volume` of a bar's volume; `volume` in the result lists the orders that got less than they wanted. Dividends are paid as cash on the ex-date to the shares held, before tax and not reinvested; `dividends` in the result says how much of the return they are, or that none were available. Compares with buy and hold and the market index (^SP500TR, which counts dividends, else ^GSPC or ^NSEI, which do not; see `index.includes_dividends`) and says why orders were refused or never placed. Historical samples only, not forecasts or advice.",
             schema_obj(
                 json!({
                     "strategy": { "type": "string", "description": "Built-in strategy (sma-cross, rsi-reversion, breakout) or the path of a .toml strategy file (TOML v2); see list_strategies. A rebalance basket needs `symbols`." },
                     "symbol": { "type": "string", "description": "Instrument identifier. Give either `symbol` or `symbols`." },
                     "symbols": { "type": "string", "description": "Several instrument identifiers, separated by commas, such as AAPL,MSFT,JNJ,JPM. They share one account and must trade in one currency. An equal-weight basket needs enough of them to keep each below max_position_weight_pct (25% by default)." },
-                    "initial_cash": { "type": "string", "description": "Exact decimal starting cash. Default: 100000." },
-                    "qty": { "type": "string", "description": "Exact decimal per-trade quantity. Default: 1." },
+                    "compare_with": { "type": "string", "description": "More strategies to test on the same bars, cash and costs, separated by commas, such as breakout,rsi-reversion. The answer then has one report for each under `strategies`, and `highest_sharpe` says how far luck explains the best of them." },
+                    "initial_cash": { "type": "string", "description": "Exact decimal starting cash, for each strategy. Default: 100000." },
+                    "qty": { "type": "string", "description": "Exact decimal per-trade quantity of a built-in strategy. Default: 1." },
+                    "size": { "type": "string", "description": "Size of each buy: a share of the account such as 20%, or a quantity such as 10. Replaces the size in a strategy file. Not with `qty`, and not for a rebalance basket." },
                     "resolution": { "type": "string", "enum": ["bars_1d", "bars_1m", "1d", "1m"], "description": "Vault bar resolution. Default: bars_1d." },
                     "from": { "type": "string", "description": "First day, YYYY-MM-DD. Default: what is already saved, else 5 years (1d) or 7 days (1m)." },
                     "to": { "type": "string", "description": "Last day, YYYY-MM-DD. Default: today." },
@@ -715,6 +721,21 @@ pub fn all_tools() -> Vec<Tool> {
                     "max_volume": { "type": "string", "description": "Largest share of a bar's volume that orders may fill, such as 5%. Not with fixed slippage. Default: 10%." },
                     "cpcv": { "type": "boolean", "description": "Cross-validate nearby parameter sets (CPCV) and report the probability of overfitting and deflated Sharpe. Needs a long history; use an earlier `from`. Default: false." },
                     "monte_carlo": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Optional deterministic bootstrap Monte Carlo iteration count." }
+                }),
+                &["strategy"],
+            ),
+        )
+        .with_annotations(annotations(false, true, true, true)),
+        Tool::new(
+            "compare_paper_run",
+            "Changes local data: first downloads missing or stale bars into the local vault, then compares a strategy that `stockwise run` has traded on paper with a backtest over the same days, symbols and settings. Shows both results and the trades that only one of them made, with the reason where it is known. The paper account is only read. Say `too_few_trades` and `notes` with the numbers. For several strategies against each other use `run_backtest` with `compare_with`. Paper trading only, not forecasts or advice.",
+            schema_obj(
+                json!({
+                    "strategy": { "type": "string", "description": "The strategy as given to `stockwise run`: a built-in name (sma-cross, rsi-reversion, breakout), the path of a .toml strategy file, or the name in that file." },
+                    "symbols": { "type": "string", "description": "The symbols that `run` traded, separated by commas. Needed only when it traded the strategy with several lists: without it the last settings count." },
+                    "resolution": { "type": "string", "enum": ["1d", "1m"], "description": "The bar size of `run`. Default: that of its last start." },
+                    "size": { "type": "string", "description": "The --size given to `run`, such as 20%. Default: that of its last start." },
+                    "from": { "type": "string", "description": "Leave out starts of `run` before this day, YYYY-MM-DD." }
                 }),
                 &["strategy"],
             ),
@@ -787,7 +808,7 @@ pub fn all_tools() -> Vec<Tool> {
 // Argument parsing & shared helpers
 // ---------------------------------------------------------------------------
 
-fn required_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {
+pub(crate) fn required_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(Value::as_str)
         .map(str::trim)
@@ -795,7 +816,7 @@ fn required_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, 
         .ok_or_else(|| format!("missing or invalid string parameter `{key}`"))
 }
 
-fn optional_str<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+pub(crate) fn optional_str<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     args.get(key)
         .and_then(Value::as_str)
         .map(str::trim)
@@ -1357,6 +1378,7 @@ async fn backtest_bars(
     if let Some(from) = from {
         bars.drain(..history::without_hole(&bars, from, kind));
     }
+    history::warn_of_hole(instrument, &bars, kind, notes);
     Ok(bars)
 }
 
@@ -1406,10 +1428,64 @@ fn backtest_symbols(args: &Map<String, Value>) -> Result<(Vec<InstrumentId>, boo
     Ok((ids, several))
 }
 
+/// `strategy`, then those of `compare_with`, and whether there are any.
+fn backtest_strategies(args: &Map<String, Value>) -> Result<(Vec<String>, bool), String> {
+    let mut all = vec![crate::strategy_file::checked(required_str(
+        args, "strategy",
+    )?)?];
+    let Some(others) = optional_str(args, "compare_with") else {
+        return Ok((all, false));
+    };
+    for other in others.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        all.push(crate::strategy_file::checked(other)?);
+    }
+    if all.len() == 1 {
+        return Err("no strategies in `compare_with`".into());
+    }
+    Ok((all, true))
+}
+
+/// The strategies called `names`, ready for a test on `ids`. All are checked before anything is
+/// downloaded.
+fn load_strategies(
+    names: &[String],
+    args: &Map<String, Value>,
+    order_qty: Qty,
+    ids: &[InstrumentId],
+    limits: Option<&RiskLimits>,
+) -> Result<Vec<TomlStrategySpec>, String> {
+    let mut specs: Vec<TomlStrategySpec> = Vec::new();
+    for strategy in names {
+        let failed = |e| format!("failed to resolve strategy `{strategy}`: {e}");
+        let mut spec = resolve_strategy_spec(strategy, order_qty).map_err(failed)?;
+        if let Some(size) = optional_str(args, "size") {
+            let refused = |e| format!("cannot use `size` {size} for `{strategy}`: {e}");
+            spec = spec.with_size(size).map_err(refused)?;
+        }
+        spec = spec.with_symbols(ids);
+        if let Some(limits) = limits {
+            spec.check_limits(limits).map_err(failed)?;
+        }
+        if specs.iter().any(|s| s.name.trim() == spec.name.trim()) {
+            return Err(format!(
+                "two of the strategies are called `{}`; give each file its own `name`",
+                spec.name.trim()
+            ));
+        }
+        specs.push(spec);
+    }
+    Ok(specs)
+}
+
 async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, String> {
-    let strategy_spec = &crate::strategy_file::checked(required_str(args, "strategy")?)?;
-    let (mut ids, several) = backtest_symbols(args)?;
+    let (names, compared) = backtest_strategies(args)?;
+    let (mut ids, listed) = backtest_symbols(args)?;
+    // Only a test of one strategy on one `symbol` has some rules of its own.
+    let several = listed || compared;
     let initial_cash_raw = optional_str(args, "initial_cash").unwrap_or("100000");
+    if args.contains_key("qty") && args.contains_key("size") {
+        return Err("give either `qty` or `size`".into());
+    }
     let qty_raw = optional_str(args, "qty").unwrap_or("1");
     let resolution = optional_str(args, "resolution").unwrap_or("bars_1d");
     let kind = parse_bar_kind(resolution)?;
@@ -1449,7 +1525,8 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
     // Exchange files are stored as traded: a split in them would look like a crash.
     if let Some(raw) = ids.iter().find(|id| id.venue().ends_with("-RAW")) {
         return Err(format!(
-            "`{raw}` holds prices as traded, without splits; run `stockwise backtest {strategy_spec} --symbols {} --source {}` instead",
+            "`{raw}` holds prices as traded, without splits; run `stockwise backtest {} --symbols {} --source {}` instead",
+            names.join(" "),
             raw.symbol(),
             raw.venue().trim_end_matches("-RAW").to_ascii_lowercase()
         ));
@@ -1460,29 +1537,37 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
     let vault = Vault::open(&ctx.vault_dir).map_err(|e| format!("failed to open vault: {e}"))?;
     let range = date_args(args)?;
     let notes = Notes::default();
+    if kind != SegmentKind::Bars1d {
+        notes.push("annualised ratios (Sharpe, Sortino) assume daily bars, not 1m".into());
+    }
     let limits = || {
         ctx.limits().map_err(|why| {
             format!("the risk limits are not known, so no backtest can use them: {why}")
         })
     };
-    let spec = resolve_strategy_spec(strategy_spec, order_qty)
-        .map_err(|e| format!("failed to resolve strategy `{strategy_spec}`: {e}"))?
-        .with_symbols(&ids);
-    if several || spec.kind == StrategyKind::Rebalance {
-        spec.check_limits(&limits()?)
-            .map_err(|e| format!("failed to resolve strategy `{strategy_spec}`: {e}"))?;
+    let checked = several || args.contains_key("size") || {
+        let spec = resolve_strategy_spec(&names[0], order_qty);
+        spec.is_ok_and(|spec| spec.kind == StrategyKind::Rebalance)
+    };
+    let checked = checked.then(limits).transpose()?;
+    let mut specs = load_strategies(&names, args, order_qty, &ids, checked.as_ref())?;
+    let mut looked_at = Vec::new();
+    for (spec, strategy) in specs.iter().zip(&names) {
+        let symbols = spec
+            .reference_symbols()
+            .map_err(|e| format!("failed to resolve strategy `{strategy}`: {e}"))?;
+        if let Some(raw) = symbols.iter().find(|id| id.venue().ends_with("-RAW")) {
+            return Err(format!(
+                "the rules look at {}, which holds prices as traded, without splits; use its usual symbol, such as INFY.NS",
+                name(raw)
+            ));
+        }
+        looked_at.push(symbols);
     }
-    let looked_at = spec
-        .reference_symbols()
-        .map_err(|e| format!("failed to resolve strategy `{strategy_spec}`: {e}"))?;
-    if let Some(raw) = looked_at.iter().find(|id| id.venue().ends_with("-RAW")) {
-        return Err(format!(
-            "the rules look at {}, which holds prices as traded, without splits; use its usual symbol, such as INFY.NS",
-            name(raw)
-        ));
-    }
-    // Earlier bars get the indicators ready, so that the first day asked for can already trade.
-    let warmup = spec.warmup_bars();
+    // Earlier bars get the indicators ready, so that the first day asked for can already trade. Several
+    // strategies start on the day that suits the slowest of them.
+    let warmups = specs.iter().map(TomlStrategySpec::warmup_bars);
+    let warmup = warmups.max().unwrap_or(0);
     let lead_ns = history::warmup_lead_ns(lead_bars(warmup), kind);
     let mut all_events: Vec<MarketEvent> = Vec::new();
     for id in &mut ids {
@@ -1495,7 +1580,7 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
         }
         let from = range.0.unwrap_or(i64::MIN);
         let asked = bars.iter().filter(|b| b.open_ts_ns >= from).count();
-        if several && asked < 5 {
+        if (several || args.contains_key("size")) && asked < 5 {
             return Err(format!(
                 "insufficient bars for backtest on {id}: got {asked}"
             ));
@@ -1538,14 +1623,30 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
             dividends.add(id, known, complete);
         }
     }
-    for (id, bars) in cold_symbols(&earlier, &events, warmup) {
-        notes.push(format!(
-            "the strategy needs {warmup} bars before its first signal and {id} has {bars} from \
-             before the test, so its signals can start late"
-        ));
+    let late_signals = |spec: &TomlStrategySpec| -> Vec<String> {
+        let warmup = spec.warmup_bars();
+        let cold = cold_symbols(&earlier, &events, warmup);
+        cold.iter()
+            .map(|(id, bars)| {
+                format!(
+                    "the strategy needs {warmup} bars before its first signal and {id} has {bars} from \
+                     before the test, so its signals can start late"
+                )
+            })
+            .collect()
+    };
+    if !compared {
+        late_signals(&specs[0])
+            .into_iter()
+            .for_each(|late| notes.push(late));
     }
-    let (spec, about_references) =
-        with_references(ctx, &vault, spec, &looked_at, kind, &events, &notes).await?;
+    let mut about_references = Vec::new();
+    for (spec, symbols) in specs.iter_mut().zip(&looked_at) {
+        let (ready, about) =
+            with_references(ctx, &vault, spec.clone(), symbols, kind, &events, &notes).await?;
+        *spec = ready;
+        about_references.push(about);
+    }
     let cfg = ReplayConfig {
         initial_cash: Money::new(initial_cash, currency),
         cost_model,
@@ -1554,48 +1655,6 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
         fill_timing: FillTiming::default(),
         fill_model,
         dividends,
-    };
-
-    let mut strategy = spec
-        .build_warm(&earlier, cfg.initial_cash)
-        .map_err(|e| format!("failed to resolve strategy `{strategy_spec}`: {e}"))?;
-    let result = run_replay_after(strategy.as_mut(), &earlier, &events, &cfg)
-        .map_err(|e| format!("replay failed: {e}"))?;
-
-    let walkforward_json = if walkforward {
-        let days = period_count(&events);
-        // With `symbols` the windows are those of the CLI.
-        let (least, train_len, test_len) = if several {
-            (40, (days / 2).max(20), (days / 5).max(10))
-        } else {
-            (10, days / 2, (days / 4).max(2))
-        };
-        if days >= least {
-            let step = test_len;
-            let warm = |before: &[MarketEvent]| spec.build_warm(before, cfg.initial_cash);
-            let first = earlier.len();
-            let all = [&earlier[..], &events[..]].concat();
-            match run_walk_forward(&all, first, train_len, test_len, step, &cfg, warm) {
-                Ok(report) => serde_json::to_value(report).ok(),
-                Err(e) => Some(json!({ "error": e.to_string() })),
-            }
-        } else {
-            Some(json!({
-                "note": format!("walk-forward validation requires at least {least} bars"),
-                "bar_count": days,
-            }))
-        }
-    } else {
-        None
-    };
-
-    let monte_carlo_json = if let Some(iters) = monte_carlo_iters {
-        let returns = result.period_returns();
-        monte_carlo_bootstrap(returns.get(1..).unwrap_or_default(), iters, 42)
-            .and_then(|s| serde_json::to_value(s).ok())
-            .or_else(|| Some(json!({ "note": "insufficient equity observations for bootstrap" })))
-    } else {
-        None
     };
 
     let known = ids.iter().all(quote_currency_known);
@@ -1633,57 +1692,230 @@ async fn tool_run_backtest(ctx: &McpContext, args: &Map<String, Value>) -> Resul
             }
         }
     };
-    let warnings = strategy.warnings();
-    drop(strategy);
-    let ready = period_count(&earlier);
-    let mut assessment = assess(&result, &events, &cfg, index, warmup, ready, warnings)
-        .map_err(|e| format!("comparison failed: {e}"))?;
-    assessment.warnings.extend(about_references);
+    let checks = Checks {
+        walkforward,
+        monte_carlo: monte_carlo_iters,
+        several,
+    };
+    let ground = Ground {
+        earlier: &earlier,
+        events: &events,
+        cfg: &cfg,
+    };
+    let mut tested = Vec::with_capacity(specs.len());
+    for ((spec, strategy), about) in specs.iter().zip(&names).zip(about_references) {
+        let mut one = test_strategy(spec, strategy, &ground, &checks, index.clone())?;
+        one.assessment.warnings.extend(about);
+        // With one strategy they are in the notes already.
+        let late = if compared {
+            late_signals(spec)
+        } else {
+            Vec::new()
+        };
+        one.assessment.warnings.extend(late);
+        tested.push(one);
+    }
 
-    let cpcv_report = cpcv
-        .then(|| crate::cpcv::report(strategy_spec, &spec, &earlier, &events, &cfg))
-        .transpose()?;
-
-    let mut report = json!({
-        "strategy": result.strategy,
+    let report = if compared {
+        let candidates: Vec<Candidate<'_>> = tested
+            .iter()
+            .map(|one| Candidate {
+                name: &one.result.strategy,
+                returns: one.result.period_returns(),
+                walk_forward: one.walk_forward.as_ref().and_then(|w| w.as_ref().ok()),
+            })
+            .collect();
+        let drawn = tested[0].monte_carlo.as_ref();
+        let cold = warmup.saturating_sub(period_count(&earlier));
+        let together = compare_candidates(&candidates, cold, drawn.map(|m| (m.iterations, m.seed)));
+        let mut report = to_object(&together)?;
+        if cpcv {
+            let tried = run_cpcv_all(&specs, &earlier, &events, &cfg)
+                .map_err(|e| format!("cross-validation failed: {e}"))?;
+            report.insert("cpcv".into(), json!(tried));
+        }
+        let mut strategies = Vec::with_capacity(tested.len());
+        for one in &tested {
+            let mut one = one.report(&checks)?;
+            // Those of several strategies are more than a model can read.
+            one.remove("fills");
+            if let Some(windows) = one.get_mut("walkforward") {
+                leave_out(windows, &["fills"]);
+            }
+            strategies.push(one);
+        }
+        report.insert("strategies".into(), json!(strategies));
+        report.insert(
+            "fills_note".into(),
+            "Only counted here. Test one strategy alone to see its fills.".into(),
+        );
+        report
+    } else {
+        let mut report = tested[0].report(&checks)?;
+        let cpcv = cpcv
+            .then(|| crate::cpcv::report(&names[0], &specs[0], &earlier, &events, &cfg))
+            .transpose()?;
+        report.insert("cpcv".into(), json!(cpcv));
+        report
+    };
+    let mut answer = to_object(&json!({
         "symbol": symbols,
         "resolution": kind.as_str(),
         "bar_count": events.len(),
         "currency": currency.code(),
-        "initial_cash": result.initial_cash,
-        "final_equity": result.final_equity.to_string(),
-        "total_return_pct": result.total_return_pct,
-        "max_drawdown_pct": result.max_drawdown_pct,
-        "sharpe": result.sharpe,
-        "sortino": result.sortino,
-        "psr": result.psr,
-        "dsr": result.dsr,
-        "trades": result.trades,
-        "winning_trades": result.winning_trades,
-        "win_rate": result.win_rate,
-        "profit_factor": result.profit_factor,
-        "total_fees": result.total_fees.to_string(),
-        "total_dividends": result.total_dividends.to_string(),
-        "dividend_payments": result.dividend_payments,
-        "fill_count": result.fills.len(),
-        "fills": result.fills,
-        "rejected_orders": result.rejected_orders,
-        "open_orders": result.open_orders,
-        "fill_model": result.fill_model,
-        "volume": result.volume,
-        "volume_unfilled_pct": result.volume.unfilled_pct().map(|pct| pct.round_dp(4).to_string()),
-        "walkforward": walkforward_json,
-        "monte_carlo": monte_carlo_json,
-        "cpcv": cpcv_report,
+    }))?;
+    answer.extend(report);
+    answer.extend(to_object(&json!({
         "data_notes": notes.take(),
         "note": "Historical simulation results describe past sample data only and are not guarantees or forecasts of future performance.",
         "disclaimer": DISCLAIMER,
-    });
-    let context = serde_json::to_value(assessment).map_err(|e| e.to_string())?;
-    if let (Some(report), Value::Object(context)) = (report.as_object_mut(), context) {
-        report.extend(context);
+    }))?);
+    Ok(Value::Object(answer))
+}
+
+/// What every strategy of one `run_backtest` is tested on.
+struct Ground<'a> {
+    earlier: &'a [MarketEvent],
+    events: &'a [MarketEvent],
+    cfg: &'a ReplayConfig,
+}
+
+/// The checks that were asked for beside the test.
+struct Checks {
+    walkforward: bool,
+    monte_carlo: Option<usize>,
+    /// Several symbols or strategies, whose walk-forward windows are those of the CLI.
+    several: bool,
+}
+
+/// One strategy after its test.
+struct Tested {
+    result: ReplayResult,
+    assessment: Assessment,
+    /// `Err` says why there are no windows.
+    walk_forward: Option<Result<WalkForwardReport, Value>>,
+    monte_carlo: Option<MonteCarloSummary>,
+}
+
+/// Take `keys` out of the results of each walk-forward window.
+fn leave_out(walkforward: &mut Value, keys: &[&str]) {
+    let folds = walkforward.get_mut("folds").and_then(Value::as_array_mut);
+    for fold in folds.into_iter().flatten() {
+        for part in ["in_sample", "out_of_sample"] {
+            if let Some(result) = fold.get_mut(part).and_then(Value::as_object_mut) {
+                result.retain(|key, _| !keys.contains(&key.as_str()));
+            }
+        }
     }
-    Ok(report)
+}
+
+fn to_object(value: &impl serde::Serialize) -> Result<Map<String, Value>, String> {
+    match serde_json::to_value(value) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(other) => Err(format!("not an object: {other}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn test_strategy(
+    spec: &TomlStrategySpec,
+    name: &str,
+    ground: &Ground<'_>,
+    checks: &Checks,
+    index: Result<Vec<Bar>, String>,
+) -> Result<Tested, String> {
+    let Ground {
+        earlier,
+        events,
+        cfg,
+    } = *ground;
+    let mut strategy = spec
+        .build_warm(earlier, cfg.initial_cash)
+        .map_err(|e| format!("failed to resolve strategy `{name}`: {e}"))?;
+    let result = run_replay_after(strategy.as_mut(), earlier, events, cfg)
+        .map_err(|e| format!("replay failed: {e}"))?;
+    let walk_forward = checks.walkforward.then(|| {
+        let days = period_count(events);
+        let (least, train_len, test_len) = if checks.several {
+            (40, (days / 2).max(20), (days / 5).max(10))
+        } else {
+            (10, days / 2, (days / 4).max(2))
+        };
+        if days < least {
+            return Err(json!({
+                "note": format!("walk-forward validation requires at least {least} bars"),
+                "bar_count": days,
+            }));
+        }
+        let warm = |before: &[MarketEvent]| spec.build_warm(before, cfg.initial_cash);
+        let all = [earlier, events].concat();
+        let first = earlier.len();
+        run_walk_forward(&all, first, train_len, test_len, test_len, cfg, warm)
+            .map_err(|e| json!({ "error": e.to_string() }))
+    });
+    let monte_carlo = checks.monte_carlo.and_then(|iters| {
+        let returns = result.period_returns();
+        monte_carlo_bootstrap(returns.get(1..).unwrap_or_default(), iters, 42)
+    });
+    let warnings = strategy.warnings();
+    drop(strategy);
+    let (warmup, ready) = (spec.warmup_bars(), period_count(earlier));
+    let assessment = assess(&result, events, cfg, index, warmup, ready, warnings)
+        .map_err(|e| format!("comparison failed: {e}"))?;
+    Ok(Tested {
+        result,
+        assessment,
+        walk_forward,
+        monte_carlo,
+    })
+}
+
+impl Tested {
+    fn report(&self, checks: &Checks) -> Result<Map<String, Value>, String> {
+        let result = &self.result;
+        let walkforward = self.walk_forward.as_ref().map(|windows| match windows {
+            Ok(report) => {
+                let mut report = json!(report);
+                // A value for each day of each window is too long for an AI app.
+                leave_out(&mut report, &["equity_curve"]);
+                report
+            }
+            Err(why) => why.clone(),
+        });
+        let monte_carlo = checks.monte_carlo.map(|_| match &self.monte_carlo {
+            Some(summary) => json!(summary),
+            None => json!({ "note": "insufficient equity observations for bootstrap" }),
+        });
+        let mut report = to_object(&json!({
+            "strategy": result.strategy,
+            "initial_cash": result.initial_cash,
+            "final_equity": result.final_equity.to_string(),
+            "total_return_pct": result.total_return_pct,
+            "max_drawdown_pct": result.max_drawdown_pct,
+            "sharpe": result.sharpe,
+            "sortino": result.sortino,
+            "psr": result.psr,
+            "dsr": result.dsr,
+            "trades": result.trades,
+            "winning_trades": result.winning_trades,
+            "win_rate": result.win_rate,
+            "profit_factor": result.profit_factor,
+            "total_fees": result.total_fees.to_string(),
+            "total_dividends": result.total_dividends.to_string(),
+            "dividend_payments": result.dividend_payments,
+            "fill_count": result.fills.len(),
+            "fills": result.fills,
+            "rejected_orders": result.rejected_orders,
+            "open_orders": result.open_orders,
+            "fill_model": result.fill_model,
+            "volume": result.volume,
+            "volume_unfilled_pct": result.volume.unfilled_pct().map(|pct| pct.round_dp(4).to_string()),
+            "walkforward": walkforward,
+            "monte_carlo": monte_carlo,
+        }))?;
+        report.extend(to_object(&self.assessment)?);
+        Ok(report)
+    }
 }
 
 async fn tool_settled_positions(ctx: &McpContext) -> Result<Value, String> {
@@ -2334,10 +2566,10 @@ mod tests {
     }
 
     #[test]
-    fn exposes_exact_fifteen_tools_with_valid_schemas() {
-        assert_eq!(TOOL_NAMES.len(), 15);
+    fn exposes_exact_sixteen_tools_with_valid_schemas() {
+        assert_eq!(TOOL_NAMES.len(), 16);
         let tools = all_tools();
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 16);
 
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         assert_eq!(names.as_slice(), TOOL_NAMES);
@@ -2487,6 +2719,36 @@ mod tests {
         assert!(run1["monte_carlo"].is_object());
         assert!(run1["disclaimer"].as_str().unwrap().contains("educational"));
         assert!(run1["note"].as_str().unwrap().contains("not guarantees"));
+    }
+
+    #[tokio::test]
+    async fn run_backtest_without_venues_names_a_gap_in_the_test() {
+        let dir = TempDir::new("backtest-gap");
+        let ctx = test_ctx(&dir);
+        let kind = SegmentKind::Bars1d;
+        let vault = Vault::open(&ctx.vault_dir).unwrap();
+        let whole = seed_bars(&ctx, "AAPL", 90);
+        let mut bars = vault.read_bars(&whole, kind, 0, i64::MAX).unwrap();
+        bars.drain(20..40);
+        for bar in &mut bars {
+            bar.instrument = parse_instrument("GAPS").unwrap();
+        }
+        vault.write_bars(&bars[0].instrument, kind, &bars).unwrap();
+        let server = StockWiseMcpServer::new(ctx);
+        for (symbol, from, named) in [
+            ("GAPS", "2024-01-01", true),
+            ("GAPS", "2024-02-12", false),
+            ("AAPL", "2024-01-01", false),
+        ] {
+            let params = args(json!({ "strategy": "breakout", "symbol": symbol, "from": from }));
+            let run = server.dispatch_tool("run_backtest", &params).await.unwrap();
+            let notes = run["data_notes"].to_string();
+            assert_eq!(
+                notes.contains("across that gap"),
+                named,
+                "{symbol}: {notes}"
+            );
+        }
     }
 
     #[tokio::test]

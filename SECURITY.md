@@ -30,8 +30,10 @@ with you.
   without sending an order. Report anything that makes a command send an order
   to a broker, or that gets a paper order past the risk limits.
 - **Local data.** `paper.db` (cash, orders and fills), `runs` (what each running
-  strategy did last), `run-days` (which days each strategy decided on), `run-history` (settings, strategy text and orders of each start of `run`) and the market vault (`catalog.db` and `.swv` files) are in the `stockwise` folder of your user data
-  directory; `statusbar` keeps a small quote cache in your user cache directory.
+  strategy did last), `run-days` (which days each strategy decided on), `run-history` (settings, strategy text and orders of each start of `run`), `reports` (your monthly pages) and the market vault (`catalog.db` and `.swv` files) are in the `stockwise` folder of your user data
+  directory; imported holdings and trades (`holdings`) are in the `stockwise` folder of your user settings
+  directory; `statusbar` keeps a small quote cache in your user cache directory. With
+  `STOCKWISE_DATA_DIR` all of it is in the folder you name.
   On Linux and macOS, StockWise creates these folders owner-only (0700) and these
   files owner-only (0600), and tightens a readable file when it next opens it. It
   does not change folders that already exist. On Windows, access follows the

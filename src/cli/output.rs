@@ -246,6 +246,7 @@ mod tests {
         ("report", "json (saves and opens no page); csv is refused"),
         ("mcp", "none: stdout carries the MCP protocol"),
         ("connect", "json, csv"),
+        ("folder", "json, csv"),
     ];
 
     fn leaves(cmd: &clap::Command, path: &str, out: &mut BTreeSet<String>) {
@@ -354,6 +355,7 @@ mod tests {
         let spec = resolve_strategy_spec("sma-cross", qty).unwrap();
         BacktestOutput {
             symbol: "NASDAQ:AAPL".into(),
+            symbols_file: None,
             source: "yahoo".into(),
             last_bar: "2026-12-23".into(),
             missing_days: Vec::new(),
