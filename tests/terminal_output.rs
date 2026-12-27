@@ -13,6 +13,7 @@ fn errors_lose_control_characters_and_keep_unicode() {
             .args(args)
             .current_dir(&home)
             .env("HOME", &home)
+            .env_remove("STOCKWISE_DATA_DIR")
             .env_remove("XDG_DATA_HOME")
             .env_remove("XDG_CONFIG_HOME")
             .output()

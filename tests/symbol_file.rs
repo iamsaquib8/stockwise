@@ -29,12 +29,8 @@ impl Home {
         let home = std::env::temp_dir().join(name);
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join("lists")).unwrap();
-        let data = if cfg!(target_os = "macos") {
-            "Library/Application Support"
-        } else {
-            ".local/share"
-        };
-        let vault = Vault::open(&home.join(data).join("stockwise/vault")).unwrap();
+        let home = Self(home);
+        let vault = Vault::open(&home.data().join("vault")).unwrap();
         for symbol in ["AAPL", "MSFT"] {
             let id: InstrumentId = symbol.parse().unwrap();
             let price = |v: i64| Price::try_new(Decimal::new(v, 1)).unwrap();
@@ -59,9 +55,18 @@ impl Home {
             vault.add_coverage(&id, kind, all.0, all.1).unwrap();
             vault.replace_dividends(&id, kind, all, &[], all).unwrap();
         }
-        let home = Self(home);
         home.list(LIST);
         home
+    }
+
+    /// The usual folder for what the program saves.
+    fn data(&self) -> PathBuf {
+        let parent = if cfg!(target_os = "macos") {
+            "Library/Application Support"
+        } else {
+            ".local/share"
+        };
+        self.0.join(parent).join("stockwise")
     }
 
     fn list(&self, text: &str) {
@@ -80,6 +85,7 @@ impl Home {
             .args(args)
             .current_dir(&self.0)
             .env("HOME", &self.0)
+            .env_remove("STOCKWISE_DATA_DIR")
             .env_remove("XDG_DATA_HOME")
             .env_remove("XDG_CONFIG_HOME")
             // Nothing may be downloaded.
@@ -164,6 +170,32 @@ fn a_mistake_in_the_list_stops_every_command_before_it_starts() {
             "{command:?}"
         );
     }
+}
+
+#[test]
+fn the_list_is_never_looked_for_in_the_folder_for_everything() {
+    let home = Home::new("folder");
+    home.list("AAPL\nAAPL\n");
+    // A list without a mistake, at the same place in the other folder.
+    let data = home.data();
+    std::fs::create_dir_all(data.join("lists")).unwrap();
+    std::fs::write(data.join("lists/us.txt"), LIST).unwrap();
+    let folder = ["--data-dir", data.to_str().unwrap()];
+    let file = ["--file", "lists/us.txt"];
+    for command in [
+        &["backtest", "sma-cross"][..],
+        &["run", "sma-cross"],
+        &["run", "sma-cross", "--once"],
+        &["vault", "pull"],
+        &["signal", "check", "sma-cross"],
+    ] {
+        let (_, why) = home.refusal(&[&folder, command, &file].concat());
+        assert!(why.contains("line 2: `AAPL` is there twice"), "{why}");
+    }
+    home.list(LIST);
+    std::fs::write(data.join("lists/us.txt"), "AAPL\nAAPL\n").unwrap();
+    let text = stdout(&home.backtest(&folder, &["sma-cross"], &[]));
+    assert!(text.contains("2 from `us.txt`"), "{text}");
 }
 
 #[test]

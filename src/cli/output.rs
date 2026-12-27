@@ -246,6 +246,7 @@ mod tests {
         ("report", "json (saves and opens no page); csv is refused"),
         ("mcp", "none: stdout carries the MCP protocol"),
         ("connect", "json, csv"),
+        ("folder", "json, csv"),
     ];
 
     fn leaves(cmd: &clap::Command, path: &str, out: &mut BTreeSet<String>) {

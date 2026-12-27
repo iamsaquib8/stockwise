@@ -64,6 +64,25 @@ Orders from after the date of the copy are not in it.
 - A buy that the cash in its currency does not pay for, charges included, is refused, unless it only
   closes a short. A waiting buy is cut to what the cash pays for when it fills.
 
+## A test in its own folder
+
+To try a strategy with a clean account, and keep your own account and settings as they are, give the test
+[a folder of its own](commands.md#one-folder-for-everything):
+
+```bash
+export STOCKWISE_DATA_DIR="$HOME/stockwise-january"
+stockwise folder
+stockwise run sma-cross --symbols AAPL,MSFT
+```
+
+`stockwise folder` shows which account the next commands use. The variable counts only in this terminal. Set it
+again in each new one, or a command goes to your usual account. Prices are downloaded once more, because
+the folder has its own.
+
+To end the test, close the terminal or run `unset STOCKWISE_DATA_DIR`. The folder stays until you remove it.
+
+**Not apart:** broker keys are in the keyring of your system, which every folder shares.
+
 ## Currencies
 
 Each currency has its own cash. Orders work for US, NSE and BSE, crypto, Xetra, Milan, Madrid,
@@ -207,6 +226,18 @@ These start in no particular folder, so put your settings into `stockwise/config
 [hear of it](commands.md#what-stockwise-tells-you-by-itself) when a start fails or a day was missed. Two things
 send no message: a settings file that cannot be read, and a computer that is off. After the second, the next
 start names the days it missed.
+
+They do not see `STOCKWISE_DATA_DIR` from your shell either. If you use
+[your own folder](commands.md#one-folder-for-everything), write `--data-dir` and its full path into the command,
+or the orders go to the usual paper account. The `config.toml` in that folder is then the settings file. In the
+Mac file these are two more `<string>` lines after `--once`:
+
+```xml
+<string>--data-dir</string>
+<string>/Users/you/stockwise-test</string>
+```
+
+For systemd and cron, add `--data-dir /home/you/stockwise-test` after `--once`.
 
 **Mac, with launchd.** Put your paths into `com.example.stockwise.run-once.plist`, then:
 
