@@ -274,7 +274,9 @@ fn prepare_schema(
     let mut told = None;
     if schema_version(conn)? < SCHEMA_VERSION {
         if !has_tables(conn)? {
-            conn.execute_batch(PRAGMAS_SQL)?;
+            let busy =
+                |err: &rusqlite::Error| err.sqlite_error_code() == Some(ErrorCode::DatabaseBusy);
+            private_fs::set_up_sqlite(busy, || conn.execute_batch(PRAGMAS_SQL))?;
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Another process may have migrated the file while this one waited for the lock.

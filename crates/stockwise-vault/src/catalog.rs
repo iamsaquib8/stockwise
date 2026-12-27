@@ -1,14 +1,13 @@
 //! SQLite WAL catalog indexing instruments and `.swv` segment metadata.
 
 use crate::{SegmentKind, VaultError};
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 use stockwise_types::{Dividend, InstrumentId, private_fs};
 
 const SCHEMA_SQL: &str = "
@@ -106,26 +105,6 @@ pub struct SegmentMeta {
     pub updated_at_ns: i64,
 }
 
-/// Longest wait for another program that creates the same catalog.
-const CREATION_WAIT: Duration = Duration::from_secs(5);
-
-/// Try `set_up` again while another program holds the file. SQLite waits for a lock by itself, but not
-/// when it changes a new file to write-ahead logging: then the second of two programs fails at once.
-fn when_free(mut set_up: impl FnMut() -> rusqlite::Result<()>) -> rusqlite::Result<()> {
-    let began = Instant::now();
-    loop {
-        match set_up() {
-            Err(err)
-                if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
-                    && began.elapsed() < CREATION_WAIT =>
-            {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            done => return done,
-        }
-    }
-}
-
 /// Thread-safe handle to the SQLite WAL vault catalog (`catalog.db`).
 #[derive(Debug)]
 pub struct Catalog {
@@ -164,7 +143,8 @@ impl Catalog {
     }
 
     fn init(mut conn: Connection, vault_root: Option<&Path>) -> Result<Self, VaultError> {
-        when_free(|| conn.execute_batch(SCHEMA_SQL))
+        let busy = |err: &rusqlite::Error| err.sqlite_error_code() == Some(ErrorCode::DatabaseBusy);
+        private_fs::set_up_sqlite(busy, || conn.execute_batch(SCHEMA_SQL))
             .map_err(|err| sqlite_err("initialize catalog schema".to_string(), err))?;
         Self::migrate_segment_scales(&mut conn, vault_root)?;
         Ok(Self {
