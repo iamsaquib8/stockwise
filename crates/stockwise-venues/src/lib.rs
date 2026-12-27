@@ -10,6 +10,7 @@ pub mod references;
 pub mod risk;
 pub mod secrets;
 pub mod session;
+pub mod sources;
 pub mod splits;
 pub mod traits;
 pub mod waiting;
