@@ -4,7 +4,6 @@
 //! Cases live in `evals/cases.json`. The model is sent the server's real tool
 //! schemas, but every tool result is canned: no tool is ever executed.
 
-use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::time::Duration;
@@ -505,6 +504,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+    use std::collections::BTreeSet;
 
     fn case<'a>(suite: &'a Suite, id: &str) -> &'a Case {
         suite.cases.iter().find(|c| c.id == id).expect("case id")
