@@ -3,6 +3,7 @@
 
 use crate::error::EngineError;
 use crate::indicators::AtrState;
+use crate::reason::{Reason, ReasonKind, Reasons};
 use crate::short::Direction;
 use crate::strategies::event_high_low_close;
 use crate::strategy::{MissedRebalance, Strategy, StrategyContext};
@@ -24,6 +25,8 @@ struct Trail {
     /// The highest close of a long position, the lowest of a short one.
     best: Decimal,
     stop: Option<Decimal>,
+    /// Which of the two set the stop.
+    by: ReasonKind,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -56,6 +59,8 @@ pub struct TrailingStopStrategy {
     exit_after: Option<usize>,
     direction: Direction,
     seq: u64,
+    /// Why its own orders of the last event were sent.
+    own: Reasons,
     states: BTreeMap<InstrumentId, ExitState>,
 }
 
@@ -75,6 +80,7 @@ impl TrailingStopStrategy {
             exit_after: None,
             direction: Direction::Long,
             seq: 0,
+            own: Reasons::new(),
             states: BTreeMap::new(),
         }
     }
@@ -115,10 +121,19 @@ impl TrailingStopStrategy {
         let atr_stop = self
             .atr
             .and_then(|(mult, _)| away(Decimal::from_f64(mult * state.atr.as_ref()?.value()?)?));
-        let earned = state.trail.and_then(|t| t.stop);
-        let stops = [earned, pct_stop, atr_stop].into_iter().flatten();
-        let stop = stops.reduce(better);
-        state.trail = Some(Trail { best, stop });
+        let earned = state.trail.and_then(|t| Some((t.stop?, t.by)));
+        let new = [
+            (pct_stop, ReasonKind::TrailingStop),
+            (atr_stop, ReasonKind::AtrStop),
+        ];
+        let new = new.into_iter().filter_map(|(stop, by)| Some((stop?, by)));
+        let tightest = earned.into_iter().chain(new).reduce(|a, b| {
+            // The one that was there first stays when both are the same.
+            if better(a.0, b.0) == a.0 { a } else { b }
+        });
+        let stop = tightest.map(|(stop, _)| stop);
+        let by = tightest.map_or(ReasonKind::TrailingStop, |(_, by)| by);
+        state.trail = Some(Trail { best, stop, by });
         stop
     }
 
@@ -137,6 +152,7 @@ impl Strategy for TrailingStopStrategy {
         env: &EventEnvelope<MarketEvent>,
         ctx: &StrategyContext<'_>,
     ) -> Vec<OrderIntent> {
+        self.own.clear();
         let mut intents = self.inner.on_event(env, ctx);
         let Some((high, low, close)) = event_high_low_close(&env.payload) else {
             return intents;
@@ -175,8 +191,28 @@ impl Strategy for TrailingStopStrategy {
         // the broker drops an order that repeats an unfinished one, as in a backtest. A venue that
         // does neither needs in-flight tracking here, or this sells twice.
         self.seq = self.seq.saturating_add(1);
+        let id = format!("{}-stop-{}", self.inner.name(), self.seq);
+        let by = self.states.get(inst).and_then(|state| state.trail);
+        let reason = match by.filter(|_| stopped).map(|trail| trail.by) {
+            Some(ReasonKind::AtrStop) => {
+                let (multiple, period) = self.atr.unwrap_or_default();
+                Reason::new(
+                    ReasonKind::AtrStop,
+                    format!("stop at {multiple} ATR({period})"),
+                )
+            }
+            Some(by) => {
+                let pct = self.trailing_pct.unwrap_or_default().normalize();
+                Reason::new(by, format!("trailing stop {pct}%"))
+            }
+            None => {
+                let bars = self.exit_after.unwrap_or_default();
+                Reason::new(ReasonKind::Bars, format!("held for {bars} bars"))
+            }
+        };
+        self.own.push((id.clone(), reason));
         intents.push(OrderIntent::Submit {
-            client_order_id: format!("{}-stop-{}", self.inner.name(), self.seq),
+            client_order_id: id,
             instrument: inst.clone(),
             side: self.direction.exit(),
             qty: Qty::new(qty),
@@ -184,6 +220,12 @@ impl Strategy for TrailingStopStrategy {
             tif: TimeInForce::Ioc,
         });
         intents
+    }
+
+    fn reasons(&self) -> Reasons {
+        let mut all = self.inner.reasons();
+        all.extend(self.own.iter().cloned());
+        all
     }
 
     fn on_execution(&mut self, env: &EventEnvelope<ExecutionEvent>, ctx: &StrategyContext<'_>) {

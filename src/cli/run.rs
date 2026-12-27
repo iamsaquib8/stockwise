@@ -23,7 +23,7 @@ use stockwise_bus::{Clock, SimulatedClock, TzRule, WallClock};
 use stockwise_engine::calendar::{is_long, week_start};
 use stockwise_engine::{
     Broker, ByVolume, CostModel, DEFAULT_ORDER_QTY, EngineError, LimitedBy, NewPrice, OrderSize,
-    PaperBackplane, PortfolioLedger, PriceList, SplitCheck, Strategy, StrategyKind,
+    PaperBackplane, PortfolioLedger, PriceList, Reason, SplitCheck, Strategy, StrategyKind,
     fill::is_one_shot, price_jumped, resolve_strategy_source, step,
 };
 use stockwise_mcp::runs::RunFile;
@@ -696,11 +696,11 @@ fn weekday(day: i64) -> Weekday {
     DateTime::from_timestamp_nanos(day * DAY_NS).weekday()
 }
 
-/// What a strategy asked for on one bar, and the answer when the order was sent.
-type Signal = (OrderIntent, Option<ExecutionEvent>);
+/// What a strategy asked for on one bar, the answer when the order was sent, and why it was.
+type Signal = (OrderIntent, Option<ExecutionEvent>, Option<Reason>);
 
 /// The new order in `signal`, once it was sent.
-fn asked((intent, answer): &Signal) -> Option<Asked> {
+fn asked((intent, answer, reason): &Signal) -> Option<Asked> {
     let OrderIntent::Submit {
         instrument, side, ..
     } = intent
@@ -711,6 +711,7 @@ fn asked((intent, answer): &Signal) -> Option<Asked> {
         id: answer.as_ref()?.client_order_id().to_string(),
         symbol: instrument.to_string(),
         side: *side,
+        reason: reason.clone(),
     })
 }
 
@@ -1246,7 +1247,7 @@ impl Broker for RunBroker {
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
         let id = intent.client_order_id();
         if !self.trading {
-            self.signals.push((intent.clone(), None));
+            self.signals.push((intent.clone(), None, None));
             return Ok(not_placed(intent));
         }
         let answer = self
@@ -1256,7 +1257,8 @@ impl Broker for RunBroker {
                 reason: format!("{e:#}"),
             });
         let told = with_id(&answer, id);
-        self.signals.push((intent.clone(), Some(answer.clone())));
+        self.signals
+            .push((intent.clone(), Some(answer.clone()), None));
         self.executions.push(answer);
         Ok(vec![told])
     }
@@ -1601,7 +1603,7 @@ fn bar_name(id: &InstrumentId, frame: TimeFrame, (open_ns, close_ns): (i64, i64)
 }
 
 /// `named` says whether to name the share: a basket decides on all of them with the last bar of the day.
-fn describe((intent, answer): &Signal, named: bool) -> String {
+fn describe((intent, answer, _): &Signal, named: bool) -> String {
     let what = match intent {
         OrderIntent::Submit {
             instrument,
@@ -2351,9 +2353,15 @@ impl Runner<'_> {
         self.report_executions();
         done?;
         self.note_day(&bar.instrument, bar.open_ts_ns);
-        let signals = std::mem::take(&mut self.broker.signals);
+        let mut signals = std::mem::take(&mut self.broker.signals);
+        if !signals.is_empty() {
+            let mut why: BTreeMap<String, Reason> = self.strategy.reasons().into_iter().collect();
+            for (intent, _, reason) in &mut signals {
+                *reason = why.remove(intent.client_order_id());
+            }
+        }
         (self.report)(Report::Bar(&bar, &signals, trade));
-        for (intent, answer) in &signals {
+        for (intent, answer, _) in &signals {
             if let Some(ExecutionEvent::Accepted { .. }) = answer
                 && let Some(quote) = self.broker.quotes.get(intent.instrument())
                 && quote.ts_ns > closed_ns

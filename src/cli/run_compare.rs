@@ -20,8 +20,9 @@ use std::path::Path;
 use stockwise_bus::EventEnvelope;
 use stockwise_engine::{
     CostModel, DEFAULT_ORDER_QTY, DividendSet, FillModel, FillTiming, OrderTerms, PaperBackplane,
-    PortfolioLedger, PriceList, ReplayConfig, ReplayResult, Strategy, StrategyContext,
-    StrategyKind, TomlStrategySpec, benchmark::display_money, resolve_strategy_spec, run_replay_on,
+    PortfolioLedger, PriceList, Reason, Reasons, ReplayConfig, ReplayResult, Strategy,
+    StrategyContext, StrategyKind, TomlStrategySpec, benchmark::display_money,
+    resolve_strategy_spec, run_replay_on,
 };
 use stockwise_mcp::{CompareRun, Notes};
 use stockwise_types::{
@@ -129,6 +130,8 @@ struct Trade {
     charges: Decimal,
     /// Why the other one did not make it. `None` when that is not known.
     reason: Option<String>,
+    /// What the strategy sent the order for. `None` when it was not noted.
+    signal_reason: Option<String>,
     #[serde(skip)]
     instrument: InstrumentId,
     #[serde(skip)]
@@ -147,6 +150,8 @@ struct Decision {
     on: InstrumentId,
     open_ns: i64,
     close_ns: i64,
+    /// Why the strategy asked for it.
+    why: Option<Reason>,
 }
 
 /// What makes two trades the same one: the share, whether it is a buy, and the bar.
@@ -625,6 +630,7 @@ impl Strategy for Noted<'_> {
                     *qty = Qty::new(new.round_dp(8));
                 }
             }
+            let why: BTreeMap<String, Reason> = self.strategy.reasons().into_iter().collect();
             self.asked.extend(intents.iter().filter_map(|i| match i {
                 OrderIntent::Submit {
                     client_order_id,
@@ -638,11 +644,16 @@ impl Strategy for Noted<'_> {
                     on: bar.instrument.clone(),
                     open_ns: bar.open_ts_ns,
                     close_ns: bar.close_ts_ns,
+                    why: why.get(client_order_id).cloned(),
                 }),
                 _ => None,
             }));
         }
         intents
+    }
+
+    fn reasons(&self) -> Reasons {
+        self.strategy.reasons()
     }
 
     fn on_execution(&mut self, env: &EventEnvelope<ExecutionEvent>, ctx: &StrategyContext<'_>) {
@@ -717,6 +728,7 @@ fn trades(
             price: average(value, qty).unwrap_or_default(),
             charges,
             reason: None,
+            signal_reason: decision.why.as_ref().map(|why| why.text.clone()),
             instrument,
             value,
             decision: decision.clone(),
@@ -1333,6 +1345,7 @@ fn asked_by_run(starts: &[Past], ids: &[InstrumentId]) -> Result<Vec<Decision>> 
                     on: bar.symbol.parse()?,
                     open_ns: bar.open_ns,
                     close_ns: bar.close_ns,
+                    why: order.reason.clone(),
                 });
             }
         }
@@ -1346,7 +1359,8 @@ fn notes(c: &Comparison) -> impl Iterator<Item = &String> {
     few.chain(&c.notes)
 }
 
-const CSV_HEADER: &str = "made_by,symbol,side,signal,filled_ns,qty,price,charges,currency,reason\n";
+const CSV_HEADER: &str =
+    "made_by,symbol,side,signal,filled_ns,qty,price,charges,currency,reason,signal_reason\n";
 
 /// One row per trade that only one of them made.
 fn csv(c: &Comparison) -> String {
@@ -1356,7 +1370,7 @@ fn csv(c: &Comparison) -> String {
         let tested = m.only_backtest.iter().map(|t| ("backtest", t));
         for (who, t) in run.chain(tested) {
             out.push_str(&format!(
-                "{who},{},{:?},{},{},{},{},{},{},{}\n",
+                "{who},{},{:?},{},{},{},{},{},{},{},{}\n",
                 csv_escape(&t.symbol),
                 t.side,
                 t.signal,
@@ -1365,7 +1379,8 @@ fn csv(c: &Comparison) -> String {
                 t.price,
                 t.charges,
                 m.currency.code(),
-                csv_escape(t.reason.as_deref().unwrap_or_default())
+                csv_escape(t.reason.as_deref().unwrap_or_default()),
+                csv_escape(t.signal_reason.as_deref().unwrap_or_default())
             ));
         }
     }
@@ -1504,12 +1519,13 @@ fn market_text(m: &Market, named: bool) -> String {
         ));
         for t in trades {
             let what = format!(
-                "    {} {} {} {} at {}:",
+                "    {} {} {} {} at {}{}:",
                 t.signal,
                 if t.side == Side::Buy { "BUY" } else { "SELL" },
                 t.qty.normalize(),
                 short(&t.symbol),
-                price(t.price)
+                price(t.price),
+                (t.signal_reason.as_ref()).map_or_else(String::new, |why| format!(" ({why})"))
             );
             let why = t.reason.as_deref().unwrap_or("the reason is not known");
             out.push_str(&wrapped(&what, why));
