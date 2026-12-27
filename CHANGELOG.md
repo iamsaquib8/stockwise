@@ -13,7 +13,10 @@ StockWise is now a different program: it watches, backtests and paper-trades sha
 
 - **The finance features of 0.8 are gone:** portfolio reviews, tax, mutual funds, IPOs and the rest. If you use them, stay on
   [0.8.2](https://github.com/iamsaquib8/stockwise/releases/tag/v0.8.2) and do not run `stockwise update`, which installs this version.
-- **Back up first,** with 0.8.2 still installed: `stockwise backup export my-stockwise.swbak`. Only 0.8 can read that file.
+- **Back up first,** with 0.8.2 still installed: `stockwise backup export my-stockwise.swbak`. Keep the passphrase it asks for.
+  Only 0.8 can read that file.
+- **Remove the background worker,** if you installed it, also with 0.8.2 still there: `stockwise worker uninstall`. 0.9 has no
+  worker, and your computer would go on trying to start it.
 - 0.9 leaves your 0.8 files where they are, but cannot read them. Most commands stop until you move the old
   `config.toml` away; the message names the file.
 - crates.io stays at 0.8.2, so `cargo install stockwise` still gives the old program.
@@ -38,8 +41,8 @@ No account, no API key, no telemetry. StockWise places no real orders.
 
 **If you built 0.9 from source before this release**
 
-- Stop `run`, close the desk and quit your AI apps, then update. Your paper account (`paper.db`) is converted by the first
-  command that changes it. Before that, StockWise saves a copy beside it and names it, because older builds cannot open the new
+- Stop `run`, close the desk and quit your AI apps, then update. The first command that opens your paper account
+  (`paper.db`) converts it. Before that, StockWise saves a copy beside it and names it, because older builds cannot open the new
   format. [How to go back](https://github.com/iamsaquib8/stockwise/blob/main/docs/paper.md#going-back-to-an-older-version).
 - **Many backtest results change.** Orders fill at the next open, a buy cannot borrow cash, averages are ready on the first
   day, dividends count, and large orders cost more and may not fill whole.

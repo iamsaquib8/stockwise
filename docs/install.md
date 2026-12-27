@@ -38,10 +38,18 @@ StockWise 0.9 is a different program. The portfolio, tax, mutual fund and IPO fe
 - To keep them, stay on [0.8.2](https://github.com/iamsaquib8/stockwise/releases/tag/v0.8.2) and do not
   run its `update` command: it installs 0.9. To go back:
   `curl -fsSL https://raw.githubusercontent.com/iamsaquib8/stockwise/main/install.sh | STOCKWISE_VERSION=v0.8.2 sh`
-- Back up first, while 0.8.2 is still installed, with its `backup export` command. Only 0.8 can read that file.
+- Back up first, while 0.8.2 is still installed, with its `backup export` command. It asks for a passphrase, and
+  without that nobody can open the file. Only 0.8 can read it.
+- If you installed the background worker of 0.8, remove it before you update, with its `worker uninstall` command. 0.9 has
+  no worker, and your computer would go on trying to start it.
 - 0.9 leaves your 0.8 files where they are, but cannot read them. Most commands stop until you move
   the old [`config.toml`](troubleshooting.md#the-config-file-is-refused) away.
 - crates.io stays at 0.8.2, so `cargo install stockwise` still gives the old program.
+
+## Coming from a source build of 0.9
+
+Stop `run`, close the desk and quit your AI apps before you update. The first command that opens your paper
+account converts it, and saves a copy of the old one beside it first. [How to go back](paper.md#going-back-to-an-older-version).
 
 ## Verify a download
 
