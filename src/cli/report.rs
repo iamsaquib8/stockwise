@@ -21,7 +21,7 @@ use stockwise_engine::{
     ReplayConfig, ReplayResult, StrategyKind, TomlStrategySpec, WalkForwardReport,
 };
 use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent};
-use stockwise_vault::Vault;
+use stockwise_vault::{SegmentKind, Vault};
 use stockwise_venues::history::{day_of, session_date, unofficial_text};
 use stockwise_venues::{MarketFeed, TimeFrame, quote_currency_known, route_venue};
 
@@ -278,6 +278,20 @@ impl Run {
         })
     }
 
+    /// Whether a test that was given no first day began after the open of a session, because the bars before
+    /// got the averages ready. No date says that: `--from` would begin with the session.
+    fn begins_within_a_session(&self) -> bool {
+        let first =
+            self.opens.values().min().filter(|_| {
+                self.args.query.from.is_none() && self.frame.base() == SegmentKind::Bars1m
+            });
+        let open = self.ids.first().zip(first).and_then(|(id, first)| {
+            let hours = hours::Hours::of(id)?;
+            Some(hours.on_day(hours.day(*first))?.0 < *first)
+        });
+        open.unwrap_or(false)
+    }
+
     /// The command that repeats this run.
     pub(super) fn command(&self) -> String {
         let name = Path::new(self.args.strategy.trim())
@@ -287,7 +301,10 @@ impl Run {
         let to = self.last_day();
         let mut words = vec!["stockwise".to_string(), "backtest".into(), name];
         words.extend(["--symbols".into(), self.symbols().join(",")]);
-        words.extend(["--from".into(), from, "--to".into(), to]);
+        if !self.begins_within_a_session() {
+            words.extend(["--from".into(), from]);
+        }
+        words.extend(["--to".into(), to]);
         words.extend(["--resolution".into(), self.frame.name().into()]);
         if let Some(source) = self.args.query.source {
             words.extend(["--source".into(), source.name().into()]);
