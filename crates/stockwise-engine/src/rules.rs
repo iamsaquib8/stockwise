@@ -108,7 +108,7 @@ pub struct AnyOf {
 }
 
 impl RuleCondition {
-    fn texts(&self) -> &[String] {
+    pub(crate) fn texts(&self) -> &[String] {
         match self {
             Self::One(text) => std::slice::from_ref(text),
             Self::Any(any) => &any.any_of,

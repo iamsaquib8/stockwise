@@ -57,9 +57,9 @@ const STABLE: &[(&str, &str)] = &[
     ("venue login", ""),
     ("venue status", ""),
     ("venue test", ""),
-    ("mcp", "--transport= --port="),
+    ("mcp", "--transport= --port= --read-only"),
     ("folder", ""),
-    ("connect", "--list"),
+    ("connect", "--list --read-only"),
 ];
 
 /// The options of every command.

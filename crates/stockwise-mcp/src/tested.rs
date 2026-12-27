@@ -1,5 +1,6 @@
 //! Notes the backtests of an AI app in the log that the command line uses, so that both count together.
 
+use crate::strategy_text::Source;
 use std::path::Path;
 use stockwise_bus::{Clock, WallClock};
 use stockwise_engine::benchmark::Assessment;
@@ -26,10 +27,10 @@ pub(crate) struct Finished<'a> {
     pub(crate) qty: Option<&'a str>,
 }
 
-/// One of them: its settings, what it was called, and what came of it.
+/// One of them: its settings, how it was given, and what came of it.
 pub(crate) type Test<'a> = (
     &'a TomlStrategySpec,
-    &'a str,
+    &'a Source,
     &'a ReplayResult,
     &'a Assessment,
 );
@@ -51,18 +52,25 @@ pub(crate) fn note(
     let entries: Vec<TestEntry> = tests
         .iter()
         .map(|(spec, given, result, assessment)| {
-            let is_file = Path::new(given).extension().is_some();
-            let qty = finished.qty.filter(|_| !is_file).map(str::to_string);
-            let options = finished.options.clone();
-            let command = TestCommand {
-                strategy: (*given).to_string(),
-                symbols: finished.ids.iter().map(name).collect(),
-                from: from.clone(),
-                to: to.clone(),
-                resolution: finished.frame.name().into(),
-                size: options.size.clone().or(qty),
-                cash: options.cash.or(cash),
-                ..options
+            // A file that has the name of a rule from the chat could be another rule.
+            let command = match given {
+                Source::Named(given) => {
+                    let is_file = Path::new(given).extension().is_some();
+                    let qty = finished.qty.filter(|_| !is_file).map(str::to_string);
+                    let options = finished.options.clone();
+                    let command = TestCommand {
+                        strategy: given.clone(),
+                        symbols: finished.ids.iter().map(name).collect(),
+                        from: from.clone(),
+                        to: to.clone(),
+                        resolution: finished.frame.name().into(),
+                        size: options.size.clone().or(qty),
+                        cash: options.cash.or(cash),
+                        ..options
+                    };
+                    Some(command.text())
+                }
+                Source::Text { .. } => None,
             };
             let tested = TestedAs {
                 at: now,
@@ -71,7 +79,7 @@ pub(crate) fn note(
                 period: period.clone(),
                 resolution: finished.frame.name(),
                 source: &source,
-                command: command.text(),
+                command,
             };
             TestEntry::new(spec, result, assessment, finished.config, tested)
         })

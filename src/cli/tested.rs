@@ -61,7 +61,7 @@ pub(super) fn note(
                 period: run.period(),
                 resolution: run.frame.name(),
                 source: &output.source,
-                command: run.command_for(typed.trim().into()),
+                command: Some(run.command_for(typed.trim().into())),
             };
             let (result, assessment) = (&output.result, &output.assessment);
             let entry = TestEntry::new(spec, result, assessment, &run.config, tested);
@@ -197,7 +197,10 @@ fn block(test: &TestEntry) -> String {
     ));
     out.push_str(&wrapped("  Costs    : ", &costs(test)));
     // On one line, so that it can be copied.
-    out.push_str(&format!("  Again    : {}\n", one_line(&test.command)));
+    out.push_str(&match &test.command {
+        Some(command) => format!("  Again    : {}\n", one_line(command)),
+        None => wrapped("  Again    : ", "no command, because the rule was only in a chat with an AI app. Save it as a file to test it here"),
+    });
     out
 }
 

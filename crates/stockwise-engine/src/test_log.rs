@@ -130,7 +130,8 @@ pub struct TestedAs<'a> {
     pub resolution: &'a str,
     /// Where the prices are from.
     pub source: &'a str,
-    pub command: String,
+    /// `None` for a rule that has no name to give to a command.
+    pub command: Option<String>,
 }
 
 /// What came of a test.
@@ -181,8 +182,9 @@ pub struct TestEntry {
     /// What came of it. `None` when nothing made from its prices is kept: such a test still counts.
     #[serde(default)]
     pub results: Option<TestResults>,
-    /// The command that tests it again.
-    pub command: String,
+    /// The command that tests it again. `None` for a rule from a chat, which has no file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
     /// The version of StockWise that made the test.
     pub version: String,
 }
@@ -497,7 +499,7 @@ mod tests {
                 sharpe: Some(0.5),
                 trades: 3,
             }),
-            command: "stockwise backtest quick.toml".into(),
+            command: Some("stockwise backtest quick.toml".into()),
             version: "0.9.0".into(),
         }
     }

@@ -1418,6 +1418,20 @@ impl PaperBackplane {
         Err(rusqlite::Error::SqliteFailure(busy, Some(why.into())).into())
     }
 
+    /// Save the account as it is in memory to `path`, a new file, to try something on it. With
+    /// [`Self::look`] this makes a copy without touching the account, not even its write-ahead log.
+    pub fn save_scratch(&self, path: &Path) -> Result<(), EngineError> {
+        private_fs::prepare_sqlite(path);
+        let mut to = Connection::open(path)?;
+        match Backup::new(&self.conn, &mut to)?.step(-1)? {
+            StepResult::Done => Ok(()),
+            _ => {
+                let busy = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY);
+                Err(rusqlite::Error::SqliteFailure(busy, None).into())
+            }
+        }
+    }
+
     /// Whether all that was read since [`Self::open_read_only`] is from one state of the account.
     /// If not, another program wrote it meanwhile: open it again.
     #[must_use]

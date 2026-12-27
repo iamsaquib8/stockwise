@@ -8,7 +8,7 @@ license: MIT
 
 ## MCP Tools
 
-- Only read: `list_strategies`
+- Only read: `list_strategies`, `check_strategy`
 - Change local data: `run_backtest`, `compare_paper_run`
 
 `run_backtest` first downloads missing or stale bars into the vault, then replays
@@ -24,6 +24,14 @@ nothing counts how many you tried. `highest_sharpe` names the best and gives
 skill. Below 0.95 say that it is no proof. With `cpcv`, `walkforward` and
 `monte_carlo`, the results `cpcv`, `walk_forward_choice` and `monte_carlo_first_pct`
 count all strategies together. The best of a few is not a recommendation.
+
+When the user describes a rule of their own, write it as the text of a strategy file
+(see "Strategy Files") and give the text itself as `strategy`; you need no file.
+`check_strategy` comes first: it downloads nothing and says under `understood` when the
+rule buys and sells, its size and its stops. Tell the user that in your own words and
+correct what they did not mean. An error names the line. In `compare_with` put a line
+with `---` before and after a text. Do not add conditions that the user did not ask for.
+The answer returns the text as `strategy_text`, for the user to save for `stockwise run`.
 
 `tested_before` counts the other `settings` that were tested on the same symbols
 before, by the user or by you, and gives the `deflated_sharpe` for all `tries`. When

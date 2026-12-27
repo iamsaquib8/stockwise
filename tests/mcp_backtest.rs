@@ -242,6 +242,36 @@ fn example(name: &str) -> String {
     file.join(name).to_str().unwrap().into()
 }
 
+/// A rule that sells short, as a file for the command and as a text for the AI app.
+#[test]
+fn a_short_rule_from_the_chat_gives_the_numbers_of_the_command() {
+    let home = Home::new("short-text");
+    let mut server = Server::start(&home);
+    let text = "name = 'down'\nkind = 'rules'\nsize = '20%'\nside = 'short'\nborrow_rate = '6%'\n\
+                entry = ['close < sma(20)']\nexit = ['close > sma(20)']\ntrailing_stop_pct = '9'\n";
+    let path = home.0.join("down.toml");
+    std::fs::write(&path, text).unwrap();
+    let path = path.to_str().unwrap();
+    for (symbols, options, more) in [
+        ("AAPL,MSFT", &[][..], json!({ "symbols": "AAPL,MSFT" })),
+        (
+            "JPM,JNJ",
+            &["--resolution", "1w"][..],
+            json!({ "symbols": "JPM,JNJ", "resolution": "1w" }),
+        ),
+    ] {
+        let cli = home.cli(path, symbols, options).unwrap();
+        let tool = server.backtest(text, more).unwrap();
+        assert!(cli["result"]["short"].is_object(), "{cli}");
+        assert!(tool["fill_count"].as_u64().unwrap() > 4, "{tool}");
+        assert_same(&cli, &tool);
+    }
+    let cli = home.cli(path, "INFY.NS", &[]).unwrap_err();
+    let tool = server.backtest(text, json!({ "symbol": "INFY.NS" }));
+    let why = tool.unwrap_err();
+    assert!(cli.contains("INFY") && why.contains("INFY"), "{cli} {why}");
+}
+
 /// `report` without `key` in its walk-forward windows, all of which have it.
 fn without(report: &Value, key: &str) -> Value {
     let mut report = report.clone();
@@ -766,4 +796,39 @@ fn tests_of_an_ai_app_and_of_the_command_count_together() {
     let again: Value = serde_json::from_slice(&again.stdout).unwrap();
     assert_eq!(again["result"]["fills"], tool["fills"]);
     assert_eq!(again["result"]["final_equity"], tool["final_equity"]);
+}
+
+/// A rule from the chat has no file, so no command can repeat it. As a file with the same settings it is no other try.
+#[test]
+fn a_rule_from_the_chat_is_in_the_list_without_a_command() {
+    let home = Home::new("log-chat");
+    let mut server = Server::start(&home);
+    let text = "name = 'my rule'\nkind = 'rules'\nsize = '20%'\nentry = ['close > sma(20)']\n\
+                exit = ['close < sma(20)']\n";
+    let tool = server.backtest(text, json!({ "symbol": "AAPL" })).unwrap();
+    assert_eq!(tool["tested_before"]["settings"], 0);
+    let path = home.0.join("mine.toml");
+    std::fs::write(&path, text).unwrap();
+    let cli = home.cli(path.to_str().unwrap(), "AAPL", &[]).unwrap();
+    assert_eq!(cli["tested_before"]["settings"], 0);
+
+    let list = home.command().args(["--json", "tested"]).output().unwrap();
+    let list: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(list["different_settings"], 1, "{list:#}");
+    let [file, chat] = [0, 1].map(|n| &list["tests"][n]);
+    assert!(
+        chat["command"].is_null() && file["command"].is_string(),
+        "{list:#}"
+    );
+    assert!(
+        chat["settings"].as_str().unwrap().contains("sma(20)"),
+        "{chat:#}"
+    );
+    let shown = home.command().arg("tested").output().unwrap();
+    let shown = String::from_utf8(shown.stdout).unwrap();
+    let words = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        words.contains("no command, because the rule was only in a chat"),
+        "{shown}"
+    );
 }
