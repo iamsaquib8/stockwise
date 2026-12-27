@@ -11,8 +11,8 @@ use stockwise_engine::{
     StartPrice,
 };
 use stockwise_types::{
-    Currency, ExecutionEvent, InstrumentId, MarketEvent, Money, OrderIntent, OrderType, Price, Qty,
-    RiskLimits, SessionState, Side, Split, SplitRatio, Tick, TimeInForce,
+    Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
+    Price, Qty, RiskLimits, SessionState, Side, Split, SplitRatio, Tick, TimeInForce,
 };
 
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
@@ -1225,6 +1225,30 @@ fn an_old_symbol_that_another_company_has_now_is_a_holding_of_its_own() {
     assert_eq!(of(old), (dec!(3), dec!(40)));
 }
 
+/// A desk or a `run` that is open during a rename has the price of the holding under its old symbol only. Without a
+/// price of what is held nobody knows today's loss, so an order for the next price is cancelled and a limit waits.
+#[test]
+fn an_order_of_another_share_meets_a_renamed_holding_without_a_price() {
+    let (old, new, other) = ("NSE:OLDNAME", "NSE:NEWNAME", "NSE:OTHER");
+    for limit in [None, Some(dec!(100))] {
+        let account = Account::new(&format!("no-price-{}", limit.is_some()));
+        let mut paper = account.open();
+        fund(&mut paper, old);
+        buy(&mut paper, old, "a", dec!(10), dec!(100), FRIDAY);
+        let order = ("o", Side::Buy, dec!(1), limit);
+        place(&mut paper, other, order, dec!(101), FRIDAY + 1);
+        account.open().rename(&inst(old), &inst(new)).unwrap();
+        quote(&mut paper, other, dec!(100), FRIDAY + 2);
+        let waits = paper.open_orders().unwrap().len();
+        assert_eq!(waits, usize::from(limit.is_some()));
+        assert!(paper.ledger().position(&inst(other)).is_none());
+        assert_eq!(holding(&paper, new), (dec!(10), dec!(100), dec!(99000)));
+        // From then on the program knows the new symbol.
+        assert_eq!(quote(&mut paper, other, dec!(100), FRIDAY + 3), waits);
+        buy(&mut paper, other, "next", dec!(1), dec!(100), FRIDAY + 4);
+    }
+}
+
 #[test]
 fn programs_that_rename_and_trade_at_once_lose_nothing() {
     let (old, new) = ("NSE:OLDNAME", "NSE:NEWNAME");
@@ -1238,9 +1262,11 @@ fn programs_that_rename_and_trade_at_once_lose_nothing() {
         let mut paper = PaperBackplane::open(&path).unwrap();
         paper.rename(&inst(old), &inst(new)).is_ok()
     };
-    // Like the desk or a `run` on another share. It still knows the holding by the old symbol, so its next
-    // order can be refused for want of a price. With the next price it knows the new one, and goes on.
-    let refused = AtomicUsize::new(0);
+    // Like the desk or a `run` on another share. It still knows the holding by the old symbol, so one order can be
+    // refused or cancelled for want of a price. With the next price it knows the new one, and goes on.
+    let lost = AtomicUsize::new(0);
+    let cancelled = AtomicUsize::new(0);
+    let lose_one = || assert_eq!(lost.fetch_add(1, Ordering::Relaxed), 0, "only once");
     let trade = || {
         let mut paper = PaperBackplane::open(&path).unwrap();
         let other = "NSE:OTHER";
@@ -1263,13 +1289,18 @@ fn programs_that_rename_and_trade_at_once_lose_nothing() {
                     Ok(_) => break,
                     Err(EngineError::UnpricedHolding { instrument, .. }) => {
                         assert_eq!(instrument, inst(new));
-                        assert_eq!(refused.fetch_add(1, Ordering::Relaxed), 0, "only once");
+                        lose_one();
                         quote(&mut paper, other, dec!(100), at_ns);
                     }
                     Err(e) => panic!("{e}"),
                 }
             }
             assert_eq!(quote(&mut paper, other, dec!(100), at_ns), 1);
+            let filled = |f: &Fill| f.client_order_id == format!("o{n}");
+            if !paper.ledger().fills.iter().any(filled) {
+                lose_one();
+                cancelled.fetch_add(1, Ordering::Relaxed);
+            }
         }
     };
     std::thread::scope(|threads| {
@@ -1279,7 +1310,9 @@ fn programs_that_rename_and_trade_at_once_lose_nothing() {
         assert_eq!(done.iter().filter(|ok| **ok).count(), 1, "one of the two");
     });
     let paper = account.open();
-    assert_eq!(holding(&paper, new), (dec!(10), dec!(100), dec!(98000)));
-    assert_eq!(holding(&paper, "NSE:OTHER").0, dec!(10));
+    let bought = Decimal::from(10 - cancelled.into_inner());
+    let cash = dec!(99000) - bought * dec!(100);
+    assert_eq!(holding(&paper, new), (dec!(10), dec!(100), cash));
+    assert_eq!(holding(&paper, "NSE:OTHER").0, bought);
     assert!(paper.ledger().position(&inst(old)).is_none());
 }

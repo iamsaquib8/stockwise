@@ -257,6 +257,8 @@ stockwise order rename ZOMATO.NS ETERNAL.NS
   computer was switched off.
 - `run --once` goes on with the next day: no day is decided on twice or left out. The strategy begins anew from
   the prices and the account, as after a split, so a basket is brought to its target weights again.
+- Best do it while the market is closed. A desk or a `run` on other shares can stay on, but an order at market that
+  gets its price in the same moment can be cancelled.
 - `compare` and `report` find earlier runs under the new symbol. The list of saved signals keeps the old symbol
   for old signals.
 - It is refused when you already have a position or a waiting order under the new symbol: two shares are never
