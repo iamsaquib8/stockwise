@@ -276,6 +276,26 @@ async fn a_table_counts_what_it_saved() {
     assert!(text.contains(line), "{text}");
 }
 
+/// In summer Sydney opens on the evening before in UTC, and in winter at midnight.
+#[tokio::test]
+async fn a_signal_in_sydney_has_the_day_of_the_exchange() {
+    let vault = TempVault::new("sydney");
+    let bhp: InstrumentId = "BHP.AX".parse().unwrap();
+    let bhp = bhp.with_unit(QuoteUnit::from_feed("AUD").unwrap());
+    let mut bars = series(&bhp, FIRST, "2026-03-05", &[]);
+    let last = bars.last_mut().unwrap();
+    assert_eq!(day_of(last.open_ts_ns), "2026-03-04");
+    let price = Price::try_new(dec!(110)).unwrap();
+    (last.open, last.high, last.low, last.close) = (price, price, price, price);
+    let feed = Feed::new("2026-03-05T12:00:00Z", &[bars]);
+    let rows = check_and_keep(&feed, &vault, &["BHP.AX"]).await;
+    assert_eq!(rows[0].saved, Some(Ok(Saved::New)), "{}", show(&rows));
+    let entry = &vault.saved()[0];
+    let day = "2026-03-05".parse().unwrap();
+    assert_eq!((entry.day, entry.since), (day, Some(day)));
+    assert_eq!(entry.answer, Answer::Enter);
+}
+
 /// What was saved day by day is what the full test did, so nobody saw the future.
 #[tokio::test]
 async fn the_log_of_a_quarter_is_what_the_full_test_did() {

@@ -564,6 +564,38 @@ mod tests {
         }
     }
 
+    /// Sydney opens at 23:00 UTC on the day before in summer, and at midnight after the clocks change.
+    #[test]
+    fn a_change_of_the_clocks_in_sydney_moves_no_day() {
+        // Weekdays only. The clocks change on the weekend after the tenth of them.
+        let bars: Vec<Bar> = (0..40)
+            .map(|n| {
+                let price = if n == 25 { dec!(110) } else { dec!(100) };
+                let mut bar = bar("BHP.AX", n + 2 * (n / 5) + 4, dec!(100), price);
+                bar.open_ts_ns -= OPEN_NS + if n < 10 { HOUR_NS } else { 0 };
+                bar.close_ts_ns = bar.open_ts_ns + 6 * HOUR_NS;
+                bar
+            })
+            .collect();
+        let signal = LogEntry {
+            made_at_ns: bars[5].close_ts_ns + HOUR_NS,
+            ..entry("BHP.AX", 9, Answer::Enter)
+        };
+        // Sources stamp a dividend like the open of its ex-date: the first day pays nothing.
+        for (place, want) in [(6, 10.0), (7, 12.0), (10, 12.0), (25, 12.0), (26, 10.0)] {
+            let mut share = prices(bars.clone(), None);
+            share.dividends = vec![Dividend {
+                instrument: id("BHP.AX"),
+                ex_ns: bars[place].open_ts_ns,
+                amount: dec!(2),
+            }];
+            let score = of(std::slice::from_ref(&signal), vec![share]);
+            let turned = done(&score.signals[0].outcome);
+            assert_eq!(turned.to_ns, bars[25].open_ts_ns);
+            assert_eq!(turned.return_pct, want, "dividend on day {place}");
+        }
+    }
+
     #[test]
     fn a_split_changes_nothing() {
         let rise = |scale: Decimal| {
