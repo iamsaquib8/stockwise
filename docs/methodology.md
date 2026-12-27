@@ -273,7 +273,7 @@ as on any other day:
   |---|---|
   | `1d` and `1m`, every market | 252. With minute bars the annual figure is therefore not comparable |
   | `1w` | 52 |
-  | `5m` to `1h`, shares | 252 times the bars of a full session: 7 hours in New York and Mumbai, 9 in London, 6 in Sydney |
+  | `5m` to `1h`, shares | 252 times the bars of a full session, the shorter one at its end included. A session has 6.5 hours in New York, 6.25 in Mumbai and 8.5 in London, so on `1h` that is 7, 7 and 9 bars, and on `5m` 78, 75 and 102 |
   | `5m` to `1h`, coins | 365 times those of 24 hours |
 
   The Sharpe ratios of `--walkforward` and `--cpcv` use the same numbers. PSR, the timing score, PBO and the deflated

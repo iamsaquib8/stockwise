@@ -238,7 +238,7 @@ stockwise run sma-cross --symbols AAPL,RELIANCE.NS
   late, London and Sydney among them, so the decision comes that much later than in a backtest.
 - **A weekly run** must be on when Friday's closing price comes, soon after the close and in India at 16:00. Its
   orders fill at the next open. When Friday is a holiday, the week counts as over on Saturday at 12:00 UTC, so
-  leave `run` on until then.
+  leave `run` on until then. That is for shares. A week of coins ends with Sunday, on Monday at 00:00 UTC.
 - **It does not start** when the free source has fewer bars of that size than the strategy needs.
 
 ### The closing price in India

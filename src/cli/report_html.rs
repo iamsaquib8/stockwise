@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use stockwise_engine::benchmark::{display_money, drawdowns, group_thousands, timing_sentence};
 use stockwise_engine::{FillTiming, closed_results};
 use stockwise_types::{Currency, Side};
-use stockwise_venues::{history::unofficial_text, venue_label};
+use stockwise_venues::{TimeFrame, history::unofficial_text, venue_label};
 
 const HOMEPAGE: &str = env!("CARGO_PKG_HOMEPAGE");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -277,8 +277,7 @@ fn years_table(lines: &[Line<'_>], start: Decimal, run: &Run) -> String {
     for (i, line) in lines.iter().enumerate() {
         let mut ends: BTreeMap<i32, Decimal> = BTreeMap::new();
         for (ts, value) in line.curve {
-            let year = DateTime::from_timestamp_nanos(run.opened(*ts)).year();
-            ends.insert(year, *value);
+            ends.insert(run.year(*ts), *value);
         }
         let mut before = start;
         for (year, end) in ends {
@@ -767,8 +766,13 @@ pub(super) fn render(output: &BacktestOutput, run: &Run) -> Result<String> {
     if run.by_date() {
         let _ = writeln!(
             out,
-            "<section><h2>Return by year</h2>{}<p class=\"soft\">The first and last year can be partial.</p></section>",
-            years_table(&lines, start, run)
+            "<section><h2>Return by year</h2>{}<p class=\"soft\">The first and last year can be partial.{}</p></section>",
+            years_table(&lines, start, run),
+            if run.frame == TimeFrame::W1 {
+                " A year ends with the last week that closed in it."
+            } else {
+                ""
+            }
         );
     }
     let _ = write!(

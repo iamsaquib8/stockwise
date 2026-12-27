@@ -1827,23 +1827,7 @@ impl PaperBackplane {
             limits,
             marks,
             now_ns,
-            |sim, _, now_ns| {
-                let (mut out, mut stay) = (Vec::new(), Vec::new());
-                // One at a time: after a fill, the next may no longer be an exit.
-                for waiting in std::mem::take(&mut sim.waiting) {
-                    if waiting.order.instrument == *price.event.instrument()
-                        && sim.is_exit(&waiting)
-                    {
-                        sim.waiting = vec![waiting];
-                        out.extend(sim.on_price(price, now_ns));
-                        stay.append(&mut sim.waiting);
-                    } else {
-                        stay.push(waiting);
-                    }
-                }
-                sim.waiting = stay;
-                out
-            },
+            |sim, _, now_ns| sim.on_price_for_exits(price, now_ns),
         )
     }
 
