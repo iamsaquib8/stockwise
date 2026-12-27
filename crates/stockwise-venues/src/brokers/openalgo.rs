@@ -6,6 +6,7 @@ use crate::http::{
 };
 use crate::instruments::exchange_and_ticker;
 use crate::secrets::Secret;
+use crate::sources;
 use crate::traits::{ExecutionVenue, VenueError};
 use async_trait::async_trait;
 use reqwest::{Client, StatusCode, Url};
@@ -19,7 +20,10 @@ use stockwise_types::{
     SessionState, Side, Tick,
 };
 
-const ID: &str = "openalgo";
+/// Its name for machines.
+pub const ID: &str = "openalgo";
+/// Its name for a reader.
+pub const NAME: &str = "OpenAlgo";
 const EXCHANGES: &[&str] = &[
     "NSE",
     "BSE",
@@ -296,6 +300,36 @@ fn redact(value: &mut Value, key: &str) {
 /// Text from the server, fit to print: no control codes, not too long.
 fn shown(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).take(200).collect()
+}
+
+/// Whether `error` is the server's answer to a key it does not take. It says the same when the login at the
+/// broker has expired.
+fn is_login(error: &VenueError) -> bool {
+    matches!(error, VenueError::Rejected { reason, .. }
+        if reason.starts_with("HTTP 401") || reason.starts_with("HTTP 403"))
+}
+
+/// Whether `error` is about the server and not about the share that was asked for.
+pub(crate) fn is_down(error: &VenueError) -> bool {
+    is_login(error)
+        || matches!(
+            error,
+            VenueError::Timeout(_) | VenueError::Disconnected(_) | VenueError::RateLimited { .. }
+        )
+}
+
+/// Why the server gave nothing, for a reader, and what to do about it.
+#[must_use]
+pub fn plain(error: &VenueError) -> String {
+    match error {
+        VenueError::Rejected { reason, .. } if is_login(error) => format!(
+            "{NAME} does not accept the login ({reason}). It says this too when the login at your broker has \
+             expired: sign in to the broker in {NAME} again. If the key has changed, run `stockwise venue \
+             login {ID}`"
+        ),
+        VenueError::Rejected { reason, .. } => format!("{NAME} refused the request ({reason})"),
+        other => sources::plain(NAME, other),
+    }
 }
 
 fn read_only() -> VenueError {

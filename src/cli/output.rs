@@ -213,10 +213,12 @@ mod tests {
         ("vault import", "json, csv"),
         ("vault ls", "json, csv"),
         ("vault verify", "json, csv"),
+        ("vault check", "json, csv"),
         ("vault export", "json, csv (selects the file format)"),
         ("backtest", "json, csv"),
         ("signal check", "json, csv"),
         ("signal list", "json, csv"),
+        ("signal score", "json, csv (one row per signal)"),
         ("run", "json, csv (one record per execution event)"),
         (
             "compare",
@@ -430,6 +432,7 @@ mod tests {
                     age_seconds: 60,
                     aged_at: 0,
                 }),
+                source_note: None,
             }]),
             json(&backtest),
             json(&segments),
@@ -446,6 +449,7 @@ mod tests {
                 backend: "memory",
                 login: None,
                 login_expires_at: None,
+                quotes: None,
             }),
             json(&ConnectReport {
                 client: "cursor".into(),

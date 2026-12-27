@@ -5,15 +5,18 @@ use anyhow::Result;
 use chrono::{Datelike, NaiveDate};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
+use std::collections::BTreeMap;
 use stockwise_engine::PriceList;
 use stockwise_engine::returns::{Charge, DatedTrade, LeftOut, plain_name};
-use stockwise_types::InstrumentId;
+use stockwise_types::{InstrumentId, Side};
 
 #[derive(Default)]
 pub(super) struct Saved {
     pub(super) trades: Vec<DatedTrade>,
     /// Shares that cannot be used, with the day of their first trade.
     pub(super) left_out: Vec<(NaiveDate, LeftOut)>,
+    /// What was traded at Zerodha of a share on a day, sold or bought, without charges in the file.
+    at_zerodha: BTreeMap<(InstrumentId, NaiveDate, bool), Decimal>,
 }
 
 impl Saved {
@@ -44,12 +47,19 @@ impl Saved {
             Some(known) => Charge::Known(known),
             None => {
                 let delivery = list.for_instrument(&instrument);
-                Charge::Estimated(
-                    delivery
-                        .charges(trade.side, trade.value)
-                        .total()
-                        .round_dp(2),
-                )
+                let charges = |value| delivery.charges(trade.side, value).total().round_dp(2);
+                Charge::Estimated(if list == PriceList::Zerodha {
+                    // Its file has a line for each part of an order, and it takes the depository charge once
+                    // for a share and day. So a trade costs what it adds to the charges of that day.
+                    let sold = trade.side == Side::Sell;
+                    let key = (instrument.clone(), trade.date, sold);
+                    let day = self.at_zerodha.entry(key).or_default();
+                    let before = charges(*day);
+                    *day += trade.value;
+                    charges(*day) - before
+                } else {
+                    charges(trade.value)
+                })
             }
         };
         self.trades.push(DatedTrade {

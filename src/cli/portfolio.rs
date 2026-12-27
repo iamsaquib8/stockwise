@@ -12,14 +12,14 @@ use super::config::WorkspaceConfig;
 use super::quotes::{prices_note, utc_time};
 use super::statusbar::{self, Row};
 use crate::cli::error::bail_invalid;
-use crate::cli::{OutputFormat, csv_escape};
-use anyhow::{Context, Result};
+use crate::cli::{OutputFormat, broker, csv_escape};
+use anyhow::Result;
 use chrono::TimeZone;
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use stockwise_types::{Currency, FxRates, InstrumentId, Lot, Money, Position, Price, fmt_age};
-use stockwise_venues::{KeylessRouter, route_venue};
+use stockwise_venues::route_venue;
 
 const NS_PER_SEC: i64 = 1_000_000_000;
 /// A price the feed stopped answering for longer than this is not added to a total.
@@ -236,7 +236,9 @@ pub(super) fn report(positions: &[Position], rows: &[Row], base: Currency, now: 
         let mut h = Holding {
             id: id.to_string(),
             symbol: id.symbol().to_string(),
-            venue: route_venue(id).to_string(),
+            venue: row
+                .filter(|r| r.last.is_some() && !r.venue.is_empty())
+                .map_or_else(|| route_venue(id).to_string(), |r| r.venue.clone()),
             // The listing's own currency: guessing the configured one would add up wrong.
             currency: id.quote_currency().ok(),
             qty: position.net_qty(),
@@ -381,8 +383,13 @@ pub(super) async fn load_report(
     let mut rows = if positions.is_empty() {
         Vec::new()
     } else {
-        let router = || KeylessRouter::new().context("failed to initialize keyless feed router");
-        statusbar::load(router, &ids, &statusbar::cache_path(&ids), now).await?
+        statusbar::load(
+            || broker::router(cfg),
+            &ids,
+            &statusbar::cache_path(&ids),
+            now,
+        )
+        .await?
     };
     if paper {
         drop_changed(cfg, &mut rows)?;
@@ -395,7 +402,7 @@ fn round(v: Decimal, places: u32) -> Decimal {
     v.round_dp_with_strategy(places, RoundingStrategy::MidpointAwayFromZero)
 }
 
-fn money(v: Option<Decimal>) -> String {
+pub(super) fn money(v: Option<Decimal>) -> String {
     v.map_or_else(|| "n/a".into(), |v| format!("{:.2}", round(v, 2)))
 }
 
@@ -570,8 +577,9 @@ fn report_json(report: &Report, base: Currency, paper: bool, cash: &[Money]) -> 
     out
 }
 
-/// One line per holding, then a `total` line per currency and the `converted` one.
-fn report_csv(report: &Report) -> String {
+/// One line per holding, then a `total` line per currency and the `converted` one. Last those `held` at the
+/// broker, which are in no total.
+fn report_csv(report: &Report, held: Option<&broker::Held>) -> String {
     let mut out = String::from(
         "row,symbol,currency,quantity,last,value,day_change,day_change_pct,total_gain,note,source,time",
     );
@@ -642,6 +650,42 @@ fn report_csv(report: &Report) -> String {
             String::new(),
         ]);
     }
+    let Some(held) = held else { return out };
+    let mut row = |symbol: String,
+                   numbers: [Option<Decimal>; 4],
+                   note: String,
+                   price: Option<(String, i64)>| {
+        let [qty, last, value, day] = numbers.map(text);
+        let (source, time) = price.map_or_else(Default::default, |(s, ts_ns)| (s, utc_time(ts_ns)));
+        push([
+            "broker".into(),
+            symbol,
+            Currency::INR.code().into(),
+            qty,
+            last,
+            value,
+            day,
+            String::new(),
+            String::new(),
+            note,
+            source,
+            time,
+        ]);
+    };
+    match &held.shares {
+        Ok(shares) => {
+            for s in shares {
+                let numbers = [Some(s.qty), s.last, s.value(), s.day()];
+                row(
+                    s.id.to_string(),
+                    numbers,
+                    "from openalgo".into(),
+                    s.price.clone(),
+                );
+            }
+        }
+        Err(why) => row(String::new(), [None; 4], format!("openalgo: {why}"), None),
+    }
     out
 }
 
@@ -651,6 +695,27 @@ pub(super) async fn run_watch(
     paper: bool,
     output: OutputFormat,
 ) -> Result<()> {
+    // What the broker holds is apart from the user's own holdings, so it also shows without any of those.
+    let held = match paper {
+        true => None,
+        false => broker::holdings(cfg, chrono::Utc::now().timestamp()).await,
+    };
+    if let Some(held) = held.as_ref().filter(|_| cfg.lots.is_empty()) {
+        match output {
+            OutputFormat::Human => println!("{}", held.table(&chrono::Local)),
+            OutputFormat::Json => {
+                let none = report(&[], &[], cfg.currency, 0);
+                let mut out = report_json(&none, cfg.currency, false, &[]);
+                out["broker"] = held.json();
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            }
+            OutputFormat::Csv => println!(
+                "{}",
+                report_csv(&report(&[], &[], cfg.currency, 0), Some(held))
+            ),
+        }
+        return Ok(());
+    }
     let (report, cash, _) = load_report(cfg, paper).await?;
     match output {
         OutputFormat::Human if report.holdings.is_empty() => {
@@ -659,12 +724,20 @@ pub(super) async fn run_watch(
                 println!("{}", cash_line(c));
             }
         }
-        OutputFormat::Human => println!("{}", table(&report, cfg.currency, &cash, &chrono::Local)),
+        OutputFormat::Human => {
+            println!("{}", table(&report, cfg.currency, &cash, &chrono::Local));
+            if let Some(held) = &held {
+                println!("\n{}", held.table(&chrono::Local));
+            }
+        }
         OutputFormat::Json => {
-            let out = report_json(&report, cfg.currency, paper, &cash);
+            let mut out = report_json(&report, cfg.currency, paper, &cash);
+            if let Some(held) = &held {
+                out["broker"] = held.json();
+            }
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
-        OutputFormat::Csv => println!("{}", report_csv(&report)),
+        OutputFormat::Csv => println!("{}", report_csv(&report, held.as_ref())),
     }
     Ok(())
 }

@@ -14,9 +14,10 @@ full reference.
 | `--data-dir <FOLDER>` | Save everything in [this folder](#one-folder-for-everything) |
 | `--json` | JSON output |
 | `--csv` | CSV output (not together with `--json`) |
+| `--output-version <N>` | For scripts, with `--json` or `--csv`: fail unless the output has [version](stability.md#version-numbers) `N`, today `1` |
 | `-h, --help` | Help. `stockwise -V` prints the version |
 
-With `--json`, a failed command prints `{"error": {"code": "...", "message": "..."}}` on stderr.
+With `--json`, a failed command prints `{"error": {"code": "...", "message": "..."}}` as the last line on stderr.
 Codes: `usage`, `invalid_input`, `rejected`, `not_found`, `io`, `auth`, `network`,
 `rate_limited`, `venue`, `error`. Exit code `0` is success, `2` is bad arguments, `1` is any other
 failure.
@@ -106,6 +107,10 @@ Well-known company names work: `"State Bank of India"` is `SBIN.NS`. For other n
 `--portfolio` shows what your holdings (typed `[[lots]]` and [imported](#holdings) ones) are worth, today's change and total gain, per currency and
 converted to your configured `currency`. With `--paper` it shows the paper account instead. A holding
 without a price or a current exchange rate is named and left out of the total. It takes no symbols.
+
+Prices of NSE and BSE shares can come from [your own broker](brokers.md#quotes-from-your-broker), and `--portfolio` and
+`dashboard` can also show [what your broker holds](brokers.md#holdings-at-your-broker), apart from your own holdings.
+Both need a setting.
 
 ## Alerts
 
@@ -276,13 +281,15 @@ When a source does not answer, the last good price stays, marked with its age: `
 ```bash
 stockwise holdings import holdings.xlsx --broker groww
 stockwise holdings trades orders.xlsx --broker groww
+stockwise holdings trades tradebook.csv --broker zerodha
 stockwise holdings returns
 ```
 
 `import` reads your real shares from the file your broker lets you download, so that you do not have to type
-them. Groww is the first broker. There is no login, no key and no order.
+them. It knows the files of Groww and Zerodha. There is no login, no key and no order.
 
-1. In Groww, open Profile, Reports, Holdings, and download the statement for stocks.
+1. In Groww, open Profile, Reports, Holdings, and download the statement for stocks. In Zerodha's Console, open
+   Portfolio, Holdings, and [download the XLSX file](https://support.zerodha.com/category/console/portfolio/articles/holding-report).
 2. If the file asks for a password, open it in a spreadsheet program (Groww's help says the password is
    your PAN in capitals) and save a copy without one.
 3. Run the command. It shows what it found and asks before it saves anything. Without a terminal it saves
@@ -290,7 +297,7 @@ them. Groww is the first broker. There is no login, no key and no order.
 
 | Option | Meaning |
 |---|---|
-| `--broker <NAME>` | Broker the file is from: `groww` |
+| `--broker <NAME>` | Broker the file is from: `groww` or `zerodha` |
 | `--match <ISIN=SYMBOL>` | Symbol of a share that was left out. Repeatable |
 | `--yes` | Save without asking |
 
@@ -301,7 +308,7 @@ The desk, `watch --portfolio`, `statusbar --portfolio` and `dashboard` then show
   BSE symbol, it looks for the same one on NSE. Nothing else of the file is sent: no names, quantities,
   amounts or client codes. After that, prices are asked for by symbol, as for every holding.
 - **No guessing.** A match counts only if it is a single share on NSE, or else on BSE, and its name fits
-  the one in the file. Every other share is named and left out. If you know its symbol, import again with
+  the one in the file. Zerodha's file has symbols and no names, so there the symbol has to be the same. Every other share is named and left out. If you know its symbol, import again with
   `--match INE021A01026=ASIANPAINT.NS`. The same option corrects a symbol that has changed.
 - **Shares without a cost,** such as ones moved in from another broker, are left out too. Type them under
   `[[lots]]`.
@@ -314,25 +321,37 @@ The desk, `watch --portfolio`, `statusbar --portfolio` and `dashboard` then show
   which ones.
 - **Splits and bonus issues** after the date of the file are not applied. Download a new file.
 - A row that cannot be read is named by its number, and then nothing is imported. A file in which a needed
-  column is missing or there twice is refused too: Groww does not document its file, so StockWise reads
-  only the names it knows. Columns it does not need are ignored.
-- Mutual funds are not read.
+  column is missing or there twice is refused too: neither Groww nor Zerodha documents its files, so StockWise
+  reads only the names it knows. For Zerodha they come from public programs that read the same files, and nobody
+  has tried StockWise with a real one yet. Columns it does not need are ignored.
+- **Pledged shares at Zerodha** are still yours, so they are added to the available ones, and the summary names
+  them. Zerodha does not say how its file counts them, so compare the number with Console. A share of which
+  some are marked as discrepant is left out.
+- Mutual funds are not read. For Zerodha the summary says how many there are.
 
-To forget an import, delete `groww.json` in that folder.
+To forget an import, delete `groww.json` or `zerodha.json` in that folder.
 
 ### Dated trades
 
 A holdings file does not say when you bought. `holdings trades` reads your buys and sells with their dates
 from Groww's "Stocks Order History":
-[Profile, Reports, Transactions](https://groww.in/help/my-account/ma-others/where-can-i-get-the-transaction-history).
+[Profile, Reports, Transactions](https://groww.in/help/my-account/ma-others/where-can-i-get-the-transaction-history),
+or from Zerodha's tradebook for shares, as CSV or `.xlsx`:
+[Console, Reports, Tradebook](https://support.zerodha.com/category/console/reports/articles/where-can-i-see-all-the-trades-i-ve-taken-for-a-particular-period).
 It shows a summary and asks before it saves. `--broker` and `--yes` work as for `import`.
 
-- **No charges.** Groww's file has none, so StockWise says that they are not known. It does not count them
-  as zero and does not estimate them here. The price is the order's value divided by its quantity.
+- **No charges.** Neither file has any, so StockWise says that they are not known. It does not count them
+  as zero and does not estimate them here; [`holdings returns`](returns.md#your-return) does, with the broker's price
+  list. Groww's file has no price either: it is the order's value divided by its quantity.
 - **Several files.** Import one for each period, also overlapping ones. An order that is saved already is
   not added again. If a file was made while an order was still being filled, the larger quantity counts,
   whichever file you import first, and the summary says so. A file that has a saved order as another share
-  or with the other side is refused.
+  or with the other side is refused. Zerodha gives at most 365 days in one file.
+- **Zerodha lists trades, not orders.** An order that was filled in parts has several, and each counts once. They
+  are told apart by exchange, day, order id and trade id. Some old lines have no trade id. Then the share, side,
+  quantity, price and time count too, and two lines that are the same in all of it are two trades.
+- **A Zerodha line without an ISIN** is refused, because it is not certain which share it is. If you know the ISIN,
+  write it into the CSV file with a text editor.
 - **Compared with your holdings.** After `holdings import`, the summary names every share whose number does
   not follow from the trades. Splits and bonus issues after a trade are counted, with the ratios Yahoo
   names; for that, the symbols of your trades are asked for. Shares from an IPO, a gift, a demerger or
@@ -340,8 +359,9 @@ It shows a summary and asks before it saves. `--broker` and `--yes` work as for 
   file again to compare again.
 - **Refused** are files without the columns it needs, or with one of them twice, and rows that are not certain, such as an unknown order status,
   a date a spreadsheet has rewritten, or an order that is there twice. Use the file as downloaded.
-- Cancelled, rejected and failed orders are left out and counted. Futures and options are not read.
-- Saved as traded, not adjusted for splits, in `groww-trades.json` in the same folder.
+- Cancelled, rejected and failed orders are left out and counted. Futures, options, currencies and mutual funds are
+  not read. Zerodha's lines of other segments than shares (`EQ`) are counted by segment.
+- Saved as traded, not adjusted for splits, in `groww-trades.json` or `zerodha-trades.json` in the same folder.
 
 ### What your shares earned
 
@@ -366,6 +386,7 @@ Local market data. See [Data and vault](data.md).
 | `stockwise vault import <SYMBOL> <FILE>` | Load [your own prices](data.md#your-own-prices) from a CSV file. `--split-adjusted yes` or `no` (required), `--resolution`, `--currency <CODE>`, `--replace` |
 | `stockwise vault ls` | `--own`: the prices from your own files |
 | `stockwise vault verify` | `--symbol <SYMBOL>`, `--own` |
+| `stockwise vault check [SYMBOL]` | [Missing days and odd jumps](data.md#missing-days-and-odd-jumps) in the saved daily prices. `--file <LIST>`, `--own` |
 | `stockwise vault export <SYMBOL>` | `--format csv` (default) or `json`, `--out <FILE>` |
 
 ## backtest
@@ -399,11 +420,13 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 stockwise signal check sma-cross --symbols INFY.NS
 stockwise signal check ./my-sma.toml --group india
 stockwise signal list
+stockwise signal score
 ```
 
 `signal check` shows what the rule you choose says about each share after its last finished day, and how good that rule has been
 on it. One share prints a card, more print a table. It places no order. Every answer is saved, and
-`signal list` shows [the saved signals](#saved-signals).
+`signal list` shows [the saved signals](#saved-signals). `signal score` shows
+[how they turned out](#how-saved-signals-turned-out).
 
 `<STRATEGY>` is `sma-cross`, `rsi-reversion`, `breakout` or a path to a strategy file. There is no default.
 Name the shares in one of three ways, at most 100 in one check:
@@ -492,7 +515,8 @@ newest first. It downloads nothing.
   its source and whether it was official, the rule's name and settings with their fingerprint, and the version of
   StockWise.
 - **What is not saved:** NO ANSWER, because it is no signal, and a check with `--from`, because another period can change the answer. Days on which you made no check are not filled in later.
-- When the log cannot be written, the answers are still shown, with a warning on stderr.
+- When the log cannot be written, the answers are still shown, with a warning on stderr. That day is then missing in your
+  record, unless you check again before the next trading day ends. In JSON, `saved` is `null` and `not_saved` says why.
 
 To have a record of every trading day, let your computer make the check. With cron, on weekdays after the close in
 India on a computer that is set to Indian time:
@@ -501,12 +525,57 @@ India on a computer that is set to Indian time:
 30 16 * * 1-5  stockwise signal check /home/you/my-sma.toml --symbols INFY.NS,TCS.NS
 ```
 
-The log is the file `signals.db` beside `paper.db`; `stockwise folder` shows where. Only you can read it.
+cron sends what the command prints to your mailbox on that computer, if it has one. Look there for `not saved`.
+
+The log is the file `signals.db` beside `paper.db`; `stockwise folder` shows where. On Linux and macOS only you can read
+it. On Windows it has the permissions of its folder.
 
 `--json` has `signals` and `not_shown`, the number of HOLD and OUT that were left out. Each signal has `day`, `symbol`,
 `signal`, `since`, `close`, `currency`, `official_close`, `source`, `made_at` (UTC), `strategy`, `settings`,
 `settings_hash` and `version`. An ENTER or EXIT whose `since` is before `day` was still waiting, because too little was traded.
 `--csv` has the same names as columns.
+
+### How saved signals turned out
+
+```bash
+stockwise signal score
+stockwise signal score --strategy ./my-sma.toml --json
+```
+
+For each rule, the average change of the shares over the 20 trading days after its signals, next to ordinary days of
+the same shares:
+
+```text
+my-sma fast=10 slow=30, checked on 240 days for 40 shares      (made-up numbers)
+
+  20 trading days later  COUNT  AVERAGE  AGAINST THE INDEX
+  After ENTER              160     1.3%  +0.1 points, ahead 78 of 160 times
+  Ordinary days           8640     1.1%  -0.1 points
+  After EXIT               158     0.9%  -0.3 points
+
+  Still waiting: 6 ENTER and 4 EXIT. They count when their 20 trading days are over; the oldest
+                 is at day 17.
+  Against the index, ENTER did 0.2 points better than ordinary days of the same shares. Buying
+  and selling costs 0.4 points, so it was not worth trading.
+```
+
+- **Signals younger than 20 trading days are waiting.** They are counted, and are in no average.
+- **"Too few to judge"** stands there until 30 ENTER signals are finished that began on at least 10 different days.
+- **Shares without a price**, such as one that left the market, are named and counted, and are in no average. The score
+  then looks better than it was, because such shares often lost a lot.
+- **No index, no verdict.** Shares outside the US and India and coins have no index here. In a rising market every rule would look good.
+- When prices cannot be updated, the score uses the saved ones, with a warning on stderr.
+- `--strategy` shows only the rule with the settings it has now. Each changed version of a rule has a block of its own.
+
+[What the score compares](methodology.md#how-saved-signals-are-scored) explains the numbers.
+
+`--json` has `trading_days` (20), `rules` and `not_updated`, the symbols whose prices could not be updated. A rule has
+`strategy`, `settings`, `settings_hash`, `days`, `shares`, `enter`, `exit`, `ordinary`, `waiting`, `no_price`,
+`verdict` (`too_few`, `no_index`, `not_worth_trading` or `better`), `points`, `cost_points`, `compared` (the ENTER
+signals that the verdict is about) and `signals`. Each of `enter`, `exit` and `ordinary` is `null` or has `count`, `average_pct`,
+`against_index`, `with_index` and `ahead`. A signal has `day`, `symbol`, `signal`, `made_at`, `status` (`done`,
+`waiting` or `no_price`), `trading_days`, `from`, `to`, `return_pct` and `against_index`. `--csv` prints one row for
+each ENTER and EXIT with these names, after `strategy`, `settings` and `settings_hash`.
 
 ## run
 
@@ -520,7 +589,8 @@ Runs a strategy on finished bars against the paper account until `Ctrl+C`. See
 `--symbols`. `--once` decides on the finished day and ends, so that the computer can start
 it [once a day](paper.md#once-a-day). `--status` trades nothing and shows whether each paper strategy is
 [still running](paper.md#is-it-still-running). `--paper` is the default. `--live` is
-refused: StockWise does not trade with real money. `--headless` is accepted and has no effect.
+refused: StockWise does not trade with real money. `--headless` has no
+effect and is [deprecated](stability.md#how-changes-are-announced).
 
 ## compare
 
@@ -586,7 +656,7 @@ Broker credentials in your OS keyring. See [Brokers](brokers.md).
 
 | Command | What it does |
 |---|---|
-| `stockwise venue ls` | List venues, whether credentials are stored and whether a saved login has expired (`login` and `login_expires_at` in JSON and CSV) |
+| `stockwise venue ls` | List venues, whether credentials are stored, whether a saved login has expired (`login` and `login_expires_at` in JSON and CSV), and which source gives the quotes (`quotes`) |
 | `stockwise venue status [VENUE]` | The same, for one venue |
 | `stockwise venue login <VENUE>` | Read credential JSON from stdin and store it |
 | `stockwise venue test <VENUE>` | Fetch a quote, or ask the broker for balances |
@@ -644,7 +714,7 @@ when input or output is not a terminal, nothing waits for an answer: the matches
 
 `backtest --own-prices` searches nothing and suggests only shares whose prices you loaded.
 
-`vault verify` and `vault export` read what is saved and search nothing. They offer a list only for
+`vault verify`, `vault check` and `vault export` read what is saved and search nothing. They offer a list only for
 built-in names with several listings, such as `HDFC`. An export stops if nothing is saved for the share
 you pick.
 
@@ -689,7 +759,8 @@ not open it. While it is set and `STOCKWISE_DATA_DIR` is not, each command print
 
 Optional. StockWise reads `./stockwise.toml`, or else `stockwise/config.toml` in your OS config
 directory (`~/.config` on Linux, `~/Library/Application Support` on macOS), or `config.toml` in
-[your own folder](#one-folder-for-everything). Unknown keys are an error, so a 0.8.2 config file is refused.
+[your own folder](#one-folder-for-everything). Unknown keys are an error, so a 0.8.2 config file is refused. The
+file may start with `format_version = 1`; see [version numbers](stability.md#version-numbers).
 
 ```toml
 refresh_ms = 1000
@@ -697,6 +768,7 @@ currency = "USD"
 default_mode = "paper"        # "live" is refused
 # charges = "zerodha"         # or "groww": your broker's price list for NSE and BSE
 # alert_webhook = "https://..."
+# quotes = "openalgo"         # ask your own OpenAlgo server first for NSE and BSE prices
 # notify = ["desktop"]        # paper orders, risk limits, price feeds and `run --once`
 sort = "change_pct"           # change_pct, alpha, value, custom
 
@@ -729,6 +801,7 @@ kill_switch_armed = false
 
 # [brokers.openalgo]          # your own OpenAlgo server; the API key goes in the keyring
 # url = "http://127.0.0.1:5000"
+# holdings = true             # also show what your broker holds
 
 [practice_orders]             # off unless you add it
 alpaca = true                 # AI apps may prepare orders for your Alpaca practice account

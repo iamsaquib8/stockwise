@@ -15,6 +15,7 @@ mod sessions;
 pub mod staged;
 mod strategy_file;
 mod streams;
+mod tool_error;
 
 pub use connect::{
     CLIENT_IDS, Client, ConnectReport, Format, SKILL, SKILLS, clients, register_client,
@@ -26,6 +27,7 @@ pub use server::{
     serve_stdio,
 };
 pub use streams::StreamSettings;
+pub use tool_error::{ToolError, error_code, io_code};
 
 /// Crate identifier used during workspace initialization checks.
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");

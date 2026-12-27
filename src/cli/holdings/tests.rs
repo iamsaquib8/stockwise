@@ -427,3 +427,57 @@ async fn a_symbol_another_import_saved_meanwhile_is_kept() {
     want.insert("INF204KB14I2".into(), "NIFTYBEES.NS".into());
     assert_eq!(known, want);
 }
+
+#[tokio::test]
+async fn zerodhas_shares_are_matched_by_their_symbol_and_join_those_of_groww() {
+    let (feed, _) = yahoo().await;
+    let folder = Folder::new("zerodha");
+    folder.save(
+        &import(&feed, &folder, &file("20-10-2026", ROWS))
+            .await
+            .unwrap()
+            .new,
+    );
+    let text = "Client ID,ZZ0000\nEquity Holdings Statement as on 2026-10-21\n\
+        Symbol,ISIN,Sector,Quantity Available,Quantity Discrepant,Quantity Long Term,\
+        Quantity Pledged (Margin),Quantity Pledged (Loan),Average Price\n\
+        ASIANPAINT,INE021A01026,PAINTS,7,0,0,3,0,2400\n\
+        TWO,INE000A00039,OTHER,5,1,0,0,0,10\n\
+        NIFTY,INF204KB14I2,ETF,5,0,0,0,0,250\n";
+    // Yahoo is asked anew: a symbol that only looks like the one it has is not taken.
+    std::fs::remove_file(folder.saved().join(SYMBOLS)).unwrap();
+    let path = folder.file(text);
+    let cfg = WorkspaceConfig::default();
+    let found = look(&feed, &folder.saved(), &cfg, Broker::Zerodha, &path, &[])
+        .await
+        .unwrap();
+    let [held] = found.new.holdings.as_slice() else {
+        panic!("{:?}", found.new)
+    };
+    assert_eq!(
+        (held.symbol.as_str(), held.quantity),
+        ("ASIANPAINT.NS", dec!(10))
+    );
+    let reasons: Vec<&str> = found
+        .new
+        .left_out
+        .iter()
+        .map(|l| l.reason.as_str())
+        .collect();
+    assert!(reasons[0].contains("discrepant"), "{reasons:?}");
+    assert!(reasons[1].contains("NIFTYBEES.NS"), "{reasons:?}");
+    let shown = preview(&found);
+    for part in [
+        "Zerodha holdings as of 2026-10-21",
+        "3 are pledged",
+        "--match INF204KB14I2=",
+    ] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+    assert!(!shown.contains("ZZ0000"), "{shown}");
+
+    folder.save(&found.new);
+    let lots = add_imported(&folder.saved(), &cfg).unwrap().lots;
+    let shares: Vec<Decimal> = lots.iter().map(|lot| lot.qty.as_decimal()).collect();
+    assert_eq!(shares, [dec!(100), dec!(10), dec!(10)]);
+}
