@@ -4,15 +4,22 @@
 //! symbol ended. So a bar counts from its end on, whatever its date says: when Tokyo closes, New York's
 //! bar of the same date is still to come.
 
-use super::{Indicator, Rules, Running, Sample};
+use super::{Indicator, Larger, Now, Rules, Running, Sample};
 use stockwise_types::{Bar, MarketEvent};
 
 /// One indicator of another symbol.
 struct Series {
     indicator: Indicator,
-    running: Running,
+    /// When the last bar ended.
+    last_ns: Option<i64>,
+    values: Values,
+}
+
+enum Values {
     /// When each bar ended, and the value then.
-    values: Vec<(i64, Option<f64>)>,
+    Each(Running, Vec<(i64, Option<f64>)>),
+    /// Of larger bars.
+    Larger(Box<Larger>),
 }
 
 /// The values of all indicators that belong to another symbol.
@@ -28,9 +35,14 @@ impl Outside {
         let series = rules.indicators.iter().map(|indicator| {
             indicator.of.as_ref()?;
             Some(Series {
-                running: Running::new(indicator),
+                values: match indicator.on {
+                    Some(size) => {
+                        Values::Larger(Box::new(Larger::new(indicator, size, rules.base())))
+                    }
+                    None => Values::Each(Running::new(indicator), Vec::new()),
+                },
                 indicator: indicator.clone(),
-                values: Vec::new(),
+                last_ns: None,
             })
         });
         let mut outside = Self {
@@ -46,18 +58,30 @@ impl Outside {
             return;
         };
         for series in self.series.iter_mut().flatten() {
-            let last = series.values.last().map(|(end, _)| *end);
-            if series.indicator.of.as_ref() == Some(&bar.instrument) && last < Some(sample.end_ns) {
-                let value = series.running.update(series.indicator.name, &sample);
-                series.values.push((sample.end_ns, value));
+            if series.indicator.of.as_ref() != Some(&bar.instrument)
+                || series.last_ns >= Some(sample.end_ns)
+            {
+                continue;
+            }
+            series.last_ns = Some(sample.end_ns);
+            match &mut series.values {
+                Values::Each(running, values) => {
+                    let value = running.update(series.indicator.name, &sample);
+                    values.push((sample.end_ns, value));
+                }
+                Values::Larger(larger) => larger.push(&bar.instrument, &sample),
             }
         }
     }
 
-    /// The value of an indicator at `now_ns`: that of the last bar which had ended by then.
-    pub(super) fn at(&self, indicator: usize, now_ns: i64) -> Option<f64> {
-        let values = &self.series.get(indicator)?.as_ref()?.values;
-        let ended = values.partition_point(|(end_ns, _)| *end_ns <= now_ns);
-        values[..ended].last()?.1
+    /// The value of an indicator at the end of the bar at `now`: that of the last bar which had ended by then.
+    pub(super) fn at(&mut self, indicator: usize, now: Now) -> Option<f64> {
+        match &mut self.series.get_mut(indicator)?.as_mut()?.values {
+            Values::Each(_, values) => {
+                let ended = values.partition_point(|(end_ns, _)| *end_ns <= now.end_ns());
+                values[..ended].last()?.1
+            }
+            Values::Larger(larger) => larger.at(now),
+        }
     }
 }

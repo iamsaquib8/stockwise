@@ -1,5 +1,6 @@
 //! Declarative TOML strategy parser and strategy resolver.
 
+use crate::calendar::BarSize;
 use crate::error::EngineError;
 use crate::exits::{AtrStop, TrailingStopStrategy};
 use crate::file_format::{FormatVersion, STRATEGY_FILE_FORMAT, newer_format};
@@ -123,6 +124,9 @@ pub struct TomlStrategySpec {
     /// Bars of the other symbols that the rules look at, set by [`Self::with_references`].
     #[serde(skip)]
     pub references: Option<Arc<[Bar]>>,
+    /// The size of the bars it is run on, set by [`Self::on_bars`]. A day until then.
+    #[serde(skip)]
+    pub bars: Option<BarSize>,
     /// Set by [`Self::for_backtest`].
     #[serde(skip)]
     pub may_sell_short: bool,
@@ -172,6 +176,7 @@ impl TomlStrategySpec {
             min_trade: None,
             symbols: Vec::new(),
             references: None,
+            bars: None,
             may_sell_short: false,
         }
     }
@@ -238,6 +243,14 @@ impl TomlStrategySpec {
         for symbol in self.symbols.iter_mut().filter(|s| *s == old) {
             *symbol = new.clone();
         }
+        self
+    }
+
+    /// Run it on bars of this size. The rules count in it how many bars they need, and can look at larger bars
+    /// with `on`.
+    #[must_use]
+    pub const fn on_bars(mut self, size: BarSize) -> Self {
+        self.bars = Some(size);
         self
     }
 
@@ -498,6 +511,8 @@ impl TomlStrategySpec {
                 .rank_by
                 .clone()
                 .filter(|_| self.max_positions.is_none()),
+            base: self.bars,
+            symbols: self.symbols.clone(),
         }
     }
 
@@ -517,6 +532,8 @@ impl TomlStrategySpec {
                 .rank_by
                 .clone()
                 .filter(|_| self.max_positions.is_some()),
+            base: self.bars,
+            symbols: self.symbols.clone(),
             ..RuleText::default()
         }
     }
@@ -726,7 +743,7 @@ impl TomlStrategySpec {
             && self.trailing_stop_pct.is_none()
             && self.stop_loss_pct.is_none();
         let rank = match self.rank_text() {
-            none if none == RuleText::default() => 0,
+            none if none.is_empty() => 0,
             text => rules::warmup_bars(&text).unwrap_or(0),
         };
         signal
