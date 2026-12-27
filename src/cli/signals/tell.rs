@@ -116,7 +116,7 @@ pub(super) async fn tell(
     log.queue(&news, &names, clock()).with_context(failed)?;
     let mut out = Sent::default();
     for target in targets {
-        let queued = log.claim(target.name(), clock()).with_context(failed)?;
+        let queued = log.claim(target.name(), clock).with_context(failed)?;
         // One message for each rule: a rule that was checked earlier can still have one that failed.
         let mut rules: Vec<(&str, Vec<&Queued>)> = Vec::new();
         for one in &queued {
