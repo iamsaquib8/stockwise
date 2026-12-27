@@ -110,6 +110,42 @@ To end the test, close the terminal or run `unset STOCKWISE_DATA_DIR`. The folde
 
 **Not apart:** broker keys are in the keyring of your system, which every folder shares.
 
+## A copy of your data
+
+```bash
+stockwise folder copy ~/stockwise-copy
+```
+
+This saves a copy in a new folder, also while `run` or the desk is open. A test over some months is worth one
+now and then.
+
+- **In it** are the paper account, what `run` and [`compare`](#compare-run-with-its-backtest) need, saved signals,
+  imported holdings and trades, reports, your settings, and prices from your own files.
+- **Not in it** are prices that StockWise can download again. Recorded prices and old minute bars are no longer
+  available anywhere. The output names them if you have any, and `--recorded` adds them. Strategy files that you wrote and a
+  `stockwise.toml` outside StockWise's own folder stay where they are, so copy those yourself.
+- **It is private.** On Linux and macOS only you can read it. Broker keys are not in it, but the settings are copied
+  as they are, also an address in `alert_webhook`, which works like a password.
+- **Nothing is overwritten.** The folder must not exist yet. Until the copy is whole and its databases are checked, the
+  folder has `.unfinished` in its name. One that stays, for example after a power cut, can be deleted.
+
+To see what is in it, or to go on with it, name the copy as [the folder for everything](commands.md#one-folder-for-everything):
+
+```bash
+stockwise --data-dir ~/stockwise-copy order status
+```
+
+That works on the copy and can change it, for example fill an order that waits. To keep the copy as it is, make a
+copy of it first and use that one: `stockwise --data-dir ~/stockwise-copy folder copy ~/stockwise-again`.
+
+**To go back to a copy,** stop every `run` and the timer of `run --once`. Then use the copy in all your commands,
+with `--data-dir` or `STOCKWISE_DATA_DIR`, and write `--data-dir` with its full path
+[into the timer](#let-the-computer-start-it). `run --once` goes on from there: no day is traded twice. Days since the
+copy that it cannot decide on any more are named as missed. The data from before stays where it was.
+
+If a `run --once` was at work while you copied, its day can look interrupted in the copy. The next start says so
+and does not decide on that day again. A basket is then brought to its target weights again.
+
 ## Currencies
 
 Each currency has its own cash. Orders work for US, NSE and BSE, crypto, Xetra, Milan, Madrid,

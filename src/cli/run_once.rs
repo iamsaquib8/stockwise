@@ -426,7 +426,10 @@ impl Runner<'_> {
                     let Some(own) = waiting::strategy_order_id(id) else {
                         continue;
                     };
-                    for event in self.broker.paper.outcome(id)? {
+                    // An order that takes several days gets a fill on each. The saved state has the earlier ones.
+                    let heard = kept.told_fills.get(id).copied().unwrap_or(0);
+                    self.broker.told_fills.insert(id.clone(), heard);
+                    for event in self.broker.paper.outcome(id)?.into_iter().skip(heard) {
                         let filled = matches!(event, ExecutionEvent::Filled(_));
                         // A pause says itself what it ended.
                         if !filled && self.broker.paused.is_none() {
@@ -438,9 +441,9 @@ impl Runner<'_> {
                         }
                         // Those of other strategies are known from the bars and the account.
                         if !filled || self.settings.basket {
-                            let told = with_id(&event, own);
                             let untold = &mut self.broker.untold;
-                            untold.entry(instrument.clone()).or_default().push(told);
+                            let of_share = untold.entry(instrument.clone()).or_default();
+                            of_share.push(Untold::new(&event, own));
                         }
                     }
                 }
@@ -714,21 +717,16 @@ impl Runner<'_> {
             }
         }
         // One that ended after the strategy placed it, and that it has not heard of: the next start tells it.
-        for (instrument, events) in &self.broker.untold {
-            for event in events {
-                let id = event.client_order_id();
-                let mut earlier = before.into_iter().flat_map(BTreeMap::keys);
-                let stored = earlier
-                    .rfind(|stored| waiting::strategy_order_id(stored) == Some(id))
-                    .filter(|_| matches!(event, ExecutionEvent::Cancelled { .. }));
-                let placed = format!("{own}{id}");
-                if self.broker.paper.knows_order(&placed)? {
-                    orders.insert(placed, instrument.clone());
-                } else if let Some(stored) = stored {
-                    orders.insert(stored.clone(), instrument.clone());
+        for (instrument, untold) in &self.broker.untold {
+            for one in untold {
+                if matches!(one.event, ExecutionEvent::Cancelled { .. }) {
+                    orders.insert(one.stored_id.clone(), instrument.clone());
                 }
             }
         }
+        let told_fills = self.broker.told_fills.iter();
+        let told_fills = told_fills.filter(|(id, _)| orders.contains_key(*id));
+        let told_fills = told_fills.map(|(id, n)| (id.clone(), *n)).collect();
         let newest_ns = opens.values().max().copied().unwrap_or(0);
         let last = last_order(&self.broker.paper, self.strategy.name(), newest_ns)?;
         let last_fill = self.broker.paper.ledger().fills.last();
@@ -739,6 +737,7 @@ impl Runner<'_> {
             opens: opens.clone(),
             state: self.strategy.save(),
             orders,
+            told_fills,
         };
         let missed = late.iter().map(|(i, open_ns)| {
             let id = &self.tracks[*i].id;

@@ -516,3 +516,22 @@ fn an_order_belongs_to_the_start_before_it() {
     assert_eq!(limited(MONDAY - 1), None);
     assert!(started_by(&starts, "tui-5-1").is_none());
 }
+
+/// The paper account can give two orders of one evening the same number, and a basket fills both at one open.
+#[test]
+fn orders_with_the_same_paper_number_keep_their_own_quantity() {
+    let mut fills = [
+        fill("a", Side::Buy, 12, dec!(1900), 7),
+        fill("b", Side::Buy, 145, dec!(17), 7),
+    ];
+    for fill in &mut fills {
+        fill.venue_order_id = "paper-17".into();
+    }
+    let account = account(&fills).in_new_shares(&[]).unwrap();
+    let kept = account.ledger.fills.iter();
+    let kept: Vec<_> = kept
+        .map(|f| (f.fill_qty.as_decimal(), f.fill_price))
+        .collect();
+    assert_eq!(kept[0], (dec!(12), fills[0].fill_price));
+    assert_eq!(kept[1], (dec!(145), fills[1].fill_price));
+}

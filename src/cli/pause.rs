@@ -77,6 +77,10 @@ impl Pauses {
         Self(account.with_file_name("paused.json"))
     }
 
+    pub(super) fn path(&self) -> &Path {
+        &self.0
+    }
+
     fn read(&self) -> Result<Saved> {
         let saved: Saved = read_file(&self.0, "which strategies are paused")?;
         Self::known(&saved)?;
