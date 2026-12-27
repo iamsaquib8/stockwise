@@ -468,8 +468,9 @@ fn load_strategies(
                 .with_size(size)
                 .with_context(|| format!("cannot use `--size {size}`"))?;
         }
-        spec = spec.with_symbols(ids);
-        spec.check_limits(risk)
+        spec = spec.with_symbols(ids).for_backtest();
+        spec.check_symbols()
+            .and_then(|()| spec.check_limits(risk))
             .and_then(|()| spec.reference_symbols())
             .with_context(|| format!("failed to load strategy `{name}`"))?;
         if specs.iter().any(|s| s.name.trim() == spec.name.trim()) {
@@ -683,7 +684,10 @@ async fn backtest(
         output.assessment.warnings.extend(about);
         outputs.push(output);
     }
-    let run = |spec| report::Run::new(args, ids, spec, replay_cfg.clone(), frame, &events);
+    let run = |spec: TomlStrategySpec| -> Result<_> {
+        let config = spec.config(&replay_cfg)?;
+        Ok(report::Run::new(args, ids, spec, config, frame, &events))
+    };
     if !args.others.is_empty() {
         let cv = if args.cpcv {
             let tried = run_cpcv_all(&specs, &earlier, &events, &replay_cfg);
@@ -692,10 +696,10 @@ async fn backtest(
             None
         };
         let comparison = Comparison::new(outputs, warmup.saturating_sub(ready), cv);
-        return compare::emit(&comparison, &run(specs.swap_remove(0)), format);
+        return compare::emit(&comparison, &run(specs.swap_remove(0))?, format);
     }
     let (output, spec) = (outputs.swap_remove(0), specs.swap_remove(0));
-    let run = run(spec);
+    let run = run(spec)?;
     report::emit(&output, &run, format)?;
     let now = chrono::Utc::now().timestamp();
     last_test::save(&last_test::path(), &output, &run, now);
@@ -712,6 +716,7 @@ fn test_strategy(
     index: Result<Vec<Bar>, String>,
 ) -> Result<BacktestOutput> {
     let alone = args.others.is_empty();
+    let replay_cfg = &spec.config(replay_cfg)?;
     let mut strat = spec
         .build_warm(earlier, replay_cfg.initial_cash)
         .with_context(|| format!("failed to load strategy `{name}`"))?;

@@ -599,6 +599,83 @@ fn a_gap_in_the_saved_prices_is_named_as_by_the_command() {
     }
 }
 
+/// On weeks and on hours too, with the nights that borrowing costs in each.
+#[test]
+fn a_short_strategy_on_other_bar_sizes_gives_the_numbers_of_the_command() {
+    let home = Home::new("short-sizes");
+    for (symbol, n) in ["AAPL", "MSFT", "^GSPC", "^SP500TR"].iter().zip(0..) {
+        save_minutes(&home, symbol, n);
+    }
+    let mut server = Server::start(&home);
+    let file = home.file(
+        "short.toml",
+        "entry = ['sma(3) crosses below sma(8)']\nexit = ['sma(3) crosses above sma(8)']\n\
+         side = 'short'\nborrow_rate = '40%'",
+    );
+    for (size, dates) in [
+        ("1w", ("2024-03-01", TO)),
+        ("1h", ("2024-06-17", "2024-07-12")),
+    ] {
+        let options = ["--resolution", size, "--walkforward"];
+        let cli = home
+            .cli_between(dates, &file, "AAPL,MSFT", &options)
+            .unwrap();
+        let options = json!({
+            "symbols": "AAPL,MSFT", "resolution": size, "walkforward": true,
+            "from": dates.0, "to": dates.1,
+        });
+        let tool = server.backtest(&file, options).unwrap();
+        assert_same(&cli, &tool);
+        assert_eq!(tool["fills"][0]["side"], "Sell", "{size} {tool}");
+        let cost = tool["short"]["borrow_cost"].as_str().unwrap();
+        let cost: rust_decimal::Decimal = cost.parse().unwrap();
+        assert!(cost > rust_decimal::Decimal::ZERO, "{size}");
+    }
+}
+
+#[test]
+fn a_strategy_that_sells_short_gives_the_numbers_of_the_command() {
+    let home = Home::new("short");
+    let mut server = Server::start(&home);
+    let short = |name: &str, more: &str| {
+        let rules = "entry = ['rsi(14) > 55']\nexit = ['rsi(14) < 45']\nside = 'short'";
+        home.file(name, &format!("{rules}\n{more}"))
+    };
+    let file = short("short.toml", "borrow_rate = '4%'\ntrailing_stop_pct = '8'");
+    let cli = home
+        .cli(&file, "MSFT,AAPL", &["--walkforward", "--cpcv"])
+        .unwrap();
+    let options = json!({ "symbols": "MSFT,AAPL", "walkforward": true, "cpcv": true });
+    let tool = server.backtest(&file, options).unwrap();
+    assert_same(&cli, &tool);
+    assert_eq!(tool["fills"][0]["side"], "Sell", "{tool}");
+    let cost: rust_decimal::Decimal = tool["short"]["borrow_cost"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(cost > rust_decimal::Decimal::ZERO);
+    assert!(tool["warnings"].to_string().contains("sells short"));
+    // One that buys has nothing of it.
+    let sma = server
+        .backtest(&example("sma.toml"), json!({ "symbol": "AAPL" }))
+        .unwrap();
+    assert!(sma["short"].is_null());
+
+    let unpriced = short("unpriced.toml", "");
+    for (file, symbol, why) in [
+        (&file, "INFY.NS", "same day"),
+        (&unpriced, "AAPL", "needs borrow_rate"),
+    ] {
+        let cli = home.cli(file, symbol, &[]).unwrap_err();
+        assert!(cli.contains(why), "{cli}");
+        let tool = server
+            .backtest(file, json!({ "symbol": symbol }))
+            .unwrap_err();
+        assert!(tool.contains(why), "{tool}");
+    }
+}
+
 #[test]
 fn bars_of_other_sizes_give_the_numbers_of_the_command() {
     let home = Home::new("sizes");

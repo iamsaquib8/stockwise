@@ -312,14 +312,17 @@ fn trades_table(output: &BacktestOutput, run: &Run) -> Result<String> {
         "<p>{}. Fees: {}. {}</p>",
         esc(&report::trades_text(output)),
         esc(&display_money(r.total_fees, currency)),
-        if r.dividend_payments.is_empty() {
+        if r.short.is_some() {
+            "Results are on the purchase and include the fees of both sides, the cost of borrowing and the \
+             dividends paid to the lender."
+        } else if r.dividend_payments.is_empty() {
             "Sold results include the fees of both sides."
         } else {
             "Sold results include the fees of both sides and the dividends of the shares sold."
         }
     );
     out.push_str("<div class=\"scroll\"><table><tr><th class=\"l\">Date (UTC)</th><th class=\"l\">Symbol</th><th class=\"l\">Side</th><th>Quantity</th><th>Price</th><th>Fee</th><th>Result</th></tr>");
-    let results = closed_results(&r.fills, &r.dividend_payments, currency)?;
+    let results = closed_results(&r.fills, &r.payments(), currency)?;
     for (fill, realized) in r.fills.iter().zip(results).take(MAX_ROWS) {
         let result = realized
             .map(|r| display_money(r, currency))
@@ -576,7 +579,8 @@ fn settings_section(output: &BacktestOutput, run: &Run) -> String {
         ),
         (
             "Short selling",
-            if run.config.allow_short { "on" } else { "off" }.into(),
+            report::short_text(output)
+                .map_or("off".into(), |text| format!("on, borrowing cost {text}")),
         ),
         ("Version", format!("StockWise {VERSION}")),
     ];
