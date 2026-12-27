@@ -4,7 +4,7 @@
 use super::groww::{self, TradesFile};
 use super::{
     Broker, FORMAT, SYMBOLS, Snapshot, agreed, day, folder, load, outcome, read_json, table,
-    write_json,
+    write_json, zerodha,
 };
 use crate::cli::error::bail_invalid;
 use crate::cli::{OutputFormat, csv_escape};
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use stockwise_types::{InstrumentId, Side, Split, SplitRatio};
 use stockwise_venues::{MarketFeed, YahooFeed};
 
-/// One order that was carried out. `quantity` and `price` are those of the day, not adjusted for later
+/// One order that was carried out, or one of its parts if the file has a line for each. `quantity` and `price` are those of the day, not adjusted for later
 /// splits and bonus issues; see [`held`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::cli) struct Trade {
@@ -36,7 +36,7 @@ pub(in crate::cli) struct Trade {
     pub name: String,
     pub exchange: String,
     pub quantity: Decimal,
-    /// `value / quantity`, rounded.
+    /// As in the file, or `value / quantity`, rounded.
     pub price: Decimal,
     /// Money of the whole trade before charges.
     pub value: Decimal,
@@ -342,6 +342,7 @@ async fn look(
     let tables = table::read(file)?;
     let read = match broker {
         Broker::Groww => groww::trades(&tables),
+        Broker::Zerodha => zerodha::trades(&tables),
     };
     let read = match read {
         Ok(read) => read,
@@ -409,8 +410,15 @@ fn preview(found: &Found, broker: Broker) -> String {
     for (status, count) in &found.file.not_done {
         out += &format!("\nLeft out, not carried out: {count} {status}");
     }
+    for (segment, count) in &found.file.other_segments {
+        out += &format!("\nLeft out, not shares: {count} in the segment {segment}");
+    }
     if trades.iter().any(|t| t.charges.is_none()) {
-        out += "\nCharges: not in this file, so they are not known. They are not counted as zero.";
+        out += &format!(
+            "\nCharges: not in this file, so they are not known. They are not counted as zero: \
+             `stockwise holdings returns` estimates them with {}'s price list.",
+            broker.name()
+        );
     }
     out += "\n\n";
     let Some(differences) = &found.differences else {
@@ -507,6 +515,7 @@ pub(super) async fn run(
                 "corrected": found.merged.corrected,
                 "kept": found.merged.kept,
                 "not_executed": found.file.not_done,
+                "other_segments": found.file.other_segments,
                 "holdings_as_of": found.as_of,
                 "differences": found.differences,
                 "changed": found.changed,
@@ -517,6 +526,9 @@ pub(super) async fn run(
         }
         OutputFormat::Csv => {
             println!("{}", csv(&found.file.trades));
+            for (segment, count) in &found.file.other_segments {
+                eprintln!("note: left out, not shares: {count} in the segment {segment}");
+            }
             if !saved {
                 eprintln!("note: nothing was saved; add `--yes`");
             }
