@@ -3124,5 +3124,8 @@ async fn a_split_of_a_share_that_is_only_held_is_no_loss() {
 #[path = "run_once_tests.rs"]
 mod once_tests;
 
+#[path = "run_rename_open_tests.rs"]
+mod renamed_meanwhile;
+
 #[path = "run_loop_compare_tests.rs"]
 mod compared;

@@ -3,6 +3,7 @@
 
 use crate::error::EngineError;
 use crate::indicators::AtrState;
+use crate::reason::{Reason, ReasonKind, Reasons};
 use crate::short::Direction;
 use crate::sim::OpenOrder;
 use crate::strategies::event_high_low_close;
@@ -25,6 +26,8 @@ struct Trail {
     /// The highest close of a long position, the lowest of a short one.
     best: Decimal,
     stop: Option<Decimal>,
+    /// Which of the two set the stop.
+    by: ReasonKind,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -65,6 +68,8 @@ pub struct TrailingStopStrategy {
     wait_after: Option<usize>,
     direction: Direction,
     seq: u64,
+    /// Why its own orders of the last event were sent.
+    own: Reasons,
     states: BTreeMap<InstrumentId, ExitState>,
     /// After how many sales a buy was left out.
     left_out: usize,
@@ -89,6 +94,7 @@ impl TrailingStopStrategy {
             wait_after: None,
             direction: Direction::Long,
             seq: 0,
+            own: Reasons::new(),
             states: BTreeMap::new(),
             left_out: 0,
         }
@@ -154,10 +160,19 @@ impl TrailingStopStrategy {
         let atr_stop = self
             .atr
             .and_then(|(mult, _)| away(Decimal::from_f64(mult * state.atr.as_ref()?.value()?)?));
-        let earned = state.trail.and_then(|t| t.stop);
-        let stops = [earned, pct_stop, atr_stop].into_iter().flatten();
-        let stop = stops.reduce(better);
-        state.trail = Some(Trail { best, stop });
+        let earned = state.trail.and_then(|t| Some((t.stop?, t.by)));
+        let new = [
+            (pct_stop, ReasonKind::TrailingStop),
+            (atr_stop, ReasonKind::AtrStop),
+        ];
+        let new = new.into_iter().filter_map(|(stop, by)| Some((stop?, by)));
+        let tightest = earned.into_iter().chain(new).reduce(|a, b| {
+            // The one that was there first stays when both are the same.
+            if better(a.0, b.0) == a.0 { a } else { b }
+        });
+        let stop = tightest.map(|(stop, _)| stop);
+        let by = tightest.map_or(ReasonKind::TrailingStop, |(_, by)| by);
+        state.trail = Some(Trail { best, stop, by });
         stop
     }
 
@@ -165,18 +180,16 @@ impl TrailingStopStrategy {
         Some(self.direction.held(ctx, inst)).filter(|held| *held > Decimal::ZERO)
     }
 
-    /// Whether `close` is as far from the average price of the position as a loss or a gain may be.
+    /// Whether `close` is as far from the average price of the position as a loss or a gain may be, and which of
+    /// the two it is.
     fn far_from_entry(
         &self,
         ctx: &StrategyContext<'_>,
         inst: &InstrumentId,
         close: Decimal,
-    ) -> bool {
+    ) -> Option<ReasonKind> {
         // The account knows the price, also after a restart, and in the shares that trade now.
-        let position = ctx.ledger.position(inst);
-        let Some(paid) = position.and_then(|p| p.avg_unit_cost()) else {
-            return false;
-        };
+        let paid = ctx.ledger.position(inst)?.avg_unit_cost()?;
         let away = |pct: Decimal| paid.checked_mul(pct / Decimal::ONE_HUNDRED);
         let gain = match self.direction {
             Direction::Long => close - paid,
@@ -190,7 +203,29 @@ impl TrailingStopStrategy {
             .take_profit_pct
             .and_then(away)
             .is_some_and(|d| gain >= d);
-        lost || won
+        if lost {
+            Some(ReasonKind::StopLoss)
+        } else {
+            won.then_some(ReasonKind::TakeProfit)
+        }
+    }
+
+    /// Why a position is closed, in words.
+    fn reason(&self, kind: ReasonKind) -> Reason {
+        let pct = |pct: Option<Decimal>| pct.unwrap_or_default().normalize();
+        let text = match kind {
+            ReasonKind::StopLoss => format!("stop loss {}%", pct(self.stop_loss_pct)),
+            ReasonKind::TakeProfit => format!("take profit {}%", pct(self.take_profit_pct)),
+            ReasonKind::AtrStop => {
+                let (multiple, period) = self.atr.unwrap_or_default();
+                format!("stop at {multiple} ATR({period})")
+            }
+            ReasonKind::Bars => {
+                format!("held for {} bars", self.exit_after.unwrap_or_default())
+            }
+            _ => format!("trailing stop {}%", pct(self.trailing_pct)),
+        };
+        Reason::new(kind, text)
     }
 
     /// Leave the orders that open a position in `inst` out of `intents` while it waits after an exit.
@@ -222,6 +257,7 @@ impl Strategy for TrailingStopStrategy {
         env: &EventEnvelope<MarketEvent>,
         ctx: &StrategyContext<'_>,
     ) -> Vec<OrderIntent> {
+        self.own.clear();
         let mut intents = self.inner.on_event(env, ctx);
         let Some((high, low, close)) = event_high_low_close(&env.payload) else {
             return intents;
@@ -252,10 +288,18 @@ impl Strategy for TrailingStopStrategy {
                 Direction::Long => close < stop,
                 Direction::Short => close > stop,
             });
-        if !stopped && !too_long && !self.far_from_entry(ctx, inst, close) {
+        let far = self.far_from_entry(ctx, inst, close);
+        // When several hold, the fixed stop is named, then the one that follows the price, then the target.
+        let trail = self.states.get(inst).and_then(|state| state.trail);
+        let kind = far
+            .filter(|kind| *kind == ReasonKind::StopLoss)
+            .or_else(|| trail.filter(|_| stopped).map(|trail| trail.by))
+            .or(far)
+            .or(too_long.then_some(ReasonKind::Bars));
+        let Some(kind) = kind else {
             self.hold_back(inst, &mut intents);
             return intents;
-        }
+        };
 
         intents
             .retain(|i| !matches!(i, OrderIntent::Submit { instrument, .. } if instrument == inst));
@@ -263,8 +307,10 @@ impl Strategy for TrailingStopStrategy {
         // the broker drops an order that repeats an unfinished one, as in a backtest. A venue that
         // does neither needs in-flight tracking here, or this sells twice.
         self.seq = self.seq.saturating_add(1);
+        let id = format!("{}-stop-{}", self.inner.name(), self.seq);
+        self.own.push((id.clone(), self.reason(kind)));
         intents.push(OrderIntent::Submit {
-            client_order_id: format!("{}-stop-{}", self.inner.name(), self.seq),
+            client_order_id: id,
             instrument: inst.clone(),
             side: self.direction.exit(),
             qty: Qty::new(qty),
@@ -272,6 +318,12 @@ impl Strategy for TrailingStopStrategy {
             tif: TimeInForce::Ioc,
         });
         intents
+    }
+
+    fn reasons(&self) -> Reasons {
+        let mut all = self.inner.reasons();
+        all.extend(self.own.iter().cloned());
+        all
     }
 
     fn on_bars_end(

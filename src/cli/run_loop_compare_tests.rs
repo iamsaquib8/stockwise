@@ -2,9 +2,9 @@
 
 use super::*;
 use crate::cli::run_compare::{Account, Args, Loaded, Prices, choose, compare};
-use crate::cli::run_log::{Past, Settings as Kept};
+use crate::cli::run_log::{Asked, Past, Settings as Kept};
 use serde_json::Value;
-use stockwise_engine::TomlStrategySpec;
+use stockwise_engine::{ReasonKind, TomlStrategySpec};
 
 const SMA: &str = "name = \"sma\"\nkind = \"sma_cross\"\norder_qty = \"3\"\nfast = 2\nslow = 5\n";
 
@@ -112,6 +112,19 @@ fn compared_with(db: &Db, starts: Vec<Past>, bars: &[Bar], more: Loaded) -> Valu
     let loaded = Loaded { prices, ..more };
     let out = compare(&chosen, &account, loaded, Currency::USD).unwrap();
     serde_json::to_value(out).unwrap()
+}
+
+/// The orders of `starts` with the reasons that `run` wrote down, in the order of the bars.
+fn reasons(starts: &[Past]) -> Vec<(Side, ReasonKind, String)> {
+    let orders = starts.iter().flat_map(|s| &s.bars).flat_map(|b| &b.orders);
+    let told = |o: &Asked| {
+        let reason = o
+            .reason
+            .clone()
+            .unwrap_or_else(|| panic!("no reason: {o:?}"));
+        (o.side, reason.kind, reason.text)
+    };
+    orders.map(told).collect()
 }
 
 fn list<'a>(market: &'a Value, key: &str) -> Vec<&'a Value> {
@@ -534,6 +547,16 @@ async fn a_restart_keeps_the_stop_and_the_wait_after_a_sale() {
             let late = fill.ts_ns - day;
             assert!((0..DAY_NS).contains(&late), "{tag}: {fill:?}");
         }
+        let entry = (Side::Buy, ReasonKind::Entry, "close > 0".to_string());
+        let sale = |kind, text: &str| (Side::Sell, kind, text.to_string());
+        let told = [
+            entry.clone(),
+            sale(ReasonKind::TakeProfit, "take profit 10%"),
+            entry,
+            sale(ReasonKind::StopLoss, "stop loss 5%"),
+        ];
+        // One more buy was asked for on the last day.
+        assert_eq!(reasons(&past)[..4], told, "{tag}");
         let out = compared(&db, past, &bars);
         let market = &out["markets"][0];
         assert_eq!(market["in_both"], 4, "{tag}: {out:#}");
@@ -580,6 +603,16 @@ async fn a_rule_with_room_for_one_share_chooses_as_its_backtest() {
             assert!(fills.len() > 6 && shares.len() > 1, "{fills:#?}");
             let sides: Vec<_> = fills.iter().map(|f| f.side).collect();
             assert!(sides.windows(2).all(|two| two[0] != two[1]), "{sides:?}");
+            // Chosen after the bars of all shares, or sold at once: both know why.
+            let told = reasons(&starts);
+            assert!(told.len() >= fills.len(), "{told:?}");
+            for (side, kind, text) in told {
+                let want = match side {
+                    Side::Buy => (ReasonKind::Entry, "close > open"),
+                    Side::Sell => (ReasonKind::ExitRule, "close < open"),
+                };
+                assert_eq!((kind, text.as_str()), want, "{slow:?} {once}");
+            }
             let out = compared(&db, starts, &bars);
             let market = &out["markets"][0];
             assert!(

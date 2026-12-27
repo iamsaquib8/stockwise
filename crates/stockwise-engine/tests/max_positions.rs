@@ -5,8 +5,8 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::collections::{BTreeMap, BTreeSet};
 use stockwise_engine::{
-    CostModel, DividendSet, FillModel, FillTiming, ReplayConfig, ReplayResult, TomlStrategySpec,
-    run_replay,
+    CostModel, DividendSet, FillModel, FillTiming, ReasonKind, ReplayConfig, ReplayResult,
+    TomlStrategySpec, run_replay,
 };
 use stockwise_types::{Bar, Currency, InstrumentId, MarketEvent, Money, Price, RiskLimits, Side};
 
@@ -125,6 +125,54 @@ fn a_sale_makes_room_from_the_next_bar_on() {
         [(1, Buy, "AAA"), (3, Sell, "AAA"), (4, Buy, "BBB")]
     );
     assert!(said[0].contains("no room for 1 signal:"), "{said:?}");
+}
+
+/// The choice comes after the bars of all shares, and each order still has the reason of its own bar.
+#[test]
+fn each_order_has_the_reason_of_its_own_bar() {
+    use ReasonKind::{Entry, ExitRule, StopLoss};
+    // On day 1 all three rise, each by another condition. One of them has no room. On day 3 AAA breaks its stop
+    // and BBB its exit, and CCC gets the place that AAA or BBB gives free on day 4.
+    let mut events = closes("AAA", &[100, 105, 105, 80, 100, 100]);
+    events.extend(closes("BBB", &[100, 205, 205, 98, 100, 100]));
+    events.extend(closes("CCC", &[100, 305, 100, 100, 305, 100]));
+    let any = "entry = [{ any_of = ['close > 104', 'close > 200', 'close > 300'] }]\n\
+               exit = ['close < 99']\nstop_loss_pct = '15'\nmax_positions = 2";
+    for size in ["order_qty = '1'", "size = '10%'"] {
+        let (result, _) = test(
+            &format!("{size}\n{any}"),
+            &["AAA", "BBB", "CCC"],
+            events.clone(),
+        );
+        let told: Vec<_> = (result.fills.iter())
+            .map(|f| {
+                let reason = &result.reasons[&f.client_order_id];
+                let day = f.ts_ns / DAY;
+                (
+                    day,
+                    f.instrument.symbol(),
+                    reason.kind,
+                    reason.text.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [
+                (2, "AAA", Entry, "close > 104"),
+                (2, "BBB", Entry, "close > 104 and close > 200"),
+                (4, "AAA", StopLoss, "stop loss 15%"),
+                (4, "BBB", ExitRule, "close < 99"),
+                (
+                    5,
+                    "CCC",
+                    Entry,
+                    "close > 104 and close > 200 and close > 300"
+                ),
+            ],
+            "{size}"
+        );
+    }
 }
 
 #[test]

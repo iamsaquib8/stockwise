@@ -1,6 +1,7 @@
 //! At most a chosen number of positions at once (`max_positions`), which wraps any [`Strategy`].
 
 use crate::error::EngineError;
+use crate::reason::{Reason, Reasons};
 use crate::rules::Screen;
 use crate::short::Direction;
 use crate::sim::OpenOrder;
@@ -16,6 +17,8 @@ struct Candidate {
     instrument: InstrumentId,
     intent: OrderIntent,
     rank: Option<f64>,
+    /// Why the strategy wants it, which it only says on its own bar.
+    reason: Option<Reason>,
 }
 
 /// Wraps a strategy so that it holds at most a number of positions.
@@ -43,6 +46,8 @@ pub(crate) struct RoomStrategy {
     leaving: BTreeSet<InstrumentId>,
     /// Orders sent at the end of these bars that nobody refused.
     chosen: BTreeMap<InstrumentId, String>,
+    /// Why the orders at the end of these bars were sent.
+    own: Reasons,
     /// Signals on earlier bars that found no free place.
     left_out: usize,
 }
@@ -66,6 +71,7 @@ impl RoomStrategy {
             candidates: Vec::new(),
             leaving: BTreeSet::new(),
             chosen: BTreeMap::new(),
+            own: Reasons::new(),
             left_out: 0,
         }
     }
@@ -107,6 +113,7 @@ impl Strategy for RoomStrategy {
             self.candidates.clear();
             self.leaving.clear();
             self.chosen.clear();
+            self.own.clear();
         }
         if let Some(ranks) = &mut self.ranks {
             ranks.update(&env.payload);
@@ -114,7 +121,13 @@ impl Strategy for RoomStrategy {
         self.seen.insert(env.payload.instrument().clone());
         let entry = self.direction.entry();
         let mut now = Vec::new();
-        for intent in self.inner.on_event(env, ctx) {
+        let intents = self.inner.on_event(env, ctx);
+        let mut why: BTreeMap<_, _> = if intents.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.inner.reasons().into_iter().collect()
+        };
+        for intent in intents {
             if let OrderIntent::Submit {
                 instrument, side, ..
             } = &intent
@@ -125,6 +138,7 @@ impl Strategy for RoomStrategy {
                     self.candidates.push(Candidate {
                         instrument: instrument.clone(),
                         rank: self.ranks.as_ref().and_then(|r| r.rank(instrument)),
+                        reason: why.remove(intent.client_order_id()),
                         intent,
                     });
                     continue;
@@ -161,10 +175,18 @@ impl Strategy for RoomStrategy {
         self.candidates = candidates.split_off(free);
         for candidate in candidates {
             let id = candidate.intent.client_order_id().to_string();
+            let reason = candidate.reason.map(|reason| (id.clone(), reason));
+            self.own.extend(reason);
             self.chosen.insert(candidate.instrument, id);
             out.push(candidate.intent);
         }
         out
+    }
+
+    fn reasons(&self) -> Reasons {
+        let mut all = self.inner.reasons();
+        all.extend(self.own.iter().cloned());
+        all
     }
 
     fn on_execution(&mut self, env: &EventEnvelope<ExecutionEvent>, ctx: &StrategyContext<'_>) {

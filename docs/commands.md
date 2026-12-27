@@ -420,7 +420,18 @@ The desk, `watch --portfolio`, `statusbar --portfolio` and `dashboard` then show
   nothing else. An older one is refused, and so is one without a date if the saved shares have one.
 - **Typed `[[lots]]` stay.** If you typed the same shares before, both are counted. The import tells you
   which ones.
-- **Splits and bonus issues** after the date of the file are not applied. Download a new file.
+- **Splits and bonus issues** after the date of the file are applied when your holdings are shown: on the desk, in
+  `watch --portfolio`, `statusbar --portfolio` and `dashboard`. The number of shares and the average cost change, and
+  what you paid in all stays the same. A note says so. The ratios are Yahoo's, asked for once a day for each share.
+  - The saved file is not changed, so a newer import is never corrected a second time.
+  - The new number counts from the first price of the new shares.
+  - A broker can add bonus shares some days after that day. For a file from the first four days, StockWise changes
+    nothing and asks you to compare the number.
+  - Nothing is guessed. After a demerger or a split without a clear ratio, and for a file without a date, the
+    share is named and stays as it is. Import a new file then.
+  - Typed `[[lots]]` have no date either. For 90 days after a split a note names the share and the ratio, also when you have
+    changed the lot already.
+  - A fraction of a share stays visible. Your broker pays it out in cash, so its next file has fewer.
 - A row that cannot be read is named by its number, and then nothing is imported. A file in which a needed
   column is missing or there twice is refused too: neither Groww nor Zerodha documents its files, so StockWise
   reads only the names it knows. For Zerodha they come from public programs that read the same files, and nobody

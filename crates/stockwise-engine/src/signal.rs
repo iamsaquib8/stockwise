@@ -3,6 +3,7 @@
 use crate::benchmark::{Assessment, assess};
 use crate::costs::PriceList;
 use crate::dividends::DividendSet;
+use crate::reason::Reasons;
 use crate::replay::{ReplayConfig, ReplayResult, run_replay_after};
 use crate::sim::{FillTiming, OpenOrder};
 use crate::strategy::{Strategy, StrategyContext};
@@ -122,6 +123,10 @@ impl Strategy for LastDay {
             .collect();
         self.refused = None;
         intents
+    }
+
+    fn reasons(&self) -> Reasons {
+        self.inner.reasons()
     }
 
     fn on_bars_end(

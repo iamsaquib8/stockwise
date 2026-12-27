@@ -2,6 +2,7 @@
 
 use crate::error::EngineError;
 use crate::ledger::PortfolioLedger;
+use crate::reason::Reasons;
 use crate::sim::OpenOrder;
 use rust_decimal::Decimal;
 use serde::de::DeserializeOwned;
@@ -101,6 +102,12 @@ pub trait Strategy: Send {
         env: &EventEnvelope<MarketEvent>,
         ctx: &StrategyContext<'_>,
     ) -> Vec<OrderIntent>;
+
+    /// Why the orders were sent that it gave since the start of the last [`Self::on_event`], those of
+    /// [`Self::on_bars_end`] included. A wrapper has to pass them on.
+    fn reasons(&self) -> Reasons {
+        Reasons::new()
+    }
 
     /// Called once all bars of one time were seen, the last of which ended at `now_ns`. Here a strategy can
     /// choose between its symbols, which [`Self::on_event`] shows one after the other. `waiting` are the orders

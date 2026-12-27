@@ -13,6 +13,7 @@
 use crate::calendar;
 use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
+use crate::reason::{Reason, ReasonKind, Reasons};
 use crate::rules::{self, RuleText, Screen};
 use crate::sizing::{CASH_RESERVE_PCT, parse_pct, round_down};
 use crate::strategies::{market_submit, next_order_id};
@@ -425,6 +426,7 @@ pub struct RebalanceStrategy {
     /// The day of a rebalance that was made later.
     made_up: Option<i64>,
     warnings: BTreeMap<InstrumentId, String>,
+    reasons: Reasons,
 }
 
 impl RebalanceStrategy {
@@ -446,6 +448,7 @@ impl RebalanceStrategy {
             closes: BTreeMap::new(),
             made_up: None,
             warnings: BTreeMap::new(),
+            reasons: Reasons::new(),
         })
     }
 
@@ -685,6 +688,8 @@ impl RebalanceStrategy {
             late: false,
         };
         self.memory.pending.insert(instrument.clone(), pending);
+        let reason = Reason::new(ReasonKind::Rebalance, "rebalance");
+        self.reasons.push((id.clone(), reason));
         market_submit(id, instrument, side, Qty::new(qty))
     }
 }
@@ -695,6 +700,10 @@ fn goal(instrument: &InstrumentId, close: Decimal, target: Decimal, equity: Deci
 }
 
 impl Strategy for RebalanceStrategy {
+    fn reasons(&self) -> Reasons {
+        self.reasons.clone()
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -704,6 +713,7 @@ impl Strategy for RebalanceStrategy {
         env: &EventEnvelope<MarketEvent>,
         ctx: &StrategyContext<'_>,
     ) -> Vec<OrderIntent> {
+        self.reasons.clear();
         let event = &env.payload;
         let instrument = event.instrument();
         if !self.plan.weights.contains_key(instrument) || !self.screen.update(event) {
