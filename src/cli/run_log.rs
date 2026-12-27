@@ -183,6 +183,10 @@ pub(super) struct Seen {
 /// One line of the file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one line at a time, and `Start` is the first of each file"
+)]
 pub(super) enum Line {
     Start(Settings),
     Bar(Seen),
