@@ -398,10 +398,12 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 ```bash
 stockwise signal check sma-cross --symbols INFY.NS
 stockwise signal check ./my-sma.toml --group india
+stockwise signal list
 ```
 
-What the rule you choose says about each share after its last finished day, and how good that rule has been
-on it. One share prints a card, more print a table. It places no order.
+`signal check` shows what the rule you choose says about each share after its last finished day, and how good that rule has been
+on it. One share prints a card, more print a table. It places no order. Every answer is saved, and
+`signal list` shows [the saved signals](#saved-signals).
 
 `<STRATEGY>` is `sma-cross`, `rsi-reversion`, `breakout` or a path to a strategy file. There is no default.
 Name the shares in one of three ways, at most 100 in one check:
@@ -411,7 +413,8 @@ Name the shares in one of three ways, at most 100 in one check:
 | `--symbols` | Shares, comma separated |
 | `--group <NAME>` | A `[[groups]]` entry of `stockwise.toml` |
 | `--file <LIST>` | The [symbols in a file](#symbols-from-a-file) |
-| `--from` | First day to test (`YYYY-MM-DD`). Default: 5 years ago |
+| `--from` | First day to test (`YYYY-MM-DD`). Default: 5 years ago. Such a check is not saved |
+| `--no-log` | Do not save the answers |
 
 | Answer | Meaning |
 |---|---|
@@ -453,10 +456,57 @@ answer of a share is in `signal`: `enter`, `hold`, `exit`, `out` or `no_answer`.
 or sale, and `day` the last finished day. `opened_since` says whether the market has opened since `day`, and is `null`
 where StockWise does not know the hours of the exchange, as in Tel Aviv. `counted_share` says whether the share is in
 `counted`: it is `false` for a short history, for too little trading and for `no_answer`. `warnings` lists what to know
-about the test, such as cut orders or why your rule never traded. `--csv` prints one row for each share, with the same
+about the test, such as cut orders or why your rule never traded. `saved` is `new`, `earlier` when the log already
+had an answer for that day, or `null`, and then `not_saved` says why unless there was no answer. `saved_signal` is the
+answer that the log has. `--csv` prints one row for each share, with the same
 names as columns. The exit code is 1 when no share has an answer.
 
 [How an answer is made](methodology.md#what-your-rule-says-today) explains the record beside it.
+
+### Saved signals
+
+```bash
+stockwise signal list
+stockwise signal list --symbols INFY.NS --all
+stockwise signal list --strategy ./my-sma.toml --csv
+```
+
+`signal check` saves every answer in your signal log, also HOLD and OUT, when it is made. `signal list` shows them,
+newest first. It downloads nothing.
+
+| Option | Meaning |
+|---|---|
+| `--symbols` | Only these shares, comma separated |
+| `--strategy` | Only this rule with the settings it has now: a built-in name or a strategy file |
+| `--all` | Also the checks that said HOLD or OUT. Without it you see ENTER and EXIT, and how many were left out |
+
+- **One signal for each rule, share and trading day.** The first answer stays. A second check of the same day changes
+  nothing. When it gives another answer, for example because a price was corrected, it says so and the log keeps the
+  first one.
+- **A saved signal never changes.** StockWise has no command that changes or deletes one. The file is on your computer,
+  so you can delete it yourself, and then your record is gone.
+- **Changing your rule changes nothing in the past.** Each signal is saved with the settings it was made with. A changed
+  number, condition or stop makes another rule with signals of its own. Rules that share a name are numbered, such
+  as `my-sma #2`. The name and the size of a rule do not matter.
+- **What is saved:** the time, the trading day, the share, the answer and the day it dates from, the close, its currency,
+  its source and whether it was official, the rule's name and settings with their fingerprint, and the version of
+  StockWise.
+- **What is not saved:** NO ANSWER, because it is no signal, and a check with `--from`, because another period can change the answer. Days on which you made no check are not filled in later.
+- When the log cannot be written, the answers are still shown, with a warning on stderr.
+
+To have a record of every trading day, let your computer make the check. With cron, on weekdays after the close in
+India on a computer that is set to Indian time:
+
+```text
+30 16 * * 1-5  stockwise signal check /home/you/my-sma.toml --symbols INFY.NS,TCS.NS
+```
+
+The log is the file `signals.db` beside `paper.db`; `stockwise folder` shows where. Only you can read it.
+
+`--json` has `signals` and `not_shown`, the number of HOLD and OUT that were left out. Each signal has `day`, `symbol`,
+`signal`, `since`, `close`, `currency`, `official_close`, `source`, `made_at` (UTC), `strategy`, `settings`,
+`settings_hash` and `version`. An ENTER or EXIT whose `since` is before `day` was still waiting, because too little was traded.
+`--csv` has the same names as columns.
 
 ## run
 
@@ -602,7 +652,7 @@ you pick.
 stockwise folder
 ```
 
-Shows where the paper account, saved prices, imported holdings, settings and cache are, and whether a setting chose the place.
+Shows where the paper account, saved prices, [saved signals](#saved-signals), imported holdings, settings and cache are, and whether a setting chose the place.
 The settings line has the file in use, or `none`.
 
 ### One folder for everything
@@ -615,7 +665,7 @@ export STOCKWISE_DATA_DIR="$HOME/stockwise-test"
 stockwise folder
 ```
 
-- **What goes there:** `paper.db`, `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
+- **What goes there:** `paper.db`, `signals.db` (saved signals), `vault/` (saved prices), `config.toml` (settings), `holdings/` (imported
   shares and trades), `reports/`, `run-history/`, `run-days/`, `cache/`, and everything else that StockWise
   saves by itself, such as the last backtest and the lists of brokers.
 - **Every command follows it**, also `run`, the desk and the AI server. `--data-dir` comes before the variable.

@@ -47,6 +47,20 @@ A rule is known by its kind, numbers, conditions and stops, which `settings` in 
 its size do not matter: change them and it is still the same rule. Change a number and it is another rule with
 another record.
 
+### What a signal means, and what it does not
+
+- **It means** that the rule you chose, with the settings it had then and the prices known then, would have ordered at
+  the next open (ENTER, EXIT), would have held the share (HOLD), or would have held nothing (OUT). It uses no later
+  price: the signal of a day is what a full backtest does on the next one.
+- **It does not mean** that the price will rise or fall. It is not advice, not a price target and not a rating, and a good record does
+  not promise a good result.
+- **HOLD is not a reason to buy now.** The rule bought at an earlier price.
+- **It can differ from what you would get.** The rule buys at the next open. That price is not known when the signal
+  is made.
+- **NO ANSWER is not a signal.** It means that StockWise cannot tell, for example because the newest price is too old.
+
+Each answer is [saved when it is made](commands.md#saved-signals) and is never changed afterwards, not even when a price is corrected later.
+
 ## Money
 
 Prices, quantities, cash and fees use exact decimals. Indicators, chart positions and ratios use
