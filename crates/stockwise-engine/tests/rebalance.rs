@@ -507,6 +507,18 @@ fn files_that_cannot_work_are_refused_before_the_run() {
             "every = 'month'\nexit_after_bars = 10",
             "`exit_after_bars` can't be used",
         ),
+        (
+            "every = 'month'\nstop_loss_pct = '8'",
+            "`stop_loss_pct` can't be used",
+        ),
+        (
+            "every = 'month'\ntake_profit_pct = '20'",
+            "`take_profit_pct` can't be used",
+        ),
+        (
+            "every = 'month'\nwait_after_exit = 5",
+            "`wait_after_exit` can't be used",
+        ),
     ] {
         let message = error(&abc, body);
         assert!(message.contains(needle), "{body}: {message}");

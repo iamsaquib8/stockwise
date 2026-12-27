@@ -152,6 +152,22 @@ fn a_rise_loses_and_the_loss_counts_the_borrowing() {
 }
 
 #[test]
+fn a_stop_and_a_target_from_the_price_of_the_sale_are_turned_around() {
+    // Sold at 100: the stop is 110, the target 90. Both are bought back at the next open.
+    let exits = "order_qty = \"10\"\nstop_loss_pct = \"10\"\ntake_profit_pct = \"10\"";
+    let strategy = || simple(exits).without_exit();
+    let sold = (1, Sell, dec!(10), dec!(100));
+    let start = [(100, 110), (100, 101)];
+    for (rest, price) in [
+        ([(101, 109), (109, 110), (112, 105)], dec!(112)),
+        ([(101, 91), (91, 90), (93, 95)], dec!(93)),
+    ] {
+        let result = test(&strategy(), &days(&[&start[..], &rest[..]].concat()));
+        assert_eq!(fills(&result), [sold, (4, Buy, dec!(10), price)]);
+    }
+}
+
+#[test]
 fn a_weekend_costs_three_nights() {
     let friday = 4;
     let events = vec![
@@ -1193,4 +1209,64 @@ fn a_rate_with_a_space_stays_whole_in_the_label() {
         spec.params_label()
             .ends_with(" side=short borrow_rate=0.25%")
     );
+}
+
+/// The parts of the report for two shares sold short: one bought back, and one still owed at the end.
+#[test]
+fn the_report_takes_a_short_test_apart_with_the_borrowing_cost_of_each_share() {
+    let mut events = days(&[(100, 110), (108, 105), (100, 90), (92, 95), (95, 96)]);
+    let other = [(100, 110), (108, 120), (115, 111), (112, 113), (113, 112)];
+    for (day, (open, close)) in (0..).zip(other) {
+        events.push(bar("MSFT", day, open.into(), close.into()));
+    }
+    events.sort_by_key(MarketEvent::ts_ns);
+    let result = test(&simple("order_qty = \"100\""), &events);
+    let ids = ["AAPL", "MSFT"].map(|s| s.parse().unwrap());
+    let parts = stockwise_engine::breakdown(&result, &ids, &events).unwrap();
+
+    // Sold for 108 and bought for 92, less one night at 105 and one at 90.
+    let [apple, other] = &parts.shares[..] else {
+        panic!("{:?}", parts.shares)
+    };
+    assert_eq!((apple.trades, apple.closed), (1, dec!(1580.5)));
+    assert_eq!((apple.open_qty, apple.open), (dec!(0), dec!(0)));
+    // Sold for 108 and worth 112 at the end, less the nights at 120, 111 and 113.
+    assert_eq!((other.trades, other.closed), (0, dec!(0)));
+    assert_eq!((other.open_qty, other.open), (dec!(-100), dec!(-434.4)));
+    assert_eq!(result.final_equity, dec!(101_146.1));
+
+    // The purchase is the exit. 105 and 90 were good for it, against 108.
+    let [sale] = &parts.sales[..] else {
+        panic!("{:?}", parts.sales)
+    };
+    let reason = sale.reason.as_ref().unwrap();
+    assert_eq!(
+        (reason.kind, reason.text.as_str()),
+        (stockwise_engine::ReasonKind::ExitRule, "close < 91")
+    );
+    assert_eq!((sale.qty, sale.result), (dec!(100), dec!(1580.5)));
+    assert_eq!((sale.best_pct, sale.worst_pct), (dec!(16.67), dec!(0)));
+    for fill in &result.fills {
+        assert!(result.reasons.contains_key(&fill.client_order_id));
+    }
+    // A share that rises is a fall of the account.
+    assert!((parts.falls[0].depth_pct - result.max_drawdown_pct).abs() < 1e-9);
+    assert!(result.max_drawdown_pct > 0.8);
+}
+
+#[test]
+fn a_position_that_the_broker_closes_is_named_as_that() {
+    let events = days(&[(100, 110), (100, 110), (150, 180), (185, 190), (190, 190)]);
+    let result = test(&simple("order_qty = \"900\""), &events);
+    let ids = ["AAPL".parse().unwrap()];
+    let parts = stockwise_engine::breakdown(&result, &ids, &events).unwrap();
+    let forced = &parts.reasons[0];
+    assert_eq!(
+        (forced.kind, forced.sales, forced.with_gain),
+        (Some(stockwise_engine::ReasonKind::Forced), 1, 0)
+    );
+    // It was at 180 against 100.
+    assert_eq!(parts.sales[0].worst_pct, dec!(-80));
+    let closed: Decimal = parts.shares.iter().map(|s| s.closed + s.open).sum();
+    assert_eq!(closed, result.final_equity - dec!(100_000));
 }

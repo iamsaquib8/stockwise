@@ -5,6 +5,7 @@ use super::error::bail_invalid;
 use super::exchange_time::local_date;
 use super::monthly::strategy_of;
 use super::orders::price_terms;
+use super::pause::Pauses;
 use super::run_log::{self, Past};
 use super::{OutputFormat, history, paper, run_days};
 use anyhow::{Context, Result};
@@ -56,12 +57,16 @@ struct State {
     replaced: bool,
     behind: Option<bool>,
     why_not_known: Option<String>,
+    /// Since when the user has paused it: it buys nothing and still sells.
+    paused_since: Option<String>,
     last_decided_day: Option<NaiveDate>,
     missed_days: Vec<NaiveDate>,
     /// Until then `run --once` can still decide on the newest finished day.
     start_before: Option<String>,
     shares: Vec<Share>,
     waiting_orders: Vec<Waiting>,
+    #[serde(skip)]
+    paused_ns: Option<i64>,
     #[serde(skip)]
     started_ns: i64,
     #[serde(skip)]
@@ -109,6 +114,8 @@ struct Found {
     starts: Vec<Past>,
     days: BTreeMap<String, run_days::Saved>,
     waiting: Vec<OpenOrder>,
+    /// Since when each strategy is paused.
+    paused: BTreeMap<String, i64>,
     notes: Vec<String>,
 }
 
@@ -146,8 +153,21 @@ impl Found {
         let mut notes = Vec::new();
         let dir = run_days::dir_beside(account);
         let names: BTreeSet<String> = starts.iter().map(|p| p.settings.name.clone()).collect();
-        let mut days = BTreeMap::new();
+        let (mut days, mut paused) = (BTreeMap::new(), BTreeMap::new());
+        let pauses = Pauses::beside(account);
         for name in names {
+            match pauses.of(&name) {
+                Ok(own) => {
+                    let now = own.last().filter(|pause| pause.to_ns.is_none());
+                    paused.extend(now.map(|pause| (name.clone(), pause.from_ns)));
+                }
+                Err(e) => {
+                    let why = format!("{e:#}. Until it can, no strategy buys anything");
+                    if !notes.contains(&why) {
+                        notes.push(why);
+                    }
+                }
+            }
             match run_days::look(&dir, &name) {
                 Ok(saved) => {
                     days.insert(name, saved);
@@ -179,6 +199,7 @@ impl Found {
             starts,
             days,
             waiting,
+            paused,
             notes,
         })
     }
@@ -472,6 +493,7 @@ fn state(
     let missed: BTreeSet<NaiveDate> = shares.iter().flat_map(|s| s.missed_days.clone()).collect();
     let behind = any(shares.iter().map(|s| s.behind));
     let seen_ns = newest.last_ns.min(now_ns);
+    let paused_ns = found.paused.get(&settings.name).copied();
     State {
         strategy: settings.name.clone(),
         symbols: shares.iter().map(|s| s.symbol.clone()).collect(),
@@ -490,6 +512,8 @@ fn state(
         start_before: (shares.iter().filter_map(|s| s.start_before_ns).min()).map(time),
         shares,
         waiting_orders: waiting,
+        paused_since: paused_ns.map(time),
+        paused_ns,
         started_ns: settings.started_ns,
         seen_ns,
         stopped: newest.stopped_ns.is_some(),
@@ -646,6 +670,13 @@ fn human(status: &Status, now_ns: i64) -> String {
             }
         };
         out.push_str(&format!("  {:<12} {ran}\n", "started"));
+        if let Some(since) = s.paused_ns {
+            out.push_str(&format!(
+                "  {:<12} since {}: it buys nothing. `stockwise resume` lets it go on\n",
+                "paused",
+                minute(since)
+            ));
+        }
         per_share(&mut out, "decided on", &s.shares, |s| {
             Some(
                 s.last_decided_day

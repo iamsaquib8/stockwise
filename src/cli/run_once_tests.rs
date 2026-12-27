@@ -195,6 +195,18 @@ async fn one_start_a_day_moves_a_trailing_stop_like_a_run_that_stayed_on() {
     one_start_a_day_equals_staying_on("stopped", stopped, false).await;
 }
 
+/// A stop and a target from the price paid, and a wait after each sale.
+fn fixed_exits() -> Box<dyn Strategy> {
+    let text = "name='fixed'\nkind='rules'\norder_qty='3'\nentry=['close > open']\nexit=['close < 1']\n\
+                stop_loss_pct='1'\ntake_profit_pct='1'\nwait_after_exit=2";
+    stockwise_engine::parse_toml_strategy(text).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_start_a_day_knows_the_price_paid_and_the_last_sale_like_a_run_that_stayed_on() {
+    one_start_a_day_equals_staying_on("fixed", fixed_exits, false).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn one_start_a_day_counts_the_bars_held_like_a_run_that_stayed_on() {
     one_start_a_day_equals_staying_on("three", after_three_bars, false).await;
@@ -1316,4 +1328,25 @@ async fn a_start_before_the_closing_auction_is_over_waits_for_it() {
         assert_eq!(count(&said, why), usize::from(minutes < 30), "{said:#?}");
         assert_eq!(count(&said, "missed"), 0, "{said:#?}");
     }
+}
+
+/// `each` names its stops `each-stop-<number>`, as a strategy called `each-stop` names its purchases. That one
+/// decides first on the same share, and `each` must not take its order for its own.
+#[tokio::test(start_paused = true)]
+async fn a_strategy_whose_name_ends_in_stop_does_not_decide_for_another() {
+    let days = us_days(12);
+    fn named(name: &str) -> Box<dyn Strategy> {
+        let text = format!(
+            "name='{name}'\nkind='rules'\norder_qty='1'\nentry=['close > 0']\nexit=['close > 100000']"
+        );
+        from_file(&text, &[AAPL])
+    }
+    let db = Db::new("once-name-stop");
+    let mut once = session(&days, false);
+    let evening = [after(&days, 8)];
+    starts(&mut once, &db, || named("each-stop"), &evening).await;
+    assert_eq!(db.open().open_orders().unwrap().len(), 1);
+    let said = starts(&mut once, &db, || named("each"), &evening).await;
+    assert_eq!(count(&said, "there are orders already"), 0, "{said:#?}");
+    assert_eq!(count(&said, "AAPL close"), 1, "{said:#?}");
 }

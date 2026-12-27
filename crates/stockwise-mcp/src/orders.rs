@@ -437,19 +437,13 @@ impl ScratchLedger {
         ));
         private_fs::create_dir_all(&dir).map_err(saying("preview failed"))?;
         let copy = Self(dir);
-        if path.exists() {
-            // A plain file copy would miss what is still in the write-ahead log.
-            let target = copy.path().to_string_lossy().into_owned();
-            rusqlite::Connection::open(path)
-                .and_then(|db| db.execute("VACUUM INTO ?1", [target]))
-                .map_err(|e| {
-                    ToolError::new(
-                        "error",
-                        format!("preview could not copy the paper ledger: {e}"),
-                    )
-                })?;
-            PaperBackplane::update_scratch(&copy.path())
-                .map_err(saying("preview could not use the paper ledger"))?;
+        // A plain file copy would miss what is still in the write-ahead log. Opening the account as
+        // usual would move that log into it.
+        let look = PaperBackplane::look(path)
+            .map_err(saying("preview could not read the paper ledger"))?;
+        if let Some(look) = look {
+            look.save_scratch(&copy.path())
+                .map_err(saying("preview could not copy the paper ledger"))?;
         }
         Ok(copy)
     }

@@ -4,6 +4,7 @@
 
 use crate::cli::error::bail_rejected;
 use anyhow::{Context, Result};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -126,26 +127,54 @@ pub(super) fn open_lock(path: &Path) -> std::io::Result<File> {
 
 /// What is known of `strategy`, without the right to change it. Creates nothing.
 pub(super) fn look(dir: &Path, strategy: &str) -> Result<Saved> {
-    read_file(&file_of(dir, strategy))
+    read_file(&file_of(dir, strategy), DECIDED)
 }
 
 fn file_of(dir: &Path, strategy: &str) -> PathBuf {
     dir.join(format!("{}.json", file_name(strategy.trim())))
 }
 
-fn read_file(file: &Path) -> Result<Saved> {
-    let cannot = || {
-        format!(
-            "cannot read {}, which says which days were decided on",
-            file.display()
-        )
-    };
+/// What is in `file`, which says `what`. Nothing when it is missing.
+pub(super) fn read_file<T: DeserializeOwned + Default>(file: &Path, what: &str) -> Result<T> {
+    let cannot = || format!("cannot read {}, which says {what}", file.display());
     match std::fs::read(file) {
         Ok(text) => serde_json::from_slice(&text).with_context(cannot),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Saved::default()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(T::default()),
         Err(e) => Err(e).with_context(cannot),
     }
 }
+
+/// Change `file`, which says `what`, one program at a time. After a failure it is as it was.
+pub(super) fn change_file<T: DeserializeOwned + Serialize + Default, R>(
+    file: &Path,
+    what: &str,
+    change: impl FnOnce(&mut T) -> Result<R>,
+) -> Result<R> {
+    let cannot = || format!("cannot write {}", file.display());
+    let lock = open_lock(&file.with_extension("writing.lock")).with_context(cannot)?;
+    lock.lock().with_context(cannot)?;
+    let mut saved = read_file(file, what)?;
+    let changed = change(&mut saved)?;
+    let draft = file.with_extension("new");
+    private_fs::write(&draft, &serde_json::to_vec_pretty(&saved)?).with_context(cannot)?;
+    OpenOptions::new()
+        .write(true)
+        .open(&draft)
+        .and_then(|file| file.sync_all())
+        .with_context(cannot)?;
+    std::fs::rename(&draft, file).with_context(cannot)?;
+    // The new name is in the folder, which is written on its own.
+    #[cfg(unix)]
+    if let Some(dir) = file.parent() {
+        File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .with_context(cannot)?;
+    }
+    Ok(changed)
+}
+
+/// What the file of a strategy says.
+const DECIDED: &str = "which days were decided on";
 
 /// The file of one strategy, and the right to work on some shares with it. Dropping it, or the end of
 /// the program in any way, gives that right back.
@@ -167,6 +196,18 @@ impl Days {
              decided. Start this one without them",
             taken.join(", ")
         )
+    }
+
+    /// The names by which [`strategy_of`](stockwise_venues::waiting::strategy_of) tells an order of `strategy`: its own, and
+    /// the one with `-stop` when there is such a strategy here too.
+    pub(super) fn names(&self, strategy: &str) -> BTreeSet<String> {
+        let stop = format!("{strategy}-stop");
+        let file = self
+            .file
+            .with_file_name(format!("{}.json", file_name(stop.trim())));
+        let mut names = BTreeSet::from([strategy.to_string()]);
+        names.extend(file.exists().then_some(stop));
+        names
     }
 
     /// Keep `run --once` away while `run` is on. `None` while one is at work.
@@ -212,32 +253,15 @@ impl Days {
     }
 
     pub(super) fn read(&self) -> Result<Saved> {
-        read_file(&self.file)
+        read_file(&self.file, DECIDED)
     }
 
     /// Change the file, one program at a time. After a failure it is as it was.
     pub(super) fn change(&self, change: impl FnOnce(&mut Saved)) -> Result<()> {
-        let cannot = || format!("cannot write {}", self.file.display());
-        let lock = open_lock(&self.file.with_extension("writing.lock")).with_context(cannot)?;
-        lock.lock().with_context(cannot)?;
-        let mut saved = self.read()?;
-        change(&mut saved);
-        let draft = self.file.with_extension("new");
-        private_fs::write(&draft, &serde_json::to_vec_pretty(&saved)?).with_context(cannot)?;
-        OpenOptions::new()
-            .write(true)
-            .open(&draft)
-            .and_then(|file| file.sync_all())
-            .with_context(cannot)?;
-        std::fs::rename(&draft, &self.file).with_context(cannot)?;
-        // The new name is in the folder, which is written on its own.
-        #[cfg(unix)]
-        if let Some(dir) = self.file.parent() {
-            File::open(dir)
-                .and_then(|dir| dir.sync_all())
-                .with_context(cannot)?;
-        }
-        Ok(())
+        change_file(&self.file, DECIDED, |saved| {
+            change(saved);
+            Ok(())
+        })
     }
 
     /// Note that `run` decided on the bar of `id` that opened at `open_ns`.
@@ -323,7 +347,7 @@ impl Renaming {
         let [old, new] = [old, new].map(key);
         for file in &self.files {
             let kept_for = |shares: &str| shares.split(',').any(|s| s == old || s == new);
-            let saved = read_file(file)?;
+            let saved = read_file::<Saved>(file, DECIDED)?;
             if !saved.shares.contains_key(&old) && !saved.strategies.keys().any(|s| kept_for(s)) {
                 continue;
             }

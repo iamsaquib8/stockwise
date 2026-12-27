@@ -20,6 +20,7 @@ use crate::indicators::{
     AtrState, BollingerState, EmaState, MacdState, PriorExtremeState, RsiState, SmaState,
     StochasticState,
 };
+use crate::reason::{Reasons, of_signal};
 use crate::short::Direction;
 use crate::strategies::{event_high_low_close, market_submit, next_order_id};
 use crate::strategy::{Strategy, StrategyContext};
@@ -107,7 +108,7 @@ pub struct AnyOf {
 }
 
 impl RuleCondition {
-    fn texts(&self) -> &[String] {
+    pub(crate) fn texts(&self) -> &[String] {
         match self {
             Self::One(text) => std::slice::from_ref(text),
             Self::Any(any) => &any.any_of,
@@ -826,6 +827,8 @@ fn invalid_text(place: &str, text: &str, e: &ParseError) -> EngineError {
 struct Rules {
     indicators: Vec<Indicator>,
     conditions: Vec<Condition>,
+    /// Each condition as written.
+    texts: Vec<String>,
     entry: Vec<Range<usize>>,
     exit: Vec<Range<usize>>,
     filter: Vec<Range<usize>>,
@@ -865,6 +868,7 @@ impl Rules {
                     let (condition, found) = parse_condition(text)
                         .map_err(|e| invalid_text(&format!("{list} item {n}"), text, &e))?;
                     rules.add(condition, found.into_iter().map(|(_, i)| i));
+                    rules.texts.push(text.trim().to_string());
                 }
                 groups.push(start..rules.conditions.len());
             }
@@ -1238,6 +1242,7 @@ pub struct RulesStrategy {
     order_qty: Qty,
     direction: Direction,
     seq: u64,
+    reasons: Reasons,
     states: BTreeMap<InstrumentId, RuleState>,
 }
 
@@ -1256,6 +1261,7 @@ impl RulesStrategy {
             order_qty,
             direction: Direction::Long,
             seq: 0,
+            reasons: Reasons::new(),
             states: BTreeMap::new(),
         })
     }
@@ -1277,6 +1283,7 @@ impl Strategy for RulesStrategy {
         env: &EventEnvelope<MarketEvent>,
         ctx: &StrategyContext<'_>,
     ) -> Vec<OrderIntent> {
+        self.reasons.clear();
         let Some(bar) = Sample::of(&env.payload) else {
             return Vec::new();
         };
@@ -1290,15 +1297,27 @@ impl Strategy for RulesStrategy {
 
         let held = self.direction.held(ctx, &instrument);
         let exit = all(&self.rules.exit);
-        let (side, qty) = if held > Decimal::ZERO && exit {
-            (self.direction.exit(), Qty::new(held))
+        let (side, qty, list) = if held > Decimal::ZERO && exit {
+            (self.direction.exit(), Qty::new(held), &self.rules.exit)
         } else if held.is_zero() && !exit && all(&self.rules.entry) && all(&self.rules.filter) {
-            (self.direction.entry(), self.order_qty)
+            (self.direction.entry(), self.order_qty, &self.rules.entry)
         } else {
             return Vec::new();
         };
         let id = next_order_id(&self.name, &mut self.seq);
-        vec![market_submit(id, instrument, side, qty)]
+        let orders = vec![market_submit(id, instrument, side, qty)];
+        // Of the conditions of which one is enough, those that hold.
+        let held = list.iter().flat_map(|any| any.clone());
+        let text: Vec<&str> = held
+            .filter(|n| holds[*n])
+            .map(|n| self.rules.texts[n].as_str())
+            .collect();
+        self.reasons = of_signal(&orders, self.direction, &text.join(" and "));
+        orders
+    }
+
+    fn reasons(&self) -> Reasons {
+        self.reasons.clone()
     }
 
     fn on_reference(&mut self, bar: &Bar) {
