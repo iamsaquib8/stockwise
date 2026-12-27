@@ -236,7 +236,9 @@ impl<'a> Desk<'a> {
         let mut gate = LiveBackplane::new(snapshot, confirmed, limits)?;
         gate.reconcile_balances().await?;
         gate.reconcile_positions().await?;
-        for open in &state.open_orders {
+        // Only those on the same side: the gate would take an open sale off the position, although a buy can
+        // fill before it.
+        for open in state.open_orders.iter().filter(|o| o.side == order.side) {
             gate.track_open_order(
                 open.id.clone(),
                 open.instrument.clone(),

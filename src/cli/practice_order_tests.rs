@@ -540,13 +540,20 @@ async fn the_account_and_its_open_orders_count_for_the_limits() {
     type Change = fn(&mut AccountState);
     let buy = |qty| (Side::Buy, qty, dec!(100));
     let sell = |qty| (Side::Sell, qty, dec!(99));
-    let cases: [(&str, (Side, Decimal, Decimal), Change); 16] = [
+    let cases: [(&str, (Side, Decimal, Decimal), Change); 17] = [
         ("", buy(dec!(40)), |_| {}),
         // Split into two orders it is still too large.
         ("max_order_notional", buy(dec!(40)), |s| {
             s.open_orders = vec![open("AAPL", Side::Buy, dec!(11), Some(dec!(100)))];
         }),
         ("position weight", buy(dec!(41)), |_| {}),
+        // Both buys may fill before the sale does, which makes 60 shares and not 50.
+        ("position weight", buy(dec!(30)), |s| {
+            s.open_orders = vec![
+                open("AAPL", Side::Buy, dec!(20), Some(dec!(100))),
+                open("AAPL", Side::Sell, dec!(10), Some(dec!(120))),
+            ];
+        }),
         ("in cash", buy(dec!(30)), |s| s.cash = dec!(2999)),
         ("in cash", buy(dec!(30)), |s| {
             s.open_orders = vec![open("MSFT", Side::Buy, dec!(61), None)];
