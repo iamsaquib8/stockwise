@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use stockwise_engine::PriceList;
 use stockwise_types::{InstrumentId, Price, Qty, private_fs};
 use stockwise_venues::YahooFeed;
 
@@ -46,6 +47,13 @@ impl Broker {
     pub(super) const fn name(self) -> &'static str {
         match self {
             Self::Groww => "Groww",
+        }
+    }
+
+    /// Whose charges the trades of its file paid.
+    pub(super) const fn price_list(self) -> PriceList {
+        match self {
+            Self::Groww => PriceList::Groww,
         }
     }
 }

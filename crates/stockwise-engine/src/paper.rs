@@ -821,6 +821,7 @@ fn row_to_waiting(
         first_day,
         limits_checked: row.get::<_, Option<bool>>(12)?.unwrap_or(false),
         closes_only: row.get::<_, Option<bool>>(13)?.unwrap_or(false),
+        charged: None,
     };
     Ok((waiting, incomplete))
 }
@@ -1631,7 +1632,7 @@ impl PaperBackplane {
             limits: risk,
             terms: OrderTerms::Fixed {
                 currency,
-                cost_model: cost_model.clone(),
+                cost_model: Box::new(cost_model.clone()),
             },
             last_prices,
             prices: quote.into_iter().map(NewPrice::from).collect(),

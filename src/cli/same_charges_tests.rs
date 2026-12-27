@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use stockwise_engine::{
     Charges, CostEstimate, resolve_strategy_spec, run_replay_after, split_warmup,
 };
-use stockwise_mcp::{McpContext, Order, StockWiseMcpServer};
+use stockwise_mcp::{McpContext, StockWiseMcpServer};
 use stockwise_venues::{
     BinanceFeed, CoinbaseFeed, KeylessRouter, SymbolState, SymbolStatus, YahooFeed,
 };
@@ -136,7 +136,7 @@ impl Desk {
         limit: Option<&str>,
         dry_run: bool,
         intraday: bool,
-    ) {
+    ) -> Option<crate::cli::OrderPreview> {
         paper::order_on(
             self.feed.clone(),
             self.file(db),
@@ -150,22 +150,13 @@ impl Desk {
             OutputFormat::Json,
         )
         .await
-        .unwrap();
+        .unwrap()
     }
 
     /// `stockwise order --dry-run`: what it prints.
     async fn dry_run(&self, db: &str, side: Side, intraday: bool) -> CostEstimate {
-        self.order(db, side, None, true, intraday).await;
-        let order = Order {
-            client_order_id: "dry".into(),
-            instrument: inst(INFY),
-            side,
-            qty: Qty::new(dec!(10)),
-            limit: None,
-            cost_model: self.cfg.charges.for_order(&inst(INFY), intraday).unwrap(),
-        };
-        let shown = paper::preview(&self.server(db), &order).await.unwrap();
-        shown.costs.unwrap()
+        let shown = self.order(db, side, None, true, intraday).await;
+        shown.unwrap().costs.unwrap()
     }
 
     /// `stockwise order check`, which always means Zerodha.
@@ -434,6 +425,27 @@ fn one_order_costs_the_same_everywhere() {
             dec!(15.93),
         ],
     ];
+    // Groww: brokerage 0.1%, exchange 0.00307%, depository 20 and GST on it.
+    let groww = [
+        [
+            dec!(10.005),
+            dec!(10.005),
+            dec!(0.3071535),
+            dec!(0.010005),
+            dec!(1.85798853),
+            dec!(1.50075),
+            dec!(0),
+        ],
+        [
+            dec!(9.995),
+            dec!(9.995),
+            dec!(0.3068465),
+            dec!(0.009995),
+            dec!(1.85613147),
+            dec!(0),
+            dec!(23.60),
+        ],
+    ];
     let charges = |[brokerage, stt, exchange, sebi, gst, stamp, dp]: [Decimal; 7]| Charges {
         brokerage,
         stt,
@@ -449,6 +461,7 @@ fn one_order_costs_the_same_everywhere() {
             zerodha,
             [dec!(11.88), dec!(25.71)],
         ),
+        ("charges = \"groww\"\n", groww, [dec!(23.69), dec!(45.76)]),
         ("", usual, [dec!(23.67), dec!(38.08)]),
     ] {
         let want = Paid {

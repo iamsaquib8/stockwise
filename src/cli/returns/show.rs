@@ -110,8 +110,8 @@ pub(in crate::cli) fn unsure(report: &Report) -> Vec<String> {
     }
     if r.charges_estimated > 0 {
         notes.push(format!(
-            "The file has no charges for {} of {} trades. They are an estimate from the usual charges for delivery \
-             in India, not what your broker took.",
+            "The file has no charges for {} of {} trades. They are an estimate from your broker's price list \
+             for delivery, not what it took.",
             r.charges_estimated, r.trades
         ));
     }

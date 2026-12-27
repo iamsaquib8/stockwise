@@ -18,7 +18,8 @@ noticed. Shares in India only, in rupees.
 - **Profit** is what the shares are worth now, plus what you sold for, plus dividends, less what you put in.
   Charges are taken off.
 - **Charges** come from your broker's file. When the file has none, StockWise estimates them with the
-  [usual delivery charges](methodology.md#costs) and says for how many trades.
+  [delivery charges of that broker](methodology.md#what-is-assumed-for-groww) and says for how many trades. It
+  uses today's price list for old trades too.
 - **The yearly return is money-weighted**, like `XIRR` in a spreadsheet: money that was in for longer counts
   for more. A year has 365 days.
 - **There is no yearly return for less than a year.** Only days on which you held shares count: ten days this

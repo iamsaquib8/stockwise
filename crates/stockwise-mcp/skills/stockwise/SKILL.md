@@ -85,10 +85,11 @@ pence are in pounds: 126.7 pence is `1.267` with currency `GBP`. Never divide by
 100, and give limits in pounds. If an order is refused because the feed names no
 currency or another one than before, tell the user; do not work around it.
 
-Currency and cost model follow the instrument. With `charges = "zerodha"` in the
-settings file, NSE and BSE shares use Zerodha's price list (`zerodha-delivery`,
-`zerodha-intraday`) in orders and backtests alike. One backtest cannot mix them, so
-test each market separately.
+Currency and cost model follow the instrument. With `charges = "zerodha"` or
+`charges = "groww"` in the settings file, NSE and BSE shares use that broker's price
+list: `zerodha-delivery` or `groww-delivery` in backtests and orders alike, and
+`zerodha-intraday` or `groww-intraday` only for an order with `--intraday` (MCP:
+`intraday: true`). One backtest cannot mix NSE and BSE then, so test each separately.
 
 ```bash
 stockwise watch RELIANCE.NS TCS.NS ^NSEI AAPL BINANCE:BTCUSDT --json

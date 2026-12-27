@@ -575,7 +575,7 @@ error, so a 0.8.2 config file is refused.
 refresh_ms = 1000
 currency = "USD"
 default_mode = "paper"        # "live" is refused
-# charges = "zerodha"         # your broker's price list for NSE and BSE
+# charges = "zerodha"         # or "groww": your broker's price list for NSE and BSE
 # alert_webhook = "https://..."
 # notify = ["desktop"]        # paper orders, risk limits, price feeds and `run --once`
 sort = "change_pct"           # change_pct, alpha, value, custom
