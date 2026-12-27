@@ -194,3 +194,41 @@ fn a_strategy_that_sells_short_opens_no_more_and_buys_back() {
     assert_eq!(sides, [Side::Sell, Side::Buy]);
     assert_eq!(limited.fills[..], free.fills[..2]);
 }
+
+/// `max_positions` chooses at the end of a day. The limit leaves that choice alone until it is reached, and then a
+/// purchase that was chosen on that close is cancelled.
+#[test]
+fn the_choice_between_shares_goes_on_until_the_limit() {
+    let falls = [100, 98, 94, 90, 86, 82, 78, 74, 70, 66, 62, 58];
+    let stays = [100; 12];
+    let both = [bars("AAPL", &falls), bars("MSFT", &stays)].concat();
+    let choosing = |limit| {
+        let mut spec = spec(limit);
+        spec.max_positions = Some(1);
+        let ids = ["AAPL", "MSFT"].map(|symbol| symbol.parse().unwrap());
+        run(spec.with_symbols(&ids), &both)
+    };
+    let free = choosing(None);
+    assert!(free.fills.len() > 3, "{:?}", free.fills);
+    let same = choosing(Some("90"));
+    assert_eq!(
+        (same.fills, same.stopped_buying),
+        (free.fills.clone(), None)
+    );
+    let limited = choosing(Some("5"));
+    let stopped = limited.stopped_buying.unwrap();
+    let later = |fill: &&stockwise_types::Fill| fill.ts_ns > stopped.at_ns;
+    assert!(
+        free.fills
+            .iter()
+            .filter(later)
+            .any(|fill| fill.side == Side::Buy)
+    );
+    assert!(
+        limited
+            .fills
+            .iter()
+            .filter(later)
+            .all(|fill| fill.side == Side::Sell)
+    );
+}

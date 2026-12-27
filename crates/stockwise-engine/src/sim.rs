@@ -2497,4 +2497,8 @@ impl Broker for SimBroker {
     fn last_prices(&self) -> &BTreeMap<InstrumentId, Price> {
         &self.last_prices
     }
+
+    fn waiting_orders(&self) -> Result<Vec<OpenOrder>, EngineError> {
+        Ok(self.open_orders())
+    }
 }

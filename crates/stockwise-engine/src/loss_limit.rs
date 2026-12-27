@@ -6,6 +6,7 @@
 use crate::error::EngineError;
 use crate::reason::Reasons;
 use crate::replay::{ReplayConfig, ReplayResult, run_replay_after};
+use crate::sim::OpenOrder;
 use crate::strategy::{MissedRebalance, Strategy, StrategyContext};
 use crate::toml_strategy::TomlStrategySpec;
 use rust_decimal::Decimal;
@@ -14,7 +15,7 @@ use serde_json::Value;
 use std::str::FromStr;
 use stockwise_bus::EventEnvelope;
 use stockwise_bus::hours::session_date;
-use stockwise_types::{Bar, ExecutionEvent, MarketEvent, OrderIntent};
+use stockwise_types::{Bar, ExecutionEvent, InstrumentId, MarketEvent, OrderIntent};
 
 /// Why a backtest refuses a purchase after the limit was reached.
 pub const LOST_TOO_MUCH: &str =
@@ -204,6 +205,23 @@ impl Strategy for LossLimited {
 
     fn reasons(&self) -> Reasons {
         self.inner.reasons()
+    }
+
+    fn on_bars_end(
+        &mut self,
+        now_ns: i64,
+        waiting: &[OpenOrder],
+        ctx: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        self.inner.on_bars_end(now_ns, waiting, ctx)
+    }
+
+    fn bars_to_wait(&self, instrument: &InstrumentId) -> Option<usize> {
+        self.inner.bars_to_wait(instrument)
+    }
+
+    fn left_out(&self) -> Vec<String> {
+        self.inner.left_out()
     }
 
     fn on_execution(&mut self, env: &EventEnvelope<ExecutionEvent>, ctx: &StrategyContext<'_>) {

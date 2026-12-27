@@ -9,12 +9,20 @@ fn holding(limit: Option<&str>) -> impl Fn() -> Box<dyn Strategy> {
 }
 
 fn holding_of(qty: u32, limit: Option<&str>) -> impl Fn() -> Box<dyn Strategy> {
+    holding_with(qty, limit, "")
+}
+
+fn holding_with(
+    qty: u32,
+    limit: Option<&str>,
+    more: &str,
+) -> impl Fn() -> Box<dyn Strategy> + use<> {
     let limit = limit.map_or(String::new(), |pct| {
         format!("max_drawdown_pct = \"{pct}\"\n")
     });
     let text = format!(
         "name = \"three\"\nkind = \"rules\"\norder_qty = \"{qty}\"\n{limit}entry = [\"close > 1\"]\n\
-         exit = [\"close < 1\"]\nexit_after_bars = 3\n"
+         exit = [\"close < 1\"]\nexit_after_bars = 3\n{more}"
     );
     move || {
         let spec: TomlStrategySpec = toml::from_str(&text).unwrap();
@@ -32,7 +40,12 @@ fn told(said: &[String]) -> Vec<&String> {
 
 /// `run` over all days with a new start after every `every` of them, or of `run --once` each evening.
 async fn stops_as_the_backtest(tag: &str, every: usize, once: bool) {
+    stops_with(tag, every, once, "").await;
+}
+
+async fn stops_with(tag: &str, every: usize, once: bool, more: &'static str) {
     let days = us_days(40);
+    let holding = |limit| holding_with(9, limit, more);
     let free = backtest_from(holding(None)(), &days, 5);
     let want = backtest_from(holding(Some(PCT))(), &days, 5);
     assert!(want.len() >= 4 && want.len() + 2 < free.len(), "{want:?}");
@@ -42,6 +55,7 @@ async fn stops_as_the_backtest(tag: &str, every: usize, once: bool) {
     let db = Db::new(&format!("loss-{tag}"));
     let mut session = Session1::daily(&days);
     session.once = once;
+    session.picks = more.contains("max_positions");
     let mut said = Vec::new();
     let mut day = 4;
     while day < last {
@@ -86,6 +100,13 @@ async fn the_best_day_survives_restarts_of_run() {
 #[tokio::test(start_paused = true)]
 async fn run_once_stops_buying_on_the_same_day() {
     stops_as_the_backtest("once", 1, true).await;
+}
+
+/// The choice between shares comes at the end of the bars, and the losses are looked at after it.
+#[tokio::test(start_paused = true)]
+async fn a_strategy_with_a_limit_on_the_number_of_shares_stops_too() {
+    stops_with("positions", 40, false, "max_positions = 1\n").await;
+    stops_with("positions-once", 1, true, "max_positions = 1\n").await;
 }
 
 #[tokio::test(start_paused = true)]

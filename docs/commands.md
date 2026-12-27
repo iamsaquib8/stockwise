@@ -597,7 +597,7 @@ where StockWise does not know the hours of the exchange, as in Tel Aviv. `counte
 `counted`: it is `false` for a short history, for too little trading and for `no_answer`. `warnings` lists what to know
 about the test, such as cut orders or why your rule never traded. `saved` is `new`, `earlier` when the log already
 had an answer for that day, or `null`, and then `not_saved` says why unless there was no answer. `saved_signal` is the
-answer that the log has. `--csv` prints one row for each share, with the same
+answer that the log has. `waits_days` says how many more days a rule with `wait_after_exit` waits after a sale. `--csv` prints one row for each share, with the same
 names as columns. The exit code is 1 when no share has an answer.
 
 [How an answer is made](methodology.md#what-your-rule-says-today) explains the record beside it.
