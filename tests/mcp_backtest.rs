@@ -366,7 +366,10 @@ fn rules_that_look_at_another_symbol_give_the_numbers_of_the_command() {
         let rules = format!("entry = ['close of {symbol} > 1']\nexit = ['close < 1']");
         let file = home.file("refused.toml", &rules);
         let cli = home.cli(&file, "AAPL", &[]).unwrap_err();
-        assert!(cli.contains(why), "{cli}");
+        // While the exchanges' own files are off, the command says that first.
+        let off = symbol.starts_with("NSE-RAW:") && !stockwise_venues::feeds::bhavcopy::ENABLED;
+        let cli_why = if off { "are off in this version" } else { why };
+        assert!(cli.contains(cli_why), "{cli}");
         let tool = server
             .backtest(&file, json!({ "symbol": "AAPL" }))
             .unwrap_err();
