@@ -33,6 +33,7 @@ mod run;
 mod run_compare;
 mod run_days;
 mod run_log;
+mod run_status;
 pub mod runtime;
 mod signals;
 pub mod statusbar;
@@ -440,7 +441,13 @@ pub enum Command {
     #[command(after_help = "Example: stockwise run sma-cross --symbols AAPL,MSFT")]
     Run {
         /// A built-in name such as `sma-cross`, or a `.toml` rule file.
-        strategy: String,
+        #[arg(required_unless_present = "status")]
+        strategy: Option<String>,
+        /// Trade nothing. Show whether each paper strategy is still alive, or only the one named.
+        #[arg(long, conflicts_with_all = [
+            "paper", "live", "symbols", "file", "resolution", "size", "yes_live", "once", "headless",
+        ])]
+        status: bool,
         /// Trade with paper money (the default).
         #[arg(long, conflicts_with = "live")]
         paper: bool,
@@ -1039,6 +1046,11 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
         Some(Command::Signal { action }) => signals::run(&cfg, action, format).await,
         Some(Command::Run {
             strategy,
+            status: true,
+            ..
+        }) => run_status::show(strategy.as_deref(), format).await,
+        Some(Command::Run {
+            strategy,
             symbols,
             file,
             resolution,
@@ -1047,6 +1059,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             once,
             ..
         }) => {
+            let strategy = strategy.as_deref().unwrap_or_default();
             cfg.risk
                 .validate()
                 .context("risk configuration is invalid")?;
