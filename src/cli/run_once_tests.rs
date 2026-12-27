@@ -1338,3 +1338,81 @@ async fn a_strategy_whose_name_ends_in_stop_does_not_decide_for_another() {
     assert_eq!(count(&said, "there are orders already"), 0, "{said:#?}");
     assert_eq!(count(&said, "AAPL close"), 1, "{said:#?}");
 }
+
+/// The id `run-<time>-each-stop-1` can be a stop of `each` and an order of `each-stop`. The notes of the start at that
+/// time say whose it is.
+#[tokio::test(start_paused = true)]
+async fn the_notes_of_a_start_say_whose_order_it_is() {
+    let days = us_days(12);
+    fn named(name: &str) -> Box<dyn Strategy> {
+        let text = format!(
+            "name='{name}'\nkind='rules'\norder_qty='1'\nentry=['close > 0']\nexit=['close > 100000']"
+        );
+        from_file(&text, &[AAPL])
+    }
+    let (evening, usd) = (after(&days, 8), Currency::USD);
+    // Who placed the sale, by the notes, and which strategy is started then. Without notes the name decides.
+    for (n, (noted, starts_now, is_own)) in [
+        (Some("each"), "each-stop", false),
+        (Some("each-stop"), "each-stop", true),
+        (Some("each-stop"), "each", false),
+        (Some("each"), "each", true),
+        (None, "each-stop", true),
+        (None, "each", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let db = Db::new(&format!("once-whose-{n}"));
+        let mut paper = db.open();
+        paper
+            .ensure_currency_cash(Money::new(dec!(100000), usd))
+            .unwrap();
+        let (price, none) = (days[8].close, CostModel::none());
+        let marks = BTreeMap::from([(inst(AAPL), price)]);
+        let order = |id: String, side| OrderIntent::Submit {
+            client_order_id: id,
+            instrument: inst(AAPL),
+            side,
+            qty: Qty::new(dec!(3)),
+            order_type: OrderType::Market,
+            tif: TimeInForce::Day,
+        };
+        let held = order("cli-1".into(), Side::Buy);
+        paper
+            .execute_order(&held, price, usd, &none, &limits())
+            .unwrap();
+        let sale = order(format!("run-{evening}-each-stop-1"), Side::Sell);
+        paper
+            .submit_for_next_price(&sale, price, usd, &none, &limits(), &marks, evening)
+            .unwrap();
+        drop(paper);
+        if let Some(name) = noted {
+            let folder = db.0.join("run-history");
+            std::fs::create_dir_all(&folder).unwrap();
+            let start = serde_json::json!({ "start": {
+                "started_ns": evening, "strategy": name, "name": name, "file": null, "params": "", "size": null,
+                "symbols": ["AUTO:AAPL"], "resolution": "1d", "risk": limits(),
+            } });
+            std::fs::write(
+                folder.join(format!("{evening}-7.jsonl")),
+                format!("{start}\n"),
+            )
+            .unwrap();
+        }
+        let mut once = session(&days, false);
+        let build: Build = if starts_now == "each" {
+            || named("each")
+        } else {
+            || named("each-stop")
+        };
+        let said = starts(&mut once, &db, build, &[evening + HOUR_NS]).await;
+        let taken = count(&said, "there are orders already");
+        assert_eq!(taken, usize::from(is_own), "{n}: {said:#?}");
+        assert_eq!(
+            count(&said, "AAPL close"),
+            usize::from(!is_own),
+            "{n}: {said:#?}"
+        );
+    }
+}

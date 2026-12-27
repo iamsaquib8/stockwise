@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{self, Seek, Write};
+use std::io::{self, BufRead, BufReader, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -468,6 +468,24 @@ fn renames(dir: &Path) -> Result<Vec<Rename>> {
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
+/// The name of the strategy that was started at `started_ns`, by the notes in `dir`. `None` when they are gone.
+pub(super) fn strategy_at(dir: &Path, started_ns: &str) -> Option<String> {
+    let of_start = format!("{started_ns}-");
+    let entries = std::fs::read_dir(dir).ok()?.flatten();
+    let mut paths = entries.map(|entry| entry.path()).filter(|path| {
+        let name = path.file_name().and_then(|name| name.to_str());
+        name.is_some_and(|name| name.starts_with(&of_start) && name.ends_with(".jsonl"))
+    });
+    let mut first = String::new();
+    BufReader::new(File::open(paths.next()?).ok()?)
+        .read_line(&mut first)
+        .ok()?;
+    match serde_json::from_str(&first).ok()? {
+        Line::Start(settings) => Some(settings.name),
+        _ => None,
     }
 }
 
