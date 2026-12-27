@@ -409,3 +409,193 @@ fn every_backtest_pays_the_charges_of_the_chosen_broker() {
         assert_ne!(totals[..2], totals[2..]);
     }
 }
+
+#[test]
+fn a_damaged_header_stops_the_backtest() {
+    let home = Home::new("header");
+    home.write("mine.csv", &csv(0..300));
+    let import = ["vault", "import", "KO", "mine.csv", "--split-adjusted"];
+    home.ok(&[&import[..], &["yes"]].concat());
+    let own = Vault::open(&home.vault().join("own")).unwrap();
+    let june = own.list_segments(None).unwrap();
+    let june = june.iter().find(|s| s.period == "2023-06").unwrap();
+    let file = own.root().join(&june.rel_path);
+    let mut bytes = std::fs::read(&file).unwrap();
+    // The number of decimals, which the checksum does not cover.
+    bytes[5] ^= 1;
+    std::fs::write(&file, bytes).unwrap();
+    let test = [TEST, &["KO"]].concat();
+    let err = home.fails(&test);
+    assert!(
+        err.contains("2023-06") && err.contains("--replace"),
+        "{err}"
+    );
+    // A test of earlier months does not need that file.
+    home.ok(&[&test[..], &["--to", "2023-05-01"]].concat());
+}
+
+#[test]
+fn the_command_after_an_import_works() {
+    let home = Home::new("listing");
+    home.write("mine.csv", &csv(0..300));
+    for symbol in ["NSE:SUZLON", "KO"] {
+        let import = ["vault", "import", symbol, "mine.csv", "--split-adjusted"];
+        let said = home.ok(&[&import[..], &["yes"]].concat());
+        let command = said
+            .lines()
+            .find_map(|line| line.strip_prefix("test on them: stockwise "))
+            .unwrap();
+        assert!(
+            command.contains(&format!("--symbols {symbol} ")),
+            "{command}"
+        );
+        home.ok(&command.split(' ').collect::<Vec<_>>());
+    }
+}
+
+/// The closes that a backtest would read.
+fn saved_closes(home: &Home, symbol: &str) -> Vec<Decimal> {
+    let own = Vault::open(&home.vault().join("own")).unwrap();
+    let id: InstrumentId = symbol.parse().unwrap();
+    let bars = own.read_bars(&id, SegmentKind::Bars1d, i64::MIN, i64::MAX);
+    bars.unwrap().iter().map(|b| b.close.as_decimal()).collect()
+}
+
+#[test]
+fn an_interrupted_import_keeps_the_old_prices() {
+    let home = Home::new("interrupted");
+    home.write("old.csv", &csv(0..90));
+    home.write("new.csv", &csv(-5_000..1_000));
+    let import = |file, more: &'static str| {
+        let args = ["vault", "import", "KO", file, "--split-adjusted", "yes"];
+        [&args[..], &[more]].concat()
+    };
+    home.ok(&import("old.csv", "--json"));
+    let old = saved_closes(&home, "KO");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_stockwise"))
+        .args(import("new.csv", "--replace"))
+        .current_dir(&home.0)
+        .env("HOME", &home.0)
+        .env_remove("STOCKWISE_DATA_DIR")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // It has written some of its 197 months.
+    let written = || {
+        let folder = home.vault().join("own/segments/AUTO/KO");
+        let folders = std::fs::read_dir(folder).into_iter().flatten().flatten();
+        let files = folders.flat_map(|f| std::fs::read_dir(f.path()).into_iter().flatten());
+        files.count()
+    };
+    while written() < 20 && child.try_wait().unwrap().is_none() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    child.kill().unwrap();
+    assert!(
+        !child.wait().unwrap().success(),
+        "it ended before it was stopped"
+    );
+    assert_eq!(saved_closes(&home, "KO"), old);
+    home.ok(&["vault", "verify", "--own"]);
+
+    // The next one works, and nothing of the interrupted one is left.
+    home.ok(&import("new.csv", "--replace"));
+    assert_eq!(saved_closes(&home, "KO").len(), 6_000);
+    home.ok(&import("old.csv", "--replace"));
+    assert_eq!(saved_closes(&home, "KO"), old);
+    assert_eq!(written(), 3);
+}
+
+#[test]
+fn two_imports_at_once_are_not_joined() {
+    let home = Home::new("two");
+    let days = |first: i64, price: i64| {
+        let mut text = String::from("date,open,high,low,close,volume\n");
+        for day in (first..1_000).step_by(2) {
+            text.push_str(&format!(
+                "{},{price},{price},{price},{price},1\n",
+                date(day)
+            ));
+        }
+        text
+    };
+    home.write("a.csv", &days(0, 100));
+    home.write("b.csv", &days(1, 500));
+    let import = |file: &str| {
+        let args = ["vault", "import", "KO", file, "--split-adjusted", "yes"];
+        home.ok(&[&args[..], &["--replace"]].concat());
+    };
+    for _ in 0..3 {
+        std::thread::scope(|scope| {
+            scope.spawn(|| import("a.csv"));
+            scope.spawn(|| import("b.csv"));
+        });
+        let closes = saved_closes(&home, "KO");
+        assert_eq!(closes.len(), 500);
+        assert!(
+            closes.iter().all(|c| *c == closes[0]),
+            "two files are mixed"
+        );
+    }
+}
+
+#[test]
+fn the_first_buys_of_a_basket_cost_what_its_usual_volume_says() {
+    let home = Home::new("basket");
+    let symbols = ["AAPL", "MSFT", "JNJ", "KO"];
+    // One percent up and down, and few shares a day, so that an order moves the price.
+    let mut text = String::from("date,open,high,low,close,volume\n");
+    for day in 0..200 {
+        let price = 100 + day % 2;
+        let row = format!("{price},{price},{price},{price},20000");
+        text.push_str(&format!("{},{row}\n", date(day)));
+    }
+    home.write("mine.csv", &text);
+    for symbol in symbols {
+        let import = ["vault", "import", symbol, "mine.csv", "--split-adjusted"];
+        home.ok(&[&import[..], &["yes"]].concat());
+    }
+    let limits = "max_order_notional = '10000000'\nmax_position_weight_pct = '100'\n\
+                  max_daily_loss = '10000000'\nkill_switch_armed = false\n";
+    home.write("stockwise.toml", &format!("[risk]\n{limits}"));
+    let first_buy = |name: &str, rule: &str| {
+        let file = format!("name = '{name}'\nkind = 'rebalance'\nevery = 'year'\n{rule}");
+        home.write("basket.toml", &file);
+        let symbols = symbols.join(",");
+        let args = ["--json", "backtest", "basket.toml", "--own-prices"];
+        let args = [&args[..], &["--symbols", &symbols, "--from", "2023-05-01"]].concat();
+        let result: Value = serde_json::from_str(&home.ok(&args)).unwrap();
+        let fill = &result["result"]["fills"][0];
+        (fill["fill_price"].clone(), fill["fill_qty"].clone())
+    };
+    let plain = first_buy("plain", "");
+    // This one needs earlier days for its average, and its rule always holds.
+    let ruled = first_buy("ruled", "hold_if = ['close > sma(5) - 1000']\n");
+    assert_eq!(plain, ruled);
+}
+
+#[test]
+fn a_test_in_sydney_begins_and_ends_on_the_days_asked_for() {
+    let home = Home::new("sydney");
+    // 2 January 2023 was a Monday. In summer Sydney opens at 23:00 UTC of the day before.
+    let mut text = String::from("open_ts_ns,close_ts_ns,open,high,low,close,volume\n");
+    for day in (1..85).filter(|day| (day - 1) % 7 < 5) {
+        let open = (FIRST_DAY + day) * DAY_NS - DAY_NS / 24;
+        let (end, c) = (open + DAY_NS / 4 - 1, close(day));
+        text.push_str(&format!("{open},{end},{c},{c},{c},{c},5000\n"));
+    }
+    home.write("bhp.csv", &text);
+    let import = ["vault", "import", "BHP.AX", "bhp.csv", "--split-adjusted"];
+    let said = home.ok(&[&import[..], &["yes"]].concat());
+    assert!(said.contains("from 2023-01-02 to 2023-03-24"), "{said}");
+    // Monday to Friday, four weeks.
+    let asked = ["--from", "2023-02-06", "--to", "2023-03-03"];
+    let test = [TEST, &["BHP.AX"], &asked].concat();
+    let json: Value = serde_json::from_str(&home.ok(&[&["--json"], &test[..]].concat())).unwrap();
+    assert_eq!(json["bars"], 20);
+    assert_eq!(json["last_bar"], "2023-03-03");
+    let text = home.ok(&test);
+    assert!(!text.contains("2023-02-05"), "{text}");
+}

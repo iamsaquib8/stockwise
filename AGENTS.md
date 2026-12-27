@@ -53,8 +53,11 @@ run it with `STOCKWISE_DATA_DIR` set to the full path of a scratch directory. Br
 
 ## Safety
 
-- Paper is the default. Live needs `--live --yes-live`, and `run --live` does not trade yet.
-- AI never places live orders. MCP has no live order tool; do not add one.
+- Paper is the default. No command trades with real money, and `run --live` is refused. Only
+  `order confirm` sends an order to a broker: to an Alpaca practice account, after somebody typed a code
+  in a terminal. An AI with a shell could type it too, so this must stay a practice account.
+- AI never places live orders. MCP has no live order tool; do not add one. It can prepare a practice
+  order and must never be able to confirm one.
 - Never weaken the risk gate or a confirmation without the owner's decision.
 - Signals are educational output of rules the user chose. No tips, price targets or promised
   returns. See [DISCLAIMER.md](DISCLAIMER.md).

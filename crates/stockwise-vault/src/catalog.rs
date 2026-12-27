@@ -450,31 +450,29 @@ impl Catalog {
         kind: SegmentKind,
     ) -> Result<(), VaultError> {
         let conn = self.lock_conn()?;
-        let dividend_coverage = dividend_kind(kind);
-        for (table, kind) in [
-            ("coverage", kind.as_str()),
-            ("coverage", dividend_coverage.as_str()),
-            ("dividends", kind.as_str()),
-            ("segments", kind.as_str()),
-        ] {
-            conn.execute(
-                &format!("DELETE FROM {table} WHERE venue = ?1 AND symbol = ?2 AND kind = ?3"),
-                params![instrument.venue(), instrument.symbol(), kind],
-            )
-            .map_err(|err| sqlite_err("delete series".to_string(), err))?;
-        }
-        Ok(())
+        delete_series(&conn, instrument, kind)
     }
 
-    /// Forget what a listing is quoted in. Only right when nothing is saved in that unit any more.
-    pub(crate) fn forget_unit(&self, instrument: &InstrumentId) -> Result<(), VaultError> {
-        self.lock_conn()?
-            .execute(
-                "DELETE FROM listings WHERE venue = ?1 AND symbol = ?2",
-                params![instrument.venue(), instrument.symbol()],
-            )
-            .map(|_| ())
-            .map_err(|err| sqlite_err("forget the currency of a listing".to_string(), err))
+    /// Put `metas` in the place of everything known about a series, with the changes of `also`, all or
+    /// nothing.
+    pub(crate) fn replace_series(
+        &self,
+        instrument: &InstrumentId,
+        kind: SegmentKind,
+        metas: &[SegmentMeta],
+        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), VaultError>,
+    ) -> Result<(), VaultError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|err| sqlite_err("begin replacing a series".to_string(), err))?;
+        delete_series(&tx, instrument, kind)?;
+        for meta in metas {
+            Self::upsert_in(&tx, meta)?;
+        }
+        also(&tx)?;
+        tx.commit()
+            .map_err(|err| sqlite_err("commit replacing a series".to_string(), err))
     }
 
     /// Forget everything about a listing, also what it is quoted in, all or nothing.
@@ -833,6 +831,27 @@ struct RawSegmentRow {
 }
 
 /// Name of a series' dividends in the `coverage` table.
+fn delete_series(
+    conn: &Connection,
+    instrument: &InstrumentId,
+    kind: SegmentKind,
+) -> Result<(), VaultError> {
+    let dividend_coverage = dividend_kind(kind);
+    for (table, kind) in [
+        ("coverage", kind.as_str()),
+        ("coverage", dividend_coverage.as_str()),
+        ("dividends", kind.as_str()),
+        ("segments", kind.as_str()),
+    ] {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE venue = ?1 AND symbol = ?2 AND kind = ?3"),
+            params![instrument.venue(), instrument.symbol(), kind],
+        )
+        .map_err(|err| sqlite_err("delete series".to_string(), err))?;
+    }
+    Ok(())
+}
+
 fn dividend_kind(kind: SegmentKind) -> String {
     format!("{}:dividends", kind.as_str())
 }

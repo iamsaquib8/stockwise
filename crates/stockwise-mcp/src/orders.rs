@@ -14,7 +14,9 @@ use stockwise_types::{
     Currency, ExecutionEvent, InstrumentId, Money, OrderIntent, OrderType, Position, Price, Qty,
     RiskLimits, Side, TimeInForce, private_fs,
 };
-use stockwise_venues::history::{Note, Reporter, day_of, no_lead_text, odd_texts, unofficial_text};
+use stockwise_venues::history::{
+    Note, Reporter, no_lead_text, odd_texts, session_date, unofficial_text,
+};
 use stockwise_venues::risk::ForWaiting;
 use stockwise_venues::{ensure_bookable, ensure_supported, waiting, with_currency};
 
@@ -55,11 +57,11 @@ impl Reporter for Notes {
             )),
             Note::Truncated { id, first_ns } => self.push(format!(
                 "the venue no longer offers {id} bars before {}; older ones had the old prices and were removed",
-                day_of(first_ns)
+                session_date(id, first_ns)
             )),
             Note::Stale { id, last_ns, error } => self.push(format!(
                 "could not refresh {id}, using saved bars up to {}: {error:#}",
-                day_of(last_ns)
+                session_date(id, last_ns)
             )),
             Note::NoLead { id, from_ns, error } => self.push(no_lead_text(id, from_ns, error)),
             Note::Unofficial { bar } => self.push(unofficial_text(bar)),
@@ -94,6 +96,13 @@ pub(crate) fn open(ctx: &McpContext) -> Result<PaperBackplane, String> {
         changes.insert(ctx.paper_db_path.clone(), what.to_string());
     }
     Ok(paper)
+}
+
+/// The paper account for a tool that only reads: nothing is created or changed, also when the account
+/// is in the format of an earlier version. `None` when there is none yet.
+pub(crate) fn look(ctx: &McpContext) -> Result<Option<PaperBackplane>, String> {
+    PaperBackplane::look(&ctx.paper_db_path)
+        .map_err(|e| format!("failed to read paper ledger: {e}"))
 }
 
 /// Add the current price of `position` to `quotes`, or say why there is none.

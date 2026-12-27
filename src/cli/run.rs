@@ -8,7 +8,7 @@ use crate::cli::error::{bail_invalid, bail_rejected};
 use crate::cli::exchange_time::{hours_known, local_date, next_local_day, time_zone};
 use crate::cli::run_days::Days;
 use crate::cli::run_log::{self, Asked, Line, RunLog, Seen};
-use crate::cli::runtime::{VenueRouterAdapter, default_backtest_symbols_or_fallback, parse_ids};
+use crate::cli::runtime::{default_backtest_symbols_or_fallback, parse_ids};
 use crate::cli::{OutputFormat, history, orders, paper, references, symbols};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Datelike, NaiveDate, Weekday};
@@ -20,9 +20,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use stockwise_bus::{Clock, SimulatedClock, TzRule, WallClock};
 use stockwise_engine::{
-    Broker, DEFAULT_ORDER_QTY, EngineError, LiveBackplane, LiveConfirmation, NewPrice,
-    PaperBackplane, PortfolioLedger, PriceList, SplitCheck, Strategy, StrategyKind,
-    fill::is_one_shot, price_jumped, resolve_strategy_source, step,
+    Broker, DEFAULT_ORDER_QTY, EngineError, NewPrice, PaperBackplane, PortfolioLedger, PriceList,
+    SplitCheck, Strategy, StrategyKind, fill::is_one_shot, price_jumped, resolve_strategy_source,
+    step,
 };
 use stockwise_mcp::runs::RunFile;
 use stockwise_types::{
@@ -32,9 +32,9 @@ use stockwise_types::{
 use stockwise_vault::{SegmentKind, Vault, series_key};
 use stockwise_venues::risk::{ForWaiting, LiveRisk};
 use stockwise_venues::{
-    History, KeylessRouter, LiveConfig, LiveFeed, MarketFeed, OddBar, OsKeyring, VenueError,
-    ensure_bookable, ensure_supported, history::days_between, history::leave_out_idle,
-    history::unofficial_text, open_execution_venue, splits, waiting, with_currency,
+    History, KeylessRouter, LiveConfig, LiveFeed, MarketFeed, OddBar, VenueError, ensure_bookable,
+    ensure_supported, history::days_between, history::leave_out_idle, history::unofficial_text,
+    splits, waiting, with_currency,
 };
 use tokio::sync::mpsc::Receiver;
 
@@ -80,27 +80,6 @@ const RELOAD_PAUSE: Duration = Duration::from_secs(60);
 
 /// A pause of the loop longer than this means the computer slept.
 const SLEPT_NS: i64 = 5 * MINUTE_NS;
-
-/// `run --live`: refused until the live order loop exists.
-pub(super) fn live(cfg: &WorkspaceConfig, strategy_spec: &str, yes_live: bool) -> Result<()> {
-    if !yes_live {
-        bail_rejected!("live run blocked: pass `--yes-live` to confirm live execution intent");
-    }
-    let venue = open_execution_venue("alpaca", &OsKeyring, false)
-        .context("live execution requires configured venue credentials in OS keyring")?;
-    let _backplane = LiveBackplane::new(
-        VenueRouterAdapter::new(venue),
-        LiveConfirmation {
-            live: true,
-            yes_live,
-        },
-        cfg.risk,
-    )?;
-    bail!(
-        "live execution adapter validated for {} (confirmation + RiskGate armed); streaming order loop activates once broker session health check passes",
-        strategy_spec
-    );
-}
 
 /// `run` on the paper account, until Ctrl+C or, with `once`, until the finished day is decided on.
 #[allow(clippy::too_many_arguments)]
@@ -1405,6 +1384,15 @@ fn bar_time(kind: SegmentKind, ts_ns: i64) -> String {
     }
 }
 
+/// [`bar_time`] of a bar of `id` that opened at `open_ns`: a day is that of its exchange.
+fn bar_name(id: &InstrumentId, kind: SegmentKind, open_ns: i64) -> String {
+    if kind == SegmentKind::Bars1d {
+        history::session_date(id, open_ns)
+    } else {
+        bar_time(kind, open_ns)
+    }
+}
+
 fn describe((intent, answer): &Signal) -> String {
     let what = match intent {
         OrderIntent::Submit {
@@ -1689,7 +1677,7 @@ impl Runner<'_> {
                 self.note(format!(
                     "warning: the strategy would have closed {id} on {}, before this start, and the account still \
                      holds {held}. `run` does not trade on past bars; close it yourself or wait for the next signal",
-                    bar_time(kind, asked_ns)
+                    bar_name(&id, kind, asked_ns)
                 ));
             }
         }
@@ -2054,7 +2042,7 @@ impl Runner<'_> {
         let kind = self.settings.kind;
         let head = format!(
             "{} {} close {}",
-            bar_time(kind, bar.open_ts_ns),
+            bar_name(&bar.instrument, kind, bar.open_ts_ns),
             bar.instrument,
             bar.close.as_decimal().round_dp(4).normalize()
         );
