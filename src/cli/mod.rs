@@ -7,6 +7,7 @@ mod compare;
 pub mod complete;
 pub mod config;
 mod dashboard;
+mod data_copy;
 pub mod deprecated;
 pub mod error;
 mod exchange_time;
@@ -566,7 +567,11 @@ pub enum Command {
     },
     /// Show where the paper account, saved prices and settings are.
     #[command(after_help = "Example: stockwise folder")]
-    Folder,
+    Folder {
+        /// What to do with them. Default: show where they are.
+        #[command(subcommand)]
+        action: Option<data_copy::FolderCommand>,
+    },
     /// Add StockWise to an AI assistant on this computer.
     #[command(after_help = "Example: stockwise connect claude-desktop")]
     Connect {
@@ -931,7 +936,12 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             )?;
             return emit_connect_reports(format, &reports);
         }
-        Some(Command::Folder) => return folder::show(cli.config.as_deref(), format),
+        Some(Command::Folder { action: None }) => {
+            return folder::show(cli.config.as_deref(), format);
+        }
+        Some(Command::Folder {
+            action: Some(action),
+        }) => return data_copy::run(action, cli.config.as_deref(), format),
         Some(Command::Venue {
             action: VenueCommand::Ls,
         }) => {
@@ -1272,7 +1282,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             let watch = resolve_symbols(&cfg, cli.watch.as_deref())?;
             runtime::run_mcp(&cfg, cli.config.as_deref(), &watch, &transport_norm, *port).await
         }
-        Some(Command::Connect { .. } | Command::Folder) => {
+        Some(Command::Connect { .. } | Command::Folder { .. }) => {
             unreachable!("handled before loading config")
         }
         Some(Command::Alert { .. }) => unreachable!("handled after loading config"),

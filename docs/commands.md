@@ -765,6 +765,15 @@ stockwise folder
 Shows where the paper account, saved prices, [saved signals](#saved-signals), imported holdings, settings and cache are, and whether a setting chose the place.
 The settings line has the file in use, or `none`.
 
+### Copy your data
+
+```bash
+stockwise folder copy ~/stockwise-copy
+```
+
+Saves [a copy of your data](paper.md#a-copy-of-your-data) in a new folder, also while StockWise runs. `--recorded` adds recorded
+prices and old minute bars. `--json` has `folder`, `copied`, `left_out` and `notes`.
+
 ### One folder for everything
 
 By default these are in the usual folders of your computer. To put everything into one folder instead, name it
