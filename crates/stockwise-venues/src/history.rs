@@ -492,17 +492,14 @@ fn far_apart(saved: &[Bar], fetched: &[Bar]) -> bool {
     })
 }
 
-/// Whether the venue has another share under the symbol now: it was asked from `asked_from` on, so for the
-/// last of the `saved` daily bars too, and the first it has are from months later. A share that was only
-/// halted still has its days from before.
-fn is_another_share(saved: &[Bar], asked_from: i64, fetched: &[Bar]) -> bool {
+/// The open of the last of the `saved` daily bars before those `fetched`, when months lie between them. Either
+/// the share was halted, or the symbol is another one now.
+fn months_before(saved: &[Bar], fetched: &[Bar]) -> Option<i64> {
     const MONTHS_NS: i64 = 60 * DAY_NS;
-    let Some(first) = fetched.first().map(|b| b.open_ts_ns) else {
-        return false;
-    };
+    let first = fetched.first()?.open_ts_ns;
     let before = saved.partition_point(|b| b.open_ts_ns < first);
-    let last = saved[..before].last().map(|b| b.open_ts_ns);
-    last.is_some_and(|last| last >= asked_from && first - last > MONTHS_NS)
+    let last = saved[..before].last()?.open_ts_ns;
+    (first - last > MONTHS_NS).then_some(last)
 }
 
 /// Whether saved minute bars are in the units of the venue's `daily` bars. Minutes too old to
@@ -733,31 +730,37 @@ pub async fn sync(
                 let mut page = fetch_page(feed, id, kind, range.0, range.1, report).await?;
                 if kind == SegmentKind::Bars1d
                     && !answered
-                    && is_another_share(&saved_bars, asked_from, &page.bars)
+                    && !id.is_crypto_pair()
+                    && let Some(last) = months_before(&saved_bars, &page.bars)
                 {
-                    // One short answer proves nothing, and years of saved prices depend on it.
-                    let again = fetch_page(feed, id, kind, asked_from, range.1, report).await?;
+                    // Ask once more, and for the last saved day too. A share that was only halted still has
+                    // it. One short answer proves nothing, and years of saved prices depend on it.
+                    let since = asked_from.min(last);
+                    let again = fetch_page(feed, id, kind, since, range.1, report).await?;
                     let first = |bars: &[Bar]| bars.first().map(|b| series_key(kind, b.open_ts_ns));
+                    let same = first(&again.bars) == first(&page.bars);
                     anyhow::ensure!(
-                        first(&again.bars) == first(&page.bars),
+                        same || last < asked_from,
                         "the price feed answered twice about {id} and not the same: its prices began on {} at first. \
                          The saved ones were kept; try again later",
                         session_date(id, page.bars[0].open_ts_ns)
                     );
-                    let aside = vault.set_aside_listing(id)?;
-                    let place = aside.map_or(String::new(), |aside| {
-                        format!("; they are in {}", aside.display())
-                    });
-                    report.warn(&format!(
-                        "the price feed has nothing of {id} from before {}, although older prices are saved. So the \
-                         symbol is most likely another share now, and the saved prices are not used any more{place}",
-                        session_date(id, page.bars[0].open_ts_ns),
-                    ));
-                    let anew = Box::pin(sync(feed, vault, id, kind, from, to, report)).await?;
-                    return Ok(Synced {
-                        redownloaded: true,
-                        ..anew
-                    });
+                    if same {
+                        if let Some(aside) = vault.set_aside_listing(id, last)? {
+                            report.warn(&format!(
+                                "the price feed has nothing of {id} from before {}, although older prices are saved. So \
+                                 the symbol is most likely another share now, and what was saved of it is not used any \
+                                 more; it is in {}",
+                                session_date(id, page.bars[0].open_ts_ns),
+                                aside.display()
+                            ));
+                        }
+                        let anew = Box::pin(sync(feed, vault, id, kind, from, to, report)).await?;
+                        return Ok(Synced {
+                            redownloaded: true,
+                            ..anew
+                        });
+                    }
                 }
                 answered |= !page.bars.is_empty();
                 // Two stretches can reach into the same days.

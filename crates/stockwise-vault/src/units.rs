@@ -13,6 +13,19 @@ use rust_decimal::Decimal;
 use std::path::PathBuf;
 use stockwise_types::{Bar, Dividend, InstrumentId, Price, QuoteUnit, Tick, private_fs};
 
+fn io(context: String) -> impl FnOnce(std::io::Error) -> VaultError {
+    move |err| VaultError::Io {
+        context,
+        message: err.to_string(),
+    }
+}
+
+/// Unlike `exists`, an error when that cannot be seen: files that are there must not lose their index.
+fn is_there(path: &std::path::Path) -> Result<bool, VaultError> {
+    path.try_exists()
+        .map_err(io(format!("look for {}", path.display())))
+}
+
 type Convert = fn(QuoteUnit, Decimal) -> Option<Decimal>;
 
 fn amount(value: Decimal, unit: QuoteUnit, convert: Convert) -> Result<Decimal, VaultError> {
@@ -136,7 +149,10 @@ impl Vault {
         for meta in self.catalog().list_segments(Some(&said.canonical()))? {
             files.push(resolve_segment_path(self.root(), &meta.rel_path)?);
         }
-        let moved_before = !files.is_empty() && files.iter().all(|file| !file.exists());
+        let mut moved_before = !files.is_empty();
+        for file in &files {
+            moved_before &= !is_there(file)?;
+        }
         if saved == now && !moved_before {
             return Ok(None);
         }
@@ -145,8 +161,20 @@ impl Vault {
 
     /// Move everything that is saved of `id` out of the way, because the symbol is another share now.
     /// Returns the folder the files are in from then on; nothing is deleted but the index and the dividends.
-    pub fn set_aside_listing(&self, id: &InstrumentId) -> Result<Option<PathBuf>, VaultError> {
+    ///
+    /// Nothing is moved when no daily bars from `saved_ns` or before are saved any more: then another
+    /// program has done it, and what is there now is of the new share.
+    pub fn set_aside_listing(
+        &self,
+        id: &InstrumentId,
+        saved_ns: i64,
+    ) -> Result<Option<PathBuf>, VaultError> {
         let _writer = self.lock_writer()?;
+        let saved = self.catalog().list_segments(Some(&id.canonical()))?;
+        let is_old = |s: &SegmentMeta| s.kind == SegmentKind::Bars1d && s.min_ts_ns <= saved_ns;
+        if !saved.iter().any(is_old) {
+            return Ok(None);
+        }
         self.move_listing_aside(&id.canonical(), "earlier")
     }
 
@@ -160,17 +188,11 @@ impl Vault {
             sanitize_path_component(id.venue())?,
             sanitize_path_component(id.symbol())?,
         );
-        let io = |context: String| {
-            move |err: std::io::Error| VaultError::Io {
-                context,
-                message: err.to_string(),
-            }
-        };
         let from = self.root().join("segments").join(venue).join(&symbol);
         let aside = self.root().join("set-aside");
         let to = aside.join(format!("{symbol}-{why}-{}", now_unix_ns()));
         // The files first: when this is interrupted, the unit is still the old one and it can run again.
-        let moved = from.exists();
+        let moved = is_there(&from)?;
         if moved {
             private_fs::create_dir_all(&aside)
                 .map_err(io(format!("create {}", aside.display())))?;

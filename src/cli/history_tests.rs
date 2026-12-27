@@ -347,6 +347,37 @@ async fn a_symbol_that_is_another_share_now_does_not_continue_the_saved_prices()
     }
 }
 
+/// The months without a price were asked for already, so they count as loaded, and the last saved day lies far
+/// before what is asked for now.
+#[tokio::test]
+async fn another_share_is_noticed_after_empty_months_that_were_loaded() {
+    let day = SegmentKind::Bars1d;
+    for (tag, before, bars) in [("halted-long", today() - 299, 151), ("reused-long", 0, 50)] {
+        let (venue, router) = stub().await;
+        let v = TempVault::new(tag);
+        let id: InstrumentId = "ACME.NS".parse().unwrap();
+        sync(&router, &v.1, &id, day, days_ago(400), days_ago(300))
+            .await
+            .unwrap();
+        venue.lock().unwrap().without = Some((today() - 299, today() - 51));
+        sync(&router, &v.1, &id, day, days_ago(400), days_ago(100))
+            .await
+            .unwrap();
+        venue.lock().unwrap().without = Some((before, today() - 51));
+        run(&router, &v.1, &id, 400).await.unwrap();
+        let saved = v.1.read_bars(&id, day, i64::MIN, i64::MAX).unwrap();
+        assert_eq!(saved.len(), bars, "{tag}");
+        let aside = v.0.join("set-aside");
+        assert_eq!(aside.exists(), tag == "reused-long");
+
+        // Another program came to the same answer a moment later. It must not move what is new.
+        assert_eq!(
+            v.1.set_aside_listing(&id, days_ago(300)).unwrap().is_some(),
+            bars == 151
+        );
+    }
+}
+
 #[tokio::test]
 async fn one_short_answer_does_not_cost_the_saved_prices() {
     let (venue, router) = stub().await;

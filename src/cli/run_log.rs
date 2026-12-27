@@ -378,7 +378,12 @@ pub(super) fn note_rename(
             }
             created => created?,
         };
-        let mut line = serde_json::to_vec(&Rename { old, new, at_ns })?;
+        let mut line = Vec::new();
+        // The rest of a line that was cut off must not take this one with it.
+        if std::fs::read(&path)?.last().is_some_and(|b| *b != b'\n') {
+            line.push(b'\n');
+        }
+        serde_json::to_writer(&mut line, &Rename { old, new, at_ns })?;
         line.push(b'\n');
         file.write_all(&line)?;
         file.sync_all()
@@ -591,6 +596,9 @@ mod tests {
         }
         // Renamed twice, and then another share got the first symbol.
         note_rename(&dir, &id("NSE:A"), &id("B.NS"), 20).unwrap();
+        let mut log = File::options().append(true).open(renames_in(&dir));
+        log.as_mut().unwrap().write_all(b"{\"old\":").unwrap();
+        // The program was killed while it wrote that line.
         note_rename(&dir, &id("B.NS"), &id("C.NS"), 30).unwrap();
         let now: Vec<_> = read_all(&dir)
             .unwrap()

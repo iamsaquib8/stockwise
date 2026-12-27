@@ -1,7 +1,7 @@
 //! `run --once` before and after `order rename`.
 
 use super::*;
-use crate::cli::run_days::{Days, Renaming};
+use crate::cli::run_days::Renaming;
 
 /// The same share under another symbol, from an evening on which `run --once` has decided already. No day is
 /// decided on twice and none is left out, whether an order waits or not.
@@ -49,8 +49,6 @@ async fn a_new_symbol_neither_repeats_nor_skips_a_day() {
         let held = Renaming::hold(&dir, ids, true).unwrap().unwrap();
         held.rename(ids).unwrap();
         db.open().rename(ids[0], ids[1]).unwrap();
-        // No start can decide on the share meanwhile.
-        assert!(Days::claim(&dir, "each", &[inst(NEW)]).unwrap().is_none());
         drop(held);
 
         let mut once = session(&new_days, false);

@@ -45,25 +45,72 @@ fn name(id: &InstrumentId) -> String {
     id.strip_prefix("AUTO:").unwrap_or(&id).to_string()
 }
 
-/// Whether a `run` that trades `id` is on now.
-fn is_running(paper: &Path, id: &InstrumentId, now_ns: i64) -> Result<bool> {
+/// Refuse while a `run` is on that trades one of the `shares`, by its notes. Those of an older version, and of
+/// one that could not take its locks, tell of it in no other way.
+fn ensure_no_run(paper: &Path, shares: [&InstrumentId; 2]) -> Result<()> {
+    let since_ns = now_ns() - STILL_ON_NS;
     let starts = run_log::read_all(&run_log::dir_beside(paper))?;
-    Ok(starts.iter().any(|past| {
-        let symbols = &past.settings.symbols;
-        past.stopped_ns.is_none()
-            && past.last_ns > now_ns - STILL_ON_NS
-            && symbols
-                .iter()
-                .any(|s| s.parse().is_ok_and(|s: InstrumentId| s == *id))
-    }))
+    let on = |past: &&run_log::Past| past.stopped_ns.is_none() && past.last_ns > since_ns;
+    for past in starts.iter().filter(on) {
+        let symbols = past.settings.symbols.iter();
+        let ids: Vec<InstrumentId> = symbols.filter_map(|s| s.parse().ok()).collect();
+        if let Some(share) = shares.into_iter().find(|share| ids.contains(share)) {
+            return Err(still_on(&name(share)));
+        }
+    }
+    Ok(())
+}
+
+fn still_on(share: &str) -> anyhow::Error {
+    CliError::Rejected(format!(
+        "a `run` with {share} is still on, or ended without a word less than 20 minutes ago. Stop it, rename the \
+         share, and start it with the new symbol"
+    ))
+    .into()
+}
+
+/// Refuse when the feed quotes the new symbol in other money than `old` is booked in.
+fn ensure_same_money(
+    account: &PaperBackplane,
+    old: &InstrumentId,
+    quoted: &InstrumentId,
+) -> Result<()> {
+    let fills = account.ledger().fills.iter();
+    let booked = fills.rev().find(|f| f.instrument == *old);
+    let booked = booked.map_or_else(|| old.quote_currency().ok(), |f| Some(f.fee.currency));
+    let now = match quoted.quote_currency() {
+        Ok(now) => now,
+        Err(why) => bail_rejected!("it is not known what {} is quoted in: {why}", name(quoted)),
+    };
+    if let Some(booked) = booked.filter(|booked| *booked != now) {
+        bail_rejected!(
+            "{} is booked in {}, and {} is quoted in {}, so they are not one share. Nothing was changed",
+            name(old),
+            booked.code(),
+            name(quoted),
+            now.code()
+        );
+    }
+    let units = (account.saved_unit(old)?, quoted.unit());
+    if let (Some(was), Some(now)) = units
+        && was != now
+    {
+        bail_rejected!(
+            "{} was quoted in {was}, and {} is quoted in {now}. Nothing was changed",
+            name(old),
+            name(quoted)
+        );
+    }
+    Ok(())
 }
 
 /// What is booked for `old`, and the last price known of it.
 ///
-/// An error when it cannot be the same share as `new`.
+/// An error when it cannot be the same share as `new`, which the feed names `quoted`.
 fn in_paper(
     path: &Path,
     [old, new]: [&InstrumentId; 2],
+    quoted: &InstrumentId,
 ) -> Result<(Option<String>, Option<Price>)> {
     let Some(account) = PaperBackplane::look(path)? else {
         return Ok((None, None));
@@ -76,6 +123,7 @@ fn in_paper(
         return Ok((None, None));
     }
     account.check_rename(old, new)?;
+    ensure_same_money(&account, old, quoted)?;
     let held = account.ledger().position(old).map(|p| p.net_qty());
     let text = format!(
         "paper account: {} held, {fills} fill(s), {orders} waiting order(s)",
@@ -179,10 +227,9 @@ async fn rename(
     if old.is_crypto_pair() || new.is_crypto_pair() {
         bail_invalid!("only shares can be renamed");
     }
-    let now_ns = now_ns();
     // Before a mistyped symbol gets a holding.
     let quote = symbols::suggest(new, feed.fetch_quote(new).await).await?;
-    let (paper, last) = in_paper(places.paper, [old, new])?;
+    let (paper, last) = in_paper(places.paper, [old, new], &quote.instrument)?;
     let imported = holdings::booked(places.holdings, old, new)?;
     let mut found = Found {
         old: name(old),
@@ -202,17 +249,7 @@ async fn rename(
         );
     }
     let days = run_days::dir_beside(places.paper);
-    let still_on = |share: &str| -> anyhow::Error {
-        CliError::Rejected(format!(
-            "a `run` with {share} is still on; stop it, rename the share, and start it with {}",
-            name(new)
-        ))
-        .into()
-    };
-    // `run` on minute bars keeps no days, so only its notes tell of it.
-    if is_running(places.paper, old, now_ns)? {
-        return Err(still_on(&found.old));
-    }
+    ensure_no_run(places.paper, [old, new])?;
     if let Err(share) = Renaming::hold(&days, [old, new], false)? {
         return Err(still_on(&share));
     }
@@ -258,7 +295,8 @@ async fn rename(
         Err(share) => return Err(still_on(&share)),
     };
     // The answer can take a while, and it was about what was shown.
-    if in_paper(places.paper, [old, new])?.0 != paper
+    ensure_no_run(places.paper, [old, new])?;
+    if in_paper(places.paper, [old, new], &quote.instrument)?.0 != paper
         || holdings::booked(places.holdings, old, new)? != imported
     {
         bail_rejected!(
@@ -266,33 +304,55 @@ async fn rename(
             found.old
         );
     }
-    change(places, &held, [old, new], paper.is_some(), now_ns)?;
+    // The time of now: a `run` can have started and ended while the question waited.
+    change(places, &held, [old, new], paper.is_some(), now_ns())?;
     found.renamed = true;
-    // The old symbol can go to another company, whose prices must not continue these.
-    if places.vault.exists() {
-        let vault = Vault::open(places.vault)?;
-        let (saved, _) = vault.read_undamaged(old, SegmentKind::Bars1d)?;
-        if let Some(first) = saved.first() {
-            if has_history(feed, new, first).await {
-                if let Some(aside) = vault.set_aside_listing(old)? {
-                    found.notes.push(format!(
-                        "the saved prices of {} are in {} now; those of {} are downloaded when they are needed",
-                        found.old,
-                        aside.display(),
-                        found.new
-                    ));
-                }
-            } else {
-                found.notes.push(format!(
-                    "the price feed has no prices of {} from {}, so the saved ones of {} stay under that name",
-                    found.new,
-                    session_date(old, first.open_ts_ns),
-                    found.old
-                ));
-            }
-        }
+    // From here on the rename is done, whatever happens to the saved prices.
+    match set_aside(feed, places.vault, [old, new]).await {
+        Ok(note) => found.notes.extend(note),
+        Err(e) => found.notes.push(format!(
+            "the rename is done, but the saved prices of {0} could not be moved out of the way: {e:#}. They do no harm \
+             as long as {0} is no other share. If it becomes one, `stockwise vault pull {0}` moves them once the price \
+             feed has only the new one",
+            found.old
+        )),
     }
     Ok(found)
+}
+
+/// Move the saved prices of `old` out of the way, if the feed has those days under `new`. The old symbol can go
+/// to another company, whose prices must not continue these. Returns what to tell the user.
+async fn set_aside(
+    feed: &dyn MarketFeed,
+    vault: &Path,
+    [old, new]: [&InstrumentId; 2],
+) -> Result<Option<String>> {
+    if !vault.exists() {
+        return Ok(None);
+    }
+    let vault = Vault::open(vault)?;
+    let (saved, _) = vault.read_undamaged(old, SegmentKind::Bars1d)?;
+    let Some(first) = saved.first() else {
+        return Ok(None);
+    };
+    if !has_history(feed, new, first).await {
+        return Ok(Some(format!(
+            "the price feed has no prices of {} from {}, so the saved ones of {} stay under that name",
+            name(new),
+            session_date(old, first.open_ts_ns),
+            name(old)
+        )));
+    }
+    let aside = vault.set_aside_listing(old, first.open_ts_ns)?;
+    Ok(aside.map(|aside| {
+        format!(
+            "what was saved of {}, also minute bars and recorded prices, is in {} now; prices of {} are downloaded \
+             when they are needed",
+            name(old),
+            aside.display(),
+            name(new)
+        )
+    }))
 }
 
 fn text(found: &Found) -> String {

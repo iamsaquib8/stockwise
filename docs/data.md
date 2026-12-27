@@ -69,9 +69,15 @@ Use the new symbol. In every case we tried, Yahoo gives the prices from before t
 adjusted for splits. `backtest`, `signal` and `run` then need nothing else. For what you hold, see
 [New symbols](paper.md#new-symbols).
 
-An old symbol can go to another company later. StockWise notices this for daily prices when the feed has none of
-the days that are saved, its first one is more than 60 days after them, and a second question gets the same
-answer. Then it says so and moves the saved prices to `set-aside/`, so that two companies are not mixed. `order rename` moves them at once.
+An old symbol can go to another company later. StockWise treats a symbol as such a case when three things come
+together: the feed has none of the last saved days, its first day is more than 60 days after them, and it answers
+a second question with the same first day. That is likely, not certain: a feed that gives the same short answer
+twice looks alike. Then StockWise says so and moves all that is saved of the symbol to `set-aside/`, also minute
+bars and recorded prices, so that two companies are not mixed. Nothing is deleted, but nothing there is used, and
+old minute bars and recorded prices cannot be downloaded again.
+
+`order rename` moves them at once if the feed has those days under the new symbol. If it does not, the saved
+prices stay under the old one, and the command says so.
 
 ### Damaged files
 

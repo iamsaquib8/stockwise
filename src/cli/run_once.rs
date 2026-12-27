@@ -5,7 +5,7 @@
 //! knew, as after a restart of `run`; [`Strategy::save`] has the rest.
 
 use super::*;
-use crate::cli::run_days::{Days, Kept, Saved, dir_beside, key, keys};
+use crate::cli::run_days::{self, Days, Kept, Saved, dir_beside, key, keys};
 use stockwise_bus::notice::{self, Kind, Notice};
 
 /// How long a start waits for a closing price or a connection before it fails.
@@ -102,6 +102,24 @@ pub(super) async fn claim(
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+}
+
+/// Keep a rename away from the shares of a `run` on other than daily bars, for which [`claim`] takes nothing.
+pub(super) fn hold_minutes(
+    strategy: &str,
+    ids: &[InstrumentId],
+    kind: SegmentKind,
+) -> Vec<std::fs::File> {
+    if kind == SegmentKind::Bars1d {
+        return Vec::new();
+    }
+    let dir = dir_beside(&paper::db_path());
+    run_days::on_minutes(&dir, strategy, ids).unwrap_or_else(|e| {
+        eprintln!(
+            "warning: do not use `order rename` while this `run` is on, it would not notice: {e:#}"
+        );
+        Vec::new()
+    })
 }
 
 /// Wait until the price source answers: a computer that has just woken up has no network yet.

@@ -60,6 +60,9 @@ impl MarketFeed for Feed {
         if *asked == id("NEW.NS") {
             return Ok(tick("NEW.NS", now_ns()));
         }
+        if *asked == id("NEWCO") {
+            return Ok(tick("NEWCO", now_ns()));
+        }
         if self.reused && *asked == id("OLD.NS") {
             return Ok(tick("OLD.NS", now_ns()));
         }
@@ -467,4 +470,119 @@ fn of_two_renames_at_once_one_is_done_whole() {
         let held = paper.ledger().position(&id("NEW.NS")).unwrap();
         assert_eq!(held.net_qty(), dec!(10));
     }
+}
+
+fn run_of(symbol: &str) -> run_log::Settings {
+    let spec = stockwise_engine::resolve_strategy_spec("sma-cross", Qty::new(dec!(1))).unwrap();
+    let spec = spec.with_symbols(&[id(symbol)]);
+    let risk = WorkspaceConfig::default().risk;
+    run_log::Settings::of(now_ns(), "sma-cross", None, None, &spec, "1m", risk)
+}
+
+#[tokio::test]
+async fn a_share_does_not_move_to_other_money() {
+    let world = World::new("money");
+    let before = world.files();
+    let refused = world.rename(0, ["OLD.NS", "NEWCO"], true).await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(
+        refused.contains("booked in INR") && refused.contains("quoted in USD"),
+        "{refused}"
+    );
+    assert!(world.files() == before);
+}
+
+#[tokio::test]
+async fn a_run_that_starts_while_the_question_waits_stops_the_rename() {
+    let world = World::new("started");
+    let feed = Feed {
+        since_ns: 0,
+        reused: false,
+    };
+    let symbols = ["OLD.NS", "NEW.NS"];
+    let history = run_log::dir_beside(&world.paper());
+    let days = run_days::dir_beside(&world.paper());
+    for share in symbols {
+        // By its notes, as of an older version.
+        let mut on = None;
+        let start = || {
+            on = run_log::RunLog::start(&history, run_of(share)).ok();
+            true
+        };
+        let refused = world.rename_after(&feed, symbols, start).await;
+        assert!(
+            refused.unwrap_err().to_string().contains("is still on"),
+            "{share}"
+        );
+        drop(on);
+        // By its lock, on minute bars, before the question and after it.
+        let mut on = Vec::new();
+        let start = || {
+            on = run_days::on_minutes(&days, "sma-cross", &[id(share)]).unwrap();
+            true
+        };
+        let refused = world.rename_after(&feed, symbols, start).await;
+        assert!(
+            refused.unwrap_err().to_string().contains("is still on"),
+            "{share}"
+        );
+        let asked = || -> bool { panic!("asked although a run is on") };
+        assert!(world.rename_after(&feed, symbols, asked).await.is_err());
+        drop(on);
+    }
+    // One that has ended before the answer is found under the new symbol.
+    let start = || {
+        drop(run_log::RunLog::start(&history, run_of("OLD.NS")).unwrap());
+        true
+    };
+    assert!(
+        world
+            .rename_after(&feed, symbols, start)
+            .await
+            .unwrap()
+            .renamed
+    );
+    let runs = run_log::read_all(&history).unwrap();
+    let names: Vec<_> = runs.iter().flat_map(|r| &r.settings.symbols).collect();
+    assert!(names.iter().all(|s| *s == "AUTO:NEW.NS"), "{names:?}");
+}
+
+/// A strategy that never ran has no file yet that a rename could lock.
+#[test]
+fn no_run_starts_while_a_share_is_renamed() {
+    let world = World::new("gate");
+    let days = run_days::dir_beside(&world.paper());
+    let ids = [&id("OLD.NS"), &id("NEW.NS")];
+    let held = Renaming::hold(&days, ids, true).unwrap().unwrap();
+    let begun = std::sync::atomic::AtomicUsize::new(0);
+    let count = || begun.load(std::sync::atomic::Ordering::SeqCst);
+    std::thread::scope(|threads| {
+        for minutes in [true, false] {
+            let (days, begun) = (&days, &begun);
+            threads.spawn(move || {
+                let share = [id("OLD.NS")];
+                if minutes {
+                    drop(run_days::on_minutes(days, "unseen", &share).unwrap());
+                } else {
+                    drop(run_days::Days::claim(days, "unseen", &share).unwrap());
+                }
+                begun.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(count(), 0);
+        drop(held);
+    });
+    assert_eq!(count(), 2);
+}
+
+#[tokio::test]
+async fn trouble_with_the_saved_prices_does_not_hide_that_the_rename_is_done() {
+    let world = World::new("vault");
+    std::fs::remove_dir_all(world.vault()).unwrap();
+    std::fs::write(world.vault(), b"no folder").unwrap();
+    let found = world.rename(0, ["OLD.NS", "NEW.NS"], true).await.unwrap();
+    assert!(found.renamed);
+    let told = |n: &String| n.contains("the rename is done, but the saved prices of OLD.NS");
+    assert!(found.notes.iter().any(told), "{found:?}");
 }

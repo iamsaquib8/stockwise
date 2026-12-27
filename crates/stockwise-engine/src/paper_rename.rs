@@ -9,6 +9,7 @@ use crate::ledger::PortfolioLedger;
 use crate::paper::{PaperBackplane, load_fills};
 use rusqlite::{Connection, OptionalExtension, params};
 use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
 use stockwise_types::InstrumentId;
 
 /// Two splits of one share this close are one, as when it is booked.
@@ -27,6 +28,11 @@ fn refuse(detail: String) -> EngineError {
         name: "new symbol",
         detail,
     }
+}
+
+fn waits(conn: &Connection, id: &InstrumentId) -> Result<bool, EngineError> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM orders WHERE instrument = ?1 AND status IN ('open', 'accepted'))";
+    Ok(conn.query_row(sql, [id.canonical().to_string()], |r| r.get(0))?)
 }
 
 /// Why `old` cannot get the name `new`: they are not one share, or the account would not add up to the same.
@@ -51,23 +57,19 @@ fn check(
             .filter(move |f| f.instrument == id)
     };
     let held = |id: &InstrumentId| ledger.position(id).is_some_and(|p| !p.net_qty().is_zero());
-    let waits: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM orders WHERE instrument = ?1 AND status IN ('open', 'accepted'))",
-        [new.canonical().to_string()],
-        |r| r.get(0),
-    )?;
     // With a wrong symbol two companies would become one position, which nothing can separate again.
-    if held(new) || waits {
+    if held(new) || waits(conn, new)? {
         return Err(refuse(format!(
             "{new} has a position or a waiting order of its own, and the two are never joined. Sell it or cancel the \
              order first. Nothing was changed"
         )));
     }
     // The oldest shares are sold first, so a sale of the new symbol would count as one of the old shares.
-    if held(old) && of(new).next().is_some() {
+    if of(new).next().is_some() && (held(old) || waits(conn, old)?) {
         return Err(refuse(format!(
-            "{new} was traded in this account while {old} was held. Joined, those trades would change what your \
-             {old} cost. `stockwise order sell` with `--limit` closes {old} at a price of your own. Nothing was changed"
+            "{new} was traded in this account while {old} was held or ordered. Joined, those trades would change \
+             what your {old} cost. `stockwise order sell` with `--limit` closes {old} at a price of your own. \
+             Nothing was changed"
         )));
     }
     let last_old = of(old).map(|f| f.ts_ns).max();
@@ -102,14 +104,68 @@ fn check(
     Ok(())
 }
 
+/// What some trades add up to, in the shares of today.
+struct Sums {
+    held: Decimal,
+    /// The value of each trade, by its id.
+    values: Vec<(i64, Decimal)>,
+}
+
+impl Sums {
+    fn of(conn: &Connection, ids: &[&InstrumentId]) -> Result<Self, EngineError> {
+        let mut sums = Self {
+            held: Decimal::ZERO,
+            values: Vec::new(),
+        };
+        for (id, fill, _) in load_fills(conn)? {
+            if ids.contains(&&fill.instrument) {
+                let signed = fill.side.sign() * fill.fill_qty.as_decimal();
+                let value = signed.checked_mul(fill.fill_price.as_decimal());
+                let held = sums.held.checked_add(signed);
+                sums.held = held.ok_or(EngineError::Overflow("position quantity"))?;
+                let value = value.ok_or(EngineError::Overflow("value of a trade"))?;
+                sums.values.push((id, value));
+            }
+        }
+        Ok(sums)
+    }
+
+    /// But for the rounding of a price that a split has divided.
+    fn same(&self, other: &Self) -> bool {
+        const ROUNDING: Decimal = dec!(0.000001);
+        let near = |a: Decimal, b: Decimal| (a - b).abs() < ROUNDING;
+        let pairs = || self.values.iter().zip(&other.values);
+        self.held == other.held
+            && self.values.len() == other.values.len()
+            && pairs().all(|((a, x), (b, y))| a == b && near(*x, *y))
+    }
+}
+
 /// Give every row of `old` the name `new`. Where both have one, the newer price and the split that was booked
 /// for `new` stay.
 fn move_rows(conn: &Connection, old: &str, new: &str) -> Result<(), EngineError> {
+    // A split that was booked for `new` without any trade, such as for an order that was cancelled, corrects
+    // nothing. It would only keep the same split from being booked for the shares that come now.
+    let traded = "SELECT EXISTS (SELECT 1 FROM fills WHERE instrument = ?1)";
+    if !conn.query_row(traded, [new], |r| r.get::<_, bool>(0))? {
+        for table in ["splits", "split_notes"] {
+            conn.execute(&format!("DELETE FROM {table} WHERE instrument = ?1"), [new])?;
+        }
+    }
     for table in ["fills", "orders"] {
         let sql = format!("UPDATE {table} SET instrument = ?2 WHERE instrument = ?1");
         conn.execute(&sql, [old, new])?;
     }
-    // Both can have closed trades from before one split, which then counts once for all of them.
+    // With closed trades of both, one split of both counts once, up to the last fill that it corrects.
+    conn.execute(
+        "UPDATE splits SET after_fill = max(after_fill, (
+            SELECT max(other.after_fill) FROM splits AS other WHERE other.instrument = ?1
+            AND abs(other.ex_ns - splits.ex_ns) < ?3))
+         WHERE instrument = ?2 AND EXISTS (
+            SELECT 1 FROM splits AS other WHERE other.instrument = ?1
+            AND abs(other.ex_ns - splits.ex_ns) < ?3)",
+        params![old, new, SAME_SPLIT_NS],
+    )?;
     conn.execute(
         "DELETE FROM splits WHERE instrument = ?1 AND EXISTS (
             SELECT 1 FROM splits AS other WHERE other.instrument = ?2
@@ -176,8 +232,16 @@ impl PaperBackplane {
     ) -> Result<Decimal, EngineError> {
         self.with_current(|conn, ledger| {
             check(conn, ledger, old, new)?;
+            let before = Sums::of(conn, &[old, new])?;
             let [from, to] = [old, new].map(|id| id.canonical().to_string());
             move_rows(conn, &from, &to)?;
+            // Whatever splits were booked: what is held and what each trade was worth stay the same.
+            if !Sums::of(conn, &[new])?.same(&before) {
+                return Err(refuse(format!(
+                    "the splits that are booked for {old} and {new} do not fit together, so what is held would \
+                     change. Nothing was changed"
+                )));
+            }
             others().map_err(refuse)
         })?;
         let held = self.ledger().position(new);

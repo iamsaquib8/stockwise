@@ -88,6 +88,32 @@ fn file_name(text: &str) -> String {
     out
 }
 
+/// The gate between starts of `run`, which hold it shared until they have their locks, and a rename, which holds
+/// it alone until all is renamed.
+fn open_gate(dir: &Path, lock: fn(&File) -> std::io::Result<()>) -> Result<File> {
+    let path = dir.join("rename.lock");
+    open_lock(&path)
+        .and_then(|file| lock(&file).map(|()| file))
+        .with_context(|| format!("cannot lock {}", path.display()))
+}
+
+/// Say that a `run` on minute bars is on for `ids`, until the answer is dropped. It decides on no days and keeps
+/// nobody away but a rename.
+pub(super) fn on_minutes(dir: &Path, strategy: &str, ids: &[InstrumentId]) -> Result<Vec<File>> {
+    private_fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let _starting = open_gate(dir, File::lock_shared)?;
+    let name = file_name(strategy.trim());
+    let locks = ids.iter().map(|id| {
+        // No name of a strategy has a dot of its own, see [`file_name`].
+        let share = file_name(&key(id).to_lowercase());
+        let path = dir.join(format!("{name}.minutes.{share}.lock"));
+        open_lock(&path)
+            .and_then(|file| file.lock_shared().map(|()| file))
+            .with_context(|| format!("cannot lock {}", path.display()))
+    });
+    locks.collect()
+}
+
 /// Open the lock file at `path`, and create it if there is none.
 pub(super) fn open_lock(path: &Path) -> std::io::Result<File> {
     match private_fs::create_new(path) {
@@ -155,6 +181,8 @@ impl Days {
     ) -> Result<(Option<Self>, Vec<String>)> {
         private_fs::create_dir_all(dir)
             .with_context(|| format!("cannot create {}", dir.display()))?;
+        // Not while a share gets a new symbol: this start could be missed there.
+        let _starting = open_gate(dir, File::lock_shared)?;
         let name = file_name(strategy.trim());
         // One start at a time, so that two of them do not take a part each.
         let gate = dir.join(format!("{name}.start.lock"));
@@ -232,25 +260,24 @@ pub(super) struct Renaming {
 }
 
 impl Renaming {
-    /// `Err` with the name of a share that a program works on. Without `create` nothing is written: a lock
-    /// that no program ever took is not made.
+    /// `Err` with the name of a share that a program works on. Without `alone` it only looks, and writes
+    /// nothing.
     pub(super) fn hold(
         dir: &Path,
         [old, new]: [&InstrumentId; 2],
-        create: bool,
+        alone: bool,
     ) -> Result<std::result::Result<Self, String>> {
         let cannot = || format!("cannot read {}", dir.display());
         let mut all = Self {
             files: Vec::new(),
             held: Vec::new(),
         };
-        if create {
-            // One rename at a time, so that the second sees what the first has done.
-            let cannot = || format!("cannot lock {}", dir.join("rename.lock").display());
-            private_fs::create_dir_all(dir).with_context(cannot)?;
-            let one = open_lock(&dir.join("rename.lock")).with_context(cannot)?;
-            one.lock().with_context(cannot)?;
-            all.held.push(one);
+        if alone {
+            // One rename at a time, so that the second sees what the first has done. And no `run` starts
+            // meanwhile: one with a strategy that is new here has no file yet that could be locked.
+            private_fs::create_dir_all(dir)
+                .with_context(|| format!("cannot create {}", dir.display()))?;
+            all.held.push(open_gate(dir, File::lock)?);
         }
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
@@ -275,11 +302,9 @@ impl Renaming {
                 let path = dir.join(format!("{strategy}.{share}.lock"));
                 let cannot = || format!("cannot lock {}", path.display());
                 let file = match OpenOptions::new().write(true).open(&path) {
-                    Err(e) if e.kind() == ErrorKind::NotFound && !create => continue,
-                    Err(e) if e.kind() == ErrorKind::NotFound => open_lock(&path),
-                    opened => opened,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    opened => opened.with_context(cannot)?,
                 };
-                let file = file.with_context(cannot)?;
                 match file.try_lock() {
                     Ok(()) => all.held.push(file),
                     Err(TryLockError::WouldBlock) => return Ok(Err(id.to_string())),

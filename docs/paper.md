@@ -221,15 +221,17 @@ stockwise order rename ZOMATO.NS ETERNAL.NS
 - It shows what is booked under the old symbol and changes it after you agree. Quantities, costs, cash and
   waiting orders stay as they are. A split on the same day is then found and counted as usual.
 - What you imported from a broker is renamed too, and later imports use the new symbol.
-- Stop a `run` that trades the share first, and start it again with the new symbol; it is refused while one is
-  on. `run --once` goes on with the next day: no day is decided on twice or left out. The strategy begins anew
+- Stop a `run` that trades the share first, and start it again with the new symbol. The command is refused while
+  one with the old or the new symbol is on, and up to 20 minutes after one that ended without a word, as when the
+  computer was switched off. `run --once` goes on with the next day: no day is decided on twice or left out. The strategy begins anew
   from the prices and the account, as after a split, so a basket is brought to its target weights again.
 - `compare` and `report` find earlier runs under the new symbol. The list of saved signals keeps the old symbol
   for old signals.
 - It is refused when you already have a position or a waiting order under the new symbol: two shares are never
   joined into one. Sell it or cancel the order first. It is also refused when you traded the new symbol while you
   held the old one, because that would change what the old shares cost.
-- It is refused, too, when the price feed does not know the new symbol or the two are in different currencies. It
+- It is refused, too, when the price feed does not know the new symbol, or quotes it in another currency than your
+  shares are booked in. It
   cannot tell whether both are the same company. If the price differs a lot, or the old symbol still has a price,
   it says so: check that before you agree.
 - Shares you imported from a broker are added to those that the same import has under the new symbol, and it says

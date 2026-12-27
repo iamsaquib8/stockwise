@@ -19,6 +19,7 @@ use rust_decimal::Decimal;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use stockwise_engine::PriceList;
@@ -585,6 +586,24 @@ fn outcome(changed: bool, saved: bool, path: &Path) -> String {
     }
 }
 
+/// Refuse to save an ISIN under another symbol than the one that is known for it now: a share can have been
+/// renamed since the preview.
+fn check_symbols<'a>(
+    folder: &Path,
+    shares: impl Iterator<Item = (&'a String, &'a String)>,
+) -> Result<()> {
+    let known: BTreeMap<String, String> = read_json(&folder.join(SYMBOLS))?.unwrap_or_default();
+    for (isin, symbol) in shares {
+        if let Some(now) = known.get(isin).filter(|now| *now != symbol) {
+            bail_invalid!(
+                "{symbol} was renamed to {now} while this import was waiting, so nothing was saved; run the \
+                 command again"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Save what the user agreed to, unless another import saved something since the preview.
 fn save(folder: &Path, found: &Found) -> Result<()> {
     let broker = found.new.broker;
@@ -596,6 +615,8 @@ fn save(folder: &Path, found: &Found) -> Result<()> {
                 broker.name()
             );
         }
+        let shares = found.new.holdings.iter();
+        check_symbols(folder, shares.map(|h| (&h.isin, &h.symbol)))?;
         write_json(&snapshot_path(folder, broker), &found.new)
     })
 }

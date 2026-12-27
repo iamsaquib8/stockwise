@@ -1072,49 +1072,77 @@ fn a_symbol_that_is_held_ordered_or_traded_itself_is_not_joined() {
     }
 }
 
+/// The new symbol was only ordered, and its split is booked without any fill to correct. That must not undo or
+/// prevent the split of the shares that come under it.
+#[test]
+fn a_split_of_an_order_that_was_cancelled_does_not_touch_the_holding() {
+    let (old, new) = ("NSE:OLDNAME", "NSE:NEWNAME");
+    for old_is_split in [true, false] {
+        let account = Account::new(&format!("cancelled-{old_is_split}"));
+        let mut paper = account.open();
+        fund(&mut paper, old);
+        buy(&mut paper, old, "a", dec!(10), dec!(100), FRIDAY);
+        let limit = ("b", Side::Buy, dec!(5), Some(dec!(90)));
+        place(&mut paper, new, limit, dec!(100), FRIDAY + 1);
+        booked(paper.book_split(&split(new, 2, 1), MONDAY + 1).unwrap());
+        paper.cancel_order("b").unwrap();
+        if old_is_split {
+            booked(paper.book_split(&split(old, 2, 1), MONDAY + 1).unwrap());
+        }
+        let before = holding(&paper, old);
+        paper.rename(&inst(old), &inst(new)).unwrap();
+        paper = account.open();
+        assert_eq!(holding(&paper, new), before);
+        // Found now for the first time, or not again.
+        paper.book_split(&split(new, 2, 1), MONDAY + 2).unwrap();
+        let (qty, cost, _) = holding(&paper, new);
+        assert_eq!((qty, cost), (dec!(20), dec!(50)), "{old_is_split}");
+    }
+}
+
 #[test]
 fn closed_trades_of_both_symbols_and_their_split_add_up_to_the_same() {
     let (old, new) = ("NSE:OLDNAME", "NSE:NEWNAME");
-    let account = Account::new("closed");
-    let mut paper = account.open();
-    fund(&mut paper, old);
-    let trade = |paper: &mut PaperBackplane, symbol: &str, n: i64| {
-        let (bought, sold) = (format!("b{n}"), format!("s{n}"));
-        buy(paper, symbol, &bought, dec!(10), dec!(100), FRIDAY + 2 * n);
-        let sale = (sold.as_str(), Side::Sell, dec!(10), None);
-        place(paper, symbol, sale, dec!(110), FRIDAY + 2 * n + 1);
-        assert_eq!(quote(paper, symbol, dec!(110), FRIDAY + 2 * n + 1), 1);
+    let sell = |paper: &mut PaperBackplane, symbol: &str, id: &str, (qty, price), at_ns| {
+        place(paper, symbol, (id, Side::Sell, qty, None), price, at_ns);
+        assert_eq!(quote(paper, symbol, price, at_ns), 1);
     };
-    trade(&mut paper, old, 0);
-    // Held over the split, and then sold.
-    buy(&mut paper, new, "b1", dec!(10), dec!(100), FRIDAY + 2);
-    booked(paper.book_split(&split(new, 5, 1), MONDAY + 1).unwrap());
-    place(
-        &mut paper,
-        new,
-        ("s1", Side::Sell, dec!(50), None),
-        dec!(22),
-        MONDAY + 2,
-    );
-    assert_eq!(quote(&mut paper, new, dec!(22), MONDAY + 2), 1);
-    let sums = |paper: &PaperBackplane| {
-        let positions = paper.ledger().positions.values();
-        let gained: Decimal = positions.map(|p| p.realized_pnl).sum();
-        (gained, paper.ledger().cash_balance(currency(old)).amount)
-    };
-    let before = sums(&paper);
-    assert_eq!(before, (dec!(200), dec!(100200)));
-
-    paper.rename(&inst(old), &inst(new)).unwrap();
-    paper = account.open();
-    assert_eq!(sums(&paper), before);
-    assert!(paper.ledger().position(&inst(old)).is_none());
-    assert!(
-        paper
-            .ledger()
-            .position(&inst(new))
-            .is_none_or(|p| p.net_qty().is_zero())
-    );
+    let (ten, fifty) = ((dec!(10), dec!(110)), (dec!(50), dec!(22)));
+    // The new symbol was held over the split, or the old one was, when the new one was only ordered.
+    for new_was_held in [true, false] {
+        let account = Account::new(&format!("closed-{new_was_held}"));
+        let mut paper = account.open();
+        fund(&mut paper, old);
+        buy(&mut paper, old, "b0", dec!(10), dec!(100), FRIDAY);
+        if new_was_held {
+            sell(&mut paper, old, "s0", ten, FRIDAY + 1);
+            buy(&mut paper, new, "b1", dec!(10), dec!(100), FRIDAY + 2);
+            booked(paper.book_split(&split(new, 5, 1), MONDAY + 1).unwrap());
+        } else {
+            let limit = ("w", Side::Buy, dec!(5), Some(dec!(90)));
+            place(&mut paper, new, limit, dec!(100), FRIDAY + 1);
+            for symbol in [old, new] {
+                booked(paper.book_split(&split(symbol, 5, 1), MONDAY + 1).unwrap());
+            }
+            paper.cancel_order("w").unwrap();
+            sell(&mut paper, old, "s0", fifty, MONDAY + 2);
+            buy(&mut paper, new, "b1", dec!(50), dec!(20), MONDAY + 3);
+        }
+        sell(&mut paper, new, "s1", fifty, MONDAY + 4);
+        let sums = |paper: &PaperBackplane| {
+            let positions = paper.ledger().positions.values();
+            let gained: Decimal = positions.map(|p| p.realized_pnl).sum();
+            let held: Decimal = paper.ledger().positions.values().map(|p| p.net_qty()).sum();
+            let cash = paper.ledger().cash_balance(currency(old)).amount;
+            (gained, held, cash)
+        };
+        let before = sums(&paper);
+        assert_eq!(before, (dec!(200), dec!(0), dec!(100200)));
+        paper.rename(&inst(old), &inst(new)).unwrap();
+        paper = account.open();
+        assert_eq!(sums(&paper), before, "{new_was_held}");
+        assert!(paper.ledger().position(&inst(old)).is_none());
+    }
 }
 
 #[test]
