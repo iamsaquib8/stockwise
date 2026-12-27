@@ -108,6 +108,17 @@ Well-known company names work: `"State Bank of India"` is `SBIN.NS`. For other n
 converted to your configured `currency`. With `--paper` it shows the paper account instead. A holding
 without a price or a current exchange rate is named and left out of the total. It takes no symbols.
 
+`OF TOTAL` is how much of your money is in each holding: its part of the total in your configured `currency`
+(`pct_of_total` in `--json` and `--csv`).
+
+- A holding that is left out of the total has no percent. The others are then percents of the rest, and the text says so.
+- A share counts once with all that you hold of it, also when you typed one part and imported another. NSE and
+  BSE are two listings with their own prices, so `INFY.NS` and `INFY.BO` are two lines.
+- A short position has no percent and does not change those of the others: they are parts of what you own. The
+  total itself does count what you owe.
+- With `--paper` they are parts of the open positions, without the cash. What your broker's server reports has
+  percents of its own total.
+
 Prices of NSE and BSE shares can come from [your own broker](brokers.md#quotes-from-your-broker), and `--portfolio` and
 `dashboard` can also show [what your broker holds](brokers.md#holdings-at-your-broker), apart from your own holdings.
 Both need a setting.
@@ -227,6 +238,8 @@ attention. It refreshes every 5 seconds while its tab is visible. `--json` print
   sentence.
 - **Something needs attention when** a price, symbol or exchange rate is missing, one holding is 40%
   or more of the total, a holding moved 3% or more, or it is 20% or more below what you paid.
+- **The percent beside a holding** is its part of the total, by [the same rules as in `watch --portfolio`](#watch).
+  The 40% above is this number.
 - **Paper limits come from the risk checks themselves.** The page only looks at the paper account: it
   changes nothing in it, fills no order, and never adds paper money to your holdings.
 - **The page is private.** Only this computer can open it, and only with the key in its address. Each
@@ -661,6 +674,7 @@ Alpaca practice account. No command trades with real money. See [Paper trading a
 | `stockwise order cancel <ORDER_ID>` | |
 | `stockwise order status` | `--order-id <ID>`. Lists recent fills and waiting orders |
 | `stockwise order positions` | Cash and open positions |
+| `stockwise order trades` | `--strategy <NAME>`, `--symbols <LIST>`, `--from <DAY>`, `--to <DAY>`. Every paper trade and what it earned. See [Paper trades](paper.md#what-each-trade-earned) |
 | `stockwise order currency <SYMBOL> <CODE>` | Accepts that a share is quoted in another currency now, and sets its saved prices aside. See [Currencies](paper.md#currencies) |
 | `stockwise order check` | Reads an order preview from Zerodha's Kite CLI. See below |
 | `stockwise order confirm [ID]` | Shows an order that an AI app prepared and sends it to your [Alpaca practice account](brokers.md#your-alpaca-practice-account) after you type a code. Without an ID it lists the waiting ones |
