@@ -220,7 +220,8 @@ equal-weight basket needs at least four symbols. Put a long list in a text file 
 - [Large orders](#large-orders) cost more, and a bar fills only a part of its volume.
 - Backtest and paper trading share one set of rules for orders. `run` has [the same volume
   limit](paper.md#the-size-of-an-order).
-- Starting cash is 100,000 in the instrument's currency.
+- Starting cash is 100,000 in the instrument's currency. `--cash 500000` or [your
+  settings](paper.md#choose-the-starting-cash) choose another amount, and the report names it.
 - A buy gets what the free cash pays for, charges included. The rest is refused and counted. An
   order that fills the moment it is placed, as with `--fill close` or `order buy` at a live price, is
   refused whole. Money from a sale or a dividend counts from the next bar. Buying back a short always

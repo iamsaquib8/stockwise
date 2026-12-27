@@ -80,6 +80,7 @@ fn compared(db: &Db, starts: Vec<Past>, bars: &[Bar]) -> Value {
 fn compared_with(db: &Db, starts: Vec<Past>, bars: &[Bar], more: Loaded) -> Value {
     let paper = db.open();
     let account = Account {
+        starting_cash: Default::default(),
         ledger: paper.ledger().clone(),
         made: db.fills(),
         waiting: paper
@@ -686,6 +687,47 @@ async fn run_once_pays_the_charges_of_its_settings() {
         market["run"]["charges"], market["backtest"]["charges"],
         "{out:#}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_account_and_its_backtest_begin_with_the_chosen_cash() {
+    let text = "name = \"rise\"\nkind = \"rules\"\nsize = \"3%\"\n\
+                entry = [\"close > open\"]\nexit = [\"close < 1\"]\n";
+    let opens = us_days(15).into_iter();
+    let opens = opens.map(|b| b.open_ts_ns.div_euclid(DAY_NS) * DAY_NS + 225 * MINUTE_NS);
+    let days = walk(RELIANCE, 21, opens, 25 * HOUR_NS / 4);
+    let mut prices = vec![(100, 100); 15];
+    prices[8] = (99, 100);
+    let mut bars = priced(RELIANCE, &days, &prices, 0);
+    for bar in &mut bars {
+        bar.volume = dec!(1000000);
+    }
+    let session = Session1::daily(&bars);
+    let mut db = Db::new("compare-chosen-cash");
+    let chosen = |amount| {
+        let mut cash = StartingCash::default();
+        cash.choose(Money::new(amount, Currency::INR)).unwrap();
+        cash
+    };
+    db.1 = chosen(dec!(500000));
+    let first = start(&db, &session, text, after(&days, 4), after(&days, 10)).await;
+    // Another setting later does not change what is there.
+    db.1 = chosen(dec!(7000));
+    let second = start(&db, &session, text, after(&days, 11), after(&days, 14)).await;
+    let bought = db.fills();
+    assert_eq!(bought.len(), 1);
+    assert_eq!(bought[0].fill_qty.as_decimal(), dec!(150));
+    let began = db.open().began_with(Currency::INR).unwrap();
+    assert_eq!(began, Some(Money::new(dec!(500000), Currency::INR)));
+
+    let out = compared(&db, vec![first, second], &bars);
+    let market = &out["markets"][0];
+    assert_eq!(market["currency"], "INR", "{out:#}");
+    assert_eq!(market["in_both"], 1, "{out:#}");
+    assert_eq!(market["different_quantity"], 0, "{out:#}");
+    // Only the charges are lost: far below 1% of 500,000.
+    let lost = market["run"]["return_pct"].as_f64().unwrap();
+    assert!(lost < 0.0 && lost > -0.1, "{out:#}");
 }
 
 const QUICK: &str =

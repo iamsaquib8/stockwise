@@ -1,11 +1,12 @@
 //! Orders in shares whose currency only the price feed knows, and what happens when the feed
 //! changes its mind.
 
+use crate::cli::config::WorkspaceConfig;
 use crate::cli::error::{bail_invalid, bail_rejected};
 use crate::cli::{OutputFormat, paper, symbols};
 use anyhow::{Context, Result};
 use stockwise_engine::{PaperBackplane, QuoteDate};
-use stockwise_types::{Currency, InstrumentId, OrderType, Tick};
+use stockwise_types::{InstrumentId, OrderType, Tick};
 use stockwise_vault::Vault;
 use stockwise_venues::{KeylessRouter, MarketFeed, VenueError, ensure_supported, with_currency};
 
@@ -70,7 +71,7 @@ pub(super) fn after_change(
 
 /// Execute `stockwise order currency`.
 pub(super) async fn accept(
-    currency: Currency,
+    cfg: &WorkspaceConfig,
     symbol: &str,
     code: &str,
     format: OutputFormat,
@@ -89,7 +90,7 @@ pub(super) async fn accept(
         bail_invalid!("the price feed quotes {id} in {unit}, not in `{code}`; nothing was changed");
     }
     // The account first: it refuses while something is held.
-    paper::open_account(currency)?.accept_unit(&known)?;
+    paper::open_account(cfg)?.accept_unit(&known)?;
     let mut detail = format!(
         "{id} is booked in {} from now on; the price feed quotes it in {unit}",
         unit.currency()

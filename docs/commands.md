@@ -517,6 +517,7 @@ stockwise backtest rsi-reversion --symbols AAPL,NVDA --walkforward --monte-carlo
 | `--from`, `--to` | First and last day (`YYYY-MM-DD`) |
 | `--resolution` | [Bar size](backtesting.md#bar-sizes): `1m`, `5m`, `15m`, `30m`, `1h`, `1d` (default) or `1w` |
 | `--size` | `25%` of the account, or a quantity |
+| `--cash <AMOUNT>` | Starting cash in the currency of the symbols. Else [your settings](paper.md#choose-the-starting-cash), then 100000 |
 | `--fill` | `next-open` (default) or `close` |
 | `--slippage` | `square-root` (default): [large orders](backtesting.md#large-orders) cost more. `fixed`: one cost for every size, and every order fills whole |
 | `--max-volume` | The largest share of a bar's volume that orders fill, `10%` by default |
@@ -960,6 +961,9 @@ max_order_notional = "100000"
 max_position_weight_pct = "25"
 max_daily_loss = "5000"
 kill_switch_armed = false
+
+[paper]                       # what a new paper account and a backtest begin with; else 100000
+cash = { INR = "500000", USD = "10000" }
 
 # [brokers.openalgo]          # your own OpenAlgo server; the API key goes in the keyring
 # url = "http://127.0.0.1:5000"
