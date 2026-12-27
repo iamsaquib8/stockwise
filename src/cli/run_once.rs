@@ -437,8 +437,9 @@ impl Runner<'_> {
                         let filled = matches!(event, ExecutionEvent::Filled(_));
                         if !filled {
                             notes.push(format!(
-                                "warning: an order for {instrument} ended without filling whole. A late start judges the risk limits \
-                                 with the prices of now, and a `run` that stayed on would have used those of the open"
+                                "warning: an order for {instrument} ended without filling whole. It gets a tenth of what is traded \
+                                 in a day at most. A late start also judges the risk limits with the prices of now, and a `run` that \
+                                 stayed on would have used those of the open"
                             ));
                         }
                         // Those of other strategies are known from the bars and the account.

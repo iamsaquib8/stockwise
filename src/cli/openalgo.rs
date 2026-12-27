@@ -49,7 +49,7 @@ pub(super) fn pin_url(url: &str, credentials: &str) -> Result<String> {
 }
 
 /// The saved login, unless the settings file now names another server.
-fn saved(url: &str, backend: &dyn SecretBackend) -> Result<OpenAlgoVenue> {
+pub(super) fn saved_login(url: &str, backend: &dyn SecretBackend) -> Result<OpenAlgoVenue> {
     let creds: OpenAlgoCredentials = load_credentials("openalgo", backend)?;
     let pinned = openalgo_server_url(&creds.url)?;
     if pinned != url {
@@ -101,7 +101,7 @@ async fn probe(venue: &OpenAlgoVenue) -> Result<(&'static str, String)> {
 /// `stockwise venue test openalgo`.
 pub(super) async fn test(config: Option<&Path>, format: OutputFormat) -> Result<()> {
     let url = settings_url(config)?;
-    let result = match saved(&url, &OsKeyring) {
+    let result = match saved_login(&url, &OsKeyring) {
         Ok(venue) => probe(&venue).await,
         Err(e) => Err(e),
     };
@@ -185,8 +185,8 @@ mod tests {
                 r#"{"api_key":"k","url":"https://mine.example"}"#,
             )
             .unwrap();
-        assert!(saved("https://mine.example", &keyring).is_ok());
-        let error = saved("https://theirs.example", &keyring).unwrap_err();
+        assert!(saved_login("https://mine.example", &keyring).is_ok());
+        let error = saved_login("https://theirs.example", &keyring).unwrap_err();
         assert!(error.to_string().contains("was saved for"), "{error}");
     }
 

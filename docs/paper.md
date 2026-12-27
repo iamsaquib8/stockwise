@@ -45,8 +45,7 @@ Orders from after the date of the copy are not in it.
 ## Orders and fills
 
 - Without `--limit`, the order is a market order. It fills from a live quote, with slippage and
-  charges from the [cost model](methodology.md#costs). The volume traded does not matter: only a
-  [backtest](backtesting.md#large-orders) limits large orders and makes them cost more.
+  charges from the [cost model](methodology.md#costs). [A large one costs more](#the-size-of-an-order).
 - With `--limit`, it fills at once only if the live price allows it. Otherwise it waits.
 - **While the market is closed, every order waits** for the first price of the next session, and the
   output says so. A market counts as closed when the last regular price is older than 30 minutes, so a
@@ -59,10 +58,34 @@ Orders from after the date of the copy are not in it.
   the charges it was placed with.
 - `--intraday` uses intraday charges for NSE and BSE orders that fill at once. It is refused while the
   market is closed.
-- `--dry-run` shows the expected fill, slippage, charges and breakeven price. It writes nothing.
+- `--dry-run` shows the expected fill, slippage, what the size adds to it, charges and breakeven price. It
+  writes nothing.
 - Selling more than you hold goes short.
 - A buy that the cash in its currency does not pay for, charges included, is refused, unless it only
   closes a short. A waiting buy is cut to what the cash pays for when it fills.
+
+### The size of an order
+
+A large order moves the price against itself. Market orders on paper pay for that by [the rule of a
+backtest](methodology.md#large-orders), from the volumes of the last 20 days with trading.
+
+- **An order you place yourself** is not limited by the volume. Before it is sent, `order`, its `--dry-run` and the
+  ticket of the desk say what its size costs. Limit orders pay their limit or better, as before.
+- **An order of `run`** gets at most 10% of the volume, exactly as in a backtest. Its price is that of the first
+  quote. It is booked with that price as soon as 10% of what was traded so far covers it, which for most
+  shares is a minute or two after the open. Until then `order status` shows it as waiting with its price. A
+  larger one is settled when the day is over, or on minute bars at the end of that minute.
+- **The rest** of a cut order behaves as in a backtest: that of a buy is cancelled, and a sale goes on at the
+  next open until everything is sold.
+- **For many shares** the volume is asked for five shares at a time, so that new quotes do not wait for it. An order
+  keeps the first price that came for it, also when that was looked at some seconds later. When the price
+  source does not answer or was asked too often, it is left alone for a minute.
+- **A day that the price source leaves out** settles no order. It then gets the open of the next day that the source
+  has, as in a backtest, which never sees the missing day.
+- **When the volume is not known**, as for currencies and some indices, or cannot be read, the order fills whole at
+  the usual slippage, and the output says that its size was not checked.
+- Orders that already waited before you updated StockWise fill as they did before. Nothing that was filled
+  changes.
 
 ## A test in its own folder
 
@@ -157,7 +180,7 @@ stockwise run sma-cross --symbols AAPL,RELIANCE.NS
 ```
 
 `run` paper-trades a strategy on the same finished bars that `backtest` uses (`--resolution 1d` or
-`1m`) and fills on live quotes.
+`1m`) and fills on live quotes, within [the volume limit of a backtest](#the-size-of-an-order).
 
 - It says at once how many symbols it loads. A terminal then shows the place of each symbol. Without a
   terminal, a load that takes longer than a few seconds prints a line now and then. All of this goes to
@@ -309,9 +332,10 @@ the paper account.
 - **Fewer than 30 trades** on either side prove nothing, and the output says that.
 - **Restarts** with the same settings count as one run, from the first start to the last sign of life. A
   bar that has not ended yet is left out.
-- **The backtest** uses the default options of `backtest`: dividends, and the volume limit, which paper
-  trading does not have. The notes say when one of them made a difference. The strategy file and the risk limits
-  are those of the last start; a limit that you changed while `run` was on is not known.
+- **The backtest** uses the default options of `backtest`: dividends, which paper trading does not have, and the
+  volume limit, which a `run` before version 0.9.0 did not have. The notes say when one of them made a
+  difference. The strategy file and the risk limits are those of the last start; a limit that you changed while
+  `run` was on is not known.
 - **The return** counts only what `run` traded itself. Both begin with what the account was worth at the first
   start, holdings at cost. Trades by hand or by another strategy change what `run` can do, and are counted
   in a note.
