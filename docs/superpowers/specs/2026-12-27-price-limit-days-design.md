@@ -96,15 +96,8 @@ over follows the rule for volume that exists already.
   away from it later.
 - The same bars as a US share, an index and a coin: nothing changes.
 
-- A purchase that gives back shares sold short waits at the upper limit like every other buy, by a rule, by a stop
-  and when the broker forces it. The loss goes on growing until the first day on which somebody sells.
-
-## Short sales
-
-#589 refuses to test a short sale of an Indian share, because shares sold short in the ordinary market have to be
-bought back on the same day there. So no strategy can meet this case today, and a forced purchase cannot either. The
-rule is written for the side of an order, not for its reason, so it holds should that change. A forced purchase that
-waits is still there at the next open, and must not be ordered twice. The test for that calls the engine directly.
+Short sales need nothing here: #589 refuses them for Indian shares, because in the ordinary market they have to be
+closed on the same day.
 
 ## Changelog
 
