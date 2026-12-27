@@ -26,6 +26,8 @@ pub enum Kind {
     RunFailed,
     /// `run --once` came too late for a day.
     RunMissed,
+    /// `signal check --tell-changes` found something to tell.
+    SignalsChanged,
     /// A price or a trigger the user asked for.
     Alert,
     /// `alert test`.
@@ -50,6 +52,7 @@ impl Kind {
             Self::SymbolBack => "price_back",
             Self::RunFailed => "run_failed",
             Self::RunMissed => "run_missed",
+            Self::SignalsChanged => "signals_changed",
             Self::Alert => "alert",
             Self::Test => "test",
         }

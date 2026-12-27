@@ -37,17 +37,22 @@ fn day_of(id: &InstrumentId, open_ns: i64) -> String {
     local_date(id, open_ns).to_string()
 }
 
-/// Tell the targets of `notify` that a start failed: nobody may be looking.
-pub(in crate::cli) fn tell_failure(strategy: &str, error: &anyhow::Error) {
+/// Tell the targets of `notify` that a start of `command` failed: nobody may be looking.
+pub(in crate::cli) fn tell_failure(command: &str, strategy: &str, error: &anyhow::Error) {
     // Not the folders of the user, which messages to others need not show.
     let name = std::path::Path::new(strategy).file_stem();
     let name = name.map_or(strategy.into(), |name| name.to_string_lossy());
-    let mut text = format!("`run --once` of {name} failed: {error:#}");
-    if let Some(home) = stockwise_types::folders::user_home().filter(|home| home.parent().is_some())
-    {
-        text = text.replace(&*home.to_string_lossy(), "~");
-    }
+    let text = without_home(&format!("`{command}` of {name} failed: {error:#}"));
     notice::send(Notice::new(Kind::RunFailed, name, text));
+}
+
+/// `text` without the folder of the user, whose name a message to others need not show.
+pub(in crate::cli) fn without_home(text: &str) -> String {
+    let home = stockwise_types::folders::user_home().filter(|home| home.parent().is_some());
+    home.map_or_else(
+        || text.to_string(),
+        |home| text.replace(&*home.to_string_lossy(), "~"),
+    )
 }
 
 /// Refuse what one start a day cannot trade.
@@ -428,7 +433,10 @@ impl Runner<'_> {
                     let Some(own) = waiting::strategy_order_id(id) else {
                         continue;
                     };
-                    for event in self.broker.paper.outcome(id)? {
+                    // An order that takes several days gets a fill on each. The saved state has the earlier ones.
+                    let heard = kept.told_fills.get(id).copied().unwrap_or(0);
+                    self.broker.told_fills.insert(id.clone(), heard);
+                    for event in self.broker.paper.outcome(id)?.into_iter().skip(heard) {
                         let filled = matches!(event, ExecutionEvent::Filled(_));
                         if !filled {
                             notes.push(format!(
@@ -439,9 +447,9 @@ impl Runner<'_> {
                         }
                         // Those of other strategies are known from the bars and the account.
                         if !filled || self.settings.basket {
-                            let told = with_id(&event, own);
                             let untold = &mut self.broker.untold;
-                            untold.entry(instrument.clone()).or_default().push(told);
+                            let of_share = untold.entry(instrument.clone()).or_default();
+                            of_share.push(Untold::new(&event, own));
                         }
                     }
                 }
@@ -714,6 +722,9 @@ impl Runner<'_> {
                 orders.insert(id, order.instrument);
             }
         }
+        let told_fills = self.broker.told_fills.iter();
+        let told_fills = told_fills.filter(|(id, _)| orders.contains_key(*id));
+        let told_fills = told_fills.map(|(id, n)| (id.clone(), *n)).collect();
         let newest_ns = opens.values().max().copied().unwrap_or(0);
         let last = last_order(&self.broker.paper, self.strategy.name(), newest_ns)?;
         let last_fill = self.broker.paper.ledger().fills.last();
@@ -724,6 +735,7 @@ impl Runner<'_> {
             opens: opens.clone(),
             state: self.strategy.save(),
             orders,
+            told_fills,
         };
         let missed = late.iter().map(|(i, open_ns)| {
             let id = &self.tracks[*i].id;
