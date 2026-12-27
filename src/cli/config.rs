@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use stockwise_engine::PriceList;
+use stockwise_engine::{FormatVersion, PriceList, SETTINGS_FILE_FORMAT, newer_format};
 use stockwise_types::{Currency, InstrumentId, Lot, Price, Qty, RiskLimits, TypesError};
 use thiserror::Error;
 
@@ -89,6 +89,15 @@ pub enum ConfigError {
     /// File I/O failure when reading a configuration file.
     #[error("failed to read configuration file: {0}")]
     Io(#[from] std::io::Error),
+
+    /// The file was written for a newer version.
+    #[error(
+        "the settings file has format {found}, but this version reads up to {SETTINGS_FILE_FORMAT}; update stockwise"
+    )]
+    NewerFormat {
+        /// Format named in the file.
+        found: i64,
+    },
 
     /// TOML syntax or schema deserialization error.
     #[error("invalid TOML configuration: {0}")]
@@ -349,6 +358,9 @@ impl TryFrom<RawWorkspaceConfig> for WorkspaceConfig {
 impl WorkspaceConfig {
     /// Parse and validate a declarative TOML configuration string.
     pub fn load_from_str(s: &str) -> Result<Self, ConfigError> {
+        if let Some(found) = newer_format(s, SETTINGS_FILE_FORMAT) {
+            return Err(ConfigError::NewerFormat { found });
+        }
         let raw: RawWorkspaceConfig = toml::from_str(s).map_err(|err| hide_urls(s, err))?;
         Self::from_raw(raw)
     }
@@ -630,6 +642,8 @@ fn parse_exact_decimal(field: &str, input: &ExactDecimalInput) -> Result<Decimal
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawWorkspaceConfig {
+    #[serde(default, rename = "format_version")]
+    _format_version: FormatVersion<SETTINGS_FILE_FORMAT>,
     refresh_ms: Option<u64>,
     currency: Option<String>,
     default_mode: Option<String>,
@@ -718,6 +732,20 @@ mod tests {
         assert_eq!(cfg.account_webhook(None), None);
         // `--alert` still uses it.
         assert!(cfg.alert_webhook().is_some());
+    }
+
+    #[test]
+    fn settings_of_a_newer_version_are_refused_for_their_format() {
+        let same = WorkspaceConfig::load_from_str("format_version = 1\nrefresh_ms = 5").unwrap();
+        assert_eq!(same.refresh_ms, 5);
+        let newer = "brand_new = 1\nformat_version = 2\nalert_webhook = 'https://example.com/x'";
+        let err = WorkspaceConfig::load_from_str(newer).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::NewerFormat { found: 2 }),
+            "{err}"
+        );
+        assert!(err.to_string().contains("update stockwise"), "{err}");
+        assert!(WorkspaceConfig::load_from_str("format_version = 0").is_err());
     }
 
     #[test]

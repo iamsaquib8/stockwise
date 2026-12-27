@@ -14,9 +14,10 @@ full reference.
 | `--data-dir <FOLDER>` | Save everything in [this folder](#one-folder-for-everything) |
 | `--json` | JSON output |
 | `--csv` | CSV output (not together with `--json`) |
+| `--output-version <N>` | For scripts, with `--json` or `--csv`: fail unless the output has [version](stability.md#version-numbers) `N`, today `1` |
 | `-h, --help` | Help. `stockwise -V` prints the version |
 
-With `--json`, a failed command prints `{"error": {"code": "...", "message": "..."}}` on stderr.
+With `--json`, a failed command prints `{"error": {"code": "...", "message": "..."}}` as the last line on stderr.
 Codes: `usage`, `invalid_input`, `rejected`, `not_found`, `io`, `auth`, `network`,
 `rate_limited`, `venue`, `error`. Exit code `0` is success, `2` is bad arguments, `1` is any other
 failure.
@@ -586,7 +587,8 @@ Runs a strategy on finished bars against the paper account until `Ctrl+C`. See
 `--file <LIST>` takes the [symbols in a file](#symbols-from-a-file) instead of
 `--symbols`. `--once` decides on the finished day and ends, so that the computer can start
 it [once a day](paper.md#once-a-day). `--paper` is the default. `--live` is
-refused: StockWise does not trade with real money. `--headless` is accepted and has no effect.
+refused: StockWise does not trade with real money. `--headless` has no
+effect and is [deprecated](stability.md#how-changes-are-announced).
 
 ## compare
 
@@ -755,7 +757,8 @@ not open it. While it is set and `STOCKWISE_DATA_DIR` is not, each command print
 
 Optional. StockWise reads `./stockwise.toml`, or else `stockwise/config.toml` in your OS config
 directory (`~/.config` on Linux, `~/Library/Application Support` on macOS), or `config.toml` in
-[your own folder](#one-folder-for-everything). Unknown keys are an error, so a 0.8.2 config file is refused.
+[your own folder](#one-folder-for-everything). Unknown keys are an error, so a 0.8.2 config file is refused. The
+file may start with `format_version = 1`; see [version numbers](stability.md#version-numbers).
 
 ```toml
 refresh_ms = 1000

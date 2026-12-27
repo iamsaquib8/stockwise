@@ -4,6 +4,7 @@ use rmcp::ErrorData;
 use rmcp::model::{ReadResourceResult, Resource, ResourceContents, ResourceTemplate};
 use serde_json::{Value, json};
 
+use crate::ToolError;
 use crate::orders;
 use crate::server::{DISCLAIMER, McpContext, saved_positions};
 use crate::streams::{BOOK_URI, QUOTES_URI, RISK_URI, RUNS_URI};
@@ -82,11 +83,11 @@ pub(crate) fn read(ctx: &McpContext, uri: &str) -> Result<ReadResourceResult, Er
     if !known(uri) {
         return Err(unknown(uri));
     }
-    let value = positions(ctx).map_err(|e| ErrorData::internal_error(e, None))?;
+    let value = positions(ctx).map_err(|e| ErrorData::internal_error(e.message, None))?;
     Ok(contents(uri, &value))
 }
 
-fn positions(ctx: &McpContext) -> Result<Value, String> {
+fn positions(ctx: &McpContext) -> Result<Value, ToolError> {
     let paper = orders::look(ctx)?;
     let exists = paper.is_some();
     let mut value = match paper {

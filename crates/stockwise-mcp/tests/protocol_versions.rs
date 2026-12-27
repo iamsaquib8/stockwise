@@ -89,6 +89,13 @@ fn check(version: &ProtocolVersion, answers: &[Value]) {
 
     // Bad arguments are a result that the model can read, not a broken call.
     assert_eq!(refused["result"]["isError"], true, "{version}: {refused}");
+    let why = &refused["result"]["structuredContent"];
+    assert_eq!(why["code"], "invalid_input", "{version}: {refused}");
+    assert!(why["message"].as_str().unwrap().contains("`symbol`"));
+    // What apps read before there was a code, in the same place and also as text.
+    assert_eq!(why["error"], why["message"], "{version}: {refused}");
+    let text = refused["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(&serde_json::from_str::<Value>(text).unwrap(), why);
 }
 
 async fn over_stdio(server: StockWiseMcpServer, version: &ProtocolVersion) -> Vec<Value> {
