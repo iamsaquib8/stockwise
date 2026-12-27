@@ -1,6 +1,7 @@
 # Indian shares locked at their price limit (#622)
 
-Design, not built yet. It waits for #589 (short selling), which changes the same code for fills.
+The rule itself is built in `crates/stockwise-engine/src/price_limit.rs`. Nothing uses it yet: the part that lets
+orders wait comes after #589 (short selling), which changes the same code for fills.
 
 ## The rule
 
@@ -11,8 +12,8 @@ A finished daily bar of a share on NSE or BSE counts as locked when all of this 
 3. The bar before it is of the last trading day before, without a day missing in between.
 4. The price is up or down, and it lies at a limit of 2, 5, 10 or 20%. With the exact limit L, that is the close
    before times 1.02, 1.05 and so on, a price at the upper limit is above L less one price step and at most L.
-   At the lower limit it is at least L and below L plus one step. Outside L there is room for 0.01% only, because
-   adjusted prices are rounded.
+   At the lower limit it is at least L and below L plus one step. Outside L there is room for 0.01%, and at most
+   half a step, because adjusted prices are rounded.
 
 Up is the upper limit: nobody sells, so a buy waits and a sale fills. Down is the other way round. Indices, funds
 without a fixed limit, coins and shares of other countries are never locked.
@@ -107,6 +108,8 @@ paper run on for weeks should know before the update, so it goes under "Changed"
 
 ## Open
 
+- After a holiday StockWise cannot tell it from a missing day, so such a day is never locked. With the calendar of
+  #620 it can. Whichever comes second connects the two.
 - Shares with futures and options have no fixed limit. StockWise has no list of them, and they are so large that
   condition 1 does not occur. Nothing is planned for them.
 - How the exchanges round a limit to the price step, see above.

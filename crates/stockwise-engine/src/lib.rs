@@ -23,6 +23,7 @@ mod paper_rename;
 mod paper_splits;
 pub mod paper_trades;
 mod paper_units;
+pub mod price_limit;
 pub mod rebalance;
 pub mod replay;
 pub mod returns;
