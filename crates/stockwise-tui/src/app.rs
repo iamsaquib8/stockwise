@@ -330,7 +330,11 @@ pub struct OrderTicket {
     pub qty: String,
     /// Editable limit price string (empty means `OrderType::Market`).
     pub limit: String,
-    /// Currently focused input field (`0`: Symbol, `1`: Qty, `2`: Limit).
+    /// Editable stop price string (empty means that the order does not wait for one).
+    pub stop: String,
+    /// The limit is the last price that the ticket was opened with, and not one that was typed.
+    pub(crate) limit_is_last: bool,
+    /// Currently focused input field (`0`: Symbol, `1`: Qty, `2`: Limit, `3`: Stop).
     pub focused_field: usize,
     /// Validation or risk-gate rejection message shown inside the modal.
     pub error: Option<String>,
@@ -342,8 +346,8 @@ pub struct OrderTicket {
 }
 
 impl OrderTicket {
-    /// Number of editable text fields in the ticket (`Symbol`, `Qty`, `Limit`).
-    pub const FIELD_COUNT: usize = 3;
+    /// Number of editable text fields in the ticket (`Symbol`, `Qty`, `Limit`, `Stop`).
+    pub const FIELD_COUNT: usize = 4;
 
     /// Initialize an order ticket pre-populated with `instrument` and optional reference price.
     #[must_use]
@@ -355,6 +359,8 @@ impl OrderTicket {
             limit: reference
                 .map(|p| p.as_decimal().normalize().to_string())
                 .unwrap_or_default(),
+            stop: String::new(),
+            limit_is_last: reference.is_some(),
             focused_field: 1,
             error: None,
             status: None,
@@ -379,7 +385,8 @@ impl OrderTicket {
         match self.focused_field {
             0 => &mut self.symbol,
             1 => &mut self.qty,
-            _ => &mut self.limit,
+            2 => &mut self.limit,
+            _ => &mut self.stop,
         }
     }
 
@@ -416,6 +423,16 @@ impl OrderTicket {
                 }
             }
         };
+        let stop_raw = self.stop.trim();
+        let stop = match Decimal::from_str(stop_raw) {
+            _ if stop_raw.is_empty() => None,
+            Ok(p) if p > Decimal::ZERO => Some(p),
+            _ => {
+                self.error = Some("Stop price must be positive (or blank for none)".into());
+                self.status = None;
+                return None;
+            }
+        };
         self.error = None;
         self.status = Some("Submitting paper order...".into());
         Some(DeskCommand::SubmitOrder {
@@ -423,6 +440,7 @@ impl OrderTicket {
             side: self.side,
             qty,
             limit,
+            stop,
         })
     }
 }
@@ -440,6 +458,8 @@ pub enum DeskCommand {
         qty: Decimal,
         /// Optional limit price (`None` = market order).
         limit: Option<Decimal>,
+        /// The price to wait for, for a stop order.
+        stop: Option<Decimal>,
     },
     /// Emergency kill switch toggled to armed (`true`) or disarmed (`false`).
     KillSwitchToggled(bool),
@@ -1072,6 +1092,8 @@ impl DeskState {
                     side: Side::Buy,
                     qty: String::new(),
                     limit: String::new(),
+                    stop: String::new(),
+                    limit_is_last: false,
                     focused_field: 0,
                     error: None,
                     status: None,
@@ -1265,6 +1287,7 @@ impl DeskState {
             KeyCode::Enter => ticket.validate_and_build(),
             KeyCode::Backspace => {
                 ticket.focused_buf_mut().pop();
+                ticket.limit_is_last &= ticket.focused_field != 2;
                 ticket.error = None;
                 None
             }
@@ -1294,6 +1317,15 @@ impl DeskState {
                     }
                     2 if c.is_ascii_digit() || (c == '.' && !ticket.limit.contains('.')) => {
                         ticket.limit.push(c);
+                        ticket.limit_is_last = false;
+                        ticket.error = None;
+                    }
+                    3 if c.is_ascii_digit() || (c == '.' && !ticket.stop.contains('.')) => {
+                        // The last price is on the wrong side of any stop, and nobody typed it.
+                        if std::mem::take(&mut ticket.limit_is_last) {
+                            ticket.limit.clear();
+                        }
+                        ticket.stop.push(c);
                         ticket.error = None;
                     }
                     _ => {}
@@ -1462,5 +1494,52 @@ mod tests {
         press(&mut state, 'a');
         assert_eq!(state.account(), Account::Paper);
         assert!(state.status_line.contains("only the paper account"));
+    }
+
+    #[test]
+    fn a_ticket_with_a_stop_forgets_the_limit_that_nobody_typed() {
+        let last = Price::try_new(Decimal::from(1100)).unwrap();
+        let typed = |text: &str, state: &mut DeskState| {
+            for c in text.chars() {
+                state.handle_key(KeyEvent::from(KeyCode::Char(c)));
+            }
+        };
+        let mut state = DeskState::new(Vec::new(), Currency::USD, 5_000);
+        state.order_ticket = Some(OrderTicket::for_instrument(
+            &"AAPL".parse().unwrap(),
+            Some(last),
+        ));
+        typed("s10", &mut state);
+        for _ in 0..2 {
+            state.handle_key(KeyEvent::from(KeyCode::Tab));
+        }
+        typed("1050", &mut state);
+        let sent = state.handle_key(KeyEvent::from(KeyCode::Enter));
+        let Some(DeskCommand::SubmitOrder {
+            side, limit, stop, ..
+        }) = sent
+        else {
+            panic!("{sent:?}")
+        };
+        assert_eq!(
+            (side, limit, stop),
+            (Side::Sell, None, Some(Decimal::from(1050)))
+        );
+
+        // A limit of the user's own stays.
+        state.order_ticket = Some(OrderTicket::for_instrument(&"AAPL".parse().unwrap(), None));
+        typed("s10", &mut state);
+        state.handle_key(KeyEvent::from(KeyCode::Tab));
+        typed("1040", &mut state);
+        state.handle_key(KeyEvent::from(KeyCode::Tab));
+        typed("1050", &mut state);
+        let sent = state.handle_key(KeyEvent::from(KeyCode::Enter));
+        let Some(DeskCommand::SubmitOrder { limit, stop, .. }) = sent else {
+            panic!("{sent:?}")
+        };
+        assert_eq!(
+            (limit, stop),
+            (Some(Decimal::from(1040)), Some(Decimal::from(1050)))
+        );
     }
 }

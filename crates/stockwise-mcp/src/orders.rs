@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use stockwise_bus::{Clock, WallClock};
+use stockwise_engine::fill::{order_type_of, stop_mistake};
 use stockwise_engine::{CostModel, OpenOrder, PaperBackplane};
 use stockwise_types::{
     Currency, ExecutionEvent, InstrumentId, Money, OrderIntent, OrderType, Position, Price, Qty,
@@ -193,16 +194,17 @@ pub struct Order {
     pub qty: Qty,
     /// Worst price to accept; `None` trades at the market.
     pub limit: Option<Price>,
+    /// Wait until the price is there. The AI tools do not offer it.
+    pub stop: Option<Price>,
     /// Charges and slippage. What the size of a market order costs is looked up when it is sent.
     pub cost_model: CostModel,
 }
 
 impl Order {
-    pub(crate) fn order_type(&self) -> OrderType {
-        match self.limit {
-            Some(price) => OrderType::Limit { price },
-            None => OrderType::Market,
-        }
+    /// Its type, from the prices.
+    #[must_use]
+    pub const fn order_type(&self) -> OrderType {
+        order_type_of(self.limit, self.stop)
     }
 }
 
@@ -286,6 +288,9 @@ async fn send(
         })
     })?;
     let reference_price = tick.last;
+    if let Some(why) = stop_mistake(order.order_type(), order.side, reference_price) {
+        return Err(ToolError::rejected(why));
+    }
     let mut cost_model = order.cost_model.at(now_ns);
     if let (None, Some(router)) = (order.limit, &ctx.router) {
         match waiting::order_size(router, id, now_ns).await {

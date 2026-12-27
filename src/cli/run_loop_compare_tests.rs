@@ -449,6 +449,9 @@ async fn evenings(db: &Db, session: &mut Session1, text: &str, evenings: &[i64])
     starts
 }
 
+#[path = "stop_order_tests.rs"]
+mod stop_orders;
+
 /// The first start decides on a day that ended before it. That day counts as well.
 #[tokio::test(start_paused = true)]
 async fn starts_once_a_day_made_the_same_trades() {

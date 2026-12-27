@@ -400,6 +400,7 @@ mod tests {
             symbol: "NSE:INFY".into(),
             qty: "1".into(),
             limit: Some("100".into()),
+            stop: None,
             estimated_notional: Some("100".into()),
             status: "ok".into(),
             dry_run: true,

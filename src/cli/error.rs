@@ -139,9 +139,12 @@ mod tests {
         let cfg = crate::cli::config::WorkspaceConfig::default();
         for qty in ["-5", "0", "abc"] {
             let (side, format) = (stockwise_types::Side::Buy, crate::cli::OutputFormat::Json);
-            let limit = Some("150");
+            let prices = crate::cli::paper::Prices {
+                limit: Some("150"),
+                stop: None,
+            };
             let order =
-                crate::cli::paper::order(&cfg, side, "AAPL", qty, limit, true, false, format);
+                crate::cli::paper::order(&cfg, side, "AAPL", qty, prices, true, false, format);
             let err = order.await.unwrap_err();
             assert_eq!(parse(&json_error(&err)).0, "invalid_input", "{err:#}");
         }

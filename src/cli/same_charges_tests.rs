@@ -628,3 +628,74 @@ async fn london_shares_pay_stamp_duty_whatever_the_broker() {
         assert_eq!(desk.cfg.charges.for_instrument(&id), CostModel::uk_shares());
     }
 }
+
+/// `order --stop` from the command to the fill: shown first, refused on the wrong side, and filled at the price that
+/// was there when the next program looked.
+#[tokio::test]
+async fn a_stop_order_waits_and_fills_at_the_real_price() {
+    let desk = Desk::new("stop", "charges = \"zerodha\"\n").await;
+    let db = "stop.db";
+    let send = async |side, stop, limit, dry_run| {
+        let prices = paper::Prices {
+            limit,
+            stop: Some(stop),
+        };
+        paper::order_at(
+            desk.feed.clone(),
+            desk.file(db),
+            &desk.cfg,
+            side,
+            INFY,
+            "10",
+            prices,
+            dry_run,
+            false,
+            OutputFormat::Json,
+        )
+        .await
+    };
+    desk.order(db, Side::Buy, None, false, false).await;
+
+    for dry_run in [true, false] {
+        for (side, stop, limit, why) in [
+            (Side::Sell, "1000", None, "waits for a lower price"),
+            (Side::Buy, "900", None, "waits for a higher price"),
+            (Side::Sell, "950", Some("960"), "above the stop"),
+        ] {
+            let err = send(side, stop, limit, dry_run).await.unwrap_err();
+            assert!(err.to_string().contains(why), "{err:#}");
+        }
+    }
+    let shown = send(Side::Sell, "950", None, true).await.unwrap().unwrap();
+    assert_eq!((shown.stop.as_deref(), shown.limit), (Some("950"), None));
+    // At the stop, with 5 basis points of slippage.
+    assert_eq!(shown.costs.unwrap().fill_price, dec!(949.525));
+    let open = || {
+        let paper = PaperBackplane::open(&desk.file(db)).unwrap();
+        paper.open_orders().unwrap()
+    };
+    assert!(open().is_empty(), "a dry run places nothing");
+
+    send(Side::Sell, "950", None, false).await.unwrap();
+    let waiting = open();
+    let trigger = px(dec!(950));
+    assert_eq!(waiting[0].order_type, OrderType::Stop { trigger });
+    assert_eq!(waiting[0].tif, TimeInForce::Gtc);
+    let rows = paper::status_json(&[], &waiting).unwrap();
+    assert_eq!(rows[0]["order_type"], "stop");
+    assert_eq!(rows[0]["trigger_price"], "950");
+
+    // The price falls through the stop while nobody looks.
+    desk.price.store(900, Ordering::Relaxed);
+    let server = StockWiseMcpServer::new(desk.server(db));
+    call(&server, "get_paper_positions", &json!({})).await;
+    let fills = PaperBackplane::open(&desk.file(db))
+        .unwrap()
+        .recent_fills(9)
+        .unwrap();
+    assert_eq!(
+        (fills[0].side, fills[0].fill_price),
+        (Side::Sell, px(dec!(899.55)))
+    );
+    assert!(open().is_empty());
+}

@@ -1425,7 +1425,7 @@ fn draw_order_ticket_modal(
     let w = 54_u16
         .min(area.width.saturating_sub(4))
         .max(20.min(area.width));
-    let h = 13_u16
+    let h = 14_u16
         .min(area.height.saturating_sub(2))
         .max(7.min(area.height));
     let x = area.x + area.width.saturating_sub(w) / 2;
@@ -1492,6 +1492,7 @@ fn draw_order_ticket_modal(
         field_line(0, "Symbol", &ticket.symbol, "e.g. BINANCE:BTCUSDT"),
         field_line(1, "Qty", &ticket.qty, "required > 0"),
         field_line(2, "Limit", &ticket.limit, "blank = MARKET"),
+        field_line(3, "Stop", &ticket.stop, "blank = does not wait"),
         Line::from(""),
     ];
 

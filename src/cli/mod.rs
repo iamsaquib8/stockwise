@@ -185,6 +185,9 @@ pub struct OrderPreview {
     pub qty: String,
     /// Optional limit price (strictly positive decimal).
     pub limit: Option<String>,
+    /// The price a stop order waits for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop: Option<String>,
     /// Computed gross notional when `limit` is provided.
     pub estimated_notional: Option<String>,
     /// Execution status label.
@@ -706,6 +709,10 @@ pub enum OrderCommand {
         /// Worst price you accept. Without it the order is at market.
         #[arg(long)]
         limit: Option<String>,
+        /// Wait until the price is at this one or higher, then buy. With `--limit` you pay no more than
+        /// that. It waits until you cancel it.
+        #[arg(long)]
+        stop: Option<String>,
         /// Show the cost without placing the order.
         #[arg(long)]
         dry_run: bool,
@@ -723,6 +730,10 @@ pub enum OrderCommand {
         /// Worst price you accept. Without it the order is at market.
         #[arg(long)]
         limit: Option<String>,
+        /// Wait until the price is at this one or lower, then sell: a stop loss. With `--limit` it sells
+        /// for no less than that, and may not sell at all. It waits until you cancel it.
+        #[arg(long)]
+        stop: Option<String>,
         /// Show the cost without placing the order.
         #[arg(long)]
         dry_run: bool,
@@ -1241,6 +1252,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 symbol,
                 qty,
                 limit,
+                stop,
                 dry_run,
                 intraday,
             } => {
@@ -1249,7 +1261,10 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                     stockwise_types::Side::Buy,
                     symbol,
                     qty,
-                    limit.as_deref(),
+                    paper::Prices {
+                        limit: limit.as_deref(),
+                        stop: stop.as_deref(),
+                    },
                     *dry_run,
                     *intraday,
                     format,
@@ -1260,6 +1275,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 symbol,
                 qty,
                 limit,
+                stop,
                 dry_run,
                 intraday,
             } => {
@@ -1268,7 +1284,10 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                     stockwise_types::Side::Sell,
                     symbol,
                     qty,
-                    limit.as_deref(),
+                    paper::Prices {
+                        limit: limit.as_deref(),
+                        stop: stop.as_deref(),
+                    },
                     *dry_run,
                     *intraday,
                     format,
@@ -1588,7 +1607,7 @@ fn emit_order_preview(format: OutputFormat, preview: &OrderPreview) -> Result<()
         }
         OutputFormat::Csv => {
             println!(
-                "side,symbol,qty,limit,estimated_notional,status,dry_run,cost_model,currency,fill_price,slippage,fees,exit_fees,breakeven_price,size_cost"
+                "side,symbol,qty,limit,estimated_notional,status,dry_run,cost_model,currency,fill_price,slippage,fees,exit_fees,breakeven_price,size_cost,stop"
             );
             let costs = preview.costs.as_ref().map_or_else(
                 || ",,,,,,,".to_string(),
@@ -1607,19 +1626,20 @@ fn emit_order_preview(format: OutputFormat, preview: &OrderPreview) -> Result<()
                 },
             );
             println!(
-                "{},{},{},{},{},{},{},{costs}",
+                "{},{},{},{},{},{},{},{costs},{}",
                 csv_escape(&preview.side),
                 csv_escape(&preview.symbol),
                 csv_escape(&preview.qty),
                 csv_escape(preview.limit.as_deref().unwrap_or("")),
                 csv_escape(preview.estimated_notional.as_deref().unwrap_or("")),
                 csv_escape(&preview.status),
-                preview.dry_run
+                preview.dry_run,
+                csv_escape(preview.stop.as_deref().unwrap_or(""))
             );
         }
         OutputFormat::Human => {
             println!(
-                "[{}] {} {} {}{}",
+                "[{}] {} {} {}{}{}",
                 preview.status,
                 preview.side.to_ascii_uppercase(),
                 preview.qty,
@@ -1628,6 +1648,9 @@ fn emit_order_preview(format: OutputFormat, preview: &OrderPreview) -> Result<()
                     .limit
                     .as_deref()
                     .map(|l| format!(" @ {l}"))
+                    .unwrap_or_default(),
+                (preview.stop.as_deref())
+                    .map(|stop| format!(", once the price is at {stop}"))
                     .unwrap_or_default()
             );
             if let Some(c) = &preview.costs {

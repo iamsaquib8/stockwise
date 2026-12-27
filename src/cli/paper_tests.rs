@@ -678,6 +678,7 @@ async fn a_dry_run_refuses_what_the_real_order_refuses() {
         side,
         qty: Qty::new(qty),
         limit: limit.map(|p| Price::try_new(p).unwrap()),
+        stop: None,
         cost_model: CostModel::for_instrument(&id),
     };
     // 40 at 1300 is 52% of the account.

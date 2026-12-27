@@ -1,0 +1,128 @@
+//! A stop order placed by hand, while `run` or `run --once` looks after the account.
+
+use super::*;
+
+/// Trades nothing by itself.
+const IDLE: &str = "name = \"idle\"\nkind = \"rules\"\norder_qty = \"1\"\nentry = [\"close > 1000000\"]\n\
+                    exit = [\"close < 1\"]\n";
+
+/// Days at a price of 100, and the tenth with these prices: open, high, low and close.
+fn days(tenth: [i64; 4]) -> Vec<Bar> {
+    let mut bars = us_days(16);
+    for (n, bar) in bars.iter_mut().enumerate() {
+        let after = tenth[3];
+        let prices = match n {
+            0..=9 => [100, 101, 99, 100],
+            10 => tenth,
+            _ => [after, after + 1, after - 1, after],
+        };
+        [bar.open, bar.high, bar.low, bar.close] = prices.map(|p| px(p.into()));
+        bar.volume = dec!(100000000);
+    }
+    bars
+}
+
+/// Ten shares, bought on the sixth day, and a stop at 90 placed that evening.
+fn account(db: &Db, bars: &[Bar]) {
+    let (free, marks) = (
+        CostModel::none(),
+        BTreeMap::from([(inst(AAPL), px(dec!(100)))]),
+    );
+    let mut paper = db.open();
+    paper
+        .ensure_currency_cash(Money::new(dec!(100000), Currency::USD))
+        .unwrap();
+    let trigger = px(dec!(90));
+    for (id, side, order_type, at_ns) in [
+        ("cli-1", Side::Buy, OrderType::Market, bars[5].open_ts_ns),
+        (
+            "cli-2",
+            Side::Sell,
+            OrderType::Stop { trigger },
+            after(bars, 5),
+        ),
+    ] {
+        let order = OrderIntent::Submit {
+            client_order_id: id.into(),
+            instrument: inst(AAPL),
+            side,
+            qty: Qty::new(dec!(10)),
+            order_type,
+            tif: TimeInForce::Gtc,
+        };
+        let sent = paper.submit_for_next_price(
+            &order,
+            px(dec!(100)),
+            Currency::USD,
+            &free,
+            &limits(),
+            &marks,
+            at_ns,
+        );
+        assert!(
+            matches!(sent, Ok(ExecutionEvent::Accepted { .. })),
+            "{sent:?}"
+        );
+        let bar = MarketEvent::Bar(bars[5].clone());
+        let filled = paper.on_market(&bar, &limits(), &marks, bars[5].close_ts_ns);
+        assert_eq!(filled.unwrap().len(), usize::from(id == "cli-1"));
+    }
+}
+
+/// Price and day of the sale, with a program that is always on or with a start every evening.
+async fn sold(tag: &str, tenth: [i64; 4], once: bool) -> (Price, usize) {
+    let bars = days(tenth);
+    let db = Db::new(&format!("stop-{tag}-{once}"));
+    account(&db, &bars);
+    let mut session = Session1::daily(&bars);
+    if once {
+        let nights: Vec<_> = (6..14).map(|n| after(&bars, n)).collect();
+        evenings(&db, &mut session, IDLE, &nights).await;
+    } else {
+        start(&db, &session, IDLE, after(&bars, 5), after(&bars, 13)).await;
+    }
+    let fills = db.fills();
+    let [_, sale] = &fills[..] else {
+        panic!("{once}: {fills:?}");
+    };
+    assert_eq!(sale.client_order_id, "cli-2");
+    assert!(db.open().open_orders().unwrap().is_empty());
+    let day = bars.iter().rposition(|b| b.open_ts_ns <= sale.ts_ns);
+    (sale.fill_price, day.unwrap())
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_gap_a_stop_gets_the_same_open_from_run_and_from_run_once() {
+    // It opens far below the stop, and later the price is back above it.
+    for once in [false, true] {
+        let got = sold("gap", [80, 97, 79, 96], once).await;
+        assert_eq!(got, (px(dec!(80)), 10), "once: {once}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_reached_during_the_day_sells_on_that_day_in_both() {
+    let fall = [100, 101, 70, 72];
+    // The first quote of the day that is below the stop. This venue has one at noon.
+    assert_eq!(sold("day", fall, false).await, (px(dec!(86)), 10));
+    // Looked up afterwards: the day went through the stop.
+    assert_eq!(sold("day", fall, true).await, (px(dec!(90)), 10));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_is_not_reached_waits_in_both() {
+    for once in [false, true] {
+        let bars = days([100, 101, 91, 95]);
+        let db = Db::new(&format!("stop-waits-{once}"));
+        account(&db, &bars);
+        let mut session = Session1::daily(&bars);
+        if once {
+            let nights: Vec<_> = (6..14).map(|n| after(&bars, n)).collect();
+            evenings(&db, &mut session, IDLE, &nights).await;
+        } else {
+            start(&db, &session, IDLE, after(&bars, 5), after(&bars, 13)).await;
+        }
+        assert_eq!(db.fills().len(), 1, "once: {once}");
+        assert_eq!(db.open().open_orders().unwrap().len(), 1, "once: {once}");
+    }
+}

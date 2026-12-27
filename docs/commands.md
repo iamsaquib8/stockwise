@@ -757,7 +757,7 @@ Alpaca practice account. No command trades with real money. See [Paper trading a
 
 | Command | Options |
 |---|---|
-| `stockwise order buy <SYMBOL> <QTY>` | `--limit <PRICE>`, `--dry-run`, `--intraday` (NSE/BSE) |
+| `stockwise order buy <SYMBOL> <QTY>` | `--limit <PRICE>`, [`--stop <PRICE>`](paper.md#stop-orders), `--dry-run`, `--intraday` (NSE/BSE) |
 | `stockwise order sell <SYMBOL> <QTY>` | same as buy |
 | `stockwise order cancel <ORDER_ID>` | |
 | `stockwise order status` | `--order-id <ID>`. Lists recent fills and waiting orders |

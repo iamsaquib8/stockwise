@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use stockwise_bus::{Clock, WallClock};
+use stockwise_engine::fill::{order_type_of, stop_mistake};
 use stockwise_engine::{CostModel, OpenOrder, PaperBackplane, QuoteDate};
 use stockwise_mcp::{McpContext, Order, Outcome, ScratchLedger};
 use stockwise_types::{
@@ -305,9 +306,7 @@ async fn preview_own_price(
     if !only_reduces(&paper, id, side, qty)? {
         return Ok(None);
     }
-    let order_type = order
-        .limit
-        .map_or(OrderType::Market, |price| OrderType::Limit { price });
+    let order_type = order.order_type();
     let (now_ns, mut notes) = (WallClock::new().now_ns(), Vec::new());
     let quote = market_price(feed, id, order_type, true, now_ns, &mut notes).await?;
     let (id, quote) =
@@ -364,7 +363,8 @@ pub(super) async fn preview(ctx: &McpContext, order: &Order) -> Result<OrderPrev
         Ok(_) => {}
     }
     let (id, qty) = (&order.instrument, order.qty.as_decimal());
-    let price = order.limit.unwrap_or(outcome.reference_price);
+    // A stop trades once the price is there.
+    let price = (order.limit.or(order.stop)).unwrap_or(outcome.reference_price);
     let costs = outcome.cost_model.estimate_order(
         order.side,
         price,
@@ -385,7 +385,11 @@ pub(super) async fn preview(ctx: &McpContext, order: &Order) -> Result<OrderPrev
         .into(),
         symbol: id.to_string(),
         qty: qty.to_string(),
-        limit: Some(price.to_string()),
+        limit: match order.stop {
+            Some(_) => order.limit.map(|limit| limit.to_string()),
+            None => Some(price.to_string()),
+        },
+        stop: order.stop.map(|stop| stop.to_string()),
         estimated_notional: Some(notional.to_string()),
         status: "validated".into(),
         dry_run: true,
@@ -413,29 +417,73 @@ pub async fn order(
     side: Side,
     symbol_raw: &str,
     qty_raw: &str,
-    limit_raw: Option<&str>,
+    prices: Prices<'_>,
     dry_run: bool,
     intraday: bool,
     format: OutputFormat,
 ) -> Result<()> {
     let (feed, path) = (KeylessRouter::new()?, db_path());
-    order_on(
-        feed, path, cfg, side, symbol_raw, qty_raw, limit_raw, dry_run, intraday, format,
+    order_at(
+        feed, path, cfg, side, symbol_raw, qty_raw, prices, dry_run, intraday, format,
     )
     .await?;
     Ok(())
 }
 
-/// [`order`] with the prices of `feed` and the account at `path`. Returns what a dry run has printed.
+/// The prices of an order as typed.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Prices<'a> {
+    pub limit: Option<&'a str>,
+    pub stop: Option<&'a str>,
+}
+
+impl Prices<'_> {
+    /// The limit and the stop.
+    fn read(self) -> Result<[Option<Price>; 2]> {
+        let read = |what: &str, raw: Option<&str>| {
+            raw.map(|raw| -> Result<Price> {
+                let price = Decimal::from_str(raw.trim())
+                    .with_context(|| format!("invalid {what} price `{raw}`"))?;
+                Ok(Price::try_new(price)?)
+            })
+            .transpose()
+        };
+        Ok([read("limit", self.limit)?, read("stop", self.stop)?])
+    }
+}
+
+/// [`order_at`] without a stop.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn order_on(
     feed: KeylessRouter,
     path: PathBuf,
     cfg: &WorkspaceConfig,
     side: Side,
+    symbol: &str,
+    qty: &str,
+    limit: Option<&str>,
+    dry_run: bool,
+    intraday: bool,
+    format: OutputFormat,
+) -> Result<Option<OrderPreview>> {
+    let prices = Prices { limit, stop: None };
+    order_at(
+        feed, path, cfg, side, symbol, qty, prices, dry_run, intraday, format,
+    )
+    .await
+}
+
+/// [`order`] with the prices of `feed` and the account at `path`. Returns what a dry run has printed.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn order_at(
+    feed: KeylessRouter,
+    path: PathBuf,
+    cfg: &WorkspaceConfig,
+    side: Side,
     symbol_raw: &str,
     qty_raw: &str,
-    limit_raw: Option<&str>,
+    prices: Prices<'_>,
     dry_run: bool,
     intraday: bool,
     format: OutputFormat,
@@ -476,15 +524,8 @@ pub(super) async fn order_on(
     let id = symbols::suggest(&id, identified).await?;
     drop(account);
     symbols::suggest(&id, ensure_bookable(&id, side, qty, &held)).await?;
-    let limit = match limit_raw {
-        Some(raw) => {
-            let p = Decimal::from_str(raw.trim())
-                .with_context(|| format!("invalid limit price `{raw}`"))?;
-            Some(Price::try_new(p)?)
-        }
-        None => None,
-    };
-    let order_type = limit.map_or(OrderType::Market, |price| OrderType::Limit { price });
+    let [limit, stop] = prices.read()?;
+    let order_type = order_type_of(limit, stop);
     let now_ns = WallClock::new().now_ns();
     if dry_run {
         let ctx = McpContext {
@@ -503,6 +544,7 @@ pub(super) async fn order_on(
             side,
             qty,
             limit,
+            stop,
             cost_model,
         };
         let preview = match preview(&ctx, &order).await {
@@ -541,6 +583,11 @@ pub(super) async fn order_on(
     let mut notes = Vec::new();
     let (id, quote) = listed::after_change(&paper, id, quote, order_type, reduces, &mut notes)?;
     warn(&notes);
+    if let Some((tick, _)) = &quote
+        && let Some(why) = stop_mistake(order_type, side, tick.last)
+    {
+        bail_rejected!("{why}");
+    }
     settle_first(&feed, &mut paper, &cfg.risk, &id, known_split).await?;
     let held = paper.positions()?;
     ensure_bookable(&id, side, qty, &held)?;
@@ -561,7 +608,12 @@ pub(super) async fn order_on(
         side,
         qty,
         order_type,
-        tif: TimeInForce::Day,
+        // A stop protects a holding for longer than a day.
+        tif: if stop.is_some() {
+            TimeInForce::Gtc
+        } else {
+            TimeInForce::Day
+        },
     };
     let mut notes = Vec::new();
     let event = submit(
@@ -586,6 +638,16 @@ pub(super) async fn order_on(
         _ => None,
     };
     let had = held_qty(&held, &id);
+    if let (Some(When::Waiting), Some(stop)) = (when, stop) {
+        let way = match side {
+            Side::Buy => "above",
+            Side::Sell => "below",
+        };
+        eprintln!(
+            "note: the stop waits until {id} trades at or {way} {stop}, also after today. It is checked while \
+             `run` or the desk is on, and with each `order` command"
+        );
+    }
     if let Some(note) = when.and_then(|w| short_note(w, side, qty_dec, had, selling, &id)) {
         eprintln!("{note}");
     }
@@ -667,7 +729,7 @@ fn order_terms(order_type: OrderType) -> (&'static str, Option<Price>, Option<Pr
 }
 
 /// `order status --json`: the fills, newest first, then the waiting orders, told apart by `status`.
-fn status_json(fills: &[Fill], waiting: &[OpenOrder]) -> Result<Vec<serde_json::Value>> {
+pub(super) fn status_json(fills: &[Fill], waiting: &[OpenOrder]) -> Result<Vec<serde_json::Value>> {
     let mut rows = Vec::new();
     for f in fills {
         let mut row = serde_json::to_value(f)?;

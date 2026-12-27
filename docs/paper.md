@@ -47,6 +47,7 @@ Orders from after the date of the copy are not in it.
 - Without `--limit`, the order is a market order. It fills from a live quote, with slippage and
   charges from the [cost model](methodology.md#costs). [A large one costs more](#the-size-of-an-order).
 - With `--limit`, it fills at once only if the live price allows it. Otherwise it waits.
+- With `--stop`, it waits until the price is there. See [Stop orders](#stop-orders).
 - **While the market is closed, every order waits** for the first price of the next session, and the
   output says so. A market counts as closed when the last regular price is older than 30 minutes, so a
   share that hardly trades can wait too. In New York and India the usual closing time counts as well.
@@ -63,6 +64,35 @@ Orders from after the date of the copy are not in it.
 - Selling more than you hold goes short.
 - A buy that the cash in its currency does not pay for, charges included, is refused, unless it only
   closes a short. A waiting buy is cut to what the cash pays for when it fills.
+
+### Stop orders
+
+```bash
+stockwise order sell INFY.NS 10 --stop 1050
+stockwise order sell INFY.NS 10 --stop 1050 --limit 1040
+stockwise order buy INFY.NS 10 --stop 1150
+```
+
+- **A stop to sell** waits until the price is at or below it, and then sells at the market. **A stop to buy** waits until the
+  price is at or above it. The ticket of the desk has a field for it, too.
+- **After a gap it gets the price that is really there.** When a share closes at 1,100 and opens at 1,000, a stop at
+  1,050 sells for about 1,000.
+- **With `--limit`** it sells for no less than the limit, or buys for no more. When the price jumps over the limit, the order
+  goes on waiting at the limit, so it may not protect you.
+- **It waits until you cancel it**, also over days, a restart and a split, which moves the stop with the shares. A
+  `--limit` order without a stop ends with the day.
+- **Somebody has to look.** The stop is checked while `run` or the desk is on and with each `order` command.
+  - **A program that is on** sells at the first price that it sees at or below the stop. When the price falls fast, that is
+    a little worse than the stop, as at a broker.
+  - **When nothing was on**, as with `run --once`, the next command looks at the prices since. A day that opened beyond the
+    stop gives the price of the open. A day that went through it gives the stop itself, which is slightly better than real
+    trading would be.
+- **It never opens a short position** when it was no larger than your holding: it sells what is left. When nothing is
+  left, it ends once the price is there. Until then it stays, and would sell shares that you buy later, so cancel a stop
+  that you do not need any more.
+- **A stop on the wrong side of the price is refused**, and so are one with `--intraday` and one with a limit that it could
+  not get.
+- Two orders of which one cancels the other do not exist here.
 
 ### The size of an order
 

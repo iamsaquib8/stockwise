@@ -358,6 +358,7 @@ mod tests {
                 side: Side::Sell,
                 qty: dec!(1.5),
                 limit: Some(dec!(65000)),
+                stop: None,
             })
         );
         state.handle_key(key(KeyCode::Esc));

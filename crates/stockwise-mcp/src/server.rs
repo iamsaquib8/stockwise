@@ -2140,6 +2140,7 @@ pub(crate) fn parse_order(
         side,
         qty,
         limit,
+        stop: None,
         cost_model,
     })
 }
