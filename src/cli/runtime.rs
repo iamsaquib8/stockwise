@@ -963,7 +963,7 @@ pub async fn run_mcp(
         let settings = now.unwrap_or_else(|_| settings.clone());
         Box::pin(async move {
             let compared = super::run_compare::for_ai(&settings, asked).await;
-            compared.map_err(|e| format!("{e:#}"))
+            compared.map_err(|e| super::error::for_ai(&e))
         })
     };
     let server = stockwise_mcp::StockWiseMcpServer::new(mcp_context(cfg, config))

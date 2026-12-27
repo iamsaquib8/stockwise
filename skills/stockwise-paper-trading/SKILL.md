@@ -114,7 +114,7 @@ kill_switch_armed = false
 `stockwise run` is paper by default. `--live` requires `--yes-live` and passes
 the kill switch and `RiskGate` checks, but it only checks the setup: no real
 orders are sent yet. Never pass `--live` or `--yes-live` yourself. `--headless`
-has no effect yet.
+is deprecated and has no effect.
 
 Broker connectors keep credentials in the OS keyring: `zerodha`, `angel`,
 `upstox`, `dhan`, `fyers`, `openalgo`, `alpaca` and `ibkr`. `stockwise venue`

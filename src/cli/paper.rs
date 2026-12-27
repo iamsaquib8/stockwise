@@ -278,7 +278,7 @@ async fn preview_own_price(
     let (Some(feed), true) = (&ctx.router, ctx.paper_db_path.exists()) else {
         return Ok(None);
     };
-    let copy = ScratchLedger::of(&ctx.paper_db_path).map_err(anyhow::Error::msg)?;
+    let copy = ScratchLedger::of(&ctx.paper_db_path)?;
     let mut paper = PaperBackplane::open(&copy.path())?;
     if !only_reduces(&paper, id, side, qty)? {
         return Ok(None);
@@ -332,13 +332,13 @@ async fn preview_own_price(
 pub(super) async fn preview(ctx: &McpContext, order: &Order) -> Result<OrderPreview> {
     let (outcome, notes) = match preview_own_price(ctx, order).await? {
         Some(found) => found,
-        None => stockwise_mcp::preview_order(ctx, order)
-            .await
-            .map_err(anyhow::Error::msg)?,
+        None => stockwise_mcp::preview_order(ctx, order).await?,
     };
     warn(&notes);
-    if let Ok(ExecutionEvent::Rejected { reason, .. }) | Err(reason) = outcome.verdict {
-        bail_rejected!("order rejected: {reason}");
+    match outcome.verdict {
+        Ok(ExecutionEvent::Rejected { reason, .. }) => bail_rejected!("order rejected: {reason}"),
+        Err(why) => bail_rejected!("order rejected: {why}"),
+        Ok(_) => {}
     }
     let (id, qty) = (&order.instrument, order.qty.as_decimal());
     let price = order.limit.unwrap_or(outcome.reference_price);

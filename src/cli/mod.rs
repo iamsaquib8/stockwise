@@ -6,6 +6,7 @@ mod compare;
 pub mod complete;
 pub mod config;
 mod dashboard;
+pub mod deprecated;
 pub mod error;
 mod exchange_time;
 mod folder;
@@ -34,6 +35,8 @@ mod run_days;
 mod run_log;
 pub mod runtime;
 mod signals;
+#[cfg(test)]
+mod stable_tests;
 pub mod statusbar;
 mod symbol_file;
 pub mod symbols;
@@ -219,6 +222,11 @@ pub struct Cli {
     #[arg(long = "csv", global = true, conflicts_with = "json")]
     pub csv: bool,
 
+    /// With `--json` or `--csv`: the version of the output that you can read, for scripts. This
+    /// StockWise writes version 1, and a command that needs another one is refused before it starts.
+    #[arg(long = "output-version", global = true, value_name = "N", value_parser = output_version)]
+    pub output_version: Option<u32>,
+
     /// Subcommand to execute (defaults to `tui` when omitted).
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -235,6 +243,23 @@ impl Cli {
         } else {
             OutputFormat::Human
         }
+    }
+}
+
+/// Version of the `--json` and `--csv` output. It goes up when a key, a column or its meaning changes or
+/// goes away, and stays when something is added.
+pub const OUTPUT_VERSION: u32 = 1;
+
+/// Accept only the version that is written.
+fn output_version(raw: &str) -> std::result::Result<u32, String> {
+    match raw.parse() {
+        Ok(OUTPUT_VERSION) => Ok(OUTPUT_VERSION),
+        Ok(asked) if asked > OUTPUT_VERSION => Err(format!(
+            "this StockWise writes output version {OUTPUT_VERSION}; update stockwise for a newer one"
+        )),
+        _ => Err(format!(
+            "this StockWise writes output version {OUTPUT_VERSION}"
+        )),
     }
 }
 
@@ -465,7 +490,7 @@ pub enum Command {
         /// each close and the next open, for example with launchd, cron or systemd.
         #[arg(long, conflicts_with = "live")]
         once: bool,
-        /// Has no effect yet: `run` never opens the desk.
+        /// Deprecated: has no effect and will be removed.
         #[arg(long)]
         headless: bool,
     },
@@ -507,7 +532,10 @@ pub enum Command {
         #[command(subcommand)]
         action: alerts::commands::AlertCommand,
     },
-    /// Manage broker and exchange connections.
+    /// Manage broker and exchange connections. Those to brokers are experimental.
+    ///
+    /// No broker connection has been checked against a real account yet, so it can change or go away in
+    /// any release.
     #[command(after_help = "Example: stockwise venue ls")]
     Venue {
         /// Venue operation.
@@ -706,7 +734,7 @@ pub enum VenueCommand {
     /// List supported brokers and exchanges and whether keys are saved.
     #[command(after_help = "Example: stockwise venue ls")]
     Ls,
-    /// Save API keys in your system keychain (read from standard input).
+    /// Save API keys in your system keychain (read from standard input). Brokers are experimental.
     #[command(after_help = "Example: stockwise venue login alpaca")]
     Login {
         /// Venue identifier.
@@ -718,7 +746,7 @@ pub enum VenueCommand {
         /// Optional venue identifier filter.
         venue: Option<String>,
     },
-    /// Check that a connection works.
+    /// Check that a connection works. Brokers are experimental.
     #[command(after_help = "Example: stockwise venue test coinbase")]
     Test {
         /// Venue identifier.
@@ -820,6 +848,9 @@ fn reject_watch_list(cli: &Cli) -> Result<()> {
 /// Dispatch the parsed CLI command.
 pub async fn dispatch(cli: &Cli) -> Result<()> {
     let format = cli.output_format();
+    if cli.output_version.is_some() && format == OutputFormat::Human {
+        bail_invalid!("`--output-version` is about `--json` and `--csv` output; add one of them");
+    }
     // Before anything looks for a file.
     folder::choose(cli.data_dir.as_deref())?;
 

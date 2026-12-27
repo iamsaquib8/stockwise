@@ -92,7 +92,7 @@ fn positions(ctx: &McpContext) -> Result<Value, String> {
         .try_exists()
         .map_err(|e| format!("failed to check paper ledger: {e}"))?;
     let mut value = if exists {
-        tool_get_paper_positions(ctx)?
+        tool_get_paper_positions(ctx).map_err(|e| e.message)?
     } else {
         json!({
             "paper_only": true,

@@ -56,6 +56,11 @@ There are 16 tools, grouped here by what they change.
 
 There is no live order tool.
 
+A tool that fails answers with `isError`, a `message` and a `code`, the same codes as
+[`--json` errors](commands.md#options-for-every-command), such as `not_found` for a share that
+the price feed does not have. `error` repeats the message for apps that read it there. An order that your risk limits
+refuse is an answer and not an error: its `event` is `Rejected`, with the reason.
+
 `run_backtest` takes one `symbol`, or several `symbols` separated by commas, such as
 `AAPL,MSFT,JNJ,JPM`. Several symbols share one account and must trade in one currency. This is also how
 to test a `rebalance` file ([baskets](backtesting.md#baskets)). `size` sets the size of each buy, such as
