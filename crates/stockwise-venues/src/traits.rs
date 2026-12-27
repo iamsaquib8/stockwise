@@ -1,5 +1,7 @@
 //! Venue error types, reconnection policy, and core `MarketFeed` / `ExecutionVenue` traits.
 
+use crate::broker_quotes::{BrokerQuotes, Quoted};
+use crate::feeds::route_venue;
 use crate::http::{map_reqwest_error, now_ts_ns, read_checked_body};
 use crate::secrets::SecretError;
 use async_trait::async_trait;
@@ -248,6 +250,26 @@ pub trait MarketFeed: Send + Sync {
         instrument: &InstrumentId,
     ) -> Result<(Tick, Option<Price>), VenueError> {
         Ok((self.fetch_quote(instrument).await?, None))
+    }
+
+    /// [`Self::fetch_quote_with_prev_close`] for a command that shows the price and its source, and never
+    /// books anything. Only here can the user's own broker answer.
+    async fn fetch_quote_and_source(
+        &self,
+        instrument: &InstrumentId,
+    ) -> Result<Quoted, VenueError> {
+        let (tick, prev) = self.fetch_quote_with_prev_close(instrument).await?;
+        Ok(Quoted {
+            tick,
+            prev,
+            source: route_venue(instrument).to_string(),
+            note: None,
+        })
+    }
+
+    /// Set when the user's own broker is asked first.
+    fn broker(&self) -> Option<&BrokerQuotes> {
+        None
     }
 
     /// Fetch up to `limit` historical OHLCV bars at `resolution` (`1m`, `5m`, `15m`, `1h`, `1d`).

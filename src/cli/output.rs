@@ -430,6 +430,7 @@ mod tests {
                     age_seconds: 60,
                     aged_at: 0,
                 }),
+                source_note: None,
             }]),
             json(&backtest),
             json(&segments),
@@ -446,6 +447,7 @@ mod tests {
                 backend: "memory",
                 login: None,
                 login_expires_at: None,
+                quotes: None,
             }),
             json(&ConnectReport {
                 client: "cursor".into(),
