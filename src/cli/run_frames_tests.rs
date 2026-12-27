@@ -499,3 +499,31 @@ async fn a_week_limits_an_order_as_in_the_backtest_also_after_a_restart() {
     let (got, said) = with_breaks("week-restart", &session, &weeks, 2, &off).await;
     assert_eq!(got, want, "{said:#?}");
 }
+
+/// The holidays around the new year leave a week in China one trading day. That day is the whole week.
+#[tokio::test(start_paused = true)]
+async fn a_week_with_one_day_settles_an_order_as_in_the_backtest() {
+    let mut days = few(weekly_days(45), 20);
+    let full = weeks(&days);
+    let filled = backtest(large(), &full)[0].0;
+    // Only the Monday on which the first order fills is left of its week.
+    let next = filled + 5 * DAY_NS;
+    days.retain(|d| d.open_ts_ns <= filled || d.open_ts_ns > next);
+    let weeks = weeks(&days);
+    let short = weeks.iter().position(|w| w.open_ts_ns == filled).unwrap();
+    assert!(weeks[short].close_ts_ns - filled < DAY_NS);
+    let want = backtest(large(), &weeks);
+    // A tenth of the 20 shares of that day.
+    assert_eq!((want[0].0, want[0].2.as_decimal()), (filled, dec!(2)));
+    let session = by_week(&days);
+    for (tag, off) in [
+        ("short-week", vec![]),
+        (
+            "short-week-off",
+            vec![(filled + HOUR_NS, filled + 2 * DAY_NS)],
+        ),
+    ] {
+        let (got, said) = with_breaks(tag, &session, &weeks, 2, &off).await;
+        assert_eq!(got, want, "{tag} {said:#?}");
+    }
+}

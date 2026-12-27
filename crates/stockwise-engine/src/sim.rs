@@ -3,7 +3,7 @@
 //! Backtests own one. Paper trading loads one from its database for each operation, so both
 //! accept, refuse, fill and expire orders by the same rules.
 
-use crate::calendar::{LONGEST_INTRADAY_BAR_NS, is_long, week_start};
+use crate::calendar::{is_long, week_start};
 use crate::costs::{CostModel, PriceList, most_payable};
 use crate::dividends::{DividendBook, DividendPayment, pay};
 use crate::error::{EngineError, RiskRejectReason};
@@ -177,6 +177,9 @@ pub struct NewPrice {
     /// from a sale at the same open does not count yet. So it does not here, also when the quote comes
     /// later. `None` counts all money there is before the quote, or before the open of a bar.
     pub opened_ns: Option<i64>,
+    /// For a finished bar that is longer than a minute: the orders whose limit is the volume of just this
+    /// bar. Its length does not tell, because a week can have one trading day, and a day one hour.
+    pub whole: Option<LimitedBy>,
 }
 
 impl From<MarketEvent> for NewPrice {
@@ -184,6 +187,24 @@ impl From<MarketEvent> for NewPrice {
         Self {
             event,
             opened_ns: None,
+            whole: None,
+        }
+    }
+}
+
+impl From<Bar> for NewPrice {
+    fn from(bar: Bar) -> Self {
+        MarketEvent::Bar(bar).into()
+    }
+}
+
+impl NewPrice {
+    /// The finished `bar` of a strategy whose orders are limited `by` its volume.
+    #[must_use]
+    pub fn whole(bar: Bar, by: LimitedBy) -> Self {
+        Self {
+            whole: Some(by),
+            ..bar.into()
         }
     }
 }
@@ -198,6 +219,8 @@ struct Shown {
     now_ns: i64,
     /// See [`NewPrice::opened_ns`].
     opened_ns: Option<i64>,
+    /// See [`NewPrice::whole`].
+    whole: Option<LimitedBy>,
     /// False for a bar on which nothing traded: it reaches no order.
     traded: bool,
     executions: Vec<ExecutionEvent>,
@@ -210,6 +233,7 @@ impl Shown {
             event,
             now_ns,
             opened_ns: None,
+            whole: None,
             traded: true,
             executions: Vec::new(),
         }
@@ -446,7 +470,15 @@ impl SimBroker {
     /// While orders are matched a bar counts as its open, so nothing depends on the close before
     /// the bar has reached it. Afterwards the last price is the close.
     pub fn on_market(&mut self, event: &MarketEvent, now_ns: i64) -> Vec<ExecutionEvent> {
-        let mut shown = Shown::new(event.clone(), now_ns);
+        self.on_price(&event.clone().into(), now_ns)
+    }
+
+    /// [`Self::on_market`] for a price of which more is known.
+    pub(crate) fn on_price(&mut self, price: &NewPrice, now_ns: i64) -> Vec<ExecutionEvent> {
+        let mut shown = Shown {
+            whole: price.whole,
+            ..Shown::new(price.event.clone(), now_ns)
+        };
         self.open(std::slice::from_mut(&mut shown));
         self.close(&mut shown);
         self.current = Some(shown.seen);
@@ -465,6 +497,7 @@ impl SimBroker {
                 };
                 Shown {
                     opened_ns: price.opened_ns,
+                    whole: price.whole,
                     ..Shown::new(price.event.clone(), now_ns)
                 }
             })
@@ -528,7 +561,7 @@ impl SimBroker {
                 continue;
             }
             if order.limited_by().is_some() {
-                let times = (s.now_ns, s.opened_ns);
+                let times = (s.now_ns, s.opened_ns, s.whole);
                 let (event, out) = (&s.event, &mut s.executions);
                 self.meet_in_turn(n, &mut waiting, &mut waits, event, times, out);
                 continue;
@@ -567,9 +600,10 @@ impl SimBroker {
             if order.limited_by().is_none() || (exits_only && !self.is_exit(order)) {
                 continue;
             }
-            for NewPrice { event, opened_ns } in bars {
+            for bar in bars {
+                let event = &bar.event;
                 if waits[n] && *event.instrument() == waiting[n].order.instrument {
-                    let times = (event.ts_ns(), *opened_ns);
+                    let times = (event.ts_ns(), bar.opened_ns, bar.whole);
                     self.meet_in_turn(n, &mut waiting, &mut waits, event, times, &mut out);
                 }
             }
@@ -596,7 +630,7 @@ impl SimBroker {
         waiting: &mut [WaitingOrder],
         waits: &mut [bool],
         event: &MarketEvent,
-        times: (i64, Option<i64>),
+        times: (i64, Option<i64>, Option<LimitedBy>),
         out: &mut Vec<ExecutionEvent>,
     ) {
         self.ahead = self.ahead_of(n, waiting, waits);
@@ -661,13 +695,13 @@ impl SimBroker {
         &mut self,
         order: &mut WaitingOrder,
         event: &MarketEvent,
-        (now_ns, opened_ns): (i64, Option<i64>),
+        (now_ns, opened_ns, whole): (i64, Option<i64>, Option<LimitedBy>),
         out: &mut Vec<ExecutionEvent>,
     ) -> bool {
         let instrument = order.order.instrument.clone();
         let by = order.limited_by().unwrap_or(LimitedBy::Day);
         let minute = match event {
-            MarketEvent::Bar(bar) => match says(by, bar) {
+            MarketEvent::Bar(bar) => match says(by, bar, whole) {
                 Says::All => return self.meet_whole_bar(order, bar, (now_ns, opened_ns), out),
                 Says::Nothing => return true,
                 Says::Some => Some(bar),
@@ -1917,28 +1951,31 @@ enum Says {
     Nothing,
 }
 
-/// What `bar` says to an order that is limited `by` the volume of its own period.
-fn says(by: LimitedBy, bar: &Bar) -> Says {
+/// What `bar` says to an order that is limited `by` the volume of its own period. `whole` is that of
+/// [`NewPrice::whole`].
+fn says(by: LimitedBy, bar: &Bar, whole: Option<LimitedBy>) -> Says {
     let span_ns = bar.close_ts_ns.saturating_sub(bar.open_ts_ns);
-    let (minute, of_session) = (span_ns <= MINUTE_NS, span_ns <= LONGEST_INTRADAY_BAR_NS);
+    if span_ns <= MINUTE_NS {
+        return if by == LimitedBy::Bar {
+            Says::All
+        } else {
+            Says::Some
+        };
+    }
+    if let Some(whole) = whole {
+        return if whole == by {
+            Says::All
+        } else {
+            Says::Nothing
+        };
+    }
+    // Nobody said which bar it is: a day that stands in for minutes that no source has any more.
     match by {
-        LimitedBy::Bar if minute || !of_session => Says::All,
-        LimitedBy::Day if minute => Says::Some,
-        LimitedBy::Day if !of_session && !is_long(bar) => Says::All,
+        LimitedBy::Bar => Says::All,
+        LimitedBy::Day if !is_long(bar) => Says::All,
         LimitedBy::Week if is_long(bar) => Says::All,
-        LimitedBy::Week if minute || !of_session => Says::Some,
-        LimitedBy::Part(_) if minute => Says::Some,
-        LimitedBy::Part(minutes) => {
-            let hours = Hours::of(&bar.instrument);
-            let span_ns = i64::from(minutes) * MINUTE_NS;
-            let part = hours.and_then(|hours| hours.part(bar.open_ts_ns, span_ns));
-            if part == Some((bar.open_ts_ns, bar.close_ts_ns.saturating_add(1))) {
-                Says::All
-            } else {
-                Says::Nothing
-            }
-        }
-        _ => Says::Nothing,
+        LimitedBy::Week => Says::Some,
+        LimitedBy::Day | LimitedBy::Part(_) => Says::Nothing,
     }
 }
 

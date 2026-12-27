@@ -251,6 +251,7 @@ impl Setup {
                     session: SessionState::Regular,
                 }),
                 opened_ns: Some(opened),
+                whole: None,
             };
             shares.iter().map(quote).collect()
         };
@@ -615,9 +616,9 @@ fn settles_late(by: LimitedBy, len_ns: i64) {
     };
     let count = paper.on_volume([minute], false, &risk(), &none, start(2) + 2);
     assert_eq!(count.unwrap(), []);
-    let day = MarketEvent::Bar(bar(1, dec!(1000)));
+    let whole = NewPrice::whole(bar(1, dec!(1000)), by);
     let got = paper
-        .on_market(&day, &risk(), &none, start(2) + MINUTE_NS)
+        .on_prices(vec![whole], &risk(), &none, start(2) + MINUTE_NS)
         .unwrap();
     let [
         ExecutionEvent::Filled(fill),
@@ -633,60 +634,68 @@ fn settles_late(by: LimitedBy, len_ns: i64) {
 }
 
 /// Strategies on different bar sizes can trade the same share in one account. The bar of the one says nothing
-/// about the volume that limits an order of the other.
+/// about the volume that limits an order of the other, whatever their lengths: a week can have one trading
+/// day, and a day can have one hour, as at Diwali.
 #[test]
-fn a_bar_of_another_size_settles_no_order() {
+fn a_bar_settles_the_orders_of_its_own_size_only() {
     let id = "AAPL";
-    let minutes = |n: i64| n * MINUTE_NS;
-    // Tuesday to Friday of one week, so that a week can begin with a day.
-    let bar = |from_ns: i64, len_ns: i64| Bar {
-        instrument: inst(id),
-        open_ts_ns: from_ns,
-        close_ts_ns: from_ns + len_ns - 1,
-        open: px(dec!(100)),
-        high: px(dec!(100)),
-        low: px(dec!(100)),
-        close: px(dec!(100)),
-        volume: dec!(1000),
-    };
-    let open = open_ns(0);
-    let (quarter, hour) = (bar(open, minutes(15)), bar(open, minutes(60)));
-    let (day, week) = (
-        bar(open, minutes(390)),
-        bar(open, 3 * DAY_NS + minutes(390)),
-    );
-    for (by, own, others) in [
-        (LimitedBy::Part(15), &quarter, [&hour, &day, &week]),
-        (LimitedBy::Part(60), &hour, [&quarter, &day, &week]),
-        (LimitedBy::Day, &day, [&quarter, &hour, &week]),
-        (LimitedBy::Week, &week, [&quarter, &hour, &day]),
-    ] {
-        let mut paper = PaperBackplane::open_in_memory().unwrap();
-        let (usd, none) = (Currency::USD, BTreeMap::new());
-        paper.deposit(Money::new(dec!(100_000), usd)).unwrap();
-        let before = bar(open_ns(-1), minutes(390));
-        let costs = CostModel {
-            size: OrderSize::from_bars([&before]).map(|s| s.limited(by)),
-            ..CostModel::none()
+    let sizes = [
+        LimitedBy::Part(15),
+        LimitedBy::Part(60),
+        LimitedBy::Day,
+        LimitedBy::Week,
+    ];
+    for minutes in [15, 60, 390, 3 * 1440] {
+        let bar = |open_ts_ns: i64| Bar {
+            instrument: inst(id),
+            open_ts_ns,
+            close_ts_ns: open_ts_ns + minutes * MINUTE_NS - 1,
+            open: px(dec!(100)),
+            high: px(dec!(100)),
+            low: px(dec!(100)),
+            close: px(dec!(100)),
+            volume: dec!(1000),
         };
-        let order = market("run-1-s-1", id, Buy, 300);
-        paper
-            .submit_for_next_price(&order, px(dec!(100)), usd, &costs, &risk(), &none, open)
-            .unwrap();
-        for other in others {
-            let got = paper.on_volume([other.clone()], false, &risk(), &none, week.close_ts_ns);
-            assert_eq!(got.unwrap(), [], "{by:?} {other:?}");
+        for by in sizes {
+            let mut paper = PaperBackplane::open_in_memory().unwrap();
+            let (usd, none) = (Currency::USD, BTreeMap::new());
+            paper.deposit(Money::new(dec!(100_000), usd)).unwrap();
+            let costs = CostModel {
+                size: OrderSize::from_bars([&bar(open_ns(-7))]).map(|s| s.limited(by)),
+                ..CostModel::none()
+            };
+            let order = market("run-1-s-1", id, Buy, 300);
+            let (own, ended) = (bar(open_ns(0)), open_ns(4));
+            paper
+                .submit_for_next_price(
+                    &order,
+                    px(dec!(100)),
+                    usd,
+                    &costs,
+                    &risk(),
+                    &none,
+                    open_ns(0),
+                )
+                .unwrap();
+            for other in sizes.into_iter().filter(|other| *other != by) {
+                let other = NewPrice::whole(own.clone(), other);
+                let got = paper.on_volume([other], false, &risk(), &none, ended);
+                assert_eq!(got.unwrap(), [], "{by:?} {minutes}");
+            }
+            let own = NewPrice::whole(own, by);
+            let got = paper
+                .on_volume([own], false, &risk(), &none, ended)
+                .unwrap();
+            let [
+                ExecutionEvent::Filled(fill),
+                ExecutionEvent::Cancelled { .. },
+            ] = &got[..]
+            else {
+                panic!("{by:?} {minutes} {got:?}");
+            };
+            assert_eq!(fill.fill_qty.as_decimal(), dec!(100), "{by:?} {minutes}");
+            assert!(paper.open_orders().unwrap().is_empty());
         }
-        let got = paper.on_volume([own.clone()], false, &risk(), &none, week.close_ts_ns);
-        let got = got.unwrap();
-        let [
-            ExecutionEvent::Filled(fill),
-            ExecutionEvent::Cancelled { .. },
-        ] = &got[..]
-        else {
-            panic!("{by:?} {got:?}");
-        };
-        assert_eq!(fill.fill_qty.as_decimal(), dec!(100), "{by:?}");
     }
 }
 

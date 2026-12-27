@@ -906,7 +906,11 @@ impl RunBroker {
 
     /// Show a price to the waiting orders.
     fn price(&mut self, event: &MarketEvent, now_ns: i64) -> Result<(), EngineError> {
-        self.meet(vec![event.clone().into()], &self.prices.clone(), now_ns)?;
+        let price = match event {
+            MarketEvent::Bar(bar) => NewPrice::whole(bar.clone(), self.limited_by),
+            _ => event.clone().into(),
+        };
+        self.meet(vec![price], &self.prices.clone(), now_ns)?;
         let last = match event {
             MarketEvent::Bar(bar) => bar.close,
             MarketEvent::Tick(tick) => tick.last,
@@ -922,6 +926,7 @@ impl RunBroker {
         let price = |tick: &Tick| NewPrice {
             event: MarketEvent::Tick(tick.clone()),
             opened_ns: self.bar_open(&tick.instrument, frame, now_ns),
+            whole: None,
         };
         let prices = ticks.iter().map(price).collect();
         self.meet(prices, &self.prices.clone(), now_ns)?;
@@ -1003,9 +1008,10 @@ impl RunBroker {
             for bar in together {
                 set_price(&mut marks, bar.instrument.clone(), bar.open);
             }
-            let events = together.iter().map(|bar| MarketEvent::Bar((*bar).clone()));
+            let whole = |bar: &&Bar| NewPrice::whole((*bar).clone(), self.limited_by);
+            let prices = together.iter().map(whole).collect();
             let ended_ns = together.iter().map(|b| b.close_ts_ns).max().unwrap_or(0);
-            self.meet(events.map(NewPrice::from).collect(), &marks, ended_ns)?;
+            self.meet(prices, &marks, ended_ns)?;
         }
         // Until it ends, a bar counts at its open, or at a newer quote.
         for bar in bars {
@@ -1056,7 +1062,10 @@ impl RunBroker {
             return Ok(());
         };
         let about = ordered(&self.paper)?;
-        let events = waiting::on_volume(&mut self.paper, minutes, limits, &self.prices, now_ns)?;
+        let events = {
+            let minutes = minutes.into_iter().map(NewPrice::from).collect();
+            waiting::on_volume(&mut self.paper, minutes, limits, &self.prices, now_ns)?
+        };
         self.record(&about, events);
         Ok(())
     }
@@ -1482,6 +1491,16 @@ fn is_newer(frame: TimeFrame, id: &InstrumentId, open_ns: i64, last_ns: i64) -> 
         TimeFrame::D1 => open_ns > last_ns + 2 * HOUR_NS,
         _ => frame.key(id, open_ns) > frame.key(id, last_ns),
     }
+}
+
+/// When it was over what `bar` holds. A week whose last days had no trading is over with the week: nobody
+/// could decide on it sooner.
+fn over_ns(frame: TimeFrame, bar: &Bar) -> i64 {
+    if frame != TimeFrame::W1 {
+        return bar.close_ts_ns;
+    }
+    let week = frame.key(&bar.instrument, bar.open_ts_ns);
+    bar.close_ts_ns.max((week + 7) * DAY_NS)
 }
 
 /// Whether a quote is from the regular session. Others fill no order.
@@ -2123,7 +2142,7 @@ impl Runner<'_> {
                         // A signal is only worth its order while its bar is the latest.
                         let in_time = match &self.settings.once {
                             Some(once) => once.in_time.contains(&id),
-                            None => bar.close_ts_ns > self.settings.started_ns,
+                            None => over_ns(frame, &bar) > self.settings.started_ns,
                         };
                         let trade = n == newest && in_time;
                         due.push((i, trade, bar));

@@ -22,7 +22,7 @@ use std::str::FromStr;
 use std::time::Duration;
 use stockwise_bus::{Clock, Kind, Notice, WallClock, notice};
 use stockwise_types::{
-    Bar, Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
+    Currency, ExecutionEvent, Fill, InstrumentId, MarketEvent, Money, OrderIntent, OrderType,
     Position, Price, Qty, RiskLimits, Side, SplitRatio, private_fs,
 };
 
@@ -1764,13 +1764,13 @@ impl PaperBackplane {
     /// With `exits_only` only those see them that can do no more than reduce a position.
     pub fn on_volume(
         &mut self,
-        bars: impl IntoIterator<Item = Bar>,
+        bars: impl IntoIterator<Item = impl Into<NewPrice>>,
         exits_only: bool,
         limits: &RiskLimits,
         marks: &BTreeMap<InstrumentId, Price>,
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
-        let bars = bars.into_iter().map(|bar| MarketEvent::Bar(bar).into());
+        let bars = bars.into_iter().map(Into::into);
         let show = |sim: &mut SimBroker, bars: &[NewPrice], _| sim.count_volume(bars, exits_only);
         self.meet_market(bars.collect(), limits, marks, now_ns, show)
     }
@@ -1811,29 +1811,36 @@ impl PaperBackplane {
 
     /// [`Self::on_market`] for the orders that only reduce a position. The others do not see the
     /// price and go on waiting, whatever `limits` say.
-    pub fn on_market_for_exits(
+    pub fn on_price_for_exits(
         &mut self,
-        event: &MarketEvent,
+        price: &NewPrice,
         limits: &RiskLimits,
         marks: &BTreeMap<InstrumentId, Price>,
         now_ns: i64,
     ) -> Result<Vec<ExecutionEvent>, EngineError> {
-        let price = NewPrice::from(event.clone());
-        self.meet_market(vec![price], limits, marks, now_ns, |sim, _, now_ns| {
-            let (mut out, mut stay) = (Vec::new(), Vec::new());
-            // One at a time: after a fill, the next may no longer be an exit.
-            for waiting in std::mem::take(&mut sim.waiting) {
-                if waiting.order.instrument == *event.instrument() && sim.is_exit(&waiting) {
-                    sim.waiting = vec![waiting];
-                    out.extend(sim.on_market(event, now_ns));
-                    stay.append(&mut sim.waiting);
-                } else {
-                    stay.push(waiting);
+        self.meet_market(
+            vec![price.clone()],
+            limits,
+            marks,
+            now_ns,
+            |sim, _, now_ns| {
+                let (mut out, mut stay) = (Vec::new(), Vec::new());
+                // One at a time: after a fill, the next may no longer be an exit.
+                for waiting in std::mem::take(&mut sim.waiting) {
+                    if waiting.order.instrument == *price.event.instrument()
+                        && sim.is_exit(&waiting)
+                    {
+                        sim.waiting = vec![waiting];
+                        out.extend(sim.on_price(price, now_ns));
+                        stay.append(&mut sim.waiting);
+                    } else {
+                        stay.push(waiting);
+                    }
                 }
-            }
-            sim.waiting = stay;
-            out
-        })
+                sim.waiting = stay;
+                out
+            },
+        )
     }
 
     /// Say which split of `instrument` was the last, from [`Self::last_split`], when the quantity of the next
