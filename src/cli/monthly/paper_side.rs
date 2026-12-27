@@ -92,7 +92,7 @@ fn paused_text(pauses: Option<&Vec<Pause>>, until: NaiveDate) -> Vec<String> {
 
 /// The strategy that asked for the order `id`: `run-<time>-<name>-<number>`, or `-stop-<number>` for its stop.
 /// A name in `known` can end in `-stop` itself.
-pub(super) fn strategy_of<'a>(id: &'a str, known: &BTreeSet<String>) -> Option<&'a str> {
+pub(in crate::cli) fn strategy_of<'a>(id: &'a str, known: &BTreeSet<String>) -> Option<&'a str> {
     let (name, number) = waiting::strategy_order_id(id)?.rsplit_once('-')?;
     let numbered = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
     let shorter = || name.strip_suffix("-stop").unwrap_or(name);

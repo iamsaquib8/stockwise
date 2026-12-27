@@ -89,7 +89,8 @@ fn file_name(text: &str) -> String {
     out
 }
 
-fn open_lock(path: &Path) -> std::io::Result<File> {
+/// Open the lock file at `path`, and create it if there is none.
+pub(super) fn open_lock(path: &Path) -> std::io::Result<File> {
     match private_fs::create_new(path) {
         Err(e) if e.kind() == ErrorKind::AlreadyExists => OpenOptions::new().write(true).open(path),
         created => created,

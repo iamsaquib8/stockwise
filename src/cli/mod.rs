@@ -36,6 +36,7 @@ mod run;
 mod run_compare;
 mod run_days;
 mod run_log;
+mod run_status;
 pub mod runtime;
 mod signals;
 #[cfg(test)]
@@ -470,7 +471,13 @@ pub enum Command {
     #[command(after_help = "Example: stockwise run sma-cross --symbols AAPL,MSFT")]
     Run {
         /// A built-in name such as `sma-cross`, or a `.toml` rule file.
-        strategy: String,
+        #[arg(required_unless_present = "status")]
+        strategy: Option<String>,
+        /// Trade nothing. Show whether each paper strategy is still alive, or only the one named.
+        #[arg(long, conflicts_with_all = [
+            "paper", "live", "symbols", "file", "resolution", "size", "yes_live", "once", "headless",
+        ])]
+        status: bool,
         /// Trade with paper money (the default).
         #[arg(long, conflicts_with = "live")]
         paper: bool,
@@ -974,7 +981,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
     if let Some(Command::Alert { action }) = &cli.command {
         return alerts::commands::run(action, own_webhook).await;
     }
-    let _notifications = alerts::listen(&cfg.notify, own_webhook);
+    let _notifications = alerts::listen(&cfg.notify, own_webhook.clone());
 
     match &cli.command {
         None | Some(Command::Tui { .. }) => {
@@ -1119,7 +1126,14 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
                 }
             }
         }
-        Some(Command::Signal { action }) => signals::run(&cfg, action, format).await,
+        Some(Command::Signal { action }) => {
+            signals::execute(&cfg, action, own_webhook, format).await
+        }
+        Some(Command::Run {
+            strategy,
+            status: true,
+            ..
+        }) => run_status::show(strategy.as_deref(), format).await,
         Some(Command::Run {
             strategy,
             symbols,
@@ -1130,6 +1144,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             once,
             ..
         }) => {
+            let strategy = strategy.as_deref().unwrap_or_default();
             cfg.risk
                 .validate()
                 .context("risk configuration is invalid")?;
@@ -1165,7 +1180,7 @@ pub async fn dispatch(cli: &Cli) -> Result<()> {
             };
             let ended = running.await;
             if *once && let Err(e) = &ended {
-                run::tell_failure(strategy, e);
+                run::tell_failure("run --once", strategy, e);
             }
             ended
         }
