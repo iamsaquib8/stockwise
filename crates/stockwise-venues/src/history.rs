@@ -847,6 +847,17 @@ fn hole(bars: &[Bar], kind: SegmentKind) -> Option<(i64, i64)> {
         .find(|(before, after)| after - before > longest_pause_ns(kind))
 }
 
+/// Warn of the first hole in the `bars` of a test, see [`Reporter::warn`].
+pub fn warn_of_hole(id: &InstrumentId, bars: &[Bar], kind: SegmentKind, report: &dyn Reporter) {
+    if let Some((last, next)) = hole(bars, kind) {
+        report.warn(&format!(
+            "there are no bars of {id} between {} and {}, and what follows goes on across that gap",
+            day_of(last),
+            day_of(next)
+        ));
+    }
+}
+
 /// The first of the bars before `from` that lead up to it without a hole. Weekends, holidays and a few
 /// days without trading are none.
 #[must_use]
@@ -943,13 +954,7 @@ pub async fn load_bars(
     // Older versions saved them. The day before the first one can be a week back.
     let before = vault.read_bars(id, kind, start.saturating_sub(10 * DAY_NS), start - 1);
     leave_out_idle(id, kind, &before.unwrap_or_default(), &[], &mut bars);
-    if let Some((last, next)) = hole(&bars, kind) {
-        report.warn(&format!(
-            "there are no bars of {id} between {} and {}, and what follows goes on across that gap",
-            day_of(last),
-            day_of(next)
-        ));
-    }
+    warn_of_hole(id, &bars, kind, report);
     match synced {
         Err(err) => {
             if bars.is_empty() {

@@ -69,7 +69,8 @@ The numbers are those of `stockwise backtest` for the same strategies, symbols, 
 differences are left:
 
 - With too few days for `walkforward`, the answer says so and has the rest of the test.
-- One `strategy` on one `symbol` uses other `walkforward` windows than `--walkforward`.
+- One `strategy` on one `symbol` uses other `walkforward` windows than `--walkforward`. Windows start at 10
+  days of prices, where the command needs 40.
 - One `strategy` on one `symbol` without `size`: orders above your risk limits are refused instead of the
   whole test, and a test of fewer than 5 days is not refused.
 

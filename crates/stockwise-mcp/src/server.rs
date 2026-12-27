@@ -1349,6 +1349,7 @@ async fn backtest_bars(
     if let Some(from) = from {
         bars.drain(..history::without_hole(&bars, from, kind));
     }
+    history::warn_of_hole(instrument, &bars, kind, notes);
     Ok(bars)
 }
 
@@ -2689,6 +2690,36 @@ mod tests {
         assert!(run1["monte_carlo"].is_object());
         assert!(run1["disclaimer"].as_str().unwrap().contains("educational"));
         assert!(run1["note"].as_str().unwrap().contains("not guarantees"));
+    }
+
+    #[tokio::test]
+    async fn run_backtest_without_venues_names_a_gap_in_the_test() {
+        let dir = TempDir::new("backtest-gap");
+        let ctx = test_ctx(&dir);
+        let kind = SegmentKind::Bars1d;
+        let vault = Vault::open(&ctx.vault_dir).unwrap();
+        let whole = seed_bars(&ctx, "AAPL", 90);
+        let mut bars = vault.read_bars(&whole, kind, 0, i64::MAX).unwrap();
+        bars.drain(20..40);
+        for bar in &mut bars {
+            bar.instrument = parse_instrument("GAPS").unwrap();
+        }
+        vault.write_bars(&bars[0].instrument, kind, &bars).unwrap();
+        let server = StockWiseMcpServer::new(ctx);
+        for (symbol, from, named) in [
+            ("GAPS", "2024-01-01", true),
+            ("GAPS", "2024-02-12", false),
+            ("AAPL", "2024-01-01", false),
+        ] {
+            let params = args(json!({ "strategy": "breakout", "symbol": symbol, "from": from }));
+            let run = server.dispatch_tool("run_backtest", &params).await.unwrap();
+            let notes = run["data_notes"].to_string();
+            assert_eq!(
+                notes.contains("across that gap"),
+                named,
+                "{symbol}: {notes}"
+            );
+        }
     }
 
     #[tokio::test]
