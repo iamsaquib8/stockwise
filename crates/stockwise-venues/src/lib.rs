@@ -30,7 +30,7 @@ pub use feeds::{
     MIN_POLL_INTERVAL, Source, SymbolState, SymbolStatus, YahooFeed, ensure_bookable,
     ensure_supported, quote_currency_known, route_venue, venue_label,
 };
-pub use http::{USER_AGENT, build_http_client, sha256_hex};
+pub use http::{USER_AGENT, build_http_client, build_local_http_client, sha256_hex};
 pub use secrets::{
     MemoryKeyring, OsKeyring, PLACEHOLDER_PREFIX, SERVICE, Secret, SecretBackend, SecretError,
     is_real, venue_account_key,

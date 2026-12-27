@@ -23,7 +23,7 @@ use crate::strategies::{event_high_low_close, market_submit, next_order_id};
 use crate::strategy::{Strategy, StrategyContext};
 use outside::Outside;
 use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use serde::Deserialize;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -975,6 +975,24 @@ impl Watched {
         let mut rules = Rules::default();
         rules.add(condition, found.into_iter().map(|(_, i)| i));
         Ok(Self { rules })
+    }
+
+    /// The number that a price is compared with, such as 126 in `close < 126` and `126 > sma(50)`.
+    /// `None` for a condition on anything else, such as the volume or the RSI.
+    #[must_use]
+    pub fn price_level(&self) -> Option<Decimal> {
+        const PRICES: [&str; 10] = [
+            "open", "high", "low", "close", "sma", "ema", "highest", "lowest", "bb_upper",
+            "bb_lower",
+        ];
+        let condition = self.rules.conditions.first()?;
+        let (level, of) = match (&condition.left, &condition.right) {
+            (Value::Number(level), Value::Indicator(of))
+            | (Value::Indicator(of), Value::Number(level)) => (*level, *of),
+            _ => return None,
+        };
+        let known = PRICES.contains(&self.rules.indicators.get(of)?.name);
+        Decimal::from_f64(level).filter(|_| known)
     }
 
     /// Bars needed before it can hold.

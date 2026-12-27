@@ -29,7 +29,7 @@ use stockwise_types::{
     Price, Qty, RiskLimits, Side, Split,
 };
 use stockwise_vault::{SegmentKind, Vault, series_key};
-use stockwise_venues::history::{Reporter, day_of, load_with_lead, saved_dividends};
+use stockwise_venues::history::{Reporter, day_of, load_with_lead, saved_dividends, session_date};
 use stockwise_venues::{KeylessRouter, MarketFeed, waiting};
 
 /// Below this many trades on either side the output says that they prove nothing.
@@ -647,14 +647,16 @@ impl Strategy for Noted<'_> {
     }
 }
 
-fn bar_time(kind: SegmentKind, open_ns: i64) -> String {
-    let time = DateTime::from_timestamp_nanos(open_ns);
-    let format = if kind == SegmentKind::Bars1d {
-        "%Y-%m-%d"
-    } else {
-        "%Y-%m-%d %H:%M"
-    };
-    time.format(format).to_string()
+fn bar_time(id: &InstrumentId, kind: SegmentKind, open_ns: i64) -> String {
+    if kind == SegmentKind::Bars1d {
+        return session_date(id, open_ns);
+    }
+    minute(open_ns)
+}
+
+fn minute(ts_ns: i64) -> String {
+    let time = DateTime::from_timestamp_nanos(ts_ns);
+    time.format("%Y-%m-%d %H:%M").to_string()
 }
 
 /// The orders of `asked` that `fills` filled up to `until_ns`.
@@ -683,7 +685,7 @@ fn trades(
         out.push(Trade {
             symbol: instrument.to_string(),
             side: decision.side,
-            signal: bar_time(kind, decision.open_ns),
+            signal: bar_time(&decision.on, kind, decision.open_ns),
             signal_open_ns: decision.open_ns,
             filled_ns: fills.iter().map(|f| f.ts_ns).min().unwrap_or_default(),
             qty,
@@ -1001,15 +1003,16 @@ pub(super) fn compare(
         .filter(compared)
         .collect();
     let (Some(first), Some(last)) = (
-        all.iter().map(|b| b.open_ts_ns).min(),
-        all.iter().map(|b| b.open_ts_ns).max(),
+        all.iter().min_by_key(|b| b.open_ts_ns),
+        all.iter().max_by_key(|b| b.open_ts_ns),
     ) else {
         bail_invalid!(
             "no bar has ended while `run` traded `{}` since {}, so there is nothing to compare yet",
             settings.name,
-            bar_time(SegmentKind::Bars1m, start_ns)
+            minute(start_ns)
         );
     };
+    let [from, to] = [first, last].map(|b| bar_time(&b.instrument, kind, b.open_ts_ns));
     let in_time: BTreeSet<(String, i64)> = (chosen.starts.iter())
         .flat_map(|p| p.bars.iter().filter(|b| b.traded))
         .map(|b| (b.symbol.clone(), series_key(kind, b.open_ns)))
@@ -1045,8 +1048,8 @@ pub(super) fn compare(
         size: settings.size.clone(),
         resolution: settings.resolution.clone(),
         symbols: settings.symbols.clone(),
-        from: bar_time(kind, first),
-        to: bar_time(kind, last),
+        from,
+        to,
         starts: chosen.starts.len(),
         bars,
         bars_traded,

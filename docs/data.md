@@ -138,6 +138,9 @@ date,open,high,low,close,volume
   With `no`, every backtest warns that a split looks like a sudden fall or rise.
 - **Bad rows.** A missing price, a high below the low, a date that is there twice or out of order: each is
   named with its line number, and then nothing of the file is loaded.
+- **Days.** A row with a date ends when its exchange closes, so rules that look at another market see only
+  what had ended there by then. Where StockWise does not know the hours, and for coins, the day ends at
+  midnight UTC.
 - **Minute bars.** Add `--resolution 1m` to both commands. Times need a time zone, such as
   `2026-01-05T09:30:00-05:00`.
 - **Currency.** Most symbols settle it. For the others, such as `VOD.L`, add `--currency GBP` for pounds or
@@ -147,7 +150,8 @@ date,open,high,low,close,volume
 - **Kept apart.** Your prices are in `own/` in the vault folder and never mixed with downloaded ones. The
   backtest says `Prices: your own file`, and `"source": "own"` with `--json`. Only the market index it
   compares with is still downloaded.
-- **Loading again.** `--replace` uses the new file instead of the old one. Two files are never joined.
+- **Loading again.** `--replace` uses the new file instead of the old one. Two files are never joined, and an
+  interrupted load leaves the old prices.
 - `vault ls --own` and `vault verify --own` list and check them. Dividends are not counted.
 
 ## Official Indian prices

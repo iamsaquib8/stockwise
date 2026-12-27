@@ -219,18 +219,8 @@ impl Alert {
         }
         let price = tick.last.as_decimal();
         if let Rule::Above(level) | Rule::Below(level) | Rule::Crosses(level) = self.rule
-            && let Some(unit) = tick.instrument.unit()
-            && unit.looks_small(level, tick.last)
+            && self.typed_small(level, &tick.instrument, tick.last)
         {
-            if !std::mem::replace(&mut self.small_said, true) {
-                eprintln!(
-                    "warning: alert `{}` never fires: prices of {} are in {} here, not in {}, and the last one is {price}",
-                    self.when,
-                    self.id.symbol(),
-                    unit.currency(),
-                    unit.small_name().unwrap_or(unit.code()),
-                );
-            }
             return None;
         }
         let mut change = None;
@@ -298,6 +288,24 @@ impl Alert {
         Some(self.event(fired?, tick, change.or(spread), old))
     }
 
+    /// Whether `level` was typed in pence, while prices are in pounds here. The user is told once.
+    fn typed_small(&mut self, level: Decimal, priced: &InstrumentId, last: Price) -> bool {
+        let Some(unit) = priced.unit().filter(|unit| unit.looks_small(level, last)) else {
+            return false;
+        };
+        if !std::mem::replace(&mut self.small_said, true) {
+            eprintln!(
+                "warning: alert `{}` never fires: prices of {} are in {} here, not in {}, and the last one is {}",
+                self.when,
+                self.id.symbol(),
+                unit.currency(),
+                unit.small_name().unwrap_or(unit.code()),
+                last.as_decimal(),
+            );
+        }
+        true
+    }
+
     /// Say once why this alert will not fire.
     fn cannot(&mut self, why: &str) {
         if !std::mem::replace(&mut self.cannot_said, true) {
@@ -328,6 +336,12 @@ impl Alert {
                 if last.open_ts_ns <= self.last_ts {
                     return None;
                 }
+                let level = indicator.watched.price_level();
+                if level.is_some_and(|level| self.typed_small(level, &last.instrument, last.close))
+                {
+                    return None;
+                }
+                let indicator = self.indicator.as_ref()?;
                 let judged = indicator.watched.at_each(bars);
                 if !matches!(judged[..], [.., Some(_)]) {
                     let why = format!(

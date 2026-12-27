@@ -351,8 +351,18 @@ pub fn merge_json(
     let mut root: Value = if text.trim().is_empty() {
         json!({})
     } else {
-        serde_json::from_str(text)
-            .context("not plain JSON (comments or trailing commas?); paste the snippet by hand")?
+        serde_json::from_str(text).with_context(|| {
+            let mut why = "not plain JSON (comments or trailing commas?)".to_string();
+            if !remove {
+                let mut servers = Map::new();
+                servers.insert("stockwise".into(), entry_json(format, command, args));
+                let mut snippet = Map::new();
+                snippet.insert(servers_key(format).into(), servers.into());
+                why.push_str("; nothing was changed. Add this to it by hand:\n");
+                why.push_str(&format!("{:#}", Value::from(snippet)));
+            }
+            why
+        })?
     };
     let obj = root
         .as_object_mut()
@@ -730,7 +740,8 @@ pub fn register_client(
 
     let updated = match client.format {
         Format::CodexToml => merge_toml(&existing, &command, &args, false)?,
-        fmt => merge_json(&existing, fmt, &command, &args, false)?,
+        fmt => merge_json(&existing, fmt, &command, &args, false)
+            .with_context(|| format!("cannot change {}", write_target.display()))?,
     };
 
     let mut backup_path = None;
@@ -880,7 +891,17 @@ mod tests {
         .unwrap();
         assert_eq!(oc["mcp"]["stockwise"]["command"][1], "mcp");
 
-        assert!(merge_json("{ // comment\n }", Format::Zed, "/bin/sw", &["mcp"], false).is_err());
+        // What cannot be merged is shown to paste, in the form this app reads.
+        for (format, key) in [
+            (Format::Zed, "context_servers"),
+            (Format::VsCode, "servers"),
+        ] {
+            let err = merge_json("{ // comment\n }", format, "/bin/sw", &["mcp"], false);
+            let err = err.unwrap_err().to_string();
+            let snippet: Value = serde_json::from_str(&err[err.find('{').unwrap()..]).unwrap();
+            assert_eq!(snippet[key]["stockwise"]["command"], "/bin/sw", "{err}");
+            assert_eq!(snippet[key]["stockwise"]["args"][0], "mcp", "{err}");
+        }
     }
 
     #[test]

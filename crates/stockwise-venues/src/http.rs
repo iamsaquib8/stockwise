@@ -28,6 +28,15 @@ pub fn build_http_client(timeout_secs: u64) -> Result<Client, VenueError> {
         .map_err(|e| VenueError::Http(format!("failed to build HTTP client: {e}")))
 }
 
+/// [`build_http_client`] for a program on this computer. A proxy of the user's settings has no part in
+/// that, and would be sent what the program is told.
+pub fn build_local_http_client(timeout_secs: u64) -> Result<Client, VenueError> {
+    http_client_builder(timeout_secs)
+        .no_proxy()
+        .build()
+        .map_err(|e| VenueError::Http(format!("failed to build HTTP client: {e}")))
+}
+
 pub(crate) fn http_client_builder(timeout_secs: u64) -> reqwest::ClientBuilder {
     let request_secs = timeout_secs.max(1);
     let connect_secs = DEFAULT_CONNECT_TIMEOUT_SECS.min(request_secs);

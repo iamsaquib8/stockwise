@@ -2,6 +2,7 @@
 
 pub mod clock;
 pub mod envelope;
+pub mod hours;
 pub mod live;
 pub mod notice;
 pub mod replay;

@@ -552,7 +552,10 @@ async fn backtest(
         None => market?,
     };
 
-    let (from_ns, to_ns) = history::date_range(query.from.as_deref(), query.to.as_deref())?;
+    let asked = history::date_range(query.from.as_deref(), query.to.as_deref())?;
+    // The symbols are of one market, but a coin can be quoted in its currency too.
+    let starts = ids.iter().map(|id| history::range_of(id, asked).0);
+    let first_ns = starts.min().flatten();
     if kind != SegmentKind::Bars1d {
         eprintln!("warning: annualised ratios (Sharpe, Sortino) assume daily bars, not 1m");
     }
@@ -569,6 +572,7 @@ async fn backtest(
     let mut not_adjusted = Vec::new();
     let mut loading = history::Loading::new("prices", ids.len());
     for id in &mut ids {
+        let (from_ns, to_ns) = history::range_of(id, asked);
         let (bars, unofficial) = if query.own {
             let (bars, adjusted) = own::load_bars(vault.root(), id, kind, from_ns, to_ns, lead_ns)?;
             not_adjusted.extend((!adjusted).then(|| own::not_adjusted_text(id)));
@@ -619,7 +623,7 @@ async fn backtest(
         let by_name = args.fill_timing == FillTiming::SameClose;
         (e.ts_ns(), by_name.then(|| e.instrument().to_string()))
     });
-    let (earlier, events) = split_warmup(events, from_ns, warmup);
+    let (earlier, events) = split_warmup(events, first_ns, warmup);
     if dividends.counted {
         for id in &ids {
             let (known, complete) = saved_dividends(&vault, id, kind, &bars_of(id, &events))?;
