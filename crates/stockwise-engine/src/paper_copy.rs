@@ -1,6 +1,8 @@
-//! The copy of the paper account that is saved before its format changes.
+//! Checked copies of databases: that of the paper account before its format changes, and those of a copy of
+//! the user's data.
 
 use crate::error::EngineError;
+use crate::paper::{file_state, read_only_connection};
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags};
 use std::error::Error;
@@ -55,6 +57,43 @@ fn write(
     made?;
     fs::rename(&target, &done)?;
     Ok(done)
+}
+
+/// Copy the SQLite database at `path` to `target`, a new file that only the user can read, and check it.
+/// Other programs can write to the database meanwhile: the copy has one state of it. The database keeps its
+/// format and is not changed. After a failure there is no `target`.
+pub fn copy_database(path: &Path, target: &Path) -> Result<(), EngineError> {
+    const TRIES: usize = 10;
+    let failed = |why: Box<dyn Error + Send + Sync>| EngineError::Io {
+        path: path.display().to_string(),
+        source: io::Error::other(why),
+    };
+    let mut last = "another program is changing it right now; try again".into();
+    for _ in 0..TRIES {
+        let (from, plain_file) = read_only_connection(path)?;
+        let format = from.query_row("PRAGMA user_version", [], |r| r.get(0));
+        let made = format
+            .map_err(Into::into)
+            .and_then(|format| copy(&from, target, format));
+        // Read without locks, because nobody had it open. Somebody may have since.
+        let current =
+            plain_file.is_none_or(|(path, before)| before.is_some() && before == file_state(&path));
+        match made {
+            Ok(()) if current => return Ok(()),
+            Err(why) if why.is::<io::Error>() => {
+                // Such as a target that exists, which is not ours to remove, or a full disk.
+                return Err(failed(why));
+            }
+            made => {
+                remove(target).map_err(|e| failed(e.into()))?;
+                if let Err(why) = made {
+                    last = why;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Err(failed(last))
 }
 
 fn free_name(account: &Path, stem: &OsString) -> io::Result<PathBuf> {

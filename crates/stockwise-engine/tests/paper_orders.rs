@@ -608,7 +608,7 @@ fn whether_the_limits_were_applied_survives_a_restart() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(status, "cancelled");
+    assert_eq!(status, "rejected");
 
     // An entry that passed the limits is not refused for a gap.
     let entry = order(aapl, "entry", Buy, dec!(100), stop(dec!(100)), Gtc);
@@ -1073,7 +1073,7 @@ fn the_end_of_an_order_is_read_at_one_moment() {
                 [id(n)],
             )
             .unwrap();
-            let end = "UPDATE orders SET status = 'cancelled' WHERE client_order_id = ?1";
+            let end = "UPDATE orders SET status = 'rejected' WHERE client_order_id = ?1";
             both.execute(end, [id(n)]).unwrap();
             both.commit().unwrap();
         }
