@@ -5,6 +5,7 @@ use crate::cli::signals::list::{self, Wanted};
 use crate::cli::signals::log::{IS_OTHER_PERIOD, NOT_ASKED, keep, leave_out};
 use crate::cli::signals::wanted;
 use stockwise_engine::{LogEntry, SignalLog};
+use stockwise_venues::backup::NOT_KEPT;
 
 impl TempVault {
     fn log(&self) -> PathBuf {
@@ -83,6 +84,59 @@ async fn a_signal_is_saved_with_all_that_made_it() {
         text.contains("\n  Saved      : in your signal log\n"),
         "{text}"
     );
+}
+
+#[tokio::test]
+async fn a_signal_from_the_second_source_is_shown_and_not_saved() {
+    let vault = TempVault::new("kept-source");
+    let bars = [
+        ending("INFY.NS", "2026-03-05", &rising(0)),
+        ending("TCS.NS", "2026-03-05", &rising(0)),
+        index(),
+    ];
+    let feed = Feed::new(NOW, &bars);
+    let from_massive = |row: &mut Row| {
+        row.instead = Some(stockwise_venues::Instead {
+            symbol: row.id.to_string(),
+            source: "massive".into(),
+            instead_of: "yahoo".into(),
+            reason: "Yahoo Finance could not be reached".into(),
+            last_day: "2026-03-05".into(),
+            starts: None,
+        });
+    };
+    // When no other answer is left, there is not even a file.
+    let mut one = rows(&feed, &vault, RULE, &["TCS.NS"]).await;
+    from_massive(&mut one[0]);
+    assert_eq!(keep(&mut one, &rule(RULE), &vault.log(), feed.now_ns), None);
+    assert!(!vault.log().exists());
+
+    let mut both = rows(&feed, &vault, RULE, &["INFY.NS", "TCS.NS"]).await;
+    let tcs = both.iter_mut().find(|row| row.id.symbol() == "TCS.NS");
+    from_massive(tcs.unwrap());
+    assert_eq!(
+        keep(&mut both, &rule(RULE), &vault.log(), feed.now_ns),
+        None
+    );
+    let saved = vault.saved();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(
+        (saved[0].instrument.symbol(), saved[0].source.as_str()),
+        ("INFY.NS", "yahoo")
+    );
+    let words = show(&both).split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        words.contains("Saved: 1 answer in your signal log."),
+        "{words}"
+    );
+    assert!(words.contains(&format!("Not saved: {NOT_KEPT}")), "{words}");
+    let json = output::json(&both, &rule(RULE), midnight(FROM));
+    let tcs = json["shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["symbol"] == "AUTO:TCS.NS");
+    assert_eq!(tcs.unwrap()["not_saved"], NOT_KEPT);
 }
 
 #[tokio::test]

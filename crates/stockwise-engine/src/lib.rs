@@ -30,6 +30,7 @@ pub mod returns;
 pub mod risk_gate;
 pub mod rules;
 pub mod session;
+mod short;
 pub mod signal;
 pub mod signal_log;
 pub mod signal_news;
@@ -67,6 +68,7 @@ pub use replay::{ReplayConfig, ReplayResult, run_replay, run_replay_after, run_r
 pub use risk_gate::RiskGate;
 pub use rules::{RuleCondition, RulesStrategy, Watched};
 pub use session::{Broker, step, warm_up};
+pub use short::{Direction, FORCED_ID, ForcedCover, MAINTENANCE_PCT, ShortSummary, ShortTerms};
 pub use signal::{Answer, LastDay, MIN_TRADES, ShareSignal, account_for, read_answer, test_share};
 pub use signal_log::{LogEntry, Saved, SignalLog};
 pub use signal_news::{News, Queued, is_news};

@@ -7,7 +7,8 @@ use crate::dividends::{self, DividendBook, DividendSummary, cash_from};
 use crate::error::EngineError;
 use crate::fill::first_price_ts_ns;
 use crate::replay::{ReplayConfig, ReplayResult, period_returns, push_value, return_moments};
-use crate::sim::NO_CASH;
+use crate::short::{FORCED_ID, MAINTENANCE_PCT, ShortSummary};
+use crate::sim::{NO_CASH, NO_SECURITY, OpenOrder};
 use crate::stats::probabilistic_sharpe;
 use crate::volume::VolumeEffects;
 use rust_decimal::prelude::ToPrimitive;
@@ -271,14 +272,15 @@ fn same_window(index: Vec<Bar>, events: &[MarketEvent]) -> Result<Vec<MarketEven
         let weeks = week(first_bar)..=week(last_bar);
         let mut kept = index;
         kept.retain(|b| weeks.contains(&week(b)));
-        let ends = (kept.first().map(week), kept.last().map(week));
-        return match ends {
-            (None, _) | (_, None) => Err("no saved index bars for these dates".into()),
-            (Some(from), Some(to)) if from == *weeks.start() && to == *weeks.end() => {
-                Ok(kept.into_iter().map(MarketEvent::Bar).collect())
-            }
-            _ => too_short(),
-        };
+        if kept.is_empty() {
+            return Err("no saved index bars for these dates".into());
+        }
+        // Without one of the weeks a fall in it would not be seen.
+        let known: BTreeSet<i64> = kept.iter().map(week).collect();
+        if !bars().map(week).all(|week| known.contains(&week)) {
+            return too_short();
+        }
+        return Ok(kept.into_iter().map(MarketEvent::Bar).collect());
     }
     // Exchanges stamp the same session differently, so daily bars are lined up by day.
     let minutes = bars().all(|b| b.close_ts_ns - b.open_ts_ns < LONGEST_INTRADAY_BAR_NS);
@@ -305,7 +307,10 @@ fn exposure(result: &ReplayResult) -> Exposure {
     let mut cash = result.initial_cash.amount;
     let mut held: BTreeMap<&InstrumentId, Decimal> = BTreeMap::new();
     let mut fills = result.fills.iter().peekable();
-    let mut paid = result.dividend_payments.iter().peekable();
+    let borrowed = result.short.iter().flat_map(|short| &short.payments);
+    let mut paid: Vec<_> = result.dividend_payments.iter().chain(borrowed).collect();
+    paid.sort_by_key(|p| p.ts_ns);
+    let mut paid = paid.into_iter().peekable();
     let (mut points, mut invested, mut used) = (0_usize, 0_usize, 0.0_f64);
     for (ts, equity) in &result.equity_curve {
         while let Some(fill) = fills.next_if(|f| f.ts_ns <= *ts) {
@@ -427,6 +432,11 @@ fn explain(rule: &str) -> (String, Option<&'static str>) {
             "the account did not have the cash; use a smaller size or fewer symbols".into(),
             None,
         )
+    } else if rule == NO_SECURITY {
+        (
+            "the account was not worth enough to owe more shares; use a smaller size or fewer symbols".into(),
+            None,
+        )
     } else if rule == "short selling disabled" {
         (
             "it would have sold more than was held, and short selling is off".into(),
@@ -497,7 +507,12 @@ fn no_trades_reason(
     } else if let Some(first) = warnings.first() {
         first.clone()
     } else {
-        "the strategy's rules gave no buy signal in this period".into()
+        let signal = if result.short.is_some() {
+            "signal to sell short"
+        } else {
+            "buy signal"
+        };
+        format!("the strategy's rules gave no {signal} in this period")
     })
 }
 
@@ -537,15 +552,17 @@ fn decided_after_first_buy(result: &ReplayResult) -> bool {
     let due = |id: &str, ts_ns: i64| due.get(id).copied().unwrap_or(ts_ns);
     let orders = result.fills.iter().map(|f| due(&f.venue_order_id, f.ts_ns));
     let first = orders.clone().min().unwrap_or_default();
+    // A strategy that sells short opens with a sale.
+    let opens = result.fills.first().map_or(Side::Buy, |f| f.side);
     // A basket orders again what is missing of a cut buy.
     let unfinished: BTreeSet<&InstrumentId> = cut
         .iter()
-        .filter(|c| c.side == Side::Buy && c.filled < c.qty)
+        .filter(|c| c.side == opens && c.filled < c.qty)
         .filter(|c| due(&c.venue_order_id, i64::MAX) == first)
         .map(|c| &c.instrument)
         .collect();
     let mut fills = result.fills.iter().zip(orders);
-    fills.any(|(f, at)| at != first && !(f.side == Side::Buy && unfinished.contains(&f.instrument)))
+    fills.any(|(f, at)| at != first && !(f.side == opens && unfinished.contains(&f.instrument)))
 }
 
 /// What [`assess`] says about every test of several symbols. StockWise does not know who was in an index
@@ -627,11 +644,25 @@ pub fn assess(
             result.total_dividends,
             buy_and_hold.dividends_received,
             result.initial_cash,
+            result.short.is_some(),
         )
     });
     let no_trades_reason = no_trades_reason(result, &refused, events, warmup, ready, &warnings);
     // After the reason, which can be the first warning of the strategy.
     warnings.extend(cost_model.assumption().map(String::from));
+    warnings.extend(
+        result
+            .short
+            .iter()
+            .flat_map(|s| about_short(s, &result.open_orders, currency)),
+    );
+    if result.short.is_some() && !cfg.dividends.is_total_return() && !is_crypto(cost_model) {
+        warnings.push(
+            "not all dividends are counted. The strategy would have had to pay them, so its result can look \
+             better than it was"
+                .into(),
+        );
+    }
     if is_list {
         warnings.push(CHOSEN_TODAY.into());
     }
@@ -647,6 +678,47 @@ pub fn assess(
         index_note,
         refused,
     })
+}
+
+/// What the reader of a test that sells short has to know.
+fn about_short(short: &ShortSummary, open_orders: &[OpenOrder], currency: Currency) -> Vec<String> {
+    let mut about = vec![
+        "this strategy sells short and gains when prices fall. Buy and hold gains when they rise, so most of the \
+         difference is the direction of the market. The test takes for granted that the shares could always be \
+         borrowed at the rate in the file, and that nobody asked for them back"
+            .to_string(),
+    ];
+    let mut covers: Vec<_> = short.forced_covers.iter().map(|c| c.ts_ns).collect();
+    covers.dedup();
+    if let Some(first) = short.forced_covers.first() {
+        about.push(format!(
+            "the account could no longer cover its losses {}: it was worth {} {} and owed shares for {}. Below \
+             {MAINTENANCE_PCT}% everything is bought back, from the next open on",
+            match covers.len() {
+                1 => "once".to_string(),
+                n => format!("{n} times, first"),
+            },
+            display_money(first.equity, currency),
+            currency.code(),
+            display_money(first.owed, currency),
+        ));
+    }
+    if short.ends_uncovered {
+        about.push(format!(
+            "at the last close the account was worth less than {MAINTENANCE_PCT}% of the shares it owed. A broker would \
+             buy everything back at the next open, which the data does not have"
+        ));
+    }
+    let stuck = |o: &&OpenOrder| o.client_order_id.starts_with(FORCED_ID);
+    for order in open_orders.iter().filter(stuck) {
+        about.push(format!(
+            "{} of {} could not be bought back before the data ended, for example because its prices stop earlier. \
+             They count at the last price",
+            order.qty.as_decimal().normalize(),
+            order.instrument.to_string().trim_start_matches("AUTO:")
+        ));
+    }
+    about
 }
 
 /// Money rounded for people: the currency's own digits but at most two, with thousands separators.

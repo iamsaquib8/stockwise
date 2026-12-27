@@ -269,6 +269,29 @@ async fn hours_wait_for_the_symbol_the_rules_look_at() {
     assert_eq!(when(&trades(&db.fills(), &hours)), when(&want), "{said:#?}");
 }
 
+/// The symbol the rules look at has no trading on a Friday, and the share has. Its week is only known to be over
+/// on Saturday, and `run` waits for it.
+#[tokio::test(start_paused = true)]
+async fn a_week_waits_for_a_symbol_without_trading_on_friday() {
+    let days = weekly_days(65);
+    let opens = days.iter().map(|b| b.open_ts_ns);
+    let all = swinging(walk("NVDA", 6, opens, 13 * HOUR_NS / 2), 5, 3);
+    let own = weeks(&days);
+    for free in [8, 10] {
+        let mut other = all.clone();
+        other.retain(|b| b.close_ts_ns != own[free].close_ts_ns);
+        assert_eq!(other.len(), days.len() - 1);
+        let want = backtest_from(follows("NVDA", &weeks(&other)), &own, 7);
+        assert!(want.len() > 1, "{want:?}");
+        let mut session = by_week(&days);
+        session.references = other;
+        let db = Db::new(&format!("weeks-free-{free}"));
+        let (from, to) = (after(&own, 6), after(&own, 12));
+        let said = session.run(&db, follows("NVDA", &[]), from, to).await;
+        assert_eq!(trades(&db.fills(), &own), want, "{free} {said:#?}");
+    }
+}
+
 /// A split in the middle of a week: the strategy starts again on prices of the new shares.
 #[tokio::test(start_paused = true)]
 async fn a_split_inside_a_week_costs_no_decision() {

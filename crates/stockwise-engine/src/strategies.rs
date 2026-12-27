@@ -1,6 +1,7 @@
 //! Deterministic built-in trading strategies implementing [`Strategy`].
 
 use crate::indicators::{RsiState, SmaState};
+use crate::short::Direction;
 use crate::strategy::{Strategy, StrategyContext};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -56,6 +57,32 @@ pub(crate) fn market_submit(
     }
 }
 
+/// The order of a built-in strategy for a signal to go `up` or `down`: open a position when it has none its
+/// way, and close all of it on the opposite signal.
+fn act(
+    name: &str,
+    seq: &mut u64,
+    (direction, order_qty, up, down): (Direction, Qty, bool, bool),
+    instrument: InstrumentId,
+    ctx: &StrategyContext<'_>,
+) -> Vec<OrderIntent> {
+    let held = direction.held(ctx, &instrument);
+    let (enter, leave) = direction.signals(up, down);
+    let (side, qty) = if enter && held <= Decimal::ZERO {
+        (direction.entry(), order_qty)
+    } else if leave && held > Decimal::ZERO {
+        (direction.exit(), Qty::new(held))
+    } else {
+        return Vec::new();
+    };
+    vec![market_submit(
+        next_order_id(name, seq),
+        instrument,
+        side,
+        qty,
+    )]
+}
+
 #[derive(Debug, Clone)]
 struct SmaCrossState {
     fast: SmaState,
@@ -70,6 +97,7 @@ pub struct SmaCrossStrategy {
     fast_period: usize,
     slow_period: usize,
     order_qty: Qty,
+    direction: Direction,
     seq: u64,
     states: BTreeMap<InstrumentId, SmaCrossState>,
 }
@@ -88,9 +116,29 @@ impl SmaCrossStrategy {
             fast_period,
             slow_period,
             order_qty,
+            direction: Direction::Long,
             seq: 0,
             states: BTreeMap::new(),
         }
+    }
+
+    /// The order for a signal to go up or down.
+    fn act(
+        &mut self,
+        up: bool,
+        down: bool,
+        instrument: InstrumentId,
+        ctx: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        let own = (self.direction, self.order_qty, up, down);
+        act(&self.name, &mut self.seq, own, instrument, ctx)
+    }
+
+    /// Trade the opposite signals: sell short where it would sell, and buy back where it would buy.
+    #[must_use]
+    pub const fn with_direction(mut self, direction: Direction) -> Self {
+        self.direction = direction;
+        self
     }
 
     /// Default `"sma-cross"` preset (`fast = 10`, `slow = 30`).
@@ -139,28 +187,12 @@ impl Strategy for SmaCrossStrategy {
         let Some(was_above) = prev else {
             return Vec::new();
         };
-        let cur_qty = ctx
-            .ledger
-            .position(&inst)
-            .map_or(Decimal::ZERO, |p| p.net_qty());
-
-        if fast_above && !was_above && cur_qty <= Decimal::ZERO {
-            vec![market_submit(
-                next_order_id(&self.name, &mut self.seq),
-                inst,
-                Side::Buy,
-                self.order_qty,
-            )]
-        } else if !fast_above && was_above && cur_qty > Decimal::ZERO {
-            vec![market_submit(
-                next_order_id(&self.name, &mut self.seq),
-                inst,
-                Side::Sell,
-                Qty::new(cur_qty),
-            )]
-        } else {
-            Vec::new()
-        }
+        self.act(
+            fast_above && !was_above,
+            !fast_above && was_above,
+            inst,
+            ctx,
+        )
     }
 }
 
@@ -172,6 +204,7 @@ pub struct RsiReversionStrategy {
     oversold: f64,
     overbought: f64,
     order_qty: Qty,
+    direction: Direction,
     seq: u64,
     states: BTreeMap<InstrumentId, RsiState>,
 }
@@ -192,9 +225,29 @@ impl RsiReversionStrategy {
             oversold,
             overbought,
             order_qty,
+            direction: Direction::Long,
             seq: 0,
             states: BTreeMap::new(),
         }
+    }
+
+    /// The order for a signal to go up or down.
+    fn act(
+        &mut self,
+        up: bool,
+        down: bool,
+        instrument: InstrumentId,
+        ctx: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        let own = (self.direction, self.order_qty, up, down);
+        act(&self.name, &mut self.seq, own, instrument, ctx)
+    }
+
+    /// Trade the opposite signals: sell short where it would sell, and buy back where it would buy.
+    #[must_use]
+    pub const fn with_direction(mut self, direction: Direction) -> Self {
+        self.direction = direction;
+        self
     }
 
     /// Default `"rsi-reversion"` preset (`period = 14`, `oversold = 30`, `overbought = 70`).
@@ -228,28 +281,7 @@ impl Strategy for RsiReversionStrategy {
         let Some(rsi) = state.update(price) else {
             return Vec::new();
         };
-        let cur_qty = ctx
-            .ledger
-            .position(&inst)
-            .map_or(Decimal::ZERO, |p| p.net_qty());
-
-        if rsi <= self.oversold && cur_qty <= Decimal::ZERO {
-            vec![market_submit(
-                next_order_id(&self.name, &mut self.seq),
-                inst,
-                Side::Buy,
-                self.order_qty,
-            )]
-        } else if rsi >= self.overbought && cur_qty > Decimal::ZERO {
-            vec![market_submit(
-                next_order_id(&self.name, &mut self.seq),
-                inst,
-                Side::Sell,
-                Qty::new(cur_qty),
-            )]
-        } else {
-            Vec::new()
-        }
+        self.act(rsi <= self.oversold, rsi >= self.overbought, inst, ctx)
     }
 }
 
@@ -265,6 +297,7 @@ pub struct BreakoutStrategy {
     name: String,
     lookback: usize,
     order_qty: Qty,
+    direction: Direction,
     seq: u64,
     windows: BTreeMap<InstrumentId, BreakoutWindow>,
 }
@@ -277,9 +310,29 @@ impl BreakoutStrategy {
             name: name.into(),
             lookback,
             order_qty,
+            direction: Direction::Long,
             seq: 0,
             windows: BTreeMap::new(),
         }
+    }
+
+    /// The order for a signal to go up or down.
+    fn act(
+        &mut self,
+        up: bool,
+        down: bool,
+        instrument: InstrumentId,
+        ctx: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        let own = (self.direction, self.order_qty, up, down);
+        act(&self.name, &mut self.seq, own, instrument, ctx)
+    }
+
+    /// Trade the opposite signals: sell short where it would sell, and buy back where it would buy.
+    #[must_use]
+    pub const fn with_direction(mut self, direction: Direction) -> Self {
+        self.direction = direction;
+        self
     }
 
     /// Default `"breakout"` preset (`lookback = 20`).
@@ -315,37 +368,16 @@ impl Strategy for BreakoutStrategy {
             });
 
         // Evaluate strictly against prior lookback bars before inserting the current bar.
-        let intents = if win.highs.len() == self.lookback {
+        let (up, down) = if win.highs.len() == self.lookback {
             let Some(prior_high) = win.highs.iter().copied().max() else {
                 return Vec::new();
             };
             let Some(prior_low) = win.lows.iter().copied().min() else {
                 return Vec::new();
             };
-            let cur_qty = ctx
-                .ledger
-                .position(&inst)
-                .map_or(Decimal::ZERO, |p| p.net_qty());
-
-            if close > prior_high && cur_qty <= Decimal::ZERO {
-                vec![market_submit(
-                    next_order_id(&self.name, &mut self.seq),
-                    inst,
-                    Side::Buy,
-                    self.order_qty,
-                )]
-            } else if close < prior_low && cur_qty > Decimal::ZERO {
-                vec![market_submit(
-                    next_order_id(&self.name, &mut self.seq),
-                    inst,
-                    Side::Sell,
-                    Qty::new(cur_qty),
-                )]
-            } else {
-                Vec::new()
-            }
+            (close > prior_high, close < prior_low)
         } else {
-            Vec::new()
+            (false, false)
         };
 
         if win.highs.len() == self.lookback {
@@ -354,7 +386,7 @@ impl Strategy for BreakoutStrategy {
         }
         win.highs.push_back(high);
         win.lows.push_back(low);
-        intents
+        self.act(up, down, inst, ctx)
     }
 }
 

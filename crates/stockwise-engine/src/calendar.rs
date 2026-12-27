@@ -2,7 +2,7 @@
 //! bars a year has. [`stockwise_bus::hours`] has the hours of the exchanges.
 
 use crate::replay::TRADING_DAYS_PER_YEAR;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use stockwise_bus::hours::Hours;
 use stockwise_types::{Bar, InstrumentId, MarketEvent};
 
@@ -41,6 +41,21 @@ pub const fn is_long(bar: &Bar) -> bool {
     bar.close_ts_ns - bar.open_ts_ns > DAY_NS
 }
 
+/// Whether bars of one symbol that are a day long stand for weeks, such as weekly prices from a file. Most of
+/// them then begin a week after the one before. Holidays move some, and a day has the next one much sooner.
+fn weeks_apart<'a>(bars: impl Iterator<Item = &'a Bar>) -> bool {
+    let mut last = BTreeMap::new();
+    let mut gaps: Vec<i64> = bars
+        .filter_map(|b| {
+            let before = last.insert(&b.instrument, b.open_ts_ns)?;
+            Some(b.open_ts_ns - before)
+        })
+        .collect();
+    gaps.sort_unstable();
+    gaps.get(gaps.len() / 2)
+        .is_some_and(|gap| *gap > 5 * DAY_NS)
+}
+
 /// How many bars of the size of `events` a year has, for figures by the year. Daily and one-minute bars
 /// count as 252, as they always did here.
 #[must_use]
@@ -54,7 +69,7 @@ pub fn bars_per_year(events: &[MarketEvent]) -> f64 {
     // The last part of a session, or a week with holidays, is shorter than the others.
     let span_ns = bars().map(|b| b.close_ts_ns - b.open_ts_ns + 1).max();
     let span_ns = span_ns.unwrap_or(0);
-    if span_ns > DAY_NS + 1 {
+    if span_ns > DAY_NS + 1 || (span_ns > LONGEST_INTRADAY_BAR_NS && weeks_apart(bars())) {
         return 52.0;
     }
     if span_ns <= 2 * MINUTE_NS || span_ns > LONGEST_INTRADAY_BAR_NS {
@@ -150,5 +165,33 @@ mod tests {
         assert_eq!(year("600519.SS", 15), 252.0 * 16.0);
         assert_eq!(year("AAPL", 5 * 24 * 60 - 1_050), 52.0);
         assert_eq!(bars_per_year(&[]), 252.0);
+    }
+
+    #[test]
+    fn weeks_of_one_day_each_are_no_days() {
+        let price = Price::try_new(rust_decimal::Decimal::ONE).unwrap();
+        let bar = |symbol: &str, day: i64| {
+            let open_ts_ns = day * DAY_NS + 14 * HOUR_NS;
+            MarketEvent::Bar(Bar {
+                instrument: symbol.parse().unwrap(),
+                open_ts_ns,
+                close_ts_ns: open_ts_ns + 6 * HOUR_NS,
+                open: price,
+                high: price,
+                low: price,
+                close: price,
+                volume: rust_decimal::Decimal::ONE,
+            })
+        };
+        let both = |days: &[i64]| -> Vec<_> {
+            let days = days.iter();
+            days.flat_map(|d| [bar("AAPL", *d), bar("MSFT", *d)])
+                .collect()
+        };
+        // Fridays, and a Thursday before a holiday.
+        assert_eq!(bars_per_year(&both(&[1, 8, 14, 22, 29])), 52.0);
+        // Days with weekends, and a share that did not trade for a month.
+        assert_eq!(bars_per_year(&both(&[1, 4, 5, 6, 7, 8, 39])), 252.0);
+        assert_eq!(bars_per_year(&both(&[1])), 252.0);
     }
 }
