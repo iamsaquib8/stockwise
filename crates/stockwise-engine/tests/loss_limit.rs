@@ -88,15 +88,12 @@ fn after_a_fall_from_the_best_day_nothing_is_bought_and_the_rest_is_sold() {
     assert_eq!(limited.fills[..], free.fills[..2]);
     let why = limited.reject_reasons.keys().next().unwrap();
     assert!(why.contains("max_drawdown_pct"), "{why}");
-    // Why it sold is known as without the limit.
-    let why: Vec<_> = limited.reasons.values().map(|reason| reason.kind).collect();
-    let known: Vec<_> = free
-        .reasons
-        .values()
-        .take(2)
-        .map(|reason| reason.kind)
-        .collect();
-    assert_eq!((why.len(), &why), (2, &known));
+    // Why it bought and sold is known as without the limit.
+    for fill in &limited.fills {
+        let why = limited.reasons.get(&fill.client_order_id);
+        assert!(why.is_some(), "{fill:?}");
+        assert_eq!(why, free.reasons.get(&fill.client_order_id));
+    }
     // A little more room, and nothing changes.
     let same = run(spec(Some("14.3")), &bars("AAPL", &prices));
     assert_eq!((same.fills, same.stopped_buying), (free.fills, None));
